@@ -458,16 +458,14 @@ struct Shape<'a, 'input> {
     lost: usize,
 }
 
-/// The last primary declaration still controls secondary compatibility when no known system
-/// exists. The report counts only the primary geometries that made it into a layer.
+/// Unknown declarations on the first readable geometries that made it into a layer.
 #[derive(Default)]
-struct UnknownSystems<'a> {
-    last_declared: Option<&'a str>,
+struct UnknownSystems {
     retained: usize,
     names: Names,
 }
 
-impl UnknownSystems<'_> {
+impl UnknownSystems {
     /// Counts an unknown declaration on a geometry retained as the feature's first shape.
     fn record(&mut self, shape: &Shape<'_, '_>) {
         if shape.parsed_srs.is_none()
@@ -489,7 +487,6 @@ struct Row<'a, 'input> {
 struct Kind<'a, 'input> {
     columns: Vec<String>,
     rows: Vec<Row<'a, 'input>>,
-    has_multiple_shapes: bool,
     unread: usize,
     unread_names: Names,
     skipped: usize,
@@ -536,26 +533,25 @@ impl ShapeLayer {
     }
 }
 
-/// Standard members take precedence. A standard-looking property inside an application
-/// member is part of that feature, just as a nested member inside a standard member is.
+/// Use the ordinary member search unchanged. Only try application-schema members
+/// at the root when that search yields no features.
 fn collection_features<'a, 'input>(root: Node<'a, 'input>) -> Vec<Node<'a, 'input>> {
     let standard = |n: &Node| n.is_element() && matches!(local(n), "featureMember" | "featureMembers" | "member" | "members");
-    let allow_custom = !is_gml(&root) || local(&root) == "FeatureCollection";
-    let custom = |n: &Node| {
-        allow_custom && n.is_element() && n.parent() == Some(root) && {
-            let name = local(n);
-            name != "cityObjectMember" && (name.ends_with("Member") || name.ends_with("Members"))
-        }
-    };
-    let mut members: Vec<_> =
-        root.descendants().filter(|n| standard(n) && n.ancestors().skip(1).all(|a| !standard(&a) && !custom(&a))).collect();
-    if members.is_empty() {
-        members.extend(root.children().filter(custom));
+    let features = |m: Node<'a, 'input>| m.children().filter(|f| f.is_element() && !(is_gml(f) && GEOMETRIES.contains(&local(f))));
+    let members: Vec<_> =
+        root.descendants().filter(|n| standard(n) && n.ancestors().skip(1).all(|a| !standard(&a))).flat_map(features).collect();
+    if !members.is_empty()
+        || (is_gml(&root) && local(&root) != "FeatureCollection")
+        || root.tag_name().namespace().is_some_and(|ns| ns.starts_with(crate::citygml::CITYGML))
+    {
+        return members;
     }
-    members
-        .into_iter()
-        .flat_map(|m| m.children().filter(|c| c.is_element()))
-        .filter(|f| !(is_gml(f) && GEOMETRIES.contains(&local(f))))
+    root.children()
+        .filter(|n| {
+            let name = local(n);
+            n.is_element() && name != "cityObjectMember" && (name.ends_with("Member") || name.ends_with("Members"))
+        })
+        .flat_map(features)
         .collect()
 }
 
@@ -629,17 +625,13 @@ fn read_layers_with_budget(file_name: &str, bytes: &[u8], mut extra_rows_budget:
                 let (dims, lost) = (Cell::new(false), Cell::new(0));
                 match geometry(&g, &dims, &lost) {
                     Some(geometry) => {
+                        let shape = Shape { property: p, node: g, geometry, declared_srs, parsed_srs, zm: dims.get(), lost: lost.get() };
                         if shapes.is_empty() {
-                            shapes.reserve_exact(1);
-                            if parsed_srs.is_none()
-                                && let Some(s) = declared_srs
-                            {
-                                unknown.last_declared = Some(s);
-                            }
+                            shapes = vec![shape];
                         } else {
                             further_properties.insert(key);
+                            shapes.push(shape);
                         }
-                        shapes.push(Shape { property: p, node: g, geometry, declared_srs, parsed_srs, zm: dims.get(), lost: lost.get() });
                     }
                     None => failed.push((at, local(&p).to_string())),
                 }
@@ -684,7 +676,6 @@ fn read_layers_with_budget(file_name: &str, bytes: &[u8], mut extra_rows_budget:
             }
             attrs.insert("gml_id".into(), id);
         }
-        kind.has_multiple_shapes |= shapes.len() > 1;
         kind.rows.push(Row { shapes, attrs });
     }
     let transform = match file_srs {
@@ -692,7 +683,6 @@ fn read_layers_with_budget(file_name: &str, bytes: &[u8], mut extra_rows_budget:
         None => None,
     };
     let single = order.len() == 1;
-    let has_multi_geometry_features = kinds.values().any(|kind| kind.has_multiple_shapes);
     let mut extra_layers = MAX_LAYERS.saturating_sub(order.len());
     let mut used_names = HashSet::new();
     let mut out = Vec::new();
@@ -717,7 +707,7 @@ fn read_layers_with_budget(file_name: &str, bytes: &[u8], mut extra_rows_budget:
         let layers = group_shapes(&mut kind, file_srs, &mut unknown, &title, &mut limits, &mut notes)?;
         let split = layers.len() > 1;
         let first = out.len();
-        let null_text = report_attributes(&mut notes, &title, &fields, &kind)?;
+        let mut null_text = None;
         let skipped = (kind.skipped > 0).then(|| {
             let what = if kind.skipped == 1 { "feature" } else { "features" };
             crate::loss::Note::loss(
@@ -733,16 +723,26 @@ fn read_layers_with_budget(file_name: &str, bytes: &[u8], mut extra_rows_budget:
             };
             let mut layer_name = base.clone();
             let mut suffix = 2;
-            while has_multi_geometry_features && !used_names.insert(layer_name.to_ascii_lowercase()) {
+            while split && !used_names.insert(layer_name.to_ascii_lowercase()) {
                 layer_name = format!("{base} ({suffix})");
                 suffix += 1;
             }
+            if i == 0 {
+                null_text = report_attributes(&mut notes, &title, &layer_name, &fields, &kind)?;
+            }
             let mut ds = Dataset::new(layer_name, GeometryType::None, fields.clone());
-            let null_text = if i == 0 { null_text.as_ref() } else { None };
-            let rep = finish_layer(&mut ds, shapes, &mut kind.rows, i == last, file_srs, transform.as_ref(), null_text)?;
-            out.push(LayerRead::plain(ds, rep));
+            let layer_null_text = if i == 0 { null_text.as_ref() } else { None };
+            let rep = finish_layer(&mut ds, shapes, &mut kind.rows, i == last, file_srs, transform.as_ref(), layer_null_text)?;
+            let mut layer = LayerRead::plain(ds, rep);
+            if i == 0 {
+                layer.pick_aliases.push(title.clone());
+                if split {
+                    layer.pick_aliases.push(name.clone());
+                }
+            }
+            out.push(layer);
         }
-        if has_multi_geometry_features {
+        if split {
             let mut shared = crate::loss::Notes::new();
             shared.extend(skipped.iter().cloned());
             shared.extend(null_text);
@@ -778,13 +778,20 @@ fn read_layers_with_budget(file_name: &str, bytes: &[u8], mut extra_rows_budget:
             format!("{count} {what} an unknown coordinate system ({}): {placement}", unknown.names.said()),
         ));
     }
-    for (range, skipped, notes) in sibling_reports {
-        let mut messages = file_notices.clone();
-        messages.extend(notes);
-        let shared = std::sync::Arc::new(ReadReport { skipped, messages, ..Default::default() });
-        if let Some(layers) = out.get_mut(range) {
-            for layer in layers {
-                layer.sibling_report = Some(shared.clone());
+    if out.len() > 1 {
+        // Unsplit types share only file notices. Keep their own losses on their own layer.
+        let file_report = std::sync::Arc::new(ReadReport { messages: file_notices.clone(), ..Default::default() });
+        for layer in &mut out {
+            layer.sibling_report = Some(file_report.clone());
+        }
+        for (range, skipped, notes) in sibling_reports {
+            let mut messages = file_notices.clone();
+            messages.extend(notes);
+            let shared = std::sync::Arc::new(ReadReport { skipped, messages, ..Default::default() });
+            if let Some(layers) = out.get_mut(range) {
+                for layer in layers {
+                    layer.sibling_report = Some(shared.clone());
+                }
             }
         }
     }
@@ -824,18 +831,81 @@ impl SplitLimits<'_> {
     }
 }
 
+/// Drop incompatible secondary shapes before deciding whether a type needs separate layers.
+fn reject_incompatible_shapes(
+    rows: &mut [Row<'_, '_>],
+    file_srs: Option<(Crs, bool)>,
+    title: &str,
+    report: &mut ReadReport,
+) -> Result<bool> {
+    let (mut mismatch, mut unset) = (0, 0);
+    let (mut mismatched_names, mut unset_names) = (Names::default(), Names::default());
+    let mut split = false;
+    for row in rows {
+        crate::progress::check()?;
+        if row.shapes.len() < 2 {
+            continue;
+        }
+        let primary_srs = row.shapes.first().and_then(|shape| shape.declared_srs);
+        let mut first = true;
+        row.shapes.retain(|shape| {
+            if std::mem::take(&mut first) {
+                return true;
+            }
+            let Some(declared) = shape.declared_srs else { return true };
+            let compatible = match file_srs {
+                Some(system) => shape.parsed_srs == Some(system),
+                None => primary_srs == Some(declared),
+            };
+            if compatible {
+                return true;
+            }
+            let name = local(&shape.property).to_string();
+            if file_srs.is_none() && primary_srs.is_none() {
+                unset += 1;
+                unset_names.add(name);
+            } else {
+                mismatch += 1;
+                mismatched_names.add(name);
+            }
+            false
+        });
+        split |= row.shapes.len() > 1;
+    }
+    if mismatch > 0 {
+        let what = if mismatch == 1 { "property" } else { "properties" };
+        let why = if file_srs.is_some() {
+            "coordinate system or axis order differs from the layer's"
+        } else {
+            "coordinate system differs from the feature's first geometry"
+        };
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedValue,
+            format!("{title}: {mismatch} geometry {what} not read: {why} ({})", mismatched_names.said()),
+        ));
+    }
+    if unset > 0 {
+        let what = if unset == 1 { "property" } else { "properties" };
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedValue,
+            format!("{title}: {unset} geometry {what} not read: no known file coordinate system and the corresponding first geometries declare none ({})", unset_names.said()),
+        ));
+    }
+    Ok(split)
+}
+
 /// Group compatible shapes by XML property when a feature has several readable shapes.
 /// With at most one shape per feature, keep the feature type's rows together in source order.
 fn group_shapes<'a, 'input>(
     kind: &mut Kind<'a, 'input>,
     file_srs: Option<(Crs, bool)>,
-    unknown: &mut UnknownSystems<'_>,
+    unknown: &mut UnknownSystems,
     title: &str,
     limits: &mut SplitLimits<'_>,
     report: &mut ReadReport,
 ) -> Result<Vec<(Option<Node<'a, 'input>>, ShapeLayer)>> {
     let rows = &mut kind.rows;
-    if !kind.has_multiple_shapes {
+    if !reject_incompatible_shapes(rows, file_srs, title, report)? {
         let mut layer = ShapeLayer { rows: Vec::with_capacity(rows.len()), ..Default::default() };
         for (i, row) in rows.iter_mut().enumerate() {
             crate::progress::check()?;
@@ -850,39 +920,32 @@ fn group_shapes<'a, 'input>(
     }
     let mut layers: Vec<(Option<Node>, ShapeLayer)> = Vec::new();
     let mut missing = Vec::new();
-    let (mut mismatch, mut unset, mut over, mut over_budget) = (0, 0, 0, 0);
-    let (mut mismatched_names, mut unset_names, mut capped_names, mut budget_names) =
-        (Names::default(), Names::default(), Names::default(), Names::default());
+    let (mut over, mut over_budget) = (0, 0);
+    let (mut capped_names, mut budget_names) = (Names::default(), Names::default());
     for (i, row) in rows.iter_mut().enumerate() {
         crate::progress::check()?;
-        let mut kept = false;
+        let mut primary_layer = None;
         for (shape_index, shape) in std::mem::take(&mut row.shapes).into_iter().enumerate() {
             let property = shape.property;
-            if shape_index > 0
-                && let Some(declared) = shape.declared_srs
-            {
-                let matches = if file_srs.is_some() { shape.parsed_srs == file_srs } else { unknown.last_declared == Some(declared) };
-                if !matches {
-                    if file_srs.is_none() && unknown.last_declared.is_none() {
-                        unset += 1;
-                        unset_names.add(local(&property).to_string());
-                    } else {
-                        mismatch += 1;
-                        mismatched_names.add(local(&property).to_string());
-                    }
-                    continue;
-                }
-            }
-            let index = layers.iter().position(|(p, _)| p.is_some_and(|p| p.tag_name() == property.tag_name()));
-            if index.is_none() && !layers.is_empty() && *limits.layers == 0 {
+            let mut index = layers.iter().position(|(p, _)| p.is_some_and(|p| p.tag_name() == property.tag_name()));
+            let at_cap = index.is_none() && !layers.is_empty() && *limits.layers == 0;
+            if shape_index == 0 && at_cap {
+                // An additional layer cannot take this property, but its first geometry
+                // still belongs in the type's primary layer.
+                index = Some(0);
+            } else if at_cap || (shape_index > 0 && index.is_some() && index == primary_layer) {
                 over += 1;
                 capped_names.add(local(&property).to_string());
                 continue;
             }
-            if kept && !limits.charge_row(&row.attrs) {
+            if shape_index > 0 && !limits.charge_row(&row.attrs) {
                 over_budget += 1;
                 budget_names.add(local(&property).to_string());
                 continue;
+            }
+            if shape_index == 0 {
+                primary_layer = Some(index.unwrap_or(layers.len()));
+                unknown.record(&shape);
             }
             let layer = match index {
                 Some(i) => layers.get_mut(i),
@@ -895,33 +958,12 @@ fn group_shapes<'a, 'input>(
                 }
             };
             if let Some((_, layer)) = layer {
-                if shape_index == 0 {
-                    unknown.record(&shape);
-                }
                 layer.push(i, shape, file_srs);
             }
-            kept = true;
         }
-        if !kept {
+        if primary_layer.is_none() {
             missing.push((i, None));
         }
-    }
-    if mismatch > 0 {
-        let what = if mismatch == 1 { "property" } else { "properties" };
-        report.messages.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedValue,
-            format!(
-                "{title}: {mismatch} geometry {what} not read: coordinate system or axis order differs from the layer's ({})",
-                mismatched_names.said()
-            ),
-        ));
-    }
-    if unset > 0 {
-        let what = if unset == 1 { "property" } else { "properties" };
-        report.messages.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedValue,
-            format!("{title}: {unset} geometry {what} not read: the layer has no declared coordinate system ({})", unset_names.said()),
-        ));
     }
     if over_budget > 0 {
         let what = if over_budget == 1 { "property" } else { "properties" };
@@ -1100,7 +1142,13 @@ fn finish_layer(
 
 /// Attribute loss belongs to the source feature and is reported once, even if it has several shapes.
 /// The null-marker notice precedes part and curve notices on the primary layer.
-fn report_attributes(rep: &mut ReadReport, name: &str, fields: &[Field], kind: &Kind<'_, '_>) -> Result<Option<crate::loss::Note>> {
+fn report_attributes(
+    rep: &mut ReadReport,
+    name: &str,
+    primary_layer: &str,
+    fields: &[Field],
+    kind: &Kind<'_, '_>,
+) -> Result<Option<crate::loss::Note>> {
     let (unread, unread_names) = (kind.unread, kind.unread_names.said());
     let index: HashMap<_, _> = fields.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
     let mut null_text = Vec::new();
@@ -1125,7 +1173,7 @@ fn report_attributes(rep: &mut ReadReport, name: &str, fields: &[Field], kind: &
             crate::loss::LossCode::DroppedValue,
             format!(
                 "{}: {} {what} of repeated properties not read, only the last is kept ({})",
-                name,
+                primary_layer,
                 kind.repeated,
                 kind.repeated_names.said()
             ),
@@ -1515,8 +1563,8 @@ mod tests {
         )
     }
 
-    /// An application collection with a label before the parcel boundary. Nested members are
-    /// properties of a feature, and a zip reads the same GML layers and notices as the loose file.
+    /// The parcel label and boundary both survive, with the same notices in a ZIP.
+    /// History is a nested record as in the BRK parcel file.
     #[test]
     fn schema_members_keep_the_label_and_boundary_in_separate_layers() {
         let parcel = r#"<app:Perceel gml:id="p.1"><app:identificatie>P-1</app:identificatie>
@@ -1525,7 +1573,7 @@ mod tests {
 <gml:exterior><gml:LinearRing><gml:posList>5 52 5.2 52 5.2 52.2 5 52</gml:posList></gml:LinearRing></gml:exterior>
 </gml:PolygonPatch></gml:patches></gml:Surface></app:begrenzingPerceel>
 {history}</app:Perceel>"#;
-        let history = "<app:historie><app:recordMember><app:member><app:Record/></app:member></app:recordMember></app:historie>";
+        let history = "<app:historie><app:beginGeldigheid>2004-03-22</app:beginGeldigheid></app:historie>";
         for history in [history, ""] {
             let parcel = parcel.replace("{history}", history);
             let gml = doc(&format!("<app:perceelMember>{parcel}</app:perceelMember>"));
@@ -1641,7 +1689,7 @@ mod tests {
         assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedValue));
         assert_eq!(
             report.messages[0].as_str(),
-            "parcels: 1 geometry property not read: the layer has no declared coordinate system (boundary)"
+            "parcels: 1 geometry property not read: no known file coordinate system and the corresponding first geometries declare none (boundary)"
         );
     }
 
@@ -1779,10 +1827,162 @@ mod tests {
         for xml in [
             r#"<gml:TopoComplex xmlns:gml="http://www.opengis.net/gml"><gml:topoPrimitiveMember><gml:Node/></gml:topoPrimitiveMember></gml:TopoComplex>"#,
             r#"<app:Root xmlns:app="http://example.com/app"><app:cityObjectMember><app:Building/></app:cityObjectMember></app:Root>"#,
+            r#"<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0"><core:appearanceMember><core:Appearance/></core:appearanceMember></core:CityModel>"#,
         ] {
             let error = read("test.gml", xml.as_bytes()).unwrap_err().to_string();
             assert!(error.contains("no features in GML collection member elements"), "{error}");
         }
+    }
+
+    /// The standard member search reaches through application containers and collections,
+    /// preserving the feature types, their layer names, and their row order.
+    #[test]
+    fn standard_members_inside_application_members_take_precedence() {
+        let r = format!("<app:R>{}</app:R>", point_property("label", "5 52", ""));
+        let q = format!("<app:Q>{}</app:Q>", point_property("label", "6 53", ""));
+        let s = format!("<app:S>{}</app:S>", point_property("label", "7 54", ""));
+        let member = format!("<gml:featureMember>{r}</gml:featureMember>");
+        for (contents, expected) in [
+            (
+                format!("<app:layerMember><gml:FeatureCollection>{member}{member}</gml:FeatureCollection></app:layerMember>"),
+                vec![("nested", vec![5.0, 5.0])],
+            ),
+            (
+                format!(
+                    "<app:layerMembers><wfs:FeatureCollection><gml:featureMembers>{r}{q}</gml:featureMembers></wfs:FeatureCollection></app:layerMembers>"
+                ),
+                vec![("nested R", vec![5.0]), ("nested Q", vec![6.0])],
+            ),
+            (
+                format!("<app:layerMember><gml:FeatureCollection>{member}</gml:FeatureCollection></app:layerMember>"),
+                vec![("nested", vec![5.0])],
+            ),
+            (format!("<app:setMember><wfs:member>{r}</wfs:member></app:setMember>"), vec![("nested", vec![5.0])]),
+            (format!("<app:datasetMember><app:member>{r}</app:member></app:datasetMember>"), vec![("nested", vec![5.0])]),
+            (
+                format!(
+                    "<app:layerMember><gml:FeatureCollection>{member}</gml:FeatureCollection></app:layerMember><wfs:member>{s}</wfs:member>"
+                ),
+                vec![("nested R", vec![5.0]), ("nested S", vec![7.0])],
+            ),
+        ] {
+            for root in ["app:Set", "wfs:FeatureCollection"] {
+                let xml = doc("{members}").replace("wfs:FeatureCollection", root).replace("{members}", &contents);
+                let layers = read("nested.gml", xml.as_bytes()).unwrap();
+                assert_eq!(layers.len(), expected.len(), "{contents}");
+                for ((layer, report), (name, xs)) in layers.iter().zip(&expected) {
+                    assert_eq!(layer.name.as_str(), *name);
+                    assert!(report.messages.is_empty(), "{:?}", report.messages);
+                    assert_eq!(layer.features.len(), xs.len());
+                    for (row, x) in layer.features.iter().zip(xs) {
+                        assert!(matches!(row.geometry, Some(Geometry::Point(coord)) if coord.x == *x));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rejected_secondary_leaves_one_layer_for_the_feature_type() {
+        let first = point_property("label", "5 52", "EPSG:4326");
+        let secondary = point_property("boundary", "6 53", "EPSG:3857");
+        let next = point_property("position", "7 54", "EPSG:4326");
+        let members = parcel(&(first + &secondary)) + &parcel(&next);
+        let layers = read("parcels.gml", doc(&members).as_bytes()).unwrap();
+        let [(layer, report)] = layers.as_slice() else { panic!("expected one layer") };
+        assert_eq!(layer.name, "parcels");
+        assert_eq!(layer.features.len(), 2);
+        assert_eq!(layer.features[1].geometry, Some(Geometry::Point(Coord::new(7.0, 54.0))));
+        assert_eq!(report.messages.len(), 1);
+        assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedValue));
+        assert!(report.messages[0].contains("1 geometry property") && report.messages[0].ends_with("(boundary)"));
+    }
+
+    #[test]
+    fn an_unknown_secondary_system_matches_its_own_primary_in_either_order() {
+        let feature =
+            |system, label, boundary| parcel(&(point_property("label", label, system) + &point_property("boundary", boundary, system)));
+        let x = feature("X", "5 52", "6 53");
+        let y = feature("Y", "7 54", "8 55");
+        for (members, expected) in [(x.clone() + &y, [6.0, 8.0]), (y + &x, [8.0, 6.0])] {
+            let layers = read("parcels.gml", doc(&members).as_bytes()).unwrap();
+            let [(primary, report), (secondary, extra)] = layers.as_slice() else { panic!("expected two layers") };
+            assert_eq!(primary.features.len(), 2);
+            assert_eq!(secondary.features.len(), 2);
+            for (row, x) in secondary.features.iter().zip(expected) {
+                assert!(matches!(row.geometry, Some(Geometry::Point(coord)) if coord.x == x));
+            }
+            assert_eq!(report.messages.len(), 1);
+            assert!(report.messages[0].contains("2 features declare an unknown coordinate system"));
+            assert!(extra.messages.is_empty());
+        }
+    }
+
+    /// A later feature's unknown declaration leaves the first feature's line intact.
+    #[test]
+    fn a_line_with_its_own_points_unknown_system_is_read_in_either_order() {
+        let line =
+            r#"<app:boundary><gml:LineString srsName="urn:x:a"><gml:posList>6 53 7 54</gml:posList></gml:LineString></app:boundary>"#;
+        let a = parcel(&(point_property("label", "5 52", "urn:x:a") + line));
+        let b = parcel(&point_property("label", "8 55", "urn:x:b"));
+        for members in [a.clone() + &b, b + &a] {
+            let layers = read("parcels.gml", doc(&members).as_bytes()).unwrap();
+            let [(primary, report), (secondary, line_report)] = layers.as_slice() else { panic!("expected two layers") };
+            assert_eq!(primary.features.len(), 2);
+            assert_eq!(secondary.features.len(), 1);
+            assert_eq!(secondary.features[0].geometry, Some(Geometry::Line(vec![vec![Coord::new(6.0, 53.0), Coord::new(7.0, 54.0)]])));
+            assert_eq!(report.messages.len(), 1);
+            assert!(report.messages[0].contains("2 features declare an unknown coordinate system"));
+            assert!(line_report.messages.is_empty());
+        }
+    }
+
+    /// A type can use its primary layer for an overflow first property, even when a
+    /// later property on the same feature would also have used that layer.
+    #[test]
+    fn a_full_layer_cap_keeps_each_features_first_geometry() {
+        let mut members = String::new();
+        for i in 0..MAX_LAYERS - 1 {
+            members.push_str(&format!("<wfs:member><app:T{i}>{}</app:T{i}></wfs:member>", point_property("label", "5 52", "")));
+        }
+        let label = point_property("label", "5 52", "");
+        let boundary = point_property("boundary", "6 53", "");
+        let other = point_property("other", "7 54", "unknown:42");
+        members += &parcel(&(label.clone() + &boundary));
+        members += &parcel(&(other + &label));
+        members += &parcel(&boundary);
+        let layers = read("parcels.gml", doc(&members).as_bytes()).unwrap();
+        assert_eq!(layers.len(), MAX_LAYERS);
+        let (layer, report) = layers.last().unwrap();
+        assert_eq!(layer.name, "parcels Parcel");
+        assert_eq!(layer.features.len(), 3);
+        for (row, x) in layer.features.iter().zip([5.0, 7.0, 6.0]) {
+            assert!(matches!(row.geometry, Some(Geometry::Point(coord)) if coord.x == x));
+        }
+        assert_eq!(report.messages.len(), 1);
+        assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedOverLimit));
+        assert_eq!(report.messages[0].as_str(), "parcels Parcel: 2 geometry properties not read past the 64-layer limit (boundary, label)");
+        assert!(layers[0].1.messages[0].contains("1 feature declares an unknown coordinate system (unknown:42)"));
+    }
+
+    #[test]
+    fn split_names_leave_case_distinct_unsplit_types_alone_and_name_repeated_losses() {
+        let shape = point_property("label", "5 52", "");
+        let another = point_property("boundary", "6 53", "");
+        let members = format!(
+            "<wfs:member><app:road>{shape}</app:road></wfs:member><wfs:member><app:Road>{shape}</app:Road></wfs:member>{}",
+            parcel(&(shape.clone() + &another + "<app:code>1</app:code><app:code>2</app:code>"))
+        );
+        let layers = read("map.gml", doc(&members).as_bytes()).unwrap();
+        assert_eq!(
+            layers.iter().map(|(ds, _)| ds.name.as_str()).collect::<Vec<_>>(),
+            ["map road", "map Road", "map Parcel label", "map Parcel boundary"]
+        );
+        assert_eq!(layers[2].1.messages.len(), 1);
+        assert_eq!(
+            layers[2].1.messages[0].as_str(),
+            "map Parcel label: 1 value of repeated properties not read, only the last is kept (code)"
+        );
     }
 
     fn said(layer: &(Dataset, ReadReport), what: &str) -> bool {

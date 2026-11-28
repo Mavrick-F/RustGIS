@@ -2880,8 +2880,22 @@ fn add_picked(
     let lower = file_name.to_ascii_lowercase();
     if let Some(want) = ps(p, "layer").map(str::trim).filter(|t| !t.is_empty()) {
         let names: Vec<String> = reads.iter().map(|r| r.dataset.name.clone()).collect();
-        // By its full name or its last word ("tracks" for "walk tracks").
-        let pick = |n: &str| n.eq_ignore_ascii_case(want) || n.rsplit(' ').next().is_some_and(|w| w.eq_ignore_ascii_case(want));
+        // A GML type's old name picks its primary layer when no layer has that full name.
+        let short_name = |name: &str| name.rsplit(' ').next().is_some_and(|word| word.eq_ignore_ascii_case(want));
+        let alias = |r: &rustgis_data::io::LayerRead| r.pick_aliases.iter().any(|name| name.eq_ignore_ascii_case(want) || short_name(name));
+        let mut alias_sources = std::collections::HashSet::new();
+        if !names.iter().any(|name| name.eq_ignore_ascii_case(want)) {
+            alias_sources.extend(reads.iter().filter(|r| alias(r)).map(|r| r.dataset.source.clone()));
+        }
+        let pick = |r: &rustgis_data::io::LayerRead| {
+            let name = &r.dataset.name;
+            if alias_sources.contains(&r.dataset.source) {
+                alias(r)
+            } else {
+                // By its full name or its last word ("tracks" for "walk tracks").
+                name.eq_ignore_ascii_case(want) || short_name(name)
+            }
+        };
         // A city model's first layer holds what the file as a whole says, after its own one
         // notice: that its heights were dropped (it has no other). OSM has no such height notice.
         // A zip member can give several layers. When the reader provides shared notices,
@@ -2891,7 +2905,7 @@ fn add_picked(
             .iter()
             .enumerate()
             .filter(|(i, r)| {
-                !pick(&r.dataset.name)
+                !pick(r)
                     && r.sibling_report.is_none()
                     && !reads.iter().take(*i).any(|o| same(o, r))
                     && (whole || (lower.ends_with(".zip") && reads.iter().skip(i + 1).any(|o| same(o, r))))
@@ -2915,13 +2929,13 @@ fn add_picked(
         // What a zip says of itself (members skipped, overlays not drawn) sits on its first layer,
         // named by the zip: it goes with whichever layer is picked.
         let zip_wide: Vec<rustgis_data::loss::Note> = match reads.first() {
-            Some(first) if lower.ends_with(".zip") && !pick(&first.dataset.name) => {
+            Some(first) if lower.ends_with(".zip") && !pick(first) => {
                 let prefix = format!("{file_name}: ");
                 first.report.messages.iter().filter(|n| n.text.starts_with(&prefix)).cloned().collect()
             }
             _ => Vec::new(),
         };
-        reads.retain(|r| pick(&r.dataset.name));
+        reads.retain(pick);
         if reads.is_empty() {
             return Err(format!("{file_name}: no layer '{want}' (layers: {})", names.join(", ")));
         }
@@ -8511,6 +8525,66 @@ mod tests {
             super::restore_sibling_notices(&mut reads);
             assert_eq!(reads.len(), if pick_sibling { 1 } else { 2 });
             assert_eq!(reads.iter().map(|read| read.report.skipped).sum::<usize>(), 1);
+        }
+    }
+
+    /// Only file notices follow an unsplit type selected from another type's file.
+    #[test]
+    fn a_picked_gml_type_carries_only_its_own_and_file_notices() {
+        use base64::Engine;
+        use rustgis_data::loss::LossCode;
+
+        let gml = r#"<gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml"><gml:featureMembers>
+<R><label><gml:Point srsName="U"><gml:pos>10 48</gml:pos></gml:Point></label><record><text/></record></R>
+<S><label><gml:Point srsName="U"><gml:pos>11 48</gml:pos></gml:Point></label></S>
+</gml:featureMembers></gml:FeatureCollection>"#;
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let zip = rustgis_data::zip::write(&[("types.gml".into(), gml.as_bytes().to_vec())]).unwrap();
+        for (cmd, params) in [
+            ("layer.addDataText", json!({"fileName": "types.gml", "text": gml})),
+            ("layer.addDataBytes", json!({"fileName": "types.gml", "data": encode(gml.as_bytes())})),
+            ("layer.addDataBytes", json!({"fileName": "types.zip", "data": encode(&zip)})),
+        ] {
+            let mut params = params;
+            params["layer"] = json!("S");
+            let mut s = Session::new(crate::Project::default());
+            let mark = s.notice_mark();
+            s.run(cmd, &params).unwrap();
+            assert_eq!(s.map().layers.len(), 1);
+            assert!(s.map().layer_by_name("types S").is_some());
+            let notices = s.notices_since(mark);
+            assert!(notices.iter().all(|n| n.loss() != Some(LossCode::DroppedValue)), "{notices:?}");
+            let assumed: Vec<_> = notices.iter().filter(|n| n.loss() == Some(LossCode::AssumedCrs)).collect();
+            assert_eq!(assumed.len(), 1, "{notices:?}");
+            assert!(assumed[0].text.contains("2 features declare an unknown coordinate system (U)"));
+        }
+    }
+
+    /// A previous layer selector keeps opening the primary geometry after a type is split.
+    #[test]
+    fn gml_add_data_accepts_the_original_feature_type_and_stem() {
+        let wrap = |members| {
+            format!(
+                r#"<gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml"><gml:featureMembers>{members}</gml:featureMembers></gml:FeatureCollection>"#
+            )
+        };
+        let r = "<R><extent><gml:Envelope><gml:lowerCorner>0 0</gml:lowerCorner><gml:upperCorner>1 1</gml:upperCorner></gml:Envelope></extent><label><gml:Point><gml:pos>11 48</gml:pos></gml:Point></label></R>";
+        for (stem, xml, picks, name) in [
+            ("one", wrap(r.to_string()), ["one", "R"], "one extent"),
+            (
+                "two",
+                wrap(format!("{r}<S><label><gml:Point><gml:pos>12 48</gml:pos></gml:Point></label></S>")),
+                ["two R", "R"],
+                "two R extent",
+            ),
+        ] {
+            let file_name = format!("{stem}.gml");
+            for pick in picks {
+                let mut s = Session::new(crate::Project::default());
+                s.run("layer.addDataText", &json!({"fileName": file_name, "text": xml, "layer": pick})).unwrap();
+                assert_eq!(s.map().layers.len(), 1);
+                assert!(s.map().layer_by_name(name).is_some());
+            }
         }
     }
 

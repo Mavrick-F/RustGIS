@@ -233,12 +233,14 @@ pub struct LayerRead {
     /// Notices and skipped feature counts shared with other layers from this file. Add Data
     /// can restore them when it picks a layer without its sibling that carries them.
     pub sibling_report: Option<std::sync::Arc<ReadReport>>,
+    /// A primary geometry layer's feature type selectors, for imports that can split a type.
+    pub pick_aliases: Vec<String>,
 }
 
 impl LayerRead {
     /// A layer read without styles or notices shared with other layers.
     pub fn plain(dataset: Dataset, report: ReadReport) -> Self {
-        Self { dataset, report, styles: Vec::new(), sibling_report: None }
+        Self { dataset, report, styles: Vec::new(), sibling_report: None, pick_aliases: Vec::new() }
     }
 }
 
@@ -308,7 +310,7 @@ pub fn read_layers(file_name: &str, bytes: &[u8]) -> Result<Vec<LayerRead>> {
         "zip" => read_zip_layers(file_name, bytes, &CsvOptions::default())?,
         "kml" | "kmz" => crate::kml::read(file_name, bytes)?
             .into_iter()
-            .map(|l| LayerRead { dataset: l.dataset, report: l.report, styles: l.styles, sibling_report: None })
+            .map(|l| LayerRead { dataset: l.dataset, report: l.report, styles: l.styles, sibling_report: None, pick_aliases: Vec::new() })
             .collect(),
         "gpx" => plain(crate::gpx::read(file_name, bytes)?),
         "rss" | "atom" | "georss" => plain(crate::georss::read(file_name, bytes)?),
@@ -327,7 +329,13 @@ pub fn read_layers(file_name: &str, bytes: &[u8]) -> Result<Vec<LayerRead>> {
             } else if text.contains("<kml") {
                 crate::kml::read(file_name, bytes)?
                     .into_iter()
-                    .map(|l| LayerRead { dataset: l.dataset, report: l.report, styles: l.styles, sibling_report: None })
+                    .map(|l| LayerRead {
+                        dataset: l.dataset,
+                        report: l.report,
+                        styles: l.styles,
+                        sibling_report: None,
+                        pick_aliases: Vec::new(),
+                    })
                     .collect()
             } else {
                 return Err(DataError::Format(format!(
@@ -4258,7 +4266,7 @@ fn read_zip_layers_budget(file_name: &str, bytes: &[u8], opts: &CsvOptions, budg
             }
             read_layers(leaf, &b).and_then(|mut layers| {
                 // Only layers that fit the archive's cap can contribute to its retained memory.
-                let remaining = MAX_ZIP_LAYERS - out.len();
+                let remaining = MAX_ZIP_LAYERS.saturating_sub(out.len());
                 if layers.len() > remaining {
                     for layer in layers.drain(remaining..) {
                         skipped.push(format!("{n}: {} (past the {MAX_ZIP_LAYERS}-layer limit)", layer.dataset.name));
