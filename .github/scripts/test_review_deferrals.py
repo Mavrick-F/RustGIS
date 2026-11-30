@@ -26,7 +26,7 @@ def comment(author, body, association="CONTRIBUTOR", editor=None):
 
 
 def thread(*comments, path="crates/data/src/dbf.rs"):
-    return {"path": path, "line": 120, "comments": list(comments)}
+    return {"path": path, "line": 120, "pr_author": AUTHOR, "comments": list(comments)}
 
 
 def finding(text, kind=None, editor=None):
@@ -109,6 +109,47 @@ class ReviewDeferrals(unittest.TestCase):
 
     def test_a_marker_in_the_opening_comment_is_not_a_deferral(self):
         self.assertEqual(self.check(thread(finding(BUG + " <!-- quality-sweep -->", "bug"))), ([], []))
+
+    def test_unanswered_findings_are_advisory_and_include_resolved_threads(self):
+        late = finding(BUG, "bug")
+        late["createdAt"] = "2026-11-30T12:00:00Z"
+        item = {**thread(late), "isResolved": True}
+        notices = MODULE.unanswered([item])
+        self.assertEqual(len(notices), 1)
+        self.assertIn(late["url"], notices[0])
+        self.assertIn(late["createdAt"], notices[0])
+        self.assertEqual(self.check(item), ([], []))
+
+    def test_a_reasoned_rejection_or_another_maintainer_is_an_answer(self):
+        for answer in (reply("The read already checks this.", association="CONTRIBUTOR"),
+                       reply("Accepted behavior, see the contract.", author="maintainer")):
+            self.assertEqual(MODULE.unanswered([thread(finding(BUG, "bug"), answer)]), [])
+
+    def test_bots_other_contributors_and_empty_replies_do_not_answer(self):
+        replies = [comment(CODERABBIT, "Fixed", "MEMBER"),
+                   reply("Looks fine", author="someone", association="CONTRIBUTOR"),
+                   reply("  ")]
+        self.assertEqual(len(MODULE.unanswered([thread(finding(BUG, "security"), *replies)])), 1)
+
+    def test_approved_deferrals_are_answered_but_still_use_the_existing_gate(self):
+        item = thread(finding(BUG, "agents-md"), DEFER, reply("Accepted. <!-- deferral-approved -->"))
+        self.assertEqual(MODULE.unanswered([item]), [])
+        self.assertEqual(self.check(item), ([], []))
+
+    def test_unanswered_optional_and_uncategorised_findings_are_not_reported(self):
+        items = [thread(finding("A name", "quality")), thread(finding(BUG)),
+                 thread(comment(CODERABBIT, BUG))]
+        self.assertEqual(MODULE.unanswered(items), [])
+
+    def test_an_unanswered_notice_does_not_fail_main(self):
+        import contextlib
+        import io
+        output = io.StringIO()
+        with unittest.mock.patch.dict(MODULE.os.environ, {"PR_NUMBER": "1", "GITHUB_REPOSITORY": "o/r"}), \
+             unittest.mock.patch.object(MODULE, "fetch", return_value=[thread(finding(BUG, "bug"))]), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(MODULE.main(), 0)
+        self.assertIn("Unanswered review finding", output.getvalue())
 
     def test_the_merge_queue_branch_names_the_pull_request(self):
         ref = "refs/heads/gh-readonly-queue/main/pr-2655-76a6cd2823b4431c363e30a8023c7f69bccae938"

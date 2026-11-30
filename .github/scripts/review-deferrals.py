@@ -24,6 +24,11 @@ its thread with `<!-- deferral-approved -->`. A maintainer here is the repositor
 of its organization or a collaborator, as GitHub labels the reply. The author may be that maintainer: the
 override is a deliberate, recorded decision, not a second opinion.
 
+Must-fix-category findings without a human author/maintainer reply are also listed as advisory
+notices, whether or not they carry a deferral marker. A reply may reject a finding; its presence
+is not proof of correctness. The timestamp helps identify reviews arriving late. This reporting
+adds no failure condition or API request.
+
 CI runs this on each push and again in the merge queue, which sees replies posted after the last
 push. It needs GH_TOKEN (read access to pull requests), GITHUB_REPOSITORY, and PR_NUMBER or, in the
 merge queue, MERGE_GROUP_REF.
@@ -50,6 +55,7 @@ THREADS = """
 query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
+      author { login }
       reviewThreads(first: 50, after: $endCursor) {
         pageInfo { hasNextPage endCursor }
         nodes { id path line originalLine comments(first: 100) { %s } }
@@ -59,7 +65,7 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
 }
 """
 COMMENTS = """pageInfo { hasNextPage endCursor }
-  nodes { url body authorAssociation lastEditedAt author { login __typename } editor { login } }"""
+  nodes { url body createdAt authorAssociation lastEditedAt author { login __typename } editor { login } }"""
 MORE_COMMENTS = """
 query($id: ID!, $endCursor: String) {
   node(id: $id) { ... on PullRequestReviewThread { comments(first: 100, after: $endCursor) { %s } } }
@@ -132,6 +138,30 @@ def check(threads):
     return refused, unclassified
 
 
+def unanswered(threads):
+    """Unanswered Claude must-fix categories, advisory: a reply is not proof of a fix."""
+    found = []
+    for thread in threads:
+        comments = thread.get("comments") or []
+        if not comments or category(comments[0]) not in MUST_FIX:
+            continue
+        answered = any(
+            (reply.get("author") or {}).get("__typename") == "User"
+            and (reply.get("body") or "").strip()
+            and (
+                (thread.get("pr_author") is not None
+                 and (reply.get("author") or {}).get("login") == thread["pr_author"])
+                or reply.get("authorAssociation") in MAINTAINERS
+            )
+            for reply in comments[1:]
+        )
+        if not answered:
+            opening = comments[0]
+            when = f" (posted {opening['createdAt']})" if opening.get("createdAt") else ""
+            found.append(f"{opening.get('url')}{when}")
+    return found
+
+
 def graphql(query, **variables):
     """Runs one GraphQL query through the gh CLI and returns its data."""
     args = ["gh", "api", "graphql", "-f", f"query={query}"]
@@ -154,7 +184,7 @@ def fetch(repo, number):
             while more["hasNextPage"]:
                 rest = graphql(MORE_COMMENTS % COMMENTS, id=node["id"], endCursor=more["endCursor"])["node"]["comments"]
                 comments, more = comments + rest["nodes"], rest["pageInfo"]
-            threads.append({**node, "comments": comments})
+            threads.append({**node, "comments": comments, "pr_author": (pr.get("author") or {}).get("login")})
         if not page["pageInfo"]["hasNextPage"]:
             return threads
         cursor = page["pageInfo"]["endCursor"]
@@ -178,9 +208,15 @@ def escape(text):
 def main():
     """Checks the pull request and exits 1 if it defers a finding that must be fixed."""
     number = pr_number()
-    refused, unclassified = check(fetch(os.environ["GITHUB_REPOSITORY"], number))
+    threads = fetch(os.environ["GITHUB_REPOSITORY"], number)
+    refused, unclassified = check(threads)
     for line in unclassified:
         print(f"::notice::Deferred without a review category, not checked: {escape(line)}")
+    unanswered_findings = unanswered(threads)
+    if unanswered_findings:
+        print(f"::notice::Unanswered review findings: {len(unanswered_findings)} (not proof of unfixed defects; see log)")
+        for line in unanswered_findings:
+            print(f"Unanswered: {line}")
     for line in refused:
         print(f"::error::{escape(line)}")
     if refused:
