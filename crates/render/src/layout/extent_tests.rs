@@ -1,5 +1,6 @@
 //! The numbers on a map frame's extent indicators (#3394).
 
+use ab_glyph::Font;
 use serde_json::json;
 
 use super::*;
@@ -36,13 +37,15 @@ fn page_at(frames: &[((f64, f64), f64)], numbered: bool, colors: &[[u8; 4]]) -> 
 }
 
 /// The text drawn in one of `colors` (not its halo), in the order drawn: what it says, its colour
-/// and where its pen starts on the page, in pixels at 96 dpi (layout points).
+/// and its horizontal centre and baseline on the page, in pixels at 96 dpi (layout points).
 fn written(l: &Layout, over: Map, colors: &[[u8; 4]]) -> Vec<(String, [u8; 4], (f32, f32))> {
     written_from(l, [Map::new("m"), over], colors)
 }
 
 /// [`written`] with the map the outlined frames show given too.
 fn written_from(l: &Layout, mut maps: [Map; 2], colors: &[[u8; 4]]) -> Vec<(String, [u8; 4], (f32, f32))> {
+    /// Find number runs through nested page transforms, measuring horizontal text centres
+    /// rather than font-dependent pen starts; exclude the halo's duplicate glyphs.
     fn walk(items: &[Item], at: Transform, colors: &[[u8; 4]], out: &mut Vec<(String, [u8; 4], (f32, f32))>) {
         for item in items {
             match item {
@@ -51,7 +54,11 @@ fn written_from(l: &Layout, mut maps: [Map; 2], colors: &[[u8; 4]]) -> Vec<(Stri
                     let c = run.color.to_color_u8();
                     let rgba = [c.red(), c.green(), c.blue(), c.alpha()];
                     if colors.contains(&rgba) {
-                        let mut p = tiny_skia::Point::zero();
+                        // Different digits need not have the same advance (notably in Windows'
+                        // default font). Their pen starts differ even when their centres coincide.
+                        let last = run.glyphs.last().unwrap();
+                        let width = last.x + run.font.h_advance_unscaled(last.id) * run.size / run.font.units_per_em().unwrap();
+                        let mut p = tiny_skia::Point::from_xy(width / 2.0, 0.0);
                         at.pre_concat(run.transform).map_point(&mut p);
                         out.push((run.glyphs.iter().map(|g| g.ch).collect(), rgba, (p.x, p.y)));
                     }
@@ -81,7 +88,7 @@ fn on_page(lon: f64, lat: f64) -> (f32, f32) {
     ((x * PT_PER_MM + at.0) as f32, (y * PT_PER_MM + at.1) as f32)
 }
 
-/// A digit's pen starts half its width left of the centre, on a baseline below it.
+/// The number's horizontal centre is at the outline's centre, its baseline a little below it.
 fn centred(drawn: (f32, f32), centre: (f32, f32), within: f32) -> bool {
     (drawn.0 - centre.0).abs() < within && (drawn.1 - centre.1).abs() < within
 }
