@@ -10,6 +10,9 @@ const COLORS: [[u8; 4]; 3] = [[255, 0, 255, 255], [0, 160, 160, 255], [200, 120,
 /// The overview's box on the page (x, y, w, h in mm).
 const OVERVIEW_MM: (f64, f64, f64, f64) = (10.0, 10.0, 80.0, 60.0);
 const SCALE: f64 = 2e8;
+/// Recovering a centre from a glyph run and page transform rounds at f32 precision. One
+/// thousandth of a page pixel allows that round-off, but not a different placement.
+const SAME_CENTRE: f32 = 0.001;
 
 /// A page with an overview of the map "Over" outlining one frame of the map "m" per centre in
 /// `centers` (longitude, latitude), numbered when `numbered`; only the overview is drawn.
@@ -369,7 +372,7 @@ fn a_row_too_wide_for_the_frame_keeps_each_number_at_its_centre() {
     overview.w = 3.0;
     let drawn = written(&l, Map::new("Over"), &COLORS);
     assert_eq!(said(&drawn), [("1", COLORS[0]), ("2", COLORS[1])]);
-    assert_eq!(drawn[0].2, drawn[1].2, "both stay at the one centre: {drawn:?}");
+    assert!(centred(drawn[0].2, drawn[1].2, SAME_CENTRE), "both stay at the one centre: {drawn:?}");
 }
 
 /// A row that doesn't fit the frame whole isn't used: three outlines with one centre on a frame too
@@ -380,7 +383,7 @@ fn a_row_too_wide_for_the_frame_is_not_used_by_halves() {
     l.elements.last_mut().unwrap().w = 3.0;
     let drawn = written(&l, Map::new("Over"), &COLORS);
     assert_eq!(drawn.len(), 3, "{drawn:?}");
-    assert!(drawn.iter().all(|d| d.2 == drawn[0].2), "all at the one centre, as without the row: {drawn:?}");
+    assert!(drawn.iter().all(|d| centred(d.2, drawn[0].2, SAME_CENTRE)), "all at the one centre, as without the row: {drawn:?}");
 }
 
 /// Numbers linked by a chain of near pairs are one row, not the ones near the first alone.
@@ -443,7 +446,7 @@ fn a_row_reaching_past_a_shaped_frames_edge_is_not_used() {
     }
     let drawn = written(&l, Map::new("Over"), &COLORS);
     assert_eq!(said(&drawn), [("1", COLORS[0]), ("2", COLORS[1])]);
-    assert_eq!(drawn[0].2, drawn[1].2, "on the circle the row doesn't fit: {drawn:?}");
+    assert!(centred(drawn[0].2, drawn[1].2, SAME_CENTRE), "on the circle the row doesn't fit: {drawn:?}");
 }
 
 /// A number a row would land on joins the row instead of stopping it: two coincident outlines and a
@@ -468,5 +471,5 @@ fn a_row_whose_numbers_would_be_clipped_at_the_frames_edge_is_not_used() {
     let l = page_at(&[((-67.0, 0.0), 2e7), ((-67.0, 0.0), 5e7)], true, &COLORS);
     let drawn = written(&l, Map::new("Over"), &COLORS);
     assert_eq!(said(&drawn), [("1", COLORS[0]), ("2", COLORS[1])]);
-    assert_eq!(drawn[0].2, drawn[1].2, "both stay at the one centre: {drawn:?}");
+    assert!(centred(drawn[0].2, drawn[1].2, SAME_CENTRE), "both stay at the one centre: {drawn:?}");
 }
