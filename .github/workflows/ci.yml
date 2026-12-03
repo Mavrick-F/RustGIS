@@ -51,6 +51,33 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  gpu-camera-diagnostic:
+    name: Windows GPU camera diagnostic
+    if: github.repository == 'Mavrick-F/RustGIS'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: -D warnings -C target-feature=+crt-static
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: false
+      - name: Replay the two GPU camera tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Match nightly's feature unification, then execute only the two failing tests.
+          cargo test --locked --workspace --no-run --message-format=json > "$RUNNER_TEMP/gpu-build.jsonl"
+          runner="$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "gpu_fastpath" and .executable != null) | .executable' "$RUNNER_TEMP/gpu-build.jsonl")"
+          result=0
+          "$runner" --exact zooming_a_planet_with_raster_tiles_reuses_the_gpu_frame --nocapture || result=1
+          "$runner" --exact a_tilted_maps_new_scene_is_made_off_the_ui_thread --nocapture || result=1
+          exit "$result"
   lint:
     name: Lint (pre-commit)
     runs-on: ubuntu-latest

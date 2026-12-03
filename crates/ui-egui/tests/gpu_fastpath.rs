@@ -65,12 +65,19 @@ fn harness() -> Option<egui_kittest::Harness<'static, RustGisApp>> {
         egui_wgpu::RendererOptions::PREDICTABLE,
     ))
     .ok()?;
+    eprintln!("[DEBUG-gpu-camera] adapter {:?}", rs.adapter.get_info());
+    eprintln!("[DEBUG-gpu-camera] interface font {}", rustgis_ui_egui::rustgis_engine::render::fonts::ui_fonts().source);
     let mut app = RustGisApp::with_sample();
     app.set_render_state(Some(rs.clone()));
     app.run("ui.map.gpu", json!({"on": true})).expect("gpu on");
     Some(
         egui_kittest::Harness::builder()
-            .with_size(egui::vec2(900.0, 550.0))
+            .with_size(egui::vec2(std::env::var("RUSTGIS_GPU_PROBE_WIDTH").ok().and_then(|s| s.parse().ok()).unwrap_or(900.0), 550.0))
+            .with_context_setup(|ctx| {
+                if std::env::var_os("RUSTGIS_GPU_PROBE_WINDOWS").is_some() {
+                    ctx.set_os(egui::os::OperatingSystem::Windows);
+                }
+            })
             .with_pixels_per_point(1.0)
             .with_max_steps(10_000)
             .renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs))
@@ -83,6 +90,22 @@ fn harness() -> Option<egui_kittest::Harness<'static, RustGisApp>> {
                 app,
             ),
     )
+}
+
+fn trace_camera(h: &egui_kittest::Harness<'_, RustGisApp>, label: &str) {
+    use rustgis_ui_egui::rustgis_engine::{map::source, render::rustgis_tiles::cache};
+    let app = h.state();
+    eprintln!(
+        "[DEBUG-gpu-camera] {label}: rect={:?} camera={:?} cached={:?} scene={:?} drawing={} rev={} source={} tiles={}",
+        app.map.view_rect.map(|r| r.0),
+        app.session.map().camera,
+        app.map.full_frame_camera(),
+        app.map.scene_camera(),
+        app.map.drawing(),
+        app.session.revision,
+        source::generation(),
+        cache::generation()
+    );
 }
 
 #[test]
@@ -160,6 +183,7 @@ fn zooming_a_planet_with_raster_tiles_reuses_the_gpu_frame() {
     wait_for_frame(&mut h);
     assert!(h.output().shapes.iter().any(|s| matches!(s.shape, egui::Shape::Callback(_))), "the GPU backend engaged");
     let before = h.state().map.full_frame_camera();
+    trace_camera(&h, "flat before");
     for _ in 0..8 {
         h.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(600.0, 350.0)));
         h.input_mut().events.push(egui::Event::MouseWheel {
@@ -170,6 +194,7 @@ fn zooming_a_planet_with_raster_tiles_reuses_the_gpu_frame() {
             source: egui::MouseWheelSource::Wheel,
         });
         h.step();
+        trace_camera(&h, "flat wheel");
     }
     assert_ne!(h.state().session.map().camera.res, before.res, "zoom engaged");
     assert_eq!(h.state().map.full_frame_camera(), before, "navigation must reuse the uploaded image instead of redrawing every frame");
@@ -435,6 +460,7 @@ fn a_tilted_maps_new_scene_is_made_off_the_ui_thread() {
     assert!(h.state().map.moves_on_gpu(), "the tilted sample re-projects on the GPU");
     let before = h.state().map.full_frame_camera();
     assert_eq!(before.pitch, h.state().session.map().camera.pitch, "the scene is the tilted view's");
+    trace_camera(&h, "tilted before");
     let mut left = false;
     // At the map's centre, the zoom keeps the camera's centre: the zoom alone outgrows the scene.
     let center = h.state().map.view_rect.expect("map").0.center();
@@ -448,6 +474,9 @@ fn a_tilted_maps_new_scene_is_made_off_the_ui_thread() {
             source: egui::MouseWheelSource::Wheel,
         });
         h.step();
+        if h.state().map.full_frame_camera() != before {
+            trace_camera(&h, "tilted replaced");
+        }
         // Zoomed in past 0.7 of the scene's resolution, the scene no longer fits the view.
         if h.state().session.map().camera.res < 0.7 * before.res {
             left = true;
