@@ -252,9 +252,9 @@ pub fn field_values(ds: &Dataset, field: usize, most: usize) -> FieldValues {
     let mut seen = std::collections::HashSet::new();
     let mut values = Vec::new();
     let (mut read, mut left_out) = (0, 0);
-    for f in ds.features.iter().step_by(step) {
+    for f in ds.features.rows().step_by(step) {
         read += 1;
-        let Some(v) = f.attrs.get(field) else { continue };
+        let Some(v) = f.get(field) else { continue };
         if matches!(v, Value::Text(t) if t.chars().nth(VALUE_CHARS).is_some() || t.chars().any(char::is_control)) {
             left_out += 1;
             continue;

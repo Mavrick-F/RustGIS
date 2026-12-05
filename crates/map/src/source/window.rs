@@ -17,7 +17,6 @@ pub(crate) struct Cache {
     pub vertices: usize,
     pub key: String,
     pub mean_bytes: usize,
-    pub feature_bytes: usize,
     pub projected_bytes: usize,
     /// The read kept the definition query's matches (its `matched` counts them).
     pub filtered: bool,
@@ -246,11 +245,10 @@ fn whole(batch: Batch, projection: &crate::Projection, crs: Crs) -> (Batch, Cach
     let projected = projected_rows(&flat, crs, &batch.features);
     let (extents, vertices, projected_bytes) = drawn_stats(&batch.features, &projected);
     let cache = Cache {
-        areas: super::AmbiguousAreas::from_features_in(&batch.features, crs),
+        areas: super::AmbiguousAreas::from_features_in(batch.features.iter().map(rustgis_data::Feature::as_row), crs),
         extents,
         vertices,
         mean_bytes: 0,
-        feature_bytes: memory::features_bytes(&batch.features),
         projected_bytes,
         own: projected.is_none(),
         projected: Arc::new(projected.unwrap_or_default()),
@@ -409,8 +407,7 @@ fn trim(mut batch: Batch, mut projected: Drawn, bytes: usize, projection: &crate
     }
     let (extents, vertices, projected_bytes) = drawn_stats(&batch.features, &projected);
     let mean_bytes = base_bytes(&batch, &projected).div_ceil(batch.features.len().max(1));
-    let feature_bytes = memory::features_bytes(&batch.features);
-    let areas = super::AmbiguousAreas::from_features_in(&batch.features, crs);
+    let areas = super::AmbiguousAreas::from_features_in(batch.features.iter().map(rustgis_data::Feature::as_row), crs);
     Ok((
         batch,
         Cache {
@@ -421,7 +418,6 @@ fn trim(mut batch: Batch, mut projected: Drawn, bytes: usize, projection: &crate
             vertices,
             key: projection.code(),
             mean_bytes,
-            feature_bytes,
             projected_bytes,
             filtered: false,
             whole: false,

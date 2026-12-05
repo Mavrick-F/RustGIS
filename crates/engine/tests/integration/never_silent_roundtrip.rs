@@ -597,7 +597,9 @@ fn an_export_that_changes_a_layer_says_so() {
             // The notices the layer's own edges explain, which a clean trip may give.
             let mut explained: Vec<&str> = Vec::new();
             if GEOMETRY_ONLY.contains(&ext) {
-                held.features.retain(|f| f.geometry.is_some());
+                held.features.edit_rows(|rows| {
+                    rows.retain(|f| f.geometry.is_some());
+                });
                 let left = ds.features.len() - held.features.len();
                 // Said with how many: "2 features without geometry left out".
                 let says_left =

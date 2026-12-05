@@ -11,7 +11,7 @@ use std::sync::Weak;
 use egui::{Sense, Stroke, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
 use rustgis_engine::data::value::cmp_values;
-use rustgis_engine::data::{Dataset, Feature, Field, Value as V};
+use rustgis_engine::data::{Dataset, Field, Value as V};
 use serde_json::{Value, json};
 
 use crate::theme::{Tokens, semibold};
@@ -64,7 +64,7 @@ struct TableSelection {
     instance: u64,
     /// The rows the numbers are for: a weak key, as [`RowOrder`]'s, that stops matching after any
     /// change to them without keeping the old rows alive.
-    source: Weak<Vec<Feature>>,
+    source: Weak<rustgis_engine::data::Table>,
     rows: Vec<usize>,
 }
 
@@ -189,7 +189,7 @@ impl TableState {
 
 struct RowOrder {
     /// A weak key sees edits and replacements without keeping the old features alive.
-    source: Weak<Vec<Feature>>,
+    source: Weak<rustgis_engine::data::Table>,
     sort: Option<(usize, bool)>,
     filter: String,
     /// Selection participates only in the selected-only view.
@@ -248,7 +248,7 @@ struct ColumnStats {
     /// The rows it counted, by their allocation ([`rustgis_engine::data::Features::allocation_key`]):
     /// an edit to a value, or a row added or deleted, stops it matching, so the window goes rather
     /// than show a sum the layer no longer has.
-    rows: std::sync::Weak<Vec<Feature>>,
+    rows: std::sync::Weak<rustgis_engine::data::Table>,
     /// Selected-only answers cease to match when the layer's selection changes.
     selection: Option<Vec<usize>>,
     answer: Value,
@@ -2665,7 +2665,7 @@ mod tests {
                 }
                 "replacement" => {
                     let mut data = h.state().session.project.table(id).unwrap().dataset.clone();
-                    data.features[0].attrs[1] = V::Text("replacement".into());
+                    data.features.set_value(0, 1, V::Text("replacement".into()));
                     assert_eq!(h.state_mut().session.project.put_table(data), id);
                 }
                 _ => {
