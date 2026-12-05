@@ -503,13 +503,16 @@ impl Features {
         self.push_row(Feature { id, geometry, attrs });
     }
 
-    /// Appends every row of `rows`, keeping their ids.
+    /// Appends every row of `rows`, keeping their ids: whole parts at a time, so a reader's
+    /// chunks are kept as columns as they come rather than as rows first.
     pub fn extend_rows(&mut self, rows: impl IntoIterator<Item = Feature>) {
-        for f in rows {
-            self.push_row(f);
+        let rows: Vec<Feature> = rows.into_iter().collect();
+        if rows.is_empty() {
+            return;
         }
-        let (t, _) = self.table_mut(false);
-        t.shrink_last();
+        self.max_id = None;
+        let (t, mut copy) = self.table_mut(true);
+        t.extend(rows, &mut copy);
     }
 
     /// Removes row `row`, moving the rows after it up one, and returns it; `None`, and nothing

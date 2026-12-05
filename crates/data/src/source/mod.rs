@@ -1060,8 +1060,9 @@ pub fn materialize_up_to(src: &dyn FeatureSource, budget: u64, refusal: &str) ->
 /// walked by extent is walked too, and one read at once is measured against the budget.
 fn materialize_within(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> Result<(Dataset, ReadReport)> {
     let info = src.info();
-    let batch = if src.visits_chunks() || (refusal.is_some() && src.visits_extent_chunks()) {
-        read_chunks(src, budget, refusal)?
+    let (batch, held) = if src.visits_chunks() || (refusal.is_some() && src.visits_extent_chunks()) {
+        let (batch, held) = read_chunks(src, budget, refusal)?;
+        (batch, Some(held))
     } else {
         let batch = read_at_once(src)?;
         if let Some(refusal) = refusal
@@ -1069,7 +1070,7 @@ fn materialize_within(src: &dyn FeatureSource, budget: u64, refusal: Option<&str
         {
             return Err(DataError::Format(refusal.to_string()));
         }
-        batch
+        (batch, None)
     };
     let Batch { features, skipped, unread_dates, rounded_dates, null_text, notes, not_utf8, .. } = batch;
     let mut ds = Dataset::new(info.name.clone(), info.geometry_type, info.fields.clone());
@@ -1079,7 +1080,10 @@ fn materialize_within(src: &dyn FeatureSource, budget: u64, refusal: Option<&str
     // Define Projection unable to place them.
     ds.crs_incomplete = src.lost_to_crs();
     ds.zm_dropped = info.zm_dropped;
-    ds.features = features.into();
+    ds.features = match held {
+        Some(held) => held,
+        None => features.into(),
+    };
     // Held as the source gives its features, in its own system.
     ds.held_in = src.coord_crs();
     let rounded = rounded_dates_note(&info.fields, &rounded_dates);
@@ -1143,7 +1147,7 @@ fn read_at_once(src: &dyn FeatureSource) -> Result<Batch> {
 /// Every feature of a source that can be read a chunk at a time, with the rows it skipped and the
 /// values it counted, refusing the source once its features would hold more than `budget` bytes,
 /// with the error `refusal` when given.
-fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> Result<Batch> {
+fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> Result<(Batch, crate::Features)> {
     let info = src.info();
     let row_bytes = std::mem::size_of::<Feature>() as u64;
     let too_large = || {
@@ -1160,26 +1164,21 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
     if info.count.is_some_and(|n| n.saturating_mul(row_bytes) > budget) {
         return Err(too_large());
     }
-    let mut features: Vec<Feature> = Vec::new();
+    // Each chunk is kept as columns as it comes (#2431), so the rows a chunk was read as are freed
+    // before the next is read, and the layer is never held as rows and columns at once.
+    let mut features = crate::Features::default();
     let mut held = 0u64;
     let batch = src.visit_chunks(None, READ_CHUNK_BYTES, &mut |chunk| {
         held = chunk.iter().fold(held, |n, f| n.saturating_add(chunk_memory::feature_bytes(f) as u64));
         let needed = features.len().saturating_add(chunk.len());
-        if needed > features.capacity() {
-            // Grow by doubling, but never past what the budget leaves for the rows.
-            let room = usize::try_from(budget.saturating_sub(held) / row_bytes).unwrap_or(usize::MAX);
-            let grown = needed.max(features.capacity().saturating_mul(2)).min(room);
-            if grown < needed {
-                return Err(too_large());
-            }
-            features.try_reserve_exact(grown - features.len()).map_err(|_| no_memory())?;
-        } else if held.saturating_add((features.capacity() as u64).saturating_mul(row_bytes)) > budget {
+        if held.saturating_add((needed as u64).saturating_mul(row_bytes)) > budget {
             return Err(too_large());
         }
-        features.extend(chunk);
+        features.try_reserve_rows(chunk.len()).map_err(|_| no_memory())?;
+        features.extend_rows(chunk);
         Ok(())
     })?;
-    Ok(Batch { features, ..batch })
+    Ok((Batch { features: Vec::new(), ..batch }, features))
 }
 
 /// The geometry type of a source that doesn't declare one, from its first feature.

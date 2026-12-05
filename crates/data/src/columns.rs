@@ -279,22 +279,27 @@ impl Table {
         }
     }
 
-    /// Gives back spare room in the last part, once a layer has been built row by row.
-    pub(crate) fn shrink_last(&mut self) {
-        if let Some(p) = self.parts.last_mut() {
-            // Only parts of its own: a shared one has no spare room of this table's to give back.
-            if let Some(v) = Arc::get_mut(&mut p.ids) {
-                v.shrink_to_fit();
-            }
-            if let Some(v) = Arc::get_mut(&mut p.geoms) {
-                v.shrink_to_fit();
-            }
-            for c in &mut p.cols {
-                if let Some(v) = Arc::get_mut(c) {
-                    v.shrink_to_fit();
-                }
-            }
+    /// Appends `rows` in order: the last part filled up first, then whole new parts built at
+    /// their size, so appending a reader's chunks leaves no spare room but the last part's.
+    pub(crate) fn extend(&mut self, rows: Vec<Feature>, copy: &mut dyn FnMut(usize)) {
+        let mut rows = rows.into_iter();
+        while self.parts.last().is_some_and(|p| p.len() < PART) {
+            let Some(f) = rows.next() else { return };
+            self.push(f, copy);
         }
+        let width = rows.as_slice().iter().map(|f| f.attrs.len()).max().unwrap_or(0);
+        if width > self.ncols {
+            self.add_columns(width - self.ncols, &Value::Null);
+        }
+        let ncols = self.ncols;
+        loop {
+            let n = rows.len().min(PART);
+            if n == 0 {
+                break;
+            }
+            self.parts.push(Part::of_rows(rows.by_ref().take(n), ncols));
+        }
+        self.restart();
     }
 
     pub(crate) fn set_value(&mut self, row: usize, field: usize, value: Value, copy: &mut dyn FnMut(usize)) -> Option<Value> {
