@@ -11,7 +11,7 @@ use super::{need_layer, need_selection, ps};
 use crate::{CmdResult, CommandSpec as C, Session};
 
 /// Largest GeoJSON text accepted by paste (64 MiB).
-pub(super) const MAX_TEXT: usize = 64 << 20;
+const MAX_TEXT: usize = 64 << 20;
 
 /// Features on the clipboard, with the schema of the layer they came from.
 #[derive(Clone, Debug)]
@@ -33,7 +33,7 @@ pub fn commands() -> Vec<C> {
             .key("Mod+X")
             .when(super::design::need_editable_selection),
         C::new("edit.paste", "Paste", "Edit › Clipboard", paste)
-            .inputs(super::design::new_feature_inputs)
+            .inputs(paste_inputs)
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .key("Mod+V")
@@ -141,6 +141,13 @@ fn coerce(v: &Attr, ty: FieldType) -> (Attr, Cut) {
     }
 }
 
+/// A map-layer paste consumes its target and optional elevation surface, never a table selector.
+fn paste_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    let mut inputs = super::Inputs::primary(input, p)?;
+    super::design::include_new_feature_surface(input, &mut inputs);
+    Ok(inputs)
+}
+
 fn held_source(s: &Session, p: &Value) -> Result<(u32, Dataset, rustgis_data::loss::Notes, usize), String> {
     let (mut src, said) = clip(s, p)?;
     let id = s.layer_id(p)?;
@@ -188,7 +195,7 @@ fn held_source(s: &Session, p: &Value) -> Result<(u32, Dataset, rustgis_data::lo
 fn paste(s: &mut Session, p: &Value) -> CmdResult {
     let (id, pasted, prepared, points) = match super::surface::prepared_paste(s, p)? {
         Some((id, pasted, samples)) => (id, pasted, Some(samples), Vec::new()),
-        None if super::surface::reads_in_place(s, "edit.paste", p) && super::surface::can_read_inline(s) => {
+        None if super::surface::needs_points(s) && super::surface::can_read_inline(s) => {
             let (id, seed) = super::clipboard_source::Seed::capture(s, p)?;
             let (pasted, points) = seed.read()?;
             (id, pasted, None, points)

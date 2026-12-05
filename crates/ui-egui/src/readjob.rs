@@ -236,7 +236,7 @@ fn run_presented(
             params.insert("layer".into(), json!(id));
         }
     }
-    let surface_target = rustgis_engine::cmd::surface::COMMANDS.contains(&command)
+    let surface_target = rustgis_engine::cmd::surface::reads_in_place(&app.session, command, &p)
         && rustgis_engine::cmd::surface::target_id(&app.session, command, &p)?.is_some();
     let layer = (surface_target
         || matches!(
