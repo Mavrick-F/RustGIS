@@ -185,6 +185,12 @@ before any export, without a code.
 
 **What to do:** Move or resize the element so it lies inside the page, or make the page larger.
 
+### `dropped.source-details` { #dropped.source-details }
+
+Unsupported details of a saved data source were left out when this session replaced its configuration.
+
+**What to do:** Review the saved data source and re-enter its details in a version of RustGIS that supports them.
+
 ### `dropped.reference` { #dropped.reference }
 
 Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.
@@ -287,6 +293,12 @@ Positions were moved to fit the coordinate system they were written in, for exam
 **Where you see it:** exporting in Web Mercator.
 
 **What to do:** Export in a coordinate system that holds the positions, such as WGS 84.
+
+### `changed.stale-sidecar` { #changed.stale-sidecar }
+
+A companion file was left behind and may no longer match the data written.
+
+**What to do:** Remove the named companion file before using the data in another program.
 
 ## Approximated
 

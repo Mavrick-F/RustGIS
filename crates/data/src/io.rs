@@ -1450,9 +1450,59 @@ pub struct PathWritten {
     pub declaration_changes: DeclarationChanges,
 }
 
+/// What saving a Shapefile over files there did besides writing its parts, for the caller to
+/// say ([`ShapefileSaved::notes`]). Empty for other formats and for a Shapefile saved anew.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShapefileSaved {
+    /// The old file's `.prj` files removed, every spelling that was there by the name it had: the
+    /// system written has no `.prj` form, and they would go on saying another.
+    pub(crate) removed_prj: Vec<std::path::PathBuf>,
+    /// Those of them that couldn't be removed, so still say the old file's system.
+    pub(crate) kept_prj: Vec<std::path::PathBuf>,
+    /// The note for parts kept under another spelling beside the ones written (`ROADS.DBF`
+    /// beside the `ROADS.dbf` written, where case is told apart).
+    pub(crate) kept: Option<String>,
+}
+
+impl ShapefileSaved {
+    /// What to say of it, each note naming `path`.
+    pub(crate) fn notes(&self, path: &str) -> crate::loss::Notes {
+        let mut notes: crate::loss::Notes =
+            self.kept.iter().cloned().map(|text| crate::loss::Note::loss(crate::loss::LossCode::ChangedStaleSidecar, text)).collect();
+        if !self.removed_prj.is_empty() {
+            let names: Vec<String> =
+                self.removed_prj.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
+            notes.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedCrsName,
+                format!(
+                    "{path}: {} removed: {} the old file's system, and the one written has no .prj form",
+                    names.join(", "),
+                    if names.len() == 1 { "it said" } else { "they said" }
+                ),
+            ));
+        }
+        if !self.kept_prj.is_empty() {
+            let names: Vec<String> =
+                self.kept_prj.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
+            let (what, says) = match names.len() {
+                1 => ("1 old .prj".to_string(), "still says"),
+                n => (format!("{n} old .prj files"), "still say"),
+            };
+            notes.push(crate::loss::Note::loss(crate::loss::LossCode::ChangedStaleSidecar, format!(
+                "{path}: {what} could not be removed and {says} the old file's system, though the one written has no .prj form ({}); remove {} by hand",
+                names.join(", "),
+                if names.len() == 1 { "it" } else { "them" }
+            )));
+        }
+        notes
+    }
+}
+
 /// As [`write_path`], in the coordinate system `crs` (a GeoPackage, Shapefile or FlatGeobuf; see
 /// [`write_bytes_in`]). Refused on a place `crs` can't hold, naming its feature, as it gives no
 /// notes to say it; [`write_path_to`] writes the feature without its geometry instead, and says so.
+/// For the same reason a Shapefile saved over one with a `.prj` in a system that has no `.prj`
+/// form is refused rather than its `.prj` removed unsaid ([`write_path_to`] removes it and says so).
 pub fn write_path_in(ds: &Dataset, path: &Path, crs: Crs) -> Result<usize> {
     write_path_as(ds, path, crs, &GpkgTable::default(), false, false).map(|(written, _)| written.left_out)
 }
@@ -1540,15 +1590,97 @@ fn write_path_as(
             }
         }
         "shp" => {
+            // Each part under the name it has (`ROADS.DBF`), a new one in the case of the `.shp`.
+            let files = crate::sidecar::Sidecars::shapefile(path);
+            if let Some(other) = files.other_shp() {
+                return Err(DataError::Format(format!(
+                    "{}: {} is there too, a Shapefile of the same name in another case whose parts can't be told from this one's; rename one of them; nothing was written",
+                    path.display(),
+                    other.display()
+                )));
+            }
+            // Its spatial indexes would no longer match; another spelling of a part stays, and is
+            // said. In a system no `.prj` can describe, none is written, and the old file's (in
+            // any spelling) goes too, and is said: it would go on saying another system.
+            let old_prj: Vec<std::path::PathBuf> = if shapefile_prj(crs).is_none() {
+                // Only a file says a system: a folder or a link to nothing there isn't one.
+                files.spellings("prj").into_iter().filter(|p| p.is_file()).map(Path::to_path_buf).collect()
+            } else {
+                Vec::new()
+            };
+            // Only a caller that takes the notes (`leaving_out`, [`write_path_to`]) can be told.
+            if let Some(prj) = old_prj.first()
+                && !files.file().is_file()
+            {
+                return Err(DataError::Format(format!(
+                    "{}: {} is already there, and {} has no .prj form; remove it or save to another name; nothing was written",
+                    path.display(),
+                    prj.display(),
+                    crs.label()
+                )));
+            }
+            if let Some(prj) = old_prj.first().filter(|_| !leaving_out) {
+                return Err(DataError::Format(format!(
+                    "{}: {} has no .prj form, and {} would go on saying the old file's system; remove it or save to another name; nothing was written",
+                    path.display(),
+                    crs.label(),
+                    prj.display()
+                )));
+            }
             crate::progress::begin(ds.features.len());
             let (parts, left_out) = shapefile_parts_in(ds, crs)?;
-            let parts: Vec<(std::path::PathBuf, Vec<u8>)> = parts.into_iter().map(|(e, bytes)| (shapefile_part(path, e), bytes)).collect();
+            let exts: Vec<&str> = parts.iter().map(|(e, _)| *e).collect();
+            let parts: Vec<(std::path::PathBuf, Vec<u8>)> = parts.into_iter().map(|(e, bytes)| (files.path(e), bytes)).collect();
             let staged = stage_shapefile(&parts)?;
-            let declaration_changes =
-                if compare { shapefile_declaration_changes(path, &parts, &ds.fields) } else { DeclarationChanges::Unchanged };
-            let kept = place_shapefile(path, &staged)?;
-            let mut notes = notes();
-            notes.extend(kept_backups_note(path, &kept).map(crate::loss::Note::plain));
+            // Found again before the parts are placed: a part put there under another spelling
+            // meanwhile, which a reader would take instead of the one written, refuses the save.
+            let again = crate::sidecar::Sidecars::shapefile(path);
+            let moved = again
+                .other_shp()
+                .map(Path::to_path_buf)
+                .or_else(|| exts.iter().map(|e| again.path(e)).find(|p| !parts.iter().any(|(t, _)| t == p)));
+            if let Some(moved) = moved {
+                unstage(&staged);
+                return Err(DataError::Format(format!(
+                    "{}: {} appeared while it was written, and would be read instead of the part written; nothing was written",
+                    path.display(),
+                    moved.display()
+                )));
+            }
+            // In a system no `.prj` can describe, one put there meanwhile would go on saying
+            // another system beside the file written.
+            let new_prj = if shapefile_prj(crs).is_none() {
+                again.spellings("prj").into_iter().find(|p| p.is_file() && !old_prj.iter().any(|o| o == p)).map(Path::to_path_buf)
+            } else {
+                None
+            };
+            if let Some(prj) = new_prj {
+                unstage(&staged);
+                return Err(DataError::Format(format!(
+                    "{}: {} appeared while it was written, and would go on saying another system, as {} has no .prj form; nothing was written",
+                    path.display(),
+                    prj.display(),
+                    crs.label()
+                )));
+            }
+            let declaration_changes = if compare {
+                shapefile_declaration_changes(path, files.existing("dbf").or(files.unreadable("dbf")), &parts, &ds.fields)
+            } else {
+                DeclarationChanges::Unchanged
+            };
+            // The spatial indexes there now, as found again, would no longer match.
+            let mut stale: Vec<std::path::PathBuf> =
+                crate::sidecar::SHAPEFILE_INDEXES.iter().flat_map(|e| again.spellings(e)).map(Path::to_path_buf).collect();
+            stale.extend(old_prj.iter().cloned());
+            let (kept, stale_left) = place_shapefile(files.file(), &staged, &stale)?;
+            let (kept_prj, removed_prj) = old_prj.into_iter().partition(|p| stale_left.contains(p));
+            let saved = ShapefileSaved { removed_prj, kept_prj, kept: again.duplicates_note() };
+            let notes = notes()
+                .into_iter()
+                .chain(kept_backups_note(path, &kept).map(crate::loss::Note::plain))
+                .chain(kept_indexes_note(path, &stale_left))
+                .chain(saved.notes(&path.display().to_string()))
+                .collect();
             Ok((PathWritten { left_out, table: None, notes, declaration_changes }, placed))
         }
         _ if crs != Crs::LonLat && !holds_a_system(&ext) => {
@@ -1567,16 +1699,24 @@ fn write_path_as(
     }
 }
 
-/// Compares the old attributes independently of the state of the geometry file.
-fn shapefile_declaration_changes(path: &Path, parts: &[(std::path::PathBuf, Vec<u8>)], fields: &[Field]) -> DeclarationChanges {
+/// Compares the old attributes (`old_dbf`, the `.dbf` the Shapefile at `path` had, or what is there
+/// at its name when it isn't a file, which can't be compared; `None` when there is nothing)
+/// independently of the state of the geometry file.
+fn shapefile_declaration_changes(
+    path: &Path,
+    old_dbf: Option<&Path>,
+    parts: &[(std::path::PathBuf, Vec<u8>)],
+    fields: &[Field],
+) -> DeclarationChanges {
     let Some(after) = parts
         .iter()
-        .find(|(part, _)| part.extension().is_some_and(|e| e == "dbf"))
+        .find(|(part, _)| part.extension().is_some_and(|e| e.eq_ignore_ascii_case("dbf")))
         .and_then(|(_, bytes)| crate::dbf::written_declarations(bytes, fields.len()))
     else {
         return DeclarationChanges::Unavailable;
     };
-    match crate::dbf::read_declarations(&dbf_sidecar(path)) {
+    let Some(old_dbf) = old_dbf else { return DeclarationChanges::Unchanged };
+    match crate::dbf::read_declarations(old_dbf) {
         Ok((before, ldid)) => compare_dbf_declarations(&before, &after, fields, crate::dbf::declaration_names(path, &before, ldid)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => DeclarationChanges::Unchanged,
         Err(_) => DeclarationChanges::Unavailable,
@@ -1673,12 +1813,6 @@ fn compare_dbf_declarations(
     DeclarationChanges::compared(changed, unresolved)
 }
 
-/// The path of the part with extension `ext` of the Shapefile at `path`: the `.shp` keeps the
-/// name given (`Roads.SHP` stays so); the others take its stem.
-pub(crate) fn shapefile_part(path: &Path, ext: &str) -> std::path::PathBuf {
-    if ext == "shp" { path.to_path_buf() } else { path.with_extension(ext) }
-}
-
 /// Writes each of a Shapefile's parts (its path and bytes) to a temporary file beside it, synced
 /// to the disk; returns each temporary file with the part it becomes. Nothing is left behind
 /// when one fails or the run is cancelled (see [`place_shapefile`]).
@@ -1710,13 +1844,21 @@ pub(crate) fn unstage(staged: &[(std::path::PathBuf, std::path::PathBuf)]) {
 /// Renames each staged part of the Shapefile at `path` ([`stage_shapefile`]) into place, the
 /// `.shp` last, so a failed write leaves the old Shapefile whole: each old part is moved aside
 /// first and put back if any new part fails to land, and a Cancel before the last part lands
-/// rolls back the same way. Once all have landed, the old parts and the spatial indexes that
-/// would no longer match (`.qix`, `.sbn`, `.sbx`) are removed.
+/// rolls back the same way. Once all have landed, the old parts and the `stale` files are
+/// removed: the spatial indexes that would no longer match (`.qix`, `.sbn`, `.sbx`, as the
+/// folder spells them, [`crate::sidecar::Sidecars`]) and any other the caller replaces (an old
+/// `.prj` in a system that has none).
 ///
 /// Returns the old parts that landed but couldn't be removed afterwards, each as the hidden copy
-/// that holds it ([`kept_backups_note`] says them). When a part fails to land and every old part is
-/// put back, the error names `path` and says nothing changed.
-pub(crate) fn place_shapefile(path: &Path, staged: &[(std::path::PathBuf, std::path::PathBuf)]) -> Result<Vec<std::path::PathBuf>> {
+/// that holds it ([`kept_backups_note`] says them), and the `stale` files still there because
+/// their removal failed ([`kept_indexes_note`], and a caller's own note for an old `.prj`): the
+/// caller must say both. When a part fails to land and every old part is put back, the error
+/// names `path` and says nothing changed.
+pub(crate) fn place_shapefile(
+    path: &Path,
+    staged: &[(std::path::PathBuf, std::path::PathBuf)],
+    stale: &[std::path::PathBuf],
+) -> Result<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>)> {
     let mut written: Vec<&(std::path::PathBuf, std::path::PathBuf)> = staged.iter().collect();
     written.sort_by_key(|(_, target)| target == path);
     let mut backups: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
@@ -1787,21 +1929,17 @@ pub(crate) fn place_shapefile(path: &Path, staged: &[(std::path::PathBuf, std::p
     }
     // A copy that can't be removed is returned, to be said: it holds an old part beside the file.
     let left: Vec<std::path::PathBuf> = backups.into_iter().filter(|(bak, _)| remove_backup(bak).is_err()).map(|(bak, _)| bak).collect();
-    // A spatial index left from an older file of the same name would no longer match.
-    for stale in ["qix", "sbn", "sbx"] {
-        // Sidecars may use any letter case, even beside a lowercase `.shp`.
-        for capitals in 0..8 {
-            let extension: String = stale
-                .bytes()
-                .enumerate()
-                .map(|(i, b)| char::from(if capitals & (1 << i) == 0 { b } else { b.to_ascii_uppercase() }))
-                .collect();
-            let _ = std::fs::remove_file(path.with_extension(extension));
-        }
-    }
+    // A spatial index left from an older file of the same name would no longer match. One still
+    // there after its removal failed is returned, to be said; a folder at the name is no index or
+    // `.prj` and is left as it is (a link, dangling too, is removed).
+    let stale_left: Vec<std::path::PathBuf> = stale
+        .iter()
+        .filter(|p| removable(p) && remove_stale(p).is_err() && p.symlink_metadata().is_ok() && !p.metadata().is_ok_and(|m| m.is_dir()))
+        .cloned()
+        .collect();
     // Every part is renamed within `path`'s folder.
     sync_folder(path);
-    Ok(left)
+    Ok((left, stale_left))
 }
 
 #[cfg(test)]
@@ -1809,6 +1947,32 @@ thread_local! {
     /// Makes [`remove_backup`] fail on this thread, for the tests of a copy that can't be removed
     /// (no permission does that alone: the folder must still take the renames).
     static KEEP_BACKUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a stale file at `p` is one [`place_shapefile`] removes: a regular file, or a link to
+/// anything but a folder (one to nothing too). A folder, a link to one, or a named pipe, socket
+/// or device at the name is no index or `.prj` of the file's, and is left as it is.
+fn removable(p: &Path) -> bool {
+    match p.symlink_metadata() {
+        Ok(m) if m.file_type().is_symlink() => p.metadata().map_or(true, |t| !t.is_dir()),
+        Ok(m) => m.is_file(),
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes [`remove_stale`] fail on this thread, for the tests of a file that can't be removed.
+    pub(crate) static KEEP_STALE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Removes a file the placed Shapefile makes stale ([`place_shapefile`]).
+fn remove_stale(p: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if KEEP_STALE.get() {
+        return Err(std::io::Error::other("kept for the test"));
+    }
+    std::fs::remove_file(p)
 }
 
 /// Removes an old part's copy once the new parts have landed ([`place_shapefile`]).
@@ -1832,6 +1996,32 @@ pub(crate) fn kept_backups_note(path: &Path, kept: &[std::path::PathBuf]) -> Opt
             copies.join(", ")
         )
     })
+}
+
+/// What is said of the spatial indexes (`.qix`, `.sbn`, `.sbx`) among the stale files of the
+/// Shapefile at `path` that [`place_shapefile`] couldn't remove (`stale_left`): they describe the
+/// old shapes, so another program reading them would search the wrong places. `None` when there
+/// are none.
+pub(crate) fn kept_indexes_note(path: &Path, stale_left: &[std::path::PathBuf]) -> Option<crate::loss::Note> {
+    let kept: Vec<String> = stale_left
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| crate::sidecar::SHAPEFILE_INDEXES.iter().any(|i| e.eq_ignore_ascii_case(i))))
+        .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+        .collect();
+    let (what, match_) = match kept.len() {
+        0 => return None,
+        1 => ("1 old spatial index".to_string(), "no longer matches"),
+        n => (format!("{n} old spatial indexes"), "no longer match"),
+    };
+    Some(crate::loss::Note::loss(
+        crate::loss::LossCode::ChangedStaleSidecar,
+        format!(
+            "{}: {what} could not be removed and {match_} the file written ({}); remove {} by hand",
+            path.display(),
+            kept.join(", "),
+            if kept.len() == 1 { "it" } else { "them" }
+        ),
+    ))
 }
 
 /// Makes a rename into `path`'s folder survive a power cut: on Linux and macOS a synced file can
@@ -1940,6 +2130,85 @@ pub fn write_atomic_with<T, E: From<std::io::Error>>(
 ) -> std::result::Result<T, E> {
     let path = link_target(path)?;
     atomic_write_at(path, write)
+}
+
+/// Opens an app-managed file used only to lock on, read and write, creating it empty when
+/// `create` is set: never through a symbolic link (on Unix the open itself refuses one, so none
+/// can be swapped in between a check and the open) and only a regular file; elsewhere a link or
+/// other non-regular file is refused before and after the open. A file this call creates gets
+/// `mode` on Unix, set through the open handle so the umask doesn't narrow it (`0o600` for one
+/// user's own, `0o666` for a lock accounts share); an existing one keeps its own. With `create`,
+/// one another process removes between this call finding it and opening it is created again,
+/// with `mode`, up to eight tries in all.
+pub fn open_lock_file(path: &Path, create: bool, mode: u32) -> std::io::Result<std::fs::File> {
+    open_lock_file_with(path, create, mode, &mut || {})
+}
+
+/// How many times in all [`open_lock_file`] tries to open the file when another process keeps
+/// removing it between this call finding it there and opening it.
+const LOCK_FILE_TRIES: usize = 8;
+
+/// [`open_lock_file`], with `between` run after an existing file is found and before it is
+/// opened (a test removes it there, as another process may).
+fn open_lock_file_with(path: &Path, create: bool, mode: u32, between: &mut dyn FnMut()) -> std::io::Result<std::fs::File> {
+    let refused = || std::io::Error::other(format!("{} isn't a regular file", path.display()));
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    let _ = mode;
+    let open = |create_new: bool| {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(create_new);
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+        }
+        options.open(path).map_err(|e| if e.raw_os_error() == Some(rustix_eloop()) { refused() } else { e })
+    };
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
+        return Err(refused());
+    }
+    // Created here, else the one there: one removed in between (another process releasing or
+    // sweeping it) is created again, a bounded number of times.
+    let mut tries = 0;
+    let (file, created) = loop {
+        match create.then(|| open(true)) {
+            Some(Ok(file)) => break (file, true),
+            Some(Err(e)) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        between();
+        match open(false) {
+            Ok(file) => break (file, false),
+            Err(e) if create && e.kind() == std::io::ErrorKind::NotFound && tries + 1 < LOCK_FILE_TRIES => tries += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    if !file.metadata()?.is_file() || std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
+        return Err(refused());
+    }
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    if created {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o777 != mode {
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    let _ = created;
+    Ok(file)
+}
+
+/// The error a no-follow open gives for a symbolic link.
+fn rustix_eloop() -> i32 {
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    {
+        rustix::io::Errno::LOOP.raw_os_error()
+    }
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    {
+        -1
+    }
 }
 
 /// Atomically replaces an app-managed file, replacing a final symbolic link rather than
@@ -4352,13 +4621,18 @@ fn csv_stopped() -> DataError {
 // ---------------------------------------------------------------------------------------------
 // Shapefile
 
-/// A DBF picked by its path opens the Shapefile beside it when present. Try every ASCII
-/// spelling of the extension without scanning a directory; standalone tables return `None`.
+/// A DBF picked by its path opens the Shapefile beside it when present, its `.shp` in whichever
+/// ASCII case it is spelled; standalone tables return `None`.
 pub fn shapefile_for_dbf(path: &Path) -> Option<std::path::PathBuf> {
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dbf")) {
         return None;
     }
-    ["shp", "SHP", "Shp", "sHp", "shP", "SHp", "ShP", "sHP"].iter().map(|e| path.with_extension(e)).find(|p| p.is_file())
+    crate::sidecar::find_one(path, "shp")
+}
+
+/// The `.prj` a Shapefile in `crs` is written with: `None` for a system WKT can't describe.
+fn shapefile_prj(crs: Crs) -> Option<String> {
+    if crs == Crs::LonLat { Some(WGS84_PRJ.to_string()) } else { crate::raster::wkt::to_wkt(crs) }
 }
 
 /// Finds the attributes beside a Shapefile, accepting every ASCII case of `.dbf` in whole
@@ -4376,25 +4650,38 @@ pub fn read_shapefile_in(path: &Path, name: &str, crs: Option<Crs>) -> Result<(D
 /// Reads a Shapefile with optional CRS and dBASE encoding overrides.
 pub fn read_shapefile_with_encoding(path: &Path, name: &str, crs: Option<Crs>, encoding: Option<&str>) -> Result<(Dataset, ReadReport)> {
     check_size_with(path, shapefile_size_error)?;
-    let dbf = dbf_sidecar(path);
+    let files = crate::sidecar::Sidecars::shapefile(path);
+    let dbf = files.path("dbf");
     if !dbf.is_file() {
         return Err(DataError::Format(format!("Shapefile: {} is missing", dbf.display())));
     }
     check_size_with(&dbf, shapefile_size_error)?;
-    let shx = path.with_extension("shx");
-    if shx.is_file() {
-        check_size_with(&shx, shapefile_size_error)?;
+    let shx = files.existing("shx");
+    if let Some(shx) = shx {
+        check_size_with(shx, shapefile_size_error)?;
     }
     let mut notes = crate::loss::Notes::new();
     let shp = crate::provenance::read(path)?;
-    let shx = if shx.is_file() { Some(crate::provenance::read(shx)?) } else { None };
+    let shx = match shx {
+        Some(shx) => Some(crate::provenance::read(shx)?),
+        None => None,
+    };
     let dbf = crate::provenance::read(dbf)?;
     // The `.dbf`'s language driver, for what an unreadable `.cpg` falls back to.
     let ldid = dbf.get(29).copied().unwrap_or(0);
-    let cpg = crate::dbf::cpg_for_read(path, ldid, encoding, &mut notes)?;
-    let parts = ShapefileParts { shp, shx, dbf, prj: crate::raster::read_prj(path), cpg };
+    // An encoding given for the `.dbf` replaces its `.cpg`, which is then not read.
+    let cpg = if encoding.is_none() {
+        let cpg = crate::dbf::read_cpg_at(files.existing("cpg").or(files.unreadable("cpg")), ldid, &mut notes)?;
+        crate::dbf::unused_cst(cpg.as_deref(), ldid, || crate::dbf::has_cst(path), &mut notes);
+        cpg
+    } else {
+        None
+    };
+    let parts = ShapefileParts { shp, shx, dbf, prj: files.existing("prj").and_then(crate::raster::read_prj_file), cpg };
     let (ds, mut report) = read_shapefile_parts_with_encoding(parts, name, crs, encoding)?;
     report.messages.extend(notes.prefixed(name));
+    report.messages.extend(files.other_shp_note());
+    report.messages.extend(files.duplicates_note());
     Ok((ds, report))
 }
 
@@ -5505,7 +5792,7 @@ pub(crate) fn read_shapefile_parts_with_encoding(
 /// `.prj`: `None` for longitude/latitude, or when there's no `.prj` or it isn't understood (said in
 /// the report). Another body's system that can't be read is an error, because its coordinates
 /// would land in the wrong place as longitude/latitude.
-fn shapefile_crs(prj: Option<&str>, report: &mut ReadReport) -> Result<Option<(Crs, crate::raster::Transformer)>> {
+pub(crate) fn shapefile_crs(prj: Option<&str>, report: &mut ReadReport) -> Result<Option<(Crs, crate::raster::Transformer)>> {
     let Some(prj) = prj else { return Ok(None) };
     let crs = match crate::raster::wkt::read_wkt(prj) {
         Ok((c, note)) => {
@@ -7372,7 +7659,7 @@ fn shapefile_parts_within(
             return Err(DataError::Unsupported(format!("{what} as a Shapefile")));
         }
     }
-    let prj = if crs == Crs::LonLat { Some(WGS84_PRJ.to_string()) } else { crate::raster::wkt::to_wkt(crs) };
+    let prj = shapefile_prj(crs);
     let mut dbf = dbf.into_inner();
     if let Some(style) = style {
         // The file's language driver, whatever `dbase` takes the encoding for, and its float
@@ -7464,6 +7751,31 @@ pub(crate) fn group_rings(rings: Vec<(Vec<Coord>, bool)>) -> Geometry {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A lock file another process removes between finding it there and opening it is created
+    /// again, not an error; without `create`, a missing one stays an error, and one there opens.
+    #[test]
+    fn a_lock_file_removed_meanwhile_is_created_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        std::fs::write(&path, b"").unwrap();
+        let mut removed = 0;
+        let file = open_lock_file_with(&path, true, 0o600, &mut || {
+            if removed == 0 {
+                std::fs::remove_file(&path).unwrap();
+            }
+            removed += 1;
+        });
+        assert!(file.is_ok_and(|f| f.metadata().is_ok_and(|m| m.is_file())), "created again");
+        assert!(path.is_file());
+        assert_eq!(removed, 1, "found there once, then made here");
+        // Not to create: a missing one is an error, one there opens.
+        std::fs::remove_file(&path).unwrap();
+        assert!(open_lock_file(&path, false, 0o600).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+        std::fs::write(&path, b"").unwrap();
+        assert!(open_lock_file(&path, false, 0o600).is_ok());
+        assert!(open_lock_file(&path, true, 0o600).is_ok());
+    }
 
     /// CSV and WKT CSV share header protection, including collisions with an existing guarded name.
     #[test]
@@ -7874,7 +8186,7 @@ mod tests {
         let parts = |tag: &str| vec![(shp.clone(), format!("{tag} shp").into_bytes()), (dbf.clone(), format!("{tag} dbf").into_bytes())];
 
         KEEP_BACKUPS.set(true);
-        let kept = place_shapefile(&shp, &stage_shapefile(&parts("new"))?);
+        let kept = place_shapefile(&shp, &stage_shapefile(&parts("new"))?, &[]).map(|(kept, _)| kept);
         KEEP_BACKUPS.set(false);
         let kept = kept?;
         assert_eq!(std::fs::read(&shp)?, b"new shp");
@@ -7888,7 +8200,7 @@ mod tests {
         }
 
         // Clean: nothing kept, nothing said, nothing left beside the file.
-        let kept = place_shapefile(&shp, &stage_shapefile(&parts("newer"))?)?;
+        let (kept, _) = place_shapefile(&shp, &stage_shapefile(&parts("newer"))?, &[])?;
         assert!(kept.is_empty() && kept_backups_note(&shp, &kept).is_none());
         assert_eq!(entries()?, 2);
 
@@ -7896,7 +8208,7 @@ mod tests {
         let staged = stage_shapefile(&parts("newest"))?;
         let (gone, _) = staged.iter().find(|(_, target)| *target == dbf).ok_or("no staged .dbf")?;
         std::fs::remove_file(gone)?;
-        let error = place_shapefile(&shp, &staged).err().ok_or("placed")?.to_string();
+        let error = place_shapefile(&shp, &staged, &[]).err().ok_or("placed")?.to_string();
         assert!(
             error.contains(&format!("{}: ", shp.display())) && error.ends_with("the old file was put back, nothing changed"),
             "{error}"
@@ -7911,7 +8223,7 @@ mod tests {
         let staged = stage_shapefile(&parts)?;
         let (gone, _) = staged.iter().find(|(_, target)| *target == fresh).ok_or("no staged .shp")?;
         std::fs::remove_file(gone)?;
-        let error = place_shapefile(&fresh, &staged).err().ok_or("placed")?.to_string();
+        let error = place_shapefile(&fresh, &staged, &[]).err().ok_or("placed")?.to_string();
         assert!(error.ends_with("nothing was written") && !error.contains("put back"), "{error}");
         assert_eq!(entries()?, 2);
 
