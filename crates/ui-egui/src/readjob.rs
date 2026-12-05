@@ -973,7 +973,9 @@ mod tests {
     fn surface_edits_land_through_app_frames_and_status_cancel_keeps_nothing() {
         use egui_kittest::kittest::Queryable;
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, cogwrite};
-        for (browser, cancel) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (browser, cancel, replaced) in
+            [(false, false, false), (false, true, false), (true, false, false), (true, true, false), (true, false, true)]
+        {
             let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
             let full = Raster::new(
                 "DEM",
@@ -992,11 +994,11 @@ mod tests {
             held.bands[0].data.fill(-9999.);
             held.overview = Some((2, 1));
             let mut s = rustgis_engine::Session::new(rustgis_engine::Project::default());
-            let mut raster = rustgis_engine::map::raster::RasterLayer::from_path(held, file.path().display().to_string());
+            let mut raster = rustgis_engine::map::raster::RasterLayer::from_path(held.clone(), file.path().display().to_string());
             raster.in_place = true;
-            let dem = s.map_mut().add_raster("DEM", raster);
+            let mut dem = s.map_mut().add_raster("DEM", raster);
             s.run("layer.template", &json!({"template":"points","name":"Survey"})).unwrap();
-            let target = s.active_layer.unwrap();
+            let mut target = s.active_layer.unwrap();
             s.run("edit.elevation", &json!({"mode":"surface","surface":"DEM"})).unwrap();
             let mut app = RustGisApp::new(s);
             app.reads_off_frame = true;
@@ -1014,6 +1016,17 @@ mod tests {
             add(&mut app, json!({"layer":"Survey","x":10.005,"y":45.995})).unwrap();
             assert!(app.session.map().layer(target).unwrap().dataset.features.is_empty());
             assert!(app.reads.job.is_some() || crate::surfaceui::busy(&app));
+            if replaced {
+                // A new map admits its own requests before the old front is polled.
+                app.run("map.new", json!({"name":"Next map"})).unwrap();
+                let mut raster = rustgis_engine::map::raster::RasterLayer::from_path(held.clone(), file.path().display().to_string());
+                raster.in_place = true;
+                dem = app.session.map_mut().add_raster("DEM", raster);
+                app.session.run("layer.template", &json!({"template":"points","name":"Survey"})).unwrap();
+                target = app.session.active_layer.unwrap();
+                app.session.run("edit.elevation", &json!({"mode":"surface","surface":"DEM"})).unwrap();
+                add(&mut app, json!({"layer":"Survey","x":10.005,"y":45.995})).unwrap();
+            }
             if !cancel {
                 add(&mut app, json!({"layer":"Survey","x":10.015,"y":45.995})).unwrap();
                 app.run("layer.rename", json!({"layer":target,"name":"Renamed survey"})).unwrap();

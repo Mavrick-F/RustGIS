@@ -29,6 +29,12 @@ pub(crate) fn busy(app: &RustGisApp) -> bool {
 pub(crate) fn start(app: &mut RustGisApp, command: &'static str, params: Value) -> Result<Value, String> {
     let mark = app.session.notice_mark();
     let result = (|| {
+        // A queue belongs to one project/map. Clear the old queue before admitting a new
+        // request, so the old front's next frame cannot discard that new request with it.
+        if app.surface_reads.pending.front().is_some_and(|p| p.opened != app.session.opened || p.map != app.session.map().instance_id()) {
+            app.surface_reads.pending.clear();
+            app.session.notify(tl!("Surface edits discarded: another project or map is open."), false);
+        }
         if app.surface_reads.pending.len() >= 16 {
             return Err(tl!("Up to 16 surface edits can wait: let one finish or press Cancel.").to_string());
         }
