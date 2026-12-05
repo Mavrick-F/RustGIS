@@ -145,6 +145,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-counts",
     "layout-legend-subtitle",
     "layout-legend-patch-size",
+    "layout-legend-patch-shape",
     "layout-legend-font",
     "layout-legend-level-style",
     "layout-legend-level-size",
@@ -183,6 +184,7 @@ pub const CAPABILITIES: &[&str] = &[
     PROJECT_OPEN_LAYOUT,
     "label-obstacles",
     LINE_WIDTH_BY_CAPABILITY,
+    "raster-relief-preset",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.

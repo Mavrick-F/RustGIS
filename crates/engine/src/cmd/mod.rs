@@ -50,6 +50,7 @@ pub mod publish;
 pub mod qgis;
 pub mod raster;
 pub mod reads;
+pub mod relief_presets;
 pub mod repair;
 pub mod report;
 pub mod s3;
@@ -102,6 +103,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(group::commands());
     v.extend(layer_copy::commands());
     v.extend(raster::commands());
+    v.extend(relief_presets::commands());
     v.extend(repair::commands());
     v.extend(zarr::commands());
     v.extend(cube::commands());
