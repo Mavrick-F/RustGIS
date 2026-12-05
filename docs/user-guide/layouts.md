@@ -384,14 +384,19 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   running along the edge, and their **Label size** (`"labelSize"`, 4 to 100 points, 8 by default;
   their room from the frame's edge and a measured grid's MGRS square names follow in proportion,
   labels that would then touch, or that reach further in than the frame is across, are left out,
-  and `null` gives the default back). A map label that would fall under a grid label is left out
-  too, except text graphics and a label whose icon needs its text (MGRS square names and section names
-  aren't covered). From a command:
+  and `null` gives the default back). A map label that would fall under a grid label, or under a
+  halo of the grid's own round it, is left out too, except text graphics and a label whose icon
+  needs its text (section names aren't covered, nor MGRS square names with their usual border).
+  From a command:
   `layout.addElement={"kind":"grid","step":0.5,"style":"ticks","format":"dms","edges":["top","bottom","left","right"],"labelOrientation":"vertical"}`
   (given again, it changes only the options it names), or `layout.update` with
   `"grid": {…}` (`false` removes the grid). On a map on the globe the lines are drawn on the
   globe, and stop at its horizon. A frame that shows the whole globe has nothing beyond its rim,
-  and so no labels along its edges.
+  and so no labels along its edges. Its labels and MGRS square names have a thin white border, their
+  **Halo** (`"halo"`, `"haloColor"` and `"haloWidth"` in a grid's options, on to start with):
+  turned off they have none, and given a **Halo color** or **Halo width** (0 to 10 points) they get
+  a halo all round, every one drawn before any label, which moves none of them. PDF and SVG keep it
+  as vector.
 - **Section lines**: the **Section Lines** section of a frame's properties draws the traces of
   cross-sections over its map, up to 26 a frame. **Add Horizontal** and **Add Vertical** add one
   across the whole frame, straight on the page, through the place at the frame's centre, its name in
@@ -1192,7 +1197,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   the page with what has arrived, with a busy mark in the view's corner while something is still
   on its way, then draws it again as the rest lands, less often the longer the page takes to
   draw, and not during a drag. On the desktop it still waits for a streamed layer's reads.
-  Desktop exports wait for all of it.
+  Desktop exports wait for all of it. A page that can't be drawn keeps the picture drawn before
+  and says why in Messages, once; it is drawn again when it changes or something more lands.
 - **Rulers and guides**: rulers start on along the top and left and show millimetres from the page's corner.
   Drag out of a ruler to add a guide, drag a guide to move it, and drag it back onto a ruler to
   remove it. Guides are saved with the layout but never printed or exported. **Clear Guides**

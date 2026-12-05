@@ -298,7 +298,7 @@ fn answer_until_settled(
 }
 
 /// The busy marks shown, by their role and name.
-fn busy_marks(h: &egui_kittest::Harness<'static, RustGisApp>) -> usize {
+pub(super) fn busy_marks(h: &egui_kittest::Harness<'static, RustGisApp>) -> usize {
     use egui_kittest::kittest::Queryable;
     h.query_all_by_role_and_label(egui::accesskit::Role::ProgressIndicator, "Page still loading").count()
 }
@@ -4682,8 +4682,9 @@ fn the_layout_view_says_a_picture_drawn_as_a_grey_box_once() {
     let said = |app: &mut RustGisApp| -> Vec<String> {
         let mark = app.session.notice_mark();
         let layout = app.session.project.layouts[li].clone();
-        super::say_pictures_not_drawn(app, &layout);
-        super::say_pictures_not_drawn(app, &layout);
+        use rustgis_engine::render::layout::{pictures_not_drawn, pictures_notices};
+        super::say_pictures(app, pictures_notices(&pictures_not_drawn(&layout)));
+        super::say_pictures(app, pictures_notices(&pictures_not_drawn(&layout)));
         let notices = app.session.notices_since(mark);
         notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("layout picture(s)")).collect()
     };
@@ -5339,4 +5340,42 @@ fn a_legends_missing_font_does_not_widen_the_format_pane() {
     ] {
         assert!(rect.right() <= column + 0.5, "{rect:?} past {column}");
     }
+}
+
+/// A grid's halo is on to start with in the Format pane, and set through layout.update.
+#[test]
+fn a_grids_halo_is_set_in_the_format_pane() {
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, GRID_HALO, TextHalo};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Grid", "template": "map"})).unwrap();
+    app.run("layout.addElement", json!({"kind": "grid"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::MapFrame { .. })).unwrap().id;
+    app.layout.selected = Some(frame);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 1600.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let halo = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(frame).unwrap().kind {
+        ElementKind::MapFrame { grid: Some(g), .. } => g.halo,
+        _ => panic!("a frame with a grid"),
+    };
+    assert_eq!(halo(&h), GRID_HALO);
+    assert!(h.query_by_label("Halo width").is_some());
+    h.get_by_label("Halo").click();
+    h.run_steps(3);
+    assert_eq!(halo(&h), TextHalo { on: false, ..GRID_HALO });
+    assert!(h.query_by_label("Halo width").is_none());
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(halo(&h), GRID_HALO);
 }
