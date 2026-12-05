@@ -1309,6 +1309,7 @@ pub fn open_dxf_path(app: &mut RustGisApp, path: &str) -> Result<Value, String> 
 }
 
 pub(crate) struct PointRead {
+    destination: Option<(u32, u64, String)>,
     done: crate::Slot<crate::Landed>,
     opened: u64,
     map: u64,
@@ -1359,9 +1360,15 @@ fn create_point_xy_body(app: &mut RustGisApp, ui: &mut egui::Ui, waiting: bool) 
         .active_layer
         .and_then(|id| app.session.map().layer(id))
         .filter(|l| rustgis_engine::cmd::edit::accepts_coordinate_point(l));
-    let target = target.map(|l| l.name.clone()).unwrap_or_else(|| tl!("New Points layer").into());
+    let target = match &app.dialogs.point_read {
+        Some(read) => read.destination.as_ref().map(|(id, instance, name)| {
+            app.session.map().layer(*id).filter(|l| l.instance_id() == *instance).map_or_else(|| name.clone(), |l| l.name.clone())
+        }),
+        None => target.map(|l| l.name.clone()),
+    }
+    .unwrap_or_else(|| tl!("New Points layer").into());
     ui.label(i18n::fmt("Add to: {layer}", &[("layer", &target)]));
-    if app.session.active_layer.and_then(|id| app.session.map().layer(id)).is_some_and(|l| l.dataset.windowed) {
+    if !waiting && app.session.active_layer.and_then(|id| app.session.map().layer(id)).is_some_and(|l| l.dataset.windowed) {
         ui.label(tl!("The selected layer is read in place. Points will go into a new layer instead."));
     }
     if !app.session.map().editing.settings.enabled {
@@ -1414,6 +1421,12 @@ fn create_point_xy_body(app: &mut RustGisApp, ui: &mut egui::Ui, waiting: bool) 
         }
         let done = crate::Slot::default();
         app.dialogs.point_read = Some(PointRead {
+            destination: app
+                .session
+                .active_layer
+                .and_then(|id| app.session.map().layer(id))
+                .filter(|l| rustgis_engine::cmd::edit::accepts_coordinate_point(l))
+                .map(|l| (l.id, l.instance_id(), l.name.clone())),
             done: done.clone(),
             opened: app.session.opened,
             map: app.session.map().instance_id(),
@@ -5946,6 +5959,9 @@ mod tests {
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
             app.run("layer.template", json!({"template":"points","name":"Survey"})).unwrap();
             let target = app.session.active_layer.unwrap();
+            app.run("layer.template", json!({"template":"points","name":"Other"})).unwrap();
+            let other = app.session.active_layer.unwrap();
+            app.session.active_layer = Some(target);
             if outcome == "constraint" {
                 app.run("data.attributeRule", json!({"layer":target,"name":"refuse","kind":"constraint","expression":"1 = 0"})).unwrap();
             }
@@ -5976,6 +5992,9 @@ mod tests {
             assert_eq!(h.state().0.dialogs.a, "10.2", "a queued receipt must retain X");
             assert_eq!(h.state().0.dialogs.b, "45.8");
             assert_eq!(h.state().0.dialogs.text, "retained name");
+            h.state_mut().0.session.active_layer = Some(other);
+            h.run_steps(1);
+            assert!(h.query_by_label("Add to: Survey").is_some(), "a pending form keeps its admitted destination");
             h.run_steps(2); // Settle the pending label/status layout before locating Cancel.
             if outcome == "cancel" {
                 h.get_by_label("Cancel").click();
@@ -5989,6 +6008,8 @@ mod tests {
                 std::thread::yield_now();
             }
             h.run_steps(1);
+            assert!(h.query_by_label("Add to: Other").is_some(), "a completed form follows selection again");
+            assert!(h.state().0.session.map().layer(other).unwrap().dataset.features.is_empty());
             if outcome == "success" {
                 assert!(h.state().0.dialogs.a.is_empty());
                 assert!(h.state().0.dialogs.b.is_empty());

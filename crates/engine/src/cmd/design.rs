@@ -443,7 +443,8 @@ fn apply_core<B: AsPrior>(
         );
     }
     if let Elevation::Surface(surface) = &elevation {
-        let missing = zs.iter().filter(|(_, z)| z.is_none()).count();
+        let missing =
+            zs.iter().filter(|(r, z)| z.is_none() && s.map().layer(id).and_then(|l| l.dataset.features.geometry(*r)).is_some()).count();
         if missing > 0 {
             s.notify_loss(
                 rustgis_data::loss::LossCode::DroppedCalculationResult,

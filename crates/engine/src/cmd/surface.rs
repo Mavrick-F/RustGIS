@@ -208,6 +208,10 @@ pub(super) fn sample(s: &mut Session, id: u32, points: Vec<Option<Coord>>) -> Re
     if !layer.raster.as_ref().is_some_and(|r| r.reads_in_place()) {
         return Ok(None);
     }
+    // The held-cell paste path deliberately prepares no points.
+    if points.is_empty() {
+        return Ok(None);
+    }
     if !points.iter().any(Option::is_some) {
         return Ok(Some(Samples { values: vec![None; points.len()], rounded: 0, name: layer.name.clone() }));
     }
@@ -712,6 +716,7 @@ mod tests {
         s.clipboard = Some(super::super::clipboard::Clipboard { data: copied });
         std::fs::remove_file(path).unwrap();
         let params = json!({"layer":target});
+        let mark = s.notice_mark();
         if browser {
             let (tx, rx) = std::sync::mpsc::channel();
             let put = tx.clone();
@@ -732,6 +737,11 @@ mod tests {
         assert_eq!(ds.features.len(), 2);
         let z = ds.field_index("z").unwrap();
         assert!(ds.value(0, z).is_null() && ds.value(1, z).is_null());
+        assert!(
+            s.notices_since(mark).iter().all(|n| n.loss().is_none()),
+            "attribute-only rows lose no elevation: {:?}",
+            s.notices_since(mark)
+        );
     }
     #[test]
     fn no_geometry_paste_skips_native_source() {
@@ -907,6 +917,27 @@ mod tests {
         read.ready = None;
         assert!(super::super::reads::read_land(&mut s, read).unwrap_err().contains("prepared surface heights"));
         assert!(s.map().layer(id).unwrap().dataset.features.is_empty());
+    }
+
+    #[test]
+    fn surface_paste_uses_held_cells_on_the_window_thread() {
+        for ui in [false, true] {
+            let (mut s, _, _file) = crate::cmd::select::point_fixture().unwrap();
+            s.run("layer.template", &json!({"template":"points"})).unwrap();
+            let target = s.active_layer.unwrap();
+            s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+            let mut copied = rustgis_data::Dataset::new("copied", GeometryType::Point, Vec::new());
+            copied.push(Some(rustgis_data::Geometry::Point(Coord::new(10.015, 45.995))), Vec::new());
+            s.clipboard = Some(super::super::clipboard::Clipboard { data: copied });
+            s.statistics_need_read_ahead(ui);
+            let mark = s.notice_mark();
+            s.run("script.run", &json!({"script":format!("edit.paste {}", json!({"layer":target}))})).unwrap();
+            let ds = &s.map().layer(target).unwrap().dataset;
+            assert_eq!(ds.features.len(), 1);
+            assert_eq!(ds.value(0, ds.field_index("z").unwrap()).as_f64(), Some(if ui { 7. } else { 10601. }));
+            let losses: Vec<_> = s.notices_since(mark).iter().filter_map(|n| n.loss()).collect();
+            assert_eq!(losses, if ui { vec![rustgis_data::loss::LossCode::ApproximatedOverview] } else { Vec::new() });
+        }
     }
 
     #[test]
