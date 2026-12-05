@@ -231,6 +231,10 @@ impl Table {
 
     /// The memory every part holds, each counted once.
     pub(crate) fn bytes(&self) -> usize {
+        // No rows hold nothing worth counting (the row index's one entry aside).
+        if self.parts.is_empty() {
+            return 0;
+        }
         let parts = self.parts.iter().fold(0usize, |n, p| n.saturating_add(p.bytes()));
         parts
             .saturating_add(vec_bytes(&self.starts))
