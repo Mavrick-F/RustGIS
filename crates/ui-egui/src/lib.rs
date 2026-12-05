@@ -99,7 +99,7 @@ mod problemreport;
 mod publicationwizard;
 #[cfg(not(target_arch = "wasm32"))]
 mod readjob;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 mod surfaceui;
 #[cfg(not(target_arch = "wasm32"))]
 mod syncmark;
@@ -1597,18 +1597,14 @@ impl Default for UiState {
     }
 }
 
-/// Native UI dispatch choices share one pre/post lifecycle; command JSON cannot select them.
+/// UI dispatch choices share one pre/post lifecycle; command JSON cannot select them.
 enum AppDispatch {
     Direct,
     Prepared(Box<rustgis_engine::policy::PreparedCommand>),
     InPlace(u64),
     Download(u64),
-    #[cfg(not(target_arch = "wasm32"))]
     Read(Box<rustgis_engine::cmd::reads::Read>),
-    ResolvedTiles {
-        template: String,
-        crossed_origin: bool,
-    },
+    ResolvedTiles { template: String, crossed_origin: bool },
 }
 
 /// The resolution of a layout copied to the clipboard.
@@ -1714,7 +1710,7 @@ pub struct RustGisApp {
     /// Add Data's and Load All's reads on their own thread, and those waiting (see [`readjob`]).
     #[cfg(not(target_arch = "wasm32"))]
     reads: readjob::Reads,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", test))]
     surface_reads: surfaceui::State,
     /// Add Data and Load All Features read on a thread of their own (the desktop app; see
     /// [`readjob`]). Off, as for tests and the examples, they read as the command runs.
@@ -2117,7 +2113,7 @@ impl RustGisApp {
             export_job: None,
             #[cfg(not(target_arch = "wasm32"))]
             reads: readjob::Reads::default(),
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", test))]
             surface_reads: surfaceui::State::default(),
             reads_off_frame: false,
             chrome: None,
@@ -4105,7 +4101,6 @@ impl RustGisApp {
     }
 
     /// Lands an admitted read through the same notices, recording and preferences as a command.
-    #[cfg(not(target_arch = "wasm32"))]
     fn run_read(&mut self, id: &str, params: Value, read: rustgis_engine::cmd::reads::Read) -> Result<Value, String> {
         self.run_with_prepared(id, params, AppDispatch::Read(Box::new(read)))
     }
@@ -4122,7 +4117,6 @@ impl RustGisApp {
             // A read on a thread bound to its layer's id (`readjob`): the step names the layer, as
             // every step does, so it replays on that layer by name. One given no layer names the
             // layer it acts on, as a command run here does.
-            #[cfg(not(target_arch = "wasm32"))]
             AppDispatch::Read(_) => self.layer_named(&params).or_else(|| self.layer_acted_on(id, &params)),
             _ => self.layer_acted_on(id, &params),
         };
@@ -4161,7 +4155,6 @@ impl RustGisApp {
             AppDispatch::Prepared(prepared) => self.session.run_prepared(*prepared),
             AppDispatch::InPlace(id) => self.session.add_in_place_for(id, &params),
             AppDispatch::Download(id) => self.session.complete_download(id, &params),
-            #[cfg(not(target_arch = "wasm32"))]
             AppDispatch::Read(read) => rustgis_engine::cmd::reads::read_land(&mut self.session, *read),
             AppDispatch::ResolvedTiles { template, crossed_origin } => {
                 rustgis_engine::cmd::service::add_resolved_tiles(&mut self.session, &params, &template, crossed_origin)
@@ -4361,7 +4354,6 @@ impl RustGisApp {
     }
 
     /// The name of the layer `params` gives by id, and whether another layer shares it.
-    #[cfg(not(target_arch = "wasm32"))]
     fn layer_named(&self, params: &Value) -> Option<(String, bool)> {
         let map = self.session.map();
         let id = params.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok())?;
@@ -8427,7 +8419,7 @@ impl RustGisApp {
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", test))]
         if surfaceui::follow(self) {
             ctx.request_repaint();
         }

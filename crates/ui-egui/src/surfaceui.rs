@@ -11,6 +11,7 @@ pub(crate) struct State {
 }
 struct Pending {
     command: &'static str,
+    params: Value,
     opened: u64,
     map: u64,
     ahead: Option<reads::ReadAhead>,
@@ -32,8 +33,10 @@ pub(crate) fn start(app: &mut RustGisApp, command: &'static str, params: Value) 
             return Err(tl!("Up to 16 surface edits can wait: let one finish or press Cancel.").to_string());
         }
         let ahead = reads::read_ahead(&mut app.session, command, &params)?;
+        let params = ahead.command().map(|(_, p)| p.clone()).unwrap_or(params);
         app.surface_reads.pending.push_back(Pending {
             command,
+            params,
             opened: app.session.opened,
             map: app.session.map().instance_id(),
             ahead: Some(ahead),
@@ -50,11 +53,17 @@ fn launch(app: &mut RustGisApp) {
     let Some(ahead) = pending.ahead.take() else { return };
     let out = pending.slot.clone();
     let control = pending.control.clone();
+    #[cfg(target_arch = "wasm32")]
     rustgis_engine::render::rustgis_tiles::cache::with_still(Arc::new(move || !control.is_cancelled()), || {
         ahead.run_async(Box::new(move |answer| {
             *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
         }));
     });
+    // Native tests drive the same queue/landing with the tiny fixture's real admitted read.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ahead.run(&control));
+    }
 }
 /// Run from every workspace frame, independently of which pane is open.
 pub(crate) fn follow(app: &mut RustGisApp) -> bool {
@@ -72,8 +81,12 @@ pub(crate) fn follow(app: &mut RustGisApp) -> bool {
     let Some(answer) = answer else { return true };
     let Some(pending) = app.surface_reads.pending.pop_front() else { return false };
     let mark = app.session.notice_mark();
-    match answer.and_then(|read| reads::read_land(&mut app.session, read)) {
-        Ok(_) => app.map.invalidate(),
+    match answer {
+        Ok(read) => {
+            if app.run_read(pending.command, pending.params.clone(), read).is_ok() {
+                app.map.invalidate();
+            }
+        }
         Err(error) => app.command_failed(pending.command, &error, mark),
     }
     launch(app);

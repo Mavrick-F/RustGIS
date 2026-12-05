@@ -973,7 +973,7 @@ mod tests {
     fn surface_edits_land_through_app_frames_and_status_cancel_keeps_nothing() {
         use egui_kittest::kittest::Queryable;
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, cogwrite};
-        for cancel in [false, true] {
+        for (browser, cancel) in [(false, false), (false, true), (true, false), (true, true)] {
             let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
             let full = Raster::new(
                 "DEM",
@@ -1000,12 +1000,22 @@ mod tests {
             s.run("edit.elevation", &json!({"mode":"surface","surface":"DEM"})).unwrap();
             let mut app = RustGisApp::new(s);
             app.reads_off_frame = true;
-            app.chrome = Some(|app, ui| status(app, ui, &Tokens::get(ui.ctx())));
-            app.run("edit.addPoint", json!({"layer":"Survey","x":10.005,"y":45.995})).unwrap();
+            app.ws.recording = Some(Vec::new());
+            app.chrome = Some(|app, ui| {
+                if crate::surfaceui::busy(app) {
+                    crate::surfaceui::status(app, ui);
+                } else {
+                    status(app, ui, &Tokens::get(ui.ctx()));
+                }
+            });
+            let add = |app: &mut RustGisApp, params| {
+                if browser { crate::surfaceui::start(app, "edit.addPoint", params) } else { app.run("edit.addPoint", params) }
+            };
+            add(&mut app, json!({"layer":"Survey","x":10.005,"y":45.995})).unwrap();
             assert!(app.session.map().layer(target).unwrap().dataset.features.is_empty());
-            assert!(app.reads.job.is_some());
+            assert!(app.reads.job.is_some() || crate::surfaceui::busy(&app));
             if !cancel {
-                app.run("edit.addPoint", json!({"layer":"Survey","x":10.015,"y":45.995})).unwrap();
+                add(&mut app, json!({"layer":"Survey","x":10.015,"y":45.995})).unwrap();
                 app.run("layer.rename", json!({"layer":target,"name":"Renamed survey"})).unwrap();
                 app.run("layer.rename", json!({"layer":dem,"name":"Renamed DEM"})).unwrap();
             }
@@ -1014,6 +1024,8 @@ mod tests {
                     if *land {
                         app.logic(ui.ctx());
                         app.ui(ui);
+                    } else if crate::surfaceui::busy(app) {
+                        crate::surfaceui::status(app, ui);
                     } else {
                         status(app, ui, &Tokens::get(ui.ctx()));
                     }
@@ -1026,13 +1038,16 @@ mod tests {
             }
             h.state_mut().1 = true;
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while busy(&h.state().0) {
+            while busy(&h.state().0) || crate::surfaceui::busy(&h.state().0) {
                 assert!(std::time::Instant::now() < deadline, "surface edit never landed");
                 h.run_steps(1);
                 std::thread::yield_now();
             }
             let app = &h.state().0;
             let l = app.session.map().layer(target).unwrap();
+            let recorded: Vec<_> = app.ws.recording.as_ref().unwrap().iter().filter(|step| step.command == "edit.addPoint").collect();
+            assert_eq!(recorded.len(), if cancel { 0 } else { 2 }, "only completed surface edits are recorded");
+            assert!(recorded.iter().all(|step| step.params["layer"] == "Renamed survey"));
             if cancel {
                 assert!(l.dataset.features.is_empty());
                 assert!(l.dataset.field_index("z").is_none());
