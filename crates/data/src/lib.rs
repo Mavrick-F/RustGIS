@@ -544,8 +544,7 @@ impl IntoIterator for Features {
     type Item = Feature;
     type IntoIter = std::vec::IntoIter<Feature>;
     fn into_iter(self) -> Self::IntoIter {
-        #[allow(deprecated)]
-        self.into_vec().into_iter()
+        std::sync::Arc::unwrap_or_clone(self.table).into_rows().into_iter()
     }
 }
 

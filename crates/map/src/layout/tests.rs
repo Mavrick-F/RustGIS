@@ -511,14 +511,14 @@ fn a_grouped_chart_draws_the_statistic_per_value() {
     let mut only_null = places();
     only_null.features.truncate_rows(1);
     let i = only_null.field_index("people").unwrap();
-    only_null.features[0].attrs[i] = rustgis_data::Value::Null;
+    only_null.features.set_value(0, i, rustgis_data::Value::Null);
     let d = chart(serde_json::json!({"field": "people", "group": "region"})).chart_data(&only_null).unwrap();
     assert_eq!((d.bars.len(), d.no_number), (0, 1));
     // A value that reads "(blank)" is a bar of its own; a blank one joins the features with none.
     let mut blanks = places();
     let i = blanks.field_index("region").unwrap();
-    blanks.features[0].attrs[i] = rustgis_data::Value::Text(CHART_BLANK.into());
-    blanks.features[1].attrs[i] = rustgis_data::Value::Text("  ".into());
+    blanks.features.set_value(0, i, rustgis_data::Value::Text(CHART_BLANK.into()));
+    blanks.features.set_value(1, i, rustgis_data::Value::Text("  ".into()));
     let d = chart(serde_json::json!({"field": "people", "group": "region", "statistic": "count", "order": "layer"}))
         .chart_data(&blanks)
         .unwrap();

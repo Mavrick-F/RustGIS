@@ -17929,8 +17929,8 @@ mod tests {
         // An integer field's sum takes a whole number held as a decimal, and skips one that isn't
         // whole.
         let mut mixed = m.0["permits"].clone();
-        mixed.features[1].attrs[0] = Value::Float(4.0);
-        mixed.features[2].attrs[0] = Value::Float(2.5);
+        mixed.features.set_value(1, 0, Value::Float(4.0));
+        mixed.features.set_value(2, 0, Value::Float(2.5));
         let m_mixed = Map(HashMap::from([("districts".to_string(), m.0["districts"].clone()), ("permits".to_string(), mixed)]));
         let summed = layer(
             crate::run(

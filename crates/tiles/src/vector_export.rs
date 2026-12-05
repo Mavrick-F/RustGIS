@@ -798,7 +798,7 @@ mod tests {
     fn invalid_polygon_reports_feature_id_without_returning_a_partial_archive() -> Result<(), String> {
         let mut ds =
             dataset(Geometry::Polygon(vec![vec![coords(&[(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0), (10.0, 10.0)])]]));
-        ds.features[0].id = 7;
+        ds.features.set_id(0, 7);
         let valid = export(&ds, &[], 0, 0, "polygons")?;
         assert_eq!(only_tile(&valid.bytes)?.layers[0].features[0].id, Some(7));
         let invalid_id = 98_765_432;

@@ -842,7 +842,7 @@ fn block(bytes: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{STEP_BYTES, allocations, key_buffer_bytes, owned_buffer_bytes};
+    use super::{Allocations, STEP_BYTES, allocations, key_buffer_bytes, owned_buffer_bytes};
     use crate::Session;
     use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
     use serde_json::json;

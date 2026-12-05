@@ -28,17 +28,19 @@ pub(super) fn long_commands(boundaries: bool) {
         // overlay on every retry. Fields, names and renderers remain those of the sample.
         for layer in &mut s.map_mut().layers {
             layer.dataset.features.truncate_rows(4);
-            for (i, feature) in layer.dataset.features.iter_mut().enumerate() {
-                use rustgis_data::{Coord, Geometry};
-                let x = 10.0 + i as f64 * 0.01;
-                let a = Coord::new(x, 45.0);
-                let b = Coord::new(x + 0.02, 45.03);
-                feature.geometry = feature.geometry.as_ref().map(|g| match g {
-                    Geometry::Point(_) => Geometry::Point(Coord::new(x, 45.005 + i as f64 * 0.005)),
-                    Geometry::Line(_) => Geometry::Line(vec![vec![a, b]]),
-                    _ => Geometry::Polygon(vec![vec![vec![a, Coord::new(b.x, a.y), b, Coord::new(a.x, b.y), a]]]),
-                });
-            }
+            layer.dataset.features.edit_rows(|rows| {
+                for (i, feature) in rows.iter_mut().enumerate() {
+                    use rustgis_data::{Coord, Geometry};
+                    let x = 10.0 + i as f64 * 0.01;
+                    let a = Coord::new(x, 45.0);
+                    let b = Coord::new(x + 0.02, 45.03);
+                    feature.geometry = feature.geometry.as_ref().map(|g| match g {
+                        Geometry::Point(_) => Geometry::Point(Coord::new(x, 45.005 + i as f64 * 0.005)),
+                        Geometry::Line(_) => Geometry::Line(vec![vec![a, b]]),
+                        _ => Geometry::Polygon(vec![vec![vec![a, Coord::new(b.x, a.y), b, Coord::new(a.x, b.y), a]]]),
+                    });
+                }
+            });
             layer.touch_geometry();
         }
     }

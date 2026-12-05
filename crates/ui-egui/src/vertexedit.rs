@@ -805,7 +805,10 @@ pub fn draw(app: &RustGisApp, p: &Painter, rect: Rect, accent: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustgis_engine::{Project, Session, data::Dataset};
+    use rustgis_engine::{
+        Project, Session,
+        data::{Dataset, Feature},
+    };
 
     std::thread_local! {
         /// Deterministic traversal evidence, confined to the current test thread.

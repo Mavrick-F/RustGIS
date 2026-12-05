@@ -33418,9 +33418,11 @@ fn area_review_repair_checks_retained_classification_fields() {
     layer.source = Some(rustgis_map::source::SourceLayer::from_path(old.display().to_string(), None, handle));
     let mut replacement = layer.dataset.clone();
     replacement.fields.clear();
-    for feature in replacement.features.iter_mut() {
-        feature.attrs.clear();
-    }
+    replacement.features.edit_rows(|rows| {
+        for feature in rows.iter_mut() {
+            feature.attrs.clear();
+        }
+    });
     std::fs::write(&new, rustgis_data::source::fgb::write(&replacement).unwrap()).unwrap();
     let error = session.run("layer.repairSource", &json!({"layer":id,"path":new})).unwrap_err();
     assert!(error.contains("configured expression") && error.contains("no field named 'n'"), "{error}");
@@ -51912,7 +51914,7 @@ fn time_slider_survives_saving_cumulative_edits_and_bad_parameters() {
     {
         let l = t.map_mut().layers.iter_mut().find(|l| l.name == "Events").unwrap();
         let fi = l.dataset.field_index("when").unwrap();
-        l.dataset.features[0].attrs[fi] = rustgis_data::Value::Text("2015-12-01".into());
+        l.dataset.features.set_value(0, fi, rustgis_data::Value::Text("2015-12-01".into()));
     }
     assert_eq!(shown(&t), ["e1", "e2", "e3", "e7"]);
     // Deleting the slider's field is refused (#2147); a field gone otherwise (a source's fields
@@ -57454,7 +57456,9 @@ fn shapefile_value_losses_reach_export_notices() {
     let mut clean = s.project.tables[0].dataset.clone();
     clean.name = "Fits".into();
     clean.features.truncate_rows(1);
-    clean.features[0].attrs = vec![Attr::Text("fits".into()), Attr::Int(1), Attr::Float(1.25)];
+    clean.features.edit_rows(|rows| {
+        rows[0].attrs = vec![Attr::Text("fits".into()), Attr::Int(1), Attr::Float(1.25)];
+    });
     s.project.add_table(clean);
     for (table, ext) in [("Fits", "shp"), ("Fits", "zip"), ("Values", "geojson")] {
         let mark = s.notice_mark();
@@ -57484,7 +57488,9 @@ fn geoparquet_export_says_which_values_it_wrote_as_null() {
     let mut clean = ds.clone();
     clean.name = "Fits".into();
     clean.features.truncate_rows(1);
-    clean.features[0].attrs = vec![Attr::Int(1), Attr::Bool(false), Attr::Text("a".into())];
+    clean.features.edit_rows(|rows| {
+        rows[0].attrs = vec![Attr::Int(1), Attr::Bool(false), Attr::Text("a".into())];
+    });
     let mut s = Session::new(Project::default());
     let lossy_id = s.map_mut().add_dataset(ds.clone());
     let clean_id = s.map_mut().add_dataset(clean.clone());
