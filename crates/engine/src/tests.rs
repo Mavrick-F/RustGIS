@@ -36052,6 +36052,18 @@ fn serve_with(
     refuse: usize,
     refuse_from: usize,
 ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    serve_with_revision(body, ranges, gate, refuse, refuse_from, None)
+}
+
+// A replacement keeps the same request/Range handling as the other HTTP fixtures.
+fn serve_with_revision(
+    body: Vec<u8>,
+    ranges: bool,
+    gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    refuse: usize,
+    refuse_from: usize,
+    revision: Option<std::sync::Arc<std::sync::Mutex<(Vec<u8>, String)>>>,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use std::io::Write;
     let refusals = std::sync::Arc::new(std::sync::Mutex::new(refuse));
     let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -36066,7 +36078,8 @@ fn serve_with(
         // (the fetch workers are shared by every test in the process).
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
-            let (body, count, gate, refusals, seen) = (body.clone(), count.clone(), gate.clone(), refusals.clone(), seen.clone());
+            let (body, count, gate, refusals, seen, revision) =
+                (body.clone(), count.clone(), gate.clone(), refusals.clone(), seen.clone(), revision.clone());
             std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
                 let read = read_request_head(&mut s, &mut buf, |_| {});
@@ -36094,6 +36107,11 @@ fn serve_with(
                         std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: hold fixture replies until the release flag is set
                     }
                 }
+                let replacement = revision.as_ref().map(|r| r.lock().unwrap().clone());
+                let (body, validator) = match &replacement {
+                    Some((bytes, validator)) => (bytes.as_slice(), validator.as_str()),
+                    None => (body.as_slice(), ""),
+                };
                 let req = String::from_utf8_lossy(&buf[..read]).to_ascii_lowercase();
                 // A HEAD request is answered with the length alone.
                 if req.starts_with("head ") {
@@ -36112,15 +36130,65 @@ fn serve_with(
                 let (status, part) = match range {
                     Some((a, b)) if a < body.len() => ("206 Partial Content", &body[a..=b.min(body.len() - 1)]),
                     Some(_) => ("416 Range Not Satisfiable", &body[..0]),
-                    None => ("200 OK", &body[..]),
+                    None => ("200 OK", body),
                 };
                 count.fetch_add(part.len(), std::sync::atomic::Ordering::Relaxed);
-                let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", part.len());
+                let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{validator}Connection: close\r\n\r\n", part.len());
                 let _ = s.write_all(part);
             });
         }
     });
     (format!("http://{addr}"), sent)
+}
+
+/// One answer must never combine a cached header/tile with a replaced remote object.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn remote_raster_ranges_check_the_header_version() {
+    if isolate_process_test("tests::remote_raster_ranges_check_the_header_version") {
+        return;
+    }
+    use crate::render::rustgis_tiles::cog;
+    use std::sync::{Arc, Mutex};
+    for validator in ["ETag: \"one\"\r\n", "Last-Modified: Wed, 02 Dec 2026 12:00:00 GMT\r\n", ""] {
+        let file = rustgis_data::raster::cog::example(64, 16);
+        let revision = Arc::new(Mutex::new((file.clone(), validator.to_string())));
+        let (base, _) = serve_with_revision(file, true, None, 0, 0, Some(revision.clone()));
+        let url = format!("{base}/scene.tif");
+        let info = cog::info_blocking(&url).unwrap();
+        let reader = cog::area::Reader::new(info.clone(), url.clone()).unwrap();
+        assert_eq!(reader.tile_blocking(0).unwrap().raster.bands[0].data[1], 1.0);
+        assert_eq!(reader.tile_blocking(1).unwrap().raster.bands[0].data[1], 17.0, "unchanged object");
+        {
+            let mut replaced = revision.lock().unwrap();
+            for level in &info.layout.levels {
+                for (&at, &len) in level.offsets.iter().zip(&level.counts) {
+                    replaced.0[at as usize..(at + len) as usize].fill(99);
+                }
+            }
+        }
+        // Both the bytes and validator change, with exactly the same layout.
+        revision.lock().unwrap().1 = if validator.starts_with("ETag") {
+            "ETag: \"two\"\r\n".into()
+        } else if validator.is_empty() {
+            String::new()
+        } else {
+            "Last-Modified: Thu, 03 Dec 2026 12:00:00 GMT\r\n".into()
+        };
+        let answer = reader.tile_blocking(2);
+        if validator.is_empty() {
+            assert_eq!(answer.unwrap().raster.bands[0].data[1], 99.0, "no validator keeps reading");
+        } else {
+            assert!(answer.is_err_and(|e| e.contains("changed")), "a replaced object must fail");
+            assert!(reader.tile_blocking(0).is_err_and(|e| e.contains("changed")), "old cached tile is retired too");
+            let fresh = cog::info_blocking(&url).unwrap();
+            let fresh_reader = cog::area::Reader::new(fresh, url.clone()).unwrap();
+            assert_eq!(fresh_reader.tile_blocking(0).unwrap().raster.bands[0].data[1], 99.0, "new header cannot reuse old decoded tiles");
+            // Every later range still requires the validator, inside the freshness window too.
+            revision.lock().unwrap().1.clear();
+            assert!(fresh_reader.tile_blocking(1).is_err_and(|e| e.contains("changed")), "a missing validator also fails");
+        }
+    }
 }
 
 /// The fixture server reads a request head that arrives in pieces to its end, so a ranged request
@@ -36416,20 +36484,7 @@ fn a_stac_data_cube_on_the_time_slider() {
         )
         .unwrap_err();
     assert!(e.contains("same scale and offset"), "{e}");
-    // Files behind signed addresses (Planetary Computer's) are refused before anything is added.
-    let signed = r#"{"type": "Feature", "id": "pc1", "collection": "cube", "bbox": [10, 45, 11, 46], "geometry": null,
-        "properties": {"datetime": "2024-01-01T00:00:00Z", "bdc:tiles": ["S"]},
-        "assets": {"NDVI": {"href": "https://sentinel2l2a01.blob.core.windows.net/sentinel2-l2/a.tif"}}}"#;
-    let signed_api = serve_routes(vec![("/v1/search", format!(r#"{{"type": "FeatureCollection", "features": [{signed}]}}"#))], 2);
-    let (tiles, layers) = (s.map().tiles.len(), s.map().layers.len());
-    let e = s
-        .run(
-            "stac.addCube",
-            &json!({"url": format!("{signed_api}/v1"), "collection": "cube", "asset": "ndvi", "bbox": [10, 45, 11, 46], "start": "2024-01-01", "end": "2024-01-31"}),
-        )
-        .unwrap_err();
-    assert!(e.contains("signed addresses"), "{e}");
-    assert_eq!((s.map().tiles.len(), s.map().layers.len()), (tiles, layers));
+    // Files behind the Planetary Computer's signed addresses are refused by `cmd::stac`'s own tests: a local API is never it.
 }
 
 /// A plugin's command in the app (`leave_downloads`) adds a STAC data cube as the command line
@@ -51881,7 +51936,7 @@ fn postgis_edits_are_counted_and_checked() {
     for (i, n) in ["a", "b", "c"].iter().enumerate() {
         ds.push_next(Some(Geometry::Point(Coord { x: i as f64, y: 0.0 })), vec![Value::Int(i as i64 + 1), Value::Text(n.to_string())]);
     }
-    let versions = ds.features.iter().map(|f| (f.id, RowVersion { version: 7, hash: row_hash(f) })).collect();
+    let versions = ds.features.rows().map(|f| (f.id(), RowVersion { version: 7, hash: row_hash(f) })).collect();
     let id = crate::cmd::layer::add_dataset(&mut s, ds);
     s.map_mut().layer_mut(id).unwrap().postgis = Some(PostgisEdit {
         origin: PostgisOrigin {
