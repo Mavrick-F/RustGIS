@@ -1924,7 +1924,9 @@ impl Project {
                 }
                 l.normalize_selection();
                 let fields = l.dataset.fields.len();
-                let extra = l.dataset.features.rows().filter(|f| f.values().len() > fields).count();
+                // Rows are kept a value per column, the shorter padded with Null: a row loses what
+                // it holds past the fields, not the padding.
+                let extra = l.dataset.features.rows().filter(|f| f.values().skip(fields).any(|v| !v.is_null())).count();
                 done.values_cut.add(extra, &l.name);
                 l.dataset.features.fit_values(fields);
                 l.touch_geometry();

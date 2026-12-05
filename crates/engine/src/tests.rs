@@ -12183,7 +12183,7 @@ fn opening_projects_reports_repairs() {
     m.groups.push(rustgis_map::LayerGroup::new("No id"));
     m.tiles.push(TileLayer::new("Bad address", TileKind::Raster, "ftp://x/{z}"));
     m.layers[0].dataset.features.edit_rows(|rows| {
-        rows[0].attrs.push(rustgis_data::Value::Null);
+        rows[0].attrs.push(rustgis_data::Value::Text("extra".into()));
     });
     let layer = m.layers[0].name.clone();
     let mut v: Value = serde_json::to_value(&p).unwrap();
@@ -59860,19 +59860,19 @@ fn calculate_field_on_a_table_says_a_result_left_out() {
     s.active_layer = None;
     let i = s.project.tables.iter().position(|t| t.dataset.name == "short").unwrap();
     let visits = s.project.tables[i].dataset.field_index("visits").unwrap();
-    s.project.tables[i].dataset.features.edit_rows(|rows| {
-        rows.get_mut(1).unwrap().attrs.truncate(visits);
-    });
+    // A field the rows hold no value for: every row has a value per column, so a field past the
+    // columns is one no row holds.
+    s.project.tables[i].dataset.fields.push(rustgis_data::Field::new("extra", rustgis_data::FieldType::Integer));
     let mark = s.notice_mark();
-    s.run("edit.calculateField", &json!({"table": "short", "field": "visits", "expression": "visits * 2"})).unwrap();
+    s.run("edit.calculateField", &json!({"table": "short", "field": "extra", "expression": "visits * 2"})).unwrap();
     let said: Vec<String> = s
         .notices_since(mark)
         .iter()
         .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalculationResult))
         .map(|n| n.text.clone())
         .collect();
-    assert_eq!(said, ["Calculate Field: 1 row has no value for 'visits', so the result was left out there (row 2)"]);
-    assert_eq!(s.project.tables[i].dataset.value(0, visits), &rustgis_data::Value::Int(6));
+    assert_eq!(said, ["Calculate Field: 2 rows have no value for 'extra', so the result was left out there (rows 1, 2)"]);
+    assert_eq!(s.project.tables[i].dataset.value(0, visits), &rustgis_data::Value::Int(3));
 }
 
 /// Calculate Field's preview refuses a row exactly when Calculate on that row alone is refused,
@@ -69419,7 +69419,7 @@ fn queued_similar_and_topology_snapshots_are_charged_until_drop_or_cancel() {
         }
         s.undo_memory.memory = None;
         let old = s.map().layer(id).unwrap().dataset.features.clone();
-        let old_size = s.undo_memory.rows_bytes(&old);
+        let old_pieces: Vec<rustgis_data::Piece> = old.pieces().collect();
         let (command, p) = if topology {
             ("topology.validate", json!({}))
         } else {
@@ -69432,6 +69432,11 @@ fn queued_similar_and_topology_snapshots_are_charged_until_drop_or_cancel() {
         s.clear_history();
         let mut live_only = crate::undo_memory::Budget::default();
         let current = live_only.held(&s.project, &[], &[]);
+        // The edit copied one part of one column: the queued reads alone hold its old values.
+        let live: std::collections::HashSet<usize> = s.map().layer(id).unwrap().dataset.features.pieces().map(|p| p.id()).collect();
+        let old_size =
+            old_pieces.iter().filter(|p| !live.contains(&p.id())).map(|p| p.measure(crate::undo_memory::block) as u64).sum::<u64>();
+        assert!(old_size > 0);
         assert_eq!(s.undo_memory.held(&s.project, &[], &[]), current + old_size);
         drop(first);
         assert_eq!(s.undo_memory.held(&s.project, &[], &[]), current + old_size);

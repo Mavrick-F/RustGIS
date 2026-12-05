@@ -3293,7 +3293,7 @@ mod tests {
             ds
         };
 
-        // 1. Cell edit (`edit.setValue`): only live + Undo snapshot (2), no extra table clone.
+        // 1. Cell edit (`edit.setValue`): when a part is copied, only the Undo snapshot still holds the old rows (1): no extra table clone.
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         let id = app.session.map_mut().add_dataset(sample_ds());
         app.session.table_layer = Some(id);
@@ -3327,11 +3327,11 @@ mod tests {
             || h.step(),
         );
         assert!(fired);
-        assert_eq!(seen.load(Ordering::SeqCst), 2, "table::show must not hold an extra Dataset Arc across edit.setValue");
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "table::show must not hold an extra Dataset Arc across edit.setValue");
         h.run_steps(1);
         assert_eq!(h.state().session.map().layer(id).unwrap().dataset.value(0, 0).to_string(), "Parcel 0X");
 
-        // 2. Toolbar Delete (`edit.delete`): only live + Undo snapshot (2), no extra table clone.
+        // 2. Toolbar Delete (`edit.delete`): only the Undo snapshot holds the old rows (1), no extra table clone.
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         let id = app.session.map_mut().add_dataset(sample_ds());
         app.session.table_layer = Some(id);
@@ -3359,7 +3359,7 @@ mod tests {
             || h.step(),
         );
         assert!(fired);
-        assert_eq!(seen.load(Ordering::SeqCst), 2, "table::show must not hold an extra Dataset Arc across edit.delete");
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "table::show must not hold an extra Dataset Arc across edit.delete");
 
         // 3. Standalone table Add row (`edit.addFeature`) and Delete Field (`edit.deleteField`).
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
@@ -3390,7 +3390,7 @@ mod tests {
             || h.step(),
         );
         assert!(fired);
-        assert_eq!(seen.load(Ordering::SeqCst), 2, "table::show must not hold an extra Dataset Arc across edit.addFeature");
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "table::show must not hold an extra Dataset Arc across edit.addFeature");
 
         // Fresh table for Delete Field so Undo starts empty.
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
@@ -3422,7 +3422,8 @@ mod tests {
             }),
             || h.step(),
         );
-        assert!(fired);
-        assert_eq!(seen.load(Ordering::SeqCst), 2, "table::show must not hold an extra Dataset Arc across edit.deleteField");
+        // Removing a column copies nothing shared; the Undo snapshot alone keeps the old rows.
+        assert!(!fired);
+        assert_eq!(weak.strong_count(), 1, "table::show must not hold an extra Dataset Arc across edit.deleteField");
     }
 }

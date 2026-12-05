@@ -836,7 +836,7 @@ fn rows(project: &Project) -> impl Iterator<Item = &Features> {
 /// 32 bytes at the least (glibc's malloc; others are alike). It is most of a short text's cost:
 /// a layer of short texts measured about 0.74 GB a copy where its bytes alone came to 0.54
 /// (#2431). Nothing is allocated for none.
-fn block(bytes: usize) -> usize {
+pub(crate) fn block(bytes: usize) -> usize {
     if bytes == 0 { 0 } else { bytes.saturating_add(8 + 15).max(32) & !15 }
 }
 
@@ -1645,9 +1645,13 @@ mod tests {
         let live = session.map().layer_by_name("rows").unwrap().dataset.features.clone();
         let live_size = session.undo_memory.rows_bytes(&live) + owned_buffer_bytes(&session.project) as u64;
         assert!(keys.iter().all(|key| session.undo_memory.estimates.contains_key(&key.id())), "reader-only size stays cached");
-        assert_eq!(session.undo_memory.held(&session.project, &[], &[]), size + live_size);
+        // The edit copied one column: the readers alone hold its old part, the rest is shared.
+        let live_pieces: std::collections::HashSet<usize> = live.pieces().map(|p| p.id()).collect();
+        let old_only = keys.iter().filter(|k| !live_pieces.contains(&k.id())).map(|k| k.measure(super::block) as u64).sum::<u64>();
+        assert!(old_only > 4096 && old_only < size);
+        assert_eq!(session.undo_memory.held(&session.project, &[], &[]), old_only + live_size);
         drop((one, first));
-        assert_eq!(session.undo_memory.held(&session.project, &[], &[]), size + live_size, "another reader still owns the old rows");
+        assert_eq!(session.undo_memory.held(&session.project, &[], &[]), old_only + live_size, "another reader still owns the old rows");
         drop((two, second));
         assert_eq!(session.undo_memory.held(&session.project, &[], &[]), live_size);
     }

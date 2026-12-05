@@ -1255,7 +1255,7 @@ fn add_field(s: &mut Session, p: &Json) -> CmdResult {
     }
     ds.fields.push(Field::new(name, ty));
     rustgis_data::progress::begin(ds.features.len());
-    // Shared rows are copied once, each at its new length, and Cancel is checked before each row.
+    // The new column is made with Cancel checked before each row; no shared row is copied.
     ds.features.try_add_columns(1, Value::Null, || rustgis_data::progress::step(1).map_err(|e| e.to_string()))?;
     Ok(Json::Null)
 }

@@ -265,14 +265,8 @@ impl Table {
                 }
             }
             None => {
-                let mut p = Part::of_rows(std::iter::once(f), ncols);
-                // Room for a part's worth, so building a layer row by row grows each vector once.
-                Arc::make_mut(&mut p.ids).reserve_exact(PART - 1);
-                Arc::make_mut(&mut p.geoms).reserve_exact(PART - 1);
-                for c in &mut p.cols {
-                    Arc::make_mut(c).reserve_exact(PART - 1);
-                }
-                self.parts.push(p);
+                // It grows as a vector does, so a small layer holds little spare room.
+                self.parts.push(Part::of_rows(std::iter::once(f), ncols));
                 let end = self.len().saturating_add(1);
                 self.starts.push(end);
                 // A new part after a full one keeps the division right.
@@ -323,6 +317,41 @@ impl Table {
         for p in &mut self.parts {
             let len = p.len();
             p.cols.extend((0..n).map(|_| Arc::new(vec![value.clone(); len])));
+        }
+        self.ncols = self.ncols.saturating_add(n);
+    }
+
+    /// Builds `n` columns holding `value` in every row, calling `step` before each row (for
+    /// progress and Cancel), without changing the table: [`Table::install_columns`] adds them.
+    pub(crate) fn build_columns<E>(
+        &self,
+        n: usize,
+        value: &Value,
+        step: &mut dyn FnMut() -> Result<(), E>,
+    ) -> Result<Vec<Vec<Arc<Vec<Value>>>>, E> {
+        let mut built = Vec::with_capacity(self.parts.len());
+        for p in &self.parts {
+            let len = p.len();
+            let mut cols: Vec<Vec<Value>> = (0..n).map(|_| Vec::with_capacity(len)).collect();
+            for _ in 0..len {
+                step()?;
+                for c in &mut cols {
+                    c.push(value.clone());
+                }
+            }
+            built.push(cols.into_iter().map(Arc::new).collect());
+        }
+        Ok(built)
+    }
+
+    /// Adds the columns [`Table::build_columns`] built for these parts.
+    pub(crate) fn install_columns(&mut self, built: Vec<Vec<Arc<Vec<Value>>>>) {
+        let n = built.first().map_or(0, Vec::len);
+        if built.len() != self.parts.len() {
+            return;
+        }
+        for (p, cols) in self.parts.iter_mut().zip(built) {
+            p.cols.extend(cols);
         }
         self.ncols = self.ncols.saturating_add(n);
     }

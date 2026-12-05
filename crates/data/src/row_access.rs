@@ -380,16 +380,22 @@ impl Features {
         let Ok(()) = done;
     }
 
-    /// [`Features::add_columns`], calling `step` once before the columns are made (for Cancel); its
-    /// error leaves the rows as they were. The new columns are the only memory it takes: every
-    /// other column stays shared with copies of the rows (an Undo snapshot).
+    /// [`Features::add_columns`], calling `step` before each row (for progress and Cancel); its
+    /// error leaves the rows as they were, as the columns are added only once made. The new
+    /// columns are the only memory it takes: every other column stays shared with copies of the
+    /// rows (an Undo snapshot).
     pub fn try_add_columns<E>(&mut self, n: usize, value: Value, mut step: impl FnMut() -> Result<(), E>) -> Result<(), E> {
         if n == 0 {
             return Ok(());
         }
-        step()?;
+        if self.is_empty() {
+            let (t, _) = self.table_mut(false);
+            t.add_columns(n, &value);
+            return Ok(());
+        }
+        let built = self.table.build_columns(n, &value, &mut step)?;
         let (t, _) = self.table_mut(false);
-        t.add_columns(n, &value);
+        t.install_columns(built);
         Ok(())
     }
 
