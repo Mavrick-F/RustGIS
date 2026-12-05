@@ -1170,6 +1170,9 @@ pub struct UiState {
     pub choosing: Vec<layerchooser::Chooser>,
     /// The project last opened or saved on this computer, for Start With › Last Project.
     pub last_project: Option<String>,
+    /// The projects last opened or saved on this computer, newest first, for the Project › Start
+    /// page's Recent Projects (the desktop app).
+    pub recent_projects: Vec<String>,
     /// Start-up preference: the projection the first map starts in (a [`Projection`] code);
     /// empty for Web Mercator.
     ///
@@ -1486,6 +1489,7 @@ impl Default for UiState {
             forwarded_shortcuts: Vec::new(),
             choosing: Vec::new(),
             last_project: None,
+            recent_projects: Vec::new(),
             start_projection: String::new(),
             start_projection_input: String::new(),
             graticule_crs_input: String::new(),
@@ -2261,6 +2265,13 @@ impl RustGisApp {
             self.ui.start_with = StartWith::Sample;
         }
         self.ui.last_project = self.services.load_pref.as_ref().and_then(|load| load("last_project")).filter(|p| !p.trim().is_empty());
+        self.ui.recent_projects = self
+            .services
+            .load_pref
+            .as_ref()
+            .and_then(|load| load(backstage::RECENT_PREF))
+            .map(|v| backstage::projects_from_pref(&v))
+            .unwrap_or_default();
         self.ui.ask_layers = self.services.load_pref.as_ref().and_then(|load| load("ask_file_layers")).is_none_or(|v| v != "off");
         self.ui.download_grids = self.services.load_pref.as_ref().and_then(|load| load("download_datum_grids")).is_some_and(|v| v == "on");
         rustgis_engine::grids::set_enabled(self.ui.download_grids);
@@ -2556,7 +2567,7 @@ impl RustGisApp {
         }
         let found = [CjkRegion::SimplifiedChinese, CjkRegion::Japanese, CjkRegion::Korean].into_iter().find_map(cjk_font);
         if let Some((bytes, index)) = found {
-            let face = theme::installed_face(bytes, *index, true);
+            let face = theme::installed_face(bytes, *index);
             self.extra_fonts.push(("cjk-fallback".into(), std::sync::Arc::new(face), None));
             return true;
         }
@@ -2626,7 +2637,7 @@ impl RustGisApp {
             return;
         }
         if let Some((bytes, index)) = rustgis_engine::render::fonts::symbol_font() {
-            let face = theme::installed_face(bytes, *index, false);
+            let face = theme::installed_face(bytes, *index);
             self.extra_fonts.push(("symbol-fallback".into(), std::sync::Arc::new(face), None));
         }
     }
@@ -2668,7 +2679,7 @@ impl RustGisApp {
         }
         if let Some((bytes, index)) = script_font(region) {
             self.fonts_requested.push(name.clone());
-            let face = theme::installed_face(bytes, *index, matches!(region, ScriptFont::Cjk(_)));
+            let face = theme::installed_face(bytes, *index);
             self.extra_fonts.push((name, std::sync::Arc::new(face), Some(region)));
             self.fonts_dirty = true;
             return;
@@ -2744,7 +2755,7 @@ impl RustGisApp {
             }
             self.fonts_requested.push(name.clone());
             if let Some((bytes, index)) = script_font(script) {
-                self.extra_fonts.push((name, std::sync::Arc::new(theme::installed_face(bytes, *index, false)), Some(script)));
+                self.extra_fonts.push((name, std::sync::Arc::new(theme::installed_face(bytes, *index)), Some(script)));
                 self.fonts_dirty = true;
             } else if let (Some(fetch), Some(url)) = (&self.services.fetch_font, script_font_url(script)) {
                 fetch(url);
@@ -3781,12 +3792,14 @@ impl RustGisApp {
 
     /// Settings › Start-up › Last Project: once the open project's file changes, whoever opened
     /// or saved it (the user, the assistant, an attached MCP client), it's the last project, by
-    /// its full path (a relative one would depend on where the next start runs from).
+    /// its full path (a relative one would depend on where the next start runs from), and first
+    /// in the Start page's Recent Projects.
     fn note_last_project(&mut self) {
         if self.session.path == self.seen_project {
             return;
         }
         self.seen_project = self.session.path.clone();
+        self.note_recent_project();
         let Some(p) = self.session.path.as_ref().filter(|_| self.opens_files()) else { return };
         let path = std::path::absolute(p).unwrap_or_else(|_| p.clone()).display().to_string();
         if !rustgis_engine::project::is_project_file(&path) || self.ui.last_project.as_deref() == Some(path.as_str()) {
@@ -3842,6 +3855,18 @@ impl RustGisApp {
             let result = self.run_by_user(command, params);
             *completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Landed::Ran(result.clone()));
             result
+        }
+    }
+
+    /// Puts the open project first in the Start page's Recent Projects, by its full path. A project
+    /// opened or saved by a command run here counts at once, even at the path already open (a
+    /// project taken off the list returns); one a script or an agent opened or saved on the session
+    /// directly counts once its path is seen, by [`Self::note_last_project`].
+    fn note_recent_project(&mut self) {
+        let Some(p) = self.session.path.as_ref().filter(|_| self.opens_files()) else { return };
+        let path = std::path::absolute(p).unwrap_or_else(|_| p.clone()).display().to_string();
+        if backstage::remember_project(&mut self.ui.recent_projects, &path) {
+            self.save_recent_projects();
         }
     }
 
@@ -4368,6 +4393,9 @@ impl RustGisApp {
             } else {
                 self.record_step(id, &params, active);
             }
+        }
+        if r.is_ok() && matches!(id, "project.open" | "project.save" | "project.saveAs") {
+            self.note_recent_project();
         }
         self.note_last_project();
         // Sources added, saved or made favourites are kept with the preferences.
