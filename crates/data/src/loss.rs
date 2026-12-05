@@ -101,6 +101,12 @@ loss_codes! {
         "A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.",
         "Correct the value in the source, or, on export, use a destination field that can hold it.",
     ),
+    DroppedSourceDetails => (
+        "dropped.source-details",
+        Dropped,
+        "Unsupported details of a saved data source were left out when this session replaced its configuration.",
+        "Review the saved data source and re-enter its details in a version of RustGIS that supports them.",
+    ),
     DroppedCells => (
         "dropped.cells",
         Dropped,
@@ -130,6 +136,12 @@ loss_codes! {
         Dropped,
         "A coordinate system's name or definition could not be written with the data, so the file holds the coordinates without it.",
         "On reading, give the coordinate system in a form RustGIS reads (\"crs\" when adding the data, or Define Projection); on export, keep the source's coordinate system definition with it, or export in WGS 84, which every format can name."
+    ),
+    ChangedStaleSidecar => (
+        "changed.stale-sidecar",
+        Changed,
+        "A companion file was left behind and may no longer match the data written.",
+        "Remove the named companion file before using the data in another program."
     ),
     DroppedEpoch => (
         "dropped.epoch",

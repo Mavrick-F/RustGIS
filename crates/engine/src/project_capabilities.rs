@@ -474,6 +474,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-north-arrow-font", command_uses_north_arrow_font),
     ("layout-scale-bar-font", command_uses_scale_bar_font),
     ("layout-scale-bar-halo", command_uses_scale_bar_halo),
+    ("layout-scale-bar-division-value", command_uses_scale_bar_division_value),
     ("layout-north-arrow-halo", command_uses_north_arrow_halo),
     ("layout-text-halo", command_uses_text_halo),
     ("layout-legend-halo", command_uses_legend_halo),
@@ -506,6 +507,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("dggs-system", command_uses_dggs_system),
     ("label-weight", command_weighs_labels),
     ("label-obstacles", command_sets_obstacles),
+    (super::HEAT_MAP, command_draws_heat_map),
     ("label-clearance", command_clears_labels),
     ("label-duplicates", command_removes_duplicate_labels),
     ("label-stack", command_stacks_labels),
@@ -513,6 +515,10 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("tile-resampling", command_resamples_tiles),
     ("tile-style-file", command_adds_style_file),
     ("layout-page-color", command_colours_the_page),
+    ("layout-day-first-date", command_dates_day_first),
+    ("layout-publication-language", command_writes_publication_language),
+    ("layout-publication-scale", command_gives_publication_scale),
+    ("layout-publication-locator-map", command_gives_publication_locator_map),
     ("layout-text-statistics", command_uses_text_statistics),
     ("layout-publication-parts", command_sets_publication_parts),
     ("layout-publication-legend", command_sets_publication_legend),
@@ -827,6 +833,16 @@ fn command_sets_obstacles(id: &str, params: &Value) -> bool {
             params.get("obstacleWeight").and_then(crate::cmd::labels::number).is_some_and(|w| rustgis_map::symbology::label_weight(w) > 0)
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_obstacles)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.aggregation` that draws a heat map (#882 piece 8b): an older reader refuses the
+/// shape, so the command would fail there.
+fn command_draws_heat_map(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.aggregation" => params.get("shape").and_then(Value::as_str) == Some("heatmap"),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_draws_heat_map)),
         _ => false,
     }
 }
@@ -1240,11 +1256,63 @@ fn command_colours_the_page(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A layout command that has a layout's `{date}` read day first (#3740): an older reader prints
+/// it year first. `layout.page`'s `"date"`, or a publication written in a language that dates so.
+fn command_dates_day_first(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.page" => params.get("date").and_then(Value::as_str).is_some_and(|d| d.trim() == "dd/mm/yyyy"),
+        "layout.publication" => {
+            params.get("language").and_then(Value::as_str).and_then(crate::cmd::layout::SheetLanguage::of).is_some_and(|l| l.day_first)
+        }
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout(id, params, &["\"day_first_date\""]).is_some_and(|l| l.day_first_date)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_dates_day_first)),
+        _ => false,
+    }
+}
+
+/// A saved `layout.publication` written in a language other than English (#3740): an older
+/// reader ignores `language` and writes the sheet's words in English.
+fn command_writes_publication_language(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.publication" => params
+            .get("language")
+            .and_then(Value::as_str)
+            .and_then(crate::cmd::layout::SheetLanguage::of)
+            .is_some_and(|l| l != crate::cmd::layout::SheetLanguage::ENGLISH),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_writes_publication_language)),
+        _ => false,
+    }
+}
+
+/// A saved `layout.publication` that asks its main frame for a scale (#3739): an older reader
+/// ignores `scale` and fits the extent at a round one.
+fn command_gives_publication_scale(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.publication" => params.get("scale").is_some_and(Value::is_number),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_gives_publication_scale)),
+        _ => false,
+    }
+}
+
+/// A saved `layout.publication` that draws its inset locator from another map (#3739): an older
+/// reader ignores `locatorMap` and draws the active map's.
+fn command_gives_publication_locator_map(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.publication" => params.get("locatorMap").is_some_and(Value::is_string),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_gives_publication_locator_map)),
+        _ => false,
+    }
+}
+
 /// Explicit white has a separate capability because older commands clear it.
 fn command_uses_white_blank_paper(id: &str, params: &Value) -> bool {
     command_sets_blank_paper(id, params, command_uses_white_blank_paper, true)
 }
 
+/// A `map.basemap` command that gives the blank basemap a paper colour other than white (#2532):
+/// an older reader ignores `color` and draws white.
 fn command_uses_blank_paper(id: &str, params: &Value) -> bool {
     command_sets_blank_paper(id, params, command_uses_blank_paper, false)
 }
@@ -1252,7 +1320,10 @@ fn command_uses_blank_paper(id: &str, params: &Value) -> bool {
 fn command_sets_blank_paper(id: &str, params: &Value, scan: fn(&str, &Value) -> bool, white: bool) -> bool {
     match id {
         "map.basemap" => {
-            params.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case("blank"))
+            params
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case("blank") || n.trim().eq_ignore_ascii_case("none"))
                 && crate::cmd::opaque_color(params, "color")
                     .is_ok_and(|paper| paper.flatten().is_some_and(|color| (color == rustgis_map::Rgba::rgb(255, 255, 255)) == white))
         }
@@ -1772,6 +1843,25 @@ fn command_uses_scale_bar_halo(id: &str, params: &Value) -> bool {
     }
 }
 
+fn scale_bars_with_division_value(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.scale_bar_uses_division_value()
+}
+
+/// A layout command that asks a scale bar for a division's length (#3741): an older reader
+/// fits another bar to its box. A `layout.update` doesn't say what it changes, but only a scale
+/// bar takes the key.
+fn command_uses_scale_bar_division_value(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("divisionValue").is_some_and(Value::is_number),
+        "layout.publication" => params.get("scaleBar").and_then(|b| b.get("divisionValue")).is_some_and(Value::is_number),
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_uses(id, params, &["\"division_value\""], scale_bars_with_division_value)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_scale_bar_division_value)),
+        _ => false,
+    }
+}
+
 fn north_arrows_with_halo(e: &rustgis_map::layout::Element) -> bool {
     e.kind.north_arrow_uses_halo()
 }
@@ -2228,6 +2318,12 @@ fn sizes_lines(layer: &Layer) -> bool {
     layer.size_by.is_some() && rustgis_map::symbol_by::SizeBy::applies_to(layer) && rustgis_map::symbol_by::SizeBy::sets_widths(layer)
 }
 
+/// Whether a layer is set to be drawn as a heat map (#882 piece 8b), kept even where it doesn't
+/// apply (a layer that isn't of points), since an older reader would save it as bins.
+fn heat_map(layer: &Layer) -> bool {
+    layer.aggregation.as_ref().is_some_and(|a| a.heat.is_some())
+}
+
 /// The capabilities a layer needs, in [`map_capabilities`]'s order.
 fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
     [
@@ -2241,6 +2337,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (sets_texture(layer), "shaded-relief-texture"),
         (layer.size_by.is_some(), super::SIZE_BY_CAPABILITY),
         (sizes_lines(layer), super::LINE_WIDTH_BY_CAPABILITY),
+        (heat_map(layer), super::HEAT_MAP),
         (layer.has_picture_markers(), "picture-markers"),
         (layer.any_picture(svg_picture), "svg-markers"),
         (zarr_window(layer), "zarr-window"),
@@ -2292,6 +2389,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
     let mut widths = false;
+    let mut heat = false;
     let mut texture = false;
     for map in maps {
         style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
@@ -2341,6 +2439,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         texture |= map.layers.iter().any(sets_texture);
         sized |= map.layers.iter().any(|layer| layer.size_by.is_some());
         widths |= map.layers.iter().any(sizes_lines);
+        heat |= map.layers.iter().any(heat_map);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
         svg |= map.layers.iter().any(|layer| layer.any_picture(svg_picture));
         zarr |= map.layers.iter().any(zarr_window);
@@ -2375,6 +2474,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (legends, "normalized-legend-urls"),
         (sized, super::SIZE_BY_CAPABILITY),
         (widths, super::LINE_WIDTH_BY_CAPABILITY),
+        (heat, super::HEAT_MAP),
         (pictures, "picture-markers"),
         (svg, "svg-markers"),
         (zarr, "zarr-window"),
@@ -2544,6 +2644,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(north_arrows_with_font), "layout-north-arrow-font"),
         (elements().any(scale_bars_with_font), "layout-scale-bar-font"),
         (elements().any(scale_bars_with_halo), "layout-scale-bar-halo"),
+        (elements().any(scale_bars_with_division_value), "layout-scale-bar-division-value"),
         (elements().any(north_arrows_with_halo), "layout-north-arrow-halo"),
         (elements().any(texts_with_halo), "layout-text-halo"),
         (elements().any(legends_with_halo), "layout-legend-halo"),
@@ -2571,6 +2672,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(pictures_with_files), "layout-picture-source"),
         (elements().any(bar_details), "layout-scale-bar-details"),
         (layouts.iter().any(|l| l.paper.is_some()), "layout-page-color"),
+        (layouts.iter().any(|l| l.day_first_date), "layout-day-first-date"),
         (elements().any(text_statistics), "layout-text-statistics"),
     ]
     .into_iter()
@@ -3594,6 +3696,7 @@ mod tests {
             (&["dggs-system"], "a5Aggregate", json!({"system": "S2"})),
             (&["label-weight"], "labels.placement", json!({"weight": 9})),
             (&["label-obstacles"], "labels.placement", json!({"obstacleWeight": 9})),
+            (&[crate::project::HEAT_MAP], "layer.aggregation", json!({"shape": "heatmap"})),
             (&["unique-keep-order"], "style.add", json!({"text": kept_order_style()})),
             (&["label-clearance"], "labels.placement", json!({"clearance": 9})),
             (&["label-duplicates"], "labels.placement", json!({"removeDuplicates": 20})),
@@ -3601,6 +3704,10 @@ mod tests {
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
             (&["tile-style-file"], "map.addTiles", json!({"url": "/data/maps/style.json"})),
             (&["layout-page-color"], "layout.page", json!({"color": "#0B1B2B"})),
+            (&["layout-day-first-date"], "layout.page", json!({"date": "dd/mm/yyyy"})),
+            (&["layout-day-first-date", "layout-publication-language"], "layout.publication", json!({"language": "pt"})),
+            (&["layout-publication-scale"], "layout.publication", json!({"scale": 9000})),
+            (&["layout-publication-locator-map"], "layout.publication", json!({"locator": "inset", "locatorMap": "Context"})),
             (&["layout-text-statistics"], "layout.addElement", json!({"kind": "text", "text": "{count:Cities}"})),
             (&["layout-publication-parts"], "layout.publication", json!({"grid": "none"})),
             (&["layout-publication-legend"], "layout.publication", json!({"legend": "none"})),
@@ -3678,6 +3785,7 @@ mod tests {
             (&["layout-north-arrow-font"], "layout.addElement", json!({"kind": "northArrow", "font": "serif"})),
             (&["layout-scale-bar-font"], "layout.addElement", json!({"kind": "scaleBar", "font": "serif"})),
             (&["layout-scale-bar-halo"], "layout.addElement", json!({"kind": "scaleBar", "halo": true})),
+            (&["layout-scale-bar-division-value"], "layout.addElement", json!({"kind": "scaleBar", "divisionValue": 200})),
             (&["layout-north-arrow-halo"], "layout.addElement", json!({"kind": "northArrow", "halo": true})),
             (&["layout-text-halo"], "layout.addElement", json!({"kind": "text", "halo": true})),
             (&["layout-legend-halo"], "layout.addElement", json!({"kind": "legend", "halo": true})),
@@ -3988,11 +4096,13 @@ mod tests {
             "layout-text-halo",
             "layout-element-rotation",
             "layout-legend-halo",
+            "layout-scale-bar-division-value",
             "layout-grid-halo",
             "layout-frame-border",
             "layout-text-size",
             "layout-scale-bar-details",
             "layout-page-color",
+            "layout-day-first-date",
         ] {
             assert!(imported.contains(capability), "no layout fixture asks for {capability}");
         }

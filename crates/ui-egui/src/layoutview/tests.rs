@@ -662,7 +662,7 @@ fn a_panned_frame_shows_map_beyond_its_edges() {
     // Mid-pan: the frame's map with its overscan is drawn, three frames wide and high.
     let (pid, map) = h.state().layout.pan_preview.clone().expect("a preview while panning");
     assert_eq!(pid, id);
-    let size = map.expect("the frame's map was drawn").size();
+    let size = map.expect("the frame's map was drawn").resolution();
     let frame_px = (e.w as f32 * s * h.ctx.pixels_per_point(), e.h as f32 * s * h.ctx.pixels_per_point());
     assert!(
         (size[0] as f32 - 3.0 * frame_px.0).abs() < 3.0 && (size[1] as f32 - 3.0 * frame_px.1).abs() < 3.0,
@@ -5087,6 +5087,56 @@ fn a_legend_takes_its_patch_size_in_the_format_pane() {
     type_in(&mut h, "Patch width", "500");
     type_in(&mut h, "Patch height", "1");
     assert_eq!(patch(&h), (100.0, 3.0), "the limits");
+}
+
+/// A legend's area patch shape is picked in the Format pane through layout.update, each choice one
+/// undo step; the shape already set, or the default over a file's unknown name, sends nothing (#3835).
+#[test]
+fn a_legends_area_patch_shape_is_picked_in_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, LegendPatchShape};
+    let (mut h, li, legend) = legend_format(vec2(1200.0, 900.0));
+    let set = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(legend).unwrap().kind {
+        ElementKind::Legend { patch_shape, .. } => *patch_shape,
+        other => panic!("{other:?}"),
+    };
+    let shown = |h: &egui_kittest::Harness<'_, RustGisApp>| h.get_by_role_and_label(Role::ComboBox, "Area patch").value();
+    let pick = |h: &mut egui_kittest::Harness<'_, RustGisApp>, item: &str| {
+        h.get_by_role_and_label(Role::ComboBox, "Area patch").click();
+        h.run_steps(2);
+        // The item, not the combo box showing the same words.
+        h.get_by_role_and_label(Role::Button, item).click();
+        h.run_steps(3);
+    };
+    let depth = h.state().session.undo_depth();
+    assert_eq!(shown(&h).as_deref(), Some("Rectangle"));
+    pick(&mut h, "Rectangle");
+    assert_eq!(h.state().session.undo_depth(), depth, "the shape already set is no step");
+    pick(&mut h, "Rounded");
+    assert_eq!(set(&h), LegendPatchShape::Rounded);
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "one step");
+    pick(&mut h, "Circle");
+    assert_eq!(set(&h), LegendPatchShape::Circle);
+    assert_eq!(h.state().session.undo_depth(), depth + 2, "one step");
+    assert_eq!(shown(&h).as_deref(), Some("Circle"));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(set(&h), LegendPatchShape::Rounded);
+    assert_eq!(shown(&h).as_deref(), Some("Rounded"));
+    for e in &mut h.state_mut().session.project.layouts[li].elements {
+        if let ElementKind::Legend { patch_shape, .. } = &mut e.kind {
+            *patch_shape = LegendPatchShape::Invalid;
+        }
+    }
+    // Changed by hand, so say so: the pane copies the layout again only at a new revision.
+    h.state_mut().session.revision += 1;
+    let depth = h.state().session.undo_depth();
+    h.run_steps(3);
+    assert_eq!(shown(&h).as_deref(), Some("Rectangle"));
+    pick(&mut h, "Rectangle");
+    assert_eq!(h.state().session.undo_depth(), depth);
+    assert_eq!(set(&h), LegendPatchShape::Invalid);
 }
 
 /// The three levels of a legend's texts, as its element holds them.

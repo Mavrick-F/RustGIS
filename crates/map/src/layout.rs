@@ -318,6 +318,35 @@ impl Element {
         }
     }
 
+    /// Gives its box a new size (mm), its top left corner staying where it is drawn, turned or not.
+    pub fn resize_from_corner(&mut self, w: f64, h: f64) {
+        let (sin, cos) = self.rotation().to_radians().sin_cos();
+        let (dw, dh) = ((w - self.w) / 2.0, (h - self.h) / 2.0);
+        self.x += dw * cos - dh * sin - dw;
+        self.y += dw * sin + dh * cos - dh;
+        (self.w, self.h) = (w, h);
+    }
+
+    /// How wide its box can be (mm) on a page of `page` (width, height), its top left corner kept
+    /// where it is drawn and both its top and bottom edges ending on the page.
+    pub fn width_within(&self, page: (f64, f64)) -> f64 {
+        let (sin, cos) = self.rotation().to_radians().sin_cos();
+        let (cx, cy) = (self.x + self.w / 2.0, self.y + self.h / 2.0);
+        // Where its left corners are drawn, and how far each runs along its top edge to the page's.
+        let to_edge = |at: f64, along: f64, side: f64| match along {
+            a if a > 1e-9 => (side - at) / a,
+            a if a < -1e-9 => -at / a,
+            _ => f64::INFINITY,
+        };
+        [-self.h / 2.0, self.h / 2.0]
+            .into_iter()
+            .map(|v| {
+                let (px, py) = (cx - self.w / 2.0 * cos - v * sin, cy - self.w / 2.0 * sin + v * cos);
+                to_edge(px, cos, page.0).min(to_edge(py, sin, page.1))
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
     /// The point (mm) seen in the element's unturned box: turned back about its centre.
     pub fn unturned(&self, x: f64, y: f64) -> (f64, f64) {
         if self.rotation() == 0.0 {
@@ -455,6 +484,10 @@ pub struct Layout {
     /// Spanish, French or German do; off, the other way round.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub decimal_comma: bool,
+    /// Its texts' `{date}` reads day first, `04/12/2026`, as Portuguese and Spanish sheets write it
+    /// (#3740); off, `2026-12-04`. Left out when off, so layouts saved before keep their bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub day_first_date: bool,
     /// The page's colour, painted under every element (#2855); none, white. Always opaque: a
     /// page has nothing under it to show through, so a translucent one in a hand-edited file is
     /// read as it looks on white paper.
@@ -517,6 +550,7 @@ impl Layout {
             series: None,
             guides: Guides::default(),
             decimal_comma: false,
+            day_first_date: false,
             paper: None,
             next_id: 1,
             instance: Instance::default(),
@@ -906,8 +940,22 @@ impl Layout {
                     *max = chart_max(*max);
                     *bar_outline = chart_outline(*bar_outline);
                 }
-                ElementKind::ScaleBar { divisions, text_size, subdivisions, divisions_before_zero, decimals, unit_label, .. } => {
+                ElementKind::ScaleBar {
+                    divisions,
+                    text_size,
+                    subdivisions,
+                    divisions_before_zero,
+                    decimals,
+                    unit_label,
+                    division_value,
+                    ..
+                } => {
                     *divisions = (*divisions).clamp(1, MAX_SCALE_DIVISIONS);
+                    // A division of no length (0 or below, only a hand-edited file has one) gives
+                    // the fit back; a longer one than any bar draws is held to the most.
+                    *division_value = division_value
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| v.clamp(MIN_SCALE_DIVISION_VALUE, MAX_SCALE_DIVISION_VALUE));
                     *text_size = layout_text_in_range(*text_size, SCALE_BAR_TEXT_PT);
                     // One part is the whole division: saved as none, it asks for no details.
                     *subdivisions = if *subdivisions == 1 { 0 } else { (*subdivisions).min(MAX_SCALE_SUBDIVISIONS) };

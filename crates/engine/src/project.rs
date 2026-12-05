@@ -124,6 +124,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-north-arrow-halo",
     "layout-text-halo",
     "layout-legend-halo",
+    "layout-scale-bar-division-value",
     "layout-element-rotation",
     "layout-grid-halo",
     "field-generation",
@@ -171,6 +172,10 @@ pub const CAPABILITIES: &[&str] = &[
     "unique-keep-order",
     "tile-resampling",
     "layout-page-color",
+    "layout-day-first-date",
+    "layout-publication-language",
+    "layout-publication-scale",
+    "layout-publication-locator-map",
     "layout-text-statistics",
     "layout-publication-parts",
     "layout-publication-legend",
@@ -184,6 +189,7 @@ pub const CAPABILITIES: &[&str] = &[
     PROJECT_OPEN_LAYOUT,
     "label-obstacles",
     LINE_WIDTH_BY_CAPABILITY,
+    HEAT_MAP,
     "raster-relief-preset",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
@@ -199,6 +205,9 @@ pub(crate) const PROJECT_CRS: &str = "project-crs";
 /// A project saved with a layout open (`Project::open_layout`, #3446): an older reader would
 /// save it again without it.
 pub(crate) const PROJECT_OPEN_LAYOUT: &str = "project-open-layout";
+/// A point layer drawn as a heat map (`Aggregation::heat`, #882 piece 8b): an older reader would
+/// draw it as bins and save it so.
+pub(crate) const HEAT_MAP: &str = "heat-map";
 /// A layer or table keeping the explicit encoding used to read its dBASE text.
 pub(crate) const DBF_ENCODING: &str = "dbf-encoding";
 /// Independent marker sizes alongside classified point colours (`Layer::size_by`).
