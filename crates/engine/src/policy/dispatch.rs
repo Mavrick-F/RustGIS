@@ -129,13 +129,19 @@ impl Session {
         }
         let CallKind::Command { id, params } = &call.kind else {
             return Err(
-                "only standalone identify, spectral, archive, column-statistics, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
             );
         };
         if !matches!(
             id.as_str(),
             "identify"
                 | "raster.spectral"
+                | "edit.addFeature"
+                | "edit.addPoint"
+                | "edit.traverse"
+                | "edit.paste"
+                | "edit.addBox"
+                | "edit.addCircle"
                 | "map.reloadTiles"
                 | "map.repairTiles"
                 | "table.statistics"
@@ -146,7 +152,7 @@ impl Session {
                 | "layer.sizeBy"
         ) {
             return Err(
-                "only standalone identify, spectral, archive, column-statistics, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
             );
         }
         let capture = |s: &mut Session| s.capture_read(id, params);
@@ -177,11 +183,13 @@ impl Session {
         if crate::cmd::reads::in_background(command).is_none() {
             return Err(crate::cmd::reads::not_in_background(command));
         }
+        let original_params = params;
         let mut params = params.as_object().cloned().ok_or("read parameters must be an object")?;
         // Scoped image reads and previews retain the raw invocation that was approved. Their admitted owner
         // pins the resolved target; landing rechecks that these selectors still name it.
-        let keeps_approved_selector =
-            matches!(command, "edit.previewShapeConversion" | "raster.imageGrid" | "raster.spectral") && !self.policy_user();
+        let keeps_approved_selector = (matches!(command, "edit.previewShapeConversion" | "raster.imageGrid" | "raster.spectral")
+            || crate::cmd::surface::COMMANDS.contains(&command))
+            && !self.policy_user();
         let pins_layer = matches!(
             command,
             "layer.loadAll"
@@ -197,8 +205,11 @@ impl Session {
                 | "layer.sizeBy"
                 | "style.importQgis"
         ) && !keeps_approved_selector;
+        let pins_surface_target = crate::cmd::surface::reads_in_place(self, command, original_params)
+            && !(command == "edit.addPoint" && crate::cmd::edit::point_target(self, original_params)?.is_none())
+            && !keeps_approved_selector;
         let converts_layer_field = command == "edit.convertField" && params.get("table").is_none_or(Value::is_null);
-        if pins_layer || converts_layer_field {
+        if pins_layer || pins_surface_target || converts_layer_field {
             let id = self.layer_id(&Value::Object(params.clone()))?;
             params.insert("layer".into(), json!(id));
         }
@@ -277,6 +288,7 @@ impl Session {
                         if command == "raster.spectral" {
                             crate::cmd::imagery::check_spectral_landing(s, &params)?;
                         }
+                        crate::cmd::surface::check_landing(s, command, &params)?;
                         // An edit without a worker copies here, when it lands.
                         let result = match room.as_ref().filter(|room| room.count > 0) {
                             Some(room) => rustgis_data::before_rows_copy(room.free_on_copy(), || s.invoke(op, Txn::Own)).0,

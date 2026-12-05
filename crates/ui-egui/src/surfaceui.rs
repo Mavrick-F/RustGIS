@@ -1,0 +1,89 @@
+//! Browser surface edits use the engine's admitted read, yielding to the host between points.
+//! Only the callback slot is filled asynchronously; the UI frame alone lands an edit.
+use crate::RustGisApp;
+use rustgis_engine::{analysis::control::Control, cmd::reads};
+use serde_json::{Value, json};
+use std::{collections::VecDeque, sync::Arc};
+
+#[derive(Default)]
+pub(crate) struct State {
+    pending: VecDeque<Pending>,
+}
+struct Pending {
+    command: &'static str,
+    opened: u64,
+    map: u64,
+    ahead: Option<reads::ReadAhead>,
+    slot: crate::Slot<Result<reads::Read, String>>,
+    control: Arc<Control>,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.control.cancel();
+    }
+}
+pub(crate) fn busy(app: &RustGisApp) -> bool {
+    !app.surface_reads.pending.is_empty()
+}
+pub(crate) fn start(app: &mut RustGisApp, command: &'static str, params: Value) -> Result<Value, String> {
+    let mark = app.session.notice_mark();
+    let result = (|| {
+        if app.surface_reads.pending.len() >= 16 {
+            return Err(tl!("Up to 16 surface edits can wait: let one finish or press Cancel.").to_string());
+        }
+        let ahead = reads::read_ahead(&mut app.session, command, &params)?;
+        app.surface_reads.pending.push_back(Pending {
+            command,
+            opened: app.session.opened,
+            map: app.session.map().instance_id(),
+            ahead: Some(ahead),
+            slot: crate::Slot::default(),
+            control: Control::new(),
+        });
+        launch(app);
+        Ok(json!({"started":"Read Surface Elevation"}))
+    })();
+    result.inspect_err(|error| app.command_failed(command, error, mark))
+}
+fn launch(app: &mut RustGisApp) {
+    let Some(pending) = app.surface_reads.pending.front_mut() else { return };
+    let Some(ahead) = pending.ahead.take() else { return };
+    let out = pending.slot.clone();
+    let control = pending.control.clone();
+    rustgis_engine::render::rustgis_tiles::cache::with_still(Arc::new(move || !control.is_cancelled()), || {
+        ahead.run_async(Box::new(move |answer| {
+            *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
+        }));
+    });
+}
+/// Run from every workspace frame, independently of which pane is open.
+pub(crate) fn follow(app: &mut RustGisApp) -> bool {
+    let Some(pending) = app.surface_reads.pending.front() else { return false };
+    let changed = pending.opened != app.session.opened || pending.map != app.session.map().instance_id();
+    let answer = pending.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if changed || pending.control.is_cancelled() {
+        app.surface_reads.pending.clear();
+        app.session.notify(
+            if changed { tl!("Surface edits discarded: another project or map is open.") } else { tl!("Surface edits cancelled.") },
+            false,
+        );
+        return false;
+    }
+    let Some(answer) = answer else { return true };
+    let Some(pending) = app.surface_reads.pending.pop_front() else { return false };
+    let mark = app.session.notice_mark();
+    match answer.and_then(|read| reads::read_land(&mut app.session, read)) {
+        Ok(_) => app.map.invalidate(),
+        Err(error) => app.command_failed(pending.command, &error, mark),
+    }
+    launch(app);
+    busy(app)
+}
+pub(crate) fn status(app: &RustGisApp, ui: &mut egui::Ui) {
+    let Some(pending) = app.surface_reads.pending.front() else { return };
+    ui.spinner();
+    if ui.button(tl!("Cancel")).clicked() {
+        pending.control.cancel();
+    }
+    ui.label(tl!("Reading full-resolution surface elevations…"));
+}

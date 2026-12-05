@@ -72,7 +72,7 @@ pub fn accepts_coordinate_point(l: &rustgis_map::Layer) -> bool {
 }
 
 /// A loaded point layer can accept a single point without reading or materializing a source.
-fn point_target(input: &impl super::InputSource, p: &Json) -> Result<Option<u32>, String> {
+pub(crate) fn point_target(input: &impl super::InputSource, p: &Json) -> Result<Option<u32>, String> {
     let s = input.input_context();
     let explicit = match p.get("layer") {
         None | Some(Json::Null) => false,
@@ -126,7 +126,7 @@ fn add_point(s: &mut Session, p: &Json) -> CmdResult {
     }
     // Combined positions are rejected above; the X/Y path produces no approximation notice.
     let (at, _) = super::navigate::typed_place(s.map(), p, false)?;
-    let target = point_target(s, p)?;
+    let target = if super::surface::coordinate_fallback(s) { None } else { point_target(s, p)? };
     let name = match p.get("name") {
         None | Some(Json::Null) => "",
         Some(Json::String(t)) => t.trim(),
@@ -165,6 +165,21 @@ fn add_point(s: &mut Session, p: &Json) -> CmdResult {
     // Existing-layer refusals are rolled back by add_geometry without a row snapshot.
     // Fallback also restores the layer it created if a plugin handles the error.
     if target.is_none() { s.savepoint("Create Point by Coordinates", create) } else { create(s) }
+}
+
+/// The coordinate point as it will be stored, including the template layer's system.
+pub(super) fn point_geometry(s: &Session, p: &Json) -> Result<(Option<u32>, rustgis_data::raster::Crs, Geometry), String> {
+    let (at, _) = super::navigate::typed_place(s.map(), p, false)?;
+    let target = point_target(s, p)?;
+    if let Some(id) = target {
+        return Ok((target, s.map().layer(id).ok_or("no layer")?.dataset.coord_crs(), stored_geometry(s, id, Geometry::Point(at))?));
+    }
+    let mut ds = rustgis_data::Dataset::new("Points", GeometryType::Point, Vec::new());
+    if let Some(crs) = s.project.coordinate_system {
+        let _ = ds.hold_as(crs, (crs != rustgis_data::raster::Crs::LonLat).then_some(crs));
+    }
+    let g = ds.edit_from_lonlat(Geometry::Point(at), &rustgis_data::HeldPlaces::default())?;
+    Ok((None, ds.coord_crs(), g))
 }
 
 /// What an edit command changes: a layer, or a standalone table (by its position among the
@@ -287,17 +302,24 @@ fn fits(s: &Session, id: u32, g: &Geometry) -> Result<(), String> {
 
 /// Inserts an already validated construction through the same attributes, templates and rules.
 pub(crate) fn add_geometry(s: &mut Session, id: u32, p: &Json, g: Geometry) -> CmdResult {
+    let g = stored_geometry(s, id, g)?;
+    insert(s, id, p, g)
+}
+
+/// Prospective geometry, without inserting or retaining the target's rows.
+pub(crate) fn stored_geometry(s: &Session, id: u32, g: Geometry) -> Result<Geometry, String> {
     // A place snapped to a stored one stays as stored.
     let held = super::design::held_places(s, id, &[], &[&g]);
     fits(s, id, &g)?;
     // Given in longitude/latitude, written in the layer's own coordinates.
-    let g = s.map().layer(id).ok_or("no layer")?.dataset.edit_from_lonlat(g, &held)?;
-    insert(s, id, p, g)
+    s.map().layer(id).ok_or("no layer")?.dataset.edit_from_lonlat(g, &held)
 }
 
 /// Inserts `g`, in layer `id`'s own coordinates, with a feature template's defaults and the given
 /// attributes, as one edit.
 fn insert(s: &mut Session, id: u32, p: &Json, g: Geometry) -> CmdResult {
+    let points = if super::surface::needs_points(s) { vec![g.label_point()] } else { Vec::new() };
+    let samples = super::surface::sample(s, id, points)?;
     let l = s.map_mut().layer_mut(id).ok_or("no layer")?;
     // A feature template's defaults, then the given attributes.
     let template = match ps(p, "template") {
@@ -312,7 +334,7 @@ fn insert(s: &mut Session, id: u32, p: &Json, g: Geometry) -> CmdResult {
     let row = l.dataset.features.len();
     let fields = l.dataset.fields.len();
     l.dataset.push(Some(g), attrs);
-    if let Err(error) = super::design::apply(s, id, vec![super::design::Change { before: None, row: Some(row) }]) {
+    if let Err(error) = super::design::apply_sampled(s, id, vec![super::design::Change { before: None, row: Some(row) }], samples) {
         // Design only writes the new row, apart from appending an elevation column of nulls
         // to older rows. Remove both on refusal without retaining another full row vector.
         if let Some(l) = s.map_mut().layer_mut(id) {

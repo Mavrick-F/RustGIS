@@ -1,0 +1,710 @@
+//! Elevation reads precede feature insertion. Prepared answers retain only added places and a
+//! target identity, never the destination's row storage. Appending a new feature does not
+//! overwrite existing rows, so intervening appends need not invalidate a height at the same place.
+#[cfg(any(target_arch = "wasm32", test))]
+use crate::render::rustgis_tiles::cache;
+use crate::render::rustgis_tiles::cog;
+use crate::{Session, image_grid::Source};
+use rustgis_data::raster::Crs;
+use rustgis_geom::Coord;
+use rustgis_map::design::Elevation;
+use serde_json::Value;
+use std::sync::Arc;
+
+const KEY: &str = "surface-heights";
+pub const COMMANDS: &[&str] = &["edit.addFeature", "edit.addPoint", "edit.traverse", "edit.paste", "edit.addBox", "edit.addCircle"];
+
+/// Pure ingress selector; commands without a source read keep their ordinary edit path.
+pub fn reads_in_place(s: &Session, command: &str, p: &Value) -> bool {
+    COMMANDS.contains(&command)
+        && !(command == "edit.addFeature" && p.get("table").is_some_and(|v| !v.is_null()))
+        && source_layer(s).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.reads_in_place())
+}
+/// The admitted insertion target; coordinate entry can instead create its own point layer.
+pub fn target_id(s: &Session, command: &str, p: &Value) -> Result<Option<u32>, String> {
+    if command == "edit.addPoint" { super::edit::point_target(s, p) } else { s.layer_id(p).map(Some) }
+}
+fn source_layer(s: &Session) -> Option<&rustgis_map::Layer> {
+    let Elevation::Surface(name) = &s.map().editing.settings.elevation else { return None };
+    s.map().layer_by_name(name).filter(|l| l.is_raster())
+}
+#[derive(Clone)]
+struct Target {
+    id: u32,
+    instance: u64,
+    replacement: u64,
+}
+impl Target {
+    fn capture(s: &Session, id: u32) -> Result<Self, String> {
+        let l = s.map().layer(id).ok_or("no target layer")?;
+        Ok(Self { id, instance: l.instance_id(), replacement: l.replacement_revision() })
+    }
+    fn current(&self, s: &Session, id: u32) -> bool {
+        id == self.id && s.map().layer(id).is_some_and(|l| l.instance_id() == self.instance && l.replacement_revision() == self.replacement)
+    }
+}
+#[derive(Clone)]
+pub(crate) struct Samples {
+    pub values: Vec<Option<f64>>,
+    pub rounded: usize,
+    pub name: String,
+}
+#[derive(Clone)]
+struct Prepared {
+    source: Source,
+    target: Option<Target>,
+    surface_id: u32,
+    crs: Crs,
+    points: Vec<Option<Coord>>,
+    samples: Samples,
+    paste: Option<super::clipboard_source::Pasted>,
+}
+struct Plan {
+    prepared: Prepared,
+    path: String,
+    raster: Arc<rustgis_data::raster::Raster>,
+    paste: Option<super::clipboard_source::Seed>,
+}
+pub(super) fn check_size(n: usize) -> Result<(), String> {
+    let limit = rustgis_data::memory::planned(1 << 20, 32 << 20, 1) / 128;
+    if n > limit {
+        return Err(format!("surface elevation needs room for {n} added features; paste at most {limit} features at a time"));
+    }
+    Ok(())
+}
+fn plan(s: &Session, target: Option<u32>, crs: Crs, points: Vec<Option<Coord>>) -> Result<Plan, String> {
+    check_size(points.len())?;
+    let layer = source_layer(s).ok_or("the elevation surface is unavailable; choose a surface again")?;
+    let raster = layer.raster.as_ref().ok_or("no elevation raster")?;
+    Ok(Plan {
+        prepared: Prepared {
+            source: Source::capture(s, layer.id)?,
+            target: target.map(|id| Target::capture(s, id)).transpose()?,
+            surface_id: layer.id,
+            crs,
+            points,
+            samples: Samples { values: Vec::new(), rounded: 0, name: layer.name.clone() },
+            paste: None,
+        },
+        path: crate::service_logins::fetch_url(
+            s.web_logins.is_anonymous() || layer.anonymous || raster.anonymous,
+            raster.path.as_deref().ok_or("the elevation surface has no source file")?,
+        ),
+        raster: raster.data.clone().ok_or("the elevation surface pixels are not loaded")?,
+        paste: None,
+    })
+}
+fn prospective(s: &Session, command: &str, p: &Value) -> Result<Plan, String> {
+    if command == "edit.addPoint" {
+        let (id, crs, g) = super::edit::point_geometry(s, p)?;
+        return plan(s, id, crs, vec![g.label_point()]);
+    }
+    let id = s.layer_id(p)?;
+    let l = s.map().layer(id).ok_or("no target layer")?;
+    let points = match command {
+        "edit.addFeature" => vec![super::edit::stored_geometry(s, id, super::edit::geometry_param(p)?)?.label_point()],
+        "edit.traverse" => vec![super::design::traverse_geometry(s, p)?.1.label_point()],
+        "edit.addBox" => vec![crate::box_edit::prospective(s, p)?.label_point()],
+        "edit.addCircle" => vec![crate::circle_edit::prospective(s, p)?.label_point()],
+        "edit.paste" => {
+            let (_, seed) = super::clipboard_source::Seed::capture(s, p)?;
+            let mut read = plan(s, Some(id), l.dataset.coord_crs(), Vec::new())?;
+            read.paste = Some(seed);
+            return Ok(read);
+        }
+        _ => return Err("this command does not prepare surface elevation".into()),
+    };
+    plan(s, Some(id), l.dataset.coord_crs(), points)
+}
+pub(super) fn ahead(s: &Session, command: &str, p: &Value) -> Result<Option<super::reads::ReadWork>, String> {
+    if !reads_in_place(s, command, p) {
+        return Ok(None);
+    }
+    let plan = prospective(s, command, p)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(Some(super::reads::ahead("Read Surface Elevation", KEY.into(), move || plan.read())))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Ok(Some(super::reads::ahead_async("Read Surface Elevation", KEY.into(), move |done| plan.read_async(done))))
+    }
+}
+/// A full-resolution landing must consume the admitted answer, never start a replacement read.
+pub(crate) fn check_landing(s: &Session, command: &str, p: &Value) -> Result<(), String> {
+    if reads_in_place(s, command, p) && !s.read_ahead.as_ref().is_some_and(|r| r.key == KEY && r.value.is::<Result<Prepared, String>>()) {
+        return Err("the prepared surface heights are unavailable; try the edit again".into());
+    }
+    Ok(())
+}
+/// A fallback admitted before a coordinate read stays a new layer even if the selection changes.
+pub(super) fn coordinate_fallback(s: &Session) -> bool {
+    s.read_ahead
+        .as_ref()
+        .filter(|r| r.key == KEY)
+        .and_then(|r| r.value.downcast_ref::<Result<Prepared, String>>())
+        .and_then(|r| r.as_ref().ok())
+        .is_some_and(|p| p.target.is_none())
+}
+/// Held/constant elevation keeps its existing path without computing another label point.
+pub(super) fn needs_points(s: &Session) -> bool {
+    s.read_ahead.as_ref().is_some_and(|r| r.key == KEY)
+        || source_layer(s).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.reads_in_place())
+}
+/// Called before any target mutation. Window-thread callers must consume their admitted read;
+/// headless native callers read on their calling worker, within the edit's transaction.
+pub(super) fn sample(s: &mut Session, id: u32, points: Vec<Option<Coord>>) -> Result<Option<Samples>, String> {
+    if let Some(ready) = super::reads::take::<Result<Prepared, String>>(s, KEY) {
+        let mut prepared = ready?;
+        let l = s.map().layer(id).ok_or("no target layer")?;
+        if !prepared.source.current(s)
+            || source_layer(s).is_none_or(|l| l.id != prepared.surface_id)
+            || prepared.crs != l.dataset.coord_crs()
+            || prepared.points != points
+            || !prepared.target.as_ref().map_or(l.dataset.features.is_empty(), |t| t.current(s, id))
+        {
+            return Err("the edit target, geometry or elevation surface changed while reading; try the edit again".into());
+        }
+        if let Some(layer) = s.map().layer(prepared.surface_id) {
+            prepared.samples.name.clone_from(&layer.name);
+        }
+        return Ok(Some(prepared.samples));
+    }
+    let Some(layer) = source_layer(s) else {
+        return if matches!(s.map().editing.settings.elevation, Elevation::Surface(_)) {
+            Err("the elevation surface is unavailable; choose a surface again".into())
+        } else {
+            Ok(None)
+        };
+    };
+    if layer.raster.as_ref().and_then(|r| r.data.as_ref()).is_none() {
+        return Err("the elevation surface pixels are not loaded; reload it or choose another surface".into());
+    }
+    if !layer.raster.as_ref().is_some_and(|r| r.reads_in_place()) {
+        return Ok(None);
+    }
+    if !can_read_inline(s) {
+        return Ok(None);
+    }
+    let crs = s.map().layer(id).ok_or("no target layer")?.dataset.coord_crs();
+    let plan = plan(s, Some(id), crs, points)?;
+    plan.read().map(|p| Some(p.samples))
+}
+/// Headless callers read original pixels; GUI script lines use held cells and the counted
+/// overview notice, as spectral script lines do when they cannot prepare an asynchronous read.
+pub(super) fn can_read_inline(s: &Session) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.statistics_window_thread != Some(std::thread::current().id())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        false
+    }
+}
+/// Takes the admitted copied rows before the executor would parse or convert them again.
+pub(super) fn prepared_paste(s: &mut Session, p: &Value) -> Result<Option<(u32, super::clipboard_source::Pasted, Samples)>, String> {
+    if let Some(ready) = super::reads::take::<Result<Prepared, String>>(s, KEY) {
+        let read = ready?;
+        let id = s.layer_id(p)?;
+        let target = s.map().layer(id).ok_or("no target layer")?;
+        if !read.source.current(s)
+            || source_layer(s).is_none_or(|l| l.id != read.surface_id)
+            || read.crs != target.dataset.coord_crs()
+            || read.target.as_ref().is_none_or(|t| !t.current(s, id))
+        {
+            return Err("the paste target or elevation surface changed while reading; try the paste again".into());
+        }
+        let pasted = read.paste.ok_or("the admitted pasted features are unavailable; try the paste again")?;
+        if target.geometry_type() != pasted.want {
+            return Err("the paste target's geometry type changed; try the paste again".into());
+        }
+        let mut samples = read.samples;
+        if let Some(layer) = s.map().layer(read.surface_id) {
+            samples.name.clone_from(&layer.name);
+        }
+        return Ok(Some((id, pasted, samples)));
+    }
+    Ok(None)
+}
+impl Plan {
+    fn operation(&self, info: &cog::Info) -> Result<rustgis_data::raster::Reprojection, String> {
+        if info.layout.crs != self.raster.crs {
+            return Err("the elevation source coordinate system changed; reload it".into());
+        }
+        self.prepared.crs.to(self.raster.crs)
+    }
+    fn accept(&mut self, point: Option<cog::Point>) {
+        self.prepared.samples.rounded += usize::from(point.as_ref().and_then(|p| p.rounded.first()).copied().unwrap_or(false));
+        self.prepared.samples.values.push(point.and_then(|p| p.values.first().copied().flatten()).filter(|z| z.is_finite()).map(f64::from));
+    }
+    /// Serial tile reads bound decoded scratch to one point's source tile, plus the shared cache.
+    /// Cancel is checked between points and while waiting. One chunk decode is not interruptible.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read(mut self) -> Result<Prepared, String> {
+        if let Some(seed) = self.paste.take() {
+            let (pasted, points) = seed.read()?;
+            self.prepared.points = points;
+            self.prepared.paste = Some(pasted);
+        }
+        rustgis_data::progress::begin(self.prepared.points.len());
+        let info = cog::area::info_blocking(&self.path)?;
+        let to = self.operation(&info)?;
+        for i in 0..self.prepared.points.len() {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            let world = self
+                .prepared
+                .points
+                .get(i)
+                .copied()
+                .flatten()
+                .map(|at| to.point(at).ok_or("the feature cannot be placed in the elevation surface's system"))
+                .transpose()?;
+            self.accept(match world {
+                Some(at) => cog::read_band_world_blocking(info.clone(), self.path.clone(), at, 0)?,
+                None => None,
+            });
+            rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+        }
+        Ok(self.prepared)
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn read(self) -> Result<Prepared, String> {
+        Err("surface elevation must use the asynchronous background read in the browser".into())
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl Plan {
+    fn read_async(self, done: Box<dyn FnOnce(Result<Prepared, String>) + Send>) {
+        let path = self.path.clone();
+        let scheduler = crate::cooperative::current();
+        let still = cache::current_still();
+        cog::area::info(
+            &path,
+            Box::new(move |info| {
+                let setup = info.and_then(|info| {
+                    if info.layout.crs != self.raster.crs {
+                        return Err("the elevation source coordinate system changed; reload it".into());
+                    }
+                    let to = self.prepared.crs.to(self.raster.crs)?;
+                    let scheduler = scheduler.ok_or("surface elevation needs a browser turn scheduler")?;
+                    Ok((info, to, scheduler))
+                });
+                match setup {
+                    Ok((info, to, scheduler)) => {
+                        Pending::schedule(Pending { plan: self, info, to, scheduler, still, done: Some(done), paste: None })
+                    }
+                    Err(error) => done(Err(error)),
+                }
+            }),
+        );
+    }
+}
+#[cfg(any(target_arch = "wasm32", test))]
+struct Pending {
+    plan: Plan,
+    info: Arc<cog::Info>,
+    to: rustgis_data::raster::Reprojection,
+    scheduler: crate::cooperative::Scheduler,
+    still: Option<cache::Still>,
+    done: Option<Box<dyn FnOnce(Result<Prepared, String>) + Send>>,
+    paste: Option<super::clipboard_source::Preparing>,
+}
+#[cfg(any(target_arch = "wasm32", test))]
+impl Pending {
+    fn finish(mut self, error: Option<String>) {
+        if let Some(done) = self.done.take() {
+            done(error.map_or(Ok(self.plan.prepared), Err));
+        }
+    }
+    fn schedule(self) {
+        let scheduler = self.scheduler.clone();
+        scheduler.resume(Box::new(move |turn| {
+            if let Err(error) = turn.and_then(|()| cache::check_still(&self.still)) {
+                self.finish(Some(error));
+                return;
+            }
+            self.next();
+        }));
+    }
+    fn next(mut self) {
+        let preparing = (|| -> Result<bool, String> {
+            if let Some(seed) = self.plan.paste.take() {
+                self.paste = Some(seed.start()?);
+            }
+            if let Some(paste) = &mut self.paste {
+                let started = web_time::Instant::now();
+                for _ in 0..64 {
+                    if paste.step()? {
+                        let state = self.paste.take().ok_or("paste preparation disappeared")?;
+                        let (pasted, points) = state.finish()?;
+                        self.plan.prepared.points = points;
+                        self.plan.prepared.paste = Some(pasted);
+                        return Ok(true);
+                    }
+                    if started.elapsed() >= web_time::Duration::from_millis(4) {
+                        break;
+                    }
+                }
+                return Ok(true);
+            }
+            Ok(false)
+        })();
+        match preparing {
+            Ok(true) => {
+                self.schedule();
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.finish(Some(error));
+                return;
+            }
+        }
+        let Some(point) = self.plan.prepared.points.get(self.plan.prepared.samples.values.len()).copied() else {
+            self.finish(None);
+            return;
+        };
+        let world = match point
+            .map(|at| self.to.point(at).ok_or_else(|| "the feature cannot be placed in the elevation surface's system".to_string()))
+            .transpose()
+        {
+            Ok(world) => world,
+            Err(error) => {
+                self.finish(Some(error));
+                return;
+            }
+        };
+        let Some(world) = world else {
+            self.plan.accept(None);
+            self.schedule();
+            return;
+        };
+        cog::read_band_world(
+            self.info.clone(),
+            self.plan.path.clone(),
+            world,
+            0,
+            Box::new(move |answer| match answer {
+                Ok(point) => {
+                    self.plan.accept(point);
+                    self.schedule();
+                }
+                Err(error) => self.finish(Some(error)),
+            }),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustgis_data::GeometryType;
+    use serde_json::json;
+
+    #[test]
+    fn surface_paste_keeps_the_clipboard_admitted_before_the_read() {
+        let (mut s, _, _file) = crate::cmd::select::point_fixture().unwrap();
+        s.run("layer.template", &json!({"template":"points","name":"Survey"})).unwrap();
+        let id = s.active_layer.unwrap();
+        let mut copied = rustgis_data::Dataset::new(
+            "copied",
+            GeometryType::Point,
+            vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)],
+        );
+        copied.push(Some(rustgis_data::Geometry::Point(Coord::new(10.025, 45.995))), vec![rustgis_data::Value::Text("Original".into())]);
+        s.clipboard = Some(super::super::clipboard::Clipboard { data: copied });
+        s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+        let params = json!({"layer":"Survey"});
+        let ahead = super::super::reads::read_ahead(&mut s, "edit.paste", &params).unwrap();
+        s.clipboard.as_mut().unwrap().data.features.set_value(0, 0, rustgis_data::Value::Text("Replacement".into()));
+        let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
+        super::super::reads::read_land(&mut s, read).unwrap();
+        let l = s.map().layer(id).unwrap();
+        assert_eq!(l.dataset.value(0, l.dataset.field_index("name").unwrap()), &rustgis_data::Value::Text("Original".into()));
+        assert_eq!(l.dataset.value(0, l.dataset.field_index("z").unwrap()).as_f64(), Some(10602.));
+    }
+
+    #[test]
+    fn surface_missing_height_is_counted_even_when_the_held_cell_is_also_missing() {
+        let (mut s, raster, _file) = crate::cmd::select::point_fixture().unwrap();
+        let held = s.map_mut().layer_mut(raster).unwrap().raster.as_mut().unwrap().data.as_mut().unwrap();
+        Arc::make_mut(held).bands[0].data[0] = -999.;
+        s.run("layer.template", &json!({"template":"points"})).unwrap();
+        let id = s.active_layer.unwrap();
+        s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+        let mark = s.notice_mark();
+        s.run("edit.addFeature", &json!({"layer":id,"geometry":{"type":"Point","coordinates":[10.005,45.995]}})).unwrap();
+        let l = s.map().layer(id).unwrap();
+        assert!(l.dataset.value(0, l.dataset.field_index("z").unwrap()).is_null());
+        let missing: Vec<_> =
+            s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalculationResult)).collect();
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].text.contains("image") && missing[0].text.contains("1 added"));
+        assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)));
+    }
+
+    #[test]
+    fn surface_scoped_read_keeps_the_exact_approved_name_selector() {
+        use crate::policy::{Call, Outcome, Scope};
+        struct Live;
+        impl crate::policy::Revocation for Live {
+            fn allows(&self, _: crate::policy::Effects) -> bool {
+                true
+            }
+        }
+        let (mut s, _, _file) = crate::cmd::select::point_fixture().unwrap();
+        s.run("layer.template", &json!({"template":"points","name":"Survey"})).unwrap();
+        let id = s.active_layer.unwrap();
+        s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+        let call = Call::command("edit.addFeature", json!({"layer":"Survey","geometry":{"type":"Point","coordinates":[10.025,45.995]}}));
+        let scope = Scope::assistant(276102, Arc::new(Live));
+        let Outcome::NeedsApproval(pending) = s.review(&scope, &call) else { panic!("surface pixels need file approval") };
+        let read = s
+            .start_scoped_archive_read(scope, &call, Some(pending.allow()))
+            .unwrap()
+            .run(&crate::analysis::control::Control::new())
+            .unwrap();
+        super::super::reads::read_land(&mut s, read).unwrap();
+        let l = s.map().layer(id).unwrap();
+        assert_eq!(l.dataset.value(0, l.dataset.field_index("z").unwrap()).as_f64(), Some(10602.));
+    }
+
+    #[test]
+    fn surface_landing_refuses_a_missing_prepared_answer() {
+        let (mut s, _, _file) = crate::cmd::select::point_fixture().unwrap();
+        s.run("layer.template", &json!({"template":"points"})).unwrap();
+        let id = s.active_layer.unwrap();
+        s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+        let mut read = super::super::reads::read_ahead(&mut s, "edit.addPoint", &json!({"x":10.025,"y":45.995}))
+            .unwrap()
+            .run(&crate::analysis::control::Control::new())
+            .unwrap();
+        read.ready = None;
+        assert!(super::super::reads::read_land(&mut s, read).unwrap_err().contains("prepared surface heights"));
+        assert!(s.map().layer(id).unwrap().dataset.features.is_empty());
+    }
+
+    #[test]
+    fn surface_scripts_read_original_pixels_headless_and_report_held_overviews_in_the_app() {
+        for ui in [false, true] {
+            let (mut s, _, _file) = crate::cmd::select::point_fixture().unwrap();
+            s.run("layer.template", &json!({"template":"points","name":"Survey"})).unwrap();
+            let id = s.active_layer.unwrap();
+            let name = s.project.name.clone();
+            let script = format!(
+                "project.rename {}\nedit.elevation {}\nedit.addPoint {}\nedit.addFeature {}",
+                json!({"name":"changed"}),
+                json!({"mode":"surface","surface":"image"}),
+                json!({"layer":id,"x":10.025,"y":45.995}),
+                json!({"layer":id,"geometry":{"type":"Point","coordinates":[10.015,45.995]}})
+            );
+            s.statistics_need_read_ahead(ui);
+            let mark = s.notice_mark();
+            s.run("script.run", &json!({"script":script})).unwrap();
+            let l = s.map().layer(id).unwrap();
+            let z = l.dataset.field_index("z").unwrap();
+            assert_eq!(
+                (l.dataset.value(0, z).as_f64(), l.dataset.value(1, z).as_f64()),
+                if ui { (None, Some(7.)) } else { (Some(10602.), Some(10601.)) }
+            );
+            let notices: Vec<_> =
+                s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)).collect();
+            assert_eq!(notices.len(), if ui { 2 } else { 0 });
+            assert!(notices.iter().all(|n| n.text.contains("image") && n.text.contains("1 added")));
+            s.run("edit.undo", &json!({})).unwrap();
+            assert!(s.map().layer(id).unwrap().dataset.features.is_empty());
+            assert_eq!(s.project.name, name);
+        }
+    }
+
+    #[test]
+    fn surface_anonymous_sources_do_not_use_session_logins() {
+        for (layer_anonymous, raster_anonymous) in [(true, false), (false, true), (false, false)] {
+            let (mut s, id, _file) = crate::cmd::select::point_fixture().unwrap();
+            let l = s.map_mut().layer_mut(id).unwrap();
+            l.anonymous = layer_anonymous;
+            let r = l.raster.as_mut().unwrap();
+            r.anonymous = raster_anonymous;
+            r.path = Some("https://example.test/scene.tif".into());
+            s.run("layer.template", &json!({"template":"points"})).unwrap();
+            s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+            let plan = prospective(&s, "edit.addPoint", &json!({"x":10.025,"y":45.995})).unwrap();
+            let request = crate::render::rustgis_tiles::s3::prepare(&plan.path).unwrap();
+            assert_eq!(request.anonymous, layer_anonymous || raster_anonymous);
+            assert!(!request.signed && request.headers.is_empty());
+            assert_eq!(request.url, "https://example.test/scene.tif");
+        }
+    }
+
+    #[test]
+    fn surface_read_follows_layer_ids_through_renames_and_rejects_changed_settings() {
+        for changed in [false, true] {
+            let (mut s, raster, _file) = crate::cmd::select::point_fixture().unwrap();
+            s.run("layer.template", &json!({"template":"points","name":"Survey"})).unwrap();
+            let target = s.active_layer.unwrap();
+            s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+            let params = json!({"layer":"Survey","geometry":{"type":"Point","coordinates":[10.025,45.995]}});
+            let read = super::super::reads::read_ahead(&mut s, "edit.addFeature", &params)
+                .unwrap()
+                .run(&crate::analysis::control::Control::new())
+                .unwrap();
+            s.run("layer.rename", &json!({"layer":target,"name":"Renamed survey"})).unwrap();
+            s.run("layer.rename", &json!({"layer":raster,"name":"Renamed DEM"})).unwrap();
+            s.run("layer.template", &json!({"template":"points","name":"Survey"})).unwrap();
+            if changed {
+                s.run("edit.elevation", &json!({"mode":"constant","z":4.})).unwrap();
+            }
+            let result = super::super::reads::read_land(&mut s, read);
+            if changed {
+                assert!(result.unwrap_err().contains("changed"));
+                assert!(s.map().layer(target).unwrap().dataset.features.is_empty());
+            } else {
+                result.unwrap();
+                let l = s.map().layer(target).unwrap();
+                assert_eq!(l.dataset.value(0, l.dataset.field_index("z").unwrap()).as_f64(), Some(10602.));
+            }
+            assert!(s.map().layer_by_name("Survey").unwrap().dataset.features.is_empty());
+        }
+    }
+
+    #[test]
+    fn surface_coordinate_fallback_and_height_are_one_undo_step() {
+        let (mut s, _, _file) = crate::cmd::select::point_fixture().unwrap();
+        s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+        let params = json!({"x":10.025,"y":45.995});
+        let read = super::super::reads::read_ahead(&mut s, "edit.addPoint", &params)
+            .unwrap()
+            .run(&crate::analysis::control::Control::new())
+            .unwrap();
+        s.run("layer.template", &json!({"template":"points","name":"Other"})).unwrap();
+        let other = s.active_layer.unwrap();
+        let added = super::super::reads::read_land(&mut s, read).unwrap();
+        let id = added["layer"].as_u64().unwrap() as u32;
+        assert_ne!(id, other, "the pending fallback must not take a newly selected layer");
+        assert!(s.map().layer(other).unwrap().dataset.features.is_empty());
+        let l = s.map().layer(id).unwrap();
+        assert_eq!(l.dataset.value(0, l.dataset.field_index("z").unwrap()).as_f64(), Some(10602.));
+        s.run("edit.undo", &json!({})).unwrap();
+        assert!(s.map().layer(id).is_none());
+        s.run("edit.redo", &json!({})).unwrap();
+        let l = s.map().layer(id).unwrap();
+        assert_eq!(l.dataset.value(0, l.dataset.field_index("z").unwrap()).as_f64(), Some(10602.));
+    }
+
+    #[test]
+    fn surface_callback_yields_between_cached_points_and_cancels_before_an_edit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        enum Event {
+            Turn(crate::cooperative::Resume),
+            Done(Box<Result<Prepared, String>>),
+        }
+        let (mut s, _, _file) = crate::cmd::select::point_fixture().unwrap();
+        s.run("layer.template", &json!({"template":"points"})).unwrap();
+        let id = s.active_layer.unwrap();
+        s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+        let crs = s.map().layer(id).unwrap().dataset.coord_crs();
+        let points = vec![Some(Coord::new(10.025, 45.995)); 3];
+        plan(&s, Some(id), crs, points.clone()).unwrap().read().unwrap();
+        for paste in [false, true] {
+            let count = if paste { 600 } else { 3 };
+            let mut copied = rustgis_data::Dataset::new("copied", GeometryType::Point, Vec::new());
+            for _ in 0..count {
+                copied.push(Some(rustgis_data::Geometry::Point(Coord::new(10.025, 45.995))), Vec::new());
+            }
+            s.clipboard = Some(super::super::clipboard::Clipboard { data: copied });
+            for cancel in [false, true] {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let put = tx.clone();
+                let _scheduler = crate::cooperative::scoped(move |turn| put.send(Event::Turn(turn)).unwrap());
+                let live = Arc::new(AtomicBool::new(true));
+                let held = live.clone();
+                cache::with_still(Arc::new(move || held.load(Ordering::SeqCst)), || {
+                    let read = if paste {
+                        prospective(&s, "edit.paste", &json!({"layer":id})).unwrap()
+                    } else {
+                        plan(&s, Some(id), crs, points.clone()).unwrap()
+                    };
+                    read.read_async(Box::new(move |answer| tx.send(Event::Done(Box::new(answer))).unwrap()));
+                });
+                if cancel {
+                    live.store(false, Ordering::SeqCst);
+                }
+                let mut turns = 0;
+                let answer = loop {
+                    // test-wait: a callback or scheduled host turn signals progress; the deadline catches a lost completion.
+                    match rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap() {
+                        Event::Turn(turn) => {
+                            turns += 1;
+                            turn(Ok(()));
+                        }
+                        Event::Done(answer) => break *answer,
+                    }
+                };
+                if cancel {
+                    assert!(answer.err().unwrap().contains("cancelled"));
+                    assert!(turns <= 1);
+                } else {
+                    assert_eq!(answer.unwrap().samples.values, vec![Some(10602.); count]);
+                    if paste {
+                        assert!(turns > count + 1, "paste planning must yield before its point reads");
+                    } else {
+                        assert_eq!(turns, 4, "even cached points must yield before each point and before completion");
+                    }
+                }
+                assert!(s.map().layer(id).unwrap().dataset.features.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn surface_creation_reads_full_resolution_even_where_overview_is_no_data() {
+        for command in ["edit.addFeature", "edit.addPoint", "edit.paste", "edit.traverse", "edit.addBox", "edit.addCircle"] {
+            let (mut s, _, _file) = crate::cmd::select::point_fixture().unwrap();
+            let template = match command {
+                "edit.traverse" => "lines",
+                "edit.addBox" | "edit.addCircle" => "polygons",
+                _ => "points",
+            };
+            s.run("layer.template", &json!({"template":template,"name":"Survey"})).unwrap();
+            let id = s.active_layer.unwrap();
+            s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+            for (x, expected) in [(10.025, Some(10602.)), (10.005, None)] {
+                let merc = rustgis_geom::lonlat_to_merc(Coord::new(x, 45.995));
+                let p = match command {
+                    "edit.traverse" => json!({"layer":id,"start":[x,45.995],"legs":[{"distance":1.,"bearing":90.}]}),
+                    "edit.addBox" => json!({"layer":id,"box":{"center":[merc.x,-merc.y],"width":1.,"height":1.,"angle":0.}}),
+                    "edit.addCircle" => json!({"layer":id,"circle":{"center":[merc.x,-merc.y],"radius":1.}}),
+                    "edit.addPoint" => json!({"layer":id,"x":x,"y":45.995}),
+                    "edit.paste" => {
+                        json!({"layer":id,"text":json!({"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[x,45.995]},"properties":{}}]}).to_string()})
+                    }
+                    _ => json!({"layer":id,"geometry":{"type":"Point","coordinates":[x,45.995]}}),
+                };
+                let mark = s.notice_mark();
+                let before = s.map().layer(id).unwrap().dataset.features.len();
+                s.run(command, &p).unwrap();
+                let l = s.map().layer(id).unwrap();
+                let field = l.dataset.field_index("z").unwrap();
+                assert_eq!(l.dataset.value(before, field).as_f64(), expected, "{command}: {x}");
+                let notices = s.notices_since(mark);
+                assert!(!notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)));
+                if expected.is_none() {
+                    let missing =
+                        notices.iter().find(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalculationResult)).unwrap();
+                    assert!(missing.text.contains("image") && missing.text.contains("1 added"), "{}", missing.text);
+                }
+                assert_eq!(
+                    notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalculationResult)).count(),
+                    usize::from(expected.is_none())
+                );
+                s.run("edit.undo", &json!({})).unwrap();
+                assert_eq!(s.map().layer(id).unwrap().dataset.features.len(), before);
+                s.run("edit.redo", &json!({})).unwrap();
+                assert_eq!(s.map().layer(id).unwrap().dataset.value(before, field).as_f64(), expected);
+            }
+        }
+    }
+}

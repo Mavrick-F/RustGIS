@@ -3,7 +3,6 @@
 //! Copied features are held by the session (with their schema) and also returned as GeoJSON, which
 //! the app puts on the system clipboard; paste takes either.
 
-use rustgis_data::raster::Crs;
 use rustgis_data::{Dataset, Feature, FieldType, GeometryType, Value as Attr};
 use serde_json::{Value, json};
 
@@ -12,7 +11,7 @@ use super::{need_layer, need_selection, ps};
 use crate::{CmdResult, CommandSpec as C, Session};
 
 /// Largest GeoJSON text accepted by paste (64 MiB).
-const MAX_TEXT: usize = 64 << 20;
+pub(super) const MAX_TEXT: usize = 64 << 20;
 
 /// Features on the clipboard, with the schema of the layer they came from.
 #[derive(Clone, Debug)]
@@ -34,6 +33,7 @@ pub fn commands() -> Vec<C> {
             .key("Mod+X")
             .when(super::design::need_editable_selection),
         C::new("edit.paste", "Paste", "Edit › Clipboard", paste)
+            .inputs(super::design::new_feature_inputs)
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .key("Mod+V")
@@ -141,10 +141,10 @@ fn coerce(v: &Attr, ty: FieldType) -> (Attr, Cut) {
     }
 }
 
-fn paste(s: &mut Session, p: &Value) -> CmdResult {
+fn held_source(s: &Session, p: &Value) -> Result<(u32, Dataset, rustgis_data::loss::Notes, usize), String> {
     let (mut src, said) = clip(s, p)?;
     let id = s.layer_id(p)?;
-    let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+    let l = s.map().layer(id).ok_or("no such layer")?;
     if l.is_raster() {
         return Err("features can't be pasted into a raster layer".into());
     }
@@ -156,23 +156,16 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     // hold is left out, counted and said, rather than the paste refused.
     let (from, own) = (src.coord_crs(), l.dataset.coord_crs());
     // Into Web Mercator by way of longitude/latitude, where the latitudes it can't hold are found.
-    let steps = if from == own {
-        vec![]
-    } else if own == Crs::WebMercator && from != Crs::LonLat {
-        vec![from.to(Crs::LonLat)?, Crs::LonLat.to(own)?]
-    } else {
-        vec![from.to(own)?]
-    };
+    let steps = super::clipboard_source::operations(from, own)?;
     let mut placed = Vec::with_capacity(src.features.len());
     if !steps.is_empty() {
-        let none = rustgis_data::HeldPlaces::default();
         for r in 0..src.features.len() {
             let fits = src.features.row(r).and_then(|x| x.geometry()).is_some_and(|g| want == GeometryType::None || g.kind() == want);
             let Some(Some(g)) = fits.then(|| src.features.set_geometry(r, None)).flatten() else {
                 placed.push(true);
                 continue;
             };
-            match steps.iter().try_fold(g, |g, to| Dataset::edit_from_lonlat_by(to, g, &none)) {
+            match super::clipboard_source::place(g, &steps) {
                 Ok(g) => {
                     src.features.set_geometry(r, Some(g));
                     placed.push(true);
@@ -189,6 +182,27 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
             return Err(format!("Paste: the copied feature(s) have a place that layer {} ({}) can't hold", l.name, own.label()));
         }
     }
+    Ok((id, src, said, unplaced))
+}
+
+fn paste(s: &mut Session, p: &Value) -> CmdResult {
+    let (id, pasted, prepared, points) = match super::surface::prepared_paste(s, p)? {
+        Some((id, pasted, samples)) => (id, pasted, Some(samples), Vec::new()),
+        None if super::surface::reads_in_place(s, "edit.paste", p) && super::surface::can_read_inline(s) => {
+            let (id, seed) = super::clipboard_source::Seed::capture(s, p)?;
+            let (pasted, points) = seed.read()?;
+            (id, pasted, None, points)
+        }
+        None => {
+            let (id, src, said, unplaced) = held_source(s, p)?;
+            let want = s.map().layer(id).ok_or("no layer")?.geometry_type();
+            (id, super::clipboard_source::Pasted { src, said, unplaced, want }, None, Vec::new())
+        }
+    };
+    let super::clipboard_source::Pasted { src, said, unplaced, .. } = pasted;
+    let l = s.map().layer(id).ok_or("no such layer")?;
+    let want = l.geometry_type();
+    let own = l.dataset.coord_crs();
     // Ids for every feature the layer takes (one of another shape is left out below), above every id
     // it has or keeps new rows above, refused before anything changes when they would run past the
     // largest id.
@@ -206,6 +220,11 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
             want.label()
         ));
     }
+    let samples = match prepared {
+        Some(samples) => Some(samples),
+        None => super::surface::sample(s, id, points)?,
+    };
+    let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     // Pasted graphics (rows whose `kind` is a graphic's) keep their style in a graphics layer made
     // before a style field (#583): it gains each field one of them gives a value, as
     // `graphics.add` and `graphics.edit` add one when it is first set. Other features pasted with
@@ -272,7 +291,12 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
             ));
         }
     }
-    super::design::apply(s, id, (first..first + n).map(|r| super::design::Change { before: None, row: Some(r) }).collect())?;
+    super::design::apply_sampled(
+        s,
+        id,
+        (first..first + n).map(|r| super::design::Change { before: None, row: Some(r) }).collect(),
+        samples,
+    )?;
     s.map_mut().layers.iter_mut().filter(|o| o.id != id).for_each(|o| o.selection.clear());
     s.notify(format!("Pasted {n} features into {name}"), false);
     for notice in said.into_iter().chain(notices) {

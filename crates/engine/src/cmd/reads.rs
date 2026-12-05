@@ -356,6 +356,12 @@ pub fn read_ahead_scanned(s: &mut Session, p: &Value, scan: super::qgis::ImportS
 pub(crate) const IN_BACKGROUND: &[(&str, &str)] = &[
     ("identify", "Read Full-resolution Pixels"),
     ("raster.spectral", "Read Spectral Points"),
+    ("edit.addFeature", "Read Surface Elevation"),
+    ("edit.addPoint", "Read Surface Elevation"),
+    ("edit.traverse", "Read Surface Elevation"),
+    ("edit.paste", "Read Surface Elevation"),
+    ("edit.addBox", "Read Surface Elevation"),
+    ("edit.addCircle", "Read Surface Elevation"),
     ("service.layers", "List Service Layers"),
     ("service.add", "Add Service Layer"),
     ("layer.addData", "Add Data"),
@@ -410,6 +416,7 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
             (plan.work, None)
         }
         "raster.spectral" => (super::imagery::spectral_ahead(s, params)?, None),
+        command if super::surface::reads_in_place(s, command, params) => (super::surface::ahead(s, command, params)?, None),
         "service.layers" => {
             #[cfg(not(target_arch = "wasm32"))]
             let work = super::service::listing_ahead(s, params)?;
@@ -490,6 +497,7 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
             let work = None;
             (work, None)
         }
+        command if super::surface::COMMANDS.contains(&command) => (None, None),
         // Listed in IN_BACKGROUND without a read here.
         id => return Err(not_in_background(id)),
     };
@@ -501,7 +509,7 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
     // starts, so the memory checked then is what it copies (#2431).
     let rows = match table {
         Some((_, id, _)) if spec.id == "edit.delete" => s.project.table(id).map(|t| t.dataset.features.allocation_key()),
-        None if work.is_some() && spec.mutates && crate::edits_features(spec.id) => {
+        None if work.is_some() && spec.mutates && crate::edits_features(spec.id) && !super::surface::reads_in_place(s, spec.id, params) => {
             s.layer_id(params).ok().and_then(|id| s.map().layer(id)).map(|l| l.dataset.features.allocation_key())
         }
         _ => None,

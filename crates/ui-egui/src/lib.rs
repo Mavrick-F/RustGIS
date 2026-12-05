@@ -99,6 +99,8 @@ mod problemreport;
 mod publicationwizard;
 #[cfg(not(target_arch = "wasm32"))]
 mod readjob;
+#[cfg(target_arch = "wasm32")]
+mod surfaceui;
 #[cfg(not(target_arch = "wasm32"))]
 mod syncmark;
 
@@ -1712,6 +1714,8 @@ pub struct RustGisApp {
     /// Add Data's and Load All's reads on their own thread, and those waiting (see [`readjob`]).
     #[cfg(not(target_arch = "wasm32"))]
     reads: readjob::Reads,
+    #[cfg(target_arch = "wasm32")]
+    surface_reads: surfaceui::State,
     /// Add Data and Load All Features read on a thread of their own (the desktop app; see
     /// [`readjob`]). Off, as for tests and the examples, they read as the command runs.
     pub reads_off_frame: bool,
@@ -2113,6 +2117,8 @@ impl RustGisApp {
             export_job: None,
             #[cfg(not(target_arch = "wasm32"))]
             reads: readjob::Reads::default(),
+            #[cfg(target_arch = "wasm32")]
+            surface_reads: surfaceui::State::default(),
             reads_off_frame: false,
             chrome: None,
             touch: None,
@@ -3925,6 +3931,18 @@ impl RustGisApp {
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         // Names and values made from interface text are data from here on.
         i18n::unmark_params(&mut params);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.session.statistics_need_read_ahead(self.reads_off_frame);
+        if rustgis_engine::cmd::surface::reads_in_place(&self.session, id, &params)
+            && (cfg!(target_arch = "wasm32") || self.reads_off_frame)
+        {
+            if let Some(command) = rustgis_engine::cmd::surface::COMMANDS.iter().find(|c| **c == id) {
+                #[cfg(not(target_arch = "wasm32"))]
+                return readjob::run(self, command, params);
+                #[cfg(target_arch = "wasm32")]
+                return surfaceui::start(self, command, params);
+            }
+        }
         #[cfg(target_arch = "wasm32")]
         if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_reads_in_place(&self.session, &params) {
             return spectralui::start(self, params, None);
@@ -3933,8 +3951,7 @@ impl RustGisApp {
         if let Some(answer) = self.browser_identify(id, &params) {
             return answer;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        self.session.statistics_need_read_ahead(self.reads_off_frame);
+
         #[cfg(not(target_arch = "wasm32"))]
         if id == "identify" && self.reads_off_frame && params.get("defer").and_then(rustgis_engine::cmd::bool_value) != Some(true) {
             return self.identify_in_popup(&params);
@@ -8410,6 +8427,10 @@ impl RustGisApp {
             | publicationwizard::land_left(self)
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if surfaceui::follow(self) {
+            ctx.request_repaint();
         }
         if self.ui.backstage {
             backstage::show(self, ui);

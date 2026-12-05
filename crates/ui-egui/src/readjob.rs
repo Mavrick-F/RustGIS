@@ -236,21 +236,25 @@ fn run_presented(
             params.insert("layer".into(), json!(id));
         }
     }
-    let layer = (matches!(
-        command,
-        "layer.loadAll"
-            | "layer.reloadData"
-            | "layer.repairSource"
-            | "labels.convert"
-            | "source.syncState"
-            | "table.statistics"
-            | "data.similar"
-            | "raster.imageGrid"
-            | "raster.spectral"
-            | "edit.previewShapeConversion"
-            | "layer.sizeBy"
-            | "style.importQgis"
-    ) || (matches!(command, "edit.convertField" | "edit.addField") && p.get("table").is_none_or(Value::is_null)))
+    let surface_target = rustgis_engine::cmd::surface::COMMANDS.contains(&command)
+        && rustgis_engine::cmd::surface::target_id(&app.session, command, &p)?.is_some();
+    let layer = (surface_target
+        || matches!(
+            command,
+            "layer.loadAll"
+                | "layer.reloadData"
+                | "layer.repairSource"
+                | "labels.convert"
+                | "source.syncState"
+                | "table.statistics"
+                | "data.similar"
+                | "raster.imageGrid"
+                | "raster.spectral"
+                | "edit.previewShapeConversion"
+                | "layer.sizeBy"
+                | "style.importQgis"
+        )
+        || (matches!(command, "edit.convertField" | "edit.addField") && p.get("table").is_none_or(Value::is_null)))
     .then(|| app.session.layer_id(&p).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
     .flatten();
     let notice_mark = app.session.notice_mark();
@@ -602,7 +606,8 @@ fn start(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, Stri
                 | "data.similar"
                 | "topology.validate"
                 | "layer.addDataBytes"
-        ) || rustgis_engine::cmd::edit::table_edit_in_background(asked.command).is_some()
+        ) || rustgis_engine::cmd::surface::COMMANDS.contains(&asked.command)
+            || rustgis_engine::cmd::edit::table_edit_in_background(asked.command).is_some()
         {
             let why = crate::i18n::fmt("The background worker could not start ({error}). Retry the command.", &[("error", &e.to_string())]);
             app.session.notify(why.clone(), true);
@@ -934,6 +939,12 @@ pub fn status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     let cancellable = !job.control.is_cancelled();
     ui.spinner();
     let mut cancel = size.cancel_first(ui, cancellable);
+    // The surface read's Cancel stays in view even when its progress would overflow the strip.
+    let surface = rustgis_engine::cmd::surface::COMMANDS.contains(&job.asked.command);
+    if surface && app.chrome.is_none() {
+        cancel |= ui.add_enabled(cancellable, egui::Button::new(tl!("Cancel")).small()).clicked();
+    }
+
     // Two labels, not one sentence put together from translated pieces.
     ui.label(egui::RichText::new(tl!("Running…")).size(size.text).color(t.text_dim));
     ui.label(egui::RichText::new(tl!(job.name)).size(size.text).strong());
@@ -945,7 +956,9 @@ pub fn status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     if n > 0 {
         ui.label(egui::RichText::new(crate::i18n::fmt("{n} waiting", &[("n", &n.to_string())])).size(size.text).color(t.text_dim));
     }
-    cancel |= size.cancel_last(ui, cancellable);
+    if !surface {
+        cancel |= size.cancel_last(ui, cancellable);
+    }
     if cancel {
         job.control.cancel();
     }
@@ -955,6 +968,85 @@ pub fn status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn surface_edits_land_through_app_frames_and_status_cancel_keeps_nothing() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, cogwrite};
+        for cancel in [false, true] {
+            let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
+            let full = Raster::new(
+                "DEM",
+                2,
+                1,
+                vec![vec![7144.75, -9999.]],
+                GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 0.01, pixel_height: -0.01 },
+                Crs::LonLat,
+                Some(-9999.),
+                ColorHint::Gray,
+                "Float32",
+            )
+            .unwrap();
+            std::fs::write(file.path(), cogwrite::write(&full, 0).unwrap()).unwrap();
+            let mut held = full.clone();
+            held.bands[0].data.fill(-9999.);
+            held.overview = Some((2, 1));
+            let mut s = rustgis_engine::Session::new(rustgis_engine::Project::default());
+            let mut raster = rustgis_engine::map::raster::RasterLayer::from_path(held, file.path().display().to_string());
+            raster.in_place = true;
+            let dem = s.map_mut().add_raster("DEM", raster);
+            s.run("layer.template", &json!({"template":"points","name":"Survey"})).unwrap();
+            let target = s.active_layer.unwrap();
+            s.run("edit.elevation", &json!({"mode":"surface","surface":"DEM"})).unwrap();
+            let mut app = RustGisApp::new(s);
+            app.reads_off_frame = true;
+            app.chrome = Some(|app, ui| status(app, ui, &Tokens::get(ui.ctx())));
+            app.run("edit.addPoint", json!({"layer":"Survey","x":10.005,"y":45.995})).unwrap();
+            assert!(app.session.map().layer(target).unwrap().dataset.features.is_empty());
+            assert!(app.reads.job.is_some());
+            if !cancel {
+                app.run("edit.addPoint", json!({"layer":"Survey","x":10.015,"y":45.995})).unwrap();
+                app.run("layer.rename", json!({"layer":target,"name":"Renamed survey"})).unwrap();
+                app.run("layer.rename", json!({"layer":dem,"name":"Renamed DEM"})).unwrap();
+            }
+            let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_size(egui::vec2(800., 100.)).build_ui_state(
+                |ui, (app, land): &mut (RustGisApp, bool)| {
+                    if *land {
+                        app.logic(ui.ctx());
+                        app.ui(ui);
+                    } else {
+                        status(app, ui, &Tokens::get(ui.ctx()));
+                    }
+                },
+                (app, false),
+            );
+            if cancel {
+                h.get_by_label("Cancel").click();
+                h.run_steps(1);
+            }
+            h.state_mut().1 = true;
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while busy(&h.state().0) {
+                assert!(std::time::Instant::now() < deadline, "surface edit never landed");
+                h.run_steps(1);
+                std::thread::yield_now();
+            }
+            let app = &h.state().0;
+            let l = app.session.map().layer(target).unwrap();
+            if cancel {
+                assert!(l.dataset.features.is_empty());
+                assert!(l.dataset.field_index("z").is_none());
+            } else {
+                assert_eq!(l.dataset.features.len(), 2, "{:?}", app.session.notices);
+                let z = l.dataset.field_index("z").unwrap();
+                assert_eq!(l.dataset.value(0, z).as_f64(), Some(7144.75));
+                assert!(l.dataset.value(1, z).is_null());
+                assert!(
+                    app.session.notices.iter().any(|n| n.loss() == Some(rustgis_engine::data::loss::LossCode::DroppedCalculationResult))
+                );
+            }
+        }
+    }
 
     /// Lands every read under way and waiting, failing past `secs`.
     fn landed(app: &mut RustGisApp, secs: u64) {

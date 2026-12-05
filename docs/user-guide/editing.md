@@ -203,7 +203,17 @@ you edit the value or choose units; click **Apply elevation** to apply the new i
 - **Elevation**: new features get a `z` attribute, constant or sampled from a raster surface at
   the feature's label point, as the layer holds it, placed on the surface by the transformation
   between the two systems; this is not a change to its geometry's coordinates. An edit whose
-  label point the surface's system can't give is refused.
+  label point the surface's system can't give is refused. For an in-place raster, new features,
+  coordinate points, traverses and pasted features read band 1 of the original file at full
+  resolution. The app reads in the background with Cancel; it adds the features and their heights
+  together as one Undo step, and cancelling leaves neither behind. No-data or an off-grid label
+  point leaves `z` null with a `dropped.calculation-result` notice. A reduced raster that is not
+  read in place still uses its held cells and reports `approximated.overview`.
+  Large pastes are limited to the height batch that fits the memory budget; paste fewer features
+  at a time if refused. CLI and Python scripts read full-resolution heights. A surface-height line inside
+  a desktop or browser script uses held cells when it cannot prepare a source read, reporting
+  `approximated.overview` with a count when those cells are coarser. Run the creation command
+  separately in the app for full-resolution values.
 - **Ground to grid**: a scale factor and rotation applied to entered distances and directions
   (Move, and `edit.traverse`, which draws a line or polygon from distances and bearings). Into a
   layer held in a projected system, a traverse starts at the given longitude/latitude converted

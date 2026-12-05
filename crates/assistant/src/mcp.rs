@@ -170,6 +170,12 @@ impl ArchiveBatch {
                         Some(
                             "identify"
                                 | "raster.spectral"
+                                | "edit.addFeature"
+                                | "edit.addPoint"
+                                | "edit.traverse"
+                                | "edit.paste"
+                                | "edit.addBox"
+                                | "edit.addCircle"
                                 | "map.reloadTiles"
                                 | "map.repairTiles"
                                 | "table.statistics"
@@ -186,6 +192,12 @@ impl ArchiveBatch {
                 if args.get("command").and_then(Value::as_str).map(str::trim) == Some("raster.spectral")
                     && !rustgis_engine::cmd::imagery::spectral_reads_in_place(s, args.get("params").unwrap_or(&Value::Null))
                 {
+                    return None;
+                }
+                if args.get("command").and_then(Value::as_str).is_some_and(|c| {
+                    rustgis_engine::cmd::surface::COMMANDS.contains(&c)
+                        && !rustgis_engine::cmd::surface::reads_in_place(s, c, args.get("params").unwrap_or(&Value::Null))
+                }) {
                     return None;
                 }
                 Some((id.clone(), ToolCall { id: request.clone(), name: name.into(), args }))

@@ -1258,7 +1258,7 @@ impl Agent {
         let spectral = command == Some("raster.spectral") && rustgis_engine::cmd::imagery::spectral_reads_in_place(s, params);
         if allow
             && call.name == "run_command"
-            && (identify || spectral)
+            && (identify || spectral || command.is_some_and(|c| rustgis_engine::cmd::surface::reads_in_place(s, c, params)))
             && s.map().layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place()))
         {
             let mut completion = tools::CommandCompletion::capture(s);
