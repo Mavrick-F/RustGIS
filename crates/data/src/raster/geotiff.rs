@@ -4799,11 +4799,13 @@ mod tests {
                     let Parse::Done(layout) = cog::layout(&whole).unwrap() else { panic!("not a COG") };
                     assert_eq!(layout.levels.len(), 2);
                     assert_eq!(layout.bands, usize::from(full));
+                    assert!(!layout.discarded_overviews);
                     assert!(layout.lost.iter().all(|n| !n.contains("overview(s)")), "{:?}", layout.lost);
                 } else {
                     // The overview is left out, and said; the full image is still read.
                     let Parse::Done(layout) = cog::layout(&whole).unwrap() else { panic!("not a COG") };
                     assert_eq!((layout.levels.len(), layout.bands), (1, usize::from(full)));
+                    assert!(layout.discarded_overviews);
                     assert!(
                         layout.lost.iter().any(|n| n.contains(&format!(
                             "1 overview(s) with samples per pixel or an alpha sample other than the full image's ({full})"

@@ -434,17 +434,12 @@ pub(super) fn read_notices(s: &mut Session, name: &str, layer: &mut RasterLayer,
                 ("full_height", fh.to_string().into()),
             ],
         );
-        if let Some(reason) = reason {
-            s.notify_loss(
-                rustgis_data::loss::LossCode::ApproximatedOverview,
-                NoticeText::format(
-                    "{overview}. Cannot read in place because {reason}",
-                    [("overview", overview), ("reason", reason.clone())],
-                ),
-            );
+        let overview = if let Some(reason) = reason {
+            NoticeText::format("{overview}. Cannot read in place because {reason}", [("overview", overview), ("reason", reason.clone())])
         } else {
-            s.notify_text(overview, false);
-        }
+            overview
+        };
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedOverview, overview);
     }
     for loss in lost {
         s.say(loss.prefixed(name));
@@ -2368,7 +2363,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_held_geotiff_explains_its_overview_with_one_coded_notice() {
+    fn a_held_overview_has_one_coded_notice_with_or_without_an_admission_reason() {
         use rustgis_data::loss::LossCode;
         let mut raster = Raster::new(
             "height",
@@ -2383,17 +2378,23 @@ mod tests {
         )
         .unwrap();
         raster.overview = Some((8, 8));
-        let mut session = Session::new(crate::Project::default());
-        let mark = session.notice_mark();
-        let read = ReadRaster { raster, tiled: false, reason: Some(AdmissionRefusal::Pam.message()) };
-        let result = add_path_read(&mut session, "height.tif", None, None, false, None, Ok(read)).unwrap();
-        let notices = session.notices_since(mark);
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        let notice = &notices[0];
-        assert_eq!(notice.loss(), Some(LossCode::ApproximatedOverview));
-        assert!(notice.text.contains("2 × 2 overview of the 8 × 8 raster"), "{}", notice.text);
-        let reason = result["inPlaceReason"].as_str().unwrap();
-        assert!(reason.contains(".aux.xml") && notice.text.contains(reason));
+        for reason in [None, Some(AdmissionRefusal::Pam.message())] {
+            let mut session = Session::new(crate::Project::default());
+            let mark = session.notice_mark();
+            let has_reason = reason.is_some();
+            let read = ReadRaster { raster: raster.clone(), tiled: false, reason };
+            let result = add_path_read(&mut session, "height.tif", None, None, false, None, Ok(read)).unwrap();
+            let notices = session.notices_since(mark);
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            let notice = &notices[0];
+            assert_eq!(notice.loss(), Some(LossCode::ApproximatedOverview));
+            assert!(notice.text.contains("2 × 2 overview of the 8 × 8 raster"), "{}", notice.text);
+            assert_eq!(result.get("inPlaceReason").is_some(), has_reason);
+            if has_reason {
+                let reason = result["inPlaceReason"].as_str().unwrap();
+                assert!(reason.contains(".aux.xml") && notice.text.contains(reason));
+            }
+        }
     }
 
     /// Identify gives each band's value in full, whatever its size (#2761).

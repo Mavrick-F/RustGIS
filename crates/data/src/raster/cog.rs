@@ -228,6 +228,9 @@ pub struct Layout {
     /// The scan reached the end of the IFD chain. The retained levels alone cannot show this:
     /// a scan cut short can leave later images or transparency masks unseen.
     pub scan_complete: bool,
+    /// The scan saw overview candidates it could not keep, with incompatible samples or a
+    /// duplicate size. Unrelated metadata notices do not say whether any overviews exist.
+    pub discarded_overviews: bool,
     pub crs: Crs,
     /// The full image's georeferencing.
     pub transform: GeoTransform,
@@ -503,8 +506,20 @@ fn read_layout(r: Sparse) -> Result<Parse> {
     let mut masks = 0usize;
     // The full image is in strips: so are the levels read after it.
     let mut strips = false;
+    // A malformed optional tag can still leave a usable grid. Ask for missing
+    // bytes before treating an unreadable tag as absent.
+    let scan_tag = |read: tiff::TiffResult<Option<u32>>, unread: &mut usize| match read {
+        Ok(value) => Ok(value),
+        Err(e) if seen.missing().is_some() => Err(err(e)),
+        Err(_) => {
+            *unread += 1;
+            Ok(None)
+        }
+    };
+    let mut unread_subfile = 0;
+    let mut unread_width = 0;
     let scan_complete = loop {
-        let subfile = dec.find_tag_unsigned::<u32>(Tag::NewSubfileType).map_err(err)?.unwrap_or(0);
+        let subfile = scan_tag(dec.find_tag_unsigned(Tag::NewSubfileType), &mut unread_subfile)?.unwrap_or(0);
         // Transparency masks are skipped (a tile is read without its mask's), said, and count
         // toward the scan's bound.
         if subfile & 4 != 0 {
@@ -519,7 +534,7 @@ fn read_layout(r: Sparse) -> Result<Parse> {
             }
         } else {
             let (w, h) = dec.dimensions().map_err(err)?;
-            let tiled = dec.find_tag_unsigned::<u32>(Tag::TileWidth).map_err(err)?;
+            let tiled = scan_tag(dec.find_tag_unsigned(Tag::TileWidth), &mut unread_width)?;
             // A strip is a tile as wide as the image and `RowsPerStrip` rows tall (the whole image
             // without the tag). A file in strips has its overviews in strips; a tiled file's image in
             // strips ends the scan, as before.
@@ -679,12 +694,21 @@ fn read_layout(r: Sparse) -> Result<Parse> {
     if masks > 0 {
         lost.push(format!("{masks} transparency mask(s) aren't applied when tiles are read in place: masked pixels draw as stored"));
     }
+    for (tag, count) in [("NewSubfileType", unread_subfile), ("TileWidth", unread_width)] {
+        if count != 0 {
+            lost.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedValue,
+                format!("the {tag} tag is unreadable in {count} of the TIFF image directories. Those values are treated as absent"),
+            ));
+        }
+    }
     if levels.is_empty() {
         return Ok(Parse::NotTiled("no image".into()));
     }
     Ok(Parse::Done(Box::new(Layout {
         levels,
         scan_complete,
+        discarded_overviews: mismatched_count != 0 || same_count != 0,
         crs: geo.0,
         transform: geo.1,
         nodata: geo.2.map(super::Exact::wide),
@@ -1201,6 +1225,31 @@ pub fn example_with(e: &Example) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn cog_scan_retains_a_usable_layout_when_an_optional_tag_is_malformed() {
+        use crate::loss::LossCode;
+
+        for (strips, tag, name) in [(false, 254u16, "NewSubfileType"), (true, 284, "TileWidth")] {
+            let mut bytes = example_with(&Example { size: 16, tile: 16, no_overviews: true, strips, ..Example::default() });
+            let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            let count = usize::from(u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()));
+            let (entries, _) = bytes[ifd + 2..ifd + 2 + 12 * count].as_chunks_mut::<12>();
+            let entry = entries.iter_mut().find(|e| e[..2] == tag.to_le_bytes()).unwrap();
+            if strips {
+                // Replace PlanarConfiguration with a stray TileWidth on the stripped image.
+                entry[..2].copy_from_slice(&322u16.to_le_bytes());
+            }
+            // An IFD can carry a signed value, which these unsigned tags cannot use.
+            entry[2..4].copy_from_slice(&9u16.to_le_bytes());
+            let whole = Sparse::default().with_len(bytes.len() as u64).with(0, bytes);
+            let Parse::Done(layout) = layout(&whole).unwrap() else { panic!("the grid was refused") };
+            assert_eq!(layout.strips, strips);
+            assert!(layout.scan_complete);
+            assert_eq!(layout.levels.len(), 1);
+            assert!(layout.lost.iter().any(|n| n.loss == Some(LossCode::DroppedValue) && n.contains(name)), "{:?}", layout.lost);
+        }
+    }
 
     /// What a sparse file leaves out is 0, or no data where the file has a no-data value.
     #[test]

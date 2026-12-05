@@ -64,7 +64,7 @@ pub fn overview_choice(info: &Info) -> Result<usize, OverviewRefusal> {
         })
         .ok_or_else(|| match layout.levels.last() {
             None => OverviewRefusal::NoImage,
-            Some(_) if layout.scan_complete && layout.levels.len() == 1 && layout.lost.is_empty() => OverviewRefusal::NoOverviews,
+            Some(_) if layout.scan_complete && layout.levels.len() == 1 && !layout.discarded_overviews => OverviewRefusal::NoOverviews,
             Some(l) => OverviewRefusal::CoarsestTooLarge { width: l.width, height: l.height, bands },
         })
 }
@@ -651,6 +651,11 @@ mod tests {
         // One 20 000 a side (400 million values in 6241 tiles): none.
         info.layout.levels = vec![level(20_000)];
         assert_eq!(overview_choice(&info), Err(OverviewRefusal::NoOverviews));
+        info.layout.lost.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::AssumedCrs, "assumed WGS 84"));
+        assert_eq!(overview_choice(&info), Err(OverviewRefusal::NoOverviews));
+        info.layout.discarded_overviews = true;
+        assert_eq!(overview_choice(&info), Err(OverviewRefusal::CoarsestTooLarge { width: 20_000, height: 20_000, bands: 1 }));
+        info.layout.discarded_overviews = false;
         info.layout.levels = vec![level(40_000), level(20_000)];
         assert_eq!(overview_choice(&info), Err(OverviewRefusal::CoarsestTooLarge { width: 20_000, height: 20_000, bands: 1 }));
     }
