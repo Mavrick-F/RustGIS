@@ -285,10 +285,7 @@ impl Plan {
             &path,
             Box::new(move |info| {
                 let setup = info.and_then(|info| {
-                    if info.layout.crs != self.raster.crs {
-                        return Err("the elevation source coordinate system changed; reload it".into());
-                    }
-                    let to = self.prepared.crs.to(self.raster.crs)?;
+                    let to = self.operation(&info)?;
                     let scheduler = scheduler.ok_or("surface elevation needs a browser turn scheduler")?;
                     Ok((info, to, scheduler))
                 });

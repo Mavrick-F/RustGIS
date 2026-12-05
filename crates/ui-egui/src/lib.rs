@@ -3935,13 +3935,12 @@ impl RustGisApp {
         self.session.statistics_need_read_ahead(self.reads_off_frame);
         if rustgis_engine::cmd::surface::reads_in_place(&self.session, id, &params)
             && (cfg!(target_arch = "wasm32") || self.reads_off_frame)
+            && let Some(command) = rustgis_engine::cmd::surface::COMMANDS.iter().find(|c| **c == id)
         {
-            if let Some(command) = rustgis_engine::cmd::surface::COMMANDS.iter().find(|c| **c == id) {
-                #[cfg(not(target_arch = "wasm32"))]
-                return readjob::run(self, command, params);
-                #[cfg(target_arch = "wasm32")]
-                return surfaceui::start(self, command, params);
-            }
+            #[cfg(not(target_arch = "wasm32"))]
+            return readjob::run(self, command, params);
+            #[cfg(target_arch = "wasm32")]
+            return surfaceui::start(self, command, params);
         }
         #[cfg(target_arch = "wasm32")]
         if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_reads_in_place(&self.session, &params) {
