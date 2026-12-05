@@ -491,6 +491,15 @@ mod tests {
         let ahead = super::super::reads::read_ahead(&mut s, "edit.addPoint", &json!({"x":10.025,"y":45.995})).unwrap();
         let replacement = path.with_extension("replacement.tif");
         std::fs::copy(&path, &replacement).unwrap();
+        // Copying and NTFS tunneling can preserve timestamps: make this replacement's
+        // modification time distinct on every platform without a timer wait.
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::rename(&replacement, &path).unwrap();
         let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
