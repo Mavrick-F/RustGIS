@@ -1818,9 +1818,7 @@ pub struct RustGisApp {
     /// Where the relay snapshot's window screenshot lands.
     #[cfg(not(target_arch = "wasm32"))]
     relay_arrived: relayshot::Arrived,
-    /// The frame's `egui::Context`, kept so `ui.mcpRelay` can hand the relay its wake callback:
-    /// a queued message asks for a repaint, or it waits for the user to move the mouse.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// The frame's context, retained for native relay wakes and browser surface-read completion.
     frame_ctx: Option<egui::Context>,
     /// Set when `ui.mcpRelay` started the relay before the first frame, where there is no context
     /// to give its wake callback yet: `logic` installs the wake as soon as a context exists.
@@ -2168,7 +2166,6 @@ impl RustGisApp {
             relay_arrived: relayshot::Arrived::default(),
             #[cfg(not(target_arch = "wasm32"))]
             connect: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             frame_ctx: None,
             #[cfg(not(target_arch = "wasm32"))]
             relay_wake_pending: false,
@@ -7881,11 +7878,11 @@ impl RustGisApp {
             map.basemap = basemap;
             self.session.revision = self.session.revision.wrapping_add(1);
         }
+        self.frame_ctx = Some(ctx.clone());
         // The MCP relay: what attached agents sent runs here, on this session, before the frame
         // draws (Session lives on this thread; the listener only queues messages).
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.frame_ctx = Some(ctx.clone());
             // Agents the user turned on last time: the relay starts with the app.
             connectui::resume(self);
             // The Earthdata token remembered on this computer is read now, off the frame, so a

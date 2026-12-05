@@ -617,6 +617,16 @@ fn history(s: &Session) -> Value {
 /// A fresh session with meaningful Undo and Redo, on the same fixture, for each boundary.
 fn session(fixture: &Session) -> Session {
     let mut s = Session::new(fixture.project.clone());
+    // restore recreates the same fixture bytes with new file identities between runs. Refresh
+    // only at this fresh-session boundary, never before the immediate retry after Cancel.
+    for layer in &mut s.map_mut().layers {
+        if let Some(raster) = layer.raster.as_mut().filter(|r| r.in_place)
+            && let (Some(path), Some(data)) = (&raster.path, &mut raster.data)
+            && let Some(revision) = rustgis_data::raster::FileRevision::of(std::path::Path::new(path))
+        {
+            std::sync::Arc::make_mut(data).set_source_revision(revision);
+        }
+    }
     s.active_layout = fixture.active_layout;
     s.active_layer = fixture.active_layer;
     for name in ["Cities before", "Cities", "Cities redo"] {
