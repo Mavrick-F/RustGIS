@@ -270,6 +270,19 @@ fn next_header() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A lightweight read version: retirement is shared with every header of that version.
+#[derive(Clone)]
+pub struct Version(Arc<OnceLock<String>>);
+impl Version {
+    /// Checks retirement without I/O, including after a pixel read has completed.
+    pub fn check(&self) -> Result<(), String> {
+        match self.0.get() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+}
+
 /// What a COG holds, ready to draw from.
 pub struct Info {
     id: u64,
@@ -306,6 +319,11 @@ pub struct Info {
 }
 
 impl Info {
+    /// Retains only the retirement token, without retaining the header's tile tables.
+    pub fn version(&self) -> Version {
+        Version(self.remote.version().clone())
+    }
+
     /// The bands a look colours the map with (0-based): three as red, green and blue, or one,
     /// grey. Its own: an RGB image's colour bands, or a grey image's three bands (most remote
     /// sensing images are grey, whatever their bands: three are taken as red, green and blue);

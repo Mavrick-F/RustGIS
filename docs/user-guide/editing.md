@@ -14,6 +14,9 @@ change the entered coordinates' meaning.
 The dialog stays open and clears X, Y and Name after success; ++esc++ closes it when
 its fields have focus or no other work owns the key. On the map, Escape still cancels a sketch.
 
+A surface read keeps X, Y and Name in the form while it runs. They clear only after the point
+is added; a failed or cancelled read keeps them for retry.
+
 Points join the selected loaded point layer. Otherwise, a new **Points** layer is created
 in the project using the existing point-layer template and the project's coordinate system;
 a layer read in place must first be loaded to receive edits. A name uses a

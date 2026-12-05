@@ -52,6 +52,7 @@ pub(crate) struct Samples {
 #[derive(Clone)]
 struct Prepared {
     source: Source,
+    version: Option<cog::Version>,
     target: Option<Target>,
     surface_id: u32,
     crs: Crs,
@@ -62,7 +63,10 @@ struct Prepared {
     file: Option<(String, rustgis_data::raster::FileRevision)>,
 }
 impl Prepared {
-    fn check_file(&self) -> Result<(), String> {
+    fn check_source(&self) -> Result<(), String> {
+        if let Some(version) = &self.version {
+            version.check()?;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((path, revision)) = &self.file {
             revision.check_file(std::path::Path::new(path))?;
@@ -73,7 +77,7 @@ impl Prepared {
 struct Plan {
     prepared: Prepared,
     path: String,
-    raster: Arc<rustgis_data::raster::Raster>,
+    raster: Option<Arc<rustgis_data::raster::Raster>>,
     paste: Option<super::clipboard_source::Seed>,
 }
 pub(super) fn check_size(n: usize) -> Result<(), String> {
@@ -90,6 +94,7 @@ fn plan(s: &Session, target: Option<u32>, crs: Crs, points: Vec<Option<Coord>>) 
     Ok(Plan {
         prepared: Prepared {
             source: Source::capture(s, layer.id)?,
+            version: None,
             target: target.map(|id| Target::capture(s, id)).transpose()?,
             surface_id: layer.id,
             crs,
@@ -103,7 +108,7 @@ fn plan(s: &Session, target: Option<u32>, crs: Crs, points: Vec<Option<Coord>>) 
             s.web_logins.is_anonymous() || layer.anonymous || raster.anonymous,
             raster.path.as_deref().ok_or("the elevation surface has no source file")?,
         ),
-        raster: raster.data.clone().ok_or("the elevation surface pixels are not loaded")?,
+        raster: raster.data.clone(),
         paste: None,
     })
 }
@@ -182,7 +187,7 @@ pub(super) fn needs_points(s: &Session) -> bool {
 pub(super) fn sample(s: &mut Session, id: u32, points: Vec<Option<Coord>>) -> Result<Option<Samples>, String> {
     if let Some(ready) = super::reads::take::<Result<Prepared, String>>(s, KEY) {
         let mut prepared = ready?;
-        prepared.check_file()?;
+        prepared.check_source()?;
         let l = s.map().layer(id).ok_or("no target layer")?;
         if !prepared.source.current(s)
             || source_layer(s).is_none_or(|l| l.id != prepared.surface_id)
@@ -198,14 +203,13 @@ pub(super) fn sample(s: &mut Session, id: u32, points: Vec<Option<Coord>>) -> Re
         return Ok(Some(prepared.samples));
     }
     let Some(layer) = source_layer(s) else {
-        return if matches!(s.map().editing.settings.elevation, Elevation::Surface(_)) {
-            Err("the elevation surface is unavailable; choose a surface again".into())
-        } else {
-            Ok(None)
-        };
+        return Ok(None);
     };
     if !layer.raster.as_ref().is_some_and(|r| r.reads_in_place()) {
         return Ok(None);
+    }
+    if !points.iter().any(Option::is_some) {
+        return Ok(Some(Samples { values: vec![None; points.len()], rounded: 0, name: layer.name.clone() }));
     }
     if layer.raster.as_ref().and_then(|r| r.data.as_ref()).is_none() {
         return Err("the elevation surface pixels are not loaded; reload it or choose another surface".into());
@@ -215,7 +219,9 @@ pub(super) fn sample(s: &mut Session, id: u32, points: Vec<Option<Coord>>) -> Re
     }
     let crs = s.map().layer(id).ok_or("no target layer")?.dataset.coord_crs();
     let plan = plan(s, Some(id), crs, points)?;
-    plan.read().map(|p| Some(p.samples))
+    let prepared = plan.read()?;
+    prepared.check_source()?;
+    Ok(Some(prepared.samples))
 }
 /// Headless callers read original pixels; GUI script lines use held cells and the counted
 /// overview notice, as spectral script lines do when they cannot prepare an asynchronous read.
@@ -234,7 +240,7 @@ pub(super) fn can_read_inline(s: &Session) -> bool {
 pub(super) fn prepared_paste(s: &mut Session, p: &Value) -> Result<Option<(u32, super::clipboard_source::Pasted, Samples)>, String> {
     if let Some(ready) = super::reads::take::<Result<Prepared, String>>(s, KEY) {
         let read = ready?;
-        read.check_file()?;
+        read.check_source()?;
         let id = s.layer_id(p)?;
         let target = s.map().layer(id).ok_or("no target layer")?;
         if !read.source.current(s)
@@ -257,39 +263,51 @@ pub(super) fn prepared_paste(s: &mut Session, p: &Value) -> Result<Option<(u32, 
     Ok(None)
 }
 impl Plan {
+    fn original(&self) -> Result<&rustgis_data::raster::Raster, String> {
+        self.raster.as_deref().ok_or_else(|| "the elevation surface pixels are not loaded; reload it or choose another surface".into())
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn check_file(&self) -> Result<(), String> {
         if cog::is_local_file(&self.path) {
-            self.raster.check_original_file(std::path::Path::new(&self.path))?;
+            self.original()?.check_original_file(std::path::Path::new(&self.path))?;
         }
         Ok(())
     }
-    fn complete(self, used_pixels: bool) -> Result<Prepared, String> {
+    fn complete(self, version: Option<cog::Version>) -> Result<Prepared, String> {
+        if let Some(version) = &version {
+            version.check()?;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let file = if used_pixels {
+            let file = if version.is_some() {
                 self.check_file()?;
-                if cog::is_local_file(&self.path) { Some((self.path.clone(), self.raster.original_file_revision()?.clone())) } else { None }
+                if cog::is_local_file(&self.path) {
+                    Some((self.path.clone(), self.original()?.original_file_revision()?.clone()))
+                } else {
+                    None
+                }
             } else {
                 None
             };
             let mut prepared = self.prepared;
             prepared.file = file;
+            prepared.version = version;
             Ok(prepared)
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = used_pixels;
-            Ok(self.prepared)
+            let mut prepared = self.prepared;
+            prepared.version = version;
+            Ok(prepared)
         }
     }
     fn operation(&self, info: &cog::Info) -> Result<rustgis_data::raster::Reprojection, String> {
         #[cfg(not(target_arch = "wasm32"))]
         self.check_file()?;
-        if info.layout.crs != self.raster.crs {
+        if info.layout.crs != self.original()?.crs {
             return Err("the elevation source coordinate system changed; reload it".into());
         }
-        self.prepared.crs.to(self.raster.crs)
+        self.prepared.crs.to(self.original()?.crs)
     }
     fn accept(&mut self, point: Option<cog::Point>) {
         self.prepared.samples.rounded += usize::from(point.as_ref().and_then(|p| p.rounded.first()).copied().unwrap_or(false));
@@ -308,8 +326,9 @@ impl Plan {
         if !self.prepared.points.iter().any(Option::is_some) {
             self.prepared.samples.values.resize(self.prepared.points.len(), None);
             rustgis_data::progress::step(self.prepared.points.len()).map_err(|e| e.to_string())?;
-            return self.complete(false);
+            return self.complete(None);
         }
+        self.original()?;
         let info = cog::area::info_blocking(&self.path)?;
         let to = self.operation(&info)?;
         for i in 0..self.prepared.points.len() {
@@ -328,7 +347,7 @@ impl Plan {
             });
             rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         }
-        self.complete(true)
+        self.complete(Some(info.version()))
     }
     #[cfg(target_arch = "wasm32")]
     fn read(self) -> Result<Prepared, String> {
@@ -370,7 +389,7 @@ impl Pending {
         if let Some(done) = self.done.take() {
             done(match error {
                 Some(error) => Err(error),
-                None => self.plan.complete(self.info.is_some()),
+                None => self.plan.complete(self.info.as_ref().map(|info| info.version())),
             });
         }
     }
@@ -428,6 +447,10 @@ impl Pending {
             return;
         };
         if self.info.is_none() {
+            if let Err(error) = self.plan.original() {
+                self.finish(Some(error));
+                return;
+            }
             let path = self.plan.path.clone();
             cog::area::info(
                 &path,
@@ -484,6 +507,105 @@ mod tests {
     use super::*;
     use rustgis_data::GeometryType;
     use serde_json::json;
+
+    #[test]
+    fn unloaded_overview_is_not_needed_for_null_geometry_pastes() {
+        for worker in [false, true] {
+            let (mut s, raster, _file) = crate::cmd::select::point_fixture().unwrap();
+            s.map_mut().layer_mut(raster).unwrap().raster.as_mut().unwrap().data = None;
+            s.run("layer.template", &json!({"template":"points"})).unwrap();
+            let target = s.active_layer.unwrap();
+            s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+            let mut copied = rustgis_data::Dataset::new("copied", GeometryType::Point, Vec::new());
+            copied.push(None, Vec::new());
+            s.clipboard = Some(super::super::clipboard::Clipboard { data: copied });
+            let params = json!({"layer":target});
+            if worker {
+                let read = super::super::reads::read_ahead(&mut s, "edit.paste", &params)
+                    .unwrap()
+                    .run(&crate::analysis::control::Control::new())
+                    .unwrap();
+                super::super::reads::read_land(&mut s, read).unwrap();
+            } else {
+                s.run("edit.paste", &params).unwrap();
+            }
+            let ds = &s.map().layer(target).unwrap().dataset;
+            assert_eq!(ds.features.len(), 1);
+            assert!(ds.value(0, ds.field_index("z").unwrap()).is_null());
+            assert!(
+                s.run("edit.addPoint", &json!({"layer":target,"x":10.025,"y":45.995})).is_err(),
+                "a real sample still needs verified pixels"
+            );
+        }
+        no_geometry_paste_without_source(true, true);
+    }
+    #[test]
+    fn removed_surface_without_a_prepared_answer_keeps_the_point_and_reports_loss() {
+        let (mut s, raster, _file) = crate::cmd::select::point_fixture().unwrap();
+        s.run("layer.template", &json!({"template":"points"})).unwrap();
+        let target = s.active_layer.unwrap();
+        s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+        s.run("layer.remove", &json!({"layer":raster})).unwrap();
+        let mark = s.notice_mark();
+        s.run("edit.addPoint", &json!({"x":1,"y":2})).unwrap();
+        let ds = &s.map().layer(target).unwrap().dataset;
+        assert_eq!(ds.features.len(), 1);
+        assert!(ds.value(0, ds.field_index("z").unwrap()).is_null());
+        assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalculationResult)));
+    }
+    #[test]
+    fn retired_remote_surface_cannot_land_completed_heights() {
+        if crate::tests::isolate_process_test("cmd::surface::tests::retired_remote_surface_cannot_land_completed_heights") {
+            return;
+        }
+        use crate::render::rustgis_tiles::{address, cache};
+        for paste in [false, true] {
+            for changed in [false, true] {
+                let (mut s, raster, _file) = crate::cmd::select::point_fixture().unwrap();
+                let path = s.map().layer(raster).unwrap().raster.as_ref().unwrap().path.clone().unwrap();
+                let bytes = std::fs::read(path).unwrap();
+                let tag = Arc::new(std::sync::Mutex::new("\"one\""));
+                let version = tag.clone();
+                cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
+                    let (a, b) = cache::split_range(&url).1.unwrap();
+                    done(Ok(cache::Fetched {
+                        bytes: bytes.get(a as usize..((b + 1) as usize).min(bytes.len())).unwrap_or_default().to_vec(),
+                        validators: cache::Validators::from_headers(Some(*version.lock().unwrap()), None),
+                        origin: address::Origin::named(&url).narrow_reach(ceiling),
+                    }));
+                });
+                let url = format!("https://surface-land-{paste}-{changed}.example/image.tif");
+                s.map_mut().layer_mut(raster).unwrap().raster.as_mut().unwrap().path = Some(url.clone());
+                s.run("layer.template", &json!({"template":"points"})).unwrap();
+                let target = s.active_layer.unwrap();
+                s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+                let mut copied = rustgis_data::Dataset::new("copied", GeometryType::Point, Vec::new());
+                copied.push(Some(rustgis_data::Geometry::Point(Coord::new(10.025, 45.995))), Vec::new());
+                s.clipboard = Some(super::super::clipboard::Clipboard { data: copied });
+                let command = if paste { "edit.paste" } else { "edit.addPoint" };
+                let params = if paste { json!({"layer":target}) } else { json!({"layer":target,"x":10.025,"y":45.995}) };
+                let read = super::super::reads::read_ahead(&mut s, command, &params)
+                    .unwrap()
+                    .run(&crate::analysis::control::Control::new())
+                    .unwrap();
+                if changed {
+                    *tag.lock().unwrap() = "\"two\"";
+                }
+                cache::held_to_public(true, || cog::area::info_blocking(&url)).unwrap();
+                let undo = s.undo_depth();
+                let result = super::super::reads::read_land(&mut s, read);
+                if changed {
+                    assert!(result.is_err(), "retired source heights must not land");
+                    assert!(s.map().layer(target).unwrap().dataset.features.is_empty());
+                    assert_eq!(s.undo_depth(), undo);
+                } else {
+                    result.unwrap();
+                    assert_eq!(s.map().layer(target).unwrap().dataset.features.len(), 1);
+                }
+            }
+        }
+        cache::clear_fetcher();
+    }
 
     #[test]
     fn local_replacement_after_worker_is_refused_before_landing() {
@@ -571,13 +693,16 @@ mod tests {
         assert!(s.map().layer(target).unwrap().dataset.features.row(0).unwrap().geometry().unwrap().is_finite());
     }
 
-    fn no_geometry_paste_without_source(browser: bool) {
+    fn no_geometry_paste_without_source(browser: bool, unloaded: bool) {
         enum Event {
             Turn(crate::cooperative::Resume),
             Done(Box<Result<Prepared, String>>),
         }
         let (mut s, raster, _file) = crate::cmd::select::point_fixture().unwrap();
         let path = s.map().layer(raster).unwrap().raster.as_ref().unwrap().path.clone().unwrap();
+        if unloaded {
+            s.map_mut().layer_mut(raster).unwrap().raster.as_mut().unwrap().data = None;
+        }
         s.run("layer.template", &json!({"template":"points"})).unwrap();
         let target = s.active_layer.unwrap();
         s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
@@ -610,11 +735,11 @@ mod tests {
     }
     #[test]
     fn no_geometry_paste_skips_native_source() {
-        no_geometry_paste_without_source(false);
+        no_geometry_paste_without_source(false, false);
     }
     #[test]
     fn no_geometry_paste_skips_browser_source() {
-        no_geometry_paste_without_source(true);
+        no_geometry_paste_without_source(true, false);
     }
 
     #[test]

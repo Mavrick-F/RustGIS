@@ -102,8 +102,8 @@ pub(crate) fn set_field(ctx: &egui::Context, field: Field) {
 /// Takes the positions the shell reported since the last frame into the average and the track
 /// being taken, if any. Taken each frame either way, so positions don't wait for one to start.
 pub(crate) fn take(app: &mut RustGisApp, ctx: &egui::Context) {
-    follow_saved(app, ctx);
     if app.fixes.is_empty() {
+        follow_saved(app, ctx);
         return;
     }
     // Taken out of egui's memory while positions go in, so the points' `Arc` has one owner and
@@ -128,6 +128,7 @@ pub(crate) fn take(app: &mut RustGisApp, ctx: &egui::Context) {
         }
     }
     set_field(ctx, state);
+    follow_saved(app, ctx);
 }
 
 /// The average of some positions.
@@ -381,6 +382,31 @@ mod tests {
 
     fn fix(lon: f64, lat: f64, accuracy: Option<f64>, time: Option<i64>) -> Fix {
         Fix { lon, lat, accuracy, time, elapsed_realtime_nanos: None }
+    }
+
+    #[test]
+    fn paused_positions_never_enter_a_restored_track_but_still_reach_averaging() {
+        for batch in [false, true] {
+            let mut app = RustGisApp::with_sample();
+            let ctx = egui::Context::default();
+            let mut track = Track::default();
+            track.push(fix(10., 45., None, None));
+            track.push(fix(11., 45., None, None));
+            set_field(&ctx, Field { averaging: Some(Arc::default()), track: None });
+            let completed = rustgis_ui_egui::Slot::default();
+            *completed.lock().unwrap() = Some(rustgis_ui_egui::Landed::NotRun("cancelled".into()));
+            keep_save(&ctx, PendingSave { track, completed, summary: SaveSummary { layer: 0, notes: String::new(), alone: 0, parts: 1 } });
+            if batch {
+                app.report_position(fix(12., 45., None, None));
+            }
+            take(&mut app, &ctx);
+            let state = field(&ctx);
+            assert_eq!(state.track.unwrap().points.len(), 2);
+            assert_eq!(state.averaging.unwrap().len(), usize::from(batch));
+            app.report_position(fix(13., 45., None, None));
+            take(&mut app, &ctx);
+            assert_eq!(field(&ctx).track.unwrap().points.len(), 3, "positions after completion resume recording");
+        }
     }
 
     #[test]

@@ -3766,8 +3766,22 @@ impl RustGisApp {
     /// Adds a map feature, delivering its actual outcome to `completed` even when heights read
     /// in the background. A queued acknowledgement is not an edit result. Tables use their own
     /// worker path and are not accepted here.
-    pub fn add_map_feature_by_user(&mut self, mut params: Value, completed: Slot<Landed>) -> Result<Value, String> {
+    pub fn add_map_feature_by_user(&mut self, params: Value, completed: Slot<Landed>) -> Result<Value, String> {
+        self.run_surface_edit_by_user("edit.addFeature", params, completed)
+    }
+    /// Only map feature creation commands may use this completion path; table workers differ.
+    pub(crate) fn run_surface_edit_by_user(
+        &mut self,
+        command: &'static str,
+        mut params: Value,
+        completed: Slot<Landed>,
+    ) -> Result<Value, String> {
         i18n::unmark_params(&mut params);
+        if !rustgis_engine::cmd::surface::COMMANDS.contains(&command) {
+            let error = tl!("This completion path needs a map feature creation command.").to_string();
+            *completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Landed::NotRun(error.clone()));
+            return Err(error);
+        }
         if params.get("table").is_some_and(|v| !v.is_null()) {
             let error = tl!("This addition needs a map layer, not a table.").to_string();
             *completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Landed::NotRun(error.clone()));
@@ -3775,13 +3789,13 @@ impl RustGisApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.session.statistics_need_read_ahead(self.reads_off_frame);
-        if rustgis_engine::cmd::surface::reads_in_place(&self.session, "edit.addFeature", &params)
+        if rustgis_engine::cmd::surface::reads_in_place(&self.session, command, &params)
             && (cfg!(target_arch = "wasm32") || self.reads_off_frame)
         {
             #[cfg(not(target_arch = "wasm32"))]
-            let result = readjob::run_with_reply(self, "edit.addFeature", params, completed.clone());
+            let result = readjob::run_with_reply(self, command, params, completed.clone());
             #[cfg(target_arch = "wasm32")]
-            let result = surfaceui::start_with_reply(self, "edit.addFeature", params, completed.clone());
+            let result = surfaceui::start_with_reply(self, command, params, completed.clone());
             if let Err(error) = &result {
                 let mut slot = completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if slot.is_none() {
@@ -3790,7 +3804,7 @@ impl RustGisApp {
             }
             result
         } else {
-            let result = self.run_by_user("edit.addFeature", params);
+            let result = self.run_by_user(command, params);
             *completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Landed::Ran(result.clone()));
             result
         }
@@ -8468,6 +8482,7 @@ impl RustGisApp {
         if surfaceui::follow(self) {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
+        dialogs::follow_point(self);
         if self.ui.backstage {
             backstage::show(self, ui);
         } else if let Some(chrome) = self.chrome {

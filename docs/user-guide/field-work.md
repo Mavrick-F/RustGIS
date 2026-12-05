@@ -81,6 +81,10 @@ downloaded again when the map needs them, so offline they stay blank until there
 **Capture** adds features to one of the map's point, line or polygon layers. A cross marks the
 middle of the map: move the map under it, then fill in the sheet's fields.
 
+With an in-place elevation surface, **Saving feature…** keeps the fields, photos and drawn
+vertices while heights are read. The draft is frozen until the edit finishes: success clears it,
+and Cancel or a failed save keeps it for another try.
+
 - For a point layer, **Add Point Here** puts the point at the cross.
 - For a line or polygon layer, **Add Vertex Here** places a vertex at the cross. The shape so far
   is drawn over the map. **Undo Vertex** and **Start Over** take vertices back, and **Finish Line**
