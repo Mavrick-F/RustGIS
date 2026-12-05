@@ -4106,7 +4106,14 @@ impl RustGisApp {
     }
 
     /// Keeps direct, prepared and resolved-service dispatch within the same UI lifecycle.
-    fn run_with_prepared(&mut self, id: &str, params: Value, dispatch: AppDispatch) -> Result<Value, String> {
+    fn run_with_prepared(&mut self, id: &str, mut params: Value, dispatch: AppDispatch) -> Result<Value, String> {
+        if id == "edit.addPoint"
+            && let AppDispatch::Read(read) = &dispatch
+            && read.creates_point_layer()
+            && let Some(params) = params.as_object_mut()
+        {
+            params.insert("newLayer".into(), Value::Bool(true));
+        }
         let _diagnostics = self.session.diagnostics.enter();
         if !matches!(id, "ui.menu" | "ui.ribbon" | "ui.language" | "ui.worldview") {
             self.ui.ribbon_peek = false;
@@ -4327,6 +4334,9 @@ impl RustGisApp {
         }
         // Coordinate entry uses only a loaded point layer; a fallback must not record the
         // incompatible selection as an explicit target that replay would refuse.
+        if id == "edit.addPoint" && params.get("newLayer").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
         if id == "edit.addPoint"
             && !self
                 .session
@@ -8421,7 +8431,7 @@ impl RustGisApp {
         }
         #[cfg(any(target_arch = "wasm32", test))]
         if surfaceui::follow(self) {
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         if self.ui.backstage {
             backstage::show(self, ui);

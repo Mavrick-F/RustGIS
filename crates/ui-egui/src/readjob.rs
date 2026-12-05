@@ -993,6 +993,7 @@ mod tests {
             let mut held = full.clone();
             held.bands[0].data.fill(-9999.);
             held.overview = Some((2, 1));
+            held.set_source_revision(rustgis_engine::data::raster::FileRevision::of(file.path()).unwrap());
             let mut s = rustgis_engine::Session::new(rustgis_engine::Project::default());
             let mut raster = rustgis_engine::map::raster::RasterLayer::from_path(held.clone(), file.path().display().to_string());
             raster.in_place = true;
@@ -1013,7 +1014,14 @@ mod tests {
             let add = |app: &mut RustGisApp, params| {
                 if browser { crate::surfaceui::start(app, "edit.addPoint", params) } else { app.run("edit.addPoint", params) }
             };
-            add(&mut app, json!({"layer":"Survey","x":10.005,"y":45.995})).unwrap();
+            if browser {
+                let mut copied = rustgis_engine::data::Dataset::new("copied", rustgis_engine::data::GeometryType::Point, Vec::new());
+                copied.push(Some(rustgis_engine::data::Geometry::Point(rustgis_engine::geom::Coord::new(10.005, 45.995))), Vec::new());
+                app.session.clipboard = Some(rustgis_engine::cmd::clipboard::Clipboard { data: copied });
+                crate::surfaceui::start(&mut app, "edit.paste", Value::Null).unwrap();
+            } else {
+                add(&mut app, json!({"layer":"Survey","x":10.005,"y":45.995})).unwrap();
+            }
             assert!(app.session.map().layer(target).unwrap().dataset.features.is_empty());
             assert!(app.reads.job.is_some() || crate::surfaceui::busy(&app));
             if replaced {
@@ -1058,7 +1066,14 @@ mod tests {
             }
             let app = &h.state().0;
             let l = app.session.map().layer(target).unwrap();
-            let recorded: Vec<_> = app.ws.recording.as_ref().unwrap().iter().filter(|step| step.command == "edit.addPoint").collect();
+            let recorded: Vec<_> = app
+                .ws
+                .recording
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|step| matches!(step.command.as_str(), "edit.addPoint" | "edit.paste"))
+                .collect();
             assert_eq!(recorded.len(), if cancel { 0 } else { 2 }, "only completed surface edits are recorded");
             assert!(recorded.iter().all(|step| step.params["layer"] == "Renamed survey"));
             if cancel {
@@ -1072,6 +1087,30 @@ mod tests {
                 assert!(
                     app.session.notices.iter().any(|n| n.loss() == Some(rustgis_engine::data::loss::LossCode::DroppedCalculationResult))
                 );
+            }
+            if browser && !cancel && !replaced {
+                let app = &mut h.state_mut().0;
+                app.session.active_layer = Some(dem);
+                let params = json!({"x":10.005,"y":45.995});
+                let read = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "edit.addPoint", &params)
+                    .unwrap()
+                    .run(&rustgis_engine::analysis::control::Control::new())
+                    .unwrap();
+                app.session.active_layer = Some(target);
+                app.run_read("edit.addPoint", params, read).unwrap();
+                let step = app.ws.recording.as_ref().unwrap().last().unwrap();
+                assert_eq!(step.params["newLayer"], true);
+                assert!(step.params.get("layer").is_none());
+                let params = step.params.clone();
+                let old = app.session.active_layer;
+                app.session.active_layer = Some(target);
+                let read = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "edit.addPoint", &params)
+                    .unwrap()
+                    .run(&rustgis_engine::analysis::control::Control::new())
+                    .unwrap();
+                app.run_read("edit.addPoint", params, read).unwrap();
+                assert_ne!(app.session.active_layer, old);
+                assert_eq!(app.session.map().layer(target).unwrap().dataset.features.len(), 2);
             }
         }
     }

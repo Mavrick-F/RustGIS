@@ -28,6 +28,7 @@ pub(crate) fn busy(app: &RustGisApp) -> bool {
 }
 pub(crate) fn start(app: &mut RustGisApp, command: &'static str, params: Value) -> Result<Value, String> {
     let mark = app.session.notice_mark();
+    let params = if params.is_null() { json!({}) } else { params };
     let result = (|| {
         // A queue belongs to one project/map. Clear the old queue before admitting a new
         // request, so the old front's next frame cannot discard that new request with it.
@@ -60,9 +61,14 @@ fn launch(app: &mut RustGisApp) {
     let out = pending.slot.clone();
     let control = pending.control.clone();
     #[cfg(target_arch = "wasm32")]
+    let ctx = app.frame_ctx.clone();
+    #[cfg(target_arch = "wasm32")]
     rustgis_engine::render::rustgis_tiles::cache::with_still(Arc::new(move || !control.is_cancelled()), || {
         ahead.run_async(Box::new(move |answer| {
             *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
         }));
     });
     // Native tests drive the same queue/landing with the tiny fixture's real admitted read.

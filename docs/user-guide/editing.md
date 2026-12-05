@@ -21,6 +21,7 @@ text field named `name` (ignoring case); new Points layers include it. Leave Nam
 an existing layer has no such field. Each addition, including a new layer, is one Undo step.
 The same operation is available through Command Search and `edit.addPoint`, for example:
 `edit.addPoint {"x":14.3,"y":-41.2,"name":"Survey"}`.
+Set `"newLayer":true` to create a Points layer regardless of selection; do not combine it with `layer`. Recorded pending additions that admitted a new layer keep this option when replayed.
 
 **Edit › Create** draws new points, lines and polygons into the layer selected in Layers: click once
 for a point, or click each vertex and double-click to finish a line or polygon (++esc++ cancels;

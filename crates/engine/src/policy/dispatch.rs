@@ -252,10 +252,10 @@ impl Session {
     }
     /// Lands only the original read invocation; no result can be claimed by another command.
     pub(crate) fn finish_read(&mut self, read: crate::cmd::reads::Read) -> CmdResult {
-        let crate::cmd::reads::Read { op, owner, source, ready, inputs, room, reservation } = read;
+        let crate::cmd::reads::Read { op, owner, source, ready, inputs, mut room, mut reservation } = read;
         // History set aside for the edit's copy goes back if the edit fails or never copied, while
         // nothing else has changed the history since (#2431).
-        let in_place = room.as_ref().is_some_and(|room| room.stamp == self.history_stamp());
+        let mut in_place = room.as_ref().is_some_and(|room| room.stamp == self.history_stamp());
         let (command, params) = match op.op() {
             CommandOp::Registered { spec, params } => (spec.id, params.clone()),
             _ => return Err("not a registered read command".into()),
@@ -283,12 +283,30 @@ impl Session {
                         if !owner.native_tool_owner() && *op.node != s.command_node(command, &params)? {
                             return Err("the read command changed since it was authorized".into());
                         }
-                        s.check_read_command(&op)?;
                         s.read_ahead = ready;
+                        s.check_read_command(&op)?;
                         if command == "raster.spectral" {
                             crate::cmd::imagery::check_spectral_landing(s, &params)?;
                         }
                         crate::cmd::surface::check_landing(s, command, &params)?;
+                        if let Some(target) = crate::cmd::surface::prepared_target(s.read_ahead.as_ref())? {
+                            s.reclaim_rooms();
+                            let pending = s.room_pending();
+                            let spec = s.registry.get(command).ok_or("no such command")?;
+                            let label = spec.label;
+                            if let Some(current) = s.room_for_edit(command, true, label, target, None)? {
+                                if pending && current.count > 0 {
+                                    s.put_back(&current, true, true);
+                                    return Err(format!(
+                                        "{label}: not enough memory while another edit is running; retry after it finishes"
+                                    ));
+                                }
+                                reservation = Some(s.undo_memory.reserve(current.copy));
+                                s.remember_room(&current);
+                                in_place = true;
+                                room = Some(current);
+                            }
+                        }
                         // An edit without a worker copies here, when it lands.
                         let result = match room.as_ref().filter(|room| room.count > 0) {
                             Some(room) => rustgis_data::before_rows_copy(room.free_on_copy(), || s.invoke(op, Txn::Own)).0,
@@ -330,7 +348,12 @@ impl Session {
         if let Some(why) = blocked.unwrap_or(Some("unavailable")) {
             return Err(format!("{}: {why}", spec.label));
         }
-        if let Some(why) = self.streamed_edit(spec.id, spec.mutates, spec.label, if table.is_some() { None } else { named.or(active) }) {
+        let target = match crate::cmd::surface::prepared_target(self.read_ahead.as_ref())? {
+            Some(target) => target,
+            None if spec.id == "edit.addPoint" => crate::cmd::edit::point_target(self, params)?,
+            None => named.or(active),
+        };
+        if let Some(why) = self.streamed_edit(spec.id, spec.mutates, spec.label, if table.is_some() { None } else { target }) {
             return Err(why);
         }
         Ok(())

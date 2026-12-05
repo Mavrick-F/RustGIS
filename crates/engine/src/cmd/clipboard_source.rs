@@ -74,12 +74,13 @@ impl Seed {
             Input::Copied(src) => (src, Notes::default()),
             Input::Text(text) => {
                 let (src, report) =
-                    rustgis_data::io::read_geojson(&text, "Pasted").map_err(|e| format!("the pasted text isn't GeoJSON features: {e}"))?;
+                    rustgis_data::io::read_geojson_with_limit(&text, "Pasted", rustgis_data::memory::planned(1 << 20, 64 << 20, 2))
+                        .map_err(|e| format!("the pasted text isn't GeoJSON features: {e}"))?;
                 (src, report.messages.prefixed("Pasted text"))
             }
         };
         if src.features.is_empty() {
-            return Err("the pasted text has no features".into());
+            return Err("the clipboard has no features".into());
         }
         super::surface::check_size(src.features.len())?;
         let bytes = src.fields.len().saturating_mul(1024);
@@ -155,9 +156,11 @@ impl Preparing {
                 return Ok(false);
             }
             self.steps = operations(self.pasted.src.coord_crs(), self.own)?;
-            let mut output = self.pasted.src.clone();
-            output.features = rustgis_data::Features::default();
-            self.input = Some(std::mem::replace(&mut self.pasted.src, output));
+            let features = std::mem::take(&mut self.pasted.src.features);
+            let output = self.pasted.src.clone();
+            let mut input = std::mem::replace(&mut self.pasted.src, output);
+            input.features = features;
+            self.input = Some(input);
             self.sizing = false;
             self.row = 0;
         }
@@ -195,5 +198,24 @@ impl Preparing {
             return Err(format!("Paste: the copied feature(s) have a place that layer {} ({}) can't hold", self.name, self.own.label()));
         }
         Ok((self.pasted, self.points))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sparse_paste_is_refused_before_dense_materialization() {
+        let features: Vec<_> =
+            (0..1800).map(|i| serde_json::json!({"type":"Feature","geometry":null,"properties":{format!("f{i}"):i}})).collect();
+        let text = serde_json::json!({"type":"FeatureCollection","features":features}).to_string();
+        let seed = Seed { input: Input::Text(text), own: Crs::LonLat, want: GeometryType::Point, name: "points".into() };
+        assert!(seed.start().is_err(), "refuse the expanded table before allocating its dense rows");
+        let text =
+            serde_json::json!({"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{"name":"small"}}).to_string();
+        let seed = Seed { input: Input::Text(text), own: Crs::LonLat, want: GeometryType::Point, name: "points".into() };
+        let (pasted, points) = seed.read().unwrap();
+        assert_eq!(pasted.src.features.len(), 1);
+        assert_eq!(points, vec![Some(Coord::new(1., 2.))]);
     }
 }

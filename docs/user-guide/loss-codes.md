@@ -84,7 +84,7 @@ Cells of a raster inside the area asked for were left out, because they could no
 
 A calculation gave no result for some rows, so the field was left empty there. The input may have no place that can be given in longitude and latitude, or the result may be too large to hold.
 
-**Where you see it:** Calculate Field; Calculate Geometry Attributes; table statistics; Profile Along Selected Lines; surface elevation for added features whose label point is outside the surface or has no data (`z` stays null).
+**Where you see it:** Calculate Field; Calculate Geometry Attributes; table statistics; Profile Along Selected Lines; surface elevation for added features whose label point is outside the surface or has no data (a calculation rule may still supply `z`).
 
 **What to do:** Check the rows the notice names (or its expression, for a calculated field).
 
@@ -306,7 +306,7 @@ A raster's overview values were used instead of full-resolution samples.
 
 **Where you see it:** reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview. Standalone in-place spectral point and zone reads, and feature creation with an in-place elevation surface, use full-resolution values. Synchronous browser scripts and desktop script lines beyond the prepared prefix can still sample a held overview and report this loss.
 
-**What to do:** Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. In-place elevation surfaces read original pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter.
+**What to do:** Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, run the feature-creation command separately in the app to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter.
 
 ### `approximated.resolution` { #approximated.resolution }
 

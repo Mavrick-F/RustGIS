@@ -36,6 +36,14 @@ pub struct Read {
     pub(crate) reservation: Option<crate::undo_memory::Reservation>,
 }
 
+impl Read {
+    /// Whether the admitted coordinate point creates its own layer, independently of selection.
+    pub fn creates_point_layer(&self) -> bool {
+        matches!(self.op.op(), CommandOp::Registered {spec, ..} if spec.id == "edit.addPoint")
+            && matches!(super::surface::prepared_target(self.ready.as_ref()), Ok(Some(None)))
+    }
+}
+
 /// A reader chosen only after the command and its original input have been admitted.
 pub(crate) struct ReadWork {
     name: &'static str,
@@ -159,7 +167,8 @@ impl ReadAhead {
     ///
     /// An edit's copy is checked against memory here, with the session's history as it is now and
     /// the copies of edits still running counted (#2431): refused when it can't fit, or with
-    /// older history set aside for it, freed on the worker just before it copies.
+    /// older history set aside for it, freed on the worker just before it copies. Height-only
+    /// surface reads keep no destination rows and check their current copy when they land.
     pub fn refresh_table_input(self, s: &mut Session) -> Result<Self, String> {
         self.owner.check()?;
         let mut ahead = self.refresh_input(s)?;
@@ -170,6 +179,10 @@ impl ReadAhead {
     fn make_room(&mut self, s: &mut Session) -> Result<(), String> {
         let CommandOp::Registered { spec, params } = self.op.op() else { return Ok(()) };
         s.reclaim_rooms();
+        // Heights retain no destination rows: measure the current copy only when they land.
+        if self.work.as_ref().is_some_and(|work| super::surface::is_prepared_key(&work.key)) {
+            return Ok(());
+        }
         let table = s.named_table(spec, params);
         let layer = s.layer_id(params).ok().or(s.active_layer);
         let pending = s.room_pending();

@@ -23,7 +23,7 @@ pub fn commands() -> Vec<C> {
             .when(super::design::need_editable)
             .params(r#"{"layer"?, "field": string (the exact name first; a name matching several fields only ignoring case is refused), "create": bool, "overwrite": bool, "property": string, "unit": string, "epsg"?: number, "scope": "all"|"selected"}"#),
         C::new("edit.addPoint", "Create Point by Coordinates", "Edit › Features", add_point).inputs(point_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
-            .params(r#"{"x": number or degrees text, "y": number or degrees text, "crs"?: coordinate system|"map"|layer name (omitted: longitude/latitude, including degrees text), "layer"?: name|id (otherwise the active loaded point layer, or a new Points layer), "name"?: text (requires a text field named name in an existing layer)}"#),
+            .params(r#"{"x": number or degrees text, "y": number or degrees text, "crs"?: coordinate system|"map"|layer name (omitted: longitude/latitude, including degrees text), "layer"?: name|id (otherwise the active loaded point layer, or a new Points layer), "newLayer"?: bool (true: create a new Points layer regardless of selection; incompatible with layer), "name"?: text (requires a text field named name in an existing layer)}"#),
         C::new("edit.addFeature", "Create Feature", "Edit › Features", add_feature).inputs(super::design::new_feature_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(super::design::need_editable_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table: adds a row, without geometry or template), "geometry": GeoJSON geometry (lon/lat; left out for a table), "attributes"?: {field: value}, "template"?: feature template}"#),
@@ -74,6 +74,12 @@ pub fn accepts_coordinate_point(l: &rustgis_map::Layer) -> bool {
 /// A loaded point layer can accept a single point without reading or materializing a source.
 pub(crate) fn point_target(input: &impl super::InputSource, p: &Json) -> Result<Option<u32>, String> {
     let s = input.input_context();
+    if p.get("newLayer").and_then(super::bool_value) == Some(true) {
+        if p.get("layer").is_some_and(|v| !v.is_null()) {
+            return Err("newLayer and layer cannot be combined".into());
+        }
+        return Ok(None);
+    }
     let explicit = match p.get("layer") {
         None | Some(Json::Null) => false,
         Some(Json::String(_) | Json::Number(_)) => true,
@@ -91,7 +97,7 @@ pub(crate) fn point_target(input: &impl super::InputSource, p: &Json) -> Result<
 fn point_inputs(input: &super::InputContext<'_>, p: &Json) -> Result<super::Inputs, String> {
     let target = point_target(input, p)?;
     let mut inputs = super::Inputs::layers(target.and_then(|id| input.map().layer(id)).map(|l| (input.map(), l)));
-    inputs.uses_default = p.get("layer").is_none_or(Json::is_null);
+    inputs.uses_default = p.get("newLayer").and_then(super::bool_value) != Some(true) && p.get("layer").is_none_or(Json::is_null);
     super::design::include_new_feature_surface(input, &mut inputs);
     // Match typed_place's resolution order: map, a layer name, then a literal system.
     // The planner already binds private selector state to the displayed approval.
@@ -158,7 +164,14 @@ fn add_point(s: &mut Session, p: &Json) -> CmdResult {
         let result = add_geometry(s, id, &json!({"attributes":attributes}), Geometry::Point(at))?;
         if target.is_none() {
             // The UI explains the fallback before submission; non-UI callers need it too.
-            s.notify("Created a Points layer because no loaded point layer was selected", false);
+            s.notify(
+                if p.get("newLayer").and_then(super::bool_value) == Some(true) {
+                    "Created a new Points layer"
+                } else {
+                    "Created a Points layer because no loaded point layer was selected"
+                },
+                false,
+            );
         }
         Ok(json!({"layer":id,"row":result.get("row")}))
     };
@@ -176,7 +189,7 @@ pub(super) fn point_geometry(s: &Session, p: &Json) -> Result<(Option<u32>, rust
     }
     let mut ds = rustgis_data::Dataset::new("Points", GeometryType::Point, Vec::new());
     if let Some(crs) = s.project.coordinate_system {
-        let _ = ds.hold_as(crs, (crs != rustgis_data::raster::Crs::LonLat).then_some(crs));
+        ds.hold_as(crs, (crs != rustgis_data::raster::Crs::LonLat).then_some(crs))?;
     }
     let g = ds.edit_from_lonlat(Geometry::Point(at), &rustgis_data::HeldPlaces::default())?;
     Ok((None, ds.coord_crs(), g))

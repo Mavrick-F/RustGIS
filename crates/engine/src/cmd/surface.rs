@@ -137,6 +137,19 @@ pub(crate) fn check_landing(s: &Session, command: &str, p: &Value) -> Result<(),
     }
     Ok(())
 }
+pub(crate) fn is_prepared_key(key: &str) -> bool {
+    key == KEY
+}
+
+pub(crate) fn prepared_target(ready: Option<&super::reads::Ready>) -> Result<Option<Option<u32>>, String> {
+    let Some(ready) = ready.filter(|r| r.key == KEY) else {
+        return Ok(None);
+    };
+    let prepared = ready.value.downcast_ref::<Result<Prepared, String>>().ok_or("invalid prepared surface heights")?;
+    let prepared = prepared.as_ref().map_err(Clone::clone)?;
+    Ok(Some(prepared.target.as_ref().map(|t| t.id)))
+}
+
 /// A fallback admitted before a coordinate read stays a new layer even if the selection changes.
 pub(super) fn coordinate_fallback(s: &Session) -> bool {
     s.read_ahead
@@ -229,7 +242,16 @@ pub(super) fn prepared_paste(s: &mut Session, p: &Value) -> Result<Option<(u32, 
     Ok(None)
 }
 impl Plan {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_file(&self) -> Result<(), String> {
+        if cog::is_local_file(&self.path) {
+            self.raster.check_original_file(std::path::Path::new(&self.path))?;
+        }
+        Ok(())
+    }
     fn operation(&self, info: &cog::Info) -> Result<rustgis_data::raster::Reprojection, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_file()?;
         if info.layout.crs != self.raster.crs {
             return Err("the elevation source coordinate system changed; reload it".into());
         }
@@ -267,6 +289,7 @@ impl Plan {
             });
             rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         }
+        self.check_file()?;
         Ok(self.prepared)
     }
     #[cfg(target_arch = "wasm32")]
@@ -400,6 +423,81 @@ mod tests {
     use super::*;
     use rustgis_data::GeometryType;
     use serde_json::json;
+
+    #[test]
+    fn surface_landing_checks_current_copy_budget_with_or_without_worker_reservation() {
+        for refresh in [false, true] {
+            let (mut s, _, _file) = crate::cmd::select::point_fixture().unwrap();
+            s.undo_memory.memory = None;
+            s.run("layer.template", &json!({"template":"points","name":"Survey"})).unwrap();
+            s.run("edit.addPoint", &json!({"x":10.025,"y":45.995})).unwrap();
+            let id = s.active_layer.unwrap();
+            s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+            let mut ahead = super::super::reads::read_ahead(&mut s, "edit.addPoint", &json!({"x":10.025,"y":45.995})).unwrap();
+            if refresh {
+                s.undo_memory.memory = Some(1 << 30);
+                ahead = ahead.refresh_table_input(&mut s).unwrap();
+                s.undo_memory.memory = None;
+                s.run("edit.addPoint", &json!({"x":10.025,"y":45.995})).unwrap();
+            }
+            let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
+            let before = s.map().layer(id).unwrap().dataset.features.len();
+            let undo = s.undo_depth();
+            s.undo_memory.memory = Some(4);
+            let error = super::super::reads::read_land(&mut s, read).unwrap_err();
+            assert!(error.contains("not enough memory"), "{error}");
+            assert_eq!(s.map().layer(id).unwrap().dataset.features.len(), before);
+            assert_eq!(s.undo_depth(), undo);
+        }
+    }
+
+    #[test]
+    fn missing_surface_sample_does_not_claim_to_erase_a_calculated_height() {
+        let (mut s, _, _file) = crate::cmd::select::point_fixture().unwrap();
+        s.run("layer.template", &json!({"template":"points","name":"Survey"})).unwrap();
+        let id = s.active_layer.unwrap();
+        s.run("edit.addField", &json!({"name":"z","type":"double"})).unwrap();
+        s.run("data.attributeRule", &json!({"name":"Height","kind":"calculation","field":"z","expression":"42"})).unwrap();
+        s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+        let mark = s.notice_mark();
+        s.run("edit.addPoint", &json!({"x":0,"y":0})).unwrap();
+        let ds = &s.map().layer(id).unwrap().dataset;
+        assert_eq!(ds.value(0, ds.field_index("z").unwrap()).as_f64(), Some(42.));
+        let notices: Vec<_> =
+            s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalculationResult)).collect();
+        assert_eq!(notices.len(), 1);
+        assert!(!notices[0].text.contains("z is null"));
+    }
+
+    #[test]
+    fn explicit_new_point_layer_ignores_the_selected_point_layer() {
+        let (mut s, _, _file) = crate::cmd::select::point_fixture().unwrap();
+        s.run("layer.template", &json!({"template":"points","name":"Other"})).unwrap();
+        let other = s.active_layer.unwrap();
+        s.undo_memory.memory = Some(4);
+        let added = s.run("edit.addPoint", &json!({"x":10.025,"y":45.995,"newLayer":true})).unwrap();
+        assert_ne!(added["layer"].as_u64().unwrap() as u32, other);
+        assert!(s.map().layer(other).unwrap().dataset.features.is_empty());
+    }
+
+    #[test]
+    fn surface_read_rejects_a_replaced_local_file() {
+        let (mut s, raster, _file) = crate::cmd::select::point_fixture().unwrap();
+        let path = std::path::PathBuf::from(s.map().layer(raster).unwrap().raster.as_ref().unwrap().path.as_ref().unwrap());
+        let held = s.map_mut().layer_mut(raster).unwrap().raster.as_mut().unwrap().data.as_mut().unwrap();
+        Arc::make_mut(held).set_source_revision(rustgis_data::raster::FileRevision::of(&path).unwrap());
+        s.run("layer.template", &json!({"template":"points","name":"Survey"})).unwrap();
+        s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+        let ahead = super::super::reads::read_ahead(&mut s, "edit.addPoint", &json!({"x":10.025,"y":45.995})).unwrap();
+        let replacement = path.with_extension("replacement.tif");
+        std::fs::copy(&path, &replacement).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
+        let error = super::super::reads::read_land(&mut s, read).unwrap_err();
+        assert!(error.contains("Reload Data"), "{error}");
+        assert!(s.map().layer_by_name("Survey").unwrap().dataset.features.is_empty());
+    }
 
     #[test]
     fn surface_paste_keeps_the_clipboard_admitted_before_the_read() {

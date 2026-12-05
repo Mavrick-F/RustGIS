@@ -449,9 +449,9 @@ fn apply_core<B: AsPrior>(
                 rustgis_data::loss::LossCode::DroppedCalculationResult,
                 crate::notice_text::NoticeText::format(
                     if missing == 1 {
-                        "{surface}: surface elevation is unavailable for {count} added feature in {layer}; z is null"
+                        "{surface}: surface elevation is unavailable for {count} added feature in {layer}"
                     } else {
-                        "{surface}: surface elevation is unavailable for {count} added features in {layer}; z is null"
+                        "{surface}: surface elevation is unavailable for {count} added features in {layer}"
                     },
                     [("surface", surface.clone().into()), ("count", missing.to_string().into()), ("layer", layer_name.clone().into())],
                 ),
