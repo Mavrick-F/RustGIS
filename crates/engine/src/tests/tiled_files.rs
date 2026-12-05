@@ -129,6 +129,49 @@ fn a_large_local_tiled_geotiff_draws_its_full_image_zoomed_in() {
     assert!(far > 40.0, "the overview drawn instead differs: {far}");
 }
 
+#[test]
+fn adding_the_same_tiff_preserves_only_the_current_shared_header() {
+    use crate::render::rustgis_tiles::cog;
+    use rustgis_data::raster::cog::example;
+    let d = dir("header");
+    let path = checkerboard(&d);
+    let mut s = Session::new(Project::default());
+    let params = json!({"path": path});
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &params).unwrap();
+    }
+    assert!(raster(&s, "checks").tiled);
+
+    // An unchanged file can be held on a later add (for example after a memory-budget change).
+    // Keep no reference to the header during that add: the first layer addresses it by path.
+    let landed = cog::info_landed(&path).unwrap();
+    let original = std::sync::Arc::downgrade(&landed);
+    drop(landed);
+    s.run("layer.addData", &params).unwrap();
+    assert!(!raster(&s, "checks (2)").tiled);
+    let landed = cog::info_landed(&path).expect("the first layer's header is still in the cache");
+    assert!(std::sync::Weak::ptr_eq(&original, &std::sync::Arc::downgrade(&landed)));
+
+    // Replacing the TIFF at that path must not reuse the first layer's header.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, example(64, 16)).unwrap();
+    let _held = HeldWhole::at(1);
+    s.run("layer.addData", &params).unwrap();
+    let replaced = cog::info_landed(&path).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&replaced, &landed));
+    assert_eq!(replaced.layout.levels.first().unwrap().width, 64);
+    assert!(raster(&s, "checks (3)").tiled);
+
+    // A failed probe of a broken replacement cannot delay re-adding its repaired file.
+    std::fs::write(&path, b"not a TIFF").unwrap();
+    s.run("layer.addData", &params).unwrap_err();
+    std::fs::write(&path, example(128, 16)).unwrap();
+    s.run("layer.addData", &params).unwrap();
+    assert_eq!(cog::info_landed(&path).unwrap().layout.levels.first().unwrap().width, 128);
+    assert!(raster(&s, "checks (4)").tiled);
+}
+
 /// A project keeps the file as a file (nothing says it is read in place), and reads it in place
 /// again as it opens, as long as it is still too large to hold whole.
 #[test]

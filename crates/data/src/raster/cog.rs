@@ -225,6 +225,9 @@ impl Level {
 pub struct Layout {
     /// The full image first, then its overviews from finest to coarsest.
     pub levels: Vec<Level>,
+    /// The scan reached the end of the IFD chain. The retained levels alone cannot show this:
+    /// a scan cut short can leave later images or transparency masks unseen.
+    pub scan_complete: bool,
     pub crs: Crs,
     /// The full image's georeferencing.
     pub transform: GeoTransform,
@@ -500,20 +503,23 @@ fn read_layout(r: Sparse) -> Result<Parse> {
     let mut masks = 0usize;
     // The full image is in strips: so are the levels read after it.
     let mut strips = false;
-    loop {
-        let subfile = dec.find_tag_unsigned::<u32>(Tag::NewSubfileType).ok().flatten().unwrap_or(0);
+    let scan_complete = loop {
+        let subfile = dec.find_tag_unsigned::<u32>(Tag::NewSubfileType).map_err(err)?.unwrap_or(0);
         // Transparency masks are skipped (a tile is read without its mask's), said, and count
         // toward the scan's bound.
         if subfile & 4 != 0 {
             masks += 1;
             skipped += 1;
             if skipped >= MAX_SKIPPED && dec.more_images() {
-                lost.push(format!("the scan for overviews stopped after {skipped} skipped images: later images aren't read"));
-                break;
+                lost.push(crate::loss::Note::loss(
+                    crate::loss::LossCode::DroppedOverLimit,
+                    format!("the scan for overviews stopped after {skipped} skipped images: later images aren't read"),
+                ));
+                break false;
             }
         } else {
             let (w, h) = dec.dimensions().map_err(err)?;
-            let tiled = dec.find_tag_unsigned::<u32>(Tag::TileWidth).ok().flatten();
+            let tiled = dec.find_tag_unsigned::<u32>(Tag::TileWidth).map_err(err)?;
             // A strip is a tile as wide as the image and `RowsPerStrip` rows tall (the whole image
             // without the tag). A file in strips has its overviews in strips; a tiled file's image in
             // strips ends the scan, as before.
@@ -523,7 +529,13 @@ fn read_layout(r: Sparse) -> Result<Parse> {
             let (tw, th) = match tiled {
                 Some(tw) if !strips => (tw, dec.find_tag_unsigned::<u32>(Tag::TileLength).ok().flatten().unwrap_or(tw)),
                 None if strips => (w, dec.find_tag_unsigned::<u32>(Tag::RowsPerStrip).ok().flatten().unwrap_or(h).min(h)),
-                _ => break,
+                _ => {
+                    lost.push(crate::loss::Note::loss(
+                        crate::loss::LossCode::DroppedValue,
+                        format!("the scan for overviews stopped at image {index}, which changes between tiles and strips: later images aren't read"),
+                    ));
+                    break false;
+                }
             };
             // An overview is smaller than the full image in both width and height, whatever the file's
             // order: TIFF doesn't require the cloud-optimised largest-first order, and some
@@ -570,12 +582,15 @@ fn read_layout(r: Sparse) -> Result<Parse> {
             if passed {
                 skipped += 1;
                 if !dec.more_images() {
-                    break;
+                    break true;
                 }
                 // The scan is bounded: past so many skipped images, the rest aren't read, and said.
                 if skipped >= MAX_SKIPPED {
-                    lost.push(format!("the scan for overviews stopped after {skipped} skipped images: later images aren't read"));
-                    break;
+                    lost.push(crate::loss::Note::loss(
+                        crate::loss::LossCode::DroppedOverLimit,
+                        format!("the scan for overviews stopped after {skipped} skipped images: later images aren't read"),
+                    ));
+                    break false;
                 }
                 dec.next_image().map_err(err)?;
                 index += 1;
@@ -621,16 +636,19 @@ fn read_layout(r: Sparse) -> Result<Parse> {
             levels.push(Level { ifd: index, width: w, height: h, tile_width: tw, tile_height: th, offsets, counts });
         }
         if !dec.more_images() {
-            break;
+            break true;
         }
         // Sorted below, so a file storing its overviews smallest first loses its finest: said.
         if levels.len() >= MAX_LEVELS {
-            lost.push(format!("the scan for overviews stopped at {MAX_LEVELS} levels: later images aren't read"));
-            break;
+            lost.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedOverLimit,
+                format!("the scan for overviews stopped at {MAX_LEVELS} levels: later images aren't read"),
+            ));
+            break false;
         }
         dec.next_image().map_err(err)?;
         index += 1;
-    }
+    };
     // The full image first, then the overviews finest to coarsest, whatever order the file stores
     // them in: the window and the tile layer read them so.
     if levels.len() > 1 {
@@ -666,6 +684,7 @@ fn read_layout(r: Sparse) -> Result<Parse> {
     }
     Ok(Parse::Done(Box::new(Layout {
         levels,
+        scan_complete,
         crs: geo.0,
         transform: geo.1,
         nodata: geo.2.map(super::Exact::wide),
