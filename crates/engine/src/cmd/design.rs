@@ -2412,6 +2412,9 @@ pub(super) fn traverse_geometry(s: &Session, p: &Json) -> Result<(u32, Geometry)
         _ => return Err("traverses go into a line or polygon layer".into()),
     };
     let g = if start_own.is_some() { g } else { super::edit::stored_geometry(s, id, g)? };
+    if !g.is_finite() {
+        return Err("the traverse reaches a place that has no finite coordinates".into());
+    }
     Ok((id, g))
 }
 

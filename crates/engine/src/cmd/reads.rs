@@ -184,7 +184,8 @@ impl ReadAhead {
             return Ok(());
         }
         let table = s.named_table(spec, params);
-        let layer = s.layer_id(params).ok().or(s.active_layer);
+        let layer =
+            if spec.id == "edit.addPoint" { super::edit::point_target(s, params)? } else { s.layer_id(params).ok().or(s.active_layer) };
         let pending = s.room_pending();
         let Some(room) = s.room_for_edit(spec.id, spec.mutates, spec.label, layer, table)? else { return Ok(()) };
         if pending && room.count > 0 {

@@ -164,9 +164,13 @@ the map's **Tracks** layer (made if the map has none), named for when it started
 of positions and its length in minutes. Positions less exact than 50 m are left out, and the
 notice says how many.
 
+When an in-place elevation surface is selected, **Saving track…** keeps the recorded positions
+while heights are read. Recording pauses while saving. The track is cleared only when
+the edit succeeds; Cancel or a failed save keeps it for another **Stop** attempt.
+
 Recording goes on while the app is out of sight or the screen is off. Android shows a notice,
 "RustGIS is recording a track"; iOS shows its indicator that an app is using the location. The
-track is kept in memory until it is stopped: if the app is closed or the system ends it, the track
+track is kept in memory until saving succeeds: if the app is closed or the system ends it, the track
 is lost.
 
 ## Offline basemaps

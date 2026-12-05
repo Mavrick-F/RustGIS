@@ -156,16 +156,24 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
         track::set_field(&ctx, field);
     }
     // A track being recorded says so over the bar, with its Stop, whatever sheet is up.
-    if let Some(recording) = track::field(&ctx).track {
+    if let Some(recording) = track::recording(&ctx) {
         let margin = egui::Margin::symmetric(12, 0);
         egui::Panel::bottom("touch_track").exact_size(TARGET).frame(frame.inner_margin(margin)).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(RichText::new(track::track_text(&recording, app.locate)).size(14.0).color(t.text));
+                ui.label(
+                    RichText::new(if track::saving(&ctx) {
+                        tl!("Saving track…").to_string()
+                    } else {
+                        track::track_text(&recording, app.locate)
+                    })
+                    .size(14.0)
+                    .color(t.text),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if action(ui, &t, tl!("Stop"), 88.0, true, true) {
+                    if action(ui, &t, tl!("Stop"), 88.0, true, !track::saving(&ctx)) {
                         stop_track(app, &ctx);
                     }
-                    if !app.locate && action(ui, &t, tl!("Resume"), 96.0, false, true) {
+                    if !track::saving(&ctx) && !app.locate && action(ui, &t, tl!("Resume"), 96.0, false, true) {
                         app.locate = true;
                     }
                 });
@@ -204,7 +212,7 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
                 MORE_ROWS
                     + if app.locate {
                         MORE_POSITION_ROWS
-                    } else if track::field(&ctx).track.is_some() {
+                    } else if track::recording(&ctx).is_some() {
                         1
                     } else {
                         0
@@ -267,7 +275,7 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
             position(app, &ui.painter().with_clip_rect(map), fix, &t);
         }
         // The track being recorded, as it grows.
-        if let (Some(recording), Some((map, _))) = (track::field(&ctx).track, app.map.view_rect) {
+        if let (Some(recording), Some((map, _))) = (track::recording(&ctx), app.map.view_rect) {
             let painter = ui.painter().with_clip_rect(map);
             // One line for each run of points the view shows (a point behind the globe breaks it,
             // as do a break in the track and a step across the antimeridian, which would be drawn
@@ -346,6 +354,10 @@ fn pinched(ui: &Ui) -> bool {
 
 /// Starts recording a track, turning the device's position on when it is off.
 fn start_track(app: &mut RustGisApp, ctx: &egui::Context) {
+    if track::saving(ctx) {
+        app.session.notify(tl!("Wait for the track to save or press Cancel first."), true);
+        return;
+    }
     let mut state = track::field(ctx);
     state.track = Some(track::Track::new());
     track::set_field(ctx, state);
@@ -357,10 +369,20 @@ fn start_track(app: &mut RustGisApp, ctx: &egui::Context) {
 /// being recorded, and that is said, so its positions aren't lost: Stop tries again. Says whether
 /// no track is being recorded now.
 fn stop_track(app: &mut RustGisApp, ctx: &egui::Context) -> bool {
+    if track::saving(ctx) {
+        return false;
+    }
     let mut state = track::field(ctx);
     let Some(recorded) = state.track.take() else { return true };
     track::set_field(ctx, state);
-    let Err(kept) = track::finish(app, recorded) else { return true };
+    let kept = match track::finish(app, recorded) {
+        Ok(Some(pending)) => {
+            track::keep_save(ctx, pending);
+            return false;
+        }
+        Ok(None) => return true,
+        Err(track) => track,
+    };
     let mut state = track::field(ctx);
     state.track = Some(kept);
     track::set_field(ctx, state);
@@ -1879,7 +1901,7 @@ fn more(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             go_to_position(app);
         }
         // A track: where the device goes, drawn as it goes, and added to the map when stopped.
-        let recording = track::field(&ctx).track.is_some();
+        let recording = track::recording(&ctx).is_some();
         if app.locate || recording {
             let label = if recording { tl!("Stop the Track") } else { tl!("Record a Track") };
             if row(ui, t, "line_tool", label) {
@@ -3367,6 +3389,101 @@ mod tests {
         assert!(!edit::move_point(&mut app, cities.id, row, (5.0, 5.0)));
         assert_eq!(app.session.map().layer(cities.id).unwrap().dataset.features[row].geometry, before);
         assert!(app.session.notices_since(mark).iter().any(|n| n.error && n.text.contains("multipoint")));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_surface_track_is_retained_until_real_save_completion() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_ui_egui::rustgis_engine::{
+            data::raster::{ColorHint, Crs, FileRevision, GeoTransform, Raster, cogwrite},
+            platform::Fix,
+        };
+        struct File(std::path::PathBuf);
+        impl Drop for File {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let file = File(std::env::temp_dir().join(format!("rustgis-track-surface-{}.tif", std::process::id())));
+        let mut raster = Raster::new(
+            "DEM",
+            1,
+            1,
+            vec![vec![7144.75]],
+            GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        std::fs::write(&file.0, cogwrite::write(&raster, 0).unwrap()).unwrap();
+        raster.set_source_revision(FileRevision::of(&file.0).unwrap());
+        for outcome in ["success", "constraint", "cancel"] {
+            let mut app = RustGisApp::with_sample();
+            app.chrome = Some(chrome);
+            app.session.run("layer.template", &json!({"template":"lines","name":"Tracks"})).unwrap();
+            let target = app.session.active_layer.unwrap();
+            if outcome == "constraint" {
+                app.session
+                    .run("data.attributeRule", &json!({"layer":target,"name":"refuse","kind":"constraint","expression":"1 = 0"}))
+                    .unwrap();
+            }
+            let mut layer =
+                rustgis_ui_egui::rustgis_engine::map::raster::RasterLayer::from_path(raster.clone(), file.0.display().to_string());
+            layer.in_place = true;
+            app.session.map_mut().add_raster("DEM", layer);
+            app.session.run("edit.elevation", &json!({"mode":"surface","surface":"DEM"})).unwrap();
+            app.reads_off_frame = true;
+            let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_size(egui::vec2(411., 914.)).build_ui_state(
+                |ui, state: &mut (RustGisApp, bool)| {
+                    if state.1 {
+                        state.0.logic(ui.ctx());
+                        state.0.ui(ui);
+                    } else {
+                        chrome(&mut state.0, ui);
+                    }
+                },
+                (app, false),
+            );
+            let ctx = h.ctx.clone();
+            start_track(&mut h.state_mut().0, &ctx);
+            for lon in [10.1, 10.2] {
+                h.state_mut().0.report_position(Fix { lon, lat: 45.8, accuracy: Some(3.), time: None, elapsed_realtime_nanos: None });
+            }
+            h.run_steps(1);
+            let mark = h.state().0.session.notice_mark();
+            assert!(!stop_track(&mut h.state_mut().0, &ctx), "a queued acknowledgement is not a completed track save");
+            assert!(track::saving(&ctx));
+            assert!(track::field(&ctx).track.is_none(), "recording pauses until the original input is saved");
+            h.state_mut().0.report_position(Fix { lon: 10.3, lat: 45.8, accuracy: Some(3.), time: None, elapsed_realtime_nanos: None });
+            h.run_steps(1);
+            assert_eq!(track::recording(&ctx).unwrap().points.len(), 2, "the retained input stays frozen");
+            assert!(!h.state().0.session.notices_since(mark).iter().any(|n| n.text.starts_with("Added the track")));
+            if outcome == "cancel" {
+                h.get_by_label("Cancel").click();
+                h.run_steps(1);
+            }
+            h.state_mut().1 = true;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while h.state().0.background_busy() {
+                assert!(std::time::Instant::now() < deadline, "track save never completed");
+                h.run_steps(1);
+                std::thread::yield_now();
+            }
+            h.run_steps(1);
+            let app = &h.state().0;
+            let ds = &app.session.map().layer(target).unwrap().dataset;
+            if outcome == "success" {
+                assert!(track::field(&ctx).track.is_none());
+                assert_eq!(ds.features.len(), 1);
+                assert_eq!(ds.value(0, ds.field_index("z").unwrap()).as_f64(), Some(7144.75));
+            } else {
+                assert_eq!(track::field(&ctx).track.as_ref().map(|t| t.points.len()), Some(2));
+                assert!(ds.features.is_empty());
+            }
+        }
     }
 
     #[test]

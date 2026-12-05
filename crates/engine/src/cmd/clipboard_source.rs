@@ -3,11 +3,17 @@
 use super::{Session, ps};
 use rustgis_data::{
     Dataset, Geometry, GeometryType, Value,
+    io::PASTE_SCHEMA_BYTES_PER_FIELD,
     loss::Notes,
     raster::{Crs, Reprojection},
 };
 use rustgis_geom::Coord;
 use serde_json::Value as Json;
+
+/// Plans paste space for both the admitted input and converted output.
+pub(super) fn preparation_budget() -> usize {
+    rustgis_data::memory::planned(1 << 20, 64 << 20, 2)
+}
 
 pub(super) enum Input {
     Text(String),
@@ -47,7 +53,7 @@ impl Seed {
         }
         let input = match ps(p, "text").map(str::trim).filter(|t| !t.is_empty()) {
             Some(text) => {
-                let cap = rustgis_data::memory::planned(1 << 20, 64 << 20, 2) / 8;
+                let cap = preparation_budget() / 8;
                 if text.len() > cap {
                     return Err(format!("the pasted text is too large for this read ({cap} bytes); paste fewer features at a time"));
                 }
@@ -57,8 +63,11 @@ impl Seed {
                 let src = &s.clipboard.as_ref().ok_or("nothing has been copied")?.data;
                 {
                     super::surface::check_size(src.features.len())?;
-                    let bytes = src.fields.iter().fold(src.fields.len().saturating_mul(1024), |n, f| n.saturating_add(f.name.len()));
-                    if bytes > rustgis_data::memory::planned(1 << 20, 64 << 20, 2) {
+                    let bytes = src
+                        .fields
+                        .iter()
+                        .fold(src.fields.len().saturating_mul(PASTE_SCHEMA_BYTES_PER_FIELD), |n, f| n.saturating_add(f.name.len()));
+                    if bytes > preparation_budget() {
                         return Err("the copied schema is too large; paste fewer fields at a time".into());
                     }
                 }
@@ -73,9 +82,8 @@ impl Seed {
         let (src, said) = match self.input {
             Input::Copied(src) => (src, Notes::default()),
             Input::Text(text) => {
-                let (src, report) =
-                    rustgis_data::io::read_geojson_with_limit(&text, "Pasted", rustgis_data::memory::planned(1 << 20, 64 << 20, 2))
-                        .map_err(|e| format!("the pasted text isn't GeoJSON features: {e}"))?;
+                let (src, report) = rustgis_data::io::read_geojson_with_limit(&text, "Pasted", preparation_budget())
+                    .map_err(|e| format!("the pasted text isn't GeoJSON features: {e}"))?;
                 (src, report.messages.prefixed("Pasted text"))
             }
         };
@@ -83,12 +91,12 @@ impl Seed {
             return Err("the clipboard has no features".into());
         }
         super::surface::check_size(src.features.len())?;
-        let bytes = src.fields.len().saturating_mul(1024);
+        let bytes = src.fields.len().saturating_mul(PASTE_SCHEMA_BYTES_PER_FIELD);
         Ok(Preparing {
             pasted: Pasted { src, said, unplaced: 0, want: self.want },
             own: self.own,
             name: self.name,
-            budget: rustgis_data::memory::planned(1 << 20, 64 << 20, 2),
+            budget: preparation_budget(),
             bytes,
             row: 0,
             sizing: true,

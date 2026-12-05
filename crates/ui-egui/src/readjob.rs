@@ -75,7 +75,9 @@ impl Reads {
     }
     pub(crate) fn cancel_annotation_grid(&mut self, request: u64) {
         self.cancel_where(|a| {
-            a.command == "raster.imageGrid" && a.relay.is_none() && matches!(a.then, Some(Completion::ImageGrid(id)) if id == request)
+            a.command == "raster.imageGrid"
+                && a.relay.is_none()
+                && matches!(a.then.as_ref(), Some(Completion::ImageGrid(id)) if *id == request)
         });
     }
     fn cancel_where(&mut self, belongs: impl Fn(&Asked) -> bool) {
@@ -125,9 +127,10 @@ struct Asked {
 /// What a caller does once the command lands (Model Designer shows its run).
 pub type Then = fn(&mut RustGisApp, Landed);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Completion {
     Command(Then),
+    Arrived(crate::Slot<Landed>),
     ShapeConversion(Option<u64>),
     WorkflowSimilar(u64),
     ImageGrid(u64),
@@ -136,6 +139,9 @@ impl Completion {
     fn deliver(self, app: &mut RustGisApp, result: Landed) {
         match self {
             Self::Command(then) => then(app, result),
+            Self::Arrived(slot) => {
+                *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+            }
             Self::ShapeConversion(request) => crate::shapeconvert::landed(app, request, result),
             Self::WorkflowSimilar(request) => crate::analysispane::similar_ran(app, request, result),
             Self::ImageGrid(request) => crate::annotation::landed(app, request, result),
@@ -176,6 +182,11 @@ pub fn run(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Valu
 /// it never ran.
 pub fn run_then(app: &mut RustGisApp, command: &'static str, p: Value, then: Option<Then>) -> Result<Value, String> {
     run_presented(app, command, p, then.map(Completion::Command), None, None)
+}
+
+/// The caller keeps its input until this one-use completion slot receives the real result.
+pub(crate) fn run_with_reply(app: &mut RustGisApp, command: &'static str, p: Value, slot: crate::Slot<Landed>) -> Result<Value, String> {
+    run_presented(app, command, p, Some(Completion::Arrived(slot)), None, None)
 }
 
 /// Carries the originating request through success, failure and abandonment callbacks alike.
@@ -346,7 +357,7 @@ fn run_presented(
         Ok(p) => start(app, asked, p),
         Err(why) => {
             let why = why.to_string();
-            not_run(app, then, why.clone());
+            not_run(app, asked.then.clone(), why.clone());
             Err(why)
         }
     }
@@ -396,7 +407,7 @@ fn not_run_asked(app: &mut RustGisApp, asked: &Asked, why: String) {
     if matches!(asked.command, "layer.reloadData" | "map.reloadTiles") {
         crate::diskwatch::not_read(app, asked.command, &asked.params);
     }
-    not_run(app, asked.then, why.clone());
+    not_run(app, asked.then.clone(), why.clone());
     if let Some(relay) = &asked.relay {
         relay.begin_archive_landing(&app.session);
         finish_relay(app, relay, Err(why));
@@ -896,7 +907,7 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
 /// `asked` will never run: its `then` is told, and a relay's agent is answered with `why` for the
 /// command and everything after it in its message, none of which runs.
 fn abandon_asked(app: &mut RustGisApp, asked: &Asked, why: String) {
-    not_run(app, asked.then, why.clone());
+    not_run(app, asked.then.clone(), why.clone());
     if let Some(relay) = &asked.relay {
         relay.begin_archive_landing(&app.session);
         relay.abandon_archive_read(&mut app.session, why);
@@ -939,7 +950,8 @@ pub fn status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     let cancellable = !job.control.is_cancelled();
     ui.spinner();
     let mut cancel = size.cancel_first(ui, cancellable);
-    // The surface read's Cancel stays in view even when its progress would overflow the strip.
+    // cancel_first draws only on touch. The default desktop puts surface Cancel here, before
+    // words/progress can fill the strip, and skips its usual trailing button below.
     let surface = rustgis_engine::cmd::surface::COMMANDS.contains(&job.asked.command);
     if surface && app.chrome.is_none() {
         cancel |= ui.add_enabled(cancellable, egui::Button::new(tl!("Cancel")).small()).clicked();
@@ -1014,13 +1026,14 @@ mod tests {
             let add = |app: &mut RustGisApp, params| {
                 if browser { crate::surfaceui::start(app, "edit.addPoint", params) } else { app.run("edit.addPoint", params) }
             };
+            let mut copied = rustgis_engine::data::Dataset::new("copied", rustgis_engine::data::GeometryType::Point, Vec::new());
+            copied.push(Some(rustgis_engine::data::Geometry::Point(rustgis_engine::geom::Coord::new(10.005, 45.995))), Vec::new());
+            app.session.clipboard = Some(rustgis_engine::cmd::clipboard::Clipboard { data: copied });
+            let completion = crate::Slot::default();
             if browser {
-                let mut copied = rustgis_engine::data::Dataset::new("copied", rustgis_engine::data::GeometryType::Point, Vec::new());
-                copied.push(Some(rustgis_engine::data::Geometry::Point(rustgis_engine::geom::Coord::new(10.005, 45.995))), Vec::new());
-                app.session.clipboard = Some(rustgis_engine::cmd::clipboard::Clipboard { data: copied });
-                crate::surfaceui::start(&mut app, "edit.paste", Value::Null).unwrap();
+                crate::surfaceui::start_with_reply(&mut app, "edit.paste", Value::Null, completion.clone()).unwrap();
             } else {
-                add(&mut app, json!({"layer":"Survey","x":10.005,"y":45.995})).unwrap();
+                app.run("edit.paste", Value::Null).unwrap();
             }
             assert!(app.session.map().layer(target).unwrap().dataset.features.is_empty());
             assert!(app.reads.job.is_some() || crate::surfaceui::busy(&app));
@@ -1063,6 +1076,10 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline, "surface edit never landed");
                 h.run_steps(1);
                 std::thread::yield_now();
+            }
+            if browser {
+                let result = completion.lock().unwrap().take().expect("a completed browser read reports its actual result");
+                assert_eq!(matches!(result, Landed::Ran(Ok(_))), !cancel && !replaced);
             }
             let app = &h.state().0;
             let l = app.session.map().layer(target).unwrap();

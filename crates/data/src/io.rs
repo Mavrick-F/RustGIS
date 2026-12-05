@@ -2253,6 +2253,9 @@ pub fn read_geojson(text: &str, name: &str) -> Result<(Dataset, ReadReport)> {
     read_geojson_budget(text, name, None)
 }
 
+/// Conservative per-field schema allowance when planning clipboard preparation, beyond cells.
+pub const PASTE_SCHEMA_BYTES_PER_FIELD: usize = 1024;
+
 /// Bounds dense attribute expansion before materializing clipboard rows.
 pub fn read_geojson_with_limit(text: &str, name: &str, bytes: usize) -> Result<(Dataset, ReadReport)> {
     read_geojson_budget(text, name, Some(bytes))
@@ -2684,7 +2687,7 @@ impl Collector {
         let table = cells.saturating_mul(std::mem::size_of::<Value>() as u64);
         if let Some(budget) = self.budget {
             let rows = (self.features.len() as u64).saturating_mul(std::mem::size_of::<crate::Feature>() as u64);
-            let schema = (fields.len() as u64).saturating_mul(1024);
+            let schema = (fields.len() as u64).saturating_mul(PASTE_SCHEMA_BYTES_PER_FIELD as u64);
             if table.saturating_add(rows).saturating_add(schema) > budget as u64 {
                 return Err(DataError::Format(format!(
                     "{name}: the expanded features exceed {budget} bytes of paste preparation; paste fewer features or fields at a time"

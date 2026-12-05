@@ -17,16 +17,37 @@ struct Pending {
     ahead: Option<reads::ReadAhead>,
     slot: crate::Slot<Result<reads::Read, String>>,
     control: Arc<Control>,
+    completed: Option<crate::Slot<crate::Landed>>,
 }
 impl Drop for Pending {
     fn drop(&mut self) {
         self.control.cancel();
+        if let Some(slot) = self.completed.take() {
+            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(crate::Landed::NotRun(tl!("Surface edit did not finish; try again.").to_string()));
+        }
     }
 }
 pub(crate) fn busy(app: &RustGisApp) -> bool {
     !app.surface_reads.pending.is_empty()
 }
 pub(crate) fn start(app: &mut RustGisApp, command: &'static str, params: Value) -> Result<Value, String> {
+    start_inner(app, command, params, None)
+}
+pub(crate) fn start_with_reply(
+    app: &mut RustGisApp,
+    command: &'static str,
+    params: Value,
+    completed: crate::Slot<crate::Landed>,
+) -> Result<Value, String> {
+    start_inner(app, command, params, Some(completed))
+}
+fn start_inner(
+    app: &mut RustGisApp,
+    command: &'static str,
+    params: Value,
+    completed: Option<crate::Slot<crate::Landed>>,
+) -> Result<Value, String> {
     let mark = app.session.notice_mark();
     let params = if params.is_null() { json!({}) } else { params };
     let result = (|| {
@@ -49,6 +70,7 @@ pub(crate) fn start(app: &mut RustGisApp, command: &'static str, params: Value) 
             ahead: Some(ahead),
             slot: crate::Slot::default(),
             control: Control::new(),
+            completed,
         });
         launch(app);
         Ok(json!({"started":"Read Surface Elevation"}))
@@ -91,15 +113,23 @@ pub(crate) fn follow(app: &mut RustGisApp) -> bool {
         return false;
     }
     let Some(answer) = answer else { return true };
-    let Some(pending) = app.surface_reads.pending.pop_front() else { return false };
+    let Some(mut pending) = app.surface_reads.pending.pop_front() else { return false };
     let mark = app.session.notice_mark();
-    match answer {
+    let result = match answer {
         Ok(read) => {
-            if app.run_read(pending.command, pending.params.clone(), read).is_ok() {
+            let result = app.run_read(pending.command, pending.params.clone(), read);
+            if result.is_ok() {
                 app.map.invalidate();
             }
+            crate::Landed::Ran(result)
         }
-        Err(error) => app.command_failed(pending.command, &error, mark),
+        Err(error) => {
+            app.command_failed(pending.command, &error, mark);
+            crate::Landed::NotRun(error)
+        }
+    };
+    if let Some(slot) = pending.completed.take() {
+        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
     }
     launch(app);
     busy(app)

@@ -121,8 +121,8 @@ fn clip(s: &Session, p: &Value) -> Result<(Dataset, rustgis_data::loss::Notes), 
         Some(t) => {
             // Held as the text gives them: in the system a legacy `crs` member names, else in
             // longitude/latitude.
-            let (ds, report) =
-                rustgis_data::io::read_geojson(t, "Pasted").map_err(|e| format!("the pasted text isn't GeoJSON features: {e}"))?;
+            let (ds, report) = rustgis_data::io::read_geojson_with_limit(t, "Pasted", super::clipboard_source::preparation_budget())
+                .map_err(|e| format!("the pasted text isn't GeoJSON features: {e}"))?;
             let said = report.messages.prefixed("Pasted text");
             if ds.features.is_empty() { Err("the pasted text has no features".into()) } else { Ok((ds, said)) }
         }
@@ -346,6 +346,29 @@ fn copy_path(s: &mut Session, p: &Value) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_geojson_is_bounded_for_ordinary_paste_and_paste_special() {
+        let features: Vec<_> = (0..1800)
+            .map(|i| json!({"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{format!("f{i}"):i}}))
+            .collect();
+        let text = json!({"type":"FeatureCollection","features":features}).to_string();
+        for command in ["edit.paste", "edit.pasteSpecial"] {
+            let mut s = Session::new(crate::Project::default());
+            s.run("layer.template", &json!({"template":"points","name":"Target"})).unwrap();
+            let target = s.active_layer.unwrap();
+            let undo = s.undo_depth();
+            let layers = s.map().layers.len();
+            let error = s.run(command, &json!({"text":text})).unwrap_err();
+            assert!(error.contains("paste fewer features"), "{command}: {error}");
+            assert!(s.map().layer(target).unwrap().dataset.features.is_empty());
+            assert_eq!(s.map().layers.len(), layers);
+            assert_eq!(s.undo_depth(), undo);
+            let small = json!({"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{"name":"small"}}).to_string();
+            let result = s.run(command, &json!({"text":small})).unwrap();
+            assert_eq!(result["pasted"], 1);
+        }
+    }
 
     /// A paste that would need ids past the largest there is is refused, with nothing pasted,
     /// rather than giving pasted features one id between them.

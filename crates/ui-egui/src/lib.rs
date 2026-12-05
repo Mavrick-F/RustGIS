@@ -3762,6 +3762,39 @@ impl RustGisApp {
         self.ui.last_project = Some(path);
     }
 
+    /// Adds a map feature, delivering its actual outcome to `completed` even when heights read
+    /// in the background. A queued acknowledgement is not an edit result. Tables use their own
+    /// worker path and are not accepted here.
+    pub fn add_map_feature_by_user(&mut self, mut params: Value, completed: Slot<Landed>) -> Result<Value, String> {
+        i18n::unmark_params(&mut params);
+        if params.get("table").is_some_and(|v| !v.is_null()) {
+            let error = tl!("This addition needs a map layer, not a table.").to_string();
+            *completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Landed::NotRun(error.clone()));
+            return Err(error);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.session.statistics_need_read_ahead(self.reads_off_frame);
+        if rustgis_engine::cmd::surface::reads_in_place(&self.session, "edit.addFeature", &params)
+            && (cfg!(target_arch = "wasm32") || self.reads_off_frame)
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            let result = readjob::run_with_reply(self, "edit.addFeature", params, completed.clone());
+            #[cfg(target_arch = "wasm32")]
+            let result = surfaceui::start_with_reply(self, "edit.addFeature", params, completed.clone());
+            if let Err(error) = &result {
+                let mut slot = completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(Landed::NotRun(error.clone()));
+                }
+            }
+            result
+        } else {
+            let result = self.run_by_user("edit.addFeature", params);
+            *completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Landed::Ran(result.clone()));
+            result
+        }
+    }
+
     /// Runs a command the user asked for in the interface (a button, a menu, a shortcut, Command
     /// Search, a file dropped on the window): one that would replace a project with unsaved
     /// changes asks to save them first, and runs once answered; a plugin command with a dialog,
@@ -4331,7 +4364,7 @@ impl RustGisApp {
         }
         // Coordinate entry uses only a loaded point layer; a fallback must not record the
         // incompatible selection as an explicit target that replay would refuse.
-        if id == "edit.addPoint" && params.get("newLayer").and_then(Value::as_bool) == Some(true) {
+        if id == "edit.addPoint" && params.get("newLayer").and_then(rustgis_engine::cmd::bool_value) == Some(true) {
             return None;
         }
         if id == "edit.addPoint"
@@ -13313,5 +13346,26 @@ mod datum_grid_setting_tests {
             assert!(!app.ui.download_grids && !rustgis_engine::grids::enabled());
         }
         assert_eq!(saved.lock().unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod surface_recording_tests {
+    use super::*;
+    #[test]
+    fn new_layer_recording_accepts_the_engines_true_values() {
+        for value in [json!(1), json!("true"), json!(true)] {
+            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            app.run("layer.template", json!({"template":"points","name":"Existing"})).unwrap();
+            let existing = app.session.active_layer.unwrap();
+            app.ws.recording = Some(Vec::new());
+            app.run("edit.addPoint", json!({"x":1,"y":2,"newLayer":value})).unwrap();
+            let step = app.ws.recording.as_ref().unwrap().last().unwrap();
+            assert!(step.params.get("layer").is_none(), "{:?}", step.params);
+            let params = step.params.clone();
+            app.session.active_layer = Some(existing);
+            app.run("edit.addPoint", params).unwrap();
+            assert!(app.session.map().layer(existing).unwrap().dataset.features.is_empty());
+        }
     }
 }
