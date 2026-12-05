@@ -3848,11 +3848,28 @@ fn interior_point(g: &Geometry) -> Option<Geometry> {
 fn feature_to_point(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
     let mut out = copy_schema(ds, out_name(p, format!("{}_Points", ds.name)), GeometryType::Point);
-    let features: Vec<rustgis_data::RowRef<'_>> = rows(inp, p, "input", ds).into_iter().filter_map(|r| ds.features.row(r)).collect();
+    let picked = rows(inp, p, "input", ds);
+    let every_row = picked.len() == ds.features.len() && picked.iter().enumerate().all(|(i, r)| i == *r);
+    let features: Vec<rustgis_data::RowRef<'_>> = picked.into_iter().filter_map(|r| ds.features.row(r)).collect();
     // Each feature's point made on several cores for many (#1252), placed in their order.
     crate::control::begin(features.len());
     let points =
         crate::parallel::try_map(&features, PARALLEL_FEATURES, || (), |_, _, f| Ok::<_, String>(f.geometry().and_then(interior_point)))?;
+    let points = if every_row {
+        // Every row, in order: the points keep the input's columns of values, shared (#2431).
+        let mut values = ds.features.clone();
+        values.fit_values(out.fields.len());
+        match values.with_geometry(points) {
+            Ok(rows) => {
+                out.features = rows;
+                let n = out.features.len();
+                return result(out, format!("Feature To Point: {n} points"));
+            }
+            Err(points) => points,
+        }
+    } else {
+        points
+    };
     for (f, point) in features.iter().zip(points) {
         out.push(point, f.values().cloned().collect());
     }

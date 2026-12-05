@@ -360,6 +360,31 @@ impl Table {
         self.ncols = self.ncols.saturating_add(n);
     }
 
+    /// The same rows' values (their columns shared, not copied) with `geometry`, one per row in
+    /// order, and ids numbered from 1; `None` when there isn't one geometry per row.
+    pub(crate) fn with_geometry(&self, geometry: Vec<Option<Geometry>>) -> Option<Table> {
+        if geometry.len() != self.len() {
+            return None;
+        }
+        let mut geometry = geometry.into_iter();
+        let mut id = 0u64;
+        let parts = self
+            .parts
+            .iter()
+            .map(|p| {
+                let n = p.len();
+                let ids = (0..n)
+                    .map(|_| {
+                        id = id.saturating_add(1);
+                        id
+                    })
+                    .collect();
+                Part { ids: Arc::new(ids), geoms: Arc::new(geometry.by_ref().take(n).collect()), cols: p.cols.clone() }
+            })
+            .collect();
+        Some(Table { starts: self.starts.clone(), uniform: self.uniform, ncols: self.ncols, parts, ..Table::default() })
+    }
+
     /// Adds one column holding `values` in row order; `values` must have one per row.
     pub(crate) fn push_column(&mut self, values: Vec<Value>) -> Result<(), Vec<Value>> {
         if values.len() != self.len() {

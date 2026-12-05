@@ -399,6 +399,19 @@ impl Features {
         Ok(())
     }
 
+    /// New rows holding these rows' values, their columns shared rather than copied, with
+    /// `geometry` (one per row, in order) and ids numbered from 1: for a tool whose output keeps
+    /// every input row's values with a new shape (Feature To Point). Gives `geometry` back when
+    /// there isn't one per row.
+    pub fn with_geometry(&self, geometry: Vec<Option<Geometry>>) -> Result<Features, Vec<Option<Geometry>>> {
+        let n = geometry.len();
+        if n != self.len() {
+            return Err(geometry);
+        }
+        let Some(table) = self.table.with_geometry(geometry) else { return Err(Vec::new()) };
+        Ok(Features { table: Arc::new(table), shapes: Default::default(), max_id: Some(n as u64), id_floor: 0 })
+    }
+
     /// Adds a column after the last holding `values`, one per row in order; gives `values` back,
     /// and nothing changes, when there isn't one per row (Join Field's new columns).
     pub fn push_column(&mut self, values: Vec<Value>) -> Result<(), Vec<Value>> {
