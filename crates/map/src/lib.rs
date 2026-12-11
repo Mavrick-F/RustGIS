@@ -2101,6 +2101,97 @@ impl Layer {
         self.geometry_rev
     }
 
+    /// Empties the rows a layer read in place read for the view, as an Undo step holds it: its
+    /// source keeps its settings and opening but no window, and the features selected are parked by
+    /// their ids ([`source::SourceLayer::saved_selection`]) for the rows read or taken next
+    /// ([`Layer::take_read_rows`]). Does nothing to a layer not read in place.
+    pub fn empty_read_rows(&mut self) {
+        let mut selected: Vec<u64> = self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()).collect();
+        let Some(src) = &mut self.source else { return };
+        selected.append(&mut src.saved_selection);
+        src.reset();
+        src.hold_read_notes();
+        src.saved_selection = selected;
+        self.dataset.features = Vec::new().into();
+        self.selection.clear();
+        self.touch_geometry();
+    }
+
+    /// After Undo or Redo puts this layer, read in place, back in place of `live` (the same layer
+    /// as it was until then): takes the rows `live` read for the view, its source's view and what
+    /// drawing made of the rows, when its source reads what `live`'s does
+    /// ([`source::SourceLayer::reads_as`]) with the same fields and coordinate system. The features
+    /// this layer had selected are selected among them by their ids (selecting is an Undo step);
+    /// those not among them stay parked for the next read. `live` is left emptied
+    /// ([`Layer::empty_read_rows`]), as an Undo step holds it. Returns whether the rows were taken;
+    /// otherwise the view is read again. A different definition query, projection or datum grid
+    /// is taken from here as when it is changed, by reading again where that needs it.
+    pub fn take_read_rows(&mut self, live: &mut Layer) -> bool {
+        let reads_as = match (&self.source, &live.source) {
+            (Some(restored), Some(read)) => restored.reads_as(read),
+            _ => false,
+        };
+        // The fields' names and types: what the rows' values are read as (an alias isn't).
+        let (fields, live_fields) = (&self.dataset.fields, &live.dataset.fields);
+        let same_schema =
+            fields.len() == live_fields.len() && fields.iter().zip(live_fields).all(|(a, b)| a.name == b.name && a.ty == b.ty);
+        if !reads_as || !same_schema || self.dataset.crs != live.dataset.crs || self.dataset.geometry_type != live.dataset.geometry_type {
+            return false;
+        }
+        let selected_ids = |l: &mut Layer| {
+            let mut ids: Vec<u64> = l.selection.iter().filter_map(|r| l.dataset.features.row(*r)).map(|f| f.id()).collect();
+            if let Some(src) = &mut l.source {
+                ids.append(&mut src.saved_selection);
+            }
+            ids
+        };
+        let wanted: std::collections::HashSet<u64> = selected_ids(self).into_iter().collect();
+        let live_selected = selected_ids(live);
+        std::mem::swap(&mut self.source, &mut live.source);
+        std::mem::swap(&mut self.dataset.features, &mut live.dataset.features);
+        std::mem::swap(&mut self.dataset.held_in, &mut live.dataset.held_in);
+        std::mem::swap(&mut self.dataset.windowed, &mut live.dataset.windowed);
+        // What drawing made of the rows, keyed by them and by their revision, which go together.
+        self.geometry_rev = live.geometry_rev;
+        std::mem::swap(&mut self.projected, &mut live.projected);
+        std::mem::swap(&mut self.projected_own, &mut live.projected_own);
+        std::mem::swap(&mut self.display, &mut live.display);
+        std::mem::swap(&mut self.display_rejected, &mut live.display_rejected);
+        std::mem::swap(&mut self.display_shapes, &mut live.display_shapes);
+        std::mem::swap(&mut self.display_levels, &mut live.display_levels);
+        std::mem::swap(&mut self.projected_extents, &mut live.projected_extents);
+        std::mem::swap(&mut self.projected_vertices, &mut live.projected_vertices);
+        std::mem::swap(&mut self.thinned, &mut live.thinned);
+        std::mem::swap(&mut self.projected_rev, &mut live.projected_rev);
+        std::mem::swap(&mut self.projected_shapes, &mut live.projected_shapes);
+        std::mem::swap(&mut self.projected_for, &mut live.projected_for);
+        std::mem::swap(&mut self.projected_crs, &mut live.projected_crs);
+        std::mem::swap(&mut self.lonlat, &mut live.lonlat);
+        std::mem::swap(&mut self.unplaced, &mut live.unplaced);
+        std::mem::swap(&mut self.flat_unplaced, &mut live.flat_unplaced);
+        std::mem::swap(&mut self.extent_cache, &mut live.extent_cache);
+        std::mem::swap(&mut self.row_boxes, &mut live.row_boxes);
+        std::mem::swap(&mut self.drawn, &mut live.drawn);
+        std::mem::swap(&mut self.view_memory, &mut live.view_memory);
+        std::mem::swap(&mut self.geometry_kinds, &mut live.geometry_kinds);
+        self.selection = self.dataset.features.rows().enumerate().filter(|(_, f)| wanted.contains(&f.id())).map(|(r, _)| r).collect();
+        let found: std::collections::HashSet<u64> =
+            self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()).collect();
+        if let Some(src) = &mut self.source {
+            src.saved_selection = wanted.into_iter().filter(|id| !found.contains(id)).collect();
+        }
+        // `live` holds this layer's emptied source and rows now: an Undo step's layer, drawn from
+        // nothing, its own selection parked.
+        live.selection.clear();
+        live.clear_cache();
+        live.touch_geometry();
+        if let Some(src) = &mut live.source {
+            src.hold_read_notes();
+            src.saved_selection = live_selected;
+        }
+        true
+    }
+
     /// Marks geometry as changed.
     pub fn touch_geometry(&mut self) {
         self.geometry_rev = self.geometry_rev.wrapping_add(1);
