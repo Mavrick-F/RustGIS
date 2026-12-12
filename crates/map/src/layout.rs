@@ -207,6 +207,11 @@ pub struct Element {
     /// before keeps its bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<Anchor>,
+    /// The soft shadow it casts on what is under it (#3458); none by default, so a layout saved
+    /// before keeps its look and its bytes. Only a rectangle draws one so far
+    /// ([`ElementKind::casts_shadow`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<Shadow>,
     pub kind: ElementKind,
     /// What the read of this element left out.
     #[serde(skip)]
@@ -298,6 +303,104 @@ pub const MAX_BACKGROUND_WIDTH: f64 = 50.0;
 pub const MAX_BACKGROUND_RADIUS: f64 = 50.0;
 /// The farthest a background reaches past its element's box on each side (mm).
 pub const MAX_BACKGROUND_PADDING: f64 = 50.0;
+
+/// The farthest a layout element's shadow is moved either way, in millimetres: within a layer's
+/// drop shadow's [`SHADOW_OFFSET_POINTS`](crate::effects::SHADOW_OFFSET_POINTS), which draws it.
+pub const SHADOW_OFFSET_MM: f64 = 25.0;
+/// The widest a layout element's shadow's blur is, in millimetres: within a layer's drop shadow's
+/// [`SHADOW_BLUR_POINTS`](crate::effects::SHADOW_BLUR_POINTS).
+pub const SHADOW_BLUR_MM: f64 = 12.0;
+
+/// A soft shadow a layout element casts on what is under it (#3458): the element's shape moved
+/// by (`dx`, `dy`) and blurred by `blur`, in millimetres on the page, painted in `color` at
+/// `opacity`, drawn just under the element. A file's keys left out take the defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Shadow {
+    /// Across (right) and down, -[`SHADOW_OFFSET_MM`] to [`SHADOW_OFFSET_MM`].
+    #[serde(default = "shadow_dx")]
+    pub dx: f64,
+    #[serde(default = "shadow_dy")]
+    pub dy: f64,
+    /// How far the edge spreads, 0 (a hard edge) to [`SHADOW_BLUR_MM`].
+    #[serde(default = "shadow_blur")]
+    pub blur: f64,
+    /// Black unless given; a translucent one is drawn with its alpha times `opacity`.
+    #[serde(default = "shadow_color")]
+    pub color: Rgba,
+    /// 0 to 1.
+    #[serde(default = "shadow_opacity")]
+    pub opacity: f64,
+}
+
+fn shadow_dx() -> f64 {
+    1.5
+}
+
+fn shadow_dy() -> f64 {
+    2.0
+}
+
+fn shadow_blur() -> f64 {
+    3.0
+}
+
+fn shadow_color() -> Rgba {
+    Rgba::rgb(0, 0, 0)
+}
+
+fn shadow_opacity() -> f64 {
+    0.35
+}
+
+impl Default for Shadow {
+    fn default() -> Self {
+        Shadow { dx: shadow_dx(), dy: shadow_dy(), blur: shadow_blur(), color: shadow_color(), opacity: shadow_opacity() }
+    }
+}
+
+impl Shadow {
+    /// Why the settings can't be drawn as they are: an offset, a blur or an opacity outside its
+    /// range, or not a number.
+    pub fn check(&self) -> Result<(), String> {
+        let lim = SHADOW_OFFSET_MM;
+        if ![self.dx, self.dy].iter().all(|v| v.is_finite() && v.abs() <= lim) {
+            return Err(format!("a shadow's dx and dy are -{lim} to {lim} millimetres"));
+        }
+        if !(self.blur.is_finite() && (0.0..=SHADOW_BLUR_MM).contains(&self.blur)) {
+            return Err(format!("a shadow's blur is 0 to {SHADOW_BLUR_MM} millimetres"));
+        }
+        if !(self.opacity.is_finite() && (0.0..=1.0).contains(&self.opacity)) {
+            return Err("a shadow's opacity is 0 to 1".into());
+        }
+        Ok(())
+    }
+
+    /// As it is drawn: each number held to its range, one that isn't a number at its default
+    /// (a file edited by hand).
+    pub fn drawn(&self) -> Shadow {
+        let d = Shadow::default();
+        let held = |v: f64, dv: f64, lo: f64, hi: f64| if v.is_finite() { v.clamp(lo, hi) } else { dv };
+        Shadow {
+            dx: held(self.dx, d.dx, -SHADOW_OFFSET_MM, SHADOW_OFFSET_MM),
+            dy: held(self.dy, d.dy, -SHADOW_OFFSET_MM, SHADOW_OFFSET_MM),
+            blur: held(self.blur, d.blur, 0.0, SHADOW_BLUR_MM),
+            color: self.color,
+            opacity: held(self.opacity, d.opacity, 0.0, 1.0),
+        }
+    }
+
+    /// The layer drop shadow that draws it, its millimetres in points (`PT_PER_MM` to one).
+    pub fn in_points(&self) -> crate::effects::DropShadow {
+        let s = self.drawn();
+        crate::effects::DropShadow {
+            dx: s.dx * PT_PER_MM,
+            dy: s.dy * PT_PER_MM,
+            blur: s.blur * PT_PER_MM,
+            color: s.color,
+            opacity: s.opacity,
+        }
+    }
+}
 
 impl Background {
     /// Filled with `fill`: no outline, square corners, no padding.
@@ -617,6 +720,7 @@ impl Layout {
             background: None,
             rotation: 0.0,
             anchor: None,
+            shadow: None,
             kind,
             font_unread: FontUnread::default(),
         });
@@ -811,6 +915,7 @@ impl Layout {
                     scale,
                     shape,
                     grid,
+                    grids,
                     sections,
                     bearing,
                     pitch,
@@ -845,43 +950,58 @@ impl Layout {
                             *shape = FrameShape::Rectangle;
                         }
                     }
-                    if let Some(g) = grid {
-                        // A graticule's step in degrees, a measured grid's in its system's units.
-                        let step = finite_or(g.step, 0.0);
-                        g.step = match g.kind {
-                            GridKind::Graticule => step.clamp(0.0, MAX_GRATICULE_STEP),
-                            GridKind::Measured if step <= 0.0 => 0.0,
-                            GridKind::Measured => step.clamp(MIN_MEASURED_STEP, MAX_MEASURED_STEP),
-                        };
-                        // The step across too; one that isn't a positive number is the first's again.
-                        g.step_y = g.step_y.filter(|y| y.is_finite() && *y > 0.0).map(|y| match g.kind {
-                            GridKind::Graticule => y.clamp(0.0, MAX_GRATICULE_STEP),
-                            GridKind::Measured => y.clamp(MIN_MEASURED_STEP, MAX_MEASURED_STEP),
-                        });
-                        g.tick_length = finite_or(g.tick_length, tick_length()).clamp(0.0, MAX_TICK_MM);
-                        if g.label_position == LabelPosition::Unread {
-                            g.label_position = LabelPosition::Inside;
-                            label_positions_unread = label_positions_unread.saturating_add(1);
-                            // (Counted and said on its own: not an adjusted element too.)
-                            if let ElementKind::MapFrame { grid: Some(b), .. } = &mut before.kind {
+                    // A file with `grids` alone (only a hand-edited one): its first is `grid`, so
+                    // what is required of several is required of two.
+                    if grid.is_none() && !grids.is_empty() {
+                        *grid = Some(grids.remove(0));
+                    }
+                    // Past the limit they are kept but not drawn: said as a cut, as a section is.
+                    cut |= usize::from(grid.is_some()) + grids.len() > MAX_GRIDS;
+                    // `before` holds the same grids, in the same places.
+                    if let ElementKind::MapFrame { grid: first, grids: rest, .. } = &mut before.kind {
+                        if first.is_none() && !rest.is_empty() {
+                            *first = Some(rest.remove(0));
+                        }
+                        // A frame counts once for its halos, whichever of its grids had a damaged one.
+                        let mut halo_damaged = false;
+                        for (g, b) in grid.iter_mut().chain(grids).zip(first.iter_mut().chain(rest)) {
+                            // A graticule's step in degrees, a measured grid's in its system's units.
+                            let step = finite_or(g.step, 0.0);
+                            g.step = match g.kind {
+                                GridKind::Graticule => step.clamp(0.0, MAX_GRATICULE_STEP),
+                                GridKind::Measured if step <= 0.0 => 0.0,
+                                GridKind::Measured => step.clamp(MIN_MEASURED_STEP, MAX_MEASURED_STEP),
+                            };
+                            // The step across too; one that isn't a positive number is the first's again.
+                            g.step_y = g.step_y.filter(|y| y.is_finite() && *y > 0.0).map(|y| match g.kind {
+                                GridKind::Graticule => y.clamp(0.0, MAX_GRATICULE_STEP),
+                                GridKind::Measured => y.clamp(MIN_MEASURED_STEP, MAX_MEASURED_STEP),
+                            });
+                            g.tick_length = finite_or(g.tick_length, tick_length()).clamp(0.0, MAX_TICK_MM);
+                            if g.label_position == LabelPosition::Unread {
+                                g.label_position = LabelPosition::Inside;
+                                label_positions_unread = label_positions_unread.saturating_add(1);
+                                // (Counted and said on its own: not an adjusted element too.)
                                 b.label_position = LabelPosition::Inside;
                             }
-                        }
-                        // MGRS labels name a WGS 84 UTM zone's squares, on a measured grid: on a
-                        // graticule, or with another system named (only a hand-edited file has
-                        // either), they are left off, and counted on their own.
-                        let named_other = g.crs.as_deref().is_some_and(|c| !c.trim().is_empty() && utm_zone_of(c).is_none());
-                        if g.mgrs && (g.kind != GridKind::Measured || named_other) {
-                            g.mgrs = false;
-                            mgrs_off = mgrs_off.saturating_add(1);
-                            // (Counted by `mgrs_off` and said in its own notice, so `before` matches:
-                            // not an adjusted element too.)
-                            if let ElementKind::MapFrame { grid: Some(b), .. } = &mut before.kind {
+                            // MGRS labels name a WGS 84 UTM zone's squares, on a measured grid: on a
+                            // graticule, or with another system named (only a hand-edited file has
+                            // either), they are left off, and counted on their own.
+                            let named_other = g.crs.as_deref().is_some_and(|c| !c.trim().is_empty() && utm_zone_of(c).is_none());
+                            if g.mgrs && (g.kind != GridKind::Measured || named_other) {
+                                g.mgrs = false;
+                                mgrs_off = mgrs_off.saturating_add(1);
+                                // (Counted by `mgrs_off` and said in its own notice, so `before` matches:
+                                // not an adjusted element too.)
                                 b.mgrs = false;
                             }
+                            g.width = finite_or(g.width, grid_width()).clamp(0.0, MAX_GRID_WIDTH);
+                            g.label_size = layout_text_in_range(g.label_size, GRID_LABEL_PT);
+                            halo_damaged |= std::mem::take(&mut g.halo.damaged);
+                            // (Counted and said as a halo: not an adjusted element too.)
+                            b.halo.damaged = false;
                         }
-                        g.width = finite_or(g.width, grid_width()).clamp(0.0, MAX_GRID_WIDTH);
-                        g.label_size = layout_text_in_range(g.label_size, GRID_LABEL_PT);
+                        halos_unread = halos_unread.saturating_add(usize::from(halo_damaged));
                     }
                     cut |= Section::clamp_all(sections);
                 }
@@ -1055,6 +1175,9 @@ impl Layout {
             // A map frame draws its map and its paper itself: a background on one (a hand-edited
             // file) is dropped.
             e.background = e.background.filter(|_| e.kind.takes_background()).map(Background::clamped);
+            // A shadow on a kind that doesn't cast one yet (a hand-edited or imported file) would
+            // draw nothing: it goes. One out of range is brought into it, as it draws. Both counted.
+            e.shadow = e.shadow.filter(|_| e.kind.casts_shadow()).map(|s| s.drawn());
             let kind_changed = match (&e.kind, &before.kind) {
                 (ElementKind::Picture { source, .. }, ElementKind::Picture { source: was, .. }) => source != was,
                 (kind, was) => kind != was,
@@ -1062,6 +1185,7 @@ impl Layout {
             changed.push((
                 kind_changed
                     || e.background != before.background
+                    || e.shadow != before.shadow
                     || e.rotation != before.rotation
                     || (e.id, &e.name, e.x, e.y, e.w, e.h, e.visible, e.locked)
                         != (before.id, &before.name, before.x, before.y, before.w, before.h, before.visible, before.locked),
@@ -1153,8 +1277,8 @@ pub struct LayoutRepairs {
     /// label's line breaks replaced.
     pub elements_adjusted: usize,
     /// Elements with a name, text, polygon points, section lines, extent indicators, legend
-    /// exclusions, scale bar unit labels or legend labels cut to their limits (the same element may
-    /// count as adjusted too).
+    /// exclusions, scale bar unit labels or legend labels cut to their limits, or map frame grids
+    /// past the fourth left undrawn (the same element may count as adjusted too).
     pub elements_cut: usize,
     /// Elements removed: beyond the 500 a layout holds, or tied to a map frame it doesn't have.
     pub elements_removed: usize,

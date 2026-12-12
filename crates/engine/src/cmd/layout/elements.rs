@@ -21,6 +21,7 @@ pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> C
         c.background = e.background;
         c.rotation = e.rotation;
         c.anchor = e.anchor;
+        c.shadow = e.shadow;
     }
     // A profile's copy keeps beside the same frame: its box is the frame's side.
     l.fit_profiles();
@@ -246,6 +247,50 @@ pub(in crate::cmd::layout) fn element_background(p: &Value, current: Option<Back
         }
         .clamped(),
     ))
+}
+
+/// What a command's `shadow` asks for (#3458).
+pub(in crate::cmd::layout) enum ShadowParam {
+    /// Not given: the element keeps what it has.
+    Absent,
+    /// `null`: none.
+    Remove,
+    /// The shadow to cast.
+    Set(Shadow),
+}
+
+/// Said when a shadow is given to a kind that doesn't draw one yet.
+pub(in crate::cmd::layout) const NO_SHADOW: &str = "only a rectangle casts a shadow so far";
+
+/// An element's `shadow` from `p` (#3458): `null` for none, else `{"dx"?, "dy"?, "blur"?, "color"?,
+/// "opacity"?}` over `current`, the keys it doesn't give keeping theirs (a new one is 1.5 mm right,
+/// 2 mm down, blurred by 3 mm, black at 0.35). A number out of its range, or a bad colour, is refused.
+pub(in crate::cmd::layout) fn element_shadow(p: &Value, current: Option<Shadow>) -> Result<ShadowParam, String> {
+    let Some(v) = p.get("shadow") else { return Ok(ShadowParam::Absent) };
+    let o = match v {
+        Value::Null => return Ok(ShadowParam::Remove),
+        Value::Object(o) => o,
+        _ => return Err("shadow is an object of dx, dy, blur, color and opacity, or null for none".into()),
+    };
+    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "dx" | "dy" | "blur" | "color" | "opacity")) {
+        return Err(format!("shadow takes dx, dy, blur, color and opacity, not '{k}'"));
+    }
+    let base = current.unwrap_or_default();
+    let amount = |k: &str, d: f64| -> Result<f64, String> {
+        match o.get(k).filter(|x| !x.is_null()) {
+            None => Ok(d),
+            Some(x) => x.as_f64().ok_or_else(|| format!("a shadow's {k} is a number")),
+        }
+    };
+    let shadow = Shadow {
+        dx: amount("dx", base.dx)?,
+        dy: amount("dy", base.dy)?,
+        blur: amount("blur", base.blur)?,
+        color: color(v, "color", base.color).map_err(|e| format!("a shadow's {e}"))?,
+        opacity: amount("opacity", base.opacity)?,
+    };
+    shadow.check()?;
+    Ok(ShadowParam::Set(shadow))
 }
 
 /// What a command's `anchor` asks for (#3925).
@@ -960,15 +1005,11 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             only_add_keys(p, "a grid", ADD_GRID_KEYS, &[])?;
             let frame = frame_of(l, p)?;
             unlocked(l, frame)?;
-            // Options not given keep the frame's grid's, or the defaults for a new grid.
-            let base = match l.element(frame).map(|e| &e.kind) {
-                Some(ElementKind::MapFrame { grid: Some(g), .. }) => g.clone(),
-                _ => Grid::default(),
-            };
-            let new = if b(p, "off").unwrap_or(false) { None } else { Some(grid_params(p, base)?) };
+            let kind = &l.element(frame).ok_or("no such map frame")?.kind;
+            let new = grids_changed(kind, p, b(p, "off").unwrap_or(false))?;
             let l = active(s, p)?;
-            if let Some(ElementKind::MapFrame { grid, .. }) = l.element_mut(frame).map(|e| &mut e.kind) {
-                *grid = new;
+            if let Some(e) = l.element_mut(frame) {
+                e.kind.set_grid_list(new);
             }
             if !b(p, "off").unwrap_or(false)
                 && let Some(text) = ps(p, "crs")
@@ -1360,6 +1401,34 @@ pub(in crate::cmd::layout) fn nested_ignored_keys(name: &str, v: &Value, known: 
     crate::ignored_keys(name, unknown, known)
 }
 
+/// A map frame's grids after the one at `p`'s `"index"` (the first without one) is changed by
+/// `p`'s grid options, added as the next one, or (`off`) removed, the later ones moving up (#4019).
+/// Options not given keep that grid's, or the defaults for a new one.
+pub(in crate::cmd::layout) fn grids_changed(kind: &ElementKind, p: &Value, off: bool) -> Result<Vec<Grid>, String> {
+    let mut list: Vec<Grid> = kind.grid_list().cloned().collect();
+    let index = match p.get("index").filter(|v| !v.is_null()) {
+        None => 0,
+        // Saturates: a plain cast would wrap a huge index into range on wasm32.
+        Some(v) => usize::try_from(v.as_u64().ok_or("a grid's \"index\" is a whole number from 0")?).unwrap_or(usize::MAX),
+    };
+    if index >= rustgis_map::layout::MAX_GRIDS {
+        return Err(format!("a frame has at most {} grids", rustgis_map::layout::MAX_GRIDS));
+    }
+    if off {
+        // Past the end there is nothing to remove, whichever place it is.
+        if index < list.len() {
+            list.remove(index);
+        }
+    } else if let Some(g) = list.get_mut(index) {
+        *g = grid_params(p, g.clone())?;
+    } else if index == list.len() {
+        list.push(grid_params(p, Grid::default())?);
+    } else {
+        return Err(format!("this frame's next grid is \"index\" {}", list.len()));
+    }
+    Ok(list)
+}
+
 /// Keys read by `layout.addElement` for a grid (#2890).
 pub(in crate::cmd::layout) const ADD_GRID_KEYS: &[&str] = &[
     "layout",
@@ -1383,6 +1452,7 @@ pub(in crate::cmd::layout) const ADD_GRID_KEYS: &[&str] = &[
     "labelOrientation",
     "labelPosition",
     "off",
+    "index",
     "halo",
     "haloColor",
     "haloWidth",
@@ -2170,7 +2240,7 @@ mod tests {
         assert_eq!(
             ignores(&s, mark),
             [
-                "layout.update grid ignores 'stpe' (it reads type, crs, step, stepY, short, mgrs, color, width, labels, labelSize, style, tickLength, format, hemisphere, edges, labelOrientation, labelPosition, halo, haloColor, haloWidth)"
+                "layout.update grid ignores 'stpe' (it reads type, crs, step, stepY, short, mgrs, color, width, labels, labelSize, style, tickLength, format, hemisphere, edges, labelOrientation, labelPosition, halo, haloColor, haloWidth, index)"
             ]
         );
 

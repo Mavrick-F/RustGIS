@@ -124,6 +124,10 @@ measures.
   `RUSTFLAGS='-D warnings' cargo build --locked --target wasm32-unknown-unknown -p rustgis-web`.
   The same CI job then runs that build in Chrome (`apps/rustgis-web/smoke/run.mjs`, steps in its
   header), failing on any page error, console error or panic, such as `std::time` in the browser.
+  The same smoke step runs the production Fetch-body reader in Chrome (`smoke/ranges.mjs`),
+  checking range and budget boundaries, decoded gzip length and failed or pending cancellations;
+  both runners share `smoke/chrome.mjs` for Chrome control.
+  Runner argument and shutdown failures are checked with `node --test apps/rustgis-web/smoke/chrome.test.mjs`.
 - **Interface text is translatable**: wrap user-visible literals in `tl!("…")`, use
   `i18n::fmt("… {name} …", &[("name", …)])` instead of `format!` for messages, and pass labels to
   the ribbon widgets (they translate). Pull requests don't need to add the new strings to the
@@ -168,6 +172,8 @@ the pull request which of these it reaches and why the rest don't apply:
 `cargo xtask test-hygiene` (also in CI) requires `// test-wait: reason` on timer waits in tests and
 `#[ignore = "reason"]` on ignored tests, and refuses an `assert_eq!` or `assert_ne!` (or `debug_assert_*`)
 whose two sides are the same tokens; prefer completion or progress signals, and a fixed expected value.
+CI's Linux tests warn of each test that takes 5 s or longer (`.github/scripts/slow-tests.sh`; the threshold
+is set in `test-rust.yml`).
 A test that needs GDAL or DuckDB skips with `if !gdal::test_runs().unwrap() { return; }` (`duckdb::`,
 `raster::gdal::`), never on `available()` or `usable()`: CI's `GDAL and DuckDB` step (in
 `Test (ubuntu-latest)` or its shards) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,

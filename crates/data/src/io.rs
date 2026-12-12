@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 
@@ -2423,7 +2422,7 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
             }
             Some(_) => {
                 drop(scan);
-                read_geojson_value_budget(Json::Object(rest), name, budget)
+                read_geojson_value_budget(Json::Object(rest), name, budget, Some(text))
             }
             None => Err(DataError::Format("GeoJSON: missing \"type\"".into())),
         },
@@ -3095,6 +3094,115 @@ impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
     }
 }
 
+/// The keys of a GeoJSON feature's `properties`, in the order its text gives them, where a parsed
+/// [`Json`] object holds them sorted (#4196): those of its last `properties` member, the one a
+/// parse keeps. None when the text isn't an object or its `properties` isn't one. Each value is
+/// skipped, not read.
+pub(crate) fn property_keys(raw: &str) -> Vec<Cow<'_, str>> {
+    let mut de = serde_json::Deserializer::from_str(raw);
+    serde::Deserializer::deserialize_map(&mut de, FeatureKeys).unwrap_or_default()
+}
+
+/// [`property_keys`] of a feature's text read from `r`, for one too long to hold: `None` when it
+/// can't be read as a feature.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn property_keys_from(r: impl std::io::Read) -> Option<Vec<String>> {
+    let mut de = serde_json::Deserializer::from_reader(r);
+    let keys = serde::Deserializer::deserialize_map(&mut de, FeatureKeys).ok()?;
+    Some(keys.into_iter().map(Cow::into_owned).collect())
+}
+
+/// A member name, borrowed from the text unless it has an escape.
+struct Key<'de>(Cow<'de, str>);
+
+impl<'de> serde::Deserialize<'de> for Key<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Name;
+        impl<'de> serde::de::Visitor<'de> for Name {
+            type Value = Key<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a member name")
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> std::result::Result<Key<'de>, E> {
+                Ok(Key(Cow::Borrowed(v)))
+            }
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Key<'de>, E> {
+                Ok(Key(Cow::Owned(v.to_owned())))
+            }
+        }
+        d.deserialize_str(Name)
+    }
+}
+
+/// [`property_keys`]'s walk of a feature object.
+struct FeatureKeys;
+
+impl<'de> serde::de::Visitor<'de> for FeatureKeys {
+    type Value = Vec<Cow<'de, str>>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a feature")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+        let mut keys = Vec::new();
+        while let Some(Key(member)) = map.next_key()? {
+            if member == "properties" {
+                keys = map.next_value::<PropertyKeys>()?.0;
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(keys)
+    }
+}
+
+/// A `properties` member's keys in order: none when it isn't an object.
+struct PropertyKeys<'de>(Vec<Cow<'de, str>>);
+
+impl<'de> serde::Deserialize<'de> for PropertyKeys<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Keys;
+        impl<'de> serde::de::Visitor<'de> for Keys {
+            type Value = PropertyKeys<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("properties")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                let mut keys = Vec::new();
+                while let Some(Key(key)) = map.next_key()? {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                    keys.push(key);
+                }
+                Ok(PropertyKeys(keys))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(PropertyKeys(Vec::new()))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(PropertyKeys(Vec::new()))
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(PropertyKeys(Vec::new()))
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(PropertyKeys(Vec::new()))
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(PropertyKeys(Vec::new()))
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(PropertyKeys(Vec::new()))
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(PropertyKeys(Vec::new()))
+            }
+        }
+        d.deserialize_any(Keys)
+    }
+}
+
 /// A GeoJSON layer's schema as features are read: the union of property keys in first-seen
 /// order. A type stays unknown until a non-null value is seen (so `[null, 1, 2]` is Integer),
 /// then widens; all-null columns become Text.
@@ -3164,6 +3272,12 @@ impl Schema {
         self.order.push((order_key, json_type(value)));
         self.names_bytes = self.names_bytes.saturating_add(names);
         Ok(())
+    }
+
+    /// How many fields have been seen.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
     }
 
     /// A property's field, once seen.
@@ -3690,15 +3804,29 @@ struct CollectionSummary {
 }
 
 impl CollectionSummary {
+    /// Counts `feature`'s properties and reads its geometry. `raw`, its text, gives the order of
+    /// the keys it names first.
     fn observe(
         &mut self,
         feature: &Json,
+        raw: Option<&str>,
         geometry_workspace: usize,
         check: &mut impl FnMut(usize) -> Result<()>,
         paste_budget: Option<usize>,
     ) -> Result<Option<Option<Geometry>>> {
         // Every feature's properties count, even when its geometry can't be read.
         let props = feature.get("properties").and_then(Json::as_object);
+        // Keys not seen before take their places in the order the text gives them (#4196); the
+        // rest, already placed, only have their types widened, in any order.
+        if let (Some(props), Some(raw)) = (props, raw)
+            && props.keys().any(|key| self.schema.index(key).is_none())
+        {
+            for key in property_keys(raw) {
+                if let Some(value) = props.get(&*key) {
+                    self.schema.see_checked(&key, value, check, paste_budget)?;
+                }
+            }
+        }
         for (key, value) in props.into_iter().flatten() {
             self.schema.see_checked(key, value, check, paste_budget)?;
         }
@@ -3746,7 +3874,7 @@ impl CollectionScan {
                     direct.make_room(limit, live);
                     Ok(())
                 };
-                if let Some(geometry) = self.summary.observe(&feature, geometry_workspace, &mut check, paste_budget)? {
+                if let Some(geometry) = self.summary.observe(&feature, Some(raw), geometry_workspace, &mut check, paste_budget)? {
                     self.direct.append(
                         limit,
                         fixed.saturating_add(self.summary.schema.bytes()),
@@ -3996,7 +4124,9 @@ fn settle_geojson(
 
 /// Reads a GeoJSON document already parsed: a FeatureCollection, Feature or bare geometry. Only a
 /// FeatureCollection's `crs` is read (a Feature's or a geometry's isn't part of the legacy text).
-fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>) -> Result<(Dataset, ReadReport)> {
+/// `text`, the document's, gives a Feature's keys their order.
+fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>, text: Option<&str>) -> Result<(Dataset, ReadReport)> {
+    let mut feature_text = None;
     let mut top = Map::new();
     let rows = match root.get("type").and_then(Json::as_str) {
         Some("FeatureCollection") => {
@@ -4014,6 +4144,7 @@ fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>) 
             if let Some(feature) = root.as_object_mut() {
                 feature.retain(|key, _| matches!(key.as_str(), "geometry" | "properties"));
             }
+            feature_text = text;
             vec![root]
         }
         Some(_) => {
@@ -4039,6 +4170,7 @@ fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>) 
         crate::progress::check()?;
         let _ = summary.observe(
             row,
+            feature_text,
             geojson_geometry_workspace(row),
             &mut |bytes| check_geojson_limit(limit, fixed.saturating_add(bytes), budget),
             budget,
@@ -4107,7 +4239,8 @@ pub(crate) fn dominant_type(ds: &Dataset) -> GeometryType {
 /// first, by [`Dataset::in_lonlat`], which refuses, naming the feature, a place that can't be
 /// given there; a writer that adds a legacy `crs` member passes its own system's coordinates.
 pub fn to_geojson(ds: &Dataset) -> Json {
-    let features: Vec<Json> = ds.features.rows().map(|f| feature_to_geojson(&ds.fields, f)).collect();
+    let unique = unique_names(&ds.fields);
+    let features: Vec<Json> = ds.features.rows().map(|f| feature_to_geojson(&ds.fields, unique, f)).collect();
     json!({"type": "FeatureCollection", "name": ds.name, "features": features})
 }
 
@@ -4163,18 +4296,27 @@ fn write_geojson_of<'a>(
     Ok(())
 }
 
-/// A feature as a GeoJSON Feature, its attributes named by `fields`.
-fn feature_to_geojson(fields: &[Field], feature: crate::RowRef<'_>) -> Json {
+/// A feature as a GeoJSON Feature, its attributes named by `fields` ([`unique_names`] or not).
+fn feature_to_geojson(fields: &[Field], unique: bool, feature: crate::RowRef<'_>) -> Json {
     // Making a value can't fail: every key is text.
-    serde_json::to_value(GeoJsonFeature { fields, row: &Row::held(feature) }).unwrap_or_default()
+    serde_json::to_value(GeoJsonFeature { fields, unique, row: &Row::held(feature) }).unwrap_or_default()
+}
+
+/// Whether no two of `fields` share a name.
+fn unique_names(fields: &[Field]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    fields.iter().all(|f| seen.insert(f.name.as_str()))
 }
 
 /// [`feature_to_geojson`]'s object as it serializes, from the row itself: its geometry and text
 /// are written as they are walked, so a large feature is never held a second time, and a sink
 /// that refuses a write stops it there. Its members are in sorted order, as a [`Json`] object
-/// holds them.
+/// holds them, and its properties in the fields' order (#4196), which a [`Json`] made of it
+/// sorts again.
 struct GeoJsonFeature<'a> {
     fields: &'a [Field],
+    /// No two fields share a name ([`unique_names`]).
+    unique: bool,
     row: &'a Row<'a>,
 }
 
@@ -4182,15 +4324,45 @@ impl Serialize for GeoJsonFeature<'_> {
     /// The properties borrow their names and values from the fields and the row.
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let f = self.row;
-        // By name, in order; of two fields with one name, the last one's value.
-        let properties: BTreeMap<&str, Property> =
-            self.fields.iter().zip(f.values()).map(|(field, v)| (field.name.as_str(), Property(v))).collect();
         let mut object = s.serialize_map(Some(4))?;
         object.serialize_entry("geometry", &f.geometry.as_deref().map(GeoJsonGeometry))?;
         object.serialize_entry("id", &f.id)?;
-        object.serialize_entry("properties", &properties)?;
+        object.serialize_entry("properties", &Properties { fields: self.fields, unique: self.unique, row: f })?;
         object.serialize_entry("type", "Feature")?;
         object.end()
+    }
+}
+
+/// A feature's properties, in its fields' order (#4196). Of two fields with one name, the first
+/// one's place and the last one's value, the one a reader keeps.
+struct Properties<'a> {
+    fields: &'a [Field],
+    unique: bool,
+    row: &'a Row<'a>,
+}
+
+impl Serialize for Properties<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let pairs = self.fields.iter().map(|field| field.name.as_str()).zip(self.row.values());
+        if self.unique {
+            return s.collect_map(pairs.map(|(name, v)| (name, Property(v))));
+        }
+        let mut kept: Vec<(&str, &Value)> = Vec::new();
+        let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (name, v) in pairs {
+            match at.get(name) {
+                Some(&i) => {
+                    if let Some(slot) = kept.get_mut(i) {
+                        slot.1 = v;
+                    }
+                }
+                None => {
+                    at.insert(name, kept.len());
+                    kept.push((name, v));
+                }
+            }
+        }
+        s.collect_map(kept.into_iter().map(|(name, v)| (name, Property(v))))
     }
 }
 
@@ -4218,6 +4390,8 @@ impl Serialize for Property<'_> {
 pub(crate) struct GeoJsonWriter<W: std::io::Write> {
     out: W,
     fields: Vec<Field>,
+    /// No two fields share a name ([`unique_names`]).
+    unique: bool,
     first: bool,
 }
 
@@ -4227,7 +4401,7 @@ impl<W: std::io::Write> GeoJsonWriter<W> {
         out.write_all(br#"{"type":"FeatureCollection","name":"#)?;
         serde_json::to_writer(&mut out, name).map_err(|e| DataError::Format(e.to_string()))?;
         out.write_all(br#","features":["#)?;
-        Ok(GeoJsonWriter { out, fields: fields.to_vec(), first: true })
+        Ok(GeoJsonWriter { out, fields: fields.to_vec(), unique: unique_names(fields), first: true })
     }
 
     /// Writes the next features.
@@ -4241,7 +4415,7 @@ impl<W: std::io::Write> GeoJsonWriter<W> {
         if !std::mem::take(&mut self.first) {
             self.out.write_all(b",")?;
         }
-        let feature = GeoJsonFeature { fields: &self.fields, row };
+        let feature = GeoJsonFeature { fields: &self.fields, unique: self.unique, row };
         serde_json::to_writer(&mut self.out, &feature).map_err(|e| DataError::Format(e.to_string()))
     }
 
@@ -5346,7 +5520,7 @@ where
     });
     let coordinate_note_bytes = allocation_block(coordinate_note_len);
     let mut counts: [Vec<usize>; CSV_LOSS_COUNTS] = std::array::from_fn(|_| Vec::new());
-    let csv_fixed = if let Some(budget) = &csv_budget {
+    let mut csv_fixed = if let Some(budget) = &csv_budget {
         let first_row = rows.first().map(TextRow::heap_bytes);
         let names = columns().map(|(_, h)| h.trim());
         let fixed = preflight_csv_columns(budget, width, names, name, coordinate_note_bytes, first_row)?;
@@ -5363,14 +5537,68 @@ where
     let no_memory = |_| DataError::Format("not enough memory for the inferred field names".into());
     let mut fields = Vec::new();
     fields.try_reserve_exact(width).map_err(no_memory)?;
-    for (i, header) in columns() {
-        let ty = types
-            .and_then(|t| t.get(i).copied().flatten())
+    // Columns of numbers written with thousands separators (by their place among the attribute columns) and what to say of them.
+    let mut grouped: Vec<(usize, Grouping)> = Vec::new();
+    let mut grouped_notes = Vec::new();
+    let mut grouped_kinds: [GroupedTally; GROUPED_KINDS.len()] = std::array::from_fn(|_| GroupedTally::default());
+    // What the notes about grouped numbers keep, charged to the allowance like the names.
+    let mut grouped_note_bytes = 0usize;
+    for (k, (i, header)) in columns().enumerate() {
+        let ty = match types.and_then(|t| t.get(i).copied().flatten()) {
+            Some(ty) => ty,
             // `<Null>` is read as empty, so it types a column no more than an empty cell does.
-            .unwrap_or_else(|| text_type(rows.iter().filter_map(|r| r.cell(i)).filter(|s| !Value::is_null_marker(s))));
+            None => match text_type(rows.iter().filter_map(|r| r.cell(i)).filter(|s| !Value::is_null_marker(s))) {
+                FieldType::Text => {
+                    let verdict = grouped_column(rows, i);
+                    if let (Some(slot), Some(note)) =
+                        (verdict.kind().and_then(|kind| grouped_kinds.get_mut(kind)), grouped_note(header.trim(), &verdict))
+                    {
+                        // One note a kind, however many columns: what each keeps is charged as it is taken.
+                        slot.columns += 1;
+                        let mut charge = 0usize;
+                        if slot.columns == 1 {
+                            charge = allocation_block(note.text.len())
+                                .saturating_add(allocation_block(GROUPED_NOTE_WORDING))
+                                .saturating_add(2 * size_of::<crate::loss::Note>());
+                            slot.first_text = note.text;
+                        }
+                        if slot.names.len() < GROUPED_NAMES_SHOWN {
+                            let name = quoted_value(header.trim());
+                            // Kept in the list, and again in the note's words.
+                            charge = charge.saturating_add(allocation_block(name.len()).saturating_mul(2));
+                            slot.names.try_reserve(1).map_err(no_memory)?;
+                            slot.names.push(name);
+                        }
+                        grouped_note_bytes = grouped_note_bytes.saturating_add(charge);
+                        if let Some(budget) = &csv_budget
+                            && csv_fixed.saturating_add(budget.scratch).saturating_add(grouped_note_bytes) > *budget.left
+                        {
+                            return Err(csv_budget_error(*budget.left));
+                        }
+                    }
+                    match verdict {
+                        GroupedColumn::Numbers { grouping, ty, .. } => {
+                            grouped.try_reserve(1).map_err(no_memory)?;
+                            grouped.push((k, grouping));
+                            ty
+                        }
+                        _ => FieldType::Text,
+                    }
+                }
+                ty => ty,
+            },
+        };
         fields.push(Field::new(copy_read_text(header.trim()).map_err(no_memory)?, ty));
     }
+    for (what, slot) in GROUPED_KINDS.iter().zip(grouped_kinds) {
+        if let Some(note) = slot.into_note(what) {
+            grouped_notes.try_reserve(1).map_err(no_memory)?;
+            grouped_notes.push(note);
+        }
+    }
+    csv_fixed = csv_fixed.saturating_add(grouped_note_bytes);
     let mut report = ReadReport { skipped: malformed, ..ReadReport::default() };
+    report.messages.extend(grouped_notes);
     report.columns_lacking = lacking.map(Box::new);
     if let Some((_, names)) = coordinate_names {
         let note = try_header_list(UNMATCHED_COORDINATES_PREFIX, names, UNMATCHED_COORDINATES_SUFFIX, coordinate_note_len)?;
@@ -5410,6 +5638,7 @@ where
     }
     let (mut bad_wkt, mut zm_rows, mut collection_rows) = (0usize, 0usize, 0usize);
     let (mut extra_cells, mut extra_rows) = (0usize, 0usize);
+    let mut grouped_text = String::new();
     for row in text_rows {
         let r = row.borrow();
         crate::progress::step(1)?;
@@ -5455,6 +5684,7 @@ where
         };
         if let (Some(budget), Some(builder)) = (&csv_budget, &builder) {
             let fixed = csv_fixed
+                .saturating_add(allocation_block(grouped_text.capacity()))
                 .saturating_add(budget.scratch)
                 .saturating_add(builder.held_bytes())
                 .saturating_add(geom.heap_bytes(&allocation_block))
@@ -5467,7 +5697,17 @@ where
         let no_memory = |_| DataError::Format("not enough memory for the decoded delimited row".into());
         let mut attrs = Vec::new();
         attrs.try_reserve_exact(width).map_err(no_memory)?;
+        // `grouped` is in column order, as the cells are read.
+        let mut grouped_left = grouped.iter().peekable();
         for (k, (text, ty)) in cells().enumerate() {
+            // A column read as grouped numbers is parsed as the plain numbers they say.
+            let text = match grouped_left.next_if(|(column, _)| *column == k) {
+                Some((_, grouping)) if !text.trim().is_empty() && !Value::is_null_marker(text) => {
+                    grouped_plain(text, *grouping, &mut grouped_text);
+                    grouped_text.as_str()
+                }
+                _ => text,
+            };
             let marker = Value::is_null_marker(text);
             if marker {
                 crate::source::null_text_at(&mut null_text, k);
@@ -5497,7 +5737,8 @@ where
             // Conversion above checked both forms. Only unconverted records are still live.
             drop(row);
             budget.scratch = budget.scratch.saturating_sub(consumed);
-            let peak_left = allowance.saturating_sub(csv_fixed.saturating_add(budget.scratch));
+            let peak_left = allowance
+                .saturating_sub(csv_fixed.saturating_add(budget.scratch).saturating_add(allocation_block(grouped_text.capacity())));
             builder.push_next(geom, attrs, peak_left, || csv_budget_error(allowance))?;
         } else {
             ds.push_next(geom, attrs);
@@ -5505,7 +5746,10 @@ where
     }
     let csv_remaining = if let (Some(budget), Some(builder)) = (csv_budget, builder) {
         let allowance = *budget.left;
-        let retained = read_schema_bytes(&ds).saturating_add(coordinate_note_bytes).saturating_add(builder.held_bytes());
+        let retained = read_schema_bytes(&ds)
+            .saturating_add(coordinate_note_bytes)
+            .saturating_add(grouped_note_bytes)
+            .saturating_add(builder.held_bytes());
         let left = allowance.checked_sub(retained).ok_or_else(|| csv_budget_error(allowance))?;
         ds.features = builder.finish();
         Some((budget.left, left))
@@ -5721,6 +5965,279 @@ impl TextColumn {
             ty => ty.unwrap_or(FieldType::Text),
         }
     }
+}
+
+/// The two characters a number written with thousands groups uses: `1,234,567.5` or `1.234.567,5`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Grouping {
+    thousands: char,
+    decimal: char,
+}
+
+const COMMA_THOUSANDS: Grouping = Grouping { thousands: ',', decimal: '.' };
+const DOT_THOUSANDS: Grouping = Grouping { thousands: '.', decimal: ',' };
+
+/// How a value is written in one [`Grouping`]: with how many thousands separators, and whether it
+/// has a decimal part.
+#[derive(Clone, Copy, Debug)]
+struct GroupedShape {
+    groups: usize,
+    decimal: bool,
+}
+
+impl GroupedShape {
+    /// Only this grouping reads it: two or more separators (`1,234,567`), or a separator and a
+    /// decimal part (`1,234.5`). `1,234` is 1234 or 1.234.
+    fn is_unambiguous(self) -> bool {
+        self.groups >= 2 || (self.groups >= 1 && self.decimal)
+    }
+}
+
+/// Whether `v` (trimmed) is a number in `g`: digits in groups of three after a first group of one to
+/// three digits (`1,234,567`), or plain digits, and a decimal part (`+1,234.5`, `12.5`). A code with
+/// a leading zero (`007`) is not a number.
+fn grouped_shape(v: &str, g: Grouping) -> Option<GroupedShape> {
+    let digits = v.strip_prefix(['-', '+']).unwrap_or(v);
+    let (whole, fraction) = match digits.split_once(g.decimal) {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (digits, None),
+    };
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if fraction.is_some_and(|f| !all_digits(f)) {
+        return None;
+    }
+    let mut parts = whole.split(g.thousands);
+    let first = parts.next().filter(|first| all_digits(first))?;
+    let mut groups = 0;
+    for part in parts {
+        if part.len() != 3 || !all_digits(part) {
+            return None;
+        }
+        groups += 1;
+    }
+    let first_fits = if groups == 0 { !has_leading_zero(first) } else { first.len() <= 3 && !first.starts_with('0') };
+    first_fits.then_some(GroupedShape { groups, decimal: fraction.is_some() })
+}
+
+/// `v` as plain number text: no thousands separators, a `.` for the decimal one.
+fn grouped_plain(v: &str, g: Grouping, out: &mut String) {
+    out.clear();
+    out.extend(v.trim().chars().filter(|c| *c != g.thousands).map(|c| if c == g.decimal { '.' } else { c }));
+}
+
+/// What a text column, none of whose values is a plain number, says about grouped numbers.
+#[derive(Debug, PartialEq)]
+enum GroupedColumn {
+    /// Nothing grouped in it: an ordinary text column, read as before.
+    NotGrouped,
+    /// Every value is a number in one grouping, and one only that grouping reads.
+    Numbers { grouping: Grouping, ty: FieldType, values: usize },
+    /// The values fit both groupings: `1,234` is 1234 or 1.234.
+    Ambiguous { value: String, as_comma: String, as_dot: String, values: usize },
+    /// Some values are grouped numbers and some aren't.
+    Mixed { numbers: usize, others: usize, first: String },
+    /// Grouped numbers that need both groupings: one value reads only with `,` as the thousands
+    /// separator, another only with `.`.
+    Conflicting { comma_only: String, dot_only: String },
+    /// Grouped numbers a Double doesn't hold exactly.
+    TooLong,
+}
+
+/// A value as a note quotes it: control characters escaped, cut at 20 characters.
+fn quoted_value(v: &str) -> String {
+    let cut: String = v.chars().take(20).collect();
+    let more = if v.chars().nth(20).is_some() { "…" } else { "" };
+    format!("{}{more}", crate::loss::shown(&cut))
+}
+
+/// Sniffs column `i` of `rows`, a column that isn't plain numbers, for numbers written with
+/// thousands separators. It reads them only when every value fits one grouping and the other
+/// grouping rejects the column (a value it cannot read, as `1.5` is for comma thousands); otherwise
+/// the column stays text, and a column with grouped-looking values says why. Dots count as thousands
+/// separators only when the column also has a decimal comma (`1.234,5`, `12,5`): a column of dotted
+/// codes like `100.200.300` stays text.
+///
+/// This is a second pass over every value of a Text column, in the header phase after
+/// [`text_type`]'s, with two parses a value. Like that pass it is a long step that looks at no
+/// Cancel and counts no progress, so a wide text-heavy file holds the window about twice as long as
+/// typing alone does.
+fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
+    #[derive(Default)]
+    struct Fit {
+        bad: usize,
+        decimal: bool,
+        first_bad: Option<String>,
+    }
+    let values = || rows.iter().filter_map(move |r| r.cell(i)).map(str::trim).filter(|v| !v.is_empty() && !Value::is_null_marker(v));
+    let (mut comma, mut dot) = (Fit::default(), Fit::default());
+    let (mut looks_grouped, mut both, mut first_both, mut count, mut grouped_values) = (false, 0usize, None::<&str>, 0usize, 0usize);
+    // Values that neither grouping reads (`n/a`), and the first of them.
+    let (mut neither, mut first_neither) = (0usize, None::<String>);
+    for v in values() {
+        count += 1;
+        let (a, b) = (grouped_shape(v, COMMA_THOUSANDS), grouped_shape(v, DOT_THOUSANDS));
+        for (fit, shape) in [(&mut comma, a), (&mut dot, b)] {
+            match shape {
+                Some(s) => fit.decimal |= s.decimal,
+                None => {
+                    fit.bad += 1;
+                    if fit.first_bad.is_none() {
+                        fit.first_bad = Some(quoted_value(v));
+                    }
+                }
+            }
+        }
+        if a.is_none() && b.is_none() {
+            neither += 1;
+            first_neither.get_or_insert_with(|| quoted_value(v));
+        }
+        // A dot alone (`1.234`) is a decimal point as often as a group: only commas, two dot groups,
+        // or both marks say "grouped".
+        let looks = a.is_some_and(|s| s.groups > 0) || b.is_some_and(GroupedShape::is_unambiguous);
+        looks_grouped |= looks;
+        grouped_values += usize::from(looks);
+        if a.is_some() && b.is_some() && v.contains([',', '.']) {
+            both += 1;
+            first_both = first_both.or(Some(v));
+        }
+    }
+    if !looks_grouped {
+        return GroupedColumn::NotGrouped;
+    }
+    // The grouping the whole column fits and the other one rejects. Dots as thousands separators
+    // also need a decimal comma somewhere in the column, or `100.200.300` codes would turn to numbers.
+    let grouping = match (comma.bad == 0, dot.bad == 0) {
+        (true, false) => Some(COMMA_THOUSANDS),
+        (false, true) => Some(DOT_THOUSANDS),
+        _ => None,
+    };
+    if grouping == Some(DOT_THOUSANDS) && !dot.decimal {
+        return GroupedColumn::NotGrouped;
+    }
+    if let Some(grouping) = grouping {
+        let (mut column, mut plain) = (TextColumn::default(), String::new());
+        for v in values() {
+            grouped_plain(v, grouping, &mut plain);
+            // A whole number written with a zero fraction is held only exactly, as without it.
+            if plain.split_once('.').is_some_and(|(whole, zeros)| zeros.bytes().all(|b| b == b'0') && !double_holds(whole)) {
+                return GroupedColumn::TooLong;
+            }
+            column.add(&plain);
+        }
+        return match column.ty() {
+            FieldType::Text => GroupedColumn::TooLong,
+            ty => GroupedColumn::Numbers { grouping, ty, values: count },
+        };
+    }
+    if comma.bad == 0 || dot.bad == 0 {
+        // Every value fits a grouping, but none of them only that one.
+        return match first_both {
+            Some(v) => {
+                let plain = |g| {
+                    let mut out = String::new();
+                    grouped_plain(v, g, &mut out);
+                    out
+                };
+                GroupedColumn::Ambiguous {
+                    value: quoted_value(v),
+                    as_comma: plain(COMMA_THOUSANDS),
+                    as_dot: plain(DOT_THOUSANDS),
+                    values: both,
+                }
+            }
+            None => GroupedColumn::NotGrouped,
+        };
+    }
+    // Only the values that look grouped are numbers here: a plain `7` fits a grouping but isn't one.
+    match first_neither {
+        Some(first) => GroupedColumn::Mixed { numbers: grouped_values, others: neither, first },
+        // Every value reads in one grouping or the other, but no one grouping reads them all.
+        None => GroupedColumn::Conflicting { comma_only: dot.first_bad.unwrap_or_default(), dot_only: comma.first_bad.unwrap_or_default() },
+    }
+}
+
+/// The wordings of the notes about grouped numbers, one for each kind of [`GroupedColumn`] that has a note.
+const GROUPED_KINDS: [&str; 5] = [
+    "read as numbers, thousands separators taken out",
+    "kept as text, their grouped numbers could be read two ways",
+    "kept as text, some values look like grouped numbers and some don't",
+    "kept as text, their grouped numbers are too long to hold exactly",
+    "kept as text, their grouped numbers use both ',' and '.' as the thousands separator",
+];
+/// How many columns' names a note about several lists.
+const GROUPED_NAMES_SHOWN: usize = 3;
+/// What the words around the names of a note about several columns come to, for the memory allowance.
+const GROUPED_NOTE_WORDING: usize = 160;
+
+/// The columns of one kind of [`GroupedColumn`], to say once.
+#[derive(Default)]
+struct GroupedTally {
+    columns: usize,
+    /// What a note about the first column says, which is the note when it is the only one.
+    first_text: String,
+    /// The first columns' names, as a note quotes them.
+    names: Vec<String>,
+}
+
+impl GroupedTally {
+    /// The note for these columns: the column's own for one, otherwise a count with the first names.
+    fn into_note(self, what: &str) -> Option<crate::loss::Note> {
+        use crate::loss::{Counted, Finder, Note, Tally};
+        match self.columns {
+            0 => None,
+            1 => Some(Note::plain(self.first_text)),
+            n => {
+                let names = self.names.iter().map(|name| format!("'{name}'")).collect::<Vec<_>>().join(", ");
+                let more = n - self.names.len();
+                let more = if more == 0 { String::new() } else { format!(" and {more} more") };
+                let line = format!("columns {names}{more} {what}");
+                Some(Note::tallied(None, Tally::new(Finder::Rustgis, Counted::Warning(line), u64::try_from(n).ok())))
+            }
+        }
+    }
+}
+
+impl GroupedColumn {
+    /// Which of [`GROUPED_KINDS`] its note is, if it has one.
+    fn kind(&self) -> Option<usize> {
+        match self {
+            Self::NotGrouped => None,
+            Self::Numbers { .. } => Some(0),
+            Self::Ambiguous { .. } => Some(1),
+            Self::Mixed { .. } => Some(2),
+            Self::TooLong => Some(3),
+            Self::Conflicting { .. } => Some(4),
+        }
+    }
+}
+
+/// What a read says of a column [`grouped_column`] looked at, if anything.
+fn grouped_note(column: &str, verdict: &GroupedColumn) -> Option<crate::loss::Note> {
+    let column = crate::loss::shown(column);
+    let count = |n: usize| if n == 1 { "1 value".to_string() } else { format!("{n} values") };
+    let text = match verdict {
+        GroupedColumn::NotGrouped => return None,
+        GroupedColumn::Numbers { grouping, values, .. } => {
+            format!("'{column}': read as numbers, '{}' taken as thousands separator ({})", grouping.thousands, count(*values))
+        }
+        GroupedColumn::Ambiguous { value, as_comma, as_dot, values } => {
+            format!("'{column}' kept as text: '{value}' could be {as_comma} or {as_dot} ({})", count(*values))
+        }
+        GroupedColumn::Mixed { numbers, others, first } => {
+            let look = if *numbers == 1 {
+                "1 value looks like a grouped number".to_string()
+            } else {
+                format!("{numbers} values look like grouped numbers")
+            };
+            let other = if *others == 1 { "1 doesn't".to_string() } else { format!("{others} don't") };
+            format!("'{column}' kept as text: {look} and {other} ('{first}')")
+        }
+        GroupedColumn::Conflicting { comma_only, dot_only } => {
+            format!("'{column}' kept as text: '{comma_only}' reads only with ',' and '{dot_only}' only with '.' as the thousands separator")
+        }
+        GroupedColumn::TooLong => format!("'{column}' kept as text: its grouped numbers are too long to hold exactly"),
+    };
+    Some(crate::loss::Note::plain(text))
 }
 
 /// Whether a number's text reads as a finite Double that, written with as many significant digits,
@@ -9649,6 +10166,59 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// A GeoJSON file's fields come in the order its features first give them, not sorted as a
+    /// parsed object holds its members (#4196): a key's escapes are read, a feature left out for
+    /// its geometry still names fields, and a single Feature keeps its order too.
+    #[test]
+    fn geojson_fields_come_in_the_files_order() {
+        let names = |ds: &Dataset| ds.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let text = r#"{"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":{"name":"a","zeta":1,"Beta":2,"alpha":3},"geometry":{"type":"Point","coordinates":[1,2]}},
+            {"type":"Feature","properties":{"omega":1,"name":"b"},"geometry":{"type":"Point","coordinates":["x",4]}},
+            {"type":"Feature","properties":{"Beta":5,"zed":1,"mu":null},"geometry":{"type":"Point","coordinates":[3,4]}}]}"#;
+        let (ds, _) = read_geojson(text, "t").unwrap();
+        assert_eq!(names(&ds), ["name", "zeta", "Beta", "alpha", "omega", "zed", "mu"]);
+        assert_eq!(ds.features.len(), 2);
+        assert_eq!(ds.value(0, 0), &Value::Text("a".into()));
+        assert_eq!(ds.value(0, 3), &Value::Int(3));
+        assert_eq!(ds.value(1, 2), &Value::Int(5));
+        assert_eq!(ds.value(1, 5), &Value::Int(1));
+        let feature = r#"{"type":"Feature","properties":{"zeta":1,"alpha":2},"geometry":{"type":"Point","coordinates":[1,2]}}"#;
+        assert_eq!(names(&read_geojson(feature, "f").unwrap().0), ["zeta", "alpha"]);
+    }
+
+    /// A feature's `properties` keys come in its text's order, as [`property_keys`] reads them for
+    /// the GeoJSON readers (#4196).
+    #[test]
+    fn property_keys_are_in_the_texts_order() {
+        let keys = |raw: &str| property_keys(raw).into_iter().map(|k| k.into_owned()).collect::<Vec<_>>();
+        // Escaped keys read, a key given twice listed twice, and a nested object's keys not.
+        assert_eq!(keys(r#"{"properties":{"zeta":1,"\u0041lpha":{"z":1,"a":2},"zeta":3},"type":"Feature"}"#), ["zeta", "Alpha", "zeta"]);
+        // Of two `properties` members, the last, which a parse keeps.
+        assert_eq!(keys(r#"{"properties":{"b":1},"geometry":null,"properties":{"z":1,"a":2}}"#), ["z", "a"]);
+        assert_eq!(keys(r#"{"properties":{"b":1},"properties":null}"#), Vec::<String>::new());
+        for raw in [r#"{"properties":[{"a":1}]}"#, r#"{"properties":"x"}"#, r#"{"properties":1.5}"#, r#"{"properties":true}"#, "[1]", "{"] {
+            assert_eq!(keys(raw), Vec::<String>::new(), "{raw}");
+        }
+    }
+
+    /// A layer is written to GeoJSON with its properties in its fields' order, so it reads back
+    /// in that order (#4196); of two fields with one name, the first one's place and the last
+    /// one's value, as a reader keeps.
+    #[test]
+    fn geojson_properties_are_written_in_the_layers_order() {
+        let fields = ["name", "zeta", "Beta", "alpha", "zeta"].map(|n| Field::new(n, FieldType::Integer)).to_vec();
+        let mut ds = Dataset::new("t", GeometryType::Point, fields);
+        ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), (1..=5).map(Value::Int).collect());
+        let text = to_geojson_text(&ds).unwrap();
+        assert!(text.contains(r#""properties":{"name":1,"zeta":5,"Beta":3,"alpha":4}"#), "{text}");
+        let fields = ["name", "zeta", "Beta", "alpha"].map(|n| Field::new(n, FieldType::Integer)).to_vec();
+        let mut ds = Dataset::new("t", GeometryType::Point, fields);
+        ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), (1..=4).map(Value::Int).collect());
+        let back = read_geojson(&to_geojson_text(&ds).unwrap(), "t").unwrap().0;
+        assert_eq!(back.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["name", "zeta", "Beta", "alpha"]);
+    }
+
     /// A lock file another process removes between finding it there and opening it is created
     /// again, not an error; without `create`, a missing one stays an error, and one there opens.
     #[test]
@@ -11063,8 +11633,9 @@ mod tests {
         assert_eq!(back.value(1, 0), &Value::Text("B".into()));
     }
 
-    /// The text of every geometry shape and value type: keys sorted, the last of two fields of one
-    /// name kept, and a number that isn't finite written as null.
+    /// The text of every geometry shape and value type: properties in the fields' order (#4196),
+    /// sorted in a [`Json`] made of it, of two fields of one name the first one's place and the
+    /// last one's value, and a number that isn't finite written as null.
     #[test]
     fn geojson_text_of_every_geometry_and_value_is_pinned() {
         let fields = ["z", "int", "float \"q\"", "text", "bool", "day", "when", "z"].map(|n| Field::new(n, FieldType::Text));
@@ -11124,23 +11695,32 @@ mod tests {
             format!(r#"{{"coordinates":[[{ring}],[]],"type":"MultiPolygon"}}"#),
         ];
         let numbers = ["2.0", "null", "null", "-0.0", "1e+300", "5e-324"];
-        let features: Vec<String> = geometries
-            .iter()
-            .enumerate()
-            .map(|(i, g)| {
-                let float = numbers.get(i).unwrap_or(&"2.0");
-                let z = if (1..=5).contains(&i) { "7" } else { "null" };
-                let id = ds.features[i].id;
-                let properties = format!(
-                    r#"{{"bool":true,"day":"2026-03-05","float \"q\"":{float},"int":-9223372036854775808,"text":"a\"b\\c\n\t\u0001é€/","when":"2026-03-05T12:30:00.500+02:00","z":{z}}}"#
-                );
-                format!(r#"{{"geometry":{g},"id":{id},"properties":{properties},"type":"Feature"}}"#)
-            })
-            .collect();
-        let features = format!("[{}]", features.join(","));
-        let expected = format!(r#"{{"type":"FeatureCollection","name":"Shapes \"1\"\n","features":{features}}}"#);
+        let features = |sorted: bool| {
+            let features: Vec<String> = geometries
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let float = numbers.get(i).unwrap_or(&"2.0");
+                    let z = if (1..=5).contains(&i) { "7" } else { "null" };
+                    let id = ds.features[i].id;
+                    let (text, when) = (r#""a\"b\\c\n\t\u0001é€/""#, r#""2026-03-05T12:30:00.500+02:00""#);
+                    let properties = if sorted {
+                        format!(
+                            r#"{{"bool":true,"day":"2026-03-05","float \"q\"":{float},"int":-9223372036854775808,"text":{text},"when":{when},"z":{z}}}"#
+                        )
+                    } else {
+                        format!(
+                            r#"{{"z":{z},"int":-9223372036854775808,"float \"q\"":{float},"text":{text},"bool":true,"day":"2026-03-05","when":{when}}}"#
+                        )
+                    };
+                    format!(r#"{{"geometry":{g},"id":{id},"properties":{properties},"type":"Feature"}}"#)
+                })
+                .collect();
+            format!("[{}]", features.join(","))
+        };
+        let expected = format!(r#"{{"type":"FeatureCollection","name":"Shapes \"1\"\n","features":{}}}"#, features(false));
         assert_eq!(to_geojson_text(&ds).unwrap(), expected);
-        assert_eq!(to_geojson(&ds)["features"].to_string(), features);
+        assert_eq!(to_geojson(&ds)["features"].to_string(), features(true));
     }
 
     #[test]
@@ -12461,6 +13041,192 @@ mod tests {
         assert_eq!(losses[0].as_str(), "4 whitespace-only values were read as empty (null), in 'value'");
         let (_, clean) = read_csv("value,note\n1,keep\n,empty\n", "clean").unwrap();
         assert!(clean.messages.iter().all(|n| !n.contains("whitespace-only")));
+    }
+
+    fn grouped_notes(report: &ReadReport) -> Vec<&str> {
+        report.messages.iter().map(crate::loss::Note::as_str).collect()
+    }
+
+    #[test]
+    fn csv_reads_comma_thousands_as_numbers_and_says_so() {
+        let csv = "name,lon,lat,affected\nA,0.5,0.5,\"12,345\"\nB,2.5,0.5,\"1,234,567\"\nC,4.5,0.5,900\n";
+        let (ds, report) = read_csv(csv, "points").unwrap();
+        assert_eq!(ds.fields[3].ty, FieldType::Integer);
+        let column: Vec<_> = (0..3).map(|r| ds.value(r, 3).clone()).collect();
+        assert_eq!(column, [Value::Int(12345), Value::Int(1234567), Value::Int(900)]);
+        assert_eq!(grouped_notes(&report), ["'affected': read as numbers, ',' taken as thousands separator (3 values)"]);
+        assert!(report.messages.iter().all(|n| n.loss.is_none()));
+    }
+
+    #[test]
+    fn csv_reads_dot_thousands_and_decimal_commas_as_doubles() {
+        let csv = "id,n\na,\"1.234.567\"\nb,\"12,5\"\nc,7\n";
+        let (ds, report) = read_csv(csv, "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Double);
+        let column: Vec<_> = (0..3).map(|r| ds.value(r, 1).clone()).collect();
+        assert_eq!(column, [Value::Float(1234567.0), Value::Float(12.5), Value::Float(7.0)]);
+        assert_eq!(grouped_notes(&report), ["'n': read as numbers, '.' taken as thousands separator (3 values)"]);
+    }
+
+    #[test]
+    fn csv_grouped_numbers_keep_nulls_signs_and_decimals() {
+        let csv = "id,n\na,\"-1,234,567\"\nb,\n c ,\" +2,000.5 \"\nd,<Null>\n";
+        let (ds, report) = read_csv(csv, "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Double);
+        let column: Vec<_> = (0..4).map(|r| ds.value(r, 1).clone()).collect();
+        assert_eq!(column, [Value::Float(-1234567.0), Value::Null, Value::Float(2000.5), Value::Null]);
+        assert!(
+            grouped_notes(&report).contains(&"'n': read as numbers, ',' taken as thousands separator (2 values)"),
+            "{:?}",
+            report.messages
+        );
+    }
+
+    #[test]
+    fn csv_keeps_ambiguous_grouped_columns_as_text_and_says_why() {
+        let (ds, report) = read_csv("id,affected\na,\"1,234\"\nb,\"5,678\"\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Text);
+        assert_eq!(ds.value(0, 1), &Value::Text("1,234".into()));
+        assert_eq!(grouped_notes(&report), ["'affected' kept as text: '1,234' could be 1234 or 1.234 (2 values)"]);
+    }
+
+    #[test]
+    fn csv_keeps_mixed_grouped_columns_as_text_and_says_why() {
+        let (ds, report) = read_csv("id,affected\na,\"1,234,567\"\nb,\"2,000,000\"\nc,n/a\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Text);
+        assert_eq!(grouped_notes(&report), ["'affected' kept as text: 2 values look like grouped numbers and 1 doesn't ('n/a')"]);
+        let (_, report) = read_csv("id,affected\na,\"1,234,567\"\nb,n/a\n", "t").unwrap();
+        assert_eq!(grouped_notes(&report), ["'affected' kept as text: 1 value looks like a grouped number and 1 doesn't ('n/a')"]);
+        // A plain number fits the grouping but isn't a grouped one, so it isn't counted as one.
+        let (ds, report) = read_csv("id,affected\na,\"1,234,567\"\nb,7\nc,n/a\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Text);
+        assert_eq!(grouped_notes(&report), ["'affected' kept as text: 1 value looks like a grouped number and 1 doesn't ('n/a')"]);
+        // The two groupings in one column don't agree with each other.
+        let (ds, report) = read_csv("id,n\na,\"1,234,567\"\nb,\"1.234.567\"\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Text);
+        assert_eq!(
+            grouped_notes(&report),
+            ["'n' kept as text: '1,234,567' reads only with ',' and '1.234.567' only with '.' as the thousands separator"]
+        );
+        // A value neither reading holds is the one that doesn't count.
+        let (_, report) = read_csv("id,n\na,\"1,234,567\"\nb,\"1.234.567\"\nc,n/a\n", "t").unwrap();
+        assert_eq!(grouped_notes(&report), ["'n' kept as text: 2 values look like grouped numbers and 1 doesn't ('n/a')"]);
+    }
+
+    /// A value only one grouping reads tells the column's grouping, as `1.5` does for `1,234`.
+    #[test]
+    fn csv_reads_a_column_by_the_grouping_its_other_values_rule_out() {
+        let (ds, report) = read_csv("id,n\na,\"1,234\"\nb,\"1.5\"\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Double);
+        assert_eq!((ds.value(0, 1), ds.value(1, 1)), (&Value::Float(1234.0), &Value::Float(1.5)));
+        assert_eq!(grouped_notes(&report), ["'n': read as numbers, ',' taken as thousands separator (2 values)"]);
+        // The mirror: `12,5` can only be a decimal comma, so `1,234` is 1.234.
+        let (ds, _) = read_csv("id,n\na,\"1,234\"\nb,\"12,5\"\n", "t").unwrap();
+        assert_eq!((ds.value(0, 1), ds.value(1, 1)), (&Value::Float(1.234), &Value::Float(12.5)));
+    }
+
+    /// Dotted codes are not thousands separators unless the column also has a decimal comma.
+    #[test]
+    fn csv_keeps_dotted_codes_as_text_without_a_decimal_comma() {
+        let (ds, report) = read_csv("id,part\na,100.200.300\nb,\"200.300.400\"\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Text);
+        assert_eq!(ds.value(0, 1), &Value::Text("100.200.300".into()));
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
+        let (ds, _) = read_csv("id,n\na,\"1.234,5\"\nb,\"100.200.300\"\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Double);
+        assert_eq!(ds.value(0, 1), &Value::Float(1234.5));
+        assert_eq!(ds.value(1, 1), &Value::Float(100200300.0));
+    }
+
+    #[test]
+    fn csv_ordinary_columns_say_nothing_about_grouped_numbers() {
+        let csv = "name,count,ratio,note\nA,1,0.5,\"Smith, John\"\nB,2,1.25,3.141\nC,3,2,n/a\n";
+        let (ds, report) = read_csv(csv, "t").unwrap();
+        let types: Vec<_> = ds.fields.iter().map(|f| f.ty).collect();
+        assert_eq!(types, [FieldType::Text, FieldType::Integer, FieldType::Double, FieldType::Text]);
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
+        // Codes with leading zeros stay text, without a note.
+        let (ds, report) = read_csv("zip\n01234\n\"2,000,000\"\n", "t").unwrap();
+        assert_eq!(ds.fields[0].ty, FieldType::Text);
+        assert_eq!(grouped_notes(&report).len(), 1);
+    }
+
+    /// Every way into a CSV (text, bytes, gzip, a zip's member) types a grouped column alike.
+    #[test]
+    fn csv_routes_read_grouped_numbers_alike() {
+        let csv = "id,affected\na,\"12,345\"\nb,\"1,234,567\"\n";
+        let expect = |(ds, report): (Dataset, ReadReport), route: &str| {
+            assert_eq!(ds.fields[1].ty, FieldType::Integer, "{route}");
+            assert_eq!(ds.value(1, 1), &Value::Int(1234567), "{route}");
+            assert!(grouped_notes(&report).iter().any(|n| n.contains("read as numbers")), "{route}: {:?}", report.messages);
+        };
+        expect(read_csv(csv, "t").unwrap(), "text");
+        expect(read_delimited_bytes("t.csv", csv.as_bytes(), &CsvOptions::default()).unwrap(), "bytes");
+        expect(read_bytes("t.csv", csv.as_bytes()).unwrap(), "read_bytes");
+    }
+
+    /// Grouped columns among other columns are each read by their own place, whichever columns come between.
+    #[test]
+    fn csv_reads_grouped_columns_by_position_among_other_columns() {
+        let csv = "a,t,b,u,c\n\"1,234,567\",x,\"2,500.5\",y,3\n\"8,000,000\",z,,w,\"4,000,000\"\n";
+        let (ds, report) = read_csv(csv, "t").unwrap();
+        let row = |r: usize| (0..5).map(|c| ds.value(r, c).clone()).collect::<Vec<_>>();
+        let text = |s: &str| Value::Text(s.into());
+        assert_eq!(row(0), [Value::Int(1234567), text("x"), Value::Float(2500.5), text("y"), Value::Int(3)]);
+        assert_eq!(row(1), [Value::Int(8000000), text("z"), Value::Null, text("w"), Value::Int(4000000)]);
+        // Three columns of one kind are said once, with their count and names.
+        assert_eq!(
+            grouped_notes(&report),
+            ["columns 'a', 'b', 'c' read as numbers, thousands separators taken out (3 occurrence(s))"],
+            "{:?}",
+            report.messages
+        );
+        assert_eq!(report.messages[0].tally.as_ref().and_then(|t| t.count), Some(3));
+    }
+
+    /// A grouped number written with a zero fraction is held only exactly, as one without it is.
+    #[test]
+    fn csv_keeps_inexact_grouped_whole_numbers_as_text_with_a_zero_fraction() {
+        for cell in ["12,345,678,901,234,567,000.0", "12,345,678,901,234,567,000"] {
+            let (ds, report) = read_csv(&format!("id,n\na,\"{cell}\"\nb,\"1,234,567\"\n"), "t").unwrap();
+            assert_eq!(ds.fields[1].ty, FieldType::Text, "{cell}");
+            assert_eq!(ds.value(0, 1), &Value::Text(cell.into()), "{cell}");
+            assert_eq!(grouped_notes(&report), ["'n' kept as text: its grouped numbers are too long to hold exactly"], "{cell}");
+        }
+        // A whole number a Double holds exactly is read, with or without its zeros.
+        let (ds, _) = read_csv("id,n\na,\"1,234,567.0\"\nb,\"2,000,000\"\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Double);
+        assert_eq!(ds.value(0, 1), &Value::Float(1234567.0));
+    }
+
+    /// The notes about grouped numbers keep each column's name, so they count against the memory allowance like the names do.
+    #[test]
+    fn csv_charges_grouped_notes_to_the_memory_allowance() {
+        let width = 64;
+        let header = (0..width).map(|i| format!("{}{i}", "h".repeat(400))).collect::<Vec<_>>().join(",");
+        let row = |cell: &str| vec![cell; width].join(",");
+        let text = |cell: &str| format!("{header}\n{}\n{}\n", row(cell), row(cell));
+        let opts = CsvOptions { delimiter: Some(b','), ..CsvOptions::default() };
+        let reads = |text: &str, mut budget: usize| read_delimited_bytes_budget("t.csv", text.as_bytes(), &opts, &mut budget);
+        // The least that reads the same table with no note to keep.
+        let plain = text("\"x\"");
+        let (mut low, mut high) = (0usize, 64 << 20);
+        while low + 1 < high {
+            let mid = low + (high - low) / 2;
+            if reads(&plain, mid).is_ok() { high = mid } else { low = mid }
+        }
+        let ambiguous = text("\"1,234\"");
+        let (ds, report) = reads(&ambiguous, high + 4 * width * 400).unwrap();
+        assert_eq!(ds.fields.len(), width);
+        // One note for all the columns, naming the first few.
+        let notes = grouped_notes(&report);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let name = format!("'{}…'", "h".repeat(20));
+        assert!(notes[0].starts_with(&format!("columns {name}, {name}, {name} and 61 more kept as text")), "{notes:?}");
+        assert!(notes[0].ends_with("(64 occurrence(s))"), "{notes:?}");
+        assert!(matches!(reads(&ambiguous, high), Err(DataError::Format(e)) if e.contains("memory budget")));
+        let (_, clean) = reads(&plain, high).unwrap();
+        assert!(clean.messages.is_empty());
     }
 
     /// CSV and dBase read text `<Null>`, in any case and with spaces around it, as null.

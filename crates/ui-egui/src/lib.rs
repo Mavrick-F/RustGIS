@@ -1804,6 +1804,7 @@ impl RustGisApp {
         // The map first: it stops the frames being drawn, which would keep more.
         self.map.release_memory();
         self.session.release_memory();
+        self.layout.release_memory();
         if !std::mem::replace(&mut self.said_low_memory, true) {
             self.session.warn(tl!(
                 "The device is low on memory: RustGIS dropped the map tiles and drawings it kept to draw faster. They are made or downloaded again when needed."
@@ -1988,6 +1989,10 @@ pub struct RustGisApp {
     /// commands (MCP relay, plugins, file bridge, `run`) never capture an uncommitted preview in
     /// undo history and map switches clean up the preview in its originating map.
     pub(crate) class_color_drag: Option<panes::ClassColorDrag>,
+    /// The Labeling pane's and ribbon's label colour drag, held like `class_color_drag` (#4241).
+    pub(crate) label_color_drag: Option<labelpane::ColorDrag>,
+    /// The ribbon's label size drag, held like `class_color_drag` (#4241).
+    pub(crate) label_size_drag: Option<ribbon::LabelSizeDrag>,
     /// Set when `ui.mcpRelay` started the relay before the first frame, where there is no context
     /// to give its wake callback yet: `logic` installs the wake as soon as a context exists.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2338,6 +2343,8 @@ impl RustGisApp {
             connect: Default::default(),
             frame_ctx: None,
             class_color_drag: None,
+            label_color_drag: None,
+            label_size_drag: None,
             #[cfg(not(target_arch = "wasm32"))]
             relay_wake_pending: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -3567,6 +3574,11 @@ impl RustGisApp {
         }
     }
 
+    /// Whether a layout page is being drawn on its own thread.
+    pub fn page_drawing(&self) -> bool {
+        self.layout.page_drawing()
+    }
+
     /// The sample "World Atlas" project.
     pub fn with_sample() -> Self {
         // Tests don't depend on the machine's time zone and locale.
@@ -4246,6 +4258,8 @@ impl RustGisApp {
     fn reset_replaced_project(&mut self) {
         self.ui.web_file = None;
         self.class_color_drag = None;
+        self.label_color_drag = None;
+        self.label_size_drag = None;
         // A deletion asked for in the old project never reaches a namesake in the new one.
         self.map.deleting = None;
         self.map.cancel_sketch();
@@ -4327,7 +4341,7 @@ impl RustGisApp {
 
     /// Runs a command by id: `ui.*` here, everything else in the engine.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        panes::without_class_color_preview(self, !matches!(id, "edit.undo" | "edit.redo"), |app| app.run_inner(id, params))
+        panes::without_drag_previews(self, !matches!(id, "edit.undo" | "edit.redo"), |app| app.run_inner(id, params))
     }
 
     fn run_inner(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
@@ -4538,7 +4552,7 @@ impl RustGisApp {
 
     /// Keeps direct, prepared and resolved-service dispatch within the same UI lifecycle.
     fn run_with_prepared(&mut self, id: &str, params: Value, dispatch: AppDispatch) -> Result<Value, String> {
-        panes::without_class_color_preview(self, !matches!(id, "edit.undo" | "edit.redo"), |app| {
+        panes::without_drag_previews(self, !matches!(id, "edit.undo" | "edit.redo"), |app| {
             app.run_with_prepared_inner(id, params, dispatch)
         })
     }
@@ -8537,7 +8551,7 @@ impl RustGisApp {
                 relay.set_screen(relayshot::map_shown(self, ctx));
                 // Only a request that changed the project ends a label move: a read-only one leaves it.
                 let state = self.session.state();
-                panes::without_class_color_preview(self, true, |app| relay.poll(&mut app.session));
+                panes::without_drag_previews(self, true, |app| relay.poll(&mut app.session));
                 if self.session.state() != state {
                     self.map.cancel_edit_drags();
                 }
@@ -8553,8 +8567,7 @@ impl RustGisApp {
                 self.plugin_wake_set = true;
             }
             let state = self.session.state();
-            if panes::without_class_color_preview(self, true, |app| app.session.poll_plugin_sessions()) > 0 && self.session.state() != state
-            {
+            if panes::without_drag_previews(self, true, |app| app.session.poll_plugin_sessions()) > 0 && self.session.state() != state {
                 self.map.cancel_edit_drags();
             }
             // A program that exits without a last line (something it left running holds its output
@@ -8571,7 +8584,7 @@ impl RustGisApp {
                 // A script may replace the features a label move or a shape drag is for: one that changed
                 // the project ends them; one that only read leaves them alone.
                 let state = self.session.state();
-                let ran = panes::without_class_color_preview(self, true, |app| bridge.poll(&mut app.session));
+                let ran = panes::without_drag_previews(self, true, |app| bridge.poll(&mut app.session));
                 if ran.is_some() && self.session.state() != state {
                     self.map.cancel_edit_drags();
                 }
@@ -8624,6 +8637,11 @@ impl RustGisApp {
         pluginstart::run_again(self, ctx);
         // A raster read in place whose overview couldn't be read is read again once its wait is over.
         self.session.read_in_place_again();
+        // Started just now, or by a command since the last frame.
+        if std::mem::take(&mut self.session.in_place_retried) {
+            // A page drawn from a copy of the maps doesn't have the new read.
+            self.layout.redraw();
+        }
         // Rasters read in place whose pixels landed since (the browser) say what they lost.
         self.session.notice_landed_rasters();
         // A frame may not come until the user moves: look again while commands wait.
@@ -8689,7 +8707,7 @@ impl RustGisApp {
         geolibreui::poll(self, ctx);
         pluginsui::poll(self, ctx);
         extensionsui::persist(self);
-        panes::without_class_color_preview(self, true, |app| assistant::poll(app, ctx));
+        panes::without_drag_previews(self, true, |app| assistant::poll(app, ctx));
         // A project the MCP relay, the assistant or a plugin opened or saved this frame (they run
         // on the session directly) becomes Last Project now, not a frame later the app may not
         // reach.
@@ -9117,6 +9135,7 @@ impl RustGisApp {
         // Text typed into a layout element's field the Format pane no longer shows: after the
         // layout's window, which draws that pane beside the sheet while the layout is in it.
         layoutview::save_drafts(self);
+        layoutview::release(self, &ctx);
         detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);
         autosave::offer(self, &ctx);

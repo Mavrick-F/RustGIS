@@ -26,13 +26,16 @@ const KEPT: usize = 64;
 const EXTRA_GLYPHS: &str = "\0more-missing-glyphs";
 /// The kind of the one notice of grid labels cut by the page ([`grid_labels_cut`]).
 const GRID_LABELS_CUT: &str = "\0grid labels cut";
+/// The kind of the one notice of layout elements drawn without their drop shadow
+/// ([`element_shadow_left_out`]).
+const ELEMENT_SHADOWS_LEFT_OUT: &str = "\0element shadows left out";
 /// Starts the key of the extra notice for the losses of one code past [`KEPT`] kinds; the code's
 /// id follows.
 const MORE_LOSSES: &str = "\0more-losses\0";
 
 /// Whether `key` is that of a notice kept past the [`KEPT`] ones, after them.
 fn is_summary(key: &str) -> bool {
-    key == EXTRA_GLYPHS || key == GRID_LABELS_CUT || key.starts_with(MORE_LOSSES)
+    key == EXTRA_GLYPHS || key == GRID_LABELS_CUT || key == ELEMENT_SHADOWS_LEFT_OUT || key.starts_with(MORE_LOSSES)
 }
 
 /// One thing approximated: its kind (the layer and what), and what to say of it.
@@ -49,6 +52,8 @@ pub(crate) enum Detail {
     },
     /// The map frames whose grid labels outside them run off the page, as each is named (#3847).
     GridLabelsCut(BTreeSet<String>),
+    /// The layout elements drawn without their drop shadow, as each is named (#3458).
+    ElementShadowsLeftOut(BTreeSet<String>),
     /// Losses of `code` past [`KEPT`] kinds (#4117): the first one's text, and the kinds they are,
     /// at most [`KEPT`] of them (`more`: there were others).
     MoreLosses {
@@ -73,6 +78,18 @@ impl Detail {
                     format!(
                         "grid labels of {} map frame(s) run off the page, so they are cut off: {named}{more}; moving a frame in from the page's edge would show them",
                         frames.len()
+                    ),
+                )
+            }
+            Self::ElementShadowsLeftOut(elements) => {
+                let named = elements.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
+                let more = elements.len().saturating_sub(10);
+                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+                Note::loss(
+                    LossCode::DroppedEffect,
+                    format!(
+                        "the drop shadows of {} layout element(s) aren't drawn, as there isn't memory for the pictures they are cast with: {named}{more}; a smaller export or view may draw them",
+                        elements.len()
                     ),
                 )
             }
@@ -231,9 +248,9 @@ impl Relay {
 }
 
 /// Adds or merges an entry. Past [`KEPT`] kinds, glyph losses share a coded summary at the end
-/// of `to`, grid labels cut by the page keep their own coded notice there, and other losses share
-/// one coded summary for each loss code (#4117); entries without a loss are turned away (returns
-/// `false`).
+/// of `to`, grid labels cut by the page and layout elements' drop shadows left out keep their own
+/// coded notices there, and other losses share one coded summary for each loss code (#4117);
+/// entries without a loss are turned away (returns `false`).
 fn add(to: &mut Vec<Entry>, mut entry: Entry) -> bool {
     EVENTS.set(EVENTS.get().wrapping_add(1));
     // Another store's summary counts only the kinds this one doesn't say apart already.
@@ -247,6 +264,7 @@ fn add(to: &mut Vec<Entry>, mut entry: Entry) -> bool {
         match (detail, entry.1) {
             (Detail::Glyphs { missing, .. }, Detail::Glyphs { missing: other, .. }) => missing.merge(other),
             (Detail::GridLabelsCut(frames), Detail::GridLabelsCut(other)) => frames.extend(other),
+            (Detail::ElementShadowsLeftOut(elements), Detail::ElementShadowsLeftOut(other)) => elements.extend(other),
             (Detail::MoreLosses { kinds, more, .. }, Detail::MoreLosses { kinds: other, more: other_more, .. }) => {
                 *more |= other_more;
                 for kind in other {
@@ -272,8 +290,8 @@ fn add(to: &mut Vec<Entry>, mut entry: Entry) -> bool {
             }
         }
         // Another store's summary, of a code this one has none of yet, or the one notice of grid
-        // labels cut, which names every frame already.
-        Detail::MoreLosses { .. } | Detail::GridLabelsCut(_) => to.push((key, detail)),
+        // labels cut or of elements' shadows left out, which names every frame or element already.
+        Detail::MoreLosses { .. } | Detail::GridLabelsCut(_) | Detail::ElementShadowsLeftOut(_) => to.push((key, detail)),
         Detail::Loss(code, text) => more_losses(to, key, code, text),
         Detail::Text(_) => return false,
     }
@@ -326,6 +344,15 @@ pub(crate) fn note_loss(key: String, code: LossCode, text: String) {
 /// every such frame, counting them (#3847).
 pub(crate) fn grid_labels_cut(named: String) {
     let entry = (GRID_LABELS_CUT.to_string(), Detail::GridLabelsCut(BTreeSet::from([named])));
+    if !SAID.with(|s| add(&mut s.borrow_mut(), entry)) {
+        turn_away(1);
+    }
+}
+
+/// Notes layout element `named` as drawn without its drop shadow, as the pictures it is cast with
+/// couldn't be allocated: one loss for every such element, counting them (#3458).
+pub(crate) fn element_shadow_left_out(named: String) {
+    let entry = (ELEMENT_SHADOWS_LEFT_OUT.to_string(), Detail::ElementShadowsLeftOut(BTreeSet::from([named])));
     if !SAID.with(|s| add(&mut s.borrow_mut(), entry)) {
         turn_away(1);
     }
@@ -682,6 +709,16 @@ pub(crate) fn legend_shadow_left_out(name: &str, what: &str) {
         format!(" legend shadow {name}"),
         LossCode::DroppedEffect,
         format!("{name}: its {what} {isnt} drawn in its legend rows, as there isn't memory for the pictures cast under their swatches"),
+    );
+}
+
+/// Layer `name`'s legend swatch isn't drawn (#4127): the picture it is composited in couldn't be
+/// allocated.
+pub(crate) fn legend_swatch_left_out(name: &str) {
+    note_loss(
+        format!("\0legend swatch\0{name}"),
+        LossCode::DroppedLegendSwatch,
+        format!("{name}: its legend swatch isn't drawn, as there isn't memory for its picture"),
     );
 }
 

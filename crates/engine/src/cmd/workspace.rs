@@ -173,6 +173,9 @@ pub fn commands() -> Vec<C> {
                 return Err("exporting animations needs the desktop app".into());
             }
             let path = ps(p, "path").ok_or("path is required (a .zip of PNG frames)")?.to_string();
+            if !path.to_ascii_lowercase().ends_with(".zip") {
+                return Err("path must end in .zip (PNG frames); video and GIF aren't written by animation.export".into());
+            }
             let bytes = animation_zip(s, p)?;
             rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
             s.retain_written_notices(written);
