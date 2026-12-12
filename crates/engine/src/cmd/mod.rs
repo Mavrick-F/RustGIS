@@ -618,11 +618,7 @@ pub(crate) fn need_selection(s: &Session) -> Option<&'static str> {
 
 /// Something is selected: features of a layer, or rows of a standalone table.
 pub(crate) fn need_any_selection(s: &Session) -> Option<&'static str> {
-    // Features parked by their ids for a layer's next read are selected too (`select.clear` clears them).
-    if s.map().selection_count() == 0
-        && !s.map().layers.iter().any(rustgis_map::Layer::parks_selection)
-        && s.project.tables.iter().all(|t| t.selection.is_empty())
-    {
+    if s.map().selection_count() == 0 && s.project.tables.iter().all(|t| t.selection.is_empty()) {
         Some("nothing is selected")
     } else {
         None

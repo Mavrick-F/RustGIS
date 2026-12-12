@@ -994,11 +994,13 @@ impl Layer {
                 Err(error) => {
                     // Hide a refused window without losing its feature-id selection. Taking
                     // the parked vector avoids copying it again on each refused frame.
-                    let selected = self.take_selection_ids();
+                    let mut selected = Vec::new();
                     if let Some(source) = &mut self.source {
+                        selected = std::mem::take(&mut source.saved_selection);
                         source.schema_refused = true;
                         source.error = Some(error);
                     }
+                    selected.extend(self.selection.iter().filter_map(|row| self.dataset.features.row(*row)).map(|feature| feature.id()));
                     self.selection.clear();
                     self.install(Vec::new());
                     if let Some(source) = &mut self.source {
@@ -1066,7 +1068,11 @@ impl Layer {
     /// Replaces a streamed layer's features, keeping the selection (by feature id).
     fn install(&mut self, features: Vec<rustgis_data::Feature>) {
         let areas = self.source.as_ref().and_then(|source| source.ready_cache.as_ref()).map(|cache| cache.areas).unwrap_or_default();
-        let ids: std::collections::HashSet<u64> = self.take_selection_ids().into_iter().collect();
+        let mut ids: std::collections::HashSet<u64> =
+            self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()).collect();
+        if let Some(src) = &mut self.source {
+            ids.extend(std::mem::take(&mut src.saved_selection));
+        }
         let fields = self.dataset.fields.len();
         self.clear_cache();
         self.dataset.features = features.into();
@@ -2095,44 +2101,20 @@ impl Layer {
         self.geometry_rev
     }
 
-    /// The ids of the features selected: those of the selected rows, then those parked for the
-    /// next read of a layer read in place, which are taken from it. The rows stay selected.
-    fn take_selection_ids(&mut self) -> Vec<u64> {
-        let mut ids: Vec<u64> = self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()).collect();
-        if let Some(src) = &mut self.source {
-            ids.append(&mut src.saved_selection);
-        }
-        ids
-    }
-
     /// Whether features are selected that no row read holds, parked by their ids for the next read
-    /// of a layer read in place ([`Layer::empty_read_rows`]).
-    pub fn parks_selection(&self) -> bool {
+    /// of a layer read in place.
+    fn parks_selection(&self) -> bool {
         self.source.as_ref().is_some_and(|src| !src.saved_selection.is_empty())
     }
 
-    /// Unselects the features parked for the next read ([`Layer::parks_selection`]).
-    pub fn forget_parked_selection(&mut self) {
-        if let Some(src) = &mut self.source {
-            src.saved_selection = Vec::new();
-        }
-    }
-
     /// Empties the rows a layer read in place read for the view, as an Undo step holds it: its
-    /// source keeps its settings and opening but no window, and the features selected are parked by
-    /// their ids ([`source::SourceLayer::saved_selection`]) for the rows read or taken next
-    /// ([`Layer::take_read_rows`]). Does nothing to a layer not read in place.
+    /// source keeps its settings and opening but no window, and nothing is selected. Does nothing
+    /// to a layer not read in place.
     pub fn empty_read_rows(&mut self) {
-        if self.source.is_none() {
-            return;
-        }
-        let selected = self.take_selection_ids();
         let Some(src) = &mut self.source else { return };
         src.reset();
         src.hold_read_notes();
-        src.saved_selection = selected;
         self.dataset.features = Vec::new().into();
-        // Its buffer too: the ids parked hold the selection now.
         self.selection = Vec::new();
         self.touch_geometry();
     }
@@ -2141,10 +2123,9 @@ impl Layer {
     /// as it was until then): takes the rows `live` read for the view, its source's view and what
     /// drawing made of the rows, when its source reads what `live`'s does
     /// ([`source::SourceLayer::reads_as`]), with no replacement of its data between the two
-    /// ([`Layer::touch_replacement`]) and the same fields and coordinate system. The features
-    /// this layer had selected are selected among them by their ids (selecting is an Undo step),
-    /// as when a read installs rows: those not among them aren't, unless a read under way can find
-    /// them. `live` is left emptied
+    /// ([`Layer::touch_replacement`]), the same fields and coordinate system, and no features
+    /// selected on either side. A layer with a selection is read again, as before Undo kept rows:
+    /// what it selects after Undo is left to the read. `live` is left emptied
     /// ([`Layer::empty_read_rows`]), as an Undo step holds it. Returns whether the rows were taken;
     /// otherwise the view is read again. A different definition query, projection or datum grid
     /// is taken from here as when it is changed, by reading again where that needs it.
@@ -2157,21 +2138,18 @@ impl Layer {
         let (fields, live_fields) = (&self.dataset.fields, &live.dataset.fields);
         let same_schema =
             fields.len() == live_fields.len() && fields.iter().zip(live_fields).all(|(a, b)| a.name == b.name && a.ty == b.ty);
+        let selects = |l: &Layer| !l.selection.is_empty() || l.parks_selection();
         // A replacement of its data between the two (`replace_source`) makes the rows another's.
         if !reads_as
             || self.replacement_rev != live.replacement_rev
             || !same_schema
             || self.dataset.crs != live.dataset.crs
             || self.dataset.geometry_type != live.dataset.geometry_type
+            || selects(self)
+            || selects(live)
         {
             return false;
         }
-        let wanted = self.take_selection_ids();
-        // The selection `live` holds on the rows taken: the one wanted, unless a step selected
-        // others (or `live` had ids parked, which a row selection doesn't hold).
-        let live_parked = live.source.as_ref().is_some_and(|src| !src.saved_selection.is_empty());
-        let live_selected = live.take_selection_ids();
-        let live_rows = std::mem::take(&mut live.selection);
         std::mem::swap(&mut self.source, &mut live.source);
         std::mem::swap(&mut self.dataset.features, &mut live.dataset.features);
         std::mem::swap(&mut self.dataset.held_in, &mut live.dataset.held_in);
@@ -2199,32 +2177,11 @@ impl Layer {
         std::mem::swap(&mut self.drawn, &mut live.drawn);
         std::mem::swap(&mut self.view_memory, &mut live.view_memory);
         std::mem::swap(&mut self.geometry_kinds, &mut live.geometry_kinds);
-        if !live_parked && wanted == live_selected {
-            self.selection = live_rows;
-        } else {
-            let wanted: std::collections::HashSet<u64> = wanted.into_iter().collect();
-            let mut found = std::collections::HashSet::new();
-            self.selection.clear();
-            for (r, f) in self.dataset.features.rows().enumerate() {
-                if wanted.contains(&f.id()) {
-                    self.selection.push(r);
-                    found.insert(f.id());
-                }
-            }
-            // As a read installed: those not among the rows aren't selected, but while a read is
-            // under way, it resolves them.
-            if let Some(src) = self.source.as_mut().filter(|src| src.is_pending()) {
-                src.saved_selection = wanted.into_iter().filter(|id| !found.contains(id)).collect();
-            }
-        }
-        // `live` holds this layer's source and rows now, emptied as an Undo step's layer, its own
-        // selection parked: rows and a window the restored layer held (an earlier step's, which
-        // couldn't take the rows then) go too.
+        // `live` holds this layer's source and rows now, emptied as an Undo step's layer: rows and
+        // a window the restored layer held (an earlier step's, which couldn't take the rows then)
+        // go too.
         live.empty_read_rows();
         live.clear_cache();
-        if let Some(src) = &mut live.source {
-            src.saved_selection = live_selected;
-        }
         true
     }
 
@@ -4002,8 +3959,10 @@ impl Map {
                 if changed || (!block && layer.view_cache_bytes() > bytes) {
                     // Preserve ids while discarding a window that no longer fits. The next
                     // installed window resolves the selection against its authoritative ids.
-                    let selected = layer.take_selection_ids();
+                    let mut selected: Vec<_> =
+                        layer.selection.iter().filter_map(|r| layer.dataset.features.row(*r)).map(|f| f.id()).collect();
                     if let Some(src) = &mut layer.source {
+                        selected.append(&mut src.saved_selection);
                         src.reset_window();
                     }
                     layer.install(Vec::new());

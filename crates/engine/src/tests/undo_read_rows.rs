@@ -97,38 +97,34 @@ fn history(s: &mut Session, command: &str) {
 #[test]
 fn undoing_a_layout_change_reads_no_layer_again() {
     let (mut s, reads, id) = session();
-    s.run("select.rows", &json!({"layer": id, "rows": [2]})).unwrap();
     s.run("layout.new", &json!({"name": "Page"})).unwrap();
     draw(&mut s);
     history(&mut s, "edit.undo");
     assert_eq!((reads.load(Ordering::SeqCst), shown(&s, id)), (1, (4, 4)));
     assert!(s.project.layouts.is_empty());
-    assert_eq!(s.map().layer(id).unwrap().selection, [2]);
     // The Redo step holds the layer as an Undo step does, without the rows read.
     let step = &s.redo.last().unwrap().0;
     assert_eq!(step.maps[0].layer(id).unwrap().dataset.features.len(), 0);
     history(&mut s, "edit.redo");
     assert_eq!((reads.load(Ordering::SeqCst), shown(&s, id)), (1, (4, 4)));
     assert_eq!(s.project.layouts.len(), 1);
-    assert_eq!(s.map().layer(id).unwrap().selection, [2]);
 }
 
-/// Selecting is an Undo step: the rows kept take the selection of the project put back, by the
-/// features' ids.
+/// A layer with features selected doesn't keep its rows: its view is read again, and it comes back
+/// with what that read selects, as before Undo kept rows.
 #[test]
-fn undoing_a_selection_on_rows_kept_puts_the_selection_back() {
+fn undoing_with_a_selection_reads_the_layer_again() {
     let (mut s, reads, id) = session();
-    s.run("select.rows", &json!({"layer": id, "rows": [1]})).unwrap();
-    s.run("select.byAttributes", &json!({"layer": id, "where": "kind = 'a'"})).unwrap();
-    assert_eq!(s.map().layer(id).unwrap().selection, [0, 2]);
+    s.run("select.rows", &json!({"layer": id, "rows": [2]})).unwrap();
+    s.run("layout.new", &json!({"name": "Page"})).unwrap();
+    draw(&mut s);
     history(&mut s, "edit.undo");
-    assert_eq!(s.map().layer(id).unwrap().selection, [1]);
-    history(&mut s, "edit.undo");
-    assert!(s.map().layer(id).unwrap().selection.is_empty());
+    assert_eq!((reads.load(Ordering::SeqCst), shown(&s, id)), (2, (4, 4)));
+    assert!(s.project.layouts.is_empty());
+    assert_eq!(s.map().layer(id).unwrap().selection, [0usize; 0]);
+    // Nothing selected now: Redo keeps the rows.
     history(&mut s, "edit.redo");
-    history(&mut s, "edit.redo");
-    assert_eq!(s.map().layer(id).unwrap().selection, [0, 2]);
-    assert_eq!((reads.load(Ordering::SeqCst), shown(&s, id)), (1, (4, 4)));
+    assert_eq!((reads.load(Ordering::SeqCst), shown(&s, id)), (2, (4, 4)));
 }
 
 #[test]
@@ -208,7 +204,6 @@ fn undoing_loading_a_layer_whole_reads_it_in_place_again() {
 #[test]
 fn a_source_replaced_by_the_same_file_is_read_again_after_undo() {
     let (mut s, reads, id) = session();
-    s.run("select.rows", &json!({"layer": id, "rows": [3]})).unwrap();
     s.run("layout.new", &json!({"name": "Page"})).unwrap();
     let before = s.map().layer(id).unwrap().replacement_revision();
     s.map_mut().layer_mut(id).unwrap().replace_source(parcels(&reads));
@@ -219,57 +214,6 @@ fn a_source_replaced_by_the_same_file_is_read_again_after_undo() {
     let l = s.map().layer(id).unwrap();
     assert_eq!(l.replacement_revision(), before);
     assert_eq!((reads.load(Ordering::SeqCst), shown(&s, id)), (3, (4, 4)));
-    // The selection of the project put back, found again among the rows read.
-    assert_eq!(s.map().layer(id).unwrap().selection, [3]);
-}
-
-/// The ids an Undo step keeps for the features selected on a layer read in place count in the
-/// memory Undo holds.
-#[test]
-fn selected_ids_an_undo_step_keeps_count_in_its_memory() {
-    // What Undo holds beyond the open project after a layout change, with every feature of a
-    // layer read in place selected, or none.
-    let held = |select: bool| {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let mut s = Session::new(Project::default());
-        let id = s.map_mut().add_streamed("Parcels", parcels_of(&reads, 4096));
-        draw(&mut s);
-        assert_eq!(s.map().layer(id).unwrap().dataset.features.len(), 4096);
-        if select {
-            s.map_mut().layer_mut(id).unwrap().selection = (0..4096).collect();
-        }
-        s.run("layout.new", &json!({"name": "Page"})).unwrap();
-        let layer = s.undo.last().unwrap().0.maps[0].layer(id).unwrap();
-        assert!(layer.selection.is_empty() && layer.dataset.features.is_empty());
-        let open = s.undo_memory.held(&s.project, &[], &[]);
-        s.undo_memory.held(&s.project, &s.undo, &[]) - open
-    };
-    let (none, all) = (held(false), held(true));
-    assert!(all - none >= 4096 * std::mem::size_of::<u64>() as u64, "{all} - {none}");
-}
-
-/// Features selected before an Undo whose layer is read again are parked by their ids until the
-/// read lands: Clear Selection clears them, and a Subset leaves out those it wasn't given.
-#[test]
-fn clear_and_subset_take_the_features_parked_for_the_next_read() {
-    for command in ["clear", "subset"] {
-        let (mut s, reads, id) = session();
-        s.run("select.rows", &json!({"layer": id, "rows": [2]})).unwrap();
-        s.run("layout.new", &json!({"name": "Page"})).unwrap();
-        s.map_mut().layer_mut(id).unwrap().replace_source(parcels(&reads));
-        draw(&mut s);
-        s.run("edit.undo", &json!({})).unwrap();
-        // Read again, but not yet: nothing is selected among no rows, one feature is parked.
-        let l = s.map().layer(id).unwrap();
-        assert!(l.selection.is_empty() && l.parks_selection(), "{command}");
-        match command {
-            "clear" => s.run("select.clear", &json!({})).unwrap(),
-            _ => s.run("select.byAttributes", &json!({"layer": id, "where": "kind = 'a'", "mode": "subset"})).unwrap(),
-        };
-        assert!(!s.map().layer(id).unwrap().parks_selection(), "{command}");
-        draw(&mut s);
-        assert_eq!((shown(&s, id), s.map().layer(id).unwrap().selection.len()), ((4, 4), 0), "{command}");
-    }
 }
 
 /// A step that couldn't take the rows keeps them; when a later Undo or Redo takes them from it, the
@@ -290,25 +234,4 @@ fn the_step_left_by_a_later_take_holds_no_rows() {
     s.run("edit.redo", &json!({})).unwrap();
     assert_eq!(s.map().layer(id).unwrap().dataset.features.len(), 4);
     assert_eq!(s.undo.last().unwrap().0.maps[0].layer(id).unwrap().dataset.features.len(), 0);
-}
-
-/// Like a read, the rows taken keep the features selected that are among them, and only those.
-#[test]
-fn a_selection_outside_the_rows_taken_is_not_kept() {
-    let reads = Arc::new(AtomicUsize::new(0));
-    let mut s = Session::new(Project::default());
-    let id = s.map_mut().add_streamed("Parcels", parcels(&reads));
-    let (left, right) = (Extent::new(0.0, 0.0, 1.5, 2.0), Extent::new(3.5, 0.0, 5.0, 2.0));
-    draw_in(&mut s, right);
-    let held = |s: &Session| s.map().layer(id).unwrap().dataset.features.len();
-    assert_eq!(held(&s), 2);
-    s.run("select.rows", &json!({"layer": id, "rows": [1]})).unwrap();
-    s.run("layout.new", &json!({"name": "Page"})).unwrap();
-    // Panned away: the read leaves the selected feature out, and its selection with it.
-    draw_in(&mut s, left);
-    assert_eq!((held(&s), s.map().layer(id).unwrap().selection.len()), (2, 0));
-    s.run("edit.undo", &json!({})).unwrap();
-    let l = s.map().layer(id).unwrap();
-    assert!(l.selection.is_empty() && !l.parks_selection());
-    assert_eq!(reads.load(Ordering::SeqCst), 2);
 }

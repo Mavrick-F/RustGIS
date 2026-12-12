@@ -345,8 +345,6 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
         for layer in &map.layers {
             add(block(layer.name.capacity()));
             add(vec_bytes(&layer.selection));
-            // The ids of the features selected on a layer read in place, kept for its next rows.
-            add(layer.source.as_ref().map_or(0, |source| block(source.parked_selection_bytes())));
             add(vec_bytes(&layer.display_filters));
             add(vec_bytes(&layer.line_strokes));
             add(vec_bytes(&layer.fill_layers));

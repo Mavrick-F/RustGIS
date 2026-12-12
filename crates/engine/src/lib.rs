@@ -1459,8 +1459,7 @@ pub(crate) struct PendingRun {
 }
 
 /// Empties the windows of a project's streamed layers (they are read again from their sources, or
-/// take the rows read since, [`rustgis_map::Layer::take_read_rows`]). The features selected are
-/// kept by their ids, for the rows they come back to.
+/// take the rows read since, [`rustgis_map::Layer::take_read_rows`]).
 fn strip_windows(p: &mut Project) {
     for l in p.maps.iter_mut().flat_map(|m| m.layers.iter_mut()) {
         l.empty_read_rows();

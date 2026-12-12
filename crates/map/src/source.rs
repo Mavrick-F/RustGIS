@@ -2277,12 +2277,6 @@ impl SourceLayer {
         handles && openings && self.path == other.path && self.table == other.table
     }
 
-    /// The bytes held by the ids of features selected while no rows are read to select them on
-    /// ([`Layer::empty_read_rows`](crate::Layer::empty_read_rows)), as allocated.
-    pub fn parked_selection_bytes(&self) -> usize {
-        self.saved_selection.capacity().saturating_mul(size_of::<u64>())
-    }
-
     /// Whether `other` (this source in another version of the project, before or after an Undo)
     /// reads what this one reads: the same opening ([`SourceLayer::same_opening`]) with the same
     /// settings. Its definition query isn't one of them: a view's rows are filtered by the query
