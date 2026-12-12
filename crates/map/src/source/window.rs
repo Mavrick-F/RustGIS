@@ -256,7 +256,8 @@ fn read_filtered(
 }
 
 /// The extent in longitude/latitude of the features of `source` that `query` keeps: measured by
-/// the source where it applies all of the query as it reads ([`FeatureSource::measured_extent`]),
+/// the source where it applies every term of the query as it reads
+/// ([`FeatureSource::measured_extent`]),
 /// else found by walking every feature a chunk at a time, counting progress and stopping for
 /// Cancel. A query that doesn't parse shows every feature ([`super::Measured::Whole`]).
 pub(super) fn shown_extent(source: &dyn FeatureSource, query: &Query) -> Result<super::Measured> {
@@ -269,11 +270,15 @@ pub(super) fn shown_extent(source: &dyn FeatureSource, query: &Query) -> Result<
     }
     let Some((mut scratch, expr)) = parsed_query(source, query) else { return Ok(super::Measured::Whole) };
     let narrowed = source.narrowed(&expr, &query.fields);
-    if let Some(measured) = narrowed.as_ref().filter(|n| n.all).and_then(|n| n.source.measured_extent()) {
+    // A query rechecked for a LIKE is measured by the source too: the expression only gives up on a
+    // LIKE (unknown, so the row isn't shown) where the source decides it, so the source matches
+    // every row the layer shows and perhaps a few more, and its extent holds every one shown.
+    let measures = |n: &&rustgis_data::source::Narrowed| n.applied != Applied::Part;
+    if let Some(measured) = narrowed.as_ref().filter(measures).and_then(|n| n.source.measured_extent()) {
         return measured.map(super::Measured::Extent);
     }
     if !source.visits_chunks() {
-        return refused(if narrowed.is_some_and(|n| !n.all) {
+        return refused(if narrowed.is_some_and(|n| n.applied == Applied::Part) {
             "the database applies only part of the query"
         } else {
             "a source that can't be read a feature at a time"
@@ -631,7 +636,7 @@ mod tests {
         assert_eq!(narrows(&Narrowing { whole: points(|_| true), applied: Applied::Exactly }, &numbered), None);
     }
 
-    /// The extent of a query's features: measured by a source that applies all of the query,
+    /// The extent of a query's features: measured by a source that applies every term of it,
     /// found by walking one that can be walked, and refused, saying why, by one that can't.
     #[test]
     fn the_extent_of_a_querys_features_is_measured_or_walked() {
@@ -640,12 +645,17 @@ mod tests {
         // Week 1 is every fourth point from the second: 0.01 to 3.97 east.
         let matches = Measured::Extent(Extent::new(1.0 * 0.01, 0.0, 397.0 * 0.01, 0.0));
         assert_eq!(shown_extent(points(|_| true).as_ref(), &query).unwrap(), matches);
-        assert_eq!(shown_extent(&Narrowing { whole: points(|_| true), all: true }, &query).unwrap(), matches);
+        for applied in [Applied::Exactly, Applied::Rechecked] {
+            assert_eq!(shown_extent(&Narrowing { whole: points(|_| true), applied }, &query).unwrap(), matches, "{applied:?}");
+        }
         let refused = |source: &dyn FeatureSource, query: &Query| match shown_extent(source, query).unwrap() {
             Measured::Refused(why) => why,
             other => panic!("measured {other:?}"),
         };
-        assert_eq!(refused(&Narrowing { whole: points(|_| true), all: false }, &query), "the database applies only part of the query");
+        assert_eq!(
+            refused(&Narrowing { whole: points(|_| true), applied: Applied::Part }, &query),
+            "the database applies only part of the query"
+        );
         assert_eq!(refused(&Unwalked(points(|_| true)), &query), "a source that can't be read a feature at a time");
         let numbered = Query { text: "week = 1 AND @row_number > 0".into(), ..query.clone() };
         assert_eq!(refused(points(|_| true).as_ref(), &numbered), "a query using @row_number");
