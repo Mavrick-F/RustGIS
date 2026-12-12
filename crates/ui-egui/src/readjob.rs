@@ -2280,6 +2280,21 @@ mod tests {
         landed(&mut app, 60);
         assert_eq!(shown(&app), rustgis_engine::geom::Extent::new(30.0, 5.0, 30.0, 5.0));
         assert!((app.session.map().center_lonlat().x - 30.0).abs() < 1e-6, "{:?}", app.session.map().center_lonlat());
+        // As the ribbon asks, without params: Zoom To Layer lands on the layer selected when it was
+        // asked, though another is selected by then, and Full Extent measures too.
+        let other = app.session.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+        let other = other["layer"].as_u64().unwrap() as u32;
+        app.session.run("layer.definitionQuery", &json!({"layer": other, "where": "site = 1"})).unwrap();
+        app.session.run("layer.select", &json!({"layer": id})).unwrap();
+        app.session.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 3 OR site = 9"})).unwrap();
+        app.run("layer.zoomTo", Value::Null).unwrap();
+        app.session.run("layer.select", &json!({"layer": other})).unwrap();
+        landed(&mut app, 60);
+        assert!((app.session.map().center_lonlat().x - 30.0).abs() < 1e-6, "{:?}", app.session.map().center_lonlat());
+        app.run("map.zoomFull", Value::Null).unwrap();
+        landed(&mut app, 60);
+        let shown = app.session.map().layer(other).unwrap().shown_extent();
+        assert_eq!(shown, rustgis_engine::geom::Extent::new(10.0, 5.0, 10.0, 5.0));
     }
 
     /// Import QGIS Project runs on a copy of the session on a thread of its own (#2476): the map it

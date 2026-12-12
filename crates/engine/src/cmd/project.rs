@@ -1443,7 +1443,9 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
                 if l.raster.is_none() && l.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty()) {
                     // ponytail: runs the query once for the count and again inside `shown_extent`; O(rows) per filtered layer.
                     o.insert("shown".into(), json!(l.visible_rows().iter().filter(|v| **v).count()));
-                    o.insert("shownExtent".into(), bbox(l.shown_extent()));
+                    // Read in place: the source's whole extent, as the tool describes, not what a
+                    // zoom measured last.
+                    o.insert("shownExtent".into(), bbox(if l.is_streamed() { l.extent() } else { l.shown_extent() }));
                     if l.is_streamed() {
                         o.insert("shownOf".into(), json!("loaded"));
                     }

@@ -6159,7 +6159,7 @@ mod tests {
         l.definition_query = Some("week = 1".into());
         assert_eq!((l.shown_extent(), l.shown_unmeasured().as_deref()), (whole, Some("it wasn't measured")));
         let m = l.shown_measure().unwrap();
-        l.keep_shown(&m, m.run().unwrap());
+        l.keep_shown(&m, m.run().unwrap().0);
         assert_eq!(l.shown_extent(), Extent::new(1.0 * 0.01, 0.0, 397.0 * 0.01, 0.0));
         assert!(l.shown_measure().is_none() && l.shown_unmeasured().is_none());
         // Another query is measured again.
@@ -6170,8 +6170,16 @@ mod tests {
         let mut other = open();
         other.definition_query = l.definition_query.clone();
         let m = other.shown_measure().unwrap();
-        l.keep_shown(&m, m.run().unwrap());
+        l.keep_shown(&m, m.run().unwrap().0);
         assert_eq!(l.shown_extent(), whole);
+        // A source that applies the query (a database, whose rows can change) is asked each time.
+        let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
+        let applies = Box::new(Applies(handle, Some(Applied::Exactly)));
+        let mut db = Layer::new_streamed(2, source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, applies));
+        db.definition_query = Some("week = 1".into());
+        let m = db.shown_measure().unwrap();
+        db.keep_shown(&m, m.run().unwrap().0);
+        assert!(db.shown_measure().is_some());
     }
 
     /// #1456: a view holding more features than it reads keeps its limit of the definition

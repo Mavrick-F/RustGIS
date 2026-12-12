@@ -1824,16 +1824,22 @@ impl FeatureSource for PostgisSource {
     /// which Cancel doesn't stop.
     fn measured_extent(&self) -> Option<Result<Extent>> {
         let (filter, params) = self.condition(None);
+        // Where the server converts the features to longitude/latitude, as it does to draw them,
+        // the extent is of the converted features: a box converted at its edges can miss a pole
+        // or a bend its features reach.
+        let server = self.reproject.is_none() && self.srid != 0 && self.srid != 4326;
+        let measured_geometry = if server { format!("ST_Transform({}, 4326)", self.native) } else { self.native.clone() };
         let sql = format!(
-            "SELECT ST_XMin(b), ST_YMin(b), ST_XMax(b), ST_YMax(b) FROM (SELECT ST_Extent({}) AS b FROM {} WHERE {filter}) s WHERE b IS NOT NULL",
-            self.native,
+            "SELECT ST_XMin(b), ST_YMin(b), ST_XMax(b), ST_YMax(b) FROM (SELECT ST_Extent({measured_geometry}) AS b FROM {} WHERE {filter}) s WHERE b IS NOT NULL",
             self.table.sql_from()
         );
         let params = refs(&params);
         let measured = self.conn.snapshot(Some(PROBE_TIMEOUT), |t| t.query_opt(sql.as_str(), &params)).and_then(|row| {
             let Some(native) = row.as_ref().and_then(row_extent) else { return Ok(Extent::EMPTY) };
             let lonlat = match &self.reproject {
+                // Converted by RustGIS: its box, converted along its edges as the table's extent is.
                 Some(r) => Some(r.extent_to_lonlat(&native)).filter(|e| !e.is_empty()),
+                None if server => Some(native),
                 None => self.server_transform(&native, self.srid, 4326)?,
             };
             lonlat.ok_or_else(|| DataError::Format("the server can't give the features' extent in longitude/latitude".into()))

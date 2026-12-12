@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::Session;
 
 /// What was measured, by map position and layer id.
-type Done = Vec<(usize, u32, ShownMeasure, rustgis_data::Result<Measured>)>;
+type Done = Vec<(usize, u32, ShownMeasure, rustgis_data::Result<(Measured, usize)>)>;
 
 /// One key for every zoom: what lands is kept by the layers it was measured for, whatever the
 /// selection or the active map became meanwhile.
@@ -38,11 +38,12 @@ fn needed(s: &Session, command: &str, p: &Value) -> Vec<(usize, u32, ShownMeasur
     ids.iter().filter_map(|id| Some((map, *id, m.layer(*id)?.shown_measure()?))).collect()
 }
 
-/// Measures each in turn, stopping at Cancel.
+/// Measures each in turn, stopping at Cancel: looked at before each layer and after it, as a
+/// database's one request doesn't stop for it.
 fn run(needed: Vec<(usize, u32, ShownMeasure)>) -> Done {
     let mut done = Done::new();
     for (map, id, m) in needed {
-        let measured = m.run();
+        let measured = rustgis_data::progress::check().and_then(|()| m.run()).and_then(|r| rustgis_data::progress::check().map(|()| r));
         let cancelled = matches!(measured, Err(DataError::Cancelled));
         done.push((map, id, m, measured));
         if cancelled {
@@ -84,9 +85,15 @@ pub(crate) fn measure(s: &mut Session, command: &str, p: &Value) -> Result<(), S
         None => run(needed(s, command, p)),
     };
     let mut failed = Vec::new();
+    let mut unread = 0usize;
+    // Cancel keeps nothing measured.
+    if done.iter().any(|(.., measured)| matches!(measured, Err(DataError::Cancelled))) {
+        return Err(DataError::Cancelled.to_string());
+    }
     for (map, id, m, measured) in done {
         match measured {
-            Ok(measured) => {
+            Ok((measured, skipped)) => {
+                unread = unread.saturating_add(skipped);
                 if let Some(l) = s.project.maps.get_mut(map).and_then(|mp| mp.layer_mut(id)) {
                     l.keep_shown(&m, measured);
                 }
@@ -96,6 +103,11 @@ pub(crate) fn measure(s: &mut Session, command: &str, p: &Value) -> Result<(), S
             Err(e) => failed.push(((map, id), e.to_string())),
         }
     }
+    s.notify_counted(
+        Some(rustgis_data::loss::LossCode::DroppedFeature),
+        "{n} feature(s) that couldn't be read were left out of the extent zoomed to.",
+        u32::try_from(unread).unwrap_or(u32::MAX),
+    );
     let Some((map, ids)) = targets(s, command, p) else { return Ok(()) };
     let Some(m) = s.project.maps.get(map) else { return Ok(()) };
     let mut said = Vec::new();

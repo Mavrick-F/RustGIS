@@ -194,7 +194,9 @@ impl Session {
             return Err(crate::cmd::reads::not_in_background(command));
         }
         let original_params = params;
-        let mut params = params.as_object().cloned().ok_or("read parameters must be an object")?;
+        // A command without params (the ribbon's Full Extent and Zoom To Layer give none) reads as `{}`.
+        let mut params =
+            if params.is_null() { Default::default() } else { params.as_object().cloned().ok_or("read parameters must be an object")? };
         // Scoped image reads and previews retain the raw invocation that was approved. Their admitted owner
         // pins the resolved target; landing rechecks that these selectors still name it.
         let keeps_approved_selector = (matches!(command, "edit.previewShapeConversion" | "raster.imageGrid" | "raster.spectral")
@@ -223,6 +225,11 @@ impl Session {
         if pins_layer || pins_surface_target || converts_layer_field {
             let id = self.layer_id(&Value::Object(params.clone()))?;
             params.insert("layer".into(), json!(id));
+        }
+        // Zoom To Layer lands on the layers selected as it was asked, not those selected by then.
+        if command == "layer.zoomTo" && !keeps_approved_selector {
+            let ids = crate::cmd::layer::layer_ids(&*self, &Value::Object(params.clone()))?;
+            params.insert("layer".into(), json!(ids));
         }
         // A QGIS project's import runs on a copy that borrows the logins its services need: they
         // are opened here, before its approval and its read record the accounts they are checked

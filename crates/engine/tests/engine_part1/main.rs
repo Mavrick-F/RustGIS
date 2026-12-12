@@ -7585,7 +7585,6 @@ fn zooms_to_a_layer_follow_its_definition_query() {
     assert!(s.run("layout.frameZoom", &json!({"to": "layer", "layer": "Countries"})).is_err());
 }
 
-
 #[test]
 fn zooms_to_a_layer_read_in_place_follow_its_definition_query() {
     use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};

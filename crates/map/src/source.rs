@@ -348,8 +348,9 @@ pub struct ShownMeasure {
 impl ShownMeasure {
     /// Measures it: by the source itself where it applies the whole query as it reads (a
     /// database), else by walking every feature, with progress and Cancel. A failure to read is
-    /// an error ([`rustgis_data::DataError::Cancelled`] for Cancel).
-    pub fn run(&self) -> rustgis_data::Result<Measured> {
+    /// an error ([`rustgis_data::DataError::Cancelled`] for Cancel). With it, how many rows the
+    /// walk couldn't read and left out of the extent.
+    pub fn run(&self) -> rustgis_data::Result<(Measured, usize)> {
         window::shown_extent(self.source.as_ref(), &self.query)
     }
 }
@@ -2197,12 +2198,15 @@ impl SourceLayer {
     }
 
     /// What measuring the extent of the features `query` keeps (on a layer of `fields`) needs, to
-    /// run on another thread: `None` before the source opens, and when it is measured already.
+    /// run on another thread: `None` before the source opens, and when it is measured already. A
+    /// source that applies the query as it reads (a database) is measured each time: its rows can
+    /// change while it is open, and asking costs one request.
     pub fn shown_measure(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<ShownMeasure> {
-        if self.measured_shown(query, fields).is_some() {
+        let (source, query) = (self.handle.clone()?, shown_query(query, fields));
+        if self.measured_shown(&query.text, fields).is_some() && window::narrows(source.as_ref(), &query).is_none() {
             return None;
         }
-        Some(ShownMeasure { source: self.handle.clone()?, query: shown_query(query, fields) })
+        Some(ShownMeasure { source, query })
     }
 
     /// Keeps what `m` measured, while the source is still the one it measured.
