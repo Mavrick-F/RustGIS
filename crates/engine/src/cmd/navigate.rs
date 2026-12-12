@@ -13,10 +13,7 @@ pub fn commands() -> Vec<C> {
     vec![
         C::new("map.zoomFull", "Full Extent", "Home › Navigate", zoom_full).roles(&[]).effects(crate::policy::Effects::NONE).view()
             // A layer read in place measures the features its definition query shows.
-            .read_ahead("Full Extent", false, |s, _, _| {
-                let ids = s.shown_layer_ids();
-                Ok(super::shown::ahead(s, super::shown::active_map(s), &ids).into())
-            }),
+            .read_ahead("Full Extent", false, |s, p, _| Ok(super::shown::ahead(s, "map.zoomFull", p).into())),
         C::new("map.zoomIn", "Fixed Zoom In", "Home › Navigate", |s, _| zoom(s, 2.0)).roles(&[]).effects(crate::policy::Effects::NONE).view().key("Mod+="),
         C::new("map.zoomOut", "Fixed Zoom Out", "Home › Navigate", |s, _| zoom(s, 0.5)).roles(&[]).effects(crate::policy::Effects::NONE).view().key("Mod+-"),
         C::new("map.prevExtent", "Previous Extent", "Home › Navigate", |s, _| {
@@ -340,9 +337,9 @@ pub(crate) fn follow_renamed_map(s: &mut Session, old: &str, new: &str) {
     }
 }
 
-fn zoom_full(s: &mut Session, _: &Value) -> CmdResult {
+fn zoom_full(s: &mut Session, p: &Value) -> CmdResult {
+    super::shown::measure(s, "map.zoomFull", p)?;
     let ids = s.shown_layer_ids();
-    super::shown::measure(s, super::shown::active_map(s), &ids)?;
     if s.zoom_to_layers(&ids, rustgis_map::ExtentOf::Shown).is_none() {
         s.zoom_to(&Extent::new(-170.0, -58.0, 180.0, 78.0));
     }

@@ -280,21 +280,25 @@ pub(super) fn shown_extent(source: &dyn FeatureSource, query: &Query) -> Result<
         });
     }
     rustgis_data::progress::begin(source.info().count.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)));
-    let mut extent = Extent::EMPTY;
-    source.visit_chunks(None, FILTER_CHUNK_BYTES, &mut |chunk| {
+    let (mut extent, mut ambiguous) = (Extent::EMPTY, None);
+    let walked = source.visit_chunks(None, FILTER_CHUNK_BYTES, &mut |chunk| {
         let n = chunk.len();
         scratch.features = chunk.into();
-        // An area the layer can't tell, as a complete read of it refuses one.
+        // An area the layer can't tell, as a complete read of it refuses one: the walk stops there.
         if rustgis_data::query::uses_area(&expr)
             && let Some(message) = scratch.ambiguous_area_message(scratch.features.rows().filter_map(|f| f.geometry()))
         {
+            ambiguous = Some(message.clone());
             return Err(DataError::Format(message));
         }
         let kept = (0..n).filter(|&r| rustgis_data::query::matches(&expr, &scratch, r, &query.env));
         extent = extent.union(&scratch.lonlat_extent_of(kept.filter_map(|r| scratch.features.geometry(r))));
         rustgis_data::progress::step(n)
-    })?;
-    Ok(super::Measured::Extent(extent))
+    });
+    match (walked, ambiguous) {
+        (Err(_), Some(message)) => Ok(super::Measured::Refused(message)),
+        (walked, _) => walked.map(|_| super::Measured::Extent(extent)),
+    }
 }
 
 /// An expression parsed against source metadata still needs validation against decoded geometry.

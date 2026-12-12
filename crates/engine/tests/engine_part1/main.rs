@@ -7603,8 +7603,12 @@ fn zooms_to_a_layer_read_in_place_follow_its_definition_query() {
     for i in 0..5 {
         ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(f64::from(i) * 10.0, 5.0))), vec![V::Int(i64::from(i))]);
     }
-    let said =
-        |s: &Session, mark| s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("couldn't be measured")).count();
+    // Said of the layer, by its name.
+    let said = |s: &Session, mark, id: u32| {
+        let name = &s.map().layer(id).unwrap().name;
+        let about = format!("{name}: zoomed to the whole layer, not only the features its definition query shows");
+        s.notices_since(mark).iter().filter(|n| n.text.starts_with(&about)).count()
+    };
     for (file, walked) in [("sites.shp", true), ("sites.geojson", false)] {
         let path = dir.0.join(file);
         rustgis_data::io::write_path(&ds, &path).unwrap();
@@ -7620,12 +7624,13 @@ fn zooms_to_a_layer_read_in_place_follow_its_definition_query() {
         if walked {
             assert_eq!(shown, rustgis_geom::Extent::new(30.0, 5.0, 30.0, 5.0), "{file}");
             assert!((s.map().center_lonlat().x - 30.0).abs() < 1e-6, "{file}: {:?}", s.map().center_lonlat());
-            assert_eq!(said(&s, mark), 0, "{file}");
+            assert_eq!(said(&s, mark, id), 0, "{file}");
         } else {
             assert_eq!(shown, whole, "{file}");
-            assert_eq!(said(&s, mark), 1, "{file}");
+            assert_eq!(said(&s, mark, id), 1, "{file}");
         }
-        // The page's frame too.
+        // The page's frame too, measuring for itself: another query of the same site.
+        s.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 3 OR site = 9"})).unwrap();
         s.run("layout.new", &json!({"page": "a4", "orientation": "portrait", "template": "map"})).unwrap();
         let mark = s.notice_mark();
         s.run("layout.frameZoom", &json!({"to": "layer", "layer": id})).unwrap();
@@ -7637,7 +7642,7 @@ fn zooms_to_a_layer_read_in_place_follow_its_definition_query() {
         if walked {
             assert!((center.x - 30.0).abs() < 1e-6, "{file}: {center:?}");
         }
-        assert_eq!(said(&s, mark), usize::from(!walked), "{file}");
+        assert_eq!(said(&s, mark, id), usize::from(!walked), "{file}");
         // A query nothing passes leaves nothing to zoom to.
         s.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 9"})).unwrap();
         assert_eq!(s.run("layer.zoomTo", &json!({"layer": id})).is_err(), walked, "{file}");

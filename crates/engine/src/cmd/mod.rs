@@ -63,7 +63,7 @@ pub mod service;
 pub mod service_added;
 pub mod share;
 pub mod sharing;
-pub(crate) mod shown;
+pub mod shown;
 mod similar;
 pub mod sources;
 pub mod sql;

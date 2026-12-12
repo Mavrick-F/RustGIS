@@ -38,6 +38,7 @@ pub use export::*;
 mod files;
 pub(crate) use files::*;
 mod frame;
+pub(crate) use frame::frame_zoom_layers;
 #[cfg(test)]
 pub(crate) use frame::scale_box_auto;
 use frame::*;
@@ -501,7 +502,7 @@ pub fn commands() -> Vec<C> {
         )
         // A layer read in place measures the features its definition query shows.
         .read_ahead("Zoom Frame", false, |s, p, _| {
-            Ok(frame_zoom_layers(s, p).and_then(|(map, ids)| crate::cmd::shown::ahead(s, map, &ids)).into())
+            Ok(crate::cmd::shown::ahead(s, "layout.frameZoom", p).into())
         }),
         C::new("layout.series", "Map Series", "Publish › Map Frames", series).inputs(series_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"layout"?, "layer": index layer name|id, "nameField"?: string, "frame"?: id, "margin"?: 0..1, "off"?: bool}"#,
