@@ -8626,6 +8626,9 @@ impl RustGisApp {
         self.session.read_in_place_again();
         // Rasters read in place whose pixels landed since (the browser) say what they lost.
         self.session.notice_landed_rasters();
+        // A project's database layers opened off the frame say how they opened once landed.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.session.notice_landed_databases();
         // A frame may not come until the user moves: look again while commands wait.
         if self.session.plugin_retries_waiting() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));

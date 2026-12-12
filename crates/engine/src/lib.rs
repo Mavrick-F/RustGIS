@@ -1386,6 +1386,14 @@ pub struct Session {
     /// Each off-frame Zarr step retains its initiating lifetime and private completion.
     #[cfg(not(target_arch = "wasm32"))]
     zarr_reads: cmd::zarr::ReadWaits,
+    /// The authority a project opened in a window opens its database layers with, off the frame,
+    /// once its saved logins are in ([`cmd::connections::resolve_project`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) deferred_databases: Option<rustgis_data::source::remote::Still>,
+    /// The databases whose layers are opening off the frame, said when all of one's have landed
+    /// ([`Session::notice_landed_databases`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) opening_databases: Vec<cmd::connections::OpeningDatabase>,
     /// A read the app made on a thread of its own for the command it runs next, which takes it
     /// instead of reading again ([`cmd::reads`]).
     pub(crate) read_ahead: Option<cmd::reads::Ready>,
@@ -1877,6 +1885,10 @@ impl Session {
             zarr_seen: 0,
             #[cfg(not(target_arch = "wasm32"))]
             zarr_reads: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            deferred_databases: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            opening_databases: Vec::new(),
             read_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             statistics_window_thread: None,
@@ -3327,6 +3339,14 @@ impl Session {
             self.sql_results = sql_results;
         }
         replaced
+    }
+
+    /// Takes the database layers a project opened in a window read off the frame, once each
+    /// database's have landed: says how they opened and asks again for a login refused. Called
+    /// each frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn notice_landed_databases(&mut self) {
+        cmd::connections::notice_landed(self);
     }
 
     /// Says what reading raster layers' pixels lost when it wasn't said as each was added (pixels

@@ -800,6 +800,9 @@ struct OpeningState {
     still: Option<rustgis_data::source::remote::Still>,
     #[cfg(not(target_arch = "wasm32"))]
     progress: Option<Arc<OpeningProgress>>,
+    /// Whether the open that landed was refused for its login, as [`SourceLayer::login`] says.
+    #[cfg(not(target_arch = "wasm32"))]
+    login: std::sync::atomic::AtomicBool,
 }
 impl OpeningState {
     /// Owns the initiating carrier before an asynchronous source open can leave this thread.
@@ -809,6 +812,8 @@ impl OpeningState {
             still: rustgis_data::source::remote::current_still(),
             #[cfg(not(target_arch = "wasm32"))]
             progress: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            login: Default::default(),
         })
     }
     /// Retains the existing completion-slot locking behavior; authority stays outside its payload.
@@ -840,6 +845,148 @@ impl rustgis_data::progress::Probe for OpeningProgress {
     fn advance(&self, n: u64) {
         self.done.fetch_add(n, Ordering::Relaxed);
     }
+}
+
+/// What opens a source off the frame.
+#[cfg(not(target_arch = "wasm32"))]
+type LocalWork = Box<dyn FnOnce() -> rustgis_data::Result<Box<dyn FeatureSource>> + Send>;
+
+/// A source's open waiting to run off the frame: its result lands in the source's slot, which
+/// it doesn't keep alive (a source let go stops it at its next check of Cancel).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct LocalOpen {
+    land: Weak<OpeningState>,
+    progress: Option<Arc<OpeningProgress>>,
+    still: Option<rustgis_data::source::remote::Still>,
+    work: Option<LocalWork>,
+}
+
+/// An open let go without landing (its thread gone) lands as an error, so its layer doesn't
+/// wait for ever.
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for LocalOpen {
+    fn drop(&mut self) {
+        if let Some(slot) = self.land.upgrade()
+            && let Ok(mut out) = slot.lock()
+            && out.is_none()
+        {
+            *out = Some(Err("opening the layer stopped before it finished".into()));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LocalOpen {
+    /// Runs the open with its Cancel and authority, and lands its result; returns whether it was
+    /// refused for its login.
+    fn run(mut self) -> bool {
+        let work = self.work.take();
+        let _progress = rustgis_data::progress::install(self.progress.clone().map(|p| p as Arc<dyn rustgis_data::progress::Probe>));
+        let result = rustgis_data::source::remote::with_optional_still(self.still.clone(), || {
+            rustgis_data::progress::check()?;
+            let work = work.ok_or_else(|| rustgis_data::DataError::Format("opening the layer stopped before it finished".into()))?;
+            let source = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|payload| {
+                let incident = rustgis_data::incident::caught(payload.as_ref());
+                Err(rustgis_data::DataError::Format(rustgis_data::incident::message("Opening the layer", false, &incident.id)))
+            })?;
+            rustgis_data::progress::check()?;
+            Ok(Arc::from(source))
+        });
+        let login = matches!(result, Err(rustgis_data::DataError::Login(_)));
+        Self::land(&self.land, result.map_err(|e: rustgis_data::DataError| e.to_string()), login);
+        login
+    }
+
+    /// Lands `result` without running the open.
+    fn skip(self, result: Result<Arc<dyn FeatureSource>, String>, login: bool) {
+        Self::land(&self.land, result, login);
+    }
+
+    fn land(land: &Weak<OpeningState>, result: Result<Arc<dyn FeatureSource>, String>, login: bool) {
+        if let Some(slot) = land.upgrade() {
+            slot.login.store(login, Ordering::Relaxed);
+            if let Ok(mut out) = slot.lock() {
+                *out = Some(result);
+            }
+        }
+    }
+}
+
+/// The most layers of one database opened at once: a server's reads share a few connections
+/// (four for PostGIS), so more would only wait for them.
+#[cfg(not(target_arch = "wasm32"))]
+const OPENED_AT_ONCE: usize = 4;
+
+/// Opens one database's layers off the frame ([`SourceLayer::defer_database_open`]): the first
+/// alone, so a server that refuses the login is asked once and the others land refused without
+/// sending it again; then the rest side by side on the threads there are, up to
+/// [`OPENED_AT_ONCE`]. Each looks at its own Cancel. A thread the system refuses lands every
+/// open as an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_together(opens: Vec<LocalOpen>) {
+    if opens.is_empty() {
+        return;
+    }
+    let capture = rustgis_data::diagnostics::Capture::current();
+    let waiting = Arc::new(Mutex::new(Some(opens)));
+    let job = {
+        let waiting = waiting.clone();
+        move || {
+            let _diagnostics = capture.enter();
+            let opens = waiting.lock().ok().and_then(|mut w| w.take()).unwrap_or_default();
+            run_together(opens);
+            wake();
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("rustgis-database-open".into()).spawn(job) {
+        let message = format!("couldn't start opening the layer: {e}");
+        for open in waiting.lock().ok().and_then(|mut w| w.take()).unwrap_or_default() {
+            open.skip(Err(message.clone()), false);
+        }
+        wake();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_together(opens: Vec<LocalOpen>) {
+    let mut opens = opens.into_iter();
+    let Some(first) = opens.next() else { return };
+    let refused = {
+        let land = first.land.clone();
+        let refused = first.run();
+        // The first one's refusal, said by each of the others.
+        refused.then(|| land.upgrade().and_then(|slot| slot.lock().ok().and_then(|r| r.clone())))
+    };
+    let rest: Vec<LocalOpen> = opens.collect();
+    if let Some(said) = refused {
+        let said = said.and_then(|r| r.err()).unwrap_or_else(|| "the server refused the login".into());
+        for open in rest {
+            open.skip(Err(said.clone()), true);
+        }
+        return;
+    }
+    let slots: Vec<Mutex<Option<LocalOpen>>> = rest.into_iter().map(|o| Mutex::new(Some(o))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(slot) = slots.get(i) else { return };
+            if let Some(open) = slot.lock().ok().and_then(|mut o| o.take()) {
+                open.run();
+                wake();
+            }
+        }
+    };
+    let at_once = rustgis_data::threads::for_items(slots.len()).clamp(1, OPENED_AT_ONCE);
+    std::thread::scope(|scope| {
+        for _ in 1..at_once {
+            // A thread the system refuses costs speed: this one opens what is left.
+            if std::thread::Builder::new().name("rustgis-database-open".into()).spawn_scoped(scope, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
 }
 
 /// Asks the app for a frame (the waker) with nothing new to draw: what landed while the map drew
@@ -1746,7 +1893,9 @@ impl SourceLayer {
             return match done {
                 Some(result) => {
                     self.opening = None;
-                    self.opened(result)
+                    let r = self.opened(result);
+                    self.login = r.is_err() && slot.login.load(Ordering::Relaxed);
+                    r
                 }
                 None => Ok(()),
             };
@@ -1927,6 +2076,24 @@ impl SourceLayer {
     /// Copies share its result and Cancel; the initiating authority is checked during the scan.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_local(&mut self, work: impl FnOnce() -> rustgis_data::Result<Box<dyn FeatureSource>> + Send + 'static) -> Result<(), String> {
+        let open = self.begin_local(Box::new(work));
+        let capture = rustgis_data::diagnostics::Capture::current();
+        let job = move || {
+            let _diagnostics = capture.enter();
+            open.run();
+            wake();
+        };
+        if let Err(e) = std::thread::Builder::new().name("rustgis-source-open".into()).spawn(job) {
+            self.opening = None;
+            return self.opened(Err(format!("couldn't start opening the layer: {e}")));
+        }
+        Ok(())
+    }
+
+    /// Makes this source wait for `work`, run by the [`LocalOpen`] returned: its slot carries
+    /// the authority current now, and Cancel.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn begin_local(&mut self, work: LocalWork) -> LocalOpen {
         let slot = Arc::new_cyclic(|owner| OpeningState {
             result: Mutex::new(None),
             still: rustgis_data::source::remote::current_still(),
@@ -1936,40 +2103,50 @@ impl SourceLayer {
                 done: AtomicU64::new(0),
                 total: AtomicU64::new(0),
             })),
+            login: Default::default(),
         });
-        let land = Arc::downgrade(&slot);
-        let progress = slot.progress.clone();
-        let still = slot.still.clone();
-        let capture = rustgis_data::diagnostics::Capture::current();
-        let job = move || {
-            let _diagnostics = capture.enter();
-            let _progress = rustgis_data::progress::install(progress.map(|p| p as Arc<dyn rustgis_data::progress::Probe>));
-            let result = rustgis_data::source::remote::with_optional_still(still, || {
-                rustgis_data::progress::check()?;
-                let source = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|payload| {
-                    let incident = rustgis_data::incident::caught(payload.as_ref());
-                    Err(rustgis_data::DataError::Format(rustgis_data::incident::message("Opening the layer", false, &incident.id)))
-                })?;
-                rustgis_data::progress::check()?;
-                Ok(Arc::from(source))
-            });
-            if let Some(slot) = land.upgrade()
-                && let Ok(mut out) = slot.lock()
-            {
-                *out = Some(result.map_err(|e: rustgis_data::DataError| e.to_string()));
-            }
-            wake();
-        };
+        let open = LocalOpen { land: Arc::downgrade(&slot), progress: slot.progress.clone(), still: slot.still.clone(), work: Some(work) };
         self.handle = None;
         self.clear_error();
         self.reset();
-        if let Err(e) = std::thread::Builder::new().name("rustgis-source-open".into()).spawn(job) {
-            return self.opened(Err(format!("couldn't start opening the layer: {e}")));
-        }
         self.conversion_info = None;
         self.login = false;
         self.opening = Some(slot);
-        Ok(())
+        open
+    }
+
+    /// Whether this layer reads a database table (PostGIS, MySQL, SQL Server).
+    pub fn is_database(&self) -> bool {
+        self.postgis.is_some() || self.mysql.is_some() || self.sqlserver.is_some()
+    }
+
+    /// Whether a project opening in a window opens this saved database layer off the frame
+    /// ([`SourceLayer::defer_database_open`]), rather than as it is read. One waiting to be
+    /// connected again by hand isn't.
+    pub fn reopens_database(&self) -> bool {
+        cfg!(not(target_arch = "wasm32")) && self.is_database() && !self.reconnect_required
+    }
+
+    /// Makes this saved database layer wait for an open off the frame, run with its database's
+    /// other layers by [`open_together`]; `None` when it isn't one to open so (already open or
+    /// opening, failed, or not a database layer).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn defer_database_open(&mut self) -> Option<LocalOpen> {
+        if !self.reopens_database() || self.is_open() || self.is_pending() || self.error.is_some() {
+            return None;
+        }
+        let columns = self.columns.clone();
+        let work: LocalWork = if let Some(pg) = self.postgis.clone() {
+            Box::new(move || open_postgis(&pg).map(|s| with_columns(s, &columns)))
+        } else if let Some(my) = self.mysql.clone() {
+            Box::new(move || open_mysql(&my).map(|s| with_columns(s, &columns)))
+        } else {
+            let ms = self.sqlserver.clone()?;
+            Box::new(move || open_sqlserver(&ms).map(|s| with_columns(s, &columns)))
+        };
+        self.conversion_fallback = None;
+        self.conversion_notes_unsaid.clear();
+        Some(self.begin_local(work))
     }
 
     /// A local source still opening: items read, known total and Cancel state.

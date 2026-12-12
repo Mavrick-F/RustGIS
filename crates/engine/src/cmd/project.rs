@@ -417,16 +417,23 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let deferred_point_clouds = if defer_point_clouds(s) && p.maps.iter().flat_map(|map| &map.layers).any(point_cloud_needs_open) {
-        use rustgis_data::source::remote::{check_still, current_still};
+    let (deferred_point_clouds, deferred_databases) = {
+        let layers = || p.maps.iter().flat_map(|map| &map.layers);
+        let defers = defer_point_clouds(s);
+        let clouds = defers && layers().any(point_cloud_needs_open);
+        let databases = defers && layers().any(database_needs_open);
+        if clouds || databases {
+            use rustgis_data::source::remote::{check_still, current_still};
 
-        if let Err(error) = check_still(&current_still()) {
-            super::connections::restore_active(s);
-            return Err(error);
+            if let Err(error) = check_still(&current_still()) {
+                super::connections::restore_active(s);
+                return Err(error);
+            }
+            let still = s.replacement_point_cloud_still();
+            (clouds.then(|| still.clone()), databases.then_some(still))
+        } else {
+            (None, None)
         }
-        Some(s.replacement_point_cloud_still())
-    } else {
-        None
     };
     s.exchange = None;
     super::connections::clear_active();
@@ -435,6 +442,12 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
     // Kept until the command ends: a failure gives the project back with its history.
     s.put_aside();
     s.project = p;
+    // Its database layers open once its saved logins are in (`connections::resolve_project`).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.deferred_databases = deferred_databases;
+        s.opening_databases.clear();
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         s.recovery_file = None;
@@ -816,6 +829,12 @@ fn point_cloud_needs_open(layer: &rustgis_map::Layer) -> bool {
             && src.error.is_none()
             && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
     })
+}
+
+/// A saved database layer a window opens off the frame ([`rustgis_map::source::open_together`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn database_needs_open(layer: &rustgis_map::Layer) -> bool {
+    layer.source.as_ref().is_some_and(|src| src.reopens_database() && !src.is_open() && !src.is_pending() && src.error.is_none())
 }
 
 fn new(s: &mut Session, p: &Value) -> CmdResult {
