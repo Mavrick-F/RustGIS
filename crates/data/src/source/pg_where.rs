@@ -407,8 +407,8 @@ fn in_list(c: Option<&Column>, values: &[Value], negate: bool, w: &mut Where) ->
         w.push(if negate { "))" } else { ")" });
         return true;
     }
-    // SQL Server repeats the lowered column (nested replacements) for each value of a list: a long
-    // list of text is left to the layer.
+    // SQL Server expands `IN` into one `=` per value, each against the lowered column (29 nested
+    // replacements): a long list of text is left to the layer, to keep the statement's plan small.
     if c.kind == Kind::Text && w.dialect == Dialect::SqlServer && values.len() > SQL_SERVER_TEXT_LIST {
         return false;
     }
@@ -496,7 +496,9 @@ impl Dialect {
                 Role::Value => format!("X'{}'", hex(t)),
                 Role::Pattern => format!("(CONVERT(X'{}' USING utf8mb4) COLLATE utf8mb4_bin)", hex(t)),
             },
-            (Dialect::SqlServer, Param::Text(_)) => format!("(@P{n} + N'.')"),
+            // As `NVARCHAR(MAX)`: a text of 4,000 characters is bound as `NVARCHAR(4000)`, which
+            // would cut the `.` off.
+            (Dialect::SqlServer, Param::Text(_)) => format!("(CAST(@P{n} AS NVARCHAR(MAX)) + N'.')"),
         }
     }
 }
@@ -721,7 +723,7 @@ mod tests {
         assert_eq!(
             sql,
             format!(
-                "(CAST(t.[week] AS BIGINT) IN (1, 2)) AND (({low} + N'.') = (@P3 + N'.')) AND (({low} + N'.') <> (@P4 + N'.')) \
+                "(CAST(t.[week] AS BIGINT) IN (1, 2)) AND (({low} + N'.') = (CAST(@P3 AS NVARCHAR(MAX)) + N'.')) AND (({low} + N'.') <> (CAST(@P4 AS NVARCHAR(MAX)) + N'.')) \
                  AND (CAST(t.[area] AS FLOAT) <= 2e0)"
             )
         );

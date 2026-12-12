@@ -403,7 +403,9 @@ async fn open_client(config: &Config, password: Option<&str>) -> std::result::Re
 }
 
 async fn session(client: &mut Client) -> std::result::Result<(u32, String, u32), tiberius::error::Error> {
-    client.simple_query("SET NOCOUNT ON; SET LOCK_TIMEOUT 30000;").await?.into_results().await?;
+    // `CONCAT_NULL_YIELDS_NULL`: a database may turn it off (before SQL Server 2017), and then a
+    // null text plus `N'.'` ([`pg_where`]'s comparisons) would be `'.'` instead of null.
+    client.simple_query("SET NOCOUNT ON; SET LOCK_TIMEOUT 30000; SET CONCAT_NULL_YIELDS_NULL ON;").await?.into_results().await?;
     let rows = client.simple_query("SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS INT), SCHEMA_NAME(), (SELECT CAST(compatibility_level AS INT) FROM sys.databases WHERE database_id = DB_ID())").await?.into_first_result().await?;
     let major = rows.first().and_then(|r| int_of(at(r, 0))).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
     let schema = rows.first().and_then(|r| text_of(at(r, 1))).unwrap_or_else(|| "dbo".into());
@@ -1101,7 +1103,9 @@ impl SqlServerSource {
     fn check_zm(&mut self) {
         // Through what the rows are read from: a versioned class's edits aren't in its own table.
         let sql = zm_probe(&self.from, &ident(&self.table.column), &self.filter(None));
-        let probe = self.conn.query_within(&sql, &[], PROBE_TIMEOUT).map(|rows| rows.map(|r| first_count(&r)));
+        let bound = self.bound();
+        let bound: Vec<&str> = bound.iter().map(String::as_str).collect();
+        let probe = self.conn.query_within(&sql, &bound, PROBE_TIMEOUT).map(|rows| rows.map(|r| first_count(&r)));
         note_zm(&mut self.info, probe);
     }
 
@@ -1126,12 +1130,16 @@ impl SqlServerSource {
             .flatten();
         match estimate {
             Some(n) if n >= EXACT_COUNT_BELOW => Some(n),
-            _ => self
-                .conn
-                .query_within(&format!("SELECT COUNT_BIG(*) FROM {} t WHERE {}", self.from, self.filter(None)), &[], PROBE_TIMEOUT)
-                .ok()
-                .flatten()
-                .and_then(|r| first_count(&r)),
+            _ => {
+                // The condition binds the definition query's text when it has one ([`Self::bound`]).
+                let bound = self.bound();
+                let bound: Vec<&str> = bound.iter().map(String::as_str).collect();
+                self.conn
+                    .query_within(&format!("SELECT COUNT_BIG(*) FROM {} t WHERE {}", self.from, self.filter(None)), &bound, PROBE_TIMEOUT)
+                    .ok()
+                    .flatten()
+                    .and_then(|r| first_count(&r))
+            }
         }
     }
 
