@@ -22,6 +22,8 @@ pub(crate) const DEVELOPMENT_LIMIT: Duration = Duration::from_millis(100);
 pub(crate) const GAP: Duration = Duration::from_secs(2);
 /// The most steps a warning names.
 const NAMED: usize = 5;
+/// The longest limit `RUSTGIS_UI_HOLD_MS` sets, ten minutes.
+const MOST_MS: u64 = 600_000;
 
 /// One timed step of a frame.
 struct Step {
@@ -35,11 +37,12 @@ pub(crate) struct HoldWatch {
     limit: Option<Duration>,
     frame: Option<Instant>,
     steps: Vec<Step>,
-    /// How many timed steps are under way: a step inside another (a command run from the
-    /// ribbon's step) isn't added to the frame's timed time again.
-    depth: u32,
-    /// The time of this frame's top-level steps, short ones included, which `steps` doesn't keep.
+    /// The time of the frame's top-level steps, short ones included, so the warning's "outside the
+    /// timed steps" is only what no step timed.
     timed: Duration,
+    /// How many timed steps are under way, so a step inside another (a command run from the ribbon's step) isn't
+    /// counted toward the frame's timed time twice.
+    depth: u32,
     last_said: Option<Instant>,
     /// Frames over the limit since the last warning that weren't said.
     unsaid: u32,
@@ -65,8 +68,8 @@ impl HoldWatch {
         if self.on() {
             self.frame = Some(now);
             self.steps.clear();
-            self.depth = 0;
             self.timed = Duration::ZERO;
+            self.depth = 0;
         }
     }
 
@@ -82,20 +85,24 @@ impl HoldWatch {
     /// run between frames (a command a script or start-up ran) is judged by itself: the warning
     /// to give, as [`HoldWatch::end_frame`] gives one.
     pub(crate) fn finish<N: Display>(&mut self, started: Option<Started>, name: impl FnOnce() -> N) -> Option<String> {
+        self.finish_at(started, name, Instant::now())
+    }
+
+    fn finish_at<N: Display>(&mut self, started: Option<Started>, name: impl FnOnce() -> N, now: Instant) -> Option<String> {
         let started = started?;
         self.depth = self.depth.saturating_sub(1);
-        let took = started.at.elapsed();
+        let took = now.saturating_duration_since(started.at);
         let nested = self.depth > 0;
         if self.frame.is_none() && !nested {
             let step = Step { name: name().to_string(), took };
-            return self.judge(took, took, vec![step], Instant::now());
+            return self.judge(took, took, vec![step], now);
         }
         self.note(name(), took, nested);
         None
     }
 
-    /// Records a step that took `took`. Every top-level step counts toward the frame's timed
-    /// time; only one that could be named is kept: a quarter of the limit or more.
+    /// Records a step that took `took`. A top-level one counts toward the frame's timed time; only
+    /// one that could be named is kept: a quarter of the limit or more.
     pub(crate) fn note(&mut self, name: impl Display, took: Duration, nested: bool) {
         let Some(limit) = self.limit else { return };
         if self.frame.is_none() {
@@ -118,8 +125,8 @@ impl HoldWatch {
         self.judge(now.saturating_duration_since(began), timed, steps, now)
     }
 
-    /// The warning for the thread held `held` at `now`, `timed` of it in top-level steps, through
-    /// `steps`: none within the limit, or within [`GAP`] of the last one.
+    /// The warning for the thread held `held` at `now`, `timed` of it in steps, through the steps
+    /// that could be named: none within the limit, or within [`GAP`] of the last one.
     fn judge(&mut self, held: Duration, timed: Duration, mut steps: Vec<Step>, now: Instant) -> Option<String> {
         let limit = self.limit?;
         if held <= limit {
@@ -153,13 +160,20 @@ fn ms(d: Duration) -> String {
 }
 
 /// The limit `RUSTGIS_UI_HOLD_MS` sets (`value`), in a development build or not, and what to say
-/// when the value can't be read (the default is kept then).
+/// when the value can't be read (the default is kept then) or is over ten minutes (that is used).
 pub(crate) fn limit_from(value: Option<&str>, development: bool) -> (Option<Duration>, Option<String>) {
     let default = development.then_some(DEVELOPMENT_LIMIT);
     let Some(value) = value.map(str::trim) else { return (default, None) };
     match value.parse::<u64>() {
         Ok(0) => (None, None),
-        Ok(n) => (Some(Duration::from_millis(n.min(600_000))), None),
+        Ok(n) if n > MOST_MS => (
+            Some(Duration::from_millis(MOST_MS)),
+            Some(crate::i18n::fmt(
+                "RUSTGIS_UI_HOLD_MS={value} is over the most, {most} ms, which is used",
+                &[("value", value), ("most", &MOST_MS.to_string())],
+            )),
+        ),
+        Ok(n) => (Some(Duration::from_millis(n)), None),
         Err(_) => (
             default,
             Some(crate::i18n::fmt("RUSTGIS_UI_HOLD_MS={value} is ignored: it takes a whole number of milliseconds", &[("value", value)])),
@@ -188,7 +202,7 @@ mod tests {
         w
     }
 
-    fn ms_(n: u64) -> Duration {
+    fn millis(n: u64) -> Duration {
         Duration::from_millis(n)
     }
 
@@ -198,10 +212,10 @@ mod tests {
         let mut w = watching(100);
         let t0 = Instant::now();
         w.begin_frame(t0);
-        w.note("map view", ms_(150), false);
-        w.note("ribbon", ms_(10), false);
-        w.note("command layer.addData", ms_(140), true);
-        let said = w.end_frame(t0 + ms_(170)).unwrap_or_default();
+        w.note("map view", millis(150), false);
+        w.note("ribbon", millis(10), false);
+        w.note("command layer.addData", millis(140), true);
+        let said = w.end_frame(t0 + millis(170)).unwrap_or_default();
         assert!(said.contains("170 ms") && said.contains("map view 150 ms"), "{said}");
         assert!(said.contains("command layer.addData 140 ms"), "{said}");
         assert!(!said.contains("ribbon"), "{said}");
@@ -215,8 +229,8 @@ mod tests {
         let mut w = watching(100);
         let t0 = Instant::now();
         w.begin_frame(t0);
-        w.note("map view", ms_(60), false);
-        assert_eq!(w.end_frame(t0 + ms_(90)), None);
+        w.note("map view", millis(60), false);
+        assert_eq!(w.end_frame(t0 + millis(90)), None);
     }
 
     /// Time no step accounts for is said as such.
@@ -225,7 +239,7 @@ mod tests {
         let mut w = watching(100);
         let t0 = Instant::now();
         w.begin_frame(t0);
-        let said = w.end_frame(t0 + ms_(400)).unwrap_or_default();
+        let said = w.end_frame(t0 + millis(400)).unwrap_or_default();
         assert!(said.contains("outside the timed steps 400 ms"), "{said}");
     }
 
@@ -238,13 +252,13 @@ mod tests {
         let mut said = Vec::new();
         for _ in 0..3 {
             w.begin_frame(at);
-            at += ms_(200);
+            at += millis(200);
             said.push(w.end_frame(at));
         }
         assert!(said[0].is_some() && said[1].is_none() && said[2].is_none(), "{said:?}");
         let later = at + GAP;
         w.begin_frame(later);
-        let text = w.end_frame(later + ms_(200)).unwrap_or_default();
+        let text = w.end_frame(later + millis(200)).unwrap_or_default();
         assert!(text.contains("2 more slow frames"), "{text}");
     }
 
@@ -252,26 +266,26 @@ mod tests {
     #[test]
     fn a_command_between_frames_is_judged_by_itself() {
         let mut w = watching(100);
-        let long_ago = Instant::now().checked_sub(ms_(300));
-        let Some(at) = long_ago else { return };
-        let said = w.finish(Some(Started { at }), || "command layer.addData").unwrap_or_default();
-        assert!(said.contains("command layer.addData"), "{said}");
-        w.begin_frame(Instant::now());
-        assert_eq!(w.finish(Some(Started { at }), || "command layer.addData"), None);
+        let at = Instant::now();
+        let said = w.finish_at(Some(Started { at }), || "command layer.addData", at + millis(300)).unwrap_or_default();
+        assert!(said.contains("command layer.addData 300 ms"), "{said}");
+        w.begin_frame(at);
+        assert_eq!(w.finish_at(Some(Started { at }), || "command layer.addData", at + millis(300)), None);
     }
 
-    /// Short top-level steps count as timed: only the rest is said as outside them.
+    /// Many short steps count as timed: only what no step timed is said as outside them.
     #[test]
-    fn short_steps_are_not_said_as_outside_them() {
+    fn short_steps_are_not_said_as_outside() {
         let mut w = watching(100);
         let t0 = Instant::now();
         w.begin_frame(t0);
         for _ in 0..8 {
-            w.note("pane", ms_(20), false);
+            w.note("pane", millis(20), false);
         }
-        // Nested inside one of those, it isn't counted again.
-        w.note("command", ms_(15), true);
-        let said = w.end_frame(t0 + ms_(200)).unwrap_or_default();
+        let said = w.end_frame(t0 + millis(200)).unwrap_or_default();
+        assert!(said.contains("200 ms") && !said.contains("pane"), "{said}");
+        assert!(!said.contains("outside the timed steps 200 ms"), "{said}");
+        // 200 - 8 × 20 = 40 ms untimed, at or over a quarter of the limit.
         assert!(said.contains("outside the timed steps 40 ms"), "{said}");
     }
 
@@ -282,8 +296,8 @@ mod tests {
         assert!(w.start().is_none());
         let t0 = Instant::now();
         w.begin_frame(t0);
-        w.note("map view", ms_(500), false);
-        assert_eq!(w.end_frame(t0 + ms_(500)), None);
+        w.note("map view", millis(500), false);
+        assert_eq!(w.end_frame(t0 + millis(500)), None);
     }
 
     /// The limit: 100 ms in a development build, off in a release one, a number given, `0` off,
@@ -292,10 +306,13 @@ mod tests {
     fn the_limit_follows_the_build_and_the_variable() {
         assert_eq!(limit_from(None, true).0, Some(DEVELOPMENT_LIMIT));
         assert_eq!(limit_from(None, false).0, None);
-        assert_eq!(limit_from(Some("250"), false), (Some(ms_(250)), None));
+        assert_eq!(limit_from(Some("250"), false), (Some(millis(250)), None));
         assert_eq!(limit_from(Some("0"), true), (None, None));
         let (limit, said) = limit_from(Some("fast"), true);
         assert_eq!(limit, Some(DEVELOPMENT_LIMIT));
         assert!(said.is_some_and(|s| s.contains("RUSTGIS_UI_HOLD_MS=fast")));
+        let (limit, said) = limit_from(Some("900000"), false);
+        assert_eq!(limit, Some(millis(MOST_MS)));
+        assert!(said.is_some_and(|s| s.contains("600000 ms")));
     }
 }
