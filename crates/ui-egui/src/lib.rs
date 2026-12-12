@@ -8513,8 +8513,11 @@ impl RustGisApp {
     /// Per-frame work that doesn't draw (theme, fonts, files that arrived).
     pub fn logic(&mut self, ctx: &egui::Context) {
         // A pass egui asks to repeat is the same frame.
-        if ctx.current_pass_index() == 0 && self.holds.on() {
-            self.holds.begin_frame(web_time::Instant::now());
+        if ctx.current_pass_index() == 0
+            && self.holds.on()
+            && let Some(text) = self.holds.begin_frame(web_time::Instant::now())
+        {
+            self.say_hold(&text);
         }
         holdwatch::step(self, || tl_raw!("frame logic"), |app| app.frame_logic(ctx));
     }

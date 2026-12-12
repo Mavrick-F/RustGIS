@@ -40,6 +40,9 @@ pub(crate) struct HoldWatch {
     /// The time of the frame's top-level steps, short ones included, so the warning's "outside the
     /// timed steps" is only what no step timed.
     timed: Duration,
+    /// When the frame's last top-level step ended: the end of a frame that `ui` never ended (a
+    /// hidden window's update runs `logic` alone).
+    last_end: Option<Instant>,
     /// How many timed steps are under way, so a step inside another (a command run from the ribbon's step) isn't
     /// counted toward the frame's timed time twice.
     depth: u32,
@@ -63,14 +66,22 @@ impl HoldWatch {
         self.limit.is_some()
     }
 
-    /// A frame begins: what the last one timed is forgotten.
-    pub(crate) fn begin_frame(&mut self, now: Instant) {
-        if self.on() {
-            self.frame = Some(now);
-            self.steps.clear();
-            self.timed = Duration::ZERO;
-            self.depth = 0;
+    /// A frame begins. A frame still open, which `ui` never ended (a hidden window's update runs
+    /// `logic` alone), is judged first, as ending with its last step: the warning to give for it.
+    pub(crate) fn begin_frame(&mut self, now: Instant) -> Option<String> {
+        if !self.on() {
+            return None;
         }
+        let said = match self.last_end {
+            Some(ended) if self.frame.is_some() => self.end_frame(ended),
+            _ => None,
+        };
+        self.frame = Some(now);
+        self.steps.clear();
+        self.timed = Duration::ZERO;
+        self.last_end = None;
+        self.depth = 0;
+        said
     }
 
     /// A step begins, when the warning is on.
@@ -97,6 +108,9 @@ impl HoldWatch {
             let step = Step { name: name().to_string(), took };
             return self.judge(took, took, vec![step], now);
         }
+        if !nested {
+            self.last_end = Some(now);
+        }
         self.note(name(), took, nested);
         None
     }
@@ -120,6 +134,7 @@ impl HoldWatch {
     /// the last warning was at least [`GAP`] ago.
     pub(crate) fn end_frame(&mut self, now: Instant) -> Option<String> {
         let began = self.frame.take()?;
+        self.last_end = None;
         let steps = std::mem::take(&mut self.steps);
         let timed = std::mem::take(&mut self.timed);
         self.judge(now.saturating_duration_since(began), timed, steps, now)
@@ -139,9 +154,14 @@ impl HoldWatch {
         self.last_said = Some(now);
         let outside = held.saturating_sub(timed);
         steps.sort_by_key(|s| std::cmp::Reverse(s.took));
-        let mut named: Vec<String> = steps.iter().take(NAMED).map(|s| format!("{} {}", s.name, ms(s.took))).collect();
+        let mut named: Vec<String> =
+            steps.iter().take(NAMED).map(|s| crate::i18n::fmt_raw("{name} {ms}", &[("name", &s.name), ("ms", &ms(s.took))])).collect();
         if outside >= limit / 4 {
             named.push(crate::i18n::fmt_raw("outside the timed steps {ms}", &[("ms", &ms(outside))]));
+        }
+        if named.is_empty() {
+            // Many short steps, none long enough to name.
+            named.push(crate::i18n::fmt_raw("no step took {ms} or more", &[("ms", &ms(limit / 4))]));
         }
         let mut text = crate::i18n::fmt(
             "The interface thread was held {held}, over {limit}: {steps}",
@@ -219,7 +239,7 @@ mod tests {
         assert!(said.contains("170 ms") && said.contains("map view 150 ms"), "{said}");
         assert!(said.contains("command layer.addData 140 ms"), "{said}");
         assert!(!said.contains("ribbon"), "{said}");
-        // 170 - 150 timed at the top: 20 ms outside, under a quarter of the limit.
+        // 170 - 160 timed at the top (map view 150, ribbon 10): 10 ms outside, under a quarter of the limit.
         assert!(!said.contains("outside"), "{said}");
     }
 
@@ -287,6 +307,33 @@ mod tests {
         assert!(!said.contains("outside the timed steps 200 ms"), "{said}");
         // 200 - 8 × 20 = 40 ms untimed, at or over a quarter of the limit.
         assert!(said.contains("outside the timed steps 40 ms"), "{said}");
+    }
+
+    /// A frame `ui` never ended (a hidden window runs `logic` alone) is judged when the next
+    /// begins, as ending with its last step, so the time between the two isn't counted.
+    #[test]
+    fn a_frame_logic_alone_ran_is_judged_when_the_next_begins() {
+        let mut w = watching(100);
+        let t0 = Instant::now();
+        assert_eq!(w.begin_frame(t0), None);
+        assert_eq!(w.finish_at(Some(Started { at: t0 }), || "frame logic", t0 + millis(300)), None);
+        let said = w.begin_frame(t0 + millis(5000)).unwrap_or_default();
+        assert!(said.contains("held 300 ms") && said.contains("frame logic 300 ms"), "{said}");
+        // The new frame is timed afresh.
+        assert_eq!(w.end_frame(t0 + millis(5050)), None);
+    }
+
+    /// A frame over the limit made only of short steps says so rather than naming nothing.
+    #[test]
+    fn a_frame_of_short_steps_says_none_was_long() {
+        let mut w = watching(100);
+        let t0 = Instant::now();
+        w.begin_frame(t0);
+        for _ in 0..5 {
+            w.note("pane", millis(24), false);
+        }
+        let said = w.end_frame(t0 + millis(120)).unwrap_or_default();
+        assert!(said.contains("no step took 25 ms or more"), "{said}");
     }
 
     /// Off, nothing is timed or said.
