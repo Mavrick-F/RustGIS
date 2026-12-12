@@ -2209,18 +2209,31 @@ impl SourceLayer {
         Some(ShownMeasure { source, query })
     }
 
-    /// Keeps what `m` measured, while the source is still the one it measured: whether it did.
-    pub fn keep_shown(&mut self, m: &ShownMeasure, measured: Measured) -> bool {
-        let same = self.handle.as_ref().is_some_and(|h| same_source(h, &m.source));
-        if same {
-            self.shown = Some(Shown { query: m.query.clone(), of: Arc::downgrade(&m.source), measured });
-        }
-        same
+    /// Whether `m` measures `query` (on a layer of `fields`) on this opening of the source.
+    fn measures_now(&self, m: &ShownMeasure, query: &str, fields: &[rustgis_data::Field]) -> bool {
+        self.handle.as_ref().is_some_and(|h| same_source(h, &m.source)) && m.query == shown_query(query, fields)
     }
 
-    /// Forgets what was measured, so a measure that failed leaves no earlier extent standing in.
-    pub fn forget_shown(&mut self) {
-        self.shown = None;
+    /// Keeps what `m` measured, when it measures `query` (on a layer of `fields`) on this opening
+    /// of the source: whether it did. A measure of another query or opening is dropped, so it
+    /// can't stand in later without what it said.
+    pub fn keep_shown(&mut self, m: &ShownMeasure, measured: Measured, query: &str, fields: &[rustgis_data::Field]) -> bool {
+        let now = self.measures_now(m, query, fields);
+        if now {
+            self.shown = Some(Shown { query: m.query.clone(), of: Arc::downgrade(&m.source), measured });
+        }
+        now
+    }
+
+    /// Forgets what was measured, when `m`, which failed, measures `query` (on a layer of
+    /// `fields`) on this opening, so no earlier extent stands in: whether it did. A failed measure
+    /// of another query or opening leaves the current one.
+    pub fn forget_shown(&mut self, m: &ShownMeasure, query: &str, fields: &[rustgis_data::Field]) -> bool {
+        let now = self.measures_now(m, query, fields);
+        if now {
+            self.shown = None;
+        }
+        now
     }
 
     /// When a crowded view with `query` (on a layer of `fields`) can leave matches out, the

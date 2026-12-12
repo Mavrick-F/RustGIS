@@ -102,10 +102,12 @@ pub(crate) fn measure(s: &mut Session, command: &str, p: &Value) -> Result<(), S
                 }
             }
             // Not kept, and the last measure forgotten: a server too slow this time may answer
-            // the next, and its rows may have changed since.
+            // the next, and its rows may have changed since. A failed measure of a query the
+            // layer no longer has leaves what it has.
             Err(e) => {
-                l.forget_shown();
-                failed.push(((map, id), e.to_string()));
+                if l.forget_shown(&m) {
+                    failed.push(((map, id), e.to_string()));
+                }
             }
         }
     }
@@ -119,16 +121,16 @@ pub(crate) fn measure(s: &mut Session, command: &str, p: &Value) -> Result<(), S
     let mut said = Vec::new();
     for id in &ids {
         let Some(l) = m.layer(*id) else { continue };
-        let why: Option<NoticeText> = match failed.iter().find(|(at, _)| *at == (map, *id)) {
-            Some((_, e)) => Some(e.clone().into()),
-            None if kept.contains(&(map, *id)) => l.shown_unmeasured().map(Into::into),
-            None if l.shown_measure().is_some() && landed => Some(NoticeText::term("its query or source changed while it was measured")),
-            None if l.shown_measure().is_some() && held => Some(NoticeText::term("measuring it here would hold the window")),
-            None => l.shown_unmeasured().map(Into::into),
+        // Said only for a layer zoomed to whole: one with a measure of its query is zoomed to that.
+        let Some(unmeasured) = l.shown_unmeasured() else { continue };
+        let why: NoticeText = match failed.iter().find(|(at, _)| *at == (map, *id)) {
+            Some((_, e)) => e.clone().into(),
+            None if kept.contains(&(map, *id)) => unmeasured.into(),
+            None if l.shown_measure().is_some() && landed => NoticeText::term("its query or source changed while it was measured"),
+            None if l.shown_measure().is_some() && held => NoticeText::term("measuring it here would hold the window"),
+            None => unmeasured.into(),
         };
-        if let Some(why) = why {
-            said.push((l.name.clone(), why));
-        }
+        said.push((l.name.clone(), why));
     }
     let notice = match said.len() {
         0 => return Ok(()),

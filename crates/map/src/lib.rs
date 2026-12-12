@@ -2355,19 +2355,20 @@ impl Layer {
         self.source.as_ref()?.shown_measure(self.shown_query()?, &self.dataset.fields)
     }
 
-    /// Keeps what `m`, from [`Layer::shown_measure`], measured: whether it is now what the layer
-    /// has for its current query and source.
+    /// Keeps what `m`, from [`Layer::shown_measure`], measured, when it measures the layer's
+    /// current query and source: whether it did.
     pub fn keep_shown(&mut self, m: &source::ShownMeasure, measured: source::Measured) -> bool {
         let Some(query) = self.shown_query().map(str::to_string) else { return false };
-        let Some(source) = &mut self.source else { return false };
-        source.keep_shown(m, measured) && source.measured_shown(&query, &self.dataset.fields).is_some()
+        let fields = &self.dataset.fields;
+        self.source.as_mut().is_some_and(|source| source.keep_shown(m, measured, &query, fields))
     }
 
-    /// Forgets what was measured for its query (a measure of it failed).
-    pub fn forget_shown(&mut self) {
-        if let Some(source) = &mut self.source {
-            source.forget_shown();
-        }
+    /// Forgets what was measured, when `m`, which failed, measures the layer's current query and
+    /// source: whether it did.
+    pub fn forget_shown(&mut self, m: &source::ShownMeasure) -> bool {
+        let Some(query) = self.shown_query().map(str::to_string) else { return false };
+        let fields = &self.dataset.fields;
+        self.source.as_mut().is_some_and(|source| source.forget_shown(m, &query, fields))
     }
 
     /// Why [`Layer::shown_extent`] gives the whole extent of a layer read in place, not that of
@@ -6173,6 +6174,11 @@ mod tests {
         // Another query is measured again.
         l.definition_query = Some("week = 2".into());
         assert_eq!(l.shown_extent(), whole);
+        let week2 = l.shown_measure().unwrap();
+        // A measure of a query the layer no longer has isn't kept.
+        l.definition_query = Some("week = 3".into());
+        assert!(!l.keep_shown(&week2, week2.run().unwrap().0));
+        l.definition_query = Some("week = 2".into());
         assert!(l.shown_measure().is_some());
         // What another opening of the source measured isn't kept.
         let mut other = open();
@@ -6189,8 +6195,14 @@ mod tests {
         assert!(db.keep_shown(&m, m.run().unwrap().0));
         let measured = db.shown_unmeasured();
         assert!(db.shown_measure().is_some() && measured.as_deref() != Some("it wasn't measured"), "{measured:?}");
-        // A measure that failed forgets the last.
-        db.forget_shown();
+        // A failed measure of another query leaves the current one; one of it forgets the last.
+        let current = db.shown_unmeasured();
+        db.definition_query = Some("week = 2".into());
+        let stale = db.shown_measure().unwrap();
+        db.definition_query = Some("week = 1".into());
+        assert!(!db.forget_shown(&stale));
+        assert_eq!(db.shown_unmeasured(), current);
+        assert!(db.forget_shown(&m));
         assert_eq!(db.shown_unmeasured().as_deref(), Some("it wasn't measured"));
     }
 
