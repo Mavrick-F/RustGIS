@@ -710,7 +710,7 @@ fn open_postgis(pg: &PostgisOrigin) -> rustgis_data::Result<Box<dyn FeatureSourc
                 "not a PostgreSQL connection",
             )));
         };
-        let conn = postgis::connect(&dsn, false).map_err(database_open_error)?;
+        let conn = postgis::connect_views(&dsn, false).map_err(database_open_error)?;
         let table = postgis::find_table(&conn, &pg.table)?;
         Ok(Box::new(postgis::PostgisSource::open(conn, table, pg.family, pg.crs.as_deref())?))
     }

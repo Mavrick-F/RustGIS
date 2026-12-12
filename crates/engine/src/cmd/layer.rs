@@ -4806,7 +4806,9 @@ fn add_tables(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Dat
 /// A database whose tables are read live: PostGIS, MySQL, MariaDB or SQL Server.
 #[cfg(not(target_arch = "wasm32"))]
 enum LiveDb {
-    Postgis(std::sync::Arc<rustgis_data::source::postgis::Conn>),
+    /// The connection for listing and probing, and the connection string, which a layer's views
+    /// are read through a connection of their own for ([`postgis::connect_views`]).
+    Postgis(std::sync::Arc<rustgis_data::source::postgis::Conn>, String),
     Mysql(std::sync::Arc<rustgis_data::source::mysql::Conn>),
     Sqlserver(std::sync::Arc<rustgis_data::source::sqlserver::Conn>),
 }
@@ -4846,7 +4848,7 @@ impl LiveDb {
     fn connect(db: &rustgis_data::source::duckdb::Database) -> Option<rustgis_data::Result<LiveDb>> {
         use rustgis_data::source::{duckdb::Database, mysql, postgis, sqlserver};
         match db {
-            Database::Postgres(dsn) => Some(postgis::connect(dsn, true).map(LiveDb::Postgis)),
+            Database::Postgres(dsn) => Some(postgis::connect(dsn, true).map(|c| LiveDb::Postgis(c, dsn.clone()))),
             Database::Mysql(address) => Some(mysql::connect(address, true).map(LiveDb::Mysql)),
             Database::Sqlserver(address) => Some(sqlserver::connect(address, true).map(LiveDb::Sqlserver)),
             Database::File(_) => None,
@@ -4856,7 +4858,7 @@ impl LiveDb {
     fn tables(&self) -> rustgis_data::Result<Vec<LiveTable>> {
         use rustgis_data::source::{mysql, postgis, sqlserver};
         Ok(match self {
-            LiveDb::Postgis(c) => postgis::tables(c)?.into_iter().map(LiveTable::Postgis).collect(),
+            LiveDb::Postgis(c, _) => postgis::tables(c)?.into_iter().map(LiveTable::Postgis).collect(),
             LiveDb::Mysql(c) => mysql::tables(c)?.into_iter().map(LiveTable::Mysql).collect(),
             LiveDb::Sqlserver(c) => sqlserver::tables(c)?.into_iter().map(LiveTable::Sqlserver).collect(),
         })
@@ -4865,7 +4867,7 @@ impl LiveDb {
     fn find(&self, name: &str) -> rustgis_data::Result<LiveTable> {
         use rustgis_data::source::{mysql, postgis};
         Ok(match self {
-            LiveDb::Postgis(c) => LiveTable::Postgis(postgis::find_table(c, name)?),
+            LiveDb::Postgis(c, _) => LiveTable::Postgis(postgis::find_table(c, name)?),
             LiveDb::Mysql(c) => LiveTable::Mysql(mysql::find_table(c, name)?),
             LiveDb::Sqlserver(c) => LiveTable::Sqlserver(find_sqlserver(c, name)?),
         })
@@ -4874,7 +4876,7 @@ impl LiveDb {
     fn families(&self, t: &LiveTable) -> rustgis_data::Result<Vec<rustgis_data::source::Family>> {
         use rustgis_data::source::{mysql, postgis, sqlserver};
         match (self, t) {
-            (LiveDb::Postgis(c), LiveTable::Postgis(t)) => postgis::families(c, t),
+            (LiveDb::Postgis(c, _), LiveTable::Postgis(t)) => postgis::families(c, t),
             (LiveDb::Mysql(c), LiveTable::Mysql(t)) => mysql::families(c, t),
             (LiveDb::Sqlserver(c), LiveTable::Sqlserver(t)) => sqlserver::families(c, t),
             _ => Err(rustgis_data::DataError::Format("the table is of another database".into())),
@@ -4889,7 +4891,9 @@ impl LiveDb {
     ) -> rustgis_data::Result<Box<dyn rustgis_data::source::FeatureSource>> {
         use rustgis_data::source::{mysql, postgis, sqlserver};
         Ok(match (self, t) {
-            (LiveDb::Postgis(c), LiveTable::Postgis(t)) => Box::new(postgis::PostgisSource::open(c.clone(), t.clone(), Some(family), crs)?),
+            (LiveDb::Postgis(_, dsn), LiveTable::Postgis(t)) => {
+                Box::new(postgis::PostgisSource::open(postgis::connect_views(dsn, true)?, t.clone(), Some(family), crs)?)
+            }
             (LiveDb::Mysql(c), LiveTable::Mysql(t)) => Box::new(mysql::MysqlSource::open(c.clone(), t.clone(), Some(family), crs)?),
             (LiveDb::Sqlserver(c), LiveTable::Sqlserver(t)) => {
                 Box::new(sqlserver::SqlServerSource::open(c.clone(), t.clone(), Some(family), crs)?)
@@ -5234,7 +5238,7 @@ fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Datab
             let (database, table, family, crs) = (original.clone(), t.label(), Some(family), crs.map(str::to_string));
             let (pg, my, ms);
             let origin = match live {
-                LiveDb::Postgis(_) => {
+                LiveDb::Postgis(..) => {
                     pg = rustgis_map::source::PostgisOrigin { database, table, family, crs };
                     Origin::Postgis(&pg)
                 }
