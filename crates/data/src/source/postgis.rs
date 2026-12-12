@@ -1819,6 +1819,28 @@ impl FeatureSource for PostgisSource {
         Some(Narrowed { source: Box::new(source), applied })
     }
 
+    /// `ST_Extent` of the rows a read keeps (with the part of a definition query it applies),
+    /// within the probe's time: a server that can't answer in time gives the error. One request,
+    /// which Cancel doesn't stop.
+    fn measured_extent(&self) -> Option<Result<Extent>> {
+        let (filter, params) = self.condition(None);
+        let sql = format!(
+            "SELECT ST_XMin(b), ST_YMin(b), ST_XMax(b), ST_YMax(b) FROM (SELECT ST_Extent({}) AS b FROM {} WHERE {filter}) s WHERE b IS NOT NULL",
+            self.native,
+            self.table.sql_from()
+        );
+        let params = refs(&params);
+        let measured = self.conn.snapshot(Some(PROBE_TIMEOUT), |t| t.query_opt(sql.as_str(), &params)).and_then(|row| {
+            let Some(native) = row.as_ref().and_then(row_extent) else { return Ok(Extent::EMPTY) };
+            let lonlat = match &self.reproject {
+                Some(r) => Some(r.extent_to_lonlat(&native)).filter(|e| !e.is_empty()),
+                None => self.server_transform(&native, self.srid, 4326)?,
+            };
+            lonlat.ok_or_else(|| DataError::Format("the server can't give the features' extent in longitude/latitude".into()))
+        });
+        Some(measured)
+    }
+
     fn reads_own_box(&self) -> bool {
         true
     }
@@ -2095,6 +2117,12 @@ mod tests {
         let (narrowed, applied) = src.narrowed_by(&expr, &ds.fields).unwrap();
         assert_eq!(applied, Applied::Part);
         assert_eq!(narrowed.read(&Request::all()).unwrap().matched, 3);
+        // The server's extent of the rows a narrowed read keeps (#4301): weeks 49 at 1, 2 and 6.
+        let expr = crate::query::parse("week = 49", &ds).unwrap();
+        let (narrowed, _) = src.narrowed_by(&expr, &ds.fields).unwrap();
+        let e = narrowed.measured_extent().unwrap().unwrap_or_else(|e| panic!("{e}"));
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(e.min_x, 1.0) && near(e.min_y, 1.0) && near(e.max_x, 6.0) && near(e.max_y, 6.0), "{e:?}");
     }
 
     #[test]

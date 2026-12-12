@@ -2327,14 +2327,54 @@ impl Layer {
     }
 
     /// Extent in longitude/latitude of the features the definition query lets through (the whole
-    /// extent without a query, for rasters and for streamed layers, whose rows are only those read).
+    /// extent without a query and for rasters). For a layer read in place, whose rows are only
+    /// those read, the extent measured for its query ([`Layer::shown_measure`]), else its whole
+    /// extent ([`Layer::shown_unmeasured`] says why).
     pub fn shown_extent(&self) -> Extent {
-        let query = self.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty());
-        if !query || self.raster.is_some() || self.source.is_some() {
-            return self.extent();
+        let Some(query) = self.shown_query() else { return self.extent() };
+        if let Some(source) = &self.source {
+            return match source.measured_shown(query, &self.dataset.fields) {
+                Some(source::Measured::Extent(e)) => e,
+                _ => self.extent(),
+            };
         }
         let shown = self.visible_rows();
         self.rows_extent(shown.iter().enumerate().filter_map(|(r, v)| v.then_some(r)))
+    }
+
+    /// Its definition query, where it narrows what the layer shows: not blank, on a vector layer.
+    fn shown_query(&self) -> Option<&str> {
+        self.definition_query.as_deref().filter(|q| !q.trim().is_empty() && self.raster.is_none())
+    }
+
+    /// For a layer read in place with a definition query, the measure of its features' extent
+    /// that [`Layer::shown_extent`] needs, to run on another thread and keep with
+    /// [`Layer::keep_shown`]: `None` when it needs none (measured already, nothing read in place,
+    /// no query) or its source isn't open.
+    pub fn shown_measure(&self) -> Option<source::ShownMeasure> {
+        self.source.as_ref()?.shown_measure(self.shown_query()?, &self.dataset.fields)
+    }
+
+    /// Keeps what `m`, from [`Layer::shown_measure`], measured.
+    pub fn keep_shown(&mut self, m: &source::ShownMeasure, measured: source::Measured) {
+        if let Some(source) = &mut self.source {
+            source.keep_shown(m, measured);
+        }
+    }
+
+    /// Why [`Layer::shown_extent`] gives the whole extent of a layer read in place, not that of
+    /// the features its definition query shows: not measured (its source not open), or
+    /// measured and refused. `None` when it gives theirs, or has no query.
+    pub fn shown_unmeasured(&self) -> Option<String> {
+        let query = self.shown_query()?;
+        match self.source.as_ref()?.measured_shown(query, &self.dataset.fields) {
+            Some(source::Measured::Extent(_) | source::Measured::Whole) => None,
+            Some(source::Measured::Refused(why)) => Some(why),
+            None => Some(
+                if self.source.as_ref().is_some_and(source::SourceLayer::is_open) { "it wasn't measured" } else { "its source isn't open" }
+                    .into(),
+            ),
+        }
     }
 
     /// Extent in longitude/latitude of its selected features.
@@ -6098,6 +6138,40 @@ mod tests {
             src.limit = 50;
             assert_eq!(src.query_sample("week = 1", &ds.fields), Some((Some(400), 50, applies)), "{applies:?}");
         }
+    }
+
+    /// #4301: a layer read in place gives the extent of the features its definition query shows
+    /// once measured, for that query and that opening of its source only.
+    #[test]
+    fn a_layer_read_in_place_keeps_its_querys_measured_extent() {
+        let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
+        for i in 0..400 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.01, 0.0))), vec![Value::Int(i64::from(i % 4))]);
+        }
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let open = || {
+            let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
+            Layer::new_streamed(1, source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, handle))
+        };
+        let mut l = open();
+        let whole = l.extent();
+        assert!(l.shown_measure().is_none(), "no query, nothing to measure");
+        l.definition_query = Some("week = 1".into());
+        assert_eq!((l.shown_extent(), l.shown_unmeasured().as_deref()), (whole, Some("it wasn't measured")));
+        let m = l.shown_measure().unwrap();
+        l.keep_shown(&m, m.run().unwrap());
+        assert_eq!(l.shown_extent(), Extent::new(1.0 * 0.01, 0.0, 397.0 * 0.01, 0.0));
+        assert!(l.shown_measure().is_none() && l.shown_unmeasured().is_none());
+        // Another query is measured again.
+        l.definition_query = Some("week = 2".into());
+        assert_eq!(l.shown_extent(), whole);
+        assert!(l.shown_measure().is_some());
+        // What another opening of the source measured isn't kept.
+        let mut other = open();
+        other.definition_query = l.definition_query.clone();
+        let m = other.shown_measure().unwrap();
+        l.keep_shown(&m, m.run().unwrap());
+        assert_eq!(l.shown_extent(), whole);
     }
 
     /// #1456: a view holding more features than it reads keeps its limit of the definition

@@ -524,6 +524,11 @@ again, as the expression can answer a very long one differently. The rest of a q
 arithmetic, dates, `<` and `>` on text, text outside ASCII) is applied to the rows each view reads.
 A crowded view can leave matches out either way, and `layer.definitionQuery` says so.
 
+**Zoom To Layer** on a filtered table asks the server for the extent of the rows the query keeps
+(`ST_Extent`), within the same 10-second limit as the table's other probes. A query the server
+applies only in part, or a server that doesn't answer in time, zooms to the whole table and says
+why.
+
 `date` columns are read as dates, and `timestamp` and `timestamptz` columns as date-times:
 a `timestamp` stays the wall-clock time it holds, and a `timestamptz` is the instant, shown in UTC
 whatever the server's or database's time zone. Values a date field can't hold (`infinity`, a

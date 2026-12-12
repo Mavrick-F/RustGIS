@@ -255,6 +255,48 @@ fn read_filtered(
     ))
 }
 
+/// The extent in longitude/latitude of the features of `source` that `query` keeps: measured by
+/// the source where it applies all of the query as it reads ([`FeatureSource::measured_extent`]),
+/// else found by walking every feature a chunk at a time, counting progress and stopping for
+/// Cancel. A query that doesn't parse shows every feature ([`super::Measured::Whole`]).
+pub(super) fn shown_extent(source: &dyn FeatureSource, query: &Query) -> Result<super::Measured> {
+    let refused = |why: &str| Ok(super::Measured::Refused(why.into()));
+    if rustgis_data::query::reads_row_number(&query.text) {
+        return refused("a query using @row_number");
+    }
+    if rustgis_data::query::reads_series_page(&query.text) {
+        return refused("a query using the map series page");
+    }
+    let Some((mut scratch, expr)) = parsed_query(source, query) else { return Ok(super::Measured::Whole) };
+    let narrowed = source.narrowed(&expr, &query.fields);
+    if let Some(measured) = narrowed.as_ref().filter(|n| n.all).and_then(|n| n.source.measured_extent()) {
+        return measured.map(super::Measured::Extent);
+    }
+    if !source.visits_chunks() {
+        return refused(if narrowed.is_some_and(|n| !n.all) {
+            "the database applies only part of the query"
+        } else {
+            "a source that can't be read a feature at a time"
+        });
+    }
+    rustgis_data::progress::begin(source.info().count.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)));
+    let mut extent = Extent::EMPTY;
+    source.visit_chunks(None, FILTER_CHUNK_BYTES, &mut |chunk| {
+        let n = chunk.len();
+        scratch.features = chunk.into();
+        // An area the layer can't tell, as a complete read of it refuses one.
+        if rustgis_data::query::uses_area(&expr)
+            && let Some(message) = scratch.ambiguous_area_message(scratch.features.rows().filter_map(|f| f.geometry()))
+        {
+            return Err(DataError::Format(message));
+        }
+        let kept = (0..n).filter(|&r| rustgis_data::query::matches(&expr, &scratch, r, &query.env));
+        extent = extent.union(&scratch.lonlat_extent_of(kept.filter_map(|r| scratch.features.geometry(r))));
+        rustgis_data::progress::step(n)
+    })?;
+    Ok(super::Measured::Extent(extent))
+}
+
 /// An expression parsed against source metadata still needs validation against decoded geometry.
 /// `held`, the query's scratch dataset, holds its coordinates as the source gives them, so the
 /// features' places are read in longitude/latitude from that system.
@@ -535,6 +577,9 @@ mod tests {
         fn read(&self, req: &Request) -> Result<Batch> {
             self.0.read(req)
         }
+        fn measured_extent(&self) -> Option<Result<Extent>> {
+            Some(Ok(self.0.info().extent))
+        }
     }
 
     impl FeatureSource for Narrowing {
@@ -580,6 +625,32 @@ mod tests {
         // A row number reads the whole layer's order: never narrowed.
         let numbered = Query { text: "week = 1 AND @row_number > 0".into(), ..query.clone() };
         assert_eq!(narrows(&Narrowing { whole: points(|_| true), applied: Applied::Exactly }, &numbered), None);
+    }
+
+    /// The extent of a query's features: measured by a source that applies all of the query,
+    /// found by walking one that can be walked, and refused, saying why, by one that can't.
+    #[test]
+    fn the_extent_of_a_querys_features_is_measured_or_walked() {
+        use super::super::Measured;
+        let query = Query { text: "week = 1".into(), fields: vec![Field::new("week", FieldType::Integer)], env: Default::default() };
+        // Week 1 is every fourth point from the second: 0.01 to 3.97 east.
+        let matches = Measured::Extent(Extent::new(1.0 * 0.01, 0.0, 397.0 * 0.01, 0.0));
+        assert_eq!(shown_extent(points(|_| true).as_ref(), &query).unwrap(), matches);
+        assert_eq!(shown_extent(&Narrowing { whole: points(|_| true), all: true }, &query).unwrap(), matches);
+        let refused = |source: &dyn FeatureSource, query: &Query| match shown_extent(source, query).unwrap() {
+            Measured::Refused(why) => why,
+            other => panic!("measured {other:?}"),
+        };
+        assert_eq!(refused(&Narrowing { whole: points(|_| true), all: false }, &query), "the database applies only part of the query");
+        assert_eq!(refused(&Unwalked(points(|_| true)), &query), "a source that can't be read a feature at a time");
+        let numbered = Query { text: "week = 1 AND @row_number > 0".into(), ..query.clone() };
+        assert_eq!(refused(points(|_| true).as_ref(), &numbered), "a query using @row_number");
+        // A query that doesn't parse shows every feature.
+        let broken = Query { text: "week =".into(), ..query.clone() };
+        assert_eq!(shown_extent(points(|_| true).as_ref(), &broken).unwrap(), Measured::Whole);
+        // Nothing matches: an empty extent.
+        let none = Query { text: "week = 9".into(), ..query };
+        assert_eq!(shown_extent(points(|_| true).as_ref(), &none).unwrap(), Measured::Extent(Extent::EMPTY));
     }
 
     fn source() -> Box<dyn FeatureSource> {

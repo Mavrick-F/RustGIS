@@ -623,6 +623,13 @@ pub trait FeatureSource: Send + Sync {
     fn narrowed(&self, _query: &crate::query::Expr, _fields: &[Field]) -> Option<Narrowed> {
         None
     }
+    /// The extent in longitude/latitude of every feature this source reads, measured by the
+    /// source itself in one request (a database, over the rows it keeps): for a source
+    /// [`FeatureSource::narrowed`] to a definition query, the extent of its matches. Empty when
+    /// none is located. `None` where the source doesn't measure it so.
+    fn measured_extent(&self) -> Option<Result<Extent>> {
+        None
+    }
     /// Whether the map draws the source by complete traversal ([`FeatureSource::visit_chunks`])
     /// on every render rather than from a sampled view window. Implies
     /// [`FeatureSource::visits_chunks`].

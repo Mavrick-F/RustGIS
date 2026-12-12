@@ -70,6 +70,13 @@ addresses, styles and MBTiles archives) have no **Zoom To Layer** action unless 
 place the map's projection doesn't reach (wholly past Web Mercator's 85°, say) doesn't move the
 view to it, and says so.
 
+On a layer with a definition query, **Zoom To Layer**, **Full Extent** and a layout's **Zoom Frame**
+show the features the query keeps. For a layer read in place, that extent is measured first: by
+the server for a PostGIS table whose whole query it applies, else by reading the file through
+once, with progress and **Cancel**. The layer keeps it until its query changes or the file is
+opened again. Where it can't be measured (GeoJSON or LiDAR read in place, a file by its web
+address, another database, a query using `@row_number`), they show the whole layer and say so.
+
 **Rotating and tilting the map.** Drag with the right mouse button, or hold ++ctrl++ and drag
 with the Pan tool, to turn the map about the centre of the view (to the right turns it clockwise)
 and to tilt it (up tilts it further), as in MapLibre; or hold ++shift++ and press ++arrow-left++ or ++arrow-right++ to turn it, ++arrow-up++ or ++arrow-down++

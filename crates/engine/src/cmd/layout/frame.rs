@@ -421,7 +421,26 @@ pub(in crate::cmd::layout) fn set_frame(s: &mut Session, li: usize, frame: u32, 
     Ok(())
 }
 
+/// The map (its position) and layers a frame zoom fits to ("full" or "layer"), whose shown
+/// extent a layer read in place measures ([`crate::cmd::shown`]). `None` for any other zoom, or
+/// one the command refuses.
+pub(in crate::cmd::layout) fn frame_zoom_layers(s: &Session, p: &Value) -> Option<(usize, Vec<u32>)> {
+    let l = s.project.layouts.get(index(s, p).ok()?)?;
+    let frame = zoom_frame(l, p).ok()?;
+    unlocked(l, frame).ok()?;
+    let m = frame_map(s, l, frame).ok()?;
+    let ids = match ps(p, "to").unwrap_or("view") {
+        "full" => m.layers.iter().filter(|x| m.shows(x)).map(|x| x.id).collect(),
+        "layer" => vec![crate::cmd::given_layer(m, p, "layer")?.ok()?.id],
+        _ => return None,
+    };
+    Some((s.project.maps.iter().position(|x| std::ptr::eq(x, m))?, ids))
+}
+
 pub(in crate::cmd::layout) fn frame_zoom(s: &mut Session, p: &Value) -> CmdResult {
+    if let Some((map, ids)) = frame_zoom_layers(s, p) {
+        crate::cmd::shown::measure(s, map, &ids)?;
+    }
     let li = index(s, p)?;
     let basis = scale_box_basis(s, li);
     let l = s.project.layouts.get(li).ok_or("no layout")?;

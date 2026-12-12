@@ -7585,6 +7585,65 @@ fn zooms_to_a_layer_follow_its_definition_query() {
     assert!(s.run("layout.frameZoom", &json!({"to": "layer", "layer": "Countries"})).is_err());
 }
 
+
+#[test]
+fn zooms_to_a_layer_read_in_place_follow_its_definition_query() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-shown-extent-{}-{nanos}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    // Sites spread 0 to 40 east; site 3 at 30.
+    let mut ds = Dataset::new("sites", GeometryType::Point, vec![Field::new("site", FieldType::Integer)]);
+    for i in 0..5 {
+        ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(f64::from(i) * 10.0, 5.0))), vec![V::Int(i64::from(i))]);
+    }
+    let said =
+        |s: &Session, mark| s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("couldn't be measured")).count();
+    for (file, walked) in [("sites.shp", true), ("sites.geojson", false)] {
+        let path = dir.0.join(file);
+        rustgis_data::io::write_path(&ds, &path).unwrap();
+        let mut s = Session::new(Project::default());
+        let added = s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+        let id = added["layer"].as_u64().unwrap() as u32;
+        assert!(s.map().layer(id).unwrap().is_streamed(), "{file} is read in place");
+        let whole = s.map().layer(id).unwrap().extent();
+        s.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 3"})).unwrap();
+        let mark = s.notice_mark();
+        s.run("layer.zoomTo", &json!({"layer": id})).unwrap();
+        let shown = s.map().layer(id).unwrap().shown_extent();
+        if walked {
+            assert_eq!(shown, rustgis_geom::Extent::new(30.0, 5.0, 30.0, 5.0), "{file}");
+            assert!((s.map().center_lonlat().x - 30.0).abs() < 1e-6, "{file}: {:?}", s.map().center_lonlat());
+            assert_eq!(said(&s, mark), 0, "{file}");
+        } else {
+            assert_eq!(shown, whole, "{file}");
+            assert_eq!(said(&s, mark), 1, "{file}");
+        }
+        // The page's frame too.
+        s.run("layout.new", &json!({"page": "a4", "orientation": "portrait", "template": "map"})).unwrap();
+        let mark = s.notice_mark();
+        s.run("layout.frameZoom", &json!({"to": "layer", "layer": id})).unwrap();
+        let Some(rustgis_map::layout::ElementKind::MapFrame { center, .. }) =
+            s.project.layouts[0].first_frame().and_then(|f| s.project.layouts[0].element(f)).map(|e| e.kind.clone())
+        else {
+            panic!("no frame")
+        };
+        if walked {
+            assert!((center.x - 30.0).abs() < 1e-6, "{file}: {center:?}");
+        }
+        assert_eq!(said(&s, mark), usize::from(!walked), "{file}");
+        // A query nothing passes leaves nothing to zoom to.
+        s.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 9"})).unwrap();
+        assert_eq!(s.run("layer.zoomTo", &json!({"layer": id})).is_err(), walked, "{file}");
+    }
+}
+
 #[test]
 fn layout_frames_print_site_plans_and_finds() {
     // Excavation plans at 1:20, finds at 1:1 and larger (#902): no longer held at 1:100.
