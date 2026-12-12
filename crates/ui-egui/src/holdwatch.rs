@@ -1,0 +1,277 @@
+//! A warning that names what held the interface thread past a limit: a command run on it, or a
+//! step of the frame (the map view, the panes, the attribute table, a layout's page), with how
+//! long it took (#1562). It finds freezes that no command's declaration shows, such as a file read
+//! or a pane drawn on the frame.
+//!
+//! It is off until the app turns it on: the desktop app does so in a development build, at
+//! 100 ms, and in a release build when `RUSTGIS_UI_HOLD_MS` gives a limit in milliseconds (`0`
+//! turns it off in either). Off, a step costs one comparison and never reads the clock.
+//!
+//! What it measures is the thread's own work in `logic` and `ui`. egui's painting after `ui` and
+//! the time between frames aren't in it. A frame that took longer than the limit gives one
+//! warning, at most one every [`GAP`], naming its slowest steps and the time outside them; the
+//! frames over the limit in between are counted in the next one.
+
+use std::fmt::Display;
+use std::time::Duration;
+use web_time::Instant;
+
+/// The limit in a development build when `RUSTGIS_UI_HOLD_MS` doesn't set one.
+pub(crate) const DEVELOPMENT_LIMIT: Duration = Duration::from_millis(100);
+/// The shortest time between two warnings.
+pub(crate) const GAP: Duration = Duration::from_secs(2);
+/// The most steps a warning names.
+const NAMED: usize = 5;
+
+/// One timed step of a frame.
+struct Step {
+    name: String,
+    took: Duration,
+    /// Inside another timed step (a command run from the ribbon's step): not added to the frame's
+    /// timed total again.
+    nested: bool,
+}
+
+/// The frame being timed and the steps in it.
+#[derive(Default)]
+pub(crate) struct HoldWatch {
+    limit: Option<Duration>,
+    frame: Option<Instant>,
+    steps: Vec<Step>,
+    /// How many timed steps are under way, for `Step::nested`.
+    depth: u32,
+    last_said: Option<Instant>,
+    /// Frames over the limit since the last warning that weren't said.
+    unsaid: u32,
+}
+
+/// What `start` gave a step, for `finish`.
+pub(crate) struct Started {
+    at: Instant,
+}
+
+impl HoldWatch {
+    /// The limit, or `None` to turn the warning off.
+    pub(crate) fn set_limit(&mut self, limit: Option<Duration>) {
+        *self = Self { limit: limit.filter(|l| !l.is_zero()), ..Self::default() };
+    }
+
+    pub(crate) fn on(&self) -> bool {
+        self.limit.is_some()
+    }
+
+    /// A frame begins: what the last one timed is forgotten.
+    pub(crate) fn begin_frame(&mut self, now: Instant) {
+        if self.on() {
+            self.frame = Some(now);
+            self.steps.clear();
+            self.depth = 0;
+        }
+    }
+
+    /// A step begins, when the warning is on.
+    pub(crate) fn start(&mut self) -> Option<Started> {
+        self.on().then(|| {
+            self.depth = self.depth.saturating_add(1);
+            Started { at: Instant::now() }
+        })
+    }
+
+    /// The step `start` began has ended. One run between frames (a command a script or start-up
+    /// ran) is judged by itself: the warning to give, as [`HoldWatch::end_frame`] gives one.
+    pub(crate) fn finish(&mut self, started: Option<Started>, name: impl Display) -> Option<String> {
+        let started = started?;
+        self.depth = self.depth.saturating_sub(1);
+        let took = started.at.elapsed();
+        let nested = self.depth > 0;
+        if self.frame.is_none() && !nested {
+            let step = Step { name: name.to_string(), took, nested };
+            return self.judge(took, vec![step], Instant::now());
+        }
+        self.note(name, took, nested);
+        None
+    }
+
+    /// Records a step that took `took`. Only one that could be named is kept: a quarter of the
+    /// limit or more.
+    pub(crate) fn note(&mut self, name: impl Display, took: Duration, nested: bool) {
+        let Some(limit) = self.limit else { return };
+        if self.frame.is_some() && took >= limit / 4 {
+            self.steps.push(Step { name: name.to_string(), took, nested });
+        }
+    }
+
+    /// The frame has ended at `now`: the warning to give, if it held the thread past the limit and
+    /// the last warning was at least [`GAP`] ago.
+    pub(crate) fn end_frame(&mut self, now: Instant) -> Option<String> {
+        let began = self.frame.take()?;
+        let steps = std::mem::take(&mut self.steps);
+        self.judge(now.saturating_duration_since(began), steps, now)
+    }
+
+    /// The warning for the thread held `held` at `now`, through `steps`: none within the limit, or
+    /// within [`GAP`] of the last one.
+    fn judge(&mut self, held: Duration, mut steps: Vec<Step>, now: Instant) -> Option<String> {
+        let limit = self.limit?;
+        if held <= limit {
+            return None;
+        }
+        if self.last_said.is_some_and(|said| now.saturating_duration_since(said) < GAP) {
+            self.unsaid = self.unsaid.saturating_add(1);
+            return None;
+        }
+        self.last_said = Some(now);
+        let timed: Duration = steps.iter().filter(|s| !s.nested).map(|s| s.took).sum();
+        let outside = held.saturating_sub(timed);
+        steps.sort_by_key(|s| std::cmp::Reverse(s.took));
+        let mut named: Vec<String> = steps.iter().take(NAMED).map(|s| format!("{} {}", s.name, ms(s.took))).collect();
+        if outside >= limit / 4 {
+            named.push(crate::i18n::fmt("outside the timed steps {ms}", &[("ms", &ms(outside))]));
+        }
+        let mut text = crate::i18n::fmt(
+            "The interface thread was held {held}, over {limit}: {steps}",
+            &[("held", &ms(held)), ("limit", &ms(limit)), ("steps", &named.join(", "))],
+        );
+        let unsaid = std::mem::take(&mut self.unsaid);
+        if unsaid > 0 {
+            text.push_str(&crate::i18n::fmt(" ({n} more slow frames since the last warning)", &[("n", &unsaid.to_string())]));
+        }
+        Some(text)
+    }
+}
+
+fn ms(d: Duration) -> String {
+    format!("{} ms", d.as_millis())
+}
+
+/// The limit `RUSTGIS_UI_HOLD_MS` sets (`value`), in a development build or not, and what to say
+/// when the value can't be read (the default is kept then).
+pub(crate) fn limit_from(value: Option<&str>, development: bool) -> (Option<Duration>, Option<String>) {
+    let default = development.then_some(DEVELOPMENT_LIMIT);
+    let Some(value) = value.map(str::trim) else { return (default, None) };
+    match value.parse::<u64>() {
+        Ok(0) => (None, None),
+        Ok(n) => (Some(Duration::from_millis(n.min(600_000))), None),
+        Err(_) => (
+            default,
+            Some(crate::i18n::fmt("RUSTGIS_UI_HOLD_MS={value} is ignored: it takes a whole number of milliseconds", &[("value", value)])),
+        ),
+    }
+}
+
+/// Runs `f` as the step `name` of the frame.
+pub(crate) fn step<R>(app: &mut crate::RustGisApp, name: impl Display, f: impl FnOnce(&mut crate::RustGisApp) -> R) -> R {
+    let started = app.holds.start();
+    let out = f(app);
+    if let Some(text) = app.holds.finish(started, name) {
+        app.say_hold(&text);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn watching(limit_ms: u64) -> HoldWatch {
+        let mut w = HoldWatch::default();
+        w.set_limit(Some(Duration::from_millis(limit_ms)));
+        w
+    }
+
+    fn ms_(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A step over the limit is named with its time; a short one isn't.
+    #[test]
+    fn a_step_over_the_limit_is_named_and_a_short_one_is_not() {
+        let mut w = watching(100);
+        let t0 = Instant::now();
+        w.begin_frame(t0);
+        w.note("map view", ms_(150), false);
+        w.note("ribbon", ms_(10), false);
+        w.note("command layer.addData", ms_(140), true);
+        let said = w.end_frame(t0 + ms_(170)).unwrap_or_default();
+        assert!(said.contains("170 ms") && said.contains("map view 150 ms"), "{said}");
+        assert!(said.contains("command layer.addData 140 ms"), "{said}");
+        assert!(!said.contains("ribbon"), "{said}");
+        // 170 - 150 timed at the top: 20 ms outside, under a quarter of the limit.
+        assert!(!said.contains("outside"), "{said}");
+    }
+
+    /// A frame under the limit says nothing, whatever its steps.
+    #[test]
+    fn a_frame_under_the_limit_says_nothing() {
+        let mut w = watching(100);
+        let t0 = Instant::now();
+        w.begin_frame(t0);
+        w.note("map view", ms_(60), false);
+        assert_eq!(w.end_frame(t0 + ms_(90)), None);
+    }
+
+    /// Time no step accounts for is said as such.
+    #[test]
+    fn time_outside_the_steps_is_said() {
+        let mut w = watching(100);
+        let t0 = Instant::now();
+        w.begin_frame(t0);
+        let said = w.end_frame(t0 + ms_(400)).unwrap_or_default();
+        assert!(said.contains("outside the timed steps 400 ms"), "{said}");
+    }
+
+    /// Slow frames close together give one warning, and the next counts those left unsaid.
+    #[test]
+    fn slow_frames_are_said_at_most_once_per_gap() {
+        let mut w = watching(100);
+        let t0 = Instant::now();
+        let mut at = t0;
+        let mut said = Vec::new();
+        for _ in 0..3 {
+            w.begin_frame(at);
+            at += ms_(200);
+            said.push(w.end_frame(at));
+        }
+        assert!(said[0].is_some() && said[1].is_none() && said[2].is_none(), "{said:?}");
+        let later = at + GAP;
+        w.begin_frame(later);
+        let text = w.end_frame(later + ms_(200)).unwrap_or_default();
+        assert!(text.contains("2 more slow frames"), "{text}");
+    }
+
+    /// A command run between frames is judged by itself; one run in a frame waits for its end.
+    #[test]
+    fn a_command_between_frames_is_judged_by_itself() {
+        let mut w = watching(100);
+        let long_ago = Instant::now().checked_sub(ms_(300));
+        let Some(at) = long_ago else { return };
+        let said = w.finish(Some(Started { at }), "command layer.addData").unwrap_or_default();
+        assert!(said.contains("command layer.addData"), "{said}");
+        w.begin_frame(Instant::now());
+        assert_eq!(w.finish(Some(Started { at }), "command layer.addData"), None);
+    }
+
+    /// Off, nothing is timed or said.
+    #[test]
+    fn off_it_times_nothing() {
+        let mut w = HoldWatch::default();
+        assert!(w.start().is_none());
+        let t0 = Instant::now();
+        w.begin_frame(t0);
+        w.note("map view", ms_(500), false);
+        assert_eq!(w.end_frame(t0 + ms_(500)), None);
+    }
+
+    /// The limit: 100 ms in a development build, off in a release one, a number given, `0` off,
+    /// and an unreadable value said and left at the default.
+    #[test]
+    fn the_limit_follows_the_build_and_the_variable() {
+        assert_eq!(limit_from(None, true).0, Some(DEVELOPMENT_LIMIT));
+        assert_eq!(limit_from(None, false).0, None);
+        assert_eq!(limit_from(Some("250"), false), (Some(ms_(250)), None));
+        assert_eq!(limit_from(Some("0"), true), (None, None));
+        let (limit, said) = limit_from(Some("fast"), true);
+        assert_eq!(limit, Some(DEVELOPMENT_LIMIT));
+        assert!(said.is_some_and(|s| s.contains("RUSTGIS_UI_HOLD_MS=fast")));
+    }
+}

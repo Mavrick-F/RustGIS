@@ -64,6 +64,7 @@ mod geolibreui;
 mod geometrycalc;
 mod globe_drape;
 mod graphicformat;
+mod holdwatch;
 pub mod icons;
 mod inuse;
 mod keymap;
@@ -1945,6 +1946,8 @@ pub struct RustGisApp {
     fonts_frames: u32,
     /// When this frame's `logic` began, for the double-click delay `ui` sets when it ends.
     frame_start: Option<web_time::Instant>,
+    /// What held this thread past a limit, when the app turned the warning on (#1562).
+    holds: holdwatch::HoldWatch,
     applied_theme: Option<(String, bool)>,
     /// A fresh startup project created before the window reported the system theme.
     startup_theme_project: Option<(u64, u64)>,
@@ -2313,6 +2316,7 @@ impl RustGisApp {
             assistant: assistant::AssistantState::default(),
             fonts_frames: 0,
             frame_start: None,
+            holds: holdwatch::HoldWatch::default(),
             applied_theme: None,
             startup_theme_project: None,
             themes: theme::Theme::builtin(),
@@ -4333,7 +4337,32 @@ impl RustGisApp {
 
     /// Runs a command by id: `ui.*` here, everything else in the engine.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        panes::without_class_color_preview(self, !matches!(id, "edit.undo" | "edit.redo"), |app| app.run_inner(id, params))
+        let started = self.holds.start();
+        let out = panes::without_class_color_preview(self, !matches!(id, "edit.undo" | "edit.redo"), |app| app.run_inner(id, params));
+        if let Some(text) = self.holds.finish(started, format_args!("command {id}")) {
+            self.say_hold(&text);
+        }
+        out
+    }
+
+    /// Warns of a frame, or a command run on this thread, that holds the interface thread past a
+    /// limit, naming its slowest steps (see `holdwatch`): at 100 ms in a development build, and at
+    /// `RUSTGIS_UI_HOLD_MS` milliseconds when that is set (`0` turns it off). The warnings go to
+    /// the standard error and the Messages pane. For the desktop app; the browser has one thread.
+    pub fn watch_interface_thread(&mut self) {
+        let value = std::env::var("RUSTGIS_UI_HOLD_MS").ok();
+        let (limit, unread) = holdwatch::limit_from(value.as_deref(), cfg!(debug_assertions));
+        self.holds.set_limit(limit);
+        if let Some(text) = unread {
+            self.say_hold(&text);
+        }
+    }
+
+    /// A `holdwatch` warning, where a developer looks.
+    pub(crate) fn say_hold(&self, text: &str) {
+        // The desktop app installs no logger, so `log` would reach no one.
+        eprintln!("rustgis: {text}");
+        self.session.diagnostics.push(rustgis_engine::data::diagnostics::Severity::Warning, "interface", text, "");
     }
 
     fn run_inner(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
@@ -8468,6 +8497,14 @@ impl RustGisApp {
 
     /// Per-frame work that doesn't draw (theme, fonts, files that arrived).
     pub fn logic(&mut self, ctx: &egui::Context) {
+        // A pass egui asks to repeat is the same frame.
+        if ctx.current_pass_index() == 0 {
+            self.holds.begin_frame(web_time::Instant::now());
+        }
+        holdwatch::step(self, "frame logic", |app| app.frame_logic(ctx));
+    }
+
+    fn frame_logic(&mut self, ctx: &egui::Context) {
         mapview::follow_pixels(self, ctx);
         spectralui::follow(self, ctx);
         if ctx.plugin_opt::<i18n::LogicalOutput>().is_none() {
@@ -8543,7 +8580,9 @@ impl RustGisApp {
                 relay.set_screen(relayshot::map_shown(self, ctx));
                 // Only a request that changed the project ends a label move: a read-only one leaves it.
                 let state = self.session.state();
-                panes::without_class_color_preview(self, true, |app| relay.poll(&mut app.session));
+                holdwatch::step(self, "MCP relay", |app| {
+                    panes::without_class_color_preview(app, true, |app| relay.poll(&mut app.session));
+                });
                 if self.session.state() != state {
                     self.map.cancel_edit_drags();
                 }
@@ -9075,14 +9114,15 @@ impl RustGisApp {
         // backstage too, so a project saved there holds it (all are looked at: `|`, not `||`), and
         // the frames go on while one runs so it's taken when it ends.
         #[cfg(not(target_arch = "wasm32"))]
-        if workspacepanes::land_summary(self)
-            | workspacepanes::land_series(self)
-            | analysispane::land_trend(self)
-            | analysispane::land_job(self)
-            | exportjob::land(self)
-            | readjob::land(self)
-            | publicationwizard::land_left(self)
-        {
+        if holdwatch::step(self, "background results landed", |app| {
+            workspacepanes::land_summary(app)
+                | workspacepanes::land_series(app)
+                | analysispane::land_trend(app)
+                | analysispane::land_job(app)
+                | exportjob::land(app)
+                | readjob::land(app)
+                | publicationwizard::land_left(app)
+        }) {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         #[cfg(any(target_arch = "wasm32", test))]
@@ -9091,23 +9131,35 @@ impl RustGisApp {
         }
         dialogs::follow_point(self);
         if self.ui.backstage {
-            backstage::show(self, ui);
+            holdwatch::step(self, "File menu", |app| backstage::show(app, ui));
         } else if let Some(chrome) = self.chrome {
-            chrome(self, ui);
+            holdwatch::step(self, "phone interface", |app| chrome(app, ui));
         } else {
-            chrome::header(self, ui);
-            ribbon::show(self, ui);
-            chrome::status_bar(self, ui);
-            panes::show(self, ui);
-            table::show(self, ui);
-            timebar::show(self, ui);
+            holdwatch::step(self, "title bar, ribbon and status bar", |app| {
+                chrome::header(app, ui);
+                ribbon::show(app, ui);
+                chrome::status_bar(app, ui);
+            });
+            let (left, right) = (self.ui.left, self.ui.right);
+            holdwatch::step(self, format_args!("panes (left {left:?}, right {right:?})"), |app| panes::show(app, ui));
+            holdwatch::step(self, "attribute table", |app| table::show(app, ui));
+            holdwatch::step(self, "time bar", |app| timebar::show(app, ui));
+            let view = if self.mb.shown() {
+                "Model Designer"
+            } else if self.session.active_layout.is_some() && !layoutview::detached(self) {
+                "layout page"
+            } else if self.ws.catalog_view {
+                "catalog view"
+            } else {
+                "map view"
+            };
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
-                mapview::show(self, ui);
+                holdwatch::step(self, view, |app| mapview::show(app, ui));
             });
         }
         // Text typed into a text graphic's field the Format pane no longer shows.
         graphicformat::save_draft(self);
-        dialogs::show(self, &ctx);
+        holdwatch::step(self, "dialogs", |app| dialogs::show(app, &ctx));
         // The Custom formula dialog of a STAC card: its own window, open while its listing is.
         #[cfg(not(target_arch = "wasm32"))]
         stacformula::dialog(self, &ctx);
@@ -9116,10 +9168,10 @@ impl RustGisApp {
             analysispane::script_details(self, &ctx);
         }
         scriptwindow::show(self, &ctx);
-        table::show_window(self, &ctx);
-        layoutview::show_window(self, &ctx);
-        panewindow::show(self, &ctx);
-        splitwindow::show(self, &ctx);
+        holdwatch::step(self, "attribute table window", |app| table::show_window(app, &ctx));
+        holdwatch::step(self, "layout window", |app| layoutview::show_window(app, &ctx));
+        holdwatch::step(self, "pane windows", |app| panewindow::show(app, &ctx));
+        holdwatch::step(self, "split map window", |app| splitwindow::show(app, &ctx));
         // After every place the Layer Properties pane is drawn, its window included: a count no
         // pane drew this frame is dropped.
         if self.definition_query_count.as_ref().is_some_and(|(pass, _)| *pass != ctx.cumulative_pass_nr()) {
@@ -9208,6 +9260,12 @@ impl RustGisApp {
         if let Some(start) = self.frame_start.take() {
             let dt = ctx.input(|i| i.stable_dt).max(start.elapsed().as_secs_f32());
             ctx.options_mut(|o| o.input_options.max_double_click_delay = double_click_delay(dt));
+        }
+        // The last pass of the frame: what held the thread through it, if that was too long.
+        if !ctx.will_discard()
+            && let Some(text) = self.holds.end_frame(web_time::Instant::now())
+        {
+            self.say_hold(&text);
         }
     }
 }
