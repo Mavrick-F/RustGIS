@@ -346,15 +346,19 @@ fn connect_client(config: &postgres::Config, tls: &Tls, writable: bool) -> Resul
         Tls::Unverified => !handshake.load(std::sync::atomic::Ordering::Relaxed),
         Tls::Verified(_) => false,
     };
-    let read_only = if writable { "" } else { "SET default_transaction_read_only = on; " };
+    // A read-only connection reads the layers' views, without JIT compiling where the server has
+    // it: a view's read, counted and sampled in one statement, is often estimated past the
+    // server's JIT threshold, and spent longer compiling (a third of a second) than reading.
+    let read_only = if writable {
+        ""
+    } else {
+        "SET default_transaction_read_only = on; SELECT set_config(name, 'off', false) FROM pg_settings WHERE name = 'jit'; "
+    };
     // Dates as text in ISO 8601 whatever the server's own settings, and `timestamptz` in UTC
-    // (`+00`), so a date-time with a zone reads as that instant. No JIT compiling, where the server
-    // has it: a view's read, its cost estimated past the server's threshold for a table of any
-    // size, spent longer compiling (a third of a second) than reading.
+    // (`+00`), so a date-time with a zone reads as that instant.
     client
         .batch_execute(&format!(
-            "{read_only}SET statement_timeout = '{STATEMENT_TIMEOUT}'; SET extra_float_digits = 3; SET DateStyle = 'ISO, YMD'; SET TimeZone = 'UTC'; \
-             SELECT set_config(name, 'off', false) FROM pg_settings WHERE name = 'jit';"
+            "{read_only}SET statement_timeout = '{STATEMENT_TIMEOUT}'; SET extra_float_digits = 3; SET DateStyle = 'ISO, YMD'; SET TimeZone = 'UTC';"
         ))
         .map_err(err)?;
     Ok((client, plain))
@@ -910,6 +914,9 @@ pub struct PostgisSource {
     /// The part of the layer's definition query every read adds to its condition
     /// ([`FeatureSource::narrowed`]).
     pushed: Option<Arc<Where>>,
+    /// Ends the names a read gives its own columns, so they name none of the table's
+    /// ([`internal_tag`]).
+    tag: String,
 }
 
 impl std::fmt::Debug for PostgisSource {
@@ -1028,6 +1035,7 @@ impl PostgisSource {
         let mut columns = Vec::new();
         let mut pk = None;
         let mut relkind = String::new();
+        let tag = internal_tag(&cols.iter().filter_map(|r| r.try_get::<_, String>(0).ok()).collect::<Vec<_>>());
         for r in &cols {
             let (Ok(name), Ok(ty), Ok(is_pk), Ok(kind)) =
                 (r.try_get::<_, String>(0), r.try_get::<_, String>(1), r.try_get::<_, bool>(2), r.try_get::<_, String>(3))
@@ -1094,6 +1102,7 @@ impl PostgisSource {
             lonlat_wkb,
             columns,
             pushed: None,
+            tag,
         };
         src.info.indexed = src.has_index();
         src.info.count = src.count_rows();
@@ -1809,6 +1818,16 @@ fn row_extent(r: &postgres::Row) -> Option<Extent> {
     }
 }
 
+/// Underscores enough that neither `rustgis id` nor `rustgis rn` with them added is one of the
+/// table's column `names`: a read names its own columns so ([`PostgisSource::read_sql`]).
+fn internal_tag(names: &[String]) -> String {
+    let mut tag = String::new();
+    while names.iter().any(|n| *n == format!("rustgis id{tag}") || *n == format!("rustgis rn{tag}")) {
+        tag.push('_');
+    }
+    tag
+}
+
 /// The box a read narrows its query by when the request gives it in the table's own system
 /// ([`Request::own`], [`Reproject::own_box`]); `None` otherwise, for the extent to be converted.
 fn own_query_box(reproject: Option<&Reproject>, req: &Request) -> Option<Extent> {
@@ -1825,10 +1844,12 @@ impl PostgisSource {
         let id = self.select.first().map(String::as_str).unwrap_or("0");
         let rest: Vec<String> = self.select.iter().enumerate().skip(1).map(|(i, e)| format!("{e} AS c{i}")).collect();
         let n = "(SELECT n FROM \"rustgis n\")";
+        // The sample carries the table's columns beside its own two, named so they clash with none.
+        let (key, rn) = (format!("\"rustgis id{}\"", self.tag), format!("\"rustgis rn{}\"", self.tag));
         format!(
             "WITH \"rustgis n\" AS (SELECT count(*) AS n FROM {from} WHERE {filter}) \
-             SELECT \"rustgis id\" AS c0, {}, {n} AS c{} FROM (SELECT t.*, {id} AS \"rustgis id\", row_number() OVER () AS \"rustgis rn\" \
-             FROM {from} t WHERE {filter}) s WHERE (\"rustgis rn\" - 1) % GREATEST(({n} + {limit} - 1) / {limit}, 1) = 0 LIMIT {limit}",
+             SELECT {key} AS c0, {}, {n} AS c{} FROM (SELECT t.*, {id} AS {key}, row_number() OVER () AS {rn} \
+             FROM {from} t WHERE {filter}) s WHERE ({rn} - 1) % GREATEST(({n} + {limit} - 1) / {limit}, 1) = 0 LIMIT {limit}",
             rest.join(", "),
             self.select.len()
         )
@@ -1926,6 +1947,10 @@ impl FeatureSource for PostgisSource {
 mod tests {
     use super::*;
 
+    /// Begins the name of each table these tests create, which the tests reading every table skip:
+    /// another test may drop one as they read it.
+    const SCRATCH: &str = "rustgis_scratch_";
+
     /// A read given its box in the table's own system narrows the query by it, not by its
     /// longitude/latitude extent converted; one in another system, or a table in
     /// longitude/latitude, goes by the extent as before.
@@ -1991,6 +2016,7 @@ mod tests {
             lonlat_wkb: String::new(),
             columns: Vec::new(),
             pushed: None,
+            tag: String::new(),
         }
     }
 
@@ -2026,7 +2052,7 @@ mod tests {
         let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
         let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
         let writer = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
-        let name = format!("rustgis_limit_{}", std::process::id());
+        let name = format!("{SCRATCH}limit_{}", std::process::id());
         struct Dropped<'a>(&'a Conn, &'a str);
         impl Drop for Dropped<'_> {
             fn drop(&mut self) {
@@ -2036,14 +2062,15 @@ mod tests {
         let _dropped = Dropped(&writer, &name);
         let setup = format!(
             "DROP TABLE IF EXISTS {name}; \
-             CREATE TABLE {name} (id integer PRIMARY KEY, geom geometry(Point, 4326)); \
-             INSERT INTO {name} SELECT i, ST_SetSRID(ST_MakePoint(i, i), 4326) FROM generate_series(1, 50) i;"
+             CREATE TABLE {name} (id integer PRIMARY KEY, geom geometry(Point, 4326), \"rustgis id\" text, \"rustgis rn\" integer); \
+             INSERT INTO {name} SELECT i, ST_SetSRID(ST_MakePoint(i, i), 4326), 'row ' || i, -i FROM generate_series(1, 50) i;"
         );
         writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
         let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
-        // Its statements aren't compiled (JIT), which took longer than reading.
-        let jit: String = conn.with(|c| c.query_one("SHOW jit", &[])?.try_get(0)).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(jit, "off");
+        // The connection has JIT off, where the server has the setting.
+        let jit: Option<String> =
+            conn.with(|c| c.query_one("SELECT current_setting('jit', true)", &[])?.try_get(0)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(jit.as_deref().is_none_or(|j| j == "off"), "{jit:?}");
         let table = find_table(&conn, &name).unwrap_or_else(|e| panic!("{e}"));
         let src = PostgisSource::open(conn, table, None, None).unwrap_or_else(|e| panic!("{e}"));
         let ten = Some(Extent::new(0.5, 0.5, 10.5, 10.5));
@@ -2060,6 +2087,21 @@ mod tests {
             let got = (read.features.len(), read.matched, read.complete);
             assert_eq!(got, (features, matched, complete), "{extent:?}, limit {limit}");
         }
+        // Columns named as the read names its own are read as the table holds them.
+        let read = src.read(&Request { extent: None, limit: 50, own: None }).unwrap_or_else(|e| panic!("{e}"));
+        let first = read.features.iter().find(|f| f.id == 1).unwrap_or_else(|| panic!("no row 1"));
+        let field = |name: &str| src.info.fields.iter().position(|f| f.name == name).unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(first.attrs.get(field("rustgis id")), Some(&Value::Text("row 1".into())));
+        assert_eq!(first.attrs.get(field("rustgis rn")), Some(&Value::Int(-1)));
+    }
+
+    /// A read's own column names clash with none of the table's.
+    #[test]
+    fn a_read_names_its_columns_apart_from_the_tables() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(internal_tag(&names(&["id", "geom"])), "");
+        assert_eq!(internal_tag(&names(&["rustgis rn"])), "_");
+        assert_eq!(internal_tag(&names(&["rustgis id", "rustgis rn_", "rustgis id__"])), "___");
     }
 
     /// A definition query sent to a live server keeps the rows the expression keeps, no more and no
@@ -2071,7 +2113,7 @@ mod tests {
         let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
         let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
         let writer = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
-        let name = format!("rustgis_where_{}", std::process::id());
+        let name = format!("{SCRATCH}where_{}", std::process::id());
         let setup = format!(
             "DROP TABLE IF EXISTS {name}; \
              CREATE TABLE {name} (id integer PRIMARY KEY, week int4, big int8, area numeric, depth float4, site varchar(40), code char(6), geom geometry(Point, 4326)); \
@@ -2547,7 +2589,7 @@ mod tests {
         distinct.dedup();
         assert_eq!(distinct.len(), size, "{pids:?}");
         // Every table read at once reads as it does alone, but for those other tests make and drop.
-        let tables: Vec<Table> = tables(&conn).unwrap().into_iter().filter(|t| !t.name.starts_with("rustgis_")).collect();
+        let tables: Vec<Table> = tables(&conn).unwrap().into_iter().filter(|t| !t.name.starts_with(SCRATCH)).collect();
         let open = |t: &Table| PostgisSource::open(conn.clone(), t.clone(), None, None).ok();
         let read = |src: &PostgisSource| {
             let mut ids: Vec<u64> =
@@ -2578,7 +2620,7 @@ mod tests {
         let _ = conn.with(|c| c.batch_execute("SELECT pg_terminate_backend(pg_backend_pid())"));
         let all = tables(&conn).unwrap_or_else(|e| panic!("after a dropped connection: {e}"));
         // Not the tables other tests make and drop as this one runs.
-        for t in all.iter().filter(|t| t.schema != "tiger" && !t.name.starts_with("rustgis_")) {
+        for t in all.iter().filter(|t| t.schema != "tiger" && !t.name.starts_with(SCRATCH)) {
             let fams = families(&conn, t).unwrap_or_else(|e| panic!("{}: {e}", t.label()));
             for f in fams.iter().copied().map(Some).chain(fams.is_empty().then_some(None)) {
                 let start = std::time::Instant::now();
