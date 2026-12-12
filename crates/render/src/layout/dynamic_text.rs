@@ -28,7 +28,8 @@ pub fn expand(t: &str, layout: &Layout, info: &PageInfo, frame: Option<(&Map, ru
         Some(scale) if layout.decimal_comma => t.replace("{scale}", &scale_ratio_text(scale, true)),
         _ => t,
     };
-    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    // The computer's clock, in its own time zone (#4214).
+    let now = rustgis_map::graphics::local_now();
     let t = t
         .replace("{page}", &info.page.max(1).to_string())
         .replace("{pages}", &info.pages.max(1).to_string())

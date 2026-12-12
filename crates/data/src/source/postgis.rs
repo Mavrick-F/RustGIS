@@ -168,21 +168,9 @@ pub struct Conn {
     /// offered no TLS). Once one of its clients is encrypted it stays encrypted: it never goes
     /// back, and later clients must be encrypted too ([`Conn::admit`]).
     plain: AtomicBool,
-    /// What its clients are for: a connection that saves edits ([`connect_writable`]) isn't read
-    /// only; one that reads layers' views ([`connect_views`]) doesn't compile them.
-    purpose: Use,
+    /// A connection that saves edits ([`connect_writable`]); every other one is read only.
+    writable: bool,
     clients: Pool<PgClient>,
-}
-
-/// What a connection is for, which sets up its sessions ([`connect_client`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Use {
-    /// Reads anything but layers' views: the tables listed, a layer loaded for editing.
-    Read,
-    /// Opens layers and reads their views.
-    Views,
-    /// Saves edits.
-    Write,
 }
 
 /// A client of the pool, and whether it is unencrypted.
@@ -199,10 +187,10 @@ impl super::client_pool::Client for PgClient {
 
 impl Conn {
     /// A connection whose pool starts with `first`: a writable one keeps to that one client.
-    fn new(config: postgres::Config, tls: Tls, plain: bool, purpose: Use, first: Option<postgres::Client>) -> Self {
-        let size = if purpose == Use::Write { 1 } else { Pool::<PgClient>::read_size() };
+    fn new(config: postgres::Config, tls: Tls, plain: bool, writable: bool, first: Option<postgres::Client>) -> Self {
+        let size = if writable { 1 } else { Pool::<PgClient>::read_size() };
         let first = first.map(|client| PgClient { client, plain });
-        Conn { config, tls, plain: AtomicBool::new(plain), purpose, clients: Pool::new(size, first) }
+        Conn { config, tls, plain: AtomicBool::new(plain), writable, clients: Pool::new(size, first) }
     }
 
     fn is_plain(&self) -> bool {
@@ -248,7 +236,7 @@ impl Conn {
 
     fn reconnect_client(&self) -> Result<PgClient> {
         let cfg = self.reconnect_cfg();
-        let (client, plain) = open_client(&cfg, &self.tls, self.purpose)?;
+        let (client, plain) = open_client(&cfg, &self.tls, self.writable)?;
         self.admit(plain)?;
         Ok(PgClient { client, plain })
     }
@@ -322,8 +310,8 @@ impl Conn {
 }
 
 /// Connects, with the password taken out of any error: a server or the client may echo what it was given.
-fn open_client(config: &postgres::Config, tls: &Tls, purpose: Use) -> Result<(postgres::Client, bool)> {
-    connect_client(config, tls, purpose).map_err(|e| redacted(config, e))
+fn open_client(config: &postgres::Config, tls: &Tls, writable: bool) -> Result<(postgres::Client, bool)> {
+    connect_client(config, tls, writable).map_err(|e| redacted(config, e))
 }
 
 fn redacted(config: &postgres::Config, error: DataError) -> DataError {
@@ -333,11 +321,11 @@ fn redacted(config: &postgres::Config, error: DataError) -> DataError {
     }
 }
 
-/// Connects with `config` over `tls`, setting up the session: read only unless it writes (`purpose`), the
+/// Connects with `config` over `tls`, setting up the session: read only unless `writable`, the
 /// statement timeout, full float precision, and dates as ISO text in UTC. The second value says
 /// whether the connection is unencrypted (`sslmode=disable`, or `prefer` when the server offered
 /// no TLS).
-fn connect_client(config: &postgres::Config, tls: &Tls, purpose: Use) -> Result<(postgres::Client, bool)> {
+fn connect_client(config: &postgres::Config, tls: &Tls, writable: bool) -> Result<(postgres::Client, bool)> {
     let handshake = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut client = match tls {
         Tls::Disable => config.connect(postgres::NoTls),
@@ -358,16 +346,7 @@ fn connect_client(config: &postgres::Config, tls: &Tls, purpose: Use) -> Result<
         Tls::Unverified => !handshake.load(std::sync::atomic::Ordering::Relaxed),
         Tls::Verified(_) => false,
     };
-    // A connection that reads layers' views ([`connect_views`]: opening a layer, its count and
-    // extent, and each view's read) doesn't JIT-compile, where the server has the setting: a view's
-    // read, counted and sampled in one statement, is often estimated past the server's JIT
-    // threshold, and spent longer compiling (a third of a second) than reading. Other connections
-    // (the tables listed, a layer loaded for editing, saves) keep the server's setting.
-    let read_only = match purpose {
-        Use::Write => "",
-        Use::Read => "SET default_transaction_read_only = on; ",
-        Use::Views => "SET default_transaction_read_only = on; SELECT set_config(name, 'off', false) FROM pg_settings WHERE name = 'jit'; ",
-    };
+    let read_only = if writable { "" } else { "SET default_transaction_read_only = on; " };
     // Dates as text in ISO 8601 whatever the server's own settings, and `timestamptz` in UTC
     // (`+00`), so a date-time with a zone reads as that instant.
     client
@@ -507,13 +486,20 @@ fn tls_note(tls: &Tls, plain: bool) -> Option<&'static str> {
     }
 }
 
-/// A live connection: its connection string, the password it was opened with, and what it is for.
-type Live = (String, Option<String>, Use, Weak<Conn>);
+/// A live connection: its connection string, the password it was opened with, and whether it
+/// writes.
+type Live = (String, Option<String>, bool, Weak<Conn>);
 
 /// Live connections, so layers of one server share one.
 fn live() -> &'static Mutex<Vec<Live>> {
     static L: OnceLock<Mutex<Vec<Live>>> = OnceLock::new();
     L.get_or_init(Default::default)
+}
+
+/// How many clients a server's reads share: the most of its tables read at once that don't wait
+/// for one.
+pub fn read_clients() -> usize {
+    Pool::<PgClient>::read_size()
 }
 
 /// Connects to a database (`dsn`: a libpq connection string or `postgresql://` address, as
@@ -524,51 +510,56 @@ fn live() -> &'static Mutex<Vec<Live>> {
 /// database), libpq's `PGPASSWORD` and password file serve too; a project opening never hands
 /// them to the server it names.
 pub fn connect(dsn: &str, ask: bool) -> Result<Arc<Conn>> {
-    connect_as(dsn, ask, Use::Read)
-}
-
-/// Connects to a database to open layers and read their views: as [`connect`], but its sessions
-/// don't JIT-compile ([`connect_client`]). Shared only with other connections for views.
-pub fn connect_views(dsn: &str, ask: bool) -> Result<Arc<Conn>> {
-    connect_as(dsn, ask, Use::Views)
+    connect_as(dsn, ask, false)
 }
 
 /// Connects to a database to save edits: as [`connect`], but the session isn't read only. Never
 /// shared with the connections that read layers, which stay read only.
 pub fn connect_writable(dsn: &str, ask: bool) -> Result<Arc<Conn>> {
-    connect_as(dsn, ask, Use::Write)
+    connect_as(dsn, ask, true)
 }
 
-fn find_live(live: &mut Vec<Live>, dsn: &str, password: &Option<String>, purpose: Use) -> Option<Arc<Conn>> {
+fn find_live(live: &mut Vec<Live>, dsn: &str, password: &Option<String>, writable: bool) -> Option<Arc<Conn>> {
     live.retain(|(_, _, _, w)| w.strong_count() > 0);
     live.iter()
-        .filter(|(d, p, u, _)| d == dsn && p == password && *u == purpose)
+        .filter(|(d, p, wr, _)| d == dsn && p == password && *wr == writable)
         .find_map(|(_, _, _, w)| w.upgrade().filter(|c| c.has_open_client()))
 }
 
-fn finish_live(live: &mut Vec<Live>, dsn: &str, password: Option<String>, purpose: Use, conn: Arc<Conn>) -> Arc<Conn> {
+fn finish_live(live: &mut Vec<Live>, dsn: &str, password: Option<String>, writable: bool, conn: Arc<Conn>) -> Arc<Conn> {
     let want_plain = conn.is_plain();
     live.retain(|(_, _, _, w)| w.strong_count() > 0);
     if let Some(c) = live
         .iter()
-        .filter(|(d, p, u, _)| d == dsn && *p == password && *u == purpose)
+        .filter(|(d, p, wr, _)| d == dsn && *p == password && *wr == writable)
         .find_map(|(_, _, _, w)| w.upgrade().filter(|c| c.has_open_client() && c.is_plain() == want_plain))
     {
         return c;
     }
-    live.retain(|(d, p, u, w)| {
-        if d != dsn || *p != password || *u != purpose {
+    live.retain(|(d, p, wr, w)| {
+        if d != dsn || *p != password || *wr != writable {
             return true;
         }
         w.upgrade().is_some_and(|c| c.has_open_client() && c.is_plain() == want_plain)
     });
-    live.push((dsn.to_string(), password, purpose, Arc::downgrade(&conn)));
+    live.push((dsn.to_string(), password, writable, Arc::downgrade(&conn)));
     conn
 }
 
-fn connect_as(dsn: &str, ask: bool, purpose: Use) -> Result<Arc<Conn>> {
+/// Connects to a database as the user adding it ([`connect`] with `ask`), with `password` when
+/// given: one typed for this add, not whatever was remembered for the address since (another
+/// add of it may have been asked for meanwhile).
+pub fn connect_given(dsn: &str, password: Option<&str>) -> Result<Arc<Conn>> {
+    connect_with(dsn, true, false, password)
+}
+
+fn connect_as(dsn: &str, ask: bool, writable: bool) -> Result<Arc<Conn>> {
+    connect_with(dsn, ask, writable, None)
+}
+
+fn connect_with(dsn: &str, ask: bool, writable: bool, given: Option<&str>) -> Result<Arc<Conn>> {
     let (mut config, tls) = config(dsn)?;
-    let password = super::duckdb::remembered_password(dsn).or_else(|| {
+    let password = given.map(str::to_string).or_else(|| super::duckdb::remembered_password(dsn)).or_else(|| {
         if !ask {
             return None;
         }
@@ -576,18 +567,18 @@ fn connect_as(dsn: &str, ask: bool, purpose: Use) -> Result<Arc<Conn>> {
     });
     // A connection opened with another password (one given since) or one whose client already
     // closed isn't shared.
-    if let Some(c) = find_live(&mut live().lock().unwrap_or_else(|e| e.into_inner()), dsn, &password, purpose) {
+    if let Some(c) = find_live(&mut live().lock().unwrap_or_else(|e| e.into_inner()), dsn, &password, writable) {
         return Ok(c);
     }
     if let Some(p) = &password {
         config.password(p);
     }
     // Connecting can take as long as the timeout: other connections don't wait for it.
-    let (client, plain) = open_client(&config, &tls, purpose)?;
-    let conn = Arc::new(Conn::new(config, tls, plain, purpose, Some(client)));
+    let (client, plain) = open_client(&config, &tls, writable)?;
+    let conn = Arc::new(Conn::new(config, tls, plain, writable, Some(client)));
     let mut live = live().lock().unwrap_or_else(|e| e.into_inner());
     // Another layer may have connected meanwhile; stale closed or downgraded slots are replaced.
-    Ok(finish_live(&mut live, dsn, password, purpose, conn))
+    Ok(finish_live(&mut live, dsn, password, writable, conn))
 }
 
 /// A connection string's client configuration, with libpq's defaults (`PGHOST`, `PGPORT`,
@@ -936,8 +927,9 @@ pub struct PostgisSource {
     /// Ends the names a read gives its own columns, so they name none of the table's
     /// ([`internal_tag`]).
     tag: String,
-    /// The table's columns the expressions after the id in [`Self::select`] read (`t."geom", t."name"`):
-    /// a view's read takes only these, which the user may be allowed to read where not every column.
+    /// The table's columns the expressions after the id in [`Self::select`] read
+    /// (`t."geom", t."name"`): a view's read takes only these, which the user may be allowed to
+    /// read where not every column.
     raw: Vec<String>,
 }
 
@@ -1637,7 +1629,7 @@ impl PostgisSource {
                 self.table.label()
             ))
         })?;
-        if self.conn.purpose != Use::Write {
+        if !self.conn.writable {
             return Err(DataError::Format("this connection only reads".into()));
         }
         let k = ident(key);
@@ -1978,9 +1970,14 @@ impl FeatureSource for PostgisSource {
 mod tests {
     use super::*;
 
-    /// Begins the name of each table these tests create, which the tests reading every table skip:
-    /// another test may drop one as they read it.
+    /// Begins the name of each table these tests create (in `public`), which the tests reading every
+    /// table skip: another test may drop one as they read it.
     const SCRATCH: &str = "rustgis_scratch_";
+
+    /// Whether `t` is one of the tables these tests create ([`SCRATCH`]).
+    fn scratch(t: &Table) -> bool {
+        t.schema == "public" && t.name.starts_with(SCRATCH)
+    }
 
     /// A read given its box in the table's own system narrows the query by it, not by its
     /// longitude/latitude extent converted; one in another system, or a table in
@@ -2026,7 +2023,7 @@ mod tests {
                 notes: Default::default(),
                 zm_dropped: false,
             },
-            conn: Arc::new(Conn::new(postgres::Config::new(), Tls::Disable, true, Use::Read, None)),
+            conn: Arc::new(Conn::new(postgres::Config::new(), Tls::Disable, true, false, None)),
             table: Table {
                 schema: "public".into(),
                 name: "t".into(),
@@ -2088,6 +2085,7 @@ mod tests {
         struct Dropped<'a>(&'a Conn, &'a str);
         impl Drop for Dropped<'_> {
             fn drop(&mut self) {
+                // Best effort, in a drop: one left behind is dropped by the setup of the next run.
                 let _ = self.0.with(|c| c.batch_execute(&format!("DROP TABLE IF EXISTS {0}; DROP ROLE IF EXISTS {0}_reader", self.1)));
             }
         }
@@ -2100,20 +2098,7 @@ mod tests {
              GRANT SELECT (id, geom, \"rustgis id\", \"rustgis rn\") ON {name} TO {name}_reader;"
         );
         writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
-        let conn = connect_views(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
-        // A connection for views has JIT off, where the server has the setting; another keeps the
-        // server's (its session's default).
-        let jit = |conn: &Conn| -> (Option<String>, Option<String>) {
-            conn.with(|c| {
-                let r = c.query_one("SELECT current_setting('jit', true), (SELECT reset_val FROM pg_settings WHERE name = 'jit')", &[])?;
-                Ok((r.try_get(0)?, r.try_get(1)?))
-            })
-            .unwrap_or_else(|e| panic!("{e}"))
-        };
-        let (views, _) = jit(&conn);
-        assert!(views.as_deref().is_none_or(|j| j == "off"), "{views:?}");
-        let (now, default) = jit(&connect(&dsn, true).unwrap_or_else(|e| panic!("{e}")));
-        assert_eq!(now, default);
+        let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
         let table = find_table(&conn, &name).unwrap_or_else(|e| panic!("{e}"));
         let src = PostgisSource::open(conn, table, None, None).unwrap_or_else(|e| panic!("{e}"));
         let ten = Some(Extent::new(0.5, 0.5, 10.5, 10.5));
@@ -2456,17 +2441,17 @@ mod tests {
         // `Conn` entries in `Live` don't block a fresh connection or linger in the pool.
         let (base_cfg, _) = config("host=db.example dbname=gis user=me sslmode=prefer").unwrap();
         assert_eq!(base_cfg.get_ssl_mode(), postgres::config::SslMode::Prefer);
-        let dropped_tls = Arc::new(Conn::new(base_cfg.clone(), Tls::Unverified, false, Use::Read, None));
+        let dropped_tls = Arc::new(Conn::new(base_cfg.clone(), Tls::Unverified, false, false, None));
         assert!(!dropped_tls.has_open_client());
         assert_eq!(dropped_tls.reconnect_cfg().get_ssl_mode(), postgres::config::SslMode::Require);
-        let dropped_plain = Arc::new(Conn::new(base_cfg, Tls::Unverified, true, Use::Read, None));
+        let dropped_plain = Arc::new(Conn::new(base_cfg, Tls::Unverified, true, false, None));
         assert_eq!(dropped_plain.reconnect_cfg().get_ssl_mode(), postgres::config::SslMode::Prefer);
 
         let dsn = "host=db.example dbname=gis user=me";
         let pw = None;
-        let mut pool: Vec<Live> = vec![(dsn.to_string(), pw.clone(), Use::Read, Arc::downgrade(&dropped_tls))];
-        assert!(find_live(&mut pool, dsn, &pw, Use::Read).is_none());
-        let replaced = finish_live(&mut pool, dsn, pw.clone(), Use::Read, dropped_plain.clone());
+        let mut pool: Vec<Live> = vec![(dsn.to_string(), pw.clone(), false, Arc::downgrade(&dropped_tls))];
+        assert!(find_live(&mut pool, dsn, &pw, false).is_none());
+        let replaced = finish_live(&mut pool, dsn, pw.clone(), false, dropped_plain.clone());
         assert!(Arc::ptr_eq(&replaced, &dropped_plain));
         assert_eq!(pool.len(), 1);
         assert!(Arc::ptr_eq(&pool[0].3.upgrade().unwrap(), &dropped_plain));
@@ -2483,9 +2468,9 @@ mod tests {
             });
             ready.wait();
             assert!(dropped_plain.has_open_client());
-            let found = find_live(&mut pool, dsn, &pw, Use::Read).expect("busy connection treated as open");
+            let found = find_live(&mut pool, dsn, &pw, false).expect("busy connection treated as open");
             assert!(Arc::ptr_eq(&found, &dropped_plain));
-            assert!(find_live(&mut pool, "host=other.example dbname=gis user=me", &pw, Use::Read).is_none());
+            assert!(find_live(&mut pool, "host=other.example dbname=gis user=me", &pw, false).is_none());
             done.wait();
         });
 
@@ -2593,7 +2578,7 @@ mod tests {
     /// TLS and an unencrypted client is refused, however clients connect at once.
     #[test]
     fn encryption_only_goes_one_way() {
-        let c = Conn::new(postgres::Config::new(), Tls::Unverified, true, Use::Read, None);
+        let c = Conn::new(postgres::Config::new(), Tls::Unverified, true, false, None);
         assert!(c.admit(true).is_ok() && c.is_plain());
         assert_eq!(c.reconnect_cfg().get_ssl_mode(), postgres::config::SslMode::Prefer);
         // Plain, then encrypted, then plain again: refused.
@@ -2601,7 +2586,7 @@ mod tests {
         assert!(c.admit(true).is_err());
         assert_eq!(c.reconnect_cfg().get_ssl_mode(), postgres::config::SslMode::Require);
         // Clients admitted at once: an encrypted one is never undone by a plain one.
-        let c = Conn::new(postgres::Config::new(), Tls::Unverified, true, Use::Read, None);
+        let c = Conn::new(postgres::Config::new(), Tls::Unverified, true, false, None);
         std::thread::scope(|s| {
             for k in 0..8 {
                 let c = &c;
@@ -2644,7 +2629,7 @@ mod tests {
         distinct.dedup();
         assert_eq!(distinct.len(), size, "{pids:?}");
         // Every table read at once reads as it does alone, but for those other tests make and drop.
-        let tables: Vec<Table> = tables(&conn).unwrap().into_iter().filter(|t| !t.name.starts_with(SCRATCH)).collect();
+        let tables: Vec<Table> = tables(&conn).unwrap().into_iter().filter(|t| !scratch(t)).collect();
         let open = |t: &Table| PostgisSource::open(conn.clone(), t.clone(), None, None).ok();
         let read = |src: &PostgisSource| {
             let mut ids: Vec<u64> =
@@ -2675,7 +2660,7 @@ mod tests {
         let _ = conn.with(|c| c.batch_execute("SELECT pg_terminate_backend(pg_backend_pid())"));
         let all = tables(&conn).unwrap_or_else(|e| panic!("after a dropped connection: {e}"));
         // Not the tables other tests make and drop as this one runs.
-        for t in all.iter().filter(|t| t.schema != "tiger" && !t.name.starts_with(SCRATCH)) {
+        for t in all.iter().filter(|t| t.schema != "tiger" && !scratch(t)) {
             let fams = families(&conn, t).unwrap_or_else(|e| panic!("{}: {e}", t.label()));
             for f in fams.iter().copied().map(Some).chain(fams.is_empty().then_some(None)) {
                 let start = std::time::Instant::now();

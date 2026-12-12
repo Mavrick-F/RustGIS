@@ -151,6 +151,11 @@ draws a circle, so the point still shows. By command:
 layer.marker={"layer":"Peaks","char":"▲","font":"DejaVu Sans","size":12}
 ```
 
+By command, a marker symbol's `size` is 1 to 80 points; a size outside that is set to the nearer
+end, and a notice says so. A layer sized by a field or an expression (Size by) still draws each
+point at the size those give (the expression's over the field's), and a point that neither gives
+a number is drawn at the symbol's size.
+
 A marker can also be an **image**: a PNG, JPEG or SVG file picked with **Image…** at the end of
 **Shape** (choose it again for another image), or given by command as base64 (at most
 2 MiB of base64 text, an image of about 1.5 MiB). A PNG or JPEG may have at most 2048 × 2048
@@ -1056,7 +1061,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   callouts included, and its angle in `ANGLE`; one curved along a guide line is drawn straight
   there), and the conversion says the scale. A label the
   view doesn't place stays at its feature's label point; a label moved by hand stays where it was
-  put. A tilted view can't be converted from unless labels are paused.
+  put. A tilted view can't be converted from unless labels are paused. With labels locked, they
+  are locked again where the map places them next, the annotation's with them, so its labels show.
   While labels are paused, and with more features and vertices in the map's vector layers than the
   free memory can draw (about 100,000 simple features are always drawn), no label is placed: each
   one not moved by hand is at its feature's label point, with its class's offset and guide,
@@ -1413,9 +1419,10 @@ is placed: it says "Text", is selected, and opens in the **Format** pane (beside
 right-hand panes) with its text selected, so you type over
 it. Shift+Enter starts a new line, and Enter ends the text. Dynamic Text is a menu of values that
 update as the map changes (map name, scale, date, time, coordinate system, number of layers, map
-centre): pick one, then click the map, and the text starts with its token (`{map}`, `{scale}`,
-`{date}`, `{time}`, `{crs}`, `{layers}` or `{center}`); the pane's **Insert Dynamic Text** menu adds
-more. Picture: drag a rectangle, then pick a PNG or JPEG image to stretch over it. Tools return
+centre; the date and time are the computer's, in its time zone): pick one, then click the map,
+and the text starts with its token (`{map}`, `{scale}`, `{date}`, `{time}`, `{crs}`, `{layers}`
+or `{center}`); the pane's **Insert Dynamic Text** menu adds more. Picture: drag a
+rectangle, then pick a PNG or JPEG image to stretch over it. Tools return
 to Explore after each graphic unless Keep Tool is on. Each graphic keeps its own fill, outline,
 width, text size, bold, italic, alignment and letter spacing in the layer's attributes, so you can
 edit them in the attribute table or with `graphics.style`. To change a text later, click anywhere

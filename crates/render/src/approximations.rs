@@ -685,6 +685,16 @@ pub(crate) fn legend_shadow_left_out(name: &str, what: &str) {
     );
 }
 
+/// Layer `name`'s legend swatch isn't drawn (#4127): the picture it is composited in couldn't be
+/// allocated.
+pub(crate) fn legend_swatch_left_out(name: &str) {
+    note_loss(
+        format!("\0legend swatch\0{name}"),
+        LossCode::DroppedLegendSwatch,
+        format!("{name}: its legend swatch isn't drawn, as there isn't memory for its picture"),
+    );
+}
+
 /// A map frame's graticule step of `asked` degrees was too fine for the frame, which it would have
 /// taken more than `most` lines to cover, so it was drawn at `drawn` (#4068). One notice for each
 /// layout frame, named as the element drawing it, with the first step it was said for.

@@ -498,7 +498,7 @@ fn raster_export_review_tool_notice_preserves_path_and_band_guidance() {
     let note = &notes.iter().find(|n| n.text.starts_with("Exported ")).unwrap().text;
     assert!(note.starts_with(&format!("Exported {}", path.display())), "{note}");
     assert!(note.contains("1 of its 2 bands written"), "{note}");
-    let instruction = "export the resulting layer with share.exportRaster and give \"band\" for another";
+    let instruction = "export the resulting layer with share.exportRaster and give \"band\" for another, or \"all\"";
     assert_eq!(note.matches(instruction).count(), 1, "{note}");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -5116,13 +5116,20 @@ fn hostile_group_params_never_panic() {
         "layer.moveUp",
         "layer.moveDown",
     ];
+    // A panic `Session::run` caught is an error or notice that names its incident: listed, all of them.
+    let mut panics = Vec::new();
     for id in ids {
         for p in &junk {
             let mut s = world();
             s.run("group.add", &json!({"name": "A", "layers": ["Rivers", "Lakes"]})).unwrap();
             s.run("group.add", &json!({"name": "B"})).unwrap();
             s.run("group.add", &json!({"name": "C", "parent": "A", "layers": ["Lakes"]})).unwrap();
-            let _ = s.run(id, p);
+            let mark = s.notice_mark();
+            let error = s.run(id, p).err();
+            let notices = s.notices_since(mark).iter().map(|n| n.text.as_str());
+            for caught in error.as_deref().into_iter().chain(notices).filter_map(rustgis_data::incident::caught_in) {
+                panics.push(format!("{id} with {p}: {caught}"));
+            }
             // The groups stay whole: each group's layers, its subgroups' too, sit together in
             // the drawing order, and no group is in itself.
             let m = s.map();
@@ -5137,6 +5144,7 @@ fn hostile_group_params_never_panic() {
             }
         }
     }
+    assert!(panics.is_empty(), "{} panic(s) caught:\n{}", panics.len(), panics.join("\n"));
 }
 
 #[test]

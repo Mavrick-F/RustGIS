@@ -3,6 +3,7 @@
 mod check_dem;
 pub use check_dem::PLAUSIBLE_ELEVATION;
 mod check_geometry;
+mod contour;
 mod flowpath;
 mod geometry;
 mod network_analysis;
@@ -1218,6 +1219,65 @@ pub static TOOLS: &[ToolSpec] = &[
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "Output point layer name." },
         ],
         run: check_dem::run,
+    },
+    ToolSpec {
+        id: "contour",
+        name: "Contour",
+        toolbox: "Analysis › Terrain",
+        summary: "Writes the contour lines of a raster band, or contour polygons: the bands between two levels, with the lower and upper value of each. Lines and bands come from the same marching squares on the cell centres, so a band's edges are the lines. Squares with a cell with no value are left out.",
+        params: &[
+            P {
+                name: "input",
+                label: "Input Raster",
+                kind: K::RasterLayer,
+                required: true,
+                default: "",
+                help: "The raster to contour, such as an elevation model.",
+            },
+            P { name: "band", label: "Band", kind: K::Number, required: false, default: "1", help: "1-based band to contour." },
+            P {
+                name: "interval",
+                label: "Interval",
+                kind: K::Number,
+                required: false,
+                default: "",
+                help: "More than 0: the distance between levels, counted from Base (levels at Base plus whole numbers of the interval, in the values times the Z Factor). Give this or Levels. At most 10,000 levels are made.",
+            },
+            P {
+                name: "base",
+                label: "Base",
+                kind: K::Number,
+                required: false,
+                default: "0",
+                help: "The level that Interval counts from, such as 5 for levels at 5, 15, 25 with an interval of 10. It goes with Interval only: a Base other than 0 given with Levels is refused.",
+            },
+            P {
+                name: "levels",
+                label: "Levels",
+                kind: K::Text,
+                required: false,
+                default: "",
+                help: "Fixed levels instead of an interval: numbers separated by commas, or a list such as [100, 250, 500]. Sorted, repeats dropped; levels outside the values make nothing.",
+            },
+            P {
+                name: "outputType",
+                label: "Output Type",
+                kind: K::Choice(&["Lines", "Polygons"]),
+                required: false,
+                default: "\"Lines\"",
+                help: "Lines: one line per contour, with its level in ELEV. Polygons: one multipolygon per band between two levels, with the lower value in ELEV_MIN and the upper in ELEV_MAX (not part of the band, except the last band, which includes the highest value); the first band starts at the lowest value and the last ends at the highest.",
+            },
+            P {
+                name: "zFactor",
+                label: "Z Factor",
+                kind: K::Number,
+                required: false,
+                default: "1",
+                help: "The values are multiplied by this before the levels are applied, to change their unit (3.28084 from metres to feet); ELEV, ELEV_MIN and ELEV_MAX are in the result's unit.",
+            },
+            P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "Output layer name." },
+        ],
+        run: contour::run,
     },
     ToolSpec {
         id: "flowpathCharacteristics",
@@ -10428,6 +10488,9 @@ fn join_field_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         crate::attribute_join::join_field_prepared(&target_ref, &source_ref, &opts, keys, crate::attribute_join::JoinProgress::Continue)?;
     messages.push(report.message(&target.name));
     messages.extend(report.leading_zero_notice());
+    messages.extend(report.unmatched_target_notice());
+    messages.extend(report.unmatched_join_notice());
+    messages.extend(report.near_miss_notice());
 
     let output = if out.geometry_type == rustgis_data::GeometryType::None { Output::Table(out) } else { Output::Layer(out) };
 
@@ -13139,11 +13202,11 @@ mod tests {
             if !spec.params.iter().any(|p| p.name.eq_ignore_ascii_case("output") && matches!(p.kind, K::Text)) {
                 continue;
             }
-            // Check DEM and Texture Shading read only a raster, which `inputs()` doesn't hold, so
-            // they stop before they make anything: they are still run, to write nothing, but
-            // aren't counted among those expected to run (with them, fewer than half would).
+            // Check DEM, Texture Shading and Contour read only a raster, which `inputs()` doesn't
+            // hold, so they stop before they make anything: they are still run, to write nothing,
+            // but aren't counted among those expected to run (with them, fewer than half would).
             // Flowpath Characteristics also needs an elevation raster, so it stops there too.
-            tested += usize::from(!matches!(spec.id, "checkDem" | "flowpathCharacteristics" | "textureShading"));
+            tested += usize::from(!matches!(spec.id, "checkDem" | "contour" | "flowpathCharacteristics" | "textureShading"));
             let mut p = serde_json::Map::new();
             for param in spec.params {
                 let value = match serde_json::from_str::<serde_json::Value>(param.default) {
@@ -13367,35 +13430,37 @@ mod tests {
         Geodesic.distance(Point::new(a.x, a.y), Point::new(b.x, b.y))
     }
 
-    /// The distance on WGS 84 (km) from `c` to a line, sampled every `step` metres along it.
-    /// Only the samples within 1.2% of the nearest on the sphere are measured on the ellipsoid,
-    /// whose distances are within 0.6% of the sphere's.
+    /// Points every `step` metres along a line, for [`km_to_every`]: taken once for all the
+    /// vertices measured from it.
     #[expect(clippy::disallowed_methods, reason = "tests sample on the sphere and measure the nearest samples on the ellipsoid")]
-    fn km_to_every(c: Coord, line: &[Coord], step: f64) -> f64 {
-        let samples: Vec<(Coord, f64)> = line
-            .windows(2)
+    fn samples_every(line: &[Coord], step: f64) -> Vec<Coord> {
+        line.windows(2)
             .flat_map(|w| {
                 let n = (rustgis_geom::haversine_m(w[0], w[1]) / step).ceil().max(1.0) as usize;
                 (0..=n).map(move |i| rustgis_geom::geodesic_interpolate(w[0], w[1], i as f64 / n as f64))
             })
-            .map(|p| (p, rustgis_geom::haversine_m(c, p)))
-            .collect();
-        let nearest = samples.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
-        samples.iter().filter(|(_, d)| *d <= nearest * 1.012 + 1.0).map(|(p, _)| on_wgs84_m(c, *p) / 1000.0).fold(f64::INFINITY, f64::min)
+            .collect()
     }
 
-    /// The distance on WGS 84 (km) from `c` to a line, sampled every 500 m along it.
-    fn km_to(c: Coord, line: &[Coord]) -> f64 {
-        km_to_every(c, line, 500.0)
+    /// The distance on WGS 84 (km) from `c` to a line, by its `samples` ([`samples_every`]).
+    /// Only the samples within 1.2% of the nearest on the sphere are measured on the ellipsoid,
+    /// whose distances are within 0.6% of the sphere's.
+    #[expect(clippy::disallowed_methods, reason = "tests sample on the sphere and measure the nearest samples on the ellipsoid")]
+    fn km_to_every(c: Coord, samples: &[Coord]) -> f64 {
+        let samples: Vec<(Coord, f64)> = samples.iter().map(|p| (*p, rustgis_geom::haversine_m(c, *p))).collect();
+        let nearest = samples.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
+        samples.iter().filter(|(_, d)| *d <= nearest * 1.012 + 1.0).map(|(p, _)| on_wgs84_m(c, *p) / 1000.0).fold(f64::INFINITY, f64::min)
     }
 
     /// Every vertex of every ring is `km` from `line`, within 0.2%. Where the arcs of two pieces
     /// cross, the vertex sits inside both circles by up to their chord's sag (0.5% with `geo`'s
     /// 0.2 rad steps), as anywhere between a planar buffer's vertices.
     fn all_at(polys: &[Vec<Vec<Coord>>], line: &[Coord], km: f64) {
+        // Sampled every 500 m along the line.
+        let samples = samples_every(line, 500.0);
         // A cap closed along a pole has corners on the pole, which aren't on the buffer's edge.
         for c in polys.iter().flatten().flatten().filter(|c| c.y.abs() < 90.0) {
-            let d = km_to(*c, line);
+            let d = km_to_every(*c, &samples);
             assert!(d < km * 1.002 && d > km * 0.994, "{c:?} is {d:.2} km away, not {km} km");
         }
     }
@@ -13414,9 +13479,10 @@ mod tests {
         let a = Coord::new(10.5, 46.5);
         for azimuth in [90.0, 0.0, 45.0] {
             let line = [a, rustgis_geom::geodesic_destination(a, azimuth, 2_000.0)];
+            // Sampled every 0.5 m along the line, the nearest sample is at most 0.03 mm further.
+            let samples = samples_every(&line, 0.5);
             for c in buffered(Geometry::Line(vec![line.to_vec()]), 1.0).iter().flatten().flatten() {
-                // Sampled every 0.5 m along the line, the nearest sample is at most 0.03 mm further.
-                let d = km_to_every(*c, &line, 0.5) * 1000.0;
+                let d = km_to_every(*c, &samples) * 1000.0;
                 assert!((d - 1_000.0).abs() < 1e-3, "{azimuth}: {c:?} is {d} m away");
             }
         }
@@ -21648,7 +21714,7 @@ mod tests {
             "joinField": "id"
         });
 
-        // Shared progress total across target subset (3), source subset (2), source index (2), and target join (3) = 10.
+        // Shared progress total: target subset (3), source subset (2), source index (2), target join (3), unmatched-keys pass (2) = 12.
         let counting = Control::cancelled_at_look(u64::MAX);
         let res = crate::run_with("joinField", &inp, &params, &counting).unwrap();
         let Output::Table(out) = res.output else { panic!("expected Output::Table") };
@@ -21656,28 +21722,28 @@ mod tests {
         assert_eq!(out.features[0].attrs[1], Value::Int(0));
         assert_eq!(out.features[1].attrs[1], Value::Int(10));
         assert_eq!(out.features[2].attrs[1], Value::Null);
-        assert_eq!(counting.progress(), Some((10, 10)));
+        assert_eq!(counting.progress(), Some((12, 12)));
 
         // Cancel mid-target subset (look 1 before alloc, look 2 row 0 -> advance 1, look 3 row 1).
         let cancel_target = Control::cancelled_at_look(3);
         let err = crate::run_with("joinField", &inp, &params, &cancel_target).unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         assert_eq!(cancel_target.looked(), 3);
-        assert_eq!(cancel_target.progress(), Some((1, 10)));
+        assert_eq!(cancel_target.progress(), Some((1, 12)));
 
         // Cancel mid-source subset (4 looks in target subset -> 3 done; look 5 before alloc, look 6 row 0 -> 4 done, look 7 row 1).
         let cancel_source = Control::cancelled_at_look(7);
         let err = crate::run_with("joinField", &inp, &params, &cancel_source).unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         assert_eq!(cancel_source.looked(), 7);
-        assert_eq!(cancel_source.progress(), Some((4, 10)));
+        assert_eq!(cancel_source.progress(), Some((4, 12)));
 
         // Cancel mid-join (7 subset looks -> 5 done; look 8 pre-index, look 9 source row 0 -> 6 done, look 10 source row 1).
         let cancel_join = Control::cancelled_at_look(10);
         let err = crate::run_with("joinField", &inp, &params, &cancel_join).unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         assert_eq!(cancel_join.looked(), 10);
-        assert_eq!(cancel_join.progress(), Some((6, 10)));
+        assert_eq!(cancel_join.progress(), Some((6, 12)));
 
         // Duplicate selection indices deduplicate before reporting counts and copy work.
         let inp_dup = SelectedInputs {
@@ -21688,15 +21754,15 @@ mod tests {
         let res_dup = crate::run_with("joinField", &inp_dup, &params, &counting_dup).unwrap();
         assert!(res_dup.messages.iter().any(|m| m.contains("Processing 3 selected feature(s) from target 'target' (out of 4)")));
         assert!(res_dup.messages.iter().any(|m| m.contains("Joining against 2 selected record(s) from source 'source' (out of 4)")));
-        assert_eq!(counting_dup.progress(), Some((10, 10)));
+        assert_eq!(counting_dup.progress(), Some((12, 12)));
 
-        // Unselected join skips subsetting work completely: progress counts only source (4) + target (4) = 8.
+        // Unselected join skips subsetting work completely: progress counts source (4) + target (4) + unmatched-keys pass (4) = 12.
         let inp_all = SelectedInputs { datasets: inp.datasets, selections: HashMap::new() };
         let counting_all = Control::cancelled_at_look(u64::MAX);
         let res_all = crate::run_with("joinField", &inp_all, &params, &counting_all).unwrap();
         let Output::Table(out_all) = res_all.output else { panic!("expected Output::Table") };
         assert_eq!(out_all.features.len(), 4);
-        assert_eq!(counting_all.progress(), Some((8, 8)));
+        assert_eq!(counting_all.progress(), Some((12, 12)));
         assert_eq!(counting_all.looked(), 9);
     }
 }

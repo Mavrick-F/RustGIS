@@ -3564,8 +3564,7 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
             app.layout.navigate = !navigate;
         }
         col(ui, |ui| {
-            let has_grid =
-                frame.and_then(|f| layout.element(f)).is_some_and(|e| matches!(&e.kind, ElementKind::MapFrame { grid: Some(_), .. }));
+            let has_grid = frame.and_then(|f| layout.element(f)).is_some_and(|e| e.kind.grid_list().next().is_some());
             if small(
                 ui,
                 app,
@@ -3578,7 +3577,13 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
             )
             .clicked()
             {
-                add(app, json!({"kind": "grid", "off": has_grid}));
+                match frame {
+                    // Off is every grid of the frame (#4019).
+                    Some(f) if has_grid => {
+                        let _ = app.run("layout.update", json!({"layout": li, "element": f, "grid": false}));
+                    }
+                    _ => add(app, json!({"kind": "grid"})),
+                }
             }
             let others: Vec<(u32, String)> = layout
                 .elements
@@ -5852,8 +5857,20 @@ fn drawing_group(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map:
             if layer.geometry_type() == GeometryType::Point {
                 let mut s = layer.renderer.base_symbol().size;
                 ui.horizontal(|ui| {
-                    let resp = ui.add(egui::DragValue::new(&mut s).update_while_editing(false).range(1.0..=60.0).speed(0.1).suffix(" pt"));
-                    if crate::widgets::changed(&resp) {
+                    // The range `layer.marker` takes: a narrower one would pull a larger size
+                    // back into it as soon as the tab is shown (#4207).
+                    use rustgis_engine::map::symbology::{MAX_MARKER_SIZE, MIN_MARKER_SIZE};
+                    let was = s;
+                    let resp = ui.add(
+                        egui::DragValue::new(&mut s)
+                            .update_while_editing(false)
+                            .range(MIN_MARKER_SIZE..=MAX_MARKER_SIZE)
+                            .speed(0.1)
+                            .suffix(" pt"),
+                    );
+                    // egui adds an arrow key's step after it clamps to the range: kept in it here.
+                    let s = s.clamp(MIN_MARKER_SIZE, MAX_MARKER_SIZE);
+                    if crate::widgets::changed(&resp) && s != was {
                         crate::widgets::one_step_per_press(app, &resp);
                         let _ = app.run("layer.marker", json!({"size": s}));
                     }
@@ -6648,6 +6665,20 @@ mod tests {
         h
     }
 
+    /// The Style tab's marker Size box takes the 1 to 80 points `layer.marker` takes. Stopping at
+    /// 60, it pulled a size of 80 back to 60 as soon as the tab was shown, without a word (#4207).
+    #[test]
+    fn the_style_tab_keeps_a_marker_size_up_to_80() {
+        use rustgis_engine::map::symbology::MAX_MARKER_SIZE;
+        let mut app = cities();
+        app.run("layer.symbology", json!({"layer": "Cities", "type": "single"})).unwrap();
+        app.run("layer.marker", json!({"layer": "Cities", "size": MAX_MARKER_SIZE})).unwrap();
+        let mut h = tab_harness(app, style_tab);
+        h.run_steps(3);
+        let size = h.state().session.map().layer_by_name("Cities").unwrap().renderer.base_symbol().size;
+        assert_eq!(size, MAX_MARKER_SIZE);
+    }
+
     /// The tab strip's tool indicator is a button named with its text, which stops the tool; with
     /// the Explore tool there is none.
     #[test]
@@ -6731,6 +6762,42 @@ mod tests {
         h.get_by_role_and_label(Role::Button, EXPAND).click();
         h.run_steps(8);
         assert!(!h.state().ui.ribbon_minimized);
+    }
+
+    /// Insert › Grid turns every grid of the frame off, not only the first (#4019).
+    #[test]
+    fn the_grid_button_turns_every_grid_off() {
+        let mut app = RustGisApp::with_sample();
+        app.run("layout.new", json!({"name": "Grids"})).unwrap();
+        let li = app.session.active_layout.unwrap();
+        let frame = app.session.project.layouts[li].first_frame().unwrap();
+        app.run("layout.update", json!({"element": frame, "grid": {"step": 40}})).unwrap();
+        app.run("layout.update", json!({"element": frame, "grid": {"index": 1, "step": 20}})).unwrap();
+        let mut h = tab_harness(app, layout_groups);
+        h.run_steps(3);
+        h.get_by_label("Grid").click();
+        h.run();
+        let left = h.state().session.project.layouts[li].element(frame).unwrap().kind.grid_list().count();
+        assert_eq!(left, 0);
+    }
+
+    /// Insert › Grid on a locked frame leaves its grids and says why (#536, #4019).
+    #[test]
+    fn the_grid_button_says_why_a_locked_frame_keeps_its_grids() {
+        let mut app = RustGisApp::with_sample();
+        app.run("layout.new", json!({"name": "Grids"})).unwrap();
+        let li = app.session.active_layout.unwrap();
+        let frame = app.session.project.layouts[li].first_frame().unwrap();
+        app.run("layout.update", json!({"element": frame, "grid": {"step": 40}})).unwrap();
+        app.run("layout.update", json!({"element": frame, "locked": true})).unwrap();
+        let mark = app.session.notice_mark();
+        let mut h = tab_harness(app, layout_groups);
+        h.run_steps(3);
+        h.get_by_label("Grid").click();
+        h.run();
+        let held = h.state().session.project.layouts[li].element(frame).unwrap().kind.grid_list().count();
+        assert_eq!(held, 1);
+        assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
     }
 
     /// View › Display › Graticule: the button shows or hides it, its menu picks the type (and shows

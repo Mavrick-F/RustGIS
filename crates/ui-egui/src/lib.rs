@@ -1804,6 +1804,7 @@ impl RustGisApp {
         // The map first: it stops the frames being drawn, which would keep more.
         self.map.release_memory();
         self.session.release_memory();
+        self.layout.release_memory();
         if !std::mem::replace(&mut self.said_low_memory, true) {
             self.session.warn(tl!(
                 "The device is low on memory: RustGIS dropped the map tiles and drawings it kept to draw faster. They are made or downloaded again when needed."
@@ -3567,6 +3568,11 @@ impl RustGisApp {
         }
     }
 
+    /// Whether a layout page is being drawn on its own thread.
+    pub fn page_drawing(&self) -> bool {
+        self.layout.page_drawing()
+    }
+
     /// The sample "World Atlas" project.
     pub fn with_sample() -> Self {
         // Tests don't depend on the machine's time zone and locale.
@@ -4379,6 +4385,10 @@ impl RustGisApp {
             }
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
+            }
+            // A PostGIS database is connected to and its tables probed off the frame.
+            if id == "layer.addDatabase" && rustgis_engine::cmd::layer::reads_database_ahead(&params) {
+                return readjob::run(self, "layer.addDatabase", params);
             }
             // Parquet files and point clouds are decoded, opened and read off the frame.
             if id == "layer.addDataBytes" && rustgis_engine::cmd::raster::reads_bytes_ahead(&params) {
@@ -8620,6 +8630,11 @@ impl RustGisApp {
         pluginstart::run_again(self, ctx);
         // A raster read in place whose overview couldn't be read is read again once its wait is over.
         self.session.read_in_place_again();
+        // Started just now, or by a command since the last frame.
+        if std::mem::take(&mut self.session.in_place_retried) {
+            // A page drawn from a copy of the maps doesn't have the new read.
+            self.layout.redraw();
+        }
         // Rasters read in place whose pixels landed since (the browser) say what they lost.
         self.session.notice_landed_rasters();
         // A frame may not come until the user moves: look again while commands wait.
@@ -9113,6 +9128,7 @@ impl RustGisApp {
         // Text typed into a layout element's field the Format pane no longer shows: after the
         // layout's window, which draws that pane beside the sheet while the layout is in it.
         layoutview::save_drafts(self);
+        layoutview::release(self, &ctx);
         detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);
         autosave::offer(self, &ctx);

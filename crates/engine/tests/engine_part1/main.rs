@@ -2416,6 +2416,41 @@ fn line_strokes_take_markers_and_hash_marks_along_the_line() {
     assert_eq!(s.undo_depth(), depth);
 }
 
+/// A marker size outside what RustGIS draws sets the symbol's size to the nearer end, and says so
+/// (#4207); one inside, fractional included, says nothing. The notice names the symbol's size, not
+/// a drawn one: a layer sized by a field or an expression draws its rows at their own sizes.
+#[test]
+fn layer_marker_says_when_a_size_is_set_to_its_limit() {
+    let mut s = world();
+    // The size the renderer keeps (a row's drawn size can follow a field or an expression).
+    let size = |s: &Session| s.map().layer_by_name("Cities").unwrap().renderer.base_symbol().size;
+    let said = |s: &Session, mark| {
+        s.notices_since(mark).iter().filter(|n| n.text.contains("Marker size")).map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+    for (asked, drawn, says) in [
+        (120.0, 80.0, Some("Marker size 120 is outside 1 to 80 points: the symbol's size is set to 80")),
+        (0.25, 1.0, Some("Marker size 0.25 is outside 1 to 80 points: the symbol's size is set to 1")),
+        (-4.0, 1.0, Some("the symbol's size is set to 1")),
+        (12.3, 12.3, None),
+        (80.0, 80.0, None),
+        (1.0, 1.0, None),
+    ] {
+        let mark = s.notice_mark();
+        s.run("layer.marker", &json!({"layer": "Cities", "size": asked})).unwrap();
+        assert_eq!(size(&s), drawn as f32, "{asked}");
+        let said = said(&s, mark);
+        match says {
+            Some(text) => assert!(said.len() == 1 && said[0].contains(text), "{asked}: {said:?}"),
+            None => assert!(said.is_empty(), "{asked}: {said:?}"),
+        }
+    }
+    // A call without a size, or one refused, says nothing about it.
+    let mark = s.notice_mark();
+    s.run("layer.marker", &json!({"layer": "Cities", "shape": "star"})).unwrap();
+    assert!(s.run("layer.marker", &json!({"layer": "Cities", "shape": "no such shape", "size": 500})).is_err());
+    assert!(said(&s, mark).is_empty(), "{:?}", said(&s, mark));
+}
+
 #[test]
 fn a_character_of_a_font_is_a_marker_on_points_and_along_lines() {
     use rustgis_map::{Glyph, LineMark, Marker};
@@ -6182,6 +6217,53 @@ fn labels_take_other_positions_round_points() {
     assert!(s.map().label_lock.is_some());
     s.run("labels.placement", &json!({"layer": "Cities", "otherPositions": true})).unwrap();
     assert!(s.map().label_lock.is_none(), "turned on: locked again");
+}
+
+/// Labels converted to annotation while they're locked (#4265): the lock taken before holds none
+/// of the annotation's labels, so it would draw none. The labels are locked again where they're
+/// placed next, the annotation's with them, and Lock stays on.
+#[test]
+fn converting_locked_labels_locks_the_annotations_labels_too() {
+    use rustgis_engine::render::View;
+    let mut s = world();
+    let cities = s.map().layer_by_name("Cities").unwrap().id;
+    s.run("labels.enable", &json!({"layer": cities, "on": true})).unwrap();
+    s.run("labels.lock", &json!({"on": true})).unwrap();
+    let v = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    let held = |s: &Session, layer: u32| s.map().label_lock.as_ref().map(|lock| lock.iter().filter(|(k, _)| k.0 == layer).count());
+    assert!(held(&s, cities).is_some_and(|n| n > 0), "the cities' labels are locked");
+    let r = s.run("labels.convert", &json!({"layer": cities})).unwrap();
+    let annotation = r["layer"].as_u64().unwrap() as u32;
+    assert!(s.map().label_display.locked, "Lock stays on");
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    assert!(held(&s, annotation).is_some_and(|n| n > 0), "the annotation's labels are locked: {:?}", held(&s, annotation));
+    assert_eq!(held(&s, cities), Some(0), "the cities' own labels are off");
+}
+
+/// Converted while labels are locked and paused (#4265): a paused frame places no label, so it
+/// takes no lock; the first frame drawn after unpausing locks them, the annotation's and the other
+/// layers' alike.
+#[test]
+fn converting_locked_labels_while_paused_locks_them_once_unpaused() {
+    use rustgis_engine::render::View;
+    let mut s = world();
+    let cities = s.map().layer_by_name("Cities").unwrap().id;
+    let countries = s.map().layer_by_name("Countries").unwrap().id;
+    for layer in [cities, countries] {
+        s.run("labels.enable", &json!({"layer": layer, "on": true})).unwrap();
+    }
+    s.run("labels.lock", &json!({"on": true})).unwrap();
+    let v = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    s.map_mut().label_display.paused = true;
+    let annotation = s.run("labels.convert", &json!({"layer": cities})).unwrap()["layer"].as_u64().unwrap() as u32;
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    assert!(s.map().label_lock.is_none(), "no lock taken while paused: {:?}", s.map().label_lock.as_ref().map(Vec::len));
+    s.map_mut().label_display.paused = false;
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    let held = |layer: u32| s.map().label_lock.as_ref().map_or(0, |lock| lock.iter().filter(|(k, _)| k.0 == layer).count());
+    assert!(held(annotation) > 0 && held(countries) > 0, "annotation {}, countries {}", held(annotation), held(countries));
 }
 
 /// A polygon label class tries its pole of inaccessibility when told to (#3268): at any position
