@@ -2123,8 +2123,8 @@ impl Layer {
     /// as it was until then): takes the rows `live` read for the view, its source's view and what
     /// drawing made of the rows, when its source reads what `live`'s does
     /// ([`source::SourceLayer::reads_as`]), with no replacement of its data between the two
-    /// ([`Layer::touch_replacement`]), the same fields and coordinate system, and no features
-    /// selected on either side. A layer with a selection is read again, as before Undo kept rows:
+    /// ([`Layer::touch_replacement`]), the same fields and coordinate system, no features
+    /// selected and no failed read on either side. A layer with a selection is read again, as before Undo kept rows:
     /// what it selects after Undo is left to the read. `live` is left emptied
     /// ([`Layer::empty_read_rows`]), as an Undo step holds it. Returns whether the rows were taken;
     /// otherwise the view is read again. A different definition query, projection or datum grid
@@ -2139,6 +2139,9 @@ impl Layer {
         let same_schema =
             fields.len() == live_fields.len() && fields.iter().zip(live_fields).all(|(a, b)| a.name == b.name && a.ty == b.ty);
         let selects = |l: &Layer| !l.selection.is_empty() || l.parks_selection();
+        // A failed read keeps a window over its view with no rows, not read again until the view
+        // moves: the restored layer reads again instead.
+        let failed = |l: &Layer| l.source.as_ref().is_some_and(|src| src.error.is_some());
         // A replacement of its data between the two (`replace_source`) makes the rows another's.
         if !reads_as
             || self.replacement_rev != live.replacement_rev
@@ -2147,6 +2150,8 @@ impl Layer {
             || self.dataset.geometry_type != live.dataset.geometry_type
             || selects(self)
             || selects(live)
+            || failed(self)
+            || failed(live)
         {
             return false;
         }

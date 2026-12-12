@@ -41,6 +41,11 @@ fn parcels(reads: &Arc<AtomicUsize>) -> SourceLayer {
 
 /// [`parcels`] of `n` points, every other one of kind "a", within x 1 to 5.
 fn parcels_of(reads: &Arc<AtomicUsize>, n: usize) -> SourceLayer {
+    SourceLayer::from_path("parcels.fgb", None, Box::new(counted(reads, n)))
+}
+
+/// The source of [`parcels_of`].
+fn counted(reads: &Arc<AtomicUsize>, n: usize) -> Counted {
     let fields = vec![Field::new("kind", FieldType::Text)];
     let mut ds = Dataset::new("parcels", GeometryType::Point, fields.clone());
     for i in 0..n {
@@ -59,7 +64,25 @@ fn parcels_of(reads: &Arc<AtomicUsize>, n: usize) -> SourceLayer {
         notes: Default::default(),
         zm_dropped: false,
     };
-    SourceLayer::from_path("parcels.fgb", None, Box::new(Counted { info, ds, reads: reads.clone() }))
+    Counted { info, ds, reads: reads.clone() }
+}
+
+/// A [`Counted`] source whose reads fail while `fail` is set.
+struct Failing {
+    inner: Counted,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FeatureSource for Failing {
+    fn info(&self) -> &SourceInfo {
+        self.inner.info()
+    }
+    fn read(&self, request: &Request) -> rustgis_data::Result<Batch> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(rustgis_data::DataError::Format("the server went away".into()));
+        }
+        self.inner.read(request)
+    }
 }
 
 /// A session with one layer of [`parcels`], drawn once, the source's read counter and the layer's
@@ -234,4 +257,31 @@ fn the_step_left_by_a_later_take_holds_no_rows() {
     s.run("edit.redo", &json!({})).unwrap();
     assert_eq!(s.map().layer(id).unwrap().dataset.features.len(), 4);
     assert_eq!(s.undo.last().unwrap().0.maps[0].layer(id).unwrap().dataset.features.len(), 0);
+}
+
+/// A read that failed holds a window over the view with no rows, not read again until the view
+/// moves: Undo doesn't take it, so the layer put back reads its view again and shows its rows.
+#[test]
+fn a_failed_read_is_not_kept_by_undo() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut s = Session::new(Project::default());
+    let source = Failing { inner: counted(&reads, 4), fail: fail.clone() };
+    let id = s.map_mut().add_streamed("Parcels", SourceLayer::from_path("parcels.fgb", None, Box::new(source)));
+    // Some of the points: the window read doesn't hold the whole source.
+    draw_in(&mut s, Extent::new(0.0, 0.0, 1.5, 2.0));
+    assert!(s.map().layer(id).unwrap().dataset.features.len() < 4);
+    s.run("layout.new", &json!({"name": "Page"})).unwrap();
+    // A wider view, read while the server is away.
+    let wide = Extent::new(-10.0, -10.0, 10.0, 10.0);
+    fail.store(true, Ordering::SeqCst);
+    draw_in(&mut s, wide);
+    let l = s.map().layer(id).unwrap();
+    assert!(l.source.as_ref().is_some_and(|src| src.error.is_some()) && l.dataset.features.is_empty());
+    fail.store(false, Ordering::SeqCst);
+    s.run("edit.undo", &json!({})).unwrap();
+    draw_in(&mut s, wide);
+    let l = s.map().layer(id).unwrap();
+    assert_eq!((l.dataset.features.len(), l.source.as_ref().and_then(|src| src.error.clone())), (4, None));
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
 }
