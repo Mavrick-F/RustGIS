@@ -27,7 +27,7 @@ impl FeatureSource for Counted {
             (Some(Geometry::Point(c)), Some(e)) => e.contains(*c),
             _ => true,
         };
-        let features: Vec<_> = self.ds.features.to_vec().into_iter().filter(within).collect();
+        let features: Vec<_> = self.ds.features.iter().cloned().filter(within).collect();
         let n = features.len() as u64;
         Ok(Batch { features, matched: n, complete: true, ..Default::default() })
     }
