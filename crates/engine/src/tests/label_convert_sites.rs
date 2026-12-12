@@ -257,7 +257,9 @@ fn a_lock_without_the_layers_labels_does_not_keep_them_from_being_placed() {
     let mark = s.notice_mark();
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     assert!(assert_on_labels(&s, &before, "Cities Annotation") > 0);
-    assert_eq!(s.map().label_lock, Some(Vec::new()), "the map's lock is left as it was");
+    // The lock is taken again where the labels are placed next, the annotation's with them (#4265).
+    assert_eq!(s.map().label_lock, None, "the lock is emptied, to be taken again");
+    assert!(s.map().label_display.locked, "Lock stays on");
     assert!(said(&s, mark, "placed at 1:"));
 }
 

@@ -134,6 +134,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-grid-halo",
     "layout-grid-labels-outside",
     "layout-grid-step-y",
+    "layout-multi-grid",
     "field-generation",
     "field-package",
     FIELD_CONFLICTS,
@@ -218,6 +219,7 @@ pub const CAPABILITIES: &[&str] = &[
     DISPLACEMENT_CENTRE_OUTLINE,
     SHARED_ITEM_REMOTE,
     "raster-class-style",
+    "layout-element-shadow",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
@@ -3239,12 +3241,12 @@ pub(crate) fn layout_notices(
     };
     say(
         LossCode::ChangedRepaired,
-        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame or columns beside a legend's one row repaired {when} (in {places})",
+        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a shadow on an element that casts none or columns beside a legend's one row repaired {when} (in {places})",
         |r| r.elements_adjusted,
     );
     say(
         LossCode::ChangedCut,
-        "{name}: {n} layout element(s) with a name, text, polygon points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits {when} (in {places})",
+        "{name}: {n} layout element(s) with a name, text, polygon points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits, or with map frame grids past the fourth left undrawn, {when} (in {places})",
         |r| r.elements_cut,
     );
     say(LossCode::DroppedOverLimit, "{name}: {n} layout element(s) beyond the 500 a layout holds removed {when} (in {places})", |r| {

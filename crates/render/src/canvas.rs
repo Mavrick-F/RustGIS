@@ -50,9 +50,19 @@ struct Recording {
     past: Pad,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook: [`Canvas::new`] fails for this size, as when memory runs out.
+    pub(crate) static FAIL_SIDE: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
 impl Canvas {
     /// A transparent canvas `width` × `height` pixels; `None` for a size tiny-skia can't hold.
     pub fn new(width: u32, height: u32) -> Option<Canvas> {
+        #[cfg(test)]
+        if FAIL_SIDE.get() == Some((width, height)) {
+            return None;
+        }
         Pixmap::new(width, height).map(Canvas::from_pixmap)
     }
 
@@ -152,6 +162,10 @@ impl Canvas {
     /// that records if this one does.
     /// A padded canvas ([`Canvas::padded`]) gives one with its pad for a picture of the map's size.
     pub fn sub(&self, width: u32, height: u32) -> Option<Canvas> {
+        #[cfg(test)]
+        if SUB_LIMIT.with(std::cell::Cell::get).is_some_and(|n| (width as usize).saturating_mul(height as usize) > n) {
+            return None;
+        }
         if self.is_recording() {
             return Canvas::recording(width, height);
         }
@@ -635,6 +649,31 @@ pub(crate) fn with_canvas<R>(pm: &mut Pixmap, f: impl FnOnce(&mut Canvas) -> R) 
     let r = f(&mut c);
     *pm = c.into_pixmap();
     r
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pixels a sub-canvas ([`Canvas::sub`]) may hold, set for a test.
+    pub(crate) static SUB_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Caps [`Canvas::sub`] to a pixel count on this thread until dropped (tests).
+#[cfg(test)]
+pub(crate) struct SubLimit(Option<usize>);
+
+#[cfg(test)]
+impl SubLimit {
+    /// Caps [`Canvas::sub`] to at most `pixels` pixels on this thread until dropped.
+    pub(crate) fn set(pixels: usize) -> Self {
+        Self(SUB_LIMIT.with(|l| l.replace(Some(pixels))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for SubLimit {
+    fn drop(&mut self) {
+        SUB_LIMIT.with(|l| l.set(self.0));
+    }
 }
 
 #[cfg(test)]

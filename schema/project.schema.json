@@ -1305,6 +1305,7 @@
           "layout-grid-halo",
           "layout-grid-labels-outside",
           "layout-grid-step-y",
+          "layout-multi-grid",
           "field-generation",
           "field-package",
           "field-conflicts",
@@ -1388,7 +1389,8 @@
           "point-displacement",
           "displacement-centre-outline",
           "shared-item-remote",
-          "raster-class-style"
+          "raster-class-style",
+          "layout-element-shadow"
         ],
         "type": "string"
       },
@@ -1505,6 +1507,7 @@
     "layout-grid-halo",
     "layout-grid-labels-outside",
     "layout-grid-step-y",
+    "layout-multi-grid",
     "field-generation",
     "field-package",
     "field-conflicts",
@@ -1588,7 +1591,8 @@
     "point-displacement",
     "displacement-centre-outline",
     "shared-item-remote",
-    "raster-class-style"
+    "raster-class-style",
+    "layout-element-shadow"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

@@ -277,7 +277,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         given_name(p, "title", "text")?;
     }
     let null_changes =
-        |k: &str| matches!(k, "dash" | "background" | "border" | "anchor") || current.is_some_and(|kind| kind.null_resets(k));
+        |k: &str| matches!(k, "dash" | "background" | "border" | "anchor" | "shadow") || current.is_some_and(|kind| kind.null_resets(k));
     let changes = p.as_object().is_some_and(|o| {
         o.iter().any(|(k, v)| (!v.is_null() || null_changes(k.as_str())) && !matches!(k.as_str(), "layout" | "element" | "locked"))
     });
@@ -367,10 +367,12 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             (_, Some(_)) => return Err("only map frames have a border".into()),
         };
         let grid = match (kind, p.get("grid").filter(|v| !v.is_null())) {
-            (ElementKind::MapFrame { grid, .. }, Some(v)) => Some(match v {
-                Value::Bool(false) => None,
-                Value::Bool(true) => Some(grid.clone().unwrap_or_default()),
-                Value::Object(_) => Some(grid_params(v, grid.clone().unwrap_or_default())?),
+            (ElementKind::MapFrame { .. }, Some(v)) => Some(match v {
+                Value::Bool(false) => Vec::new(),
+                // The default grid where there is none; the frame's grids as they are otherwise.
+                Value::Bool(true) if kind.grid_list().next().is_none() => vec![Grid::default()],
+                Value::Bool(true) => kind.grid_list().cloned().collect(),
+                Value::Object(_) => grids_changed(kind, v, false)?,
                 _ => return Err("grid is an object of grid options, or false to remove it".into()),
             }),
             (_, Some(_)) => return Err("only map frames have a grid".into()),
@@ -627,6 +629,16 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             BackgroundParam::Absent => None,
         }
     };
+    // Its soft shadow (#3458): the keys given over those it has, or none with null.
+    let new_shadow = {
+        let e = s.project.layouts.get(li).and_then(|l| l.element(id)).ok_or_else(|| format!("no element {id}"))?;
+        match element_shadow(p, e.shadow)? {
+            ShadowParam::Set(_) if !e.kind.casts_shadow() => return Err(NO_SHADOW.into()),
+            ShadowParam::Set(sh) => Some(Some(sh)),
+            ShadowParam::Remove => Some(None),
+            ShadowParam::Absent => None,
+        }
+    };
     // Where it follows its frame's map (#3925): the keys given over those it has, or none with null.
     let new_anchor = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
@@ -786,6 +798,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(v) = new_background {
         e.background = v;
     }
+    if let Some(v) = new_shadow {
+        e.shadow = v;
+    }
     if let Some(v) = new_anchor {
         e.anchor = v;
     }
@@ -820,6 +835,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         && let ElementKind::MapFrame { extent_numbers, .. } = &mut e.kind
     {
         *extent_numbers = on;
+    }
+    if let Some(list) = new_grid {
+        e.kind.set_grid_list(list);
     }
     match &mut e.kind {
         ElementKind::Text {
@@ -995,7 +1013,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 *reverse = v;
             }
         }
-        ElementKind::MapFrame { map, center, scale, grid, bearing, pitch, border_color, border_width, sections, .. } => {
+        ElementKind::MapFrame { map, center, scale, bearing, pitch, border_color, border_width, sections, .. } => {
             if let Some((new, _)) = &new_sections {
                 sections.clone_from(new);
             }
@@ -1010,9 +1028,6 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(v) = f(p, "pitch") {
                 *pitch = rustgis_map::camera::normalize_pitch(v);
-            }
-            if let Some(g) = new_grid {
-                *grid = g;
             }
             if let Some(v) = num("scale", rustgis_map::layout::MIN_FRAME_SCALE, rustgis_map::layout::MAX_FRAME_SCALE) {
                 *scale = v;
@@ -1109,10 +1124,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let fit = tells_legend_fit(&e.kind, p);
     // `null` included: it gives a text size or the header back.
     let tells_table_fit = TABLE_FIT_KEYS.iter().any(|k| p.get(*k).is_some());
+    let grid_keys = [GRID_OPTION_KEYS, &["index"]].concat();
     for (key, name, known) in [
         ("extentIndicator", "layout.update extentIndicator", UPDATE_INDICATOR_KEYS),
         ("border", "layout.update border", OUTLINE_STYLE_KEYS),
-        ("grid", "layout.update grid", GRID_OPTION_KEYS),
+        ("grid", "layout.update grid", grid_keys.as_slice()),
         ("barOutline", "layout.update barOutline", OUTLINE_STYLE_KEYS),
     ] {
         if let Some(v) = p.get(key)

@@ -1585,6 +1585,13 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         a.min_scale = min_scale;
         a.max_scale = max_scale;
     }
+    // Locked, the labels are locked again where they're placed next, the annotation's with them:
+    // the lock taken before holds none of its labels, so it would draw none (#4265).
+    let m = s.map_mut();
+    if m.label_lock.is_some() {
+        m.label_lock = None;
+        m.label_lock_line_anchors.clear();
+    }
     // Text cut, and labels of features it can't place, are lost from the annotation.
     if let Some(note) = cut_note {
         s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedCut, note));
