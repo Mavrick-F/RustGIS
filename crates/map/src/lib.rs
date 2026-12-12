@@ -2113,14 +2113,16 @@ impl Layer {
         src.hold_read_notes();
         src.saved_selection = selected;
         self.dataset.features = Vec::new().into();
-        self.selection.clear();
+        // Its buffer too: the ids parked hold the selection now.
+        self.selection = Vec::new();
         self.touch_geometry();
     }
 
     /// After Undo or Redo puts this layer, read in place, back in place of `live` (the same layer
     /// as it was until then): takes the rows `live` read for the view, its source's view and what
     /// drawing made of the rows, when its source reads what `live`'s does
-    /// ([`source::SourceLayer::reads_as`]) with the same fields and coordinate system. The features
+    /// ([`source::SourceLayer::reads_as`]), with no replacement of its data between the two
+    /// ([`Layer::touch_replacement`]) and the same fields and coordinate system. The features
     /// this layer had selected are selected among them by their ids (selecting is an Undo step);
     /// those not among them stay parked for the next read. `live` is left emptied
     /// ([`Layer::empty_read_rows`]), as an Undo step holds it. Returns whether the rows were taken;
@@ -2135,7 +2137,13 @@ impl Layer {
         let (fields, live_fields) = (&self.dataset.fields, &live.dataset.fields);
         let same_schema =
             fields.len() == live_fields.len() && fields.iter().zip(live_fields).all(|(a, b)| a.name == b.name && a.ty == b.ty);
-        if !reads_as || !same_schema || self.dataset.crs != live.dataset.crs || self.dataset.geometry_type != live.dataset.geometry_type {
+        // A replacement of its data between the two (`replace_source`) makes the rows another's.
+        if !reads_as
+            || self.replacement_rev != live.replacement_rev
+            || !same_schema
+            || self.dataset.crs != live.dataset.crs
+            || self.dataset.geometry_type != live.dataset.geometry_type
+        {
             return false;
         }
         let selected_ids = |l: &mut Layer| {
@@ -2145,8 +2153,12 @@ impl Layer {
             }
             ids
         };
-        let wanted: std::collections::HashSet<u64> = selected_ids(self).into_iter().collect();
+        let wanted = selected_ids(self);
+        // The selection `live` holds on the rows taken: the one wanted, unless a step selected
+        // others (or `live` had ids parked, which a row selection doesn't hold).
+        let live_parked = live.source.as_ref().is_some_and(|src| !src.saved_selection.is_empty());
         let live_selected = selected_ids(live);
+        let live_rows = std::mem::take(&mut live.selection);
         std::mem::swap(&mut self.source, &mut live.source);
         std::mem::swap(&mut self.dataset.features, &mut live.dataset.features);
         std::mem::swap(&mut self.dataset.held_in, &mut live.dataset.held_in);
@@ -2174,15 +2186,25 @@ impl Layer {
         std::mem::swap(&mut self.drawn, &mut live.drawn);
         std::mem::swap(&mut self.view_memory, &mut live.view_memory);
         std::mem::swap(&mut self.geometry_kinds, &mut live.geometry_kinds);
-        self.selection = self.dataset.features.rows().enumerate().filter(|(_, f)| wanted.contains(&f.id())).map(|(r, _)| r).collect();
-        let found: std::collections::HashSet<u64> =
-            self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()).collect();
-        if let Some(src) = &mut self.source {
-            src.saved_selection = wanted.into_iter().filter(|id| !found.contains(id)).collect();
+        if !live_parked && wanted == live_selected {
+            self.selection = live_rows;
+        } else {
+            let wanted: std::collections::HashSet<u64> = wanted.into_iter().collect();
+            let mut found = std::collections::HashSet::new();
+            self.selection.clear();
+            for (r, f) in self.dataset.features.rows().enumerate() {
+                if wanted.contains(&f.id()) {
+                    self.selection.push(r);
+                    found.insert(f.id());
+                }
+            }
+            // Those not among the rows taken stay parked for the next read.
+            if let Some(src) = &mut self.source {
+                src.saved_selection = wanted.into_iter().filter(|id| !found.contains(id)).collect();
+            }
         }
         // `live` holds this layer's emptied source and rows now: an Undo step's layer, drawn from
         // nothing, its own selection parked.
-        live.selection.clear();
         live.clear_cache();
         live.touch_geometry();
         if let Some(src) = &mut live.source {

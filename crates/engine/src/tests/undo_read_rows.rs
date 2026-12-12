@@ -31,10 +31,16 @@ impl FeatureSource for Counted {
 /// A layer's source of four points (two of kind "a"), read in place, counting its reads in
 /// `reads`.
 fn parcels(reads: &Arc<AtomicUsize>) -> SourceLayer {
+    parcels_of(reads, 4)
+}
+
+/// [`parcels`] of `n` points, every other one of kind "a", within x 1 to 5.
+fn parcels_of(reads: &Arc<AtomicUsize>, n: usize) -> SourceLayer {
     let fields = vec![Field::new("kind", FieldType::Text)];
     let mut ds = Dataset::new("parcels", GeometryType::Point, fields.clone());
-    for (x, kind) in [(1.0, "a"), (2.0, "b"), (3.0, "a"), (4.0, "b")] {
-        ds.push(Some(Geometry::Point(Coord::new(x, 1.0))), vec![V::Text(kind.into())]);
+    for i in 0..n {
+        let kind = if i % 2 == 0 { "a" } else { "b" };
+        ds.push(Some(Geometry::Point(Coord::new(1.0 + i as f64 * 4.0 / n as f64, 1.0))), vec![V::Text(kind.into())]);
     }
     let info = SourceInfo {
         name: ds.name.clone(),
@@ -42,7 +48,7 @@ fn parcels(reads: &Arc<AtomicUsize>) -> SourceLayer {
         geometry_type: ds.geometry_type,
         fields,
         extent: ds.extent(),
-        count: Some(4),
+        count: Some(n as u64),
         crs: "EPSG:4326".into(),
         indexed: true,
         notes: Default::default(),
@@ -185,17 +191,47 @@ fn undoing_loading_a_layer_whole_reads_it_in_place_again() {
     assert!(reads.load(Ordering::SeqCst) >= 2);
 }
 
+/// Undo across a reload of the same file (as Repair Data Source gives it): the source put back
+/// is another opening, and with another replacement revision, so its view is read again.
 #[test]
-fn a_source_opened_again_is_read_again_after_undo() {
+fn a_source_replaced_by_the_same_file_is_read_again_after_undo() {
     let (mut s, reads, id) = session();
     s.run("select.rows", &json!({"layer": id, "rows": [3]})).unwrap();
     s.run("layout.new", &json!({"name": "Page"})).unwrap();
-    // As `layer.reloadData` does: the same file opened again, read by another handle.
-    s.map_mut().layer_mut(id).unwrap().source = Some(parcels(&reads));
+    let before = s.map().layer(id).unwrap().replacement_revision();
+    s.map_mut().layer_mut(id).unwrap().replace_source(parcels(&reads));
     draw(&mut s);
     assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_ne!(s.map().layer(id).unwrap().replacement_revision(), before);
     history(&mut s, "edit.undo");
+    let l = s.map().layer(id).unwrap();
+    assert_eq!(l.replacement_revision(), before);
     assert_eq!((reads.load(Ordering::SeqCst), shown(&s, id)), (3, (4, 4)));
     // The selection of the project put back, found again among the rows read.
     assert_eq!(s.map().layer(id).unwrap().selection, [3]);
+}
+
+/// The ids an Undo step keeps for the features selected on a layer read in place count in the
+/// memory Undo holds.
+#[test]
+fn selected_ids_an_undo_step_keeps_count_in_its_memory() {
+    // What Undo holds beyond the open project after a layout change, with every feature of a
+    // layer read in place selected, or none.
+    let held = |select: bool| {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut s = Session::new(Project::default());
+        let id = s.map_mut().add_streamed("Parcels", parcels_of(&reads, 4096));
+        draw(&mut s);
+        assert_eq!(s.map().layer(id).unwrap().dataset.features.len(), 4096);
+        if select {
+            s.map_mut().layer_mut(id).unwrap().selection = (0..4096).collect();
+        }
+        s.run("layout.new", &json!({"name": "Page"})).unwrap();
+        let layer = s.undo.last().unwrap().0.maps[0].layer(id).unwrap();
+        assert!(layer.selection.is_empty() && layer.dataset.features.is_empty());
+        let open = s.undo_memory.held(&s.project, &[], &[]);
+        s.undo_memory.held(&s.project, &s.undo, &[]) - open
+    };
+    let (none, all) = (held(false), held(true));
+    assert!(all - none >= 4096 * std::mem::size_of::<u64>() as u64, "{all} - {none}");
 }

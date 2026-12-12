@@ -4955,8 +4955,9 @@ impl Session {
     /// ([`rustgis_map::Layer::take_read_rows`]), rather than reading its view again from the
     /// source. A command that edits the rows of a layer read in place is undone
     /// ([`edited_streamed`]), so rows read since are still the source's. `before` is the project
-    /// swapped out, which is left with these layers emptied, as an Undo step holds them. Returns
-    /// the instance ids of the layers that kept their rows.
+    /// swapped out: the layers whose rows were taken are left emptied there, as an Undo step holds
+    /// them; another layer read in place keeps there the rows it had. Returns the instance ids of
+    /// the layers that kept their rows.
     fn keep_read_rows(&mut self, before: &mut Project) -> Vec<u64> {
         let mut kept = Vec::new();
         for l in self.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).filter(|l| l.is_streamed()) {
