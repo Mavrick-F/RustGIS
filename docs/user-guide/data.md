@@ -792,7 +792,7 @@ coordinates converted to longitude/latitude. Only rows with the first non-null g
 are read; give `"crs"` for SRID 0. Mixed geometry families become separate layers. An integer
 primary key provides stable feature ids; without one (including views), ids are numbered as read.
 A definition query on a layer read a view at a time is sent to the server as it is for
-[PostgreSQL](#postgresql-and-postgis), for the same part of it but `LIKE` and a list of more than 100 texts, which the layer applies.
+[PostgreSQL](#postgresql-and-postgis), for the same part of it, except a `LIKE`, a list of more than 10 texts, a float too small to be normal, more than 2,000 values, and a `BIT`, `DATE`, `DATETIME`, `DATETIME2`, `SMALLDATETIME` or `DATETIMEOFFSET` column, which the layer applies.
 
 `date` columns are read as dates, and `datetime`, `datetime2` and `smalldatetime` columns as
 date-times without a zone. A `datetimeoffset` keeps its offset. RustGIS keeps times to the

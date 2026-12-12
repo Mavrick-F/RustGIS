@@ -320,7 +320,7 @@ fn symbol(op: Op) -> &'static str {
 }
 
 /// The most values of a list of text sent to SQL Server ([`in_list`]).
-const SQL_SERVER_TEXT_LIST: usize = 100;
+const SQL_SERVER_TEXT_LIST: usize = 10;
 
 /// The largest whole number a float holds exactly along with every smaller one: 2^53.
 const EXACT_FLOAT_INT: i64 = 1 << 53;
@@ -408,7 +408,8 @@ fn in_list(c: Option<&Column>, values: &[Value], negate: bool, w: &mut Where) ->
         return true;
     }
     // SQL Server expands `IN` into one `=` per value, each against the lowered column (29 nested
-    // replacements): a long list of text is left to the layer, to keep the statement's plan small.
+    // replacements), which it may work out again for each: at most 10 values, 290 `REPLACE`s of
+    // a row's text, a cost below reading the row; a longer list of text is left to the layer.
     if c.kind == Kind::Text && w.dialect == Dialect::SqlServer && values.len() > SQL_SERVER_TEXT_LIST {
         return false;
     }
@@ -743,8 +744,8 @@ mod tests {
         let cols = |kind| vec![Some(Column { sql: "c".into(), kind })];
         assert!(translate(&list(2_000, int), &cols(Kind::Int), Dialect::SqlServer).is_some());
         assert!(translate(&list(2_001, int), &cols(Kind::Int), Dialect::SqlServer).is_none());
-        assert!(translate(&list(100, text), &cols(Kind::Text), Dialect::SqlServer).is_some());
-        assert!(translate(&list(101, text), &cols(Kind::Text), Dialect::SqlServer).is_none());
+        assert!(translate(&list(10, text), &cols(Kind::Text), Dialect::SqlServer).is_some());
+        assert!(translate(&list(11, text), &cols(Kind::Text), Dialect::SqlServer).is_none());
     }
 
     /// A float too small to be normal is sent only to PostgreSQL, which reads it as it is.
