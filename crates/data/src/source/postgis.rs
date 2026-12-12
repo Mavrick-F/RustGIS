@@ -1835,14 +1835,13 @@ fn row_extent(r: &postgres::Row) -> Option<Extent> {
     }
 }
 
-/// Underscores enough that neither `rustgis id` nor `rustgis rn` with them added is one of the
-/// table's column `names`: a read names its own columns so ([`PostgisSource::read_sql`]).
+/// What ends a read's own column names, `rustgis id` and `rustgis rn` ([`PostgisSource::read_sql`]),
+/// so neither is one of the table's column `names`: nothing, else the first number (` 1`, ` 2`…)
+/// that does. The names stay short, far within the server's 63 bytes, so it never cuts them.
 fn internal_tag(names: &[String]) -> String {
-    let mut tag = String::new();
-    while names.iter().any(|n| *n == format!("rustgis id{tag}") || *n == format!("rustgis rn{tag}")) {
-        tag.push('_');
-    }
-    tag
+    let clashes = |tag: &str| names.iter().any(|n| *n == format!("rustgis id{tag}") || *n == format!("rustgis rn{tag}"));
+    // Each name clashes with at most one number: one past them all is free.
+    (0..=names.len()).map(|i| if i == 0 { String::new() } else { format!(" {i}") }).find(|tag| !clashes(tag)).unwrap_or_default()
 }
 
 /// The box a read narrows its query by when the request gives it in the table's own system
@@ -1974,6 +1973,15 @@ mod tests {
     /// table skip: another test may drop one as they read it.
     const SCRATCH: &str = "rustgis_scratch_";
 
+    /// Drops the role a test made to read `table`, when there is one: its grant on the schema
+    /// first, which would keep it (dropping the table takes the table's grants).
+    fn drop_reader(table: &str) -> String {
+        format!(
+            "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{table}_reader') THEN \
+             REVOKE ALL ON SCHEMA public FROM {table}_reader; DROP ROLE {table}_reader; END IF; END $$;"
+        )
+    }
+
     /// Whether `t` is one of the tables these tests create ([`SCRATCH`]).
     fn scratch(t: &Table) -> bool {
         t.schema == "public" && t.name.starts_with(SCRATCH)
@@ -2074,9 +2082,10 @@ mod tests {
 
     /// A view holding no more rows than the limit is read whole, its count the rows read, at the
     /// limit too; one holding a row more is an evenly spread sample, counted. The same for a box,
-    /// and an empty one is complete. `RUSTGIS_TEST_POSTGIS` must allow creating a table.
+    /// and an empty one is complete. `RUSTGIS_TEST_POSTGIS` must allow creating a table and a role
+    /// (`CREATEROLE`): a role allowed only some columns reads it too.
     #[test]
-    #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+    #[ignore = "needs a live PostGIS database with table creation and CREATEROLE rights in RUSTGIS_TEST_POSTGIS"]
     fn postgis_live_reads_a_view_whole_up_to_its_limit() {
         let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
         let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
@@ -2086,7 +2095,7 @@ mod tests {
         impl Drop for Dropped<'_> {
             fn drop(&mut self) {
                 // Best effort, in a drop: one left behind is dropped by the setup of the next run.
-                let _ = self.0.with(|c| c.batch_execute(&format!("DROP TABLE IF EXISTS {0}; DROP ROLE IF EXISTS {0}_reader", self.1)));
+                let _ = self.0.with(|c| c.batch_execute(&format!("DROP TABLE IF EXISTS {}; {}", self.1, drop_reader(self.1))));
             }
         }
         let _dropped = Dropped(&writer, &name);
@@ -2094,8 +2103,9 @@ mod tests {
             "DROP TABLE IF EXISTS {name}; \
              CREATE TABLE {name} (id integer PRIMARY KEY, geom geometry(Point, 4326), \"rustgis id\" text, \"rustgis rn\" integer, hidden bytea); \
              INSERT INTO {name} SELECT i, ST_SetSRID(ST_MakePoint(i, i), 4326), 'row ' || i, -i FROM generate_series(1, 50) i; \
-             DROP ROLE IF EXISTS {name}_reader; CREATE ROLE {name}_reader NOLOGIN; GRANT USAGE ON SCHEMA public TO {name}_reader; \
-             GRANT SELECT (id, geom, \"rustgis id\", \"rustgis rn\") ON {name} TO {name}_reader;"
+             {} CREATE ROLE {name}_reader NOLOGIN; GRANT USAGE ON SCHEMA public TO {name}_reader; \
+             GRANT SELECT (id, geom, \"rustgis id\", \"rustgis rn\") ON {name} TO {name}_reader;",
+            drop_reader(&name)
         );
         writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
         let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
@@ -2133,6 +2143,14 @@ mod tests {
         };
         assert_eq!(read_as_reader(50).unwrap_or_else(|e| panic!("{e}")), 50);
         assert_eq!(read_as_reader(10).unwrap_or_else(|e| panic!("{e}")), 10);
+        // The role goes with the table, its grant on the schema too.
+        let left = writer
+            .with(|c| {
+                c.batch_execute(&format!("DROP TABLE {name}; {}", drop_reader(&name)))?;
+                c.query_one("SELECT count(*) FROM pg_roles WHERE rolname = $1", &[&format!("{name}_reader")])?.try_get::<_, i64>(0)
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(left, 0);
     }
 
     /// A read's own column names clash with none of the table's.
@@ -2140,8 +2158,13 @@ mod tests {
     fn a_read_names_its_columns_apart_from_the_tables() {
         let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(internal_tag(&names(&["id", "geom"])), "");
-        assert_eq!(internal_tag(&names(&["rustgis rn"])), "_");
-        assert_eq!(internal_tag(&names(&["rustgis id", "rustgis rn_", "rustgis id__"])), "___");
+        assert_eq!(internal_tag(&names(&["rustgis rn"])), " 1");
+        assert_eq!(internal_tag(&names(&["rustgis id", "rustgis rn 1", "rustgis id 2"])), " 3");
+        // However many columns take the names, the read's stay short (the server cuts past 63 bytes).
+        let many: Vec<String> = (0..60).map(|i| if i == 0 { "rustgis id".to_string() } else { format!("rustgis id {i}") }).collect();
+        let tag = internal_tag(&many);
+        assert_eq!(tag, " 60");
+        assert!(format!("rustgis id{tag}").len() <= 63);
     }
 
     /// A definition query sent to a live server keeps the rows the expression keeps, no more and no
