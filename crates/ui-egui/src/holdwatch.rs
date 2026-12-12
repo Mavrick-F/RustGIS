@@ -176,7 +176,7 @@ impl HoldWatch {
 }
 
 fn ms(d: Duration) -> String {
-    format!("{} ms", d.as_millis())
+    crate::i18n::fmt_raw("{n} ms", &[("n", &d.as_millis().to_string())])
 }
 
 /// The limit `RUSTGIS_UI_HOLD_MS` sets (`value`), in a development build or not, and what to say

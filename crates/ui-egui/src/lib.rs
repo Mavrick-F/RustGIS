@@ -4358,7 +4358,12 @@ impl RustGisApp {
     /// `RUSTGIS_UI_HOLD_MS` milliseconds when that is set (`0` turns it off). The warnings go to
     /// the standard error and the Messages pane. For the desktop app; the browser has one thread.
     pub fn watch_interface_thread(&mut self) {
-        let value = std::env::var("RUSTGIS_UI_HOLD_MS").ok();
+        // A value that isn't Unicode is read lossily, so it is refused with a notice, not taken as unset.
+        let value = match std::env::var("RUSTGIS_UI_HOLD_MS") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(raw)) => Some(raw.to_string_lossy().into_owned()),
+        };
         let (limit, unread) = holdwatch::limit_from(value.as_deref(), cfg!(debug_assertions));
         self.holds.set_limit(limit);
         if let Some(text) = unread {
@@ -4368,8 +4373,9 @@ impl RustGisApp {
 
     /// A `holdwatch` warning, where a developer looks.
     pub(crate) fn say_hold(&self, text: &str) {
-        // The desktop app installs no logger, so `log` would reach no one.
-        eprintln!("rustgis: {text}");
+        // The desktop app installs no logger, so `log` would reach no one. A failed write to the
+        // standard error is ignored (`eprintln!` would panic), and the Messages pane still has it.
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("rustgis: {text}\n"));
         self.session.diagnostics.push(rustgis_engine::data::diagnostics::Severity::Warning, "interface", text, "");
     }
 
@@ -9173,12 +9179,7 @@ impl RustGisApp {
                     chrome::status_bar(app, ui);
                 },
             );
-            let (left, right) = (self.ui.left, self.ui.right);
-            holdwatch::step(
-                self,
-                || i18n::fmt_raw("panes (left {left}, right {right})", &[("left", &format!("{left:?}")), ("right", &format!("{right:?}"))]),
-                |app| panes::show(app, ui),
-            );
+            holdwatch::step(self, || tl_raw!("left and right panes"), |app| panes::show(app, ui));
             holdwatch::step(self, || tl_raw!("attribute table"), |app| table::show(app, ui));
             holdwatch::step(self, || tl_raw!("time bar"), |app| timebar::show(app, ui));
             let view: fn() -> &'static str = if self.mb.shown() {
