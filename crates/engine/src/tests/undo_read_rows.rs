@@ -10,7 +10,7 @@ use rustgis_map::source::SourceLayer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A source that counts how often it is read.
+/// A source that counts how often it is read, and gives the features within the extent asked for.
 struct Counted {
     info: SourceInfo,
     ds: Dataset,
@@ -21,10 +21,15 @@ impl FeatureSource for Counted {
     fn info(&self) -> &SourceInfo {
         &self.info
     }
-    fn read(&self, _: &Request) -> rustgis_data::Result<Batch> {
+    fn read(&self, request: &Request) -> rustgis_data::Result<Batch> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        let n = self.ds.features.len() as u64;
-        Ok(Batch { features: self.ds.features.to_vec(), matched: n, complete: true, ..Default::default() })
+        let within = |f: &rustgis_data::Feature| match (&f.geometry, request.extent) {
+            (Some(Geometry::Point(c)), Some(e)) => e.contains(*c),
+            _ => true,
+        };
+        let features: Vec<_> = self.ds.features.to_vec().into_iter().filter(within).collect();
+        let n = features.len() as u64;
+        Ok(Batch { features, matched: n, complete: true, ..Default::default() })
     }
 }
 
@@ -70,7 +75,12 @@ fn session() -> (Session, Arc<AtomicUsize>, u32) {
 
 /// Keeps the layers read in place up with a view of them, as drawing the map does.
 fn draw(s: &mut Session) {
-    s.map_mut().sync_sources(&Extent::new(-10.0, -10.0, 10.0, 10.0), 100_000.0, true);
+    draw_in(s, Extent::new(-10.0, -10.0, 10.0, 10.0));
+}
+
+/// [`draw`] with a view of `view`.
+fn draw_in(s: &mut Session, view: Extent) {
+    s.map_mut().sync_sources(&view, 100_000.0, true);
 }
 
 /// The rows of the layer `id` drawn, and the rows it holds.
@@ -188,7 +198,9 @@ fn undoing_loading_a_layer_whole_reads_it_in_place_again() {
     assert!(l.is_streamed());
     assert_eq!(l.dataset.features.value(0, 0), &V::Text("a".into()));
     assert_eq!(shown(&s, id), (4, 4));
-    assert!(reads.load(Ordering::SeqCst) >= 2);
+    // Its first view, Load All's read of every feature, and the view read again once it is read
+    // in place again.
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
 }
 
 /// Undo across a reload of the same file (as Repair Data Source gives it): the source put back
@@ -234,4 +246,69 @@ fn selected_ids_an_undo_step_keeps_count_in_its_memory() {
     };
     let (none, all) = (held(false), held(true));
     assert!(all - none >= 4096 * std::mem::size_of::<u64>() as u64, "{all} - {none}");
+}
+
+/// Features selected before an Undo whose layer is read again are parked by their ids until the
+/// read lands: Clear Selection clears them, and a Subset leaves out those it wasn't given.
+#[test]
+fn clear_and_subset_take_the_features_parked_for_the_next_read() {
+    for command in ["clear", "subset"] {
+        let (mut s, reads, id) = session();
+        s.run("select.rows", &json!({"layer": id, "rows": [2]})).unwrap();
+        s.run("layout.new", &json!({"name": "Page"})).unwrap();
+        s.map_mut().layer_mut(id).unwrap().replace_source(parcels(&reads));
+        draw(&mut s);
+        s.run("edit.undo", &json!({})).unwrap();
+        // Read again, but not yet: nothing is selected among no rows, one feature is parked.
+        let l = s.map().layer(id).unwrap();
+        assert!(l.selection.is_empty() && l.parks_selection(), "{command}");
+        match command {
+            "clear" => s.run("select.clear", &json!({})).unwrap(),
+            _ => s.run("select.byAttributes", &json!({"layer": id, "where": "kind = 'a'", "mode": "subset"})).unwrap(),
+        };
+        assert!(!s.map().layer(id).unwrap().parks_selection(), "{command}");
+        draw(&mut s);
+        assert_eq!((shown(&s, id), s.map().layer(id).unwrap().selection.len()), ((4, 4), 0), "{command}");
+    }
+}
+
+/// A step that couldn't take the rows keeps them; when a later Undo or Redo takes them from it, the
+/// step left in its place holds none.
+#[test]
+fn the_step_left_by_a_later_take_holds_no_rows() {
+    let (mut s, _reads, id) = session();
+    s.run("layout.new", &json!({"name": "Page"})).unwrap();
+    // A coordinate system of its own, given without a command: the Undo step's layer differs, so
+    // Undo reads it again, and the Redo step keeps the rows it had.
+    let other = Some(rustgis_data::raster::Crs::WebMercator);
+    s.map_mut().layer_mut(id).unwrap().dataset.crs = other;
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.redo.last().unwrap().0.maps[0].layer(id).unwrap().dataset.features.len(), 4);
+    draw(&mut s);
+    // Now the same as the Redo step's: Redo takes its rows, and the Undo step left holds none.
+    s.map_mut().layer_mut(id).unwrap().dataset.crs = other;
+    s.run("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().dataset.features.len(), 4);
+    assert_eq!(s.undo.last().unwrap().0.maps[0].layer(id).unwrap().dataset.features.len(), 0);
+}
+
+/// Like a read, the rows taken keep the features selected that are among them, and only those.
+#[test]
+fn a_selection_outside_the_rows_taken_is_not_kept() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut s = Session::new(Project::default());
+    let id = s.map_mut().add_streamed("Parcels", parcels(&reads));
+    let (left, right) = (Extent::new(0.0, 0.0, 1.5, 2.0), Extent::new(3.5, 0.0, 5.0, 2.0));
+    draw_in(&mut s, right);
+    let held = |s: &Session| s.map().layer(id).unwrap().dataset.features.len();
+    assert_eq!(held(&s), 2);
+    s.run("select.rows", &json!({"layer": id, "rows": [1]})).unwrap();
+    s.run("layout.new", &json!({"name": "Page"})).unwrap();
+    // Panned away: the read leaves the selected feature out, and its selection with it.
+    draw_in(&mut s, left);
+    assert_eq!((held(&s), s.map().layer(id).unwrap().selection.len()), (2, 0));
+    s.run("edit.undo", &json!({})).unwrap();
+    let l = s.map().layer(id).unwrap();
+    assert!(l.selection.is_empty() && !l.parks_selection());
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
 }
