@@ -1995,11 +1995,13 @@ mod tests {
     const SCRATCH: &str = "rustgis_scratch_";
 
     /// Drops the role a test made to read `table`, when there is one: its grant on the schema
-    /// first, which would keep it (dropping the table takes the table's grants).
+    /// first, which would keep it (dropping the table takes the table's grants), and the test
+    /// login's membership, which `SET ROLE` needs (dropping the role would take it too).
     fn drop_reader(table: &str) -> String {
         format!(
             "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{table}_reader') THEN \
-             REVOKE ALL ON SCHEMA public FROM {table}_reader; DROP ROLE {table}_reader; END IF; END $$;"
+             REVOKE ALL ON SCHEMA public FROM {table}_reader; REVOKE {table}_reader FROM CURRENT_USER; DROP ROLE {table}_reader; \
+             END IF; END $$;"
         )
     }
 
@@ -2124,7 +2126,7 @@ mod tests {
             "DROP TABLE IF EXISTS {name}; \
              CREATE TABLE {name} (id integer PRIMARY KEY, geom geometry(Point, 4326), \"rustgis id\" text, \"rustgis rn\" integer, hidden bytea); \
              INSERT INTO {name} SELECT i, ST_SetSRID(ST_MakePoint(i, i), 4326), 'row ' || i, -i FROM generate_series(1, 50) i; \
-             {} CREATE ROLE {name}_reader NOLOGIN; GRANT USAGE ON SCHEMA public TO {name}_reader; \
+             {} CREATE ROLE {name}_reader NOLOGIN; GRANT {name}_reader TO CURRENT_USER; GRANT USAGE ON SCHEMA public TO {name}_reader; \
              GRANT SELECT (id, geom, \"rustgis id\", \"rustgis rn\") ON {name} TO {name}_reader;",
             drop_reader(&name)
         );
