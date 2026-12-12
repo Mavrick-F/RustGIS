@@ -6243,9 +6243,57 @@ fn same_class_basis(now: &Renderer, before: &Renderer) -> bool {
     }
 }
 
-/// Clones `app.session.project` with any live class-colour drag preview reverted in the clone so
-/// autosave and crash-recovery copies contain only committed colours while the live preview stays
-/// visible in the app.
+/// A label colour or label size drag, held in `RustGisApp` beside `class_color_drag`: where its
+/// preview is (project and map) and how to take it out of a project and put it back, so
+/// `without_drag_previews` and `committed_project_snapshot` treat them as they do a class colour
+/// (#4241).
+pub(crate) trait LabelDrag {
+    /// Project open counter (`Session::opened`) the drag began in.
+    fn opened(&self) -> u64;
+    /// Originating map (`Map::instance_id`).
+    fn map(&self) -> u64;
+    /// Puts the pre-drag value back in the originating map of `project`; false when its layer or
+    /// class is gone.
+    fn restore(&self, project: &mut rustgis_engine::Project) -> bool;
+    /// Sets the dragged value in the originating map of `project`; false when its layer or class
+    /// is gone.
+    fn preview(&self, project: &mut rustgis_engine::Project) -> bool;
+    /// Whether the active map still holds the pre-drag value, so an intervening command left it be.
+    fn baseline_kept(&self, session: &Session) -> bool;
+}
+
+/// Puts a label drag's pre-drag value back in its originating map (without bumping undo state).
+pub(crate) fn restore_label_drag(session: &mut Session, drag: &impl LabelDrag) -> bool {
+    session.opened == drag.opened() && drag.restore(&mut session.project)
+}
+
+/// Re-applies a label drag's preview after a command ran, if it can go on: the project and map are
+/// the ones it began in, the command left no earlier undo state behind and left the value alone.
+fn reapply_label_drag<D: LabelDrag>(
+    app: &mut RustGisApp,
+    drag: Option<D>,
+    unchanged: bool,
+    keep_after_change: bool,
+    undo_before: usize,
+) -> Option<D> {
+    let drag = drag?;
+    let kept = unchanged
+        || (keep_after_change
+            && app.session.opened == drag.opened()
+            && app.session.map().instance_id() == drag.map()
+            && app.session.undo_depth() >= undo_before
+            && drag.baseline_kept(&app.session));
+    if kept {
+        drag.preview(&mut app.session.project);
+        Some(drag)
+    } else {
+        None
+    }
+}
+
+/// Clones `app.session.project` with any live drag preview (class colour, label colour, label size)
+/// reverted in the clone so autosave and crash-recovery copies contain only committed values while
+/// the live preview stays visible in the app.
 pub(crate) fn committed_project_snapshot(app: &RustGisApp) -> rustgis_engine::Project {
     let mut project = app.session.project.clone();
     if let Some(drag) = &app.class_color_drag
@@ -6255,16 +6303,38 @@ pub(crate) fn committed_project_snapshot(app: &RustGisApp) -> rustgis_engine::Pr
     {
         restore_class_color_on_layer(layer, drag);
     }
+    if let Some(drag) = &app.label_color_drag
+        && app.session.opened == drag.opened()
+    {
+        drag.restore(&mut project);
+    }
+    if let Some(drag) = &app.label_size_drag
+        && app.session.opened == drag.opened()
+    {
+        drag.restore(&mut project);
+    }
     project
 }
 
-/// Runs `f` with any live class-colour drag preview temporarily reverted so that an intervening
-/// command never captures an uncommitted preview colour in its undo snapshot.
-pub(crate) fn without_class_color_preview<T>(app: &mut RustGisApp, keep_after_change: bool, f: impl FnOnce(&mut RustGisApp) -> T) -> T {
-    let Some(mut drag) = app.class_color_drag.take() else {
+/// Runs `f` with any live drag preview (class colour, label colour, label size) temporarily
+/// reverted so that an intervening command never captures an uncommitted preview in its undo
+/// snapshot.
+pub(crate) fn without_drag_previews<T>(app: &mut RustGisApp, keep_after_change: bool, f: impl FnOnce(&mut RustGisApp) -> T) -> T {
+    if app.class_color_drag.is_none() && app.label_color_drag.is_none() && app.label_size_drag.is_none() {
         return f(app);
-    };
-    restore_class_color_preview(&mut app.session, &drag);
+    }
+    let class = app.class_color_drag.take();
+    let color = app.label_color_drag.take();
+    let size = app.label_size_drag.take();
+    if let Some(drag) = &class {
+        restore_class_color_preview(&mut app.session, drag);
+    }
+    if let Some(drag) = &color {
+        restore_label_drag(&mut app.session, drag);
+    }
+    if let Some(drag) = &size {
+        restore_label_drag(&mut app.session, drag);
+    }
     let state_before = app.session.state();
     let undo_before = app.session.undo_depth();
     let opened_before = app.session.opened;
@@ -6273,24 +6343,24 @@ pub(crate) fn without_class_color_preview<T>(app: &mut RustGisApp, keep_after_ch
     let rev_after = app.session.revision;
     let unchanged =
         app.session.state() == state_before && app.session.opened == opened_before && app.session.map().instance_id() == map_before;
-    if unchanged {
-        apply_class_color_preview(&mut app.session, &drag);
-        // Keep a revision bump `f` made (a camera move changes no undoable state but must still
-        // reach crash recovery); restoring and re-applying the same preview adds none.
-        app.session.revision = rev_after;
-        app.class_color_drag = Some(drag);
-    } else if keep_after_change
-        && app.session.opened == drag.opened
-        && app.session.map().instance_id() == drag.map
-        && app.session.undo_depth() >= undo_before
-        && refresh_class_color_drag(&app.session, &mut drag)
-    {
-        apply_class_color_preview(&mut app.session, &drag);
-        app.session.revision = app.session.revision.wrapping_add(1);
-        app.class_color_drag = Some(drag);
-    } else {
-        app.session.revision = app.session.revision.wrapping_add(1);
-    }
+    app.class_color_drag = class.and_then(|mut drag| {
+        let kept = unchanged
+            || (keep_after_change
+                && app.session.opened == drag.opened
+                && app.session.map().instance_id() == drag.map
+                && app.session.undo_depth() >= undo_before
+                && refresh_class_color_drag(&app.session, &mut drag));
+        kept.then(|| {
+            apply_class_color_preview(&mut app.session, &drag);
+            drag
+        })
+    });
+    app.label_color_drag = reapply_label_drag(app, color, unchanged, keep_after_change, undo_before);
+    app.label_size_drag = reapply_label_drag(app, size, unchanged, keep_after_change, undo_before);
+    // Keep a revision bump `f` made (a camera move changes no undoable state but must still reach
+    // crash recovery); restoring and re-applying the same preview adds none. A command that changed
+    // the state moves it on, whether the previews go on or end.
+    app.session.revision = if unchanged { rev_after } else { rev_after.wrapping_add(1) };
     out
 }
 

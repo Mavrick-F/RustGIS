@@ -1379,11 +1379,27 @@ fn keep_glyphs(
     color: Rgba,
     lean: impl Fn(&FontRef<'static>) -> bool,
 ) {
+    for run in glyph_runs(glyphs, origin, px, spacing, color, lean) {
+        pm.glyphs(run);
+    }
+}
+
+/// `glyphs` as runs of one face each, from `origin` (the pen's start on the baseline), `spacing`
+/// pixels between letters, those in a face `lean` says slanted.
+fn glyph_runs(
+    glyphs: &[Shaped],
+    origin: (f32, f32),
+    px: f32,
+    spacing: f32,
+    color: Rgba,
+    lean: impl Fn(&FontRef<'static>) -> bool,
+) -> Vec<crate::vector::GlyphRun> {
     let placed: Vec<(usize, &Shaped)> = glyphs.iter().enumerate().collect();
+    let mut runs = Vec::new();
     for run in placed.chunk_by(|a, b| std::ptr::eq(a.1.0, b.1.0)) {
         let Some(&(_, &(font, ..))) = run.first() else { continue };
         let kx = if lean(font) { -SLANT } else { 0.0 };
-        pm.glyphs(crate::vector::GlyphRun {
+        runs.push(crate::vector::GlyphRun {
             font,
             size: px,
             color: tiny_skia::Color::from_rgba8(color.r(), color.g(), color.b(), color.a()),
@@ -1391,7 +1407,64 @@ fn keep_glyphs(
             glyphs: run.iter().map(|&(i, &(_, id, x, ch))| crate::vector::Glyph { id, x: x + spacing * i as f32, ch }).collect(),
             halo: None,
             decorative: false,
+            outline: None,
         });
+    }
+    runs
+}
+
+/// Draws `text` as [`styled_at`] does, its letters filled in `color` unless `fill` is false, with
+/// `outline` (its colour, and its width in pixels) along their edges, centred on them and
+/// round-joined (#3459). On a recording it is kept as the text's one run, the outline its stroke.
+/// An outline of no width, or one that isn't a number, is none: the text is drawn filled.
+#[expect(clippy::too_many_arguments, reason = "the text's place, size, face and spacing, and its paint")]
+pub fn styled_outlined_at(
+    pm: &mut Canvas,
+    text: &str,
+    left: f32,
+    cy: f32,
+    px: f32,
+    (color, fill): (Rgba, bool),
+    face: Face,
+    spacing: f32,
+    outline: Option<(Rgba, f32)>,
+) {
+    let Some((ink, width)) = outline.filter(|(_, w)| w.is_finite() && *w > 0.0) else {
+        styled_at(pm, text, left, cy, px, color, face, spacing);
+        return;
+    };
+    if pm.is_recording() {
+        let line = tiny_skia::Color::from_rgba8(ink.r(), ink.g(), ink.b(), ink.a());
+        pm.outlined(crate::vector::GlyphOutline { color: line, width, fill }, |c| styled_at(c, text, left, cy, px, color, face, spacing));
+        return;
+    }
+    if fill {
+        styled_at(pm, text, left, cy, px, color, face, spacing);
+    }
+    if !(left.is_finite() && cy.is_finite() && px.is_finite() && spacing.is_finite()) || px <= 0.0 {
+        return;
+    }
+    let Some((f, slanted)) = face_font(face) else { return };
+    let sf = f.as_scaled(em(f, px));
+    let base = cy + (sf.ascent() + sf.descent()) / 2.0;
+    let (glyphs, _, missing) = shape(text, px, f, sans_beside(f, face));
+    if !fill {
+        // Said once: `styled_at` says it for filled letters.
+        crate::approximations::missing_glyphs(missing);
+    }
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(ink.r(), ink.g(), ink.b(), ink.a());
+    paint.anti_alias = true;
+    let stroke = tiny_skia::Stroke {
+        width,
+        line_join: tiny_skia::LineJoin::Round,
+        line_cap: tiny_skia::LineCap::Round,
+        ..tiny_skia::Stroke::default()
+    };
+    for run in glyph_runs(&glyphs, (left, base), px, spacing, color, |gf| leans(face, f, slanted, gf)) {
+        if let Some(path) = run.outline() {
+            pm.stroke_path(&path, &paint, &stroke, run.transform, None);
+        }
     }
 }
 

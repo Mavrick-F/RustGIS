@@ -3,14 +3,73 @@
 use super::*;
 use crate::RustGisApp;
 use egui::Ui;
-use rustgis_engine::map::layout::{Element, ElementKind, Layout};
+use rustgis_engine::map::layout::{Element, ElementKind, Layout, TEXT_OUTLINE_WIDTH, TextFill, TextOutline};
 use serde_json::{Value, json};
 
-/// A text's own rows in the grid: its halo.
+/// A text's own rows in the grid: its halo, its outline and its fill.
 pub(super) fn text_rows(app: &mut RustGisApp, ui: &mut Ui, e: &Element, update: &dyn Fn(&mut RustGisApp, Value)) {
-    let ElementKind::Text { halo, color, .. } = &e.kind else { return };
+    let ElementKind::Text { halo, color, outline, fill, .. } = &e.kind else { return };
     // Its text, size, colour and boldness are the shared form, below the grid.
     crate::textform::halo_rows(app, ui, egui::Id::unique(("text_halo", e.id)), halo, *color, update);
+    outline_rows(app, ui, egui::Id::unique(("text_outline", e.id)), *outline, *fill, update);
+}
+
+/// A text's Outline row (#3459), and once it has one, its colour, its width and the Fill row: the
+/// letters filled in the text's colour or left empty. A fill is offered only with an outline, as
+/// letters with neither wouldn't show.
+fn outline_rows(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    id: egui::Id,
+    outline: Option<TextOutline>,
+    fill: TextFill,
+    update: &dyn Fn(&mut RustGisApp, Value),
+) {
+    let input_label = ui.label(tl!("Outline"));
+    let mut on = outline.is_some();
+    if ui.checkbox(&mut on, "").labelled_by(input_label.id).on_hover_text(tl!("A line along the edge of each letter")).changed() {
+        // Taken away, the letters are filled again.
+        update(app, if on { json!({"outline": {}}) } else { json!({"outline": null, "fill": null}) });
+    }
+    ui.end_row();
+    let Some(o) = outline else { return };
+    ui.label(tl!("Outline color"));
+    let mut c = crate::theme::c32(o.color);
+    let r = crate::widgets::color_button(ui, &mut c);
+    if r.changed() {
+        crate::widgets::one_step_per_press(app, &r);
+        update(app, json!({"outline": {"color": crate::theme::rgba(c).hex()}}));
+    }
+    ui.end_row();
+    let input_label = ui.label(tl!("Outline width"));
+    let mut width = o.width;
+    let drag = crate::widgets::Dragged::lend(ui, id.with("width"), &mut width);
+    let r = ui
+        .add(egui::DragValue::new(&mut width).update_while_editing(false).range(TEXT_OUTLINE_WIDTH).speed(0.05).suffix(" pt"))
+        .labelled_by(input_label.id);
+    if drag.settled(ui, &r, &mut width) && (width - o.width).abs() > 1e-6 {
+        update(app, json!({"outline": {"width": width}}));
+    }
+    ui.end_row();
+    let input_label = ui.label(tl!("Fill"));
+    let now = fill.kept();
+    let mut chosen = now;
+    egui::ComboBox::from_id_salt(id.with("fill"))
+        .selected_text(tl!(now.label()))
+        .show_ui(ui, |ui| {
+            for v in TextFill::ALL {
+                if ui.selectable_label(now == v, tl!(v.label())).clicked() {
+                    chosen = v;
+                }
+            }
+        })
+        .response
+        .labelled_by(input_label.id)
+        .on_hover_text(tl!("Solid fills the letters in the text's color; None leaves only their outline"));
+    if chosen != now {
+        update(app, json!({"fill": chosen.code()}));
+    }
+    ui.end_row();
 }
 
 /// The shared text form below the grid.

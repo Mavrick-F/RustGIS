@@ -460,6 +460,14 @@ A map frame's graticule was drawn at a wider step than asked, because its step w
 
 **What to do:** Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.
 
+### `changed.grid-type-step` { #changed.grid-type-step }
+
+A map frame's grid changed type, between a graticule and a measured grid, so the step it had, and its step across, were cleared, as degrees and map units don't carry over: the grid picks its own step.
+
+**Where you see it:** changing a map frame's grid **Type** in the Format pane, or its `type` with `layout.update` or `layout.addElement`, when the grid had an **Interval** (`step`) or an **Interval across** (`stepY`) of its own.
+
+**What to do:** Give the grid a step for its new type (`step`, and `stepY` for a step across of its own), with the type or after it.
+
 ### `changed.overlay-grid` { #changed.overlay-grid }
 
 Polygons or lines were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border or an end shared with a feature the tool left whole may no longer match.
@@ -546,6 +554,14 @@ Symbol levels were drawn less strictly than set: part of a layer was drawn a fea
 
 **What to do:** Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest; for a symbol's outlines left out, draw them as a line layer of the polygons' outlines.
 
+### `approximated.terrain-tiles` { #approximated.terrain-tiles }
+
+A 3D terrain's elevation tiles couldn't be read, with no coarser tile to stand in for them, so the ground they cover has no known height and was drawn at 0 m. A lake with a level of its own keeps it.
+
+**Where you see it:** a tilted view, export or layout map frame with 3D terrain on elevation tiles (`map.terrain` with `"tiles"`), when a tile its drawn ground reads heights from fails (a server that errors or has none there). A tile still on its way, or one with a coarser tile read to stand in, isn't counted. The notice gives how many tiles.
+
+**What to do:** Check the terrain's tile address and that its server has tiles there, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is not asked for again at once: after fixing the server, wait for the tile cache's retry delay (60 seconds, or the delay the server asked for) before drawing again.
+
 ### `approximated.nodata-gap` { #approximated.nodata-gap }
 
 A height or other value was interpolated across cells with no value: a place on a line whose cell is no-data, or that lies between vertices with no-data between them, got a value from the nearest vertices with one on either side.
@@ -569,6 +585,14 @@ A line of sight read the ground at points more than a cell apart, because it rea
 **Where you see it:** a line of sight (`analysis.lineOfSight`, Exploratory 3D Analysis in the Workflows pane) 10,000 cells of its elevation raster long or more, counted along its longer axis on the grid as its points run, or one on a grid whose scale changes so much along it (Web Mercator toward a pole) that its 10,000 points are more than a cell apart where its cells are smallest, or one part of which has no place in the raster's coordinate system (read as hidden, the points along it unmeasured). The notice gives the spacing, or how many points were read.
 
 **What to do:** Check the target with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line.
+
+### `approximated.cell-scale` { #approximated.cell-scale }
+
+A terrain result measured a Mercator elevation model's cells as they are stored, not as long as they are on the ground, so its slopes or shading come out too flat (cells shorter on the ground) or too steep (cells longer on the ground), unless a zFactor already makes up for it.
+
+**Where you see it:** slope, percent slope or hillshade (`raster.function`, `raster.functionChain`, the Function Editor) on an elevation model in Web Mercator (EPSG:3857) or another Mercator system (World Mercator EPSG:3395, ESRI:54004), whose cells are shorter on the ground by about the cosine of the latitude (or longer, in a custom definition with a `+lat_ts` farther from the equator than the model, or a `+k_0` below the cosine of the model's latitude). One notice lists each raster and function with that factor at the raster's centre latitude, and how many steps it covers. Aspect isn't affected, and a geographic or other projected model gets no notice.
+
+**What to do:** Project the elevation model to a local system (a UTM zone) before running slope or hillshade; when the zFactor is 1 the notice also gives a zFactor that fits the model's centre latitude, right only near it, unless the zFactor already makes up for it.
 
 ### `approximated.staging-scale` { #approximated.staging-scale }
 

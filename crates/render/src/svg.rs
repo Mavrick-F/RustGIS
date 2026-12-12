@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 
 use rustgis_data::capped::Limit;
 use rustgis_map::Map;
-use rustgis_map::layout::{ElementKind, FontFamily, Layout, LineHead, PT_PER_MM, TextAlign, frame_camera};
+use rustgis_map::layout::{ElementKind, FontFamily, Layout, LineHead, PT_PER_MM, TextAlign, TextFill, frame_camera};
 
 use crate::layout::{MAX_PIXELS, PageInfo, expand, page_geometry, record_element, render_element};
 
@@ -115,7 +115,10 @@ fn elements(
         // Stopped here, before the next element is drawn, once the document has passed its limit.
         defs.fits(s.len())?;
         let _ = writeln!(s, r#"<g id="element-{}" inkscape:label="{}" inkscape:groupmode="layer">"#, e.id, esc(&e.name));
-        // Its background first, as a shape of its own (#2257): the content drawn as a picture
+        // Its soft shadow first (#3458), under its background and itself: a picture, worked out
+        // at the page's resolution up to 300 dpi, as a PDF page keeps it.
+        shadow(&mut s, layout, e, dpi, defs)?;
+        // Its background next, as a shape of its own (#2257): the content drawn as a picture
         // below leaves it out (`draw_page` draws backgrounds only on the whole page).
         background(&mut s, (layout, &*maps), e, ppp * PT_PER_MM);
         let (x, y, w, h) = (e.x, e.y, e.w, e.h);
@@ -142,6 +145,8 @@ fn elements(
                 line_spacing,
                 case,
                 halo,
+                outline,
+                fill,
             } => {
                 let first = layout.first_frame().and_then(|id| layout.element(id)).and_then(|f| match &f.kind {
                     ElementKind::MapFrame { map, center, scale, bearing, pitch, .. } => {
@@ -225,7 +230,19 @@ fn elements(
                     element(&mut s, &stroked);
                     s.push_str("</g>\n");
                 }
-                element(&mut s, &paint("fill", *color));
+                // Its outline (#3459): the text's own stroke, over its fill or alone, as a PDF writes
+                // it, its width in points as the size is.
+                let mut painted =
+                    if fill.kept() == TextFill::Solid || outline.is_none() { paint("fill", *color) } else { r#" fill="none""#.to_string() };
+                if let Some(o) = outline.map(|o| o.in_range()) {
+                    let _ = write!(
+                        painted,
+                        r#"{} stroke-width="{}" stroke-linejoin="round""#,
+                        paint("stroke", o.color),
+                        num(o.width * 1.33 / PT_PER_MM)
+                    );
+                }
+                element(&mut s, &painted);
             }
             ElementKind::Rectangle { fill, outline, width, radius, dash } => {
                 let rx = radius.clamp(0.0, w.min(h) / 2.0);
@@ -404,6 +421,39 @@ fn stroke(color: rustgis_map::Rgba, width: f64, dash: Option<&rustgis_map::symbo
     } else {
         r#" stroke="none""#.into()
     }
+}
+
+/// An element's soft shadow (#3458) as an `<image>` on the page, in millimetres: the picture
+/// [`crate::layout::element_shadow`] casts, turned with a turned element, worked out at the page's
+/// resolution at `dpi`, up to [`crate::layout::SHADOW_RECORDED_K`]. Nothing when it has none; past
+/// what memory allows it is left out, and that is said. `None` once the document passes its limit.
+fn shadow(s: &mut String, layout: &Layout, e: &rustgis_map::layout::Element, dpi: f64, defs: &vectors::Defs) -> Option<()> {
+    if !e.shadow.is_some_and(|_| e.kind.casts_shadow()) {
+        return Some(());
+    }
+    let (w, h, k) = page_geometry(layout, dpi);
+    let sk = k.min(crate::layout::SHADOW_RECORDED_K);
+    let page = tiny_skia::IntRect::from_xywh(0, 0, w, h)?;
+    match crate::layout::element_shadow(e, sk, (page, k)) {
+        crate::shadow::Cast::Shadow { pixmap, x, y } => {
+            let png = defs.picture_base64(&pixmap, s.len())?;
+            let _ = writeln!(
+                s,
+                r#"<image x="{}" y="{}" width="{}" height="{}" preserveAspectRatio="none" xlink:href="data:image/png;base64,{}"/>"#,
+                num(f64::from(x) / sk),
+                num(f64::from(y) / sk),
+                num(f64::from(pixmap.width()) / sk),
+                num(f64::from(pixmap.height()) / sk),
+                png
+            );
+        }
+        crate::shadow::Cast::Nothing => {}
+        crate::shadow::Cast::NoMemory => {
+            let name = if e.name.trim().is_empty() { e.kind.code() } else { &e.name };
+            crate::approximations::element_shadow_left_out(format!("layout {:?}, {name} ({})", layout.name, e.id));
+        }
+    }
+    Some(())
 }
 
 /// An element's background (#2257) as a `<rect>`: its box grown by the padding, its corners

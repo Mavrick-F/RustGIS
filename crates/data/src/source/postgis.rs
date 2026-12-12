@@ -924,6 +924,13 @@ pub struct PostgisSource {
     /// The part of the layer's definition query every read adds to its condition
     /// ([`FeatureSource::narrowed`]).
     pushed: Option<Arc<Where>>,
+    /// Ends the names a read gives its own columns, so they name none of the table's
+    /// ([`internal_tag`]).
+    tag: String,
+    /// The table's columns the expressions after the id in [`Self::select`] read
+    /// (`t."geom", t."name"`): a view's read takes only these, which the user may be allowed to
+    /// read where not every column.
+    raw: Vec<String>,
 }
 
 impl std::fmt::Debug for PostgisSource {
@@ -1040,8 +1047,10 @@ impl PostgisSource {
         let mut fields = Vec::new();
         let mut casts = Vec::new();
         let mut columns = Vec::new();
+        let mut raw = vec![format!("t.{}", ident(&table.column))];
         let mut pk = None;
         let mut relkind = String::new();
+        let tag = internal_tag(&cols.iter().filter_map(|r| r.try_get::<_, String>(0).ok()).collect::<Vec<_>>());
         for r in &cols {
             let (Ok(name), Ok(ty), Ok(is_pk), Ok(kind)) =
                 (r.try_get::<_, String>(0), r.try_get::<_, String>(1), r.try_get::<_, bool>(2), r.try_get::<_, String>(3))
@@ -1058,6 +1067,7 @@ impl PostgisSource {
             }
             if let Some((ft, cast)) = field_cast(&ty) {
                 casts.push(format!("{}::{cast}", ident(&name)));
+                raw.push(format!("t.{}", ident(&name)));
                 columns.push(compared(&name, &ty, ft, utf8));
                 fields.push(Field::new(name, ft));
             }
@@ -1108,6 +1118,8 @@ impl PostgisSource {
             lonlat_wkb,
             columns,
             pushed: None,
+            tag,
+            raw,
         };
         src.info.indexed = src.has_index();
         src.info.count = src.count_rows();
@@ -1358,15 +1370,8 @@ impl PostgisSource {
     /// [`FeatureSource::narrowed`], as this type: a field is compared on the server only when it
     /// is the source's field of that place, name and type.
     fn narrowed_by(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<(PostgisSource, Applied)> {
-        let columns: Vec<Option<pg_where::Column>> = fields
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let same = self.info.fields.get(i).is_some_and(|g| g.name == f.name && g.ty == f.ty);
-                self.columns.get(i).filter(|_| same).cloned().flatten()
-            })
-            .collect();
-        let (w, applied) = pg_where::translate(query, &columns)?;
+        let columns = pg_where::matched(&self.info.fields, &self.columns, fields);
+        let (w, applied) = pg_where::translate(query, &columns, pg_where::Dialect::Postgres)?;
         let mut source = self.clone();
         source.pushed = Some(Arc::new(w));
         Some((source, applied))
@@ -1823,10 +1828,47 @@ fn row_extent(r: &postgres::Row) -> Option<Extent> {
     }
 }
 
+/// What ends a read's own column names, `rustgis id` and `rustgis rn` ([`PostgisSource::read_sql`]),
+/// so neither is one of the table's column `names`: nothing, else the first number (` 1`, ` 2`…)
+/// that does. The names stay short, far within the server's 63 bytes, so it never cuts them.
+fn internal_tag(names: &[String]) -> String {
+    let clashes = |tag: &str| names.iter().any(|n| *n == format!("rustgis id{tag}") || *n == format!("rustgis rn{tag}"));
+    // Each name clashes with at most one number: one past them all is free.
+    (0..=names.len()).map(|i| if i == 0 { String::new() } else { format!(" {i}") }).find(|tag| !clashes(tag)).unwrap_or_default()
+}
+
 /// The box a read narrows its query by when the request gives it in the table's own system
 /// ([`Request::own`], [`Reproject::own_box`]); `None` otherwise, for the extent to be converted.
 fn own_query_box(reproject: Option<&Reproject>, req: &Request) -> Option<Extent> {
     reproject.and_then(|r| r.own_box(req))
+}
+
+impl PostgisSource {
+    /// The rows matching `filter`, counted in the same statement: every one when no more than
+    /// `limit` match, else an evenly spread sample of at most `limit` of them, every `step`-th
+    /// row, `step` being the count over `limit` rounded up as [`stride`] gives it. Each row ends
+    /// with the count. Rows are numbered as they are, and only those kept are converted (the
+    /// geometry, the casts): the expressions name the table's columns, which the sample carries
+    /// ([`Self::raw`]).
+    fn read_sql(&self, from: &str, filter: &str, limit: usize) -> String {
+        let id = self.select.first().map(String::as_str).unwrap_or("0");
+        let rest: Vec<String> = self.select.iter().enumerate().skip(1).map(|(i, e)| format!("{e} AS c{i}")).collect();
+        let n = "(SELECT n FROM \"rustgis n\")";
+        // The sample carries the table's columns beside its own two, named so they clash with none.
+        let (key, rn) = (format!("\"rustgis id{}\"", self.tag), format!("\"rustgis rn{}\"", self.tag));
+        let inner: Vec<String> =
+            self.raw.iter().cloned().chain([format!("{id} AS {key}"), format!("row_number() OVER () AS {rn}")]).collect();
+        // The step is `stride(n, limit)`: the count over the limit rounded up, at least 1. The two
+        // must agree, as `read` gives the batch's step from `stride`.
+        format!(
+            "WITH \"rustgis n\" AS (SELECT count(*) AS n FROM {from} WHERE {filter}) \
+             SELECT {key} AS c0, {}, {n} AS c{} FROM (SELECT {} \
+             FROM {from} t WHERE {filter}) s WHERE ({rn} - 1) % GREATEST(({n} + {limit} - 1) / {limit}, 1) = 0 LIMIT {limit}",
+            rest.join(", "),
+            self.select.len(),
+            inner.join(", ")
+        )
+    }
 }
 
 impl FeatureSource for PostgisSource {
@@ -1841,6 +1883,34 @@ impl FeatureSource for PostgisSource {
         Some(Narrowed { source: Box::new(source), applied })
     }
 
+    /// `ST_Extent` of the rows a read keeps (with the part of a definition query it applies),
+    /// within the probe's time: a server that can't answer in time gives the error. One request,
+    /// which Cancel doesn't stop.
+    fn measured_extent(&self) -> Option<Result<Extent>> {
+        let (filter, params) = self.condition(None);
+        // Where the server converts the features to longitude/latitude, as it does to draw them,
+        // the extent is of the converted features: a box converted at its edges can miss a pole
+        // or a bend its features reach.
+        let server = self.reproject.is_none() && self.srid != 0 && self.srid != 4326;
+        let measured_geometry = if server { format!("ST_Transform({}, 4326)", self.native) } else { self.native.clone() };
+        let sql = format!(
+            "SELECT ST_XMin(b), ST_YMin(b), ST_XMax(b), ST_YMax(b) FROM (SELECT ST_Extent({measured_geometry}) AS b FROM {} WHERE {filter}) s WHERE b IS NOT NULL",
+            self.table.sql_from()
+        );
+        let params = refs(&params);
+        let measured = self.conn.snapshot(Some(PROBE_TIMEOUT), |t| t.query_opt(sql.as_str(), &params)).and_then(|row| {
+            let Some(native) = row.as_ref().and_then(row_extent) else { return Ok(Extent::EMPTY) };
+            let lonlat = match &self.reproject {
+                // Converted by RustGIS: its box, converted along its edges as the table's extent is.
+                Some(r) => Some(r.extent_to_lonlat(&native)).filter(|e| !e.is_empty()),
+                None if server => Some(native),
+                None => self.server_transform(&native, self.srid, 4326)?,
+            };
+            lonlat.ok_or_else(|| DataError::Format("the server can't give the features' extent in longitude/latitude".into()))
+        });
+        Some(measured)
+    }
+
     fn reads_own_box(&self) -> bool {
         true
     }
@@ -1851,7 +1921,7 @@ impl FeatureSource for PostgisSource {
         self.held
     }
 
-    /// Refuses an unbounded view before the server counts or samples the query.
+    /// Refuses an unbounded view before it reaches the server.
     fn read(&self, req: &Request) -> Result<Batch> {
         let limit = clamp_limit(req.limit);
         let mut out = Batch::default();
@@ -1868,28 +1938,18 @@ impl FeatureSource for PostgisSource {
         let (filter, params) = self.condition(native);
         let params = refs(&params);
         let from = self.table.sql_from();
-        // Counted first, so a sample keeps every `step`-th row, numbered on the server; both in
-        // one snapshot, so the count is of the rows read.
-        let (matched, step, rows) = self.conn.snapshot(None, |t| {
-            let n: i64 = t.query_one(format!("SELECT count(*) FROM {from} WHERE {filter}").as_str(), &params)?.try_get(0)?;
-            let matched = u64::try_from(n).unwrap_or(0);
-            let step = stride(matched, limit);
-            let sql = if step <= 1 {
-                let cols: Vec<String> = self.select.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
-                format!("SELECT {} FROM {from} WHERE {filter} LIMIT {limit}", cols.join(", "))
-            } else {
-                // Rows are numbered as they are, and only those kept are converted (the geometry,
-                // the casts): the expressions name the table's columns, which the sample carries.
-                let id = self.select.first().map(String::as_str).unwrap_or("0");
-                let rest: Vec<String> = self.select.iter().enumerate().skip(1).map(|(i, e)| format!("{e} AS c{i}")).collect();
-                format!(
-                    "SELECT \"rustgis id\" AS c0, {} FROM (SELECT t.*, {id} AS \"rustgis id\", row_number() OVER () AS \"rustgis rn\" \
-                     FROM {from} t WHERE {filter}) s WHERE (\"rustgis rn\" - 1) % {step} = 0 LIMIT {limit}",
-                    rest.join(", ")
-                )
+        // Counted and read in one statement, which sees one snapshot, so the count is of the rows
+        // read: one round trip to the server, with no transaction around it.
+        let (matched, rows) = self.conn.with(|c| {
+            let rows = c.query(self.read_sql(&from, &filter, limit).as_str(), &params)?;
+            // Every read keeps the first match, so one of none is empty.
+            let n = match rows.first() {
+                Some(r) => r.try_get::<_, i64>(self.select.len())?,
+                None => 0,
             };
-            Ok((matched, step, t.query(sql.as_str(), &params)?))
+            Ok((u64::try_from(n).unwrap_or(0), rows))
         })?;
+        let step = stride(matched, limit);
         out.matched = matched;
         for r in &rows {
             // Dates that aren't ones are counted in the rows kept.
@@ -1929,6 +1989,24 @@ impl FeatureSource for PostgisSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Begins the name of each table these tests create (in `public`), which the tests reading every
+    /// table skip: another test may drop one as they read it.
+    const SCRATCH: &str = "rustgis_scratch_";
+
+    /// Drops the role a test made to read `table`, when there is one: its grant on the schema
+    /// first, which would keep it (dropping the table takes the table's grants).
+    fn drop_reader(table: &str) -> String {
+        format!(
+            "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{table}_reader') THEN \
+             REVOKE ALL ON SCHEMA public FROM {table}_reader; DROP ROLE {table}_reader; END IF; END $$;"
+        )
+    }
+
+    /// Whether `t` is one of the tables these tests create ([`SCRATCH`]).
+    fn scratch(t: &Table) -> bool {
+        t.schema == "public" && t.name.starts_with(SCRATCH)
+    }
 
     /// A read given its box in the table's own system narrows the query by it, not by its
     /// longitude/latitude extent converted; one in another system, or a table in
@@ -1995,6 +2073,8 @@ mod tests {
             lonlat_wkb: String::new(),
             columns: Vec::new(),
             pushed: None,
+            tag: String::new(),
+            raw: Vec::new(),
         }
     }
 
@@ -2021,6 +2101,93 @@ mod tests {
         assert!(src.narrowed(&query, &renamed).is_none());
     }
 
+    /// A view holding no more rows than the limit is read whole, its count the rows read, at the
+    /// limit too; one holding a row more is an evenly spread sample, counted. The same for a box,
+    /// and an empty one is complete. `RUSTGIS_TEST_POSTGIS` must allow creating a table and a role
+    /// (`CREATEROLE`): a role allowed only some columns reads it too.
+    #[test]
+    #[ignore = "needs a live PostGIS database with table creation and CREATEROLE rights in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_reads_a_view_whole_up_to_its_limit() {
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let writer = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("{SCRATCH}limit_{}", std::process::id());
+        struct Dropped<'a>(&'a Conn, &'a str);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                // Best effort, in a drop: one left behind is dropped by the setup of the next run.
+                let _ = self.0.with(|c| c.batch_execute(&format!("DROP TABLE IF EXISTS {}; {}", self.1, drop_reader(self.1))));
+            }
+        }
+        let _dropped = Dropped(&writer, &name);
+        let setup = format!(
+            "DROP TABLE IF EXISTS {name}; \
+             CREATE TABLE {name} (id integer PRIMARY KEY, geom geometry(Point, 4326), \"rustgis id\" text, \"rustgis rn\" integer, hidden bytea); \
+             INSERT INTO {name} SELECT i, ST_SetSRID(ST_MakePoint(i, i), 4326), 'row ' || i, -i FROM generate_series(1, 50) i; \
+             {} CREATE ROLE {name}_reader NOLOGIN; GRANT USAGE ON SCHEMA public TO {name}_reader; \
+             GRANT SELECT (id, geom, \"rustgis id\", \"rustgis rn\") ON {name} TO {name}_reader;",
+            drop_reader(&name)
+        );
+        writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
+        let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let table = find_table(&conn, &name).unwrap_or_else(|e| panic!("{e}"));
+        let src = PostgisSource::open(conn, table, None, None).unwrap_or_else(|e| panic!("{e}"));
+        let ten = Some(Extent::new(0.5, 0.5, 10.5, 10.5));
+        for (extent, limit, features, matched, complete) in [
+            (None, 51, 50, 50, true),
+            (None, 50, 50, 50, true),
+            (None, 49, 25, 50, false),
+            (None, 1, 1, 50, false),
+            (ten, 10, 10, 10, true),
+            (ten, 9, 5, 10, false),
+            (Some(Extent::new(60.0, 60.0, 70.0, 70.0)), 10, 0, 0, true),
+        ] {
+            let read = src.read(&Request { extent, limit, own: None }).unwrap_or_else(|e| panic!("{e}"));
+            let got = (read.features.len(), read.matched, read.complete);
+            assert_eq!(got, (features, matched, complete), "{extent:?}, limit {limit}");
+        }
+        // Columns named as the read names its own are read as the table holds them.
+        let read = src.read(&Request { extent: None, limit: 50, own: None }).unwrap_or_else(|e| panic!("{e}"));
+        let first = read.features.iter().find(|f| f.id == 1).unwrap_or_else(|| panic!("no row 1"));
+        let field = |name: &str| src.info.fields.iter().position(|f| f.name == name).unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(first.attrs.get(field("rustgis id")), Some(&Value::Text("row 1".into())));
+        assert_eq!(first.attrs.get(field("rustgis rn")), Some(&Value::Int(-1)));
+        // A read takes only the columns it reads: one allowed only those reads, as a sample too.
+        let (filter, params) = src.condition(None);
+        let read_as_reader = |limit| {
+            src.conn.with(|c| {
+                c.batch_execute(&format!("SET ROLE {name}_reader"))?;
+                let rows = c.query(src.read_sql(&src.table.sql_from(), &filter, limit).as_str(), &refs(&params));
+                c.batch_execute("RESET ROLE")?;
+                Ok(rows?.len())
+            })
+        };
+        assert_eq!(read_as_reader(50).unwrap_or_else(|e| panic!("{e}")), 50);
+        assert_eq!(read_as_reader(10).unwrap_or_else(|e| panic!("{e}")), 10);
+        // The role goes with the table, its grant on the schema too.
+        let left = writer
+            .with(|c| {
+                c.batch_execute(&format!("DROP TABLE {name}; {}", drop_reader(&name)))?;
+                c.query_one("SELECT count(*) FROM pg_roles WHERE rolname = $1", &[&format!("{name}_reader")])?.try_get::<_, i64>(0)
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(left, 0);
+    }
+
+    /// A read's own column names clash with none of the table's.
+    #[test]
+    fn a_read_names_its_columns_apart_from_the_tables() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(internal_tag(&names(&["id", "geom"])), "");
+        assert_eq!(internal_tag(&names(&["rustgis rn"])), " 1");
+        assert_eq!(internal_tag(&names(&["rustgis id", "rustgis rn 1", "rustgis id 2"])), " 3");
+        // However many columns take the names, the read's stay short (the server cuts past 63 bytes).
+        let many: Vec<String> = (0..60).map(|i| if i == 0 { "rustgis id".to_string() } else { format!("rustgis id {i}") }).collect();
+        let tag = internal_tag(&many);
+        assert_eq!(tag, " 60");
+        assert!(format!("rustgis id{tag}").len() <= 63);
+    }
+
     /// A definition query sent to a live server keeps the rows the expression keeps, no more and no
     /// fewer, for each kind of term sent: nulls, NaN, letters that fold past ASCII, LIKE's
     /// wildcards and a backslash. `RUSTGIS_TEST_POSTGIS` must allow creating a table.
@@ -2030,7 +2197,7 @@ mod tests {
         let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
         let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
         let writer = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
-        let name = format!("rustgis_where_{}", std::process::id());
+        let name = format!("{SCRATCH}where_{}", std::process::id());
         let setup = format!(
             "DROP TABLE IF EXISTS {name}; \
              CREATE TABLE {name} (id integer PRIMARY KEY, week int4, big int8, area numeric, depth float4, site varchar(40), code char(6), geom geometry(Point, 4326)); \
@@ -2117,6 +2284,12 @@ mod tests {
         let (narrowed, applied) = src.narrowed_by(&expr, &ds.fields).unwrap();
         assert_eq!(applied, Applied::Part);
         assert_eq!(narrowed.read(&Request::all()).unwrap().matched, 3);
+        // The server's extent of the rows a narrowed read keeps (#4301): weeks 49 at 1, 2 and 6.
+        let expr = crate::query::parse("week = 49", &ds).unwrap();
+        let (narrowed, _) = src.narrowed_by(&expr, &ds.fields).unwrap();
+        let e = narrowed.measured_extent().unwrap().unwrap_or_else(|e| panic!("{e}"));
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(e.min_x, 1.0) && near(e.min_y, 1.0) && near(e.max_x, 6.0) && near(e.max_y, 6.0), "{e:?}");
     }
 
     #[test]
@@ -2505,8 +2678,8 @@ mod tests {
         distinct.sort_unstable();
         distinct.dedup();
         assert_eq!(distinct.len(), size, "{pids:?}");
-        // Every table read at once reads as it does alone.
-        let tables = tables(&conn).unwrap();
+        // Every table read at once reads as it does alone, but for those other tests make and drop.
+        let tables: Vec<Table> = tables(&conn).unwrap().into_iter().filter(|t| !scratch(t)).collect();
         let open = |t: &Table| PostgisSource::open(conn.clone(), t.clone(), None, None).ok();
         let read = |src: &PostgisSource| {
             let mut ids: Vec<u64> =
@@ -2536,7 +2709,8 @@ mod tests {
         // A connection the server drops is opened again on the next use, which still works.
         let _ = conn.with(|c| c.batch_execute("SELECT pg_terminate_backend(pg_backend_pid())"));
         let all = tables(&conn).unwrap_or_else(|e| panic!("after a dropped connection: {e}"));
-        for t in all.iter().filter(|t| t.schema != "tiger") {
+        // Not the tables other tests make and drop as this one runs.
+        for t in all.iter().filter(|t| t.schema != "tiger" && !scratch(t)) {
             let fams = families(&conn, t).unwrap_or_else(|e| panic!("{}: {e}", t.label()));
             for f in fams.iter().copied().map(Some).chain(fams.is_empty().then_some(None)) {
                 let start = std::time::Instant::now();

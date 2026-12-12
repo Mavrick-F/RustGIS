@@ -237,6 +237,7 @@ mod tests {
             glyphs: text.chars().zip(0..).map(|(ch, i)| Glyph { id: font.glyph_id(ch), x: 11.0 * i as f32, ch }).collect(),
             halo: None,
             decorative: false,
+            outline: None,
         };
         let mut d = Drawing::new(200.0, 100.0);
         d.glyphs(run(0.0));
@@ -362,6 +363,7 @@ mod tests {
             glyphs: "Rio".chars().zip(0..).map(|(ch, i)| Glyph { id: font.glyph_id(ch), x: 11.0 * i as f32, ch }).collect(),
             halo,
             decorative: false,
+            outline: None,
         };
         let page = || {
             let mut d = Drawing::new(200.0, 100.0);
@@ -402,6 +404,55 @@ mod tests {
         assert_eq!(before.matches("BT\n").count(), 1, "the actual text is kept once");
         let artifact = artifact.split("EMC\n").next().unwrap();
         assert!(artifact.starts_with("BT\n") && !artifact.contains(" Tr\n"), "{artifact}");
+    }
+
+    /// An outline (#3459) without a fill is the text's own stroke in an embedded face (rendering
+    /// mode 1), in the outline's colour and alpha, as wide as the run's scale makes it, and not an
+    /// artifact; over a fill, or in outlines, a path stroked over the letters, or alone.
+    #[test]
+    fn an_outline_is_the_texts_own_stroke() {
+        let font = face(|_| ());
+        let run = |fill: bool, a: u8| GlyphRun {
+            font,
+            size: 20.0,
+            color: Color::BLACK,
+            transform: Transform::from_row(2.0, 0.0, 0.0, 2.0, 10.0, 40.0),
+            glyphs: "Rio".chars().zip(0..).map(|(ch, i)| Glyph { id: font.glyph_id(ch), x: 11.0 * i as f32, ch }).collect(),
+            halo: None,
+            decorative: false,
+            outline: Some(crate::vector::GlyphOutline { color: Color::from_rgba8(255, 0, 0, a), width: 1.5, fill }),
+        };
+        let page = |fill: bool, a: u8| {
+            let mut d = Drawing::new(200.0, 100.0);
+            d.glyphs(run(fill, a));
+            Page::drawing(d, 100.0, 50.0)
+        };
+        let streams =
+            |pdf: &[u8]| objects(pdf).into_iter().map(|o| String::from_utf8_lossy(&o.1).into_owned()).collect::<Vec<_>>().join("\n");
+        // Without a fill: the text's own stroke, mode 1.
+        let (pdf, outlined) = write_with(&[page(false, 128)], "Outline", Options { text: Text::Fonts, ..Options::default() });
+        assert!(outlined.is_empty());
+        let content = streams(&pdf);
+        let text = content.split("BT\n").nth(1).and_then(|t| t.split("ET\n").next()).unwrap_or_else(|| panic!("{content}"));
+        assert!(text.starts_with("1 Tr\n") && text.ends_with("] TJ\n0 Tr\n"), "{text}");
+        // Red, rounded, its 1.5 pixels doubled by the run's scale; the text itself, once.
+        assert!(content.contains("1 0 0 RG") && content.contains("3 w") && content.contains("1 J") && content.contains("1 j"), "{content}");
+        assert!(!content.contains("/Artifact") && content.matches("BT\n").count() == 1, "{content}");
+        let whole = String::from_utf8_lossy(&pdf);
+        assert!(whole.contains("/ca 1 /CA 0.501961"), "the outline's alpha alone: {whole}");
+        // Over a fill, opaque or not: the letters filled as text, once, and the outline a path
+        // stroked over the whole run, as a PNG draws it (mode 2 would stroke each glyph before
+        // filling the next, and knock the fill out under a translucent outline).
+        for a in [255, 128] {
+            let over = streams(&write_with(&[page(true, a)], "Outline", Options { text: Text::Fonts, ..Options::default() }).0);
+            assert!(!over.contains(" Tr\n") && over.matches("BT\n").count() == 1 && over.contains("\nS\n"), "{over}");
+            assert!(!over.contains("/Artifact"), "{over}");
+        }
+        // In outlines: a stroked path, over the letters set as text, or alone.
+        let filled = streams(&write_with(&[page(true, 128)], "Outline", Options { text: Text::Outlines, ..Options::default() }).0);
+        assert!(!filled.contains(" Tr\n") && filled.matches("BT\n").count() == 1 && filled.contains("\nS\n"), "{filled}");
+        let hollow = streams(&write_with(&[page(false, 128)], "Outline", Options { text: Text::Outlines, ..Options::default() }).0);
+        assert!(!hollow.contains("BT\n") && hollow.contains("\nS\n"), "{hollow}");
     }
 
     /// A face whose licence forbids embedding (fsType 2) is set in outlines, and said.

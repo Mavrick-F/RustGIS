@@ -334,6 +334,9 @@ pub fn go_to(s: &mut Session, hit: &Hit) -> CmdResult {
             if !e.is_empty() {
                 s.zoom_to(&e);
             }
+            // Not measured here: a layer read in place with a query is zoomed to what was measured
+            // last, else to whole, and says so (#4301).
+            super::shown::say_whole(s, *id);
             Ok(Value::Null)
         }
         Hit::Tile { index, identity, name, .. } => {

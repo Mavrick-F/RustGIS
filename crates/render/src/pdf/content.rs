@@ -275,6 +275,24 @@ impl Writer<'_, '_> {
             }
             return;
         }
+        // An outline (#3459): over filled letters, their glyphs' outlines stroked as a path over the
+        // text, which stays text, as a PNG strokes the whole line after filling it. (Mode 2 would
+        // fill and stroke each glyph in turn, so a letter's fill could cover the outline of the one
+        // before, and paints the two as a knockout group, so a translucent outline's inner half
+        // would show the page, not the fill.) Without a fill, in an embedded face, the text's own
+        // stroke (mode 1), so it stays text; in outlines, the path alone.
+        let outline = run.drawn_outline();
+        if let Some(o) = outline
+            && (!self.fonts.is_real(run.font) || o.fill)
+        {
+            let Some(path) = run.outline() else { return };
+            if o.fill {
+                let filled = GlyphRun { outline: None, glyphs: run.glyphs.clone(), ..*run };
+                self.glyphs(out, st, &filled);
+            }
+            self.stroke(out, st, &path, o.color, &GlyphRun::halo_stroke(o.width), run.transform);
+            return;
+        }
         let mut placed = Vec::with_capacity(run.glyphs.len());
         for g in &run.glyphs {
             if let Some(p) = self.fonts.place(self.doc, run.font, g.id, g.ch) {
@@ -284,7 +302,17 @@ impl Writer<'_, '_> {
         if placed.is_empty() {
             return;
         }
-        self.alpha(out, st, run.color.alpha());
+        match outline {
+            Some(o) => {
+                // Letters without a fill: only the outline's alpha.
+                self.alphas(out, st, 1.0, o.color.alpha());
+                let t = run.transform;
+                let scale = (t.sx * t.sy - t.kx * t.ky).abs().sqrt();
+                set_color(out, &mut st.stroke, o.color, "RG");
+                stroke_state(out, st, &GlyphRun::halo_stroke(o.width * scale));
+            }
+            None => self.alpha(out, st, run.color.alpha()),
+        }
         set_color(out, &mut st.fill, run.color, "rg");
         if let Some(w) = halo {
             // A text's stroke is in user space, not the text matrix's: the run's scale applied.
@@ -301,8 +329,14 @@ impl Writer<'_, '_> {
             out.extend_from_slice(b"/Artifact BMC\n");
         }
         out.extend_from_slice(b"BT\n");
-        if halo.is_some() {
-            out.extend_from_slice(b"2 Tr\n");
+        // (A halo's copy is never outlined: it is drawn apart, under the text.)
+        let mode: Option<&[u8]> = match (halo, outline) {
+            (Some(_), _) => Some(b"2 Tr\n"),
+            (None, Some(_)) => Some(b"1 Tr\n"),
+            (None, None) => None,
+        };
+        if let Some(mode) = mode {
+            out.extend_from_slice(mode);
         }
         // Glyph space is y up: flipped into the run's y-down space.
         write_matrix(out, run.transform.pre_scale(1.0, -1.0));
@@ -332,7 +366,7 @@ impl Writer<'_, '_> {
         }
         // (The rendering mode is text state, kept past ET: set back for the text that follows.)
         out.extend_from_slice(b"] TJ\n");
-        if halo.is_some() {
+        if mode.is_some() {
             out.extend_from_slice(b"0 Tr\n");
         }
         out.extend_from_slice(b"ET\n");
@@ -513,9 +547,13 @@ impl Writer<'_, '_> {
 
     /// Sets the fill and stroke alpha to `a` where it isn't already.
     fn alpha(&mut self, out: &mut Vec<u8>, st: &mut State, a: f32) {
-        let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 1.0 };
-        let v = fnum(a);
-        let gs = self.res.state(format!("/ca {v} /CA {v}"));
+        self.alphas(out, st, a, a);
+    }
+
+    /// Sets the fill's alpha to `fill` and the stroke's to `stroke`, as [`Self::alpha`] sets both.
+    fn alphas(&mut self, out: &mut Vec<u8>, st: &mut State, fill: f32, stroke: f32) {
+        let held = |a: f32| fnum(if a.is_finite() { a.clamp(0.0, 1.0) } else { 1.0 });
+        let gs = self.res.state(format!("/ca {} /CA {}", held(fill), held(stroke)));
         if st.gs != Some(gs) {
             let _ = writeln!(out, "/G{gs} gs");
             st.gs = Some(gs);
@@ -792,6 +830,7 @@ mod tests {
             glyphs,
             halo: None,
             decorative: false,
+            outline: None,
         });
         let mut pic = Pixmap::new(4, 4).unwrap();
         pic.fill(Color::from_rgba8(0, 160, 0, 200));
@@ -885,6 +924,7 @@ mod tests {
             glyphs,
             halo: None,
             decorative: false,
+            outline: None,
         });
         let objs = objects(&write(&[Page::drawing(d, 10.0, 10.0)], ""));
         let content = objs.iter().map(|o| String::from_utf8_lossy(&o.1).into_owned()).find(|c| c.contains("TJ")).unwrap();

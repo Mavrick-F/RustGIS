@@ -433,6 +433,13 @@ an older reader refuses them instead of drawing the text bare and saving it agai
 (#3690). Saved commands require it as for a scale bar's halo, and a saved `layout.update` doesn't,
 for the reason given for a north arrow's font.
 
+Projects with a layout text that has an outline or a fill other than solid (`outline`, or `fill`
+`"none"`, on a text) require `layout-text-outline`, so an older reader refuses them instead of
+drawing the letters solid and saving them again so (#3459). Saved `layout.addElement` commands
+for a text or dynamic text that give an outline or `"fill": "none"` require it, and imported
+layouts as for a text's halo; a saved `layout.update` doesn't, for the reason given for a north
+arrow's font.
+
 Projects with a layout legend whose halo is on (`halo.on` on a legend) require
 `layout-legend-halo`, so an older reader refuses them instead of drawing its texts bare and
 saving it again without (#3722). Saved commands require it as for a scale bar's halo, and a saved

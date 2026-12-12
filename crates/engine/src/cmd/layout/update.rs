@@ -277,7 +277,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         given_name(p, "title", "text")?;
     }
     let null_changes =
-        |k: &str| matches!(k, "dash" | "background" | "border" | "anchor") || current.is_some_and(|kind| kind.null_resets(k));
+        |k: &str| matches!(k, "dash" | "background" | "border" | "anchor" | "shadow") || current.is_some_and(|kind| kind.null_resets(k));
     let changes = p.as_object().is_some_and(|o| {
         o.iter().any(|(k, v)| (!v.is_null() || null_changes(k.as_str())) && !matches!(k.as_str(), "layout" | "element" | "locked"))
     });
@@ -334,6 +334,8 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // `true` adds the default one, an object changes the options it names, and null (not set)
     // leaves it as it is.
     let held;
+    // The steps a change of grid type clears, said once the update is made (#4067).
+    let mut cleared = None;
     let (restyled, new_grid, new_indicator, new_numbers, new_border, new_sections) = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
         let kind = &l.element(id).ok_or_else(|| format!("no element {id}"))?.kind;
@@ -372,7 +374,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 // The default grid where there is none; the frame's grids as they are otherwise.
                 Value::Bool(true) if kind.grid_list().next().is_none() => vec![Grid::default()],
                 Value::Bool(true) => kind.grid_list().cloned().collect(),
-                Value::Object(_) => grids_changed(kind, v, false)?,
+                Value::Object(_) => {
+                    let (new, said) = grids_changed(kind, v, false)?;
+                    cleared = said;
+                    new
+                }
                 _ => return Err("grid is an object of grid options, or false to remove it".into()),
             }),
             (_, Some(_)) => return Err("only map frames have a grid".into()),
@@ -464,14 +470,22 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         return Err(ONLY_COLOR_UPDATED.into());
     }
     let shape = matches!(kind_now, Some(ElementKind::NorthArrow { .. } | ElementKind::Rectangle { .. } | ElementKind::Ellipse { .. }));
-    if gives(p, "fill") && !shape && !matches!(kind_now, Some(ElementKind::ScaleBar { .. })) {
+    // A text's fill and outline (#3459) are its letters', read below.
+    let text = matches!(kind_now, Some(ElementKind::Text { .. }));
+    if gives(p, "fill") && !shape && !text && !matches!(kind_now, Some(ElementKind::ScaleBar { .. })) {
         return Err(ONLY_FILL.into());
     }
-    if gives(p, "outline") && !shape {
+    if gives(p, "outline") && !shape && !text {
         return Err(ONLY_OUTLINE.into());
     }
     // A colour that isn't text is refused, as `color` does when adding.
     let col = given_color(p, "color")?;
+    // A text's outline and fill, checked before anything changes; a new outline takes the
+    // text's colour, the new one when it is given too.
+    let new_outline_fill = match kind_now {
+        Some(ElementKind::Text { outline, fill, color, .. }) => Some(text_outline_fill(p, (*outline, *fill), col.unwrap_or(*color))?),
+        _ => None,
+    };
     // A legend's font, checked before anything changes.
     let new_legend_font = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
         Some(ElementKind::Legend { font, font_name, .. }) if gives_font(p) => Some(text_font(p, (*font, font_name.clone()))?),
@@ -629,6 +643,16 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             BackgroundParam::Absent => None,
         }
     };
+    // Its soft shadow (#3458): the keys given over those it has, or none with null.
+    let new_shadow = {
+        let e = s.project.layouts.get(li).and_then(|l| l.element(id)).ok_or_else(|| format!("no element {id}"))?;
+        match element_shadow(p, e.shadow)? {
+            ShadowParam::Set(_) if !e.kind.casts_shadow() => return Err(NO_SHADOW.into()),
+            ShadowParam::Set(sh) => Some(Some(sh)),
+            ShadowParam::Remove => Some(None),
+            ShadowParam::Absent => None,
+        }
+    };
     // Where it follows its frame's map (#3925): the keys given over those it has, or none with null.
     let new_anchor = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
@@ -757,9 +781,16 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let l = active(s, p)?;
     let e = l.element_mut(id).ok_or_else(|| format!("no element {id}"))?;
     // A text or scale bar with no ink isn't measured: given a colour that shows it, it is told
-    // (#2346, #2581).
-    let shown = col.is_some_and(|c| c.a() > 0)
-        && matches!(&e.kind, ElementKind::Text { color, .. } | ElementKind::ScaleBar { color, .. } if color.a() == 0);
+    // (#2346, #2581), as a text that showed nothing is when its outline or fill comes to show
+    // (#3459).
+    let shown = match &e.kind {
+        ElementKind::Text { color, outline, fill, .. } => {
+            let (o, f) = new_outline_fill.unwrap_or((*outline, *fill));
+            !rustgis_map::layout::text_shows(*color, *fill, *outline) && rustgis_map::layout::text_shows(col.unwrap_or(*color), f, o)
+        }
+        ElementKind::ScaleBar { color, .. } => col.is_some_and(|c| c.a() > 0) && color.a() == 0,
+        _ => false,
+    };
     let num = |k: &str, lo: f64, hi: f64| f(p, k).map(|v| v.clamp(lo, hi));
     if let Some(v) = num("x", -5000.0, 5000.0) {
         e.x = v;
@@ -787,6 +818,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     }
     if let Some(v) = new_background {
         e.background = v;
+    }
+    if let Some(v) = new_shadow {
+        e.shadow = v;
     }
     if let Some(v) = new_anchor {
         e.anchor = v;
@@ -842,10 +876,15 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             line_spacing,
             case,
             halo,
+            outline,
+            fill,
             ..
         } => {
             if let Some(h) = new_halo {
                 *halo = h;
+            }
+            if let Some((o, f)) = new_outline_fill {
+                (*outline, *fill) = (o, f);
             }
             if let Some(((i, a, l), (f, n))) = new_text_style {
                 (*italic, *align, *letter_spacing, *font, *font_name) = (i, a, l, f, n);
@@ -1173,6 +1212,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(text) = p.get("grid").and_then(|grid| grid.get("crs")).and_then(Value::as_str) {
         crate::cmd::say_crs_note(s, text);
     }
+    if let Some(text) = cleared {
+        s.notify_loss(rustgis_data::loss::LossCode::ChangedGridTypeStep, text);
+    }
     // Its frame drawn at another scale or width, or the text under its bar changed: a
     // publication's scale bar box measured again.
     let given = |keys: &[&str]| keys.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
@@ -1211,10 +1253,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         || (is_legend && ["titleBold", "titleColor", "titleSizeFactor"].iter().any(|k| p.get(*k).is_some()))
     {
         say_text_fit(s, li, id, true);
-    } else if given(&["x", "y", "rotation", "valign"]) || p.get("anchor").is_some() {
+    } else if given(&["x", "y", "rotation", "valign", "outline"]) || p.get("anchor").is_some() {
         // A move, a turn or a block alignment changes no line a text breaks into, but can take its
         // ink past the page's edge (#2703); a scale bar's labels move with it (#2581). An anchor,
-        // given or taken away with `null`, moves where the page draws it (#3925).
+        // given or taken away with `null`, moves where the page draws it (#3925). A text's wider
+        // outline reaches further past its letters (#3459).
         say_text_fit(s, li, id, false);
     }
     say_fit_unread(s, li, id, p);

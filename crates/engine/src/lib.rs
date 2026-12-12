@@ -901,6 +901,12 @@ struct PutAside {
     landed_windows: Vec<(u64, cmd::layer::CogWindow)>,
     #[cfg(not(target_arch = "wasm32"))]
     landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
+    /// Its database layers opening off the frame: said as they land if it comes back.
+    #[cfg(not(target_arch = "wasm32"))]
+    opening_databases: Vec<cmd::connections::OpeningDatabase>,
+    /// Its database opens said without their layer: its history can still bring one back.
+    #[cfg(not(target_arch = "wasm32"))]
+    missed_opens: std::collections::HashSet<u64>,
     plugin_retries: Vec<cmd::plugins::fetch::Retry>,
     url_waits: cmd::plugins::fetch::UrlWaits,
     /// A style of the project still loading, which mustn't move the next one's view.
@@ -1389,6 +1395,18 @@ pub struct Session {
     /// Each off-frame Zarr step retains its initiating lifetime and private completion.
     #[cfg(not(target_arch = "wasm32"))]
     zarr_reads: cmd::zarr::ReadWaits,
+    /// The authority a project opened in a window opens its database layers with, off the frame,
+    /// once its saved logins are in ([`cmd::connections::resolve_project`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) deferred_databases: Option<rustgis_data::source::remote::Still>,
+    /// The databases whose layers are opening off the frame, said when all of one's have landed
+    /// ([`Session::notice_landed_databases`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) opening_databases: Vec<cmd::connections::OpeningDatabase>,
+    /// The database opens said without their layer, away when they landed (removed, held by
+    /// Undo): one back later waits for a Log In ([`cmd::connections::came_back`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) missed_opens: std::collections::HashSet<u64>,
     /// A read the app made on a thread of its own for the command it runs next, which takes it
     /// instead of reading again ([`cmd::reads`]).
     pub(crate) read_ahead: Option<cmd::reads::Ready>,
@@ -1876,6 +1894,12 @@ impl Session {
             zarr_seen: 0,
             #[cfg(not(target_arch = "wasm32"))]
             zarr_reads: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            deferred_databases: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            opening_databases: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            missed_opens: Default::default(),
             read_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             statistics_window_thread: None,
@@ -3220,6 +3244,10 @@ impl Session {
             landed_windows: take(&mut self.landed_windows),
             #[cfg(not(target_arch = "wasm32"))]
             landed_pages: take(&mut self.landed_pages),
+            #[cfg(not(target_arch = "wasm32"))]
+            opening_databases: take(&mut self.opening_databases),
+            #[cfg(not(target_arch = "wasm32"))]
+            missed_opens: take(&mut self.missed_opens),
             url_requests: take(&mut self.url_requests),
             policy_work: self.take_policy_work(),
             plugin_retries: take(&mut self.plugin_retries),
@@ -3279,6 +3307,10 @@ impl Session {
             landed_windows,
             #[cfg(not(target_arch = "wasm32"))]
             landed_pages,
+            #[cfg(not(target_arch = "wasm32"))]
+            opening_databases,
+            #[cfg(not(target_arch = "wasm32"))]
+            missed_opens,
             url_requests,
             policy_work,
             plugin_retries,
@@ -3315,6 +3347,11 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.landed_pages = landed_pages;
+            // The replacement's opens are its own; one it was yet to start goes with it.
+            self.opening_databases = opening_databases;
+            cmd::connections::given_back(&mut self.opening_databases);
+            self.missed_opens = missed_opens;
+            self.deferred_databases = None;
         }
         (self.trend_results, self.raster_results, self.raster_runs) = (trend_results, raster_results, raster_runs);
         #[cfg(feature = "geolibre")]
@@ -3326,6 +3363,14 @@ impl Session {
             self.sql_results = sql_results;
         }
         replaced
+    }
+
+    /// Takes the database layers a project opened in a window read off the frame, once each
+    /// database's have landed: says how they opened and asks again for a login refused. Called
+    /// each frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn notice_landed_databases(&mut self) {
+        cmd::connections::notice_landed(self);
     }
 
     /// Says what reading raster layers' pixels lost when it wasn't said as each was added (pixels
@@ -4592,6 +4637,14 @@ impl Session {
     /// front end setting up how the project starts): what [`PutAside`] holds, dropped.
     pub fn clear_history(&mut self) {
         let replaced = self.take_project_state();
+        // The layers still opening are the project's own, which stays. The opens said without
+        // their layer go with the history that could bring one back.
+        #[cfg(not(target_arch = "wasm32"))]
+        let replaced = {
+            let mut replaced = replaced;
+            self.opening_databases = std::mem::take(&mut replaced.opening_databases);
+            replaced
+        };
         self.say_dropped_downloads(&replaced.file_outputs, "as another project replaced theirs first");
         // Its summaries being read for plugin commands stop with it.
         replaced.url_waits.stop_every_summary();
@@ -4670,6 +4723,9 @@ impl Session {
         } else {
             self.undo();
         }
+        // A database layer back still opening, or landed while away, is reopened by hand.
+        #[cfg(not(target_arch = "wasm32"))]
+        cmd::connections::came_back(self);
         Ok(Value::Null)
     }
 

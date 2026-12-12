@@ -505,6 +505,54 @@ pub(in crate::cmd::layout) fn text_halo(p: &Value, current: TextHalo) -> Result<
     Ok(TextHalo { on, color, width, damaged: false })
 }
 
+/// What a text whose letters would have neither a fill nor an outline is told (#3459).
+pub(in crate::cmd::layout) const NO_FILL_NEEDS_OUTLINE: &str =
+    "a text with \"fill\": \"none\" needs an \"outline\", or its letters wouldn't show";
+
+/// A text's outline and fill (#3459) from `"outline"` and `"fill"` in `p` over `current`. An
+/// outline is an object of a `color` ("#RRGGBB" or "#RRGGBBAA") and a `width` (points, 0.1 to 5),
+/// each kept when left out or null: a new one's are the text's `ink` and 0.5 points; null takes
+/// it away. The fill is "solid" or "none"; null is solid. Letters with neither are refused.
+pub(in crate::cmd::layout) fn text_outline_fill(
+    p: &Value,
+    (outline, fill): (Option<TextOutline>, TextFill),
+    ink: Rgba,
+) -> Result<(Option<TextOutline>, TextFill), String> {
+    let outline = match p.get("outline") {
+        None => outline,
+        Some(Value::Null) => None,
+        Some(Value::Object(given)) => {
+            if let Some(key) = given.keys().find(|k| !matches!(k.as_str(), "color" | "width")) {
+                let shown: String = key.chars().take(40).map(|c| if c.is_control() { '?' } else { c }).collect();
+                return Err(format!("a text's outline takes a color and a width, not \"{shown}\""));
+            }
+            let base = outline.unwrap_or(TextOutline::new(ink, TEXT_OUTLINE_PT));
+            let color = match given.get("color").filter(|c| !c.is_null()) {
+                None => base.color,
+                Some(c) => c.as_str().and_then(Rgba::from_hex).ok_or("a text's outline color must be #RRGGBB or #RRGGBBAA")?,
+            };
+            let (lo, hi) = (*TEXT_OUTLINE_WIDTH.start(), *TEXT_OUTLINE_WIDTH.end());
+            let width = match given.get("width").filter(|w| !w.is_null()) {
+                None => base.width,
+                Some(w) => {
+                    w.as_f64().filter(|w| (lo..=hi).contains(w)).ok_or_else(|| format!("a text's outline width is {lo} to {hi} points"))?
+                }
+            };
+            Some(TextOutline::new(color, width))
+        }
+        Some(_) => return Err("a text's outline is {\"color\", \"width\"}, or null for none".into()),
+    };
+    let fill = match p.get("fill") {
+        None => fill.kept(),
+        Some(Value::Null) => TextFill::Solid,
+        Some(v) => v.as_str().and_then(TextFill::from_name).ok_or("a text's fill is \"solid\" or \"none\"")?,
+    };
+    if fill == TextFill::None && outline.is_none() {
+        return Err(NO_FILL_NEEDS_OUTLINE.into());
+    }
+    Ok((outline, fill))
+}
+
 /// What a `font` given for an element that draws no text of a chosen family is told.
 pub(in crate::cmd::layout) const ONLY_TEXT_FONT: &str =
     "only text elements, north arrows, scale bars and legends take a font or a fallback";

@@ -9048,12 +9048,13 @@ fn layout_colours_are_refused_for_elements_without_them() {
         ("northArrow", "color", "takes fill and outline, not color"),
         ("legend", "fill", "take a fill"),
         ("table", "fill", "take a fill"),
-        ("text", "fill", "take a fill"),
+        // A text takes a fill and an outline (#3459), but not a colour as either.
+        ("text", "fill", "a text's fill is \"solid\" or \"none\""),
         ("line", "fill", "take a fill"),
         ("grid", "fill", "take a fill"),
         ("legend", "outline", "take an outline"),
         ("scaleBar", "outline", "takes color and fill, not outline"),
-        ("text", "outline", "take an outline"),
+        ("text", "outline", "a text's outline is {\"color\", \"width\"}"),
         ("line", "outline", "take an outline"),
         ("extentIndicator", "outline", "take an outline"),
     ];
@@ -9144,7 +9145,7 @@ fn layout_colours_are_refused_for_elements_without_them() {
     let ElementKind::Text { color, .. } = &s.project.layouts[0].element(text).unwrap().kind else { panic!() };
     assert_eq!(*color, Rgba::rgb(0xB9, 0x1C, 0x1C));
     let e = s.run("layout.update", &json!({"element": text, "fill": red})).unwrap_err();
-    assert!(e.contains("take a fill"), "{e}");
+    assert!(e.contains("a text's fill is \"solid\" or \"none\""), "{e}");
 }
 
 /// Each sheet style the New Layout menu offers is one `layout.publication` takes, by its name.

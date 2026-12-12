@@ -355,6 +355,14 @@ pub enum ElementKind {
         /// before keep their bytes.
         #[serde(default, deserialize_with = "de_text_halo", skip_serializing_if = "is_default")]
         halo: TextHalo,
+        /// The line along its letters' edges (#3459); left out when none, so layouts saved
+        /// before keep their bytes.
+        #[serde(default, deserialize_with = "de_text_outline", skip_serializing_if = "Option::is_none")]
+        outline: Option<TextOutline>,
+        /// What fills its letters (#3459); left out when solid, so layouts saved before keep their
+        /// bytes.
+        #[serde(default, skip_serializing_if = "is_solid_fill")]
+        fill: TextFill,
     },
     Picture {
         /// Base64 PNG or JPEG.
@@ -753,6 +761,8 @@ impl ElementKind {
             line_spacing: LINE_SPACING,
             case: TextCase::None,
             halo: TextHalo::default(),
+            outline: None,
+            fill: TextFill::Solid,
         }
     }
 
@@ -940,6 +950,12 @@ impl ElementKind {
         !matches!(self, ElementKind::MapFrame { .. })
     }
 
+    /// Whether an element of this kind draws the soft shadow it is given (#3458): a rectangle so
+    /// far, which casts the shadow of its fill and its outline.
+    pub fn casts_shadow(&self) -> bool {
+        matches!(self, ElementKind::Rectangle { .. })
+    }
+
     /// Whether an element of this kind turns about its centre: all but a map frame, which has its
     /// map's bearing, and a line, which has its angle.
     pub fn takes_rotation(&self) -> bool {
@@ -972,7 +988,7 @@ impl ElementKind {
     /// own scale) and `barOutline` (none), a legend's, scale bar's or table's `textSize` (#2581), a
     /// scale bar's `unitLabel` (its unit's abbreviation) and `divisionValue` (the fit, #3741), a
     /// text's, north arrow's, scale bar's or legend's `haloColor` (automatic) and `haloWidth`, a
-    /// table's `sort` (none), and a profile's
+    /// text's `outline` (none) and `fill` (solid, #3459), a table's `sort` (none), and a profile's
     /// `fill` (none), `min` and `max` (its samples' own), and the weight, colour and size of each of
     /// a legend's levels (#3676).
     pub fn null_resets(&self, key: &str) -> bool {
@@ -987,6 +1003,7 @@ impl ElementKind {
                 self,
                 ElementKind::Text { .. } | ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. } | ElementKind::Legend { .. }
             ) && matches!(key, "haloColor" | "haloWidth"))
+            || (matches!(self, ElementKind::Text { .. }) && matches!(key, "outline" | "fill"))
             || (matches!(self, ElementKind::Table { .. }) && key == "sort")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
             || (matches!(self, ElementKind::Legend { .. })
@@ -1113,6 +1130,12 @@ impl ElementKind {
     /// and save it again without.
     pub fn text_uses_halo(&self) -> bool {
         matches!(self, ElementKind::Text { halo, .. } if halo.on)
+    }
+
+    /// Whether this is a text with an outline or a fill that isn't solid (#3459): an older reader
+    /// would draw it solid and save it again so.
+    pub fn text_uses_outline(&self) -> bool {
+        matches!(self, ElementKind::Text { outline, fill, .. } if outline.is_some() || fill.kept() != TextFill::Solid)
     }
 
     /// Its halo to change, when it is of a kind that takes one.

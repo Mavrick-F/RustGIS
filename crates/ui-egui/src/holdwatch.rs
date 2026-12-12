@@ -27,9 +27,6 @@ const NAMED: usize = 5;
 struct Step {
     name: String,
     took: Duration,
-    /// Inside another timed step (a command run from the ribbon's step): not added to the frame's
-    /// timed total again.
-    nested: bool,
 }
 
 /// The frame being timed and the steps in it.
@@ -38,8 +35,11 @@ pub(crate) struct HoldWatch {
     limit: Option<Duration>,
     frame: Option<Instant>,
     steps: Vec<Step>,
-    /// How many timed steps are under way, for `Step::nested`.
+    /// How many timed steps are under way: a step inside another (a command run from the
+    /// ribbon's step) isn't added to the frame's timed time again.
     depth: u32,
+    /// The time of this frame's top-level steps, short ones included, which `steps` doesn't keep.
+    timed: Duration,
     last_said: Option<Instant>,
     /// Frames over the limit since the last warning that weren't said.
     unsaid: u32,
@@ -66,6 +66,7 @@ impl HoldWatch {
             self.frame = Some(now);
             self.steps.clear();
             self.depth = 0;
+            self.timed = Duration::ZERO;
         }
     }
 
@@ -77,27 +78,34 @@ impl HoldWatch {
         })
     }
 
-    /// The step `start` began has ended. One run between frames (a command a script or start-up
-    /// ran) is judged by itself: the warning to give, as [`HoldWatch::end_frame`] gives one.
-    pub(crate) fn finish(&mut self, started: Option<Started>, name: impl Display) -> Option<String> {
+    /// The step `start` began has ended; `name` gives its name, only when the warning is on. One
+    /// run between frames (a command a script or start-up ran) is judged by itself: the warning
+    /// to give, as [`HoldWatch::end_frame`] gives one.
+    pub(crate) fn finish<N: Display>(&mut self, started: Option<Started>, name: impl FnOnce() -> N) -> Option<String> {
         let started = started?;
         self.depth = self.depth.saturating_sub(1);
         let took = started.at.elapsed();
         let nested = self.depth > 0;
         if self.frame.is_none() && !nested {
-            let step = Step { name: name.to_string(), took, nested };
-            return self.judge(took, vec![step], Instant::now());
+            let step = Step { name: name().to_string(), took };
+            return self.judge(took, took, vec![step], Instant::now());
         }
-        self.note(name, took, nested);
+        self.note(name(), took, nested);
         None
     }
 
-    /// Records a step that took `took`. Only one that could be named is kept: a quarter of the
-    /// limit or more.
+    /// Records a step that took `took`. Every top-level step counts toward the frame's timed
+    /// time; only one that could be named is kept: a quarter of the limit or more.
     pub(crate) fn note(&mut self, name: impl Display, took: Duration, nested: bool) {
         let Some(limit) = self.limit else { return };
-        if self.frame.is_some() && took >= limit / 4 {
-            self.steps.push(Step { name: name.to_string(), took, nested });
+        if self.frame.is_none() {
+            return;
+        }
+        if !nested {
+            self.timed = self.timed.saturating_add(took);
+        }
+        if took >= limit / 4 {
+            self.steps.push(Step { name: name.to_string(), took });
         }
     }
 
@@ -106,12 +114,13 @@ impl HoldWatch {
     pub(crate) fn end_frame(&mut self, now: Instant) -> Option<String> {
         let began = self.frame.take()?;
         let steps = std::mem::take(&mut self.steps);
-        self.judge(now.saturating_duration_since(began), steps, now)
+        let timed = std::mem::take(&mut self.timed);
+        self.judge(now.saturating_duration_since(began), timed, steps, now)
     }
 
-    /// The warning for the thread held `held` at `now`, through `steps`: none within the limit, or
-    /// within [`GAP`] of the last one.
-    fn judge(&mut self, held: Duration, mut steps: Vec<Step>, now: Instant) -> Option<String> {
+    /// The warning for the thread held `held` at `now`, `timed` of it in top-level steps, through
+    /// `steps`: none within the limit, or within [`GAP`] of the last one.
+    fn judge(&mut self, held: Duration, timed: Duration, mut steps: Vec<Step>, now: Instant) -> Option<String> {
         let limit = self.limit?;
         if held <= limit {
             return None;
@@ -121,12 +130,11 @@ impl HoldWatch {
             return None;
         }
         self.last_said = Some(now);
-        let timed: Duration = steps.iter().filter(|s| !s.nested).map(|s| s.took).sum();
         let outside = held.saturating_sub(timed);
         steps.sort_by_key(|s| std::cmp::Reverse(s.took));
         let mut named: Vec<String> = steps.iter().take(NAMED).map(|s| format!("{} {}", s.name, ms(s.took))).collect();
         if outside >= limit / 4 {
-            named.push(crate::i18n::fmt("outside the timed steps {ms}", &[("ms", &ms(outside))]));
+            named.push(crate::i18n::fmt_raw("outside the timed steps {ms}", &[("ms", &ms(outside))]));
         }
         let mut text = crate::i18n::fmt(
             "The interface thread was held {held}, over {limit}: {steps}",
@@ -134,7 +142,7 @@ impl HoldWatch {
         );
         let unsaid = std::mem::take(&mut self.unsaid);
         if unsaid > 0 {
-            text.push_str(&crate::i18n::fmt(" ({n} more slow frames since the last warning)", &[("n", &unsaid.to_string())]));
+            text.push_str(&crate::i18n::fmt_raw(" ({n} more slow frames since the last warning)", &[("n", &unsaid.to_string())]));
         }
         Some(text)
     }
@@ -159,8 +167,9 @@ pub(crate) fn limit_from(value: Option<&str>, development: bool) -> (Option<Dura
     }
 }
 
-/// Runs `f` as the step `name` of the frame.
-pub(crate) fn step<R>(app: &mut crate::RustGisApp, name: impl Display, f: impl FnOnce(&mut crate::RustGisApp) -> R) -> R {
+/// Runs `f` as the step of the frame `name` names, translated: `name` runs only when the warning
+/// is on.
+pub(crate) fn step<R, N: Display>(app: &mut crate::RustGisApp, name: impl FnOnce() -> N, f: impl FnOnce(&mut crate::RustGisApp) -> R) -> R {
     let started = app.holds.start();
     let out = f(app);
     if let Some(text) = app.holds.finish(started, name) {
@@ -245,10 +254,25 @@ mod tests {
         let mut w = watching(100);
         let long_ago = Instant::now().checked_sub(ms_(300));
         let Some(at) = long_ago else { return };
-        let said = w.finish(Some(Started { at }), "command layer.addData").unwrap_or_default();
+        let said = w.finish(Some(Started { at }), || "command layer.addData").unwrap_or_default();
         assert!(said.contains("command layer.addData"), "{said}");
         w.begin_frame(Instant::now());
-        assert_eq!(w.finish(Some(Started { at }), "command layer.addData"), None);
+        assert_eq!(w.finish(Some(Started { at }), || "command layer.addData"), None);
+    }
+
+    /// Short top-level steps count as timed: only the rest is said as outside them.
+    #[test]
+    fn short_steps_are_not_said_as_outside_them() {
+        let mut w = watching(100);
+        let t0 = Instant::now();
+        w.begin_frame(t0);
+        for _ in 0..8 {
+            w.note("pane", ms_(20), false);
+        }
+        // Nested inside one of those, it isn't counted again.
+        w.note("command", ms_(15), true);
+        let said = w.end_frame(t0 + ms_(200)).unwrap_or_default();
+        assert!(said.contains("outside the timed steps 40 ms"), "{said}");
     }
 
     /// Off, nothing is timed or said.

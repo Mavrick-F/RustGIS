@@ -80,16 +80,23 @@ impl Project {
                 required.push(name);
             }
         }
-        let commands: Vec<&'static str> =
-            COMMAND_CAPABILITIES.iter().filter_map(|&(name, uses)| self.uses_commands(&uses).then_some(name)).collect();
-        required.extend(commands.into_iter().filter(|name| !required.contains(name)).collect::<Vec<_>>());
+        // One walk over the saved commands for every check: a notebook's lines are parsed on each
+        // walk, and a walk for each check made saving a 10,000-line notebook take 0.7 s. The walk
+        // doesn't depend on the check, so this finds what a walk for each would.
+        let found = RefCell::new(vec![false; COMMAND_CAPABILITIES.len()]);
         // And what a project, model, task or notebook that a saved step opens from its text requires
         // (#3462, #3476).
         let opened = RefCell::new(Vec::new());
         self.uses_commands(&|id: &str, params: &Value| {
+            for (hit, &(_, uses)) in found.borrow_mut().iter_mut().zip(COMMAND_CAPABILITIES) {
+                *hit = *hit || uses(id, params);
+            }
             collect_opened_project(&opened, reads, depth, id, params);
             false
         });
+        let commands: Vec<&'static str> =
+            COMMAND_CAPABILITIES.iter().zip(found.into_inner()).filter_map(|(&(name, _), hit)| hit.then_some(name)).collect();
+        required.extend(commands.into_iter().filter(|name| !required.contains(name)).collect::<Vec<_>>());
         merge_opened(&mut required, opened);
         let export_order = &command_uses_table_export_order;
         if self
@@ -508,6 +515,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-scale-bar-division-value", command_uses_scale_bar_division_value),
     ("layout-north-arrow-halo", command_uses_north_arrow_halo),
     ("layout-text-halo", command_uses_text_halo),
+    ("layout-text-outline", command_uses_text_outline),
     ("layout-legend-halo", command_uses_legend_halo),
     ("layout-element-rotation", command_uses_element_rotation),
     ("layout-grid-halo", command_uses_grid_halo),
@@ -581,6 +589,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-texture", command_sets_texture),
     ("layout-publication-crs", command_gives_publication_crs),
     ("layout-element-anchor", command_anchors_element),
+    ("layout-element-shadow", command_shadows_element),
 ];
 
 /// An older reader ignores an ASCII import's explicit system. An extensionless/unknown URL can
@@ -2155,6 +2164,29 @@ fn command_uses_text_halo(id: &str, params: &Value) -> bool {
     }
 }
 
+fn texts_with_outline(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.text_uses_outline()
+}
+
+/// A layout command that gives a text an outline or takes its fill away (#3459), read as
+/// [`command_uses_north_arrow_font`] reads a north arrow's font.
+fn command_uses_text_outline(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => {
+            let text = params
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| ["text", "dynamicText"].iter().any(|t| k.trim().eq_ignore_ascii_case(t)));
+            let hollow = params.get("fill").and_then(Value::as_str).and_then(rustgis_map::layout::TextFill::from_name)
+                == Some(rustgis_map::layout::TextFill::None);
+            text && (params.get("outline").is_some_and(|o| !o.is_null()) || hollow)
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"outline"], texts_with_outline),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_text_outline)),
+        _ => false,
+    }
+}
+
 fn legends_with_halo(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_uses_halo()
 }
@@ -2179,6 +2211,16 @@ fn command_anchors_element(id: &str, params: &Value) -> bool {
         "layout.addElement" | "layout.update" => params.get("anchor").is_some_and(Value::is_object),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"anchor\""], |e| e.anchor.is_some()),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_anchors_element)),
+        _ => false,
+    }
+}
+
+/// Whether a command gives a layout element a soft shadow (#3458): an older reader draws it without.
+fn command_shadows_element(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.update" => params.get("shadow").is_some_and(Value::is_object),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"shadow\""], |e| e.shadow.is_some()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_shadows_element)),
         _ => false,
     }
 }
@@ -3261,6 +3303,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(scale_bars_with_division_value), "layout-scale-bar-division-value"),
         (elements().any(north_arrows_with_halo), "layout-north-arrow-halo"),
         (elements().any(texts_with_halo), "layout-text-halo"),
+        (elements().any(texts_with_outline), "layout-text-outline"),
         (elements().any(legends_with_halo), "layout-legend-halo"),
         (elements().any(turned_elements), "layout-element-rotation"),
         (elements().any(grids_with_halo), "layout-grid-halo"),
@@ -3272,6 +3315,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
         (elements().any(|e| e.kind.has_custom_text_size()), "layout-text-size"),
         (elements().any(|e| e.anchor.is_some()), "layout-element-anchor"),
+        (elements().any(|e| e.shadow.is_some()), "layout-element-shadow"),
         (elements().any(legends_fitting), "layout-legend-fit"),
         (elements().any(legend_labels_classes), "layout-legend-class-labels"),
         (elements().any(legend_hides_classes), "layout-legend-hidden-classes"),
@@ -3915,6 +3959,9 @@ mod tests {
             "layout-text-halo" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "text", "halo": true})).unwrap();
             }
+            "layout-text-outline" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "text", "outline": {}})).unwrap();
+            }
             "layout-legend-halo" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "halo": true})).unwrap();
             }
@@ -3968,6 +4015,7 @@ mod tests {
             "layout-scale-bar-halo",
             "layout-north-arrow-halo",
             "layout-text-halo",
+            "layout-text-outline",
             "layout-legend-halo",
             "layout-element-rotation",
             "layout-grid-halo",
@@ -4856,9 +4904,11 @@ mod tests {
             (&["layout-scale-bar-division-value"], "layout.addElement", json!({"kind": "scaleBar", "divisionValue": 200})),
             (&["layout-north-arrow-halo"], "layout.addElement", json!({"kind": "northArrow", "halo": true})),
             (&["layout-text-halo"], "layout.addElement", json!({"kind": "text", "halo": true})),
+            (&["layout-text-outline"], "layout.addElement", json!({"kind": "text", "outline": {"width": 1}, "fill": "none"})),
             (&["layout-legend-halo"], "layout.addElement", json!({"kind": "legend", "halo": true})),
             (&["layout-element-rotation"], "layout.addElement", json!({"kind": "rectangle", "rotation": 30})),
             (&["layout-element-anchor"], "layout.addElement", json!({"kind": "rectangle", "anchor": {"frame": 1, "lon": 0, "lat": 0}})),
+            (&["layout-element-shadow"], "layout.update", json!({"element": 1, "shadow": {}})),
             (&["layout-grid-halo"], "layout.addElement", json!({"kind": "grid", "halo": false})),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
             (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
@@ -6748,6 +6798,52 @@ mod tests {
             document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]);
             let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
             let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-text-halo")));
+            assert_eq!(has, required, "{id} {params}");
+        }
+    }
+
+    /// A text's outline, or its fill taken away (#3459), requires `layout-text-outline`, in a saved
+    /// layout and in a saved command; a solid text without an outline doesn't.
+    #[test]
+    fn text_outline_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::{ElementKind, TextFill};
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_text_outline.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-text-outline"]));
+        let with = |outline: bool, fill: TextFill| {
+            let mut p = fixture.clone();
+            for e in &mut p.layouts[0].elements {
+                if let ElementKind::Text { outline: o, fill: f, .. } = &mut e.kind {
+                    *f = fill;
+                    if !outline {
+                        *o = None;
+                    }
+                }
+            }
+            p
+        };
+        let requires = |p: &Project| serde_json::to_value(p).unwrap().get("requires").cloned();
+        assert_eq!(requires(&with(true, TextFill::Solid)), Some(json!(["layout-text-outline"])));
+        let off = with(false, TextFill::Solid);
+        assert_eq!(requires(&off), None);
+        let mut headerless = saved;
+        headerless.as_object_mut().unwrap().remove("requires");
+        for (id, params, required) in [
+            ("project.openText", json!({"text": headerless.to_string()}), true),
+            ("project.openText", json!({"text": serde_json::to_value(&off).unwrap().to_string()}), false),
+            ("layout.import", json!({"text": headerless["layouts"][0].to_string()}), true),
+            ("layout.addElement", json!({"kind": "text", "outline": {"width": 1}}), true),
+            ("layout.addElement", json!({"kind": " DynamicText", "outline": {}}), true),
+            ("layout.addElement", json!({"kind": "text", "outline": {}, "fill": "None"}), true),
+            ("layout.addElement", json!({"kind": "text", "fill": "none"}), true),
+            ("layout.addElement", json!({"kind": "text", "fill": "solid", "outline": null}), false),
+            ("layout.addElement", json!({"kind": "rectangle", "outline": "#112233", "fill": "#445566"}), false),
+            ("layout.update", json!({"element": 2, "outline": {}}), false),
+        ] {
+            let mut document = serde_json::to_value(&off).unwrap();
+            document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]);
+            let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+            let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-text-outline")));
             assert_eq!(has, required, "{id} {params}");
         }
     }

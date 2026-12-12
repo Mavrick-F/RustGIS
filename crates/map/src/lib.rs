@@ -2416,14 +2416,67 @@ impl Layer {
     }
 
     /// Extent in longitude/latitude of the features the definition query lets through (the whole
-    /// extent without a query, for rasters and for streamed layers, whose rows are only those read).
+    /// extent without a query and for rasters). For a layer read in place, whose rows are only
+    /// those read, the extent measured for its query ([`Layer::shown_measure`]), else its whole
+    /// extent ([`Layer::shown_unmeasured`] says why).
     pub fn shown_extent(&self) -> Extent {
-        let query = self.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty());
-        if !query || self.raster.is_some() || self.source.is_some() {
-            return self.extent();
+        let Some(query) = self.shown_query() else { return self.extent() };
+        if let Some(source) = &self.source {
+            return match source.measured_shown(query, &self.dataset.fields) {
+                Some(source::Measured::Extent(e)) => e,
+                _ => self.extent(),
+            };
         }
         let shown = self.visible_rows();
         self.rows_extent(shown.iter().enumerate().filter_map(|(r, v)| v.then_some(r)))
+    }
+
+    /// Its definition query, where it narrows what the layer shows: not blank, on a vector layer.
+    fn shown_query(&self) -> Option<&str> {
+        self.definition_query.as_deref().filter(|q| !q.trim().is_empty() && self.raster.is_none())
+    }
+
+    /// For a layer read in place with a definition query, the measure of its features' extent
+    /// that [`Layer::shown_extent`] needs, to run on another thread and keep with
+    /// [`Layer::keep_shown`]: `None` when it needs none (measured already, nothing read in place,
+    /// no query) or its source isn't open.
+    pub fn shown_measure(&self) -> Option<source::ShownMeasure> {
+        self.source.as_ref()?.shown_measure(self.shown_query()?, &self.dataset.fields)
+    }
+
+    /// Keeps what `m`, from [`Layer::shown_measure`], measured, when it measures the layer's
+    /// current query and source: whether it did.
+    pub fn keep_shown(&mut self, m: &source::ShownMeasure, measured: source::Measured) -> bool {
+        let Some(query) = self.shown_query().map(str::to_string) else { return false };
+        let fields = &self.dataset.fields;
+        self.source.as_mut().is_some_and(|source| source.keep_shown(m, measured, &query, fields))
+    }
+
+    /// Forgets what was measured, when `m`, which failed, measures the layer's current query and
+    /// source: whether it did.
+    pub fn forget_shown(&mut self, m: &source::ShownMeasure) -> bool {
+        let Some(query) = self.shown_query().map(str::to_string) else { return false };
+        let fields = &self.dataset.fields;
+        self.source.as_mut().is_some_and(|source| source.forget_shown(m, &query, fields))
+    }
+
+    /// Why [`Layer::shown_extent`] gives the whole extent of a layer read in place, not that of
+    /// the features its definition query shows: not measured (its source not open), or
+    /// measured and refused. `None` when it gives theirs, or has no query.
+    pub fn shown_unmeasured(&self) -> Option<String> {
+        let query = self.shown_query()?;
+        match self.source.as_ref()?.measured_shown(query, &self.dataset.fields) {
+            Some(source::Measured::Extent(_) | source::Measured::Whole) => None,
+            Some(source::Measured::Refused(why)) => Some(why),
+            None => {
+                let source = self.source.as_ref()?;
+                Some(match source.shown_refusal(query, &self.dataset.fields) {
+                    Some(why) => why.into(),
+                    None if source.is_open() => "it wasn't measured".into(),
+                    None => "its source isn't open".into(),
+                })
+            }
+        }
     }
 
     /// Extent in longitude/latitude of its selected features.
@@ -6123,6 +6176,9 @@ mod tests {
         fn read(&self, req: &rustgis_data::source::Request) -> rustgis_data::Result<rustgis_data::source::Batch> {
             self.0.read(req)
         }
+        fn measured_extent(&self) -> Option<rustgis_data::Result<Extent>> {
+            Some(Ok(self.0.info().extent))
+        }
         fn narrowed(&self, query: &rustgis_data::query::Expr, fields: &[Field]) -> Option<rustgis_data::source::Narrowed> {
             let applied = self.1?;
             let mut ds = Dataset::new("weeks", GeometryType::Point, fields.to_vec());
@@ -6186,6 +6242,66 @@ mod tests {
             let mut src = source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, Box::new(Applies(handle, applies)));
             src.limit = 50;
             assert_eq!(src.query_sample("week = 1", &ds.fields), Some((Some(400), 50, applies)), "{applies:?}");
+        }
+    }
+
+    /// #4301: a layer read in place gives the extent of the features its definition query shows
+    /// once a database that applies the query measured it, for that query and that opening of its
+    /// source only. A file isn't measured: it gives its whole extent, and says why.
+    #[test]
+    fn a_layer_read_in_place_keeps_its_querys_measured_extent() {
+        let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
+        for i in 0..400 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.01, 0.0))), vec![Value::Int(i64::from(i % 4))]);
+        }
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let open = |applied| {
+            let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
+            Layer::new_streamed(1, source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, Box::new(Applies(handle, applied))))
+        };
+        let mut l = open(Some(Applied::Exactly));
+        let whole = l.extent();
+        assert!(l.shown_measure().is_none(), "no query, nothing to measure");
+        l.definition_query = Some("week = 1".into());
+        assert_eq!((l.shown_extent(), l.shown_unmeasured().as_deref()), (whole, Some("it wasn't measured")));
+        let m = l.shown_measure().unwrap();
+        assert!(l.keep_shown(&m, m.run().unwrap()));
+        assert_eq!(l.shown_extent(), Extent::new(1.0 * 0.01, 0.0, 397.0 * 0.01, 0.0));
+        // A database, whose rows can change, is asked each time.
+        assert!(l.shown_measure().is_some() && l.shown_unmeasured().is_none());
+        // Another query: the whole extent until measured.
+        l.definition_query = Some("week = 2".into());
+        assert_eq!(l.shown_extent(), whole);
+        let week2 = l.shown_measure().unwrap();
+        // A measure of a query the layer no longer has isn't kept.
+        l.definition_query = Some("week = 3".into());
+        assert!(!l.keep_shown(&week2, week2.run().unwrap()));
+        // What another opening of the source measured isn't kept.
+        let mut other = open(Some(Applied::Exactly));
+        other.definition_query = l.definition_query.clone();
+        let m = other.shown_measure().unwrap();
+        assert!(!l.keep_shown(&m, m.run().unwrap()));
+        assert_eq!(l.shown_extent(), whole);
+        // A failed measure of another query leaves the current one; one of it forgets the last.
+        let m = l.shown_measure().unwrap();
+        assert!(l.keep_shown(&m, m.run().unwrap()));
+        assert!(!l.forget_shown(&week2));
+        assert!(l.shown_unmeasured().is_none());
+        assert!(l.forget_shown(&m));
+        assert_eq!(l.shown_unmeasured().as_deref(), Some("it wasn't measured"));
+        // Saved edits reset the source: measured again.
+        assert!(l.keep_shown(&m, m.run().unwrap()));
+        l.source.as_mut().unwrap().reset();
+        assert_eq!((l.shown_extent(), l.shown_unmeasured().as_deref()), (whole, Some("it wasn't measured")));
+        // A database applying part of the query, and a file, aren't measured, and say why.
+        for (applied, why) in [
+            (Some(Applied::Part), "the database applies only part of the query"),
+            (None, "only a database that applies the whole query measures the features it shows"),
+        ] {
+            let mut l = open(applied);
+            l.definition_query = Some("week = 1".into());
+            assert!(l.shown_measure().is_none(), "{applied:?}");
+            assert_eq!((l.shown_extent(), l.shown_unmeasured().as_deref()), (whole, Some(why)));
         }
     }
 

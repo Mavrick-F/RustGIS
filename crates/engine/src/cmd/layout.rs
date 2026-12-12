@@ -14,9 +14,9 @@ use rustgis_map::layout::{
     MAX_COLORBAR_DECIMALS, MAX_COLORBAR_TICKS, MAX_GRID_WIDTH, MAX_GUIDES, MAX_LEGEND_COLUMNS, MAX_LEGEND_LABEL_CHARS, MAX_LEGEND_LABELS,
     MAX_LINE_SPACING, MAX_SCALE_BEFORE_ZERO, MAX_SCALE_DECIMALS, MAX_SCALE_DIVISION_VALUE, MAX_SCALE_DIVISIONS, MAX_SCALE_SUBDIVISIONS,
     MAX_SECTIONS, MAX_TICK_MM, MAX_UNIT_LABEL_CHARS, MIN_ELEMENT_MM, MIN_LINE_SPACING, MIN_SCALE_DIVISION_VALUE, MapSeries, Orientation,
-    PAGES, SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TABLE_TEXT_PT,
-    TEXT_HALO_PT, TextAlign, TextCase, TextHalo, TextVAlign, TickSide, UnitLabelPosition, fit_scale, line_angle, line_at_angle,
-    line_length,
+    PAGES, SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, Shadow, TABLE_TEXT_PT,
+    TEXT_HALO_PT, TEXT_OUTLINE_PT, TEXT_OUTLINE_WIDTH, TextAlign, TextCase, TextFill, TextHalo, TextOutline, TextVAlign, TickSide,
+    UnitLabelPosition, fit_scale, line_angle, line_at_angle, line_length,
 };
 use rustgis_map::report::StatKind;
 use rustgis_map::symbology::{Dash, MAX_DASH_STEP, MAX_DASH_STEPS};
@@ -41,6 +41,7 @@ mod frame;
 #[cfg(test)]
 pub(crate) use frame::scale_box_auto;
 use frame::*;
+pub(crate) use frame::{frame_zoom_layers, frame_zoom_target};
 #[cfg(test)]
 pub(crate) use text::text_fit_losses;
 mod inputs;
@@ -256,7 +257,7 @@ pub fn commands() -> Vec<C> {
                 r##""ticks"?: 2..21 (colorbar: labelled values, ends included), "##,
                 r##""tickSide"?: "below"|"above"|"right"|"left" (colorbar), "##,
                 r##""reverse"?: bool (colorbar: high values first), "##,
-                r##""fill"?: "#RRGGBBAA" (rectangle, ellipse, circle, northArrow; scaleBar: the alternating bar's light divisions, default white; profile: under its curve, default #D8C8A8, null for none; extentIndicator: inside its outline, null for none; refused for other kinds), "##,
+                r##""fill"?: "#RRGGBBAA" (rectangle, ellipse, circle, northArrow; text, dynamicText: "solid" (its color, the default) | "none" (its outline alone, which it then needs) | null (solid); scaleBar: the alternating bar's light divisions, default white; profile: under its curve, default #D8C8A8, null for none; extentIndicator: inside its outline, null for none; refused for other kinds), "##,
                 r##""width"?: outline width in points of 1/96 inch (rectangle, ellipse, circle; 0 for none) or line width in those points (line, grid; section, 0.1 to 20, default 1.5), "##,
                 r##""radius"?: mm, 0 to 50 (rectangle: rounded corners), "##,
                 r##""dash"?: [points, …] (line, arrow, section, and a rectangle's, ellipse's or circle's outline: dash, gap, … in turn, as layer.lineStrokes takes it, at most 8, each 0 to 500; an arrow's heads stay solid; [] or null for solid; refused, null too, for other kinds), "##,
@@ -294,7 +295,7 @@ pub fn commands() -> Vec<C> {
                 r##""selectedOnly"?: bool (table: only the layer's selected features, none selected leaving it without rows; default false), "##,
                 r##""step"?: degrees, or a measured grid's units (metres) (0 picks one), "##,
                 r##""stepY"?: degrees or metres (grid: the step between the lines across, latitudes or northings, when not that of "step", which then is the one between the lines up; 0 or more; 0 or null: the same as "step"; an MGRS grid has one), "##,
-                r##""type"?: "graticule" (latitudes and longitudes, default) | "measured" (eastings and northings in a projected system), "##,
+                r##""type"?: "graticule" (latitudes and longitudes, default) | "measured" (eastings and northings in a projected system; a change of type clears the steps not given with it, with a notice), "##,
                 r##""crs"?: a measured grid's coordinate system: EPSG:25832, WKT or a PROJ string ("" or none: the map's when projected, else the UTM zone at the frame's centre), "##,
                 r##""short"?: bool (a measured grid's labels as their kilometres' last two digits, 43 for 543000), "##,
                 r##""mgrs"?: bool (a measured grid labelled as MGRS: each 100 km square named with its grid zone designation, 32T MT, and the lines by their kilometres' last two digits; its crs a WGS 84 UTM zone by EPSG code, EPSG:32601–32660 or 32701–32760, or none: the map's when it is one, else the zone at the frame's centre), "##,
@@ -321,7 +322,7 @@ pub fn commands() -> Vec<C> {
                 r##""lineWidth"?: points, 0.1 to 10 (profile: its curve, default 1), "##,
                 r##""min"?: number (profile: the value at its base; with "max", which must be above it, two profiles share a scale; default the samples' least, rounded down), "##,
                 r##""guides"?: bool (profile: lines at its value axis' numbers, default true), "##,
-                r##""outline"?: "#RRGGBB" (northArrow, or a rectangle's, ellipse's or circle's outline instead of color; refused for other kinds), "##,
+                r##""outline"?: "#RRGGBB" (northArrow, or a rectangle's, ellipse's or circle's outline instead of color; text, dynamicText: {"color"?: "#RRGGBB"|"#RRGGBBAA" (default its color), "width"?: points 0.1-5 (default 0.5)} | null, a line along its letters' edges, round-joined, kept as the text's stroke in PDF and SVG; none by default; refused for other kinds), "##,
                 r##""units"?: "auto"|"kilometers"|"meters"|"miles"|"feet" (scaleBar; profile: its distance axis, from the section line's A end along the ground), "##,
                 r##""divisions"?: 1..10, at most 10 with divisionsBeforeZero together, more refused (scaleBar, whose "color" is its lines, dark divisions and labels, default #222222), "##,
                 r##""subdivisions"?: 0..10 (scaleBar: parts the first division after zero is cut into, not labelled; 0 or 1 leaves it whole), "##,
@@ -393,7 +394,7 @@ pub fn commands() -> Vec<C> {
                 r##""reverse"?: (colorbar), "##,
                 r##""style"?: (northArrow, scaleBar), "##,
                 r##""fill"?, "##,
-                r##""outline"? (northArrow, rectangle, ellipse, and a scaleBar's fill; refused for other elements; for a rectangle or ellipse, color sets it when outline is not given; a scaleBar's fill is the alternating bar's light divisions), "##,
+                r##""outline"? (northArrow, rectangle, ellipse, and a scaleBar's fill; a text's as in layout.addElement, an outline's keys not given keeping theirs and null taking it away, "fill": null making it solid; refused for other elements; for a rectangle or ellipse, color sets it when outline is not given; a scaleBar's fill is the alternating bar's light divisions), "##,
                 r##""radius"?: mm (rectangle: rounded corners), "##,
                 r##""width"?: points (1/96 inch; rectangle, ellipse, line), "##,
                 r##""dash"?: [points, …]|[]|null (line, rectangle, ellipse, as in layout.addElement; [] or null makes it solid; refused, null too, for other elements), "##,
@@ -455,7 +456,8 @@ pub fn commands() -> Vec<C> {
                 r##""descending"?: bool, "selectedOnly"?: bool (table, as in layout.addElement; null leaves each as it is), "##,
                 r##""image"?: base64 (picture: its new image, its file no longer remembered, which is said when it had one), "##,
                 r##""path"?: a PNG or JPEG file (picture: read again, its image replacing the one it has, and remembered as its file; a file missing, over 16 MB, not a PNG or JPEG, or one that can't be drawn is refused and the picture left as it was; image and path together are refused; refused in the browser, which has no file paths: give its image; null leaves each as it is; refused for other elements), "##,
-                r##""background"?: {"fill"?, "outline"?, "width"?, "radius"?, "padding"?, as in layout.addElement, the keys not given keeping theirs} | null (removes it); a map frame takes none}"##,
+                r##""background"?: {"fill"?, "outline"?, "width"?, "radius"?, "padding"?, as in layout.addElement, the keys not given keeping theirs} | null (removes it); a map frame takes none, "##,
+                r##""shadow"?: {"dx"?: mm right, "dy"?: mm down (each -25 to 25; default 1.5 and 2), "blur"?: mm the edge spreads (0 to 12, default 3), "color"?: "#RRGGBB"|"#RRGGBBAA" (default black), "opacity"?: 0 to 1 (default 0.35)}, the keys not given keeping theirs | null (removes it) (a soft shadow drawn just under the element, cast by its fill and outline and turned with it; in PNG at the export's resolution, in PDF and SVG as a picture of up to 300 dpi under its vectors; only a rectangle casts one so far)}"##,
             ),
 
         ),
@@ -499,7 +501,11 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layout"?, "element": id}"#),
         C::new("layout.frameZoom", "Zoom Frame", "Publish › Map Frame", frame_zoom).inputs(frame_zoom_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"layout"?, "element"?: frame id, "frame"?: (as element), "to"?: "view" (the map view's extent, bearing and pitch; the default)|"full"|"selection"|"layer", "layer"?: name|id}"#,
-        ),
+        )
+        // A layer read in place measures the features its definition query shows.
+        .read_ahead("Zoom Frame", true, |s, p, _| {
+            Ok(crate::cmd::shown::ahead(s, "layout.frameZoom", p).into())
+        }),
         C::new("layout.series", "Map Series", "Publish › Map Frames", series).inputs(series_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"layout"?, "layer": index layer name|id, "nameField"?: string, "frame"?: id, "margin"?: 0..1, "off"?: bool}"#,
         ),

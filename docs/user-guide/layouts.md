@@ -439,8 +439,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.addElement={"kind":"grid","step":0.5,"style":"ticks","format":"dms","edges":["top","bottom","left","right"],"labelOrientation":"vertical"}`
   (given again, it changes only the options it names; `"stepY"` spaces the lines across, latitudes
   or northings, apart from `"step"`, which then spaces the ones up; 0 or null makes it the same as
-  `"step"` again, and a negative one is refused. A graticule draws at most 200 lines up and 400 across with a `"stepY"` (without one, the two share a budget of 400, and one step serves both); a step that would take more is widened to about 50 lines, each way over its own side of the frame with a `"stepY"` and over the longer side without, and a notice (`changed.grid-step`) says so, rather than the lines covering only the first part of the frame. A step that fits is left as it is. A change of grid type clears both steps, as degrees and metres don't carry
-  over. An MGRS grid has one step: a stored step across is kept for when MGRS is off and not drawn
+  `"step"` again, and a negative one is refused. A graticule draws at most 200 lines up and 400 across with a `"stepY"` (without one, the two share a budget of 400, and one step serves both); a step that would take more is widened to about 50 lines, each way over its own side of the frame with a `"stepY"` and over the longer side without, and a notice (`changed.grid-step`) says so, rather than the lines covering only the first part of the frame. A step that fits is left as it is. A change of grid type clears both steps, as degrees and map units don't carry
+  over, and a notice (`changed.grid-type-step`) names the ones it cleared; a step given with the
+  type takes the old one's place. An MGRS grid has one step: a stored step across is kept for when MGRS is off and not drawn
   while it is on, and giving `"stepY"` with MGRS is refused), or `layout.update` with
   `"grid": {…}` (`false` removes the grid). On a map on the globe the lines are drawn on the
   globe, and stop at its horizon. A frame that shows the whole globe has nothing beyond its rim,
@@ -517,7 +518,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   colour, width, edges and side label orientation are as for a graticule. A system that isn't
   projected (a latitude/longitude one) is refused: that is a graticule's job. From a command:
   `layout.update={"element":1,"grid":{"type":"measured","crs":"EPSG:25832","step":1000,"short":true}}`;
-  a change of type without a step picks one, as degrees and metres don't carry over.
+  a change of type without a step picks one, as degrees and map units don't carry over.
 - **MGRS labels**: a measured grid's **MGRS labels** name each 100 km square that shows with
   its grid zone designation and square letters (`32T MT`), in the middle of what shows of it, and
   label the lines by their kilometres' last two digits (`05`; whole, at an interval of 100 km or
@@ -1062,6 +1063,20 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   with the text. From a command, `"halo":true`, `"haloColor"` and `"haloWidth"`; turned off, the
   colour and width are kept. PDF keeps the halo as a copy of the text, and SVG as a stroked copy
   under the text, which stays editable.
+  Tick **Outline** to draw a line along the edge of each letter, centred on it with round joins:
+  its **Outline color** starts as the text's own colour, and its **Outline width** is 0.1 to 5
+  points (0.5 to start with). With an outline, **Fill** can be **None**, which leaves the letters
+  empty, as atlases set big region names over the relief; **Solid**, the default, fills them in
+  the text's colour, and a thin outline in another colour holds the letters over a busy map. A
+  text without an outline is always filled, and taking the outline away fills it again. A halo
+  still spreads behind letters without a fill, so their inside shows the halo's colour, not the
+  map: turn the halo off to see through them. From a
+  command, `"outline": {"color": "#1B1815", "width": 0.6}` (either key kept when left out, `null`
+  for none) and `"fill": "solid"` or `"none"`. In a PDF, an outline over filled letters is a path
+  drawn over them, as the picture draws it, and the letters stay text that can be searched and copied; letters without a fill keep the outline as
+  the text's own stroke, so they stay text too. In a PDF set in outlines, letters without a fill are
+  only that path. SVG keeps the outline as the `<text>`'s stroke. A
+  project with an outlined or unfilled text needs this release or a later one to open.
   **Vertical alignment** puts a text's block of lines at the **Top** of its box (the default, as
   texts always were), in its **Middle**, or at its **Bottom**, its last line on the box's lower
   edge: a caption under a picture, a note at a panel's foot. A block taller than its box is drawn
@@ -1156,6 +1171,17 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.update={"element":4,"background":{"fill":"#FFFFFFCC","radius":1,"padding":1.5}}`; the keys
   not given keep theirs, and `"background":null` removes it. `layout.addElement` takes it too. A
   map frame draws its own map and paper, so a background on one is refused.
+- **Shadow**: a rectangle can cast a soft shadow on what is under it, to lift a box or a card off
+  the page. The shadow is the rectangle's fill and outline, moved right and down, blurred, and
+  drawn just under the rectangle, over what is lower on the page; it moves, resizes, hides and
+  turns with the rectangle, and still falls right and down on the page when the rectangle is
+  turned. Set it by command (there is no Shadow section in the Format pane yet):
+  `layout.update={"element":4,"shadow":{"dx":1.5,"dy":2,"blur":3,"color":"#000000","opacity":0.35}}`,
+  in millimetres (offsets -25 to 25, blur 0 to 12) and an opacity of 0 to 1; those are the defaults,
+  which `"shadow":{}` gives a new shadow (one already there keeps its values), the keys not given
+  keep theirs, and `"shadow":null` removes it. A PNG export draws it at the export's resolution;
+  in a PDF or SVG it is a picture of up to 300 dpi under the rectangle, which stays a vector shape.
+  Other kinds refuse a shadow so far.
 - **Ink**: a legend, a colorbar, a table and a chart draw their text and lines in dark grey; turn on
   **Ink** in the Format pane and pick its colour to read them on a dark page or over imagery. It
   starts white when the colour shown at the element's centre is dark, and dark grey otherwise: that

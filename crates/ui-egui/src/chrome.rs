@@ -743,7 +743,8 @@ pub(crate) const FINGER: f32 = 48.0;
 /// The width of a finger's strip's Cancel.
 const FINGER_CANCEL: f32 = 88.0;
 
-/// Shows progress and Cancel while local layers reopen off the frame, including hidden maps.
+/// Shows progress and Cancel while local and database layers reopen off the frame, including
+/// hidden maps: one row for them all.
 #[cfg(not(target_arch = "wasm32"))]
 fn source_open_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     let sources: Vec<_> = app
@@ -763,8 +764,11 @@ fn source_open_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     sep(ui, t);
     ui.spinner();
     let mut cancel = size.cancel_first(ui, cancellable);
-    let label =
-        if sources.iter().any(|(source, _)| source.lidar_crs.is_some()) { tl!("Opening layers…") } else { tl!("Reading dates…") };
+    let label = if sources.iter().any(|(source, _)| source.lidar_crs.is_some() || source.is_database()) {
+        tl!("Opening layers…")
+    } else {
+        tl!("Reading dates…")
+    };
     ui.label(egui::RichText::new(label).size(size.text).color(t.text_dim));
     let (done, total) =
         sources.iter().fold((0u64, 0u64), |(done, total), (_, (d, n, _))| (done.saturating_add(*d), total.saturating_add(*n)));

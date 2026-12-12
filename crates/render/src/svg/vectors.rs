@@ -234,6 +234,18 @@ fn glyphs(out: &mut String, defs: &mut Defs, run: &GlyphRun) {
     let stroke = run.halo.filter(|w| w.is_finite() && *w > 0.0 && k > 0.0).map_or(String::new(), |w| {
         format!(r#"{} stroke-width="{}" stroke-linejoin="round" stroke-linecap="round""#, paint("stroke", run.color), trimmed(w / k, 4))
     });
+    // An outline (#3459), in its own colour and likewise in the glyphs' units, over the fill or
+    // without it; a halo's copy has none.
+    let outline = run.drawn_outline().filter(|_| k > 0.0);
+    let stroke = match outline {
+        Some(o) => format!(
+            r#"{stroke}{} stroke-width="{}" stroke-linejoin="round" stroke-linecap="round""#,
+            paint("stroke", o.color),
+            trimmed(o.width / k, 4)
+        ),
+        None => stroke,
+    };
+    let fill = if run.filled() { paint("fill", run.color) } else { r#" fill="none""#.to_string() };
     // The halo's copy is decoration: hidden from screen readers, which read the label once (as a
     // PDF marks it an artifact).
     let label = if run.halo.is_some() || run.decorative {
@@ -241,7 +253,7 @@ fn glyphs(out: &mut String, defs: &mut Defs, run: &GlyphRun) {
     } else {
         format!(r#" aria-label="{}""#, super::esc(&text))
     };
-    let _ = writeln!(out, r#"<g{label}{}{stroke}{}>"#, paint("fill", run.color), transform_attr(run.transform));
+    let _ = writeln!(out, r#"<g{label}{fill}{stroke}{}>"#, transform_attr(run.transform));
     for g in &run.glyphs {
         let id = match defs.glyphs.get(&(face, g.id.0)) {
             Some(id) => id.clone(),
@@ -452,6 +464,7 @@ mod tests {
             glyphs,
             halo: None,
             decorative: false,
+            outline: None,
         });
         let mut pic = tiny_skia::Pixmap::new(2, 2).unwrap();
         pic.fill(Color::from_rgba8(0, 128, 0, 255));
@@ -506,6 +519,7 @@ mod tests {
             glyphs: glyphs.clone(),
             halo,
             decorative: false,
+            outline: None,
         };
         d.glyphs(run(Color::WHITE, Some(2.0)));
         d.glyphs(run(Color::BLACK, None));
@@ -522,6 +536,38 @@ mod tests {
         assert!(groups[0].starts_with(r#"<g aria-hidden="true""#) && !groups[0].contains("aria-label"), "{svg}");
         assert!(groups[1].starts_with(r#"<g aria-label="H""#) && !groups[1].contains("stroke"), "{svg}");
         assert!(groups[2].starts_with(r#"<g aria-hidden="true""#) && !groups[2].contains("aria-label"), "{svg}");
+    }
+
+    /// An outlined run (#3459) is stroked in its outline's colour, its width in the glyphs' own
+    /// units, and filled in its own colour or not at all; it keeps its label, being the text.
+    #[test]
+    fn an_outlined_run_is_stroked_in_its_outlines_colour() {
+        let font = crate::text::label_font().unwrap();
+        let upm = ab_glyph::Font::units_per_em(font).unwrap();
+        let run = |fill| GlyphRun {
+            font,
+            size: 10.0,
+            color: Color::BLACK,
+            transform: Transform::identity(),
+            glyphs: vec![Glyph { id: ab_glyph::Font::glyph_id(font, 'H'), x: 0.0, ch: 'H' }],
+            halo: None,
+            decorative: false,
+            outline: Some(crate::vector::GlyphOutline { color: Color::from_rgba8(255, 0, 0, 255), width: 1.5, fill }),
+        };
+        let width = format!(r#"stroke-width="{}""#, trimmed(1.5 / (10.0 / upm), 4));
+        for (fill, painted) in [(true, r##"fill="#000000""##), (false, r#"fill="none""#)] {
+            let mut d = Drawing::new(40.0, 40.0);
+            d.glyphs(run(fill));
+            let (_, _, list) = d.finish();
+            let (mut svg, mut defs) = (String::new(), Defs::default());
+            items(&mut svg, &mut defs, &list).unwrap();
+            let group = svg.lines().find(|l| l.starts_with("<g ")).unwrap();
+            assert!(group.starts_with(r#"<g aria-label="H""#) && group.contains(painted), "{group}");
+            assert!(
+                group.contains(r##"stroke="#ff0000""##) && group.contains(&width) && group.contains(r#"stroke-linejoin="round""#),
+                "{group}"
+            );
+        }
     }
 
     /// A blended map layer over another, each in a layer (#1815), blends with the one beneath in

@@ -2211,6 +2211,53 @@ fn a_text_takes_a_halo_in_the_format_pane() {
     assert_eq!(halo(&h), TextHalo::default());
 }
 
+/// A text's outline (#3459) is set in the Format pane: its colour, width and fill shown once on,
+/// and turned off, its letters filled again.
+#[test]
+fn a_text_takes_an_outline_in_the_format_pane() {
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, TextFill, TextOutline};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Text", "template": "map"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let text = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::Text { .. })).unwrap().id;
+    app.layout.selected = Some(text);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let look = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(text).unwrap().kind {
+        ElementKind::Text { outline, fill, color, .. } => (*outline, *fill, *color),
+        _ => panic!("a text"),
+    };
+    let ink = look(&h).2;
+    assert!(h.query_by_label("Outline width").is_none() && h.query_by_label("Fill").is_none());
+    h.get_by_label("Outline").click();
+    h.run_steps(3);
+    assert_eq!(look(&h).0, Some(TextOutline::new(ink, 0.5)));
+    assert!(h.query_by_label("Outline width").is_some() && h.query_by_label("Outline color").is_some());
+    h.get_by_label("Fill").click();
+    h.run_steps(3);
+    h.get_by_label("None").click();
+    h.run_steps(3);
+    assert_eq!(look(&h).1, TextFill::None);
+    // Off, the outline goes and the letters are filled again, in one step.
+    h.get_by_label("Outline").click();
+    h.run_steps(3);
+    assert_eq!((look(&h).0, look(&h).1), (None, TextFill::Solid));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(look(&h).1, TextFill::None);
+}
+
 /// A scale bar's details are set in the Format pane through layout.update, each one undo step.
 #[test]
 fn a_scale_bar_takes_its_details_in_the_format_pane() {
@@ -3950,6 +3997,52 @@ fn with_format(app: &mut RustGisApp, ui: &mut egui::Ui) {
     }
     super::show(app, ui);
     super::save_drafts(app);
+}
+
+/// The grid's Type picked in the Format pane goes through `layout.update`, so the step a type
+/// change clears is said with its loss code, once (#4067).
+#[test]
+fn the_format_panes_grid_type_says_the_step_it_cleared() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::data::loss::LossCode;
+    use rustgis_engine::map::layout::{ElementKind, GridKind};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Hike"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].elements.iter().find(|e| e.kind.code() == "mapFrame").unwrap().id;
+    app.run("layout.addElement", json!({"kind": "grid", "step": 10})).unwrap();
+    app.run("ui.pane.format", json!({})).unwrap();
+    app.layout.selected = Some(frame);
+    let mark = app.session.notice_mark();
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 1400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ComboBox, "Type").click();
+    h.run_steps(2);
+    h.get_by_label("Measured grid").click();
+    h.run_steps(3);
+    let kind = &h.state().session.project.layouts[li].element(frame).unwrap().kind;
+    assert!(matches!(kind, ElementKind::MapFrame { grid: Some(g), .. } if g.kind == GridKind::Measured && g.step == 0.0), "{kind:?}");
+    let said: Vec<_> = h
+        .state()
+        .session
+        .notices_since(mark)
+        .iter()
+        .filter(|n| n.loss() == Some(LossCode::ChangedGridTypeStep))
+        .map(|n| n.text.clone())
+        .collect();
+    assert!(said.len() == 1 && said[0].contains("step of 10\u{b0}"), "{said:?}");
 }
 
 /// A frame's grid in the Format pane: a graticule's degree rows, or a measured grid's

@@ -353,6 +353,12 @@ loss_codes! {
         "A map frame's graticule was drawn at a wider step than asked, because its step was too fine for the frame: it would have taken more than about 200 lines (400 across, for a step across of its own).",
         "Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.",
     ),
+    ChangedGridTypeStep => (
+        "changed.grid-type-step",
+        Changed,
+        "A map frame's grid changed type, between a graticule and a measured grid, so the step it had, and its step across, were cleared, as degrees and map units don't carry over: the grid picks its own step.",
+        "Give the grid a step for its new type (`step`, and `stepY` for a step across of its own), with the type or after it.",
+    ),
     ChangedOverlayGrid => (
         "changed.overlay-grid",
         Changed,
@@ -419,6 +425,12 @@ loss_codes! {
         "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).",
         "Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back."
     ),
+    ApproximatedTerrainTiles => (
+        "approximated.terrain-tiles",
+        Approximated,
+        "A 3D terrain's elevation tiles couldn't be read, with no coarser tile to stand in for them, so the ground they cover has no known height and was drawn at 0 m. A lake with a level of its own keeps it.",
+        "Check the terrain's tile address and that its server has tiles there, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is not asked for again at once: after fixing the server, wait for the tile cache's retry delay (60 seconds, or the delay the server asked for) before drawing again."
+    ),
     ApproximatedNoDataGap => (
         "approximated.nodata-gap",
         Approximated,
@@ -430,6 +442,12 @@ loss_codes! {
         Approximated,
         "A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed.",
         "Check the target with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line."
+    ),
+    ApproximatedCellScale => (
+        "approximated.cell-scale",
+        Approximated,
+        "A terrain result measured a Mercator elevation model's cells as they are stored, not as long as they are on the ground, so its slopes or shading come out too flat (cells shorter on the ground) or too steep (cells longer on the ground), unless a zFactor already makes up for it.",
+        "Project the elevation model to a local system (a UTM zone) before running slope or hillshade; when the zFactor is 1 the notice also gives a zFactor that fits the model's centre latitude, right only near it, unless the zFactor already makes up for it."
     ),
     ApproximatedStagingScale => (
         "approximated.staging-scale",

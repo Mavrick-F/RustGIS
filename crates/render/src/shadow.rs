@@ -231,7 +231,6 @@ pub(crate) enum Cast {
 }
 
 /// [`cast_within`] on a grid of at most [`grid_limit`] cells.
-#[cfg(test)]
 pub(crate) fn cast(drawn: &Pixmap, s: impl Into<Spec>, ppp: f32, pad: Pad) -> Cast {
     cast_within(drawn, s, ppp, pad, grid_limit())
 }
@@ -456,6 +455,17 @@ fn grid_limit() -> usize {
     rustgis_data::memory::planned(GRID_FLOOR, usize::MAX, 8)
 }
 
+/// The pixels a picture drawn to cast a shadow from may hold (a layout element's, #3458), as the
+/// memory left allows ([`rustgis_data::memory::planned`]): 4 bytes each, and 8 more for a cell of
+/// the grid about as large that [`cast`] works out from it, so that the picture and its grid fit.
+pub(crate) fn picture_limit() -> usize {
+    #[cfg(test)]
+    if let Some(n) = PICTURE_LIMIT.with(std::cell::Cell::get) {
+        return n;
+    }
+    rustgis_data::memory::planned(GRID_FLOOR, usize::MAX, 12)
+}
+
 /// The pixels a pad may add round a picture when the memory isn't known (64 MB).
 const PAD_FLOOR: usize = 1 << 24;
 
@@ -477,6 +487,8 @@ thread_local! {
     pub(crate) static PAD_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// The pixels a picture reserved without aborting may hold ([`try_pixmap`]), set for a test.
     pub(crate) static PIXMAP_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The pixels a picture a shadow is cast from may hold ([`picture_limit`]), set for a test.
+    pub(crate) static PICTURE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// A transparent `w` × `h` picture, reserved without aborting; `None` when it can't be.

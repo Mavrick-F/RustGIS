@@ -14,7 +14,8 @@
 //! What a server sends is hostile input: geometry is decoded by [`wkb`], reads are bounded by
 //! `LIMIT`, and statements time out.
 
-use super::{Batch, Family, FeatureSource, Reproject, Request, SourceInfo, clamp_limit, stride};
+use super::pg_where::{self, Dialect, Kind};
+use super::{Batch, Family, FeatureSource, Narrowed, Reproject, Request, SourceInfo, clamp_limit, stride};
 use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, wkb};
 use mysql::prelude::Queryable;
 use rustgis_geom::Extent;
@@ -658,6 +659,7 @@ pub fn families(conn: &Conn, table: &Table) -> Result<Vec<Family>> {
 // The source
 
 /// One geometry column of a table (one family of it, for a column of mixed types), read live.
+#[derive(Clone)]
 pub struct MysqlSource {
     info: SourceInfo,
     conn: Arc<Conn>,
@@ -679,6 +681,10 @@ pub struct MysqlSource {
     /// fields, not every column of every matching row.
     numbered_cols: String,
     reproject: Reproject,
+    /// How each field is compared on the server, `None` for one that isn't ([`compared`]).
+    columns: Vec<Option<pg_where::Column>>,
+    /// The part of a definition query this source applies as it reads ([`FeatureSource::narrowed`]).
+    pushed: Option<Arc<pg_where::Where>>,
 }
 
 impl std::fmt::Debug for MysqlSource {
@@ -707,6 +713,26 @@ fn field_cast(data_type: &str, column_type: &str, col: &str) -> Option<(FieldTyp
         "timestamp" => (FieldType::DateTime, format!("CONCAT(CAST({col} AS CHAR), 'Z')")),
         _ => (FieldType::Text, format!("CAST({col} AS CHAR)")),
     })
+}
+
+/// How a field of a MySQL type, read as `read` ([`field_cast`]), is compared on the server by a
+/// definition query, exactly as the layer compares the value it reads; `None` for one that isn't.
+/// Whole numbers as themselves, but for a `BIGINT UNSIGNED`, whose largest values are read as
+/// floats. Doubles and decimals as the number their text gives, which is what the layer reads
+/// (the text protocol). Not a single-precision `FLOAT`, whose text the server may write otherwise
+/// than it sends it. Text as read.
+fn compared(data_type: &str, column_type: &str, read: &str) -> Option<pg_where::Column> {
+    let t = data_type.to_ascii_lowercase();
+    let unsigned = column_type.to_ascii_lowercase().contains("unsigned");
+    let (sql, kind) = match t.as_str() {
+        "tinyint" if column_type.to_ascii_lowercase().starts_with("tinyint(1)") => return None,
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" => (read.to_string(), Kind::Int),
+        "bigint" if !unsigned => (read.to_string(), Kind::Int),
+        "double" | "decimal" | "numeric" => (format!("(CAST({read} AS CHAR) + 0e0)"), Kind::Float),
+        "bigint" | "float" | "real" | "year" | "bit" | "date" | "datetime" | "timestamp" => return None,
+        _ => (read.to_string(), Kind::Text),
+    };
+    Some(pg_where::Column { sql, kind })
 }
 
 impl MysqlSource {
@@ -778,6 +804,7 @@ impl MysqlSource {
         })?;
         let mut fields = Vec::new();
         let mut casts = Vec::new();
+        let mut columns = Vec::new();
         // (The key, an integer, is among the fields.)
         let mut raw = vec![format!("t.{}", ident(&table.column))];
         let mut keys = Vec::new();
@@ -794,6 +821,7 @@ impl MysqlSource {
                 continue;
             }
             if let Some((ft, cast)) = field_cast(&ty, &column_type, &ident(&name)) {
+                columns.push(compared(&ty, &column_type, &cast));
                 casts.push(cast);
                 raw.push(format!("t.{}", ident(&name)));
                 fields.push(Field::new(name, ft));
@@ -837,6 +865,8 @@ impl MysqlSource {
             order,
             numbered_cols: raw.join(", "),
             reproject,
+            columns,
+            pushed: None,
         };
         src.info.indexed = src.has_index();
         src.info.count = src.count_rows();
@@ -905,8 +935,9 @@ impl MysqlSource {
             .fold(Extent::EMPTY, |e, l| e.union(&l))
     }
 
-    /// The `WHERE` condition: a geometry, of the family read, and in `window` (a polygon's text
-    /// from [`box_text`], in the column's coordinates) when given.
+    /// The `WHERE` condition: a geometry, of the family read, in `window` (a polygon's text from
+    /// [`box_text`], in the column's coordinates) when given, and the part of the definition query
+    /// this source applies ([`FeatureSource::narrowed`]), its values written in.
     fn filter(&self, window: Option<&str>) -> String {
         let g = ident(&self.table.column);
         let mut w = format!("{g} IS NOT NULL");
@@ -931,6 +962,9 @@ impl MysqlSource {
                 Family::Polygons => 2,
             };
             w.push_str(&format!(" AND ST_Dimension({g}) = {dim}"));
+        }
+        if let Some(pushed) = &self.pushed {
+            w.push_str(&format!(" AND ({})", pushed.sql(1)));
         }
         w
     }
@@ -1102,6 +1136,16 @@ impl MysqlSource {
 impl FeatureSource for MysqlSource {
     fn info(&self) -> &SourceInfo {
         &self.info
+    }
+
+    /// The query's AND-terms that the server applies exactly ([`pg_where`]), added to every read's
+    /// condition. A field is matched to its column by name and type.
+    fn narrowed(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<Narrowed> {
+        let columns = pg_where::matched(&self.info.fields, &self.columns, fields);
+        let (w, applied) = pg_where::translate(query, &columns, Dialect::Mysql)?;
+        let mut source = self.clone();
+        source.pushed = Some(Arc::new(w));
+        Some(Narrowed { source: Box::new(source), applied })
     }
 
     /// The table's own system, which its rows are read in (as a file's are kept).
@@ -1294,6 +1338,40 @@ mod tests {
         assert_eq!(field_cast("time", "time", "`t`"), Some((FieldType::Text, "CAST(`t` AS CHAR)".into())));
         assert_eq!(field_cast("longblob", "longblob", "`b`"), None);
         assert_eq!(field_cast("point", "point", "`p`"), None);
+    }
+
+    /// A definition query compares whole numbers as they are, doubles and decimals as the number
+    /// their text gives (as the layer reads them), and text as read; not a yes/no, a date, a
+    /// `BIGINT UNSIGNED` past what a whole number holds, a single-precision float, a year or a bit.
+    #[test]
+    fn fields_compare_on_the_server_as_they_are_read() {
+        let column = |ty: &str, column_type: &str| {
+            let (_, read) = field_cast(ty, column_type, "`c`").unwrap();
+            compared(ty, column_type, &read).map(|c| (c.sql, c.kind))
+        };
+        for (ty, column_type) in
+            [("int", "int(11)"), ("int", "int unsigned"), ("bigint", "bigint(20)"), ("smallint", "smallint"), ("tinyint", "tinyint(4)")]
+        {
+            assert_eq!(column(ty, column_type), Some(("`c`".into(), Kind::Int)), "{column_type}");
+        }
+        for (ty, column_type) in [("double", "double"), ("decimal", "decimal(10,2)")] {
+            assert_eq!(column(ty, column_type), Some(("(CAST(`c` AS CHAR) + 0e0)".into(), Kind::Float)), "{column_type}");
+        }
+        for (ty, column_type) in [("varchar", "varchar(20)"), ("enum", "enum('a','b')"), ("time", "time")] {
+            assert_eq!(column(ty, column_type), Some(("CAST(`c` AS CHAR)".into(), Kind::Text)), "{column_type}");
+        }
+        for (ty, column_type) in [
+            ("tinyint", "tinyint(1)"),
+            ("bigint", "bigint unsigned"),
+            ("float", "float"),
+            ("year", "year"),
+            ("bit", "bit(8)"),
+            ("date", "date"),
+            ("datetime", "datetime"),
+            ("timestamp", "timestamp"),
+        ] {
+            assert_eq!(column(ty, column_type), None, "{column_type}");
+        }
     }
 
     #[test]

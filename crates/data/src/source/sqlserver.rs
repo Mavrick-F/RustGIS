@@ -4,7 +4,8 @@
 //! bounded reads; geometry and geography arrive as linearized WKB, longitude first. Sampling
 //! and keyless ids use server-side row numbers, so only the kept rows cross the network.
 
-use super::{Batch, Family, FeatureSource, Reproject, Request, SourceInfo, clamp_limit, stride};
+use super::pg_where::{self, Dialect, Kind};
+use super::{Batch, Family, FeatureSource, Narrowed, Reproject, Request, SourceInfo, clamp_limit, stride};
 use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, wkb};
 use rustgis_geom::Extent;
 use std::collections::{HashMap, HashSet};
@@ -402,7 +403,9 @@ async fn open_client(config: &Config, password: Option<&str>) -> std::result::Re
 }
 
 async fn session(client: &mut Client) -> std::result::Result<(u32, String, u32), tiberius::error::Error> {
-    client.simple_query("SET NOCOUNT ON; SET LOCK_TIMEOUT 30000;").await?.into_results().await?;
+    // `CONCAT_NULL_YIELDS_NULL`: a database may turn it off (before SQL Server 2017), and then a
+    // null text plus `N'.'` ([`pg_where`]'s comparisons) would be `'.'` instead of null.
+    client.simple_query("SET NOCOUNT ON; SET LOCK_TIMEOUT 30000; SET CONCAT_NULL_YIELDS_NULL ON;").await?.into_results().await?;
     let rows = client.simple_query("SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS INT), SCHEMA_NAME(), (SELECT CAST(compatibility_level AS INT) FROM sys.databases WHERE database_id = DB_ID())").await?.into_first_result().await?;
     let major = rows.first().and_then(|r| int_of(at(r, 0))).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
     let schema = rows.first().and_then(|r| text_of(at(r, 1))).unwrap_or_else(|| "dbo".into());
@@ -800,6 +803,7 @@ pub fn families(conn: &Conn, table: &Table) -> Result<Vec<Family>> {
 // ---------------------------------------------------------------------------------------------
 // The source
 
+#[derive(Clone)]
 pub struct SqlServerSource {
     info: SourceInfo,
     conn: Arc<Conn>,
@@ -812,6 +816,8 @@ pub struct SqlServerSource {
     geography: bool,
     projection: Projection,
     reproject: Reproject,
+    /// The part of a definition query this source applies as it reads ([`FeatureSource::narrowed`]).
+    pushed: Option<Arc<pg_where::Where>>,
 }
 impl std::fmt::Debug for SqlServerSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -840,11 +846,15 @@ fn field_cast(data_type: &str, col: &str) -> Option<(FieldType, String)> {
     })
 }
 
+#[derive(Clone)]
 struct Projection {
     select: Vec<String>,
     numbered: bool,
     order: String,
     raw: String,
+    /// How each field is compared on the server by a definition query, `None` for one that isn't:
+    /// as the layer reads it ([`field_cast`]), but from the table's own column.
+    columns: Vec<Option<pg_where::Column>>,
 }
 
 /// Gives every source column a positional name before adding row-number and count columns.
@@ -853,6 +863,7 @@ fn projection(geometry: &str, columns: impl IntoIterator<Item = (String, String)
     let mut pk = None;
     let mut fields = Vec::new();
     let mut casts = Vec::new();
+    let mut compared = Vec::new();
     let mut raw = vec![format!("t.{} AS i0", ident(geometry))];
     for (name, ty) in columns {
         if name == geometry {
@@ -864,6 +875,15 @@ fn projection(geometry: &str, columns: impl IntoIterator<Item = (String, String)
                 pk = Some((ident(&name), alias.clone()));
             }
             casts.push(cast);
+            compared.push(field_cast(&ty, &format!("t.{}", ident(&name))).and_then(|(ft, sql)| {
+                let kind = match ft {
+                    FieldType::Integer => Kind::Int,
+                    FieldType::Double => Kind::Float,
+                    FieldType::Text => Kind::Text,
+                    _ => return None,
+                };
+                Some(pg_where::Column { sql, kind })
+            }));
             raw.push(format!("t.{} AS {alias}", ident(&name)));
             fields.push(Field::new(name, ft));
         }
@@ -873,7 +893,7 @@ fn projection(geometry: &str, columns: impl IntoIterator<Item = (String, String)
     let id = pk.map(|(_, alias)| format!("CAST({alias} AS BIGINT)")).unwrap_or_else(|| "[rustgis rn]".into());
     let mut select = vec![id, "i0.STCurveToLine().STAsBinary()".into()];
     select.extend(casts);
-    (fields, Projection { select, numbered, order, raw: raw.join(", ") })
+    (fields, Projection { select, numbered, order, raw: raw.join(", "), columns: compared })
 }
 
 /// How many rows [`fine_times_note`] looks at.
@@ -1064,6 +1084,7 @@ impl SqlServerSource {
             geography,
             projection,
             reproject,
+            pushed: None,
         };
         src.info.indexed = src.has_index();
         src.info.count = src.count_rows();
@@ -1082,7 +1103,9 @@ impl SqlServerSource {
     fn check_zm(&mut self) {
         // Through what the rows are read from: a versioned class's edits aren't in its own table.
         let sql = zm_probe(&self.from, &ident(&self.table.column), &self.filter(None));
-        let probe = self.conn.query_within(&sql, &[], PROBE_TIMEOUT).map(|rows| rows.map(|r| first_count(&r)));
+        let bound = self.bound();
+        let bound: Vec<&str> = bound.iter().map(String::as_str).collect();
+        let probe = self.conn.query_within(&sql, &bound, PROBE_TIMEOUT).map(|rows| rows.map(|r| first_count(&r)));
         note_zm(&mut self.info, probe);
     }
 
@@ -1107,12 +1130,16 @@ impl SqlServerSource {
             .flatten();
         match estimate {
             Some(n) if n >= EXACT_COUNT_BELOW => Some(n),
-            _ => self
-                .conn
-                .query_within(&format!("SELECT COUNT_BIG(*) FROM {} t WHERE {}", self.from, self.filter(None)), &[], PROBE_TIMEOUT)
-                .ok()
-                .flatten()
-                .and_then(|r| first_count(&r)),
+            _ => {
+                // The condition binds the definition query's text when it has one ([`Self::bound`]).
+                let bound = self.bound();
+                let bound: Vec<&str> = bound.iter().map(String::as_str).collect();
+                self.conn
+                    .query_within(&format!("SELECT COUNT_BIG(*) FROM {} t WHERE {}", self.from, self.filter(None)), &bound, PROBE_TIMEOUT)
+                    .ok()
+                    .flatten()
+                    .and_then(|r| first_count(&r))
+            }
         }
     }
 
@@ -1129,6 +1156,8 @@ impl SqlServerSource {
             .fold(Extent::EMPTY, |e, l| e.union(&l))
     }
 
+    /// The `WHERE` condition of `t`: a geometry in the SRID read, of the family read, in `window` when
+    /// given, and the part of the definition query this source applies, binding [`Self::bound`].
     fn filter(&self, window: Option<&str>) -> String {
         let g = ident(&self.table.column);
         let mut w = format!("{g} IS NOT NULL AND {g}.STSrid = {}", self.raw_srid);
@@ -1137,7 +1166,24 @@ impl SqlServerSource {
             w.push_str(&format!(" AND {g}.Filter({ty}::STGeomFromText('{window}', {})) = 1", self.raw_srid));
         }
         w.push_str(&family_clause(&g, self.family));
+        if let Some(pushed) = &self.pushed {
+            w.push_str(&format!(" AND ({})", pushed.sql(1)));
+        }
         w
+    }
+
+    /// The text a read's condition binds as `@P1`… ([`Self::filter`]).
+    fn bound(&self) -> Vec<String> {
+        let Some(pushed) = &self.pushed else { return Vec::new() };
+        pushed
+            .bound()
+            .into_iter()
+            .map(|p| match p {
+                pg_where::Param::Text(t) => t.clone(),
+                pg_where::Param::Int(i) => i.to_string(),
+                pg_where::Param::Float(x) => format!("{x:e}"),
+            })
+            .collect()
     }
 
     /// A row read as a feature: the id, the geometry (as the table holds it, in its own system)
@@ -1164,7 +1210,9 @@ impl SqlServerSource {
             return Ok(out);
         }
         let secs = timeout.unwrap_or(STATEMENT_TIMEOUT);
-        let query = |sql: &str| self.conn.query_within(sql, &[], secs)?.ok_or_else(|| timed_out(secs));
+        let bound = self.bound();
+        let bound: Vec<&str> = bound.iter().map(String::as_str).collect();
+        let query = |sql: &str| self.conn.query_within(sql, &bound, secs)?.ok_or_else(|| timed_out(secs));
         let window = native_window(req, self.info.extent, &self.reproject, self.geography, self.conn.compatibility)?;
         if limit == 0 {
             return Ok(out);
@@ -1288,6 +1336,16 @@ fn box_text(n: &Extent, geographic: bool) -> Option<String> {
 impl FeatureSource for SqlServerSource {
     fn info(&self) -> &SourceInfo {
         &self.info
+    }
+
+    /// The query's AND-terms that the server applies exactly ([`pg_where`]), added to every read's
+    /// condition. A field is matched to its column by name and type.
+    fn narrowed(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<Narrowed> {
+        let columns = pg_where::matched(&self.info.fields, &self.projection.columns, fields);
+        let (w, applied) = pg_where::translate(query, &columns, Dialect::SqlServer)?;
+        let mut source = self.clone();
+        source.pushed = Some(Arc::new(w));
+        Some(Narrowed { source: Box::new(source), applied })
     }
 
     /// The table's own system, which its rows are read in (as a file's are kept).
@@ -1458,6 +1516,27 @@ mod tests {
         assert_eq!(to_micros("2026-03-05T14:30:00.1234567"), "2026-03-05T14:30:00.123456");
         assert_eq!(to_micros("2026-03-05T14:30:00.997"), "2026-03-05T14:30:00.997");
         assert_eq!(to_micros("2026-03-05"), "2026-03-05");
+    }
+
+    #[test]
+    fn fields_compare_on_the_server_as_they_are_read() {
+        let cols = ["n", "f", "s", "b", "d", "t"]
+            .iter()
+            .zip(["int", "money", "nvarchar", "bit", "date", "time"])
+            .map(|(n, t)| (n.to_string(), t.to_string()));
+        let (_, p) = projection("g", cols, None);
+        let got: Vec<Option<(String, Kind)>> = p.columns.into_iter().map(|c| c.map(|c| (c.sql, c.kind))).collect();
+        assert_eq!(
+            got,
+            [
+                Some(("CAST(t.[n] AS BIGINT)".into(), Kind::Int)),
+                Some(("CAST(t.[f] AS FLOAT)".into(), Kind::Float)),
+                Some(("CAST(t.[s] AS NVARCHAR(MAX))".into(), Kind::Text)),
+                None,
+                None,
+                Some(("CONVERT(NVARCHAR(40), t.[t], 126)".into(), Kind::Text)),
+            ]
+        );
     }
 
     #[test]

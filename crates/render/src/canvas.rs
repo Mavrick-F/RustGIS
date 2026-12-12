@@ -45,6 +45,8 @@ struct Recording {
     layer: bool,
     /// The glyphs kept are a halo this wide ([`Canvas::halo`]).
     halo: Option<f32>,
+    /// The glyphs kept are outlined so ([`Canvas::outlined`]).
+    outline: Option<vector::GlyphOutline>,
     decorative: bool,
     /// How far past the canvas a picture kept of one thing is cut ([`Canvas::keep_past`]).
     past: Pad,
@@ -133,6 +135,7 @@ impl Canvas {
                 ts: Transform::identity(),
                 layer: false,
                 halo: None,
+                outline: None,
                 decorative: false,
                 past: Pad::default(),
             })),
@@ -442,6 +445,8 @@ impl Canvas {
         self.keep(|r| {
             run.transform = r.ts.pre_concat(run.transform);
             run.halo = run.halo.or(r.halo);
+            // A halo's copy keeps none: see `GlyphRun::drawn_outline`.
+            run.outline = run.outline.or(r.outline);
             run.decorative |= r.decorative;
             r.drawing.glyphs(run);
         });
@@ -486,6 +491,17 @@ impl Canvas {
         f(self);
         if let (Some(r), Some(old)) = (&mut self.rec, old) {
             r.halo = old;
+        }
+    }
+
+    /// Draws with `f`, the glyphs it keeps outlined as `outline` says (#3459), so a PDF writes the
+    /// outline as the text's own stroke. Only a recording keeps outlines so; a canvas that draws
+    /// pixels runs `f`, and its caller strokes the outline itself.
+    pub fn outlined(&mut self, outline: vector::GlyphOutline, f: impl FnOnce(&mut Canvas)) {
+        let old = self.rec.as_mut().map(|r| r.outline.replace(outline));
+        f(self);
+        if let (Some(r), Some(old)) = (&mut self.rec, old) {
+            r.outline = old;
         }
     }
 
@@ -824,6 +840,7 @@ mod tests {
             glyphs: vec![crate::vector::Glyph { id: ab_glyph::Font::glyph_id(font, 'A'), x: 0.0, ch: 'A' }],
             halo: None,
             decorative: false,
+            outline: None,
         };
         for width in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             let mut c = Canvas::recording(40, 20).unwrap();

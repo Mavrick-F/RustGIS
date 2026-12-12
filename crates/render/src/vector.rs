@@ -112,9 +112,31 @@ pub struct GlyphRun {
     pub halo: Option<f32>,
     /// A second visual strike of the same text, excluded from accessible/searchable text.
     pub decorative: bool,
+    /// A line along its glyphs' edges (#3459), over their fill; `None` for text filled only.
+    pub outline: Option<GlyphOutline>,
+}
+
+/// The line along a run's glyph edges (#3459): `width` wide (in the run's pixels), centred on the
+/// edge, round-joined, in `color`. Without `fill` the glyphs are not filled, only outlined.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphOutline {
+    pub color: Color,
+    pub width: f32,
+    pub fill: bool,
 }
 
 impl GlyphRun {
+    /// The outline drawn: one of a width that is a positive number, on a run that isn't a halo's
+    /// copy. One that isn't leaves the run as filled text, as a halo of no width draws nothing.
+    pub(crate) fn drawn_outline(&self) -> Option<GlyphOutline> {
+        self.outline.filter(|o| self.halo.is_none() && o.width.is_finite() && o.width > 0.0)
+    }
+
+    /// Whether its glyphs are filled: unless the outline drawn says not.
+    pub(crate) fn filled(&self) -> bool {
+        self.drawn_outline().is_none_or(|o| o.fill)
+    }
+
     /// The run's glyph outlines as one path, in the run's space (before `transform`); `None`
     /// for a run with no outline (spaces).
     pub(crate) fn outline(&self) -> Option<Path> {
@@ -631,11 +653,18 @@ fn replay_with(items: &[Item], pm: &mut Pixmap, base: Transform, decoded: &mut D
             Item::Glyphs(run) => {
                 if let Some(path) = run.outline() {
                     let at = base.pre_concat(run.transform);
-                    pm.fill_path(&path, &paint(run.color), tiny_skia::FillRule::Winding, at, None);
-                    if let Some(w) = run.halo {
+                    if run.filled() {
+                        pm.fill_path(&path, &paint(run.color), tiny_skia::FillRule::Winding, at, None);
+                    }
+                    let round = |w: f32| {
                         let s = GlyphRun::halo_stroke(w);
-                        let st = tiny_skia::Stroke { width: s.width, line_cap: s.cap, line_join: s.join, ..tiny_skia::Stroke::default() };
-                        pm.stroke_path(&path, &paint(run.color), &st, at, None);
+                        tiny_skia::Stroke { width: s.width, line_cap: s.cap, line_join: s.join, ..tiny_skia::Stroke::default() }
+                    };
+                    if let Some(w) = run.halo {
+                        pm.stroke_path(&path, &paint(run.color), &round(w), at, None);
+                    }
+                    if let Some(o) = run.drawn_outline() {
+                        pm.stroke_path(&path, &paint(o.color), &round(o.width), at, None);
                     }
                 }
             }
@@ -722,6 +751,37 @@ mod tests {
         // At half its opacity, from its own pixels: the fill where the outline doesn't reach.
         let px = drawn(&items(Some(0.5))).pixel(1, 1).unwrap();
         assert!((99..=101).contains(&px.red()) && (127..=128).contains(&px.alpha()), "{px:?}");
+    }
+
+    /// An outlined run (#3459) replays its outline in its own colour over its fill, or alone; a
+    /// halo's copy keeps none.
+    #[test]
+    fn an_outlined_run_replays_its_outline() {
+        let font = crate::text::label_font().unwrap();
+        let run = |fill, halo| GlyphRun {
+            font,
+            size: 60.0,
+            color: Color::BLACK,
+            transform: Transform::from_translate(4.0, 56.0),
+            glyphs: vec![Glyph { id: ab_glyph::Font::glyph_id(font, 'H'), x: 0.0, ch: 'H' }],
+            halo,
+            decorative: false,
+            outline: Some(GlyphOutline { color: Color::from_rgba8(255, 0, 0, 255), width: 2.0, fill }),
+        };
+        let inks = |run: GlyphRun| {
+            let mut d = Drawing::new(60.0, 60.0);
+            d.glyphs(run);
+            let mut pm = Pixmap::new(60, 60).unwrap();
+            assert!(replay(&d.finish().2, &mut pm, Transform::identity()));
+            let count = |f: fn(&tiny_skia::PremultipliedColorU8) -> bool| pm.pixels().iter().filter(|p| f(p)).count();
+            (count(|p| p.alpha() == 255 && p.red() < 30), count(|p| p.alpha() > 200 && p.red() > 220 && p.green() < 30))
+        };
+        let (black, red) = inks(run(true, None));
+        assert!(black > 50 && red > 50, "{black} {red}");
+        assert_eq!(inks(run(false, None)).0, 0, "no fill");
+        assert!(inks(run(false, None)).1 > 50);
+        // A halo's copy is filled and stroked in its own colour, without the outline.
+        assert_eq!(inks(run(false, Some(2.0))).1, 0);
     }
 
     /// A picture placed in many places (a picture marker) is decoded once in a replay and drawn at
@@ -833,6 +893,7 @@ mod tests {
             glyphs: vec![Glyph { id: ab_glyph::Font::glyph_id(font, 'W'), x: 0.0, ch: 'W' }],
             halo: None,
             decorative: false,
+            outline: None,
         };
         let mut page = Drawing::new(10.0, 10.0);
         page.glyphs(run());

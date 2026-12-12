@@ -3133,6 +3133,79 @@ fn layout_elements_duplicate_offset_on_top_and_undo() {
     assert!(s.project.layouts[li].element(id).is_none(), "undone");
 }
 
+/// A layout element's soft shadow from `layout.update` (#3458): the defaults from an empty box, a
+/// key changed alone keeping the others, taken away with null, one undo step each, and refused out
+/// of range, with an unknown key, and on a kind that doesn't draw one yet (a line).
+#[test]
+fn layout_element_shadows_from_commands() {
+    use rustgis_map::Rgba;
+    use rustgis_map::layout::Shadow;
+    let mut s = world();
+    s.run("layout.new", &json!({"name": "L"})).unwrap();
+    let li = s.active_layout.unwrap();
+    let shadow = |s: &Session, id: u32| s.project.layouts[li].element(id).unwrap().shadow;
+    let add = |s: &mut Session, kind: &str| {
+        let added = s.run("layout.addElement", &json!({"kind": kind, "x": 10, "y": 10, "w": 40, "h": 20})).unwrap();
+        added["element"].as_u64().unwrap() as u32
+    };
+    let rect = add(&mut s, "rectangle");
+    assert_eq!(shadow(&s, rect), None);
+    let depth = s.undo_depth();
+    s.run("layout.update", &json!({"element": rect, "shadow": {}})).unwrap();
+    assert_eq!(shadow(&s, rect), Some(Shadow::default()));
+    assert_eq!(Shadow::default(), Shadow { dx: 1.5, dy: 2.0, blur: 3.0, color: Rgba::rgb(0, 0, 0), opacity: 0.35 });
+    s.run("layout.update", &json!({"element": rect, "shadow": {"blur": 5, "color": "#203040"}})).unwrap();
+    assert_eq!(shadow(&s, rect), Some(Shadow { blur: 5.0, color: Rgba::rgb(0x20, 0x30, 0x40), ..Shadow::default() }));
+    assert_eq!(s.undo_depth(), depth + 2);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(shadow(&s, rect), Some(Shadow::default()));
+    s.run("layout.update", &json!({"element": rect, "shadow": null})).unwrap();
+    assert_eq!(shadow(&s, rect), None);
+    s.run("layout.update", &json!({"element": rect, "shadow": {"dx": 3}})).unwrap();
+    // On a shadow already there, `{}` keeps its values.
+    s.run("layout.update", &json!({"element": rect, "shadow": {}})).unwrap();
+    let kept = shadow(&s, rect);
+    assert_eq!(kept, Some(Shadow { dx: 3.0, ..Shadow::default() }));
+    // Refused, changing nothing.
+    let line = add(&mut s, "line");
+    for (id, bad, says) in [
+        (rect, json!({"dx": 26}), "a shadow's dx and dy are -25 to 25 millimetres"),
+        (rect, json!({"blur": -1}), "a shadow's blur is 0 to 12 millimetres"),
+        (rect, json!({"opacity": 2}), "a shadow's opacity is 0 to 1"),
+        (rect, json!({"spread": 1}), "shadow takes dx, dy, blur, color and opacity, not 'spread'"),
+        (rect, json!(5), "shadow is an object of dx, dy, blur, color and opacity, or null for none"),
+        (line, json!({}), "only a rectangle casts a shadow so far"),
+    ] {
+        let depth = s.undo_depth();
+        let e = s.run("layout.update", &json!({"element": id, "shadow": bad})).unwrap_err();
+        assert!(e.to_string().contains(says), "{bad}: {e}");
+        assert_eq!((shadow(&s, rect), shadow(&s, line), s.undo_depth()), (kept, None, depth), "{bad}");
+    }
+    // A duplicate keeps it, and a saved project names it, so an older RustGIS says it can't draw it.
+    let copy = s.run("layout.duplicateElement", &json!({"element": rect})).unwrap()["element"].as_u64().unwrap() as u32;
+    assert_eq!(shadow(&s, copy), kept);
+    let requires = serde_json::to_value(&s.project).unwrap()["requires"].clone();
+    assert!(requires.as_array().is_some_and(|r| r.contains(&json!("layout-element-shadow"))), "{requires}");
+    // A locked element keeps it, removing it included.
+    s.run("layout.update", &json!({"element": rect, "locked": true})).unwrap();
+    assert!(s.run("layout.update", &json!({"element": rect, "shadow": null})).is_err());
+    assert_eq!(shadow(&s, rect), kept);
+    // layout.addElement doesn't take one yet, and says so rather than dropping it.
+    assert!(s.run("layout.addElement", &json!({"kind": "rectangle", "shadow": {}})).is_err());
+    // Read from a file on a kind that doesn't cast one, it goes, and that is said; a clean file
+    // says nothing.
+    let mut file = serde_json::to_value(&s.project.layouts[li]).unwrap();
+    let quiet = s.notices.len();
+    s.run("layout.import", &json!({"text": file.to_string()})).unwrap();
+    assert_eq!(s.notices.len(), quiet, "{:?}", s.notices);
+    let on_line = file["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == json!(line)).unwrap();
+    on_line["shadow"] = json!({});
+    s.run("layout.import", &json!({"text": file.to_string()})).unwrap();
+    let said = s.notices.iter().filter(|n| n.text.contains("a shadow on an element that casts none")).count();
+    assert_eq!(said, 1, "{:?}", s.notices);
+    assert!(s.project.layouts.last().unwrap().elements.iter().all(|e| e.kind.casts_shadow() || e.shadow.is_none()));
+}
+
 /// An element's background (#2257) from commands: given when added, its keys changed one at a time
 /// (the others kept), copied with the element, taken away with null, and refused on a map frame,
 /// a grid or an extent indicator, on a locked element, and when it isn't a box of known keys.
