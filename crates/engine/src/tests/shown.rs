@@ -102,20 +102,54 @@ fn zooms_to_a_layer_read_in_place_follow_its_definition_query() {
 }
 
 /// A zoom that asks a database for an extent reaches the network: a caller refused it can't zoom
-/// to that layer, but still can to a file, which isn't read for it.
+/// to that layer with any of the three zooms, but still can to a file, which isn't read for it.
 #[test]
-fn a_zoom_that_asks_a_database_reaches_its_source() {
-    let mut s = Session::new(Project::default());
-    let db = sites_in_place(&mut s, "db", true);
-    let file = sites_in_place(&mut s, "file", false);
-    for id in [db, file] {
-        s.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 3"})).unwrap();
+fn a_zoom_that_asks_a_database_needs_the_network() {
+    use crate::policy::{AgentAccess, Call, Effect, Effects, Outcome, Revocation, Scope};
+    struct LocalOnly;
+    impl Revocation for LocalOnly {
+        fn allows(&self, effects: Effects) -> bool {
+            !effects.contains(Effect::Network)
+        }
     }
-    let reach = |s: &Session, command: &str, p: serde_json::Value| {
-        let c = crate::cmd::InputSource::input_context(s);
-        crate::cmd::shown::sources(&c, command, &p).len()
-    };
-    assert_eq!(reach(&s, "layer.zoomTo", json!({"layer": db})), 1);
-    assert_eq!(reach(&s, "layer.zoomTo", json!({"layer": file})), 0);
-    assert_eq!(reach(&s, "map.zoomFull", json!({})), 1);
+    let scope = Scope::agent(AgentAccess::Allow, false, "shown-extent-network", None, std::sync::Arc::new(LocalOnly));
+    let review = |s: &Session, command: &str, p: serde_json::Value| s.review(&scope, &Call::command(command, p));
+    for database in [true, false] {
+        let mut s = Session::new(Project::default());
+        let id = sites_in_place(&mut s, "sites", database);
+        // Its source by a web address, which the network reaches (as a database's is).
+        s.map_mut().layer_mut(id).unwrap().source.as_mut().unwrap().path = Some("https://sites.invalid/sites.fgb".into());
+        s.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 3"})).unwrap();
+        s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
+        for (command, p) in
+            [("layer.zoomTo", json!({"layer": id})), ("map.zoomFull", json!({})), ("layout.frameZoom", json!({"to": "layer", "layer": id}))]
+        {
+            let outcome = review(&s, command, p);
+            if database {
+                assert!(matches!(outcome, Outcome::Refused(_)), "{command} asks the database without the network");
+            } else {
+                assert!(matches!(outcome, Outcome::Allowed), "{command} reads nothing of a file");
+            }
+        }
+    }
+}
+
+/// A zoom run on the desktop's window thread (a task or script) doesn't ask the database there:
+/// what was measured before is forgotten, as the rows may have changed since, and the layer is
+/// zoomed to whole with a notice saying why.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_zoom_on_the_window_thread_forgets_what_was_measured() {
+    let mut s = Session::new(Project::default());
+    let id = sites_in_place(&mut s, "sites", true);
+    s.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 3"})).unwrap();
+    s.run("layer.zoomTo", &json!({"layer": id})).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().shown_extent(), rustgis_geom::Extent::new(30.0, 5.0, 30.0, 5.0));
+    s.statistics_window_thread = Some(std::thread::current().id());
+    let mark = s.notice_mark();
+    s.run("layer.zoomTo", &json!({"layer": id})).unwrap();
+    let l = s.map().layer(id).unwrap();
+    assert_eq!(l.shown_extent(), l.extent());
+    let said = s.notices_since(mark).iter().filter(|n| n.text.contains("measuring it here would hold the window")).count();
+    assert_eq!(said, 1);
 }

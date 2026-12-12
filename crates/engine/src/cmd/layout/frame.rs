@@ -446,8 +446,11 @@ pub(crate) fn frame_zoom_target(s: &Session, p: &Value) -> Result<(usize, u32), 
 }
 
 pub(in crate::cmd::layout) fn frame_zoom(s: &mut Session, p: &Value) -> CmdResult {
-    crate::cmd::shown::measure(s, "layout.frameZoom", p)?;
-    let li = index(s, p)?;
+    // Measured ahead, the layout it was asked for, found by its identity.
+    let li = match crate::cmd::shown::measure(s, "layout.frameZoom", p)? {
+        Some(li) => li,
+        None => index(s, p)?,
+    };
     let basis = scale_box_basis(s, li);
     let l = s.project.layouts.get(li).ok_or("no layout")?;
     let frame = zoom_frame(l, p)?;

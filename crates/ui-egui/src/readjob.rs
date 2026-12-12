@@ -2368,10 +2368,22 @@ mod tests {
         let before = center(&app, 1);
         app.reads_off_frame = true;
         app.run("layout.frameZoom", json!({"to": "layer", "layer": 1})).unwrap();
+        // Another opened, and the two renamed so that the other has its name.
         app.session.run("layout.activate", &json!({"layout": "B"})).unwrap();
+        app.session.run("layout.rename", &json!({"layout": "A", "newName": "C"})).unwrap();
+        app.session.run("layout.rename", &json!({"layout": "B", "newName": "A"})).unwrap();
         landed(&mut app, 60);
         assert!((center(&app, 0).x - 30.0).abs() < 1e-6, "{:?}", center(&app, 0));
         assert_eq!(center(&app, 1), before, "the other layout's frame is left");
+        // Its layout removed before it lands: refused, and the other layout's frame left.
+        app.session.run("layer.definitionQuery", &json!({"layer": 1, "where": "site = 1"})).unwrap();
+        app.session.run("layout.activate", &json!({"layout": "C"})).unwrap();
+        app.run("layout.frameZoom", json!({"to": "layer", "layer": 1})).unwrap();
+        app.session.run("layout.remove", &json!({"layout": "C"})).unwrap();
+        let mark = app.session.notice_mark();
+        landed(&mut app, 60);
+        assert_eq!(center(&app, 0), before, "the layout left takes no zoom");
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("was removed")), "{:?}", app.session.notices_since(mark));
     }
 
     /// Import QGIS Project runs on a copy of the session on a thread of its own (#2476): the map it

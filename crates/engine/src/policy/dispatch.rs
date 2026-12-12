@@ -238,11 +238,8 @@ impl Session {
             params.insert("layer".into(), json!(ids));
         }
         if command == "layout.frameZoom" && !keeps_approved_selector {
-            let (layout, frame) = crate::cmd::layout::frame_zoom_target(self, &Value::Object(params.clone()))?;
-            // By its name, which a reordering of layouts keeps, where no other layout has it.
-            let name = self.project.layouts.get(layout).map(|l| l.name.as_str()).unwrap_or_default();
-            let unique = self.project.layouts.iter().filter(|l| l.name.eq_ignore_ascii_case(name)).count() == 1;
-            params.insert("layout".into(), if unique { json!(name) } else { json!(layout) });
+            // The layout itself is kept by its identity with what is measured (`cmd::shown`).
+            let (_, frame) = crate::cmd::layout::frame_zoom_target(self, &Value::Object(params.clone()))?;
             params.insert("element".into(), json!(frame));
         }
         // A QGIS project's import runs on a copy that borrows the logins its services need: they

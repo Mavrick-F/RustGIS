@@ -30,6 +30,12 @@ struct Done {
     measured: rustgis_data::Result<Measured>,
 }
 
+/// What a zoom measured ahead, with the layout (its identity) a Zoom Frame was asked for.
+struct Ahead {
+    layout: Option<u64>,
+    done: Vec<Done>,
+}
+
 /// One key for every zoom: what lands is kept by the layers it was measured for, whatever the
 /// selection or the active map became meanwhile.
 const KEY: &str = "shown extent";
@@ -99,15 +105,36 @@ pub(crate) fn ahead(s: &Session, command: &str, p: &Value) -> Option<super::read
     if needed.is_empty() {
         return None;
     }
-    Some(super::reads::ahead("Measuring the shown features", KEY.into(), move || run(needed)))
+    // A Zoom Frame lands on the layout it was asked for, by its identity, which neither a new name
+    // nor another layout's removal changes.
+    let layout = (command == "layout.frameZoom")
+        .then(|| super::layout::frame_zoom_target(s, p).ok().and_then(|(i, _)| s.project.layouts.get(i)).map(|l| l.instance_id()))
+        .flatten();
+    Some(super::reads::ahead("Measuring the shown features", KEY.into(), move || Ahead { layout, done: run(needed) }))
 }
 
 /// Measures the shown extent of the layers `command` with `p` zooms to that need it, taking what
 /// was measured ahead, and keeps it. A layer still zoomed to whole is said, with why, in one
-/// notice. An error only for Cancel.
-pub(crate) fn measure(s: &mut Session, command: &str, p: &Value) -> Result<(), String> {
-    let ahead = super::reads::take::<Vec<Done>>(s, KEY);
+/// notice. An error for Cancel, and for a Zoom Frame measured ahead whose layout is gone. For
+/// that Zoom Frame, the layout (its place now) it was asked for.
+pub(crate) fn measure(s: &mut Session, command: &str, p: &Value) -> Result<Option<usize>, String> {
+    let ahead = super::reads::take::<Ahead>(s, KEY);
     let landed = ahead.is_some();
+    let layout = match ahead.as_ref().and_then(|a| a.layout) {
+        Some(id) => Some(
+            s.project
+                .layouts
+                .iter()
+                .position(|l| l.instance_id() == id)
+                .ok_or("the layout this zoom was asked for was removed before its layers were measured")?,
+        ),
+        None => None,
+    };
+    let mut pinned = p.clone();
+    if let (Some(i), Some(o)) = (layout, pinned.as_object_mut()) {
+        o.insert("layout".into(), serde_json::json!(i));
+    }
+    let p = &pinned;
     // Not measured here on the desktop's window thread, which that would hold (a task or script
     // running the command there).
     #[cfg(not(target_arch = "wasm32"))]
@@ -115,14 +142,24 @@ pub(crate) fn measure(s: &mut Session, command: &str, p: &Value) -> Result<(), S
     #[cfg(target_arch = "wasm32")]
     let held = false;
     let done = match ahead {
-        Some(done) => done,
-        None if held => Vec::new(),
+        Some(ahead) => ahead.done,
+        // What was measured before is forgotten, as the database may have changed since: zoomed
+        // to whole, and said.
+        None if held => {
+            for Needed { map, layer, measure } in needed(s, command, p) {
+                if let Some(l) = s.project.maps.iter_mut().find(|m| m.instance_id() == map).and_then(|m| m.layer_mut(layer)) {
+                    l.forget_shown(&measure);
+                }
+            }
+            Vec::new()
+        }
         None => run(needed(s, command, p)),
     };
     // Cancel keeps nothing measured.
     if done.iter().any(|d| matches!(d.measured, Err(DataError::Cancelled))) {
         return Err(DataError::Cancelled.to_string());
     }
+    let attempted: Vec<(u64, u32)> = done.iter().map(|d| (d.needed.map, d.needed.layer)).collect();
     let (mut failed, mut kept) = (Vec::new(), Vec::new());
     for Done { needed: Needed { map, layer, measure }, measured } in done {
         let Some(l) = s.project.maps.iter_mut().find(|m| m.instance_id() == map).and_then(|m| m.layer_mut(layer)) else { continue };
@@ -143,8 +180,8 @@ pub(crate) fn measure(s: &mut Session, command: &str, p: &Value) -> Result<(), S
             }
         }
     }
-    let Some((map, ids)) = targets(&*s, command, p) else { return Ok(()) };
-    let Some(m) = s.project.maps.get(map) else { return Ok(()) };
+    let Some((map, ids)) = targets(&*s, command, p) else { return Ok(layout) };
+    let Some(m) = s.project.maps.get(map) else { return Ok(layout) };
     let map = m.instance_id();
     let mut said = Vec::new();
     for id in &ids {
@@ -154,20 +191,17 @@ pub(crate) fn measure(s: &mut Session, command: &str, p: &Value) -> Result<(), S
         let why: NoticeText = match failed.iter().find(|(at, _)| *at == (map, *id)) {
             Some((_, e)) => e.clone().into(),
             None if kept.contains(&(map, *id)) => unmeasured.into(),
-            None if l.shown_measure().is_some() && landed => NoticeText::term("its query or source changed while it was measured"),
+            None if attempted.contains(&(map, *id)) && landed => NoticeText::term("its query or source changed while it was measured"),
             None if l.shown_measure().is_some() && held => NoticeText::term("measuring it here would hold the window"),
             None => unmeasured.into(),
         };
         said.push((l.name.clone(), why));
     }
     let notice = match said.len() {
-        0 => return Ok(()),
+        0 => return Ok(layout),
         1 => {
-            let Some((name, why)) = said.pop() else { return Ok(()) };
-            NoticeText::format(
-                "{name}: zoomed to the whole layer, not only the features its definition query shows, which couldn't be measured: {why}",
-                [("name", name.into()), ("why", why)],
-            )
+            let Some((name, why)) = said.pop() else { return Ok(layout) };
+            whole(name, why)
         }
         n => NoticeText::format(
             "{count} layers zoomed to whole, not only the features their definition queries show, which couldn't be measured: {layers}",
@@ -185,5 +219,22 @@ pub(crate) fn measure(s: &mut Session, command: &str, p: &Value) -> Result<(), S
         ),
     };
     s.notify_text(notice, false);
-    Ok(())
+    Ok(layout)
+}
+
+/// Says that layer `name` was zoomed to whole, and `why`.
+fn whole(name: String, why: NoticeText) -> NoticeText {
+    NoticeText::format(
+        "{name}: zoomed to the whole layer, not only the features its definition query shows, which couldn't be measured: {why}",
+        [("name", name.into()), ("why", why)],
+    )
+}
+
+/// Says, for a zoom to layer `id` that doesn't measure (Command Search's layer hit), when it was
+/// zoomed to whole rather than to a measured extent, and why.
+pub(crate) fn say_whole(s: &mut Session, id: u32) {
+    let Some(l) = s.map().layer(id) else { return };
+    let Some(why) = l.shown_unmeasured() else { return };
+    let notice = whole(l.name.clone(), why.into());
+    s.notify_text(notice, false);
 }
