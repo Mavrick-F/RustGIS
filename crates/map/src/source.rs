@@ -2447,6 +2447,7 @@ impl SourceLayer {
             shared: _,
             area_counts: _,
             area_features: _,
+            shown: _,
             gdal,
             duckdb,
             postgis,
