@@ -160,7 +160,7 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?: name|id | [name|id] (default: the layer selection; zooms to all of them)}"#)
         .view()
         // A layer read in place measures the features its definition query shows.
-        .read_ahead("Zoom To Layer", false, |s, p, _| Ok(super::shown::ahead(s, "layer.zoomTo", p).into()))
+        .read_ahead("Zoom To Layer", true, |s, p, _| Ok(super::shown::ahead(s, "layer.zoomTo", p).into()))
         .when(need_layer),
         C::new("layer.symbology", "Symbology", "Style › Drawing", symbology).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_feature_layer)

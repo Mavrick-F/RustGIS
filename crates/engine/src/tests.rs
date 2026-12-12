@@ -118,10 +118,13 @@ mod browser_exports;
 
 #[path = "tests/held_layers.rs"]
 mod held_layers;
+
 #[path = "tests/map_system_places.rs"]
 mod map_system_places;
 #[path = "tests/project_crs.rs"]
 mod project_crs;
+#[path = "tests/shown.rs"]
+mod shown;
 
 #[path = "tests/task_reentry.rs"]
 mod task_reentry;

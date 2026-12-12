@@ -2379,10 +2379,14 @@ impl Layer {
         match self.source.as_ref()?.measured_shown(query, &self.dataset.fields) {
             Some(source::Measured::Extent(_) | source::Measured::Whole) => None,
             Some(source::Measured::Refused(why)) => Some(why),
-            None => Some(
-                if self.source.as_ref().is_some_and(source::SourceLayer::is_open) { "it wasn't measured" } else { "its source isn't open" }
-                    .into(),
-            ),
+            None => {
+                let source = self.source.as_ref()?;
+                Some(match source.shown_refusal(query, &self.dataset.fields) {
+                    Some(why) => why.into(),
+                    None if source.is_open() => "it wasn't measured".into(),
+                    None => "its source isn't open".into(),
+                })
+            }
         }
     }
 
@@ -6083,6 +6087,9 @@ mod tests {
         fn read(&self, req: &rustgis_data::source::Request) -> rustgis_data::Result<rustgis_data::source::Batch> {
             self.0.read(req)
         }
+        fn measured_extent(&self) -> Option<rustgis_data::Result<Extent>> {
+            Some(Ok(self.0.info().extent))
+        }
         fn narrowed(&self, query: &rustgis_data::query::Expr, fields: &[Field]) -> Option<rustgis_data::source::Narrowed> {
             let applied = self.1?;
             let mut ds = Dataset::new("weeks", GeometryType::Point, fields.to_vec());
@@ -6150,7 +6157,8 @@ mod tests {
     }
 
     /// #4301: a layer read in place gives the extent of the features its definition query shows
-    /// once measured, for that query and that opening of its source only.
+    /// once a database that applies the query measured it, for that query and that opening of its
+    /// source only. A file isn't measured: it gives its whole extent, and says why.
     #[test]
     fn a_layer_read_in_place_keeps_its_querys_measured_extent() {
         let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
@@ -6158,52 +6166,54 @@ mod tests {
             ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.01, 0.0))), vec![Value::Int(i64::from(i % 4))]);
         }
         let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
-        let open = || {
+        let open = |applied| {
             let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
-            Layer::new_streamed(1, source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, handle))
+            Layer::new_streamed(1, source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, Box::new(Applies(handle, applied))))
         };
-        let mut l = open();
+        let mut l = open(Some(Applied::Exactly));
         let whole = l.extent();
         assert!(l.shown_measure().is_none(), "no query, nothing to measure");
         l.definition_query = Some("week = 1".into());
         assert_eq!((l.shown_extent(), l.shown_unmeasured().as_deref()), (whole, Some("it wasn't measured")));
         let m = l.shown_measure().unwrap();
-        assert!(l.keep_shown(&m, m.run().unwrap().0));
+        assert!(l.keep_shown(&m, m.run().unwrap()));
         assert_eq!(l.shown_extent(), Extent::new(1.0 * 0.01, 0.0, 397.0 * 0.01, 0.0));
-        assert!(l.shown_measure().is_none() && l.shown_unmeasured().is_none());
-        // Another query is measured again.
+        // A database, whose rows can change, is asked each time.
+        assert!(l.shown_measure().is_some() && l.shown_unmeasured().is_none());
+        // Another query: the whole extent until measured.
         l.definition_query = Some("week = 2".into());
         assert_eq!(l.shown_extent(), whole);
         let week2 = l.shown_measure().unwrap();
         // A measure of a query the layer no longer has isn't kept.
         l.definition_query = Some("week = 3".into());
-        assert!(!l.keep_shown(&week2, week2.run().unwrap().0));
-        l.definition_query = Some("week = 2".into());
-        assert!(l.shown_measure().is_some());
+        assert!(!l.keep_shown(&week2, week2.run().unwrap()));
         // What another opening of the source measured isn't kept.
-        let mut other = open();
+        let mut other = open(Some(Applied::Exactly));
         other.definition_query = l.definition_query.clone();
         let m = other.shown_measure().unwrap();
-        assert!(!l.keep_shown(&m, m.run().unwrap().0));
+        assert!(!l.keep_shown(&m, m.run().unwrap()));
         assert_eq!(l.shown_extent(), whole);
-        // A source that applies the query (a database, whose rows can change) is asked each time.
-        let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
-        let applies = Box::new(Applies(handle, Some(Applied::Exactly)));
-        let mut db = Layer::new_streamed(2, source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, applies));
-        db.definition_query = Some("week = 1".into());
-        let m = db.shown_measure().unwrap();
-        assert!(db.keep_shown(&m, m.run().unwrap().0));
-        let measured = db.shown_unmeasured();
-        assert!(db.shown_measure().is_some() && measured.as_deref() != Some("it wasn't measured"), "{measured:?}");
         // A failed measure of another query leaves the current one; one of it forgets the last.
-        let current = db.shown_unmeasured();
-        db.definition_query = Some("week = 2".into());
-        let stale = db.shown_measure().unwrap();
-        db.definition_query = Some("week = 1".into());
-        assert!(!db.forget_shown(&stale));
-        assert_eq!(db.shown_unmeasured(), current);
-        assert!(db.forget_shown(&m));
-        assert_eq!(db.shown_unmeasured().as_deref(), Some("it wasn't measured"));
+        let m = l.shown_measure().unwrap();
+        assert!(l.keep_shown(&m, m.run().unwrap()));
+        assert!(!l.forget_shown(&week2));
+        assert!(l.shown_unmeasured().is_none());
+        assert!(l.forget_shown(&m));
+        assert_eq!(l.shown_unmeasured().as_deref(), Some("it wasn't measured"));
+        // Saved edits reset the source: measured again.
+        assert!(l.keep_shown(&m, m.run().unwrap()));
+        l.source.as_mut().unwrap().reset();
+        assert_eq!((l.shown_extent(), l.shown_unmeasured().as_deref()), (whole, Some("it wasn't measured")));
+        // A database applying part of the query, and a file, aren't measured, and say why.
+        for (applied, why) in [
+            (Some(Applied::Part), "the database applies only part of the query"),
+            (None, "only a database that applies the whole query measures the features it shows"),
+        ] {
+            let mut l = open(applied);
+            l.definition_query = Some("week = 1".into());
+            assert!(l.shown_measure().is_none(), "{applied:?}");
+            assert_eq!((l.shown_extent(), l.shown_unmeasured().as_deref()), (whole, Some(why)));
+        }
     }
 
     /// #1456: a view holding more features than it reads keeps its limit of the definition

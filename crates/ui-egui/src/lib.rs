@@ -4434,8 +4434,8 @@ impl RustGisApp {
                 return readjob::run(self, "layer.sizeBy", params);
             }
             // Zooming to a layer read in place measures the features its definition query shows
-            // (#4301): the file walked, or the database asked, on a thread of its own.
-            if let Some(command) = ["layer.zoomTo", "map.zoomFull", "layout.frameZoom"].into_iter().find(|c| *c == id)
+            // (#4301): the database asked, on a thread of its own.
+            if let Some(command) = rustgis_engine::cmd::shown::COMMANDS.into_iter().find(|c| *c == id)
                 && rustgis_engine::cmd::shown::measures(&self.session, command, &params)
             {
                 return readjob::run(self, command, params);

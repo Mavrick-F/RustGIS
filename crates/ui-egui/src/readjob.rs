@@ -2256,21 +2256,58 @@ mod tests {
         assert_eq!(step.params["layer"], json!("towns"));
     }
 
-    /// Zoom To Layer on a file read in place with a definition query walks the file on the read
-    /// thread, not on the frame, and zooms to the features the query shows once it lands (#4301).
+    /// A database read in place: it applies a definition query exactly as it reads, and measures
+    /// the extent of the rows it keeps.
+    struct Database(Box<dyn rustgis_engine::data::source::FeatureSource>);
+    impl rustgis_engine::data::source::FeatureSource for Database {
+        fn info(&self) -> &rustgis_engine::data::source::SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, req: &rustgis_engine::data::source::Request) -> rustgis_engine::data::Result<rustgis_engine::data::source::Batch> {
+            self.0.read(req)
+        }
+        fn measured_extent(&self) -> Option<rustgis_engine::data::Result<rustgis_engine::geom::Extent>> {
+            Some(Ok(self.0.info().extent))
+        }
+        fn narrowed(
+            &self,
+            query: &rustgis_engine::data::query::Expr,
+            fields: &[rustgis_engine::data::Field],
+        ) -> Option<rustgis_engine::data::source::Narrowed> {
+            use rustgis_engine::data::{Dataset, source};
+            let mut all = Dataset::new("db", self.0.info().geometry_type, fields.to_vec());
+            all.features = self.0.read(&source::Request::all()).ok()?.features.into();
+            let mut kept = Dataset::new("db", self.0.info().geometry_type, fields.to_vec());
+            for r in (0..all.features.len()).filter(|&r| rustgis_engine::data::query::eval(query, &all, r)) {
+                let f = all.features.row(r)?;
+                kept.push(f.geometry().cloned(), (0..fields.len()).map(|i| f.value(i).clone()).collect());
+            }
+            let kept = source::open_bytes("kept.fgb", source::fgb::write(&kept).ok()?, None).ok()?;
+            Some(source::Narrowed { source: Box::new(Database(kept)), applied: source::Applied::Exactly })
+        }
+    }
+
+    /// Zoom To Layer on a database read in place with a definition query asks it for the extent
+    /// of the features the query shows on the read thread, not on the frame, and zooms to them once
+    /// it lands (#4301). With no thread to run on, it is refused rather than asked on the frame.
     #[test]
     fn zooming_to_a_filtered_layer_read_in_place_measures_it_off_the_frame() {
         use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
-        let dir = tempfile::tempdir().unwrap();
         let mut ds = Dataset::new("sites", GeometryType::Point, vec![Field::new("site", FieldType::Integer)]);
         for i in 0..5 {
             ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 10.0, 5.0))), vec![V::Int(i64::from(i))]);
         }
-        let path = dir.path().join("sites.shp");
-        rustgis_engine::data::io::write_path(&ds, &path).unwrap();
+        let bytes = std::sync::Arc::new(rustgis_engine::data::source::fgb::write(&ds).unwrap());
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
-        let added = app.session.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
-        let id = added["layer"].as_u64().unwrap() as u32;
+        let add = |app: &mut RustGisApp, id: u32| {
+            let file = rustgis_engine::data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+            let source = rustgis_engine::map::source::SourceLayer::from_bytes("sites.fgb", bytes.clone(), None, Box::new(Database(file)));
+            let mut layer = rustgis_engine::map::Layer::new_streamed(id, source);
+            layer.name = format!("sites {id}");
+            app.session.map_mut().layers.push(layer);
+            id
+        };
+        let id = add(&mut app, 1);
         app.session.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 3"})).unwrap();
         app.reads_off_frame = true;
         let shown = |app: &RustGisApp| app.session.map().layer(id).unwrap().shown_extent();
@@ -2282,8 +2319,7 @@ mod tests {
         assert!((app.session.map().center_lonlat().x - 30.0).abs() < 1e-6, "{:?}", app.session.map().center_lonlat());
         // As the ribbon asks, without params: Zoom To Layer lands on the layer selected when it was
         // asked, though another is selected by then, and Full Extent measures too.
-        let other = app.session.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
-        let other = other["layer"].as_u64().unwrap() as u32;
+        let other = add(&mut app, 2);
         app.session.run("layer.definitionQuery", &json!({"layer": other, "where": "site = 1"})).unwrap();
         app.session.run("layer.select", &json!({"layer": id})).unwrap();
         app.session.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 3 OR site = 9"})).unwrap();
@@ -2295,6 +2331,47 @@ mod tests {
         landed(&mut app, 60);
         let shown = app.session.map().layer(other).unwrap().shown_extent();
         assert_eq!(shown, rustgis_engine::geom::Extent::new(10.0, 5.0, 10.0, 5.0));
+        // No thread: refused, not asked on the frame.
+        app.session.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 2"})).unwrap();
+        app.reads.fail_spawn = true;
+        assert!(app.run("layer.zoomTo", json!({"layer": id})).is_err());
+        assert_eq!(app.session.map().layer(id).unwrap().shown_extent(), whole);
+        app.reads.fail_spawn = false;
+    }
+
+    /// Zoom Frame measured off the frame zooms the frame of the layout it was asked for, though
+    /// another layout is opened before it lands.
+    #[test]
+    fn a_zoom_frame_measured_off_the_frame_lands_on_the_layout_it_was_asked_for() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+        let mut ds = Dataset::new("sites", GeometryType::Point, vec![Field::new("site", FieldType::Integer)]);
+        for i in 0..5 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 10.0, 5.0))), vec![V::Int(i64::from(i))]);
+        }
+        let bytes = std::sync::Arc::new(rustgis_engine::data::source::fgb::write(&ds).unwrap());
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let file = rustgis_engine::data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+        let source = rustgis_engine::map::source::SourceLayer::from_bytes("sites.fgb", bytes, None, Box::new(Database(file)));
+        app.session.map_mut().layers.push(rustgis_engine::map::Layer::new_streamed(1, source));
+        app.session.run("layer.definitionQuery", &json!({"layer": 1, "where": "site = 3"})).unwrap();
+        for name in ["A", "B"] {
+            app.session.run("layout.new", &json!({"name": name, "page": "a4", "template": "map"})).unwrap();
+        }
+        app.session.run("layout.activate", &json!({"layout": "A"})).unwrap();
+        let center = |app: &RustGisApp, i: usize| {
+            let l = &app.session.project.layouts[i];
+            match l.first_frame().and_then(|f| l.element(f)).map(|e| &e.kind) {
+                Some(rustgis_engine::map::layout::ElementKind::MapFrame { center, .. }) => *center,
+                _ => panic!("no frame"),
+            }
+        };
+        let before = center(&app, 1);
+        app.reads_off_frame = true;
+        app.run("layout.frameZoom", json!({"to": "layer", "layer": 1})).unwrap();
+        app.session.run("layout.activate", &json!({"layout": "B"})).unwrap();
+        landed(&mut app, 60);
+        assert!((center(&app, 0).x - 30.0).abs() < 1e-6, "{:?}", center(&app, 0));
+        assert_eq!(center(&app, 1), before, "the other layout's frame is left");
     }
 
     /// Import QGIS Project runs on a copy of the session on a thread of its own (#2476): the map it

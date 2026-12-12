@@ -393,19 +393,18 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         read(&s, "layer.addDataBytes", &json!({"fileName": "t.parquet", "data": data}));
     }
     read(&s, "table.statistics", &json!({"layer": "Cities", "field": "pop_max"}));
-    // Zooming to a layer read in place with a definition query walks the file for the extent of
-    // the features it shows (#4301).
+    // Zooming to a layer read in place from a database with a definition query asks it for the
+    // extent of the features it shows (#4301).
     {
         let mut zoom = Session::new(s.project.clone());
-        let added = zoom.run("layer.addData", &json!({"path": out("in-place.shp"), "stream": true})).unwrap();
-        let id = added["layer"].as_u64().unwrap();
+        let id = super::shown::sites_in_place(&mut zoom, "in place", true);
         // A zoom of the view adds no Undo step, so the view is already where it goes: zoomed
         // there by one query, then given another of the same matches, which is measured again.
         let query = |zoom: &mut Session, text: &str| zoom.run("layer.definitionQuery", &json!({"layer": id, "where": text})).unwrap();
         for (command, p) in [("layer.zoomTo", json!({"layer": id})), ("map.zoomFull", json!({}))] {
-            query(&mut zoom, "pop_max >= 0");
+            query(&mut zoom, "site >= 0");
             zoom.run(command, &p).unwrap();
-            query(&mut zoom, "pop_max >= -1");
+            query(&mut zoom, "site >= -1");
             read(&zoom, command, &p);
         }
         zoom.run("layout.new", &json!({"width": 50, "height": 50, "template": "map"})).unwrap();

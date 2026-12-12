@@ -196,7 +196,7 @@ impl Session {
         let original_params = params;
         // A zoom without params (the ribbon's Full Extent and Zoom To Layer give none) reads as `{}`;
         // other reads still need an object.
-        let zoom = matches!(command, "layer.zoomTo" | "map.zoomFull" | "layout.frameZoom");
+        let zoom = crate::cmd::shown::COMMANDS.contains(&command);
         let mut params = if zoom && params.is_null() {
             Default::default()
         } else {
@@ -231,10 +231,19 @@ impl Session {
             let id = self.layer_id(&Value::Object(params.clone()))?;
             params.insert("layer".into(), json!(id));
         }
-        // Zoom To Layer lands on the layers selected as it was asked, not those selected by then.
+        // Zoom To Layer lands on the layers selected as it was asked, not those selected by then,
+        // and Zoom Frame on the layout and frame open then, not another opened meanwhile.
         if command == "layer.zoomTo" && !keeps_approved_selector {
             let ids = crate::cmd::layer::layer_ids(&*self, &Value::Object(params.clone()))?;
             params.insert("layer".into(), json!(ids));
+        }
+        if command == "layout.frameZoom" && !keeps_approved_selector {
+            let (layout, frame) = crate::cmd::layout::frame_zoom_target(self, &Value::Object(params.clone()))?;
+            // By its name, which a reordering of layouts keeps, where no other layout has it.
+            let name = self.project.layouts.get(layout).map(|l| l.name.as_str()).unwrap_or_default();
+            let unique = self.project.layouts.iter().filter(|l| l.name.eq_ignore_ascii_case(name)).count() == 1;
+            params.insert("layout".into(), if unique { json!(name) } else { json!(layout) });
+            params.insert("element".into(), json!(frame));
         }
         // A QGIS project's import runs on a copy that borrows the logins its services need: they
         // are opened here, before its approval and its read record the accounts they are checked
@@ -369,7 +378,12 @@ impl Session {
     /// Preserves ordinary command conditions for the admitted read's layer or table selector.
     fn check_read_command(&mut self, op: &Authorized<CommandOp>) -> Result<(), String> {
         let CommandOp::Registered { spec, params } = op.op() else { return Err("not a registered read command".into()) };
-        let named = self.layer_id(params).ok();
+        // The first of a list of layers (Zoom To Layer's, pinned as it was asked), as ordinary
+        // dispatch checks it.
+        let named = match params.get("layer") {
+            Some(Value::Array(list)) => list.first().and_then(|v| self.layer_id(&json!({"layer": v})).ok()),
+            _ => self.layer_id(params).ok(),
+        };
         let active = self.active_layer;
         if named.is_some() {
             self.active_layer = named;

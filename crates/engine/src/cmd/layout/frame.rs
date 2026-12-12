@@ -437,6 +437,14 @@ pub(crate) fn frame_zoom_layers(s: &Session, p: &Value) -> Option<(usize, Vec<u3
     Some((s.project.maps.iter().position(|x| std::ptr::eq(x, m))?, ids))
 }
 
+/// The layout (its index) and the map frame Zoom Frame with `p` zooms, to pin them while it
+/// measures off the window thread.
+pub(crate) fn frame_zoom_target(s: &Session, p: &Value) -> Result<(usize, u32), String> {
+    let li = index(s, p)?;
+    let l = s.project.layouts.get(li).ok_or("no layout")?;
+    Ok((li, zoom_frame(l, p)?))
+}
+
 pub(in crate::cmd::layout) fn frame_zoom(s: &mut Session, p: &Value) -> CmdResult {
     crate::cmd::shown::measure(s, "layout.frameZoom", p)?;
     let li = index(s, p)?;

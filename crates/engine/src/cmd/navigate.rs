@@ -14,7 +14,7 @@ pub fn commands() -> Vec<C> {
         C::new("map.zoomFull", "Full Extent", "Home › Navigate", zoom_full).roles(&[]).effects(crate::policy::Effects::NONE).view()
             // A layer read in place measures the features its definition query shows.
             // It takes no params: the layers are those the map shows.
-            .read_ahead("Full Extent", false, |s, _, _| Ok(super::shown::ahead(s, "map.zoomFull", &Value::Null).into())),
+            .read_ahead("Full Extent", true, |s, _, _| Ok(super::shown::ahead(s, "map.zoomFull", &Value::Null).into())),
         C::new("map.zoomIn", "Fixed Zoom In", "Home › Navigate", |s, _| zoom(s, 2.0)).roles(&[]).effects(crate::policy::Effects::NONE).view().key("Mod+="),
         C::new("map.zoomOut", "Fixed Zoom Out", "Home › Navigate", |s, _| zoom(s, 0.5)).roles(&[]).effects(crate::policy::Effects::NONE).view().key("Mod+-"),
         C::new("map.prevExtent", "Previous Extent", "Home › Navigate", |s, _| {

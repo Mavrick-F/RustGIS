@@ -71,11 +71,10 @@ place the map's projection doesn't reach (wholly past Web Mercator's 85°, say) 
 view to it, and says so.
 
 On a layer with a definition query, **Zoom To Layer**, **Full Extent** and a layout's **Zoom Frame**
-show the features the query keeps. For a layer read in place, that extent is measured first: by
-the server for a PostGIS table whose whole query it applies, else by reading the file through
-once, with progress and **Cancel**. The layer keeps it until its query changes or the file is
-opened again. Where it can't be measured (GeoJSON or LiDAR read in place, a file by its web
-address, another database, a query using `@row_number`), they show the whole layer and say so.
+show the features the query keeps. For a layer read in place, that extent is measured first, by
+the server, for a PostGIS table whose whole query it applies, with **Cancel**. A file read in
+place isn't read through to find them, and nor is another database, a query the server applies
+only in part, or a query using `@row_number`: they show the whole layer and say so.
 
 **Rotating and tilting the map.** Drag with the right mouse button, or hold ++ctrl++ and drag
 with the Pan tool, to turn the map about the centre of the view (to the right turns it clockwise)
