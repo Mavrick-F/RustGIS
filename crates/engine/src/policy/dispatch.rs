@@ -194,9 +194,14 @@ impl Session {
             return Err(crate::cmd::reads::not_in_background(command));
         }
         let original_params = params;
-        // A command without params (the ribbon's Full Extent and Zoom To Layer give none) reads as `{}`.
-        let mut params =
-            if params.is_null() { Default::default() } else { params.as_object().cloned().ok_or("read parameters must be an object")? };
+        // A zoom without params (the ribbon's Full Extent and Zoom To Layer give none) reads as `{}`;
+        // other reads still need an object.
+        let zoom = matches!(command, "layer.zoomTo" | "map.zoomFull" | "layout.frameZoom");
+        let mut params = if zoom && params.is_null() {
+            Default::default()
+        } else {
+            params.as_object().cloned().ok_or("read parameters must be an object")?
+        };
         // Scoped image reads and previews retain the raw invocation that was approved. Their admitted owner
         // pins the resolved target; landing rechecks that these selectors still name it.
         let keeps_approved_selector = (matches!(command, "edit.previewShapeConversion" | "raster.imageGrid" | "raster.spectral")
