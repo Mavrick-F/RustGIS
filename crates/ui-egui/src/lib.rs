@@ -8498,7 +8498,7 @@ impl RustGisApp {
     /// Per-frame work that doesn't draw (theme, fonts, files that arrived).
     pub fn logic(&mut self, ctx: &egui::Context) {
         // A pass egui asks to repeat is the same frame.
-        if ctx.current_pass_index() == 0 {
+        if ctx.current_pass_index() == 0 && self.holds.on() {
             self.holds.begin_frame(web_time::Instant::now());
         }
         holdwatch::step(self, "frame logic", |app| app.frame_logic(ctx));
@@ -9096,6 +9096,7 @@ impl RustGisApp {
         if self.fonts_frames < 2 {
             self.fonts_frames += 1;
             ctx.request_repaint();
+            self.end_hold_frame(&ctx);
             return;
         }
         i18n::set_current(self.lang());
@@ -9261,8 +9262,13 @@ impl RustGisApp {
             let dt = ctx.input(|i| i.stable_dt).max(start.elapsed().as_secs_f32());
             ctx.options_mut(|o| o.input_options.max_double_click_delay = double_click_delay(dt));
         }
-        // The last pass of the frame: what held the thread through it, if that was too long.
-        if !ctx.will_discard()
+        self.end_hold_frame(&ctx);
+    }
+
+    /// The last pass of the frame: what held the thread through it, if that was too long.
+    fn end_hold_frame(&mut self, ctx: &egui::Context) {
+        if self.holds.on()
+            && !ctx.will_discard()
             && let Some(text) = self.holds.end_frame(web_time::Instant::now())
         {
             self.say_hold(&text);
