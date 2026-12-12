@@ -2209,11 +2209,18 @@ impl SourceLayer {
         Some(ShownMeasure { source, query })
     }
 
-    /// Keeps what `m` measured, while the source is still the one it measured.
-    pub fn keep_shown(&mut self, m: &ShownMeasure, measured: Measured) {
-        if self.handle.as_ref().is_some_and(|h| same_source(h, &m.source)) {
+    /// Keeps what `m` measured, while the source is still the one it measured: whether it did.
+    pub fn keep_shown(&mut self, m: &ShownMeasure, measured: Measured) -> bool {
+        let same = self.handle.as_ref().is_some_and(|h| same_source(h, &m.source));
+        if same {
             self.shown = Some(Shown { query: m.query.clone(), of: Arc::downgrade(&m.source), measured });
         }
+        same
+    }
+
+    /// Forgets what was measured, so a measure that failed leaves no earlier extent standing in.
+    pub fn forget_shown(&mut self) {
+        self.shown = None;
     }
 
     /// When a crowded view with `query` (on a layer of `fields`) can leave matches out, the

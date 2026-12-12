@@ -2355,10 +2355,18 @@ impl Layer {
         self.source.as_ref()?.shown_measure(self.shown_query()?, &self.dataset.fields)
     }
 
-    /// Keeps what `m`, from [`Layer::shown_measure`], measured.
-    pub fn keep_shown(&mut self, m: &source::ShownMeasure, measured: source::Measured) {
+    /// Keeps what `m`, from [`Layer::shown_measure`], measured: whether it is now what the layer
+    /// has for its current query and source.
+    pub fn keep_shown(&mut self, m: &source::ShownMeasure, measured: source::Measured) -> bool {
+        let Some(query) = self.shown_query().map(str::to_string) else { return false };
+        let Some(source) = &mut self.source else { return false };
+        source.keep_shown(m, measured) && source.measured_shown(&query, &self.dataset.fields).is_some()
+    }
+
+    /// Forgets what was measured for its query (a measure of it failed).
+    pub fn forget_shown(&mut self) {
         if let Some(source) = &mut self.source {
-            source.keep_shown(m, measured);
+            source.forget_shown();
         }
     }
 
@@ -6159,7 +6167,7 @@ mod tests {
         l.definition_query = Some("week = 1".into());
         assert_eq!((l.shown_extent(), l.shown_unmeasured().as_deref()), (whole, Some("it wasn't measured")));
         let m = l.shown_measure().unwrap();
-        l.keep_shown(&m, m.run().unwrap().0);
+        assert!(l.keep_shown(&m, m.run().unwrap().0));
         assert_eq!(l.shown_extent(), Extent::new(1.0 * 0.01, 0.0, 397.0 * 0.01, 0.0));
         assert!(l.shown_measure().is_none() && l.shown_unmeasured().is_none());
         // Another query is measured again.
@@ -6170,7 +6178,7 @@ mod tests {
         let mut other = open();
         other.definition_query = l.definition_query.clone();
         let m = other.shown_measure().unwrap();
-        l.keep_shown(&m, m.run().unwrap().0);
+        assert!(!l.keep_shown(&m, m.run().unwrap().0));
         assert_eq!(l.shown_extent(), whole);
         // A source that applies the query (a database, whose rows can change) is asked each time.
         let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
@@ -6178,8 +6186,12 @@ mod tests {
         let mut db = Layer::new_streamed(2, source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, applies));
         db.definition_query = Some("week = 1".into());
         let m = db.shown_measure().unwrap();
-        db.keep_shown(&m, m.run().unwrap().0);
-        assert!(db.shown_measure().is_some());
+        assert!(db.keep_shown(&m, m.run().unwrap().0));
+        let measured = db.shown_unmeasured();
+        assert!(db.shown_measure().is_some() && measured.as_deref() != Some("it wasn't measured"), "{measured:?}");
+        // A measure that failed forgets the last.
+        db.forget_shown();
+        assert_eq!(db.shown_unmeasured().as_deref(), Some("it wasn't measured"));
     }
 
     /// #1456: a view holding more features than it reads keeps its limit of the definition

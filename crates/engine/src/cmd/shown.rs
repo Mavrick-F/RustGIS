@@ -12,6 +12,7 @@ use rustgis_map::source::{Measured, ShownMeasure};
 use serde_json::Value;
 
 use crate::Session;
+use crate::notice_text::NoticeText;
 
 /// What was measured, by map position and layer id.
 type Done = Vec<(usize, u32, ShownMeasure, rustgis_data::Result<(Measured, usize)>)>;
@@ -84,23 +85,28 @@ pub(crate) fn measure(s: &mut Session, command: &str, p: &Value) -> Result<(), S
         None if held => Done::new(),
         None => run(needed(s, command, p)),
     };
-    let mut failed = Vec::new();
-    let mut unread = 0usize;
     // Cancel keeps nothing measured.
     if done.iter().any(|(.., measured)| matches!(measured, Err(DataError::Cancelled))) {
         return Err(DataError::Cancelled.to_string());
     }
+    let (mut failed, mut kept, mut unread) = (Vec::new(), Vec::new(), 0usize);
     for (map, id, m, measured) in done {
+        let Some(l) = s.project.maps.get_mut(map).and_then(|mp| mp.layer_mut(id)) else { continue };
         match measured {
+            // Kept only while the layer's query and source are those measured, and only then its
+            // unread features counted.
             Ok((measured, skipped)) => {
-                unread = unread.saturating_add(skipped);
-                if let Some(l) = s.project.maps.get_mut(map).and_then(|mp| mp.layer_mut(id)) {
-                    l.keep_shown(&m, measured);
+                if l.keep_shown(&m, measured) {
+                    kept.push((map, id));
+                    unread = unread.saturating_add(skipped);
                 }
             }
-            Err(DataError::Cancelled) => return Err(DataError::Cancelled.to_string()),
-            // Not kept: a server too slow this time may answer the next.
-            Err(e) => failed.push(((map, id), e.to_string())),
+            // Not kept, and the last measure forgotten: a server too slow this time may answer
+            // the next, and its rows may have changed since.
+            Err(e) => {
+                l.forget_shown();
+                failed.push(((map, id), e.to_string()));
+            }
         }
     }
     s.notify_counted(
@@ -113,29 +119,41 @@ pub(crate) fn measure(s: &mut Session, command: &str, p: &Value) -> Result<(), S
     let mut said = Vec::new();
     for id in &ids {
         let Some(l) = m.layer(*id) else { continue };
-        let why = match failed.iter().find(|(at, _)| *at == (map, *id)) {
-            Some((_, e)) => Some(e.clone()),
-            None if l.shown_measure().is_some() && landed => Some("its query or source changed while it was measured".into()),
-            None if l.shown_measure().is_some() && held => Some("measuring it here would hold the window".into()),
-            None => l.shown_unmeasured(),
+        let why: Option<NoticeText> = match failed.iter().find(|(at, _)| *at == (map, *id)) {
+            Some((_, e)) => Some(e.clone().into()),
+            None if kept.contains(&(map, *id)) => l.shown_unmeasured().map(Into::into),
+            None if l.shown_measure().is_some() && landed => Some(NoticeText::term("its query or source changed while it was measured")),
+            None if l.shown_measure().is_some() && held => Some(NoticeText::term("measuring it here would hold the window")),
+            None => l.shown_unmeasured().map(Into::into),
         };
         if let Some(why) = why {
             said.push((l.name.clone(), why));
         }
     }
-    let notice = match said.as_slice() {
-        [] => return Ok(()),
-        [(name, why)] => {
-            format!(
-                "{name}: zoomed to the whole layer, not only the features its definition query shows, which couldn't be measured: {why}"
+    let notice = match said.len() {
+        0 => return Ok(()),
+        1 => {
+            let Some((name, why)) = said.pop() else { return Ok(()) };
+            NoticeText::format(
+                "{name}: zoomed to the whole layer, not only the features its definition query shows, which couldn't be measured: {why}",
+                [("name", name.into()), ("why", why)],
             )
         }
-        all => format!(
-            "{} layers zoomed to whole, not only the features their definition queries show, which couldn't be measured: {}",
-            all.len(),
-            all.iter().map(|(name, why)| format!("{name} ({why})")).collect::<Vec<_>>().join("; ")
+        n => NoticeText::format(
+            "{count} layers zoomed to whole, not only the features their definition queries show, which couldn't be measured: {layers}",
+            [
+                ("count", n.to_string().into()),
+                (
+                    "layers",
+                    crate::listed_text(
+                        said.into_iter()
+                            .map(|(name, why)| NoticeText::format("{name} ({why})", [("name", name.into()), ("why", why)]))
+                            .collect(),
+                    ),
+                ),
+            ],
         ),
     };
-    s.notify(notice, false);
+    s.notify_text(notice, false);
     Ok(())
 }
