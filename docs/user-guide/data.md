@@ -734,6 +734,11 @@ becomes a layer per type, points on top. Features keep their ids between views f
 integer primary key; a table without one has its rows numbered as read, so theirs can change
 between views.
 
+A definition query on a layer read a view at a time is sent to the server as it is for
+[PostgreSQL](#postgresql-and-postgis), for the same part of it, except a `LIKE` with a backslash.
+Doubles and decimals are compared as the numbers RustGIS reads; a condition on a `FLOAT`,
+`BIGINT UNSIGNED`, `YEAR` or `BIT` column stays with the layer.
+
 Passwords are never written to the project and last for the session unless you opt in with
 **Remember on this computer** for a named desktop connection. The same exact-address reconnect,
 chooser and Forget rules in [Named connections](#named-connections) apply. `MYSQL_PWD` can serve when you explicitly
@@ -776,6 +781,8 @@ more rows match than a view draws; small tables are loaded whole. Curves are lin
 coordinates converted to longitude/latitude. Only rows with the first non-null geometry's SRID
 are read; give `"crs"` for SRID 0. Mixed geometry families become separate layers. An integer
 primary key provides stable feature ids; without one (including views), ids are numbered as read.
+A definition query on a layer read a view at a time is sent to the server as it is for
+[PostgreSQL](#postgresql-and-postgis), for the same part of it but `LIKE` and a list of more than 100 texts, which the layer applies.
 
 `date` columns are read as dates, and `datetime`, `datetime2` and `smalldatetime` columns as
 date-times without a zone. A `datetimeoffset` keeps its offset. RustGIS keeps times to the

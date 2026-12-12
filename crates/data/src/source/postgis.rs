@@ -1358,15 +1358,8 @@ impl PostgisSource {
     /// [`FeatureSource::narrowed`], as this type: a field is compared on the server only when it
     /// is the source's field of that place, name and type.
     fn narrowed_by(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<(PostgisSource, Applied)> {
-        let columns: Vec<Option<pg_where::Column>> = fields
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let same = self.info.fields.get(i).is_some_and(|g| g.name == f.name && g.ty == f.ty);
-                self.columns.get(i).filter(|_| same).cloned().flatten()
-            })
-            .collect();
-        let (w, applied) = pg_where::translate(query, &columns)?;
+        let columns = pg_where::matched(&self.info.fields, &self.columns, fields);
+        let (w, applied) = pg_where::translate(query, &columns, pg_where::Dialect::Postgres)?;
         let mut source = self.clone();
         source.pushed = Some(Arc::new(w));
         Some((source, applied))
