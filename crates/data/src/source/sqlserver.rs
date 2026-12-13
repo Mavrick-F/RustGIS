@@ -19,9 +19,10 @@ use tokio_util::compat::TokioAsyncWriteCompatExt;
 const STATEMENT_TIMEOUT: u64 = 120;
 const PROBE_TIMEOUT: u64 = 10;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a walk waits for the server's next row ([`Conn::walk`]): the statement timeout plus
-/// half a minute, as a MySQL or PostGIS walk waits.
-const WALK_IDLE: Duration = Duration::from_secs(STATEMENT_TIMEOUT + 30);
+/// How long a walk waits for the server's next row ([`Conn::walk`]): the statement timeout. The
+/// client also bounds each wait for the server's next response by it (`command_timeout` in
+/// [`open_client`]), so a longer wait here would never be reached.
+const WALK_IDLE: Duration = Duration::from_secs(STATEMENT_TIMEOUT);
 const MAX_CONNECT_TIMEOUT_SECS: u64 = 300;
 const EXACT_COUNT_BELOW: u64 = 2_000_000;
 const EXTENT_SAMPLE: usize = 20_000;
@@ -1515,7 +1516,7 @@ impl FeatureSource for SqlServerSource {
     /// the server a row at a time and handed on as chunks fill, with the ids a complete read
     /// gives (a table without a key is numbered in that statement, unsorted). Counts rows and
     /// checks Cancel as each arrives, and every 100 ms while waiting for one ([`Conn::walk`]). A
-    /// server that sends nothing for 150 seconds (as a large table without a key or a view is
+    /// server that sends nothing for 120 seconds (as a large table without a key or a view is
     /// numbered before its first row) ends the walk with an error, never with rows left out. On
     /// Cancel, or a visit or read that fails, the walk's connection is closed, and the server
     /// stops the statement once it finds it closed. A wait on a lock is bounded by the session's
@@ -2127,7 +2128,8 @@ mod tests {
         let (started, mut handed) = (std::time::Instant::now(), 0);
         let cancelled = {
             let _progress = crate::progress::install(Some(probe.clone()));
-            big.visit_chunks(None, 1 << 20, &mut |chunk| {
+            // Small chunks, of a few hundred rows, so some are handed on before Cancel.
+            big.visit_chunks(None, 64 * 1024, &mut |chunk| {
                 handed += chunk.len();
                 Ok(())
             })
