@@ -48019,13 +48019,21 @@ fn database_login_codes_reach_postgis_commands() {
     assert!(codes.iter().all(|(_, code)| *code == Some(ErrorCode::SourceAccessDenied)), "{codes:?}");
 }
 
-/// A typed cache failure survives both SQL adapters; ordinary validation and Cancel stay plain.
+/// A typed cache failure survives the SQL adapters; ordinary validation and Cancel stay plain.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 #[test]
 fn sql_commands_keep_typed_io_errors() {
     use rustgis_data::{error::ErrorCode, source::duckdb};
     use std::os::unix::fs::PermissionsExt;
-    let cache = std::path::PathBuf::from(temp_path(&format!("rustgis-sql-errors-{}", std::process::id())));
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let serial = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let cache = std::env::temp_dir().join(format!("rustgis-sql-errors-{}-{serial}", std::process::id()));
     if isolate_process_test_with("tests::sql_commands_keep_typed_io_errors", &[("RUSTGIS_DUCKDB_CACHE", &cache)]) {
         return;
     }
@@ -48033,12 +48041,15 @@ fn sql_commands_keep_typed_io_errors() {
         return;
     }
     let cache = duckdb::cache_dir().unwrap();
-    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::create_dir(&cache).unwrap();
+    let _cleanup = Cleanup(cache.clone());
     std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o500)).unwrap();
     if std::fs::write(cache.join("permission-probe"), b"").is_ok() {
-        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::remove_dir_all(&cache).unwrap();
-        eprintln!("skipping read-only cache case: this runner can write to a mode-500 directory");
+        assert!(
+            std::env::var_os("RUSTGIS_REQUIRE_DUCKDB").is_none_or(|v| v.is_empty()),
+            "RUSTGIS_REQUIRE_DUCKDB is set, but this runner can write to a mode-0500 directory"
+        );
+        eprintln!("skipping read-only cache case: this runner can write to a mode-0500 directory");
         return;
     }
     let mut s = world();
@@ -48046,9 +48057,11 @@ fn sql_commands_keep_typed_io_errors() {
     let history = (s.undo.len(), s.redo.len(), s.dirty());
     let notices = s.notices.len();
     let query = s.run("sql.query", &json!({"sql":"SELECT 1"})).unwrap_err();
+    let add_sql = s.run("layer.addSql", &json!({"sql":"SELECT 1"})).unwrap_err();
     let schema = s.run("sql.schema", &json!({"database":"postgres:host=localhost dbname=held"})).unwrap_err();
     std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
     let invalid = s.run("sql.query", &json!({"sql":" "})).unwrap_err();
+    let add_invalid = s.run("layer.addSql", &json!({"sql":" "})).unwrap_err();
     let missing = s.run("sql.schema", &json!({"database":cache.join("missing.duckdb")})).unwrap_err();
     let cancelled = {
         let control = rustgis_analysis::control::Control::new();
@@ -48056,21 +48069,30 @@ fn sql_commands_keep_typed_io_errors() {
         let _control = rustgis_data::progress::install(Some(control));
         s.run("sql.query", &json!({"sql":"SELECT 1"})).unwrap_err()
     };
-    std::fs::remove_dir_all(&cache).unwrap();
+    let add_cancelled = {
+        let control = rustgis_analysis::control::Control::new();
+        control.cancel();
+        let _control = rustgis_data::progress::install(Some(control));
+        s.run("layer.addSql", &json!({"sql":"SELECT 1"})).unwrap_err()
+    };
     assert_eq!(
-        (ErrorCode::from_message(&query), ErrorCode::from_message(&schema)),
-        (Some(ErrorCode::PermissionDenied), Some(ErrorCode::PermissionDenied)),
-        "query: {query}; schema: {schema}"
+        (ErrorCode::from_message(&query), ErrorCode::from_message(&add_sql), ErrorCode::from_message(&schema)),
+        (Some(ErrorCode::PermissionDenied), Some(ErrorCode::PermissionDenied), Some(ErrorCode::PermissionDenied)),
+        "query: {query}; add_sql: {add_sql}; schema: {schema}"
     );
     assert!(schema.contains("held: "), "{schema}");
     assert_eq!(invalid, "the query is empty");
+    assert_eq!(add_invalid, "the query is empty");
     assert_eq!(ErrorCode::from_message(&missing), None, "{missing}");
     assert_eq!(missing, format!("missing: {}: no such database", cache.join("missing.duckdb").display()));
     assert_eq!(cancelled, "cancelled");
+    assert_eq!(add_cancelled, "cancelled");
     assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
     assert_eq!((s.undo.len(), s.redo.len(), s.dirty()), history);
-    assert_eq!(s.notices.len(), notices + 5);
-    for (notice, error) in s.notices[notices..].iter().zip([query, schema, invalid, missing, cancelled]) {
+    assert_eq!(s.notices.len(), notices + 8);
+    for (notice, error) in
+        s.notices[notices..].iter().zip([query, add_sql, schema, invalid, add_invalid, missing, cancelled, add_cancelled])
+    {
         assert!(notice.error && notice.text == error, "{notice:?}");
     }
 }

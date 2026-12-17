@@ -6569,7 +6569,8 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
                 }
                 out.clone()
             }
-            None => duckdb::run(&duckdb::Query { sql, database: database.as_ref(), crs }).map_err(|e| e.to_string())?,
+            None => duckdb::run(&duckdb::Query { sql, database: database.as_ref(), crs })
+                .map_err(|e| e.code().map_or_else(|| e.to_string(), |code| code.message(&e)))?,
         };
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Query");
         let origin = |family| rustgis_map::source::DuckdbOrigin {
