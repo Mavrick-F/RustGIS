@@ -110,6 +110,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("imagery.mosaic", json!({"name": "Valley"})),
         ("raster.rasterize", json!({"layer": "Squares", "field": "name", "cellSize": 0.0005, "path": out("burned.tif")})),
         ("raster.mosaic", json!({"inputs": ["dem_later", out("tile.tif"), dem], "path": out("mosaic.tif")})),
+        ("stac.addMosaic", json!({"path": out("tiles.json")})),
         (
             "dl.classify",
             json!({"layer": "scene", "training": "training", "classField": "class", "bands": [1, 2], "epochs": if boundaries { 2 } else { 30 }, "model": "landcover"}),
@@ -136,12 +137,21 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
                     "nir": {"href": "https://example.org/nir.tif", "type": "image/tiff; application=geotiff; profile=cloud-optimized", "eo:bands": [{"common_name": "nir"}]}}},
                 "index": "ndvi", "bbox": [10.0, 45.0, 10.02, 45.02]}),
         ),
+        // Cancelled before a tile is asked for: nothing reaches the network.
+        (
+            "raster.elevationFromTiles",
+            json!({"bbox": [10.0, 45.0, 10.02, 45.02], "tiles": "https://example.org/{z}/{x}/{y}.png", "zoom": 12}),
+        ),
     ];
     // A mosaic's input read from a file, and a file where it writes its own: Cancel keeps both.
     {
         use base64::Engine;
         std::fs::write(out("tile.tif"), base64::engine::general_purpose::STANDARD.decode(&data).unwrap()).unwrap();
         std::fs::write(out("mosaic.tif"), b"before").unwrap();
+        // A list of that tile, which `stac.addMosaic` reads.
+        let list =
+            json!({"type": "FeatureCollection", "features": [{"type": "Feature", "id": "tile", "assets": {"data": {"href": "tile.tif"}}}]});
+        std::fs::write(out("tiles.json"), list.to_string()).unwrap();
     }
     // Every command that runs in the background is here, and only those.
     /// Keeps the shared fixture list in step with the production registry.
@@ -156,7 +166,9 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     for (command, p) in &rasters {
         // Embeddings and STAC bands read from the network beyond their first check. Keep the
         // first-check coverage, but never run their boundary sweep or retry against the network.
-        if !boundaries || !(command.starts_with("embeddings.") || matches!(*command, "stac.addBands" | "stac.addIndex")) {
+        if !boundaries
+            || !(command.starts_with("embeddings.") || matches!(*command, "stac.addBands" | "stac.addIndex" | "raster.elevationFromTiles"))
+        {
             run_case(&s, command, p, Kind::Raster);
         }
     }

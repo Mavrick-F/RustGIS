@@ -482,6 +482,7 @@ raster.classifySupervised layer training classField bands? name? ran?
 raster.curve layer? points? channel? path? data? reset?
 raster.dra layer? on?
 raster.editPixels layer polygon value? band?
+raster.elevationFromTiles bbox? zoom? tiles? encoding? crs? cellSize? name? ran?
 raster.enhance layer? brightness? contrast? gamma?
 raster.function layer function units? band? expression? resampling? ranges? value? keep? nir? red? azimuth? altitude? zFactor? target? name? ran?
 raster.functionChain layer steps name? ran?
@@ -505,7 +506,7 @@ raster.saveReliefPreset layer? save? remove?
 raster.setDefaultStyle fromLayer? layer? ramp? invert? stretch? low? high? n? resampling? reset?
 raster.spectral layer lon? lat? points? zone?
 raster.stretch layer? type low? high? n? min? max? like?
-raster.symbology layer? type band? ramp? invert? classes? method? breaks? azimuth? altitude? zFactor? shadow? sky? texture? fill? ambient? balanced? shadowSoftness? aerial? terrain? flats? generalize? rock? adapt? sunColor? shadowColor? grey?
+raster.symbology layer? type band? ramp? invert? classes? method? breaks? azimuth? altitude? zFactor? shadow? sky? texture? fill? ambient? balanced? shadowSoftness? aerial? terrain? flats? generalize? rock? adapt? sunColor? shadowColor? zScaling? zPower? zPixelFactor? grey?
 raster.zarrInfo path url bbox? variable? anonymous?
 report.activate report
 report.attachments report? field
@@ -589,9 +590,10 @@ stac.addBands item combination? red? green? blue? bbox? cellSize? name? ran?
 stac.addCube url? collection asset bbox? start end maxCloud? range? name? attribution? connection? anonymous?
 stac.addFootprints footprints name?
 stac.addIndex item index? formula? bbox? cellSize? name? ran?
+stac.addMosaic path asset? name? ran?
 stac.area path? layer? buffer? unit?
 stac.collections url? connection? anonymous?
-stac.download items asset? folder anonymous?
+stac.download items asset? folder list? anonymous?
 stac.search url? collections? bbox? intersects? layer? buffer? unit? datetime? limit? maxCloud? sortby? phase? properties? footprints? connection? anonymous?
 style.add path? text? data?
 style.apply layer? name

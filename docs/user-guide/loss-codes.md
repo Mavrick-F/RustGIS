@@ -120,6 +120,14 @@ Cells of a raster inside the area asked for were left out, because they could no
 
 **What to do:** Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For an interpolation, give a cell size that divides the latitudes asked for, or, near a pole, a `crs` that holds it, such as a polar stereographic one.
 
+### `dropped.overlap` { #dropped.overlap }
+
+Tiles of a raster mosaic overlap and hold different values there. The mosaic shows the first tile listed, so the later tiles' values in those cells were left out.
+
+**Where you see it:** Add Raster Mosaic (`stac.addMosaic`), and **Download as mosaic** in the STAC Search pane. The notice gives how many values differed, at the detail the mosaic was read at.
+
+**What to do:** Put the tile to show first in the list, or clip the tiles so they don't overlap.
+
 ### `dropped.outside-input` { #dropped.outside-input }
 
 Cells of a raster were left without a value in a result because they lie outside another raster the result combines them with, so there was nothing to combine them with there.
@@ -210,6 +218,14 @@ A raster's colour table was not kept: its colour indexes were resampled as grey 
 raster with a colour table, held or read in place from its file.
 
 **What to do:** Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.
+
+### `dropped.class-names` { #dropped.class-names }
+
+A raster's class names were not kept because resampling can mix the values they describe.
+
+**Where you see it:** georeferencing or projecting a raster with bilinear, cubic or average resampling.
+
+**What to do:** Use nearest-neighbour or mode resampling to keep class names, or set the class names again on the resampled values.
 
 ### `dropped.transparency-mask` { #dropped.transparency-mask }
 
@@ -554,6 +570,14 @@ with details of their own (a route is read as a line, without its points' names 
 
 **What to do:** Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them.
 
+### `dropped.elevation-tiles` { #dropped.elevation-tiles }
+
+Elevation tiles that were asked for couldn't be read or were not heights, or held pixels that were not opaque, so their cells have no value in the elevation raster made from them.
+
+**Where you see it:** Elevation From Tiles (`raster.elevationFromTiles`), when a tile of the box fails (a server that errors or has none there), doesn't arrive within two minutes, isn't a square image of 16 to 1,024 cells a side matching the first valid tile, or holds pixels that are not opaque. One notice carries the tile count, the non-opaque cell count, or both, and the affected cells have no value. The command checks dimensions and opacity only (not whether an opaque tile's colours encode elevation), so check the tiles address and encoding. Where no tile can be read, or no output cell holds a height, the command stops with an error instead.
+
+**What to do:** Check the tiles address and that its server has tiles over the box, then make the raster again; a tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for). A smaller bbox or a lower zoom asks for fewer tiles.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
@@ -685,6 +709,14 @@ Positions were moved to fit the coordinate system they were written in, for exam
 
 **What to do:** Export in a coordinate system that holds the positions, such as WGS 84.
 
+### `changed.elevation-box` { #changed.elevation-box }
+
+The box asked for reached past the area elevation tiles cover (longitudes within 180 degrees, latitudes within 85.05 degrees), so the elevation raster was made for the part of it inside that area.
+
+**Where you see it:** Elevation From Tiles (`raster.elevationFromTiles`), when the box (or the view, by default) reaches past 85.05 degrees north or south, or past 180 degrees east or west. The notice says the box was cut there.
+
+**What to do:** Ask for a box inside the area the tiles cover; elevation tiles have none beyond it.
+
 ### `changed.label-field` { #changed.label-field }
 
 A label class of a saved style applied to a layer named a field the layer doesn't have, so it labels another of the layer's fields: the Default class keeps the layer's own label field, and another class takes the Default class's field (or the first field that looks like a name).
@@ -737,11 +769,11 @@ A multipatch was drawn flat instead of as its 3D faces: as its footprint, with i
 
 ### `approximated.overview` { #approximated.overview }
 
-A raster's overview values were used instead of full-resolution samples.
+A raster's overview values were used instead of full-resolution samples, including for a georeference or projection warp.
 
-**Where you see it:** reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview; an elevation profile (`profile.*`) of a raster read in place, read in the app's window from the overview the layer holds; a line of sight (`analysis.lineOfSight`) of a raster read in place, where the app couldn't read its file first (a desktop script's line, the Assistant, or an agent attached to the app); either one where the raster's file isn't there now, or where the line crosses 180° or lies at or past a world raster's edge, read from the overview the layer holds, or read from a coarser level of the file when the part under the line is more than a run holds. Standalone in-place spectral point and zone reads, and feature creation with an in-place elevation surface, use full-resolution values. Synchronous browser scripts and desktop script lines beyond the prepared prefix can still sample a held overview and report this loss.
+**Where you see it:** georeferencing or projecting a raster from a held overview; reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview; an elevation profile (`profile.*`) of a raster read in place, read in the app's window from the overview the layer holds; a line of sight (`analysis.lineOfSight`) of a raster read in place, where the app couldn't read its file first (a desktop script's line, the Assistant, or an agent attached to the app); either one where the raster's file isn't there now, or where the line crosses 180° or lies at or past a world raster's edge, read from the overview the layer holds, or read from a coarser level of the file when the part under the line is more than a run holds. Standalone in-place spectral point and zone reads, and feature creation with an in-place elevation surface, use full-resolution values. Synchronous browser scripts and desktop script lines beyond the prepared prefix can still sample a held overview and report this loss.
 
-**What to do:** Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter. To read the raster's file, run a profile through `rustgis-cli mcp` (not attached to the app) or a script outside the app, and a line of sight there or from the Workflows pane. A profile over a part too large can be read as shorter lines. A line of sight can't be split, which moves its observer or target; a viewshed from the same observer (`analysis.viewshed`) can check a target on the ground, but it can read a coarser level of a large file too, where it can miss ground narrower than a cell of that level, and it doesn't cross the east–west edge of a raster round the whole Earth.
+**What to do:** Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter. Before georeferencing or projecting, load the full-resolution raster when full-resolution values matter. To read the raster's file, run a profile through `rustgis-cli mcp` (not attached to the app) or a script outside the app, and a line of sight there or from the Workflows pane. A profile over a part too large can be read as shorter lines. A line of sight can't be split, which moves its observer or target; a viewshed from the same observer (`analysis.viewshed`) can check a target on the ground, but it can read a coarser level of a large file too, where it can miss ground narrower than a cell of that level, and it doesn't cross the east–west edge of a raster round the whole Earth.
 
 ### `approximated.feature-sample` { #approximated.feature-sample }
 

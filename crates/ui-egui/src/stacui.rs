@@ -201,6 +201,9 @@ pub struct State {
     pub chosen: Vec<String>,
     /// The items ticked for download, by collection and id: only those in the list count.
     pub ticked: std::collections::BTreeSet<(String, String)>,
+    /// The download under way was started by Download as mosaic: once it lands, the mosaic is added from
+    /// the list it saved ([`crate::exportjob::land`]).
+    pub mosaic_after: bool,
     /// The item whose properties are shown.
     pub details: Option<usize>,
     /// The JSON view of the item whose details are open: its own document, read or read from.
@@ -284,6 +287,7 @@ impl Default for State {
             sort_is_default: false,
             chosen: Vec::new(),
             ticked: Default::default(),
+            mosaic_after: false,
             details: None,
             json: None,
             counted: false,
@@ -682,10 +686,19 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                 ))
             }) {
                 Ok(((items, next), matched, has_next, refused)) => {
-                    let n = items.len().to_string();
+                    st.details = None;
+                    st.json = None;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        st.formula = None;
+                    }
+                    st.counted = true;
+                    let received = items.len();
+                    let dropped = set_items(st, items);
+                    let n = st.items.len().to_string();
                     // Logical order until the line is whole: `fmt` puts a finished message in display
                     // form, so it runs once, over the count and the note together.
-                    let count = match matched.filter(|m| !refused && *m as usize > items.len()) {
+                    let count = match matched.filter(|m| !refused && *m as usize > received) {
                         Some(m) => {
                             i18n::fmt_raw("Showing {n} of {m} items (narrow the search for others)", &[("n", &n), ("m", &m.to_string())])
                         }
@@ -698,7 +711,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                     // An API that can't sort may ignore the sort instead of refusing it: say so.
                     // The sort that was sent, not the dropdown's value now.
                     let asked = st.asked_sort.as_deref();
-                    st.info = Some(match sort_ignored_note(&items, asked).or_else(|| sort_unchecked_note(&items, asked)) {
+                    st.info = Some(match sort_ignored_note(&st.items, asked).or_else(|| sort_unchecked_note(&st.items, asked)) {
                         Some(note) => i18n::fmt("{count}. {note}", &[("count", &count), ("note", &note)]),
                         None => i18n::fmt("{count}", &[("count", &count)]),
                     });
@@ -707,14 +720,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                             tl!("The next page link was refused: it points where this search may not read, so only this page is loaded.");
                         st.info = Some(i18n::fmt("{count}. {note}", &[("count", st.info.as_deref().unwrap_or(&count)), ("note", note)]));
                     }
-                    st.details = None;
-                    st.json = None;
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        st.formula = None;
-                    }
-                    st.counted = true;
-                    set_items(st, items);
+                    note_repeats(&mut st.info, dropped);
                     st.searched_area = st.asked_area;
                     show_footprints(app);
                 }
@@ -820,31 +826,9 @@ fn poll_walk(app: &mut RustGisApp, ctx: &egui::Context) {
     if walk.skipped() > 0 {
         app.session.notify(links_unusable(walk.skipped()), false);
     }
+    let (complete, reads, failed, cut, refused, skipped, received) =
+        (walk.complete(), walk.reads, walk.failed, walk.cut, walk.refused(), walk.skipped(), walk.items().len());
     let st = &mut app.ui.stac;
-    let n = walk.items().len().to_string();
-    // Refused and skipped links have their own notices above: the stops they don't say come first.
-    st.info = Some(if walk.complete() {
-        i18n::fmt("Showing {n} items", &[("n", &n)])
-    } else if walk.reads >= catalog::MAX_READS {
-        i18n::fmt(
-            "Showing {n} items (stopped after reading {r} documents: pick a catalog further down)",
-            &[("n", &n), ("r", &walk.reads.to_string())],
-        )
-    } else if walk.failed > 0 && walk.items().len() < 50 {
-        i18n::fmt("Showing {n} items ({f} documents couldn't be read)", &[("n", &n), ("f", &walk.failed.to_string())])
-    } else if walk.cut && walk.items().len() < 50 {
-        i18n::fmt("Showing {n} items (some catalogs were too deep or too large to read: pick a catalog further down)", &[("n", &n)])
-    } else if walk.refused() == 1 {
-        i18n::fmt("Showing {n} items (1 catalog link was refused)", &[("n", &n)])
-    } else if walk.refused() > 0 {
-        i18n::fmt("Showing {n} items ({f} catalog links were refused)", &[("n", &n), ("f", &walk.refused().to_string())])
-    } else if walk.skipped() == 1 {
-        i18n::fmt("Showing {n} items (1 catalog link was skipped)", &[("n", &n)])
-    } else if walk.skipped() > 0 {
-        i18n::fmt("Showing {n} items ({s} catalog links were skipped)", &[("n", &n), ("s", &walk.skipped().to_string())])
-    } else {
-        i18n::fmt("Showing {n} items (more match: narrow the search)", &[("n", &n)])
-    });
     st.details = None;
     st.json = None;
     // A Custom formula dialog belongs to a card of the list that was replaced.
@@ -853,7 +837,32 @@ fn poll_walk(app: &mut RustGisApp, ctx: &egui::Context) {
         st.formula = None;
     }
     st.counted = true;
-    set_items(st, walk.into_items());
+    let dropped = set_items(st, walk.into_items());
+    let n = st.items.len().to_string();
+    // Refused and skipped links have their own notices above: the stops they don't say come first.
+    st.info = Some(if complete {
+        i18n::fmt("Showing {n} items", &[("n", &n)])
+    } else if reads >= catalog::MAX_READS {
+        i18n::fmt(
+            "Showing {n} items (stopped after reading {r} documents: pick a catalog further down)",
+            &[("n", &n), ("r", &reads.to_string())],
+        )
+    } else if failed > 0 && received < 50 {
+        i18n::fmt("Showing {n} items ({f} documents couldn't be read)", &[("n", &n), ("f", &failed.to_string())])
+    } else if cut && received < 50 {
+        i18n::fmt("Showing {n} items (some catalogs were too deep or too large to read: pick a catalog further down)", &[("n", &n)])
+    } else if refused == 1 {
+        i18n::fmt("Showing {n} items (1 catalog link was refused)", &[("n", &n)])
+    } else if refused > 0 {
+        i18n::fmt("Showing {n} items ({f} catalog links were refused)", &[("n", &n), ("f", &refused.to_string())])
+    } else if skipped == 1 {
+        i18n::fmt("Showing {n} items (1 catalog link was skipped)", &[("n", &n)])
+    } else if skipped > 0 {
+        i18n::fmt("Showing {n} items ({s} catalog links were skipped)", &[("n", &n), ("s", &skipped.to_string())])
+    } else {
+        i18n::fmt("Showing {n} items (more match: narrow the search)", &[("n", &n)])
+    });
+    note_repeats(&mut st.info, dropped);
     st.searched_area = st.asked_area;
     show_footprints(app);
 }
@@ -1298,12 +1307,33 @@ pub(crate) fn switch_api(st: &mut State, url: &str) {
     keep_preset_sort_for_its_api(st);
 }
 
-/// Lists `items` in place of what was listed, each with its default asset chosen. The ticks go with
-/// the old list: another one's item of the same collection and id wasn't ticked.
-fn set_items(st: &mut State, items: Vec<stac::Item>) {
+/// Appends a notice to `info` when [`set_items`] hid repeated `(collection, id)` results.
+fn note_repeats(info: &mut Option<String>, dropped: usize) {
+    if dropped == 0 {
+        return;
+    }
+    let note = if dropped == 1 {
+        tl!("1 repeated result was shown once").to_string()
+    } else {
+        i18n::fmt("{d} repeated results were shown once", &[("d", &dropped.to_string())])
+    };
+    *info = Some(match info.take() {
+        Some(existing) => i18n::fmt("{existing}. {note}", &[("existing", &existing), ("note", &note)]),
+        None => note,
+    });
+}
+
+/// Lists `items` in place of what was listed, keeping one card per `(collection, id)` so ticks
+/// and asset choices never conflict, each with its default asset chosen, and returning how many
+/// repeats were omitted. The ticks go with the old list: another one's item of the same
+/// collection and id wasn't ticked.
+fn set_items(st: &mut State, items: Vec<stac::Item>) -> usize {
     st.ticked.clear();
-    st.chosen = items.iter().map(|i| i.pick(None).map(|a| a.key.clone()).unwrap_or_default()).collect();
-    st.items = items;
+    let received = items.len();
+    let mut seen = std::collections::HashSet::new();
+    st.items = items.into_iter().filter(|i| seen.insert((i.collection.clone(), i.id.clone()))).collect();
+    st.chosen = st.items.iter().map(|i| i.pick(None).map(|a| a.key.clone()).unwrap_or_default()).collect();
+    received - st.items.len()
 }
 
 /// Forgets what was listed for the last API or catalog, and what is still on its way from it: a
@@ -2554,8 +2584,8 @@ fn downloadable(item: &Item) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let st = &mut app.ui.stac;
-    let count = st.items.iter().filter(|i| downloadable(i) && st.ticked.contains(&(i.collection.clone(), i.id.clone()))).count();
-    let mut go = false;
+    let count = st.ticked.len();
+    let (mut go, mut as_mosaic) = (false, false);
     ui.horizontal_wrapped(|ui| {
         if ui.button(tl!("Select all")).clicked() {
             st.ticked = st.items.iter().filter(|i| downloadable(i)).map(|i| (i.collection.clone(), i.id.clone())).collect();
@@ -2566,8 +2596,15 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let label = i18n::fmt("Download selected ({n})…", &[("n", &count.to_string())]);
         go =
             ui.add_enabled(count > 0, egui::Button::new(label)).on_hover_text(tl!("Save each selected item's asset to a folder")).clicked();
+        let label = i18n::fmt("Download as mosaic ({n})…", &[("n", &count.to_string())]);
+        as_mosaic = ui
+            .add_enabled(count > 0, egui::Button::new(label))
+            .on_hover_text(tl!(
+                "Save the files with a mosaic.json list, then add their GeoTIFF tiles to the map as one raster layer, read at the detail a screen needs"
+            ))
+            .clicked();
     });
-    if go {
+    if go || as_mosaic {
         let items = app.ui.stac.items.clone();
         let chosen = app.ui.stac.chosen.clone();
         let ticked = app.ui.stac.ticked.clone();
@@ -2578,8 +2615,14 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 crate::stale_pick(app, crate::tl!("the project"));
                 return Ok(serde_json::Value::Null);
             }
-            let params = download_params(&items, &chosen, &ticked, &folder);
-            app.ui.stac.error = app.run("stac.download", params).err();
+            let params = download_params(&items, &chosen, &ticked, &folder, as_mosaic);
+            match app.run("stac.download", params) {
+                Ok(_) => {
+                    app.ui.stac.error = None;
+                    app.ui.stac.mosaic_after = as_mosaic;
+                }
+                Err(e) => app.ui.stac.error = Some(e),
+            }
             Ok(serde_json::Value::Null)
         });
     }
@@ -2594,11 +2637,13 @@ fn download_params(
     chosen: &[String],
     ticked: &std::collections::BTreeSet<(String, String)>,
     folder: &str,
+    mosaic: bool,
 ) -> serde_json::Value {
+    let mut seen = std::collections::HashSet::new();
     let items: Vec<_> = items
         .iter()
         .enumerate()
-        .filter(|(_, i)| downloadable(i) && ticked.contains(&(i.collection.clone(), i.id.clone())))
+        .filter(|(_, i)| downloadable(i) && ticked.contains(&(i.collection.clone(), i.id.clone())) && seen.insert((&i.collection, &i.id)))
         .map(|(n, i)| {
             let mut given = match &i.url {
                 Some(url) if i.origin_reach != Reach::Public => json!({"url": url}),
@@ -2610,7 +2655,25 @@ fn download_params(
             given
         })
         .collect();
-    json!({"items": items, "folder": folder})
+    let mut params = json!({"items": items, "folder": folder});
+    if mosaic {
+        params["list"] = json!(free_list_name(std::path::Path::new(folder)));
+    }
+    params
+}
+
+/// The list a download saves for the mosaic it is asked to add, beside its files.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MOSAIC_LIST: &str = "mosaic.json";
+
+/// The first of `mosaic.json`, `mosaic-2.json`, … that nothing in `folder` has: a saved project
+/// reads its mosaic's list again when it opens, so a later download must not replace it.
+#[cfg(not(target_arch = "wasm32"))]
+fn free_list_name(folder: &std::path::Path) -> String {
+    std::iter::once(MOSAIC_LIST.to_string())
+        .chain((2..10_000).map(|n| format!("mosaic-{n}.json")))
+        .find(|name| folder.join(name).symlink_metadata().is_err())
+        .unwrap_or_else(|| MOSAIC_LIST.to_string())
 }
 
 /// The band combinations an item's files can make, as (id, name): only those whose three bands it
@@ -3138,6 +3201,7 @@ mod tests {
         assert!(st.ticked.is_empty() && st.items.is_empty(), "{:?}", st.ticked);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn only_the_ticked_items_are_downloaded_each_with_its_chosen_asset() {
         let public = json_test_item(true);
@@ -3149,17 +3213,49 @@ mod tests {
         unticked.id = "not this one".into();
         let ticked = [&public, &local].iter().map(|i| (i.collection.clone(), i.id.clone())).collect();
         let chosen = ["visual".to_string(), String::new(), "data".to_string()];
-        let p = download_params(&[public.clone(), local, unticked], &chosen, &ticked, "tiles");
+        let all = [public.clone(), local.clone(), unticked.clone()];
+        let p = download_params(&all, &chosen, &ticked, "tiles", false);
         assert_eq!(p["folder"], "tiles");
+        assert!(p.get("list").is_none(), "no list unless a mosaic is asked for: {p}");
+        assert_eq!(download_params(&all, &chosen, &ticked, "tiles", true)["list"], MOSAIC_LIST);
         let items = p["items"].as_array().unwrap();
         assert_eq!(items.len(), 2, "{p}");
         assert_eq!((items[0]["id"].as_str(), items[0]["asset"].as_str()), (Some(public.id.as_str()), Some("visual")), "{p}");
         assert_eq!(items[1], serde_json::json!({"url": "http://10.0.0.5/local.json"}));
+        // A repeated item is included once, and `set_items` displays one card per `(collection, id)`
+        // even when duplicates differ in assets, reporting how many repeats it hid.
+        let p_dup = download_params(&[public.clone(), public.clone(), local.clone(), unticked], &chosen, &ticked, "tiles", false);
+        assert_eq!(p_dup["items"].as_array().unwrap().len(), 2, "{p_dup}");
+        let mut alt = public.clone();
+        let mut red = alt.assets[0].clone();
+        red.key = "red".into();
+        alt.assets.push(red);
+        let mut st = State::default();
+        assert_eq!(set_items(&mut st, vec![public.clone(), alt]), 1);
+        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.chosen, ["visual"]);
+        assert_eq!(set_items(&mut st, vec![public.clone(), local]), 0);
         // A local item with no address of its own can't be read again, so it can't be ticked.
         let mut nameless = json_test_item(true);
         nameless.origin_reach = Reach::Local;
         nameless.url = None;
         assert!(!downloadable(&nameless) && downloadable(&public));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_second_mosaic_in_a_folder_gets_a_list_of_its_own() {
+        let folder = std::env::temp_dir().join(format!("rustgis-stac-free-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let none = std::collections::BTreeSet::new();
+        let list = || download_params(&[], &[], &none, folder.to_str().unwrap(), true)["list"].clone();
+        assert_eq!(list(), "mosaic.json");
+        std::fs::write(folder.join("mosaic.json"), "the first").unwrap();
+        assert_eq!(list(), "mosaic-2.json");
+        std::fs::write(folder.join("mosaic-2.json"), "the second").unwrap();
+        assert_eq!(list(), "mosaic-3.json");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// The button and Command Search run the download through the app: on a thread, with progress
@@ -3174,6 +3270,73 @@ mod tests {
         let params = serde_json::json!({"items": [{"url": "http://127.0.0.1:9/item.json"}], "folder": folder});
         let started = app.run("stac.download", params).unwrap();
         assert!(started["started"].is_string() && app.export_job.is_some(), "{started}");
+    }
+
+    /// Download selected with the mosaic box ticked saves a list with the files and, once they have
+    /// landed, adds them as one layer, each step off the window (#4543).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_download_asked_for_a_mosaic_adds_it_once_the_files_have_landed() {
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        use std::io::{Read, Write};
+        // Two 4 × 4 tiles side by side, and an item for each, served from this computer.
+        let mut files = Vec::new();
+        for (id, x, value) in [("a", 0.0, 1.0f32), ("b", 4.0, 2.0)] {
+            let gt = GeoTransform { origin_x: x, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
+            let tile = Raster::new(id, 4, 4, vec![vec![value; 16]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+            files.push((format!("/{id}.tif"), geotiff::write(&tile, 0).unwrap()));
+            let item = serde_json::json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
+                "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                "assets": {"data": {"href": format!("./{id}.tif"), "type": "image/tiff; application=geotiff", "roles": ["data"]}}});
+            files.push((format!("/{id}.json"), item.to_string().into_bytes()));
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::Builder::new()
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut s) = stream else { continue };
+                    let mut buf = [0u8; 4096];
+                    let read = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..read]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    match files.iter().find(|(p, _)| *p == path) {
+                        Some((_, body)) => {
+                            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let _ = s.write_all(body);
+                        }
+                        None => {
+                            let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        let folder = std::env::temp_dir().join(format!("rustgis-ui-stac-mosaic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let items: Vec<_> = ["a", "b"].iter().map(|id| serde_json::json!({"url": format!("{base}/{id}.json")})).collect();
+        let params = serde_json::json!({"items": items, "folder": folder, "list": MOSAIC_LIST});
+        app.run("stac.download", params).unwrap();
+        app.ui.stac.mosaic_after = true;
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::exportjob::land(&mut app) {
+            assert!(std::time::Instant::now() < end, "the download never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the download worker publishes completion to the frame's polled slot
+        }
+        // The files and the list are there, and the mosaic is started as a step of its own.
+        assert!(folder.join(MOSAIC_LIST).is_file() && !app.ui.stac.mosaic_after && app.ui.stac.error.is_none(), "{:?}", app.ui.stac.error);
+        assert!(app.workflow.job.is_some(), "the mosaic runs off the window");
+        while crate::analysispane::land_job(&mut app) {
+            assert!(std::time::Instant::now() < end, "the mosaic never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the raster worker publishes completion to the frame's polled slot
+        }
+        let layer = app.session.map().layer_by_name("mosaic").and_then(|l| l.raster.as_ref()).and_then(|r| r.data.clone());
+        let _ = std::fs::remove_dir_all(&folder);
+        let layer =
+            layer.unwrap_or_else(|| panic!("no mosaic layer: {:?}", app.session.notices.iter().map(|n| &n.text).collect::<Vec<_>>()));
+        assert_eq!((layer.width, layer.height), (8, 4));
     }
 
     #[test]

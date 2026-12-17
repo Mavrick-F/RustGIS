@@ -6496,7 +6496,7 @@ impl<W: std::io::Write> CsvWriter<W> {
             head.extend(csv_names_in(fields, crs));
         }
         head.extend(fields.iter().map(|f| csv_header(&f.name)));
-        w.write_record(&head).map_err(|e| DataError::Format(e.to_string()))?;
+        w.write_record(&head).map_err(csv_write_error)?;
         Ok(CsvWriter { w: Some(w), point, columns: head.len() })
     }
 
@@ -6526,10 +6526,10 @@ impl<W: std::io::Write> CsvWriter<W> {
         let w = self.w.as_mut().ok_or_else(csv_stopped)?;
         for (guard, text) in &row {
             let written = if guard.is_empty() { w.write_field(text.as_bytes()) } else { w.write_field(format!("{guard}{text}")) };
-            written.map_err(|e| DataError::Format(e.to_string()))?;
+            written.map_err(csv_write_error)?;
         }
         // Ends the row.
-        w.write_record(None::<&[u8]>).map_err(|e| DataError::Format(e.to_string()))?;
+        w.write_record(None::<&[u8]>).map_err(csv_write_error)?;
         Ok(())
     }
 
@@ -6537,7 +6537,7 @@ impl<W: std::io::Write> CsvWriter<W> {
     /// it are out of the `csv` writer.
     fn write_past(&mut self, row: &[(&str, Cow<'_, str>)]) -> Result<()> {
         let w = self.w.take().ok_or_else(csv_stopped)?;
-        let mut out = w.into_inner().map_err(|e| DataError::Format(e.to_string()))?;
+        let mut out = w.into_inner().map_err(|e| DataError::from(e.into_error()))?;
         for (i, (guard, text)) in row.iter().enumerate() {
             if i > 0 {
                 out.write_all(b",")?;
@@ -6551,7 +6551,16 @@ impl<W: std::io::Write> CsvWriter<W> {
 
     /// Flushes the rows and gives the writer back.
     pub(crate) fn finish(self) -> Result<W> {
-        self.w.ok_or_else(csv_stopped)?.into_inner().map_err(|e| DataError::Format(e.to_string()))
+        self.w.ok_or_else(csv_stopped)?.into_inner().map_err(|e| DataError::from(e.into_error()))
+    }
+}
+
+/// Keeps a CSV writer's I/O cause; format failures retain the CSV diagnostic.
+fn csv_write_error(error: csv::Error) -> DataError {
+    let message = error.to_string();
+    match error.into_kind() {
+        csv::ErrorKind::Io(error) => DataError::from(error),
+        _ => DataError::Format(message),
     }
 }
 
@@ -6876,6 +6885,21 @@ fn name_said(name: &str) -> String {
     if clean.chars().count() > NAME_CHARS { format!("{}…", clean.chars().take(NAME_CHARS).collect::<String>()) } else { clean }
 }
 
+/// A member path as a raster notice writes it: control characters taken out and kept within
+/// [`NAME_CHARS`] characters, trimming the middle when longer so the filename and extension stay
+/// visible (for example to tell a `.ctl` from its same-stem `.dat` inside a long folder path).
+fn raster_name_said(name: &str) -> String {
+    let clean: Vec<char> = name.chars().filter(|c| !c.is_control()).collect();
+    if clean.len() <= NAME_CHARS {
+        return clean.into_iter().collect();
+    }
+    let tail_len = NAME_CHARS / 2;
+    let head_len = NAME_CHARS - tail_len;
+    let head: String = clean.iter().take(head_len).collect();
+    let tail: String = clean.iter().skip(clean.len().saturating_sub(tail_len)).collect();
+    format!("{head}…{tail}")
+}
+
 /// An error from reading the archive's members, which names them, without control characters and
 /// at most a few hundred characters.
 fn error_said(text: &str) -> String {
@@ -6883,16 +6907,16 @@ fn error_said(text: &str) -> String {
     if clean.chars().count() > 4 * NAME_CHARS { format!("{}…", clean.chars().take(4 * NAME_CHARS).collect::<String>()) } else { clean }
 }
 
-/// `names` (at most `limit`, each as [`name_said`] writes it) with the count of the rest.
-fn names_said_within(names: &[String], limit: usize) -> String {
-    let shown: Vec<String> = names.iter().take(limit).map(|n| name_said(n)).collect();
+/// `names` (at most `limit`, each formatted by `say`) with the count of the rest.
+fn names_said_with(names: &[String], limit: usize, say: impl Fn(&str) -> String) -> String {
+    let shown: Vec<String> = names.iter().take(limit).map(|n| say(n)).collect();
     let more = names.len().saturating_sub(limit);
     if more > 0 { format!("{}, and {more} more", shown.join(", ")) } else { shown.join(", ") }
 }
 
 /// `names` (at most [`NAMED_MEMBERS`], each as [`name_said`] writes it) with the count of the rest.
 fn names_said(names: &[String]) -> String {
-    names_said_within(names, NAMED_MEMBERS)
+    names_said_with(names, NAMED_MEMBERS, name_said)
 }
 
 /// What a zip says of the GeoTIFF members it holds that its layers leave out.
@@ -6902,15 +6926,30 @@ fn geotiffs_said(names: &[String]) -> String {
     format!("{count} GeoTIFF {what} not added ({}): name one with \"layer\", such as {first}", names_said(names))
 }
 
-/// What a zip says of the non-GeoTIFF raster members it holds that its layers leave out.
-fn rasters_said(names: &[String]) -> String {
-    let count = names.len();
+/// What a zip says of the non-GeoTIFF raster members it holds that its layers leave out, naming
+/// any same-stem companion (such as a `.dat` beside a GrADS `.ctl`) skipped with a member.
+fn rasters_said(rasters: &[(String, Vec<String>)]) -> String {
+    let count = rasters.len();
     let (what, them, themselves) = if count == 1 { ("member", "it", "itself") } else { ("members", "them", "themselves") };
-    format!("{count} raster {what} not added ({}): unzip {them} and add {them} by {themselves}", names_said_within(names, NAMED_RASTERS))
+    let shown: Vec<String> = rasters
+        .iter()
+        .take(NAMED_RASTERS)
+        .map(|(name, companions)| {
+            let name = raster_name_said(name);
+            if companions.is_empty() {
+                name
+            } else {
+                format!("{name} (with {})", names_said_with(companions, NAMED_RASTERS, raster_name_said))
+            }
+        })
+        .collect();
+    let more = count.saturating_sub(NAMED_RASTERS);
+    let list = if more > 0 { format!("{}, and {more} more", shown.join(", ")) } else { shown.join(", ") };
+    format!("{count} raster {what} not added ({list}): unzip {them} and add {them} by {themselves}")
 }
 
 /// What a zip says of all unread raster members (GeoTIFFs and other raster formats), in one notice.
-fn unread_rasters_said(geotiffs: &[String], rasters: &[String]) -> Option<String> {
+fn unread_rasters_said(geotiffs: &[String], rasters: &[(String, Vec<String>)]) -> Option<String> {
     let mut parts = Vec::new();
     if !geotiffs.is_empty() {
         parts.push(geotiffs_said(geotiffs));
@@ -7153,7 +7192,8 @@ fn read_zip_layers_budget(
     // Sidecar files by their path without the extension, compared without regard to case.
     let stem = |n: &str| lower(n.get(..n.len().saturating_sub(ext_of(n).len() + 1)).unwrap_or(n));
     // Stems of GrADS descriptors (`.ctl`), so a companion `.dat` beside one isn't inflated as
-    // delimited text or listed separately. Names only, nothing inflated.
+    // delimited text; it is named with its `.ctl` in the unread-rasters notice. Names only,
+    // nothing inflated.
     let ctl_stems = std::cell::RefCell::new(std::collections::HashSet::new());
     let _ = crate::zip::read_matching(bytes, |n| {
         if !is_resource_fork(n) && ext_of(n) == "ctl" {
@@ -7173,6 +7213,7 @@ fn read_zip_layers_budget(
     // GeoTIFF and other raster members, which a zip's layers don't hold: named, never inflated.
     let geotiffs = std::cell::RefCell::new(Vec::new());
     let rasters = std::cell::RefCell::new(Vec::new());
+    let ctl_dats = std::cell::RefCell::new(std::collections::BTreeMap::<String, Vec<String>>::new());
     let wanted = |n: &str| {
         if crate::progress::check().is_err() {
             return false;
@@ -7205,6 +7246,7 @@ fn read_zip_layers_budget(
             return false;
         }
         if !is_resource_fork(n) && e == "dat" && ctl_stems.contains(&stem(n)) {
+            ctl_dats.borrow_mut().entry(stem(n)).or_default().push(n.to_string());
             return false;
         }
         !is_resource_fork(n)
@@ -7467,8 +7509,20 @@ fn read_zip_layers_budget(
     let mut skipped = cap(skipped);
     let mut geotiffs = geotiffs.into_inner();
     geotiffs.sort();
+    let mut ctl_dats = ctl_dats.into_inner();
+    for dats in ctl_dats.values_mut() {
+        dats.sort();
+        dats.dedup();
+    }
     let mut rasters = rasters.into_inner();
     rasters.sort();
+    let rasters: Vec<(String, Vec<String>)> = rasters
+        .into_iter()
+        .map(|name| {
+            let companions = if ext_of(&name) == "ctl" { ctl_dats.remove(&stem(&name)).unwrap_or_default() } else { Vec::new() };
+            (name, companions)
+        })
+        .collect();
     let unread_rasters = unread_rasters_said(&geotiffs, &rasters);
     if out.is_empty() {
         skipped.extend(unread_rasters.iter().cloned());
@@ -10671,6 +10725,74 @@ mod tests {
             let (parts, ..) = shapefile_parts_within(&ds, Crs::LonLat, None, &Limit::new(max)).unwrap();
             assert_eq!(parts, unlimited, "{max}");
         }
+    }
+
+    #[test]
+    fn csv_buffer_completion_preserves_io_and_cancellation() {
+        struct Refused {
+            on_write: bool,
+            cancelled: bool,
+        }
+        impl Refused {
+            fn error(&self) -> std::io::Error {
+                if self.cancelled {
+                    std::io::Error::other(DataError::Cancelled)
+                } else {
+                    std::io::Error::new(std::io::ErrorKind::StorageFull, "CSV storage refusal")
+                }
+            }
+        }
+        impl std::io::Write for Refused {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.on_write { Err(self.error()) } else { Ok(bytes.len()) }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(self.error())
+            }
+        }
+        let single = vec![Field::new("note", FieldType::Text)];
+        let cases = [
+            ("finish", "kept text".to_string(), single.clone()),
+            ("write_past", format!("={}", "x".repeat(crate::capped::PIECE + 1)), single.clone()),
+            ("row spill", "x".repeat(20_000), single),
+            (
+                "header spill",
+                "kept text".to_string(),
+                (0..200).map(|i| Field::new(format!("survey_observation_measurement_at_collection_site_{i}"), FieldType::Text)).collect(),
+            ),
+        ];
+        for (site, text, fields) in cases {
+            let mut ds = Dataset::new("t", GeometryType::None, fields.clone());
+            ds.push(None, vec![Value::Text(text.clone()); fields.len()]);
+            for on_write in [false, true] {
+                for cancelled in [false, true] {
+                    let out = Refused { on_write, cancelled };
+                    // write_past drains the header before a guarded long cell. Ordinary long
+                    // cells and wide headers spill inside csv::Writer's record/field calls.
+                    let error = CsvWriter::new(out, &fields, GeometryType::None, Crs::LonLat)
+                        .and_then(|mut writer| writer.write(&ds.features).and_then(|()| writer.finish().map(drop)))
+                        .unwrap_err();
+                    if cancelled {
+                        assert!(matches!(error, DataError::Cancelled), "{site}, write={on_write}: {error:?}");
+                    } else {
+                        assert_eq!(error.code(), Some(crate::error::ErrorCode::StorageFull), "{site}, write={on_write}: {error:?}");
+                        let DataError::Io(error) = error else { panic!("concrete I/O error lost") };
+                        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+                        assert_eq!(error.to_string(), "CSV storage refusal");
+                    }
+                }
+            }
+            let written = to_csv(&ds).unwrap();
+            let (read, _) = read_csv(&written, "read").unwrap();
+            assert_eq!(read.features.len(), 1);
+            assert_eq!(read.fields.len(), fields.len());
+            assert_eq!(read.features.value(0, 0), &Value::Text(text));
+        }
+        let mut csv = csv::Writer::from_writer(Vec::new());
+        csv.write_record(["a", "b"]).unwrap();
+        let error = csv.write_record(["one"]).unwrap_err();
+        let DataError::Format(message) = csv_write_error(error) else { panic!("CSV format failure changed kind") };
+        assert_eq!(message, "CSV error: found record with 1 fields, but the previous record has 2 fields");
     }
 
     /// A CSV row holding a long cell the formula guard applies to reads as every other row: the

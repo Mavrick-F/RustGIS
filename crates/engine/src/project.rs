@@ -240,6 +240,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-element-shadow",
     "layout-ellipse-shadow",
     KEYFRAME_TURN,
+    "shaded-relief-z-scaling",
 ];
 /// An animation keyframe keeping the view's bearing or pitch (`Keyframe::bearing`,
 /// `Keyframe::pitch`, #4497), north-up and untilted too: an older reader would play and export it
@@ -2796,7 +2797,10 @@ pub(crate) fn raster_needs_read(rl: &rustgis_map::raster::RasterLayer) -> bool {
 /// opens, not dropped later as an edit). `block_dems` names those DEMs, matched as
 /// [`rustgis_map::Map::layer_by_name`] matches.
 fn defers_at_open(rl: &rustgis_map::raster::RasterLayer, name: &str, block_dems: &[String]) -> bool {
-    rl.embedded.is_none() && !block_dems.iter().any(|d| d.eq_ignore_ascii_case(name)) && !rustgis_map::raster::reads_in_place_here(rl)
+    rl.embedded.is_none()
+        && !block_dems.iter().any(|d| d.eq_ignore_ascii_case(name))
+        && !rustgis_map::raster::reads_in_place_here(rl)
+        && !rl.path.as_deref().is_some_and(rustgis_data::login_address::is_wrapper)
 }
 
 /// A local file's bytes, refused past `max`. Only a regular file is opened: a device such as
