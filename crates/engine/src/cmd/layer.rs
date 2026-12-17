@@ -6446,10 +6446,18 @@ fn land_live(
             s.notify(rustgis_data::error::ErrorCode::with_context(&e, format!("{label}: {}", t.label())), true);
             Ok(())
         };
+        let fail_data = |s: &mut Session, e: &rustgis_data::DataError| -> Result<(), String> {
+            if single {
+                // The only one: its failure is the command's, carrying what the add left.
+                return Err(with_left(super::data_error_message(e), &said));
+            }
+            s.notify(e.with_context(format!("{label}: {}", t.label())), true);
+            Ok(())
+        };
         let families = match families {
             Ok(f) => f,
             Err(e) => {
-                fail(s, super::data_error_message(&e))?;
+                fail_data(s, &e)?;
                 continue;
             }
         };
@@ -6461,7 +6469,7 @@ fn land_live(
                 Ok(src) => src,
                 Err(e) => {
                     failed = true;
-                    fail(s, super::data_error_message(&e))?;
+                    fail_data(s, &e)?;
                     continue;
                 }
             };
