@@ -35,7 +35,7 @@ fn query(_s: &mut Session, p: &Value) -> CmdResult {
         let database = super::layer::sql_database_param(p)?;
         let limit = f(p, "limit").filter(|l| l.is_finite()).map(|l| l.clamp(1.0, duckdb::MAX_PREVIEW as f64) as usize).unwrap_or(100);
         let r = duckdb::preview(&duckdb::Query { sql, database: database.as_ref(), crs: None }, limit)
-            .map_err(|e| e.code().map_or_else(|| e.to_string(), |code| code.message(&e)))?;
+            .map_err(|e| super::data_error_message(&e))?;
         Ok(preview_json(&r))
     }
 }

@@ -47969,6 +47969,8 @@ fn database_login_codes_reach_postgis_commands() {
     }
     use rustgis_data::{error::ErrorCode, source::duckdb::Database};
     use rustgis_map::source::{PostgisEdit, PostgisOrigin};
+    // `HeldPostgres::starting(0, true)` closes the first connection without an answer so the
+    // initial `pg.connect` exercises an uncoded transport failure before login refusals below.
     let server = HeldPostgres::starting(0, true);
     let address = server.dsn();
     let Database::Postgres(dsn) = Database::parse(&address) else { panic!("PostgreSQL fixture") };
@@ -48025,13 +48027,6 @@ fn database_login_codes_reach_postgis_commands() {
 fn sql_commands_keep_typed_io_errors() {
     use rustgis_data::{error::ErrorCode, source::duckdb};
     use std::os::unix::fs::PermissionsExt;
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
     let serial = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let cache = std::env::temp_dir().join(format!("rustgis-sql-errors-{}-{serial}", std::process::id()));
     if isolate_process_test_with("tests::sql_commands_keep_typed_io_errors", &[("RUSTGIS_DUCKDB_CACHE", &cache)]) {
@@ -48039,6 +48034,13 @@ fn sql_commands_keep_typed_io_errors() {
     }
     if !duckdb::test_runs().unwrap() {
         return;
+    }
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
     let cache = duckdb::cache_dir().unwrap();
     std::fs::create_dir(&cache).unwrap();
