@@ -57,12 +57,12 @@ impl Session {
     /// Runs a command as [`Session::run`] does, and says with its error what is known of the
     /// failure: the code, the layer it was run on and what it left.
     pub fn run_detailed(&mut self, id: &str, params: &Value) -> RunResult {
-        self.attempt(id, params, |s| s.run(id, params))
+        self.run_attempt(id, params, |s| s.run(id, params))
     }
 
     /// Runs `f`, a command or script with `params`, and adds to its error what is known of it. A
     /// step of another command keeps its text only: what it left is the outer command's to say.
-    pub(crate) fn attempt(&mut self, id: &str, params: &Value, f: impl FnOnce(&mut Self) -> CmdResult) -> RunResult {
+    pub(crate) fn run_attempt(&mut self, id: &str, params: &Value, f: impl FnOnce(&mut Self) -> CmdResult) -> RunResult {
         if self.depth > 0 {
             return f(self).map_err(Into::into);
         }
@@ -110,6 +110,10 @@ mod tests {
         }
     }
 
+    fn agent() -> Scope {
+        Scope::agent(AgentAccess::Full, false, "test", None, std::sync::Arc::new(Live))
+    }
+
     fn cities(s: &Session) -> Option<Subject> {
         s.map().layer_by_name("Cities").map(|layer| Subject::Layer { id: layer.id })
     }
@@ -138,6 +142,16 @@ mod tests {
         assert_eq!(failed.subject(), None, "{failed}");
         let failed = s.run_detailed("gp.run", &json!({"tool": "buffer", "params": {"input": "Cities", "distance": "x"}})).unwrap_err();
         assert_eq!(failed.subject().cloned(), cities(&s), "{failed}");
+    }
+
+    #[test]
+    fn a_step_of_a_script_names_no_layer() {
+        let mut s = Session::new(sample::world_project());
+        let script = "gp.run {\"tool\":\"buffer\",\"params\":{\"input\":\"Cities\",\"distance\":100}}\nlayer.rename {\"layer\":\"Countries\",\"name\":\"\"}";
+        let failed = s.run_detailed("script.run", &json!({"script": script})).unwrap_err();
+        assert_eq!(failed.subject(), None, "{failed}");
+        let failed = s.run_scoped(agent(), &Call::script(script)).unwrap_err();
+        assert_eq!(failed.subject(), None, "{failed}");
     }
 
     #[test]
@@ -178,8 +192,7 @@ mod tests {
     fn a_failed_script_is_taken_back_whole() {
         let mut s = Session::new(sample::world_project());
         let script = "layer.rename {\"layer\":\"Cities\",\"name\":\"Towns\"}\nlayer.rename {\"layer\":\"Towns\",\"name\":\"\"}";
-        let scope = Scope::agent(AgentAccess::Full, false, "test", None, std::sync::Arc::new(Live));
-        let failed = s.run_scoped(scope, &Call::script(script)).unwrap_err();
+        let failed = s.run_scoped(agent(), &Call::script(script)).unwrap_err();
         assert_eq!((failed.outcome(), failed.subject()), (Outcome::Unchanged, None), "{failed}");
         assert!(cities(&s).is_some());
     }

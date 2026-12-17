@@ -704,7 +704,7 @@ impl Session {
         match &call.kind {
             CallKind::Command { id, params } => self.run_detailed(id, params),
             // Neither is a registered command: what it reaches is its lines' to declare.
-            _ => self.attempt("", &Value::Null, |s| s.run_vehicle(call)),
+            _ => self.run_attempt("", &Value::Null, |s| s.run_vehicle(call)),
         }
     }
     /// Runs a script or adapter, the vehicles that aren't commands themselves.
@@ -929,12 +929,14 @@ impl Session {
     }
     /// Keeps the admitted node, synchronous request predicate and open guard through nested execution; restores them on panic.
     fn with_node<T>(&mut self, node: Arc<Node>, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
-        // A tool run by `gp.run` names the layer, not the command.
-        let names = match self.policy.nodes.as_slice() {
-            [] => true,
-            [run] => run.id() == "gp.run" && matches!(node.op, Op::Tool(_)),
-            _ => false,
-        };
+        // The command run, or the tool `gp.run` runs, names it; not a step of a script or a task
+        // (a command run by another is deeper than the first).
+        let names = self.depth <= 1
+            && match self.policy.nodes.as_slice() {
+                [] => true,
+                [run] => run.id() == "gp.run" && matches!(node.op, Op::Tool(_)),
+                _ => false,
+            };
         if names {
             self.attempt.layer = node.only_layer();
         }

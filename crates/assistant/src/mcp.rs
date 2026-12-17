@@ -255,9 +255,9 @@ fn archive_reply(id: Value, result: Result<String, String>) -> Value {
 
 /// A failed call's result: the error as text, and its parts for a program. A script's error is JSON
 /// already: they go beside what it holds.
-pub(crate) fn failed(error: &CmdError, script: bool) -> Value {
+pub(crate) fn failed(error: &CmdError, script_answer: bool) -> Value {
     let parts = match serde_json::from_str(error) {
-        Ok(Value::Object(mut answer)) if script => {
+        Ok(Value::Object(mut answer)) if script_answer => {
             answer.extend(error.details());
             answer.into()
         }
