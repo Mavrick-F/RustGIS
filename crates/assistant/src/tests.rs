@@ -27,7 +27,7 @@ fn run_tool_call_with_budget(s: &mut Session, call: &ToolCall, tokens: usize) ->
         },
         None => None,
     };
-    tools::run_with_budget(s, call, tokens, scope, permit)
+    tools::run_with_budget(s, call, tokens, scope, permit).map_err(String::from)
 }
 
 fn sample() -> Session {
@@ -1568,6 +1568,33 @@ fn rpc(server: &mcp::Server, s: &mut Session, method: &str, params: Value) -> Va
 fn call_tool(server: &mcp::Server, s: &mut Session, name: &str, args: Value) -> (bool, String) {
     let r = rpc(server, s, "tools/call", json!({"name": name, "arguments": args}));
     (r["isError"] == true, r["content"][0]["text"].as_str().unwrap_or("").to_string())
+}
+
+#[test]
+fn mcp_failures_say_their_code_layer_and_outcome() {
+    let (server, mut s) = (mcp::Server::default(), sample());
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    let mut call = |name: &str, args: Value| rpc(&server, &mut s, "tools/call", json!({"name": name, "arguments": args}));
+    let r = call("run_command", json!({"command": "layer.rename", "params": {"layer": "Cities", "name": ""}}));
+    assert_eq!(r["isError"], true);
+    assert_eq!(
+        r["structuredContent"],
+        json!({"message": r["content"][0]["text"], "subject": {"kind": "layer", "id": id}, "outcome": "unchanged"})
+    );
+    let r = call("run_command", json!({"command": "layer.rename", "params": {"layer": "Nowhere", "name": "x"}}));
+    assert_eq!(r["structuredContent"]["code"], "error.layer-not-found");
+    // A script's failure is JSON already: the same parts are in it.
+    let r = call("run", json!({"script": "layer.rename {\"layer\":\"Nowhere\",\"name\":\"x\"}"}));
+    let text: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, r["structuredContent"]);
+    assert_eq!((&text["success"], &text["code"], &text["outcome"]), (&json!(false), &json!("error.layer-not-found"), &json!("unchanged")));
+    // Refused as the script is planned, its code still found; and kept when the error is cut.
+    let r = call("run", json!({"script": "not.a.command {}"}));
+    assert_eq!(r["structuredContent"]["code"], "error.unknown-command");
+    let r = call("view_map", json!({"layout": "Nowhere"}));
+    assert_eq!(r["structuredContent"]["message"], r["content"][0]["text"]);
+    // A call that works has none.
+    assert!(call("list_layers", json!({})).get("structuredContent").is_none());
 }
 
 #[test]
