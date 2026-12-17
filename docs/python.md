@@ -190,7 +190,7 @@ Engine actions are commands with an id and JSON parameters: the same ids the rib
 both (keyword arguments win). It returns the decoded command result and raises
 `rustgis.RustGISError` when the command fails. The exception has three attributes, each `None` when
 not known: `code` (an [error code](user-guide/error-codes.md)), `subject`
-(`{"kind": "layer", "id": 3}`, the one layer of the active map the command was run on) and `outcome`,
+(`{"kind": "layer", "id": 3}`, the one layer of the active map the call names) and `outcome`,
 `"unchanged"` when the project is as it was and the command reaches nothing else, or
 `"projectUnchanged"` when the project is as it was but a file, service or setting the command
 reaches may not be. UI-only commands (`ui.*`) need

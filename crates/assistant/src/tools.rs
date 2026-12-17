@@ -973,21 +973,35 @@ fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, per
             let out = json!({"success": false, "result": null, "lines": 0, "layersAdded": [], "notices": kept,
                 "error": clip(&e, 8000), "duration_s": secs});
             let (out, withheld) = public_projection(out);
+            // Said once, so the answer can be sized twice below.
+            let out = with_withheld(s, out, withheld);
             let details = failure.details();
-            // Room kept for them, so a long error gives way first.
+            // Room kept for them, so a long error gives way first. When they still don't fit, the
+            // answer goes without them at its whole budget, so its `truncated` isn't lost to them.
             let room = serde_json::to_string(&details).map_or(0, |text| text.len().div_ceil(4));
-            let text = finish_with_losses(s, out, losses, tokens.saturating_sub(room).max(1), withheld, true);
-            Err(failure.map_message(|_| with_details(text, details, output_bytes(tokens))))
+            let text = (!details.is_empty())
+                .then(|| {
+                    let tight = tokens.saturating_sub(room).max(1);
+                    let text = finish_with_losses(s, out.clone(), losses.clone(), tight, Withheld::default(), true);
+                    with_details(text, details, output_bytes(tokens))
+                })
+                .flatten()
+                .unwrap_or_else(|| finish_with_losses(s, out, losses, tokens, Withheld::default(), true));
+            Err(failure.map_message(|_| text))
         }
     }
 }
 
-/// `text`, a failed script's JSON, with `details` in it when they fit in `max` bytes.
-fn with_details(text: String, details: serde_json::Map<String, Value>, max: usize) -> String {
-    let Ok(Value::Object(mut out)) = serde_json::from_str(&text) else { return text };
+/// `text`, a failed script's JSON, with `details` in it, or None when they don't fit in `max` bytes
+/// or `text` was cut to less than an object.
+fn with_details(text: String, details: serde_json::Map<String, Value>, max: usize) -> Option<String> {
+    let Ok(Value::Object(mut out)) = serde_json::from_str(&text) else { return None };
+    if out.is_empty() {
+        return None;
+    }
     out.extend(details);
     let full = Value::Object(out).to_string();
-    if full.len() <= max { full } else { text }
+    (full.len() <= max).then_some(full)
 }
 
 /// A run's result with what it said beside it (a notice that only the first tables of a GeoPackage

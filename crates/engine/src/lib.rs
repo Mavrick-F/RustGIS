@@ -3076,14 +3076,20 @@ impl Session {
         if self.depth > 0 {
             return;
         }
+        // A login a finished import held, ended here: the command that runs now didn't, but a
+        // failure of it can't say nothing outside the project changed.
         #[cfg(not(target_arch = "wasm32"))]
-        service_logins::reclaim_held(self);
+        if service_logins::reclaim_held(self) {
+            self.attempt.reach = self.attempt.reach.with(policy::Effect::Network);
+        }
         if self.rooms.is_empty() {
             return;
         }
         let (ended, running): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.rooms).into_iter().partition(|(slot, ..)| std::sync::Arc::strong_count(slot) == 1);
         self.rooms = running;
+        // History handed back is no part of what the command did, so its failure claims nothing.
+        self.attempt.disturbed |= !ended.is_empty();
         let mut restored = false;
         for (slot, stamp, count, name) in ended.into_iter().rev() {
             let aside = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();

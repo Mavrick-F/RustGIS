@@ -392,7 +392,7 @@ An “ignores” notice says which keys the command reads, if any. After a succe
 check the result and apply any remaining changes, passing the keys it reads. A failed call also
 returns `structuredContent` with its `message` and, when they are known, its `code` (an
 [error code](user-guide/error-codes.md)), its `subject` (`{"kind": "layer", "id": 3}`, the one layer
-of the active map it was run on) and its `outcome`: `unchanged` (the project is as it was, and the
+of the active map the call names) and its `outcome`: `unchanged` (the project is as it was, and the
 command reaches nothing else) or `projectUnchanged` (the project is as it was; a file, service or
 setting the command reaches may not be). For a `run` that fails as its
 script runs it is the JSON of the answer, whose message is `error`, with the same parts in it. Without an `outcome`,

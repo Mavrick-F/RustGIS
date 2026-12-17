@@ -1597,6 +1597,26 @@ fn mcp_failures_say_their_code_layer_and_outcome() {
     assert!(call("list_layers", json!({})).get("structuredContent").is_none());
 }
 
+/// A failed script's details give way to the answer: a budget too small for both keeps the answer
+/// as it would be without them, never less.
+#[test]
+fn a_failed_scripts_details_never_cut_its_answer() {
+    let mut s = sample();
+    let call =
+        ToolCall { id: "r".into(), name: "run".into(), args: json!({"script": "layer.rename {\"layer\":\"Nowhere\",\"name\":\"x\"}"}) };
+    // The smallest budgets hold nothing of any answer; once one holds some, every larger one does.
+    let mut held = false;
+    for tokens in 1..=120 {
+        let text = run_tool_call_with_budget(&mut s, &call, tokens).unwrap_err();
+        assert!(text.len() <= tools::output_bytes(tokens), "{tokens}: {text}");
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        let empty = ["success", "error", "truncated"].iter().all(|key| parsed.get(key).is_none());
+        assert!(!(held && empty), "{tokens}: the details took the room of the answer: {text}");
+        held |= !empty;
+    }
+    assert!(held);
+}
+
 #[test]
 fn mcp_initializes_and_lists_tools() {
     let (server, mut s) = (mcp::Server::default(), sample());
