@@ -69,7 +69,12 @@ impl Project {
         if !required.contains(&super::DBF_ENCODING) && self.tables.iter().any(|t| t.dataset.dbf_encoding.is_some()) {
             required.push(super::DBF_ENCODING);
         }
-        if self.coordinate_system.is_some() || self.crs_from_first_layer {
+        if !required.contains(&super::TABLE_DEFINITION_QUERY)
+            && self.tables.iter().any(|t| t.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty()))
+        {
+            required.push(super::TABLE_DEFINITION_QUERY);
+        }
+        if self.coordinate_system.is_some() {
             required.push(super::PROJECT_CRS);
         }
         if self.saved_open_layout().is_some() {
@@ -525,6 +530,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("graticule-mgrs", command_draws_mgrs_graticule),
     ("graticule-on-top", command_puts_graticule_on_top),
     ("graticule-color", command_colors_graticule),
+    ("snapping-modes", command_sets_snapping_modes),
     ("layout-element-ink", command_uses_element_ink),
     ("layout-element-wrap", command_uses_element_wrap),
     ("layout-text-block", command_uses_text_block),
@@ -637,7 +643,18 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("raster-classify-manual", command_classes_raster_by_hand),
     ("layout-element-shadow", command_shadows_element),
     ("layout-ellipse-shadow", command_shadows_ellipse),
+    (super::TABLE_DEFINITION_QUERY, command_sets_table_definition_query),
 ];
+
+/// A saved `layer.definitionQuery` targeting a standalone table via `"table"` (#4075): an older
+/// reader ignores `"table"` and applies the query to the active layer instead.
+fn command_sets_table_definition_query(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.definitionQuery" => params.get("table").is_some_and(|t| !t.is_null()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_table_definition_query)),
+        _ => false,
+    }
+}
 
 /// An older reader ignores an ASCII import's explicit system. An extensionless/unknown URL can
 /// serve an ASCII grid, so a saved URL import with a CRS needs support unless its format is known.
@@ -1272,6 +1289,16 @@ fn command_colors_graticule(id: &str, params: &Value) -> bool {
     match id {
         "map.graticule" => params.get("color").is_some(),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_colors_graticule)),
+        _ => false,
+    }
+}
+
+/// A saved `edit.snapping` that sets a target beyond vertex, edge and end (#4876): an older reader
+/// ignores the key, and without `on` it toggles snapping, so any value needs it.
+fn command_sets_snapping_modes(id: &str, params: &Value) -> bool {
+    match id {
+        "edit.snapping" => ["midpoint", "intersection", "center", "quadrant", "geometricCenter"].iter().any(|k| params.get(k).is_some()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_snapping_modes)),
         _ => false,
     }
 }
@@ -3406,6 +3433,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let mut scaled = false;
+    let mut snap_modes = false;
     let mut classes_off = false;
     let mut fill_levels = false;
     let mut arrows = false;
@@ -3479,6 +3507,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         // Nor the graticule drawn over the layers or in a color of its own: it would save them away.
         on_top |= map.graticule_on_top;
         grid_color |= map.graticule_color.is_some();
+        // A snapping target saved other than as it starts (#4876), which an older reader would save away.
+        snap_modes |= map.editing.snapping.modes_changed();
         if let Some(t) = &map.view.terrain {
             block |= t.block.is_some();
             // A round block (#2318), which an older reader would draw and save as a box; one cut
@@ -3608,6 +3638,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (mgrs, "graticule-mgrs"),
         (on_top, "graticule-on-top"),
         (grid_color, "graticule-color"),
+        (snap_modes, "snapping-modes"),
         (shared, "raster-shared-files"),
         (ascii_crs, "ascii-grid-crs"),
         (tiff_crs, "geotiff-crs"),
@@ -3680,7 +3711,7 @@ fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::
             crs.is_some_and(pred)
         })
         || tables.iter().any(|t| {
-            let super::Table { id: _, dataset, instance_id: _, selection: _ } = t;
+            let super::Table { id: _, dataset, definition_query: _, instance_id: _, selection: _ } = t;
             dataset.any_saved_crs(pred)
         })
         || maps.iter().any(|m| m.any_saved_crs(pred))
@@ -4763,6 +4794,32 @@ mod tests {
         assert!(!command_scales_tiles("map.setTiles", &json!({"index": 0, "scaled": null})));
     }
 
+    /// Snapping targets saved other than as they start (#4876) are required by name, so an older
+    /// reader that would save them away refuses the project; a project with them as they start,
+    /// and one with only the older switches, tolerance or on/off changed, requires nothing.
+    #[test]
+    fn snapping_modes_are_required_only_when_changed() {
+        let saved = |change: &dyn Fn(&mut rustgis_map::design::Snapping)| {
+            let mut project = Project::default();
+            change(&mut project.maps[0].editing.snapping);
+            serde_json::to_value(&project).unwrap()
+        };
+        assert!(saved(&|_| {}).get("requires").is_none());
+        let older = saved(&|s| {
+            s.enabled = true;
+            s.tolerance_px = 25.0;
+            (s.vertex, s.edge, s.end) = (false, false, false);
+        });
+        assert!(older.get("requires").is_none(), "{older}");
+        let changes: [&dyn Fn(&mut rustgis_map::design::Snapping); 5] =
+            [&|s| s.midpoint = false, &|s| s.intersection = false, &|s| s.center = false, &|s| s.quadrant = false, &|s| {
+                s.geometric_center = true
+            }];
+        for change in changes {
+            assert_eq!(saved(&change)["requires"], json!(["snapping-modes"]));
+        }
+    }
+
     /// A saved MGRS graticule drawn on top in a color of its own (#1042 piece 8) reads back as it
     /// was, and saving names all three again; a map without them names none.
     #[test]
@@ -5246,6 +5303,7 @@ mod tests {
             (&["graticule-mgrs"], "map.graticule", json!({"type": "mgrs"})),
             (&["graticule-on-top"], "map.graticule", json!({"onTop": true})),
             (&["graticule-color"], "map.graticule", json!({"color": "#000000"})),
+            (&["snapping-modes"], "edit.snapping", json!({"on": true, "midpoint": false})),
             (&["layout-element-ink"], "layout.import", json!({"text": ink_layout})),
             (&["layout-element-wrap"], "layout.addElement", json!({"kind": "text", "wrap": true})),
             (&["layout-text-block"], "layout.update", json!({"element": 1, "lineSpacing": 1.5})),
@@ -5530,6 +5588,12 @@ mod tests {
                 "raster.reliefPreset",
                 json!({"preset": "Mine", "settings": {"zScaling": "adjusted"}}),
             ),
+            // Definition query on a standalone table (#4075): targeting "table" requires the
+            // capability; a layer query or null "table" does not.
+            (&["table-definition-query"], "layer.definitionQuery", json!({"table": 1, "where": "v > 5"})),
+            (&["table-definition-query"], "layer.definitionQuery", json!({"table": "Stats", "where": ""})),
+            (&[], "layer.definitionQuery", json!({"layer": "Cities", "where": "pop > 1"})),
+            (&[], "layer.definitionQuery", json!({"table": null, "where": "pop > 1"})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -8021,9 +8085,10 @@ mod tests {
         assert!(Project::from_json(&unknown.to_string()).unwrap_err().contains("future-zarr"));
     }
 
-    /// A project's coordinate system and its first-layer option (#2032 C3a) are required by name:
-    /// an older reader would save the project again without them. A project with neither needs
-    /// nothing, and one listing a capability this release lacks is still refused by name.
+    /// A project's coordinate system (#2032 C3a) is required by name: an older reader would save
+    /// the project again without it. A project without one needs nothing, even while it waits to
+    /// take one from its first layer (as every new project does), and one listing a capability this
+    /// release lacks is still refused by name.
     #[test]
     fn a_project_coordinate_system_is_required_where_it_is_saved() {
         let text = include_str!("../../../schema/fixtures/project_crs.rgis");
@@ -8034,6 +8099,8 @@ mod tests {
         assert_eq!(saved["requires"], json!(["project-crs"]));
         assert_eq!(saved["coordinate_system"], json!({"Epsg": 2056}));
         p.coordinate_system = None;
+        let waiting = serde_json::to_value(&p).unwrap();
+        assert!(waiting.get("requires").is_none() && waiting["crs_from_first_layer"] == json!(true));
         p.crs_from_first_layer = false;
         let clean = serde_json::to_value(&p).unwrap();
         assert!(clean.get("requires").is_none() && clean.get("coordinate_system").is_none() && clean.get("crs_from_first_layer").is_none());

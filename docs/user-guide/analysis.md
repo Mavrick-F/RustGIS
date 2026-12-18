@@ -32,16 +32,21 @@ cyan and are highlighted in the attribute table, and the selection is synced bot
 clear or zoom to the selection, or make a new layer from it (**Make Layer From Selected
 Features**, `select.layerFromSelection`).
 
-**Standalone tables.** `select.byAttributes` also takes a standalone table (the output of Summary
-Statistics, say) by name or id: `{"table": "pts_Statistics", "where": "MEAN_v > 5"}`, or the name as
-`"layer"` when no layer has it. It takes the same clause and modes (`new`, `add`, `remove`, `subset`)
-and is undone and redone like a layer's. Tools that read the table by name or id (Summary Statistics,
-XY Table To Point, the join table of Join Field) use only its selected rows, as they do a layer's:
-with nothing selected (a query that matches no row leaves nothing selected) they read every row.
-`select.clear` clears the selection. Deleting rows of the table (`edit.delete`) moves the selection
-with the rows that stay. A table's selection is kept in memory only, so a saved project opens with
-nothing selected, and a table takes no definition query (`layer.definitionQuery` says so); the attribute table view does
-not show a table's selection yet.
+**Standalone tables.** `select.byAttributes` and `layer.definitionQuery` also take a standalone
+table (the output of Summary Statistics, say) by name or id: `{"table": "pts_Statistics", "where": "MEAN_v > 5"}`,
+or the name as `"layer"` when no layer has it (a layer of that name takes precedence). Selection
+takes the same clause and modes (`new`, `add`, `remove`, `subset`), honours the table's definition
+query (rows hidden by the query aren't selected), and is undone and redone like a layer's.
+Setting a definition query validates the clause against the table's fields, clears on an empty or
+null `where`, is undone and redone with the project, and saves in the project file. Tools that read
+the table by name or id (Summary Statistics, XY Table To Point, the join table of Join Field) use
+only the rows its definition query keeps, intersected with its selection when one is present, and
+refuse a table whose definition query hides every row the tool would read; without a query or
+selection they read every row. `share.exportTable` also applies the table's definition query and
+reports how many rows it leaves out. `select.clear` clears the selection. Deleting rows of the
+table (`edit.delete`) moves the selection with the rows that stay. A table's selection is kept in
+memory only, so a saved project opens with nothing selected; the attribute table view does not show
+a table's selection or definition query yet.
 
 ### The attribute table
 
@@ -1894,7 +1899,12 @@ needs different list syntax, and check the tool's own help for what a weight fie
 
 - Raster inputs are passed as their own files; vector layers (or their selection) are written in
   the first raster input's coordinate system, or, with no raster input, the UTM zone around the
-  data. The latter uses metres; data spanning more than 40° of longitude stays in degrees. With
+  data. The latter uses metres; data spanning more than 40° of longitude stays in degrees. Tools
+  that read longitude/latitude (Calculate UTM Zone, Calculate Grid Convergence Angle, Geodetic
+  Densify, and Add Geometry Attributes measuring geodesically) get the layers in WGS 84
+  longitude/latitude instead, the system they read a file in, and the rest of this item doesn't
+  apply to them. A file named by its path is passed as it is, not converted, so give them one in
+  longitude/latitude. With
   no raster input, the run's messages name that system. A tool that measures on the plane
   measures in it, so a feature far from the zone's central meridian comes out too large. At 22°
   of latitude, lengths gain about 0.4% at 6° from the meridian, 1.9% at 12° and 5.4% at 20°, and

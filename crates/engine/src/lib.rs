@@ -108,7 +108,7 @@ pub(crate) enum OffTheWindow {
     None,
     TableEdit { name: &'static str, handler: cmd::edit::TableHandler, read: Option<cmd::reads::ReadSpec> },
     Read(cmd::reads::ReadSpec),
-    Export { name: &'static str, start: cmd::exports::Start },
+    Export { name: &'static str, start: cmd::exports::Start, opens: Option<cmd::exports::Opens> },
     Raster { name: &'static str, start: cmd::workflows::Start },
 }
 
@@ -237,7 +237,17 @@ impl CommandSpec {
     }
     /// An export's progress label and the preparation function that captures its inputs.
     pub(crate) const fn export(mut self, name: &'static str, start: cmd::exports::Start) -> Self {
-        self.off_the_window = OffTheWindow::Export { name, start };
+        self.off_the_window = OffTheWindow::Export { name, start, opens: None };
+        self
+    }
+    /// What an export opens in the session before its preparation function reads it (a saved login
+    /// is read, as a request to it reads it): it needs the session to change, which `start` can't.
+    /// It runs where the export starts, on the command's own run and where the app starts it.
+    pub(crate) const fn opens(mut self, opens: cmd::exports::Opens) -> Self {
+        debug_assert!(matches!(self.off_the_window, OffTheWindow::Export { .. }), "opens follows export");
+        if let OffTheWindow::Export { name, start, .. } = self.off_the_window {
+            self.off_the_window = OffTheWindow::Export { name, start, opens: Some(opens) };
+        }
         self
     }
     /// A raster command's progress label and the preparation function that captures its inputs.
@@ -754,6 +764,9 @@ pub struct Notice {
     record: Option<u64>,
     /// The top-level command whose run said it, as the history's record names it.
     command: Option<String>,
+    /// What is known of the failure it says, when it is a command's own error
+    /// ([`Session::run_detailed`]).
+    failed: Option<rustgis_data::cmd_error::Failed>,
 }
 
 impl Notice {
@@ -771,6 +784,12 @@ impl Notice {
     /// The id of the top-level command whose run said it, if a command did.
     pub fn command(&self) -> Option<&str> {
         self.command.as_deref()
+    }
+
+    /// What is known of the failure it says, when it is the error a command run through
+    /// [`Session::run_detailed`] returned: what it left and what it was about.
+    pub fn failed(&self) -> Option<&rustgis_data::cmd_error::Failed> {
+        self.failed.as_ref()
     }
 
     /// This read failure has its own cue in the Needs attention badge. Keep the notice for History
@@ -2685,8 +2704,8 @@ impl Session {
             self.retire_import_history(token);
         }
         // What was added, for the Data Sources pane's Recent list.
-        if res.is_ok()
-            && let Some(src) = sources::added_by(id, params)
+        if let Ok(result) = &res
+            && let Some(src) = sources::added_with_result(id, params, result)
         {
             self.note_source(src);
         }
@@ -2760,6 +2779,8 @@ impl Session {
             rustgis_data::error::ErrorCode::EditingDisabled.message(detail)
         } else if why == cmd::pg::NOT_CONNECTED {
             rustgis_data::error::ErrorCode::DatabaseNotConnected.message(detail)
+        } else if why == cmd::NOTHING_SELECTED {
+            rustgis_data::error::ErrorCode::NothingSelected.message(detail)
         } else {
             detail
         }
@@ -2863,8 +2884,8 @@ impl Session {
         params: &Value,
     ) -> (std::thread::Result<Option<&'static str>>, Option<u32>) {
         let table = self.named_table(spec, params);
-        // Definition Query refuses a table named as its `layer` in its own words (a table has
-        // nowhere to keep one), so its condition lets that name through, even with no feature layer.
+        // Definition Query also accepts a standalone table named as its `layer`, so its condition
+        // lets that name through even with no feature layer.
         self.condition_table = table.or_else(|| {
             if spec.id != "layer.definitionQuery" {
                 return None;
@@ -4766,6 +4787,7 @@ impl Session {
                 reliefs: Vec::new(),
                 record: None,
                 command: None,
+                failed: None,
             });
             return;
         }
@@ -4786,6 +4808,7 @@ impl Session {
             reliefs: Vec::new(),
             record: Some(record),
             command,
+            failed: None,
         });
         self.notices_given += 1;
         if let Some(code) = loss {

@@ -155,6 +155,7 @@ enum Completion {
     WorkflowSimilar(u64),
     WorkflowRoute(u64),
     WorkflowSight(u64),
+    Profile(u64),
     WorkflowGeoref(u64),
     ImageGrid(u64),
     InfoChart(u64),
@@ -170,6 +171,7 @@ impl Completion {
             Self::WorkflowSimilar(request) => crate::analysispane::similar_ran(app, request, result),
             Self::WorkflowRoute(request) => crate::analysispane::route_ran(app, request, result),
             Self::WorkflowSight(request) => crate::analysispane::sight_ran(app, request, result),
+            Self::Profile(request) => crate::workspacepanes::profile_ran(app, request, result),
             Self::WorkflowGeoref(request) => crate::analysispane::georef_ran(app, request, result),
             Self::InfoChart(request) => crate::infocharts::landed(app, request, result),
             Self::ImageGrid(request) => crate::annotation::landed(app, request, result),
@@ -236,6 +238,11 @@ pub(crate) fn run_workflow_route(app: &mut RustGisApp, p: Value, request: u64) -
 /// Gives a line of sight to the pane request that asked for it.
 pub(crate) fn run_workflow_sight(app: &mut RustGisApp, p: Value, request: u64) -> Result<Value, String> {
     run_presented(app, "analysis.lineOfSight", p, Some(Completion::WorkflowSight(request)), None, None)
+}
+
+/// Gives a profile (`command`, one of `profile.*`) to the Profile pane request that asked for it.
+pub(crate) fn run_profile(app: &mut RustGisApp, command: &'static str, p: Value, request: u64) -> Result<Value, String> {
+    run_presented(app, command, p, Some(Completion::Profile(request)), None, None)
 }
 
 /// Gives a fit or a warp to the Georeference pane attempt that asked for it, through every outcome.
@@ -325,6 +332,11 @@ fn run_presented(
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
                 | "analysis.lineOfSight"
+                | "profile.create"
+                | "profile.autoComplete"
+                | "profile.crossSection"
+                | "profile.alongLine"
+                | "profile.alongSelected"
                 | "analysis.route"
                 | "style.importQgis"
                 | "raster.georeference"
@@ -2433,6 +2445,62 @@ mod tests {
         assert_eq!(app.session.map().tiles[0].url, replacement.to_str().unwrap());
         assert!(app.session.notices_since(mark).iter().any(|n| n.text == "Repaired Linked"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn labels_of_a_layer_in_memory_can_be_cancelled_then_converted_on_a_thread() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run_by_user("labels.enable", json!({"layer": "Cities", "on": true})).unwrap();
+        let cities = app.session.map().layer_by_name("Cities").unwrap();
+        assert!(!cities.is_streamed());
+        let count = cities.dataset.features.len();
+        let started = app.run_by_user("labels.convert", json!({"layer": "Cities"})).unwrap();
+        assert_eq!(started["started"], "Convert To Annotation");
+        assert!(app.session.map().layer_by_name("Cities Annotation").is_none());
+        app.reads.job.as_ref().unwrap().control.cancel();
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Cities Annotation").is_none());
+        assert!(app.session.map().layer_by_name("Cities").unwrap().labels.enabled);
+
+        app.run_by_user("labels.convert", json!({"layer": "Cities"})).unwrap();
+        landed(&mut app, 60);
+        assert_eq!(app.session.map().layer_by_name("Cities Annotation").unwrap().dataset.features.len(), count);
+        assert!(!app.session.map().layer_by_name("Cities").unwrap().labels.enabled);
+    }
+
+    #[test]
+    fn labels_are_not_converted_when_the_worker_cannot_start() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run_by_user("labels.enable", json!({"layer": "Cities", "on": true})).unwrap();
+        app.reads.fail_spawn = true;
+        let error = app.run_by_user("labels.convert", json!({"layer": "Cities"})).unwrap_err();
+        assert!(error.contains("background worker could not start"), "{error}");
+        assert!(app.session.map().layer_by_name("Cities Annotation").is_none());
+        assert!(app.session.map().layer_by_name("Cities").unwrap().labels.enabled);
+    }
+
+    #[test]
+    fn labels_without_text_still_route_through_the_worker_and_refuse_on_landing() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let id = app.session.map().layer_by_name("Cities").unwrap().id;
+        app.session.map_mut().layer_mut(id).unwrap().labels.default.field.clear();
+        let mark = app.session.notice_mark();
+        let started = app.run_by_user("labels.convert", json!({"layer": "Cities"})).unwrap();
+        assert_eq!(started["started"], "Convert To Annotation");
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Cities Annotation").is_none());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("no label field")));
+
+        let mark = app.session.notice_mark();
+        let started = app.run_by_user("labels.convert", json!({"layer": "Cities"})).unwrap();
+        assert_eq!(started["started"], "Convert To Annotation");
+        app.session.map_mut().layer_mut(id).unwrap().labels.default.field = "name".into();
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Cities Annotation").is_none());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("changed while the labels were placed")));
     }
 
     /// Convert To Annotation, clicked for a layer read in place (whose view holds none of its

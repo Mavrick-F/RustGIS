@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use rustgis_analysis::{Inputs, Output, OutputLayer, RasterInput};
 use rustgis_data::Dataset;
+use rustgis_data::error::ErrorCode;
 use rustgis_data::loss::{LossCode, LossMessage};
 use rustgis_data::raster::Crs;
 use serde_json::{Value, json};
@@ -766,7 +767,7 @@ impl ToolRun {
         if control.is_cancelled() {
             return ToolDone {
                 inputs: Vec::new(),
-                result: Err(format!("{name} was cancelled before it started")),
+                result: Err(ErrorCode::OperationCancelled.message(format!("{name} was cancelled before it started"))),
                 full_ids: FullIds::new(),
                 crs_converted: Vec::new(),
                 crs_used: Vec::new(),
@@ -787,7 +788,8 @@ impl ToolRun {
                         Ok(inputs) => MapInputs { waits: true, ..inputs },
                         // A Cancel while the inputs are read names the tool, as one while it runs does.
                         Err(_) if control.is_cancelled() => {
-                            let result = Err(format!("{name} was cancelled while it read its inputs"));
+                            let result =
+                                Err(ErrorCode::OperationCancelled.message(format!("{name} was cancelled while it read its inputs")));
                             return ToolDone {
                                 inputs: Vec::new(),
                                 result,
@@ -813,7 +815,7 @@ impl ToolRun {
                         r.losses.extend(losses);
                     }
                     if let Err(e) = result.as_mut().map_or(Ok(()), |r| inputs.hold_results(r)) {
-                        result = Err(e);
+                        result = Err(hold_error(name, control, e));
                     }
                     ToolDone {
                         inputs: Vec::new(),
@@ -1238,11 +1240,12 @@ fn same_read(was: &Snapshot, now: &Snapshot) -> bool {
         && m.layers.iter().zip(&n.layers).all(|(a, b)| layer(a, b))
         && m.projection == n.projection
         && was.tables.len() == now.tables.len()
-        && was
-            .tables
-            .iter()
-            .zip(now.tables.iter())
-            .all(|(a, b)| a.id == b.id && a.selection == b.selection && Read::unchanged(&a.dataset, &b.dataset))
+        && was.tables.iter().zip(now.tables.iter()).all(|(a, b)| {
+            a.id == b.id
+                && a.selection == b.selection
+                && a.definition_query == b.definition_query
+                && Read::unchanged(&a.dataset, &b.dataset)
+        })
         && was.env == now.env
 }
 
@@ -1922,7 +1925,7 @@ fn inputs_of<'a>(
     }
     let Gathered { full, mut messages, mut losses, left_out_whole, work, unread, pieced, engineering, .. } = gathered;
     let mut rows = env_inputs(&snap.map, &full, &snap.env, params)?;
-    narrow_to_queries(&snap.map, spec, params, &full, &mut rows, &mut messages, &mut losses)?;
+    narrow_to_queries(&snap.map, &snap.tables, spec, params, &full, &mut rows, &mut messages, &mut losses)?;
     check_pending_overviews(&snap.map, spec, params, tiled)?;
     #[cfg(not(target_arch = "wasm32"))]
     let mut held = Vec::new();
@@ -2502,15 +2505,17 @@ impl Drop for BatchReads {
     }
 }
 
-/// Narrows the rows a tool reads of each layer to the features its definition query keeps, as the
-/// map draws them (#1995): a selection is cut to its drawn features, and a layer without one (or
-/// with only the environment's extent) reads the kept features instead of every one. A layer whose
-/// query hides every feature the tool would read is refused, as an empty list of rows means all of
-/// them. A layer a tool reads whole whatever its selection ([`reads_whole`]) is read whole, and a
-/// notice says how many features its query hides. The query is evaluated in one pass over the
-/// layer's features, without a check for Cancel, as the map's own filter is.
+/// Narrows the rows a tool reads of each layer and standalone table to the rows its definition
+/// query keeps, as the map draws a layer (#1995, #4075): a selection is cut to kept rows, and an
+/// input without one (or a layer with only the environment's extent) reads the kept rows instead
+/// of every one. An input whose query hides every row the tool would read is refused, as an empty
+/// list of rows means all of them. A layer a tool reads whole whatever its selection
+/// ([`reads_whole`]) is read whole, and a notice says how many features its query hides. The query
+/// is evaluated in one pass over the dataset's rows, without a check for Cancel, as the map's own
+/// filter is.
 fn narrow_to_queries(
     map: &rustgis_map::Map,
+    tables: &[crate::project::Table],
     spec: Option<&rustgis_analysis::ToolSpec>,
     params: &Value,
     full: &std::collections::HashMap<String, Dataset>,
@@ -2535,10 +2540,46 @@ fn narrow_to_queries(
             named.remove(i);
         }
     }
+    // Standalone tables can also be passed by numeric id (numbers in GP layer parameters always
+    // identify standalone tables, see `tools::input`), or under parameter aliases (e.g. Join Field).
+    let mut table_ids = Vec::new();
+    if let Some(spec) = spec {
+        use rustgis_analysis::ParamKind as K;
+        let is_blank = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+        let layers =
+            spec.params.iter().filter(|p| matches!(p.kind, K::Layer | K::PolygonLayer | K::PointLayer | K::VectorLayer | K::VectorLayers));
+        for p in layers {
+            if reads_whole(spec.id, p.name) || selects_in(spec.id, p.name) {
+                continue;
+            }
+            let aliases = rustgis_analysis::param_aliases(spec, p.name);
+            let keys: &[&str] = if aliases.is_empty() { std::slice::from_ref(&p.name) } else { aliases };
+            // Take only the first non-blank key in the alias group, matching tool normalization.
+            let Some(k) = keys.iter().find(|k| params.get(**k).is_some_and(|v| !is_blank(v))) else { continue };
+            let Some(v) = params.get(*k) else { continue };
+            let one = std::slice::from_ref(v);
+            for item in v.as_array().map_or(one, Vec::as_slice) {
+                if let Some(id) = item.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    table_ids.push(id);
+                } else if let Some(s) = item.as_str()
+                    && *k != p.name
+                    && !whole.iter().chain(&selected_in).any(|w| w.eq_ignore_ascii_case(s))
+                {
+                    named.push(s);
+                }
+            }
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     let mut query_errors = Vec::new();
+    let (mut layer_errors, mut table_errors) = (false, false);
     for name in named {
-        let Some(layer) = map.layer_by_name(name) else { continue };
+        let Some(layer) = map.layer_by_name(name) else {
+            if let Some(table) = crate::project::find_table(tables, name).and_then(|i| tables.get(i)) {
+                table_ids.push(table.id);
+            }
+            continue;
+        };
         let key = layer.name.to_ascii_lowercase();
         if !seen.insert(key.clone()) {
             continue;
@@ -2546,6 +2587,7 @@ fn narrow_to_queries(
         let dataset = full.get(&key).unwrap_or(&layer.dataset);
         let resolved = layer.resolve_rows(dataset, rustgis_map::rows::Policy::SelectionAndQuery, rows.get(&key).map(Vec::as_slice))?;
         if let Some(error) = resolved.query_error {
+            layer_errors = true;
             query_errors.push(format!("{}: {error}", layer.name));
         }
         if let rustgis_map::rows::Rows::Subset(narrowed) = resolved.rows {
@@ -2555,13 +2597,51 @@ fn narrow_to_queries(
             rows.insert(key, narrowed);
         }
     }
+    let mut seen_tables = std::collections::HashSet::new();
+    for id in table_ids {
+        if !seen_tables.insert(id) {
+            continue;
+        }
+        let Some(table) = tables.iter().find(|t| t.id == id) else { continue };
+        let key = table_key(table.id);
+        // Never fall back to `full.get(&table.name.to_ascii_lowercase())`: `full` stores layers by
+        // lowercase name, which would evaluate the table's query against a same-named layer.
+        let dataset = full.get(&key).unwrap_or(&table.dataset);
+        let resolved = table.resolve_rows(dataset, rustgis_map::rows::Policy::SelectionAndQuery);
+        if let Some(error) = resolved.query_error {
+            table_errors = true;
+            query_errors.push(format!("{}: {error}", table.name));
+        }
+        if let rustgis_map::rows::Rows::Subset(narrowed) = resolved.rows {
+            if narrowed.is_empty() && !dataset.features.is_empty() {
+                return Err(format!("{}: its definition query hides every feature the tool would read", table.name));
+            }
+            rows.insert(key, narrowed);
+        }
+    }
     if !query_errors.is_empty() {
         let count = query_errors.len();
-        let (layers, queries) = if count == 1 { ("layer", "that query") } else { ("layers", "those queries") };
+        let (kind, queries) = match (layer_errors, table_errors) {
+            (true, false) => {
+                if count == 1 {
+                    ("layer", "that query")
+                } else {
+                    ("layers", "those queries")
+                }
+            }
+            (false, true) => {
+                if count == 1 {
+                    ("table", "that query")
+                } else {
+                    ("tables", "those queries")
+                }
+            }
+            _ => ("inputs", "those queries"),
+        };
         // Read without the query: a loss, coded as the commands that say the same do.
         losses.push(LossMessage {
             code: LossCode::AssumedNoQuery,
-            text: format!("{count} {layers} with an unreadable definition query; reading without {queries}: {}", query_errors.join("; ")),
+            text: format!("{count} {kind} with an unreadable definition query; reading without {queries}: {}", query_errors.join("; ")),
         });
     }
     let name = spec.map_or("", |t| t.name);
@@ -3675,7 +3755,10 @@ impl Inputs for MapInputs<'_> {
         self.snap.project
     }
     fn table_selection(&self, id: u32) -> &[usize] {
-        self.snap.tables.iter().find(|t| t.id == id).map_or(&[], |t| t.selection.as_slice())
+        self.rows
+            .get(&table_key(id))
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| self.snap.tables.iter().find(|t| t.id == id).map_or(&[], |t| t.selection.as_slice()))
     }
     fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
         let (pieced, _) = self.pieced.as_ref().filter(|(p, _)| p.key == layer.to_ascii_lowercase())?;
@@ -3717,10 +3800,10 @@ impl Inputs for MapInputs<'_> {
     fn selection(&self, layer: &str) -> &[usize] {
         let Some(l) = self.snap.map.layer_by_name(layer) else {
             // A standalone table, found by name where no layer has it (as [`project_input`] does):
-            // its rows selected by Select By Attributes.
+            // its narrowed rows (definition query and selection), else its selection.
             return crate::project::find_table(&self.snap.tables, layer)
                 .and_then(|i| self.snap.tables.get(i))
-                .map_or(&[], |t| t.selection.as_slice());
+                .map_or(&[], |t| self.rows.get(&table_key(t.id)).map(Vec::as_slice).unwrap_or(&t.selection));
         };
         // Loaded selections and environment extents are already rows of the dataset returned
         // above. An extent containing none is refused before the run by `env_inputs`.
@@ -3777,7 +3860,7 @@ impl Inputs for MapInputs<'_> {
 }
 
 fn run(s: &mut Session, p: &Value) -> CmdResult {
-    let tool = ps(p, "tool").ok_or("tool is required")?.to_string();
+    let tool = ps(p, "tool").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("tool is required"))?.to_string();
     let params = p.get("params").cloned().unwrap_or(json!({}));
     run_tool_saying(s, &tool, &params)
 }
@@ -3818,9 +3901,10 @@ pub fn run_batch_with(s: &mut Session, p: &Value, control: &std::sync::Arc<rustg
     // A raster file read in place is read once for the batch, not once an item.
     #[cfg(not(target_arch = "wasm32"))]
     let _reads = BatchReads::start();
-    let tool_name = ps(p, "tool").ok_or("tool is required")?;
-    let tool_id = tool_id(tool_name).ok_or_else(|| format!("no tool '{tool_name}'"))?;
-    let spec = rustgis_analysis::tool(tool_id).ok_or_else(|| format!("no tool '{tool_name}'"))?;
+    let tool_name = ps(p, "tool").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("tool is required"))?;
+    let unknown = || rustgis_data::error::ErrorCode::UnknownTool.message(format!("no tool '{tool_name}'"));
+    let tool_id = tool_id(tool_name).ok_or_else(unknown)?;
+    let spec = rustgis_analysis::tool(tool_id).ok_or_else(unknown)?;
 
     if p.get("param").is_some_and(|v| !v.is_null() && !v.is_string()) {
         s.notify("gp.batch: 'param' must be a string, ignoring invalid value", false);
@@ -4853,6 +4937,16 @@ pub fn run_tool_with(
     s.invoke_tool(op, control)
 }
 
+/// Codes a Cancel raised while holding a tool's outputs in the project's coordinate system;
+/// ordinary conversion or engineering-drawing refusals keep their own text.
+fn hold_error(name: &str, control: &rustgis_analysis::control::Control, e: String) -> String {
+    if control.is_cancelled() && e == rustgis_data::DataError::Cancelled.to_string() {
+        ErrorCode::OperationCancelled.message(format!("{name} was cancelled"))
+    } else {
+        e
+    }
+}
+
 /// Runs only the immutable tool/schema/load admitted by policy.
 pub(crate) fn execute(
     s: &mut Session,
@@ -4875,10 +4969,18 @@ pub(crate) fn execute(
     // A look at Cancel, counted as the work's own checks are (for a test's control): a model's or
     // script's tool on the copy stops here when cancelled between steps.
     if rustgis_data::progress::Probe::cancelled(control.as_ref()) {
-        let e = format!("{} was cancelled before it started", spec.name);
+        rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
+        let e = ErrorCode::OperationCancelled.message(format!("{} was cancelled before it started", spec.name));
         return apply_with(s, run_of(t0), kept(), Err(e), 0, opts);
     }
     let continuation = s.tool_continuation(&op)?;
+    // A revoked or stale request is not reclassified as the user's Cancel.
+    let cancelled_here = || {
+        control.is_cancelled()
+            && pin.current().is_ok()
+            && continuation.check().is_ok()
+            && rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still()).is_ok()
+    };
     #[cfg(not(target_arch = "wasm32"))]
     let output_slot = match &s.tools_ahead {
         Some(Ahead::Recording(recorded)) => Some(recorded.len()),
@@ -4925,9 +5027,18 @@ pub(crate) fn execute(
             let tiled = tiled_for(pin);
             let inputs = match map_inputs(s, Some(spec), params, tiled) {
                 Ok(inputs) => MapInputs { room, ..inputs },
-                // A batch item that can't read its input is kept in the history as a failed run.
-                Err(e) if opts.record.is_some() => return apply_with(s, run_of(t0), kept(), Err(e), now_ms().saturating_sub(t0), opts),
-                Err(e) => return Err(e),
+                Err(e) => {
+                    let e = if cancelled_here() {
+                        ErrorCode::OperationCancelled.message(format!("{} was cancelled while it read its inputs", spec.name))
+                    } else {
+                        e
+                    };
+                    // A batch item that can't read its input is kept in the history as a failed run.
+                    if opts.record.is_some() {
+                        return apply_with(s, run_of(t0), kept(), Err(e), now_ms().saturating_sub(t0), opts);
+                    }
+                    return Err(e);
+                }
             };
             let mut res = if let Some(plugin) = pin.plugin() {
                 let (_, tool) = rustgis_plugins::split_id(spec.id).ok_or("invalid plugin tool id")?;
@@ -4950,7 +5061,7 @@ pub(crate) fn execute(
                 res.as_mut().map_or(Ok(()), |r| inputs.hold_results(r))
             };
             if let Err(e) = held {
-                res = Err(e);
+                res = Err(if cancelled_here() { hold_error(spec.name, control, e) } else { e });
             }
             let ids = full_ids(&inputs.loaded);
             #[cfg(not(target_arch = "wasm32"))]
@@ -5592,7 +5703,7 @@ fn apply_with(
                         // may give its bands a scale (built-in tools write theirs in physical units).
                         // Scaled where it is decoded, as it lands, in place on its bands.
                         let added =
-                            rustgis_data::raster::read_bytes(&file_name, &bytes).map_err(|e| format!("{name}: {e}")).and_then(|mut r| {
+                            rustgis_data::raster::read_bytes(&file_name, &bytes).map_err(|e| e.with_context(&name)).and_then(|mut r| {
                                 rustgis_map::raster::physical_units(&mut r, true);
                                 super::raster::add_raster(
                                     s,
@@ -6853,6 +6964,31 @@ mod batch_tests {
         s
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stale_direct_input_cancel_is_not_a_user_cancellation() {
+        let mut errors = Vec::new();
+        for look in [1, 2] {
+            let mut s = test_session();
+            s.run("gp.env", &json!({"extent":[0, 0, 30, 30]})).unwrap();
+            let before = serde_json::to_value(&s.map().layers).unwrap();
+            let depth = s.undo_depth();
+            let control = rustgis_analysis::control::Control::cancelled_at_look(look);
+            let request = control.clone();
+            let error = rustgis_data::source::remote::with_still(std::sync::Arc::new(move || request.looked() < look), || {
+                run_tool_with(&mut s, "buffer", &json!({"input":"Cities", "distance":1}), &control)
+            })
+            .unwrap_err();
+            assert!(control.is_cancelled());
+            assert_eq!(serde_json::to_value(&s.map().layers).unwrap(), before);
+            assert_eq!(s.undo_depth(), depth);
+            errors.push((look, error));
+        }
+        for (look, error) in errors {
+            assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::OperationCancelled), "check {look}: {error}");
+        }
+    }
+
     #[test]
     fn batch_run_over_multiple_layers() {
         let mut s = test_session();
@@ -7761,10 +7897,14 @@ mod batch_tests {
         assert_eq!(res["cancelled"], true);
         assert_eq!(res["errors"].as_array().unwrap().len(), 1);
         assert_eq!(res["errors"][0]["input"], "L1");
-        assert_eq!(res["errors"][0]["error"], "Cancel Item Tool was cancelled");
+        assert_eq!(res["errors"][0]["error"], "[error.operation-cancelled] Cancel Item Tool was cancelled");
         assert_eq!(res["errors"][0]["interrupted"], true);
         assert!(!s.notices.iter().any(|n| n.text.contains("failed")));
-        assert!(s.notices.iter().any(|n| n.text.contains("cancelled after 1 of 3 (Cancel Item Tool was cancelled)")));
+        assert!(
+            s.notices
+                .iter()
+                .any(|n| n.text.contains("cancelled after 1 of 3 ([error.operation-cancelled] Cancel Item Tool was cancelled)"))
+        );
     }
 
     static OUTER_CTL: std::sync::Mutex<Option<std::sync::Arc<rustgis_analysis::control::Control>>> = std::sync::Mutex::new(None);
@@ -8693,7 +8833,7 @@ mod batch_tests {
         s.run("model.new", &json!({"name": "Stops", "steps": stops})).unwrap();
         let mark = s.notice_mark();
         let e = s.run("model.run", &json!({"name": "Stops"})).unwrap_err();
-        assert!(e.starts_with("step 2 (buffer)"), "{e}");
+        assert!(e.starts_with("[error.missing-parameter] step 2 (buffer)"), "{e}");
         assert!(e.ends_with(&format!("; {buffer}")), "{e}");
         assert!(said(&s, mark).is_empty(), "{:?}", said(&s, mark));
     }
