@@ -69,7 +69,12 @@ impl Project {
         if !required.contains(&super::DBF_ENCODING) && self.tables.iter().any(|t| t.dataset.dbf_encoding.is_some()) {
             required.push(super::DBF_ENCODING);
         }
-        if self.coordinate_system.is_some() || self.crs_from_first_layer {
+        if !required.contains(&super::TABLE_DEFINITION_QUERY)
+            && self.tables.iter().any(|t| t.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty()))
+        {
+            required.push(super::TABLE_DEFINITION_QUERY);
+        }
+        if self.coordinate_system.is_some() {
             required.push(super::PROJECT_CRS);
         }
         if self.saved_open_layout().is_some() {
@@ -637,7 +642,18 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("raster-classify-manual", command_classes_raster_by_hand),
     ("layout-element-shadow", command_shadows_element),
     ("layout-ellipse-shadow", command_shadows_ellipse),
+    (super::TABLE_DEFINITION_QUERY, command_sets_table_definition_query),
 ];
+
+/// A saved `layer.definitionQuery` targeting a standalone table via `"table"` (#4075): an older
+/// reader ignores `"table"` and applies the query to the active layer instead.
+fn command_sets_table_definition_query(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.definitionQuery" => params.get("table").is_some_and(|t| !t.is_null()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_table_definition_query)),
+        _ => false,
+    }
+}
 
 /// An older reader ignores an ASCII import's explicit system. An extensionless/unknown URL can
 /// serve an ASCII grid, so a saved URL import with a CRS needs support unless its format is known.
@@ -3680,7 +3696,7 @@ fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::
             crs.is_some_and(pred)
         })
         || tables.iter().any(|t| {
-            let super::Table { id: _, dataset, instance_id: _, selection: _ } = t;
+            let super::Table { id: _, dataset, definition_query: _, instance_id: _, selection: _ } = t;
             dataset.any_saved_crs(pred)
         })
         || maps.iter().any(|m| m.any_saved_crs(pred))
@@ -5530,6 +5546,12 @@ mod tests {
                 "raster.reliefPreset",
                 json!({"preset": "Mine", "settings": {"zScaling": "adjusted"}}),
             ),
+            // Definition query on a standalone table (#4075): targeting "table" requires the
+            // capability; a layer query or null "table" does not.
+            (&["table-definition-query"], "layer.definitionQuery", json!({"table": 1, "where": "v > 5"})),
+            (&["table-definition-query"], "layer.definitionQuery", json!({"table": "Stats", "where": ""})),
+            (&[], "layer.definitionQuery", json!({"layer": "Cities", "where": "pop > 1"})),
+            (&[], "layer.definitionQuery", json!({"table": null, "where": "pop > 1"})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -8021,9 +8043,10 @@ mod tests {
         assert!(Project::from_json(&unknown.to_string()).unwrap_err().contains("future-zarr"));
     }
 
-    /// A project's coordinate system and its first-layer option (#2032 C3a) are required by name:
-    /// an older reader would save the project again without them. A project with neither needs
-    /// nothing, and one listing a capability this release lacks is still refused by name.
+    /// A project's coordinate system (#2032 C3a) is required by name: an older reader would save
+    /// the project again without it. A project without one needs nothing, even while it waits to
+    /// take one from its first layer (as every new project does), and one listing a capability this
+    /// release lacks is still refused by name.
     #[test]
     fn a_project_coordinate_system_is_required_where_it_is_saved() {
         let text = include_str!("../../../schema/fixtures/project_crs.rgis");
@@ -8034,6 +8057,8 @@ mod tests {
         assert_eq!(saved["requires"], json!(["project-crs"]));
         assert_eq!(saved["coordinate_system"], json!({"Epsg": 2056}));
         p.coordinate_system = None;
+        let waiting = serde_json::to_value(&p).unwrap();
+        assert!(waiting.get("requires").is_none() && waiting["crs_from_first_layer"] == json!(true));
         p.crs_from_first_layer = false;
         let clean = serde_json::to_value(&p).unwrap();
         assert!(clean.get("requires").is_none() && clean.get("coordinate_system").is_none() && clean.get("crs_from_first_layer").is_none());

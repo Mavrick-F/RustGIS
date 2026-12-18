@@ -22,7 +22,7 @@ pub fn commands() -> Vec<C> {
         C::new("project.rename", "Rename Project", "Project", rename).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"name": string}"#),
         C::new("project.coordinateSystem", "Project Coordinate System", "Project", coordinate_system).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
-            .params(r#"{"crs"?: the system new maps are drawn in and new empty layers are held in: EPSG:<code>, ESRI:<code>, WKT, a PROJ string or ENGINEERING (a local engineering drawing in metres) ("" or null: none, as a project starts; omitted: kept), "fromFirstLayer"?: bool (while the project has none, the first layer added with a coordinate system gives it; omitted: kept)}"#),
+            .params(r#"{"crs"?: the system new maps are drawn in and new empty layers are held in: EPSG:<code>, ESRI:<code>, WKT, a PROJ string or ENGINEERING (a local engineering drawing in metres) ("" or null: none, as a project starts; omitted: kept), "fromFirstLayer"?: bool (while the project has none, the first layer added with a coordinate system gives it, and an empty map still in Web Mercator is drawn in it; on in a new project; omitted: kept)}"#),
         C::new("edit.undo", "Undo", "Quick Access Toolbar", |s, _| s.move_history(false)).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::History))
             .key("Mod+Z")
             .view()
@@ -1054,7 +1054,7 @@ impl OpenPlace {
         let is_field = super::field::is_field_package(&path.to_string_lossy());
         let is_package = is_field || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rgispkg"));
         let origin = if is_package { path.canonicalize() } else { std::path::absolute(path) }
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+            .map_err(|error| rustgis_data::DataError::from(error).with_context(path.display()))?;
         Ok(Self { is_field, is_package, origin })
     }
 }
@@ -1158,16 +1158,18 @@ fn open_key(path: &std::path::Path) -> String {
 fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     // Refused here, before the queue cancels an open under way for it: a path it would refuse
     // as it lands, or no file it can read.
-    let path = super::ps(p, "path").map(PathBuf::from).ok_or("path is required")?;
+    let path = super::ps(p, "path")
+        .map(PathBuf::from)
+        .ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("path is required"))?;
     let place = OpenPlace::of(&path)?;
     // A regular file, by its metadata, before it is opened: opening a named pipe would wait for a
     // writer on the window's thread. Then opened, so one it can't read is refused before it replaces
     // an open asked for earlier. Opening a regular file on a local disk doesn't wait; on a network
     // mount that doesn't answer it can, as asking for its metadata already can.
-    if !std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.is_file() {
+    if !std::fs::metadata(&path).map_err(|e| rustgis_data::DataError::from(e).with_context(path.display()))?.is_file() {
         return Err(format!("{}: not a file", path.display()));
     }
-    std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::File::open(&path).map_err(|e| rustgis_data::DataError::from(e).with_context(path.display()))?;
     let key = open_key(&path);
     let read = OpenRead::new(s, p, path, &place);
     Ok(Some(super::reads::ahead("Open Project", key, move || read.read())).into())
@@ -1188,7 +1190,8 @@ fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Resul
 /// A package is one read, and a field package's unpacking one write of each file it holds (its
 /// tile archives, up to its limit), with no Cancel between them.
 fn open(s: &mut Session, p: &Value) -> CmdResult {
-    let path = PathBuf::from(super::ps(p, "path").ok_or("path is required")?);
+    let path =
+        PathBuf::from(super::ps(p, "path").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("path is required"))?);
     let place = OpenPlace::of(&path)?;
     let read = match super::reads::take::<Result<Opened, String>>(s, &open_key(&path)) {
         Some(read) => read,
@@ -1336,7 +1339,11 @@ pub fn recovery_base_in(text: &str, package: bool, dir: Option<&std::path::Path>
 /// never goes over a data file, a package or any other kind of file, including when the
 /// project was opened from a file with another extension.
 fn write_work(s: &Session, p: &Value, rename: bool) -> Result<super::exports::Work, String> {
-    let path = if rename { PathBuf::from(ps(p, "path").ok_or("path is required")?) } else { save_path(s, p)? };
+    let path = if rename {
+        PathBuf::from(ps(p, "path").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("path is required"))?)
+    } else {
+        save_path(s, p)?
+    };
     let path = project_path(path)?;
     let destination = std::path::absolute(&path).map_err(|error| super::exports::io_error(&error, path.display()))?;
     let construction_notes = s.construction_output_notes()?;
@@ -1521,7 +1528,8 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
 
 /// Saves with the destination's name ([`write_work`]).
 fn save_as(s: &mut Session, p: &Value) -> CmdResult {
-    let path = PathBuf::from(super::ps(p, "path").ok_or("path is required")?);
+    let path =
+        PathBuf::from(super::ps(p, "path").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("path is required"))?);
     if s.downloads_files() {
         return download(s, "project.saveAs", path, true);
     }
@@ -1617,25 +1625,41 @@ pub(crate) fn first_layer_watch(s: &Session, spec: &crate::CommandSpec) -> Optio
     let waiting = &p.first_layer.pending;
     let before =
         p.maps.iter().flat_map(|m| m.layers.iter()).map(rustgis_map::Layer::instance_id).filter(|id| !waiting.contains(id)).collect();
-    Some(FirstLayerWatch { opened: s.opened, before, adds_data })
+    // Only maps already in Web Mercator before the step may follow the system, and not the active
+    // map when `map.projection` is explicitly choosing its projection.
+    let explicit_projection = if spec.id == "map.projection" { p.maps.get(p.active_map).map(rustgis_map::Map::instance_id) } else { None };
+    let maps = p
+        .maps
+        .iter()
+        .filter(|m| m.projection == rustgis_map::Projection::WebMercator && Some(m.instance_id()) != explicit_projection)
+        .map(rustgis_map::Map::instance_id)
+        .collect();
+    Some(FirstLayerWatch { opened: s.opened, before, maps, adds_data })
 }
 
 /// What [`first_layer_watch`] saw before a step, for [`take_first_layer_system`] after it.
 pub(crate) struct FirstLayerWatch {
     opened: u64,
     before: std::collections::HashSet<u64>,
+    /// The maps already in Web Mercator before the step (excluding an active map whose projection
+    /// `map.projection` is choosing): one the step made (Import Map) or explicitly projected keeps
+    /// the projection it was given.
+    maps: std::collections::HashSet<u64>,
     /// The step adds data: the layers it added are looked at, besides the rasters waiting.
     adds_data: bool,
 }
 
 /// The coordinate system a layer says it is in: a raster's, or the one a feature layer was read
-/// in. `None` for a feature layer in longitude/latitude, whether its file named WGS 84 or nothing
-/// (a reader leaves `Dataset::crs` empty for it), a raster read as WGS 84 because its coordinates
-/// look like degrees, and a scan not yet placed. A raster that names WGS 84 or another system in
-/// degrees gives that.
+/// in. `None` for a layer in WGS 84 longitude/latitude, whether its file named it or named nothing
+/// (a reader leaves `Dataset::crs` empty for such a feature layer, and a raster whose coordinates
+/// look like degrees is read as WGS 84), and for a scan not yet placed: as the first layer of a new
+/// project, the ordinary case, it leaves the project as it was. A raster that names another system
+/// in degrees gives that.
 pub fn layer_system(l: &rustgis_map::Layer) -> Option<rustgis_data::raster::Crs> {
     match &l.raster {
-        Some(r) => r.drawing_grid().filter(|d| d.georeferenced && !d.crs_assumed).map(|d| d.crs),
+        Some(r) => {
+            r.drawing_grid().filter(|d| d.georeferenced && !d.crs_assumed && d.crs != rustgis_data::raster::Crs::LonLat).map(|d| d.crs)
+        }
         None => l.dataset.crs,
     }
 }
@@ -1646,18 +1670,40 @@ pub fn layer_system(l: &rustgis_map::Layer) -> Option<rustgis_data::raster::Crs>
 /// again; a raster whose pixels are still to come waits for them, unless the header it is drawn
 /// from already says its system. What was looked at is kept with the project
 /// ([`crate::project::FirstLayerSeen`]), so Undo and a rolled-back command restore it.
-pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened, before, adds_data }: &FirstLayerWatch) {
+///
+/// A map that was there before the step, is still in Web Mercator and holds only layers looked at
+/// for the first time now (it was empty: the map of a new project) is drawn in the system too, so
+/// the layer is drawn as it is stored rather than through a Web Mercator copy of it. A map whose
+/// projection was changed keeps it, as does one already holding a layer that gave no system (in
+/// longitude/latitude), whose view was made in Web Mercator.
+pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened, before, maps, adds_data }: &FirstLayerWatch) {
     if s.opened != *opened || !s.project.crs_from_first_layer || s.project.coordinate_system.is_some() {
         return;
     }
     let p = &mut s.project;
     let (mut found, mut waiting) = (None, Vec::new());
-    for l in p.maps.iter().flat_map(|m| m.layers.iter()) {
+    let is_candidate = |seen: &crate::project::FirstLayerSeen, l: &rustgis_map::Layer| {
         let id = l.instance_id();
-        let candidate = if *adds_data { !before.contains(&id) } else { p.first_layer.pending.contains(&id) };
-        if !candidate || p.first_layer.considered.contains(&id) {
+        (if *adds_data { !before.contains(&id) } else { seen.pending.contains(&id) }) && !seen.considered.contains(&id)
+    };
+    // The maps that follow the system, if one is found: decided before the layers are marked.
+    let fresh: Vec<usize> = p
+        .maps
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            maps.contains(&m.instance_id())
+                && m.projection == rustgis_map::Projection::WebMercator
+                && !m.layers.is_empty()
+                && m.layers.iter().all(|l| is_candidate(&p.first_layer, l))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    for l in p.maps.iter().flat_map(|m| m.layers.iter()) {
+        if !is_candidate(&p.first_layer, l) {
             continue;
         }
+        let id = l.instance_id();
         let system = layer_system(l);
         if system.is_none() && l.raster.as_ref().is_some_and(|r| r.data.is_none()) {
             waiting.push(id);
@@ -1682,13 +1728,41 @@ pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened,
     if let Some((crs, name)) = found {
         p.coordinate_system = Some(crs);
         p.first_layer.settle();
-        s.notify(
-            format!(
-                "The project's coordinate system is now {}, from layer '{name}': new maps are drawn in it and new layers held in it",
-                crs.label()
-            ),
-            false,
-        );
+        // A system a map can't be drawn in (one in degrees) leaves the maps in Web Mercator, as
+        // `map.new` does when it makes one. Each map is also checked against `projection_refused`
+        // so a map holding geographic data never switches to an engineering projection (#1971).
+        let mut removed_tiles = Vec::new();
+        let said = match super::navigate::map_projection_for(crs) {
+            Ok(projection) => {
+                let mut drawn = Vec::new();
+                for i in fresh {
+                    if let Some(m) = p.maps.get_mut(i) {
+                        if super::navigate::projection_refused(m, &projection).is_some() {
+                            continue;
+                        }
+                        if projection == rustgis_map::Projection::Engineering {
+                            let tiles = super::navigate::ready_map(m, true);
+                            if tiles > 0 {
+                                removed_tiles.push((m.name.clone(), tiles));
+                            }
+                        }
+                        m.set_projection(projection.clone());
+                        drawn.push(format!("'{}'", m.name));
+                    }
+                }
+                let maps = match drawn.as_slice() {
+                    [] => String::new(),
+                    [one] => format!("map {one} is now drawn in it, "),
+                    many => format!("maps {} are now drawn in it, ", many.join(", ")),
+                };
+                format!("{maps}new maps are drawn in it and new layers held in it")
+            }
+            Err(why) => format!("new layers are held in it, and maps stay in Web Mercator: {why}"),
+        };
+        for (map, tiles) in removed_tiles {
+            super::navigate::say_tiles_removed(s, &map, tiles);
+        }
+        s.notify(format!("The project's coordinate system is now {}, from layer '{name}': {said}", crs.label()), false);
     }
 }
 
@@ -1903,8 +1977,13 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
         "tileLayers": super::tiles::list(s, true),
         "tables": s.project.tables.iter().filter(|t| named(&t.name)).map(|t| {
             let mut v = json!({"id": t.id, "name": t.name, "rows": t.features.len(), "fields": field_list(&t.fields)});
-            if let (false, Some(o)) = (fields, v.as_object_mut()) {
-                o.remove("fields");
+            if let Some(o) = v.as_object_mut() {
+                if !fields {
+                    o.remove("fields");
+                }
+                if let Some(q) = t.definition_query.as_deref().filter(|q| !q.trim().is_empty()) {
+                    o.insert("definitionQuery".into(), json!(q));
+                }
             }
             v
         }).collect::<Vec<_>>(),
@@ -1959,7 +2038,7 @@ fn save_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inpu
 /// Save As requires its explicit path; there is no stored-path fallback.
 fn save_as_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::items::project_inputs(input, p)?;
-    let path = ps(p, "path").ok_or("path is required")?;
+    let path = ps(p, "path").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("path is required"))?;
     inputs.state = json!({ "path": path });
     saved_place(input, &mut inputs, PathBuf::from(path));
     Ok(inputs)

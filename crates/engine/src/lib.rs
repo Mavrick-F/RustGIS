@@ -2685,8 +2685,8 @@ impl Session {
             self.retire_import_history(token);
         }
         // What was added, for the Data Sources pane's Recent list.
-        if res.is_ok()
-            && let Some(src) = sources::added_by(id, params)
+        if let Ok(result) = &res
+            && let Some(src) = sources::added_with_result(id, params, result)
         {
             self.note_source(src);
         }
@@ -2760,6 +2760,8 @@ impl Session {
             rustgis_data::error::ErrorCode::EditingDisabled.message(detail)
         } else if why == cmd::pg::NOT_CONNECTED {
             rustgis_data::error::ErrorCode::DatabaseNotConnected.message(detail)
+        } else if why == cmd::NOTHING_SELECTED {
+            rustgis_data::error::ErrorCode::NothingSelected.message(detail)
         } else {
             detail
         }
@@ -2863,8 +2865,8 @@ impl Session {
         params: &Value,
     ) -> (std::thread::Result<Option<&'static str>>, Option<u32>) {
         let table = self.named_table(spec, params);
-        // Definition Query refuses a table named as its `layer` in its own words (a table has
-        // nowhere to keep one), so its condition lets that name through, even with no feature layer.
+        // Definition Query also accepts a standalone table named as its `layer`, so its condition
+        // lets that name through even with no feature layer.
         self.condition_table = table.or_else(|| {
             if spec.id != "layer.definitionQuery" {
                 return None;
