@@ -21381,6 +21381,13 @@ fn add_download_reads_copied_sources_ahead() {
     let dir = scaled_dir("download-ahead");
     let path = dir.0.join("sites.gpkg");
     write_mixed_collection_gpkg(&path);
+    rustgis_data::source::gpkg::write_table_in(
+        &ds,
+        &path,
+        rustgis_data::raster::Crs::LonLat,
+        &rustgis_data::io::GpkgTable { mode: rustgis_data::io::GpkgMode::AddTable, name: Some("sites_two".into()) },
+    )
+    .unwrap();
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
@@ -21391,10 +21398,11 @@ fn add_download_reads_copied_sources_ahead() {
     }
     let gpkg = std::fs::read(&path).unwrap();
 
-    for (name, bytes, extra, count, omitted) in [
-        ("sites.fgb", &fgb, json!({}), 1, false),
-        ("sites.gpkg", &gpkg, json!({}), 2, true),
-        ("sites.gpkg", &gpkg, json!({"layer": "C"}), 2, false),
+    for (name, bytes, extra, count, omitted, matches) in [
+        ("sites.fgb", &fgb, json!({}), 1, false, true),
+        ("sites.gpkg", &gpkg, json!({}), 2, true, true),
+        ("sites.gpkg", &gpkg, json!({"layer": "C"}), 2, false, true),
+        ("sites.gpkg", &gpkg, json!({"layer": "sites_two"}), 1, false, false),
     ] {
         let url = format!("https://example.org/{name}");
         let outcome = |s: &Session| {
@@ -21415,16 +21423,25 @@ fn add_download_reads_copied_sources_ahead() {
         assert_eq!(inline.map().layers.len(), count as usize, "{name}");
         assert_eq!(inline.notices_since(0).iter().any(|n| n.text.contains("1 attribute-only table(s) not added")), omitted, "{name}");
 
+        assert_eq!(
+            inline.notices_since(0).iter().any(|n| n.text.contains("the first of 2 feature tables (c, sites_two)")),
+            omitted,
+            "{name}"
+        );
+
         let mut s = Session::new(Project::default());
         let id = s.download_started();
         p["id"] = json!(id);
         let (file, ..) =
             crate::cmd::raster::download_page(&url, &p, bytes).unwrap_or_else(|| panic!("{name}: desktop download should read ahead"));
-        let read = crate::cmd::raster::read_download_rows(&file, Arc::new(bytes.clone()), &p).unwrap();
+        let first_table = json!({"layer": "C"});
+        let read_params = if matches { &p } else { &first_table };
+        let read = crate::cmd::raster::read_download_rows(&file, Arc::new(bytes.clone()), read_params).unwrap();
         // The filename still identifies the format. Landing must consume the prepared
-        // source and rows even if the bytes handed to the command cannot be opened again.
-        assert!(s.download_landed_page(id, vec![0; bytes.len()], read));
-        assert_eq!(s.run("layer.addDownload", &p).unwrap(), expected, "{name}");
+        // source and rows when they match, or reread the bytes for the requested table.
+        let landed_bytes = if matches { vec![0; bytes.len()] } else { bytes.clone() };
+        assert!(s.download_landed_page(id, landed_bytes, file, read_params, read));
+        assert_eq!(s.run("layer.addDownload", &p).unwrap(), expected, "{name} {p}");
         assert_eq!(outcome(&s), outcome(&inline), "{name}");
     }
 }

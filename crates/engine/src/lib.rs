@@ -931,7 +931,7 @@ struct PutAside {
     landed_reads: Vec<(u64, LandedRead)>,
     landed_windows: Vec<(u64, cmd::layer::CogWindow)>,
     #[cfg(not(target_arch = "wasm32"))]
-    landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
+    landed_pages: Vec<(u64, cmd::raster::PreparedDownload)>,
     /// Its database layers opening off the frame: said as they land if it comes back.
     #[cfg(not(target_arch = "wasm32"))]
     opening_databases: Vec<cmd::connections::OpeningDatabase>,
@@ -1369,7 +1369,7 @@ pub struct Session {
     /// PDF pages the app drew off the frame from a download whose bytes landed with them, waiting
     /// for `layer.addDownload` too (#2336).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
+    pub(crate) landed_pages: Vec<(u64, cmd::raster::PreparedDownload)>,
     /// Downloads a command asked for where nothing may wait (the browser): the parameters of
     /// `layer.addUrl` calls, for the front end to fetch and add (see [`Session::take_url_requests`]).
     pub(crate) url_requests: Vec<UrlRequest>,
@@ -2090,13 +2090,20 @@ impl Session {
     }
 
     /// Hands over downloaded bytes and their read from the worker to `layer.addDownload {"id"}`.
-    /// An open source can share the same bytes as the download.
+    /// The name and parameters describe the worker's read. An open source can share the bytes.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn download_landed_page(&mut self, id: u64, bytes: impl Into<std::sync::Arc<Vec<u8>>>, page: cmd::raster::DownloadRead) -> bool {
+    pub fn download_landed_page(
+        &mut self,
+        id: u64,
+        bytes: impl Into<std::sync::Arc<Vec<u8>>>,
+        name: String,
+        params: &serde_json::Value,
+        page: cmd::raster::DownloadRead,
+    ) -> bool {
         let landed = self.landed(id);
         if landed {
             self.downloaded.push((id, bytes.into()));
-            self.landed_pages.push((id, page));
+            self.landed_pages.push((id, cmd::raster::PreparedDownload::new(name, params, page)));
         }
         landed
     }

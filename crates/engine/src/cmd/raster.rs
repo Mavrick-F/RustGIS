@@ -1429,6 +1429,32 @@ pub enum DownloadRead {
     Gpkg(Box<super::layer::GpkgBytesRead>),
 }
 
+/// Options used by download admission and by the worker to decode a whole file. The resolved
+/// file name identifies its format, while the layer title and zoom are applied when it lands.
+#[cfg(not(target_arch = "wasm32"))]
+const DOWNLOAD_READ_OPTIONS: &[&str] =
+    &["as", "layer", "pdfLayers", "fields", "columns", "stream", "crs", "service", "coverage", "geolibreProject", "geolibreLayer"];
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct PreparedDownload {
+    name: String,
+    options: serde_json::Map<String, Value>,
+    read: DownloadRead,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PreparedDownload {
+    pub(crate) fn new(name: String, p: &Value, read: DownloadRead) -> Self {
+        let options = DOWNLOAD_READ_OPTIONS.iter().filter_map(|&key| p.get(key).map(|value| (key.to_string(), value.clone()))).collect();
+        Self { name, options, read }
+    }
+
+    /// Use the prepared data only for the file name and read options it was opened with.
+    pub(super) fn for_request(self, name: &str, p: &Value) -> Option<DownloadRead> {
+        (self.name == name && DOWNLOAD_READ_OPTIONS.iter().all(|&key| self.options.get(key) == p.get(key))).then_some(self.read)
+    }
+}
+
 /// Whether a downloaded source is opened by [`read_download_rows`], including its rows if copied.
 pub fn reads_rows(name: &str) -> bool {
     super::layer::is_opened_ahead(name) || raster::is_gpkg_name(name) || rustgis_data::lidar::is_lidar_name(name)

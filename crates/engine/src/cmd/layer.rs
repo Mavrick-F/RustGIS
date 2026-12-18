@@ -10600,6 +10600,8 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(refused) = package_address(&url) {
         s.downloaded.retain(|(d, _)| *d != id);
         s.downloaded_reach.retain(|(d, _)| *d != id);
+        #[cfg(not(target_arch = "wasm32"))]
+        s.landed_pages.retain(|(d, _)| *d != id);
         return Err(
             rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!("{}: {refused}", crate::sources::address_in_message(&url)))
         );
@@ -10647,6 +10649,8 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     let bounds = if service { super::service::bounds_of(p.get("bounds"))? } else { None };
     let i = s.downloaded.iter().position(|(d, _)| *d == id).ok_or("no such download (it was dropped when another project opened)")?;
     let (_, bytes) = s.downloaded.remove(i);
+    #[cfg(not(target_arch = "wasm32"))]
+    let prepared = s.landed_pages.iter().position(|(d, _)| *d == id).map(|i| s.landed_pages.remove(i).1);
     let read_at = s.downloaded_reach.iter().position(|(d, _)| *d == id).map(|i| s.downloaded_reach.remove(i).1);
     if p.get("geolibreProject").and_then(Value::as_bool) == Some(true) {
         dbf_encoding_ignored(s, encoding.as_deref());
@@ -10700,9 +10704,9 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     let left_out = parts_left_out(&url, &bytes, p);
     // A coverage is named coverage.tif; a service's features are named from the address too.
     let cut = if coverage { None } else { url_name_cut("Add Downloaded Data", &url, p, &bytes) };
-    // A PDF's page the app drew off the frame as it landed (#2336).
+    // Reuse the worker's read only when it matches this add.
     #[cfg(not(target_arch = "wasm32"))]
-    let drawn = s.landed_pages.iter().position(|(d, _)| *d == id).map(|i| s.landed_pages.remove(i).1);
+    let drawn = prepared.and_then(|read| read.for_request(&name, p));
     #[cfg(target_arch = "wasm32")]
     let drawn = None;
     let asked = if coverage { super::raster::coverage_system(s, p, &url) } else { None };
