@@ -234,15 +234,22 @@ pub(crate) struct Fix {
     pub(crate) unavailable: Option<&'static str>,
 }
 
+/// The layer `failed` names, only while that same layer incarnation is still in `map`.
+fn failed_layer<'a>(map: &'a rustgis_engine::map::Map, failed: &Failed) -> Option<&'a rustgis_engine::map::Layer> {
+    let (Some(Subject::Layer { id }), Some(at)) = (&failed.subject, failed.map) else { return None };
+    if at != map.instance_id() {
+        return None;
+    }
+    map.layer(*id).filter(|layer| failed.layer_instance.is_none_or(|instance| layer.instance_id() == instance))
+}
+
 /// The fix for a failure with `code`, while it still applies: its layer is still in the map in view,
 /// in the state the fix is for. Only fixes that are obviously right; most codes have none (their fix
 /// is where the command was asked, or outside RustGIS).
 pub(crate) fn fix(session: &Session, code: Option<ErrorCode>, failed: &Failed) -> Option<Fix> {
     let map = session.map();
-    let layer = match (&failed.subject, failed.map) {
-        (Some(Subject::Layer { id }), Some(at)) if at == map.instance_id() => map.layer(*id),
-        _ => None,
-    };
+    let same_map = failed.map == Some(map.instance_id());
+    let layer = failed_layer(map, failed);
     let runs = |label, command, params| Some(Fix { label, command, params, unavailable: None });
     match code? {
         ErrorCode::FileNotFound => {
@@ -259,9 +266,24 @@ pub(crate) fn fix(session: &Session, code: Option<ErrorCode>, failed: &Failed) -
             runs(tl!("Load All Features"), "layer.loadAll", json!({"layer": layer.id}))
         }
         ErrorCode::FieldNotFound => runs(tl!("Open Attribute Table"), "table.open", json!({"layer": layer?.id})),
-        ErrorCode::NothingSelected => runs(tl!("Select By Attributes…"), "ui.dialog", json!({"name": "selectByAttributes"})),
-        ErrorCode::EditingDisabled if !map.editing.settings.enabled => runs(tl!("Turn On Editing"), "edit.enable", json!({"on": true})),
-        ErrorCode::ProjectPathRequired => runs(tl!("Save As…"), "ui.saveAs", Value::Null),
+        ErrorCode::NothingSelected => match &failed.subject {
+            Some(_) => {
+                let layer = layer?;
+                runs(tl!("Select By Attributes…"), "ui.dialog", json!({"name": "selectByAttributes", "layer": layer.id}))
+            }
+            None if same_map && !map.layers.is_empty() => {
+                runs(tl!("Select By Attributes…"), "ui.dialog", json!({"name": "selectByAttributes"}))
+            }
+            None => None,
+        },
+        ErrorCode::EditingDisabled if !map.editing.settings.enabled && same_map => {
+            runs(tl!("Turn On Editing"), "edit.enable", json!({"on": true}))
+        }
+        ErrorCode::ProjectPathRequired
+            if session.path.is_none() && failed.map.is_none_or(|at| session.project.maps.iter().any(|m| m.instance_id() == at)) =>
+        {
+            runs(tl!("Save As…"), "ui.saveAs", Value::Null)
+        }
         _ => None,
     }
 }
@@ -279,12 +301,7 @@ pub(crate) fn outcome_line(outcome: Outcome) -> Option<&'static str> {
 /// {layer}." with the layer it was run on while that is in the map in view, else without it.
 pub(crate) fn failure_heading(session: &Session, command: &str, failed: &Failed) -> String {
     let name = session.registry.get(command).map_or(command, |spec| crate::i18n::t_raw(spec.label));
-    let map = session.map();
-    let layer = match (&failed.subject, failed.map) {
-        (Some(Subject::Layer { id }), Some(at)) if at == map.instance_id() => map.layer(*id),
-        _ => None,
-    };
-    match layer {
+    match failed_layer(session.map(), failed) {
         Some(layer) => crate::i18n::fmt_raw("Couldn't run {command} on {layer}.", &[("command", name), ("layer", &layer.name)]),
         None => crate::i18n::fmt_raw("Couldn't run {command}.", &[("command", name)]),
     }

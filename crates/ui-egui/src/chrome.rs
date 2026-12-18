@@ -3156,6 +3156,68 @@ mod tests {
         assert_eq!(crate::diagnosticlog::fix(&app.session, uncoded.code, failed), None);
     }
 
+    /// Fixes stay bound to the map, layer incarnation and project state that failed: switching maps
+    /// suppresses Turn On Editing, layer-specific NothingSelected opens Select By Attributes on that
+    /// layer, Undo + slot reuse suppresses the old layer's fix, and saving or switching projects
+    /// suppresses Save As….
+    #[test]
+    fn failure_fixes_stay_bound_to_the_failed_map_and_layer_incarnation() {
+        use rustgis_engine::data::error::ErrorCode;
+        let mut app = RustGisApp::with_sample();
+
+        // 1. EditingDisabled is bound to the map where it failed.
+        let first_map = app.session.map().name.clone();
+        app.run("edit.enable", json!({"on": false})).unwrap();
+        app.run("edit.addPoint", json!({"x": 0.0, "y": 0.0})).unwrap_err();
+        let editing_failed = app.session.notices.iter().rev().find(|n| n.error).and_then(|n| n.failed()).cloned().unwrap();
+        assert_eq!(
+            crate::diagnosticlog::fix(&app.session, Some(ErrorCode::EditingDisabled), &editing_failed).map(|f| f.command),
+            Some("edit.enable")
+        );
+        app.run("map.new", json!({"name": "Other"})).unwrap();
+        app.run("edit.enable", json!({"on": false})).unwrap();
+        assert_eq!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::EditingDisabled), &editing_failed), None);
+        app.run("map.activate", json!({"name": first_map})).unwrap();
+
+        // 2. Layer-specific NothingSelected binds Select By Attributes to the failed layer.
+        let cities = app.session.map().layer_by_name("Cities").unwrap().id;
+        app.run("select.all", json!({"layer": "Rivers"})).unwrap();
+        app.run("layer.select", json!({"layer": "Rivers"})).unwrap();
+        app.run("select.layerFromSelection", json!({"layer": "Cities"})).unwrap_err();
+        let nothing_failed = app.session.notices.iter().rev().find(|n| n.error).and_then(|n| n.failed()).cloned().unwrap();
+        let sba = crate::diagnosticlog::fix(&app.session, Some(ErrorCode::NothingSelected), &nothing_failed).unwrap();
+        assert_eq!((sba.command, &sba.params), ("ui.dialog", &json!({"name": "selectByAttributes", "layer": cities})));
+        app.run(sba.command, sba.params).unwrap();
+        assert_eq!(app.dialogs.open, Some("selectByAttributes"));
+        assert_eq!(app.dialogs.layer, "Cities");
+
+        // 3. Reusing a layer id slot after Undo does not match the replacement incarnation.
+        let geojson = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{"a":1}}]}"#;
+        app.run("layer.addDataText", json!({"fileName": "first.geojson", "text": geojson})).unwrap();
+        let slot_id = app.session.map().layer_by_name("first").unwrap().id;
+        app.run("select.byAttributes", json!({"layer": slot_id, "where": "missing > 1"})).unwrap_err();
+        let field_failed = app.session.notices.iter().rev().find(|n| n.error).and_then(|n| n.failed()).cloned().unwrap();
+        assert!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::FieldNotFound), &field_failed).is_some());
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("layer.addDataText", json!({"fileName": "second.geojson", "text": geojson})).unwrap();
+        let replacement = app.session.map().layer_by_name("second").unwrap();
+        assert_eq!(replacement.id, slot_id, "Undo restored the slot id");
+        assert_eq!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::FieldNotFound), &field_failed), None);
+
+        // 4. Save As… stays while the same project has no path, and disappears once saved or replaced.
+        app.run("project.save", json!({})).unwrap_err();
+        let save_failed = app.session.notices.iter().rev().find(|n| n.error).and_then(|n| n.failed()).cloned().unwrap();
+        assert_eq!(
+            crate::diagnosticlog::fix(&app.session, Some(ErrorCode::ProjectPathRequired), &save_failed).map(|f| f.command),
+            Some("ui.saveAs")
+        );
+        app.session.path = Some(std::path::PathBuf::from("/tmp/saved.rgisx"));
+        assert_eq!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::ProjectPathRequired), &save_failed), None);
+        app.session.path = None;
+        app.run("project.new", json!({})).unwrap();
+        assert_eq!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::ProjectPathRequired), &save_failed), None);
+    }
+
     /// Command Search's Definition Query opens the Layer Properties pane on its Query tab (#1803),
     /// the dialog it opened being gone.
     #[test]

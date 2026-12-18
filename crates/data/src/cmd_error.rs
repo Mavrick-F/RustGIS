@@ -33,8 +33,11 @@ impl Outcome {
 pub struct Failed {
     pub outcome: Outcome,
     pub subject: Option<Subject>,
-    /// The identity of the map the subject is in: a layer's id is its map's own.
+    /// The identity of the map the command ran in: layer ids and map-scoped fixes are its own.
     pub map: Option<u64>,
+    /// The in-memory incarnation of the subject layer, so removing it and adding another layer
+    /// that reuses its id slot doesn't match the replacement.
+    pub layer_instance: Option<u64>,
 }
 
 /// A failed command's error, as `Session::run_detailed` returns it. It reads as its message (it derefs to

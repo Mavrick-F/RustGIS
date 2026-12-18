@@ -148,7 +148,12 @@ impl Session {
     fn keep_failed(&mut self, mark: u64, error: &CmdError) {
         let text = Self::redacted(error.message());
         let subject = error.subject().cloned();
-        let failed = Failed { outcome: error.outcome(), map: subject.as_ref().map(|_| self.map().instance_id()), subject };
+        let map = self.map().instance_id();
+        let layer_instance = match &subject {
+            Some(Subject::Layer { id }) => self.map().layer(*id).map(|layer| layer.instance_id()),
+            None => None,
+        };
+        let failed = Failed { outcome: error.outcome(), subject, map: Some(map), layer_instance };
         let since = usize::try_from(self.notices_given.saturating_sub(mark)).unwrap_or(usize::MAX).min(self.notices.len());
         let start = self.notices.len() - since;
         let said = self.notices.iter_mut().skip(start).rev().find(|notice| notice.error && notice.text == text.as_str());
@@ -202,12 +207,20 @@ mod tests {
     #[test]
     fn the_notice_and_its_history_entry_keep_what_a_failure_left() {
         let mut s = Session::new(sample::world_project());
+        let cities_instance = s.map().layer_by_name("Cities").map(|layer| layer.instance_id());
         let failed = s.run_detailed("layer.rename", &json!({"layer": "Cities", "name": ""})).unwrap_err();
         let notice = s.notices.iter().rev().find(|n| n.error).cloned().unwrap();
         let kept = notice.failed().cloned().unwrap();
-        assert_eq!((kept.outcome, &kept.subject, kept.map), (failed.outcome(), &cities(&s), Some(s.map().instance_id())));
+        assert_eq!(
+            (kept.outcome, &kept.subject, kept.map, kept.layer_instance),
+            (failed.outcome(), &cities(&s), Some(s.map().instance_id()), cities_instance)
+        );
         let record = s.diagnostics.records().into_iter().find(|r| Some(r.id) == notice.record()).unwrap();
         assert_eq!(record.failed, Some(kept));
+        // A failure with no layer subject still records the map it ran in.
+        s.run_detailed("select.zoomTo", &json!({})).unwrap_err();
+        let map_only = s.notices.iter().rev().find(|n| n.error).and_then(|n| n.failed()).cloned().unwrap();
+        assert_eq!((map_only.subject, map_only.map, map_only.layer_instance), (None, Some(s.map().instance_id()), None));
         // `Session::run` says the same error with nothing known beside it.
         s.run("layer.rename", &json!({"layer": "Cities", "name": ""})).unwrap_err();
         assert_eq!(s.notices.last().map(|n| (n.error, n.failed().is_none())), Some((true, true)));
