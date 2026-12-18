@@ -27,6 +27,16 @@ impl Outcome {
     }
 }
 
+/// What is known of a failed command beside its message, kept with the notice and the history
+/// entry that say it, so a front end can say what the failure left and offer what fixes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failed {
+    pub outcome: Outcome,
+    pub subject: Option<Subject>,
+    /// The identity of the map the subject is in: a layer's id is its map's own.
+    pub map: Option<u64>,
+}
+
 /// A failed command's error, as `Session::run_detailed` returns it. It reads as its message (it derefs to
 /// `str` and converts to `String`), so code that shows, searches or wraps the text needs no more.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

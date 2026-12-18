@@ -5453,7 +5453,9 @@ impl RustGisApp {
                 result
             }
             AppDispatch::Direct if id.starts_with(rustgis_engine::plugins::PREFIX) => self.session.run_leaving_downloads(id, &params),
-            AppDispatch::Direct => self.session.run(id, &params),
+            // What the failure left and what it was about go with its notice, for its toast and
+            // History entry; the error itself is its text, as from every other path.
+            AppDispatch::Direct => self.session.run_detailed(id, &params).map_err(String::from),
         };
         r = self.deliver_gp_files(r);
         // A reload acknowledges what it read; a save into a watched file is RustGIS's own write.
