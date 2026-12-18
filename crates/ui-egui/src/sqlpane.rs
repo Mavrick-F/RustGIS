@@ -78,7 +78,46 @@ const FUNCTIONS: &[&str] = &[
     "DISTINCT",
 ];
 
-type Answer<T> = Slot<Result<T, String>>;
+/// Formatted on the worker: one complete message and its known code, with no frame-sized copy.
+#[derive(Debug)]
+struct QueryError {
+    message: String,
+    code: Option<rustgis_engine::data::error::ErrorCode>,
+    reason_at: usize,
+}
+
+impl QueryError {
+    fn new(code: Option<rustgis_engine::data::error::ErrorCode>, reason: String) -> Self {
+        let mut message = code.map_or_else(|| "SQL: ".to_string(), |code| code.message("SQL: "));
+        let reason_at = message.len();
+        message.push_str(&reason);
+        Self { message, code, reason_at }
+    }
+
+    fn reason(&self) -> &str {
+        self.message.get(self.reason_at..).unwrap_or(&self.message)
+    }
+}
+
+impl From<rustgis_engine::data::DataError> for QueryError {
+    fn from(error: rustgis_engine::data::DataError) -> Self {
+        Self::new(error.code(), error.to_string())
+    }
+}
+
+impl From<String> for QueryError {
+    fn from(message: String) -> Self {
+        Self::new(None, message)
+    }
+}
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.message.fmt(f)
+    }
+}
+
+type Answer<T> = Slot<Result<T, QueryError>>;
 
 /// The pane's state.
 #[derive(Default)]
@@ -90,7 +129,7 @@ pub struct State {
     pub password: String,
     history: Vec<String>,
     history_loaded: bool,
-    result: Option<Result<Value, String>>,
+    result: Option<Result<Value, QueryError>>,
     /// The query and database the shown result came from.
     shown: (String, String),
     running: Option<Answer<Value>>,
@@ -105,7 +144,7 @@ pub struct State {
     offers: Option<(usize, usize, Vec<String>, String)>,
 }
 
-fn take<T>(slot: &Answer<T>) -> Option<Result<T, String>> {
+fn take<T>(slot: &Answer<T>) -> Option<Result<T, QueryError>> {
     slot.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
@@ -136,9 +175,13 @@ fn database_text(a: &str) -> String {
 /// A database's table names for completion, or none with a warning saying why they couldn't be
 /// read (an unreadable database, a refused thread). They are read once per database, so it is
 /// said once.
-fn names_or_say(session: &mut rustgis_engine::Session, read: Result<Vec<(String, String)>, String>) -> Vec<(String, String)> {
+fn names_or_say(session: &mut rustgis_engine::Session, read: Result<Vec<(String, String)>, QueryError>) -> Vec<(String, String)> {
     read.unwrap_or_else(|e| {
-        session.warn(crate::i18n::fmt("The database's table names for completion couldn't be read: {reason}", &[("reason", &e)]));
+        let said = i18n::fmt("The database's table names for completion couldn't be read: {reason}", &[("reason", e.reason())]);
+        session.warn(match e.code {
+            Some(code) => code.message(said),
+            None => said,
+        });
         Vec::new()
     })
 }
@@ -187,7 +230,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                     app.map.invalidate();
                 }
             }
-            Err(e) => app.session.notify(e, true),
+            Err(e) => app.session.notify(e.message, true),
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -213,7 +256,7 @@ fn run(app: &mut RustGisApp) {
     crate::work_off_frame("rustgis-sql-preview", &slot, move || {
         let r = duckdb::preview(&duckdb::Query { sql: &sql, database: db2.as_ref(), crs: None }, PREVIEW_ROWS)
             .map(|p| rustgis_engine::cmd::sql::preview_json(&p))
-            .map_err(|e| e.to_string());
+            .map_err(QueryError::from);
         *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
     });
     st.running = Some(slot);
@@ -226,7 +269,7 @@ fn run(app: &mut RustGisApp) {
         let slot: Answer<Vec<(String, String)>> = Slot::default();
         let land = slot.clone();
         crate::work_off_frame("rustgis-sql-names", &slot, move || {
-            *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(duckdb::schema_of(&db).map_err(|e| e.to_string()));
+            *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(duckdb::schema_of(&db).map_err(QueryError::from));
         });
         st.names_job = Some(slot);
     }
@@ -253,7 +296,7 @@ fn add_to_map(app: &mut RustGisApp) {
     let land = slot.clone();
     let sql2 = sql.clone();
     crate::work_off_frame("rustgis-sql-run", &slot, move || {
-        let r = duckdb::run(&duckdb::Query { sql: &sql2, database: db.as_ref(), crs: None }).map_err(|e| e.to_string());
+        let r = duckdb::run(&duckdb::Query { sql: &sql2, database: db.as_ref(), crs: None }).map_err(QueryError::from);
         *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
     });
     app.session.notify(tl!("Running the query for the map…").to_string(), false);
@@ -436,7 +479,15 @@ fn results(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     match &app.ui.sql.result {
         None => {}
         Some(Err(e)) => {
-            ui.label(RichText::new(e.chars().take(2000).collect::<String>()).color(t.red));
+            let original = &e.message;
+            let prefix: String = original.chars().take(e.reason_at + 2_000).collect();
+            let cause = crate::diagnosticlog::plain_cause(&prefix).unwrap_or(prefix);
+            let shown: String = cause.chars().take(2000).collect();
+            ui.label(RichText::new(crate::i18n::shaped(&shown)).color(t.red));
+            if let Some(code) = e.code {
+                ui.label(crate::i18n::t_raw(code.spec().action));
+            }
+            crate::diagnosticlog::message_details(ui, original);
         }
         Some(Ok(v)) => {
             let columns: Vec<String> =
@@ -506,13 +557,16 @@ mod tests {
     fn names_that_cant_be_read_are_said_and_names_read_are_not() {
         let mut s = rustgis_engine::Session::new(rustgis_engine::Project::default());
         let mark = s.notice_mark();
-        assert!(names_or_say(&mut s, Err("no threads left".into())).is_empty());
+        assert!(names_or_say(&mut s, Err(String::from("no threads left").into())).is_empty());
         let said = s.notices_since(mark);
         assert!(said.len() == 1 && said.iter().all(|n| n.text.contains("couldn't be read: no threads left")), "{said:?}");
         let mark = s.notice_mark();
         let names = names_or_say(&mut s, Ok(vec![("main".to_string(), "parcels".to_string())]));
         assert_eq!(names, vec![("main".to_string(), "parcels".to_string())]);
         assert!(s.notices_since(mark).is_empty());
+        let mark = s.notice_mark();
+        names_or_say(&mut s, Err(String::from("[error.permission-denied] untyped text").into()));
+        assert!(rustgis_engine::data::error::ErrorCode::from_message(&s.notices_since(mark)[0].text).is_none());
     }
 
     #[test]
@@ -551,5 +605,112 @@ mod tests {
         assert!(run_pressed(&[key(true, egui::Modifiers::COMMAND), key(false, egui::Modifiers::COMMAND)]), "a press among repeats");
         assert!(!run_pressed(&[key(false, egui::Modifiers::NONE)]), "Enter alone breaks the line");
         assert!(run_pressed(&[key(false, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)]), "Shift aside, as before");
+    }
+    /// Real preview, completion and map workers keep cache I/O causes through their landing paths.
+    #[cfg(unix)]
+    #[test]
+    fn query_workers_keep_io_causes_and_history_rules() {
+        use rustgis_engine::data::{error::ErrorCode, source::duckdb};
+        use std::os::unix::fs::PermissionsExt;
+        if !duckdb::test_runs().unwrap() {
+            return;
+        }
+        if std::env::var_os("RUSTGIS_SQL_PANE_REFUSAL").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            // Only existence is checked before the cache refusal; DuckDB never reads this file.
+            std::fs::write(dir.path().join("never-read.duckdb"), b"").unwrap();
+            let cache = dir.path().join("cache");
+            std::fs::create_dir(&cache).unwrap();
+            std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o500)).unwrap();
+            if std::fs::write(cache.join("probe"), b"").is_ok() {
+                std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+                assert!(std::env::var_os("RUSTGIS_REQUIRE_DUCKDB").is_none(), "this fixture needs directory modes enforced");
+                eprintln!("skipped: this fixture needs mode-0500 directory permissions enforced");
+                return;
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "sqlpane::tests::query_workers_keep_io_causes_and_history_rules"])
+                .env("RUSTGIS_SQL_PANE_REFUSAL", dir.path().join("never-read.duckdb"))
+                .env("RUSTGIS_DUCKDB_CACHE", &cache)
+                .output();
+            std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let output = output.unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed; 0 failed"));
+            return;
+        }
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let ctx = egui::Context::default();
+        let finish = |app: &mut RustGisApp| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                poll(app, &ctx);
+                if app.ui.sql.running.is_none() && app.ui.sql.names_job.is_none() && app.ui.sql.adding.is_none() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "SQL worker did not complete");
+                std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: poll real worker slots until completion
+            }
+        };
+        let before = serde_json::to_value(&app.session.project).unwrap();
+        let history = (app.session.undo_depth(), app.session.redo_labels().count());
+        let mark = app.session.notice_mark();
+        let database = std::path::PathBuf::from(std::env::var_os("RUSTGIS_SQL_PANE_REFUSAL").unwrap());
+        app.run("ui.pane.sql", json!({"sql": "SELECT 1", "database": database, "run": true})).unwrap();
+        finish(&mut app);
+        let preview = app.ui.sql.result.as_ref().unwrap().as_ref().unwrap_err().to_string();
+        let notices = app.session.notices_since(mark);
+        assert_eq!(notices.len(), 1);
+        let names = notices[0].text.clone();
+        assert!(preview.contains("Permission denied") && names.contains("Permission denied"), "{preview}; {names}");
+        let mark = app.session.notice_mark();
+        // The full-run worker is the same one used after a previously successful preview.
+        add_to_map(&mut app);
+        finish(&mut app);
+        let notices = app.session.notices_since(mark);
+        assert_eq!(notices.len(), 2);
+        assert!(!notices[0].error && notices[1].error);
+        let full = notices[1].text.clone();
+        assert_eq!(app.ui.sql.result.as_ref().unwrap().as_ref().unwrap_err().to_string(), preview);
+        assert!(app.ui.sql.history.is_empty());
+        assert_eq!(serde_json::to_value(&app.session.project).unwrap(), before);
+        assert_eq!((app.session.undo_depth(), app.session.redo_labels().count()), history);
+        // Polling success is what records a query; a credential-bearing success is still excluded.
+        for (query, expected) in [("SELECT 'token=private'", Vec::<String>::new()), ("SELECT 2", vec!["SELECT 2".to_string()])] {
+            app.ui.sql.shown.0 = query.into();
+            let slot = Slot::default();
+            *slot.lock().unwrap() = Some(Ok(json!({"columns": [], "rows": []})));
+            app.ui.sql.running = Some(slot);
+            poll(&mut app, &ctx);
+            assert_eq!(app.ui.sql.history, expected);
+        }
+        let codes = [preview, names, full].map(|e| ErrorCode::from_message(&e));
+        assert_eq!(codes, [Some(ErrorCode::PermissionDenied); 3]);
+        run(&mut app);
+        finish(&mut app);
+        let original = app.ui.sql.result.as_ref().unwrap().as_ref().unwrap_err().to_string();
+        use egui_kittest::kittest::Queryable;
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 560.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                show(app, ui, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        h.get_by_label(crate::i18n::t("Technical details")).click();
+        h.run();
+        let copy = h.get_by_label(crate::i18n::t("Copy diagnostics")).rect();
+        assert!(h.ctx.content_rect().contains_rect(copy), "{copy:?}");
+        h.get_by_label(crate::i18n::t("Copy diagnostics")).click();
+        assert!((0..8).any(|_| {
+            h.step();
+            h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == &original))
+        }));
     }
 }
