@@ -97,6 +97,11 @@ impl QueryError {
     fn reason(&self) -> &str {
         self.message.get(self.reason_at..).unwrap_or(&self.message)
     }
+
+    fn redacted(self) -> Self {
+        let reason = rustgis_engine::Session::redacted(self.reason()).into_string();
+        Self::new(self.code, reason)
+    }
 }
 
 impl From<rustgis_engine::data::DataError> for QueryError {
@@ -177,7 +182,7 @@ fn database_text(a: &str) -> String {
 /// said once.
 fn names_or_say(session: &mut rustgis_engine::Session, read: Result<Vec<(String, String)>, QueryError>) -> Vec<(String, String)> {
     read.unwrap_or_else(|e| {
-        let said = i18n::fmt("The database's table names for completion couldn't be read: {reason}", &[("reason", e.reason())]);
+        let said = i18n::fmt_raw("The database's table names for completion couldn't be read: {reason}", &[("reason", e.reason())]);
         session.warn(match e.code {
             Some(code) => code.message(said),
             None => said,
@@ -205,7 +210,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                 save("sql_history", &serde_json::to_string(&st.history).unwrap_or_default());
             }
         }
-        st.result = Some(r);
+        st.result = Some(r.map_err(QueryError::redacted));
     }
     if let Some(slot) = &st.names_job
         && let Some(r) = take(slot)
@@ -483,9 +488,13 @@ fn results(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let prefix: String = original.chars().take(e.reason_at + 2_000).collect();
             let cause = crate::diagnosticlog::plain_cause(&prefix).unwrap_or(prefix);
             let shown: String = cause.chars().take(2000).collect();
-            ui.label(RichText::new(crate::i18n::shaped(&shown)).color(t.red));
+            let shown = match shown.strip_prefix("SQL: ") {
+                Some(rest) => i18n::fmt("{command}: {cause}", &[("command", tl_raw!("SQL")), ("cause", rest)]),
+                None => crate::i18n::shaped(&shown),
+            };
+            ui.label(RichText::new(shown).color(t.red));
             if let Some(code) = e.code {
-                ui.label(crate::i18n::t_raw(code.spec().action));
+                ui.label(crate::i18n::t(code.spec().action));
             }
             crate::diagnosticlog::message_details(ui, original);
         }
@@ -566,7 +575,43 @@ mod tests {
         assert!(s.notices_since(mark).is_empty());
         let mark = s.notice_mark();
         names_or_say(&mut s, Err(String::from("[error.permission-denied] untyped text").into()));
-        assert!(rustgis_engine::data::error::ErrorCode::from_message(&s.notices_since(mark)[0].text).is_none());
+        let text = &s.notices_since(mark)[0].text;
+        assert!(rustgis_engine::data::error::ErrorCode::from_message(text).is_none(), "{text}");
+        assert!(text.starts_with("The database's") && text.ends_with("[error.permission-denied] untyped text"), "{text}");
+    }
+
+    #[test]
+    fn preview_errors_redact_secrets_before_display_and_copy() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::error::ErrorCode;
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let ctx = egui::Context::default();
+        let slot: Answer<Value> = Slot::default();
+        *slot.lock().unwrap() = Some(Err(QueryError::new(
+            Some(ErrorCode::PermissionDenied),
+            "HTTP Error: Unable to connect to https://me:supersecret@data.example/x.parquet?token=private123".into(),
+        )));
+        app.ui.sql.running = Some(slot);
+        poll(&mut app, &ctx);
+        let stored = app.ui.sql.result.as_ref().unwrap().as_ref().unwrap_err();
+        assert_eq!(stored.code, Some(ErrorCode::PermissionDenied));
+        assert!(!stored.message.contains("supersecret"), "{}", stored.message);
+        assert!(!stored.message.contains("private123"), "{}", stored.message);
+        let expected_copy = stored.message.clone();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 560.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                results(app, ui, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(2);
+        h.get_by_label(crate::i18n::t("Technical details")).click();
+        h.run();
+        h.get_by_label(crate::i18n::t("Copy diagnostics")).click();
+        assert!((0..8).any(|_| {
+            h.step();
+            h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == &expected_copy))
+        }));
     }
 
     #[test]
