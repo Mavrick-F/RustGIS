@@ -124,11 +124,17 @@ pub fn land(app: &mut RustGisApp) -> bool {
     let done = job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     let Some((done, write)) = done else { return true };
     let (started, command) = (job.started.clone(), job.command);
+    let cancelled = job.control.is_cancelled();
     let table_step = job.table_step.take();
     app.export_job = None;
     // Its notices (a failure among them) are the command's; the answer was for a script, which
     // waits for its own.
-    let landed = exports::export_land(&mut app.session, started, done);
+    let mark = app.session.notice_mark();
+    let on = started.started_on();
+    let (landed, outcome) = exports::export_land_with_outcome(&mut app.session, started, done);
+    if !cancelled && let Err(error) = &landed {
+        app.session.keep_background_failure(mark, command, error, on, outcome);
+    }
     if let Ok(answer) = &landed {
         if let Some(step) = table_step {
             app.record_step(command, &step.params, step.active);
