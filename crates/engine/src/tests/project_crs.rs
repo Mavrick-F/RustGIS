@@ -298,7 +298,7 @@ fn a_raster_in_wgs84_gives_none_and_one_that_names_its_system_gives_it() {
     let wgs84 = dir.join("wgs84.tif");
     std::fs::write(&wgs84, rustgis_data::raster::geotiff::write(&r, 0).unwrap()).unwrap();
     s.run("layer.addData", &json!({"path": wgs84})).unwrap();
-    assert!(!s.map().layers.last().unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().crs_assumed);
+    assert!(!s.map().layer_by_name("wgs84").unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().crs_assumed);
     assert_eq!(s.project.coordinate_system, None);
     assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("coordinate system")), "{:?}", s.notices);
     // With its .prj: LV95.
