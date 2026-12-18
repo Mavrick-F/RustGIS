@@ -1617,7 +1617,15 @@ pub(crate) fn first_layer_watch(s: &Session, spec: &crate::CommandSpec) -> Optio
     let waiting = &p.first_layer.pending;
     let before =
         p.maps.iter().flat_map(|m| m.layers.iter()).map(rustgis_map::Layer::instance_id).filter(|id| !waiting.contains(id)).collect();
-    let maps = p.maps.iter().map(rustgis_map::Map::instance_id).collect();
+    // Only maps already in Web Mercator before the step may follow the system, and not the active
+    // map when `map.projection` is explicitly choosing its projection.
+    let explicit_projection = if spec.id == "map.projection" { p.maps.get(p.active_map).map(rustgis_map::Map::instance_id) } else { None };
+    let maps = p
+        .maps
+        .iter()
+        .filter(|m| m.projection == rustgis_map::Projection::WebMercator && Some(m.instance_id()) != explicit_projection)
+        .map(rustgis_map::Map::instance_id)
+        .collect();
     Some(FirstLayerWatch { opened: s.opened, before, maps, adds_data })
 }
 
@@ -1625,8 +1633,9 @@ pub(crate) fn first_layer_watch(s: &Session, spec: &crate::CommandSpec) -> Optio
 pub(crate) struct FirstLayerWatch {
     opened: u64,
     before: std::collections::HashSet<u64>,
-    /// The maps in the project before the step: one it made (Import Map) keeps the projection it
-    /// was given.
+    /// The maps already in Web Mercator before the step (excluding an active map whose projection
+    /// `map.projection` is choosing): one the step made (Import Map) or explicitly projected keeps
+    /// the projection it was given.
     maps: std::collections::HashSet<u64>,
     /// The step adds data: the layers it added are looked at, besides the rasters waiting.
     adds_data: bool,
@@ -1665,9 +1674,9 @@ pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened,
     }
     let p = &mut s.project;
     let (mut found, mut waiting) = (None, Vec::new());
-    let candidate = |l: &rustgis_map::Layer| {
+    let is_candidate = |seen: &crate::project::FirstLayerSeen, l: &rustgis_map::Layer| {
         let id = l.instance_id();
-        (if *adds_data { !before.contains(&id) } else { p.first_layer.pending.contains(&id) }) && !p.first_layer.considered.contains(&id)
+        (if *adds_data { !before.contains(&id) } else { seen.pending.contains(&id) }) && !seen.considered.contains(&id)
     };
     // The maps that follow the system, if one is found: decided before the layers are marked.
     let fresh: Vec<usize> = p
@@ -1678,16 +1687,15 @@ pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened,
             maps.contains(&m.instance_id())
                 && m.projection == rustgis_map::Projection::WebMercator
                 && !m.layers.is_empty()
-                && m.layers.iter().all(&candidate)
+                && m.layers.iter().all(|l| is_candidate(&p.first_layer, l))
         })
         .map(|(i, _)| i)
         .collect();
     for l in p.maps.iter().flat_map(|m| m.layers.iter()) {
-        let id = l.instance_id();
-        let candidate = if *adds_data { !before.contains(&id) } else { p.first_layer.pending.contains(&id) };
-        if !candidate || p.first_layer.considered.contains(&id) {
+        if !is_candidate(&p.first_layer, l) {
             continue;
         }
+        let id = l.instance_id();
         let system = layer_system(l);
         if system.is_none() && l.raster.as_ref().is_some_and(|r| r.data.is_none()) {
             waiting.push(id);
@@ -1713,12 +1721,23 @@ pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened,
         p.coordinate_system = Some(crs);
         p.first_layer.settle();
         // A system a map can't be drawn in (one in degrees) leaves the maps in Web Mercator, as
-        // `map.new` does when it makes one.
+        // `map.new` does when it makes one. Each map is also checked against `projection_refused`
+        // so a map holding geographic data never switches to an engineering projection (#1971).
+        let mut removed_tiles = Vec::new();
         let said = match super::navigate::map_projection_for(crs) {
             Ok(projection) => {
                 let mut drawn = Vec::new();
                 for i in fresh {
                     if let Some(m) = p.maps.get_mut(i) {
+                        if super::navigate::projection_refused(m, &projection).is_some() {
+                            continue;
+                        }
+                        if projection == rustgis_map::Projection::Engineering {
+                            let tiles = super::navigate::ready_map(m, true);
+                            if tiles > 0 {
+                                removed_tiles.push((m.name.clone(), tiles));
+                            }
+                        }
                         m.set_projection(projection.clone());
                         drawn.push(format!("'{}'", m.name));
                     }
@@ -1732,6 +1751,9 @@ pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened,
             }
             Err(why) => format!("new layers are held in it, and maps stay in Web Mercator: {why}"),
         };
+        for (map, tiles) in removed_tiles {
+            super::navigate::say_tiles_removed(s, &map, tiles);
+        }
         s.notify(format!("The project's coordinate system is now {}, from layer '{name}': {said}", crs.label()), false);
     }
 }

@@ -928,3 +928,48 @@ fn a_rotation_set_on_a_raster_drawn_from_its_header_is_kept_when_its_pixels_land
     s.notice_landed_rasters();
     assert_eq!(rotation(&s), 0.0);
 }
+
+/// An explicit `map.projection` to Web Mercator is not overwritten when a pending raster lands
+/// during that step, whether switching back from another projection or setting Web Mercator
+/// directly; the project still takes the raster's coordinate system.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_explicit_projection_change_is_kept_when_a_pending_raster_lands() {
+    let assumed = || {
+        let mut r = utm_raster();
+        (r.crs, r.crs_assumed) = (Crs::LonLat, true);
+        r
+    };
+    for start_robinson in [true, false] {
+        let mut s = Session::new(Project::default());
+        let finish = add_preview(&mut s, assumed());
+        if start_robinson {
+            s.run("map.projection", &json!({"type": "robinson"})).unwrap();
+        }
+        finish(Ok((utm_raster(), false)));
+        s.notice_landed_rasters();
+        let out = s.run("map.projection", &json!({"type": "mercator"})).unwrap();
+        assert_eq!(out["projection"], json!("mercator"), "start_robinson={start_robinson}");
+        assert_eq!(s.map().projection.code(), "mercator", "start_robinson={start_robinson}");
+        assert_eq!(s.project.coordinate_system, Some(Crs::Epsg(32632)), "start_robinson={start_robinson}");
+    }
+}
+
+/// When an engineering drawing added to a separate map supplies the project's coordinate system,
+/// an earlier Web Mercator map holding a pending geographic raster is not switched to the
+/// engineering projection (#1971).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_pending_geographic_raster_map_stays_in_web_mercator_when_an_engineering_drawing_sets_the_project_system() {
+    let mut assumed = utm_raster();
+    (assumed.crs, assumed.crs_assumed) = (Crs::LonLat, true);
+    let mut s = Session::new(Project::default());
+    let _finish = add_preview(&mut s, assumed);
+    let geo_map = s.project.active_map;
+    let drawing = r#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"ENGINEERING"}},"features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Point","coordinates":[10.0,20.0]}}]}"#;
+    s.run("layer.addDataText", &json!({"fileName": "Section.geojson", "text": drawing})).unwrap();
+    assert_eq!(s.project.coordinate_system, Some(Crs::Engineering));
+    assert_ne!(s.project.active_map, geo_map);
+    assert_eq!(s.map().projection, rustgis_map::Projection::Engineering);
+    assert_eq!(s.project.maps[geo_map].projection, rustgis_map::Projection::WebMercator);
+}
