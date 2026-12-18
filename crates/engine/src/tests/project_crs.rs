@@ -282,7 +282,21 @@ fn a_raster_in_wgs84_gives_none_and_one_that_names_its_system_gives_it() {
     assert_eq!(s.project.coordinate_system, None);
     // Naming WGS 84 gives none either, and says nothing: the ordinary first layer of a new project.
     let mark = s.notice_mark();
-    let wgs84 = grid(&dir, "wgs84", 8.0, 46.0, rustgis_data::raster::wkt::to_wkt(Crs::LonLat));
+    let gt = rustgis_data::raster::GeoTransform { origin_x: 8.0, origin_y: 46.0, pixel_width: 0.5, pixel_height: -0.5 };
+    let r = rustgis_data::raster::Raster::new(
+        "wgs84",
+        2,
+        2,
+        vec![vec![1.0, 2.0, 3.0, 4.0]],
+        gt,
+        Crs::LonLat,
+        None,
+        rustgis_data::raster::ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    let wgs84 = dir.join("wgs84.tif");
+    std::fs::write(&wgs84, rustgis_data::raster::geotiff::write(&r, 0).unwrap()).unwrap();
     s.run("layer.addData", &json!({"path": wgs84})).unwrap();
     assert!(!s.map().layers.last().unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().crs_assumed);
     assert_eq!(s.project.coordinate_system, None);
