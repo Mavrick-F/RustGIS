@@ -1417,7 +1417,7 @@ fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
     }
     let t = write_target(s, p)?;
     let fi = field_of(s, t, ps(p, "field").ok_or("field is required")?)?;
-    let ty = match ps(p, "type").ok_or("type is required")?.to_ascii_lowercase().as_str() {
+    let ty = match ps(p, "type").ok_or_else(|| super::required_parameter(p, "type", "type is required"))?.to_ascii_lowercase().as_str() {
         "date" => FieldType::Date,
         "datetime" | "date-time" | "timestamp" => FieldType::DateTime,
         other => {
