@@ -815,7 +815,7 @@ impl ToolRun {
                         r.losses.extend(losses);
                     }
                     if let Err(e) = result.as_mut().map_or(Ok(()), |r| inputs.hold_results(r)) {
-                        result = Err(e);
+                        result = Err(hold_error(name, control, e));
                     }
                     ToolDone {
                         inputs: Vec::new(),
@@ -4937,6 +4937,16 @@ pub fn run_tool_with(
     s.invoke_tool(op, control)
 }
 
+/// Codes a Cancel raised while holding a tool's outputs in the project's coordinate system;
+/// ordinary conversion or engineering-drawing refusals keep their own text.
+fn hold_error(name: &str, control: &rustgis_analysis::control::Control, e: String) -> String {
+    if control.is_cancelled() && e == rustgis_data::DataError::Cancelled.to_string() {
+        ErrorCode::OperationCancelled.message(format!("{name} was cancelled"))
+    } else {
+        e
+    }
+}
+
 /// Runs only the immutable tool/schema/load admitted by policy.
 pub(crate) fn execute(
     s: &mut Session,
@@ -5009,9 +5019,18 @@ pub(crate) fn execute(
             let tiled = tiled_for(pin);
             let inputs = match map_inputs(s, Some(spec), params, tiled) {
                 Ok(inputs) => MapInputs { room, ..inputs },
-                // A batch item that can't read its input is kept in the history as a failed run.
-                Err(e) if opts.record.is_some() => return apply_with(s, run_of(t0), kept(), Err(e), now_ms().saturating_sub(t0), opts),
-                Err(e) => return Err(e),
+                Err(e) => {
+                    let e = if control.is_cancelled() {
+                        ErrorCode::OperationCancelled.message(format!("{} was cancelled while it read its inputs", spec.name))
+                    } else {
+                        e
+                    };
+                    // A batch item that can't read its input is kept in the history as a failed run.
+                    if opts.record.is_some() {
+                        return apply_with(s, run_of(t0), kept(), Err(e), now_ms().saturating_sub(t0), opts);
+                    }
+                    return Err(e);
+                }
             };
             let mut res = if let Some(plugin) = pin.plugin() {
                 let (_, tool) = rustgis_plugins::split_id(spec.id).ok_or("invalid plugin tool id")?;
@@ -5034,7 +5053,7 @@ pub(crate) fn execute(
                 res.as_mut().map_or(Ok(()), |r| inputs.hold_results(r))
             };
             if let Err(e) = held {
-                res = Err(e);
+                res = Err(hold_error(spec.name, control, e));
             }
             let ids = full_ids(&inputs.loaded);
             #[cfg(not(target_arch = "wasm32"))]

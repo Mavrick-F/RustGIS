@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(control.looked(), 1);
         let blind = Control::cancelled_once_started();
         let res = crate::run_under("Blind", &blind, || Ok::<_, String>(()));
-        let blind_error = res.unwrap_err();
+        let Err(blind_error) = res else { panic!("cancelled all the same, by whoever ran it") };
         assert_eq!(blind.looked(), 0, "but the work never looked");
         // An ordinary control isn't cancelled by starting.
         let plain = Control::new();
