@@ -1088,9 +1088,9 @@ offline map opened, layers pasted) that says what system
 it is in (a raster's, or a file's such as a GeoPackage's or a Shapefile's `.prj`), and says so; Undo
 takes it back with the layer. A tool's output gives none. A feature layer in WGS 84 gives none,
 whether its file names it or names no system and it is taken for longitude/latitude, so a later
-layer in a projected system gives its own; nor does a raster read as WGS 84 because its coordinates
-look like degrees. A raster that names WGS 84 or another system in degrees gives that, and new maps
-then stay in Web Mercator. The map the layer went into is drawn in the system too, when it was
+layer in a projected system gives its own; nor does a raster in WGS 84, whether it names it or is
+read so because its coordinates look like degrees. A raster that names another system in degrees
+gives that, and maps then stay in Web Mercator. The map the layer went into is drawn in the system too, when it was
 empty and still in Web Mercator (the map of a new project), so a layer in a projected system is drawn
 as it is stored, without a Web Mercator copy of it; a map whose projection was changed keeps it, as
 does one that already held a layer in longitude/latitude. A large GeoTIFF file the app draws while its overview loads gives the

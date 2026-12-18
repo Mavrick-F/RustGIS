@@ -1633,13 +1633,16 @@ pub(crate) struct FirstLayerWatch {
 }
 
 /// The coordinate system a layer says it is in: a raster's, or the one a feature layer was read
-/// in. `None` for a feature layer in longitude/latitude, whether its file named WGS 84 or nothing
-/// (a reader leaves `Dataset::crs` empty for it), a raster read as WGS 84 because its coordinates
-/// look like degrees, and a scan not yet placed. A raster that names WGS 84 or another system in
-/// degrees gives that.
+/// in. `None` for a layer in WGS 84 longitude/latitude, whether its file named it or named nothing
+/// (a reader leaves `Dataset::crs` empty for such a feature layer, and a raster whose coordinates
+/// look like degrees is read as WGS 84), and for a scan not yet placed: as the first layer of a new
+/// project, the ordinary case, it leaves the project as it was. A raster that names another system
+/// in degrees gives that.
 pub fn layer_system(l: &rustgis_map::Layer) -> Option<rustgis_data::raster::Crs> {
     match &l.raster {
-        Some(r) => r.drawing_grid().filter(|d| d.georeferenced && !d.crs_assumed).map(|d| d.crs),
+        Some(r) => {
+            r.drawing_grid().filter(|d| d.georeferenced && !d.crs_assumed && d.crs != rustgis_data::raster::Crs::LonLat).map(|d| d.crs)
+        }
         None => l.dataset.crs,
     }
 }
@@ -1710,28 +1713,26 @@ pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened,
         p.coordinate_system = Some(crs);
         p.first_layer.settle();
         // A system a map can't be drawn in (one in degrees) leaves the maps in Web Mercator, as
-        // `map.new` says when it makes one.
-        let mut drawn = Vec::new();
-        if let Ok(projection) = super::navigate::map_projection_for(crs) {
-            for i in fresh {
-                if let Some(m) = p.maps.get_mut(i) {
-                    m.set_projection(projection.clone());
-                    drawn.push(format!("'{}'", m.name));
+        // `map.new` does when it makes one.
+        let said = match super::navigate::map_projection_for(crs) {
+            Ok(projection) => {
+                let mut drawn = Vec::new();
+                for i in fresh {
+                    if let Some(m) = p.maps.get_mut(i) {
+                        m.set_projection(projection.clone());
+                        drawn.push(format!("'{}'", m.name));
+                    }
                 }
+                let maps = match drawn.as_slice() {
+                    [] => String::new(),
+                    [one] => format!("map {one} is now drawn in it, "),
+                    many => format!("maps {} are now drawn in it, ", many.join(", ")),
+                };
+                format!("{maps}new maps are drawn in it and new layers held in it")
             }
-        }
-        let maps = match drawn.as_slice() {
-            [] => String::new(),
-            [one] => format!("map {one} is now drawn in it, "),
-            many => format!("maps {} are now drawn in it, ", many.join(", ")),
+            Err(why) => format!("new layers are held in it, and maps stay in Web Mercator: {why}"),
         };
-        s.notify(
-            format!(
-                "The project's coordinate system is now {}, from layer '{name}': {maps}new maps are drawn in it and new layers held in it",
-                crs.label()
-            ),
-            false,
-        );
+        s.notify(format!("The project's coordinate system is now {}, from layer '{name}': {said}", crs.label()), false);
     }
 }
 

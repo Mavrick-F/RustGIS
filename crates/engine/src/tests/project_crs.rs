@@ -268,7 +268,7 @@ fn grid(dir: &std::path::Path, name: &str, x: f64, y: f64, prj: Option<String>) 
 }
 
 #[test]
-fn a_raster_read_as_wgs84_by_assumption_gives_none_and_one_that_names_its_system_gives_it() {
+fn a_raster_in_wgs84_gives_none_and_one_that_names_its_system_gives_it() {
     let dir = std::env::temp_dir().join(format!("rustgis-project-crs-{}-grids", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -280,6 +280,13 @@ fn a_raster_read_as_wgs84_by_assumption_gives_none_and_one_that_names_its_system
     let l = s.map().layers.last().unwrap();
     assert!(l.raster.as_ref().unwrap().data.as_ref().unwrap().crs_assumed);
     assert_eq!(s.project.coordinate_system, None);
+    // Naming WGS 84 gives none either, and says nothing: the ordinary first layer of a new project.
+    let mark = s.notice_mark();
+    let wgs84 = grid(&dir, "wgs84", 8.0, 46.0, rustgis_data::raster::wkt::to_wkt(Crs::LonLat));
+    s.run("layer.addData", &json!({"path": wgs84})).unwrap();
+    assert!(!s.map().layers.last().unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().crs_assumed);
+    assert_eq!(s.project.coordinate_system, None);
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("coordinate system")), "{:?}", s.notices);
     // With its .prj: LV95.
     let named = grid(&dir, "named", 2_600_000.0, 1_200_000.0, rustgis_data::raster::wkt::to_wkt(LV95));
     s.run("layer.addData", &json!({"path": named})).unwrap();
