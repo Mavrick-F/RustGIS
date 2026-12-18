@@ -245,7 +245,11 @@ pub const CAPABILITIES: &[&str] = &[
     KEYFRAME_TURN,
     "shaded-relief-z-scaling",
     EMPTY_GROUP_ORDER,
+    TABLE_DEFINITION_QUERY,
 ];
+/// A standalone table with a definition query (`Table::definition_query`, #4075): an older reader
+/// would open the table without it and save the project again without the query.
+pub(crate) const TABLE_DEFINITION_QUERY: &str = "table-definition-query";
 /// An animation keyframe keeping the view's bearing or pitch (`Keyframe::bearing`,
 /// `Keyframe::pitch`, #4497), north-up and untilted too: an older reader would play and export it
 /// at the camera's own bearing and pitch, and save the project without them, so that it would
@@ -267,9 +271,9 @@ pub(crate) const CRS_BLOCK: &str = "crs-block";
 /// A local engineering system (`Crs::Engineering`, `Projection::Engineering`, #1971): an older
 /// reader can't read it.
 pub(crate) const ENGINEERING_CRS: &str = "engineering-crs";
-/// A project with a coordinate system of its own, or taking one from its first layer
-/// (`Project::coordinate_system`, `Project::crs_from_first_layer`, #2032 C3a): an older reader
-/// would save it again without them.
+/// A project with a coordinate system of its own (`Project::coordinate_system`, #2032 C3a): an
+/// older reader would save it again without it. One still waiting to take a system from its first
+/// layer (`Project::crs_from_first_layer`, on for every new project) doesn't need it.
 pub(crate) const PROJECT_CRS: &str = "project-crs";
 /// A project saved with a layout open (`Project::open_layout`, #3446): an older reader would
 /// save it again without it.
@@ -725,7 +729,10 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinate_system: Option<rustgis_data::raster::Crs>,
     /// While the project has no coordinate system, the first layer added with one of its own
-    /// gives it its system ([`Project::coordinate_system`]). Off by default.
+    /// gives it its system ([`Project::coordinate_system`]), and an empty map still in Web
+    /// Mercator is drawn in it. On for a new project ([`Project::new`]); off for one saved
+    /// without it, which keeps what it saved. Saved with [`PROJECT_CRS`] only once the project
+    /// has a system: until then, it changes nothing an older reader draws, holds or saves.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub crs_from_first_layer: bool,
 }
@@ -755,6 +762,11 @@ pub struct Table {
     pub id: u32,
     #[serde(flatten)]
     pub dataset: Dataset,
+    /// SQL where clause filtering the table's rows for tools and exports, as a layer's does.
+    /// Omitted when `None`, so projects without table definition queries save byte for byte as
+    /// before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_query: Option<String>,
     /// Runtime identity of these contents; snapshots retain it, wholesale replacements renew it.
     #[serde(skip)]
     instance_id: u64,
@@ -775,12 +787,47 @@ fn next_table_instance() -> u64 {
 impl Table {
     /// Wraps a dataset under its project-local id with a fresh, unsaved runtime identity.
     pub fn new(id: u32, dataset: Dataset) -> Self {
-        Self { id, dataset, instance_id: next_table_instance(), selection: Vec::new() }
+        Self { id, dataset, definition_query: None, instance_id: next_table_instance(), selection: Vec::new() }
     }
 
     /// Identifies these live contents across ordinary edits and undo snapshots, but not replacement.
     pub fn instance_id(&self) -> u64 {
         self.instance_id
+    }
+
+    /// Resolves which rows of `dataset` a consumer reads under `policy`, mirroring
+    /// [`rustgis_map::Layer::resolve_rows`]: `Policy::All` reads every row, `Policy::Query`
+    /// applies `definition_query` alone, and `Policy::SelectionAndQuery` intersects `selection`
+    /// (when non-empty) with `definition_query`. An unreadable query leaves rows unfiltered and
+    /// retains its parser error in `query_error` so callers can report it as a loss.
+    pub fn resolve_rows(&self, dataset: &Dataset, policy: rustgis_map::rows::Policy) -> rustgis_map::rows::Resolved {
+        use rustgis_map::rows::{Policy, Resolved, Rows};
+        if policy == Policy::All {
+            return Resolved { rows: Rows::All, query_error: None };
+        }
+        let current = (policy == Policy::SelectionAndQuery && !self.selection.is_empty()).then(|| self.selection.clone());
+        let query = match rustgis_data::rows::Query::compile(self.definition_query.as_deref(), dataset) {
+            Ok(query) if query.is_filtered() => query,
+            other => return Resolved { rows: current.map_or(Rows::All, Rows::Subset), query_error: other.err() },
+        };
+        let env = rustgis_data::query::Env::default();
+        let kept = |row: &usize| *row >= dataset.features.len() || query.matches(dataset, *row, &env);
+        let rows = match current {
+            Some(rows) => Rows::Subset(rows.into_iter().filter(kept).collect()),
+            None => {
+                // Allocate indices only once the query excludes a row, keeping the all-matching
+                // path implicit as `Layer::resolve_rows` does.
+                let first_hidden = (0..dataset.features.len()).find(|row| !kept(row));
+                if let Some(first_hidden) = first_hidden {
+                    let mut rows: Vec<usize> = (0..first_hidden).collect();
+                    rows.extend((first_hidden + 1..dataset.features.len()).filter(kept));
+                    Rows::Subset(rows)
+                } else {
+                    Rows::All
+                }
+            }
+        };
+        Resolved { rows, query_error: None }
     }
 }
 
@@ -814,6 +861,9 @@ struct TableFile {
     /// The vertical system of its heights (`Dataset::crs_block`).
     #[serde(default)]
     crs_block: Option<rustgis_data::crs_block::CrsBlock>,
+    /// SQL where clause filtering the table's rows for tools and exports (`Table::definition_query`).
+    #[serde(default)]
+    definition_query: Option<String>,
 }
 
 impl From<TableFile> for Table {
@@ -832,9 +882,11 @@ impl From<TableFile> for Table {
             zm_dropped,
             held_in,
             crs_block,
+            definition_query,
         } = t;
         Table {
             id,
+            definition_query: definition_query.filter(|q| !q.trim().is_empty()),
             instance_id: next_table_instance(),
             selection: Vec::new(),
             dataset: Dataset {
@@ -1635,7 +1687,9 @@ impl Project {
             shared: Vec::new(),
             data_stores: Vec::new(),
             coordinate_system: None,
-            crs_from_first_layer: false,
+            // A new project takes its system from the first layer added, so a layer stored in a
+            // projected system is drawn as it is stored, without a Web Mercator copy.
+            crs_from_first_layer: true,
         }
     }
 
@@ -2873,7 +2927,7 @@ fn read_file_and_handle(
     read: impl FnOnce(std::io::Take<&std::fs::File>, &mut Vec<u8>, u64) -> std::io::Result<usize>,
 ) -> Result<(Vec<u8>, std::fs::File, std::fs::Metadata), String> {
     use std::io::Read;
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = std::fs::metadata(path).map_err(|e| rustgis_data::DataError::from(e).with_context(path.display()))?;
     if !meta.is_file() {
         return Err(format!("{} isn't a file", path.display()));
     }
@@ -2884,15 +2938,16 @@ fn read_file_and_handle(
         return Err(too_large());
     }
     let mut bytes = Vec::new();
-    let file = rustgis_data::provenance::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = rustgis_data::provenance::open(path).map_err(|e| rustgis_data::DataError::from(e).with_context(path.display()))?;
+    let meta = file.metadata().map_err(|e| rustgis_data::DataError::from(e).with_context(path.display()))?;
     if !meta.is_file() {
         return Err(format!("{} isn't a file", path.display()));
     }
     if meta.len() > max {
         return Err(too_large());
     }
-    read((&file).take(max.saturating_add(1)), &mut bytes, meta.len()).map_err(|e| format!("{}: {e}", path.display()))?;
+    read((&file).take(max.saturating_add(1)), &mut bytes, meta.len())
+        .map_err(|e| rustgis_data::DataError::from(e).with_context(path.display()))?;
     if bytes.len() as u64 > max {
         return Err(too_large());
     }
@@ -3777,7 +3832,7 @@ impl Durable for Project {
 impl Durable for Table {
     /// Offers classified whole fields once, before any live mutation.
     fn prepare(&self, p: &mut Prepare<'_>) {
-        let Self { id: _, dataset, instance_id: _, selection: _ } = self;
+        let Self { id: _, dataset, definition_query: _, instance_id: _, selection: _ } = self;
         let Dataset {
             name: _,
             geometry_type: _,

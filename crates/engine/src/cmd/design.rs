@@ -1883,7 +1883,7 @@ fn selection_layer(s: &Session) -> Result<u32, String> {
     let ls: Vec<u32> = s.map().layers.iter().filter(|l| !l.selection.is_empty()).map(|l| l.id).collect();
     match ls.as_slice() {
         [id] => Ok(*id),
-        [] => Err("nothing is selected".into()),
+        [] => Err(rustgis_data::error::ErrorCode::NothingSelected.message(super::NOTHING_SELECTED)),
         _ => Err("select features in one layer only".into()),
     }
 }
@@ -1937,7 +1937,7 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
         }
         l.dataset.edit_from_lonlat(merged, &held)?
     };
-    let keep = sel.first().copied().ok_or("nothing selected")?;
+    let keep = sel.first().copied().ok_or_else(|| rustgis_data::error::ErrorCode::NothingSelected.message(super::NOTHING_SELECTED))?;
     let mut changes = Vec::new();
     for r in sel.iter().skip(1).rev() {
         if let Some(before) = l.dataset.features.remove_row(*r) {
@@ -2465,7 +2465,8 @@ pub(super) fn traverse_geometry(s: &Session, p: &Json) -> Result<(u32, Geometry)
 /// the first so named ignoring case, so a name with case twins is refused. Every design command
 /// finds its fields through this (#1955).
 fn design_field(ds: &rustgis_data::Dataset, name: &str, what: &'static str) -> Result<usize, String> {
-    super::edit::kept_field(ds, name, what)?.ok_or_else(|| format!("no field named '{name}'"))
+    super::edit::kept_field(ds, name, what)?
+        .ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{name}'")))
 }
 
 fn domain(s: &mut Session, p: &Json) -> CmdResult {
@@ -2474,7 +2475,10 @@ fn domain(s: &mut Session, p: &Json) -> CmdResult {
     let l = s.map().layer(id).ok_or("no such layer")?;
     if b(p, "clear").unwrap_or(false) {
         // Clearing takes off whatever domain the name reads, twins or not.
-        let fi = l.dataset.field_index(field).ok_or_else(|| format!("no field named '{field}'"))?;
+        let fi = l
+            .dataset
+            .field_index(field)
+            .ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{field}'")))?;
         let fname = l.dataset.fields.get(fi).map(|f| f.name.clone()).ok_or("no field")?;
         let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
         l.design.domains.retain(|d| !d.field.eq_ignore_ascii_case(&fname));
@@ -2527,6 +2531,8 @@ fn domain(s: &mut Session, p: &Json) -> CmdResult {
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     l.design.domains.retain(|x| !x.field.eq_ignore_ascii_case(&fname));
     l.design.domains.push(d);
+    // The values checked are the features read for the view of a layer read in place.
+    super::select::say_streamed_checked(s, id, super::select::Checked::Domain);
     Ok(json!({"field": fname, "outside": bad}))
 }
 

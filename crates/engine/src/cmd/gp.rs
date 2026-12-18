@@ -945,18 +945,33 @@ pub(crate) enum RanAhead {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// A read-only command's prepared result, replayed by its ordinary admitted handler.
+/// A read-only or layer-creating command's prepared result, replayed by its ordinary admitted handler.
 pub(crate) struct ScriptRead {
     command: &'static str,
     params: Value,
     value: Box<dyn std::any::Any + Send>,
+    /// Worker-created `(map, layer id, instance)` identities installed by this read during recording.
+    created_layers: Vec<(u64, u32, u64)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Keeps a typed worker result in prefix order for the live command's authorized replay.
 pub(crate) fn record_read<T: Send + 'static>(s: &mut Session, command: &'static str, params: &Value, value: T) {
+    record_read_with_layers(s, command, params, value, Vec::new());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Keeps a typed worker result and any worker-created layer identities it installed during
+/// recording, so later script steps can bind to the replayed layer over its shared row storage.
+pub(crate) fn record_read_with_layers<T: Send + 'static>(
+    s: &mut Session,
+    command: &'static str,
+    params: &Value,
+    value: T,
+    created_layers: Vec<(u64, u32, u64)>,
+) {
     if let Some(Ahead::Recording(ran)) = &mut s.tools_ahead {
-        ran.push(RanAhead::Read(ScriptRead { command, params: params.clone(), value: Box::new(value) }));
+        ran.push(RanAhead::Read(ScriptRead { command, params: params.clone(), value: Box::new(value), created_layers }));
     }
 }
 
@@ -964,7 +979,7 @@ pub(crate) fn record_read<T: Send + 'static>(s: &mut Session, command: &'static 
 /// A replayed read must consume its recorded result, never recompute after a mismatch.
 /// Past the recorded prefix, return no result so the caller's normal execution guard applies.
 pub(crate) fn take_read<T: 'static>(s: &mut Session, command: &str, params: &Value) -> Result<Option<T>, String> {
-    let Some(Ahead::Taking(ran, _)) = &mut s.tools_ahead else { return Ok(None) };
+    let Some(Ahead::Taking(ran, _, _)) = &mut s.tools_ahead else { return Ok(None) };
     let mismatch = || "the script's prepared read changed: run the script again".to_string();
     let Some(next) = ran.pop_front() else { return Ok(None) };
     let RanAhead::Read(next) = next else { return Err(mismatch()) };
@@ -978,7 +993,35 @@ pub(crate) fn take_read<T: 'static>(s: &mut Session, command: &str, params: &Val
 /// Whether this typed replay created the worker's layer identity. Callers must still compare
 /// map, row storage and metadata with the live output; this never authorizes an existing layer.
 pub(super) fn replay_created_layer(s: &Session, map: u64, layer: u32, instance: u64) -> bool {
-    matches!(&s.tools_ahead, Some(Ahead::Taking(_, created)) if created.contains(&(map, layer, instance)))
+    matches!(&s.tools_ahead, Some(Ahead::Taking(_, created, _)) if created.contains(&(map, layer, instance)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Records the live `(layer_id, instance)` allocated when a replayed read installs a layer created
+/// on the worker copy, so follow-up script steps match even when unrelated layers shifted IDs.
+pub(super) fn bind_replayed_layer(s: &mut Session, map: u64, worker_layer: u32, worker_instance: u64, live_layer: u32, live_instance: u64) {
+    if let Some(Ahead::Taking(_, _, bindings)) = &mut s.tools_ahead {
+        bindings.insert((map, worker_layer, worker_instance), (live_layer, live_instance));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Whether a live `(live_layer, live_instance)` matches a worker-created layer identity during
+/// script replay: exact live binding when a replayed read installed it, or same layer id for
+/// worker-created tool outputs. Existing layers never match here.
+pub(super) fn replayed_layer_matches(
+    s: &Session,
+    map: u64,
+    worker_layer: u32,
+    worker_instance: u64,
+    live_layer: u32,
+    live_instance: u64,
+) -> bool {
+    let Some(Ahead::Taking(_, created, bindings)) = &s.tools_ahead else { return false };
+    if let Some(&(bound_layer, bound_instance)) = bindings.get(&(map, worker_layer, worker_instance)) {
+        return bound_layer == live_layer && bound_instance == live_instance;
+    }
+    worker_layer == live_layer && created.contains(&(map, worker_layer, worker_instance))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -986,7 +1029,11 @@ pub(super) fn replay_created_layer(s: &Session, map: u64, layer: u32, instance: 
 /// here.
 pub(crate) enum Ahead {
     Recording(Vec<RanAhead>),
-    Taking(std::collections::VecDeque<RanAhead>, std::collections::HashSet<(u64, u32, u64)>),
+    Taking(
+        std::collections::VecDeque<RanAhead>,
+        std::collections::HashSet<(u64, u32, u64)>,
+        std::collections::HashMap<(u64, u32, u64), (u32, u64)>,
+    ),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1054,7 +1101,7 @@ pub(crate) fn taking<T>(s: &mut Session, ran: RanAheads, run: impl FnOnce(&mut S
     if ran.selection_admission.is_some() {
         s.selection_admission = ran.selection_admission;
     }
-    s.tools_ahead = Some(Ahead::Taking(ran.tools.into(), ran.created_layers));
+    s.tools_ahead = Some(Ahead::Taking(ran.tools.into(), ran.created_layers, std::collections::HashMap::new()));
     s.files_ahead = Some(FilesAhead::Taking(ran.files.into()));
     s.grids_ahead = Some(crate::image_grid::Ahead::taking(ran.grids));
     s.zones_ahead = Some(super::imagery::ZonesAhead::Taking(ran.zones.into()));
@@ -1080,8 +1127,13 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
     // Their worker identities must survive until live replay reaches those steps too.
     let created_layers = tools
         .iter()
-        .filter_map(|ran| if let RanAhead::Tool(tool) = ran { Some(tool) } else { None })
-        .flat_map(|tool| tool.grid_outputs.iter().map(|layer| (tool.read.map.instance_id(), layer.id, layer.instance_id())))
+        .flat_map(|ran| match ran {
+            RanAhead::Tool(tool) => {
+                tool.grid_outputs.iter().map(|layer| (tool.read.map.instance_id(), layer.id, layer.instance_id())).collect::<Vec<_>>()
+            }
+            RanAhead::Read(read) => read.created_layers.clone(),
+            RanAhead::Table(_) => Vec::new(),
+        })
         .collect();
     let files = match s.files_ahead.take() {
         Some(FilesAhead::Recording(read)) => read,
@@ -1127,7 +1179,7 @@ fn read_batch_file(s: &mut Session, path: &std::path::Path) -> Result<(Dataset, 
 /// The next tool run ahead, if it is this one on the same inputs: its result, the streamed rows
 /// it read whole and how long it took. Any other drops the rest, which came after it.
 fn take_ahead(s: &mut Session, pin: &crate::policy::ToolPin, params: &Value) -> Option<Box<ToolAhead>> {
-    let Some(Ahead::Taking(ran, _)) = &mut s.tools_ahead else {
+    let Some(Ahead::Taking(ran, _, _)) = &mut s.tools_ahead else {
         crate::image_grid::invalidate_script_grids(s);
         return None;
     };
@@ -1186,11 +1238,12 @@ fn same_read(was: &Snapshot, now: &Snapshot) -> bool {
         && m.layers.iter().zip(&n.layers).all(|(a, b)| layer(a, b))
         && m.projection == n.projection
         && was.tables.len() == now.tables.len()
-        && was
-            .tables
-            .iter()
-            .zip(now.tables.iter())
-            .all(|(a, b)| a.id == b.id && a.selection == b.selection && Read::unchanged(&a.dataset, &b.dataset))
+        && was.tables.iter().zip(now.tables.iter()).all(|(a, b)| {
+            a.id == b.id
+                && a.selection == b.selection
+                && a.definition_query == b.definition_query
+                && Read::unchanged(&a.dataset, &b.dataset)
+        })
         && was.env == now.env
 }
 
@@ -1870,7 +1923,7 @@ fn inputs_of<'a>(
     }
     let Gathered { full, mut messages, mut losses, left_out_whole, work, unread, pieced, engineering, .. } = gathered;
     let mut rows = env_inputs(&snap.map, &full, &snap.env, params)?;
-    narrow_to_queries(&snap.map, spec, params, &full, &mut rows, &mut messages, &mut losses)?;
+    narrow_to_queries(&snap.map, &snap.tables, spec, params, &full, &mut rows, &mut messages, &mut losses)?;
     check_pending_overviews(&snap.map, spec, params, tiled)?;
     #[cfg(not(target_arch = "wasm32"))]
     let mut held = Vec::new();
@@ -2450,15 +2503,17 @@ impl Drop for BatchReads {
     }
 }
 
-/// Narrows the rows a tool reads of each layer to the features its definition query keeps, as the
-/// map draws them (#1995): a selection is cut to its drawn features, and a layer without one (or
-/// with only the environment's extent) reads the kept features instead of every one. A layer whose
-/// query hides every feature the tool would read is refused, as an empty list of rows means all of
-/// them. A layer a tool reads whole whatever its selection ([`reads_whole`]) is read whole, and a
-/// notice says how many features its query hides. The query is evaluated in one pass over the
-/// layer's features, without a check for Cancel, as the map's own filter is.
+/// Narrows the rows a tool reads of each layer and standalone table to the rows its definition
+/// query keeps, as the map draws a layer (#1995, #4075): a selection is cut to kept rows, and an
+/// input without one (or a layer with only the environment's extent) reads the kept rows instead
+/// of every one. An input whose query hides every row the tool would read is refused, as an empty
+/// list of rows means all of them. A layer a tool reads whole whatever its selection
+/// ([`reads_whole`]) is read whole, and a notice says how many features its query hides. The query
+/// is evaluated in one pass over the dataset's rows, without a check for Cancel, as the map's own
+/// filter is.
 fn narrow_to_queries(
     map: &rustgis_map::Map,
+    tables: &[crate::project::Table],
     spec: Option<&rustgis_analysis::ToolSpec>,
     params: &Value,
     full: &std::collections::HashMap<String, Dataset>,
@@ -2483,10 +2538,46 @@ fn narrow_to_queries(
             named.remove(i);
         }
     }
+    // Standalone tables can also be passed by numeric id (numbers in GP layer parameters always
+    // identify standalone tables, see `tools::input`), or under parameter aliases (e.g. Join Field).
+    let mut table_ids = Vec::new();
+    if let Some(spec) = spec {
+        use rustgis_analysis::ParamKind as K;
+        let is_blank = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+        let layers =
+            spec.params.iter().filter(|p| matches!(p.kind, K::Layer | K::PolygonLayer | K::PointLayer | K::VectorLayer | K::VectorLayers));
+        for p in layers {
+            if reads_whole(spec.id, p.name) || selects_in(spec.id, p.name) {
+                continue;
+            }
+            let aliases = rustgis_analysis::param_aliases(spec, p.name);
+            let keys: &[&str] = if aliases.is_empty() { std::slice::from_ref(&p.name) } else { aliases };
+            // Take only the first non-blank key in the alias group, matching tool normalization.
+            let Some(k) = keys.iter().find(|k| params.get(**k).is_some_and(|v| !is_blank(v))) else { continue };
+            let Some(v) = params.get(*k) else { continue };
+            let one = std::slice::from_ref(v);
+            for item in v.as_array().map_or(one, Vec::as_slice) {
+                if let Some(id) = item.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    table_ids.push(id);
+                } else if let Some(s) = item.as_str()
+                    && *k != p.name
+                    && !whole.iter().chain(&selected_in).any(|w| w.eq_ignore_ascii_case(s))
+                {
+                    named.push(s);
+                }
+            }
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     let mut query_errors = Vec::new();
+    let (mut layer_errors, mut table_errors) = (false, false);
     for name in named {
-        let Some(layer) = map.layer_by_name(name) else { continue };
+        let Some(layer) = map.layer_by_name(name) else {
+            if let Some(table) = crate::project::find_table(tables, name).and_then(|i| tables.get(i)) {
+                table_ids.push(table.id);
+            }
+            continue;
+        };
         let key = layer.name.to_ascii_lowercase();
         if !seen.insert(key.clone()) {
             continue;
@@ -2494,6 +2585,7 @@ fn narrow_to_queries(
         let dataset = full.get(&key).unwrap_or(&layer.dataset);
         let resolved = layer.resolve_rows(dataset, rustgis_map::rows::Policy::SelectionAndQuery, rows.get(&key).map(Vec::as_slice))?;
         if let Some(error) = resolved.query_error {
+            layer_errors = true;
             query_errors.push(format!("{}: {error}", layer.name));
         }
         if let rustgis_map::rows::Rows::Subset(narrowed) = resolved.rows {
@@ -2503,13 +2595,51 @@ fn narrow_to_queries(
             rows.insert(key, narrowed);
         }
     }
+    let mut seen_tables = std::collections::HashSet::new();
+    for id in table_ids {
+        if !seen_tables.insert(id) {
+            continue;
+        }
+        let Some(table) = tables.iter().find(|t| t.id == id) else { continue };
+        let key = table_key(table.id);
+        // Never fall back to `full.get(&table.name.to_ascii_lowercase())`: `full` stores layers by
+        // lowercase name, which would evaluate the table's query against a same-named layer.
+        let dataset = full.get(&key).unwrap_or(&table.dataset);
+        let resolved = table.resolve_rows(dataset, rustgis_map::rows::Policy::SelectionAndQuery);
+        if let Some(error) = resolved.query_error {
+            table_errors = true;
+            query_errors.push(format!("{}: {error}", table.name));
+        }
+        if let rustgis_map::rows::Rows::Subset(narrowed) = resolved.rows {
+            if narrowed.is_empty() && !dataset.features.is_empty() {
+                return Err(format!("{}: its definition query hides every feature the tool would read", table.name));
+            }
+            rows.insert(key, narrowed);
+        }
+    }
     if !query_errors.is_empty() {
         let count = query_errors.len();
-        let (layers, queries) = if count == 1 { ("layer", "that query") } else { ("layers", "those queries") };
+        let (kind, queries) = match (layer_errors, table_errors) {
+            (true, false) => {
+                if count == 1 {
+                    ("layer", "that query")
+                } else {
+                    ("layers", "those queries")
+                }
+            }
+            (false, true) => {
+                if count == 1 {
+                    ("table", "that query")
+                } else {
+                    ("tables", "those queries")
+                }
+            }
+            _ => ("inputs", "those queries"),
+        };
         // Read without the query: a loss, coded as the commands that say the same do.
         losses.push(LossMessage {
             code: LossCode::AssumedNoQuery,
-            text: format!("{count} {layers} with an unreadable definition query; reading without {queries}: {}", query_errors.join("; ")),
+            text: format!("{count} {kind} with an unreadable definition query; reading without {queries}: {}", query_errors.join("; ")),
         });
     }
     let name = spec.map_or("", |t| t.name);
@@ -3623,7 +3753,10 @@ impl Inputs for MapInputs<'_> {
         self.snap.project
     }
     fn table_selection(&self, id: u32) -> &[usize] {
-        self.snap.tables.iter().find(|t| t.id == id).map_or(&[], |t| t.selection.as_slice())
+        self.rows
+            .get(&table_key(id))
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| self.snap.tables.iter().find(|t| t.id == id).map_or(&[], |t| t.selection.as_slice()))
     }
     fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
         let (pieced, _) = self.pieced.as_ref().filter(|(p, _)| p.key == layer.to_ascii_lowercase())?;
@@ -3665,10 +3798,10 @@ impl Inputs for MapInputs<'_> {
     fn selection(&self, layer: &str) -> &[usize] {
         let Some(l) = self.snap.map.layer_by_name(layer) else {
             // A standalone table, found by name where no layer has it (as [`project_input`] does):
-            // its rows selected by Select By Attributes.
+            // its narrowed rows (definition query and selection), else its selection.
             return crate::project::find_table(&self.snap.tables, layer)
                 .and_then(|i| self.snap.tables.get(i))
-                .map_or(&[], |t| t.selection.as_slice());
+                .map_or(&[], |t| self.rows.get(&table_key(t.id)).map(Vec::as_slice).unwrap_or(&t.selection));
         };
         // Loaded selections and environment extents are already rows of the dataset returned
         // above. An extent containing none is refused before the run by `env_inputs`.
@@ -3725,7 +3858,7 @@ impl Inputs for MapInputs<'_> {
 }
 
 fn run(s: &mut Session, p: &Value) -> CmdResult {
-    let tool = ps(p, "tool").ok_or("tool is required")?.to_string();
+    let tool = ps(p, "tool").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("tool is required"))?.to_string();
     let params = p.get("params").cloned().unwrap_or(json!({}));
     run_tool_saying(s, &tool, &params)
 }
@@ -3766,9 +3899,10 @@ pub fn run_batch_with(s: &mut Session, p: &Value, control: &std::sync::Arc<rustg
     // A raster file read in place is read once for the batch, not once an item.
     #[cfg(not(target_arch = "wasm32"))]
     let _reads = BatchReads::start();
-    let tool_name = ps(p, "tool").ok_or("tool is required")?;
-    let tool_id = tool_id(tool_name).ok_or_else(|| format!("no tool '{tool_name}'"))?;
-    let spec = rustgis_analysis::tool(tool_id).ok_or_else(|| format!("no tool '{tool_name}'"))?;
+    let tool_name = ps(p, "tool").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("tool is required"))?;
+    let unknown = || rustgis_data::error::ErrorCode::UnknownTool.message(format!("no tool '{tool_name}'"));
+    let tool_id = tool_id(tool_name).ok_or_else(unknown)?;
+    let spec = rustgis_analysis::tool(tool_id).ok_or_else(unknown)?;
 
     if p.get("param").is_some_and(|v| !v.is_null() && !v.is_string()) {
         s.notify("gp.batch: 'param' must be a string, ignoring invalid value", false);
@@ -5540,7 +5674,7 @@ fn apply_with(
                         // may give its bands a scale (built-in tools write theirs in physical units).
                         // Scaled where it is decoded, as it lands, in place on its bands.
                         let added =
-                            rustgis_data::raster::read_bytes(&file_name, &bytes).map_err(|e| format!("{name}: {e}")).and_then(|mut r| {
+                            rustgis_data::raster::read_bytes(&file_name, &bytes).map_err(|e| e.with_context(&name)).and_then(|mut r| {
                                 rustgis_map::raster::physical_units(&mut r, true);
                                 super::raster::add_raster(
                                     s,
@@ -8641,7 +8775,7 @@ mod batch_tests {
         s.run("model.new", &json!({"name": "Stops", "steps": stops})).unwrap();
         let mark = s.notice_mark();
         let e = s.run("model.run", &json!({"name": "Stops"})).unwrap_err();
-        assert!(e.starts_with("step 2 (buffer)"), "{e}");
+        assert!(e.starts_with("[error.missing-parameter] step 2 (buffer)"), "{e}");
         assert!(e.ends_with(&format!("; {buffer}")), "{e}");
         assert!(said(&s, mark).is_empty(), "{:?}", said(&s, mark));
     }

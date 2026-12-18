@@ -4990,6 +4990,7 @@ impl RustGisApp {
         self.workflow.spectral.clear();
         self.workflow.spectral.clear_zone();
         crate::analysispane::forget_similar(&mut self.workflow);
+        crate::analysispane::forget_route(&mut self.workflow);
         (self.workflow.result, self.workflow.error) = (None, None);
         self.ws.task_edit = None;
         self.ws.task_step = 0;
@@ -5226,6 +5227,10 @@ impl RustGisApp {
             if id == "analysis.lineOfSight" && rustgis_engine::cmd::workflows::line_of_sight_reads_ahead(&self.session, &params) {
                 return readjob::run(self, "analysis.lineOfSight", params);
             }
+            // Routing builds and searches the line network off the window thread, with progress and Cancel.
+            if id == "analysis.route" {
+                return readjob::run(self, "analysis.route", params);
+            }
             // Zooming to a layer read in place measures the features its definition query shows
             // (#4301): the database asked, on a thread of its own.
             if let Some(command) = rustgis_engine::cmd::shown::COMMANDS.into_iter().find(|c| *c == id)
@@ -5293,11 +5298,9 @@ impl RustGisApp {
                 let mark = self.session.notice_mark();
                 return analysispane::start_from_dispatch(self, command, name, params).inspect_err(|e| self.command_failed(id, e, mark));
             }
-            // Converting the labels of a layer read in place reads all of its source first, on a
-            // thread of its own, whoever asks (a click, the assistant).
-            if id == "labels.convert"
-                && self.session.layer_id(&params).ok().and_then(|l| self.session.map().layer(l)).is_some_and(|l| l.is_streamed())
-            {
+            // Placing labels and building annotations can hold the window even when all
+            // features are already in memory (#4601).
+            if id == "labels.convert" {
                 return readjob::run(self, "labels.convert", params);
             }
         }
@@ -5448,7 +5451,9 @@ impl RustGisApp {
                 result
             }
             AppDispatch::Direct if id.starts_with(rustgis_engine::plugins::PREFIX) => self.session.run_leaving_downloads(id, &params),
-            AppDispatch::Direct => self.session.run(id, &params),
+            // What the failure left and what it was about go with its notice, for its toast and
+            // History entry; the error itself is its text, as from every other path.
+            AppDispatch::Direct => self.session.run_detailed(id, &params).map_err(String::from),
         };
         r = self.deliver_gp_files(r);
         // A reload acknowledges what it read; a save into a watched file is RustGIS's own write.
@@ -6276,10 +6281,11 @@ impl RustGisApp {
                 self.workflow.pick = None;
                 match section.and_then(|s| analysispane::SECTIONS.iter().find(|x| x.0 == s)) {
                     Some((id, _)) => {
-                        // Opening the same Similar section preserves its pending/completed result,
-                        // including when the pane was hidden while the worker finished.
-                        if *id != "similar" || self.workflow.section != *id {
+                        // Opening the same Similar or Network section preserves its pending/completed
+                        // result, including when the pane was hidden while the worker finished.
+                        if (*id != "similar" && *id != "network") || self.workflow.section != *id {
                             analysispane::forget_similar(&mut self.workflow);
+                            analysispane::forget_route(&mut self.workflow);
                             self.workflow.result = None;
                             self.workflow.error = None;
                         }
@@ -8287,7 +8293,17 @@ impl RustGisApp {
                     self.dialogs.open_on_table(which, &self.session, id)?;
                     return Ok(Value::Null);
                 }
+                // Select By Attributes opened as a failure's fix targets the layer that failed.
+                let select_layer = if which == "selectByAttributes" && p.get("layer").is_some_and(|v| !v.is_null()) {
+                    let id = self.session.layer_id(p)?;
+                    self.session.map().layer(id).map(|l| l.name.clone())
+                } else {
+                    None
+                };
                 self.dialogs.open(which, &self.session)?;
+                if let Some(layer) = select_layer {
+                    self.dialogs.layer = layer;
+                }
                 // Rename Map / Rename Layout remember which one (`target`, by name; default the
                 // one in view), so renaming another from the Browser leaves the view alone.
                 if matches!(which, "renameMap" | "renameLayout") {

@@ -920,6 +920,14 @@
             "null"
           ]
         },
+        "definition_query": {
+          "default": null,
+          "description": "SQL where clause filtering the table's rows for tools and exports (`Table::definition_query`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "features": {
           "items": {
             "$ref": "#/$defs/Feature"
@@ -1140,7 +1148,7 @@
       "description": "The project's coordinate system (#2032 C3a): new maps are drawn in it, when a map can be,\nand new empty layers hold their coordinates in it. Maps and layers already in the project\nkeep theirs. `None`: new maps in Web Mercator and new layers in longitude/latitude, as\nbefore there was one. Saved with [`PROJECT_CRS`], which an older reader refuses rather\nthan saving the project again without it."
     },
     "crs_from_first_layer": {
-      "description": "While the project has no coordinate system, the first layer added with one of its own\ngives it its system ([`Project::coordinate_system`]). Off by default.",
+      "description": "While the project has no coordinate system, the first layer added with one of its own\ngives it its system ([`Project::coordinate_system`]), and an empty map still in Web\nMercator is drawn in it. On for a new project ([`Project::new`]); off for one saved\nwithout it, which keeps what it saved. Saved with [`PROJECT_CRS`] only once the project\nhas a system: until then, it changes nothing an older reader draws, holds or saves.",
       "type": "boolean"
     },
     "data_stores": {
@@ -1465,7 +1473,8 @@
           "layout-ellipse-shadow",
           "keyframe-turn",
           "shaded-relief-z-scaling",
-          "empty-group-order"
+          "empty-group-order",
+          "table-definition-query"
         ],
         "type": "string"
       },
@@ -1692,7 +1701,8 @@
     "layout-ellipse-shadow",
     "keyframe-turn",
     "shaded-relief-z-scaling",
-    "empty-group-order"
+    "empty-group-order",
+    "table-definition-query"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

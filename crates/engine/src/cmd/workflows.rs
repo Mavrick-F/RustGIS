@@ -112,9 +112,14 @@ pub fn commands() -> Vec<C> {
             .params(
             r#"{"layer": points, "field": numeric field, "crs"?: projected coordinate system ("EPSG:32616") to make it in (default the environment's, else the layer's projected system, else degrees; "EPSG:4326" for degrees), "cellSize"?: in degrees, or in the units of the crs, "power"?: 0.5 to 10 (default 2: a value outside is set to the nearer end, with a notice), "neighbors"?: whole number 1 to 32 (default 12: above 32 is capped at 32, with a notice), "name"?: output, "ran"?: (internal: a surface the app has worked out)}"#,
         ),
-        C::new("analysis.route", "Network Analysis", "Analyze › Workflows", route).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layer": line network, "from": [lon, lat], "to": [lon, lat], "costField"?: field, "snapDistance"?: metres, "name"?: output}"#,
-        ),
+        C::new("analysis.route", "Network Analysis", "Analyze › Workflows", route)
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .read_ahead("Network Analysis", true, |s, p, _| route_ahead(s, p).map(Into::into))
+            .params(
+                r#"{"layer": line network, "from": [lon, lat], "to": [lon, lat], "costField"?: field, "snapDistance"?: metres, "name"?: output}"#,
+            ),
         C::new("analysis.neighborhood", "Neighborhood Explorer", "Analyze › Workflows", neighborhood).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r#"{"lon", "lat", "radius": metres, "layers"?: [names], "select"?: bool}"#),
@@ -124,11 +129,15 @@ pub fn commands() -> Vec<C> {
         C::new("data.profile", "Data Engineering", "Analyze › Workflows", |s, p| {
             // All resident rows: completeness profiling is independent of map filters/selection.
             let ds = feature_ds(s, p)?;
+            let id = s.layer_id(p)?;
             let rows: Vec<Value> = network::profile_fields(ds)
                 .into_iter()
                 .map(|f| json!({"field": f.name, "type": f.ty, "count": f.count, "nulls": f.nulls, "distinct": f.distinct, "truncated": f.truncated, "min": f.min, "max": f.max, "mean": f.mean, "top": f.top}))
                 .collect();
-            Ok(json!({"layer": ds.name, "features": ds.features.len(), "fields": rows}))
+            let answer = json!({"layer": ds.name, "features": ds.features.len(), "fields": rows});
+            // The features profiled are the part of a layer read in place that was read for the view.
+            super::select::say_streamed_checked(s, id, super::select::Checked::Analysis);
+            Ok(answer)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(r#"{"layer"?}"#),
@@ -1828,7 +1837,7 @@ fn new_model(s: &mut Session, p: &Value) -> CmdResult {
     if graph.is_none() {
         for st in &steps {
             if super::gp::tool_id(&st.tool).is_none() {
-                return Err(format!("unknown tool '{}'", st.tool));
+                return Err(rustgis_data::error::ErrorCode::UnknownTool.message(format!("unknown tool '{}'", st.tool)));
             }
         }
     }
@@ -2879,6 +2888,9 @@ fn load_band_math_extras(
     }
     for layer in &plan.extras {
         let read = layer.input.read()?;
+        if read.overview.is_some() {
+            return Err(full_resolution_error(&layer.input.layer_name, BAND_MATH_FULL_RES_REASON));
+        }
         let same = rasterops::same_grid(&read, src);
         loaded.push((
             ResampledSource::Layer(layer.input.layer),
@@ -3016,6 +3028,29 @@ fn collect_extra_bands<'a>(src: &'a Raster, plan: Option<&'a BandMathPlan>, stor
     out
 }
 
+const BAND_MATH_FULL_RES_REASON: &str = "band math reading other layers";
+const RESAMPLE_TARGET_FULL_RES_REASON: &str = "resampling onto another layer";
+const CHAIN_FULL_RES_REASON: &str = "a chain that reads another layer or resamples onto one";
+
+/// Error message when `layer_name` cannot be read whole at its full resolution for `needed_by`.
+fn full_resolution_error(layer_name: &str, needed_by: &str) -> String {
+    format!("{layer_name}: too large to read whole at its full size, which {needed_by} needs: clip it to a smaller extent first")
+}
+
+/// Refuses `layer` when it cannot be read whole at its full size: either a local file too large to
+/// read whole (`in_blocks::plan_read`) or a non-local layer holding an overview (such as a remote
+/// COG opened in place).
+fn require_full_resolution(layer: &Input, needed_by: &str) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let too_large = super::in_blocks::plan_read(layer).is_some();
+    #[cfg(target_arch = "wasm32")]
+    let too_large = false;
+    if too_large || (!layer.reads_local_file() && layer.held().overview.is_some()) {
+        return Err(full_resolution_error(&layer.layer_name, needed_by));
+    }
+    Ok(())
+}
+
 /// What a raster function reads of the session, and the work that applies it.
 fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
     let bound_targets = s.bound_chain_targets();
@@ -3027,14 +3062,21 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
         terrain_method(p)?;
     }
     let bm_plan = band_math_plan(s, p, BandMathPrimary::Layer { src: &src, legacy_held: None }, &[], 0, false, bound_targets.as_ref())?;
-    // Band math that reads other layers reads its layer whole, never a block at a time: a file
-    // too large for that is refused rather than read from an overview, on a coarser grid.
-    #[cfg(not(target_arch = "wasm32"))]
-    if bm_plan.as_ref().is_some_and(|plan| !plan.extras.is_empty()) && super::in_blocks::plan_read(&src).is_some() {
-        return Err(format!(
-            "{}: too large to read whole at its full size, which band math reading other layers needs: clip it to a smaller extent first",
-            src.layer_name
-        ));
+    // Band math that reads other layers (and resampling onto a target layer) reads every
+    // referenced layer whole at full size, never a block at a time or from an overview: refuse any
+    // layer too large to read whole or holding a non-local overview (such as a remote COG opened
+    // in place).
+    let has_extras = bm_plan.as_ref().is_some_and(|plan| !plan.extras.is_empty());
+    if let Some(plan) = &bm_plan
+        && !plan.extras.is_empty()
+    {
+        require_full_resolution(&src, BAND_MATH_FULL_RES_REASON)?;
+        for extra in &plan.extras {
+            require_full_resolution(&extra.input, BAND_MATH_FULL_RES_REASON)?;
+        }
+    }
+    if let Some(t) = &target {
+        require_full_resolution(t, RESAMPLE_TARGET_FULL_RES_REASON)?;
     }
     let name = out_name(p, format!("{}_{}", src.layer_name, ps(p, "function").unwrap_or("")))?;
     let defaults = s.raster_defaults.clone();
@@ -3070,17 +3112,25 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
         }));
     }
     Ok(Box::new(move || {
-        let src = src.read()?;
-        let target = read_target(target.as_ref())?;
+        let src_read = src.read()?;
+        if has_extras && src_read.overview.is_some() {
+            return Err(full_resolution_error(&src.layer_name, BAND_MATH_FULL_RES_REASON));
+        }
+        let target_read = read_target(target.as_ref())?;
+        if let (Some(target_input), Some(read)) = (&target, &target_read)
+            && read.overview.is_some()
+        {
+            return Err(full_resolution_error(&target_input.layer_name, RESAMPLE_TARGET_FULL_RES_REASON));
+        }
         let mut remaps = Remaps::default();
         let storage = match &bm_plan {
-            Some(plan) => load_band_math_extras(&src, plan, &[], 0, rustgis_data::raster::max_samples(), &mut remaps)?,
+            Some(plan) => load_band_math_extras(&src_read, plan, &[], 0, rustgis_data::raster::max_samples(), &mut remaps)?,
             None => Vec::new(),
         };
-        let extras = collect_extra_bands(&src, bm_plan.as_ref(), &storage);
-        let pixels = apply_function(&src, &p, target.as_deref(), &extras, &mut remaps, None, None)?;
+        let extras = collect_extra_bands(&src_read, bm_plan.as_ref(), &storage);
+        let pixels = apply_function(&src_read, &p, target_read.as_deref(), &extras, &mut remaps, None, None)?;
         // Only a resample takes another raster's grid.
-        let raster = derive_function(target.as_deref().unwrap_or(&src), &name, &p, pixels)?;
+        let raster = derive_function(target_read.as_deref().unwrap_or(&src_read), &name, &p, pixels)?;
         let made = made_then(raster, None, Some(remaps.then()))?;
         Ok(if is_hillshade(&p) { hillshade_look(made, &defaults) } else { made })
     }))
@@ -3680,16 +3730,7 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
     let full_res = multi_input || (uses_chain_features && planned.iter().any(|st| st.target.is_some()));
     if full_res {
         for layer in chain_layers.iter().chain(planned.iter().filter_map(|st| st.target.as_ref())) {
-            #[cfg(not(target_arch = "wasm32"))]
-            let too_large = super::in_blocks::plan_read(layer).is_some();
-            #[cfg(target_arch = "wasm32")]
-            let too_large = false;
-            if too_large || (!layer.reads_local_file() && layer.held().overview.is_some()) {
-                return Err(format!(
-                    "{}: too large to read whole at its full size, which a chain that reads another layer or resamples onto one needs: clip it to a smaller extent first",
-                    layer.layer_name
-                ));
-            }
+            require_full_resolution(layer, CHAIN_FULL_RES_REASON)?;
         }
     }
     // A file too large to read whole at its full size: a block at a time (#2865), with the cells
@@ -3755,10 +3796,7 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
         for layer in &chain_layers {
             let read = layer.read()?;
             if full_res && read.overview.is_some() {
-                return Err(format!(
-                    "{}: too large to read whole at its full size, which a chain that reads another layer or resamples onto one needs: clip it to a smaller extent first",
-                    layer.layer_name
-                ));
+                return Err(full_resolution_error(&layer.layer_name, CHAIN_FULL_RES_REASON));
             }
             loaded_layers.push(read);
         }
@@ -3771,10 +3809,10 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
                 && target.as_ref().is_some_and(|r| r.overview.is_some())
             {
                 return Err(format!(
-                    "step {} ({}): {}: too large to read whole at its full size, which a chain that reads another layer or resamples onto one needs: clip it to a smaller extent first",
+                    "step {} ({}): {}",
                     i + 1,
                     st.func,
-                    target_input.layer_name
+                    full_resolution_error(&target_input.layer_name, CHAIN_FULL_RES_REASON)
                 ));
             }
             loaded_targets.push(target);
@@ -4219,7 +4257,8 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     let field = ps(p, "field").ok_or("field is required")?;
     // Read once, not kept by name: the field named exactly, else the only one so named ignoring
     // case (an ambiguous name is refused).
-    let fi = super::edit::field_in(&ds.fields, field)?.ok_or_else(|| format!("no field named '{field}'"))?;
+    let fi =
+        super::edit::field_in(&ds.fields, field)?.ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{field}'")))?;
     let name = out_name(p, format!("{}_{field}_idw", ds.name))?;
     // Features without a place or a number are left out, and said (by kind, with a count).
     let (mut no_point, mut no_value) = (0usize, 0usize);
@@ -4434,65 +4473,288 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     }))
 }
 
-/// Routes over the query-visible resident network, independently of selection. Invalid
-/// source segments and unreadable-query fallback are reported after a successful route.
-fn route(s: &mut Session, p: &Value) -> CmdResult {
-    let id = s.layer_id(p)?;
-    let l = s.map().layer(id).ok_or("no such layer")?;
-    if l.geometry_type() != GeometryType::Polyline {
-        return Err("routes run over a line layer".into());
+/// Captures the road layer's metadata and shared row storage without copying features, so graph
+/// construction, definition-query filtering and shortest-path search run off the UI thread.
+#[derive(Clone)]
+struct RouteInput {
+    opened: u64,
+    map: u64,
+    layer_id: u32,
+    instance: u64,
+    source_name: String,
+    out_name: String,
+    data: Dataset,
+    definition_query: Option<String>,
+    cost_field: Option<usize>,
+    from: Coord,
+    to: Coord,
+    snap_m: f64,
+    project_crs: Option<rustgis_data::raster::Crs>,
+    /// Effective output CRS chosen by [`made_in_by`], so unrelated project CRS changes do not
+    /// invalidate a route whose source CRS determines its output.
+    output_crs: (rustgis_data::raster::Crs, Option<rustgis_data::raster::Crs>),
+    grid_generation: u64,
+    _retained: crate::undo_memory::ReadRows,
+}
+
+impl RouteInput {
+    fn resolve(s: &Session, p: &Value) -> Result<Self, String> {
+        let id = s.layer_id(p)?;
+        let l = s.map().layer(id).ok_or("no such layer")?;
+        if l.geometry_type() != GeometryType::Polyline {
+            return Err("routes run over a line layer".into());
+        }
+        let name = out_name(p, format!("Route on {}", l.name))?;
+        let cost = ps(p, "costField")
+            .map(|n| l.dataset.field_index(n).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{n}'"))))
+            .transpose()?;
+        let from = point(p, "from")?;
+        let to = point(p, "to")?;
+        let snap_m = f(p, "snapDistance").unwrap_or(1000.0).clamp(0.0, 1e6);
+        let project_crs = s.project.coordinate_system;
+        let output_crs = made_in_by(project_crs, (l.dataset.coord_crs(), l.dataset.crs));
+        Ok(Self {
+            opened: s.opened,
+            map: s.map().instance_id(),
+            layer_id: id,
+            instance: l.instance_id(),
+            source_name: l.name.clone(),
+            out_name: name,
+            data: l.dataset.clone(),
+            definition_query: l.definition_query.clone(),
+            cost_field: cost,
+            from,
+            to,
+            snap_m,
+            project_crs,
+            output_crs,
+            grid_generation: rustgis_data::raster::crs::grid_generation(),
+            _retained: s.undo_memory.readers().retain(l.dataset.features.pieces().collect()),
+        })
     }
-    let name = out_name(p, format!("Route on {}", l.name))?;
-    let cost = ps(p, "costField").map(|n| l.dataset.field_index(n).ok_or_else(|| format!("no field named '{n}'"))).transpose()?;
-    let resolved = l.resolve_rows(&l.dataset, rustgis_map::rows::Policy::Query, None)?;
-    let query_notice = resolved.query_error.and_then(|error| {
+
+    /// Refuses stale results if the project, map, layer, rows, schema, query, CRS, effective
+    /// output CRS or datum grids changed while the route ran.
+    fn same(&self, now: &Self, s: &Session) -> bool {
+        let layer_identity = self.layer_id == now.layer_id && self.instance == now.instance;
+        #[cfg(not(target_arch = "wasm32"))]
+        let layer_identity =
+            layer_identity || super::gp::replayed_layer_matches(s, self.map, self.layer_id, self.instance, now.layer_id, now.instance);
+        #[cfg(target_arch = "wasm32")]
+        let _ = s;
+        self.opened == now.opened
+            && self.map == now.map
+            && layer_identity
+            && self.source_name == now.source_name
+            && self.out_name == now.out_name
+            && self.data.features.shares(&now.data.features)
+            && self.data.fields == now.data.fields
+            && self.data.coord_crs() == now.data.coord_crs()
+            && self.data.crs == now.data.crs
+            && self.output_crs == now.output_crs
+            && self.definition_query == now.definition_query
+            && self.cost_field == now.cost_field
+            && self.from.x.to_bits() == now.from.x.to_bits()
+            && self.from.y.to_bits() == now.from.y.to_bits()
+            && self.to.x.to_bits() == now.to.x.to_bits()
+            && self.to.y.to_bits() == now.to.y.to_bits()
+            && self.snap_m.to_bits() == now.snap_m.to_bits()
+            && self.grid_generation == now.grid_generation
+    }
+}
+
+#[derive(Clone)]
+struct RouteOutcome {
+    dataset: Dataset,
+    hold_note: Option<String>,
+    length_m: f64,
+    cost: f64,
+    segments: usize,
+    skipped_segments: usize,
+    overflowing: usize,
+    query_notice: Option<crate::notice_text::NoticeText>,
+}
+
+#[derive(Clone)]
+struct RouteAhead {
+    input: RouteInput,
+    done: Result<RouteOutcome, String>,
+    /// The systems a missing datum grid placed the lines through, for the landing to say.
+    converted: Vec<(String, String)>,
+    /// Worker-created `(layer_id, instance)` when recorded in a script, bound to the live layer
+    /// installed at replay so follow-up lines tolerate shifted numeric layer IDs.
+    #[cfg(not(target_arch = "wasm32"))]
+    created_layer: Option<(u32, u64)>,
+}
+
+/// Evaluates the definition query and computes the shortest route off the session, checking Cancel
+/// in the query scan, graph construction and search. The lines are converted to longitude/latitude on this thread and the build's helpers: what a
+/// missing datum grid placed is given back with the route, for the command to say, wherever it ran.
+fn compute_route(input: &RouteInput) -> (Result<RouteOutcome, String>, Vec<(String, String)>) {
+    let done = rustgis_data::raster::crs::on_worker(|| route_here(input));
+    (done, rustgis_data::raster::crs::take_approximated())
+}
+
+fn route_here(input: &RouteInput) -> Result<RouteOutcome, String> {
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    let mut query_error = None;
+    let rows: Vec<usize> = match rustgis_data::rows::Query::compile(input.definition_query.as_deref(), &input.data) {
+        Ok(query) if query.is_filtered() => {
+            let env = rustgis_data::query::Env::default();
+            let mut kept = Vec::new();
+            for r in 0..input.data.features.len() {
+                if r & 4095 == 0 {
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                }
+                if query.matches(&input.data, r, &env) {
+                    kept.push(r);
+                }
+            }
+            kept
+        }
+        Ok(_) => (0..input.data.features.len()).collect(),
+        Err(error) => {
+            query_error = Some(error);
+            (0..input.data.features.len()).collect()
+        }
+    };
+    let query_notice = query_error.and_then(|error| {
         use crate::notice_text::NoticeText;
-        let detail = NoticeText::format("{layer}: {error}", [("layer", l.name.clone().into()), ("error", error.into())]);
+        let detail = NoticeText::format("{layer}: {error}", [("layer", input.source_name.clone().into()), ("error", error.into())]);
         NoticeText::unreadable_queries(1, vec![detail])
     });
-    let rows: Vec<usize> = match resolved.rows {
-        rustgis_map::rows::Rows::All => (0..l.dataset.features.len()).collect(),
-        rustgis_map::rows::Rows::Subset(rows) => rows,
-    };
     // The network in longitude/latitude, as `from` and `to` are, whatever system the layer holds
     // its coordinates in: each line given there as its graph is built, which is kept for the
     // layer's rows, so routes over a held network reuse it as they do over one in
     // longitude/latitude. A line with a place that can't be given there is left out of it, its
     // segments counted with those with invalid coordinates, rather than the route refused.
-    let system = (l.dataset.coord_crs(), l.dataset.crs);
-    let r = network::shortest_route_held(
-        &l.dataset,
-        &rows,
-        point(p, "from")?,
-        point(p, "to")?,
-        cost,
-        f(p, "snapDistance").unwrap_or(1000.0).clamp(0.0, 1e6),
-    )?;
-    let source_name = l.name.clone();
-    let mut ds =
-        Dataset::new(name, GeometryType::Polyline, vec![Field::new("length_km", FieldType::Double), Field::new("cost", FieldType::Double)]);
-    ds.push(Some(Geometry::Line(vec![r.path.clone()])), vec![Attr::Float(r.length_m / 1000.0), Attr::Float(r.cost)]);
-    hold_as(s, &mut ds, system)?;
-    let nid = super::layer::add_dataset(s, ds);
-    if let Some(notice) = query_notice {
+    let r = network::shortest_route_held(&input.data, &rows, input.from, input.to, input.cost_field, input.snap_m)?;
+    let system = (input.data.coord_crs(), input.data.crs);
+    let mut dataset = Dataset::new(
+        input.out_name.clone(),
+        GeometryType::Polyline,
+        vec![Field::new("length_km", FieldType::Double), Field::new("cost", FieldType::Double)],
+    );
+    dataset.push(Some(Geometry::Line(vec![r.path])), vec![Attr::Float(r.length_m / 1000.0), Attr::Float(r.cost)]);
+    let hold_note = hold_as_in(input.project_crs, &mut dataset, system)?;
+    Ok(RouteOutcome {
+        dataset,
+        hold_note,
+        length_m: r.length_m,
+        cost: r.cost,
+        segments: r.rows.len(),
+        skipped_segments: r.skipped_segments,
+        overflowing: r.overflowing,
+        query_notice,
+    })
+}
+
+/// Prepares desktop routing on shared rows with progress and Cancel. Invalid requests fail at
+/// admission so they are never admitted empty or computed on the window thread.
+fn route_ahead(s: &Session, p: &Value) -> Result<Option<super::reads::ReadWork>, String> {
+    let input = RouteInput::resolve(s, p)?;
+    Ok(Some(super::reads::ahead("Network Analysis", "analysis.route".into(), move || {
+        // A thread of its own: nothing it converted before is this route's.
+        let _ = rustgis_data::raster::crs::take_approximated();
+        let (done, converted) = compute_route(&input);
+        RouteAhead {
+            input,
+            done,
+            converted,
+            #[cfg(not(target_arch = "wasm32"))]
+            created_layer: None,
+        }
+    })))
+}
+
+/// Routes over the query-visible resident network, independently of selection. Desktop UI, MCP,
+/// Assistant and scripts prepare the graph build and search on a background thread and land the
+/// result here; CLI, Python and browser callers compute inline. Invalid source segments and
+/// unreadable-query fallback are reported after a successful route.
+fn route(s: &mut Session, p: &Value) -> CmdResult {
+    let input = RouteInput::resolve(s, p)?;
+    let ahead = super::reads::take::<RouteAhead>(s, "analysis.route");
+    #[cfg(not(target_arch = "wasm32"))]
+    let ahead = match ahead {
+        Some(ahead) => Some(ahead),
+        None => super::gp::take_read::<RouteAhead>(s, "analysis.route", p)?,
+    };
+    let (done, converted, worker_created) = match ahead {
+        Some(a) if a.input.same(&input, s) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            let created = a.created_layer;
+            #[cfg(target_arch = "wasm32")]
+            let created: Option<(u32, u64)> = None;
+            (a.done, a.converted, created)
+        }
+        Some(_) => return Err("the layer, its rows or its query changed while the route was computed: ask again".into()),
+        None => {
+            let (done, converted) = compute_route(&input);
+            (done, converted, None)
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let _ = worker_created;
+    s.crs_converted_elsewhere.extend(converted.iter().cloned());
+    #[cfg(not(target_arch = "wasm32"))]
+    let recording = matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_)));
+    let outcome = match done {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if recording {
+                super::gp::record_read(
+                    s,
+                    "analysis.route",
+                    p,
+                    RouteAhead { input, done: Err(err.clone()), converted, created_layer: None },
+                );
+            }
+            return Err(err);
+        }
+    };
+    if let Some(note) = &outcome.hold_note {
+        s.notify(note.clone(), false);
+    }
+    let nid = super::layer::add_dataset(s, outcome.dataset.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Some((worker_id, worker_instance)), Some(live_instance)) =
+        (worker_created, s.map().layer(nid).map(rustgis_map::Layer::instance_id))
+    {
+        super::gp::bind_replayed_layer(s, input.map, worker_id, worker_instance, nid, live_instance);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if recording {
+        let created_layer = s.map().layer(nid).map(|l| (nid, l.instance_id()));
+        let created = created_layer.map(|(lid, inst)| (input.map, lid, inst)).into_iter().collect();
+        super::gp::record_read_with_layers(
+            s,
+            "analysis.route",
+            p,
+            RouteAhead { input: input.clone(), done: Ok(outcome.clone()), converted, created_layer },
+            created,
+        );
+    }
+    let source_name = input.source_name;
+    if let Some(notice) = outcome.query_notice {
         s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
     }
-    if r.skipped_segments > 0 {
+    if outcome.skipped_segments > 0 {
         s.say(rustgis_data::loss::Note::loss(
             rustgis_data::loss::LossCode::DroppedGeometry,
-            format!("{source_name}: {} segments with invalid coordinates were omitted from the route network", r.skipped_segments),
+            format!("{source_name}: {} segments with invalid coordinates were omitted from the route network", outcome.skipped_segments),
         ));
     }
-    if r.overflowing > 0 {
+    if outcome.overflowing > 0 {
         s.notify(
             format!(
                 "{source_name}: {} line(s) cost so much that a segment's cost is past the largest number, and were closed in the route network",
-                r.overflowing
+                outcome.overflowing
             ),
             false,
         );
     }
-    Ok(json!({"layer": nid, "lengthKm": r.length_m / 1000.0, "cost": r.cost, "segments": r.rows.len()}))
+    Ok(json!({"layer": nid, "lengthKm": outcome.length_m / 1000.0, "cost": outcome.cost, "segments": outcome.segments}))
 }
 
 /// Searches query-visible resident rows independently of selection, replacing selection only
@@ -4625,7 +4887,7 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     let pts: Vec<(usize, Coord)> = match ps(p, "field") {
         Some(fname) => {
             // A count per polygon from a field (e.g. population × rate).
-            let fi = l.dataset.field_index(fname).ok_or_else(|| format!("no field named '{fname}'"))?;
+            let fi = l.dataset.field_index(fname).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{fname}'")))?;
             let rate = f(p, "rate").unwrap_or(1.0).max(0.0);
             let mut out = Vec::new();
             for r in &rows {
@@ -4752,6 +5014,14 @@ pub(super) fn numeric_fields(ds: &Dataset, p: &Value) -> Result<Vec<usize>, Stri
 /// matches `table.statistics`; on a windowed layer a query on `@row_number` counts from the
 /// window's source offset here, as on the map, while `table.statistics` counts resident rows.
 fn explore(s: &mut Session, p: &Value) -> CmdResult {
+    let (id, has_query, answer) = explore_rows(s, p)?;
+    // The features explored are the part of a layer read in place that was read for the view.
+    let what = if has_query { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis };
+    super::select::say_streamed_checked(s, id, what);
+    Ok(answer)
+}
+
+fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String> {
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
     if l.is_raster() {
@@ -4839,14 +5109,18 @@ fn explore(s: &mut Session, p: &Value) -> CmdResult {
             false,
         );
     }
-    Ok(json!({
-        "histograms": hist,
-        "fields": field_names,
-        "correlation": matrix,
-        "rows": kept_rows,
-        "definitionQuery": has_query,
-        "hiddenByQuery": hidden,
-    }))
+    Ok((
+        id,
+        has_query,
+        json!({
+            "histograms": hist,
+            "fields": field_names,
+            "correlation": matrix,
+            "rows": kept_rows,
+            "definitionQuery": has_query,
+            "hiddenByQuery": hidden,
+        }),
+    ))
 }
 
 /// Converts text on the caller's thread for scripts and browser downloads. A streamed layer
@@ -4876,9 +5150,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         s.say(note);
     }
     super::share::notify_null_numbers(s, &target, null_numbers);
-    if let Some(note) = query_note {
-        s.notify_text(note, false);
-    }
+    super::share::notify_query_note(s, query_note);
     Ok(json!({"text": text}))
 }
 
@@ -4976,7 +5248,11 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
         notes.push(format!("Exported {path}"));
         let target = path.clone();
         let query_note = super::share::query_export_note(&target, &layer.name, &query_report);
-        let refused_notes = super::share::null_numbers_note(&target, null_numbers).iter().chain(&query_note).map(|n| n.english()).collect();
+        let refused_notes = super::share::null_numbers_note(&target, null_numbers)
+            .iter()
+            .map(crate::notice_text::NoticeText::english)
+            .chain(query_note.iter().map(super::share::QueryExportNote::english))
+            .collect();
         let then = (null_numbers > 0 || query_note.is_some()).then(|| {
             Box::new(move |s: &mut Session, _: &mut Value| {
                 super::share::notify_null_numbers(s, &target, null_numbers);
@@ -5223,6 +5499,64 @@ fn suitability_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<supe
 mod tests {
     use super::{ChainMemStep, Crs, GridMeta, chain_peak_samples, metres_apart, mode_scratch_samples_for_workers};
     use rustgis_data::raster::GeoTransform;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn missing_analysis_fields_keep_the_code_and_project_unchanged() {
+        use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+        use rustgis_geom::Coord;
+        use serde_json::json;
+        let mut s = crate::Session::new(crate::Project::default());
+        let mut points = Dataset::new("Sites", GeometryType::Point, vec![Field::new("n", FieldType::Double)]);
+        for c in [Coord::new(0.0, 0.0), Coord::new(1.0, 0.0), Coord::new(0.0, 1.0)] {
+            points.push(Some(Geometry::Point(c)), vec![Attr::Float(2.0)]);
+        }
+        crate::cmd::layer::add_dataset(&mut s, points);
+        let mut areas = Dataset::new("Areas", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+        areas.push(
+            Some(Geometry::Polygon(vec![vec![vec![
+                Coord::new(0.0, 0.0),
+                Coord::new(1.0, 0.0),
+                Coord::new(1.0, 1.0),
+                Coord::new(0.0, 1.0),
+                Coord::new(0.0, 0.0),
+            ]]])),
+            vec![Attr::Int(2)],
+        );
+        crate::cmd::layer::add_dataset(&mut s, areas);
+        s.run("layer.rename", &json!({"layer":"Sites", "name":"Renamed"})).unwrap();
+        assert!(s.undo());
+        let before = serde_json::to_value(&s.project).unwrap();
+        let history = (s.undo.len(), s.redo.len(), s.dirty());
+        let mut errors = Vec::new();
+        for prepared in [false, true] {
+            let p = json!({"layer":"Sites", "field":"absent", "cellSize":1});
+            let error = if prepared {
+                match super::raster_start(&mut s, "analysis.interpolate", &p) {
+                    Err(error) => error,
+                    Ok(_) => panic!("a missing field started a raster run"),
+                }
+            } else {
+                s.run("analysis.interpolate", &p).unwrap_err()
+            };
+            errors.push(error);
+            assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
+            assert_eq!((s.undo.len(), s.redo.len(), s.dirty()), history);
+        }
+        errors.push(s.run("analysis.simulate", &json!({"layer":"Areas", "field":"absent"})).unwrap_err());
+        assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
+        assert_eq!((s.undo.len(), s.redo.len(), s.dirty()), history);
+        // Correcting the name still runs both commands and each result can be undone.
+        s.run("analysis.interpolate", &json!({"layer":"Sites", "field":"N", "cellSize":1})).unwrap();
+        assert_eq!(s.map().layers.len(), 3);
+        assert!(s.undo());
+        let made = s.run("analysis.simulate", &json!({"layer":"Areas", "field":"n", "seed":3})).unwrap();
+        let id = made["layer"].as_u64().unwrap() as u32;
+        assert_eq!(s.map().layer(id).unwrap().dataset.features.len(), 2);
+        assert!(s.undo());
+        assert_eq!(s.map().layers.len(), 2);
+        assert_eq!(errors, ["[error.field-not-found] no field named 'absent'"; 3]);
+    }
 
     #[test]
     fn a_spacing_below_a_metre_is_not_said_as_zero() {

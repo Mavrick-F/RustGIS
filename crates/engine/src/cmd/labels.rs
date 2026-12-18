@@ -146,28 +146,57 @@ thread_local! {
 
 /// What there is to draw the frame that places labels with, asked on the app's thread (a worker
 /// is given the answer).
-fn place_limit() -> usize {
+pub(super) fn place_limit() -> usize {
     let limit = rustgis_data::memory::planned(PLACE_FLOOR, usize::MAX, 1);
     #[cfg(test)]
     let limit = PLACE_LIMIT.get().unwrap_or(limit);
     limit
 }
 
-/// Whether the frame placing layer `l`'s labels in `map` would hold more than `limit`. It looks at
-/// Cancel as it counts, and counts the features for the progress: between features, so one
-/// feature's vertex count is a step without a check.
-fn too_many_to_place(map: &rustgis_map::Map, l: &Layer, limit: usize) -> Result<bool, String> {
-    let others = map.layers.iter().filter(|o| o.id != l.id && o.visible && o.raster.is_none());
-    let total: usize = others.clone().chain([l]).map(|o| o.dataset.features.len()).sum();
+/// Whether the frame placing layer `l`'s labels in `map` (or, with none, the labels of the map's
+/// layers) would hold more than `limit`. It looks at Cancel as it counts, and counts the features
+/// for the progress: between features, so one feature's vertex count is a step without a check.
+pub(super) fn too_many_to_place(map: &rustgis_map::Map, l: Option<&Layer>, limit: usize) -> Result<bool, String> {
+    let others = map.layers.iter().filter(|o| l.is_none_or(|l| o.id != l.id) && o.visible && o.raster.is_none());
+    let total: usize = others.clone().chain(l).map(|o| o.dataset.features.len()).sum();
     rustgis_data::progress::begin(total);
     let mut bytes = 0usize;
-    for (i, f) in others.chain([l]).flat_map(|o| o.dataset.features.rows()).enumerate() {
+    for (i, f) in others.chain(l).flat_map(|o| o.dataset.features.rows()).enumerate() {
         if i % 1024 == 0 {
             rustgis_data::progress::step((total - i).min(1024)).map_err(|e| e.to_string())?;
         }
         bytes = bytes.saturating_add(PLACE_FEATURE_BYTES + f.geometry().map_or(0, |g| g.coord_count()) * PLACE_VERTEX_BYTES);
     }
     Ok(bytes > limit)
+}
+
+/// `map`, a copy of the live one, as a drawing that places labels may use it: nothing drawn here
+/// may be fetched, the command declaring no network of its own, so no tiles (their labels are
+/// placed after every layer's), no terrain (water's shore heights are read from its tiles, and it
+/// places no label), no rasters (no labels), and the layers as the map holds them, not read again
+/// (all but layer `keep`, whose source the caller has dealt with).
+pub(super) fn drawn_alone(map: &mut rustgis_map::Map, keep: Option<u32>) {
+    map.tiles.clear();
+    map.view.terrain = None;
+    for other in map.layers.iter_mut().filter(|o| Some(o.id) != keep) {
+        other.source = None;
+        other.visible &= other.raster.is_none();
+    }
+}
+
+/// Where a point of the picture `(x, y)` of a view `(width, height)` of `camera` is on the map in
+/// longitude/latitude (`globe`: the map drawn as a globe, whose picture is read as it is drawn).
+pub(super) fn screen_lonlat(
+    map: &rustgis_map::Map,
+    camera: &rustgis_map::Camera,
+    (width, height): (f64, f64),
+    globe: Option<&rustgis_map::Globe>,
+    (x, y): (f64, f64),
+) -> Option<Coord> {
+    match globe {
+        Some(globe) => globe.inverse(x, y),
+        None => map.to_lonlat(camera.to_map(x, y, width, height)),
+    }
 }
 
 /// Where the map puts layer `l`'s labels, as [`placed_sites`] finds them, unless they aren't
@@ -182,7 +211,7 @@ fn place(map: rustgis_map::Map, view_size: (f64, f64), l: &Layer, limit: usize) 
     if map.label_display.paused {
         return Ok(Placed { too_many: false, sites: Default::default() });
     }
-    if too_many_to_place(&map, l, limit)? {
+    if too_many_to_place(&map, Some(l), limit)? {
         return Ok(Placed { too_many: true, sites: Default::default() });
     }
     Ok(Placed { too_many: false, sites: placed_sites(map, view_size, l)? })
@@ -210,6 +239,63 @@ struct Stamp {
     layers: Vec<Drawn>,
 }
 
+/// The style and display settings of a vector layer that affect label placement or obstacle
+/// footprints in the drawn frame.
+#[derive(PartialEq)]
+struct DrawnStyle {
+    renderer: Renderer,
+    symbol_by: rustgis_map::symbol_by::SymbolBy,
+    size_by: Option<rustgis_map::symbol_by::SizeBy>,
+    line_strokes: Vec<rustgis_map::symbology::LineStroke>,
+    fill_layers: Vec<rustgis_map::fills::FillLayer>,
+    no_fill: Option<rustgis_map::NoFill>,
+    stroke_levels: bool,
+    fill_outline_level: Option<u8>,
+    marker_rotation: Option<rustgis_map::symbology::MarkerRotation>,
+    diagram: Option<rustgis_map::diagram::DiagramSettings>,
+    mask: Option<String>,
+    raster_mask: Option<rustgis_map::effects::ValueMask>,
+    blend: rustgis_map::effects::Blend,
+    shadow: Option<rustgis_map::effects::DropShadow>,
+    glow: Option<rustgis_map::effects::OuterGlow>,
+    display_filters: Vec<rustgis_map::effects::DisplayFilter>,
+    aggregation: Option<rustgis_map::effects::Aggregation>,
+    extrusion: Option<rustgis_map::effects::Extrusion>,
+    priority: i32,
+    merged: bool,
+    inverted: bool,
+    graphics: bool,
+}
+
+impl DrawnStyle {
+    fn of(l: &Layer) -> Self {
+        DrawnStyle {
+            renderer: l.renderer.clone(),
+            symbol_by: l.symbol_by.clone(),
+            size_by: l.size_by.clone(),
+            line_strokes: l.line_strokes.clone(),
+            fill_layers: l.fill_layers.clone(),
+            no_fill: l.no_fill,
+            stroke_levels: l.stroke_levels,
+            fill_outline_level: l.fill_outline_level,
+            marker_rotation: l.marker_rotation.clone(),
+            diagram: l.diagram.clone(),
+            mask: l.mask.clone(),
+            raster_mask: l.raster_mask.clone(),
+            blend: l.blend,
+            shadow: l.shadow,
+            glow: l.glow,
+            display_filters: l.display_filters.clone(),
+            aggregation: l.aggregation.clone(),
+            extrusion: l.extrusion.clone(),
+            priority: l.priority,
+            merged: l.merged,
+            inverted: l.inverted,
+            graphics: l.graphics,
+        }
+    }
+}
+
 /// A vector layer of the map, as it was when the placement was prepared: one the frame draws, or a
 /// hidden one, which can still guide labels along its lines (by its name).
 struct Drawn {
@@ -226,6 +312,7 @@ struct Drawn {
     time: Option<String>,
     visible: bool,
     scales: (Option<f64>, Option<f64>),
+    style: DrawnStyle,
     labels: Labeling,
     definition_query: Option<String>,
     /// `None` for the layer converted when it is read in place: its features are those of its
@@ -269,6 +356,7 @@ impl Stamp {
                     time: l.time.as_ref().and_then(|t| serde_json::to_string(t).ok()),
                     visible: l.visible,
                     scales: (l.min_scale, l.max_scale),
+                    style: DrawnStyle::of(l),
                     labels: l.labels.clone(),
                     definition_query: l.definition_query.clone(),
                     rows: (!in_place).then(|| (l.dataset.features.allocation_key(), l.geometry_rev)),
@@ -316,6 +404,7 @@ impl Stamp {
                 (a.id, a.instance, a.visible, a.scales) == (b.id, b.instance, b.visible, b.scales)
                     && (&a.name, a.reference_scale, &a.time) == (&b.name, b.reference_scale, &b.time)
                     && a.transparency.to_bits() == b.transparency.to_bits()
+                    && a.style == b.style
                     && a.labels == b.labels
                     && a.definition_query == b.definition_query
                     && rows(&a.rows, &b.rows)
@@ -415,11 +504,13 @@ fn prepare_placing(
     (id, given): (u32, Given),
     pending: Option<super::whole::Pending>,
     stamp: Stamp,
+    refused: Option<&'static str>,
 ) -> ConvertAhead {
-    // No map for a tilted view, refused where the command lands (or the view changed by then):
-    // nothing to read or place for it.
+    // No map when the layer had no label text or the view was tilted, refused where the command
+    // lands (or if the layer or view changed by then): nothing to read or place for it.
     let Some(map) = map else {
-        return ConvertAhead { stamp, asked: given.name, built: Err("the view is tilted".into()), approximated: Vec::new() };
+        let why = refused.unwrap_or("the view is tilted");
+        return ConvertAhead { stamp, asked: given.name, built: Err(why.into()), approximated: Vec::new() };
     };
     // What this thread converted before isn't this preparation's.
     let _ = rustgis_data::raster::crs::take_converted();
@@ -444,17 +535,20 @@ fn prepare_placing(
 fn prepare_convert(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     let id = s.layer_id(p)?;
     let layer = s.map().layer(id).ok_or("no such layer")?;
-    // With no labels, the command can report that immediately. A tilted view prepares nothing
-    // either, but still goes through the thread: a queued command whose view is no longer tilted
-    // when it lands is refused as changed, rather than placing its labels on the app's thread.
-    let reads = has_label_text(layer, s.map().scale());
-    let work = reads.then(|| {
-        let tilted = refused_tilted(s);
-        let pending = if tilted { None } else { super::whole::Pending::of(layer) };
-        let (stamp, map) = (Stamp::of(s, id), (!tilted).then(|| s.map().detached()));
-        let given = Given::of(s, p);
-        super::reads::ahead(ctx.name, convert_key(layer), move || prepare_placing(map, (id, given), pending, stamp))
-    });
+    // A layer with no label text or a tilted view prepares nothing, but still goes through the
+    // thread: a queued command whose labels are configured or whose view is no longer tilted when
+    // it lands is refused as changed, rather than placing its labels on the app's thread.
+    let refused = if !has_label_text(layer, s.map().scale()) {
+        Some("the layer has no label field")
+    } else if refused_tilted(s) {
+        Some("the view is tilted")
+    } else {
+        None
+    };
+    let pending = if refused.is_some() { None } else { super::whole::Pending::of(layer) };
+    let (stamp, map) = (Stamp::of(s, id), refused.is_none().then(|| s.map().detached()));
+    let given = Given::of(s, p);
+    let work = Some(super::reads::ahead(ctx.name, convert_key(layer), move || prepare_placing(map, (id, given), pending, stamp, refused)));
     Ok(super::reads::Preparation { work, source: layer.source.clone(), ..Default::default() })
 }
 
@@ -482,6 +576,7 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(r#"{"on"?: bool}"#),
+        super::label_report::command(),
         C::new("labels.fonts", "Label Fonts", "View › Windows › Labeling", |_, p| {
             // The families a font picker lists, those containing `search` (in any case) if given.
             // While the app is still indexing them (commands run on its UI thread), none yet,
@@ -495,7 +590,7 @@ pub fn commands() -> Vec<C> {
         .view()
         .params(r#"{"search"?: text in the family name} → {"fonts": [the installed font families, by name], "indexing"?: true (still being indexed: none listed yet)}"#),
         C::new("labels.convert", "Convert To Annotation", "Labeling › Map Labeling", convert).roles(&[]).effects(crate::policy::Effects::NONE)
-            .read_ahead("Convert To Annotation", false, prepare_convert)
+            .read_ahead("Convert To Annotation", true, prepare_convert)
             .inputs(super::Inputs::single_layer)
         .when(need_feature_layer)
             .params(r#"{"layer"?, "name"?: string}"#),
@@ -1192,7 +1287,10 @@ fn square_to(s: &Session, p: &Value) -> Result<Option<Option<SquareTo>>, String>
     };
     let name = to.get("layer").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
     let name = name.ok_or("to is {\"layer\": a line or polygon layer's name, \"within\"?: points}")?;
-    let layer = s.map().layer_by_name(name).ok_or_else(|| format!("no layer named '{name}'"))?;
+    let layer = s
+        .map()
+        .layer_by_name(name)
+        .ok_or_else(|| rustgis_data::error::ErrorCode::LayerNotFound.message(format!("no layer named '{name}'")))?;
     if !layer.has_geometry(GeometryType::Polyline) && !layer.has_geometry(GeometryType::Polygon) {
         return Err(format!("'{name}' has no lines or polygons to be square to"));
     }
@@ -1217,7 +1315,10 @@ fn label_guide(s: &Session, p: &Value, labelled: &Layer) -> Result<Option<Option
     }
     let name = g.get("layer").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
     let name = name.ok_or("guide is {\"layer\": a line layer's name, \"field\"?: a field both layers have}")?;
-    let layer = s.map().layer_by_name(name).ok_or_else(|| format!("no layer named '{name}'"))?;
+    let layer = s
+        .map()
+        .layer_by_name(name)
+        .ok_or_else(|| rustgis_data::error::ErrorCode::LayerNotFound.message(format!("no layer named '{name}'")))?;
     if !layer.has_geometry(GeometryType::Polyline) {
         return Err(format!("'{name}' has no lines to guide labels along"));
     }
@@ -1694,16 +1795,7 @@ fn placed_sites(
     let copy = map.layer_mut(l.id).ok_or("no such layer")?;
     *copy = l.clone();
     copy.labels.enabled = true;
-    // Nothing drawn here may be fetched, the command declaring no network of its own: no tiles
-    // (their labels are placed after every layer's) or rasters (no labels), and the other layers
-    // as the map holds them, not read again.
-    map.tiles.clear();
-    // Nor terrain: water's shore heights are read from its tiles, and it places no label.
-    map.view.terrain = None;
-    for other in map.layers.iter_mut().filter(|o| o.id != l.id) {
-        other.source = None;
-        other.visible &= other.raster.is_none();
-    }
+    drawn_alone(&mut map, Some(l.id));
     // A lock holding none of the layer's labels (taken with them off or out of view) would place none.
     if map.label_lock.as_ref().is_some_and(|lock| lock.iter().all(|(k, _)| k.0 != l.id)) {
         map.label_lock = None;
@@ -1753,10 +1845,7 @@ fn placed_sites(
                 _ => (label.center_x(), label.y, label.angle),
             };
             let (x, y) = (f64::from(x), f64::from(y));
-            let at = match &globe {
-                Some(globe) => globe.inverse(x, y),
-                None => map.to_lonlat(camera.to_map(x, y, width, height)),
-            };
+            let at = screen_lonlat(&map, &camera, (width, height), globe.as_ref(), (x, y));
             // One whose middle is off the world (past the globe's edge) isn't a placed one.
             let at = at.filter(|c| c.is_finite())?;
             let mine = own.get(&k.1);
@@ -1776,12 +1865,8 @@ fn placed_sites(
                         && matches!(l.dataset.features.row(row).and_then(|f| f.geometry()), Some(Geometry::Line(_)))
                 });
             let from = label.collide.callout.and(label.collide.callout_anchor).and_then(|[ax, ay]| {
-                let (x, y) = (f64::from(label.x + ax), f64::from(label.y + ay));
-                match &globe {
-                    Some(globe) => globe.inverse(x, y),
-                    None => map.to_lonlat(camera.to_map(x, y, width, height)),
-                }
-                .filter(|c| c.is_finite())
+                let at = (f64::from(label.x + ax), f64::from(label.y + ay));
+                screen_lonlat(&map, &camera, (width, height), globe.as_ref(), at).filter(|c| c.is_finite())
             });
             Some((
                 (k.1, k.2),
