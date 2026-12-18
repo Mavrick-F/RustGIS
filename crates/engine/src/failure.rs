@@ -42,6 +42,16 @@ pub(crate) fn reads_layer(spec: &CommandSpec) -> bool {
     !crate::cmd::layer::external_dataset_selector(spec.id) && spec.param_keys().is_none_or(|keys| keys.contains(&"layer"))
 }
 
+/// Whether `spec`, reaching `reach` with what it ran, changes the project only where [`Standing`]
+/// sees it: it takes no edit transaction and reaches only files, services and the project's
+/// replacement (an export, a save, an open). A command that changes nothing beyond the view and
+/// the selection isn't one: [`Standing`] doesn't hold the selection.
+fn only_reads_and_writes_out(spec: &CommandSpec, reach: Effects) -> bool {
+    use crate::policy::Effect;
+    let outside = Effects::NONE.with(Effect::Files).with(Effect::Network).with(Effect::Replaces);
+    !spec.mutates && reach.union(outside) == outside && reach.reaches_outside_project()
+}
+
 impl Session {
     fn standing(&self) -> Standing {
         Standing {
@@ -74,7 +84,8 @@ impl Session {
         result.map_err(|message| {
             let spec = self.registry.get(id).copied();
             let reach = attempt.reach.union(spec.map_or(Effects::NONE, |spec| spec.effects));
-            let known = (!attempt.began || attempt.rolled_back) && !attempt.disturbed && self.standing() == before;
+            let left_alone = !attempt.began || attempt.rolled_back || spec.is_some_and(|spec| only_reads_and_writes_out(&spec, reach));
+            let known = left_alone && !attempt.disturbed && self.standing() == before;
             let outcome = match (known, reach.reaches_outside_project()) {
                 (false, _) => Outcome::NotStated,
                 (true, true) => Outcome::ProjectUnchanged,
@@ -126,7 +137,7 @@ mod tests {
         let mut s = Session::new(sample::world_project());
         let failed = s.run_detailed("layer.rename", &json!({"layer": "Cities", "name": ""})).unwrap_err();
         assert_eq!((failed.outcome(), failed.subject().cloned()), (Outcome::Unchanged, cities(&s)));
-        assert_eq!(failed.code(), None);
+        assert_eq!(failed.code(), Some(ErrorCode::MissingParameter));
         // Refused before it ran.
         let failed = s.run_detailed("layer.rename", &json!({"layer": "Nowhere", "name": "x"})).unwrap_err();
         assert_eq!((failed.outcome(), failed.subject(), failed.code()), (Outcome::Unchanged, None, Some(ErrorCode::LayerNotFound)));
@@ -186,9 +197,37 @@ mod tests {
         let missing = std::env::temp_dir().join("rustgis-no-such-folder").join("x");
         let add = s.run_detailed("layer.addData", &json!({"path": missing.with_extension("geojson")})).unwrap_err();
         assert_eq!(add.outcome(), Outcome::ProjectUnchanged, "{add}");
-        // An export's command makes no copy of the project to go back to.
+        // An export, a save or an open changes no more of the project than `Standing` sees.
         let export = s.run_detailed("share.exportMap", &json!({"path": missing.with_extension("png")})).unwrap_err();
-        assert_eq!(export.outcome(), Outcome::NotStated, "{export}");
+        assert_eq!((export.outcome(), export.code()), (Outcome::ProjectUnchanged, Some(ErrorCode::FileNotFound)), "{export}");
+        let open = s.run_detailed("project.open", &json!({"path": missing.with_extension("rgis")})).unwrap_err();
+        assert_eq!((open.outcome(), open.code()), (Outcome::ProjectUnchanged, Some(ErrorCode::FileNotFound)), "{open}");
+    }
+
+    #[test]
+    fn everyday_failures_say_their_code() {
+        let missing = std::env::temp_dir().join("rustgis-no-such-folder");
+        let unknown = std::env::temp_dir().join(format!("rustgis-unknown-{}.xyzzy", std::process::id()));
+        std::fs::write(&unknown, "x").unwrap();
+        let cases = [
+            ("layer.addData", json!({"path": missing.join("roads.gpkg")}), ErrorCode::FileNotFound),
+            ("layer.addData", json!({"path": unknown}), ErrorCode::UnsupportedFormat),
+            ("layer.rename", json!({"layer": "Cities", "name": " "}), ErrorCode::MissingParameter),
+            ("select.byAttributes", json!({"layer": "Cities", "where": "nofield > 3"}), ErrorCode::FieldNotFound),
+            ("edit.addField", json!({"layer": "Cities", "name": "name", "type": "text"}), ErrorCode::InvalidParameter),
+            ("edit.convertField", json!({"layer": "Cities", "field": "name", "type": "blob"}), ErrorCode::InvalidParameter),
+            ("gp.run", json!({"tool": "buffer", "params": {"input": "Cities", "distance": "x"}}), ErrorCode::InvalidParameter),
+            ("gp.run", json!({"tool": "buffer", "params": {"input": "Nowhere", "distance": 10}}), ErrorCode::LayerNotFound),
+            ("gp.run", json!({"tool": "buffer", "params": {"distance": 10}}), ErrorCode::MissingParameter),
+            ("gp.run", json!({"tool": "bufer", "params": {}}), ErrorCode::UnknownTool),
+            ("select.zoomTo", json!({}), ErrorCode::NothingSelected),
+        ];
+        for (id, params, code) in cases {
+            let mut s = Session::new(sample::world_project());
+            let failed = s.run_detailed(id, &params).unwrap_err();
+            assert_eq!(failed.code(), Some(code), "{id}: {failed}");
+        }
+        std::fs::remove_file(&unknown).unwrap();
     }
 
     #[test]

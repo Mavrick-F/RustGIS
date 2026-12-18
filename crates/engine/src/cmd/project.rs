@@ -1164,10 +1164,10 @@ fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Resul
     // writer on the window's thread. Then opened, so one it can't read is refused before it replaces
     // an open asked for earlier. Opening a regular file on a local disk doesn't wait; on a network
     // mount that doesn't answer it can, as asking for its metadata already can.
-    if !std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.is_file() {
+    if !std::fs::metadata(&path).map_err(|e| rustgis_data::DataError::from(e).with_context(path.display()))?.is_file() {
         return Err(format!("{}: not a file", path.display()));
     }
-    std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::File::open(&path).map_err(|e| rustgis_data::DataError::from(e).with_context(path.display()))?;
     let key = open_key(&path);
     let read = OpenRead::new(s, p, path, &place);
     Ok(Some(super::reads::ahead("Open Project", key, move || read.read())).into())

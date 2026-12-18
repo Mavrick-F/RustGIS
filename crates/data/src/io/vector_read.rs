@@ -158,11 +158,12 @@ fn reader(ext: &str) -> Option<Reader> {
 }
 
 fn unsupported(ext: &str) -> DataError {
-    let message = match ext {
-        "shx" | "prj" | "cpg" => format!("{ext} on its own: it is part of a Shapefile; add it together with its .shp"),
-        _ => formats::esri_package(ext).map_or_else(|| ext.to_string(), formats::package_text),
-    };
-    DataError::Unsupported(message)
+    match ext {
+        "shx" | "prj" | "cpg" => DataError::NoReader(format!("{ext} on its own: it is part of a Shapefile; add it together with its .shp")),
+        // A package is read by unpacking it, which its callers say with their own code.
+        _ => formats::esri_package(ext)
+            .map_or_else(|| DataError::NoReader(ext.to_string()), |what| DataError::Unsupported(formats::package_text(what))),
+    }
 }
 
 /// Reads native vector data. A recognised extension takes precedence; an unrecognised name can
@@ -722,7 +723,7 @@ mod tests {
         assert_eq!(capture.inputs()[0].size, Some(table.len() as u64));
 
         let companion = read(ReadInput::bytes("parcels.mid", table));
-        assert!(matches!(companion, Err(DataError::Unsupported(ext)) if ext == "mid"));
+        assert!(matches!(companion, Err(DataError::NoReader(ext)) if ext == "mid"));
 
         // An Esri package says what it is and how to get at its data, by path or by bytes, and
         // isn't read to look for another format (#4159); in any letter case.
@@ -737,6 +738,8 @@ mod tests {
 
         let known = read(ReadInput::bytes("download.gpx", TOPO));
         assert!(matches!(known, Err(DataError::Format(_))));
-        assert!(matches!(super::super::read_layers("download.bin", TOPO), Err(DataError::Unsupported(_))));
+        let unknown = super::super::read_layers("download.bin", TOPO);
+        assert!(matches!(&unknown, Err(DataError::NoReader(_))));
+        assert_eq!(unknown.err().and_then(|e| e.code()), Some(crate::error::ErrorCode::UnsupportedFormat));
     }
 }

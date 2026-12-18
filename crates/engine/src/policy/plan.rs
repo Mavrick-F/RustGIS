@@ -251,8 +251,10 @@ impl ToolPin {
     }
     /// Resolves once, pairing plugin schema with its exact manifest owner before inputs are read.
     pub(super) fn resolve(name: &str) -> Result<Self, String> {
-        let resolved = rustgis_analysis::resolve_published(name)
-            .ok_or_else(|| format!("no tool '{name}' is published; locate or reload external tools from the native app first"))?;
+        let resolved = rustgis_analysis::resolve_published(name).ok_or_else(|| {
+            rustgis_data::error::ErrorCode::UnknownTool
+                .message(format!("no tool '{name}' is published; locate or reload external tools from the native app first"))
+        })?;
         let plugin = if resolved.source() == Some(rustgis_plugins::tools::SOURCE) {
             let (id, _) = rustgis_plugins::split_id(resolved.spec().id).ok_or("invalid plugin tool id")?;
             Some(PluginPin(rustgis_plugins::get(id).filter(|p| p.enabled).ok_or("the plugin is disabled or no longer loaded")?))

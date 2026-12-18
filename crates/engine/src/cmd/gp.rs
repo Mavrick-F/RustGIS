@@ -3767,8 +3767,9 @@ pub fn run_batch_with(s: &mut Session, p: &Value, control: &std::sync::Arc<rustg
     #[cfg(not(target_arch = "wasm32"))]
     let _reads = BatchReads::start();
     let tool_name = ps(p, "tool").ok_or("tool is required")?;
-    let tool_id = tool_id(tool_name).ok_or_else(|| format!("no tool '{tool_name}'"))?;
-    let spec = rustgis_analysis::tool(tool_id).ok_or_else(|| format!("no tool '{tool_name}'"))?;
+    let unknown = || rustgis_data::error::ErrorCode::UnknownTool.message(format!("no tool '{tool_name}'"));
+    let tool_id = tool_id(tool_name).ok_or_else(unknown)?;
+    let spec = rustgis_analysis::tool(tool_id).ok_or_else(unknown)?;
 
     if p.get("param").is_some_and(|v| !v.is_null() && !v.is_string()) {
         s.notify("gp.batch: 'param' must be a string, ignoring invalid value", false);
@@ -8641,7 +8642,7 @@ mod batch_tests {
         s.run("model.new", &json!({"name": "Stops", "steps": stops})).unwrap();
         let mark = s.notice_mark();
         let e = s.run("model.run", &json!({"name": "Stops"})).unwrap_err();
-        assert!(e.starts_with("step 2 (buffer)"), "{e}");
+        assert!(e.starts_with("[error.missing-parameter] step 2 (buffer)"), "{e}");
         assert!(e.ends_with(&format!("; {buffer}")), "{e}");
         assert!(said(&s, mark).is_empty(), "{:?}", said(&s, mark));
     }
