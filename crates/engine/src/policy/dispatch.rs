@@ -138,7 +138,7 @@ impl Session {
         }
         let CallKind::Command { id, params } = &call.kind else {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field or routing commands can prepare a scoped read".into()
             );
         };
         if !matches!(
@@ -160,9 +160,10 @@ impl Session {
                 | "edit.previewShapeConversion"
                 | "raster.imageGrid"
                 | "layer.sizeBy"
+                | "analysis.route"
         ) {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field or routing commands can prepare a scoped read".into()
             );
         }
         let capture = |s: &mut Session| s.capture_read(id, params);
@@ -221,6 +222,7 @@ impl Session {
                 | "raster.spectral"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
+                | "analysis.route"
                 | "style.importQgis"
         ) && !keeps_approved_selector;
         let pins_surface_target = crate::cmd::surface::reads_in_place(self, command, original_params)
@@ -361,8 +363,8 @@ impl Session {
                             Some(room) => room.landing(|| s.invoke(op, Txn::Own)),
                             None => s.invoke(op, Txn::Own),
                         };
-                        if result.is_ok()
-                            && let Some(source) = crate::sources::added_by(command, &params)
+                        if let Ok(added) = &result
+                            && let Some(source) = crate::sources::added_with_result(command, &params, added)
                         {
                             s.note_source(source);
                         }
