@@ -1339,7 +1339,11 @@ pub fn recovery_base_in(text: &str, package: bool, dir: Option<&std::path::Path>
 /// never goes over a data file, a package or any other kind of file, including when the
 /// project was opened from a file with another extension.
 fn write_work(s: &Session, p: &Value, rename: bool) -> Result<super::exports::Work, String> {
-    let path = if rename { PathBuf::from(ps(p, "path").ok_or("path is required")?) } else { save_path(s, p)? };
+    let path = if rename {
+        PathBuf::from(ps(p, "path").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("path is required"))?)
+    } else {
+        save_path(s, p)?
+    };
     let path = project_path(path)?;
     let destination = std::path::absolute(&path).map_err(|error| super::exports::io_error(&error, path.display()))?;
     let construction_notes = s.construction_output_notes()?;
@@ -1963,7 +1967,7 @@ fn save_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inpu
 /// Save As requires its explicit path; there is no stored-path fallback.
 fn save_as_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::items::project_inputs(input, p)?;
-    let path = ps(p, "path").ok_or("path is required")?;
+    let path = ps(p, "path").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("path is required"))?;
     inputs.state = json!({ "path": path });
     saved_place(input, &mut inputs, PathBuf::from(path));
     Ok(inputs)

@@ -36,7 +36,7 @@ struct Standing {
     active_layout: Option<usize>,
     active_layer: Option<u32>,
     cameras: Vec<(u64, Camera)>,
-    selections: u64,
+    selections: Option<u64>,
 }
 
 /// Whether `layer` in the parameters of `spec` is its own, not a key it ignores.
@@ -78,7 +78,7 @@ impl Session {
         h.finish()
     }
 
-    fn standing(&self) -> Standing {
+    fn standing(&self, track_selections: bool) -> Standing {
         Standing {
             project: self.restored(),
             saved: self.saved,
@@ -88,7 +88,7 @@ impl Session {
             active_layout: self.active_layout,
             active_layer: self.active_layer,
             cameras: self.project.maps.iter().map(|map| (map.instance_id(), map.camera)).collect(),
-            selections: self.selections_hash(),
+            selections: track_selections.then(|| self.selections_hash()),
         }
     }
 
@@ -104,7 +104,10 @@ impl Session {
         if self.depth > 0 {
             return f(self).map_err(Into::into);
         }
-        let before = self.standing();
+        // Only hash selections for view commands whose declared effects qualify for the
+        // `only_reads_and_writes_out` path, keeping mutating and in-project calls O(1) in selection size.
+        let track_selections = self.registry.get(id).is_some_and(|spec| only_reads_and_writes_out(spec, spec.effects));
+        let before = self.standing(track_selections);
         // A style still loading is followed before the command, outside it: it may fetch.
         self.attempt = Attempt { disturbed: self.style_view.is_some(), ..Attempt::default() };
         let result = f(self);
@@ -112,8 +115,9 @@ impl Session {
         result.map_err(|message| {
             let spec = self.registry.get(id).copied();
             let reach = attempt.reach.union(spec.map_or(Effects::NONE, |spec| spec.effects));
-            let left_alone = !attempt.began || attempt.rolled_back || spec.is_some_and(|spec| only_reads_and_writes_out(&spec, reach));
-            let known = left_alone && !attempt.disturbed && self.standing() == before;
+            let only_out = spec.is_some_and(|spec| only_reads_and_writes_out(&spec, reach));
+            let left_alone = !attempt.began || attempt.rolled_back || (only_out && before.selections.is_some());
+            let known = left_alone && !attempt.disturbed && self.standing(before.selections.is_some()) == before;
             let outcome = match (known, reach.reaches_outside_project()) {
                 (false, _) => Outcome::NotStated,
                 (true, true) => Outcome::ProjectUnchanged,
