@@ -3190,6 +3190,17 @@ mod tests {
         app.run(sba.command, sba.params).unwrap();
         assert_eq!(app.dialogs.open, Some("selectByAttributes"));
         assert_eq!(app.dialogs.layer, "Cities");
+        // Withheld once the failed layer has a selection, or when another layer shares its name.
+        app.run("select.all", json!({"layer": "Cities"})).unwrap();
+        assert_eq!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::NothingSelected), &nothing_failed), None);
+        app.run("select.clear", json!({"layer": "Cities"})).unwrap();
+        assert!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::NothingSelected), &nothing_failed).is_some());
+        let dup_geojson = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{}}]}"#;
+        app.run("layer.addDataText", json!({"fileName": "dup.geojson", "text": dup_geojson})).unwrap();
+        app.run("layer.rename", json!({"layer": "dup", "name": "cities"})).unwrap();
+        assert_eq!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::NothingSelected), &nothing_failed), None);
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("edit.undo", json!({})).unwrap();
 
         // 3. Reusing a layer id slot after Undo does not match the replacement incarnation.
         let geojson = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{"a":1}}]}"#;

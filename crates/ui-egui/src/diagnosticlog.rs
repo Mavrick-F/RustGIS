@@ -268,10 +268,15 @@ pub(crate) fn fix(session: &Session, code: Option<ErrorCode>, failed: &Failed) -
         ErrorCode::FieldNotFound => runs(tl!("Open Attribute Table"), "table.open", json!({"layer": layer?.id})),
         ErrorCode::NothingSelected => match &failed.subject {
             Some(_) => {
-                let layer = layer?;
+                // Select By Attributes identifies its input layer by name (case-insensitively), so
+                // withhold the layer-bound fix if the layer already has a selection or shares its name.
+                let layer = layer.filter(|layer| {
+                    layer.selection.is_empty()
+                        && map.layers.iter().filter(|other| other.name.eq_ignore_ascii_case(&layer.name)).count() == 1
+                })?;
                 runs(tl!("Select By Attributes…"), "ui.dialog", json!({"name": "selectByAttributes", "layer": layer.id}))
             }
-            None if same_map && !map.layers.is_empty() => {
+            None if same_map && !map.layers.is_empty() && map.layers.iter().all(|layer| layer.selection.is_empty()) => {
                 runs(tl!("Select By Attributes…"), "ui.dialog", json!({"name": "selectByAttributes"}))
             }
             None => None,
