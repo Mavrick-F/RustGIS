@@ -924,7 +924,7 @@ struct PutAside {
     started: Vec<(u64, rustgis_geolibre::Job, serde_json::Value, u64, policy::Continuation)>,
     plugin_runs: Vec<cmd::gp::StartedRun>,
     downloading: Vec<u64>,
-    downloaded: Vec<(u64, Vec<u8>)>,
+    downloaded: Vec<(u64, std::sync::Arc<Vec<u8>>)>,
     downloaded_reach: Vec<(u64, render::rustgis_tiles::address::Reach)>,
     url_requests: Vec<UrlRequest>,
     policy_work: policy::downloads::Work,
@@ -1357,7 +1357,7 @@ pub struct Session {
     /// Data downloads of this project under way (Home › Add › Add Data › From URL), by id.
     downloading: Vec<u64>,
     /// Downloads that landed, waiting for `layer.addDownload`.
-    pub(crate) downloaded: Vec<(u64, Vec<u8>)>,
+    pub(crate) downloaded: Vec<(u64, std::sync::Arc<Vec<u8>>)>,
     /// Where downloads connected, as the front end saw it ([`Session::download_read_at`]).
     pub(crate) downloaded_reach: Vec<(u64, render::rustgis_tiles::address::Reach)>,
     /// Downloads that landed already read (an ArcGIS layer's protocol buffer pages, joined),
@@ -2049,7 +2049,7 @@ impl Session {
     pub fn download_landed(&mut self, id: u64, bytes: Vec<u8>) -> bool {
         let landed = self.landed(id);
         if landed {
-            self.downloaded.push((id, bytes));
+            self.downloaded.push((id, bytes.into()));
         }
         landed
     }
@@ -2089,14 +2089,13 @@ impl Session {
         landed
     }
 
-    /// Hands over a PDF download's bytes with its page (or its PDF layers) drawn off the frame
-    /// ([`cmd::raster::read_download_shared_page`]), for `layer.addDownload {"id"}` as
-    /// [`Session::download_landed`] does.
+    /// Hands over downloaded bytes and their read from the worker to `layer.addDownload {"id"}`.
+    /// An open source can share the same bytes as the download.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn download_landed_page(&mut self, id: u64, bytes: Vec<u8>, page: cmd::raster::DownloadRead) -> bool {
+    pub fn download_landed_page(&mut self, id: u64, bytes: impl Into<std::sync::Arc<Vec<u8>>>, page: cmd::raster::DownloadRead) -> bool {
         let landed = self.landed(id);
         if landed {
-            self.downloaded.push((id, bytes));
+            self.downloaded.push((id, bytes.into()));
             self.landed_pages.push((id, page));
         }
         landed

@@ -745,9 +745,9 @@ pub(crate) struct UnderWay {
     pub rows: Option<(u64, u64)>,
 }
 
-/// Where a PDF download's bytes and drawn page land ([`UiState::page_reads`]).
+/// Where a download's shared bytes and worker read land ([`UiState::page_reads`]).
 #[cfg(not(target_arch = "wasm32"))]
-type PageRead = Slot<Result<(Vec<u8>, rustgis_engine::cmd::raster::DownloadRead), String>>;
+type PageRead = Slot<Result<(std::sync::Arc<Vec<u8>>, rustgis_engine::cmd::raster::DownloadRead), String>>;
 
 /// See [`UiState::window_reads`].
 type WindowRead = (
@@ -8898,8 +8898,7 @@ impl RustGisApp {
             match r {
                 Ok(bytes) => {
                     let landed = serviceui::Landed { id, url, params: p, origin };
-                    // A PDF's page is drawn, and a GRIB or ASCII file read, on a thread first, so a large one
-                    // doesn't hold the window.
+                    // Draw pages and read supported file formats off the window thread.
                     #[cfg(not(target_arch = "wasm32"))]
                     if let Some(page) = rustgis_engine::cmd::raster::download_page(&landed.url, &landed.params, &bytes) {
                         self.draw_page(landed, bytes, page);
@@ -8910,7 +8909,7 @@ impl RustGisApp {
                 Err(e) => self.landed_failed(id, &url, &p, e),
             }
         }
-        // PDF pages drawn (and GRIB/ASCII files read) on threads, added with their downloads' bytes.
+        // Worker reads, added with their downloads' bytes.
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut drawn = Vec::new();
@@ -9403,7 +9402,7 @@ impl RustGisApp {
         let land = slot.clone();
         let left = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let leaving = left.clone();
-        // A Parquet file's rows are read as its add asks ("fields", "stream").
+        // The worker reads the source as the add requests it.
         let params = landed.params.clone();
         // Kept here too, so a thread the OS refuses doesn't take the download with it.
         let bytes = std::sync::Arc::new(bytes);
@@ -9415,7 +9414,6 @@ impl RustGisApp {
                 Some(_) => read_download(&name, &bytes, (page.as_deref(), place, layers), &params, &leaving),
                 None => Err(tl!("given up before it was read: it was cancelled, or its project was closed").to_string()),
             };
-            let bytes = std::sync::Arc::try_unwrap(bytes).unwrap_or_else(|shared| (*shared).clone());
             *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(read.map(|r| (bytes, r)));
             // As a window's read: the next read waits for the frame to take this one (or for it to
             // be cancelled, or the app to be gone), so one read raster at most waits to be added.
