@@ -115,7 +115,7 @@ edit.setGeometry layer? row geometry
 edit.setValue layer? table? row field value classStyle?
 edit.settings showVertices?
 edit.snap lon lat
-edit.snapping on? tolerancePx? vertex? edge? end?
+edit.snapping on? tolerancePx? vertex? edge? end? midpoint? intersection? center? quadrant? geometricCenter?
 edit.split lon lat
 edit.status
 edit.template layer? name defaults? description? remove?
@@ -211,12 +211,13 @@ labels.fonts search?
 labels.lock on?
 labels.move layer? class? feature? row? to
 labels.pause on?
-labels.placement layer? class? position? to? side? offset? repeat? lineOffset? overrun? otherPositions? stack? minSize? fit? abbreviations? showAll? weight? priorityField? priorityReversed? obstacleWeight? clearance? removeDuplicates? callout? repel? guide?
+labels.placement layer? class? position? to? side? offset? repeat? lineOffset? overrun? otherPositions? stack? minSize? fit? abbreviations? showAll? weight? priorityField? priorityReversed? obstacleWeight? clearance? removeDuplicates? callout? repel? lineStyle? guide?
+labels.report layer? layout? frame? width? height? limit? placed?
 labels.resetMoved layer? class? all?
 labels.scaleRange layer? class? min? max? clear?
 labels.style layer? class? size? color? halo? haloColor? haloWidth? spacing? stretch? bold? italic? font? background? wrapChar? wrapLength? lineAlign?
 labels.viewUnplaced on?
-layer.addData path name? layer? pdfLayers? paperSpace? blocks? stream? as? crs? encoding? x? y? wkt? delimiter? fields? columns? qgisStyle? scaled?
+layer.addData path name? layer? layers? pdfLayers? paperSpace? blocks? stream? as? crs? encoding? x? y? wkt? delimiter? fields? columns? qgisStyle? scaled?
 layer.addDataBytes fileName data zoom? layer? name? x? y? wkt? crs? encoding? delimiter? paperSpace? blocks? stream? as? pdfLayers? fields? columns? qgisStyleText? qgisStyleFile? scaled?
 layer.addDataText fileName text name? x? y? wkt? crs? delimiter? layer? paperSpace? blocks? qgisStyleText? qgisStyleFile?
 layer.addDatabase database password? layer? crs? name? stream?
@@ -238,7 +239,7 @@ layer.copyPath layer?
 layer.copySymbology layer?
 layer.credit layer? credit
 layer.defineProjection layer? crs
-layer.definitionQuery layer? where
+layer.definitionQuery layer? table? where
 layer.diagram layer? kind fields size? startAngle? labels? background? outline?
 layer.diagramInfo layer?
 layer.displayFilters layer? filters
@@ -484,7 +485,7 @@ raster.dra layer? on?
 raster.editPixels layer polygon value? band?
 raster.elevationFromTiles bbox? zoom? tiles? encoding? crs? cellSize? name? ran?
 raster.enhance layer? brightness? contrast? gamma?
-raster.function layer function units? band? expression? resampling? ranges? value? keep? nir? red? azimuth? altitude? zFactor? target? name? ran?
+raster.function layer function units? method? band? expression? resampling? ranges? value? keep? nir? red? azimuth? altitude? zFactor? target? name? ran?
 raster.functionChain layer steps name? ran?
 raster.gcpFit points transform? compare? leaveOneOut?
 raster.georeference layer points? extent? transform? pointsCrs? crs? resampling? cellSize? name? path?
@@ -593,7 +594,7 @@ stac.addIndex item index? formula? bbox? cellSize? name? ran?
 stac.addMosaic path asset? name? ran?
 stac.area path? layer? buffer? unit?
 stac.collections url? connection? anonymous?
-stac.download items asset? folder list? anonymous?
+stac.download items asset? folder list? connection? anonymous?
 stac.search url? collections? bbox? intersects? layer? buffer? unit? datetime? limit? maxCloud? sortby? phase? properties? footprints? connection? anonymous?
 style.add path? text? data?
 style.apply layer? name

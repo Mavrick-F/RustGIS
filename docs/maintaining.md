@@ -185,9 +185,18 @@ A layer file holding a group (#2870) lists `groups` and `layers` in place of the
 requires `layer-group`, so a reader of one layer refuses it by that name rather than as damaged.
 Add Layer File, Add Data and a drop place it as Paste Layers places a copied group.
 
+Projects, map files and group layer files with an empty layer group anchored above a sibling in
+the outline (`before` on a `LayerGroup`, #4065) require `empty-group-order`, so an older reader
+refuses them instead of moving the empty group to the end of its level and saving the file again
+without the anchor. Groups that hold layers, and unanchored empty groups (`before` omitted),
+require nothing.
+
 Projects, model files and web tools that save a percent-slope function require `slope-percent`:
 an older reader must refuse them rather than run the saved function in degrees. Project
 requirements also cover executable task steps, replayable history and notebook command cells.
+The same saved containers require `terrain-method` for `raster.function` or `raster.functionChain`
+terrain steps (`slope`, `aspect`, `hillshade`) with `"method": "ground"`, so older readers refuse
+instead of running them as planar; omitted `method` and `"planar"` require nothing extra.
 The same saved containers require `tabulate-intersection-unit` for Tabulate Intersection
 with a non-default `areaUnit`, so older readers refuse instead of silently using km².
 Omitted units and explicit `km2` require nothing extra; omitted zone fields need no
@@ -292,6 +301,12 @@ A label class that ranks its own labels (`labels.placement` with a `priorityFiel
 `priorityReversed` on) requires `label-priority`, in a layer, a saved style or a saved
 `labels.placement` step: an older reader would place the labels in the rows' order and save the layer
 again without the setting, or run the step without it.
+
+A label class that underlines the names with a line back to their feature (`labels.placement` with
+`"lineStyle": "underline"`), or whose lines start at a dot (`callout_dot`, set by Convert To
+Annotation for polygons' labels), requires `label-callout-line`, in a layer, a saved style or
+a saved `labels.placement` step: an older reader would draw the lines to the letters, or without
+their dot, and save the layer again without the setting, or run the step without it.
 
 Projects and map files with a tile layer drawn nearest (`map.setTiles` with `"resampling":
 "nearest"`) require `tile-resampling`, so an older reader refuses them instead of drawing the layer
@@ -404,6 +419,14 @@ Projects with a dBASE encoding override in a layer, table or saved command that 
 dBASE text require `dbf-encoding`. Older readers refuse the project before they can drop the
 setting or read a linked Shapefile with a different decoder. An override on a command whose
 source names a format that ignores it adds no requirement.
+
+Projects with a non-empty definition query on a standalone table (`definition_query` on a table in
+`tables`, #4075) require `table-definition-query`, so an older reader refuses them instead of
+opening the table without the query and saving it again without. Saved `layer.definitionQuery`
+commands with a non-null `"table"` (including inside tasks, notebooks, models and `script.run`)
+require it too, so an older reader refuses them instead of ignoring `"table"` and querying the
+active layer. A project whose tables and saved commands use neither omits the field and requires
+nothing for it.
 
 Projects with a layout table whose columns are chosen (`fields` on a table element), whose text
 isn't 8 points (`text_size`) or whose header is off (`header`) require `layout-table-look`, so an

@@ -1434,7 +1434,7 @@ pub static TOOLS: &[ToolSpec] = &[
         id: "contour",
         name: "Contour",
         toolbox: "Analysis › Terrain",
-        summary: "Writes the contour lines of a raster band, or contour polygons: the bands between two levels, with the lower and upper value of each. Lines and bands come from the same marching squares on the cell centres, so a band's edges are the lines. Squares with a cell with no value are left out.",
+        summary: "Writes the contour lines of a raster band, contour polygons (the bands between two levels), or contour shells (everything at or above each level), optionally clipped to a mask polygon layer. Lines, bands and shells come from the same marching squares on the cell centres, so a band's or shell's edges are the lines. Squares with a cell with no value are left out.",
         params: &[
             P {
                 name: "input",
@@ -1472,10 +1472,10 @@ pub static TOOLS: &[ToolSpec] = &[
             P {
                 name: "outputType",
                 label: "Output Type",
-                kind: K::Choice(&["Lines", "Polygons"]),
+                kind: K::Choice(&["Lines", "Polygons", "Shells"]),
                 required: false,
                 default: "\"Lines\"",
-                help: "Lines: one line per contour, with its level in ELEV. Polygons: one multipolygon per band between two levels, with the lower value in ELEV_MIN and the upper in ELEV_MAX (not part of the band, except the last band, which includes the highest value); the first band starts at the lowest value and the last ends at the highest.",
+                help: "Lines: one line per contour, with its level in ELEV. Polygons: one multipolygon per band between two levels, with the lower value in ELEV_MIN and the upper in ELEV_MAX (not part of the band, except the last band, which includes the highest value); the first band starts at the lowest value and the last ends at the highest. Shells: one multipolygon per level in range with everything at or above it up to the highest value, with the level in ELEV_MIN and the highest value in ELEV_MAX.",
             },
             P {
                 name: "zFactor",
@@ -1484,6 +1484,14 @@ pub static TOOLS: &[ToolSpec] = &[
                 required: false,
                 default: "1",
                 help: "The values are multiplied by this before the levels are applied, to change their unit (3.28084 from metres to feet); ELEV, ELEV_MIN and ELEV_MAX are in the result's unit.",
+            },
+            P {
+                name: "mask",
+                label: "Mask",
+                kind: K::PolygonLayer,
+                required: false,
+                default: "",
+                help: "Optional polygon layer to clip the contour lines, bands or shells to, closing bands and shells along the mask's boundary. Reprojected to the raster's coordinate system; selected features are used when the mask has a selection.",
             },
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "Output layer name." },
         ],
@@ -1895,7 +1903,7 @@ fn input<'a>(inp: &'a dyn Inputs, p: &Json, k: &str) -> Result<&'a Dataset, Stri
     if inp.is_raster(name) {
         return Err(format!("'{name}' is a raster layer, and '{k}' doesn't take rasters"));
     }
-    inp.dataset(name).ok_or_else(|| format!("no layer named '{name}'"))
+    inp.dataset(name).ok_or_else(|| rustgis_data::error::ErrorCode::LayerNotFound.message(format!("no layer named '{name}'")))
 }
 
 /// The selected rows of `len`, or all of them when nothing is selected.
@@ -2100,7 +2108,7 @@ fn keep_source_crs(out: &mut Dataset, ds: &Dataset, overlay: &Dataset) {
 /// If multiple fields in `ds.fields` match `name` case-insensitively, returns an error
 /// detailing the collision rather than silently selecting an arbitrary field.
 pub fn find_field_case_insensitive(ds: &Dataset, name: &str) -> Result<usize, String> {
-    ds.find_field(name)?.ok_or_else(|| format!("no field named '{name}'"))
+    ds.find_field(name)?.ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{name}'")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2252,7 +2260,7 @@ fn buffer(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
 /// Independent complexity and retained-output budgets; injectable for small boundary tests.
 fn buffer_with_limits(inp: &dyn Inputs, p: &Json, limit: usize, bytes: usize) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
-    let d = num(p, "distance").ok_or("Distance must be a number")?;
+    let d = num(p, "distance").ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message("Distance must be a number"))?;
     let metres = to_metres(d, s(p, "units"))?;
     if metres.abs() > 5_000_000.0 {
         return Err("Distance is too large (limit 5000 km)".into());
@@ -5859,18 +5867,17 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
     // poles there.
     let own_plane = crate::convert::plane() == crate::convert::Plane::Own;
     // Finite in meters too: 1e308 miles is not a distance.
-    let step = num(p, "distance")
-        .map(|d| d * unit)
-        .filter(|m| m.is_finite() && *m > 0.0)
-        .ok_or_else(|| format!("{TOOL}: Distance must be a number above 0, and not too large"))?;
+    let step = num(p, "distance").map(|d| d * unit).filter(|m| m.is_finite() && *m > 0.0).ok_or_else(|| {
+        rustgis_data::error::ErrorCode::InvalidParameter.message(format!("{TOOL}: Distance must be a number above 0, and not too large"))
+    })?;
     // An offset left blank is none.
     let offset = |k: &str, label: &str| match p.get(k) {
         None | Some(Json::Null) => Ok(0.0),
         Some(Json::String(t)) if t.trim().is_empty() => Ok(0.0),
-        Some(_) => num(p, k)
-            .map(|d| d * unit)
-            .filter(|m| m.is_finite() && *m >= 0.0)
-            .ok_or_else(|| format!("{TOOL}: {label} must be a number, 0 or more, and not too large")),
+        Some(_) => num(p, k).map(|d| d * unit).filter(|m| m.is_finite() && *m >= 0.0).ok_or_else(|| {
+            rustgis_data::error::ErrorCode::InvalidParameter
+                .message(format!("{TOOL}: {label} must be a number, 0 or more, and not too large"))
+        }),
     };
     let spacing = Spacing {
         step,
@@ -6035,11 +6042,13 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
             text: format!("{TOOL}: {without_geometry} feature(s) without geometry skipped"),
         });
     }
+    // Features left out of the output, coded as the features without geometry are (#4599).
+    let dropped = |text: String| rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedFeature, text };
     if point_features > 0 {
-        r.messages.push(format!("{TOOL}: {point_features} point feature(s) skipped; only lines and polygon rings produce points"));
+        r.losses.push(dropped(format!("{TOOL}: {point_features} point feature(s) skipped; only lines and polygon rings produce points")));
     }
     if without_segments > 0 {
-        r.messages.push(format!("{TOOL}: {without_segments} line or polygon feature(s) without measurable segments skipped"));
+        r.losses.push(dropped(format!("{TOOL}: {without_segments} line or polygon feature(s) without measurable segments skipped")));
     }
     Ok(r)
 }
@@ -6129,7 +6138,7 @@ fn xy_table_to_point(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         let max_lat = if crs == Crs::WebMercator { rustgis_geom::MAX_LAT } else { 90.0 };
         let pt = xy
             .map(|(x, y)| Coord::new(x, y))
-            .filter(|&c| to.to_lonlat(c).is_some_and(|l| l.is_finite() && l.x.abs() <= 180.0 && l.y.abs() <= max_lat));
+            .filter(|&c| to.to_lonlat_unnoted(c).is_some_and(|l| l.is_finite() && l.x.abs() <= 180.0 && l.y.abs() <= max_lat));
         placed += usize::from(pt.is_some());
         // A row without a usable position stays in the layer's table, without a point.
         out.push_next(pt.map(Geometry::Point), f.values().cloned().collect());
@@ -6566,7 +6575,9 @@ fn simplify(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
 /// distance per vertex, so only a feature of tens of millions of vertices holds the run for long.
 fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
-    let tol = num(p, "tolerance").ok_or("Tolerance must be a number")?.abs() * 1000.0;
+    let tol =
+        num(p, "tolerance").ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message("Tolerance must be a number"))?.abs()
+            * 1000.0;
     let mut out = copy_schema(ds, out_name(p, format!("{}_Simplified", ds.name)), ds.geometry_type);
     (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
     let (mut before, mut after, mut without) = (0usize, 0usize, 0usize);
@@ -6688,7 +6699,7 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
             // Empty means 0; a value given that isn't a number is refused rather than taken as 0,
             // which add, remove and subset would then apply.
             let d = match (given_dist, num(p, "distance")) {
-                (Some(_), None) => return Err("Search Distance must be a number".into()),
+                (Some(_), None) => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("Search Distance must be a number")),
                 (_, d) => d.unwrap_or(0.0),
             };
             if d < 0.0 {
@@ -6704,7 +6715,8 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
             if given_dist.is_none() {
                 return Err("Within a distance needs a Search Distance".into());
             }
-            let d = num(p, "distance").ok_or("Search Distance must be a number")?;
+            let d = num(p, "distance")
+                .ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message("Search Distance must be a number"))?;
             if d < 0.0 {
                 return Err("Search Distance can't be negative".into());
             }
@@ -6951,7 +6963,9 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     };
     let power = match num(p, "power") {
         Some(v) => v,
-        None if given("power") => return Err("the distance coefficient must be a number".into()),
+        None if given("power") => {
+            return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("the distance coefficient must be a number"));
+        }
         None => 2.0,
     };
     let name = out_name(p, format!("{}_{field}_idw", ds.name));
@@ -7158,11 +7172,10 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
     let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, keys);
     let max_neighbours = crate::kriging::MAX_NEIGHBOURS;
     let (neighbours, neighbours_note) = if given("neighbours") {
-        let asked = p
-            .get("neighbours")
-            .and_then(whole_u64)
-            .filter(|&n| n >= 2)
-            .ok_or_else(|| format!("neighbours must be a whole number from 2 to {max_neighbours}"))?;
+        let asked = p.get("neighbours").and_then(whole_u64).filter(|&n| n >= 2).ok_or_else(|| {
+            rustgis_data::error::ErrorCode::InvalidParameter
+                .message(format!("neighbours must be a whole number from 2 to {max_neighbours}"))
+        })?;
         if asked > max_neighbours as u64 {
             (
                 max_neighbours,
@@ -7189,19 +7202,19 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
     match num(p, "nugget") {
         Some(v) if v >= 0.0 => params.nugget = v,
         Some(_) => return Err("nugget must be a non-negative number".into()),
-        None if given("nugget") => return Err("nugget must be a number".into()),
+        None if given("nugget") => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("nugget must be a number")),
         None => {}
     }
     match num(p, "sill") {
         Some(v) if v > 0.0 => params.sill = v,
         Some(_) => return Err("sill must be a positive number".into()),
-        None if given("sill") => return Err("sill must be a number".into()),
+        None if given("sill") => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("sill must be a number")),
         None => {}
     }
     match num(p, "range") {
         Some(v) if v > 0.0 => params.range = v,
         Some(_) => return Err("range must be a positive number".into()),
-        None if given("range") => return Err("range must be a number".into()),
+        None if given("range") => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("range must be a number")),
         None => {}
     }
 
@@ -7488,6 +7501,9 @@ fn raster_crs_of(layer_crs: Option<Crs>, how: &str, name: &str, p: &Json, tool: 
 /// in degrees: a raster's cells are measured in a projected system's units.
 pub fn projected_crs(text: &str) -> Result<(Crs, Option<Note>), String> {
     let (crs, note) = crs_with_compatibility_note(text)?;
+    if crs == Crs::Engineering {
+        return Err("crs must be a georeferenced projected coordinate system; ENGINEERING is a local drawing's".into());
+    }
     if crs.is_geocentric() {
         return Err("crs must be a projected coordinate system, not a geocentric one (X, Y and Z from the Earth's centre)".into());
     }
@@ -7708,7 +7724,9 @@ fn in_projected(crs: Crs, to: &Transformer, c: Coord) -> Option<Coord> {
     // Web Mercator's limit is known exactly: the round trip alone would let a latitude a hair
     // past it through, onto the edge.
     let held = crs != Crs::WebMercator || c.y.abs() <= rustgis_geom::MAX_LAT;
-    held.then(|| to.from_lonlat(c)).flatten().filter(|p| p.is_finite() && to.to_lonlat(*p).is_some_and(|back| (back.y - c.y).abs() < 1e-4))
+    held.then(|| to.from_lonlat(c))
+        .flatten()
+        .filter(|p| p.is_finite() && to.to_lonlat_unnoted(*p).is_some_and(|back| (back.y - c.y).abs() < 1e-4))
 }
 
 /// Which system a place failed in ([`ToGrid::try_place`]).
@@ -7737,6 +7755,10 @@ pub(crate) struct ToGrid {
 
 impl ToGrid {
     pub(crate) fn new(from: Crs, crs: Crs) -> Result<Self, String> {
+        // A local engineering drawing has no place on the globe to grid it in another system (#1971).
+        if let Some(e) = from.engineering_mismatch(crs) {
+            return Err(e);
+        }
         let same = from == crs;
         let unproject = if same || from == Crs::LonLat { None } else { Some(from.transformer()?) };
         let direct = if unproject.is_some() { Some(from.to(crs)?) } else { None };
@@ -7924,7 +7946,10 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
     let field_name = s(p, "field").trim();
     let fi = if !field_name.is_empty() {
         let idx = find_field_case_insensitive(ds, field_name)?;
-        let f = ds.fields.get(idx).ok_or_else(|| format!("no field named '{field_name}'"))?;
+        let f = ds
+            .fields
+            .get(idx)
+            .ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{field_name}'")))?;
         if !f.ty.is_numeric() {
             return Err(format!("field '{field_name}' must be numeric (is {})", f.ty.label()));
         }
@@ -8033,7 +8058,7 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
         Some(h) if h > 0.0 => (h, true),
         Some(0.0) => (crate::density::silverman_bandwidth(&pts, &pt_extent), false),
         Some(_) => return Err("search radius must be a positive number".into()),
-        None if given("radius") => return Err("search radius must be a number".into()),
+        None if given("radius") => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("search radius must be a number")),
         None => (crate::density::silverman_bandwidth(&pts, &pt_extent), false),
     };
 
@@ -8048,7 +8073,7 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
             c
         }
         Some(_) => return Err("pixel size must be a positive number".into()),
-        None if given("pixelSize") => return Err("pixel size must be a number".into()),
+        None if given("pixelSize") => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("pixel size must be a number")),
         None => {
             let auto = crate::density::auto_cell_size(&grid_ext);
             if user_radius { auto.min(bandwidth) } else { auto }
@@ -8281,6 +8306,12 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
 
     let feature_rows = each_once(rows(inp, p, "points", pts));
     // Points are only counted, so a work system with no way to longitude/latitude doesn't stop them.
+    // Lines and polygons are measured on the WGS 84 ellipsoid, where a local engineering drawing has no place (#1971).
+    if kind != SummaryKind::Points && inp.work_crs() == Crs::Engineering {
+        return Err(
+            "Summarize Within measures line lengths and polygon areas on the globe, where a local engineering drawing has no place".into(),
+        );
+    }
     let to_lonlat = if kind == SummaryKind::Points { None } else { Some(inp.work_crs().to(Crs::LonLat)?) };
     let own_plane = crate::convert::plane() == crate::convert::Plane::Own;
 
@@ -10471,11 +10502,14 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         1 => "Tabulate Intersection: 1 row".to_string(),
         n => format!("Tabulate Intersection: {n} rows"),
     }];
+    // Zone and class features without a polygon are left out, coded as the zonal tools code them (#4599).
+    let mut losses = Vec::new();
+    let dropped = |text: String| rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedFeature, text };
     for (n, layer) in [(zones_shapeless, "zone"), (classes_shapeless, "class")] {
         match n {
             0 => {}
-            1 => messages.push(format!("1 {layer} feature has no polygon and was left out")),
-            n => messages.push(format!("{n} {layer} features have no polygon and were left out")),
+            1 => losses.push(dropped(format!("1 {layer} feature has no polygon and was left out"))),
+            n => losses.push(dropped(format!("{n} {layer} features have no polygon and were left out"))),
         }
     }
     match omitted_zones {
@@ -10505,16 +10539,15 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         .filter(|(n, _)| *n > 0)
         .map(|(n, layer)| features(n, layer))
         .collect();
-    // Shares taken from the map plane where the ground differs: approximations, said as losses.
-    let approximated =
-        |text: String| rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::ApproximatedOverlayShare, text };
-    let mut losses = Vec::new();
+    // Shares taken from the map plane where the ground differs: approximations, combined into one
+    // notice for the kind without touching the dropped-feature losses above.
+    let mut approximated: Vec<String> = Vec::new();
     if !unsplit.is_empty() {
         let verb = if zones_unsplit + classes_unsplit == 1 { "crosses" } else { "cross" };
-        losses.push(approximated(format!(
+        approximated.push(format!(
             "{} {verb} the antimeridian without being split there: the map draws them the long way round, and their percentages and shares follow the map, while {area_field} follows the ground",
             unsplit.join(" and ")
-        )));
+        ));
     }
     let polar: Vec<String> = [(zones_polar, "zone"), (classes_polar, "class")]
         .into_iter()
@@ -10523,33 +10556,32 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         .collect();
     if !polar.is_empty() {
         let verb = if zones_polar + classes_polar == 1 { "has" } else { "have" };
-        losses.push(approximated(format!(
+        approximated.push(format!(
             "{} {verb} an edge beyond 85.05° running east or west: the analysis plane takes it straight in longitude and latitude beyond 85.05°, and their percentages and shares follow the plane, while {area_field} takes the shortest way on the ground, which near a pole can differ widely",
             polar.join(" and ")
-        )));
+        ));
     }
     match unresolved {
         0 => {}
-        1 => losses.push(approximated(
+        1 => approximated.push(
             "1 class feature is so narrow next to its zones that the overlay's rounding can move its area by more than 1%: its parts are measured only roughly"
                 .into(),
-        )),
-        n => losses.push(approximated(format!(
+        ),
+        n => approximated.push(format!(
             "{n} class features are so narrow next to their zones that the overlay's rounding can move their areas by more than 1%: their parts are measured only roughly"
-        ))),
+        )),
     }
     match outside {
         0 => {}
         1 => messages.push("1 class feature lies partly or wholly outside the zones: its value outside isn't shared out".into()),
         n => messages.push(format!("{n} class features lie partly or wholly outside the zones: their values outside aren't shared out")),
     }
-    // One notice for the kind, naming each case.
-    let losses = if losses.len() > 1 {
-        let text = losses.into_iter().map(|l| l.text).collect::<Vec<_>>().join("; ");
-        vec![rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::ApproximatedOverlayShare, text }]
-    } else {
-        losses
-    };
+    if !approximated.is_empty() {
+        losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::ApproximatedOverlayShare,
+            text: approximated.join("; "),
+        });
+    }
     Ok(ToolResult { losses, output: Output::Table(out), messages })
 }
 
@@ -11345,7 +11377,8 @@ fn near_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRes
     let limit = match given {
         None => None,
         Some(_) => {
-            let d = num(p, "distance").ok_or("Search Distance must be a number")?;
+            let d = num(p, "distance")
+                .ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message("Search Distance must be a number"))?;
             if d < 0.0 {
                 return Err("Search Distance can't be negative".into());
             }
@@ -11498,7 +11531,8 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         None => None,
         Some(_) if !by_distance => return Err("Search Distance applies only to Closest and Within a distance".into()),
         Some(_) => {
-            let d = num(p, "distance").ok_or("Search Distance must be a number")?;
+            let d = num(p, "distance")
+                .ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message("Search Distance must be a number"))?;
             if d < 0.0 {
                 return Err("Search Distance can't be negative".into());
             }
@@ -11878,7 +11912,7 @@ pub fn zonal_bands(value: &Json, total_bands: usize) -> Result<Vec<usize>, Strin
             }
             Ok(out)
         }
-        _ => Err("bands must be a number, string, or array of numbers/strings".into()),
+        _ => Err(rustgis_data::error::ErrorCode::InvalidParameter.message("bands must be a number, string, or array of numbers/strings")),
     }
 }
 
@@ -14063,9 +14097,14 @@ mod tests {
             Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 0.0), c(f64::INFINITY, 5.0)]]),
         ]);
         let r = crate::run("pointsAlongLines", &lossy, &serde_json::json!({"input": "lines", "distance": 10})).unwrap();
+        // The line left with a single vertex is also a feature without a measurable segment (#4599).
+        let notes = said(&r);
         assert_eq!(
-            said(&r).last().map(String::as_str),
-            Some("DroppedGeometry: Points Along Lines: 2 vertex(es) with a coordinate missing or infinite passed over")
+            notes[notes.len() - 2..],
+            [
+                "DroppedGeometry: Points Along Lines: 2 vertex(es) with a coordinate missing or infinite passed over",
+                "DroppedFeature: Points Along Lines: 1 line or polygon feature(s) without measurable segments skipped",
+            ]
         );
         assert!(!layer(r).features.is_empty());
         // A line whose ends are the same wild coordinate is a ring, closed without a geodesic.
@@ -14085,13 +14124,14 @@ mod tests {
         assert_eq!(
             said(&result)[1..],
             [
-                "Points Along Lines: 2 point feature(s) skipped; only lines and polygon rings produce points",
                 "DroppedFeature: Points Along Lines: 1 feature(s) without geometry skipped",
+                "DroppedFeature: Points Along Lines: 2 point feature(s) skipped; only lines and polygon rings produce points",
             ]
         );
         assert!(!layer(result).features.is_empty());
         inputs.0.get_mut("lines").unwrap().features.truncate_rows(1);
-        assert_eq!(crate::run("pointsAlongLines", &inputs, &params).unwrap().messages.len(), 1);
+        let clean = crate::run("pointsAlongLines", &inputs, &params).unwrap();
+        assert_eq!((clean.messages.len(), clean.losses.len()), (1, 0));
     }
 
     /// Degenerate features are reported once; usable parts and offset-only empty output are clean.
@@ -14107,12 +14147,15 @@ mod tests {
             Geometry::Line(vec![vec![c(3.0, 0.0)], vec![c(4.0, 0.0), c(4.1, 0.0)]]),
         ]);
         let result = crate::run("pointsAlongLines", &inputs, &serde_json::json!({"input":"lines", "distance":1})).unwrap();
-        assert_eq!(result.messages[1..], ["Points Along Lines: 5 line or polygon feature(s) without measurable segments skipped"]);
+        assert_eq!(
+            said(&result)[1..],
+            ["DroppedFeature: Points Along Lines: 5 line or polygon feature(s) without measurable segments skipped"]
+        );
         assert!(!layer(result).features.is_empty());
         let clean = along_inputs(vec![Geometry::Line(vec![vec![c(0.0, 0.0), c(0.1, 0.0)]])]);
         let result =
             crate::run("pointsAlongLines", &clean, &serde_json::json!({"input":"lines", "distance":1, "startOffset":100})).unwrap();
-        assert_eq!(result.messages.len(), 1, "offsets do not make a feature geometrically unusable");
+        assert_eq!((result.messages.len(), result.losses.len()), (1, 0), "offsets do not make a feature geometrically unusable");
         assert!(layer(result).features.is_empty());
     }
 
@@ -14122,10 +14165,10 @@ mod tests {
         let inputs = along_inputs(vec![Geometry::Line(vec![vec![Coord::new(0.0, 95.0)]])]);
         let result = crate::run("pointsAlongLines", &inputs, &serde_json::json!({"input":"lines", "distance":1})).unwrap();
         assert_eq!(
-            result.messages[1..],
+            said(&result)[1..],
             [
                 "Points Along Lines: 1 vertex(es) with a latitude past a pole found (latitudes limited to the poles when measuring segments)",
-                "Points Along Lines: 1 line or polygon feature(s) without measurable segments skipped",
+                "DroppedFeature: Points Along Lines: 1 line or polygon feature(s) without measurable segments skipped",
             ]
         );
         assert!(layer(result).features.is_empty());
@@ -14163,7 +14206,7 @@ mod tests {
         control.cancel();
         assert_eq!(
             crate::run_with("pointsAlongLines", &m, &params, &control).err().as_deref(),
-            Some("Points Along Lines was cancelled before it started")
+            Some("[error.operation-cancelled] Points Along Lines was cancelled before it started")
         );
         // Asked once it has walked some lines: it stops within a line of where it was asked (not
         // at the end, where a run that only checked once it was done would stop).
@@ -14183,7 +14226,7 @@ mod tests {
         let r = crate::run_with("pointsAlongLines", &m, &params, &control);
         let asked = watcher.join().unwrap_or(0);
         let e = r.err().unwrap_or_default();
-        assert!(e.starts_with("Points Along Lines was cancelled "), "{e}");
+        assert!(e.starts_with("[error.operation-cancelled] Points Along Lines was cancelled "), "{e}");
         let (done, total) = control.progress().unwrap_or_default();
         assert!(total == 400 && done <= asked + 1 && done < total, "{done} of {total} lines, asked at {asked}");
     }
@@ -14544,10 +14587,16 @@ mod tests {
             crate::run("pointsAlongLines", &m, &serde_json::json!({"input": "lines", "includeEnd": v})).map(|_| ()).unwrap_err()
         };
         for v in [serde_json::json!("yes"), serde_json::json!(1), serde_json::json!([true])] {
-            assert_eq!(refuse(&v), format!("Points Along Lines: 'Include End Point' must be true or false (not {v})"));
+            assert_eq!(
+                refuse(&v),
+                format!("[error.invalid-parameter] Points Along Lines: 'Include End Point' must be true or false (not {v})")
+            );
         }
         let long = serde_json::json!("y".repeat(10_000));
-        assert_eq!(refuse(&long), format!("Points Along Lines: 'Include End Point' must be true or false (not \"{}…)", "y".repeat(79)));
+        assert_eq!(
+            refuse(&long),
+            format!("[error.invalid-parameter] Points Along Lines: 'Include End Point' must be true or false (not \"{}…)", "y".repeat(79))
+        );
         // Null is the default for every built-in on-off parameter: Merge's is on.
         let merge = crate::tool("merge").unwrap();
         let p = crate::resolve_params(merge, &serde_json::json!({"inputs": ["a"], "attributes": null})).unwrap();
@@ -14608,10 +14657,11 @@ mod tests {
         for distance in [serde_json::json!(0), serde_json::json!(-1), serde_json::json!("x"), serde_json::json!(1e308)] {
             assert_eq!(
                 run(serde_json::json!({"input": "lines", "distance": distance, "units": "Miles"})),
-                "Points Along Lines: Distance must be a number above 0, and not too large"
+                "[error.invalid-parameter] Points Along Lines: Distance must be a number above 0, and not too large"
             );
         }
-        let offset = |label: &str| format!("Points Along Lines: {label} must be a number, 0 or more, and not too large");
+        let offset =
+            |label: &str| format!("[error.invalid-parameter] Points Along Lines: {label} must be a number, 0 or more, and not too large");
         assert_eq!(run(serde_json::json!({"input": "lines", "startOffset": -1})), offset("Start Offset"));
         assert_eq!(run(serde_json::json!({"input": "lines", "endOffset": "far"})), offset("End Offset"));
         assert!(run(serde_json::json!({"input": "lines", "units": "Parsecs"})).contains("must be one of"));
@@ -15623,7 +15673,7 @@ mod tests {
         control.cancel();
         assert_eq!(
             crate::run_with("idwInterpolation", &m, &params, &control).err().as_deref(),
-            Some("IDW Interpolation was cancelled before it started")
+            Some("[error.operation-cancelled] IDW Interpolation was cancelled before it started")
         );
         // Asked once it has made some rows: it stops well before the end.
         let control = crate::control::Control::new();
@@ -15640,7 +15690,7 @@ mod tests {
         let r = crate::run_with("idwInterpolation", &m, &params, &control);
         let _ = watcher.join();
         let e = r.err().unwrap_or_default();
-        assert!(e.starts_with("IDW Interpolation was cancelled "), "{e}");
+        assert!(e.starts_with("[error.operation-cancelled] IDW Interpolation was cancelled "), "{e}");
         let (done, total) = control.progress().unwrap_or_default();
         assert!(total == 400 && done < total, "{done} of {total} rows");
         // Without a control nothing changes.
@@ -20946,8 +20996,10 @@ mod tests {
             }
             let tabulate =
                 |zones: &str| crate::run("tabulateIntersection", &m, &serde_json::json!({"zones": zones, "classes": "b"})).unwrap();
-            let no_polygon = |r: &ToolResult| said(r).iter().any(|m| m.contains("feature has no polygon and was left out"));
-            assert!(no_polygon(&tabulate("input")) && !no_polygon(&tabulate("clean")), "{:?}", said(&tabulate("input")));
+            // Coded as the zonal tools code it, so `--strict`, Python and MCP see it (#4599).
+            let no_polygon = |r: &ToolResult| said(r).iter().filter(|m| m.contains("feature has no polygon")).cloned().collect::<Vec<_>>();
+            assert_eq!(no_polygon(&tabulate("input")), ["DroppedFeature: 1 zone feature has no polygon and was left out"]);
+            assert!(no_polygon(&tabulate("clean")).is_empty() && tabulate("clean").losses.is_empty(), "{:?}", said(&tabulate("clean")));
         }
     }
 
@@ -23082,7 +23134,7 @@ mod tests {
             refused(serde_json::json!({"fields": ["k"], "merge": [{"field": "Pop", "rule": "sum"}]})),
             "the merge rule for 'pop' needs 'pop' in Fields to Add (`fields`)"
         );
-        assert_eq!(refused(serde_json::json!({"fields": ["k", "zzz"]})), "no field named 'zzz'");
+        assert_eq!(refused(serde_json::json!({"fields": ["k", "zzz"]})), "[error.field-not-found] no field named 'zzz'");
         assert_eq!(refused(serde_json::json!({"fields": ["k", "K"]})), "join field 'K' is listed twice");
         assert_eq!(refused(serde_json::json!({"fields": false})), "Join field must be a field name or a list of them");
         assert_eq!(refused(serde_json::json!({"fields": ["k", 3]})), "Join fields must be field names");

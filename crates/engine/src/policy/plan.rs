@@ -251,8 +251,10 @@ impl ToolPin {
     }
     /// Resolves once, pairing plugin schema with its exact manifest owner before inputs are read.
     pub(super) fn resolve(name: &str) -> Result<Self, String> {
-        let resolved = rustgis_analysis::resolve_published(name)
-            .ok_or_else(|| format!("no tool '{name}' is published; locate or reload external tools from the native app first"))?;
+        let resolved = rustgis_analysis::resolve_published(name).ok_or_else(|| {
+            rustgis_data::error::ErrorCode::UnknownTool
+                .message(format!("no tool '{name}' is published; locate or reload external tools from the native app first"))
+        })?;
         let plugin = if resolved.source() == Some(rustgis_plugins::tools::SOURCE) {
             let (id, _) = rustgis_plugins::split_id(resolved.spec().id).ok_or("invalid plugin tool id")?;
             Some(PluginPin(rustgis_plugins::get(id).filter(|p| p.enabled).ok_or("the plugin is disabled or no longer loaded")?))
@@ -369,7 +371,7 @@ impl PartialEq for OpenGuard {
 }
 /// An in-memory layer incarnation qualified by its owning map; numeric ids repeat across maps.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct LayerKey {
+pub(crate) struct LayerKey {
     pub map: u64,
     pub id: u32,
     pub instance: u64,
@@ -409,6 +411,18 @@ impl Node {
             Op::Plugin(c, _) => &c.id,
             Op::Tool(pin) => pin.spec().id,
             Op::Adapter(what) => what,
+        }
+    }
+    /// The one layer it is run on, when it names one and nothing else.
+    pub(super) fn only_layer(&self) -> Option<LayerKey> {
+        // Bound from a `layer` the command ignores.
+        if matches!(&self.op, Op::Command(spec) if spec.inputs.is_none() && !crate::failure::reads_layer(spec)) {
+            return None;
+        }
+        match self.targets.as_slice() {
+            [Target::Layer { key, .. }] => Some(*key),
+            [Target::LayerInMap { map, id, instance, .. }] => Some(LayerKey { map: *map, id: *id, instance: *instance }),
+            _ => None,
         }
     }
     /// Rejects a withdrawn load or reloaded schema before a new stage begins.
@@ -676,7 +690,9 @@ impl<'a> Builder<'a> {
             .into_iter()
             .map(|(line, id, p)| {
                 let mut node = self.command(&id, &p, depth + 1).map_err(|error| match error {
-                    PlanError::Refused(why) => PlanError::Refused(format!("line {line} ({id}): {why}")),
+                    PlanError::Refused(why) => {
+                        PlanError::Refused(rustgis_data::error::ErrorCode::with_context(&why, format!("line {line} ({id})")))
+                    }
                     PlanError::TooLarge => error,
                 })?;
                 node.line = Some(line);
@@ -719,13 +735,19 @@ impl<'a> Builder<'a> {
         match id {
             "gp.bufferPoint" => n.fixed_tool = Some(ToolPin::resolve("buffer")?),
             "gp.run" => {
-                let tool = params.get("tool").and_then(Value::as_str).ok_or("tool is required")?;
+                let tool = params
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("tool is required"))?;
                 n.children.push(self.tool(tool, params.get("params").unwrap_or(&Value::Null))?);
             }
             // The batch's items aren't expanded here: it declares Files and Automation, and adds
             // what its tool reaches beyond a built-in's (a plugin's code, an unreviewed runner).
             "gp.batch" => {
-                let tool = params.get("tool").and_then(Value::as_str).ok_or("tool is required")?;
+                let tool = params
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("tool is required"))?;
                 n.effects = n.effects.union(batch_tool_effects(tool)?);
             }
             "gp.spatialJoin" => n.children.push(self.tool("spatialJoin", params)?),
@@ -1450,8 +1472,12 @@ impl Node {
             // Report the actual pinned child operation before its vehicle's broad effects.
             // Both decisions still finish before the vehicle's first effect.
             for c in &n.children {
-                let child = visit(s, &scope, c, context)
-                    .map_err(|e| c.line.map_or_else(|| e.clone(), |line| format!("line {line} ({}): {e}", c.id())))?;
+                let child = visit(s, &scope, c, context).map_err(|e| {
+                    c.line.map_or_else(
+                        || e.clone(),
+                        |line| rustgis_data::error::ErrorCode::with_context(&e, format!("line {line} ({})", c.id())),
+                    )
+                })?;
                 d = d.max(child);
             }
             Ok(d.max(own?))

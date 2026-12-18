@@ -64,8 +64,12 @@ use serde_json::Value;
 /// [`rustgis_data::raster::Crs::is_world_projection`]), and other geographic or geocentric
 /// systems, keep the longitude/latitude path, whose plane and geodesics their coordinates need. So
 /// does a system whose conversion can't be made or gives no parameters, whose unit and axes
-/// ([`rustgis_data::raster::Crs::unit_and_axes`]) aren't known.
+/// ([`rustgis_data::raster::Crs::unit_and_axes`]) aren't known. A local engineering system
+/// ([`rustgis_data::raster::Crs::Engineering`]) is a plane in metres, east and north.
 pub fn works_in(crs: rustgis_data::raster::Crs) -> bool {
+    if crs == rustgis_data::raster::Crs::Engineering {
+        return true;
+    }
     crs != rustgis_data::raster::Crs::LonLat
         && !crs.is_world_projection()
         && !crs.is_geographic()
@@ -374,6 +378,14 @@ impl ToolSpec {
     /// Distances in metres are measured flat there, in the system's unit (#2032 C2e-3).
     pub fn works_in_own_system(&self) -> bool {
         OWN_SYSTEM_TOOLS.contains(&self.id) && TOOLS.iter().any(|t| std::ptr::eq(t, self))
+    }
+
+    /// Whether the tool, though it works in its first input's own system, always measures lengths
+    /// and areas on the WGS 84 ellipsoid (the last of [`OWN_SYSTEM_TOOLS`]): a local engineering
+    /// drawing, with no place there, can't be measured by it. (`countPoints` measures on the
+    /// ellipsoid only when summarizing lines or polygons, which callers check from its input.)
+    pub fn measures_on_the_ground(&self) -> bool {
+        matches!(self.id, "calculateGeometry" | "serviceArea" | "odCostMatrix" | "traceNetwork")
     }
 
     /// Whether the tool crosses its inputs' edges with each other's (overlays and spatial
@@ -690,7 +702,12 @@ fn params_for(spec: &ToolSpec, params: &Value, built_in: bool) -> Result<Value, 
             p.insert(ps.name.to_string(), v);
         }
         if ps.required && p.get(ps.name).is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
-            return Err(format!("{}: '{}' is required{}", spec.name, ps.label, unread(spec, params)));
+            return Err(rustgis_data::error::ErrorCode::MissingParameter.message(format!(
+                "{}: '{}' is required{}",
+                spec.name,
+                ps.label,
+                unread(spec, params)
+            )));
         }
         // The built-in tools' choices are the whole list. An external tool's (GeoLibre's, a
         // plugin's) can be looser, such as GeoLibre's comma-separated lists of options: its own
@@ -700,13 +717,15 @@ fn params_for(spec: &ToolSpec, params: &Value, built_in: bool) -> Result<Value, 
             && built_in
             && let Some(v) = p.get_mut(ps.name)
         {
-            *v = choice(spec, ps, choices, v).map_err(|e| format!("{e}{}", unread(spec, params)))?;
+            *v = choice(spec, ps, choices, v)
+                .map_err(|e| rustgis_data::error::ErrorCode::InvalidParameter.message(format!("{e}{}", unread(spec, params))))?;
         }
         if ps.kind == ParamKind::Bool
             && built_in
             && let Some(v) = p.get_mut(ps.name)
         {
-            *v = boolean(spec, ps, v).map_err(|e| format!("{e}{}", unread(spec, params)))?;
+            *v = boolean(spec, ps, v)
+                .map_err(|e| rustgis_data::error::ErrorCode::InvalidParameter.message(format!("{e}{}", unread(spec, params))))?;
         }
     }
     Ok(Value::Object(p))
@@ -826,7 +845,7 @@ pub fn layer_list(value: &Value) -> Result<Vec<&str>, String> {
 
 /// Runs a tool with JSON parameters, filling defaults and checking required ones.
 pub fn run(id: &str, inputs: &dyn Inputs, params: &Value) -> Result<ToolResult, String> {
-    let spec = tool(id).ok_or_else(|| format!("no tool '{id}'"))?;
+    let spec = tool(id).ok_or_else(|| rustgis_data::error::ErrorCode::UnknownTool.message(format!("no tool '{id}'")))?;
     let p = resolve_params(spec, params)?;
     // A bug in a tool must not take the app down.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1080,7 +1099,7 @@ pub fn run_under<T>(name: &str, control: &std::sync::Arc<control::Control>, work
     let still = rustgis_data::source::remote::current_still();
     rustgis_data::source::remote::check_still(&still)?;
     if control.is_cancelled() {
-        return Err(format!("{name} was cancelled before it started"));
+        return Err(rustgis_data::error::ErrorCode::OperationCancelled.message(format!("{name} was cancelled before it started")));
     }
     let _current = control::install(Some(control.clone()));
     // A file the work writes or reads counts and stops with it too.
@@ -1098,10 +1117,10 @@ pub fn run_under<T>(name: &str, control: &std::sync::Arc<control::Control>, work
         }
         return res;
     }
-    Err(match control.progress() {
+    Err(rustgis_data::error::ErrorCode::OperationCancelled.message(match control.progress() {
         Some((done, total)) => {
             format!("{name} was cancelled {}% of the way through its current step", done.saturating_mul(100) / total.max(1))
         }
         None => format!("{name} was cancelled"),
-    })
+    }))
 }

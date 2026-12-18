@@ -342,6 +342,117 @@ fn import(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({"group":id,"layers":ids}))
 }
 
+/// Per-layer label losses after a layer's fields are replaced by a reload or service refresh.
+#[derive(Default)]
+pub(crate) struct LabelReloadLosses {
+    /// Label `by` expressions (text, size, color, angle) that no longer parse on the new fields.
+    pub(crate) lost_by: usize,
+    /// Enabled label classes whose priority no longer parses, gives dates, or gives no number.
+    pub(crate) priorities: usize,
+    /// Enabled label classes whose priority gave no number in the rows checked on a large layer.
+    pub(crate) priorities_unchecked: usize,
+    /// Enabled label classes whose priority still weighs (or wasn't value-checked on a partial
+    /// reload) but reads a column that changed from numeric in `old_fields` to text now.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) priorities_turned_text: usize,
+    /// Enabled label classes whose callout line fields are missing or no longer numeric.
+    pub(crate) callout_lines: usize,
+}
+
+/// Checks a layer's labels against its current dataset after a reload or service refresh.
+/// When `partial` is true, rows omitted by a cut or limited answer are not judged for values
+/// (missing or date-typed priority fields are still caught).
+/// When `old_fields` is supplied (desktop builds), also counts enabled classes whose still-weighing
+/// priority reads a column that changed from numeric in `old_fields` to text now in the same pass.
+pub(crate) fn reloaded_label_losses(
+    layer: &rustgis_map::Layer,
+    old_fields: Option<&[rustgis_data::Field]>,
+    partial: bool,
+) -> LabelReloadLosses {
+    let reads = |t: &Option<String>| t.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, &layer.dataset).is_ok());
+    let lost_by: usize = layer
+        .labels
+        .in_order()
+        .map(|c| [&c.by.text, &c.by.size, &c.by.color, &c.by.angle].into_iter().filter(|t| t.is_some() && !reads(t)).count())
+        .sum();
+    let mut losses = LabelReloadLosses { lost_by, ..LabelReloadLosses::default() };
+    // (Labels that are off draw nothing, so there is no line or priority to lose.)
+    if !layer.labels.enabled {
+        return losses;
+    }
+    if layer.labels.in_order().any(|c| c.priority.is_some()) {
+        // (As the heat map's weight above, but a field left with no values isn't judged: it is
+        // taken as not filled in yet, as when a priority is set.)
+        use crate::cmd::effects::Weighing;
+        #[cfg(target_arch = "wasm32")]
+        let _ = old_fields;
+        #[cfg(not(target_arch = "wasm32"))]
+        let texts: Vec<usize> = old_fields
+            .map(|old| {
+                layer
+                    .dataset
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, f)| {
+                        (f.ty == rustgis_data::FieldType::Text
+                            && old.iter().find(|b| b.name.eq_ignore_ascii_case(&f.name)).is_some_and(|b| b.ty.is_numeric()))
+                        .then_some(i)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Values an answer cut short leaves out aren't judged; a field it leaves out is gone.
+        let ranks = |by: &str| match rustgis_data::query::parse_fields(by, &layer.dataset) {
+            Ok(e) => {
+                // A bare temporal field can never yield a number, even when all loaded rows are null.
+                if let rustgis_data::query::Expr::Field(i) = e
+                    && layer.dataset.fields.get(i).is_some_and(|f| f.ty.is_temporal())
+                {
+                    return (Weighing::Nothing(String::new()), false);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                let turned_text = !texts.is_empty() && texts.iter().any(|&i| rustgis_data::query::reads_field(&e, i));
+                #[cfg(target_arch = "wasm32")]
+                let turned_text = false;
+                let weighing = if partial { Weighing::Weighs } else { crate::cmd::effects::weighs_nothing(by, &e, &layer.dataset) };
+                (weighing, turned_text)
+            }
+            Err(_) => (Weighing::Nothing(String::new()), false),
+        };
+        // Only fall back to the synthetic-row type check when rows cannot be judged (partial or
+        // empty read); on a complete non-empty read, let `weighs_nothing` judge the actual rows so
+        // conditional priorities like `if(flag = 1, when_col, score)` still rank when real rows
+        // take the numeric branch.
+        let unread_by_type: Vec<bool> =
+            if partial || layer.dataset.features.is_empty() { layer.labels.priority_unread(&layer.dataset).collect() } else { Vec::new() };
+        // (Once for each expression: a look at the values can read the whole layer.)
+        let mut judged = std::collections::HashMap::new();
+        for (idx, c) in layer.labels.in_order().enumerate() {
+            let Some(by) = c.priority.as_deref() else { continue };
+            if unread_by_type.get(idx).copied().unwrap_or(false) {
+                losses.priorities += 1;
+                continue;
+            }
+            let (weighing, turned_text) = judged.entry(by).or_insert_with(|| ranks(by));
+            match weighing {
+                Weighing::Weighs => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if *turned_text {
+                        losses.priorities_turned_text += 1;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = turned_text;
+                }
+                Weighing::Nothing(_) => losses.priorities += 1,
+                Weighing::Unchecked(..) => losses.priorities_unchecked += 1,
+            }
+        }
+    }
+    losses.callout_lines = layer.labels.callout_lines_unread(&layer.dataset).len();
+    losses
+}
+
 fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     let (old, child_id) = target(s, p)?.ok_or("group or layer is required")?;
     let hidden = old.children.iter().any(|c| s.map().layer(c.layer).is_some())
@@ -383,6 +494,9 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     // Label classes moved off a field the service dropped, by layer (#4382).
     let mut relabelled: Vec<(String, String, String)> = Vec::new();
     let mut line_classes = 0usize;
+    // And those whose priority ranks nothing on what the service gives now (#4826).
+    let mut priorities = 0usize;
+    let mut priorities_unchecked = 0usize;
     let mut moved = 0;
     for ((mut child, mut dataset, anonymous, partial), existing) in reads.into_iter().zip(matches) {
         let existing = existing.and_then(|id| s.map_mut().layer_mut(id));
@@ -459,28 +573,18 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
                     layer.labels.enabled = false;
                 }
             }
-            // Expressions that no longer read against the service's fields are kept (a field may
-            // come back), but draw as if unset: said once for the refresh.
-            let lost: usize = layer
-                .labels
-                .in_order()
-                .map(|c| {
-                    [&c.by.text, &c.by.size, &c.by.color, &c.by.angle, &c.priority]
-                        .into_iter()
-                        .filter(|t| t.is_some() && !reads(t, &layer.dataset))
-                        .count()
-                })
-                .sum();
-            if lost > 0 {
-                notes.push((layer.name.clone(), lost));
-            }
             let moved_classes = layer.labels.repoint_missing_fields(&layer.dataset);
-            // Kept, as the expressions above are: a field may come back, and with it the lines.
-            let name = crate::clip(&layer.name, 60);
-            // (Labels that are off draw nothing, so there is no line to lose.)
-            if layer.labels.enabled {
-                line_classes += layer.labels.callout_lines_unread(&layer.dataset).len();
+            // Expressions, priorities and callout lines that no longer read against the service's
+            // fields are kept (a field may come back), but draw as if unset: said once for the
+            // refresh.
+            let label_losses = reloaded_label_losses(layer, None, partial);
+            if label_losses.lost_by > 0 {
+                notes.push((layer.name.clone(), label_losses.lost_by));
             }
+            priorities += label_losses.priorities;
+            priorities_unchecked += label_losses.priorities_unchecked;
+            line_classes += label_losses.callout_lines;
+            let name = crate::clip(&layer.name, 60);
             if !moved_classes.is_empty() {
                 // Named with its layer, for one notice for the refresh.
                 relabelled.extend(moved_classes.into_iter().map(|(class, named, now)| (format!("{name} \u{203a} {class}"), named, now)));
@@ -526,6 +630,20 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             [("n", line_classes.to_string().into())],
         );
         s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text);
+    }
+    if priorities > 0 {
+        let text = crate::notice_text::NoticeText::format(
+            "the priority of {n} label class(es) in the refreshed service layers doesn't read on the fields the service gives now, or gives no number, so their labels are placed as without one until it does",
+            [("n", priorities.to_string().into())],
+        );
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelPriority, text);
+    }
+    if priorities_unchecked > 0 {
+        let text = crate::notice_text::NoticeText::format(
+            "the priority of {n} label class(es) in the refreshed service layers gives no number for the features read to check it, so it may rank none; a layer this large isn't read whole for this",
+            [("n", priorities_unchecked.to_string().into())],
+        );
+        s.notify_text(text, false);
     }
     if !notes.is_empty() {
         let lost: usize = notes.iter().map(|(_, n)| n).sum();

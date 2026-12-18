@@ -23,6 +23,10 @@ fn err(e: impl std::fmt::Display) -> DataError {
     DataError::Format(format!("GeoTIFF: {e}"))
 }
 
+fn missing_georeferencing(detail: String) -> DataError {
+    DataError::MissingGeoreferencing(format!("GeoTIFF: {detail}"))
+}
+
 /// The GeoTIFF parts of a TIFF's first image.
 struct Geo {
     transform: GeoTransform,
@@ -2882,6 +2886,12 @@ pub(super) struct GeoKeys {
 }
 
 pub(super) fn geo_keys(r: &Raster) -> Result<GeoKeys> {
+    if r.crs == Crs::Engineering {
+        return Err(err(
+            "a local engineering system can't be written to a GeoTIFF; Export Map (share.exportMap) writes what the map shows of it as an image"
+                .to_string(),
+        ));
+    }
     let geographic = r.crs.is_geographic();
     // A file's own projection is written back as the keys it came in.
     let custom = r.crs.custom_def().map(|d| {
@@ -3106,7 +3116,14 @@ fn put_cells<T: Sync, const N: usize>(
     let per_row = img.w as usize * usize::from(img.spp);
     super::cogwrite::write_strips(img, out, |rows, buf| {
         let s = data.get(rows.start * per_row..rows.end * per_row).ok_or_else(|| err("the samples don't fill the image"))?;
-        buf.extend(s.iter().flat_map(&cell));
+        buf.reserve(s.len().saturating_mul(N));
+        if N == 1 {
+            buf.extend(s.iter().map(|v| cell(v).first().copied().unwrap_or(0)));
+        } else {
+            for v in s {
+                buf.extend_from_slice(&cell(v));
+            }
+        }
         Ok(())
     })
 }
@@ -3117,9 +3134,9 @@ fn put_cells<T: Sync, const N: usize>(
 /// prepare the strips in parallel: interleaving every band of a strip is one step, which for a
 /// row wider than 1,048,576 pixels (a strip holds at least one row) runs that row with no look.
 fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write + std::io::Seek)) -> Result<()> {
-    use super::cogwrite::{Sample, Strips, few_classes, geo_entries};
+    use super::cogwrite::{Sample, Strips, compressed_as_classes, geo_entries};
     // A scan's place is only where it was laid on the view: not coordinates to write into a file.
-    r.require_coordinates().map_err(err)?;
+    r.require_coordinates().map_err(missing_georeferencing)?;
     let gt = r.transform;
     if gt.pixel_height > 0.0 || gt.pixel_width < 0.0 {
         return Err(err("only north-up rasters can be exported for now"));
@@ -3142,7 +3159,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
     // names, and the first one's class names (the red band's, for a colour file), go to GDAL's
     // metadata tag, read back on open. Grey or RGB samples come first, then those `extra` says
     // what they are (unassociated alpha, 2, or data, 0). A single band of classes takes no
-    // predictor.
+    // predictor, unless it is unnamed bytes whose values compress as well with differences.
     // Set when no-data is written as NaN (see [`alpha_hits_no_data`]): the tag then says so.
     let nan_tag = std::cell::Cell::new(false);
     let nodata_tag = || if nan_tag.get() { Some("nan".to_string()) } else { r.nodata.map(|d| d.to_string()) };
@@ -3155,7 +3172,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
             sample,
             photometric: if rgb { 2 } else { u16::from(!r.white_is_zero) },
             extra,
-            classes: matches!(written, [b] if r.bands.get(*b).is_some_and(few_classes)),
+            classes: matches!(written, [b] if r.bands.get(*b).is_some_and(|b| compressed_as_classes(r, b, w as usize, sample == Sample::UInt8, r.nodata))),
             tags: geo_entries(r, &geo, written, nodata_tag()),
         })
     };
@@ -3266,13 +3283,24 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
         // only where no-data can mark it (as the multiband samples above); otherwise as floats.
         // A whole number from 0 to 255 is the one value a byte holds that converts back to itself.
         let byte = |v: &f32| if r.is_valid(*v) { f32::from(*v as u8) == *v } else { r.nodata.is_some() };
-        let all_bytes =
-            || super::on_runs(&b.data, super::threads_for(b.data.len()), |_, run| run.iter().all(byte)).iter().all(|&fits| fits);
+        let all_bytes = || {
+            if r.nodata.is_none() {
+                super::on_runs(&b.data, super::threads_for(b.data.len()), |_, run| run.iter().all(|&v| f32::from(v as u8) == v))
+                    .iter()
+                    .all(|&fits| fits)
+            } else {
+                super::on_runs(&b.data, super::threads_for(b.data.len()), |_, run| run.iter().all(byte)).iter().all(|&fits| fits)
+            }
+        };
         if r.data_type == "UInt8" && fits_bytes(r, band) && all_bytes() {
             crate::progress::check()?;
-            let nodata = r.nodata.map_or(0, |d| d as u8);
-            let cell = |v: &f32| [if r.is_valid(*v) { *v as u8 } else { nodata }];
-            put_cells(image(&[band], Sample::UInt8, Vec::new())?, &b.data, cell, out)?;
+            if let Some(nd) = r.nodata {
+                let nodata = nd as u8;
+                let cell = |v: &f32| [if r.is_valid(*v) { *v as u8 } else { nodata }];
+                put_cells(image(&[band], Sample::UInt8, Vec::new())?, &b.data, cell, out)?;
+            } else {
+                put_cells(image(&[band], Sample::UInt8, Vec::new())?, &b.data, |v| [*v as u8], out)?;
+            }
         } else {
             put(image(&[band], Sample::Float32, Vec::new())?, &b.data, f32::to_le_bytes, out)?;
         }
@@ -3351,8 +3379,8 @@ fn encode_as(
     options: super::ExportOptions,
     out: &mut (impl std::io::Write + std::io::Seek),
 ) -> Result<super::ExportSummary> {
-    use super::cogwrite::{Strips, few_classes, geo_entries, plan_export, rescale_alpha};
-    r.require_coordinates().map_err(err)?;
+    use super::cogwrite::{Strips, compressed_as_classes, geo_entries, plan_export, rescale_alpha};
+    r.require_coordinates().map_err(missing_georeferencing)?;
     // This writer has no colour table to write: a palette's colours would be lost without a word.
     if matches!(r.color, ColorHint::Palette(_)) {
         return Err(err("a palette raster keeps its colour table only in a cloud-optimised GeoTIFF (add cog), as UInt8"));
@@ -3418,7 +3446,7 @@ fn encode_as(
         sample: target,
         photometric: if rgb { 2 } else { u16::from(!r.white_is_zero) },
         extra,
-        classes: matches!(written.as_slice(), [b] if r.bands.get(*b).is_some_and(few_classes)),
+        classes: matches!(written.as_slice(), [b] if r.bands.get(*b).is_some_and(|b| compressed_as_classes(r, b, w as usize, target == super::PixelType::UInt8, summary.written_nodata))),
         tags: geo_entries(r, &geo, &written, nodata_tag),
     };
     let src_opaque = super::alpha_max(&r.data_type);

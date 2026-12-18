@@ -116,6 +116,8 @@ fn bare(layer: &Layer) -> Layer {
         drawn: _,
         view_memory: _,
         geometry_kinds: _,
+        query_mask: _,
+        legend_classes: _,
         geometry_rev,
         levels_unread: _,
         stroke_reads: _,
@@ -207,6 +209,8 @@ fn bare(layer: &Layer) -> Layer {
         drawn: Default::default(),
         view_memory: Default::default(),
         geometry_kinds: Default::default(),
+        query_mask: Default::default(),
+        legend_classes: Default::default(),
         geometry_rev: *geometry_rev,
         levels_unread: crate::LevelsUnread::default(),
         stroke_reads: Default::default(),
@@ -321,6 +325,8 @@ impl LayerLook {
             drawn: _,
             view_memory: _,
             geometry_kinds: _,
+            query_mask: _,
+            legend_classes: _,
             geometry_rev,
             levels_unread: _,
             stroke_reads: _,
@@ -425,9 +431,9 @@ fn same_dataset(a: &Dataset, b: &Dataset) -> bool {
 }
 
 /// Whether two layer groups apply alike to their layers: whether the Layers pane shows a group
-/// open doesn't change the map.
+/// open or where an empty group sits in the outline doesn't change the map.
 fn same_group(a: &crate::LayerGroup, b: &crate::LayerGroup) -> bool {
-    let crate::LayerGroup { id, name, visible, expanded: _, transparency, min_scale, max_scale, children, parent } = a;
+    let crate::LayerGroup { id, name, visible, expanded: _, transparency, min_scale, max_scale, children, parent, before: _ } = a;
     *id == b.id
         && *name == b.name
         && *visible == b.visible
@@ -480,6 +486,7 @@ impl MapLook {
             body,
             next_layer_id,
             instance_id,
+            reads_left: _,
         } = map;
         MapLook {
             map: Map {
@@ -512,6 +519,7 @@ impl MapLook {
                 body: body.clone(),
                 next_layer_id: *next_layer_id,
                 instance_id: *instance_id,
+                reads_left: false,
             },
         }
     }
@@ -553,6 +561,7 @@ impl MapLook {
             body,
             next_layer_id: _,
             instance_id,
+            reads_left: _,
         } = &self.map;
         *name == map.name
             && groups.len() == map.groups.len()
@@ -747,12 +756,17 @@ mod tests {
             max_scale: None,
             children: Vec::new(),
             parent: None,
+            before: None,
         });
         let grouped = MapLook::of(&map);
         if let Some(g) = map.groups.first_mut() {
             g.expanded = false;
         }
         assert!(grouped.same(&MapLook::of(&map)), "a group shown closed in the Layers pane draws the same");
+        if let Some(g) = map.groups.first_mut() {
+            g.before = Some(99);
+        }
+        assert!(grouped.same(&MapLook::of(&map)), "an empty group's outline anchor draws the same");
         if let Some(g) = map.groups.first_mut() {
             g.visible = false;
         }

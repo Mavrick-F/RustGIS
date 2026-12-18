@@ -1004,9 +1004,10 @@ fn chunked_label_compaction_keeps_late_priorities_stable_ties_and_nan_order() {
         .collect();
     let expected = place_labels(candidates.clone(), vec![], 320.0, 240.0, false);
     let mut compacted = Vec::new();
+    let mut dropped = Vec::new();
     for batch in candidates.chunks(1001) {
         compacted.extend_from_slice(batch);
-        compact_label_candidates(&mut compacted);
+        compact_label_candidates(&mut compacted, &mut dropped);
     }
     let got = place_labels(compacted, vec![], 320.0, 240.0, false);
     assert_eq!(got.labels, expected.labels);
@@ -2908,7 +2909,7 @@ fn streamed_row_number_refusal_survives_whole_draw() {
         let layer = map.layer(id).unwrap();
         assert_eq!(layer.source.as_ref().unwrap().read_error(), Some(error));
         assert_eq!(layer.selection, vec![0]);
-        assert_eq!(layer.query_rows(&layer.dataset), Some(vec![false]));
+        assert_eq!(layer.query_rows(&layer.dataset).as_deref(), Some(&[false][..]));
     }
 }
 

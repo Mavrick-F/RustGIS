@@ -1323,15 +1323,28 @@ fn note_repeats(info: &mut Option<String>, dropped: usize) {
     });
 }
 
-/// Lists `items` in place of what was listed, keeping one card per `(collection, id)` so ticks
-/// and asset choices never conflict, each with its default asset chosen, and returning how many
-/// repeats were omitted. The ticks go with the old list: another one's item of the same
-/// collection and id wasn't ticked.
+/// Lists `items` in place of what was listed, keeping the first downloadable copy of each
+/// `(collection, id)`, or the first copy when none can be downloaded, so ticks and asset choices
+/// never conflict. Each keeps its first slot and has its default asset chosen. Returns how many
+/// repeats were omitted. The ticks go with the old list: another one's item of the same collection
+/// and id wasn't ticked.
 fn set_items(st: &mut State, items: Vec<stac::Item>) -> usize {
     st.ticked.clear();
     let received = items.len();
-    let mut seen = std::collections::HashSet::new();
-    st.items = items.into_iter().filter(|i| seen.insert((i.collection.clone(), i.id.clone()))).collect();
+    let mut seen = std::collections::HashMap::new();
+    let mut kept = Vec::new();
+    for item in items {
+        let key = (item.collection.clone(), item.id.clone());
+        if let Some(&index) = seen.get(&key) {
+            if !downloadable(&kept[index]) && downloadable(&item) {
+                kept[index] = item;
+            }
+        } else {
+            seen.insert(key, kept.len());
+            kept.push(item);
+        }
+    }
+    st.items = kept;
     st.chosen = st.items.iter().map(|i| i.pick(None).map(|a| a.key.clone()).unwrap_or_default()).collect();
     received - st.items.len()
 }
@@ -2575,7 +2588,6 @@ const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
 /// Whether an item can be downloaded: one from a local or private network is read again from its
 /// address, so it needs one.
-#[cfg(not(target_arch = "wasm32"))]
 fn downloadable(item: &Item) -> bool {
     item.origin_reach == Reach::Public || item.url.is_some()
 }
@@ -2609,19 +2621,21 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let chosen = app.ui.stac.chosen.clone();
         let ticked = app.ui.stac.ticked.clone();
         let opened = app.session.opened;
+        // The login of the connection picked now, not of one picked while the folder is chosen.
+        let connection = selected_connection(app);
         let _ = app.ask_folder(None, move |app, picked| {
             let Some(folder) = picked else { return Ok(serde_json::Value::Null) };
             if app.session.opened != opened {
                 crate::stale_pick(app, crate::tl!("the project"));
                 return Ok(serde_json::Value::Null);
             }
-            let params = download_params(&items, &chosen, &ticked, &folder, as_mosaic);
+            let params = download_params(&items, &chosen, &ticked, &folder, as_mosaic, connection.as_deref());
             match app.run("stac.download", params) {
                 Ok(_) => {
                     app.ui.stac.error = None;
                     app.ui.stac.mosaic_after = as_mosaic;
                 }
-                Err(e) => app.ui.stac.error = Some(e),
+                Err(e) => app.ui.stac.error = Some(crate::connectionui::translated(&e)),
             }
             Ok(serde_json::Value::Null)
         });
@@ -2630,7 +2644,8 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
 
 /// `stac.download`'s parameters for the ticked items, each with the asset chosen on its card. An
 /// item from a local or private network goes by its address, to be read again: given whole, its
-/// files would have to be public.
+/// files would have to be public. The saved connection picked for the API, if any, goes too: its
+/// login is sent for the items and files at its own address.
 #[cfg(not(target_arch = "wasm32"))]
 fn download_params(
     items: &[Item],
@@ -2638,6 +2653,7 @@ fn download_params(
     ticked: &std::collections::BTreeSet<(String, String)>,
     folder: &str,
     mosaic: bool,
+    connection: Option<&str>,
 ) -> serde_json::Value {
     let mut seen = std::collections::HashSet::new();
     let items: Vec<_> = items
@@ -2656,6 +2672,9 @@ fn download_params(
         })
         .collect();
     let mut params = json!({"items": items, "folder": folder});
+    if let Some(connection) = connection {
+        params["connection"] = json!(connection);
+    }
     if mosaic {
         params["list"] = json!(free_list_name(std::path::Path::new(folder)));
     }
@@ -3214,17 +3233,20 @@ mod tests {
         let ticked = [&public, &local].iter().map(|i| (i.collection.clone(), i.id.clone())).collect();
         let chosen = ["visual".to_string(), String::new(), "data".to_string()];
         let all = [public.clone(), local.clone(), unticked.clone()];
-        let p = download_params(&all, &chosen, &ticked, "tiles", false);
+        let p = download_params(&all, &chosen, &ticked, "tiles", false, None);
         assert_eq!(p["folder"], "tiles");
         assert!(p.get("list").is_none(), "no list unless a mosaic is asked for: {p}");
-        assert_eq!(download_params(&all, &chosen, &ticked, "tiles", true)["list"], MOSAIC_LIST);
+        assert!(p.get("connection").is_none(), "no connection unless one is picked: {p}");
+        // The connection picked for the API goes with it, so its login is sent.
+        assert_eq!(download_params(&all, &chosen, &ticked, "tiles", false, Some("c1"))["connection"], "c1");
+        assert_eq!(download_params(&all, &chosen, &ticked, "tiles", true, None)["list"], MOSAIC_LIST);
         let items = p["items"].as_array().unwrap();
         assert_eq!(items.len(), 2, "{p}");
         assert_eq!((items[0]["id"].as_str(), items[0]["asset"].as_str()), (Some(public.id.as_str()), Some("visual")), "{p}");
         assert_eq!(items[1], serde_json::json!({"url": "http://10.0.0.5/local.json"}));
         // A repeated item is included once, and `set_items` displays one card per `(collection, id)`
         // even when duplicates differ in assets, reporting how many repeats it hid.
-        let p_dup = download_params(&[public.clone(), public.clone(), local.clone(), unticked], &chosen, &ticked, "tiles", false);
+        let p_dup = download_params(&[public.clone(), public.clone(), local.clone(), unticked], &chosen, &ticked, "tiles", false, None);
         assert_eq!(p_dup["items"].as_array().unwrap().len(), 2, "{p_dup}");
         let mut alt = public.clone();
         let mut red = alt.assets[0].clone();
@@ -3244,12 +3266,37 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn repeated_items_prefer_the_first_downloadable_copy_in_the_first_slot() {
+        let mut local = json_test_item(false);
+        local.origin_reach = Reach::Local;
+        local.url = None;
+        let public = json_test_item(true);
+        let mut other = json_test_item(true);
+        other.id = "scene-2".into();
+        let mut st = State::default();
+
+        assert_eq!(set_items(&mut st, vec![local.clone(), public, other]), 1);
+        assert_eq!(st.items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["scene-1", "scene-2"]);
+        assert_eq!(st.items[0].origin_reach, Reach::Public);
+        assert_eq!(st.items[0].url.as_deref(), Some("https://stac.example/api/collections/c/items/scene-1"));
+
+        let mut later_local = local.clone();
+        later_local.assets[0].href = "https://stac.example/later.tif".into();
+        assert_eq!(set_items(&mut st, vec![local, later_local]), 1);
+        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.items[0].assets[0].href, "https://stac.example/a.tif");
+        assert_eq!(st.items[0].origin_reach, Reach::Local);
+        assert_eq!(st.items[0].url, None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn a_second_mosaic_in_a_folder_gets_a_list_of_its_own() {
         let folder = std::env::temp_dir().join(format!("rustgis-stac-free-list-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let none = std::collections::BTreeSet::new();
-        let list = || download_params(&[], &[], &none, folder.to_str().unwrap(), true)["list"].clone();
+        let list = || download_params(&[], &[], &none, folder.to_str().unwrap(), true, None)["list"].clone();
         assert_eq!(list(), "mosaic.json");
         std::fs::write(folder.join("mosaic.json"), "the first").unwrap();
         assert_eq!(list(), "mosaic-2.json");

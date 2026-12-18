@@ -46,6 +46,8 @@ pub struct Workflow {
     pub function: String,
     /// Slope output is degrees unless the user chooses percent rise.
     pub slope_percent: bool,
+    /// Terrain functions (`slope`, `aspect`, `hillshade`) measure Mercator cells on the ground row by row.
+    pub terrain_ground: bool,
     pub chain: Vec<String>,
     pub format: String,
     /// The Georeference pane's transformation, one of [`GEOREF_CHOICES`]' labels (empty: the default).
@@ -65,6 +67,11 @@ pub struct Workflow {
     similar_request: Option<SimilarRequest>,
     #[cfg(not(target_arch = "wasm32"))]
     similar_next: u64,
+    /// Only this request may replace the Network section's pending result.
+    #[cfg(not(target_arch = "wasm32"))]
+    route_request: Option<RouteRequest>,
+    #[cfg(not(target_arch = "wasm32"))]
+    route_next: u64,
     /// The Line Of Sight section's latest run: only its answer may be shown there.
     #[cfg(not(target_arch = "wasm32"))]
     sight_request: u64,
@@ -200,6 +207,78 @@ pub(crate) fn similar_ran(app: &mut RustGisApp, request: u64, landed: crate::Lan
     match landed {
         crate::Landed::Ran(r) => show(app, r),
         crate::Landed::NotRun(why) => show(app, Err(why)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RouteRequest {
+    id: u64,
+    opened: u64,
+    map: u64,
+    layer: String,
+    instance: Option<u64>,
+    cost_field: String,
+}
+
+/// A pane/input change relinquishes ownership of a pending route display. The read still completes
+/// or rejects through its ordinary command, without overwriting another section or a newer request.
+pub(crate) fn forget_route(workflow: &mut Workflow) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        workflow.route_request = None;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = workflow;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_route(app: &mut RustGisApp, params: Value) {
+    app.workflow.route_next = app.workflow.route_next.wrapping_add(1);
+    let id = app.workflow.route_next;
+    app.workflow.route_request = Some(RouteRequest {
+        id,
+        opened: app.session.opened,
+        map: app.session.map().instance_id(),
+        layer: app.workflow.layer.clone(),
+        instance: app.session.map().layer_by_name(&app.workflow.layer).map(|l| l.instance_id()),
+        cost_field: app.workflow.field.clone(),
+    });
+    (app.workflow.result, app.workflow.error) = (None, None);
+    // Success here is only an admission receipt. Completion owns success and every failure.
+    let _ = crate::readjob::run_workflow_route(app, params, id);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Delivers a landed route to the Network section when it still owns the pane.
+/// Adding the route layer already bumped `session.revision`, so the map view redraws off the UI
+/// thread without calling `invalidate()`.
+pub(crate) fn route_ran(app: &mut RustGisApp, request: u64, landed: crate::Landed) {
+    if !app.workflow.route_request.as_ref().is_some_and(|r| r.id == request) {
+        return;
+    }
+    let Some(asked) = app.workflow.route_request.take() else { return };
+    if app.workflow.section != "network"
+        || app.workflow.layer != asked.layer
+        || app.workflow.field != asked.cost_field
+        || app.session.opened != asked.opened
+        || app.session.map().instance_id() != asked.map
+        || app.session.map().layer_by_name(&asked.layer).map(|l| l.instance_id()) != asked.instance
+    {
+        return;
+    }
+    let r = match landed {
+        crate::Landed::Ran(r) => r,
+        crate::Landed::NotRun(why) => Err(why),
+    };
+    match r {
+        Ok(v) => {
+            app.workflow.result = Some(v);
+            app.workflow.error = None;
+        }
+        Err(e) => {
+            app.workflow.error = Some(e);
+            app.workflow.result = None;
+        }
     }
 }
 
@@ -924,7 +1003,10 @@ pub fn land_job(app: &mut RustGisApp) -> bool {
     let Some(job) = app.workflow.job.take() else { return false };
     // Cancelled once its work was done, before it landed (in the frame between): dropped, so
     // nothing is added, and a file it wrote beside its destination is removed.
-    let cancelled = || Err(crate::i18n::fmt("{tool} was cancelled", &[("tool", tl_raw!(job.name))]));
+    let cancelled = || {
+        Err(rustgis_engine::data::error::ErrorCode::OperationCancelled
+            .message(crate::i18n::fmt("{tool} was cancelled", &[("tool", tl_raw!(job.name))])))
+    };
     match job.kind {
         JobKind::Tool { id, slot } if job.control.is_cancelled() => {
             drop(take(&slot));
@@ -1059,6 +1141,9 @@ fn function_step(w: &Workflow) -> Result<Value, String> {
     }
     if w.function == "slope" {
         step["units"] = json!(if w.slope_percent { "percent" } else { "degrees" });
+    }
+    if matches!(w.function.as_str(), "slope" | "aspect" | "hillshade") && w.terrain_ground {
+        step["method"] = json!("ground");
     }
     Ok(step)
 }
@@ -1265,6 +1350,7 @@ fn settle_section(app: &mut RustGisApp) {
             app.workflow.pick = None;
         }
         forget_similar(&mut app.workflow);
+        forget_route(&mut app.workflow);
         app.workflow.section = "rasterFunctions";
     }
 }
@@ -1282,8 +1368,10 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             for (id, title) in SECTIONS.iter().filter(|s| section_shown(&app.session, s.0)) {
                 if ui.selectable_label(app.workflow.section == *id, tl!(*title)).clicked()
                     && (app.workflow.section != "similar" || *id != "similar")
+                    && (app.workflow.section != "network" || *id != "network")
                 {
                     forget_similar(&mut app.workflow);
+                    forget_route(&mut app.workflow);
                     app.workflow.section = id;
                     app.workflow.result = None;
                     app.workflow.error = None;
@@ -1324,8 +1412,9 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     };
     if !inputs.contains(&w.layer) {
         let layer = inputs.first().cloned().unwrap_or_default();
-        if w.section == "similar" && w.layer != layer {
+        if (w.section == "similar" || w.section == "network") && w.layer != layer {
             forget_similar(w);
+            forget_route(w);
             (w.result, w.error) = (None, None);
         }
         w.layer = layer;
@@ -1363,6 +1452,19 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut app.workflow.slope_percent, false, tl!("Degrees (0–90)"));
                             ui.selectable_value(&mut app.workflow.slope_percent, true, tl!("Percent"));
+                        })
+                        .response
+                        .labelled_by(label.id);
+                });
+            }
+            if matches!(app.workflow.function.as_str(), "slope" | "aspect" | "hillshade") {
+                ui.horizontal(|ui| {
+                    let label = ui.label(tl!("Method"));
+                    egui::ComboBox::from_id_salt("wf_terrain_method")
+                        .selected_text(if app.workflow.terrain_ground { tl!("Ground") } else { tl!("Planar") })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut app.workflow.terrain_ground, false, tl!("Planar"));
+                            ui.selectable_value(&mut app.workflow.terrain_ground, true, tl!("Ground"));
                         })
                         .response
                         .labelled_by(label.id);
@@ -1609,14 +1711,24 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
         "network" => {
             heading(ui, "Shortest route over a line network");
+            let before = app.workflow.layer.clone();
             combo(ui, "wf_n", "Layer", &mut app.workflow.layer, &lines);
+            if app.workflow.layer != before {
+                forget_route(&mut app.workflow);
+                (app.workflow.result, app.workflow.error) = (None, None);
+            }
             let cost_fields = fields_of(&app.workflow.layer, true);
+            let cost_before = app.workflow.field.clone();
             ui.horizontal(|ui| {
                 ui.label(tl!("Cost"));
                 let mut options = vec![String::new()];
                 options.extend(cost_fields);
                 combo(ui, "wf_nc", "Cost", &mut app.workflow.field, &options);
             });
+            if app.workflow.field != cost_before {
+                forget_route(&mut app.workflow);
+                (app.workflow.result, app.workflow.error) = (None, None);
+            }
             pick_button(app, ui, "route", 2, "Click the start, then the end");
             if let Some(p) = picked(app, "route")
                 && let (Some(a), Some(b)) = (p.first(), p.get(1))
@@ -1625,7 +1737,17 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 if !app.workflow.field.is_empty() {
                     params["costField"] = json!(app.workflow.field);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                start_route(app, params);
+                #[cfg(target_arch = "wasm32")]
                 run(app, "analysis.route", params);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if app.workflow.route_request.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(tl!("Running…"));
+                });
             }
         }
         "neighborhood" => {
@@ -1804,7 +1926,13 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let residuals = app.workflow.result.as_ref().filter(|_| fitted).and_then(|r| r["residuals"].as_array());
             georef_table(ui, &mut app.workflow.georef, residuals.map(Vec::as_slice));
             ui.horizontal_wrapped(|ui| {
-                pick_button(app, ui, GCP_PURPOSE, 2, "Pick on Map");
+                // A local engineering drawing's map has no longitude/latitude to pick (#1971).
+                if app.session.map().projection == rustgis_engine::map::Projection::Engineering {
+                    ui.add_enabled(false, egui::Button::new(tl!("Pick on Map")))
+                        .on_disabled_hover_text(tl!("A local engineering drawing's map has no place on the globe to pick points on"));
+                } else {
+                    pick_button(app, ui, GCP_PURPOSE, 2, "Pick on Map");
+                }
                 if ui.button(tl!("Add Row")).on_hover_text(tl!("Type the point's numbers yourself")).clicked() {
                     app.workflow.georef.push((true, Default::default()));
                 }
@@ -2082,12 +2210,22 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         "mensuration" => {
             heading(ui, "Measure with an elevation raster");
             combo(ui, "wf_me", "Layer", &mut app.workflow.layer, &rasters);
-            ui.horizontal_wrapped(|ui| {
-                pick_button(app, ui, "m_distance", 2, "Distance");
-                pick_button(app, ui, "m_height", 2, "Height");
-                pick_button(app, ui, "m_area", 100, "Area");
-                pick_button(app, ui, "m_volume", 100, "Volume");
+            // Its points are longitude/latitude on the ellipsoid, which a local engineering
+            // drawing's map has none of (#1971); the Measure tool measures a drawing in metres.
+            let drawing = app.session.map().projection == rustgis_engine::map::Projection::Engineering;
+            let buttons = ui.add_enabled_ui(!drawing, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    pick_button(app, ui, "m_distance", 2, "Distance");
+                    pick_button(app, ui, "m_height", 2, "Height");
+                    pick_button(app, ui, "m_area", 100, "Area");
+                    pick_button(app, ui, "m_volume", 100, "Volume");
+                });
             });
+            if drawing {
+                buttons.response.on_disabled_hover_text(tl!(
+                    "A local engineering drawing's map has no place on the globe to measure on: the Measure tool measures it in metres"
+                ));
+            }
             for (purpose, kind) in [("m_distance", "distance"), ("m_height", "height")] {
                 if let Some(p) = picked(app, purpose) {
                     let pts: Vec<[f64; 2]> = p.iter().map(|c| [c.x, c.y]).collect();
@@ -5783,6 +5921,10 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"before");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "a staged file was left");
         std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            app.workflow.error.as_deref().and_then(rustgis_engine::data::error::ErrorCode::from_message).map(|c| c.spec().id),
+            Some("error.operation-cancelled")
+        );
     }
 
     /// A raster whose relative `path` was read from the saved project's folder still lands when

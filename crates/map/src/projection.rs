@@ -723,19 +723,40 @@ impl Projector {
         (m.is_finite() && m.x.abs() < LIMIT && m.y.abs() < LIMIT).then_some(m)
     }
 
+    /// [`Projector::forward`], not noted
+    /// ([`rustgis_data::raster::Transformer::from_lonlat_unchecked_unnoted`]).
+    fn forward_unnoted(&self, c: Coord) -> Option<Coord> {
+        if !c.is_finite() {
+            return None;
+        }
+        let m = self.engine.from_lonlat_unchecked_unnoted(Coord::new(c.x, c.y.clamp(-90.0, 90.0)))?;
+        (m.is_finite() && m.x.abs() < LIMIT && m.y.abs() < LIMIT).then_some(m)
+    }
+
     /// Like [`Projector::forward`], but also rejects points that don't map back to themselves
     /// (wrapped or folded parts of a projection, such as the far hemisphere of a polar one).
     pub fn forward_checked(&self, c: Coord) -> Option<Coord> {
+        self.forward_checked_with(c, true)
+    }
+
+    /// [`Projector::forward_checked`], not noted: for a measure that places nothing (a frame's
+    /// centre on its map, its scale there).
+    pub fn forward_checked_unnoted(&self, c: Coord) -> Option<Coord> {
+        self.forward_checked_with(c, false)
+    }
+
+    /// [`Projector::forward_checked`], its conversions noted or not.
+    fn forward_checked_with(&self, c: Coord, noted: bool) -> Option<Coord> {
         if !self.domain.contains(c) {
             return None;
         }
-        let m = self.forward(c)?;
+        let m = if noted { self.forward(c)? } else { self.forward_unnoted(c)? };
         // World projections don't fold, and on their edges (±180°) the inverse is too imprecise
         // to compare: only projections limited to an area of use need the round trip.
         if self.domain == Domain::World {
             return Some(m);
         }
-        let back = self.inverse(m)?;
+        let back = if noted { self.inverse(m)? } else { self.inverse_unnoted(m)? };
         let dlon = ((back.x - c.x + 540.0).rem_euclid(360.0) - 180.0).abs();
         // At a pole every longitude is the same point.
         let same = (dlon < 1e-3 && (back.y - c.y).abs() < 1e-3) || (c.y.abs() > 89.99 && (back.y - c.y).abs() < 1e-3);
@@ -748,6 +769,16 @@ impl Projector {
             return None;
         }
         self.engine.to_lonlat(m).filter(|c| c.y.abs() <= 90.0 + 1e-9)
+    }
+
+    /// [`Projector::inverse`], not noted
+    /// ([`rustgis_data::raster::Transformer::to_lonlat_unnoted`]): for a measure that places
+    /// nothing (the map's scale, its centre).
+    pub fn inverse_unnoted(&self, m: Coord) -> Option<Coord> {
+        if !m.is_finite() {
+            return None;
+        }
+        self.engine.to_lonlat_unnoted(m).filter(|c| c.y.abs() <= 90.0 + 1e-9)
     }
 
     /// Which way its map coordinates point
@@ -766,13 +797,13 @@ impl Projector {
     /// the unit size where no step stays in the projection.
     #[expect(clippy::disallowed_methods, reason = "Web Mercator's scale is the sphere's: with `MERCATOR_R` this matches its scale factor")]
     pub fn ground_per_unit(&self, at: Coord) -> f64 {
-        let Some(c) = self.inverse(at) else { return self.to_meter };
+        let Some(c) = self.inverse_unnoted(at) else { return self.to_meter };
         let step = 1000.0 / self.to_meter;
         let radius_ratio = rustgis_geom::MERCATOR_R / rustgis_geom::EARTH_RADIUS_M;
         let steps = [Coord::new(step, 0.0), Coord::new(-step, 0.0), Coord::new(0.0, step), Coord::new(0.0, -step)];
         steps
             .iter()
-            .filter_map(|s| self.inverse(Coord::new(at.x + s.x, at.y + s.y)))
+            .filter_map(|s| self.inverse_unnoted(Coord::new(at.x + s.x, at.y + s.y)))
             .map(|d| rustgis_geom::haversine_m(c, d) * radius_ratio / step)
             .find(|k| k.is_finite() && *k > 0.0)
             .unwrap_or(self.to_meter)
@@ -811,6 +842,14 @@ impl Flat {
         match self {
             Flat::Mercator => self.forward(c),
             Flat::Custom(p) => p.forward_checked(c),
+        }
+    }
+
+    /// [`Flat::forward_checked`], not noted ([`Projector::forward_checked_unnoted`]).
+    pub fn forward_checked_unnoted(&self, c: Coord) -> Option<Coord> {
+        match self {
+            Flat::Mercator => self.forward(c),
+            Flat::Custom(p) => p.forward_checked_unnoted(c),
         }
     }
 
@@ -915,7 +954,8 @@ impl Flat {
     /// An error when `crs` can't be converted to longitude/latitude, when none of it can be drawn.
     pub fn held(&self, crs: Crs) -> Result<HeldDrawing<'_>, String> {
         let map = self.direct_system();
-        if map == Some(crs) || (matches!(self, Flat::Mercator) && crs == Crs::WebMercator) {
+        // A local engineering drawing is laid on Web Mercator's plane, as it is.
+        if map == Some(crs) || (matches!(self, Flat::Mercator) && matches!(crs, Crs::WebMercator | Crs::Engineering)) {
             return Ok(HeldDrawing { flat: self, to_lonlat: None, to_map: None });
         }
         let to_lonlat = crs.to(Crs::LonLat)?;
@@ -929,6 +969,14 @@ impl Flat {
         match self {
             Flat::Mercator => m.is_finite().then(|| merc_to_lonlat(m)),
             Flat::Custom(p) => p.inverse(m),
+        }
+    }
+
+    /// [`Flat::inverse`], not noted ([`Projector::inverse_unnoted`]).
+    pub fn inverse_unnoted(&self, m: Coord) -> Option<Coord> {
+        match self {
+            Flat::Mercator => m.is_finite().then(|| merc_to_lonlat(m)),
+            Flat::Custom(p) => p.inverse_unnoted(m),
         }
     }
 

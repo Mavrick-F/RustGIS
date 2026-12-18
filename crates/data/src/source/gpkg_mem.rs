@@ -343,8 +343,8 @@ impl GpkgMemSource {
                     match env {
                         Some(x) => e = e.union(&x),
                         None => {
-                            if let Some(g) = wkb::decode(body) {
-                                e = e.union(&g.extent());
+                            if let Some(x) = wkb::stored_extent(body) {
+                                e = e.union(&x);
                             }
                         }
                     }
@@ -435,11 +435,8 @@ impl FeatureSource for GpkgMemSource {
                     // has no place to match an extent.
                     Some(Val::Null | Val::Blob(_)) | None => {
                         if req.extent.is_none() && sample.wants() {
-                            sample.keep(Feature {
-                                id: rowid as u64,
-                                geometry: None,
-                                attrs: self.attrs(r, &mut unread_dates, &mut rounded_dates, &mut not_utf8),
-                            });
+                            let attrs = self.attrs(r, &mut unread_dates, &mut rounded_dates, &mut not_utf8);
+                            sample.keep((Feature { id: rowid as u64, geometry: None, attrs }, false));
                         }
                         return ControlFlow::Continue(());
                     }
@@ -471,27 +468,27 @@ impl FeatureSource for GpkgMemSource {
                     return ControlFlow::Continue(());
                 }
                 let geometry = placed.geometry;
+                let part = wkb::drops_members(body, &geometry);
                 // Integer keys, negative ones too, map to distinct ids.
-                sample.keep(Feature {
-                    id: rowid as u64,
-                    geometry: Some(geometry),
-                    attrs: self.attrs(r, &mut unread_dates, &mut rounded_dates, &mut not_utf8),
-                });
+                let attrs = self.attrs(r, &mut unread_dates, &mut rounded_dates, &mut not_utf8);
+                sample.keep((Feature { id: rowid as u64, geometry: Some(geometry), attrs }, part));
                 ControlFlow::Continue(())
             })
             .map_err(err)?;
         if let Some(e) = failed {
             return Err(e);
         }
+        let (matched, complete) = (sample.seen(), sample.complete());
+        let (features, parts) = sample.features();
         Ok(Batch {
-            matched: sample.seen(),
-            complete: sample.complete(),
-            features: sample.items,
+            matched,
+            complete,
+            features,
             skipped,
             unread_dates,
             rounded_dates,
             null_text: Vec::new(),
-            notes: Default::default(),
+            notes: parts.into_iter().collect(),
             not_utf8,
         })
     }
@@ -508,12 +505,26 @@ impl FeatureSource for GpkgMemSource {
         self.visit_rows(extent, super::chunk_memory::ReadRows::Chunks(chunks))
     }
 
+    fn splits_kinds(&self) -> bool {
+        true
+    }
+
+    fn visit_every_kind(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        _workspace_left: &dyn Fn() -> usize,
+        mixed: &std::cell::Cell<usize>,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: Some(mixed) }))
+    }
+
     fn visit_whole_rows(
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }))
+        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: None }))
     }
 }
 
@@ -538,12 +549,15 @@ impl GpkgMemSource {
         };
         let check_scan = workspace.map(|_| &check_scan as &dyn Fn(usize) -> std::result::Result<(), String>);
         let mut failed = None;
+        let mut part_kept = 0usize;
         crate::progress::begin(self.info.count.and_then(|n| usize::try_from(n).ok()).unwrap_or(0));
         let scanned = self.db.rows_storage(&self.table, check_scan, |rowid, r, decoder| {
             if let Err(e) = crate::progress::step(1) {
                 failed = Some(e);
                 return ControlFlow::Break(());
             }
+            // The stored geometry of a feature that kept only some of its parts.
+            let mut lossy = None;
             let geometry = match r.get(self.geom_col) {
                 Some(Val::Blob(b)) if !super::gpkg_blob::is_whole_empty_blob(b) => {
                     let Some((envelope, body)) = super::gpkg_blob::split_blob(b) else {
@@ -568,6 +582,7 @@ impl GpkgMemSource {
                     if !placed.inside {
                         return ControlFlow::Continue(());
                     }
+                    lossy = wkb::drops_members(body, &placed.geometry).then_some(body);
                     Some(placed.geometry)
                 }
                 // Without geometry (NULL, or an empty one): kept unless an extent is asked for.
@@ -600,8 +615,11 @@ impl GpkgMemSource {
             self.fill_attrs(r, &mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8, &mut attrs);
             out.matched += 1;
             let feature = Feature { id: rowid as u64, geometry, attrs };
-            match sink.push(feature, || live) {
-                Ok(()) => ControlFlow::Continue(()),
+            match super::split::push(&mut sink, feature, lossy.is_some(), lossy, live) {
+                Ok(lost) => {
+                    part_kept += usize::from(lost);
+                    ControlFlow::Continue(())
+                }
                 Err(e) => {
                     failed = Some(e);
                     ControlFlow::Break(())
@@ -616,6 +634,7 @@ impl GpkgMemSource {
             return Err(e);
         }
         sink.finish()?;
+        out.notes.extend(super::split::lost_note(&sink, part_kept));
         Ok(out)
     }
 

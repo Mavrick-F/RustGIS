@@ -164,8 +164,8 @@ loss_codes! {
     DroppedCalculationResult => (
         "dropped.calculation-result",
         Dropped,
-        "A calculation gave no result for some rows, or for some points of an elevation profile, so the field or the elevation was left empty there, or a total the notice gives leaves them out. The input may have no place that can be given in longitude and latitude, the result may be too large to hold, or a profile's point may be off its raster or on no-data.",
-        "Check the rows the notice names (or its expression, for a calculated field). For an elevation profile, use an elevation raster that covers the whole line, or fill its no-data cells first (Fill No Data)."
+        "A calculation gave no result for some rows, or for some points along a line over an elevation raster, so the field or the elevation was left empty there, or a total the notice gives leaves them out or takes the ground there as level. The input may have no place that can be given in longitude and latitude, the result may be too large to hold, or a point may be off the raster or on no-data.",
+        "Check the rows the notice names (or its expression, for a calculated field). For an elevation profile or a distance over the surface, use an elevation raster that covers the whole line, or fill its no-data cells first (Fill No Data)."
     ),
     DroppedZm => (
         "dropped.zm",
@@ -232,6 +232,12 @@ loss_codes! {
         Dropped,
         "A layer's mask was cleared because the destination map has no compatible mask layer by that name.",
         "Copy or add the mask layer with the layer it masks."
+    ),
+    DroppedMaskCoverage => (
+        "dropped.mask-coverage",
+        Dropped,
+        "Part of a mask lies past the squares of a raster that have four valid cell centres (outside the raster's edge or on no-data), so the contours stop short of the mask's boundary there.",
+        "Use a raster that covers the whole mask (with at least a half-cell margin outside its boundary), fill its no-data cells first (Fill No Data), or shrink the mask to the valued area."
     ),
     DroppedTransparencyMask => (
         "dropped.transparency-mask",
@@ -350,13 +356,13 @@ loss_codes! {
     DroppedCalloutLine => (
         "dropped.callout-line",
         Dropped,
-        "A callout's line back to its feature was left out: Convert To Annotation could not give the feature's point in longitude and latitude, a saved callout line setting of a label class did not read when a project was opened, the fields its lines start at were deleted or are missing from the layer a style was put on, or a layer no longer gives them as numbers (a service refreshed, a source replaced, a project opened or a layer file added). The label is drawn without that line.",
+        "A callout's line back to its feature was left out: Convert To Annotation could not give the feature's point in longitude and latitude, a saved callout line setting of a label class did not read when a project was opened, the fields its lines start at were deleted or are missing from the layer a style was put on, or a layer no longer gives them as numbers (a service refreshed, a source replaced, a project opened or a layer file added). The label is drawn without that line. Or Convert To Annotation left out the dot a polygon's line starts at, as other lines of its label class have none: the line is drawn without it.",
         "Convert the layer again in a coordinate system that can give longitude and latitude, or draw the line yourself; for a saved setting, convert the layer's labels again.",
     ),
     DroppedLabelPriority => (
         "dropped.label-priority",
         Dropped,
-        "A label class's priority, which orders its labels where they compete, was removed: a field it reads was deleted, or a style or symbology with it was put on a layer that doesn't have its fields or where it gives no number; or it is kept but doesn't read on the layer's fields when a project is opened or labels are turned on. The class's labels are placed as without one.",
+        "A label class's priority, which orders its labels where they compete, was removed: a field it reads was deleted, or a style or symbology with it was put on a layer that doesn't have its fields or where it gives no number; or it is kept but can give labels no number: its fields are gone or hold dates when a project is opened, labels are turned on or the layer's source gives other fields, or a refreshed service gives text in them. Labels it gives no number come after any it gives one.",
         "Set the label class's priority field again, in the Labeling pane or with labels.placement, to a field of the layer.",
     ),
     DroppedHiddenFill => (
@@ -509,6 +515,12 @@ loss_codes! {
         "Labels of a class that moves its crowded labels apart (repel) were placed one at a time, as a class that doesn't repel places them: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed, crowded labels past the 300 one drawing moves apart together, crowded labels whose feature is out of sight in a tilted view, and crowded labels whose moving apart took more work than one drawing allows. Or crowded names were left out before every way to break them into lines was tried, as that took more work than one drawing allows.",
         "Use a point or polygon layer's upright, straight labels for the names to move apart, with Show All and Remove Duplicates off; where many are crowded, zoom in, or filter the layer so that fewer of them are drawn.",
     ),
+    ApproximatedLabelReport => (
+        "approximated.label-report",
+        Approximated,
+        "A label report placed names approximately: either the map also shows layers read in place whose features weren't read from their sources (only rows already in memory were drawn, so their names and obstacles may differ from the full layers), or the layout's map frame has a non-rectangular shape and the report counts pre-clip placement inside its bounding box.",
+        "Load layers read in place whole first (`layer.loadAll`) or hide them before running `labels.report`; for a shaped map frame, check the rendered page to see which labels the frame's shape clips.",
+    ),
     ApproximatedDatum => (
         "approximated.datum",
         Approximated,
@@ -560,14 +572,14 @@ loss_codes! {
     ApproximatedPolygonsInverted => (
         "approximated.polygons-inverted",
         Approximated,
-        "A polygon layer set to be filled outside its polygons drew them filled instead: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or the rings it cuts out of the view have more vertices than memory allows copying.",
-        "Load the whole layer (Load All Features, `layer.loadAll`) to fill outside it; on the globe, switch to a flat map; style the layer by class, not feature by feature, and without extrusion; zoom in, or filter or clip the layer to fewer features.",
+        "A polygon layer set to be filled outside its polygons drew them filled instead: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or the rings it cuts out of the view have more vertices than memory allows copying. An imported style's inverted polygon renderer was left out where the layer can't take it: on a layer of lines or points it draws with the renderer inside it, on a graphics layer each graphic with its own symbol; one with no renderer inside it, or none RustGIS reads, or a heat map, draws without it.",
+        "Load the whole layer (Load All Features, `layer.loadAll`) to fill outside it; on the globe, switch to a flat map; style the layer by class, not feature by feature, and without extrusion; zoom in, or filter or clip the layer to fewer features. Apply a style with an inverted polygon renderer to a polygon layer, with a renderer inside it.",
     ),
     ApproximatedMergedFeatures => (
         "approximated.merged-features",
         Approximated,
-        "A layer set to merge its features drew them apart, each with its own outline or line ends: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or its lines and polygons have more vertices than memory allows merging.",
-        "Load the whole layer (Load All Features, `layer.loadAll`) to merge its features; on the globe, switch to a flat map to see them merged; style the layer by class, not feature by feature, and without extrusion; filter or clip a layer too large to merge to fewer features.",
+        "A layer set to merge its features drew them apart, each with its own outline or line ends: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or its lines and polygons have more vertices than memory allows merging. An imported style's merged feature renderer was left out where the layer can't take it: on a layer of points it draws with the renderer inside it, on a graphics layer each graphic with its own symbol; one with no renderer inside it, or none RustGIS reads, or a heat map, draws without it.",
+        "Load the whole layer (Load All Features, `layer.loadAll`) to merge its features; on the globe, switch to a flat map to see them merged; style the layer by class, not feature by feature, and without extrusion; filter or clip a layer too large to merge to fewer features. Apply a style with a merged feature renderer to a line or polygon layer, with a renderer inside it.",
     ),
     ApproximatedStyleEffect => (
         "approximated.style-effect",
@@ -615,13 +627,19 @@ loss_codes! {
         "approximated.cell-scale",
         Approximated,
         "A terrain result measured a Mercator elevation model's cells as they are stored, not as long as they are on the ground, so its slopes or shading come out too flat (cells shorter on the ground) or too steep (cells longer on the ground), unless a zFactor already makes up for it.",
-        "Project the elevation model to a local system (a UTM zone) before running slope or hillshade; when the zFactor is 1 the notice also gives a zFactor that fits the model's centre latitude, right only near it, unless the zFactor already makes up for it."
+        "Pass `\"method\": \"ground\"` (removing any Mercator scale correction from `zFactor` while keeping elevation unit conversions) to scale each row's (or column's, for north-first Mercator definitions) cells by latitude on the ground, or project the elevation model to a local system (a UTM zone) before running slope or hillshade; when the zFactor is 1 the notice also gives a zFactor that fits the model's centre latitude, right only near it, unless the zFactor already makes up for it."
     ),
     ApproximatedResampled => (
         "approximated.resampled",
         Approximated,
         "A raster on another grid or coordinate system was resampled onto the output grid so its cells could be combined with the primary raster.",
         "Project the raster onto the output grid beforehand (`raster.project` with `grid`), or pass `resampling` to choose how it is sampled."
+    ),
+    ApproximatedMapProjection => (
+        "approximated.map-projection",
+        Approximated,
+        "The map couldn't take a coordinate system as its projection, such as a QGIS project's custom system that no EPSG or ESRI code names or a geographic system on another datum or prime meridian, so it is drawn in Web Mercator or in Equirectangular (plate carrée) on WGS 84 instead; the layers keep their own systems.",
+        "Set the map's projection yourself (map.projection) to an EPSG or ESRI code for the system, or for one near it."
     ),
     ApproximatedStagingScale => (
         "approximated.staging-scale",
@@ -706,6 +724,12 @@ loss_codes! {
         Assumed,
         "The file does not say which coordinate system its coordinates are in, or says one RustGIS cannot use, so RustGIS read them as longitude and latitude (WGS 84).",
         "Give the coordinate system the coordinates are in (\"crs\" when adding the data, or Define Projection)."
+    ),
+    AssumedEngineeringCrs => (
+        "assumed.engineering-crs",
+        Assumed,
+        "The file says its coordinates are on a flat local plane without saying their unit, so RustGIS read them as a local engineering system in metres.",
+        "If the coordinates are in another unit, or have a place on the globe, give the coordinate system (\"crs\" when adding the data, or Define Projection)."
     ),
     AssumedBandColours => (
         "assumed.band-colours",

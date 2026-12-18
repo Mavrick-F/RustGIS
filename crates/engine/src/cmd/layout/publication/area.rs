@@ -40,11 +40,11 @@ pub(super) fn in_map_system(s: &Session, extent: Option<&Value>, crs: Crs) -> Re
     }
     // The frame keeps its centre in longitude and latitude, and one it can't be drawn at is moved.
     let center = map
-        .to_lonlat(plane.center())
+        .to_lonlat_unnoted(plane.center())
         .filter(|c| rustgis_map::layout::frame_center_placed(map, *c))
         .ok_or("the extent's centre has no place on the map")?;
     // Measured as the frame's fit measures it.
-    let per_unit = (map.flat().ground_per_unit(plane.center()) * map.body().ratio()).max(1e-9);
+    let per_unit = map.ground_per_unit(plane.center()).max(1e-9);
     if plane.width().max(plane.height()) * per_unit > LONGEST_SIDE_M {
         return Err("the extent is too large to frame: more than twice the Earth's circumference across".into());
     }
@@ -75,7 +75,7 @@ fn size_in_degrees(map: &rustgis_map::Map, plane: Extent, center: Coord, places:
     // Only a pole the projection places: Web Mercator puts its own at 85°.
     let pole = [90.0, -90.0].into_iter().find(|lat| {
         let at = Coord::new(center.x, *lat);
-        rustgis_map::layout::frame_center_placed(map, at) && flat.forward_checked(at).is_some_and(holds)
+        rustgis_map::layout::frame_center_placed(map, at) && flat.forward_checked_unnoted(at).is_some_and(holds)
     });
     if let Some(pole) = pole {
         let far = places.iter().map(|c| (c.y - pole).abs()).fold(0.0, f64::max);

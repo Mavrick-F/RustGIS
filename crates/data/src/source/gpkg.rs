@@ -241,7 +241,13 @@ fn names_super_journal(journal: &std::ffi::OsStr) -> bool {
 
 pub(crate) fn open_db(path: &Path) -> Result<Connection> {
     crate::open_guard::check_sqlite(path)?;
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(err)?;
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| {
+        // SQLite says only that it couldn't open the file: one that isn't there is said as such.
+        match std::fs::metadata(path) {
+            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => DataError::Io(missing),
+            _ => err(e),
+        }
+    })?;
     crate::provenance::sqlite(path);
     // A cap on SQLite's page cache, so a huge database can't take all the memory; and the file is
     // hostile: nothing it defines (views, triggers, generated columns) may call functions, and
@@ -724,6 +730,7 @@ impl GpkgSource {
         let mut held = 0usize;
         let mut out = Batch { complete: true, ..Batch::default() };
         let mut kept = 0u64;
+        let mut part_kept = 0usize;
         let piecewise = pieces.is_some();
         progress::begin(if piecewise { picked.len().saturating_mul(2) } else { picked.len() });
         let mut pending_progress = 0usize;
@@ -770,7 +777,7 @@ impl GpkgSource {
                     return Err(area_too_large());
                 }
                 match self.feature(r, fields, true, true, Some(&e), req, &mut out)? {
-                    Row::Feature(f) => {
+                    Row::Feature(f, part) => {
                         if out.features.len() == limit {
                             return Err(too_many(limit));
                         }
@@ -785,6 +792,7 @@ impl GpkgSource {
                         out.features.try_reserve_exact(slots - len).map_err(|_| area_too_large())?;
                         out.features.push(f);
                         kept += 1;
+                        part_kept += usize::from(part);
                     }
                     Row::Skip => {}
                     Row::Bad => out.skipped += 1,
@@ -795,6 +803,7 @@ impl GpkgSource {
         }
         progress::check()?;
         out.matched = kept;
+        out.notes.extend(super::part_kept_note(part_kept));
         if let Some((_, visit)) = pieces {
             let last = std::mem::take(&mut out.features);
             if !last.is_empty() {
@@ -913,7 +922,7 @@ impl GpkgSource {
             ValueRef::Blob(b) if !is_whole_empty_blob(b) => b,
             // An unlocated row (NULL, or an empty geometry) matches no view extent.
             ValueRef::Null | ValueRef::Blob(_) if keep_unlocated || req.extent.is_none() => {
-                return Ok(Row::Feature(Feature { id, geometry: None, attrs: attrs()? }));
+                return Ok(Row::Feature(Feature { id, geometry: None, attrs: attrs()? }, false));
             }
             ValueRef::Null | ValueRef::Blob(_) => return Ok(Row::Skip),
             _ => return Ok(Row::Bad),
@@ -928,12 +937,14 @@ impl GpkgSource {
         if !(placed.inside || keep_unlocated && placed.geometry.coord_count() == 0) {
             return Ok(Row::Skip);
         }
-        Ok(Row::Feature(Feature { id, geometry: keep_geometry.then_some(placed.geometry), attrs: attrs()? }))
+        let part = keep_geometry && wkb::drops_members(body, &placed.geometry);
+        Ok(Row::Feature(Feature { id, geometry: keep_geometry.then_some(placed.geometry), attrs: attrs()? }, part))
     }
 }
 
 enum Row {
-    Feature(Feature),
+    /// The feature, and whether its geometry kept only some of its parts ([`super::part_kept_note`]).
+    Feature(Feature, bool),
     /// Outside the request (a row without geometry is, when an extent is asked for).
     Skip,
     /// Unreadable.
@@ -1012,11 +1023,7 @@ impl FeatureSource for GpkgSource {
             return Err(super::unbounded_count());
         }
         let mut out = Batch::default();
-        let push = |row: Row, out: &mut Batch| match row {
-            Row::Feature(f) => out.features.push(f),
-            Row::Skip => {}
-            Row::Bad => out.skipped += 1,
-        };
+        let mut part_kept = 0usize;
         match (native, &self.rtree, &self.pk) {
             // A count alone (`limit` 0) fetches no rows, so it needs no order: the index counts it.
             (Some(e), Some(rt), Some(pk)) if limit == 0 || !matches!(self.row_order, RowOrder::Scan) => {
@@ -1059,8 +1066,15 @@ impl FeatureSource for GpkgSource {
                     let mut st = conn.prepare(&sql).map_err(err)?;
                     let mut rows = st.query(params_from_iter(chunk.iter())).map_err(err)?;
                     while let Some(r) = rows.next().map_err(err)? {
-                        let row = self.feature(r, &self.info.fields, true, false, native.as_ref(), req, &mut out)?;
-                        push(row, &mut out);
+                        match self.feature(r, &self.info.fields, true, false, native.as_ref(), req, &mut out)? {
+                            // Past the limit, the features are cut off below.
+                            Row::Feature(f, part) => {
+                                part_kept += usize::from(part && out.features.len() < limit);
+                                out.features.push(f);
+                            }
+                            Row::Skip => {}
+                            Row::Bad => out.skipped += 1,
+                        }
                     }
                     if out.features.len() >= limit {
                         out.features.truncate(limit);
@@ -1101,16 +1115,19 @@ impl FeatureSource for GpkgSource {
                         continue;
                     }
                     match self.feature(r, &self.info.fields, true, false, native.as_ref(), req, &mut out)? {
-                        Row::Feature(f) if known || sample.wants() => sample.keep(f),
-                        Row::Feature(_) | Row::Skip => {}
+                        Row::Feature(f, part) if known || sample.wants() => sample.keep((f, part)),
+                        Row::Feature(..) | Row::Skip => {}
                         Row::Bad => out.skipped += 1,
                     }
                 }
                 out.matched = sample.seen();
                 out.complete = sample.complete();
-                out.features = sample.items;
+                let (features, parts) = sample.features();
+                out.features = features;
+                out.notes.extend(parts);
             }
         }
+        out.notes.extend(super::part_kept_note(part_kept));
         Ok(out)
     }
 
@@ -1132,12 +1149,32 @@ impl FeatureSource for GpkgSource {
         self.visit_rows(extent, super::chunk_memory::ReadRows::Chunks(chunks), None, None)
     }
 
+    fn splits_kinds(&self) -> bool {
+        // A table opened for editing has no file to traverse.
+        self.file.is_some()
+    }
+
+    fn visit_every_kind(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        workspace_left: &dyn Fn() -> usize,
+        mixed: &std::cell::Cell<usize>,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        Some(self.visit_rows(
+            None,
+            super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: Some(mixed) },
+            Some(workspace_left),
+            None,
+        ))
+    }
+
     fn visit_whole_rows(
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, None, None))
+        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: None }, None, None))
     }
 
     fn visit_whole_rows_with_workspace(
@@ -1146,7 +1183,12 @@ impl FeatureSource for GpkgSource {
         workspace_left: &dyn Fn() -> usize,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, Some(workspace_left), None))
+        Some(self.visit_rows(
+            None,
+            super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: None },
+            Some(workspace_left),
+            None,
+        ))
     }
 
     /// Only where the read names its order ([`GpkgSource::order_by`]): without an ORDER BY, SQLite
@@ -1170,7 +1212,12 @@ impl FeatureSource for GpkgSource {
             return None;
         }
         let fields: Vec<Field> = keep.iter().filter_map(|&k| self.info.fields.get(k).cloned()).collect();
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, Some(workspace_left), Some(&fields)))
+        Some(self.visit_rows(
+            None,
+            super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: None },
+            Some(workspace_left),
+            Some(&fields),
+        ))
     }
 }
 
@@ -1303,6 +1350,7 @@ impl GpkgSource {
         // measure holds from row to row ([`statement_memory_holds`]).
         let holds = workspace.is_some() && !guarded && statement_memory_holds(&conn, &self.table)?;
         let mut asked_statement: Option<usize> = None;
+        let mut part_kept = 0usize;
         loop {
             if let Some(budget) = &budget {
                 let room = room_for_row(budget, row_bound)?;
@@ -1367,15 +1415,20 @@ impl GpkgSource {
                 0
             };
             match self.feature(r, fields, keep_geometry, false, native.as_ref(), &req, &mut out)? {
-                Row::Feature(f) => {
+                Row::Feature(f, part) => {
                     out.matched += 1;
-                    sink.push(f, || decoder)?;
+                    let body = match r.get_ref(1) {
+                        Ok(ValueRef::Blob(blob)) if part => split_blob(blob).map(|(_, body)| body),
+                        _ => None,
+                    };
+                    part_kept += usize::from(super::split::push(&mut sink, f, part, body, decoder)?);
                 }
                 Row::Skip => {}
                 Row::Bad => out.skipped += 1,
             }
         }
         sink.finish()?;
+        out.notes.extend(super::split::lost_note(&sink, part_kept));
         Ok(out)
     }
 }

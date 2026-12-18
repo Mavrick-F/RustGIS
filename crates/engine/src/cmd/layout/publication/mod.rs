@@ -1595,12 +1595,12 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     if let Some(known) = sizes.filter(|_| column.is_none() && content_h > 0.0) {
         let need = |room: (f64, f64)| known.iter().position(|size| whole(*size).0 <= room.0 && whole(*size).1 <= room.1);
         let flat = s.map().flat();
-        let at = flat.forward_checked(center).filter(|_| !plane.is_empty());
+        let at = flat.forward_checked_unnoted(center).filter(|_| !plane.is_empty());
         if let Some(at) = at.filter(|_| coverage.as_ref().is_some_and(|c| need(free_room(c)).is_none())) {
             let (centred, asked_scale) = (center, scale);
-            let ground_at = flat.ground_per_unit(at);
+            let ground_at = s.map().plane_ground_per_unit(at);
             let continuous = coverage.as_ref().is_some_and(|(gw, gh, cells)| {
-                let mm = 1000.0 * flat.ground_per_unit(plane.center()) * s.map().body().ratio() / asked_scale;
+                let mm = 1000.0 * s.map().plane_ground_per_unit(plane.center()) * s.map().body().ratio() / asked_scale;
                 let (half_w, half_h) = (plane.width() * mm / 2.0, plane.height() * mm / 2.0);
                 let (gw, gh) = (*gw as usize, *gh as usize);
                 let (mut inside, mut inside_drawn, mut outside, mut outside_drawn) = (0usize, 0usize, 0usize, 0usize);
@@ -1644,7 +1644,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 passes.into_iter().filter(|(factor, veil)| (!*veil || continuous) && (*factor == 1.0 || (sheet && fixed_scale.is_none())))
             {
                 let tried = if factor == 1.0 { asked_scale } else { round_scale(asked_scale * factor) };
-                let mm = 1000.0 * flat.ground_per_unit(plane.center()) * s.map().body().ratio() / tried;
+                let mm = 1000.0 * s.map().plane_ground_per_unit(plane.center()) * s.map().body().ratio() / tried;
                 // How far the extent, centred, can go each way and stay inside that side's margin
                 // (a figure labels only its left and bottom edges, so they differ).
                 let (half_w, half_h) = (plane.width() * mm / 2.0, plane.height() * mm / 2.0);
@@ -1732,7 +1732,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                         continue;
                     }
                     let (cx, cy) = (at.x - dx / mm, at.y + dy / mm);
-                    let there = if still { Some(centred) } else { flat.inverse(Coord::new(cx, cy)) };
+                    let there = if still { Some(centred) } else { flat.inverse_unnoted(Coord::new(cx, cy)) };
                     let Some(there) = there else { continue };
                     // A frame is drawn at its own centre's ground scale, which a move changes where
                     // the projection stretches (Web Mercator's, with the latitude; a conic's, a
@@ -1747,8 +1747,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     // A sheet then goes on to the scales tried after this one (zooming out, said); a
                     // figure keeps its scale, so with no move left the legend is laid out where the
                     // map is, as at any place no move makes room (#3514).
-                    let ground_here = flat.ground_per_unit(Coord::new(cx, cy));
-                    let here_mm = mm * ground_here / flat.ground_per_unit(plane.center());
+                    let ground_here = s.map().plane_ground_per_unit(Coord::new(cx, cy));
+                    let here_mm = mm * ground_here / s.map().plane_ground_per_unit(plane.center());
                     let clip = (
                         fx + fw / 2.0 + (plane.min_x - cx) * here_mm,
                         fy + fh / 2.0 - (plane.max_y - cy) * here_mm,
@@ -2654,14 +2654,16 @@ pub(in crate::cmd::layout) fn graticule_crosses(
 ) -> bool {
     const N: usize = 8;
     let flat = s.map().flat();
-    let Some(at) = flat.forward_checked(center) else { return true };
-    let paper_mm_per_unit = 1000.0 * flat.ground_per_unit(at) * s.map().body().ratio() / scale;
+    let Some(at) = flat.forward_checked_unnoted(center) else { return true };
+    let paper_mm_per_unit = 1000.0 * s.map().plane_ground_per_unit(at) * s.map().body().ratio() / scale;
     let (mut lon, mut lat) = ((f64::INFINITY, f64::NEG_INFINITY), (f64::INFINITY, f64::NEG_INFINITY));
     for i in 0..=N {
         for j in 0..=N {
             let x = under.0 + under.2 * i as f64 / N as f64 - fw / 2.0;
             let y = under.1 + under.3 * j as f64 / N as f64 - fh / 2.0;
-            let Some(ll) = flat.inverse(Coord::new(at.x + x / paper_mm_per_unit, at.y - y / paper_mm_per_unit)) else { return true };
+            let Some(ll) = flat.inverse_unnoted(Coord::new(at.x + x / paper_mm_per_unit, at.y - y / paper_mm_per_unit)) else {
+                return true;
+            };
             (lon, lat) = ((lon.0.min(ll.x), lon.1.max(ll.x)), (lat.0.min(ll.y), lat.1.max(ll.y)));
         }
     }

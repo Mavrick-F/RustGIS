@@ -415,7 +415,7 @@ pub fn commands() -> Vec<C> {
             let t: Task = serde_json::from_str(&text).map_err(|e| format!("not a RustGIS task: {e}"))?;
             // A task from a file is someone else's: it may not read or write files, or run scripts.
             if let Some((i, st)) = t.steps.iter().enumerate().find(|(_, st)| touches_files(s, &st.command, &st.params)) {
-                return Err(format!("step {} ({}) reads or writes files, uses the network or runs other software or reserved actions, which imported tasks can't do", i + 1, st.command));
+                return Err(ErrorCode::OperationNotPermitted.message(format!("step {} ({}) reads or writes files, uses the network or runs other software or reserved actions, which imported tasks can't do", i + 1, st.command)));
             }
             let steps = serde_json::to_value(&t.steps).map_err(|e| e.to_string())?;
             s.run("task.new", &json!({"name": t.name, "description": t.description, "steps": steps, "imported": true}))
@@ -1422,11 +1422,11 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
         }
         // Tasks that came in a file (imported, or inside an opened project) can't reach outside the project.
         if !s.item_trusted("task", &t.name) && touches_files(s, &st.command, &st.params) {
-            return Err(format!(
+            return Err(ErrorCode::OperationNotPermitted.message(format!(
                 "step {} ({}) reads or writes files, uses the network or runs other software or reserved actions, which a task from a file can't do; make a new task with that step to run it",
                 i + 1,
                 st.command
-            ));
+            )));
         }
         let spec = *s.registry.get(&st.command).ok_or_else(|| {
             ErrorCode::UnknownCommand.message(format!(
@@ -1697,7 +1697,9 @@ fn layer_mesh(s: &Session, p: &Value, keep_lines: bool, out: Output<'_>) -> Resu
     let hf = ps(p, "heightField").map(|n| l.dataset.field_index(n).ok_or_else(|| format!("no field '{n}'"))).transpose()?;
     let base_h = f(p, "height").unwrap_or(1000.0).clamp(0.0, 1e7);
     let zs = f(p, "zScale").unwrap_or(1.0).clamp(0.0, 1e6);
-    let to = l.dataset.lonlat_conversion().map_err(|e| format!("{}: {e}", l.name))?;
+    // A local engineering drawing as its map draws it, its metres on Web Mercator's plane (#1971).
+    let engineering = l.dataset.coord_crs() == rustgis_data::raster::Crs::Engineering;
+    let to = l.dataset.drawn_conversion().map_err(|e| format!("{}: {e}", l.name))?;
     // Placed by the features it holds: a feature left out below (a place that can't be given in
     // longitude/latitude) doesn't move the origin or the scale, through a place of it that can.
     let e = match placed_extent(&l.dataset, &to)? {
@@ -1710,11 +1712,13 @@ fn layer_mesh(s: &Session, p: &Value, keep_lines: bool, out: Output<'_>) -> Resu
     if e.is_empty() {
         return Err("the layer has no geometry".into());
     }
-    let origin = rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(e.min_x, e.min_y));
-    // Web Mercator stretches distances by 1/cos(latitude); shrink back at the layer's centre.
-    let k = e.center().y.to_radians().cos().abs().max(0.01);
+    let to_plane = if engineering { rustgis_geom::lonlat_to_merc_unclamped } else { rustgis_geom::lonlat_to_merc };
+    let origin = to_plane(rustgis_geom::Coord::new(e.min_x, e.min_y));
+    // Web Mercator stretches distances by 1/cos(latitude); shrink back at the layer's centre. A
+    // drawing's plane is its own metres.
+    let k = if engineering { 1.0 } else { e.center().y.to_radians().cos().abs().max(0.01) };
     let xy = |c: rustgis_geom::Coord| {
-        let m = rustgis_geom::lonlat_to_merc(c);
+        let m = to_plane(c);
         ((m.x - origin.x) * k, (m.y - origin.y) * k)
     };
     // A download's mesh is held to the most it can be estimated at when its file fits the room,

@@ -906,9 +906,11 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
 - **Weight** (Labeling pane › Position): where labels compete for a place, the heavier class's
   label wins, whatever its layer's place in the list, as QGIS's label priority (0 to 10, 5 to
   start with). Between equal weights the layer above wins, then the class listed first, then the
-  class's **Priority field**, then the bigger polygon; labels moved by hand still come before all
-  of them. So the rivers' names can win over the towns' without moving the river layer above
-  them, which would change what draws on top
+  class's **Priority field**, then the bigger polygon, then the name whose box, with its line
+  breaks, is smaller, as more names fit that way (so for points and lines, which have no area;
+  names sized by an expression go as the rows do, or the biggest would all come last); labels moved
+  by hand still come before all of them. So the rivers' names can win over the towns' without moving
+  the river layer above them, which would change what draws on top
   (`labels.placement={"layer": "Rivers", "weight": 8}`; a fraction is rounded and a number
   past 0 or 10 brought to it, with a notice; `null` is 5).
 - **Priority field** (Labeling pane › Position, under Weight): where labels of one class compete for
@@ -1058,6 +1060,24 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
     they have, and a notice counts the crowded ones left out that could still break
     ([`approximated.label-repel`](loss-codes.md#approximated.label-repel)).
 
+- **Callout line** (Labeling pane › Position, with Callouts or **Move crowded labels apart** on): how
+  the line of a label either of them moved, or of one moved by hand in a class with callouts, meets
+  its name. **Simple**, the usual one, ends by the letters. **Underline** underlines the name, as a
+  technical drawing's callouts are, and the line ends at the underline: straight under the name
+  where the feature is below it, or at the nearer end where it is beside it. A name on several lines
+  is underlined under its last one. Only names with a line are underlined. The underline takes room
+  under the name, which the labels round it keep off, so in a very full map a few more may be left
+  out. Where the feature is above its name the line would cut through the letters, so that name
+  keeps the simple line. Callouts put a crowded name above or beside its feature before a place
+  below it that is as near; Repel pushes names to where there is room, on whichever side that is. A
+  name that is turned, curved or on a background keeps the simple line too, as does one
+  whose line or underline would cross another label, pass through its own letters, be longer than the
+  callouts' longest, or be too short to show past the dot
+  (`labels.placement={"layer": "Municipalities", "repel": true, "lineStyle": "underline"}`;
+  `"simple"` or `null` sets the usual one). A project with underlined lines requires the
+  `label-callout-line` capability: an older version refuses it instead of drawing and saving it
+  without them.
+
 - **Move Label** (Labeling tab › Label Placement): drag a label to where it should be, as with
   QGIS's Move Label tool. It stays there as the map moves (kept by its feature, in longitude and
   latitude, and saved with the project), is drawn whatever is under it, and the other labels keep
@@ -1076,8 +1096,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   reports invalid, duplicate or excess moved-label entries that were ignored, callout lengths that
   were adjusted, label weights and obstacle weights that were not a whole number from 0 to 10,
   label clearances that were not a number from 0 to 100 points, label duplicate distances that
-  were not a number from 1 to 2000 points, label priorities that did not read, and Show all labels
-  settings that were not true or false. A callout length given to `labels.placement` outside 5 to
+  were not a number from 1 to 2000 points, label priorities and callout line settings that did not
+  read, and Show all labels settings that were not true or false. A callout length given to `labels.placement` outside 5 to
   500 points is brought within range with a notice. Clean settings give no such notice.
 - **Font**: the labels' font family, any installed on the computer (Labeling pane › Symbol
   › **Font**; type part of a name to find it), or the label font the interface uses. Bold and
@@ -1148,7 +1168,11 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   counted in characters ("Bosnia and" over "Herzegovina"): for a point, its own place, then, with
   **Try other places round the point**, the others; for a polygon, its place, then, with **Try other
   places inside and around the polygon**, those, further inside only where both lines are inside it,
-  whether or not one line would be. Its lines align as the class's **Line alignment** says. Only
+  whether or not one line would be. Before that, a polygon's label goes where all of it is inside its
+  polygon, holes kept out: at the first of its places free where it is on one line, or else at the
+  first where it is on two, also with no other label in its way. So a long name goes on two lines
+  inside a small municipality rather than on one past its boundary, and a name that is whole inside
+  neither way is placed as any other. Its lines align as the class's **Line alignment** says. Only
   where those fail too does a callout move it, on one line, and View Unplaced shows it on one line.
   Text of one word, or already on several lines (wrapping, or a line break in the value), isn't
   stacked, nor a label moved by hand or of a class showing all labels, nor one set square to a line
@@ -1283,7 +1307,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   and its classes draw the line from there to the text, with the length and style of the class's
   callouts at the conversion. The fields exist only when the map draws such a line, and are empty
   for the other labels. When you move an annotation point by hand, the line stays on the feature and
-  its text end follows the text (a polygon's line is kept without its dot), and turning **Callouts**
+  its text end follows the text. A polygon's line keeps its dot (not in a class whose
+  lines start at points too, as theirs have none), and an underlined name its
+  underline (the project then requires `label-callout-line` too). Turning **Callouts**
   off on the annotation hides the lines. The
   conversion says how many labels keep their feature's place, and how many lines it couldn't keep
   (a point with no longitude and latitude). A project with these lines requires the `label-callout-from`
@@ -1291,7 +1317,37 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   of labels moved apart by Repel are kept too: where their class has callouts off, the annotation's
   are turned on at their shortest length (5 points), which a kept line may be longer than. As in any
   class with callouts, a crowded label may then leave its point for a free spot, with a line of at
-  most that length back to its feature.
+  most that length back to its feature (to its box: the line to an underline may be a little longer).
+  A name moved by hand about as far as its class's callouts reach may lose its underline, as the
+  annotation's lines keep to that length.
+- **Report** (`labels.report`, for scripts and agents; no button) says which names the map placed
+  and which it left out, by layer and class, without changing the project: it leaves no Undo step
+  and doesn't mark the project as changed. It places the labels as the view draws them, at the map
+  window's size or at `width` and `height` pixels (together at most 16 million), or, with `layout`
+  (and `frame`, else the layout's first map frame), as that frame draws them, at the frame's own
+  scale, turn and size and with its grid's labels taking out the names they cover (a shaped frame
+  reports pre-clip placement inside its frame box, with an `approximated.label-report` notice). `layer` (one or a
+  list) narrows it; with none, every visible layer whose labels are on. The answer has `layers` (for
+  each class: `layerId`, `placed`, `unplaced`, and `moved`, the placed names a callout or repel put
+  away from their feature), and `unplaced`, the names left out with the layer (and its `layerId`, to
+  tell layers of one name apart), the feature's `_id`, the class and the text. `"placed": true`
+  adds `placed`, the placed names with their centres in longitude/latitude. `limit` (100; at most
+  2000) applies separately to `unplaced` and `placed`, and `truncated` is `true` when either list
+  was cut at `limit` or when a placed name's centre could not be worked out. A name is one feature's
+  label of one class, and counts as placed when any of its repeats along a line is. The names of a
+  tile style, graphics text and the graticule are not counted, nor are those removed as duplicates;
+  a name over 200 characters is cut to 200 characters including the ellipsis (`changed.cut` notice).
+  The map's lock and pause are followed (labels paused is an error: there is nothing to count). A
+  layer read in place is refused, in the view and in a frame (load it whole first with
+  `layer.loadAll`); one that is shown but not counted is reported with an `approximated.label-report`
+  notice, since its rows already read are drawn and can cover other names. `frame` needs `layout`. A
+  frame is drawn without its page, so a label expression that reads the page (`@page_number`) sees
+  none. Example: `labels.report={"layout": "A1", "frame": "Map", "layer": "Municipalities", "limit":
+  100}` answers, say, `{"layers": [{"layer": "Municipalities", "layerId": 4, "class": "Default",
+  "placed": 612, "unplaced": 241, "moved": 18}], "unplaced": [{"layer": "Municipalities", "layerId":
+  4, "feature": 3106200, "class": "Default", "text": "Belo Horizonte"}], "truncated": true}`. In the
+  app the labels are placed on a thread of its own, with progress and **Cancel**; the answer is the
+  map as it was when the command was asked.
 - **Label classes** label different features differently, such as large cities in larger text.
   Each class has a SQL clause choosing its features, and its own field, text symbol, placement
   and visibility range. Each class labels every feature its clause matches, the **Default**

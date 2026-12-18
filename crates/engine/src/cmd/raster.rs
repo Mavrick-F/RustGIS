@@ -759,6 +759,11 @@ fn add_raster_with_reason(
         layer.placement = Some(bbox);
         laid = Some(bbox);
     }
+    // A local engineering drawing and a layer with a place on the globe never share a map
+    // (#1971): one readied for it is empty, so the raster is framed below as on any empty map.
+    if let Some(system) = super::navigate::raster_system(&layer) {
+        super::navigate::map_for_system(s, system, name);
+    }
     // File RGB styles already have the default stretch and resampling. Other default styles
     // can take the default ramp when their renderer is a single-band stretch.
     if let Some(d) = layer.data.clone()
@@ -1464,7 +1469,7 @@ pub fn read_download_shared_page(
     if raster::grads::is_descriptor_name(name) {
         return read_grads_pack(name, &bytes).and_then(|r| written_grads(name, r)).map(|(r, tiff)| DownloadRead::Written(r, tiff));
     }
-    raster::read_shared_page_with_crs(name, bytes, page, place, crs).map(DownloadRead::Page).map_err(|e| format!("{name}: {e}"))
+    raster::read_shared_page_with_crs(name, bytes, page, place, crs).map(DownloadRead::Page).map_err(|e| e.with_context(name))
 }
 
 /// A GrADS descriptor named `name` and the data file fetched beside it ([`raster::grads::pack`]),
@@ -1521,7 +1526,7 @@ pub(crate) fn read_shared_pdf(name: &str, bytes: std::sync::Arc<Vec<u8>>, page: 
     let picture = |lost: rustgis_data::loss::Notes, r: Option<Raster>| -> Result<DownloadRead, String> {
         let mut r = match r {
             Some(r) => r,
-            None => raster::read_shared_page(name, bytes.clone(), page, true).map_err(|e| format!("{name}: {e}"))?,
+            None => raster::read_shared_page(name, bytes.clone(), page, true).map_err(|e| e.with_context(name))?,
         };
         r.lost.extend(lost);
         Ok(DownloadRead::Page(r))
@@ -1618,9 +1623,9 @@ pub(crate) fn read_raster(path: &str, page: Option<&str>, scan: bool, scaled: bo
             if let Some(refusal @ (AdmissionRefusal::OverviewRead(_) | AdmissionRefusal::PreviewGrid(_))) = refusal
                 && !matches!(error, rustgis_data::DataError::Cancelled)
             {
-                return Err(format!("{path}: {error}\n{}", refusal.message().english()));
+                return Err(format!("{}\n{}", error.with_context(path), refusal.message().english()));
             }
-            Err(format!("{path}: {error}"))
+            Err(error.with_context(path))
         }
     }
 }
@@ -1884,7 +1889,7 @@ fn add_jpeg2000_bytes(s: &mut Session, p: &Value, name: &str, bytes: Vec<u8>, zo
     let c = raster::gdal::convert_jpeg2000(bytes, crs, MAX_UPLOAD_BYTES as u64).map_err(|e| format!("{name}: {e}"))?;
     let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
     let file_name = format!("{stem}.tif");
-    let mut r = raster::read_bytes(&file_name, &c.tif).map_err(|e| format!("{name}: {e}"))?;
+    let mut r = raster::read_bytes(&file_name, &c.tif).map_err(|e| e.with_context(name))?;
     let scaled = super::layer::scaled(p);
     rustgis_map::raster::physical_units(&mut r, scaled);
     // The GeoTIFF GDAL made names the WGS 84 it assumed, as if the file had.
@@ -1954,12 +1959,14 @@ fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
             ByteRead { drawn: Some(DownloadRead::Page(raster)), encoding: encoding.as_deref(), ..Default::default() },
         );
     }
-    // A Parquet file or point cloud the desktop app read ahead: its bytes, opening and rows.
+    // A Parquet, FlatGeobuf, or point cloud upload the desktop app read ahead: its bytes, opening
+    // and rows.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(read) = super::reads::take::<SourceBytes>(s, &bytes_key(&name, p)) {
         let (bytes, opened) = read?;
         super::layer::dbf_encoding_ignored(s, encoding.as_deref());
         wants_scan(p, &name)?;
+        super::layer::scaled_ignored(s, p, super::layer::scaled_ignored_because(&name));
         let (source, whole) = opened?;
         return super::layer::add_source_read(s, p, super::layer::Origin::Bytes(&name, bytes), Some(source), whole, b(p, "zoom"));
     }
@@ -2015,7 +2022,7 @@ pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
             use base64::Engine;
             let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| format!("data: {e}"))?;
             drop(data);
-            let raster = raster::read_ascii_bytes(&name, &bytes, crs.as_deref()).map_err(|e| format!("{name}: {e}"))?;
+            let raster = raster::read_ascii_bytes(&name, &bytes, crs.as_deref()).map_err(|e| e.with_context(&name))?;
             Ok((bytes, raster))
         }));
     }
@@ -2023,11 +2030,14 @@ pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
     if !reads_bytes_ahead(p) || raster::is_ascii_name(&name) || decoded_len(data) > MAX_UPLOAD_BYTES {
         return None;
     }
+    if (super::layer::fields_given(p).is_some() || super::layer::columns_asked(p)) && !super::layer::is_parquet_name(&name) {
+        return None;
+    }
     let fields = super::layer::chosen_fields(p).ok()?;
     let lidar = rustgis_data::lidar::is_lidar_name(&name);
     let crs = if lidar { super::layer::parse_lidar_crs(p).ok()? } else { None };
     // What `open_read` reads of the command's parameters, not its data.
-    let asked = serde_json::json!({"stream": p.get("stream"), "columns": p.get("columns")});
+    let asked = serde_json::json!({"stream": p.get("stream"), "columns": p.get("columns"), "crs": p.get("crs")});
     let (data, stream, key) = (data.to_string(), b(p, "stream"), bytes_key(&name, p));
     Some(super::reads::ahead("Add Data", key, move || -> SourceBytes {
         use base64::Engine;
@@ -2057,13 +2067,13 @@ fn open_cloud(
     Ok((src, whole))
 }
 
-/// Whether the desktop app sends `layer.addDataBytes` with `p` to its read queue: a Parquet
-/// file, ASCII grid or point cloud, unless the command refuses them at once (a scan). The queue reads them ahead
-/// ([`add_bytes_ahead`]) unless they pass the upload limit or "fields" isn't a list, which the
-/// command then refuses as it runs.
+/// Whether the desktop app sends `layer.addDataBytes` with `p` to its read queue: a Parquet,
+/// FlatGeobuf, ASCII grid or point cloud, unless the command refuses them at once (a scan). The
+/// queue reads them ahead ([`add_bytes_ahead`]) unless they pass the upload limit or "fields" isn't
+/// a list, which the command then refuses as it runs.
 pub fn reads_bytes_ahead(p: &Value) -> bool {
     ps(p, "fileName").and_then(bytes_file_name).is_some_and(|name| {
-        (super::layer::is_parquet_name(name) || rustgis_data::lidar::is_lidar_name(name) || raster::is_ascii_name(name))
+        (super::layer::is_opened_ahead(name) || rustgis_data::lidar::is_lidar_name(name) || raster::is_ascii_name(name))
             && wants_scan(p, name).is_ok()
     })
 }
@@ -2117,7 +2127,7 @@ pub(crate) fn add_text_ahead(p: &Value) -> Option<super::reads::ReadWork> {
     let key = ascii_text_key(&name, crs.as_deref());
     Some(super::reads::ahead("Add Data", key, move || -> AsciiBytes {
         let bytes = text.into_bytes();
-        let raster = raster::read_ascii_bytes(&name, &bytes, crs.as_deref()).map_err(|e| format!("{name}: {e}"))?;
+        let raster = raster::read_ascii_bytes(&name, &bytes, crs.as_deref()).map_err(|e| e.with_context(&name))?;
         Ok((bytes, raster))
     }))
 }
@@ -2320,10 +2330,10 @@ pub(crate) fn add_named_bytes_read(
                 Some(asked) => {
                     let stem = std::path::Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
                     rustgis_data::raster::geotiff::read_asked_in(std::io::Cursor::new(bytes.as_slice()), stem, asked)
-                        .map_err(|e| format!("{name}: {e}"))?
+                        .map_err(|e| e.with_context(&name))?
                 }
                 None => raster::read_shared_page_with_crs(&name, bytes.clone(), page.as_deref(), !scan, crs)
-                    .map_err(|e| format!("{name}: {e}"))?,
+                    .map_err(|e| e.with_context(&name))?,
             },
         };
         r.lost.extend(ignored);
@@ -3869,7 +3879,7 @@ pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), St
             if every {
                 let name = format!("{}.tif", r.name);
                 let (bytes, summary) = super::exports::held_to(s.download_room()?.map(|room| (room, name.as_str())), |limit| {
-                    raster::geotiff::write_all_as_within(&r, opts, limit)
+                    raster::geotiff::write_all_as_within(&r, opts, limit).map_err(|e| super::exports::data_error(&e, &name))
                 })?;
                 (bytes, Some(summary))
             } else if cog {
@@ -3887,7 +3897,7 @@ pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), St
                 None if every => {
                     let name = format!("{}.tif", r.name);
                     super::exports::held_to(s.download_room()?.map(|room| (room, name.as_str())), |limit| {
-                        raster::geotiff::write_all_within(&r, limit)
+                        raster::geotiff::write_all_within(&r, limit).map_err(|e| super::exports::data_error(&e, &name))
                     })?
                 }
                 None => if cog { raster::cogwrite::write(&r, bi) } else { raster::geotiff::write(&r, bi) }
@@ -4037,7 +4047,7 @@ pub(crate) fn every_band_bytes(r: &Raster, path: &str, most: usize) -> Result<Ve
                 super::exports::mib(most)
             )
         } else {
-            why.to_string()
+            why.code().map_or_else(|| why.to_string(), |code| code.message(&why))
         }
     })
 }
@@ -4057,7 +4067,7 @@ fn every_band_bytes_as(
                 super::exports::mib(most)
             )
         } else {
-            why.to_string()
+            why.code().map_or_else(|| why.to_string(), |code| code.message(&why))
         }
     })
 }

@@ -202,6 +202,9 @@ pub(in crate::cmd::layout) fn grid_params(p: &Value, base: Grid) -> Result<Grid,
         Some(Value::String(c)) => {
             let crs =
                 rustgis_data::raster::Crs::parse_coded(c.trim()).map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, "crs"))?;
+            if crs == rustgis_data::raster::Crs::Engineering {
+                return Err(crate::cmd::ENGINEERING_GRID.into());
+            }
             if crs.is_geographic() {
                 return Err(format!(
                     "crs: {} is geographic; a measured grid needs a projected system (a graticule draws degrees)",
@@ -645,6 +648,16 @@ pub(crate) fn frame_zoom_target(s: &Session, p: &Value) -> Result<(usize, u32), 
     let li = index(s, p)?;
     let l = s.project.layouts.get(li).ok_or("no layout")?;
     Ok((li, zoom_frame(l, p)?))
+}
+
+/// The layout `p` names, its map frame (`frame`, else its first) and a detached copy of the map the
+/// frame shows, for `labels.report` to place the frame's labels on a thread of its own.
+pub(crate) fn frame_for_labels(s: &Session, p: &Value) -> Result<(Layout, rustgis_map::layout::Element, rustgis_map::Map), String> {
+    let (li, frame) = frame_zoom_target(s, p)?;
+    let l = s.project.layouts.get(li).ok_or("no layout")?;
+    let map = frame_map(s, l, frame)?.detached();
+    let e = l.element(frame).ok_or("no such frame")?.clone();
+    Ok((l.clone(), e, map))
 }
 
 pub(in crate::cmd::layout) fn frame_zoom(s: &mut Session, p: &Value) -> CmdResult {

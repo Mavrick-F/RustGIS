@@ -39,6 +39,7 @@ pub(crate) mod in_blocks;
 mod info_chart;
 pub mod items;
 pub(crate) mod kept_read;
+pub(crate) mod label_report;
 pub mod labels;
 pub mod layer;
 pub mod layer_copy;
@@ -604,8 +605,8 @@ pub(crate) fn need_feature_layer(s: &Session) -> Option<&'static str> {
     }
 }
 
-/// A feature (vector) layer is active, or the command is given a standalone table as its `layer` (it
-/// refuses it, saying why: [`table_given_as_layer`]).
+/// A feature (vector) layer is active, or the command names a standalone table (by `"table"` or
+/// as `"layer"`: [`table_given_as_layer`]).
 pub(crate) fn need_feature_layer_or_table(s: &Session) -> Option<&'static str> {
     if s.condition_table.is_some() { None } else { need_feature_layer(s) }
 }
@@ -639,23 +640,31 @@ pub(crate) fn need_layers(s: &Session) -> Option<&'static str> {
 /// is framed; adding to a map that holds something leaves the view where the user put it.
 pub(crate) fn map_is_empty(s: &Session) -> bool {
     let m = s.map();
-    m.layers.is_empty()
-        && !m.tiles.iter().any(|t| {
-            t.overlay || matches!(t.kind, rustgis_map::TileKind::Cog | rustgis_map::TileKind::PmTiles | rustgis_map::TileKind::MbTiles)
-        })
+    m.layers.is_empty() && !holds_tile_data(m)
 }
 
+/// Why a grid isn't drawn in a local engineering system (#1971).
+pub(crate) const ENGINEERING_GRID: &str =
+    "crs: a grid is drawn on the globe, where a local engineering drawing has no place; a drawing's frame has no grid";
+
+/// Whether `m` has web tiles that are data rather than its basemap: an overlay, or tiles of a
+/// file or archive (COG, PMTiles, MBTiles).
+pub(crate) fn holds_tile_data(m: &rustgis_map::Map) -> bool {
+    m.tiles.iter().any(|t| {
+        t.overlay || matches!(t.kind, rustgis_map::TileKind::Cog | rustgis_map::TileKind::PmTiles | rustgis_map::TileKind::MbTiles)
+    })
+}
+
+/// The condition a command that needs a selection gives without one, coded as such when it fails.
+pub(crate) const NOTHING_SELECTED: &str = "nothing is selected";
+
 pub(crate) fn need_selection(s: &Session) -> Option<&'static str> {
-    if s.map().selection_count() == 0 { Some("nothing is selected") } else { None }
+    if s.map().selection_count() == 0 { Some(NOTHING_SELECTED) } else { None }
 }
 
 /// Something is selected: features of a layer, or rows of a standalone table.
 pub(crate) fn need_any_selection(s: &Session) -> Option<&'static str> {
-    if s.map().selection_count() == 0 && s.project.tables.iter().all(|t| t.selection.is_empty()) {
-        Some("nothing is selected")
-    } else {
-        None
-    }
+    if s.map().selection_count() == 0 && s.project.tables.iter().all(|t| t.selection.is_empty()) { Some(NOTHING_SELECTED) } else { None }
 }
 
 /// Borrowed executor selectors for a known ordered map activation. Project data is never cloned.

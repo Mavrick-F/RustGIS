@@ -4536,6 +4536,7 @@ fn a_qgis_project_in_degrees_opens_in_equirectangular() {
   <mapcanvas name="theMapCanvas"><extent><xmin>5</xmin><ymin>45</ymin><xmax>15</xmax><ymax>50</ymax></extent></mapcanvas><projectlayers/></qgis>"#
         )
     };
+    let map_proj_code = rustgis_data::loss::LossCode::ApproximatedMapProjection.spec().id;
     let mut s = world();
     for (crs, datum_note) in [
         ("EPSG:4326", false),
@@ -4552,6 +4553,7 @@ fn a_qgis_project_in_degrees_opens_in_equirectangular() {
         let text = serde_json::to_string(&out["notes"]).unwrap();
         assert!(!text.contains("Web Mercator"), "{crs}: {text}");
         assert_eq!(text.contains("drawn in Equirectangular on WGS 84"), datum_note, "{crs}: {text}");
+        assert_eq!(out["notes"].as_array().unwrap().iter().any(|n| n["loss"] == map_proj_code), datum_note, "{crs}: {text}");
         // The saved view, read in degrees.
         let c = s.map().to_lonlat(s.map().camera.center).unwrap();
         assert!((c.x - 10.0).abs() < 0.5 && (c.y - 47.5).abs() < 0.5, "{crs}: {c:?}");
@@ -4561,6 +4563,7 @@ fn a_qgis_project_in_degrees_opens_in_equirectangular() {
     assert_eq!(s.map().projection.code(), "equirectangular");
     let text = serde_json::to_string(&out["notes"]).unwrap();
     assert!(text.contains("on WGS 84") && text.contains("from Greenwich"), "{text}");
+    assert!(out["notes"].as_array().unwrap().iter().any(|n| n["loss"] == map_proj_code), "{text}");
     // A projected one keeps its own projection.
     s.run("project.importQgis", &json!({"text": qgs("EPSG:2056").replace("<xmin>5</xmin>", "<xmin>2600000</xmin>")})).unwrap();
     assert_eq!(s.map().projection.code(), "EPSG:2056");
@@ -4568,6 +4571,7 @@ fn a_qgis_project_in_degrees_opens_in_equirectangular() {
 
 #[test]
 fn a_qgis_project_with_a_geographic_proj_string_keeps_its_saved_view() {
+    let map_proj_code = rustgis_data::loss::LossCode::ApproximatedMapProjection.spec().id;
     for (crs, datum_note, saved_view) in [
         ("+proj=longlat +datum=WGS84", false, true),
         ("+proj=latlong +datum=WGS84", false, true),
@@ -4587,6 +4591,7 @@ fn a_qgis_project_with_a_geographic_proj_string_keeps_its_saved_view() {
         let notes = serde_json::to_string(&out["notes"]).unwrap();
         assert!(!notes.contains("Web Mercator"), "{crs}: {notes}");
         assert_eq!(notes.contains("drawn in Equirectangular on WGS 84"), datum_note, "{crs}: {notes}");
+        assert_eq!(out["notes"].as_array().unwrap().iter().any(|n| n["loss"] == map_proj_code), datum_note, "{crs}: {notes}");
         let c = s.map().to_lonlat(s.map().camera.center).unwrap();
         assert_eq!((c.x - 10.0).abs() < 0.5 && (c.y - 47.5).abs() < 0.5, saved_view, "{crs}: {c:?}");
     }
@@ -5182,6 +5187,63 @@ fn a_missing_datum_grid_is_a_loss_of_each_add_and_background_tool_converting_thr
     let mark = s.notice_mark();
     s.run("gp.finish", &json!({"id": id})).unwrap();
     assert_eq!(approximated(&s, mark), Vec::<String>::new());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Measuring converts nothing, so it notes nothing (#4565): in systems without their grid, a raster
+/// added again (its extent measured in longitude/latitude), XY Table To Point's check of each place,
+/// and a layout's frame (the map's scale and centre) give no loss. An export that converts the
+/// points still does.
+#[test]
+fn measuring_through_a_system_without_its_grid_is_no_loss() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-grid-measure-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).display().to_string();
+    let z: Vec<f32> = (0..100).map(|i| i as f32).collect();
+    let cells = [
+        ("nad27.tif", 4267, GeoTransform { origin_x: -81.2, origin_y: 28.3, pixel_width: 0.03, pixel_height: -0.03 }),
+        ("utm27.tif", 26717, GeoTransform { origin_x: 480_000.0, origin_y: 3_130_000.0, pixel_width: 2000.0, pixel_height: -2000.0 }),
+    ];
+    for (name, epsg, gt) in cells {
+        let crs = Crs::from_epsg(epsg).unwrap();
+        let r = Raster::new(name, 10, 10, vec![z.clone()], gt, crs, None, ColorHint::Gray, "Float32").unwrap();
+        std::fs::write(dir.join(name), geotiff::write(&r, 0).unwrap()).unwrap();
+    }
+    std::fs::write(dir.join("xy.csv"), "name,east,north\na,-100.5,40.2\nb,-99.1,41.0\n").unwrap();
+    let mut s = new_session(Project::default());
+    let run = |s: &mut Session, cmd: &str, p: Value| {
+        let mark = s.notice_mark();
+        s.run(cmd, &p).unwrap();
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(LossCode::ApproximatedTransformation))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let none = Vec::<String>::new();
+    // The first add says its system in full, as #4118 keeps it.
+    let first = run(&mut s, "layer.addData", json!({"path": path("nad27.tif"), "name": "nad27.tif"}));
+    assert!(first.len() == 1 && first[0].contains("EPSG:4267") && first[0].contains("needs a grid"), "nad27.tif: {first:?}");
+    // The second file's first add: its system said in full, or already said (writing the files
+    // above used it), never the short line of a conversion made again.
+    let utm = run(&mut s, "layer.addData", json!({"path": path("utm27.tif"), "name": "utm27.tif"}));
+    assert!(utm.iter().all(|t| t.contains("EPSG:26717") && t.contains("needs a grid")), "utm27.tif: {utm:?}");
+    for (file, _, _) in cells {
+        let again = run(&mut s, "layer.addData", json!({"path": path(file), "name": format!("{file} again")}));
+        assert_eq!(again, none, "{file} again");
+    }
+    run(&mut s, "layer.addData", json!({"path": path("xy.csv"), "name": "t"}));
+    let xy = json!({"tool": "xyTableToPoint", "params": {"input": "t", "x": "east", "y": "north", "crs": "EPSG:4267", "output": "p27"}});
+    assert_eq!(run(&mut s, "gp.run", xy), none, "xyTableToPoint");
+    let out = run(&mut s, "share.exportLayer", json!({"layer": "p27", "path": path("p27.gpkg"), "crs": "EPSG:4326"}));
+    assert!(out.len() == 1 && out[0].ends_with("as said before"), "export: {out:?}");
+    run(&mut s, "map.projection", json!({"type": "EPSG:26717"}));
+    assert_eq!(run(&mut s, "layout.new", json!({"name": "L", "template": "blank"})), none, "layout.new blank");
+    assert_eq!(run(&mut s, "layout.addFrame", json!({})), none, "layout.addFrame");
+    assert_eq!(run(&mut s, "layout.addFrame", json!({})), none, "layout.addFrame again");
+    assert_eq!(run(&mut s, "layout.new", json!({"name": "M", "template": "map"})), none, "layout.new map");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -6036,6 +6098,11 @@ fn opening_says_which_label_classes_it_cut_or_dropped() {
         let s = new_session(Project::from_json(&v.to_string()).unwrap());
         s.notices.iter().filter(|n| n.text.contains("label class")).map(|n| n.text.clone()).collect::<Vec<_>>()
     };
+    // Each notice's loss code, by a part of its text (#4599).
+    let code = |v: &Value, part: &str| {
+        let s = new_session(Project::from_json(&v.to_string()).unwrap());
+        s.notices.iter().find(|n| n.text.contains(part)).and_then(|n| n.loss())
+    };
     let clean: Value = serde_json::from_str(&text).unwrap();
     assert!(said(&clean).is_empty(), "{:?}", said(&clean));
     let mut damaged = clean.clone();
@@ -6054,6 +6121,8 @@ fn opening_says_which_label_classes_it_cut_or_dropped() {
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(notes.iter().any(|n| n.contains("1 label class name(s) longer than 100 characters cut")), "{notes:?}");
     assert!(notes.iter().any(|n| n.contains("1 label class(es) with no name, or the name of an earlier class")), "{notes:?}");
+    assert_eq!(code(&damaged, "longer than 100 characters cut"), Some(rustgis_data::loss::LossCode::ChangedCut));
+    assert_eq!(code(&damaged, "with no name, or the name of an earlier class"), Some(rustgis_data::loss::LossCode::ChangedRepaired));
     let classes =
         damaged["maps"][0]["layers"].as_array_mut().unwrap().iter_mut().find(|l| l["name"] == "Cities").unwrap()["labels"]["classes"]
             .as_array_mut()
@@ -6067,6 +6136,7 @@ fn opening_says_which_label_classes_it_cut_or_dropped() {
     }
     let notes = said(&damaged);
     assert!(notes.iter().any(|n| n.contains("3 label class(es) past the 64 a layer holds dropped")), "{notes:?}");
+    assert_eq!(code(&damaged, "past the 64 a layer holds"), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
 }
 
 /// Opening a project says how many label expressions it dropped for length: a reader keeps none
@@ -6220,6 +6290,10 @@ fn opening_a_project_says_when_a_line_label_distance_is_adjusted() {
         notes[0].ends_with("2 label distance(s) from the line out of range or not a number adjusted while opening the project"),
         "{notes:?}"
     );
+    // A value changed to one RustGIS uses is `changed.repaired` (#4599).
+    let s = new_session(Project::from_json(&damaged.to_string()).unwrap());
+    let coded: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label distance(s) from the line")).map(|n| n.loss()).collect();
+    assert_eq!(coded, [Some(rustgis_data::loss::LossCode::ChangedRepaired)]);
 }
 
 /// A point label class tries the other places round its point when told to (#1011): alone it keeps
@@ -6747,9 +6821,10 @@ fn locked_labels_stay_with_their_features_when_rows_move() {
     use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
     use rustgis_engine::render::View;
     let mut s = world();
-    // Three buoys on one spot of the South Atlantic: only the first one's label fits.
+    // Three buoys on one spot of the South Atlantic: only the first one's label fits, the shortest
+    // of those left (#4826).
     let mut d = Dataset::new("Buoys", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
-    for name in ["Alpha", "Beta", "Gamma"] {
+    for name in ["Beta", "Alpha", "Gamma"] {
         d.push(Some(Geometry::Point(rustgis_geom::Coord::new(-20.0, -30.0))), vec![V::Text(name.into())]);
     }
     let id = s.map_mut().add_dataset(d);
@@ -6759,16 +6834,16 @@ fn locked_labels_stay_with_their_features_when_rows_move() {
         let labels = rustgis_engine::render::render(s.map_mut(), &v).unwrap().labels;
         labels.into_iter().map(|l| l.text).filter(|t| ["Alpha", "Beta", "Gamma"].contains(&t.as_str())).collect()
     };
-    assert_eq!(draw(&mut s), ["Alpha"]);
+    assert_eq!(draw(&mut s), ["Beta"]);
     s.run("labels.lock", &json!({"on": true})).unwrap();
-    assert_eq!(draw(&mut s), ["Alpha"]);
+    assert_eq!(draw(&mut s), ["Beta"]);
     s.map_mut().layer_mut(id).unwrap().selection = vec![0];
     s.run("edit.delete", &Value::Null).unwrap();
-    assert!(draw(&mut s).is_empty(), "Beta's label wasn't placed when the lock was taken");
+    assert!(draw(&mut s).is_empty(), "Alpha's label wasn't placed when the lock was taken");
     s.run("labels.lock", &json!({"on": false})).unwrap();
-    assert_eq!(draw(&mut s), ["Beta"], "unlocked, Beta's fits");
+    assert_eq!(draw(&mut s), ["Alpha"], "unlocked, Alpha's fits");
     s.run("labels.lock", &json!({"on": true})).unwrap();
-    assert_eq!(draw(&mut s), ["Beta"], "and is locked in turn");
+    assert_eq!(draw(&mut s), ["Alpha"], "and is locked in turn");
 }
 
 /// A feature added after locking has no label, even when it takes the id of a feature deleted
@@ -12478,8 +12553,21 @@ fn mensuration_measures_the_earth_on_the_ellipsoid() {
         // Every leg counts, even where the samples skip vertices (a zigzag of 998 short legs), and a
         // path across the antimeridian is its short way, as the flat length takes it.
         let zigzag: Vec<[f64; 2]> = (0..999).map(|i| [10.0 + 0.001 * (i % 2) as f64, 60.0]).collect();
-        for path in [json!(zigzag), json!([[179.0, 0.0], [-179.0, 0.0]])] {
-            let m = s.run("raster.measure", &json!({"layer": "Level", "kind": "distance", "points": path})).unwrap();
+        let dem = Raster::new(
+            "Date line",
+            40,
+            40,
+            vec![vec![100.0f32; 1600]],
+            GeoTransform { origin_x: 170.0, origin_y: 10.0, ..gt },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        s.map_mut().add_raster("Date line", rustgis_map::RasterLayer::from_path(dem, "date_line.tif"));
+        for (layer, path) in [("Level", json!(zigzag)), ("Date line", json!([[179.0, 0.0], [-179.0, 0.0]]))] {
+            let m = s.run("raster.measure", &json!({"layer": layer, "kind": "distance", "points": path})).unwrap();
             assert!((m["surfaceMetres"].as_f64().unwrap() / m["metres"].as_f64().unwrap() - 1.0).abs() < 1e-9, "{m}");
         }
     }

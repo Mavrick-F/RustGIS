@@ -1487,6 +1487,69 @@ fn a_gpkg_definition_with_heights_after_its_system_says_they_are_not_kept() {
     }
 }
 
+/// A compound definition (`COMPD_CS`) in a GeoPackage or a FlatGeobuf header says its heights
+/// aren't kept (#4859), beside a horizontal code, a compound one or none, as a vertical system after
+/// the definition's own does (#4815): they are recorded only in a layer's coordinate system block
+/// (#4753). Without heights, nothing is said.
+#[test]
+fn a_gpkg_compound_definition_says_its_heights_are_not_kept() {
+    let grid = r#"PROJCS["Hong_Kong_1980_Grid",GEOGCS["GCS_Hong_Kong_1980",DATUM["D_Hong_Kong_1980",SPHEROID["International_1924",6378388.0,297.0]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",836694.05],PARAMETER["False_Northing",819069.8],PARAMETER["Central_Meridian",114.1785555555556],PARAMETER["Scale_Factor",1.0],PARAMETER["Latitude_Of_Origin",22.31213333333334],UNIT["Meter",1.0]]"#;
+    let compound = format!(
+        r#"COMPD_CS["Hong Kong 1980 Grid + HKPD height",{grid},VERT_CS["HKPD height",VERT_DATUM["Hong Kong Principal Datum",2005],UNIT["metre",1]]]"#
+    );
+    // A compound code beside its own catalog WKT1, a `COMPD_CS` (EPSG:7410).
+    let compound_code = terrio_crs::SpatialRef::from_epsg(7410).ok().and_then(|sr| sr.to_wkt1_strict()).unwrap();
+    assert!(compound_code.starts_with("COMPD_CS["), "{compound_code}");
+    let p = dir().join("compound_definition.gpkg");
+    for (organization, code, definition, said) in [
+        ("EPSG", 2326, compound.as_str(), 1),
+        ("CUSTOM", 0, compound.as_str(), 1),
+        ("EPSG", 2326, grid, 0),
+        ("EPSG", 7410, compound_code.as_str(), 1),
+    ] {
+        write_custom_srs_gpkg(&p, organization, code, definition);
+        let desktop = open_path(&p, None).unwrap();
+        let browser = gpkg_mem::GpkgMemSource::open_shared(Shared(Arc::new(std::fs::read(&p).unwrap())), None).unwrap();
+        // A FlatGeobuf header with the same code and definition reads them as a GeoPackage does.
+        let fgb_path = dir().join("compound_definition.fgb");
+        let org = (organization == "EPSG").then_some("EPSG");
+        write_header_fgb(&fgb_path, org, i32::try_from(code).unwrap(), Some(definition), Coord::new(836_694.0, 819_070.0));
+        let fgb_desktop = open_path(&fgb_path, None).unwrap();
+        let fgb_browser = open_shared("point.fgb", Arc::new(std::fs::read(&fgb_path).unwrap()), None).unwrap();
+        for src in [desktop.as_ref(), &browser as &dyn FeatureSource, fgb_desktop.as_ref(), fgb_browser.as_ref()] {
+            let notes = &src.info().notes;
+            let dropped: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).collect();
+            assert_eq!(dropped.len(), said, "{organization} {code}: {:?}", notes.texts().collect::<Vec<_>>());
+        }
+    }
+}
+
+/// GDAL writes a compound system whose horizontal part is geographic as WKT2 alone, in
+/// `definition_12_063`, with `definition` left `undefined` (#4859): its heights are said not to be
+/// kept there too, beside its EPSG code; without heights, nothing is said.
+#[test]
+fn a_gpkg_wkt2_compound_definition_says_its_heights_are_not_kept() {
+    let wgs84 = r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],AXIS["geodetic latitude (Lat)",north,ORDER[1]],AXIS["geodetic longitude (Lon)",east,ORDER[2]],ANGLEUNIT["degree",0.0174532925199433]]"#;
+    let compound = format!(
+        r#"COMPOUNDCRS["WGS 84 + EGM2008 height",{wgs84},VERTCRS["EGM2008 height",VDATUM["EGM2008 geoid"],CS[vertical,1],AXIS["gravity-related height (H)",up,LENGTHUNIT["metre",1]]],ID["EPSG",9518]]"#
+    );
+    let p = dir().join("wkt2_compound_definition.gpkg");
+    for (code, wkt2, said) in [(9518, compound.as_str(), 1), (4326, wgs84, 0)] {
+        write_wkt2_srs_gpkg(&p, "undefined", Some(wkt2), Coord::new(-149.9, 61.2));
+        let c = rusqlite::Connection::open(&p).unwrap();
+        c.execute("UPDATE gpkg_spatial_ref_sys SET organization = 'EPSG', organization_coordsys_id = ?1", [code]).unwrap();
+        drop(c);
+        let desktop = open_path(&p, None).unwrap();
+        let browser = gpkg_mem::GpkgMemSource::open_shared(Shared(Arc::new(std::fs::read(&p).unwrap())), None).unwrap();
+        for src in [desktop.as_ref(), &browser as &dyn FeatureSource] {
+            let notes = &src.info().notes;
+            let dropped: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).collect();
+            assert_eq!(dropped.len(), said, "EPSG:{code}: {:?}", notes.texts().collect::<Vec<_>>());
+            assert!(dropped.iter().all(|n| n.text.contains("'EGM2008 height'")), "{dropped:?}");
+        }
+    }
+}
+
 #[test]
 fn a_gpkg_system_without_an_epsg_code_is_read_from_its_definition() {
     // #1476: a custom row (organization CUSTOM, code 0) with the WKT of Origen-Nacional.
@@ -4532,6 +4595,7 @@ fn a_geoparquet_collection_of_several_kinds_says_what_it_loses() {
     let geo = r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":[]}}}"#;
     let ring = vec![Coord::new(0.0, 0.0), Coord::new(1.0, 0.0), Coord::new(1.0, 1.0), Coord::new(0.0, 0.0)];
     let (point, polygon) = (Geometry::Point(Coord::new(2.0, 2.0)), Geometry::Polygon(vec![vec![ring]]));
+    let split = std::cell::RefCell::new(Vec::new());
     let said_raw = |root: u8, members: &[Vec<u8>]| {
         let collection = |b: &mut Vec<u8>| {
             *b = vec![1, root, 0, 0, 0];
@@ -4547,6 +4611,10 @@ fn a_geoparquet_collection_of_several_kinds_says_what_it_loses() {
             lost.map(|n| n.as_str().trim_start_matches("c: ").to_string()).collect::<Vec<_>>()
         };
         let whole = of(&report.messages);
+        // Split by type, only what can't be read is lost.
+        let (points, report) = crate::source::split::materialize(source.as_ref()).unwrap();
+        let shapes = report.split.iter().map(|l| l.features.len()).sum::<usize>();
+        split.borrow_mut().push((points.features.len(), shapes, of(&report.messages).len()));
         let area = Request { extent: Some(Extent::new(-180.0, -90.0, 180.0, 90.0)), limit: 1000, own: None };
         assert_eq!(of(&source.read(&Request { extent: None, ..area }).unwrap().notes), whole);
         assert_eq!(of(&source.read(&area).unwrap().notes), whole);
@@ -4555,7 +4623,7 @@ fn a_geoparquet_collection_of_several_kinds_says_what_it_loses() {
     };
     let said = |members: &[&Geometry]| said_raw(7, &members.iter().map(|g| wkb::encode(g)).collect::<Vec<_>>());
     let notes = said(&[&point, &polygon]);
-    assert!(matches!(notes.as_slice(), [n] if n.contains("1 feature has several parts, of which only some are kept")), "{notes:?}");
+    assert!(matches!(notes.as_slice(), [n] if n.contains("1 feature lost parts of its geometry")), "{notes:?}");
     assert!(said(&[&point, &point]).is_empty());
     let line = |n: usize| Geometry::Line(vec![vec![Coord::new(0.0, 0.0); n]]);
     for with in [&[&point, &line(1)][..], &[&line(2), &line(1)], &[&point, &line(2)]] {
@@ -4569,6 +4637,53 @@ fn a_geoparquet_collection_of_several_kinds_says_what_it_loses() {
     };
     assert_eq!(said_raw(5, &[line(2), line(1)]), notes);
     assert!(said_raw(5, &[line(2), line(2)]).is_empty());
+    let n = points().len();
+    // Each read's rows kept, rows in the other types' layers, and loss notices, split by type.
+    let want = [(n, 1, 0), (n, 0, 0), (n, 0, 1), (n, 0, 1), (n, 1, 0), (n, 0, 1), (n, 0, 0)];
+    assert_eq!(split.into_inner(), want);
+    // A conversion's output stays one layer and says the loss.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let file = write_index_and_vectors_with(geo, None, |b| {
+            *b = vec![1, 7, 0, 0, 0, 2, 0, 0, 0];
+            b.extend(wkb::encode(&point));
+            b.extend(wkb::encode(&polygon));
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.parquet");
+        std::fs::write(&path, file).unwrap();
+        let source = parquet::ParquetSource::open_converted_path(&path, "c", None, None).unwrap();
+        let (_, report) = crate::source::split::materialize(&source).unwrap();
+        assert!(report.split.is_empty());
+        assert_eq!(report.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedGeometry)).count(), 1);
+    }
+}
+
+/// A view that samples a GeoParquet says what the features it gives lost, not one it left out.
+#[test]
+fn a_sampled_geoparquet_says_only_what_its_features_lose() {
+    let point = wkb::encode(&Geometry::Point(Coord::new(2.0, 2.0)));
+    let line = wkb::encode(&Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]]));
+    let collection = [vec![1, 7, 0, 0, 0, 2, 0, 0, 0], point.clone(), line].concat();
+    let field = arrow_schema::Field::new("geometry", arrow_schema::DataType::Binary, false);
+    let schema = Arc::new(arrow_schema::Schema::new(vec![field]));
+    let column = Arc::new(arrow_array::BinaryArray::from(vec![point.as_slice(), collection.as_slice()]));
+    let rows = arrow_array::RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
+    let geo = r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":[]}}}"#;
+    let props = ::parquet::file::properties::WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![::parquet::file::metadata::KeyValue::new("geo".to_string(), geo.to_string())]))
+        .build();
+    let mut file = Vec::new();
+    let mut writer = ::parquet::arrow::ArrowWriter::try_new(&mut file, schema, Some(props)).unwrap();
+    writer.write(&rows).unwrap();
+    writer.close().unwrap();
+    let source = open_bytes("c.parquet", file, None).unwrap();
+    for (limit, said) in [(1, 0), (2, 1)] {
+        let read = source.read(&Request { extent: Some(Extent::new(-5.0, -5.0, 5.0, 5.0)), limit, own: None }).unwrap();
+        assert_eq!(read.features.iter().map(|f| f.id).collect::<Vec<_>>(), [1, 2][..limit]);
+        let lost = read.notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedGeometry)).count();
+        assert_eq!(lost, said, "{limit}: {:?}", read.notes);
+    }
 }
 
 /// A GeoParquet whose columns RustGIS has no field type for (a decimal too wide for a 64-bit

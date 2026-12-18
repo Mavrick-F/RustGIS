@@ -6,6 +6,7 @@
 //! beyond the project (files, the network, the user's own automation) need the user's approval
 //! first ([`gate`]).
 
+use rustgis_engine::data::cmd_error::CmdError;
 use rustgis_engine::data::{Value as Attr, progress, query, value::cmp_number};
 use rustgis_engine::policy::{Call, Outcome, Permit, Scope};
 use rustgis_engine::{Session, analysis, project};
@@ -431,7 +432,7 @@ fn draw_map(s: &mut Session, region: Option<[f64; 4]>, asked: (Option<f64>, Opti
     s.view_size = view_size;
     let (png, w, h) = drawn?;
     let m = s.map();
-    let c = m.center_lonlat();
+    let centre = centre_text(m);
     let smaller = if (w, h) != (asked_w, asked_h) {
         format!(", smaller than the {asked_w:.0} x {asked_h:.0} asked, to fit the {:.2} MB a picture may weigh", max as f64 / 1e6)
     } else {
@@ -439,7 +440,7 @@ fn draw_map(s: &mut Session, region: Option<[f64; 4]>, asked: (Option<f64>, Opti
     };
     let shown = match region {
         Some([west, south, east, north]) => format!("region {west}, {south}, {east}, {north} (west, south, east, north)"),
-        None => format!("centre {:.4}, {:.4} (lon, lat), scale 1:{:.0}", c.x, c.y, m.scale()),
+        None => format!("centre {centre}, scale 1:{:.0}", m.scale()),
     };
     let caption = format!("Map \"{}\", {} layers, {shown}, {w:.0} x {h:.0} px{smaller}.", m.name, m.layers.len());
     Ok((caption, png, w as u32, h as u32))
@@ -510,12 +511,12 @@ fn draw_layout(
 }
 
 /// Runs a call; `Err` is a result the model is told failed.
-pub fn run(s: &mut Session, call: &ToolCall, scope: Scope, permit: Option<Permit>) -> Result<String, String> {
+pub fn run(s: &mut Session, call: &ToolCall, scope: Scope, permit: Option<Permit>) -> Result<String, CmdError> {
     run_with_budget(s, call, DEFAULT_OUTPUT_TOKENS, scope, permit)
 }
 
 /// Runs a call with a per-result token estimate, capped by the absolute ceiling.
-pub fn run_with_budget(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, permit: Option<Permit>) -> Result<String, String> {
+pub fn run_with_budget(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, permit: Option<Permit>) -> Result<String, CmdError> {
     run_tracking_pending(s, call, tokens, scope, permit).map(|(content, _)| content)
 }
 
@@ -526,13 +527,13 @@ pub(crate) fn run_tracking_pending(
     tokens: usize,
     scope: Scope,
     permit: Option<Permit>,
-) -> Result<(String, bool), String> {
+) -> Result<(String, bool), CmdError> {
     // Script failures are structured JSON: clean their error field before serialization.
     if call.name == "run" {
         return run_script(s, call, tokens, scope, permit);
     }
     run_with_budget_inner(s, call, tokens, scope, permit).map_err(|e| match e {
-        Failure::Plain(e) => public_error(&e),
+        Failure::Plain(e) => public_error(&e).into(),
         Failure::Clean(e) => e,
     })
 }
@@ -541,7 +542,7 @@ pub(crate) fn run_tracking_pending(
 /// cleaned already, with the codes of its losses added after cleaning ([`error_with_notices`]).
 enum Failure {
     Plain(String),
-    Clean(String),
+    Clean(CmdError),
 }
 
 impl From<String> for Failure {
@@ -606,7 +607,7 @@ fn run_with_budget_inner(
             Some(p) => s.run_permitted(scope, p, &engine),
             None => s.run_scoped(scope, &engine),
         }
-        .map_err(|e| Failure::Clean(error_with_notices(e, s, &said, tokens)))?;
+        .map_err(|e| Failure::Clean(e.map_message(|e| error_with_notices(e, s, &said, tokens))))?;
         let pending = pending_call_edit(s, call, &result);
         return Ok((command_result(s, result, &before, &said, tokens), pending));
     }
@@ -931,8 +932,9 @@ fn with_new_layers(r: Value, s: &Session, before: &[(String, Vec<u32>)]) -> Valu
 /// request or reported they changed nothing. A failing line stops the script and nothing it did
 /// to the project is kept (files it wrote stay). The answer is
 /// `{success, result, lines, layersAdded, notices, losses, error, duration_s}`, where `result` is the
-/// last command's; a failure is an `Err` holding the same JSON.
-fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, permit: Option<Permit>) -> Result<(String, bool), String> {
+/// last command's; a failure is an `Err` holding the same JSON, with the error's `code`, `subject`
+/// and `outcome` when known.
+fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, permit: Option<Permit>) -> Result<(String, bool), CmdError> {
     let a = &call.args;
     // Untrimmed, so errors name the same lines the caller wrote.
     let script = a
@@ -962,8 +964,8 @@ fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, per
             let (out, withheld) = public_projection(out);
             Ok((finish_with_losses(s, out, losses, tokens, withheld, true), pending))
         }
-        Err(e) => {
-            let e = public_error(&e);
+        Err(failure) => {
+            let e = public_error(&failure);
             // Nothing was kept, so no line ran and no layer was added.
             // The notice of the failure is the error redacted: compared as such, it isn't repeated.
             let told = rustgis_engine::data::diagnostics::redact(&e);
@@ -971,9 +973,35 @@ fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, per
             let out = json!({"success": false, "result": null, "lines": 0, "layersAdded": [], "notices": kept,
                 "error": clip(&e, 8000), "duration_s": secs});
             let (out, withheld) = public_projection(out);
-            Err(finish_with_losses(s, out, losses, tokens, withheld, true))
+            // Said once, so the answer can be sized twice below.
+            let out = with_withheld(s, out, withheld);
+            let details = failure.details();
+            // Room kept for them, so a long error gives way first. When they still don't fit, the
+            // answer goes without them at its whole budget, so its `truncated` isn't lost to them.
+            let room = serde_json::to_string(&details).map_or(0, |text| text.len().div_ceil(4));
+            let text = (!details.is_empty())
+                .then(|| {
+                    let tight = tokens.saturating_sub(room).max(1);
+                    let text = finish_with_losses(s, out.clone(), losses.clone(), tight, Withheld::default(), true);
+                    with_details(text, details, output_bytes(tokens))
+                })
+                .flatten()
+                .unwrap_or_else(|| finish_with_losses(s, out, losses, tokens, Withheld::default(), true));
+            Err(failure.map_message(|_| text))
         }
     }
+}
+
+/// `text`, a failed script's JSON, with `details` in it, or None when they don't fit in `max` bytes
+/// or `text` was cut until none of the answer's markers (`success`, `error`, `truncated`) remained.
+fn with_details(text: String, details: serde_json::Map<String, Value>, max: usize) -> Option<String> {
+    let Ok(Value::Object(mut out)) = serde_json::from_str(&text) else { return None };
+    if !["success", "error", "truncated"].iter().any(|key| out.contains_key(*key)) {
+        return None;
+    }
+    out.extend(details);
+    let full = Value::Object(out).to_string();
+    (full.len() <= max).then_some(full)
 }
 
 /// A run's result with what it said beside it (a notice that only the first tables of a GeoPackage
@@ -1483,7 +1511,8 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
         trim_ranked(&mut ranked, descending, limit);
         rows.extend(ranked.into_iter().map(|(r, _)| r));
     }
-    let lonlat = ds.lonlat_conversion()?;
+    // A local engineering drawing has no place to give (#1971): its rows go without one.
+    let lonlat = if ds.coord_crs() == rustgis_engine::data::raster::Crs::Engineering { None } else { Some(ds.lonlat_conversion()?) };
     let out = rows
         .into_iter()
         .map(|r| {
@@ -1495,7 +1524,7 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
             o.insert("_id".into(), json!(f.id()));
             // Where it is (its extent's centre, in longitude/latitude), for zooming or going to it.
             // Left out where it isn't a place (`point` gives only finite ones).
-            if let Some(c) = f.geometry().and_then(|g| lonlat.point(g.extent().center())) {
+            if let Some(c) = f.geometry().zip(lonlat.as_ref()).and_then(|(g, lonlat)| lonlat.point(g.extent().center())) {
                 o.insert("_lon".into(), json!((c.x * 1e5).round() / 1e5));
                 o.insert("_lat".into(), json!((c.y * 1e5).round() / 1e5));
             }
@@ -1624,18 +1653,27 @@ fn public_attribute_text(text: &str) -> String {
     }
 }
 
+/// Where the map is centred, as the model is told: longitude and latitude, or a local engineering
+/// drawing's own metres on its map, which shows no place on the globe (#1971).
+fn centre_text(m: &rustgis_engine::map::Map) -> String {
+    if m.projection == rustgis_engine::map::Projection::Engineering {
+        let c = m.camera.center;
+        return format!("{:.1}, {:.1} (local metres, no place on the globe)", c.x, c.y);
+    }
+    let c = m.center_lonlat();
+    format!("{:.4}, {:.4} (lon, lat)", c.x, c.y)
+}
+
 /// The map as the model sees it at the start of a request, including standalone tables.
 pub fn context(s: &Session) -> String {
     const LIST_LIMIT: usize = 60;
     let m = s.map();
-    let c = m.center_lonlat();
     let mut out = format!(
-        "Map \"{}\": basemap {}, projection {}, centre {:.4}, {:.4} (lon, lat), scale 1:{:.0}.",
+        "Map \"{}\": basemap {}, projection {}, centre {}, scale 1:{:.0}.",
         m.name,
         m.basemap.code(),
         m.projection.code(),
-        c.x,
-        c.y,
+        centre_text(m),
         m.scale()
     );
     if let Some(l) = s.active_layer.and_then(|id| m.layer(id)) {
@@ -1942,7 +1980,7 @@ mod tests {
         let scope = Scope::assistant(152140, std::sync::Arc::new(Live::default()));
         for (script, success) in [("map.zoomIn {}", true), ("not.a.command {}", false)] {
             let call = ToolCall { id: "envelope".into(), name: "run".into(), args: json!({"script":script}) };
-            let text = run(&mut s, &call, scope.clone(), None).unwrap_or_else(|e| e);
+            let text = run(&mut s, &call, scope.clone(), None).unwrap_or_else(String::from);
             let out: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(out.get("success"), Some(&json!(success)), "{text}");
             assert!(out.get("result").is_some() && out.get("notices").is_some() && out.get("duration_s").is_some());
@@ -2083,7 +2121,7 @@ mod tests {
         let command =
             ToolCall { id: "wide".into(), name: "run_command".into(), args: json!({"command": "script.run", "params": {"script": wide}}) };
         let error = run_with_budget(&mut s, &command, 200, scope.clone(), None).unwrap_err();
-        assert!(json!({"error": error}).to_string().len() <= output_bytes(200), "{error}");
+        assert!(json!({"error": error.message()}).to_string().len() <= output_bytes(200), "{error}");
         assert!(error.lines().last().unwrap_or_default().contains("dropped.legend"), "{error}");
         // With no room for even the codes, a line says they were left out.
         let error = run_with_budget(&mut s, &command, 9, scope.clone(), None).unwrap_err();

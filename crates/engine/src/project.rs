@@ -96,6 +96,7 @@ pub const CAPABILITIES: &[&str] = &[
     "tile-style-file",
     "field-origin",
     "slope-percent",
+    "terrain-method",
     "shaded-relief-light",
     "table-export-order",
     "tabulate-intersection-unit",
@@ -107,6 +108,7 @@ pub const CAPABILITIES: &[&str] = &[
     "graticule-mgrs",
     "graticule-on-top",
     "graticule-color",
+    "snapping-modes",
     "raster-shared-files",
     "ascii-grid-crs",
     "geotiff-crs",
@@ -154,6 +156,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-profile",
     NATIVE_COORDINATES,
     CRS_BLOCK,
+    ENGINEERING_CRS,
     "layout-text-size",
     "layout-legend-fit",
     "layout-legend-class-labels",
@@ -195,6 +198,7 @@ pub const CAPABILITIES: &[&str] = &[
     "label-repel-breaks",
     "label-callout-from",
     "label-priority",
+    "label-callout-line",
     "layer-raster-mask",
     "layer-shadow",
     "layer-glow",
@@ -241,12 +245,21 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-ellipse-shadow",
     KEYFRAME_TURN,
     "shaded-relief-z-scaling",
+    EMPTY_GROUP_ORDER,
+    TABLE_DEFINITION_QUERY,
 ];
+/// A standalone table with a definition query (`Table::definition_query`, #4075): an older reader
+/// would open the table without it and save the project again without the query.
+pub(crate) const TABLE_DEFINITION_QUERY: &str = "table-definition-query";
 /// An animation keyframe keeping the view's bearing or pitch (`Keyframe::bearing`,
 /// `Keyframe::pitch`, #4497), north-up and untilted too: an older reader would play and export it
 /// at the camera's own bearing and pitch, and save the project without them, so that it would
 /// follow the camera from then on.
 pub(crate) const KEYFRAME_TURN: &str = "keyframe-turn";
+/// An empty layer group keeping its place in the outline above a sibling (`LayerGroup::before`,
+/// #4065): an older reader would list it at the end of its level and save the project without
+/// the anchor.
+pub(crate) const EMPTY_GROUP_ORDER: &str = "empty-group-order";
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
 pub(crate) const FIELD_CONFLICTS: &str = "field-conflicts";
@@ -256,9 +269,12 @@ pub(crate) const NATIVE_COORDINATES: &str = "native-coordinates";
 /// A layer or table with a coordinate system block (`Dataset::crs_block`, #1853 piece 7): the
 /// vertical system of its heights, which an older reader would save again without.
 pub(crate) const CRS_BLOCK: &str = "crs-block";
-/// A project with a coordinate system of its own, or taking one from its first layer
-/// (`Project::coordinate_system`, `Project::crs_from_first_layer`, #2032 C3a): an older reader
-/// would save it again without them.
+/// A local engineering system (`Crs::Engineering`, `Projection::Engineering`, #1971): an older
+/// reader can't read it.
+pub(crate) const ENGINEERING_CRS: &str = "engineering-crs";
+/// A project with a coordinate system of its own (`Project::coordinate_system`, #2032 C3a): an
+/// older reader would save it again without it. One still waiting to take a system from its first
+/// layer (`Project::crs_from_first_layer`, on for every new project) doesn't need it.
 pub(crate) const PROJECT_CRS: &str = "project-crs";
 /// A project saved with a layout open (`Project::open_layout`, #3446): an older reader would
 /// save it again without it.
@@ -714,7 +730,10 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinate_system: Option<rustgis_data::raster::Crs>,
     /// While the project has no coordinate system, the first layer added with one of its own
-    /// gives it its system ([`Project::coordinate_system`]). Off by default.
+    /// gives it its system ([`Project::coordinate_system`]), and an empty map still in Web
+    /// Mercator is drawn in it. On for a new project ([`Project::new`]); off for one saved
+    /// without it, which keeps what it saved. Saved with [`PROJECT_CRS`] only once the project
+    /// has a system: until then, it changes nothing an older reader draws, holds or saves.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub crs_from_first_layer: bool,
 }
@@ -744,6 +763,11 @@ pub struct Table {
     pub id: u32,
     #[serde(flatten)]
     pub dataset: Dataset,
+    /// SQL where clause filtering the table's rows for tools and exports, as a layer's does.
+    /// Omitted when `None`, so projects without table definition queries save byte for byte as
+    /// before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_query: Option<String>,
     /// Runtime identity of these contents; snapshots retain it, wholesale replacements renew it.
     #[serde(skip)]
     instance_id: u64,
@@ -764,12 +788,47 @@ fn next_table_instance() -> u64 {
 impl Table {
     /// Wraps a dataset under its project-local id with a fresh, unsaved runtime identity.
     pub fn new(id: u32, dataset: Dataset) -> Self {
-        Self { id, dataset, instance_id: next_table_instance(), selection: Vec::new() }
+        Self { id, dataset, definition_query: None, instance_id: next_table_instance(), selection: Vec::new() }
     }
 
     /// Identifies these live contents across ordinary edits and undo snapshots, but not replacement.
     pub fn instance_id(&self) -> u64 {
         self.instance_id
+    }
+
+    /// Resolves which rows of `dataset` a consumer reads under `policy`, mirroring
+    /// [`rustgis_map::Layer::resolve_rows`]: `Policy::All` reads every row, `Policy::Query`
+    /// applies `definition_query` alone, and `Policy::SelectionAndQuery` intersects `selection`
+    /// (when non-empty) with `definition_query`. An unreadable query leaves rows unfiltered and
+    /// retains its parser error in `query_error` so callers can report it as a loss.
+    pub fn resolve_rows(&self, dataset: &Dataset, policy: rustgis_map::rows::Policy) -> rustgis_map::rows::Resolved {
+        use rustgis_map::rows::{Policy, Resolved, Rows};
+        if policy == Policy::All {
+            return Resolved { rows: Rows::All, query_error: None };
+        }
+        let current = (policy == Policy::SelectionAndQuery && !self.selection.is_empty()).then(|| self.selection.clone());
+        let query = match rustgis_data::rows::Query::compile(self.definition_query.as_deref(), dataset) {
+            Ok(query) if query.is_filtered() => query,
+            other => return Resolved { rows: current.map_or(Rows::All, Rows::Subset), query_error: other.err() },
+        };
+        let env = rustgis_data::query::Env::default();
+        let kept = |row: &usize| *row >= dataset.features.len() || query.matches(dataset, *row, &env);
+        let rows = match current {
+            Some(rows) => Rows::Subset(rows.into_iter().filter(kept).collect()),
+            None => {
+                // Allocate indices only once the query excludes a row, keeping the all-matching
+                // path implicit as `Layer::resolve_rows` does.
+                let first_hidden = (0..dataset.features.len()).find(|row| !kept(row));
+                if let Some(first_hidden) = first_hidden {
+                    let mut rows: Vec<usize> = (0..first_hidden).collect();
+                    rows.extend((first_hidden + 1..dataset.features.len()).filter(kept));
+                    Rows::Subset(rows)
+                } else {
+                    Rows::All
+                }
+            }
+        };
+        Resolved { rows, query_error: None }
     }
 }
 
@@ -803,6 +862,9 @@ struct TableFile {
     /// The vertical system of its heights (`Dataset::crs_block`).
     #[serde(default)]
     crs_block: Option<rustgis_data::crs_block::CrsBlock>,
+    /// SQL where clause filtering the table's rows for tools and exports (`Table::definition_query`).
+    #[serde(default)]
+    definition_query: Option<String>,
 }
 
 impl From<TableFile> for Table {
@@ -821,9 +883,11 @@ impl From<TableFile> for Table {
             zm_dropped,
             held_in,
             crs_block,
+            definition_query,
         } = t;
         Table {
             id,
+            definition_query: definition_query.filter(|q| !q.trim().is_empty()),
             instance_id: next_table_instance(),
             selection: Vec::new(),
             dataset: Dataset {
@@ -1624,7 +1688,9 @@ impl Project {
             shared: Vec::new(),
             data_stores: Vec::new(),
             coordinate_system: None,
-            crs_from_first_layer: false,
+            // A new project takes its system from the first layer added, so a layer stored in a
+            // projected system is drawn as it is stored, without a Web Mercator copy.
+            crs_from_first_layer: true,
         }
     }
 
@@ -1817,15 +1883,19 @@ impl Project {
 
     /// The same repairs with deferred translation for session-owned interface notices.
     pub(crate) fn normalize_text(&mut self) -> Vec<ReadNotice> {
-        self.normalize_after("while checking the project", false)
+        let mut notices: Vec<ReadNotice> =
+            self.repair(false, "while checking the project", false, false, true).into_iter().map(|(_, n)| n).collect();
+        notices.extend(std::mem::take(&mut self.unread_rasters).raster_read_warning());
+        notices
     }
 
     /// [`Project::normalize_text`] after something was added to the project, its notices saying
-    /// `when` the repairs were made ("while importing the map").
+    /// `when` the repairs were made ("while importing the map"). Existing offline snapshots are
+    /// left untouched so an item import does not report repairs on unrelated snapshots.
     /// With `defer_databases`, its saved database layers are left for a window to open off the
     /// frame (`connection_logins::resolve_project`).
     pub(crate) fn normalize_after(&mut self, when: &'static str, defer_databases: bool) -> Vec<ReadNotice> {
-        let mut notices: Vec<ReadNotice> = self.repair(false, when, false, defer_databases).into_iter().map(|(_, n)| n).collect();
+        let mut notices: Vec<ReadNotice> = self.repair(false, when, false, defer_databases, false).into_iter().map(|(_, n)| n).collect();
         // Only an open counts these with reads of its own; here they are said with the rest.
         notices.extend(std::mem::take(&mut self.unread_rasters).raster_read_warning());
         notices
@@ -1839,7 +1909,7 @@ impl Project {
     /// something, and one for the presentation pages whose map the project doesn't have, each
     /// with the part of the project it is about.
     pub(crate) fn normalize_opened(&mut self, defer_point_clouds: bool) -> Vec<(ReadPart, ReadNotice)> {
-        let mut notices = self.repair(true, "while opening the project", defer_point_clouds, defer_point_clouds);
+        let mut notices = self.repair(true, "while opening the project", defer_point_clouds, defer_point_clouds, true);
         let ignored = self.maps.iter().flat_map(|m| &m.tiles).filter_map(crate::cmd::tiles::ignored_tms);
         notices.extend(ignored.map(|text| (ReadPart::Maps, text.into())));
         // Frames centred where their map's projection can't show the centre (a pole on Web
@@ -1860,7 +1930,14 @@ impl Project {
     /// formats are filled in for compatibility. The saved point clouds and database layers it is
     /// told to defer are left for a window to open off the frame, and with the point clouds, the
     /// rasters read from their files (or from the project).
-    fn repair(&mut self, opened: bool, when: &'static str, defer_point_clouds: bool, defer_databases: bool) -> Vec<(ReadPart, ReadNotice)> {
+    fn repair(
+        &mut self,
+        opened: bool,
+        when: &'static str,
+        defer_point_clouds: bool,
+        defer_databases: bool,
+        include_offline: bool,
+    ) -> Vec<(ReadPart, ReadNotice)> {
         if self.maps.is_empty() {
             self.maps.push(Map::new("Map"));
         }
@@ -2016,7 +2093,9 @@ impl Project {
             done.groups_removed.add(groups_before - m.service_groups.len() - m.groups.len(), &m.name);
             done.members_removed.add(members_removed, &m.name);
             done.group_names_cut.add(names_cut, &m.name);
-            done.group_parents.add(m.tidy_groups(), &m.name);
+            let tidy = m.tidy_groups();
+            done.group_parents.add(tidy.parents, &m.name);
+            done.group_anchors.add(tidy.anchors, &m.name);
             // A projection this version can't use (a hand edit, or a newer file) falls back to
             // Web Mercator rather than being named while another is drawn.
             if let rustgis_map::Projection::Custom(code) = &m.projection
@@ -2199,6 +2278,13 @@ impl Project {
             }
             read_in_place(m);
         }
+        if include_offline {
+            for area in &mut self.offline_areas {
+                let tidy = area.data.tidy_groups();
+                done.group_parents.add(tidy.parents, &area.data.name);
+                done.group_anchors.add(tidy.anchors, &area.data.name);
+            }
+        }
         self.unread_rasters.absorb(unread_rasters);
         let failed_reads = [
             unread_vectors
@@ -2215,7 +2301,7 @@ impl Project {
             let more = if more > 0 { format!("; and {more} more layer(s)") } else { String::new() };
             notices.push((ReadPart::Maps, format!("{}{more}", added_fields.join("; ")).into()));
         }
-        notices.extend(done.notices(&self.name, when).into_iter().map(|(part, notice)| (part, notice.into())));
+        notices.extend(done.notices(&self.name, when));
         notices
     }
 
@@ -2242,13 +2328,10 @@ impl Project {
     /// A consumed download cannot run again when an older undo snapshot is restored.
     pub(crate) fn discard_import_reservation(&mut self, token: &str) {
         for map in &mut self.maps {
-            let removed: std::collections::HashSet<_> =
+            let removed: Vec<u32> =
                 map.layers.iter().filter(|layer| layer.dataset.source.as_deref() == Some(token)).map(|layer| layer.id).collect();
-            map.layers.retain(|layer| !removed.contains(&layer.id));
+            map.remove_layers(&removed);
             map.tiles.retain(|tile| tile.id != token);
-            for group in &mut map.groups {
-                group.children.retain(|id| !removed.contains(id));
-            }
         }
     }
 
@@ -2264,16 +2347,13 @@ impl Project {
     pub(crate) fn omit_pending_imports(&mut self) {
         // A recovery copy preserves completed work without persisting runtime-only reservations.
         for map in self.maps.iter_mut().chain(self.offline_areas.iter_mut().map(|area| &mut area.data)) {
-            let pending: std::collections::HashSet<_> = map
+            let pending: Vec<u32> = map
                 .layers
                 .iter()
                 .filter(|layer| layer.dataset.source.as_deref().is_some_and(|source| source.starts_with("geolibre-pending:")))
                 .map(|layer| layer.id)
                 .collect();
-            map.layers.retain(|layer| !pending.contains(&layer.id));
-            for group in &mut map.groups {
-                group.children.retain(|id| !pending.contains(id));
-            }
+            map.remove_layers(&pending);
             map.tiles.retain(|tile| !tile.id.starts_with("geolibre-pending:"));
         }
     }
@@ -2511,8 +2591,8 @@ impl Project {
         let repair_notices = match (normalize, map_limit) {
             (false, _) => Vec::new(),
             (true, None) => p.normalize_opened(defer_point_clouds),
-            // A map import defers only its database layers.
-            (true, Some(_)) => p.repair(true, "while importing the maps", false, defer_point_clouds),
+            // A map import defers only its database layers and excludes offline snapshots.
+            (true, Some(_)) => p.repair(true, "while importing the maps", false, defer_point_clouds, false),
         };
         // The label audit reads the text again, whole, with no check inside it: Cancel is looked at
         // before it starts.
@@ -2848,7 +2928,7 @@ fn read_file_and_handle(
     read: impl FnOnce(std::io::Take<&std::fs::File>, &mut Vec<u8>, u64) -> std::io::Result<usize>,
 ) -> Result<(Vec<u8>, std::fs::File, std::fs::Metadata), String> {
     use std::io::Read;
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = std::fs::metadata(path).map_err(|e| rustgis_data::DataError::from(e).with_context(path.display()))?;
     if !meta.is_file() {
         return Err(format!("{} isn't a file", path.display()));
     }
@@ -2859,15 +2939,16 @@ fn read_file_and_handle(
         return Err(too_large());
     }
     let mut bytes = Vec::new();
-    let file = rustgis_data::provenance::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = rustgis_data::provenance::open(path).map_err(|e| rustgis_data::DataError::from(e).with_context(path.display()))?;
+    let meta = file.metadata().map_err(|e| rustgis_data::DataError::from(e).with_context(path.display()))?;
     if !meta.is_file() {
         return Err(format!("{} isn't a file", path.display()));
     }
     if meta.len() > max {
         return Err(too_large());
     }
-    read((&file).take(max.saturating_add(1)), &mut bytes, meta.len()).map_err(|e| format!("{}: {e}", path.display()))?;
+    read((&file).take(max.saturating_add(1)), &mut bytes, meta.len())
+        .map_err(|e| rustgis_data::DataError::from(e).with_context(path.display()))?;
     if bytes.len() as u64 > max {
         return Err(too_large());
     }
@@ -3289,14 +3370,14 @@ impl Tally {
 pub(crate) fn content_notices(repairs: rustgis_map::content::ContentRepairs, name: &str) -> Vec<NoticeText> {
     let mut done = Repaired::default();
     done.content(repairs, name);
-    done.notices(name, "while importing the item").into_iter().map(|(_, n)| n).collect()
+    done.notices(name, "while importing the item").into_iter().map(|(_, n)| n.text).collect()
 }
 
 /// Successful tile additions use the same counted, redacted notices as project reads.
 pub(crate) fn tile_notices(repairs: rustgis_map::tiles::TileRepairs, name: &str) -> Vec<NoticeText> {
     let mut done = Repaired::default();
     done.tile(repairs, name);
-    done.notices(name, "while checking the tile layer").into_iter().map(|(_, n)| n).collect()
+    done.notices(name, "while checking the tile layer").into_iter().map(|(_, n)| n.text).collect()
 }
 
 /// What [`Project::repair`] removed, cut or renamed outside the layouts, for its notices.
@@ -3311,6 +3392,7 @@ struct Repaired {
     group_names_cut: Tally,
     group_settings: Tally,
     group_parents: Tally,
+    group_anchors: Tally,
     content_text: Tally,
     content_filters: Tally,
     content_entries: Tally,
@@ -3351,12 +3433,12 @@ impl Repaired {
     }
 
     /// One deferred notice per kind: only trusted templates and kind labels are translated.
-    fn notices(&self, name: &str, when: &'static str) -> Vec<(ReadPart, NoticeText)> {
+    fn notices(&self, name: &str, when: &'static str) -> Vec<(ReadPart, ReadNotice)> {
         let name = short_name(name);
-        let mut notices = Vec::new();
+        let mut notices: Vec<(ReadPart, ReadNotice)> = Vec::new();
         let mut say = |part, tally: &Tally, text: NoticeText| {
             if tally.count > 0 {
-                notices.push((part, NoticeText::format("{name}: {message}", [("name", name.clone().into()), ("message", text)])));
+                notices.push((part, NoticeText::format("{name}: {message}", [("name", name.clone().into()), ("message", text)]).into()));
             }
         };
         let message = |key, t: &Tally, extra: Vec<(&'static str, NoticeText)>| {
@@ -3491,6 +3573,16 @@ impl Repaired {
                 vec![],
             ),
         );
+        let t = &self.group_anchors;
+        if t.count > 0 {
+            let text = message(
+                "{n} empty group(s) with an invalid position anchor moved to the end of their level {when} (in {places})",
+                t,
+                vec![],
+            );
+            let full = NoticeText::format("{name}: {message}", [("name", name.clone().into()), ("message", text)]);
+            notices.push((ReadPart::Maps, ReadNotice::loss(LossCode::DroppedReference, full)));
+        }
         notices
     }
 }
@@ -3741,7 +3833,7 @@ impl Durable for Project {
 impl Durable for Table {
     /// Offers classified whole fields once, before any live mutation.
     fn prepare(&self, p: &mut Prepare<'_>) {
-        let Self { id: _, dataset, instance_id: _, selection: _ } = self;
+        let Self { id: _, dataset, definition_query: _, instance_id: _, selection: _ } = self;
         let Dataset {
             name: _,
             geometry_type: _,

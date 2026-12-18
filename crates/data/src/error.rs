@@ -89,6 +89,16 @@ error_codes! {
         "The requested standalone table is not in the current project.",
         "Check the table name or id in the current project. Reopen the source or choose an existing table.",
     ),
+    LayoutNotFound => (
+        "error.layout-not-found",
+        "The requested layout is not in the current project.",
+        "Check the layout name or index. Open an existing layout or create one before retrying.",
+    ),
+    NoActiveLayout => (
+        "error.no-active-layout",
+        "The command needs a layout, but none is open and there is no single layout to use.",
+        "Open or create a layout, or supply an existing layout name or index.",
+    ),
     MissingProgram => (
         "error.missing-program",
         "A required external program or its launch dependency could not be found when starting it.",
@@ -103,6 +113,21 @@ error_codes! {
         "error.permission-denied",
         "The operating system refused access to a file or folder.",
         "Check the file and folder permissions, or choose a location you can read or write.",
+    ),
+    ApprovalRequired => (
+        "error.approval-required",
+        "This operation needs your approval, but this call cannot ask for or use it.",
+        "Follow the diagnostic's guidance for this caller. Run the operation yourself in RustGIS, or use a caller that can request and consume your approval.",
+    ),
+    OperationNotPermitted => (
+        "error.operation-not-permitted",
+        "This caller or imported item is not permitted to perform this operation.",
+        "Follow the diagnostic's guidance for the caller or imported item. Use a permitted caller or recreate the imported steps as instructed; approval does not remove every restriction.",
+    ),
+    OperationCancelled => (
+        "error.operation-cancelled",
+        "The operation was stopped at the caller's request.",
+        "Run the operation again when you are ready.",
     ),
     ProjectPathRequired => (
         "error.project-path-required",
@@ -168,6 +193,21 @@ error_codes! {
         "error.invalid-parameter",
         "A supplied command parameter has an unsupported type, value or size.",
         "Correct the parameter named in the diagnostic using the accepted type, range or choices in the command description.",
+    ),
+    UnsupportedFormat => (
+        "error.unsupported-format",
+        "RustGIS has no reader for this kind of file.",
+        "Check that the file is in one of the formats listed in Data formats and that its extension says which. For a companion file (such as .shx, .prj, .cpg or .mid), add it together with its primary file; otherwise convert the file to a supported format, such as GeoPackage, and add it again.",
+    ),
+    UnknownTool => (
+        "error.unknown-tool",
+        "No published geoprocessing tool has this name or identifier.",
+        "Check the tool's name in the Geoprocessing pane or with rustgis-cli tools. A tool from an external suite or a plugin is listed only once its suite is located or its plugin loaded.",
+    ),
+    NothingSelected => (
+        "error.nothing-selected",
+        "The operation works on the selected features or rows, and none are selected.",
+        "Select the features or rows to work on, for example with Select by Attributes or by clicking them on the map, then run it again.",
     ),
 }
 

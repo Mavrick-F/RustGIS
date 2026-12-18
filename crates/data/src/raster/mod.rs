@@ -12,6 +12,7 @@ pub mod cogwrite;
 pub mod crs;
 pub mod crs_search;
 mod decoded;
+mod deflate;
 pub mod dted;
 #[cfg(not(target_arch = "wasm32"))]
 mod file_revision;
@@ -1998,6 +1999,35 @@ impl Raster {
         Some(turn / self.transform.pixel_width.abs())
     }
 
+    /// Whether the last column repeats the first, the same ground a whole turn round: a world grid
+    /// in degrees or in Web Mercator whose cells are centred on -180° and on 180° (edge centres one
+    /// turn apart within coordinate-rounding tolerance, matching [`Raster::edge_cols`]). Counted in
+    /// the file's columns, not those of an overview of it.
+    pub fn repeats_column(&self) -> bool {
+        let file_w = f64::from(self.overview.map_or(self.width, |o| o.0));
+        if file_w < 2.0 {
+            return false;
+        }
+        let sx = self.file_pixels().0;
+        self.turn_cols().is_some_and(|turn| {
+            let file_turn = turn * sx;
+            let tol = (file_turn * 1e-9).min(0.01);
+            ((file_w - file_turn) - 1.0).abs() <= tol
+        })
+    }
+
+    /// The other of the two columns that hold the same ground ([`Raster::repeats_column`]), for
+    /// `col` one of them. `None` on an overview, whose edge columns hold other ground too.
+    pub fn repeated_col(&self, col: i64) -> Option<i64> {
+        let last = i64::from(self.width) - 1;
+        let other = match col {
+            0 => last,
+            c if c == last => 0,
+            _ => return None,
+        };
+        (self.overview.is_none() && self.repeats_column()).then_some(other)
+    }
+
     /// How far past the grid's west or east edge, in columns, a point is still taken as on it, a
     /// rounding away: in a system in degrees or metres about 4 cm at the equator, and in any no more
     /// than a hundredth of a column. A world grid's edges are often given to the centimetre
@@ -2023,8 +2053,10 @@ impl Raster {
     /// Mercator one at a longitude a turn round where it has that place and not the one given
     /// (#4593); a geographic grid spanning exactly one turn is read across its seam, between its
     /// last column and its first, as the map draws it. A point on the grid's west or east edge
-    /// ([`Raster::edge_cols`]), as 180° is on a world grid, is on it. The elevation profiles read this
-    /// (`profile.*`, and a layout's profiles beside a map frame, #2863).
+    /// ([`Raster::edge_cols`]), as 180° is on a world grid, is on it. On a grid whose last column
+    /// repeats its first ([`Raster::repeats_column`]), a cell of one of them with no data takes the
+    /// other's value (#4853). The elevation profiles read this (`profile.*`, and a layout's profiles
+    /// beside a map frame, #2863).
     pub fn bilinear(&self, band: usize, lonlat: Coord) -> Option<f64> {
         let w = self.transformer.from_lonlat(lonlat)?;
         let (x, y) = self.transform.to_pixel(w);
@@ -2041,23 +2073,32 @@ impl Raster {
             None if on_grid(&x) => x,
             None => self.turn_cols().and_then(turned).unwrap_or(x),
         };
-        // The nearest column, read where the four cells don't all have a value: the edge's is the
-        // one inside it.
-        let near = (x - 0.5).round() as i64;
-        let near = if full.is_none() && on_grid(&x) { near.clamp(0, (i64::from(self.width) - 1).max(0)) } else { near };
-        let (x, y) = (x - 0.5, y - 0.5);
-        let (c0, r0) = (x.floor() as i64, y.floor() as i64);
-        let (fx, fy) = (x - c0 as f64, y - r0 as f64);
-        let v = |c: i64, r: i64| {
-            let c = full.map_or(c, |w| if c < 0 || c >= w { c.rem_euclid(w) } else { c });
-            self.value(band, c, r).map(f64::from)
-        };
-        match (v(c0, r0), v(c0 + 1, r0), v(c0, r0 + 1), v(c0 + 1, r0 + 1)) {
-            (Some(a), Some(b), Some(c), Some(d)) => {
-                Some(a * (1.0 - fx) * (1.0 - fy) + b * fx * (1.0 - fy) + c * (1.0 - fx) * fy + d * fx * fy)
+        let read = |x: f64| {
+            // The nearest column, read where the four cells don't all have a value: the edge's is
+            // the one inside it.
+            let near = (x - 0.5).round() as i64;
+            let near = if full.is_none() && on_grid(&x) { near.clamp(0, (i64::from(self.width) - 1).max(0)) } else { near };
+            let (x, y) = (x - 0.5, y - 0.5);
+            let (c0, r0) = (x.floor() as i64, y.floor() as i64);
+            let (fx, fy) = (x - c0 as f64, y - r0 as f64);
+            let v = |c: i64, r: i64| {
+                let c = full.map_or(c, |w| if c < 0 || c >= w { c.rem_euclid(w) } else { c });
+                let value = self.value(band, c, r);
+                value.or_else(|| self.value(band, self.repeated_col(c)?, r)).map(f64::from)
+            };
+            match (v(c0, r0), v(c0 + 1, r0), v(c0, r0 + 1), v(c0 + 1, r0 + 1)) {
+                (Some(a), Some(b), Some(c), Some(d)) => {
+                    Some(a * (1.0 - fx) * (1.0 - fy) + b * fx * (1.0 - fy) + c * (1.0 - fx) * fy + d * fx * fy)
+                }
+                _ => v(near, y.round() as i64),
             }
-            _ => v(near, y.round() as i64),
-        }
+        };
+        // An overview of a grid that repeats a column has both in cells wider than they are: no data
+        // in one, and the same place is read a turn round, where the overview has it.
+        read(x).or_else(|| {
+            let turn = self.turn_cols().filter(|_| self.overview.is_some() && self.repeats_column())?;
+            [x - turn, x + turn].into_iter().find(on_grid).and_then(read)
+        })
     }
 
     /// Cell size in the raster's units (x, y).
@@ -2091,6 +2132,34 @@ impl Raster {
         } else {
             (x, y)
         }
+    }
+
+    /// Whether the raster's native first axis is north/south (for example `+axis=neu`), so
+    /// latitude varies across columns rather than rows.
+    pub fn mercator_north_first(&self) -> bool {
+        self.transformer.axis_directions()[0].1 != 0.0
+    }
+
+    /// Ground cell size `(dx, dy)` at `row`'s centre for a Mercator raster: the stored cell size
+    /// multiplied by [`Crs::mercator_ground_scale`] at that row's centre latitude. `None` for any
+    /// non-Mercator coordinate system or a row whose latitude cannot be found.
+    pub fn mercator_row_cell_size(&self, row: usize) -> Option<(f64, f64)> {
+        let (x, y) = self.cell_size();
+        let at = self.transform.to_world(f64::from(self.width) * 0.5, row as f64 + 0.5);
+        let lat = self.transformer.to_lonlat_unnoted(at)?.y;
+        let scale = self.crs.mercator_ground_scale(lat)?;
+        Some((x * scale, y * scale))
+    }
+
+    /// Ground cell size `(dx, dy)` at `col`'s centre for a north-first Mercator raster (such as
+    /// `+axis=neu`), where latitude varies across columns. `None` for any non-Mercator coordinate
+    /// system or a column whose latitude cannot be found.
+    pub fn mercator_col_cell_size(&self, col: usize) -> Option<(f64, f64)> {
+        let (x, y) = self.cell_size();
+        let at = self.transform.to_world(col as f64 + 0.5, f64::from(self.height) * 0.5);
+        let lat = self.transformer.to_lonlat_unnoted(at)?.y;
+        let scale = self.crs.mercator_ground_scale(lat)?;
+        Some((x * scale, y * scale))
     }
 }
 
@@ -2231,7 +2300,7 @@ fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Rast
             // Converted once to a GeoTIFF in the cache; the layer still names this file.
             return read_converted(path, &gdal::convert(path, None, None)?);
         }
-        other => return Err(DataError::Unsupported(format!(".{other}"))),
+        other => return Err(DataError::NoReader(format!(".{other}"))),
     };
     // `apply_pam` takes the no-data of the bands the raster has, which the decoder may not have
     // left out of the rounded count: it left out the sidecar's no-data for all bands. When the two
@@ -3128,7 +3197,10 @@ pub fn read_ascii_bytes(file_name: &str, bytes: &[u8], crs: Option<&str>) -> Res
 fn ascii_crs(text: &str) -> Result<(Crs, Vec<crate::loss::Note>)> {
     let (crs, note) = if text.contains('[') {
         let (crs, notes) = wkt::read_wkt_noted(text).map_err(DataError::Format)?;
-        let notes = if crs.is_planetary() { wkt::file_crs_note(text, crs).into_iter().collect() } else { notes };
+        // On another body the body's own notice says the system once; its heights' vertical system,
+        // which isn't kept, is still said (#4859).
+        let notes =
+            if crs.is_planetary() { wkt::file_crs_note(text, crs).into_iter().chain(wkt::vertical_note(text)).collect() } else { notes };
         (crs, notes)
     } else {
         let crs = Crs::parse(text).map_err(DataError::Format)?;
@@ -3167,7 +3239,7 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
         "hgt" => hgt::read(file_name, bytes),
         e if ELEVATION_EXTENSIONS.contains(&e) => dted::read(file_name, bytes),
         "ctl" => Err(DataError::Format(grads::NEEDS_ITS_DATA.into())),
-        other => Err(DataError::Unsupported(format!(".{other}"))),
+        other => Err(DataError::NoReader(format!(".{other}"))),
     }
 }
 
@@ -3210,8 +3282,13 @@ fn sidecar_crs(path: &Path) -> Result<(Option<Crs>, Vec<crate::loss::Note>)> {
         Ok((crs, notes)) => {
             // The raster's body channel reports planetary interpretation once; datum and
             // projection notices from this sidecar must otherwise be preserved, and so must a
-            // shift the file gives that isn't applied.
-            let notes = if crs.is_planetary() { wkt::file_crs_note(&prj, crs).into_iter().collect() } else { notes };
+            // shift the file gives that isn't applied, and a vertical system for heights that isn't kept
+            // (#4859).
+            let notes = if crs.is_planetary() {
+                wkt::file_crs_note(&prj, crs).into_iter().chain(wkt::vertical_note(&prj)).collect()
+            } else {
+                notes
+            };
             Ok((Some(crs), notes))
         }
         Err(e) => match planetary::refused_wkt(&prj, &e) {
@@ -3267,6 +3344,11 @@ fn world_placement(
 /// for file systems that tell them apart.
 fn prj_path(path: &Path) -> Option<std::path::PathBuf> {
     crate::sidecar::find_one(path, "prj")
+}
+
+/// Whether a `.prj` sidecar file exists next to `path` (case-insensitively on the extension).
+pub fn has_prj(path: &Path) -> bool {
+    prj_path(path).is_some()
 }
 
 /// The text of the `.prj` next to a file (`None` when there's none, or it's too large to be one).
@@ -3335,8 +3417,10 @@ fn extent_of(transform: &GeoTransform, transformer: &Transformer, width: u32, he
     // it (its corners are off the outline): whatever of them is in the grid is in its extent
     // (#1701).
     if let Some(centre) = transformer.world_central_meridian().filter(|_| !e.is_empty()) {
+        // Probes that measure, not noted as conversions (#4565): `from_lonlat` takes its result back.
+        let probe = transformer.clone().unnoted();
         let inside = |lon: f64, lat: f64| {
-            transformer.from_lonlat(Coord::new(lon, lat)).is_some_and(|m| {
+            probe.from_lonlat(Coord::new(lon, lat)).is_some_and(|m| {
                 let (col, row) = transform.to_pixel(m);
                 (-1e-6..=w + 1e-6).contains(&col) && (-1e-6..=h + 1e-6).contains(&row)
             })
@@ -4075,6 +4159,92 @@ pub(crate) mod tests {
         assert_eq!(short.bilinear(0, Coord::new(5.0, 0.0)), Some(10.0));
     }
 
+    /// A world grid whose last column repeats its first (cells centred on -180° and on 180°) with
+    /// no data down one of the two, as `gdalwarp` can leave it, is read as the grid with both, on
+    /// the cells' centres and between them, in degrees and in Web Mercator (#4853). A cell with no
+    /// data anywhere else stays without any, as does the column where neither has any.
+    #[test]
+    fn a_repeated_column_with_no_data_is_read_in_the_other() {
+        // 37 columns of 10° centred on -180° to 180°, each with its number for a height, the last
+        // with the first's.
+        let grid = |crs: Crs, empty: &[u32]| {
+            let cell = if crs == Crs::LonLat { 10.0 } else { std::f64::consts::PI * rustgis_geom::MERCATOR_R / 18.0 };
+            let gt = GeoTransform { origin_x: -18.5 * cell, origin_y: cell, pixel_width: cell, pixel_height: -cell };
+            let data = (0..74).map(|i| if empty.contains(&(i % 37)) { -9999.0 } else { (i % 37 % 36) as f32 + 100.0 }).collect();
+            Raster::new("node", 37, 2, vec![data], gt, crs, Some(-9999.0), ColorHint::Gray, "Float32").unwrap()
+        };
+        let at = |r: &Raster, lon: f64| r.bilinear(0, Coord::new(lon, 0.0)).map(|v| (v * 1e6).round() / 1e6);
+        for crs in [Crs::LonLat, Crs::WebMercator] {
+            for empty in [0, 36] {
+                let r = grid(crs, &[empty]);
+                assert_eq!((at(&r, 180.0), at(&r, -180.0)), (Some(100.0), Some(100.0)), "{crs:?}, column {empty} empty");
+                let both = grid(crs, &[]);
+                for lon in [-185.0, -184.0, -182.0, -178.0, -176.0, -175.0, -172.0, 172.0, 175.0, 176.0, 178.0, 182.0, 184.0, 185.0] {
+                    assert!(at(&r, lon).is_some(), "{crs:?}, column {empty} empty: {lon}°");
+                    assert_eq!(at(&r, lon), at(&both, lon), "{crs:?}, column {empty} empty: {lon}°");
+                }
+                assert_eq!(at(&r, 175.0), Some(117.5), "between column 35, at 135, and the one at 180°, at 100");
+            }
+            // No data in both: none at 180°. None in a column away from the edge, or beside it: none there.
+            let r = grid(crs, &[0, 36]);
+            assert_eq!((at(&r, 180.0), at(&r, -180.0), at(&r, -170.0)), (None, None, Some(101.0)), "{crs:?}");
+            let r = grid(crs, &[1, 18, 35]);
+            for lon in [0.0, -170.0, 190.0, 170.0, -175.0] {
+                assert_eq!(at(&r, lon), None, "{crs:?}: {lon}°");
+            }
+        }
+        // One column short of it, the last is not the first's ground.
+        let r = grid(Crs::LonLat, &[35]);
+        let short = Raster::new(
+            "short",
+            36,
+            1,
+            vec![r.bands[0].data[..36].to_vec()],
+            GeoTransform { origin_y: 5.0, ..r.transform },
+            Crs::LonLat,
+            Some(-9999.0),
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        assert_eq!((at(&short, 170.0), at(&short, -180.0)), (None, Some(100.0)));
+        // Edge centres not one turn apart (36.4 columns per turn on a 37-column grid): last column
+        // is different ground (~176°), so no-data there does not read the first column.
+        let cell = 360.0 / 36.4;
+        let mut skew_data: Vec<f32> = (0..37).map(|i| i as f32 + 100.0).collect();
+        skew_data[36] = -9999.0;
+        let skew = Raster::new(
+            "skew",
+            37,
+            1,
+            vec![skew_data],
+            GeoTransform { origin_x: -180.0 - 0.5 * cell, origin_y: 5.0, pixel_width: cell, pixel_height: -10.0 },
+            Crs::LonLat,
+            Some(-9999.0),
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        assert!(!skew.repeats_column());
+        let last_lon = -180.0 + 36.0 * cell;
+        assert_eq!((at(&skew, last_lon), at(&skew, -180.0)), (None, Some(100.0)));
+        // Web Mercator edges rounded to the centimetre (20037508.34 m) still repeat their edge column.
+        let cm_cell = (2.0 * 20_037_508.34) / 36.0;
+        let cm = Raster::new(
+            "cm",
+            37,
+            1,
+            vec![vec![10.0; 37]],
+            GeoTransform { origin_x: -20_037_508.34 - 0.5 * cm_cell, origin_y: cm_cell, pixel_width: cm_cell, pixel_height: -cm_cell },
+            Crs::WebMercator,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        assert!(cm.repeats_column());
+    }
+
     /// A world Web Mercator grid is read at a longitude past 180° as at the same place within
     /// -180..180° (#4593), and 180° itself at its edge; a grid that goes on past the world's edge is
     /// read there at the longitude given, and at the same place's other one, but only where it has
@@ -4301,6 +4471,51 @@ pub(crate) mod tests {
                 assert_eq!(r.lost.iter().filter(|n| n.contains("is set aside for the one given")).count(), aside, "{given}: {:?}", r.lost);
                 assert_eq!(r.lost.len(), vertical + aside, "{given}: {:?}", r.lost);
             }
+        }
+    }
+
+    /// A `.prj` with a compound system (horizontal and heights) says its heights aren't kept, once
+    /// (#4859); the same system without heights says nothing.
+    #[test]
+    fn a_prj_with_a_compound_system_says_its_heights_are_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.asc");
+        std::fs::write(&path, "ncols 2\nnrows 2\nxllcorner 500000\nyllcorner 3900000\ncellsize 10\n1 2\n3 4\n").unwrap();
+        let wkt = wkt::to_wkt(Crs::Epsg(32615)).unwrap();
+        let heights = r#"VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
+        for (prj, vertical) in [(wkt.clone(), 0), (format!(r#"COMPD_CS["UTM 15N + NAVD88 height",{wkt},{heights}]"#), 1)] {
+            std::fs::write(path.with_extension("prj"), prj).unwrap();
+            let r = read_path(&path).unwrap();
+            assert_eq!(r.crs, Crs::Epsg(32615));
+            let dropped: Vec<_> = r.lost.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).collect();
+            assert_eq!(dropped.len(), vertical, "{:?}", r.lost);
+            assert!(dropped.iter().all(|n| n.contains("'NAVD88 height'")), "{dropped:?}");
+            assert_eq!(r.lost.len(), vertical, "{:?}", r.lost);
+        }
+    }
+
+    /// On another body, a raster's `.prj` and a WKT given as its system say their heights aren't kept
+    /// too (#4859), beside the body's own notice; the same system without heights says nothing.
+    #[test]
+    fn a_compound_system_on_another_body_says_its_heights_are_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mars.asc");
+        std::fs::write(&path, "ncols 2\nnrows 2\nxllcorner 10\nyllcorner 10\ncellsize 1\n1 2\n3 4\n").unwrap();
+        let mars = r#"GEOGCS["Mars_2015_Ocentric",DATUM["D_Mars_2015",SPHEROID["Mars_2015",3396190.0,0]],PRIMEM["Reference_Meridian",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        let heights = r#"VERT_CS["Mars areoid height",VERT_DATUM["Mars areoid",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
+        let compound = format!(r#"COMPD_CS["Mars + areoid height",{mars},{heights}]"#);
+        for (system, vertical) in [(mars.to_string(), 0), (compound, 1)] {
+            let count = |r: &Raster| r.lost.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count();
+            // Beside the grid, as its `.prj`.
+            std::fs::write(path.with_extension("prj"), &system).unwrap();
+            let r = read_path(&path).unwrap();
+            assert!(r.crs.is_planetary(), "{:?}", r.crs);
+            assert_eq!(count(&r), vertical, "{system}: {:?}", r.lost);
+            // Given as its system, with no `.prj`.
+            std::fs::remove_file(path.with_extension("prj")).unwrap();
+            let r = read_path_with(&path, None, Some(&system)).unwrap();
+            assert!(r.crs.is_planetary(), "{:?}", r.crs);
+            assert_eq!(count(&r), vertical, "{system}: {:?}", r.lost);
         }
     }
 

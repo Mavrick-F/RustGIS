@@ -1,6 +1,7 @@
 //! Edit tab: create and delete features, edit attributes and fields, of a layer or of a
 //! standalone table (`"table"`).
 
+use rustgis_data::error::ErrorCode;
 use rustgis_data::loss::LossCode;
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value};
 use serde_json::{Value as Json, json};
@@ -150,11 +151,11 @@ fn add_point(s: &mut Session, p: &Json) -> CmdResult {
     // Keep this command's ingress to the documented X/Y pair; the shared parser also serves
     // commands accepting a combined position, which this form does not offer.
     if ["position", "lon", "lat"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
-        return Err("use x and y for a coordinate point".into());
+        return Err(ErrorCode::InvalidParameter.message("use x and y for a coordinate point"));
     }
     for key in ["x", "y"] {
         if p.get(key).is_none_or(Json::is_null) {
-            return Err(format!("{key} is required"));
+            return Err(super::required_parameter(p, key, &format!("{key} is required")));
         }
     }
     // Combined positions are rejected above; the X/Y path produces no approximation notice.
@@ -163,7 +164,7 @@ fn add_point(s: &mut Session, p: &Json) -> CmdResult {
     let name = match p.get("name") {
         None | Some(Json::Null) => "",
         Some(Json::String(t)) => t.trim(),
-        _ => return Err("name must be text".into()),
+        _ => return Err(ErrorCode::InvalidParameter.message("name must be text")),
     };
     let field = if let Some(id) = target {
         let l = s.map().layer(id).ok_or("no layer")?;
@@ -1261,7 +1262,7 @@ fn set_value(s: &mut Session, p: &Json) -> CmdResult {
     let class_style = match p.get("classStyle") {
         None => false,
         Some(Json::Bool(on)) => *on,
-        Some(_) => return Err("classStyle must be true or false".into()),
+        Some(_) => return Err(ErrorCode::InvalidParameter.message("classStyle must be true or false")),
     };
     if class_style && matches!(target(s, p)?, Target::Table(_)) {
         return Err("automatic class styling requires a layer, not a standalone table".into());
@@ -1271,8 +1272,13 @@ fn set_value(s: &mut Session, p: &Json) -> CmdResult {
     }
     let t = write_target(s, p)?;
     // A row past `usize` (on a 32-bit build) is no row, not a row it wraps round to.
-    let row = usize::try_from(p.get("row").and_then(Json::as_u64).ok_or("row is required")?).map_err(|_| "no such row")?;
-    let fi = field_of(s, t, ps(p, "field").ok_or("field is required")?)?;
+    let row = usize::try_from(
+        p.get("row")
+            .and_then(Json::as_u64)
+            .ok_or_else(|| super::required_parameter(p, "row", "row is required (a non-negative whole number)"))?,
+    )
+    .map_err(|_| "no such row")?;
+    let fi = field_of(s, t, ps(p, "field").ok_or_else(|| super::required_parameter(p, "field", "field is required (text)"))?)?;
     let raw = p.get("value").cloned().unwrap_or(Json::Null);
     let input = Value::from_json(&raw);
     let id = match t {
@@ -1376,11 +1382,11 @@ fn add_field(s: &mut Session, p: &Json) -> CmdResult {
         "boolean" | "bool" => FieldType::Boolean,
         "date" => FieldType::Date,
         "datetime" | "date-time" | "timestamp" => FieldType::DateTime,
-        other => return Err(format!("unknown field type '{other}'")),
+        other => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message(format!("unknown field type '{other}'"))),
     };
     let ds = data_mut(s, t)?;
     if ds.field_index(name).is_some() {
-        return Err(format!("a field named '{name}' already exists"));
+        return Err(rustgis_data::error::ErrorCode::InvalidParameter.message(format!("a field named '{name}' already exists")));
     }
     ds.fields.push(Field::new(name, ty));
     rustgis_data::progress::begin(ds.features.len());
@@ -1400,6 +1406,20 @@ fn add_field(s: &mut Session, p: &Json) -> CmdResult {
 /// ignoring case), or a definition query or display filter would stop reading with it. Layer and table conversions run on the desktop worker
 /// ([`table_ahead`]), with progress and Cancel; a layer read in place is refused as every
 /// `edit.*` command is. The shared rows' first copy cannot be interrupted.
+/// Parses the target date type of `edit.convertField` for both direct execution and background
+/// preparation, distinguishing missing, non-text, and unsupported type values.
+fn parse_convert_field_type(p: &Json) -> Result<FieldType, String> {
+    let raw = match p.get("type") {
+        None => return Err(ErrorCode::MissingParameter.message("type is required")),
+        Some(value) => value.as_str().ok_or_else(|| ErrorCode::InvalidParameter.message("type must be text: date or datetime"))?,
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "date" => Ok(FieldType::Date),
+        "datetime" | "date-time" | "timestamp" => Ok(FieldType::DateTime),
+        other => Err(ErrorCode::InvalidParameter.message(format!("'{other}' isn't a type a field converts to: date or datetime"))),
+    }
+}
+
 fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
     // A prepared result has one concrete type: do not consume it while probing another type.
     let landed = match target(s, p)? {
@@ -1411,11 +1431,7 @@ fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
     }
     let t = write_target(s, p)?;
     let fi = field_of(s, t, ps(p, "field").ok_or("field is required")?)?;
-    let ty = match ps(p, "type").ok_or("type is required")?.to_ascii_lowercase().as_str() {
-        "date" => FieldType::Date,
-        "datetime" | "date-time" | "timestamp" => FieldType::DateTime,
-        other => return Err(format!("'{other}' isn't a type a field converts to: date or datetime")),
-    };
+    let ty = parse_convert_field_type(p)?;
     let format = match p.get("format") {
         None => "iso",
         Some(v) => v.as_str().ok_or("format must be a string")?,
@@ -1423,13 +1439,10 @@ fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
     let pivot = p.get("pivotYear").map(|v| v.as_i64().ok_or("pivotYear must be an integer")).transpose()?;
     let reader = rustgis_data::date_format::DateFormat::new(format, pivot)?;
     let (name, Dates { converted, nulled, rounded, examples }) = match t {
-        Target::Table(_) => {
+        Target::Table(i) => {
+            let table = s.project.tables.get(i).ok_or("no such table")?;
+            let name = check_table_dates(table, fi, ty)?;
             let ds = data_mut(s, t)?;
-            let field = ds.fields.get(fi).ok_or("no such field")?;
-            let name = field.name.clone();
-            if field.ty != FieldType::Text {
-                return Err(format!("'{name}' is a {} field: only a text field converts to dates", field.ty.label()));
-            }
             (name, to_dates(ds, fi, ty, &reader)?)
         }
         Target::Layer(id) => convert_layer_field(s, id, fi, ty, &reader)?,
@@ -1542,6 +1555,36 @@ fn check_layer_dates(s: &Session, id: u32, fi: usize, ty: FieldType) -> Result<S
     Ok(name)
 }
 
+/// Checks whether converting field `fi` of a standalone table to `ty` is allowed and keeps its
+/// definition query readable, matching [`check_layer_dates`].
+fn check_table_dates(table: &crate::project::Table, fi: usize, ty: FieldType) -> Result<String, String> {
+    let field = table.dataset.fields.get(fi).ok_or("no such field")?;
+    let name = field.name.clone();
+    if field.ty != FieldType::Text {
+        return Err(format!("'{name}' is a {} field: only a text field converts to dates", field.ty.label()));
+    }
+    let mut schema = rustgis_data::Dataset::new(table.dataset.name.clone(), table.dataset.geometry_type, table.dataset.fields.clone());
+    if let Some(f) = schema.fields.get_mut(fi) {
+        f.ty = ty;
+    }
+    let reads =
+        |q: &str| rustgis_data::query::parse_fields(q, &table.dataset).is_err() || rustgis_data::query::parse_fields(q, &schema).is_ok();
+    if let Some(q) = table.definition_query.as_deref().filter(|q| !reads(q)) {
+        return Err(format!("the definition query ({q}) wouldn't read '{name}' as dates: change or clear it first"));
+    }
+    Ok(name)
+}
+
+/// Refuses deleting field `fi` of a standalone table while its definition query reads it.
+fn check_table_delete_field(table: &crate::project::Table, fi: usize) -> Result<(), String> {
+    let name = table.dataset.fields.get(fi).map(|f| f.name.as_str()).unwrap_or_default();
+    let needs = |q: &str| rustgis_data::query::parse_fields(q, &table.dataset).is_ok_and(|e| rustgis_data::query::reads_field(&e, fi));
+    if let Some(q) = table.definition_query.as_deref().filter(|q| needs(q)) {
+        return Err(format!("the definition query ({q}) uses '{name}': change or clear it first"));
+    }
+    Ok(())
+}
+
 /// What turning a text field into dates did ([`to_dates`]).
 struct Dates {
     /// Values that became dates.
@@ -1635,8 +1678,8 @@ fn field_alias(s: &mut Session, p: &Json) -> CmdResult {
 /// by feature, labels and their expressions by feature, the data design, diagrams, the
 /// extrusion's height and base, the marker rotation, a heat map's weight), or refuses while the
 /// definition query, a display filter or the time slider reads it.
-/// A standalone table's field just goes: nothing refers to it. Its rows are changed on the
-/// desktop worker ([`table_ahead`]), with progress and Cancel.
+/// A standalone table's field is removed unless the table's definition query reads it. Its rows
+/// are changed on the desktop worker ([`table_ahead`]), with progress and Cancel.
 fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     if let Some(result) = land_table_edit(s, p, "edit.deleteField") {
         return result;
@@ -1644,6 +1687,10 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     let t = write_target(s, p)?;
     let fi = field_of(s, t, ps(p, "field").ok_or("field is required")?)?;
     let Target::Layer(id) = t else {
+        if let Target::Table(i) = t {
+            let table = s.project.tables.get(i).ok_or("no such table")?;
+            check_table_delete_field(table, fi)?;
+        }
         let ds = data_mut(s, t)?;
         if fi < ds.fields.len() {
             ds.fields.remove(fi);
@@ -2198,7 +2245,7 @@ pub(crate) fn script_table(
     use super::gp::{Ahead, RanAhead};
     if prepared {
         let next = match &mut s.tools_ahead {
-            Some(Ahead::Taking(ran, _)) => ran.pop_front(),
+            Some(Ahead::Taking(ran, _, _)) => ran.pop_front(),
             _ => None,
         };
         let Some(RanAhead::Table(next)) = next else {
@@ -2287,11 +2334,7 @@ fn layer_schema_ahead(s: &Session, command: &str, p: &Json) -> Result<super::rea
     let layer = s.map().layer(id).ok_or("no layer")?;
     if command == "edit.convertField" {
         let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
-        let ty = match ps(p, "type").unwrap_or("").to_ascii_lowercase().as_str() {
-            "date" => FieldType::Date,
-            "datetime" | "date-time" | "timestamp" => FieldType::DateTime,
-            _ => return Err("type must be date or datetime".into()),
-        };
+        let ty = parse_convert_field_type(p)?;
         check_layer_dates(s, id, fi, ty)?;
     }
     let (command, name, handler) = table_edit(command).ok_or("not a field edit")?;
@@ -2365,6 +2408,15 @@ fn land_table_edit(s: &mut Session, p: &Json, command: &str) -> Option<CmdResult
             return Err("the table changed while it was edited: run the edit again".into());
         }
         let (output, answer, notices) = ahead.result?;
+        // Recheck against the live table's definition query in case one was set while the worker ran.
+        if command == "edit.deleteField" {
+            let fi = field_in(&table.dataset.fields, ps(p, "field").ok_or("field is required")?)?.ok_or("no such field")?;
+            check_table_delete_field(table, fi)?;
+        } else if command == "edit.convertField" {
+            let fi = field_in(&table.dataset.fields, ps(p, "field").ok_or("field is required")?)?.ok_or("no such field")?;
+            let ty = output.fields.get(fi).ok_or("no field")?.ty;
+            check_table_dates(table, fi, ty)?;
+        }
         let old_len = ahead.input.features.len();
         (table.dataset.fields, table.dataset.features) = (output.fields, output.features);
         // Rows that went take their place in the selection with them, as when the call runs live.
@@ -2386,7 +2438,10 @@ fn land_table_edit(s: &mut Session, p: &Json, command: &str) -> Option<CmdResult
 /// cancellation never installs partial output. Writes field `fi`.
 fn calculate_table(input: &Dataset, fi: usize, p: &Json) -> Result<(Dataset, WriteLosses), String> {
     let ty = input.fields.get(fi).map(|f| f.ty).ok_or("no field")?;
-    let expr = ps(p, "expression").map(str::trim).filter(|e| !e.is_empty()).ok_or("expression is required")?;
+    let expr = ps(p, "expression")
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .ok_or_else(|| super::required_parameter(p, "expression", "expression is required (non-empty text)"))?;
     let calc = Calculation::parse(expr, input)?;
     let (out, mut losses) = evaluate(&calc, input, (0..input.features.len()).collect(), ty)?;
     let mut result = input.clone();
@@ -2529,10 +2584,14 @@ fn calculate_field(s: &mut Session, p: &Json) -> CmdResult {
         return result;
     }
     let t = write_target(s, p)?;
-    let field = ps(p, "field").ok_or("field is required")?;
-    let fi =
-        field_in(&data(s, t)?.fields, field)?.ok_or_else(|| format!("no field named '{field}'; use Add Field (edit.addField) first"))?;
-    let expr = ps(p, "expression").map(str::trim).filter(|e| !e.is_empty()).ok_or("expression is required")?.to_string();
+    let field = ps(p, "field").ok_or_else(|| super::required_parameter(p, "field", "field is required (text)"))?;
+    let fi = field_in(&data(s, t)?.fields, field)?
+        .ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{field}'; use Add Field (edit.addField) first")))?;
+    let expr = ps(p, "expression")
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .ok_or_else(|| super::required_parameter(p, "expression", "expression is required (non-empty text)"))?
+        .to_string();
     let Target::Layer(id) = t else {
         editing_on(s)?;
         let (ty, field) = data(s, t)?.fields.get(fi).map(|f| (f.ty, f.name.clone())).ok_or("no field")?;
@@ -2939,6 +2998,161 @@ mod tests {
     }
 
     #[test]
+    fn coordinate_point_parameter_errors_preserve_data_and_history() {
+        use rustgis_data::error::ErrorCode::{InvalidParameter, MissingParameter};
+        let mut s = Session::new(crate::Project::default());
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        s.run("edit.addPoint", &json!({"x": 14.3, "y": -41.2, "name": "Survey"})).unwrap();
+        s.run("edit.addPoint", &json!({"x": 15, "y": -40})).unwrap();
+        s.run("edit.undo", &json!({})).unwrap();
+        let before = serde_json::to_value(&s.project).unwrap();
+        let history = (s.undo_labels().collect::<Vec<_>>(), s.redo_labels().collect::<Vec<_>>());
+        let mut observed = Vec::new();
+        let mut expected = Vec::new();
+        for (p, code, detail) in [
+            (json!({"y": 0}), MissingParameter, "x is required"),
+            (json!({"x": null, "y": 0}), InvalidParameter, "x is required"),
+            (json!({"x": 0}), MissingParameter, "y is required"),
+            (json!({"x": 0, "y": null}), InvalidParameter, "y is required"),
+            (json!({"x": false, "y": 0}), InvalidParameter, "x must be a number of degrees, or text such as \"74°0′22″W\""),
+            (json!({"x": 0, "y": []}), InvalidParameter, "y must be a number of degrees, or text such as \"74°0′22″W\""),
+            (json!({"x": "bad", "y": 0, "crs": "EPSG:3857"}), InvalidParameter, "x must be a number in EPSG:3857"),
+            (json!({"x": 0, "y": {}, "crs": "EPSG:3857"}), InvalidParameter, "y must be a number in EPSG:3857"),
+            (json!({"x": 181, "y": 0}), InvalidParameter, "longitude must be within ±180 and latitude within ±90"),
+            (json!({"x": 0, "y": 91}), InvalidParameter, "longitude must be within ±180 and latitude within ±90"),
+            (json!({"x": 0, "y": 0, "name": false}), InvalidParameter, "name must be text"),
+            (json!({"x": 0, "y": 0, "position": "0, 0"}), InvalidParameter, "use x and y for a coordinate point"),
+            (json!({"x": 0, "y": 0, "lon": 0}), InvalidParameter, "use x and y for a coordinate point"),
+            (json!({"x": 0, "y": 0, "lat": 0}), InvalidParameter, "use x and y for a coordinate point"),
+        ] {
+            observed.push(s.run("edit.addPoint", &p).unwrap_err());
+            expected.push(code.message(detail));
+            assert_eq!(serde_json::to_value(&s.project).unwrap(), before, "{p}");
+            assert_eq!((s.undo_labels().collect::<Vec<_>>(), s.redo_labels().collect::<Vec<_>>()), history, "{p}");
+        }
+
+        for command in ["map.goToXY", "map.convertPosition"] {
+            let error = s.run(command, &json!({"x": 181, "y": 0})).unwrap_err();
+            observed.push(error);
+            expected.push(InvalidParameter.message("longitude must be within ±180 and latitude within ±90"));
+            assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
+            assert_eq!((s.undo_labels().collect::<Vec<_>>(), s.redo_labels().collect::<Vec<_>>()), history);
+        }
+        for crs in [Json::Null, json!("EPSG:3857")] {
+            for (mut p, code) in [(json!({"y": 0}), MissingParameter), (json!({"x": null, "y": 0}), InvalidParameter)] {
+                p["crs"] = crs.clone();
+                let error = s.run("map.goToXY", &p).unwrap_err();
+                observed.push(error);
+                let key = if crs.is_null() { "lon" } else { "x" };
+                expected.push(code.message(format!("{key} is required (or a position)")));
+                assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
+                assert_eq!((s.undo_labels().collect::<Vec<_>>(), s.redo_labels().collect::<Vec<_>>()), history);
+            }
+        }
+        assert_eq!(observed, expected);
+        s.run("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.map().layers[0].dataset.features.len(), 2);
+        assert_eq!(s.map().layers[0].dataset.value(0, 0), &Value::Text("Survey".into()));
+    }
+
+    #[test]
+    fn attribute_parameter_errors_match_prepared_tables_without_changing_history() {
+        use crate::cmd::reads::{read_ahead, read_land};
+        use rustgis_data::error::ErrorCode::{InvalidParameter, MissingParameter};
+        let (mut observed_routes, mut expected_routes) = (Vec::new(), Vec::new());
+        for route in ["layer", "table", "prepared table"] {
+            let mut s = Session::new(crate::Project::default());
+            let mut ds = Dataset::new("inputs", GeometryType::None, vec![Field::new("n", FieldType::Double)]);
+            ds.push(None, vec![Value::Float(7.0)]);
+            let target =
+                if route == "layer" { json!({"layer": s.map_mut().add_dataset(ds)}) } else { json!({"table": s.project.add_table(ds)}) };
+            s.run("edit.enable", &json!({"on": true})).unwrap();
+            let invoke = |s: &mut Session, command, mut p: Json| {
+                p.as_object_mut().unwrap().extend(target.as_object().unwrap().clone());
+                if route == "prepared table" {
+                    let ahead = read_ahead(s, command, &p)?;
+                    assert!(ahead.reads());
+                    let read = ahead.run(&rustgis_analysis::control::Control::stoppable())?;
+                    read_land(s, read)
+                } else {
+                    s.run(command, &p)
+                }
+            };
+            invoke(&mut s, "edit.setValue", json!({"row": 0, "field": "n", "value": 3})).unwrap();
+            s.run("edit.undo", &json!({})).unwrap();
+            let before = serde_json::to_value(&s.project).unwrap();
+            let history = (s.undo_labels().collect::<Vec<_>>(), s.redo_labels().collect::<Vec<_>>());
+            let mut observed = Vec::new();
+            let mut expected = Vec::new();
+            for (command, p, code, detail) in [
+                ("edit.setValue", json!({"field": "n"}), MissingParameter, "row is required (a non-negative whole number)"),
+                ("edit.setValue", json!({"row": null, "field": "n"}), InvalidParameter, "row is required (a non-negative whole number)"),
+                ("edit.setValue", json!({"row": -1, "field": "n"}), InvalidParameter, "row is required (a non-negative whole number)"),
+                ("edit.setValue", json!({"row": 0.5, "field": "n"}), InvalidParameter, "row is required (a non-negative whole number)"),
+                ("edit.setValue", json!({"row": "0", "field": "n"}), InvalidParameter, "row is required (a non-negative whole number)"),
+                ("edit.setValue", json!({"row": 0}), MissingParameter, "field is required (text)"),
+                ("edit.setValue", json!({"row": 0, "field": null}), InvalidParameter, "field is required (text)"),
+                ("edit.setValue", json!({"row": 0, "field": 1}), InvalidParameter, "field is required (text)"),
+                (
+                    "edit.setValue",
+                    json!({"row": 0, "field": "n", "classStyle": null}),
+                    InvalidParameter,
+                    "classStyle must be true or false",
+                ),
+                (
+                    "edit.setValue",
+                    json!({"row": 0, "field": "n", "classStyle": "true"}),
+                    InvalidParameter,
+                    "classStyle must be true or false",
+                ),
+                ("edit.calculateField", json!({"expression": "1"}), MissingParameter, "field is required (text)"),
+                ("edit.calculateField", json!({"field": null, "expression": "1"}), InvalidParameter, "field is required (text)"),
+                ("edit.calculateField", json!({"field": false, "expression": "1"}), InvalidParameter, "field is required (text)"),
+                ("edit.calculateField", json!({"field": "n"}), MissingParameter, "expression is required (non-empty text)"),
+                (
+                    "edit.calculateField",
+                    json!({"field": "n", "expression": null}),
+                    InvalidParameter,
+                    "expression is required (non-empty text)",
+                ),
+                (
+                    "edit.calculateField",
+                    json!({"field": "n", "expression": 1}),
+                    InvalidParameter,
+                    "expression is required (non-empty text)",
+                ),
+                (
+                    "edit.calculateField",
+                    json!({"field": "n", "expression": "  "}),
+                    InvalidParameter,
+                    "expression is required (non-empty text)",
+                ),
+            ] {
+                observed.push(invoke(&mut s, command, p.clone()).unwrap_err());
+                expected.push(code.message(detail));
+                assert_eq!(serde_json::to_value(&s.project).unwrap(), before, "{route}: {command} {p}");
+                assert_eq!((s.undo_labels().collect::<Vec<_>>(), s.redo_labels().collect::<Vec<_>>()), history, "{route}: {command} {p}");
+            }
+            observed_routes.push((route, observed));
+            expected_routes.push((route, expected));
+            s.run("edit.redo", &json!({})).unwrap();
+            let t = super::target(&s, &target).unwrap();
+            assert_eq!(data(&s, t).unwrap().value(0, 0), &Value::Float(3.0));
+            invoke(&mut s, "edit.calculateField", json!({"field": "n", "expression": "n + 1.5"})).unwrap();
+            assert_eq!(data(&s, t).unwrap().value(0, 0), &Value::Float(4.5));
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(data(&s, t).unwrap().value(0, 0), &Value::Float(3.0));
+            s.run("edit.redo", &json!({})).unwrap();
+            assert_eq!(data(&s, t).unwrap().value(0, 0), &Value::Float(4.5));
+            invoke(&mut s, "edit.setValue", json!({"row": 0, "field": "n"})).unwrap();
+            assert_eq!(data(&s, t).unwrap().value(0, 0), &Value::Null, "an omitted value stays null");
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(data(&s, t).unwrap().value(0, 0), &Value::Float(4.5));
+        }
+        assert_eq!(observed_routes, expected_routes);
+    }
+
+    #[test]
     fn named_field_and_table_lookup_errors_keep_their_codes() {
         use rustgis_data::error::ErrorCode;
         let mut s = Session::new(crate::Project::default());
@@ -3081,11 +3295,13 @@ mod tests {
     /// Calculate Field never adds fields: layer and table callers get the same next step.
     #[test]
     fn missing_calculation_field_points_to_add_field() {
-        for table in [false, true] {
+        use crate::cmd::reads::{read_ahead, read_land};
+        let mut errors = Vec::new();
+        for route in ["layer", "table", "prepared table"] {
             let mut s = Session::new(crate::Project::default());
             let mut ds = Dataset::new("calc", GeometryType::None, vec![Field::new("n", FieldType::Double)]);
             ds.push(None, vec![Value::Float(7.0)]);
-            let target = if table {
+            let target = if route != "layer" {
                 json!({"table": s.project.add_table(ds)})
             } else {
                 let id = s.map_mut().add_dataset(ds);
@@ -3095,8 +3311,21 @@ mod tests {
             let mut p = target.clone();
             p["field"] = json!("T2");
             p["expression"] = json!("n * 2");
-            let error = s.run("edit.calculateField", &p).unwrap_err();
-            assert_eq!(error, "no field named 'T2'; use Add Field (edit.addField) first");
+            let invoke = |s: &mut Session, p: &Json| -> CmdResult {
+                if route == "prepared table" {
+                    let ahead = read_ahead(s, "edit.calculateField", p)?;
+                    assert!(ahead.reads());
+                    read_land(s, ahead.run(&rustgis_analysis::control::Control::stoppable())?)
+                } else {
+                    s.run("edit.calculateField", p)
+                }
+            };
+            let before = serde_json::to_value(&s.project).unwrap();
+            let history = (s.undo_labels().collect::<Vec<_>>(), s.redo_labels().collect::<Vec<_>>());
+            let error = invoke(&mut s, &p).unwrap_err();
+            errors.push(error);
+            assert_eq!(serde_json::to_value(&s.project).unwrap(), before, "{route}");
+            assert_eq!((s.undo_labels().collect::<Vec<_>>(), s.redo_labels().collect::<Vec<_>>()), history, "{route}");
             let t = super::target(&s, &target).unwrap();
             assert!(data(&s, t).unwrap().field_index("T2").is_none());
             assert_eq!(data(&s, t).unwrap().value(0, 0), &Value::Float(7.0));
@@ -3104,10 +3333,11 @@ mod tests {
             add["name"] = json!("T2");
             add["type"] = json!("double");
             s.run("edit.addField", &add).unwrap();
-            s.run("edit.calculateField", &p).unwrap();
+            invoke(&mut s, &p).unwrap();
             let ds = data(&s, t).unwrap();
             assert_eq!(ds.value(0, ds.field_index("T2").unwrap()), &Value::Float(14.0));
         }
+        assert_eq!(errors, vec!["[error.field-not-found] no field named 'T2'; use Add Field (edit.addField) first".to_string(); 3]);
     }
 
     /// An edit by field name picks the field named exactly so, else the only one named so but
@@ -4139,7 +4369,7 @@ mod tests {
         assert_eq!(v("'a' || 'b'"), Value::Text("ab".into()));
         // What the earlier calculator couldn't do.
         assert_eq!(v("round(area * 2) || ' ' || upper(name)"), Value::Text("211 PARIS".into()));
-        assert!(Calculation::parse("nosuch * 2", &ds).is_err_and(|e| e == "no field named 'nosuch'"));
+        assert!(Calculation::parse("nosuch * 2", &ds).is_err_and(|e| e == "[error.field-not-found] no field named 'nosuch'"));
         // A number too large to represent is refused by both.
         assert!(Calculation::parse("1e999", &ds).is_err_and(|e| e.contains("too large")), "1e999");
         // A field named like a literal is still the field.
