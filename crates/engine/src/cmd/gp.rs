@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use rustgis_analysis::{Inputs, Output, OutputLayer, RasterInput};
 use rustgis_data::Dataset;
+use rustgis_data::error::ErrorCode;
 use rustgis_data::loss::{LossCode, LossMessage};
 use rustgis_data::raster::Crs;
 use serde_json::{Value, json};
@@ -766,7 +767,7 @@ impl ToolRun {
         if control.is_cancelled() {
             return ToolDone {
                 inputs: Vec::new(),
-                result: Err(format!("{name} was cancelled before it started")),
+                result: Err(ErrorCode::OperationCancelled.message(format!("{name} was cancelled before it started"))),
                 full_ids: FullIds::new(),
                 crs_converted: Vec::new(),
                 crs_used: Vec::new(),
@@ -787,7 +788,8 @@ impl ToolRun {
                         Ok(inputs) => MapInputs { waits: true, ..inputs },
                         // A Cancel while the inputs are read names the tool, as one while it runs does.
                         Err(_) if control.is_cancelled() => {
-                            let result = Err(format!("{name} was cancelled while it read its inputs"));
+                            let result =
+                                Err(ErrorCode::OperationCancelled.message(format!("{name} was cancelled while it read its inputs")));
                             return ToolDone {
                                 inputs: Vec::new(),
                                 result,
@@ -4823,7 +4825,7 @@ pub(crate) fn execute(
     // A look at Cancel, counted as the work's own checks are (for a test's control): a model's or
     // script's tool on the copy stops here when cancelled between steps.
     if rustgis_data::progress::Probe::cancelled(control.as_ref()) {
-        let e = format!("{} was cancelled before it started", spec.name);
+        let e = ErrorCode::OperationCancelled.message(format!("{} was cancelled before it started", spec.name));
         return apply_with(s, run_of(t0), kept(), Err(e), 0, opts);
     }
     let continuation = s.tool_continuation(&op)?;
@@ -7709,10 +7711,14 @@ mod batch_tests {
         assert_eq!(res["cancelled"], true);
         assert_eq!(res["errors"].as_array().unwrap().len(), 1);
         assert_eq!(res["errors"][0]["input"], "L1");
-        assert_eq!(res["errors"][0]["error"], "Cancel Item Tool was cancelled");
+        assert_eq!(res["errors"][0]["error"], "[error.operation-cancelled] Cancel Item Tool was cancelled");
         assert_eq!(res["errors"][0]["interrupted"], true);
         assert!(!s.notices.iter().any(|n| n.text.contains("failed")));
-        assert!(s.notices.iter().any(|n| n.text.contains("cancelled after 1 of 3 (Cancel Item Tool was cancelled)")));
+        assert!(
+            s.notices
+                .iter()
+                .any(|n| n.text.contains("cancelled after 1 of 3 ([error.operation-cancelled] Cancel Item Tool was cancelled)"))
+        );
     }
 
     static OUTER_CTL: std::sync::Mutex<Option<std::sync::Arc<rustgis_analysis::control::Control>>> = std::sync::Mutex::new(None);

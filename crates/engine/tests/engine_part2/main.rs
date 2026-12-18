@@ -8511,7 +8511,7 @@ fn a_cancelled_tool_leaves_the_map_as_it_was_and_says_so_in_the_history() {
     control.cancel();
     let params = json!({"input": "Cities", "field": "pop_max", "pixelSize": 5.0});
     let e = rustgis_engine::cmd::gp::run_tool_with(&mut s, "idwInterpolation", &params, &control).err().unwrap_or_default();
-    assert!(e.starts_with("IDW Interpolation was cancelled"), "{e}");
+    assert!(e.starts_with("[error.operation-cancelled] IDW Interpolation was cancelled"), "{e}");
     assert_eq!(s.map().layers.len(), layers, "nothing was added");
     assert_eq!(serde_json::to_value(&s.map().layers).unwrap(), before, "no layer changed");
     let last = s.project.gp_history.last().map(|r| (r.ok, r.messages.clone()));
@@ -8520,13 +8520,15 @@ fn a_cancelled_tool_leaves_the_map_as_it_was_and_says_so_in_the_history() {
     let missing = std::env::temp_dir().join(format!("rustgis-no-such-{}.geojson", std::process::id()));
     let merge = json!({"inputs": [missing.display().to_string(), "Cities"]});
     let e = rustgis_engine::cmd::gp::run_tool_with(&mut s, "merge", &merge, &control).err().unwrap_or_default();
-    assert_eq!(e, "Merge was cancelled before it started");
+    assert_eq!(e, "[error.operation-cancelled] Merge was cancelled before it started");
+    let cancelled_code = rustgis_data::error::ErrorCode::from_message(&e).map(|c| c.spec().id);
     // Not cancelled, the missing file is read, and that is what fails.
     let e = rustgis_engine::cmd::gp::run_tool(&mut s, "merge", &merge).err().unwrap_or_default();
     assert!(e.starts_with(&missing.display().to_string()), "{e}");
     // The same run, not cancelled, adds its raster.
     rustgis_engine::cmd::gp::run_tool(&mut s, "idwInterpolation", &params).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(s.map().layers.len(), layers + 1);
+    assert_eq!(cancelled_code, Some("error.operation-cancelled"));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -8566,7 +8568,8 @@ fn built_in_tools_run_off_the_session() {
     let done = run.run(&control);
     tool_complete(&mut s, id, done).unwrap();
     let e = s.run("gp.finish", &json!({"id": id})).unwrap_err();
-    assert_eq!(e, "IDW Interpolation was cancelled before it started");
+    assert_eq!(e, "[error.operation-cancelled] IDW Interpolation was cancelled before it started");
+    assert_eq!(rustgis_data::error::ErrorCode::from_message(&e).map(|c| c.spec().id), Some("error.operation-cancelled"));
     assert_eq!(s.map().layers.len(), layers);
     // Inputs it can't read fail its run, in the history, rather than its start.
     let missing = std::env::temp_dir().join(format!("rustgis-no-such-bg-{}.geojson", std::process::id()));
