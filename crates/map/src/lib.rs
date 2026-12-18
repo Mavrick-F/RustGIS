@@ -2604,6 +2604,7 @@ impl Layer {
         src.hold_read_notes();
         self.dataset.features = Vec::new().into();
         self.selection = Vec::new();
+        self.legend_classes = Default::default();
         self.touch_geometry();
     }
 
@@ -2825,7 +2826,8 @@ impl Layer {
     /// The legend rows of the features its definition query keeps, whatever the scale: what the
     /// Layers pane lists for a layer out of its scale range, so it still shows its symbology.
     pub fn query_legend(&self) -> Vec<symbology::LegendEntry> {
-        self.with_size_legend(self.classes_legend(&self.visible_rows(), &rustgis_data::query::Env::default()))
+        let rows = self.query_rows(&self.dataset);
+        self.with_size_legend(self.classes_legend(rows.as_deref().unwrap_or(&[]), &rustgis_data::query::Env::default()))
     }
 
     /// [`Renderer::legend_with`] of the rows `kept` keeps (one entry a row; none: every row), with
@@ -2833,6 +2835,9 @@ impl Layer {
     /// fields, the renderer's classes, `kept` or `env`), so a legend drawn on every frame walks
     /// the rows once a change.
     fn classes_legend(&self, kept: &[bool], env: &rustgis_data::query::Env) -> Vec<symbology::LegendEntry> {
+        if !matches!(self.renderer, Renderer::Unique { .. }) || self.renderer.too_many_to_class(self.dataset.features.len()) {
+            self.legend_classes.clear();
+        }
         self.renderer.legend_of_used(&self.dataset, || self.legend_classes.used(&self.renderer, &self.dataset, kept, env))
     }
 
@@ -9066,6 +9071,30 @@ mod tests {
         }
         frames(l, 1e6, "classed by an expression");
         frames(l, 1e3, "the scale it reads");
+
+        // Cloned copies share the cache; Layers pane and layout callers with different masks
+        // coexist without evicting each other; query_legend reuses the cache; leaving Unique clears it.
+        if let Renderer::Unique { expression, .. } = &mut l.renderer {
+            *expression = None;
+        }
+        let at = walks();
+        let pane = l.shown_legend(1e6).unwrap_or_default();
+        let copy = l.clone();
+        assert_eq!(copy.shown_legend(1e6).unwrap_or_default(), pane, "clone shares cache");
+        assert_eq!(copy.query_legend(), pane, "query_legend without query reuses full-row entry");
+        assert_eq!(walks() - at, 1, "one walk shared by shown_legend, clone, and query_legend");
+
+        let subset = vec![true, false, false, false];
+        let env = rustgis_data::query::Env::default();
+        let layout_a = l.legend_of_rows(1e6, &env, &subset).unwrap_or_default();
+        assert_eq!(walks() - at, 2, "layout subset walks once");
+        assert_eq!(l.shown_legend(1e6).unwrap_or_default(), pane, "pane entry survives layout entry");
+        assert_eq!(l.legend_of_rows(1e6, &env, &subset).unwrap_or_default(), layout_a, "layout entry survives pane entry");
+        assert_eq!(walks() - at, 2, "alternating pane and layout callers do not thrash");
+
+        l.renderer = Renderer::Single(s(0));
+        let _ = l.shown_legend(1e6);
+        assert_eq!(l.legend_classes.entry_count(), 0, "leaving Unique clears retained masks");
     }
 
     /// A Web Mercator map fits an extent reaching past its 85°, clamped, but not one wholly past
