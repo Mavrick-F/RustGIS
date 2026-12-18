@@ -4973,6 +4973,13 @@ pub(crate) fn execute(
         return apply_with(s, run_of(t0), kept(), Err(e), 0, opts);
     }
     let continuation = s.tool_continuation(&op)?;
+    // A revoked or stale request is not reclassified as the user's Cancel.
+    let cancelled_here = || {
+        control.is_cancelled()
+            && pin.current().is_ok()
+            && continuation.check().is_ok()
+            && rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still()).is_ok()
+    };
     #[cfg(not(target_arch = "wasm32"))]
     let output_slot = match &s.tools_ahead {
         Some(Ahead::Recording(recorded)) => Some(recorded.len()),
@@ -5020,7 +5027,7 @@ pub(crate) fn execute(
             let inputs = match map_inputs(s, Some(spec), params, tiled) {
                 Ok(inputs) => MapInputs { room, ..inputs },
                 Err(e) => {
-                    let e = if control.is_cancelled() {
+                    let e = if cancelled_here() {
                         ErrorCode::OperationCancelled.message(format!("{} was cancelled while it read its inputs", spec.name))
                     } else {
                         e
@@ -5053,7 +5060,7 @@ pub(crate) fn execute(
                 res.as_mut().map_or(Ok(()), |r| inputs.hold_results(r))
             };
             if let Err(e) = held {
-                res = Err(hold_error(spec.name, control, e));
+                res = Err(if cancelled_here() { hold_error(spec.name, control, e) } else { e });
             }
             let ids = full_ids(&inputs.loaded);
             #[cfg(not(target_arch = "wasm32"))]
@@ -6954,6 +6961,25 @@ mod batch_tests {
         parks.push_next(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(15.0, 25.0))), Vec::new());
         s.map_mut().add_layer(rustgis_map::Layer::new(1, parks));
         s
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stale_direct_input_cancel_is_not_a_user_cancellation() {
+        let mut s = test_session();
+        s.run("gp.env", &json!({"extent":[0, 0, 30, 30]})).unwrap();
+        let before = serde_json::to_value(&s.map().layers).unwrap();
+        let depth = s.undo_depth();
+        let control = rustgis_analysis::control::Control::cancelled_at_look(2);
+        let request = control.clone();
+        let error = rustgis_data::source::remote::with_still(std::sync::Arc::new(move || request.looked() < 2), || {
+            run_tool_with(&mut s, "buffer", &json!({"input":"Cities", "distance":1}), &control)
+        })
+        .unwrap_err();
+        assert!(control.is_cancelled());
+        assert_eq!(serde_json::to_value(&s.map().layers).unwrap(), before);
+        assert_eq!(s.undo_depth(), depth);
+        assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::OperationCancelled), "{error}");
     }
 
     #[test]
