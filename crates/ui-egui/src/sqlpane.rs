@@ -84,6 +84,7 @@ struct QueryError {
     message: String,
     code: Option<rustgis_engine::data::error::ErrorCode>,
     reason_at: usize,
+    shortened: bool,
 }
 
 impl QueryError {
@@ -91,7 +92,7 @@ impl QueryError {
         let mut message = code.map_or_else(|| "SQL: ".to_string(), |code| code.message("SQL: "));
         let reason_at = message.len();
         message.push_str(&reason);
-        Self { message, code, reason_at }
+        Self { message, code, reason_at, shortened: false }
     }
 
     fn reason(&self) -> &str {
@@ -99,8 +100,14 @@ impl QueryError {
     }
 
     fn redacted(self) -> Self {
-        let reason = rustgis_engine::Session::redacted(self.reason()).into_string();
-        Self::new(self.code, reason)
+        let limit = rustgis_engine::data::diagnostics::MAX_DETAILS_BYTES;
+        let raw = self.reason();
+        let reason = rustgis_engine::Session::redacted(raw).into_string();
+        let shortened = (reason == "[oversized diagnostic omitted]" && raw != "[oversized diagnostic omitted]")
+            || (reason.len() >= limit.saturating_sub(3) && reason.ends_with('…') && raw != reason);
+        let mut out = Self::new(self.code, reason);
+        out.shortened = shortened;
+        out
     }
 }
 
@@ -496,7 +503,7 @@ fn results(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             if let Some(code) = e.code {
                 ui.label(crate::i18n::t(code.spec().action));
             }
-            crate::diagnosticlog::message_details(ui, original);
+            crate::diagnosticlog::redacted_message_details(ui, original, e.shortened);
         }
         Some(Ok(v)) => {
             let columns: Vec<String> =
@@ -595,6 +602,7 @@ mod tests {
         poll(&mut app, &ctx);
         let stored = app.ui.sql.result.as_ref().unwrap().as_ref().unwrap_err();
         assert_eq!(stored.code, Some(ErrorCode::PermissionDenied));
+        assert!(!stored.shortened);
         assert!(!stored.message.contains("supersecret"), "{}", stored.message);
         assert!(!stored.message.contains("private123"), "{}", stored.message);
         let expected_copy = stored.message.clone();
@@ -607,11 +615,59 @@ mod tests {
         h.run_steps(2);
         h.get_by_label(crate::i18n::t("Technical details")).click();
         h.run();
+        assert!(
+            h.query_by_label(crate::i18n::t("Details were shortened to protect secrets; Copy diagnostics copies the shortened text."))
+                .is_none()
+        );
         h.get_by_label(crate::i18n::t("Copy diagnostics")).click();
         assert!((0..8).any(|_| {
             h.step();
             h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == &expected_copy))
         }));
+    }
+
+    #[test]
+    fn long_preview_errors_say_when_redaction_shortened_them() {
+        use egui_kittest::kittest::Queryable;
+        for (len, expect_omitted) in [(9_500, false), (20_000, true)] {
+            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            let ctx = egui::Context::default();
+            let slot: Answer<Value> = Slot::default();
+            *slot.lock().unwrap() = Some(Err(QueryError::from("x".repeat(len))));
+            app.ui.sql.running = Some(slot);
+            poll(&mut app, &ctx);
+            let stored = app.ui.sql.result.as_ref().unwrap().as_ref().unwrap_err();
+            assert!(stored.shortened, "len={len}");
+            if expect_omitted {
+                assert!(stored.message.contains("[oversized diagnostic omitted]"), "{}", stored.message);
+            } else {
+                assert!(stored.message.ends_with('…'), "{}", stored.message);
+            }
+            let expected_copy = stored.message.clone();
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 560.0)).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    results(app, ui, &Tokens::light());
+                },
+                app,
+            );
+            h.run_steps(2);
+            h.get_by_label(crate::i18n::t("Technical details")).click();
+            h.run();
+            assert!(
+                h.query_by_label(crate::i18n::t("Details were shortened to protect secrets; Copy diagnostics copies the shortened text."))
+                    .is_some(),
+                "len={len}"
+            );
+            assert!(
+                h.query_by_label(crate::i18n::t("Details shortened; Copy diagnostics includes the full message.")).is_none(),
+                "len={len}"
+            );
+            h.get_by_label(crate::i18n::t("Copy diagnostics")).click();
+            assert!((0..8).any(|_| {
+                h.step();
+                h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == &expected_copy))
+            }));
+        }
     }
 
     #[test]

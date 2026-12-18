@@ -622,13 +622,25 @@ pub(crate) fn expression_details(ui: &mut Ui, original: &str) {
 
 /// Complete diagnostics remain copyable beside a bounded, optionally abbreviated primary.
 pub(crate) fn message_details(ui: &mut Ui, original: &str) {
+    message_details_inner(ui, original, false);
+}
+
+/// [`message_details`] for a diagnostic that passed through secret redaction, saying explicitly
+/// when the redactor shortened or omitted the retained text.
+pub(crate) fn redacted_message_details(ui: &mut Ui, original: &str, shortened: bool) {
+    message_details_inner(ui, original, shortened);
+}
+
+fn message_details_inner(ui: &mut Ui, original: &str, shortened: bool) {
     egui::CollapsingHeader::new(tl!("Technical details")).show(ui, |ui| {
         if ui.button(tl!("Copy diagnostics")).clicked() {
             ui.ctx().copy_text(original.to_string());
         }
         let mut chars = original.chars();
         let shown: String = chars.by_ref().take(16_000).collect();
-        if chars.next().is_some() {
+        if shortened {
+            ui.label(tl!("Details were shortened to protect secrets; Copy diagnostics copies the shortened text."));
+        } else if chars.next().is_some() {
             ui.label(tl!("Details shortened; Copy diagnostics includes the full message."));
         }
         egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() * 0.2).min(160.0)).auto_shrink([false, true]).show(
