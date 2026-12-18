@@ -760,15 +760,399 @@ fn band_math_reading_another_layer_refuses_a_file_too_large_to_read_whole() {
     assert!(s.map().layer_by_name("out").is_none());
     drop(_blocks);
     // The other layers, read whole and kept for the run, must fit together before the first is
-    // read: one file layer fits, three of them don't, each refused before reading.
+    // read, counting layers that share one cached file buffer once: four aliases of the same TIFF
+    // share one 3M-sample buffer and fit under 6M, while three distinct 3M files (9M) are refused.
     let _blocks = BlocksPast::at(6_000_000);
     s.run("layer.addData", &json!({"path": path, "name": "third"})).unwrap();
     s.run("layer.addData", &json!({"path": path, "name": "fourth"})).unwrap();
-    let p = json!({"layer": "checks", "function": "bandMath", "expression": "'other' + 'third' + 'fourth'", "name": "out"});
+    s.run(
+        "raster.function",
+        &json!({"layer": "checks", "function": "bandMath", "expression": "'other' + 'third' + 'fourth'", "name": "shared"}),
+    )
+    .unwrap();
+    assert!(s.map().layer_by_name("shared").is_some());
+
+    let other_path = d.join("other.tif");
+    let third_path = d.join("third.tif");
+    let fourth_path = d.join("fourth.tif");
+    std::fs::copy(&path, &other_path).unwrap();
+    std::fs::copy(&path, &third_path).unwrap();
+    std::fs::copy(&path, &fourth_path).unwrap();
+    s.run("layer.addData", &json!({"path": other_path, "name": "other_file"})).unwrap();
+    s.run("layer.addData", &json!({"path": third_path, "name": "third_file"})).unwrap();
+    s.run("layer.addData", &json!({"path": fourth_path, "name": "fourth_file"})).unwrap();
+    let p = json!({"layer": "checks", "function": "bandMath", "expression": "'other_file' + 'third_file' + 'fourth_file'", "name": "out"});
     let e = s.run("raster.function", &p).unwrap_err();
     assert!(e.contains("the other layers this expression reads") && e.contains("clip"), "{e}");
-    s.run("raster.function", &json!({"layer": "checks", "function": "bandMath", "expression": "b1 + 'other'", "name": "one"})).unwrap();
+    s.run("raster.function", &json!({"layer": "checks", "function": "bandMath", "expression": "b1 + 'other_file'", "name": "one"}))
+        .unwrap();
     assert!(s.map().layer_by_name("one").is_some());
+}
+
+/// A multi-input function chain (one with a step `input` or a `bandMath` reference beyond the
+/// step's current input) never streams in blocks: over a file too large to read whole at its full
+/// size, it refuses with advice to clip instead of reading an overview, and `in_blocks::writes_file`
+/// agrees. A Band Math step whose only raster is the chain's primary layer (including a legacy
+/// chain quoting the primary layer in a later step, which reads the previous output) stays
+/// eligible for block processing and produces a full-resolution result.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
+    struct Live;
+    impl crate::policy::Revocation for Live {
+        fn allows(&self, _: crate::policy::Effects) -> bool {
+            true
+        }
+    }
+    let d = dir("chain-multi-input");
+    let path = thousandths(&d);
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.path = Some(d.join("Survey.rgis"));
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    s.run("layer.addData", &json!({"path": path, "name": "other"})).unwrap();
+    let _blocks = BlocksPast::at(900_000);
+    let scope = crate::policy::Scope::assistant(8, std::sync::Arc::new(Live));
+
+    // A primary-only Band Math chain stays eligible for block processing at full resolution.
+    let primary_only =
+        json!({"layer": "checks", "steps": [{"function": "bandMath", "expression": "'checks' * 2"}], "name": "primary_only"});
+    assert!(matches!(
+        s.review(&scope, &crate::policy::Call::command("raster.functionChain", primary_only.clone())),
+        crate::policy::Outcome::NeedsApproval(_)
+    ));
+    let res = s.run("raster.functionChain", &primary_only).unwrap();
+    let written_path = std::path::PathBuf::from(res["path"].as_str().unwrap());
+    let full = rustgis_data::raster::read_path(&written_path).unwrap();
+    assert_eq!((full.width, full.height, full.overview), (1000, 1000, None));
+    assert_eq!(full.bands[0].data[0], 0.0);
+    assert_eq!(full.bands[0].data[1], 14.0);
+    s.run("layer.remove", &json!({"layer": "primary_only"})).unwrap();
+
+    // A legacy chain (no `id`/`input`) quoting the primary layer in a later step binds to the
+    // previous step's output, so it stays eligible and streams in blocks at full resolution.
+    let legacy_slope = json!({
+        "layer": "checks",
+        "steps": [{"function": "slope"}, {"function": "bandMath", "expression": "b1 + 'checks'"}],
+        "name": "legacy_slope"
+    });
+    assert!(matches!(
+        s.review(&scope, &crate::policy::Call::command("raster.functionChain", legacy_slope.clone())),
+        crate::policy::Outcome::NeedsApproval(_)
+    ));
+    let res = s.run("raster.functionChain", &legacy_slope).unwrap();
+    let written_path = std::path::PathBuf::from(res["path"].as_str().unwrap());
+    let full = rustgis_data::raster::read_path(&written_path).unwrap();
+    assert_eq!((full.width, full.height, full.overview), (1000, 1000, None));
+    s.run("layer.remove", &json!({"layer": "legacy_slope"})).unwrap();
+
+    let legacy_math = json!({
+        "layer": "checks",
+        "steps": [{"function": "bandMath", "expression": "b1 * 2"}, {"function": "bandMath", "expression": "'checks' + 1"}],
+        "name": "legacy_math"
+    });
+    assert!(matches!(
+        s.review(&scope, &crate::policy::Call::command("raster.functionChain", legacy_math.clone())),
+        crate::policy::Outcome::NeedsApproval(_)
+    ));
+    let res = s.run("raster.functionChain", &legacy_math).unwrap();
+    let written_path = std::path::PathBuf::from(res["path"].as_str().unwrap());
+    let full = rustgis_data::raster::read_path(&written_path).unwrap();
+    assert_eq!((full.width, full.height, full.overview), (1000, 1000, None));
+    assert_eq!(full.bands[0].data[0], 1.0);
+    assert_eq!(full.bands[0].data[1], 15.0);
+    s.run("layer.remove", &json!({"layer": "legacy_math"})).unwrap();
+
+    // Explicit `input` naming the previous step's `id` is single-input like the default, so it
+    // streams in blocks at full resolution and gives the same cells as omitting `input`.
+    let explicit_prev = json!({
+        "layer": "checks",
+        "steps": [
+            {"function": "slope", "id": "s"},
+            {"function": "bandMath", "input": "s", "expression": "b1 * 2"}
+        ],
+        "name": "explicit_prev"
+    });
+    let implicit_prev = json!({
+        "layer": "checks",
+        "steps": [
+            {"function": "slope", "id": "s"},
+            {"function": "bandMath", "expression": "b1 * 2"}
+        ],
+        "name": "implicit_prev"
+    });
+    assert!(matches!(
+        s.review(&scope, &crate::policy::Call::command("raster.functionChain", explicit_prev.clone())),
+        crate::policy::Outcome::NeedsApproval(_)
+    ));
+    let res_explicit = s.run("raster.functionChain", &explicit_prev).unwrap();
+    let res_implicit = s.run("raster.functionChain", &implicit_prev).unwrap();
+    let full_explicit = rustgis_data::raster::read_path(std::path::Path::new(res_explicit["path"].as_str().unwrap())).unwrap();
+    let full_implicit = rustgis_data::raster::read_path(std::path::Path::new(res_implicit["path"].as_str().unwrap())).unwrap();
+    assert_eq!((full_explicit.width, full_explicit.height, full_explicit.overview), (1000, 1000, None));
+    assert_eq!(full_explicit.bands[0].data, full_implicit.bands[0].data);
+    s.run("layer.remove", &json!({"layer": "explicit_prev"})).unwrap();
+    s.run("layer.remove", &json!({"layer": "implicit_prev"})).unwrap();
+
+    // Renaming a tiled layer leaves its held raster name (`checks`) unchanged: a legacy chain
+    // quoting `'checks'` in step 1 or step 2 still routes through block streaming.
+    s.run("layer.rename", &json!({"layer": "checks", "name": "elev_checks"})).unwrap();
+    let legacy_renamed_step1 = json!({
+        "layer": "elev_checks",
+        "steps": [
+            {"function": "bandMath", "expression": "'checks' * 2 + 1"}
+        ],
+        "name": "legacy_renamed_step1"
+    });
+    assert!(matches!(
+        s.review(&scope, &crate::policy::Call::command("raster.functionChain", legacy_renamed_step1.clone())),
+        crate::policy::Outcome::NeedsApproval(_)
+    ));
+    let res = s.run("raster.functionChain", &legacy_renamed_step1).unwrap();
+    let full = rustgis_data::raster::read_path(std::path::Path::new(res["path"].as_str().unwrap())).unwrap();
+    assert_eq!((full.width, full.height, full.overview), (1000, 1000, None));
+    assert_eq!(full.bands[0].data[0], 1.0);
+    assert_eq!(full.bands[0].data[1], 15.0);
+    s.run("layer.remove", &json!({"layer": "legacy_renamed_step1"})).unwrap();
+
+    let legacy_renamed = json!({
+        "layer": "elev_checks",
+        "steps": [
+            {"function": "bandMath", "expression": "b1 * 2"},
+            {"function": "bandMath", "expression": "'checks' + 1"}
+        ],
+        "name": "legacy_renamed"
+    });
+    assert!(matches!(
+        s.review(&scope, &crate::policy::Call::command("raster.functionChain", legacy_renamed.clone())),
+        crate::policy::Outcome::NeedsApproval(_)
+    ));
+    let res = s.run("raster.functionChain", &legacy_renamed).unwrap();
+    let full = rustgis_data::raster::read_path(std::path::Path::new(res["path"].as_str().unwrap())).unwrap();
+    assert_eq!((full.width, full.height, full.overview), (1000, 1000, None));
+    assert_eq!(full.bands[0].data[0], 1.0);
+    assert_eq!(full.bands[0].data[1], 15.0);
+    s.run("layer.remove", &json!({"layer": "legacy_renamed"})).unwrap();
+    s.run("layer.rename", &json!({"layer": "elev_checks", "name": "checks"})).unwrap();
+
+    for p in [
+        json!({"layer": "checks", "steps": [{"function": "slope", "id": "s"}, {"function": "bandMath", "input": "checks", "expression": "'s' + 'other'"}], "name": "out"}),
+        json!({"layer": "checks", "steps": [{"function": "slope", "input": "other"}], "name": "out"}),
+        json!({"layer": "checks", "steps": [{"function": "bandMath", "expression": "'other' * 2"}], "name": "out"}),
+        json!({"layer": "checks", "steps": [{"function": "slope"}, {"function": "bandMath", "expression": "b1 + 'other'"}], "name": "out"}),
+        json!({"layer": "checks", "steps": [{"function": "slope", "id": "s"}, {"function": "bandMath", "expression": "'s' + 'checks'"}], "name": "out"}),
+    ] {
+        // `in_blocks::writes_file` agrees: multi-input chains never stream to a file in blocks.
+        assert!(matches!(
+            s.review(&scope, &crate::policy::Call::command("raster.functionChain", p.clone())),
+            crate::policy::Outcome::Allowed
+        ));
+        let e = s.run("raster.functionChain", &p).unwrap_err();
+        assert!(
+            e.contains("too large to read whole at its full size, which a chain that reads another layer or resamples onto one needs")
+                && e.contains("clip"),
+            "{e}"
+        );
+        assert!(s.map().layer_by_name("out").is_none());
+    }
+    drop(_blocks);
+
+    // One 3M-sample TIFF opened under four names shares one read buffer and fits in 6M.
+    let _blocks = BlocksPast::at(6_000_000);
+    s.run("layer.addData", &json!({"path": path, "name": "third"})).unwrap();
+    s.run("layer.addData", &json!({"path": path, "name": "fourth"})).unwrap();
+    let shared_p = json!({
+        "layer": "checks",
+        "steps": [
+            {"function": "bandMath", "id": "a", "input": "other", "expression": "b1"},
+            {"function": "bandMath", "input": "checks", "expression": "'a' + 'third' + 'fourth'"}
+        ],
+        "name": "shared_fits"
+    });
+    s.run("raster.functionChain", &shared_p).unwrap();
+    assert!(s.map().layer_by_name("shared_fits").is_some());
+
+    // Distinct file-backed layers whose combined full size passes `holds(whole)` are refused before reading.
+    let other_path = d.join("other.tif");
+    let third_path = d.join("third.tif");
+    std::fs::copy(&path, &other_path).unwrap();
+    std::fs::copy(&path, &third_path).unwrap();
+    s.run("layer.addData", &json!({"path": other_path, "name": "other_file"})).unwrap();
+    s.run("layer.addData", &json!({"path": third_path, "name": "third_file"})).unwrap();
+    let p = json!({
+        "layer": "checks",
+        "steps": [
+            {"function": "bandMath", "id": "a", "input": "other_file", "expression": "b1"},
+            {"function": "bandMath", "input": "checks", "expression": "'a' + 'third_file'"}
+        ],
+        "name": "too_many"
+    });
+    let e = s.run("raster.functionChain", &p).unwrap_err();
+    assert!(e.contains("the layers this chain reads") && e.contains("clip"), "{e}");
+    assert!(s.map().layer_by_name("too_many").is_none());
+
+    // Peak check includes whole-read file-backed layers (`whole` = 6M, chain peak = 2M -> 8M total):
+    // when the chain peak alone fits (2M <= 7M) and the files fit `whole_limit` (6M <= 6M), but
+    // whole + peak (8M) exceeds `chain_sample_limit` (7M), the chain is refused.
+    struct ChainLimitGuard;
+    impl Drop for ChainLimitGuard {
+        fn drop(&mut self) {
+            crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(None));
+        }
+    }
+    let fits_chain = json!({
+        "layer": "checks",
+        "steps": [
+            {"function": "bandMath", "id": "a", "expression": "b1"},
+            {"function": "bandMath", "input": "checks", "expression": "'a' + 'other_file'"}
+        ],
+        "name": "fits"
+    });
+    {
+        let _limit_guard = ChainLimitGuard;
+        crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(7_000_000)));
+        let e = s.run("raster.functionChain", &fits_chain).unwrap_err();
+        assert!(e.contains("8000000") && e.contains("7000000") && e.contains("whole-read layers") && e.contains("project or clip"), "{e}");
+        assert!(s.map().layer_by_name("fits").is_none());
+
+        // At 8M (6M whole-read + 2M chain peak), the chain fits and succeeds.
+        crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(8_000_000)));
+        s.run("raster.functionChain", &fits_chain).unwrap();
+        assert!(s.map().layer_by_name("fits").is_some());
+
+        // A single-input chain that uses `id` (so `full_res` is false) still keeps the cached
+        // whole-file read in `RUN_READS` (3M) alongside step 1's output (1M) and step 2's output
+        // (1M) = 5M total: under a 4M limit it is refused with the same error as the explicit
+        // first-step `input` variant, while a legacy chain without `id`/`input` keeps its old
+        // admission.
+        let named_implicit = json!({
+            "layer": "checks",
+            "steps": [
+                {"id": "s", "function": "bandMath", "expression": "b1"},
+                {"function": "bandMath", "expression": "b1 + 1"}
+            ],
+            "name": "named_implicit"
+        });
+        let named_explicit = json!({
+            "layer": "checks",
+            "steps": [
+                {"id": "s", "input": "checks", "function": "bandMath", "expression": "b1"},
+                {"function": "bandMath", "expression": "b1 + 1"}
+            ],
+            "name": "named_explicit"
+        });
+        let legacy_same = json!({
+            "layer": "checks",
+            "steps": [
+                {"function": "bandMath", "expression": "b1"},
+                {"function": "bandMath", "expression": "b1 + 1"}
+            ],
+            "name": "legacy_same"
+        });
+        crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(4_000_000)));
+        let e_implicit = s.run("raster.functionChain", &named_implicit).unwrap_err();
+        let e_explicit = s.run("raster.functionChain", &named_explicit).unwrap_err();
+        assert_eq!(e_implicit, e_explicit);
+        assert!(
+            e_implicit.contains("5000000")
+                && e_implicit.contains("4000000")
+                && e_implicit.contains("whole-read layers")
+                && e_implicit.contains("project or clip"),
+            "{e_implicit}"
+        );
+        assert!(s.map().layer_by_name("named_implicit").is_none());
+        s.run("raster.functionChain", &legacy_same).unwrap();
+        assert!(s.map().layer_by_name("legacy_same").is_some());
+
+        crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(5_000_000)));
+        s.run("raster.functionChain", &named_implicit).unwrap();
+        assert!(s.map().layer_by_name("named_implicit").is_some());
+    }
+}
+
+/// Multi-input function chains enforce the whole-read requirement on resample targets too:
+/// individually, in the combined budget, and on the actual read so an overview fallback cannot
+/// silently supply a coarser target grid, while a target that fits at full size works.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn function_chain_multi_input_checks_resample_targets_and_overview_fallback() {
+    let d = dir("chain-resample-target");
+    let path_a = thousandths(&d);
+    let path_b = d.join("target_b.tif");
+    let path_c = d.join("extra_c.tif");
+    std::fs::copy(&path_a, &path_b).unwrap();
+    std::fs::copy(&path_a, &path_c).unwrap();
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    let small = Raster::new(
+        "small",
+        4,
+        2,
+        vec![vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]],
+        GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.5 },
+        Crs::LonLat,
+        Some(-9999.0),
+        ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    s.map_mut().add_raster("small".to_string(), rustgis_map::raster::RasterLayer::from_path(small, "small.tif".to_string()));
+    s.run("layer.addData", &json!({"path": path_a, "name": "target_a"})).unwrap();
+    s.run("layer.addData", &json!({"path": path_b, "name": "target_b"})).unwrap();
+    s.run("layer.addData", &json!({"path": path_c, "name": "extra_c"})).unwrap();
+
+    // 1. Individual check: target_a (3M samples) fails under a 900k budget even though `small` is resident.
+    let single_target = json!({
+        "layer": "small",
+        "steps": [
+            {"function": "bandMath", "id": "a", "expression": "b1 * 2"},
+            {"function": "resample", "input": "small", "target": "target_a"}
+        ],
+        "name": "out"
+    });
+    {
+        let _blocks = BlocksPast::at(900_000);
+        let e = s.run("raster.functionChain", &single_target).unwrap_err();
+        assert!(e.contains("target_a") && e.contains("too large to read whole") && e.contains("clip"), "{e}");
+        assert!(s.map().layer_by_name("out").is_none());
+    }
+
+    // 2. Combined check: three distinct 3M files (9M total) exceed a 6M budget when target_a is counted.
+    let combined_target = json!({
+        "layer": "extra_c",
+        "steps": [
+            {"function": "bandMath", "id": "a", "input": "target_b", "expression": "b1"},
+            {"function": "bandMath", "input": "extra_c", "expression": "b1 + 'a'"},
+            {"function": "resample", "target": "target_a"}
+        ],
+        "name": "out"
+    });
+    {
+        let _blocks = BlocksPast::at(6_000_000);
+        let e = s.run("raster.functionChain", &combined_target).unwrap_err();
+        assert!(e.contains("the layers this chain reads") && e.contains("9000000") && e.contains("clip"), "{e}");
+        assert!(s.map().layer_by_name("out").is_none());
+    }
+
+    // 3. Actual-read check: when preflight passes but `target_a.read()` returns a held overview
+    // (outside `reading_files`), the chain refuses rather than resampling onto the 500 × 500 overview.
+    {
+        let _blocks = BlocksPast::at(10_000_000);
+        let work = crate::cmd::workflows::function_chain_work(&s, &single_target).unwrap();
+        let e = match work() {
+            Ok(_) => panic!("overview fallback must be refused"),
+            Err(e) => e,
+        };
+        assert!(e.contains("target_a") && e.contains("too large to read whole") && e.contains("clip"), "{e}");
+    }
+
+    // 4. Target that fits at full size succeeds on the full 1000 × 1000 target grid.
+    {
+        let _blocks = BlocksPast::at(10_000_000);
+        s.run("raster.functionChain", &single_target).unwrap();
+        let out = raster(&s, "out").data.as_ref().unwrap();
+        assert_eq!((out.width, out.height, out.overview), (1000, 1000, None));
+    }
 }
 
 /// Indices over a layer read in place whose file is too large to read whole at its full size run
@@ -1956,6 +2340,152 @@ fn a_line_from_180_on_a_grid_that_repeats_its_first_column_reads_its_file() {
     assert!(said.is_empty(), "{said:?}");
 }
 
+/// A world grid whose last column repeats its first, with no data down one of the two, gives the
+/// same ground at 180° as at -180°, the same line the same answer, and held whole or read in place
+/// the heights the grid with both columns gives (#4853). A part of the file holds one of the two
+/// columns only, so the other is read for it. A cell with no data away from the edge stays without
+/// elevation, and that is said.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_line_at_180_reads_the_repeated_column_that_has_data() {
+    const W: u32 = 5761;
+    const H: u32 = 1601;
+    let gt = GeoTransform { origin_x: -180.03125, origin_y: 50.03125, pixel_width: 0.0625, pixel_height: -0.0625 };
+    // Between the cells' centres too, what the grid with both columns gives (the first of these).
+    let between = [(179.9, 180.02), (-180.02, -179.9), (174.97, 180.0)];
+    let mut both = Vec::new();
+    for empty in [W, W - 1, 0] {
+        let d = dir(&format!("4853-{empty}"));
+        // Cells of 1/16°, each with its column's number for a height, the last with the first's; one
+        // column of the two has no data, nor has the one at 172°.
+        let column = |c: u32| if c == empty || c == 5632 { -9999.0 } else { (c % (W - 1)) as f32 };
+        let z: Vec<f32> = (0..W * H).map(|i| column(i % W)).collect();
+        let r = Raster::new("node", W, H, vec![z], gt, Crs::LonLat, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+        let path = d.join("node.tif");
+        rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+        for held in [100_000_000, 1000] {
+            let _held = HeldWhole::at(held);
+            let mut s = Session::new(Project::default());
+            s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+            assert_eq!(raster(&s, "node").tiled, held == 1000);
+            let mut heights = |from: f64, to: f64| {
+                let what = format!("column {empty} empty, held {held}, {from}° to {to}°");
+                let mark = s.notice_mark();
+                let p = s.run("profile.create", &json!({"layer": "node", "points": [[from, 0.0], [to, 0.0]], "samples": 11})).unwrap();
+                let z: Vec<Option<f64>> = p["samples"].as_array().unwrap().iter().map(|x| x["elevation"].as_f64()).collect();
+                let los = s.run("analysis.lineOfSight", &json!({"layer": "node", "from": [from, 0.0], "to": [to, 0.0]})).unwrap();
+                // The observer stands on the ground the profile starts on; what is said below tells
+                // whether any other point of the line has none.
+                assert_eq!(los["profile"][0]["elevation"].as_f64(), z[0], "{what}");
+                let height =
+                    s.run("raster.measure", &json!({"layer": "node", "kind": "height", "points": [[from, 0.0], [to, 0.0]]})).unwrap();
+                assert_eq!((height["base"].as_f64(), height["top"].as_f64()), (z[0], z[10]), "{what}");
+                (z, said(&s, mark), what)
+            };
+            // Eight columns a sample, from the one at 180°.
+            let east: Vec<Option<f64>> = (0..11).map(|i| Some(8.0 * f64::from(i))).collect();
+            for (from, to) in [(180.0, 185.0), (-180.0, -175.0)] {
+                let (z, said, what) = heights(from, to);
+                assert_eq!((z, said), (east.clone(), Vec::new()), "{what}");
+            }
+            let west: Vec<Option<f64>> = (0..11).map(|i| Some(if i == 0 { 0.0 } else { 5760.0 - 8.0 * f64::from(i) })).collect();
+            for (from, to) in [(180.0, 175.0), (-180.0, -185.0)] {
+                let (z, said, what) = heights(from, to);
+                assert_eq!((z, said), (west.clone(), Vec::new()), "{what}");
+            }
+            // 170° to 180°: none at 172°, a degree a sample.
+            let (z, told, what) = heights(170.0, 180.0);
+            let want: Vec<Option<f64>> =
+                (0..11).map(|i| (i != 2).then_some(if i == 10 { 0.0 } else { 5600.0 + 16.0 * f64::from(i) })).collect();
+            assert_eq!(z, want, "{what}");
+            assert!(
+                told.len() == 2 && told[0].contains("1 of 11 points along the line are off the elevation raster node"),
+                "{what}: {told:?}"
+            );
+            for (i, (from, to)) in between.into_iter().enumerate() {
+                let (z, told, what) = heights(from, to);
+                assert!(z.iter().all(Option::is_some) && told.is_empty(), "{what}: {z:?} {told:?}");
+                // To a millionth: a part of the file places its columns from its own corner.
+                let z: Vec<_> = z.into_iter().flatten().map(|z| (z * 1e6).round()).collect();
+                if both.len() <= i {
+                    both.push(z.clone());
+                }
+                assert_eq!(z, both[i], "{what}");
+            }
+            // Across 180°, a layer read in place reads its overview, which has ground at 180° too
+            // (though none at 179.8° with the last column empty: the overview's last is wider).
+            let p = s.run("profile.create", &json!({"layer": "node", "points": [[179.0, 0.0], [181.0, 0.0]], "samples": 11})).unwrap();
+            assert!(p["samples"][5]["elevation"].is_number(), "column {empty} empty, held {held}, across 180°: {p}");
+            // A volume over the column at 180° counts its cells, whichever way the raster is read.
+            let ring = json!([[179.9, -0.1], [180.02, -0.1], [180.02, 0.1], [179.9, 0.1]]);
+            let mark = s.notice_mark();
+            let volume = s.run("raster.measure", &json!({"layer": "node", "kind": "volume", "base": 0, "points": ring})).unwrap();
+            assert_eq!(volume["cells"], 6, "held {held}: {volume}");
+            assert!(said(&s, mark).is_empty(), "held {held}: {:?}", said(&s, mark));
+            // One over both columns counts the ground they share once: 3 rows of 5,760 columns, less
+            // the one at 172°. (Read in place, so wide a polygon reads the overview.)
+            if empty < W && held > 1000 {
+                let ring = json!([[-180.02, -0.1], [180.02, -0.1], [180.02, 0.1], [-180.02, 0.1]]);
+                let mark = s.notice_mark();
+                let volume = s.run("raster.measure", &json!({"layer": "node", "kind": "volume", "base": 0, "points": ring})).unwrap();
+                assert_eq!(volume["cells"], 3 * 5759, "column {empty} empty, held {held}: {volume}");
+                let told = said(&s, mark);
+                assert!(told.len() == 1 && told[0].contains(": 3 of 17280 cells of the elevation raster node"), "held {held}: {told:?}");
+            }
+        }
+    }
+}
+
+/// Filling empty cells of a repeated edge column from the opposite column counts physical-unit
+/// scaling losses only for the empty cells filled, not for rows that already had data.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn repeated_column_fill_counts_scaling_losses_only_for_filled_cells() {
+    const W: u32 = 361;
+    const H: u32 = 33;
+    let gt = GeoTransform { origin_x: -180.5, origin_y: 16.5, pixel_width: 1.0, pixel_height: -1.0 };
+    let pam = r#"<PAMDataset><PAMRasterBand band="1"><Scale>2</Scale></PAMRasterBand></PAMDataset>"#;
+    for (label, row15_col0, want_landed) in [("clean", 100.0_f32, 0usize), ("landed", -4999.5_f32, 1usize)] {
+        let d = dir(&format!("4853-scale-{label}"));
+        let mut z = vec![50.0_f32; (W * H) as usize];
+        // Column 360 (180°) has no-data only on rows 15 and 17; row 16 between them already has data.
+        z[(15 * W + (W - 1)) as usize] = -9999.0;
+        z[(17 * W + (W - 1)) as usize] = -9999.0;
+        // Column 0 (-180°) has a value on row 16 that scales onto nodata (-4999.5 * 2 = -9999.0),
+        // which must not be counted because row 16 is already populated in column 360.
+        z[(15 * W) as usize] = row15_col0;
+        z[(16 * W) as usize] = -4999.5;
+        z[(17 * W) as usize] = 100.0;
+        let r = Raster::new("scaled", W, H, vec![z], gt, Crs::LonLat, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+        let path = d.join("scaled.tif");
+        rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+        std::fs::write(path.with_extension("tif.aux.xml"), pam).unwrap();
+        let _held = HeldWhole::at(1000);
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        assert!(raster(&s, "scaled").tiled);
+        let mark = s.notice_mark();
+        let p = s.run("profile.create", &json!({"layer": "scaled", "points": [[175.0, -1.0], [180.0, -1.0]], "samples": 6})).unwrap();
+        let last = p["samples"].as_array().unwrap().last().unwrap()["elevation"].as_f64();
+        assert_eq!(last, Some(200.0), "{label}: row 17 at 180° should take scaled col 0 value (100 * 2)");
+        let dropped: Vec<String> = s
+            .notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedValue))
+            .map(|n| n.text.clone())
+            .collect();
+        if want_landed == 0 {
+            assert!(dropped.is_empty(), "{label}: unused row 16 must not be counted: {dropped:?}");
+        } else {
+            assert_eq!(dropped.len(), 1, "{label}: {dropped:?}");
+            assert!(
+                dropped[0].contains("1 value(s) scaled onto the no-data value"),
+                "{label}: expected only row 15 to be counted, got: {dropped:?}"
+            );
+        }
+    }
+}
+
 /// A part of a file read at a coarser level than the file's still holds both cells either side of
 /// every point a line reads between cell centres (#4597): on a ramp whose height is its column, a
 /// profile read from the 257 level of a 1025 file, coarser than the 513 overview the layer holds,
@@ -2025,4 +2555,73 @@ fn streamed_output_permission_failure_keeps_code_and_allows_retry() {
     assert!(folder.join("output.tif").is_file());
     s.run("edit.undo", &Value::Null).unwrap();
     assert!(s.map().layer_by_name("output").is_none());
+}
+
+/// Limit only a fresh process's output files, after its input has been written. A write beyond
+/// the buffer fails while a row of tiles is being produced, not just at the final flush.
+#[cfg(target_os = "linux")]
+#[test]
+fn streamed_tile_writes_keep_their_io_cause() {
+    use rustgis_data::error::ErrorCode;
+    const TEST: &str = "tests::tiled_files::streamed_tile_writes_keep_their_io_cause";
+    const INPUT: &str = "RUSTGIS_STREAM_REFUSAL_INPUT";
+    const MODE: &str = "RUSTGIS_STREAM_REFUSAL_MODE";
+    if let Some(path) = std::env::var_os(INPUT) {
+        let path = std::path::PathBuf::from(path);
+        let mode = std::env::var(MODE).unwrap();
+        let (_held, _blocks) = (HeldWhole::at(1_000_000), BlocksPast::at(300_000));
+        let mut s = Session::new(Project::default());
+        s.path = Some(path.with_file_name(format!("{mode}.rgis")));
+        s.run("layer.addData", &json!({"path":path})).unwrap();
+        let (command, params) = if mode == "function" {
+            ("raster.function", json!({"layer":"noise", "function":"bandMath", "expression":"b1 * 1.25", "name":"output"}))
+        } else {
+            ("raster.process", json!({"layer":"noise", "operation":"resample", "factor":2,"name":"output"}))
+        };
+        let before = serde_json::to_value(&s.project).unwrap();
+        let history = s.history_position();
+        let error = s.run(command, &params).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FileTooLarge), "{mode}: {error}");
+        assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
+        assert_eq!(s.history_position(), history);
+        let folder = path.with_file_name(format!("{mode}.rgis.data"));
+        assert!(!folder.exists(), "a failed run removes the folder it made");
+        return;
+    }
+    let d = dir("tile-write-cause");
+    const N: u32 = 1024;
+    // Noise must overflow the 1 MiB output buffer during a tile callback; highly compressed
+    // pixels could postpone the refusal until the final flush, which already keeps its cause.
+    let bands = (0..3)
+        .map(|band| {
+            (0..N * N)
+                .map(|i| {
+                    let bits = (i + band * N * N).wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+                    f32::from_bits(0x3f80_0000 | ((bits ^ (bits >> 16)) & 0x007f_ffff))
+                })
+                .collect()
+        })
+        .collect();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 1.0 / f64::from(N), pixel_height: -1.0 / f64::from(N) };
+    let raster = Raster::new("noise", N, N, bands, gt, Crs::LonLat, None, ColorHint::Rgb { alpha: false }, "Float32").unwrap();
+    let path = d.join("noise.tif");
+    rustgis_data::raster::cogwrite::write_file(&raster, 0, &path).unwrap();
+    let mut failures = Vec::new();
+    for mode in ["function", "resample"] {
+        // A shell sets the child-only soft limit and ignored SIGXFSZ before exec. Rust code
+        // needs no unsafe signal or resource-limit calls; this process's limits never change.
+        let output = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -S -f 1; exec \"$@\"", "rustgis-stream-refusal"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env(INPUT, &path)
+            .env(MODE, mode)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() || !stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;") {
+            failures.push(format!("{mode}: {stdout}\n{}", String::from_utf8_lossy(&output.stderr)));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

@@ -743,8 +743,11 @@ that body's sphere. **Mensuration Tools** (`raster.measure`) measure distances, 
 the same way, on the ellipsoid on the Earth and on the body's sphere elsewhere. A distance along the
 surface spaces its height samples along the path on the sphere and takes each step's ground run
 from the leg it lies on at that leg's length on the ellipsoid, so over level ground it equals the
-distance. A volume still takes one cell size for the whole raster, at its centre's latitude. The
-Radius tools still measure a local Mercator distance, so those can differ from the numbers above.
+distance. Where the line has no elevation, off the raster or on no-data, the ground is taken as
+level, and a notice says at how many of its points; with no elevation at any of them there is no
+distance along the surface. A volume leaves out cells with no data, and says how many; it doesn't
+count the part of its polygon that lies off the raster. It still takes one cell size for the whole
+raster, at its centre's latitude. The Radius tools still measure a local Mercator distance, so those can differ from the numbers above.
 
 For an ambiguous area, the `raster.measure` command with `kind: "area"` returns an error without a measurement object. To request its finite closed-ring perimeter, use `kind: "distance"` and repeat the first point at the end. The on-map Measure overlay continues to show perimeter alongside the area refusal.
 
@@ -1973,7 +1976,7 @@ click them on the map:
 | Workflow | What it does |
 | --- | --- |
 | Raster Functions | Slope in degrees or percent, aspect, hillshade (8-bit shades from 1 to 255, with 0 for no data), NDVI, band math (functions, conditions and other raster layers, e.g. `con('dem' < 0, int(sqrt(9.80665 * -b1)), 0)`), remapping, thresholds, resampling |
-| Function Editor | Chains raster functions, each on the previous output |
+| Function Editor | Chains raster functions in order on a raster, each step feeding the next; named outputs (`id`) and explicit inputs (`input`) require `raster.functionChain` command parameters |
 | Process | Clips a raster to the view or to a polygon layer, or resamples it ([below](#zonal-statistics-and-polygon-clipping)) |
 | Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
 | Suitability Modeler | Scores rasters 1–10 and adds them with weights |
@@ -2100,6 +2103,38 @@ on the primary raster (`layer`), whose grid sets the output grid:
   layer (for example, `"cover resampled onto dem's grid, nearest"`). Cells outside a resampled
   layer are NoData. Resampled bands and the output must fit within this computer's `rasterSamples`
   memory budget, and a `layer` too large to read whole at its full size is refused: clip it first.
+
+**Function Chains** (`raster.functionChain`) run 1 to 20 raster function steps in order. By default,
+step 1 reads `layer` and each later step reads the previous step's output. Each step also accepts
+two optional fields:
+
+- `"id"`: a non-empty, unique name for this step's output within the chain.
+- `"input"`: an earlier step's `id`, or a raster layer's name or id in the map. Earlier step `id`s
+  win over map layers of the same name. Forward or unknown references are refused. Reading a layer
+  on another grid switches the current grid from that step on without resampling.
+
+A `bandMath` step inside a chain resolves quoted names (`'name'`, `'name'.b2`) to earlier step
+`id`s first, then to raster layers, using the same grid-matching, resampling (`resampling` override
+and [`approximated.resampled`](loss-codes.md#approximated.resampled) notice) and memory rules as
+standalone Band Math. In a chain that uses neither `id` nor `input`, quoting `layer` (or its
+underlying raster name after a layer rename) in a later step refers to the previous step's output;
+once any step sets `id` or `input`, quoting `layer` reads the original map layer instead (unless a
+step declares that same `id`, since step `id`s take precedence over map layers of the same name). Step
+outputs are dropped as soon as no later step references them. Whole-read chains that use `id`,
+`input`, or `bandMath` references to other layers or earlier steps check peak memory across
+whole-read layers, kept outputs, resampled bands and the current output against `rasterSamples`
+before running; chains without those features keep per-step admission, and chains that read in
+blocks stream and skip that aggregate check. Chains
+with a step `input` other than the immediately preceding step's `id`, or a `bandMath` reference
+beyond the step's current input (another raster layer, or an earlier step output other than the
+immediately preceding step's `id`; quoting `layer` in a chain without `id` or `input` stays on the
+current input), read whole rasters rather than streaming in blocks, refusing files or held overviews
+too large to read whole with advice to clip first. For example, combining slope from `dem` with a
+land-cover layer `cover` in one chain:
+
+```json
+{"layer":"dem","steps":[{"function":"slope","id":"s"},{"function":"bandMath","input":"dem","expression":"con('s' > 10 and 'cover' == 2, 1, 0)"}],"name":"steep_forest"}
+```
 
 Network routing solves each edge length on WGS 84 and reuses the most recent network graph
 across repeated routes, including command, model and script loops. Editing the network, changing
@@ -3094,10 +3129,11 @@ A Shaded Relief layer can draw the same texture as one more light, with no raste
 
 ## Contour lines and polygons
 
-**Contour** (`contour`) draws the contour lines of a raster band, or the **contour polygons**: the
-areas between two levels, each with its lower and upper value. Lines and bands come from one
-marching squares on the cell centres, so the edges of a band are the contour lines, vertex for
-vertex.
+**Contour** (`contour`) draws the contour lines of a raster band, the **contour polygons** (the
+areas between two levels, each with its lower and upper value), or the **contour shells**
+(everything at or above each level up to the highest value). Lines, bands and shells come from one
+marching squares on the cell centres, so the edges of a band or shell are the contour lines, vertex
+for vertex.
 
 - `input` is the raster and `band` (default 1) the band. The levels are `interval` (more than 0)
   counted from `base` (default 0), so an interval of 10 and a base of 5 give 5, 15, 25…, or `levels`,
@@ -3106,41 +3142,53 @@ vertex.
   `zFactor` (default 1) multiplies the values first, to change their unit: levels,
   `ELEV`, `ELEV_MIN` and `ELEV_MAX` are in the values times it. At most 10,000 levels are made: an
   interval that would make more is refused, saying how many.
-- `outputType` is `Lines` (default) or `Polygons`. Lines are one feature per line, with the level in
-  `ELEV` (a Double); a closed line ends where it starts. Polygons are one multipolygon per band, with
-  `ELEV_MIN` and `ELEV_MAX` (Doubles, the names GDAL uses): a band holds what is at or above
-  `ELEV_MIN` and below `ELEV_MAX`, except the last band, which also holds its `ELEV_MAX`, the
-  highest value. The first band starts at the lowest value, and the last ends at the highest, which
-  the message says only when those bands are written. Bands with no area are not written. The bands
-  that are written add up to the area covered, with no overlap, and have holes where a higher band
-  lies inside and where cells have no value; a ring left out (one with no area, or too little to
-  tell from rounding, or one that could not be closed) is reported as a loss, so a band may have a
-  gap there.
+- `outputType` is `Lines` (default), `Polygons`, or `Shells`. Lines are one feature per line, with
+  the level in `ELEV` (a Double); a closed line ends where it starts. Polygons are one multipolygon
+  per band, with `ELEV_MIN` and `ELEV_MAX` (Doubles, the names GDAL uses): a band holds what is at
+  or above `ELEV_MIN` and below `ELEV_MAX`, except the last band, which also holds its `ELEV_MAX`,
+  the highest value. The first band starts at the lowest value, and the last ends at the highest,
+  which the message says only when those bands are written. Shells are one multipolygon per level in
+  range with everything at or above `ELEV_MIN` up to `ELEV_MAX` (the highest value in the band,
+  after `zFactor`); each shell's area equals the sum of the bands from its level up. Bands and
+  shells with no area are not written. The bands that are written add up to the area covered, with no overlap, and have holes
+  where a higher band lies inside and where cells have no value (shells have holes only around lower
+  pits/craters and cells with no value); a ring left out (one with no area, or too little to tell
+  from rounding, or one that could not be closed) is reported as a loss, so a band or shell may have
+  a gap there.
+- `mask` is an optional polygon layer (selected features are used when it has a selection). When
+  given, the mask is reprojected to the raster's coordinate system and the contour lines, bands or
+  shells are clipped to it, so bands and shells crossing the study area's edge are closed along the
+  mask's boundary. A mask that is not polygons, or that misses the raster's valued area entirely, is
+  refused. Where the mask reaches past the squares of four valid cell centres (outside the raster's
+  edge or on no-data), the contours stop short of the mask's boundary there and a
+  [`dropped.mask-coverage`](loss-codes.md#dropped.mask-coverage) loss reports how much of the mask's
+  area has no contour coverage; a mask fully inside the valued area emits no loss.
 - A cell exactly at a level is above it, so on a model of whole metres a level at a whole number
   usually runs through the cells at that value: a ridge one cell wide is one line. A single cell
   alone at a level has no line around it (the line collapses to a point): it is reported as left
   out, and if no line is left at all the tool says so. Where four values around a saddle are
   alternately above and below a level, the average of the four says which pair is joined, the same
-  for lines and bands.
+  for lines, bands and shells.
 - A square of four neighbouring cell centres with a cell with no value takes no part: nothing is
-  drawn through it, and the tool says how many squares there are. The polygons cover the squares of
-  four values, the area from the first cell centre to the last, half a cell inside the raster's edge,
-  and not the holes of no-data; the lines stop there too.
+  drawn through it, and the tool says how many squares there are. Without a mask, the polygons and
+  shells cover the squares of four values, the area from the first cell centre to the last, half a
+  cell inside the raster's edge, and not the holes of no-data; the lines stop there too.
 - The result is in the raster's own coordinate system, with the raster's coordinates, not converted
   to longitude and latitude. A raster read as an overview of its file is contoured as it is held, and
   the tool says so as an approximation. On the desktop it runs in the background with progress and
   Cancel. It keeps the lines' segments in memory, with the index that joins them into lines and, for
-  polygons, the pieces of the bands' boundaries: past a limit that the machine's memory sets (tens
-  of millions of segments) it is refused, with the way out of a larger interval or a clipped raster.
+  polygons and shells, the pieces of the boundaries and written output: past a limit that the
+  machine's memory sets (tens of millions of segments) it is refused, with the way out of a larger
+  interval or a clipped raster.
 
 ```json
 {"tool":"contour","params":{"input":"dem","interval":50,"output":"Contours 50 m"}}
 {"tool":"contour","params":{"input":"dem","interval":50,"outputType":"Polygons","output":"Bands 50 m"}}
+{"tool":"contour","params":{"input":"dem","interval":50,"outputType":"Shells","mask":"Study Area","output":"Shells 50 m"}}
 ```
 
-Style the bands with Unique Values or Graduated on `ELEV_MIN`, and label the lines with `ELEV`.
-Smoothing the lines, closing the bands against a study area's boundary, and a contour *shell*
-(everything above each level) are not part of this tool yet.
+Style the bands or shells with Unique Values or Graduated on `ELEV_MIN`, and label the lines with
+`ELEV`. Smoothing the lines is not part of this tool yet.
 
 ## Zonal statistics and polygon clipping
 

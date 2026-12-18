@@ -3461,10 +3461,12 @@ impl From<LabelingFile> for Labeling {
     /// when it has none), and at most [`MAX_LABEL_CLASSES`] classes, each named, by a name no
     /// class before it nor Default has (ASCII case aside). The others are dropped, since commands
     /// and annotation classes (`"CLASS" = 'name'`) tell classes apart by name. An order left
-    /// without a priority that read (#4826) goes with it: it ranks nothing.
+    /// without a priority that read (#4826) goes with it: it ranks nothing. So does the dot of a
+    /// line whose fields didn't (#4825).
     fn from(mut f: LabelingFile) -> Self {
         for c in std::iter::once(&mut f.default).chain(&mut f.classes) {
             c.priority_reversed &= c.priority.is_some();
+            c.callout_dot &= c.callout_from.is_some();
         }
         f.default.name = label_class_name(&f.default.name);
         if f.default.name.is_empty() {
@@ -3527,7 +3529,8 @@ pub struct LabelClass {
     #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
     pub other_positions: bool,
     /// A point's label that fits nowhere on one line tries the same places on two ([`stacked`],
-    /// #3779). Off by default: placed so, it may take the place another label has today.
+    /// #3779). A polygon's goes first where it is whole inside the polygon, on one line or else on
+    /// two (#4855). Off by default: placed so, it may take the place another label has today.
     #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
     pub stack: bool,
     /// A point's or a polygon's label that fits nowhere at its size tries smaller ones down to this
@@ -3666,6 +3669,15 @@ pub struct LabelClass {
     /// size and colour above alone).
     #[serde(default, skip_serializing_if = "crate::label_by::LabelBy::is_empty", deserialize_with = "crate::label_by::de_label_by")]
     pub by: crate::label_by::LabelBy,
+    // (New fields go last: a class written as a list is read in this order.)
+    /// The line from [`callout_from`](Self::callout_from) starts at a dot: the annotation was made
+    /// of a polygon's label, whose line has one where no marker is (#4825).
+    #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
+    pub callout_dot: bool,
+    /// How the line of a label moved off its feature, by a callout or a repel, meets its name
+    /// (#4825).
+    #[serde(default, deserialize_with = "de_callout_style", skip_serializing_if = "CalloutStyle::is_simple")]
+    pub line_style: CalloutStyle,
 }
 
 /// A label moved by hand: its feature's id, and where its text is centred, in the layer's
@@ -4429,6 +4441,28 @@ fn de_guide<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LabelGuide>
         .filter(|g| !g.layer.is_empty()))
 }
 
+/// How a label's callout line meets its name ([`LabelClass::line_style`], #4825).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CalloutStyle {
+    /// It ends by the name's letters.
+    #[default]
+    Simple,
+    /// The name is underlined and the line ends at the underline, as in a technical drawing's
+    /// callouts; a name under its feature, turned, curved or with a background takes the simple one.
+    Underline,
+}
+
+impl CalloutStyle {
+    pub fn is_simple(&self) -> bool {
+        *self == CalloutStyle::Simple
+    }
+}
+
+fn de_callout_style<'de, D: serde::Deserializer<'de>>(d: D) -> Result<CalloutStyle, D::Error> {
+    Ok(lenient::<D, CalloutStyle>(d)?.unwrap_or_default())
+}
+
 /// How a label along a line fits the room the line gives ([`LabelClass::fit`], #2265).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -4684,6 +4718,8 @@ impl LabelClass {
             callout: None,
             repel: None,
             callout_from: None,
+            callout_dot: false,
+            line_style: CalloutStyle::Simple,
             square_to: None,
             guide: None,
             fit: LabelFit::Off,
@@ -4850,11 +4886,63 @@ impl Labeling {
         self.in_order().filter(|c| c.callout_line_unread(ds)).map(|c| c.name.clone()).collect()
     }
 
-    /// How many classes have a priority that doesn't read on `ds`, as by a field it lacks (#4826):
-    /// kept, and their labels placed as without one until it reads.
+    /// How many classes have a priority `ds` can't give ([`Labeling::priority_unread`]).
     pub fn priorities_unread(&self, ds: &Dataset) -> usize {
-        let unread = |c: &&LabelClass| c.priority.as_deref().is_some_and(|by| rustgis_data::query::parse_fields(by, ds).is_err());
-        self.in_order().filter(unread).count()
+        self.priority_unread(ds).filter(|unread| *unread).count()
+    }
+
+    /// Whether each class, in order, has a priority that doesn't read on `ds`, as by a field it
+    /// lacks, or that gives a date, which is no number, for a row with all its fields filled in, or
+    /// passes on only dates where another field's value picks them (#4826): kept, and the labels it
+    /// gives no number come after any it gives one.
+    pub fn priority_unread<'a>(&'a self, ds: &'a Dataset) -> impl Iterator<Item = bool> + 'a {
+        use rustgis_data::{
+            FieldType, Value,
+            query::{Env, given_field, parse_fields, reads_field, value},
+        };
+        // Worked out on such a row, as only then is it known which branch of an `if` or a
+        // `coalesce` is reached.
+        let mut filled = Dataset::new("", ds.geometry_type, ds.fields.clone());
+        let example = |f: &rustgis_data::Field| match f.ty {
+            FieldType::Date => Value::parse("2026-01-02", f.ty),
+            ty if ty.is_temporal() => Value::parse("2026-01-02T03:04:05", ty),
+            ty => Value::parse("1", ty),
+        };
+        let row = ds.fields.iter().map(example).collect();
+        filled.push(None, row);
+        let env = Env::default();
+        let date = |i: usize| ds.fields.get(i).is_some_and(|f| f.ty.is_temporal());
+        let unread = move |c: &LabelClass| match c.priority.as_deref().map(|by| parse_fields(by, ds)) {
+            Some(Ok(e)) => {
+                matches!(value(&e, &filled, 0, &env), Value::Date(_) | Value::DateTime(_))
+                    // The branch reached can hang on another field's value, which that row makes up.
+                    || (given_field(&e, &date).is_some()
+                        && given_field(&e, &|i| !date(i)).is_none()
+                        && (0..ds.fields.len()).any(|i| !date(i) && reads_field(&e, i)))
+            }
+            Some(Err(_)) => true,
+            None => false,
+        };
+        self.in_order().map(unread)
+    }
+
+    /// The note for classes whose priority reads a field that was a number in `was` and is text in
+    /// `now`: kept, and without a loss code, as text that holds numbers still ranks and the values
+    /// aren't read here to tell (#4826).
+    pub fn priorities_now_text_note(&self, was: &[rustgis_data::Field], now: &Dataset) -> Option<rustgis_data::loss::Note> {
+        use rustgis_data::query::{parse_fields, reads_field};
+        let text = |i: &usize| {
+            let f = &now.fields[*i];
+            f.ty == rustgis_data::FieldType::Text
+                && was.iter().find(|b| b.name.eq_ignore_ascii_case(&f.name)).is_some_and(|b| b.ty.is_numeric())
+        };
+        let texts: Vec<usize> = (0..now.fields.len()).filter(text).collect();
+        let turned = |c: &&LabelClass| {
+            let reads = c.priority.as_deref().and_then(|by| parse_fields(by, now).ok());
+            reads.is_some_and(|e| texts.iter().any(|&i| reads_field(&e, i)))
+        };
+        let n = self.in_order().filter(turned).count();
+        (n > 0).then(|| format!("{n} label class(es) have a priority by a field that holds text now, so labels whose text is no number may lose their rank; give a numeric field or an expression of one").into())
     }
 
     /// The note for a layer whose callout line settings `ds` can't give, kept and drawn without a
@@ -4872,14 +4960,17 @@ impl Labeling {
     /// The notes for label settings `ds` can't give, kept until the fields return: callout lines
     /// ([`Labeling::callout_lines_note`]) and priorities (#4826).
     pub fn unread_notes(&self, ds: &Dataset) -> impl Iterator<Item = rustgis_data::loss::Note> + use<> {
-        let n = self.priorities_unread(ds);
-        let priorities = (n > 0).then(|| {
+        self.callout_lines_note(ds).into_iter().chain(Self::priorities_note(self.priorities_unread(ds)))
+    }
+
+    /// The note for `n` classes of [`Labeling::priorities_unread`]; none for 0.
+    pub fn priorities_note(n: usize) -> Option<rustgis_data::loss::Note> {
+        (n > 0).then(|| {
             rustgis_data::loss::Note::loss(
                 rustgis_data::loss::LossCode::DroppedLabelPriority,
-                format!("{n} label class(es) have a priority that doesn't read on the fields the layer gives now, so their labels are placed as without one until the fields return"),
+                format!("{n} label class(es) have a priority that doesn't read on the fields the layer gives now, or gives dates, so labels it gives no number come after any it gives one"),
             )
-        });
-        self.callout_lines_note(ds).into_iter().chain(priorities)
+        })
     }
 
     /// Takes the callout line setting off every class `unread` says of, returning their names: it is
@@ -4888,7 +4979,7 @@ impl Labeling {
         let mut dropped = Vec::new();
         for c in std::iter::once(&mut self.default).chain(self.classes.iter_mut()) {
             if c.callout_from.as_ref().is_some_and(&unread) {
-                c.callout_from = None;
+                (c.callout_from, c.callout_dot) = (None, false);
                 dropped.push(c.name.clone());
             }
         }

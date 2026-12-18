@@ -404,6 +404,18 @@ pub struct Style {
     /// draws, or categories by an expression that doesn't read with none switched on): a point cluster or displacement renderer around it has no point to group, as in
     /// QGIS. Import metadata only.
     pub draws_nothing: bool,
+    /// Its features of one class merged before they're drawn ([`crate::Layer::merged`]): QGIS's
+    /// merged feature renderer. Applied with its renderer to a polygon or line layer.
+    pub merged: bool,
+    /// Filled outside its polygons ([`crate::Layer::inverted`]): QGIS's inverted polygon
+    /// renderer. Applied with its renderer to a polygon layer.
+    pub inverted: bool,
+    /// Its polygons merged before they're filled outside: the inverted polygon renderer's "Merge
+    /// polygons before rendering", applied with [`Style::inverted`].
+    pub merged_first: bool,
+    /// Its renderer is an inverted polygon renderer around a merged feature renderer, which QGIS
+    /// draws as nothing: said by [`Style::check_merged`] (a graphics layer keeps its own symbols).
+    pub inverted_around_merged: bool,
     /// Its diagram: a pie or bar chart on each feature.
     pub diagram: Option<crate::DiagramSettings>,
     /// The scaled diagram's original classification, for checking once the destination fields
@@ -683,6 +695,12 @@ impl Style {
         }
         if let Some(r) = &self.renderer {
             layer.renderer = r.clone();
+            // Merged or filled outside as its renderer says, as QGIS's renderer replaces the
+            // wrapper around the one it had: only on a layer that can be (not a graphics layer).
+            let kind = layer.geometry_type();
+            let shapes = !layer.graphics && matches!(kind, rustgis_data::GeometryType::Polygon | rustgis_data::GeometryType::Polyline);
+            layer.inverted = self.inverted && shapes && kind == rustgis_data::GeometryType::Polygon;
+            layer.merged = (self.merged && shapes) || (self.merged_first && layer.inverted);
         }
         if let Some(sh) = self.shadow {
             layer.shadow = sh;
@@ -1050,6 +1068,77 @@ impl Style {
         }
     }
 
+    /// Says a style's merged feature or inverted polygon renderer that the layer it was applied
+    /// to doesn't draw: one of the wrong kind (it draws with the renderer inside), or one whose
+    /// features are styled one by one, extruded or read in place (the setting kept, drawn apart).
+    pub fn check_merged(&self, layer: &crate::Layer, name: &str, report: &mut Report) {
+        use rustgis_data::GeometryType as G;
+        if self.renderer.is_none() {
+            return;
+        }
+        // What draws in place of a wrapper the layer can't take: a graphics layer draws each
+        // graphic's own symbol, whatever the renderer.
+        let instead = if layer.graphics { "each graphic keeps its own symbol" } else { "drawn by the renderer inside it" };
+        if self.inverted_around_merged {
+            let what = "its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing";
+            if layer.graphics {
+                let text = format!("{what}: {instead}");
+                report.lost(name, NoteKind::Approximated, LossCode::ApproximatedPolygonsInverted, text);
+            } else {
+                report.skipped(name, format!("{what}: nor does RustGIS"));
+            }
+        }
+        let kind = layer.geometry_type();
+        if self.inverted && (layer.graphics || kind != G::Polygon) {
+            let merged = if self.merged_first { " (its polygons merged first)" } else { "" };
+            report.lost(
+                name,
+                NoteKind::Approximated,
+                LossCode::ApproximatedPolygonsInverted,
+                format!("its inverted polygon renderer{merged}, which fills only around polygons: {instead}"),
+            );
+        } else if let Some(why) = layer.inverted_apart_on(false, layer.source.is_some()) {
+            report.lost(
+                name,
+                NoteKind::Approximated,
+                LossCode::ApproximatedPolygonsInverted,
+                format!("its inverted polygon renderer, kept, its polygons drawn filled: {why}"),
+            );
+        }
+        if self.merged && (layer.graphics || !matches!(kind, G::Polygon | G::Polyline)) {
+            report.lost(
+                name,
+                NoteKind::Approximated,
+                LossCode::ApproximatedMergedFeatures,
+                format!("its merged feature renderer, which merges only lines and polygons: {instead}"),
+            );
+        } else if let Some(why) = layer.merged_apart_on(false) {
+            // Merged by the inverted polygon renderer's "Merge polygons before rendering" alone.
+            let what = if self.merged {
+                "its merged feature renderer, kept, its features"
+            } else {
+                "its inverted polygon renderer's Merge polygons before rendering, kept, its polygons"
+            };
+            report.lost(name, NoteKind::Approximated, LossCode::ApproximatedMergedFeatures, format!("{what} drawn apart: {why}"));
+        }
+    }
+
+    /// Said after applying, `before` being the layer's Merge features and Fill outside then: those
+    /// its renderer turned off, as QGIS's renderer takes the place of the wrapper around the one
+    /// it had.
+    pub fn own_merge_replaced(&self, before: (bool, bool), layer: &crate::Layer) -> Option<String> {
+        self.renderer.as_ref()?;
+        let off: Vec<&str> = [(before.0 && !layer.merged, "Merge features"), (before.1 && !layer.inverted, "Fill outside")]
+            .into_iter()
+            .filter_map(|(o, n)| o.then_some(n))
+            .collect();
+        match off.as_slice() {
+            [] => None,
+            [one] => Some(format!("the layer's {one}, turned off: the style's renderer has none")),
+            _ => Some("the layer's Merge features and Fill outside, turned off: the style's renderer has neither".to_string()),
+        }
+    }
+
     /// The QGIS renderer its clusters or displacement came from, by name, if either.
     pub fn grouping_renderer(&self) -> Option<&'static str> {
         if self.cluster.is_some() { Some("point cluster") } else { self.displacement.as_ref().map(|_| "point displacement") }
@@ -1078,12 +1167,36 @@ fn effect_of(layer: &crate::Layer) -> Option<&'static str> {
     }
 }
 
+/// Which fallback element supplied [`Project::crs`] when the primary coordinate system did not
+/// read, so import notes can name what stood in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrsFallback {
+    /// `mapcanvas/destinationsrs`.
+    Canvas,
+    /// Legacy `properties/SpatialRefSys/ProjectCrs`.
+    Legacy,
+}
+
 /// A QGIS project's layers and view, read from its `.qgs` text.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Project {
     pub title: String,
-    /// The project's coordinate system (`EPSG:2056`, or a PROJ string), the map's projection.
+    /// The project's coordinate system (`EPSG:2056`, `ESRI:…`, WKT, or a PROJ string), the map's
+    /// projection.
     pub crs: Option<String>,
+    /// The original `<authid>` of `projectCrs` when present (for notes when resolution fails or
+    /// falls back to embedded WKT/PROJ).
+    pub crs_authid: Option<String>,
+    /// Why `projectCrs` could not be resolved (naming each definition kind tried and its parser
+    /// error), when non-empty definitions were present and none could be parsed; also kept when
+    /// `mapcanvas/destinationsrs` or legacy `properties/SpatialRefSys/ProjectCrs` was substituted
+    /// so import notes can report the fallback.
+    pub crs_error: Option<String>,
+    /// Which fallback element supplied `crs` when the primary coordinate system did not read (for
+    /// import notes); `None` when no substitution happened.
+    pub crs_fallback: Option<CrsFallback>,
+    /// Datum or transformation approximation note from parsing an embedded WKT or PROJ definition.
+    pub crs_note: Option<rustgis_data::loss::Note>,
     /// The view when it was saved: [xmin, ymin, xmax, ymax] in the project's coordinate system.
     pub extent: Option<[f64; 4]>,
     /// Its layers, top first, as its layer tree orders them.
@@ -1129,8 +1242,16 @@ pub struct ProjectLayer {
     /// QGIS's data provider (`ogr`, `gdal`, `wms`, `delimitedtext`, …).
     pub provider: String,
     pub source: Source,
-    /// Its coordinate system (`EPSG:…`), when QGIS records one.
+    /// Its coordinate system (`EPSG:…`, `ESRI:…`, WKT, or PROJ string), when QGIS records a
+    /// usable one.
     pub crs: Option<String>,
+    /// The original `<authid>` of `<srs>` when present.
+    pub crs_authid: Option<String>,
+    /// Why `<srs>` could not be resolved (naming each definition kind tried and its parser error),
+    /// when non-empty definitions were present and none could be parsed.
+    pub crs_error: Option<String>,
+    /// Datum or transformation approximation note from parsing an embedded WKT or PROJ definition.
+    pub crs_note: Option<rustgis_data::loss::Note>,
     /// QGIS's kind of layer (`vector`, `raster`, `vector-tile`, `annotation`, `mesh`, …).
     pub kind: String,
     /// A vector layer (`false`: raster, mesh, point cloud and the like).
@@ -1162,16 +1283,54 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
     symbol::read_images(root, dir, images, report);
     // The main map canvas: its view, and (before QGIS 3) the project's coordinate system.
     let canvas = root.children().find(|c| c.has_tag_name("mapcanvas") && c.attribute("name").is_none_or(|n| n == "theMapCanvas"));
-    let crs = child(root, "projectCrs")
-        .and_then(crs_of)
-        .or_else(|| canvas.and_then(|c| child(c, "destinationsrs")).and_then(crs_of))
-        .or_else(|| {
-            let p = child(root, "properties").and_then(|p| child(p, "SpatialRefSys")).and_then(|s| child(s, "ProjectCrs"))?;
-            p.text().map(str::trim).filter(|t| t.contains(':')).map(str::to_string)
-        });
+    let from_project = child(root, "projectCrs").and_then(resolve_srs);
+    let from_canvas = canvas.and_then(|c| child(c, "destinationsrs")).and_then(resolve_srs);
+    let format_failed = |failed: ResolvedSrs| match (failed.authid.as_deref(), failed.error) {
+        (Some(a), Some(e)) if !e.starts_with("authid ") => Some(format!("{a}: {e}")),
+        (_, e) => e,
+    };
+    let (primary, mut crs_fallback) = match (from_project, from_canvas) {
+        (Some(p), _) if p.crs.is_some() => (Some(p), None),
+        (Some(p), Some(mut c)) if c.crs.is_some() => {
+            c.error = format_failed(p);
+            (Some(c), Some(CrsFallback::Canvas))
+        }
+        (None, Some(c)) if c.crs.is_some() => (Some(c), None),
+        (Some(p), _) => (Some(p), None),
+        (None, Some(c)) => (Some(c), None),
+        (None, None) => (None, None),
+    };
+    let project_srs = if primary.as_ref().is_some_and(|s| s.crs.is_some()) {
+        primary
+    } else {
+        let legacy = child(root, "properties")
+            .and_then(|p| child(p, "SpatialRefSys"))
+            .and_then(|s| child(s, "ProjectCrs"))
+            .and_then(|p| p.text())
+            .map(str::trim)
+            .filter(|t| t.contains(':'))
+            .map(resolve_authid_only);
+        match (primary, legacy) {
+            (Some(failed), Some(mut l)) if l.crs.is_some() => {
+                l.error = format_failed(failed);
+                crs_fallback = Some(CrsFallback::Legacy);
+                Some(l)
+            }
+            (Some(failed), _) => Some(failed),
+            (None, legacy) => legacy,
+        }
+    };
+    let (crs, crs_authid, crs_error, crs_note) = match project_srs {
+        Some(s) => (s.crs, s.authid, s.error, s.note),
+        None => (None, None, None, None),
+    };
     let mut project = Project {
         title: child(root, "title").and_then(|t| t.text()).map(str::trim).unwrap_or_default().to_string(),
         crs,
+        crs_authid,
+        crs_error,
+        crs_fallback,
+        crs_note,
         extent: canvas.and_then(|c| child(c, "extent")).and_then(extent_of),
         layers: Vec::new(),
         main_annotations: None,
@@ -1281,6 +1440,10 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
         }
         let style = read_style_node(ml, &name, report);
         let annotations = if kind == "annotation" { annotation::read(ml, dir, &name, report) } else { Vec::new() };
+        let (layer_crs, layer_crs_authid, layer_crs_error, layer_crs_note) = match child(ml, "srs").and_then(resolve_srs) {
+            Some(s) => (s.crs, s.authid, s.error, s.note),
+            None => (None, None, None, None),
+        };
         layers.push((
             at,
             ProjectLayer {
@@ -1288,7 +1451,10 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
                 name,
                 provider,
                 source,
-                crs: child(ml, "srs").and_then(crs_of),
+                crs: layer_crs,
+                crs_authid: layer_crs_authid,
+                crs_error: layer_crs_error,
+                crs_note: layer_crs_note,
                 kind,
                 vector,
                 visible,
@@ -1730,12 +1896,19 @@ fn main_annotations(node: Node, dir: &str, report: &mut Report) -> Option<Projec
     if annotations.is_empty() {
         return None;
     }
+    let (crs, crs_authid, crs_error, crs_note) = match child(node, "srs").and_then(resolve_srs) {
+        Some(s) => (s.crs, s.authid, s.error, s.note),
+        None => (None, None, None, None),
+    };
     Some(ProjectLayer {
         id: child(node, "id").and_then(|n| n.text()).unwrap_or_default().trim().to_string(),
         name: NAME.to_string(),
         provider: String::new(),
         source: Source::Other { provider: String::new() },
-        crs: child(node, "srs").and_then(crs_of),
+        crs,
+        crs_authid,
+        crs_error,
+        crs_note,
         kind: "annotation".to_string(),
         vector: false,
         visible: true,
@@ -1983,11 +2156,121 @@ fn blend_of(mode: i32) -> Option<Blend> {
     })
 }
 
-/// A coordinate system element's (`<srs>`, `<projectCrs>`) `EPSG:…`, or its PROJ string.
-fn crs_of(node: Node) -> Option<String> {
-    let srs = node.descendants().find(|d| d.has_tag_name("spatialrefsys"))?;
+/// Result of resolving a `<spatialrefsys>` element from its `<authid>`, `<wkt>`, and `<proj4>`.
+struct ResolvedSrs {
+    crs: Option<String>,
+    authid: Option<String>,
+    error: Option<String>,
+    note: Option<rustgis_data::loss::Note>,
+}
+
+/// Resolves a bare authority id string (legacy `<properties><SpatialRefSys><ProjectCrs>`).
+fn resolve_authid_only(a: &str) -> ResolvedSrs {
+    if a.contains(':') && !a.contains('[') && !a.starts_with('+') {
+        match rustgis_data::raster::Crs::parse(a) {
+            Ok(_) => ResolvedSrs { crs: Some(a.to_string()), authid: Some(a.to_string()), error: None, note: None },
+            Err(e) => ResolvedSrs { crs: None, authid: Some(a.to_string()), error: Some(format!("authid '{a}': {e}")), note: None },
+        }
+    } else {
+        ResolvedSrs { crs: None, authid: Some(a.to_string()), error: Some(format!("authid '{a}': not a known authority code")), note: None }
+    }
+}
+
+/// Normalises a PROJ string so `+proj=…` appears first (as [`rustgis_data::raster::Crs::parse`]
+/// expects), returning `None` if no `+proj=` token is present.
+fn normalize_proj4(p: &str) -> Option<String> {
+    let trimmed = p.trim();
+    if trimmed.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("+proj=")) {
+        return Some(trimmed.to_string());
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let idx = tokens.iter().position(|t| t.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("+proj=")))?;
+    let mut ordered = Vec::with_capacity(tokens.len());
+    if let Some(&proj) = tokens.get(idx) {
+        ordered.push(proj);
+    }
+    for (i, &t) in tokens.iter().enumerate() {
+        if i != idx {
+            ordered.push(t);
+        }
+    }
+    Some(ordered.join(" "))
+}
+
+/// Resolves a `<spatialrefsys>` element (or an element containing one):
+/// 1. `<authid>` when it is a known authority code (`EPSG:…`, `ESRI:…`, `OGC:CRS84`);
+/// 2. `<wkt>` (preferred) via [`rustgis_data::raster::wkt::read_wkt`]. A WKT whose root names an
+///    EPSG authority is read as that code, the rule `read_wkt` keeps for every caller (GeoTIFF,
+///    `.prj`). QGIS normally gives a modified system a `USER:` authid and no EPSG authority, so the
+///    parameters are not checked against the code again here, as they are for an ESRI code;
+/// 3. `<proj4>` via [`rustgis_data::raster::Crs::parse`].
+///
+/// Returns `None` when no `<spatialrefsys>` exists or all of `<authid>`, `<wkt>`, `<proj4>` are
+/// blank. When definitions exist but none can be used, `crs` is `None` and `error` names each
+/// definition kind tried and its parser error.
+fn resolve_srs(node: Node) -> Option<ResolvedSrs> {
+    use rustgis_data::raster::{Crs, crs::NO_DATUM_SHIFT, wkt};
+    let srs = if node.has_tag_name("spatialrefsys") { Some(node) } else { node.descendants().find(|d| d.has_tag_name("spatialrefsys")) }?;
     let text = |tag: &str| child(srs, tag).and_then(|n| n.text()).map(str::trim).filter(|t| !t.is_empty());
-    text("authid").filter(|a| a.contains(':')).or_else(|| text("proj4")).map(str::to_string)
+    let authid = text("authid");
+    let wkt_text = text("wkt");
+    let proj4_text = text("proj4");
+    if authid.is_none() && wkt_text.is_none() && proj4_text.is_none() {
+        return None;
+    }
+    let mut authid_err = None;
+    if let Some(a) = authid {
+        if a.contains(':') && !a.contains('[') && !a.starts_with('+') {
+            match Crs::parse(a) {
+                Ok(_) => {
+                    return Some(ResolvedSrs { crs: Some(a.to_string()), authid: Some(a.to_string()), error: None, note: None });
+                }
+                Err(e) => authid_err = Some(format!("authid '{a}': {e}")),
+            }
+        } else {
+            authid_err = Some(format!("authid '{a}': not a known authority code"));
+        }
+    }
+    let mut def_errors: Vec<String> = Vec::new();
+    if let Some(w) = wkt_text {
+        match wkt::read_wkt(w) {
+            Ok((crs, note)) => match crs.transformer() {
+                Ok(_) => {
+                    let note = if crs.is_planetary() { wkt::typed_crs_note(w, crs) } else { note };
+                    return Some(ResolvedSrs { crs: Some(crs.definition_text()), authid: authid.map(str::to_string), error: None, note });
+                }
+                Err(e) => def_errors.push(format!("WKT: {e}")),
+            },
+            Err(e) => def_errors.push(format!("WKT: {e}")),
+        }
+    }
+    if let Some(p) = proj4_text {
+        let parsed = match normalize_proj4(p) {
+            Some(norm) => Crs::parse(&norm).and_then(|c| c.transformer().map(|_| c)),
+            None => Err("not a +proj= definition".to_string()),
+        };
+        match parsed {
+            Ok(crs) => {
+                let note = crs.lacks_datum_shift().then(|| rustgis_data::loss::Note::loss(LossCode::ApproximatedDatum, NO_DATUM_SHIFT));
+                return Some(ResolvedSrs { crs: Some(crs.definition_text()), authid: authid.map(str::to_string), error: None, note });
+            }
+            Err(e) => def_errors.push(format!("PROJ: {e}")),
+        }
+    }
+    let error = if !def_errors.is_empty() { Some(def_errors.join("; ")) } else { authid_err };
+    Some(ResolvedSrs { crs: None, authid: authid.map(str::to_string), error, note: None })
+}
+
+/// A coordinate system element's (`<srs>`, `<projectCrs>`, `<Bookmark>`) resolved definition, or
+/// its raw identifier/definition text when unresolvable so downstream readers can report it.
+fn crs_of(node: Node) -> Option<String> {
+    let resolved = resolve_srs(node)?;
+    resolved.crs.or(resolved.authid).or_else(|| {
+        let srs =
+            if node.has_tag_name("spatialrefsys") { Some(node) } else { node.descendants().find(|d| d.has_tag_name("spatialrefsys")) }?;
+        let text = |tag: &str| child(srs, tag).and_then(|n| n.text()).map(str::trim).filter(|t| !t.is_empty());
+        text("wkt").or_else(|| text("proj4")).map(str::to_string)
+    })
 }
 
 /// An `<extent>`'s [xmin, ymin, xmax, ymax], when all four are numbers and it isn't empty.

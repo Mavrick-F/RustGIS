@@ -2333,7 +2333,7 @@ pub(crate) fn say_unread_label_fields(s: &mut Session, id: u32, was_on: bool) {
     if n > 0 {
         let name = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
         let text = crate::notice_text::NoticeText::format(
-            "{layer}: the priority of {n} label class(es) doesn't read on the layer's fields, so their labels are placed as without one until the fields return",
+            "{layer}: the priority of {n} label class(es) doesn't read on the layer's fields, or gives dates, so labels it gives no number come after any it gives one",
             [("layer", name.into()), ("n", n.to_string().into())],
         );
         s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelPriority, text);
@@ -6230,7 +6230,7 @@ fn add_geodatabase_table(
     item: &rustgis_data::source::geodatabase::Item,
     label: &str,
 ) -> CmdResult {
-    let read = rustgis_data::source::sqlserver::read_table(conn, item, table_rows()).map_err(|e| format!("{label}: {e}"))?;
+    let read = rustgis_data::source::sqlserver::read_table(conn, item, table_rows()).map_err(|e| e.with_context(label))?;
     let rows = read.0.features.len();
     let added = add_read(s, p, read, None)?;
     Ok(table_result(&added["id"], rows))

@@ -4536,6 +4536,7 @@ fn a_qgis_project_in_degrees_opens_in_equirectangular() {
   <mapcanvas name="theMapCanvas"><extent><xmin>5</xmin><ymin>45</ymin><xmax>15</xmax><ymax>50</ymax></extent></mapcanvas><projectlayers/></qgis>"#
         )
     };
+    let map_proj_code = rustgis_data::loss::LossCode::ApproximatedMapProjection.spec().id;
     let mut s = world();
     for (crs, datum_note) in [
         ("EPSG:4326", false),
@@ -4552,6 +4553,7 @@ fn a_qgis_project_in_degrees_opens_in_equirectangular() {
         let text = serde_json::to_string(&out["notes"]).unwrap();
         assert!(!text.contains("Web Mercator"), "{crs}: {text}");
         assert_eq!(text.contains("drawn in Equirectangular on WGS 84"), datum_note, "{crs}: {text}");
+        assert_eq!(out["notes"].as_array().unwrap().iter().any(|n| n["loss"] == map_proj_code), datum_note, "{crs}: {text}");
         // The saved view, read in degrees.
         let c = s.map().to_lonlat(s.map().camera.center).unwrap();
         assert!((c.x - 10.0).abs() < 0.5 && (c.y - 47.5).abs() < 0.5, "{crs}: {c:?}");
@@ -4561,6 +4563,7 @@ fn a_qgis_project_in_degrees_opens_in_equirectangular() {
     assert_eq!(s.map().projection.code(), "equirectangular");
     let text = serde_json::to_string(&out["notes"]).unwrap();
     assert!(text.contains("on WGS 84") && text.contains("from Greenwich"), "{text}");
+    assert!(out["notes"].as_array().unwrap().iter().any(|n| n["loss"] == map_proj_code), "{text}");
     // A projected one keeps its own projection.
     s.run("project.importQgis", &json!({"text": qgs("EPSG:2056").replace("<xmin>5</xmin>", "<xmin>2600000</xmin>")})).unwrap();
     assert_eq!(s.map().projection.code(), "EPSG:2056");
@@ -4568,6 +4571,7 @@ fn a_qgis_project_in_degrees_opens_in_equirectangular() {
 
 #[test]
 fn a_qgis_project_with_a_geographic_proj_string_keeps_its_saved_view() {
+    let map_proj_code = rustgis_data::loss::LossCode::ApproximatedMapProjection.spec().id;
     for (crs, datum_note, saved_view) in [
         ("+proj=longlat +datum=WGS84", false, true),
         ("+proj=latlong +datum=WGS84", false, true),
@@ -4587,6 +4591,7 @@ fn a_qgis_project_with_a_geographic_proj_string_keeps_its_saved_view() {
         let notes = serde_json::to_string(&out["notes"]).unwrap();
         assert!(!notes.contains("Web Mercator"), "{crs}: {notes}");
         assert_eq!(notes.contains("drawn in Equirectangular on WGS 84"), datum_note, "{crs}: {notes}");
+        assert_eq!(out["notes"].as_array().unwrap().iter().any(|n| n["loss"] == map_proj_code), datum_note, "{crs}: {notes}");
         let c = s.map().to_lonlat(s.map().camera.center).unwrap();
         assert_eq!((c.x - 10.0).abs() < 0.5 && (c.y - 47.5).abs() < 0.5, saved_view, "{crs}: {c:?}");
     }
@@ -6747,9 +6752,10 @@ fn locked_labels_stay_with_their_features_when_rows_move() {
     use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
     use rustgis_engine::render::View;
     let mut s = world();
-    // Three buoys on one spot of the South Atlantic: only the first one's label fits.
+    // Three buoys on one spot of the South Atlantic: only the first one's label fits, the shortest
+    // of those left (#4826).
     let mut d = Dataset::new("Buoys", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
-    for name in ["Alpha", "Beta", "Gamma"] {
+    for name in ["Beta", "Alpha", "Gamma"] {
         d.push(Some(Geometry::Point(rustgis_geom::Coord::new(-20.0, -30.0))), vec![V::Text(name.into())]);
     }
     let id = s.map_mut().add_dataset(d);
@@ -6759,16 +6765,16 @@ fn locked_labels_stay_with_their_features_when_rows_move() {
         let labels = rustgis_engine::render::render(s.map_mut(), &v).unwrap().labels;
         labels.into_iter().map(|l| l.text).filter(|t| ["Alpha", "Beta", "Gamma"].contains(&t.as_str())).collect()
     };
-    assert_eq!(draw(&mut s), ["Alpha"]);
+    assert_eq!(draw(&mut s), ["Beta"]);
     s.run("labels.lock", &json!({"on": true})).unwrap();
-    assert_eq!(draw(&mut s), ["Alpha"]);
+    assert_eq!(draw(&mut s), ["Beta"]);
     s.map_mut().layer_mut(id).unwrap().selection = vec![0];
     s.run("edit.delete", &Value::Null).unwrap();
-    assert!(draw(&mut s).is_empty(), "Beta's label wasn't placed when the lock was taken");
+    assert!(draw(&mut s).is_empty(), "Alpha's label wasn't placed when the lock was taken");
     s.run("labels.lock", &json!({"on": false})).unwrap();
-    assert_eq!(draw(&mut s), ["Beta"], "unlocked, Beta's fits");
+    assert_eq!(draw(&mut s), ["Alpha"], "unlocked, Alpha's fits");
     s.run("labels.lock", &json!({"on": true})).unwrap();
-    assert_eq!(draw(&mut s), ["Beta"], "and is locked in turn");
+    assert_eq!(draw(&mut s), ["Alpha"], "and is locked in turn");
 }
 
 /// A feature added after locking has no label, even when it takes the id of a feature deleted
@@ -12478,8 +12484,21 @@ fn mensuration_measures_the_earth_on_the_ellipsoid() {
         // Every leg counts, even where the samples skip vertices (a zigzag of 998 short legs), and a
         // path across the antimeridian is its short way, as the flat length takes it.
         let zigzag: Vec<[f64; 2]> = (0..999).map(|i| [10.0 + 0.001 * (i % 2) as f64, 60.0]).collect();
-        for path in [json!(zigzag), json!([[179.0, 0.0], [-179.0, 0.0]])] {
-            let m = s.run("raster.measure", &json!({"layer": "Level", "kind": "distance", "points": path})).unwrap();
+        let dem = Raster::new(
+            "Date line",
+            40,
+            40,
+            vec![vec![100.0f32; 1600]],
+            GeoTransform { origin_x: 170.0, origin_y: 10.0, ..gt },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        s.map_mut().add_raster("Date line", rustgis_map::RasterLayer::from_path(dem, "date_line.tif"));
+        for (layer, path) in [("Level", json!(zigzag)), ("Date line", json!([[179.0, 0.0], [-179.0, 0.0]]))] {
+            let m = s.run("raster.measure", &json!({"layer": layer, "kind": "distance", "points": path})).unwrap();
             assert!((m["surfaceMetres"].as_f64().unwrap() / m["metres"].as_f64().unwrap() - 1.0).abs() < 1e-9, "{m}");
         }
     }

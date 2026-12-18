@@ -207,6 +207,17 @@ isn't itself an entry in the log, as a saved file is). **Clear Log** empties it 
   larger folder, a header that couldn't be read, a data file elsewhere or missing, a linked ER Mapper
   dataset), a fingerprint of that path carries `incomplete`, saying why, and has no size, time or
   digest; these marks are kept when an entry's list is cut to 100.
+  The desktop and the phone show a project before its plain local raster files are read, so
+  its `project.open` entry (and that of `project.openText` or a project made from a template)
+  names each such file with `incomplete` set to `read after the project showed: not listed`
+  until the read lands; the entry then lists the file as any input. A read that fails, is
+  cancelled, is reloaded first or is stopped by another project opening keeps the mark and gives
+  why in parentheses. A file that two layers read keeps its mark until both reads have landed, and
+  for good, with why, if either failed; what each read saw is listed. A layer removed while its file
+  is read never lands, so its file's mark stays. An entry cleared from the log before the read lands
+  is not brought back, and one left with logging turned off keeps its mark as it was. Files
+  landing past the 100-fingerprint limit are counted in `inputs_omitted` and in the entry's one
+  omission notice, which is updated as more land.
   Older exported entries lack these optional fields, so their version and inputs are unknown.
 - **For the session only:** the log is kept in memory, across the projects opened or made in the
   session, until RustGIS closes or the log is cleared. A saved project, its recovery copy, a
@@ -330,7 +341,17 @@ opacity, the opacity applied to each of its layers. Web tile layers (XYZ, and WM
 outside it. The layers draw in the layer tree's order, also when the project sets an order of
 its own (noted). The map takes the project's
 coordinate system and its saved view (or its layers' extent, when that view shows none of them),
-with no basemap and no graticule, as QGIS draws it. A project in degrees (EPSG:4326 and other supported
+with no basemap and no graticule, as QGIS draws it. When the project's or a layer's authority
+code is QGIS-local (`USER:…`), blank, or unknown, RustGIS builds the coordinate system from its
+embedded WKT (preferred) or PROJ definition, keeping its datum transformation (`TOWGS84` /
+`+towgs84`) when present and noting any datum approximation or unusable definition. The map takes
+such a system as its projection only when an EPSG or ESRI code names it; a custom one leaves the
+map in Web Mercator, with an
+[`approximated.map-projection`](loss-codes.md#approximated.map-projection) notice. For sources
+without a coordinate system of their own (such as an ASCII grid or Shapefile without a `.prj`
+file, or a DXF), the layer's embedded definition supplies the source coordinate system without
+overriding a standalone `.prj` on an ASCII grid or Shapefile (the DXF reader never reads a `.prj`
+sidecar, so DXF always takes the layer's definition). A project in degrees (EPSG:4326 and other supported
 longitude/latitude systems) opens in the Equirectangular projection, the plate carrée QGIS draws
 it in; a map QGIS turned keeps its rotation. The project's bookmarks come in at their places (from
 the coordinate system each was saved in), turned as QGIS turns them; their groups are noted. Its
@@ -367,8 +388,16 @@ Each layer keeps its look:
   or there are more than 200 rules, or they are too long for one expression, every feature is
   drawn with the first rule's symbol, noted; when no rule draws (each switched off, or none with
   a symbol), nothing is drawn, as with QGIS's null renderer (an extrusion the layer had is taken
-  off). The inverted polygon and merged feature renderers
-  are drawn by the renderer inside them, noted. The point cluster renderer becomes
+  off). The inverted polygon renderer becomes
+  [Fill outside](cartography.md#fill-outside) and the merged feature renderer
+  [Merge features](cartography.md#merge-features), each drawn with the renderer inside it; the
+  inverted polygon renderer's "Merge polygons before rendering", or a merged feature renderer
+  around it, turns on both. As in QGIS, Fill outside goes only on a polygon layer and Merge
+  features on a polygon or line layer (on another, the renderer inside draws it, noted), and an
+  inverted polygon renderer around a merged feature renderer draws nothing, noted. Where the
+  layer draws its features apart (styled feature by feature, extruded, or read in place from its
+  file), the setting is kept and the notes say why. A style without either turns off the layer's
+  own Merge features and Fill outside, as QGIS's renderer replaces the one it had, noted. The point cluster renderer becomes
   [clusters](cartography.md#layer-effects) on a point layer and the point displacement renderer
   [displacement](cartography.md#layer-effects), each drawing its points with the renderer inside
   it (around a renderer that draws nothing, nothing is grouped): its distance in millimetres, points, pixels or inches as points, held to 1 to 200 (one in

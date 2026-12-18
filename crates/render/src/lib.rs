@@ -3110,6 +3110,11 @@ struct Candidate {
     /// [`Rank::NONE`] without one.
     rank: Rank,
     priority: f64,
+    /// The area of its text's box, as its class breaks it into lines, or abbreviated or on one line
+    /// where it is placed so along a line: among equal priorities, the
+    /// smaller is placed first (#4826). 0, so as the rows go, for a label moved by hand and for a
+    /// class sized by an expression, whose biggest names would all come last.
+    box_area: f32,
     key: rustgis_map::LabelKey,
     // Ready slots and deferred curve positions are mutually exclusive. Slot 0 is the
     // own place; alternatives keep slots 1.. even when invalid (locks name these slots).
@@ -3129,6 +3134,8 @@ struct Candidate {
     /// tilted view leaves a label with no place for that in sight, only in the forms that fit its
     /// first one there.
     fits: u8,
+    /// The forms its own place holds whole inside its polygon, as [`LabelPlace::inside`] says.
+    inside: u8,
     curves: Option<label_places::Curves>,
     line: Option<LinePlaces>,
     /// Offered row hint (a streamed chunk's row), verified against the feature id before use;
@@ -3253,10 +3260,16 @@ struct LabelPlace {
     /// lines fit and one doesn't, or only a smaller size does, is tried in those forms alone
     /// (#3849, #3898). Its `x` and `y` are still those as built, which `way` moves for the others.
     fits: u8,
+    /// Of a polygon's label that stacks: whether its text is whole inside the polygon here, on one
+    /// line ([`AS_BUILT`]) and on two ([`ON_TWO`]). Those places are tried before any other (#4855).
+    inside: u8,
 }
 
 /// A [`LabelPlace::fits`] bit: the label as built.
 const AS_BUILT: u8 = 1;
+
+/// A [`LabelPlace::inside`] bit: the label on two lines, at its own size (form 1 of one that stacks).
+const ON_TWO: u8 = 1 << 1;
 
 /// A place every form of a label may be tried at: any of a point's, and those of a polygon's that
 /// are known only when they are placed.
@@ -3269,7 +3282,8 @@ const SHRINK_STEPS: u8 = 3;
 const _: () = assert!(2 * (1 + SHRINK_STEPS as usize) * (1 + ROUND_PLACES) <= u8::MAX as usize);
 
 /// The forms a label tries all its places in, best first: as built, then on two lines where it
-/// stacks, then the same at each smaller size where it shrinks.
+/// stacks, then the same at each smaller size where it shrinks. (A polygon's that stacks tries the
+/// places where it is whole inside first, in either of the first two.)
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Forms {
     /// On two lines too (#3779, #3849).
@@ -3319,19 +3333,19 @@ impl Forms {
 /// Point places only: these labels stay upright and never carry an angle or curved glyphs.
 impl From<(f32, f32)> for LabelPlace {
     fn from((x, y): (f32, f32)) -> Self {
-        Self { x, y, angle: None, glyphs: Vec::new(), way: None, fits: EVERY_FORM }
+        Self { x, y, angle: None, glyphs: Vec::new(), way: None, fits: EVERY_FORM, inside: 0 }
     }
 }
 
 impl LabelPlace {
     #[cfg(test)]
     fn of(l: &PlacedLabel) -> Self {
-        Self { x: l.x, y: l.y, angle: l.angle, glyphs: l.glyphs.clone(), way: None, fits: EVERY_FORM }
+        Self { x: l.x, y: l.y, angle: l.angle, glyphs: l.glyphs.clone(), way: None, fits: EVERY_FORM, inside: 0 }
     }
 
     /// Move glyph ownership out; the label has no glyphs until a place is swapped back in.
     fn take(l: &mut PlacedLabel) -> Self {
-        Self { x: l.x, y: l.y, angle: l.angle, glyphs: std::mem::take(&mut l.glyphs), way: None, fits: EVERY_FORM }
+        Self { x: l.x, y: l.y, angle: l.angle, glyphs: std::mem::take(&mut l.glyphs), way: None, fits: EVERY_FORM, inside: 0 }
     }
 
     fn swap(&mut self, l: &mut PlacedLabel) {
@@ -3376,6 +3390,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             tier: 0.0,
             rank: Rank::NONE,
             priority,
+            box_area: 0.0,
             key,
             alternatives: Vec::new(),
             way: None,
@@ -3383,6 +3398,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             lock_form: 0,
             lock_lines: 0,
             fits: EVERY_FORM,
+            inside: 0,
             curves: None,
             line: None,
             row: usize::MAX,
@@ -3414,7 +3430,8 @@ fn tile_candidate(label: PlacedLabel, priority: f64, i: usize) -> Candidate {
 
 /// The order labels are placed in: the heavier first, then the layer above and the class listed
 /// first, then the higher rank among a class's own labels (#4826), then the higher priority; a
-/// priority of no number last, not first (`total_cmp` puts NaN above everything).
+/// priority of no number last, not first (`total_cmp` puts NaN above everything). Among those still
+/// equal, as points' labels are, the smaller box, which leaves more room for others (#4826).
 fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     let rank = |p: f64| if p.is_nan() { f64::NEG_INFINITY } else { p };
     b.weight
@@ -3422,6 +3439,7 @@ fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
         .then_with(|| b.tier.total_cmp(&a.tier))
         .then_with(|| b.rank.total_cmp(&a.rank))
         .then_with(|| rank(b.priority).total_cmp(&rank(a.priority)))
+        .then_with(|| a.box_area.total_cmp(&b.box_area))
 }
 
 #[cfg(test)]
@@ -4104,8 +4122,7 @@ fn gpu_turned(
     let (sky, fog) = tilt_sky(map);
     let tilt = Some(SceneTilt { camera: view.camera, sky: mesh::premul(sky), fog: mesh::premul(fog) });
     if view.camera.pitch == 0.0 {
-        let (bw, bh) = view.camera.rotated_size(view.width, view.height);
-        let north = View { width: bw.ceil() + 2.0, height: bh.ceil() + 2.0, camera: Camera { bearing: 0.0, ..view.camera }, ..*view };
+        let north = turned_north(view);
         let Some(RenderOutput::Gpu(scene)) =
             render_frame(map, &north, full_res_rasters, Backend::Gpu, Labels::Turned(view), false, failed_source, env)
         else {
@@ -5439,12 +5456,30 @@ pub fn sync_tilted_view(map: &mut Map, view: &View) -> bool {
     sync_tilted(map, view, &bands, false, &Env::default())
 }
 
-/// Reads what a flat `view` shows of the map's streamed layers, without waiting, as drawing it
-/// does: takes in the reads that finished and starts those the view lacks. A copy of the map drawn
-/// off the UI thread then has nothing of its own to read. True while reads are still on their way.
+/// Reads what `view` shows of the map's streamed layers, without waiting, as drawing it does (flat,
+/// turned, tilted or on the globe): takes in the reads that finished and starts those the view
+/// lacks. A copy of the map drawn off the UI thread then has nothing of its own to read
+/// ([`Map::leave_reads`]). True while reads are still on their way.
 pub fn sync_view(map: &mut Map, view: &View) -> bool {
+    let mut view = *view;
+    view.camera.bearing = rustgis_map::camera::normalize_bearing(view.camera.bearing);
+    view.camera.pitch = rustgis_map::camera::normalize_pitch(view.camera.pitch);
+    if !map.projection.is_globe() {
+        if view.camera.pitch != 0.0 {
+            return sync_tilted_view(map, &view);
+        }
+        if view.camera.bearing != 0.0 {
+            view = turned_north(&view);
+        }
+    }
     let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
-    map.sync_sources_in(&view_lonlat(map, view), view_own(map, view).as_ref(), scale, false, &Env::default())
+    map.sync_sources_in(&view_lonlat(map, &view), view_own(map, &view).as_ref(), scale, false, &Env::default())
+}
+
+/// The north-up view a turned flat `view` is drawn from: large enough to hold it.
+fn turned_north(view: &View) -> View {
+    let (bw, bh) = view.camera.rotated_size(view.width, view.height);
+    View { width: bw.ceil() + 2.0, height: bh.ceil() + 2.0, camera: Camera { bearing: 0.0, ..view.camera }, ..*view }
 }
 
 /// Reads the streamed layers once for a tilted `view`: every layer drawn in one of its `bands`
@@ -5626,8 +5661,7 @@ fn render_turned(
     failed_source: &mut Option<u64>,
     env: &Env,
 ) -> Option<Rendered> {
-    let (bw, bh) = view.camera.rotated_size(view.width, view.height);
-    let north = View { width: bw.ceil() + 2.0, height: bh.ceil() + 2.0, camera: Camera { bearing: 0.0, ..view.camera }, ..*view };
+    let north = turned_north(view);
     let Some(RenderOutput::Cpu(mut r)) =
         render_frame(map, &north, full_res_rasters, Backend::Cpu, Labels::Turned(view), record, failed_source, env)
     else {
@@ -8828,9 +8862,10 @@ fn render_frame_attempt(
                 // into map units (not the layer's, scaled by its symbol size).
                 let reach_cull = ctx.cull.padded(0.0, offset_reach * ctx.view.pixels_per_point * map_per_px);
                 let skip_far_rows = shown.is_none() && !any_moved && locked_rounds.is_empty();
-                // Whether any class may read a polygon's shape past its label point and extent: another
-                // place inside it, a curve along it, a guide near it. (Read off every class's settings,
-                // whether or not a row uses it.)
+                // Whether any class may need a polygon's exact shape past its label point and extent:
+                // another place inside it, a curve along it, a guide near it. (Read off every class's
+                // settings, whether or not a row uses it. Where none does, whether a name is whole
+                // inside is read off the shape as drawn, the same on the frames after the first.)
                 let shape_needed =
                     labels.in_order().any(|c| c.other_positions || c.placement == LabelPlacement::Curved || c.guide.is_some());
                 let mut since_look = 0usize;
@@ -8851,7 +8886,7 @@ fn render_frame_attempt(
                         continue;
                     }
                     // The label point a frame before it worked out from the exact geometry (#4387), when
-                    // nothing reads the polygon's shape past its point and extent: then it isn't projected
+                    // nothing needs the polygon's exact shape past its point and extent: then it isn't projected
                     // again, and the display copy stands for it (same kind, same extent).
                     // (A polygon's alone: a layer of mixed shapes has lines and points, placed from their own shape.)
                     let cached = (project_per_row && !shape_needed && matches!(g, Geometry::Polygon(_)))
@@ -9041,6 +9076,13 @@ fn render_frame_attempt(
                             }
                         });
                         let (bw, bh) = (text::spaced_block_width(&text, csize, face, class.spacing), text::block_height(&text, csize));
+                        // The area of its box, for the order: of its text as placed, so measured again
+                        // where that is abbreviated or unwrapped to follow a line. (Letters spread
+                        // along a line take its length, not the name's: by it, the names of the
+                        // longest lines would come last.)
+                        let box_of =
+                            |text: &str| text::spaced_block_width(text, csize, face, class.spacing) * text::block_height(text, csize);
+                        let mut box_area = bw * bh;
                         let from_shown = |(x, y): (f32, f32)| match shown {
                             Some(to) => to
                                 .camera
@@ -9066,7 +9108,7 @@ fn render_frame_attempt(
                         };
                         let place = |p: LabelPlacement| place_at((x as f32, y as f32), p);
                         // A point's or a polygon's label may go on two lines where it fits nowhere on one
-                        // (#3779, #3849).
+                        // (#3779, #3849), a polygon's also where only that is whole inside it (#4855).
                         let may_stack =
                             class.stack && (is_point || matches!(g, Geometry::Polygon(_))) && moved.is_none() && !class.show_all;
                         // And at a smaller size, down to its class's minimum (#3898).
@@ -9092,6 +9134,8 @@ fn render_frame_attempt(
                         let mut line_places = None;
                         // Turned square to a line: no other places round its point.
                         let mut squared = false;
+                        // The forms whole inside its polygon at its first place (`LabelPlace::inside`).
+                        let mut inside = 0;
                         if let Some((mx, my)) = moved {
                             places.push((0, mx as f32, my as f32, None, Vec::new()));
                         } else if let (LabelPlacement::Parallel | LabelPlacement::Curved, Geometry::Line(parts)) = (class.placement, g) {
@@ -9197,6 +9241,7 @@ fn render_frame_attempt(
                                         at = close(&a);
                                         if !at.is_empty() {
                                             (text, chars, advances) = (short, c, a);
+                                            box_area = box_of(&text);
                                         }
                                     }
                                     // Spread over `stretch` of the line, the middle first; where it
@@ -9339,6 +9384,7 @@ fn render_frame_attempt(
                                                 glyphs: Vec::new(),
                                                 way: None,
                                                 fits: EVERY_FORM,
+                                                inside: 0,
                                             });
                                         } else {
                                             places.push((i, x, y, Some(angle), Vec::new()));
@@ -9352,6 +9398,7 @@ fn render_frame_attempt(
                                             glyphs: Vec::new(),
                                             way: None,
                                             fits: EVERY_FORM,
+                                            inside: 0,
                                         });
                                     }
                                 }
@@ -9423,6 +9470,7 @@ fn render_frame_attempt(
                             squared = true;
                             places.push((0, cx, cy, None, glyphs));
                             text = unwrapped.take().unwrap_or_default();
+                            box_area = box_of(&text);
                         } else if let (Some(line_text), Geometry::Polygon(polys)) = (unwrapped.as_deref(), g)
                             && class.placement == LabelPlacement::Curved
                             && let Some(((cx, cy), glyphs)) = area_labels::glyphs(
@@ -9437,6 +9485,7 @@ fn render_frame_attempt(
                         {
                             places.push((0, cx, cy, None, glyphs));
                             text = unwrapped.take().unwrap_or_default();
+                            box_area = box_of(&text);
                         } else {
                             let (lx, ly) = place(class.placement);
                             // Turned by its angle expression (degrees clockwise), about its centre,
@@ -9471,8 +9520,10 @@ fn render_frame_attempt(
                             // Its part's rings as shown, whole and cut to the view: each thinned once.
                             // The box round it is the whole one's, which the search inside thins first.
                             let rings: [std::cell::OnceCell<_>; 2] = Default::default();
+                            // (As it is drawn, also while a selection has the exact shapes at hand.)
+                            let shape = if shape_needed { g } else { unmerged.get(row).copied().flatten().unwrap_or(drawn) };
                             let ringed = |clip: bool| {
-                                rings[usize::from(clip)].get_or_init(|| area_labels::shown_rings(ctx, g, shown, clip)).as_ref()
+                                rings[usize::from(clip)].get_or_init(|| area_labels::shown_rings(ctx, shape, shown, clip)).as_ref()
                             };
                             let pole = |clip: bool| area_labels::pole(ctx, ringed(clip)?.clone(), bw / bh, shown);
                             // The place a search found, in the view shown, and whether it searched
@@ -9647,13 +9698,51 @@ fn render_frame_attempt(
                                                 })
                                             });
                                             let place = slot((fits != 0).then_some(there));
-                                            LabelPlace { way: (fits & !AS_BUILT != 0).then_some(class.placement), fits, ..place }
+                                            // (Each form that fits here is whole inside. A text that
+                                            // doesn't break goes through its places in their order.)
+                                            let breaks = may_stack && shapes.get(1).is_some_and(Option::is_some);
+                                            let inside = if breaks { fits & (AS_BUILT | ON_TWO) } else { 0 };
+                                            let way = (fits & !AS_BUILT != 0).then_some(class.placement);
+                                            LabelPlace { way, fits, inside, ..place }
                                         }));
                                     }
                                 }
                             }
                             if fixed_places {
                                 later.resize(INSIDE_PLACES + ROUND_PLACES, LabelPlace::from((f32::NAN, f32::NAN)));
+                            }
+                            let (px, py) = first.map_or((lx, ly), |first| place_at(first, class.placement));
+                            // Whether it is whole inside its polygon at its first place and its label
+                            // point, on one line and on two (#4855). Judged in the rings its first
+                            // place was searched in: in part of the polygon in view, whole there.
+                            let mut own_inside = 0;
+                            let two = (may_stack && !is_point && turned.is_none() && lock.is_none())
+                                .then(|| rustgis_map::symbology::stacked(&text))
+                                .flatten()
+                                .map(|two| (text::spaced_block_width(&two, csize, face, class.spacing), text::block_height(&two, csize)));
+                            // (A polygon smaller on the screen than the name either way has its outline
+                            // left unread; a point over, for rounding.)
+                            let room = |(w, h): (f32, f32)| {
+                                let flat = globe.is_none() && shown.is_none() && ctx.view.camera.bearing == 0.0;
+                                let Some(e) = extents.get(row).filter(|_| flat) else { return true };
+                                let across = |side: f64| (side / ctx.view.camera.res) as f32 + 1.0;
+                                w * label_factor <= across(e.width()) && h * label_factor <= across(e.height())
+                            };
+                            if let Some(two) = two.filter(|two| room((bw, bh)) || room(*two))
+                                && let Some(rings) = ringed(search_origin.is_some_and(|(_, clip)| clip))
+                            {
+                                let off = |(w, h)| class.placement.offset(w, h, marker, is_point);
+                                let holds = |at: (f32, f32), (w, h): (f32, f32)| {
+                                    let ((x1, y1), (x2, y2)) = (off((bw, bh)), off((w, h)));
+                                    to_shown(at).is_some_and(|(x, y)| {
+                                        let there = (x + (x2 - x1) * label_factor, y + (y2 - y1) * label_factor);
+                                        area_labels::box_inside(rings, there, (w * label_factor, h * label_factor))
+                                    })
+                                };
+                                let of = |at| (u8::from(holds(at, (bw, bh))) * AS_BUILT) | (u8::from(holds(at, two)) * ON_TWO);
+                                inside = of((px, py));
+                                // (With one place, its label point is the first.)
+                                own_inside = if first.is_some() && own { of((lx, ly)) } else { 0 };
                             }
                             // Each place on the map, while the lock is taken (never from a tilted
                             // view): it keeps the one it took.
@@ -9687,21 +9776,22 @@ fn render_frame_attempt(
                                     glyphs: Vec::new(),
                                     way: Some(class.placement),
                                     fits: EVERY_FORM,
+                                    inside: own_inside,
                                 });
                                 line_alternatives.append(&mut later);
                                 // Its first place and these: what a lock's form numbers count from.
                                 debug_assert!(!fixed_places || line_alternatives.len() + 1 == usize::from(STACKING_PLACES));
                             }
-                            let (px, py) = first.map_or((lx, ly), |first| place_at(first, class.placement));
                             places.push((0, px, py, turned, Vec::new()));
                         }
                         // Heavier classes first (#2803; labels moved by hand before all of them,
                         // so the others keep off them), then, among equals, layers above, the
                         // classes listed first (#732), then the class's own priority (#4826), then
-                        // bigger polygons: a class (ci ≤ MAX_LABEL_CLASSES, 1e9 each) never
-                        // outweighs a layer (1e12), nor an area (≤ 1e8) a class. A line's repeats
-                        // come after its label at the middle, nearest first (lines have no area),
-                        // and share its rank: a line that ranks higher has them all first.
+                        // bigger polygons, then the smaller box (`box_area`): a class (ci ≤
+                        // MAX_LABEL_CLASSES, 1e9 each) never outweighs a layer (1e12), nor an area
+                        // (≤ 1e8) a class. A line's repeats come after its label at the middle,
+                        // nearest first (lines have no area), and share its rank: a line that ranks
+                        // higher has them all first.
                         let weight = if moved.is_some() { PLACED_FIRST } else { class.weight };
                         let tier = (n_layers - li) as f64 * 1e12 - ci as f64 * 1e9;
                         let rank = label_ranks.get(ci).and_then(Option::as_ref).map_or(Rank::NONE, |r| r.of(ds_ptr, row));
@@ -9839,8 +9929,10 @@ fn render_frame_attempt(
                                         callout_anchor: anchor.map(|(ax, ay)| [ax as f32 - lx, ay as f32 - ly]),
                                         callout_offset: lock.as_ref().and_then(|k| k.get(&key)).and_then(|won| won.callout),
                                         callout_kept: from.is_some(),
-                                        // (At its label point, not at a place kept in fields.)
-                                        callout_dot: matches!(g, Geometry::Polygon(_)) && from.is_none(),
+                                        // (At a polygon's label point, or at the one an annotation made
+                                        // of its label keeps in its fields.)
+                                        callout_dot: if from.is_some() { class.callout_dot } else { matches!(g, Geometry::Polygon(_)) },
+                                        callout_underline: class.line_style == rustgis_map::symbology::CalloutStyle::Underline,
                                         pinned: moved.is_some(),
                                         source: fid.map(|id| (lid, id, ci as u32)),
                                         ..Default::default()
@@ -9857,6 +9949,7 @@ fn render_frame_attempt(
                                 tier,
                                 rank,
                                 priority: pri - i as f64,
+                                box_area: if moved.is_some() || class.by.size.is_some() { 0.0 } else { box_area },
                                 key,
                                 alternatives,
                                 way,
@@ -9864,6 +9957,7 @@ fn render_frame_attempt(
                                 lock_form,
                                 lock_lines: lock.as_ref().and_then(|k| k.get(&key)).map_or(0, |won| won.lines),
                                 fits: EVERY_FORM,
+                                inside,
                                 curves: curves.take(),
                                 line: line_places.take(),
                                 row,
@@ -11608,7 +11702,7 @@ fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)
     } else {
         let mut first = None;
         let mut alternatives = Vec::new();
-        let own = LabelPlace { way: c.way, fits: c.fits, ..LabelPlace::take(&mut c.label) };
+        let own = LabelPlace { way: c.way, fits: c.fits, inside: c.inside, ..LabelPlace::take(&mut c.label) };
         for mut p in std::iter::once(own).chain(std::mem::take(&mut c.alternatives)) {
             if p.transform(&mut c.label, at) {
                 // (Its own place is tried as built, so not one only another form fits.)
@@ -11628,6 +11722,7 @@ fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)
             }
         };
         c.fits = first.fits;
+        c.inside = first.inside;
         c.way = first.way;
         first.swap(&mut c.label);
         c.alternatives = alternatives;
@@ -11785,6 +11880,19 @@ fn text_edges(l: &PlacedLabel) -> Vec<[f32; 4]> {
     label_boxes(&PlacedLabel { collide: rustgis_tiles::Collide { text_padding, ..l.collide }, ..l.clone() }).0
 }
 
+/// [`text_edges`] without the room of an underline: those of the name alone.
+fn name_edges(l: &PlacedLabel) -> Vec<[f32; 4]> {
+    text_edges(&PlacedLabel { collide: rustgis_tiles::Collide { callout_underline: false, ..l.collide }, ..l.clone() })
+}
+
+/// How much farther down than `b`, a box of a label's name, its underline reaches (points, its halo
+/// with it): below 0 for one within it, none for a name that takes no underline.
+fn underline_room(l: &PlacedLabel, b: &[f32; 4]) -> Option<f32> {
+    let [.., down] = l.collide.callout_underline.then(|| text::underline(l))??;
+    let halo = if l.halo.is_some() { 1.0 } else { 0.0 };
+    Some(l.y + down + text::CALLOUT_WIDTH / 2.0 + halo - b[3])
+}
+
 /// The extent of boxes (`[x0, y0, x1, y1]` each); none for none.
 fn boxes_extent(boxes: &[[f32; 4]]) -> Option<[f32; 4]> {
     let e = boxes
@@ -11793,15 +11901,33 @@ fn boxes_extent(boxes: &[[f32; 4]]) -> Option<[f32; 4]> {
     (e[0] <= e[2] && e[1] <= e[3]).then_some(e)
 }
 
-/// The callout's line a label would have where it is now, as offsets from its `x`, `y`: from its
-/// feature (`collide.callout_anchor`) towards the middle of its text, when its class has callouts.
+/// The callout's line a label would have where it is now and its name's underline, as offsets from
+/// its `x`, `y`: from its feature (`collide.callout_anchor`) to the underline where it has one, else
+/// towards the middle of its text, when its class has callouts.
 /// For showing a label being moved by hand. (Where it is dropped, the line may go to another letter,
 /// clear of the other names, or not be drawn, over the label's own polygon: neither is known here.)
-pub fn callout_to(l: &PlacedLabel) -> Option<[f32; 4]> {
-    let [ax, ay] = l.collide.callout_anchor.filter(|_| l.collide.callout_reach > 0.0)?;
-    let edge = callout_line(&text_edges(l), [l.x + ax, l.y + ay])?;
-    let line = label_line::Letters::of(l).line(edge, None, |_| true)?;
-    Some([line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y])
+pub fn callout_to(l: &PlacedLabel) -> [Option<[f32; 4]>; 2] {
+    let feature = l.collide.callout_anchor.filter(|_| l.collide.callout_reach > 0.0).map(|[ax, ay]| [l.x + ax, l.y + ay]);
+    let edge = feature.and_then(|f| callout_line(&name_edges(l), f));
+    edge.map_or([None; 2], |edge| lines_to_letters(l, edge, None, |_, _| true))
+}
+
+/// A label's line from its feature to its letters and its name's underline, where it has each, as
+/// offsets from its `x`, `y`: to the underline where its class has one and it can be drawn, else as
+/// [`label_line::Letters::line`] has it. Each is asked whether it is `clear` of the other names, and
+/// told whether it starts at the feature (an underline doesn't).
+fn lines_to_letters(
+    l: &PlacedLabel,
+    placed: [f32; 4],
+    most: Option<f32>,
+    mut clear: impl FnMut(&[f32; 4], bool) -> bool,
+) -> [Option<[f32; 4]>; 2] {
+    let letters = label_line::Letters::of(l);
+    let lines = match letters.underlined(l, [placed[0], placed[1]], most, &mut clear) {
+        Some(both) => both.map(Some),
+        None => [letters.line(placed, most, |line| clear(line, true)), None],
+    };
+    lines.map(|line| line.map(|[x0, y0, x1, y1]| [x0 - l.x, y0 - l.y, x1 - l.x, y1 - l.y]))
 }
 
 /// The most entries of the grid of texts a placement goes through for its lines to keep off them.
@@ -11813,12 +11939,17 @@ thread_local! {
     static LINE_LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(MOST_LINE_LOOKS) };
 }
 
-/// Draws the line of each placed label that has one to its letters (#4825): towards the middle of
+/// Draws the line of each placed label that has one to its letters (#4825): to the underline of its
+/// name where its class has them and its feature isn't above it, else towards the middle of
 /// its name, or, where that would cross the text of another label or is longer than its callout's
 /// longest, to the nearest of them. One neither will do for, or can't be told to within the `looks`
 /// left, stays as it was placed. A label moved farther than that longest, by repel or by hand, has
-/// no limit: told by how far it is, as a lock doesn't say what moved it. (Each line takes about a
-/// tenth of a millisecond, its letters' outlines most of it; whether the frame was asked to stop
+/// no limit: told by how far it is, as a lock doesn't say what moved it. Nor, where names are
+/// underlined, has a class whose lines start at fields (`callout_from`, setting `callout_kept`)
+/// with callouts at their shortest (`CALLOUT_REACH.start()`, 5 points): Convert To Annotation sets
+/// that for a repelled class whose lines have no limit, and another field-fed class (such as a
+/// copied annotation style) at that reach can't be told from it. Above that reach, field-fed
+/// underlined lines still keep to `callout_reach`. (Each line takes about a tenth of a millisecond, its letters' outlines most of it; whether the frame was asked to stop
 /// isn't looked at.)
 fn draw_to_letters(out: &mut Placement, mut looks: u64, w: f32, h: f32) {
     if out.labels.iter().all(|l| l.collide.callout.is_none()) {
@@ -11836,21 +11967,24 @@ fn draw_to_letters(out: &mut Placement, mut looks: u64, w: f32, h: f32) {
     for (i, l) in out.labels.iter_mut().enumerate() {
         let Some([x0, y0, x1, y1]) = l.collide.callout.filter(|_| looks > 0) else { continue };
         // (Within a hundredth of a point, as it is worked out again from where it was drawn.)
-        let near = callout_line(&text_edges(l), [l.x + x0, l.y + y0]);
+        let near = callout_line(&name_edges(l), [l.x + x0, l.y + y0]);
+        let line_only = l.collide.callout_underline
+            && l.collide.callout_kept
+            && f64::from(l.collide.callout_reach) <= *rustgis_map::symbology::CALLOUT_REACH.start();
         let most = Some(l.collide.callout_reach)
-            .filter(|&most| !l.collide.pinned && near.is_some_and(|n| (n[2] - n[0]).hypot(n[3] - n[1]) <= most + 0.01));
-        let clear = |line: &[f32; 4]| {
+            .filter(|&most| !(l.collide.pinned || line_only) && near.is_some_and(|n| (n[2] - n[0]).hypot(n[3] - n[1]) <= most + 0.01));
+        let clear = |line: &[f32; 4], from_feature: bool| {
             let mut through = false;
+            let runs = if from_feature { repel::runs_through } else { repel::runs_over };
             let looked = texts.each_hit(&repel::extent(line), &mut found, looks, |k, b| {
-                through |= owners.get(k) != Some(&i) && repel::runs_through(line, b);
+                through |= owners.get(k) != Some(&i) && runs(line, b);
             });
             // (Past them, the look stopped short and told none.)
             let whole = looked <= looks;
             looks = looks.saturating_sub(looked);
             whole && !through
         };
-        let line = label_line::Letters::of(l).line([l.x + x0, l.y + y0, l.x + x1, l.y + y1], most, clear);
-        l.collide.callout = line.map(|line| [line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y]);
+        [l.collide.callout, l.collide.underline] = lines_to_letters(l, [l.x + x0, l.y + y0, l.x + x1, l.y + y1], most, clear);
     }
 }
 
@@ -11877,14 +12011,22 @@ fn nearest_box_point(text: &[[f32; 4]], anchor: [f32; 2], offset: [f32; 2]) -> O
         .min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
+/// How far from its feature a label that can be underlined would rather be than have its feature
+/// above it, where it can't (points): only to tell places otherwise alike.
+const ABOVE_COST: f32 = 0.5;
+
 /// Where a crowded label with a callout goes: the nearest free spot for its text's boxes, inside
 /// the view, whose line from its feature at `anchor` to the nearest one of its text's boxes
 /// (`edges`, [`text_edges`]) is at most `reach` long (points), and which doesn't cover the feature.
+/// With the `room` an underline takes under its boxes ([`underline_room`]; none: it takes no
+/// underline), they reach so much farther down where its feature isn't above it, its underline is
+/// inside the view too, and such a spot comes before one as near where it is.
 /// The offset that moves it there and that line (from, to), or none.
 #[expect(clippy::too_many_arguments, reason = "the boxes that collide and the edges its line ends at, besides where and how far it may go")]
 fn callout_spot(
     text: &[[f32; 4]],
     edges: &[[f32; 4]],
+    room: Option<f32>,
     anchor: [f32; 2],
     reach: f32,
     free: impl Fn(&[f32; 4]) -> bool,
@@ -11892,7 +12034,7 @@ fn callout_spot(
     h: f32,
     spots: &mut usize,
 ) -> Option<(f32, f32, [f32; 4])> {
-    let ext = boxes_extent(edges)?;
+    let (ext, whole) = (boxes_extent(edges)?, boxes_extent(text)?);
     if !(anchor[0].is_finite() && anchor[1].is_finite() && reach.is_finite()) {
         return None;
     }
@@ -11905,30 +12047,36 @@ fn callout_spot(
         let d = ring as f32 * step;
         // More directions farther out, so the spots stay about as close together.
         let n = ((d * 0.75) as usize).clamp(8, 64);
-        let mut best: Option<(f32, f32, f32, [f32; 4])> = None;
+        let mut best: Option<(f32, f32, f32, [f32; 4], f32)> = None;
         for k in 0..n {
             let a = k as f32 / n as f32 * std::f32::consts::TAU;
             let (dx, dy) = (d * a.cos(), d * a.sin());
             let moved = |b: &[f32; 4]| [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy];
             let e = moved(&ext);
-            if e[0] < 0.0 || e[1] < 0.0 || e[2] > w || e[3] > h {
+            let (down, above, bottom) = match room {
+                Some(room) if label_line::meets_underline(&e, anchor).is_some() => (room.max(0.0), 0.0, e[3].max(whole[3] + dy + room)),
+                Some(_) => (0.0, ABOVE_COST, e[3]),
+                None => (0.0, 0.0, e[3]),
+            };
+            if e[0] < 0.0 || e[1] < 0.0 || e[2] > w || bottom > h {
                 continue;
             }
             // The line ends at the nearest box's edge; text over the feature hides it.
             let Some((len, to)) = nearest_box_point(edges, anchor, [dx, dy]) else { continue };
-            if len > reach || len < 1.0 || best.is_some_and(|b| len >= b.0) {
+            let cost = len + above;
+            if len > reach || len < 1.0 || best.is_some_and(|b| cost >= b.4) {
                 continue;
             }
             if *spots == 0 {
-                return best.map(|(_, dx, dy, line)| (dx, dy, line));
+                return best.map(|(_, dx, dy, line, _)| (dx, dy, line));
             }
             *spots -= 1;
-            if !text.iter().all(|b| free(&moved(b))) {
+            if !text.iter().map(moved).all(|b| free(&[b[0], b[1], b[2], b[3] + down])) {
                 continue;
             }
-            best = Some((len, dx, dy, [anchor[0], anchor[1], to[0], to[1]]));
+            best = Some((len, dx, dy, [anchor[0], anchor[1], to[0], to[1]], cost));
         }
-        if let Some((_, dx, dy, line)) = best {
+        if let Some((_, dx, dy, line, _)) = best {
             return Some((dx, dy, line));
         }
     }
@@ -12018,7 +12166,8 @@ thread_local! {
 /// outside it are left out), and the boxes are kept in a grid so a crowded view stays quick.
 ///
 /// A label with alternatives (#1011) tries its own place, then each of them in turn, and takes
-/// the first where all of it shows; where none does, its own place shows what fits there.
+/// the first where all of it shows; where none does, its own place shows what fits there. Those
+/// where it is whole inside its polygon go before them all (#4855).
 #[cfg(test)]
 fn place_labels(cands: impl IntoIterator<Item = impl Into<Candidate>>, fixed: Vec<PlacedLabel>, w: f32, h: f32, locked: bool) -> Placement {
     place_labels_with_previews(cands, fixed, Vec::new(), w, h, locked, true)
@@ -12069,6 +12218,7 @@ fn place_labels_with_previews(
             lock_form,
             lock_lines,
             fits,
+            inside,
             curves,
             line,
             remove_duplicates,
@@ -12123,9 +12273,18 @@ fn place_labels_with_previews(
                     .chain(alternatives.iter().map(|p| (p.x, p.y, p.angle, p.way, p.fits)))
                     .collect()
             });
+            // A polygon's that stacks goes first where it is whole inside the polygon on one line,
+            // then where it is on two (#4855), then through all its places and forms as any does.
+            let mut whole_inside: Vec<usize> = Vec::new();
+            if may_reshape && forms.two {
+                for form in 0..2 {
+                    let places = std::iter::once(inside).chain(alternatives.iter().map(|p| p.inside)).enumerate();
+                    whole_inside.extend(places.filter(|(_, inside)| (inside >> form) & 1 == 1).map(|(p, _)| count * form + p));
+                }
+            }
             // The form `l` holds, by its number.
             let mut form = 0;
-            let original = LabelPlace { fits, ..LabelPlace::take(&mut l) };
+            let original = LabelPlace { fits, inside, ..LabelPlace::take(&mut l) };
             // A failed curve at the middle still appears there once in View Unplaced.
             if curves.is_some() {
                 let (text, icon) = label_boxes(&l);
@@ -12135,10 +12294,11 @@ fn place_labels_with_previews(
             }
             let mut ready = std::iter::once(original).chain(alternatives);
             let total = count * if may_reshape { forms.available() } else { 1 };
-            for i in 0..total {
-                if may_reshape && i > 0 && i % count == 0 {
-                    // None fits so far: in the next form, if the label has it. (Its box is
-                    // measured only now.)
+            let others = (0..total).filter(|i| whole_inside.binary_search(i).is_err());
+            for i in whole_inside.iter().copied().chain(others) {
+                if may_reshape && i / count != form {
+                    // None fits so far: in the form of the next place to try, if the label has it.
+                    // (Its box is measured only now.)
                     form = i / count;
                     reshape(&mut l, &mut reshaped, &mut built, forms.get(form));
                 }
@@ -12155,7 +12315,12 @@ fn place_labels_with_previews(
                         layouts_left = layouts_left.saturating_sub(1);
                         curves.place(i, &mut l)
                     }
-                    None if i < count => ready.next(),
+                    None if i < count => match &bases {
+                        // (Taken in any order, and again as built after another form. With no glyphs: a
+                        // label reshapes only where it is `upright`, which a label with glyphs isn't.)
+                        Some(bases) => bases.get(i).map(|&(x, y, angle, _, fits)| LabelPlace { angle, fits, ..LabelPlace::from((x, y)) }),
+                        None => ready.next(),
+                    },
                     None => bases.as_ref().and_then(|bases| bases.get(i % count)).zip(reshaped.as_ref()).and_then(
                         |(&(x, y, angle, way, fits), r)| {
                             // Only in a form that fits this place.
@@ -12250,8 +12415,9 @@ fn place_labels_with_previews(
                 // nearest free spot within its reach, a line drawn back to its feature. With no such
                 // spot it stays, and is left out, or shown over the others when its class shows all.
                 searches -= 1;
+                let room = boxes_extent(&text).and_then(|b| underline_room(&l, &b));
                 if let Some((dx, dy, line)) =
-                    callout_spot(&text, &text_edges(&l), f, collide.callout_reach, |b| !taken(b), w, h, &mut spots)
+                    callout_spot(&text, &text_edges(&l), room, f, collide.callout_reach, |b| !taken(b), w, h, &mut spots)
                 {
                     moved_by = Some([dx, dy]);
                     l.x += dx;
@@ -12272,8 +12438,12 @@ fn place_labels_with_previews(
                 l.collide.callout = Some(relative(&l, line));
             }
             // A name mostly over its own polygon needs no line back to it (#4825).
-            if l.collide.callout.is_some() && ground.is_some_and(|g| g.holds_half(&text_edges(&l))) {
+            if l.collide.callout.is_some() && ground.is_some_and(|g| g.holds_half(&name_edges(&l))) {
                 l.collide.callout = None;
+            }
+            // An underline takes room under it.
+            if collide.callout_underline && l.collide.callout.is_some() {
+                text = label_boxes(&l).0;
             }
             // Checked where it ends up, after a callout moved it: a duplicate takes no room and isn't
             // shown as unplaced, even when it was also short of room, as being a duplicate comes first.
@@ -12320,9 +12490,10 @@ fn place_labels_with_previews(
                 l.collide.callout_anchor = Some([f[0] - l.x, f[1] - l.y]);
             }
             if repel.is_some() {
-                // (Taken elsewhere than its own place: as crowded as left out; in another form,
-                // smaller or on two lines, kept there.)
-                repelled.placed.insert(key, RepelPlaced { at: out.labels.len(), own: i == 0, reshaped: i >= count });
+                // (Taken elsewhere than its own place, or than the first where it is whole inside its
+                // polygon: as crowded as left out; in another form, smaller or on two lines, kept there.)
+                let own = i == 0 || whole_inside.first() == Some(&i);
+                repelled.placed.insert(key, RepelPlaced { at: out.labels.len(), own, reshaped: i >= count });
             }
             out.labels.push(l);
             out.keys.push((key, rustgis_map::LockedPlace { place: u8::try_from(i).unwrap_or(u8::MAX), callout: moved_by, lines: 0 }));
@@ -12434,7 +12605,7 @@ impl RepelStart {
 struct RepelPlaced {
     /// Its place in the placement's labels.
     at: usize,
-    /// At its own place.
+    /// At its own place, or the first where it is whole inside its polygon.
     own: bool,
     /// In another form than its first: smaller, or on two lines.
     reshaped: bool,
@@ -12551,17 +12722,19 @@ impl Repelled {
         }
         let mut movers: Vec<repel::Mover> = part
             .iter()
-            .map(|s| repel::Mover {
+            .map(|s| (s, label_extent(&s.label).unwrap_or(s.text)))
+            .map(|(s, edges)| repel::Mover {
                 text: s.text,
                 weight: s.weight,
                 own: s.own,
-                edges: label_extent(&s.label).unwrap_or(s.text),
+                edges,
                 feature: s.feature,
                 short: repel_short(s.repel, s.label.collide.callout_reach),
                 repel: s.repel,
                 shapes: s.shapes(),
                 dot: s.label.collide.callout_dot,
                 ground: s.ground.clone(),
+                under: underline_room(&s.label, &edges),
             })
             .collect();
         // What they keep off: the labels placed but theirs, as they collide, the obstacles and the
@@ -12651,7 +12824,7 @@ impl Repelled {
             }
             for (k, by) in moved.iter_mut().enumerate() {
                 let Some((spot, m)) = by.as_mut().filter(|_| !back[k]).zip(movers.get(k)) else { continue };
-                let b = repel::moved(&m.text, spot.by);
+                let b = m.taken(&m.text, spot.by, spot.routes.is_some());
                 // (Nor is its line drawn through one put back, nor the dot either's starts at under the
                 // other. The rooms they keep aren't asked for here: it would show fewer names.)
                 let dot = spot.routes.filter(|_| m.dot).map(|_| label_line::dot_box(m.feature, 0.0));
@@ -12875,7 +13048,15 @@ fn label_boxes(l: &PlacedLabel) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
                     text.push([x - r, y - r, x + r, y + r]);
                 }
             }
-            None => text.push([cx - tw / 2.0 - across, l.y - th / 2.0 - up_down, cx + tw / 2.0 + across, l.y + th / 2.0 + up_down]),
+            None => {
+                let mut b = [cx - tw / 2.0 - across, l.y - th / 2.0 - up_down, cx + tw / 2.0 + across, l.y + th / 2.0 + up_down];
+                // (Its underline too, where it has one by its feature's place.)
+                let edges = repel::grown(&b, rustgis_map::symbology::DEFAULT_LABEL_CLEARANCE - l.collide.text_padding.clamp(0.0, 100.0));
+                if l.collide.callout.is_some_and(|[x, y, ..]| label_line::meets_underline(&edges, [l.x + x, l.y + y]).is_some()) {
+                    b[3] += underline_room(l, &b).unwrap_or(0.0).max(0.0);
+                }
+                text.push(b);
+            }
         }
     }
     let icon = l
@@ -14431,7 +14612,7 @@ mod tests {
         let anchor = [extent[0], extent[3]];
         assert!(!boxes.iter().any(|b| b[0] <= anchor[0] && anchor[0] <= b[2] && b[1] <= anchor[1] && anchor[1] <= b[3]));
 
-        let (dx, dy, line) = callout_spot(&boxes, &boxes, anchor, 200.0, |_| true, 500.0, 500.0, &mut 100_000).expect("a spot");
+        let (dx, dy, line) = callout_spot(&boxes, &boxes, None, anchor, 200.0, |_| true, 500.0, 500.0, &mut 100_000).expect("a spot");
         let moved = boxes.iter().map(|b| [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy]).collect::<Vec<_>>();
         assert_eq!(Some(line), callout_line(&moved, anchor));
     }
@@ -14716,15 +14897,15 @@ mod tests {
         };
         let e = label_extent(&l).unwrap();
         assert!(e[0] < 150.0 && 150.0 < e[2] && e[1] < 50.0 && 50.0 < e[3], "{e:?}");
-        let [x0, y0, x1, y1] = callout_to(&l).expect("a line");
+        let [x0, y0, x1, y1] = callout_to(&l)[0].expect("a line");
         assert_eq!((x0, y0), (-60.0, 30.0), "from the feature");
         // Towards the middle of the text, as far as its letters: the feature is below and to the left.
         assert!((x0 * y1 - x1 * y0).abs() / x0.hypot(y0) < 0.5, "aimed at the middle: {x1}, {y1}");
         assert!((e[0]..150.0).contains(&(l.x + x1)) && (50.0..e[3] + 0.5).contains(&(l.y + y1)), "{x1}, {y1} by {e:?}");
         let none = PlacedLabel { collide: Collide { callout_reach: 0.0, ..l.collide }, ..l.clone() };
-        assert!(callout_to(&none).is_none(), "no callouts");
+        assert!(callout_to(&none)[0].is_none(), "no callouts");
         let over = PlacedLabel { collide: Collide { callout_anchor: Some([0.0, 0.0]), ..l.collide }, ..l.clone() };
-        assert!(callout_to(&over).is_none(), "the text over its feature");
+        assert!(callout_to(&over)[0].is_none(), "the text over its feature");
     }
 
     /// A label moved by hand is placed where it was put, over another and first, so the others keep
@@ -14792,7 +14973,7 @@ mod tests {
         // Its anchor names the feature from where it was moved to, as a drag's preview reads it.
         let [ax, ay] = second.collide.callout_anchor.expect("an anchor");
         assert!(((second.x + ax) - 100.0).abs() < 1e-3 && ((second.y + ay) - 60.0).abs() < 1e-3, "anchor follows the move");
-        let preview = callout_to(second).expect("a drag shows its line");
+        let preview = callout_to(second)[0].expect("a drag shows its line");
         assert_eq!((preview[0], preview[1]), (x0, y0), "from its feature too");
         let len = (x1 - x0).hypot(y1 - y0);
         assert!((1.0..=40.0).contains(&len), "{len} points");
@@ -15140,6 +15321,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            box_area: 0.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
             way: None,
@@ -15147,6 +15329,7 @@ mod tests {
             lock_form: 0,
             lock_lines: 0,
             fits: EVERY_FORM,
+            inside: 0,
             curves: None,
             line: None,
             row: 0,
@@ -15188,6 +15371,7 @@ mod tests {
                 LabelGlyph { text: "b".into(), dx: 5.0, dy: -1.0, angle: 0.4 },
             ],
             fits: EVERY_FORM,
+            inside: 0,
             way: None,
         };
         let candidate = Candidate {
@@ -15196,12 +15380,14 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            box_area: 0.0,
             key: (1, 0, 0, 0),
             way: None,
             forms: Forms::default(),
             lock_form: 0,
             lock_lines: 0,
             fits: EVERY_FORM,
+            inside: 0,
             curves: None,
             line: None,
             row: 0,
@@ -15239,6 +15425,7 @@ mod tests {
                 LabelGlyph { text: "b".into(), dx: 5.0, dy: -1.0, angle: 0.4 },
             ],
             fits: EVERY_FORM,
+            inside: 0,
             way: None,
         };
         let c = Candidate {
@@ -15247,12 +15434,14 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            box_area: 0.0,
             key: (1, 0, 0, 0),
             way: None,
             forms: Forms::default(),
             lock_form: 0,
             lock_lines: 0,
             fits: EVERY_FORM,
+            inside: 0,
             curves: None,
             line: None,
             row: 0,
@@ -15284,6 +15473,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            box_area: 0.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
             way: None,
@@ -15291,6 +15481,7 @@ mod tests {
             lock_form: 0,
             lock_lines: 0,
             fits: EVERY_FORM,
+            inside: 0,
             curves: None,
             line: None,
             row: 0,
@@ -15351,6 +15542,7 @@ mod tests {
                         tier: 0.0,
                         rank: Rank::NONE,
                         priority: -f64::from(i),
+                        box_area: 0.0,
                         key: (u32::MAX, i as u64, 0, 0),
                         alternatives,
                         way: None,
@@ -15358,6 +15550,7 @@ mod tests {
                         lock_form: 0,
                         lock_lines: 0,
                         fits: EVERY_FORM,
+                        inside: 0,
                         curves: None,
                         line: None,
                         row: usize::MAX,
@@ -16135,15 +16328,15 @@ mod tests {
         let text = [[95.0, 98.0, 105.0, 102.0]];
         let free = |b: &[f32; 4]| b[0] > 300.0;
         let (dx, _, [x0, y0, x1, y1]) =
-            callout_spot(&text, &text, [100.0, 100.0], 300.0, free, 1000.0, 200.0, &mut 100_000).expect("a spot");
+            callout_spot(&text, &text, None, [100.0, 100.0], 300.0, free, 1000.0, 200.0, &mut 100_000).expect("a spot");
         assert!(dx > 195.0);
         let len = (x1 - x0).hypot(y1 - y0);
         assert!((150.0..=300.0).contains(&len), "{len} points");
         // Beyond its reach, none.
-        assert!(callout_spot(&text, &text, [100.0, 100.0], 100.0, free, 1000.0, 200.0, &mut 100_000).is_none());
+        assert!(callout_spot(&text, &text, None, [100.0, 100.0], 100.0, free, 1000.0, 200.0, &mut 100_000).is_none());
         // The placement's spots used up: it stops looking, and says how many it tried.
         let mut spots = 5;
-        assert!(callout_spot(&text, &text, [100.0, 100.0], 300.0, free, 1000.0, 200.0, &mut spots).is_none());
+        assert!(callout_spot(&text, &text, None, [100.0, 100.0], 300.0, free, 1000.0, 200.0, &mut spots).is_none());
         assert_eq!(spots, 0);
     }
 
@@ -16536,6 +16729,31 @@ mod tests {
         assert_eq!(notes[0].text, "1 crowded label(s) whose feature is out of sight were placed one at a time");
         assert_eq!(notes[0].loss, Some(rustgis_data::loss::LossCode::ApproximatedLabelRepel));
         assert!(said(true).is_empty());
+    }
+
+    /// A polygon's name with nothing in its way, at the place further inside where it is whole inside
+    /// (#4855), isn't crowded: more of them than the pass takes aren't counted as past its bound.
+    #[test]
+    fn repel_leaves_a_name_whole_inside_its_polygon() {
+        let names = (0..400u64).map(|i| {
+            let mut l = label("San Marino", 60.0 + (i % 10) as f32 * 120.0, None, 0.0);
+            l.y = 30.0 + (i / 10) as f32 * 40.0;
+            l.collide.callout_anchor = Some([0.0, 0.0]);
+            let way = Some(LabelPlacement::Center);
+            let further = LabelPlace { way, inside: AS_BUILT, ..LabelPlace::from((l.x + 5.0, l.y)) };
+            Candidate {
+                repel: Some(rustgis_map::LabelRepel::default()),
+                forms: Forms::new(true, 12.0, None),
+                way,
+                alternatives: vec![further],
+                ..(l, -(i as f64), (1, i, 0, 0)).into()
+            }
+        });
+        let _ = approximations::take();
+        let p = place_labels_with_previews(names, Vec::new(), Vec::new(), 1300.0, 1700.0, false, false);
+        assert_eq!(p.labels.len(), 400);
+        assert!(p.labels.iter().all(|l| l.text == "San Marino" && (l.x - 65.0) % 120.0 == 0.0), "each where it is inside");
+        assert!(approximations::take().is_empty());
     }
 
     /// A look at the grid stops at the first cell that takes it past its bound, saying so and
@@ -17231,7 +17449,7 @@ mod tests {
     fn locked_labels_keep_full_width_feature_ids() {
         let mut m = Map::new("Map");
         let mut d = Dataset::new("pts", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
-        for (name, lon) in [("Alpha", -0.1), ("Beta", 0.1)] {
+        for (name, lon) in [("Beta", -0.1), ("Alpha", 0.1)] {
             d.push(Some(Geometry::Point(Coord::new(lon, 0.0))), vec![Value::Text(name.into())]);
         }
         d.features.set_id(0, 1);
@@ -17247,13 +17465,13 @@ mod tests {
             sky: false,
         };
         let texts = |m: &mut Map, view: &View| render(m, view).unwrap().labels.into_iter().map(|l| l.text).collect::<Vec<_>>();
-        assert_eq!(texts(&mut m, &view), ["Alpha"]);
+        assert_eq!(texts(&mut m, &view), ["Beta"]);
         view.camera.res /= 16.0;
-        assert_eq!(texts(&mut m, &view), ["Alpha"], "Beta was not placed when the lock was taken");
+        assert_eq!(texts(&mut m, &view), ["Beta"], "Alpha was not placed when the lock was taken");
         m.label_display.locked = false;
-        assert_eq!(texts(&mut m, &view), ["Alpha", "Beta"]);
+        assert_eq!(texts(&mut m, &view), ["Beta", "Alpha"]);
         m.label_display.locked = true;
-        assert_eq!(texts(&mut m, &view), ["Alpha", "Beta"]);
+        assert_eq!(texts(&mut m, &view), ["Beta", "Alpha"]);
         let mut ids: Vec<u64> = m.label_lock.as_ref().unwrap().iter().map(|((_, f, ..), _)| *f).collect();
         ids.sort_unstable();
         assert_eq!(ids, [1, (1_u64 << 32) + 1]);
