@@ -224,7 +224,7 @@ fn read_disk(path: &Path, options: ReadOptions<'_>, mode: Mode) -> Result<Vec<La
                 crate::provenance::read(path)?
             };
             if mode == Mode::First && matches!(reader.first, FirstLayer::CityGmlXml) && !is_citygml(&file_name, &bytes) {
-                return Err(DataError::Unsupported(ext));
+                return Err(unsupported(&ext));
             }
             if mode == Mode::First {
                 check_bytes(&file_name, &bytes, max_bytes())?;

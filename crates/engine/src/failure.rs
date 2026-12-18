@@ -33,7 +33,10 @@ struct Standing {
     undo: usize,
     redo: usize,
     active_map: u64,
+    active_layout: Option<usize>,
+    active_layer: Option<u32>,
     cameras: Vec<(u64, Camera)>,
+    selections: u64,
 }
 
 /// Whether `layer` in the parameters of `spec` is its own, not a key it ignores.
@@ -44,8 +47,10 @@ pub(crate) fn reads_layer(spec: &CommandSpec) -> bool {
 
 /// Whether `spec`, reaching `reach` with what it ran, changes the project only where [`Standing`]
 /// sees it: it takes no edit transaction and reaches only files, services and the project's
-/// replacement (an export, a save, an open). A command that changes nothing beyond the view and
-/// the selection isn't one: [`Standing`] doesn't hold the selection.
+/// replacement (an export, a save, an open). View-only commands without external effects keep
+/// `Outcome::NotStated` once they begin running; file-, network- or replacement-reaching ones
+/// report `Outcome::ProjectUnchanged` only when [`Standing`] (including cameras, active layout or
+/// layer, and selections) matches before and after.
 fn only_reads_and_writes_out(spec: &CommandSpec, reach: Effects) -> bool {
     use crate::policy::Effect;
     let outside = Effects::NONE.with(Effect::Files).with(Effect::Network).with(Effect::Replaces);
@@ -53,6 +58,26 @@ fn only_reads_and_writes_out(spec: &CommandSpec, reach: Effects) -> bool {
 }
 
 impl Session {
+    fn selections_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.project.maps.len().hash(&mut h);
+        for map in &self.project.maps {
+            map.instance_id().hash(&mut h);
+            map.layers.len().hash(&mut h);
+            for layer in &map.layers {
+                layer.id.hash(&mut h);
+                layer.selection.hash(&mut h);
+            }
+        }
+        self.project.tables.len().hash(&mut h);
+        for table in &self.project.tables {
+            table.id.hash(&mut h);
+            table.selection.hash(&mut h);
+        }
+        h.finish()
+    }
+
     fn standing(&self) -> Standing {
         Standing {
             project: self.restored(),
@@ -60,7 +85,10 @@ impl Session {
             undo: self.undo.len(),
             redo: self.redo.len(),
             active_map: self.map().instance_id(),
+            active_layout: self.active_layout,
+            active_layer: self.active_layer,
             cameras: self.project.maps.iter().map(|map| (map.instance_id(), map.camera)).collect(),
+            selections: self.selections_hash(),
         }
     }
 
@@ -202,32 +230,62 @@ mod tests {
         assert_eq!((export.outcome(), export.code()), (Outcome::ProjectUnchanged, Some(ErrorCode::FileNotFound)), "{export}");
         let open = s.run_detailed("project.open", &json!({"path": missing.with_extension("rgis")})).unwrap_err();
         assert_eq!((open.outcome(), open.code()), (Outcome::ProjectUnchanged, Some(ErrorCode::FileNotFound)), "{open}");
+        let pkg = s.run_detailed("project.open", &json!({"path": missing.with_extension("rgispkg")})).unwrap_err();
+        assert_eq!((pkg.outcome(), pkg.code()), (Outcome::ProjectUnchanged, Some(ErrorCode::FileNotFound)), "{pkg}");
     }
 
     #[test]
+    fn a_view_command_that_changes_selection_before_failing_is_not_project_unchanged() {
+        let mut s = Session::new(sample::world_project());
+        s.registry.commands.push(
+            crate::CommandSpec::new("test.selectThenFail", "Select Then Fail", "Test", |s, _| {
+                if let Some(id) = s.map().layer_by_name("Cities").map(|l| l.id)
+                    && let Some(layer) = s.map_mut().layer_mut(id)
+                {
+                    layer.selection = vec![0];
+                }
+                Err("boom".into())
+            })
+            .effects(Effects::NONE.with(crate::policy::Effect::Files))
+            .view(),
+        );
+        let failed = s.run_detailed("test.selectThenFail", &Value::Null).unwrap_err();
+        assert_eq!(failed.outcome(), Outcome::NotStated, "{failed}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn everyday_failures_say_their_code() {
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
         let missing = std::env::temp_dir().join("rustgis-no-such-folder");
-        let unknown = std::env::temp_dir().join(format!("rustgis-unknown-{}.xyzzy", std::process::id()));
-        std::fs::write(&unknown, "x").unwrap();
+        let unknown = RemoveOnDrop(std::env::temp_dir().join(format!("rustgis-unknown-{}.xyzzy", std::process::id())));
+        std::fs::write(&unknown.0, "x").unwrap();
         let cases = [
             ("layer.addData", json!({"path": missing.join("roads.gpkg")}), ErrorCode::FileNotFound),
-            ("layer.addData", json!({"path": unknown}), ErrorCode::UnsupportedFormat),
+            ("layer.addData", json!({"path": &unknown.0}), ErrorCode::UnsupportedFormat),
             ("layer.rename", json!({"layer": "Cities", "name": " "}), ErrorCode::MissingParameter),
             ("select.byAttributes", json!({"layer": "Cities", "where": "nofield > 3"}), ErrorCode::FieldNotFound),
             ("edit.addField", json!({"layer": "Cities", "name": "name", "type": "text"}), ErrorCode::InvalidParameter),
             ("edit.convertField", json!({"layer": "Cities", "field": "name", "type": "blob"}), ErrorCode::InvalidParameter),
+            ("gp.run", json!({}), ErrorCode::MissingParameter),
+            ("gp.batch", json!({}), ErrorCode::MissingParameter),
             ("gp.run", json!({"tool": "buffer", "params": {"input": "Cities", "distance": "x"}}), ErrorCode::InvalidParameter),
             ("gp.run", json!({"tool": "buffer", "params": {"input": "Nowhere", "distance": 10}}), ErrorCode::LayerNotFound),
             ("gp.run", json!({"tool": "buffer", "params": {"distance": 10}}), ErrorCode::MissingParameter),
             ("gp.run", json!({"tool": "bufer", "params": {}}), ErrorCode::UnknownTool),
             ("select.zoomTo", json!({}), ErrorCode::NothingSelected),
+            ("project.open", json!({}), ErrorCode::MissingParameter),
         ];
         for (id, params, code) in cases {
             let mut s = Session::new(sample::world_project());
             let failed = s.run_detailed(id, &params).unwrap_err();
             assert_eq!(failed.code(), Some(code), "{id}: {failed}");
         }
-        std::fs::remove_file(&unknown).unwrap();
     }
 
     #[test]

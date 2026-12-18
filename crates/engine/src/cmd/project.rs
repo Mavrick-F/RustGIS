@@ -1054,7 +1054,7 @@ impl OpenPlace {
         let is_field = super::field::is_field_package(&path.to_string_lossy());
         let is_package = is_field || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rgispkg"));
         let origin = if is_package { path.canonicalize() } else { std::path::absolute(path) }
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+            .map_err(|error| rustgis_data::DataError::from(error).with_context(path.display()))?;
         Ok(Self { is_field, is_package, origin })
     }
 }
@@ -1158,7 +1158,9 @@ fn open_key(path: &std::path::Path) -> String {
 fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     // Refused here, before the queue cancels an open under way for it: a path it would refuse
     // as it lands, or no file it can read.
-    let path = super::ps(p, "path").map(PathBuf::from).ok_or("path is required")?;
+    let path = super::ps(p, "path")
+        .map(PathBuf::from)
+        .ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("path is required"))?;
     let place = OpenPlace::of(&path)?;
     // A regular file, by its metadata, before it is opened: opening a named pipe would wait for a
     // writer on the window's thread. Then opened, so one it can't read is refused before it replaces
@@ -1188,7 +1190,8 @@ fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Resul
 /// A package is one read, and a field package's unpacking one write of each file it holds (its
 /// tile archives, up to its limit), with no Cancel between them.
 fn open(s: &mut Session, p: &Value) -> CmdResult {
-    let path = PathBuf::from(super::ps(p, "path").ok_or("path is required")?);
+    let path =
+        PathBuf::from(super::ps(p, "path").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("path is required"))?);
     let place = OpenPlace::of(&path)?;
     let read = match super::reads::take::<Result<Opened, String>>(s, &open_key(&path)) {
         Some(read) => read,
@@ -1521,7 +1524,8 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
 
 /// Saves with the destination's name ([`write_work`]).
 fn save_as(s: &mut Session, p: &Value) -> CmdResult {
-    let path = PathBuf::from(super::ps(p, "path").ok_or("path is required")?);
+    let path =
+        PathBuf::from(super::ps(p, "path").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("path is required"))?);
     if s.downloads_files() {
         return download(s, "project.saveAs", path, true);
     }

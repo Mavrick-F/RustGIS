@@ -155,7 +155,7 @@ A supplied command parameter has an unsupported type, value or size.
 
 RustGIS has no reader for this kind of file.
 
-**What to do:** Check that the file is in one of the formats listed in Data formats and that its extension says which. Convert it to one of them, such as GeoPackage, then add it again.
+**What to do:** Check that the file is in one of the formats listed in Data formats and that its extension says which. For a companion file (such as .shx, .prj, .cpg or .mid), add it together with its primary file; otherwise convert the file to a supported format, such as GeoPackage, and add it again.
 
 ### `error.unknown-tool` { #error.unknown-tool }
 

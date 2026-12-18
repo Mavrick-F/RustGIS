@@ -3777,7 +3777,7 @@ impl Inputs for MapInputs<'_> {
 }
 
 fn run(s: &mut Session, p: &Value) -> CmdResult {
-    let tool = ps(p, "tool").ok_or("tool is required")?.to_string();
+    let tool = ps(p, "tool").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("tool is required"))?.to_string();
     let params = p.get("params").cloned().unwrap_or(json!({}));
     run_tool_saying(s, &tool, &params)
 }
@@ -3818,7 +3818,7 @@ pub fn run_batch_with(s: &mut Session, p: &Value, control: &std::sync::Arc<rustg
     // A raster file read in place is read once for the batch, not once an item.
     #[cfg(not(target_arch = "wasm32"))]
     let _reads = BatchReads::start();
-    let tool_name = ps(p, "tool").ok_or("tool is required")?;
+    let tool_name = ps(p, "tool").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("tool is required"))?;
     let unknown = || rustgis_data::error::ErrorCode::UnknownTool.message(format!("no tool '{tool_name}'"));
     let tool_id = tool_id(tool_name).ok_or_else(unknown)?;
     let spec = rustgis_analysis::tool(tool_id).ok_or_else(unknown)?;
