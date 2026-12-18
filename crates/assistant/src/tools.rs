@@ -993,10 +993,10 @@ fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, per
 }
 
 /// `text`, a failed script's JSON, with `details` in it, or None when they don't fit in `max` bytes
-/// or `text` was cut to less than an object.
+/// or `text` was cut until none of the answer's markers (`success`, `error`, `truncated`) remained.
 fn with_details(text: String, details: serde_json::Map<String, Value>, max: usize) -> Option<String> {
     let Ok(Value::Object(mut out)) = serde_json::from_str(&text) else { return None };
-    if out.is_empty() {
+    if !["success", "error", "truncated"].iter().any(|key| out.contains_key(*key)) {
         return None;
     }
     out.extend(details);

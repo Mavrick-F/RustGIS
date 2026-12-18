@@ -59,8 +59,8 @@ impl CmdError {
     pub fn outcome(&self) -> Outcome {
         self.0.outcome
     }
-    /// The message changed by `f` (a caller's context, a redaction), the rest kept, its code too when
-    /// `f` cuts it from the text.
+    /// The message changed by `f` (a caller's context, a redaction, a script's answer), the rest kept.
+    /// The code stays the one the original message gave, whatever `f` does to its text.
     pub fn map_message(mut self, f: impl FnOnce(String) -> String) -> Self {
         self.0.message = f(std::mem::take(&mut self.0.message));
         self

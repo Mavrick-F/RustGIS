@@ -83,9 +83,12 @@ impl Session {
             let layer = match attempt.layer {
                 // Layer ids are a map's own, so one of another map can't be named by its id.
                 Some(key) => (key.map == self.map().instance_id() && key.get(self).is_some()).then_some(key.id),
-                // Refused before it ran: the layer it names.
+                // Refused before it ran: the layer it names, only for the native user scope so
+                // policy refusals do not reveal whether a named layer exists.
                 None => spec
-                    .filter(|spec| !attempt.began && reads_layer(spec) && !params.get("layer").is_some_and(Value::is_array))
+                    .filter(|spec| {
+                        !attempt.began && self.policy_user() && reads_layer(spec) && !params.get("layer").is_some_and(Value::is_array)
+                    })
                     .and_then(|spec| self.named_condition_layer(&spec, params)),
             };
             CmdError::new(message, layer.map(|id| Subject::Layer { id }), outcome)
@@ -100,7 +103,7 @@ mod tests {
     use rustgis_data::subject::Subject;
     use serde_json::{Value, json};
 
-    use crate::policy::{AgentAccess, Call, Effects, Revocation, Scope};
+    use crate::policy::{AgentAccess, AssistantAccess, Call, Effects, Revocation, Scope};
     use crate::{Session, sample};
 
     struct Live;
@@ -195,5 +198,21 @@ mod tests {
         let failed = s.run_scoped(agent(), &Call::script(script)).unwrap_err();
         assert_eq!((failed.outcome(), failed.subject()), (Outcome::Unchanged, None), "{failed}");
         assert!(cities(&s).is_some());
+    }
+
+    #[test]
+    fn a_refused_call_does_not_reveal_whether_a_layer_exists() {
+        let mut s = Session::new(sample::world_project());
+        let refuse = Scope::agent(AgentAccess::Refuse, false, "test-refuse", None, std::sync::Arc::new(Live));
+        let ask = Scope::assistant(1, std::sync::Arc::new(Live)).with_access(AssistantAccess::Ask);
+        let export = |layer: &str| Call::command("share.exportLayer", json!({"layer": layer, "path": "/tmp/out.geojson"}));
+        for scope in [Scope::peer(), refuse, ask] {
+            let existing = s.run_scoped(scope.clone(), &export("Cities")).unwrap_err();
+            let missing = s.run_scoped(scope, &export("Nowhere")).unwrap_err();
+            assert_eq!((existing.subject(), missing.subject()), (None, None), "existing={existing}, missing={missing}");
+        }
+        let existing = s.run_scoped(Scope::peer(), &Call::command("layer.rename", json!({"layer": "Cities", "name": "x"}))).unwrap_err();
+        let missing = s.run_scoped(Scope::peer(), &Call::command("layer.rename", json!({"layer": "Nowhere", "name": "x"}))).unwrap_err();
+        assert_eq!((existing.subject(), missing.subject()), (None, None));
     }
 }

@@ -153,7 +153,9 @@ fn failure(py: Python<'_>, error: impl Into<CmdError>) -> PyErr {
             subject.set_item("kind", "layer").and_then(|()| subject.set_item("id", id)).map(|()| subject)
         }
     });
-    // An attribute that can't be set leaves the class's `None`: the message is what matters.
+    // `RustGISError` is a fresh `PyException` subclass with an instance `__dict__`, so `setattr`
+    // can only fail under OOM or if user code replaced the class attributes with read-only
+    // descriptors; keeping the message and class-default `None` avoids masking the failure.
     let _ = subject.transpose().and_then(|subject| value.setattr("subject", subject));
     let _ = value.setattr("code", error.code().map(|code| code.spec().id));
     let _ = value.setattr("outcome", error.outcome().id());
