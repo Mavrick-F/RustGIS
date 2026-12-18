@@ -4969,6 +4969,7 @@ pub(crate) fn execute(
     // A look at Cancel, counted as the work's own checks are (for a test's control): a model's or
     // script's tool on the copy stops here when cancelled between steps.
     if rustgis_data::progress::Probe::cancelled(control.as_ref()) {
+        rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
         let e = ErrorCode::OperationCancelled.message(format!("{} was cancelled before it started", spec.name));
         return apply_with(s, run_of(t0), kept(), Err(e), 0, opts);
     }
@@ -6966,20 +6967,26 @@ mod batch_tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn stale_direct_input_cancel_is_not_a_user_cancellation() {
-        let mut s = test_session();
-        s.run("gp.env", &json!({"extent":[0, 0, 30, 30]})).unwrap();
-        let before = serde_json::to_value(&s.map().layers).unwrap();
-        let depth = s.undo_depth();
-        let control = rustgis_analysis::control::Control::cancelled_at_look(2);
-        let request = control.clone();
-        let error = rustgis_data::source::remote::with_still(std::sync::Arc::new(move || request.looked() < 2), || {
-            run_tool_with(&mut s, "buffer", &json!({"input":"Cities", "distance":1}), &control)
-        })
-        .unwrap_err();
-        assert!(control.is_cancelled());
-        assert_eq!(serde_json::to_value(&s.map().layers).unwrap(), before);
-        assert_eq!(s.undo_depth(), depth);
-        assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::OperationCancelled), "{error}");
+        let mut errors = Vec::new();
+        for look in [1, 2] {
+            let mut s = test_session();
+            s.run("gp.env", &json!({"extent":[0, 0, 30, 30]})).unwrap();
+            let before = serde_json::to_value(&s.map().layers).unwrap();
+            let depth = s.undo_depth();
+            let control = rustgis_analysis::control::Control::cancelled_at_look(look);
+            let request = control.clone();
+            let error = rustgis_data::source::remote::with_still(std::sync::Arc::new(move || request.looked() < look), || {
+                run_tool_with(&mut s, "buffer", &json!({"input":"Cities", "distance":1}), &control)
+            })
+            .unwrap_err();
+            assert!(control.is_cancelled());
+            assert_eq!(serde_json::to_value(&s.map().layers).unwrap(), before);
+            assert_eq!(s.undo_depth(), depth);
+            errors.push((look, error));
+        }
+        for (look, error) in errors {
+            assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::OperationCancelled), "check {look}: {error}");
+        }
     }
 
     #[test]
