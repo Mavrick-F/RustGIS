@@ -19,8 +19,10 @@ use std::path::Path;
 /// the file's text, the text written, the layer as each reads, and one feature at a time. That is
 /// less than reading the file whole was planned for ([`crate::io::max_bytes`]), which refuses a
 /// larger file before anything is read. Every pass checks Cancel between features; number-text
-/// validation and source hashing check it between blocks. Rendering one feature, hashing prepared
-/// bytes or writing/syncing a stage runs to completion before Cancel is seen.
+/// validation, source hashing and reading the stage back check it between blocks. Reading one
+/// feature or a collection's other members, a document other than a collection, rendering one
+/// feature, hashing prepared bytes or writing/syncing a stage runs to completion before Cancel
+/// is seen.
 /// The source lock covers every check through the final atomic rename.
 pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> {
     let _lock = source_lock(path)?;
@@ -75,7 +77,7 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
     }
     as_read.crs = ds.crs;
     if synced.digest_of(&as_read)? != synced.digest()
-        && as_read_before_order(&as_read, &original).map(|order| synced.digest_of_in(&as_read, &order)).transpose()?
+        && as_read_before_order(&as_read, &original)?.map(|order| synced.digest_of_in(&as_read, &order)).transpose()?
             != Some(synced.digest())
     {
         return Err(refused(path, "it reads otherwise now than when the layer was read; add the file again to compare it"));
@@ -137,14 +139,21 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
     Ok(Published { files, read, rows, native, features: ds.features.len(), notes: notes.into() })
 }
 
-/// Whether the file at `path` holds exactly `bytes`, read a block at a time rather than whole.
+/// Whether the file at `path` holds exactly `bytes`, read a block at a time rather than whole,
+/// checking Cancel between blocks.
 fn holds(path: &Path, bytes: &[u8]) -> Result<bool> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
     let mut block = vec![0; 1 << 20];
     let mut rest = bytes;
     loop {
-        let n = file.read(&mut block)?;
+        crate::progress::check()?;
+        let n = loop {
+            match file.read(&mut block) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                read => break read?,
+            }
+        };
         let Some(read) = block.get(..n) else { return Ok(false) };
         if n == 0 {
             return Ok(rest.is_empty());
@@ -160,8 +169,9 @@ fn holds(path: &Path, bytes: &[u8]) -> Result<bool> {
 /// The order a reader before #4196 gave the file's fields in, as indices of `as_read`'s: each
 /// feature's keys sorted, as a parsed [`Json`] object holds them, in the order features first gave
 /// them. A layer read then has its sync record in that order. Keys are matched by exact name (two
-/// fields may differ only in case). `None` when it is the order the file is read in now.
-fn as_read_before_order(as_read: &Dataset, original: &Outline) -> Option<Vec<usize>> {
+/// fields may differ only in case). `None` when it is the order the file is read in now. Checks
+/// Cancel between features.
+fn as_read_before_order(as_read: &Dataset, original: &Outline) -> Result<Option<Vec<usize>>> {
     let mut seen = std::collections::HashSet::new();
     let mut order = Vec::with_capacity(as_read.fields.len());
     let mut keys = |feature: &Json| -> Option<()> {
@@ -176,14 +186,21 @@ fn as_read_before_order(as_read: &Dataset, original: &Outline) -> Option<Vec<usi
     match original {
         Outline::Collection { features: Some(features), .. } => {
             for raw in features {
-                keys(&serde_json::from_str(raw.get()).ok()?)?;
+                crate::progress::check()?;
+                if serde_json::from_str(raw.get()).ok().and_then(|feature| keys(&feature)).is_none() {
+                    return Ok(None);
+                }
             }
         }
-        Outline::Whole(doc) if doc.get("type").and_then(Json::as_str) == Some("Feature") => keys(doc)?,
-        _ => return None,
+        Outline::Whole(doc) if doc.get("type").and_then(Json::as_str) == Some("Feature") => {
+            if keys(doc).is_none() {
+                return Ok(None);
+            }
+        }
+        _ => return Ok(None),
     }
     let moved = order.len() == as_read.fields.len() && order.iter().enumerate().any(|(i, &at)| i != at);
-    moved.then_some(order)
+    Ok(moved.then_some(order))
 }
 
 /// A document [`document`] made, written with each feature's properties in the layer's fields'
@@ -263,7 +280,9 @@ impl serde::Serialize for PropertiesInFieldOrder<'_> {
 fn document(ds: &Dataset, original: &Json) -> std::result::Result<Json, String> {
     let kind = original.get("type").and_then(Json::as_str).ok_or("its type is missing")?;
     let originals: Vec<&Json> = match kind {
-        "FeatureCollection" => return Err("its features aren't an array".into()),
+        // [`Outline::of`] never makes a collection [`Outline::Whole`]; refused rather than taken
+        // for a bare geometry should one come here.
+        "FeatureCollection" => return Err("a collection is published a feature at a time".into()),
         "Feature" => vec![original],
         _ => Vec::new(),
     };
@@ -299,7 +318,7 @@ const DEPTH_LIMIT: usize = 128;
 /// A GeoJSON document as a publish reads it. A FeatureCollection is held as its other members and
 /// each feature's text, parsed when a pass needs it and dropped before the next, so no more than
 /// one feature is held as [`Json`] values at a time: a tree of them takes many times the text (a
-/// 339 MB file took 11 GB). Any other document is one feature and is parsed whole.
+/// 339 MB file took 11 GB). Any other document is one feature and is parsed whole, in one step.
 enum Outline<'a> {
     Collection {
         /// The members but `features`.
@@ -353,35 +372,29 @@ impl Frame {
 impl<'a> Outline<'a> {
     /// Reads `text`'s outline: its syntax checked, its nesting bounded by [`DEPTH_LIMIT`] and its
     /// keys unique at every depth, without parsing a collection's features into values.
+    /// Reading a member, or a feature, is one step: serde_json skips a value without recursing, so
+    /// nesting deeper than the limit is refused after it is read, not by overflowing the stack.
     fn of(text: &'a str) -> std::result::Result<Outline<'a>, String> {
-        let collection = text.trim_start().starts_with('{').then(|| members(text)).transpose()?.filter(|members| {
+        let collection = text.trim_start().starts_with('{').then(|| members(text)).transpose()?.filter(|(members, _)| {
             members
                 .iter()
                 .any(|(key, raw)| key == "type" && serde_json::from_str::<String>(raw.get()).is_ok_and(|t| t == "FeatureCollection"))
         });
-        let Some(members) = collection else {
+        let Some((members, features)) = collection else {
             unique_keys(text, 0)?;
             return serde_json::from_str(text).map(Outline::Whole).map_err(|e| e.to_string());
         };
         let mut root = serde_json::Map::new();
-        let mut features = None;
-        let mut frame = Frame::default();
         for (key, raw) in members {
             unique_keys(raw.get(), 1)?;
-            if key != "features" {
-                root.insert(key, serde_json::from_str(raw.get()).map_err(|e| e.to_string())?);
-                continue;
-            }
-            if !raw.get().starts_with('[') {
-                continue;
-            }
-            let each: Vec<&RawValue> = serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
-            for feature in &each {
-                crate::progress::check().map_err(|e| e.to_string())?;
-                let (id, properties, bbox) = outline_of_feature(feature.get());
-                frame.add(id, properties, bbox);
-            }
-            features = Some(each);
+            root.insert(key, serde_json::from_str(raw.get()).map_err(|e| e.to_string())?);
+        }
+        let mut frame = Frame::default();
+        for feature in features.iter().flatten() {
+            crate::progress::check().map_err(|e| e.to_string())?;
+            unique_keys(feature.get(), 2)?;
+            let (id, properties, bbox) = outline_of_feature(feature.get());
+            frame.add(id, properties, bbox);
         }
         Ok(Outline::Collection { root: Json::Object(root), features, frame })
     }
@@ -490,30 +503,85 @@ impl<'a> Outline<'a> {
     }
 }
 
-/// A document's top-level members, each as its text, refusing a key that repeats.
-fn members(text: &str) -> std::result::Result<Vec<(String, &RawValue)>, String> {
-    struct Members;
-    impl<'de> serde::de::Visitor<'de> for Members {
-        type Value = Vec<(String, &'de RawValue)>;
+/// The members of a document's top level and the text of each feature: its members but
+/// `features`, each as its text, and the elements of `features`, read one at a time with a Cancel
+/// check between them (`None` when `features` is missing or isn't an array). Refuses a key that
+/// repeats.
+type Members<'a> = (Vec<(String, &'a RawValue)>, Option<Vec<&'a RawValue>>);
+
+/// Reads [`Members`] from `text`.
+fn members(text: &str) -> std::result::Result<Members<'_>, String> {
+    struct Top;
+    impl<'de> serde::de::Visitor<'de> for Top {
+        type Value = Members<'de>;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("a JSON object")
         }
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
             let mut members: Vec<(String, &'de RawValue)> = Vec::new();
+            let mut features = None;
             let mut keys = std::collections::HashSet::new();
             while let Some(key) = map.next_key::<String>()? {
                 crate::progress::check().map_err(serde::de::Error::custom)?;
                 if !keys.insert(key.clone()) {
                     return Err(serde::de::Error::custom(format!("duplicate key '{}'", key.chars().take(80).collect::<String>())));
                 }
-                let raw = map.next_value()?;
-                members.push((key, raw));
+                if key == "features" {
+                    features = map.next_value_seed(Features)?;
+                } else {
+                    members.push((key, map.next_value()?));
+                }
             }
-            Ok(members)
+            Ok((members, features))
+        }
+    }
+    /// The elements of `features` when it is an array, checking Cancel between them; anything
+    /// else is skipped.
+    struct Features;
+    impl<'de> serde::de::DeserializeSeed<'de> for Features {
+        type Value = Option<Vec<&'de RawValue>>;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for Features {
+        type Value = Option<Vec<&'de RawValue>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON value")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+            let mut each = Vec::new();
+            while let Some(feature) = seq.next_element()? {
+                crate::progress::check().map_err(serde::de::Error::custom)?;
+                each.push(feature);
+            }
+            Ok(Some(each))
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+            while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
         }
     }
     let mut de = serde_json::Deserializer::from_str(text);
-    let members = serde::de::Deserializer::deserialize_map(&mut de, Members).map_err(|e| e.to_string())?;
+    let members = serde::de::Deserializer::deserialize_map(&mut de, Top).map_err(|e| e.to_string())?;
     de.end().map_err(|e| e.to_string())?;
     Ok(members)
 }
@@ -1207,6 +1275,35 @@ mod tests {
         let error = geojson(&ds, &path, &sync).err().unwrap().to_string();
         assert!(error.contains("mix absent, null and empty properties"), "{error}");
         assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
+
+    /// Nesting is bounded as serde_json bounds a whole parse (127 containers), and a far deeper
+    /// file, at the top or inside a collection's feature, is refused without overflowing the stack.
+    #[test]
+    fn deep_nesting_is_refused_without_overflow() {
+        let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        for (n, fits) in [(127, true), (128, false)] {
+            assert_eq!(unique_keys(&nested(n), 0).is_ok(), fits, "{n}");
+            assert_eq!(serde_json::from_str::<Json>(&nested(n)).is_ok(), fits, "{n}");
+        }
+        let deep = nested(100_000);
+        let collection = format!(r#"{{"type":"FeatureCollection","features":[{deep}]}}"#);
+        for text in [deep.as_str(), collection.as_str()] {
+            let error = Outline::of(text).err().unwrap();
+            assert!(error.contains("nest deeper than 127 levels"), "{error}");
+        }
+    }
+
+    /// The stage is taken as written only when it holds exactly the bytes, no more and no fewer.
+    #[test]
+    fn holds_needs_the_same_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stage");
+        std::fs::write(&path, b"abc").unwrap();
+        assert!(holds(&path, b"abc").unwrap());
+        for other in [&b"abd"[..], b"ab", b"abcd", b""] {
+            assert!(!holds(&path, other).unwrap(), "{other:?}");
+        }
     }
 
     #[test]
