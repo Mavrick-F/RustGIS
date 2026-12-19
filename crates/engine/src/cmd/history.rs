@@ -39,6 +39,14 @@ pub(crate) const CODE_FILES: &[&str] = &["py", "sh", "txt"];
 /// nothing else. A path it would refuse is refused here, before anyone is asked to approve it.
 fn written_file(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let path = code_path(p)?.map(std::path::PathBuf::from);
+    // A link to another kind of file too, where there is a file system to look at (a link that
+    // can't be followed is the command's to report).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = &path
+        && let Ok(target) = rustgis_data::io::link_target(path)
+    {
+        linked_code_file(path, &target)?;
+    }
     let mut inputs = super::Inputs::layers(std::iter::empty());
     inputs.file_given = path.clone();
     inputs.file_places = Some(path.into_iter().collect());
@@ -69,6 +77,12 @@ fn code_file(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses `path` when the file its links lead to, `target`, isn't a code file: a write replaces
+/// that file.
+fn linked_code_file(path: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    code_file(target).map_err(|e| format!("{} leads to {}: {e}", path.display(), target.display()))
+}
+
 /// Writes `text` to the file `p`'s `path` names, when it names one, and adds that path to the
 /// answer. Where files are downloaded (the browser) the text is offered as a download instead.
 fn written(s: &mut Session, command: &str, p: &Value, text: &str, mut answer: Value) -> CmdResult {
@@ -77,7 +91,7 @@ fn written(s: &mut Session, command: &str, p: &Value, text: &str, mut answer: Va
     // `.py` link could replace a project.
     if !s.downloads_files() {
         let target = rustgis_data::io::link_target(std::path::Path::new(path)).map_err(|e| super::exports::io_error(&e, path))?;
-        code_file(&target).map_err(|e| format!("{path} leads to {}: {e}", target.display()))?;
+        linked_code_file(std::path::Path::new(path), &target)?;
     }
     let bytes = text.as_bytes().to_vec();
     super::exports::file_command(s, command, p, move |_, out| {
@@ -159,7 +173,9 @@ fn script(s: &mut Session, p: &Value) -> CmdResult {
         Ok(json!({"fileName": file, "text": text}))
     })?;
     crate::durable::notify(s, &report);
-    let text = result.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+    let Some(text) = result.get("text").and_then(Value::as_str).map(str::to_string) else {
+        return Err("the script has no text to write".into());
+    };
     written(s, "gp.historyScript", p, &text, result)
 }
 

@@ -3943,6 +3943,8 @@ fn permission_policy_history_code_written_to_a_file_follows_the_access_level() {
         let link = project.join("export.py");
         std::os::unix::fs::symlink(project.join("atlas.rgis"), &link).unwrap();
         let before = std::fs::read(project.join("atlas.rgis")).unwrap();
+        // Its binding refuses it, so Full access doesn't run it unasked, and it is refused when run.
+        assert!(!matches!(s.review(&full, &script(&link)), Outcome::Allowed));
         let e = s.run_scoped(full.clone(), &script(&link)).unwrap_err();
         assert!(e.contains("atlas.rgis") && e.contains(".py, .sh or .txt"), "{e}");
         assert_eq!(std::fs::read(project.join("atlas.rgis")).unwrap(), before);
