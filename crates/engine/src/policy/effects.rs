@@ -99,7 +99,8 @@ pub(super) fn declared(spec: &CommandSpec, params: &Value) -> Effects {
         effects = effects.union(crate::cmd::s3::declared_reach(params));
     }
     let params = crate::cmd::items::layer_name_left_out(spec.id, params);
-    // These owners read an explicit null path as no output file (the history's code: no file). Keep the existing narrow
+    // These owners read an explicit null path as no output file (the history's code commands write
+    // no file when `path` is null). Keep the existing narrow
     // in-memory raster contract, including rasterization, without ignoring any other place.
     let params = if matches!(spec.id, "raster.georeference" | "raster.project" | "raster.rasterize" | "gp.historyCode" | "gp.historyScript")
         && params.get("path") == Some(&Value::Null)

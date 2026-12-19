@@ -38,15 +38,9 @@ pub(crate) const CODE_FILES: &[&str] = &["py", "sh", "txt"];
 /// The one file a `path` names, bound for the access check, which the command writes and reads
 /// nothing else. A path it would refuse is refused here, before anyone is asked to approve it.
 fn written_file(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    // Only the name is checked here: the file system isn't looked at before approval, so an
+    // unapproved call learns nothing of what is on disk. `written` checks where links lead.
     let path = code_path(p)?.map(std::path::PathBuf::from);
-    // A link to another kind of file too, where there is a file system to look at (a link that
-    // can't be followed is the command's to report).
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(path) = &path
-        && let Ok(target) = rustgis_data::io::link_target(path)
-    {
-        linked_code_file(path, &target)?;
-    }
     let mut inputs = super::Inputs::layers(std::iter::empty());
     inputs.file_given = path.clone();
     inputs.file_places = Some(path.into_iter().collect());
