@@ -2587,6 +2587,56 @@ fn unknown_params_are_said() {
     assert!(said.len() < 500 && said.contains("995 more"), "{said}");
 }
 
+/// A model's call with a key the command or tool doesn't read is refused and changes nothing, at
+/// any access level; a script's line too, keeping nothing of the lines before it. The same call
+/// from anyone else runs without the key and says so.
+#[test]
+fn a_models_unknown_params_are_refused() {
+    use rustgis_engine::policy::{AgentAccess, AssistantAccess, Call, Effects, Outcome, Revocation, Scope};
+    struct Live;
+    impl Revocation for Live {
+        fn allows(&self, _: Effects) -> bool {
+            true
+        }
+    }
+    let live = || std::sync::Arc::new(Live);
+    let mut s = world();
+    let order = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+    let (before, depth, layers) = (order(&s), s.undo_depth(), s.map().layers.len());
+    let move_down = Call::command("layer.moveDown", json!({"layer": "Cities", "steps": 13}));
+    // One that would ask before an edit is refused before it would ask.
+    let review = Scope::agent(AgentAccess::Review, false, "strict-review", None, live());
+    assert!(matches!(s.review(&review, &move_down), Outcome::Refused(why) if why.contains("doesn't read 'steps'")));
+    let scopes = [
+        Scope::agent(AgentAccess::Full, false, "strict", None, live()),
+        Scope::agent(AgentAccess::Level(AssistantAccess::Full), true, "strict-relay", None, live()),
+        Scope::assistant(7, live()).with_access(AssistantAccess::Full),
+    ];
+    for scope in scopes {
+        // Refused before anyone would be asked about it.
+        let Outcome::Refused(why) = s.review(&scope, &move_down) else { panic!("not refused in review") };
+        assert!(why.contains("doesn't read 'steps'") && why.contains("its parameters:"), "{why}");
+        let e = s.run_scoped(scope.clone(), &move_down).unwrap_err().to_string();
+        assert!(e.starts_with("[error.invalid-parameter] layer.moveDown doesn't read 'steps', so nothing was run"), "{e}");
+        assert!(e.contains("its parameters: {"), "{e}");
+        // A script stops at its line and keeps nothing of the lines before it.
+        let script = "layer.moveDown {\"layer\": \"Cities\"}\nlayer.rename {\"layer\": \"Rivers\", \"name\": \"Streams\", \"colour\": 1}";
+        let e = s.run_scoped(scope.clone(), &Call::script(script)).unwrap_err().to_string();
+        assert!(e.contains("line 2") && e.contains("layer.rename doesn't read 'colour'"), "{e}");
+        // A tool's parameter it doesn't read: no buffer is made in kilometers.
+        let buffer = Call::tool("buffer", json!({"input": "Cities", "distance": 20, "unit": "Miles"}));
+        let e = s.run_scoped(scope, &buffer).unwrap_err().to_string();
+        assert!(e.contains("Buffer doesn't read 'unit', so nothing was run; its parameters: input, distance, units"), "{e}");
+        assert_eq!((order(&s), s.undo_depth(), s.map().layers.len()), (before.clone(), depth, layers));
+    }
+    // The user's script runs its line without the key, and says so.
+    let mark = s.notice_mark();
+    s.run("script.run", &json!({"script": "layer.rename {\"layer\": \"Rivers\", \"name\": \"Streams\", \"colour\": 1}"})).unwrap();
+    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+    assert!(said.contains(&"layer.rename ignores 'colour' (it reads layer, name)"), "{said:?}");
+    assert!(s.map().layer_by_name("Streams").is_some());
+}
+
 /// A GeometryCollection of several members is refused by what is wrong with it.
 #[test]
 fn a_geometry_collection_of_several_is_refused_as_such() {

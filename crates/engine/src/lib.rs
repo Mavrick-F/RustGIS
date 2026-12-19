@@ -513,6 +513,14 @@ pub(crate) fn ignored_keys(name: &str, unknown: Vec<&str>, known: &[&str]) -> Op
     Some(format!("{name} ignores {} (it reads {reads})", rustgis_analysis::quoted_keys(unknown)))
 }
 
+/// The refusal of a model's call with keys `unknown` that `name` doesn't read: those keys and the
+/// parameters it reads (`reads`), so the model can correct itself in one call (decision D1 of the
+/// agent plan: run without them, a call could make part of a change that then needs Undo).
+pub(crate) fn unread_refusal_text(name: &str, unknown: Vec<&str>, reads: &str) -> String {
+    rustgis_data::error::ErrorCode::InvalidParameter
+        .message(format!("{name} doesn't read {}, so nothing was run; its parameters: {reads}", rustgis_analysis::quoted_keys(unknown)))
+}
+
 /// `s` cut to `n` characters, with `…` when cut.
 fn clip(s: &str, n: usize) -> String {
     if s.chars().count() > n { s.chars().take(n).chain(['…']).collect() } else { s.to_string() }
@@ -2663,13 +2671,9 @@ impl Session {
         if let Some(why) = self.extensions.blocks(id) {
             return Err(why);
         }
-        // Keys the command does not read: said, so a script or an agent can correct itself.
-        if let (Value::Object(given), Some(known)) = (params, spec.param_keys()) {
-            let unknown = given.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
-            if let Some(said) = ignored_keys(id, unknown, &known) {
-                self.warn(said);
-            }
-        }
+        // Keys the command does not read: refused for a model, said to anyone else. A command a
+        // command runs gets the keys its code wrote, so they are said, whoever runs the first.
+        self.unread_keys(&spec, params, self.depth == 0)?;
         let active = self.active_layer;
         // History a cancelled background edit set aside comes back before Undo is judged.
         self.reclaim_rooms();
@@ -2716,6 +2720,44 @@ impl Session {
             self.note_source(src);
         }
         res
+    }
+
+    /// What command `spec` does with keys of `params` it doesn't read (#194). A call a model wrote
+    /// (the Assistant's or an MCP agent's, [`Session::policy_model_written`]) is refused, with the
+    /// command's parameters, when `asked` says the call is the one the caller made (not one a
+    /// command's own code makes); anyone else's runs without them, with a notice. A command whose
+    /// parameters are free-form reads any key.
+    pub(crate) fn unread_keys(&mut self, spec: &CommandSpec, params: &Value, asked: bool) -> Result<(), String> {
+        if asked && self.policy_model_written() {
+            return self.unread_refusal(spec.id, params).map_or(Ok(()), Err);
+        }
+        if let (Value::Object(given), Some(known)) = (params, spec.param_keys()) {
+            let unknown = given.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
+            if let Some(said) = ignored_keys(spec.id, unknown, &known) {
+                self.warn(said);
+            }
+        }
+        Ok(())
+    }
+
+    /// Why a model's call of command `id` with `params` is refused for keys it doesn't read, or
+    /// None: `gp.run`'s, also for the keys its tool doesn't read. A tool this can't resolve (a
+    /// plugin's) is judged as its run starts ([`cmd::gp::admitted_saying`]).
+    pub(crate) fn unread_refusal(&self, id: &str, params: &Value) -> Option<String> {
+        let spec = self.registry.get(id)?;
+        if let (Value::Object(given), Some(known)) = (params, spec.param_keys()) {
+            let unknown: Vec<&str> = given.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
+            if !unknown.is_empty() {
+                return Some(unread_refusal_text(spec.id, unknown, &self.command_help(spec)));
+            }
+        }
+        if spec.id == "gp.run"
+            && let Some(tool) = params.get("tool").and_then(Value::as_str)
+            && let Some(resolved) = rustgis_analysis::resolve_published(tool)
+        {
+            return cmd::gp::unread_tool_refusal(resolved.spec(), params.get("params").unwrap_or(&Value::Null));
+        }
+        None
     }
 
     /// Retires only this consumed reservation, preserving unrelated pending imports in history.

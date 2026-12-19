@@ -491,6 +491,11 @@ impl Session {
     pub(crate) fn policy_agent(&self) -> bool {
         self.policy.scopes.last().is_some_and(|s| s.kind.is_agent())
     }
+    /// Whether the active scope's calls are a model's own ([`Kind::model_written`]): refused,
+    /// rather than run without them, when they give keys a command or tool doesn't read.
+    pub(crate) fn policy_model_written(&self) -> bool {
+        self.policy.scopes.last().is_some_and(|s| s.kind.model_written())
+    }
     /// Only the native user scope may record executable-content provenance.
     pub(crate) fn policy_user(&self) -> bool {
         self.policy.scopes.last().is_none_or(|s| matches!(s.kind, Kind::User))
@@ -563,6 +568,13 @@ impl Session {
     /// Read-only planning and the one engine decision for this call.
     pub fn review(&self, scope: &Scope, call: &Call) -> Outcome {
         let result = (|| {
+            // A model's call with keys it doesn't read is refused before anyone is asked about it.
+            if let CallKind::Command { id, params } = &call.kind
+                && scope.kind.model_written()
+                && let Some(refused) = self.unread_refusal(id, params)
+            {
+                return Err(refused);
+            }
             let node = self.call_node(scope, call)?;
             let context = DecisionContext::default();
             let full_access = scope.access_level() == Some(AssistantAccess::Full);
@@ -729,7 +741,7 @@ impl Session {
                 // Its lines run nested: what they couldn't read as true or false is said here (#1600).
                 let result = self.with_unread_bools(Some("script.run"), |s| {
                     s.with_node(node, |s| {
-                        s.guarded("Run Script", true, |s| crate::cmd::workflows::run_script(s, &json!({"script":script})))
+                        s.guarded("Run Script", true, |s| crate::cmd::workflows::run_script_as(s, &json!({"script":script}), true))
                     })
                 });
                 // Not a command, so no `command_epilogue`: its lines' declaration check is raised here.
