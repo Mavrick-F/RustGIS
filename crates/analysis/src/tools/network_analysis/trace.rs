@@ -1,6 +1,7 @@
 //! Split the network at barriers once. Each start seeds the search without cutting other paths.
 use super::*;
 use crate::control::{Cancelled, Pace, begin, check, reached};
+use rustgis_data::error::ErrorCode;
 use rustgis_geom::wgs84_distance_m as distance;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -413,7 +414,8 @@ pub(super) fn check_size(ds: &Dataset, sel: &[usize], points: usize, snaps: usiz
                 if !to.is_identity() {
                     scratch = scratch.saturating_add(1).saturating_add(part.len());
                     if scratch > budget {
-                        return Err("Trace Network: too many parts or vertices to reproject. Split the line into smaller features".into());
+                        return Err(ErrorCode::MemoryBudgetExceeded
+                            .message("Trace Network: too many parts or vertices to reproject. Split the line into smaller features"));
                     }
                 }
                 let mut previous = None;
@@ -433,7 +435,11 @@ pub(super) fn check_size(ds: &Dataset, sel: &[usize], points: usize, snaps: usiz
             }
         }
         size = size.saturating_add(count.max(1));
-        if points.saturating_add(size) > budget || (!crate::control::uncapped() && snaps.saturating_mul(size) > 50_000_000) {
+        if points.saturating_add(size) > budget {
+            return Err(ErrorCode::MemoryBudgetExceeded
+                .message("Trace Network: too many segments or points. Select a smaller network or fewer points"));
+        }
+        if !crate::control::uncapped() && snaps.saturating_mul(size) > 50_000_000 {
             return Err("Trace Network: too many segments or points. Select a smaller network or fewer points".into());
         }
     }
@@ -469,7 +475,7 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
     // for the row index, bit keys and references into the original geometry.
     let budget = rustgis_data::memory::planned(4096, 20_000_000, if index_rows { 1280 } else { 1024 });
     if points > budget {
-        return Err("Trace Network: too many points. Select fewer points".into());
+        return Err(ErrorCode::MemoryBudgetExceeded.message("Trace Network: too many points. Select fewer points"));
     }
     let starts_ds = input(inp, p, "starts")?;
     let snaps = if !no_barriers && std::ptr::eq(starts_ds, input(inp, p, "barriers")?) {

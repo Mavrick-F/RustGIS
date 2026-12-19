@@ -1217,3 +1217,78 @@ fn synchronous_add_field_mid_loop_cancel_restores_rows_fields_and_history() {
         assert!(after.features.rows().all(|row| row.values().len() == 2 && row.value(1).is_null()));
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn trace_memory_preflight_keeps_project_and_history_in_direct_and_background_runs() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType, error::ErrorCode};
+    if isolate_process_test_with(
+        "tests::cancellation::trace_memory_preflight_keeps_project_and_history_in_direct_and_background_runs",
+        &[(rustgis_data::memory::OVERRIDE, std::path::Path::new("16777216"))],
+    ) {
+        return;
+    }
+    assert_eq!(rustgis_data::memory::source(), "override");
+    assert_eq!(rustgis_data::memory::planned(4096, 20_000_000, 1024), 4096);
+    for background in [false, true] {
+        let mut s = Session::new(Project::default());
+        let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        lines.push(Some(Geometry::Line(vec![vec![Coord::new(0., 0.), Coord::new(0.01, 0.)]])), vec![]);
+        let network = s.map_mut().add_dataset(lines);
+        let mut starts = Dataset::new("starts", GeometryType::Point, vec![]);
+        for _ in 0..4097 {
+            starts.push(Some(Geometry::Point(Coord::new(0., 0.))), vec![]);
+        }
+        let starts = s.map_mut().add_dataset(starts);
+        s.run("layer.rename", &json!({"layer":network,"name":"renamed"})).unwrap();
+        s.run("layer.rename", &json!({"layer":network,"name":"temporary"})).unwrap();
+        assert!(s.undo());
+        assert!(!s.undo.is_empty() && !s.redo.is_empty());
+        // Tools take layers by name; a number there is a standalone table's id.
+        let name = |id: u32| s.map().layer(id).map(|l| l.name.clone()).unwrap();
+        let params = json!({"network":name(network),"starts":name(starts),"snapDistance":0});
+        let p = json!({"tool":"traceNetwork","params":params});
+        let run = |s: &mut Session, control: &std::sync::Arc<Control>| {
+            if background { Kind::Tool.run(s, "traceNetwork", &params, control) } else { s.run("gp.run", &p) }
+        };
+        for (selected, detail) in [
+            (None, "Trace Network: too many points. Select fewer points"),
+            (Some(4096), "Trace Network: too many segments or points. Select a smaller network or fewer points"),
+        ] {
+            if let Some(n) = selected {
+                s.run("select.rows", &json!({"layer":starts,"rows":(0..n).collect::<Vec<_>>()})).unwrap();
+            }
+            let before = contents(&s.project);
+            let undo = history(&s);
+            let error = run(&mut s, &Control::stoppable()).unwrap_err();
+            assert_eq!(error, ErrorCode::MemoryBudgetExceeded.message(detail));
+            // Whether a refused run is kept in GP history differs by path; no project data,
+            // selection or Undo/Redo changes on either.
+            let mut after = contents(&s.project);
+            after.project["gp_history"] = before.project["gp_history"].clone();
+            assert!(after == before);
+            assert!(history(&s) == undo);
+        }
+        s.run("select.rows", &json!({"layer":starts,"rows":[0]})).unwrap();
+        if background {
+            let before = contents(&s.project);
+            let undo = history(&s);
+            let control = Control::new();
+            control.cancel();
+            let error = run(&mut s, &control).unwrap_err();
+            assert!(error.contains("cancelled"), "{error}");
+            assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::OperationCancelled));
+            let mut after = contents(&s.project);
+            after.project["gp_history"] = before.project["gp_history"].clone();
+            assert!(after == before);
+            assert!(history(&s) == undo);
+        }
+        run(&mut s, &Control::stoppable()).unwrap();
+        assert_eq!(s.map().layers.len(), 3, "selected valid point retries successfully");
+        assert!(s.project.gp_history.last().unwrap().ok);
+        assert!(s.undo());
+        assert_eq!(s.map().layers.len(), 2);
+        assert!(s.redo());
+        assert_eq!(s.map().layers.len(), 3);
+    }
+}

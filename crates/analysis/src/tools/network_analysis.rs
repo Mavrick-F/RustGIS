@@ -933,8 +933,17 @@ mod tests {
         let inputs = map(vec![lines, starts]);
         let p = json!({"network":"lines","starts":"wells","barriers":"wells","snapDistance":0});
         let ds = &inputs.0["lines"];
-        assert!(trace::check_size(ds, &[], 2000, 2000, 32_000).is_err());
-        assert!(trace::check_size(ds, &[], 2000, 1000, 31_999).is_err());
+        let work = trace::check_size(ds, &[], 2000, 2000, 32_000).unwrap_err();
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&work), None);
+        assert_eq!(work, "Trace Network: too many segments or points. Select a smaller network or fewer points");
+        let memory = trace::check_size(ds, &[], 2000, 1000, 31_999).unwrap_err();
+        let code = rustgis_data::error::ErrorCode::MemoryBudgetExceeded;
+        assert_eq!(memory, code.message(&work));
+        assert_eq!(trace::check_size(ds, &[], 2000, 2000, 31_999).unwrap_err(), memory, "memory takes precedence");
+        let _guard = crate::control::install(Some(crate::control::Control::stoppable()));
+        assert!(trace::check_size(ds, &[], 2000, 2000, 32_000).is_ok());
+        assert_eq!(trace::check_size(ds, &[], 2000, 2000, 31_999).unwrap_err(), memory);
+        drop(_guard);
         let r = crate::run("traceNetwork", &inputs, &p).unwrap();
         assert!(dataset(&r).features.is_empty());
     }
@@ -962,9 +971,11 @@ mod tests {
     #[test]
     fn trace_network_budget_counts_vertices_before_building_the_graph() {
         let lines = roads();
-        assert!(trace::check_size(&lines, &[], 1, 1, 5).is_err());
+        let code = rustgis_data::error::ErrorCode::MemoryBudgetExceeded;
+        let expected = code.message("Trace Network: too many segments or points. Select a smaller network or fewer points");
+        assert_eq!(trace::check_size(&lines, &[], 1, 1, 5).unwrap_err(), expected);
         assert!(trace::check_size(&lines, &[], 1, 1, 6).is_ok());
-        assert!(trace::check_size(&lines, &[0], 1, 1, 2).is_err());
+        assert_eq!(trace::check_size(&lines, &[0], 1, 1, 2).unwrap_err(), expected);
         assert!(trace::check_size(&lines, &[1], 1, 1, 2).is_ok());
     }
 
@@ -976,8 +987,10 @@ mod tests {
         let mut parts = vec![vec![c(0., 0.), c(1., 0.)]];
         parts.extend(vec![vec![c(2., 0.)]; 32]);
         lines.push(Some(Geometry::Line(parts)), vec![]);
-        assert!(trace::check_size(&lines, &[], 1, 1, 8).is_err());
-        assert!(trace::check_size(&lines, &[], 1, 1, 66).is_err());
+        let expected = rustgis_data::error::ErrorCode::MemoryBudgetExceeded
+            .message("Trace Network: too many parts or vertices to reproject. Split the line into smaller features");
+        assert_eq!(trace::check_size(&lines, &[], 1, 1, 8).unwrap_err(), expected);
+        assert_eq!(trace::check_size(&lines, &[], 1, 1, 66).unwrap_err(), expected);
         assert!(trace::check_size(&lines, &[], 1, 1, 67).is_ok());
     }
 
