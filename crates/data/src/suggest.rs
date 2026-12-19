@@ -7,11 +7,15 @@
 //! verb when it is one. Words go through a short table of synonym classes ([`CLASSES`]), so
 //! `delete` meets `remove` and `properties` meets `info`. A matching verb counts most, then the
 //! other words, wherever the candidate has them (its id or its label), then a shared namespace.
-//! Spelling only catches a typo of the whole id (`layer.zomTo`) and breaks ties. A candidate is
-//! suggested only when it shares the verb and the namespace (and names nothing else), or a word
-//! other than the given namespace, or is such a typo: one that shares only the namespace
-//! (`layer.*`) never is, and when several share only the verb, none is. One wrong suggestion is
-//! worse than none.
+//! Spelling only catches a typo of the whole id (`layer.zomTo`, `layer.remvoe`) and breaks ties.
+//! A near spelling whose first word is another known verb (`layout.close` for `layout.clone`) is
+//! another command, not a typo; a first word that is no known verb (`zom`) may be a misspelt one,
+//! so it can still be a typo.
+//! A candidate is suggested only when it shares a word other than the given namespace, or is such
+//! a typo, or shares the verb and names nothing the given id doesn't, with either the namespace
+//! (`layer.delete` → `layer.remove`) or a label that holds every given word (`tool.run` →
+//! `gp.run`, "Run Tool"). One that shares only the namespace (`layer.*`) never is, and when
+//! several share only the verb, none is. One wrong suggestion is worse than none.
 //!
 //! Suggestions are text only: nothing here picks an id to run in place of the one asked for.
 
@@ -145,8 +149,9 @@ pub fn did_you_mean(ids: &[&str], first_extra: &str) -> String {
     }
 }
 
-/// The ending for an unknown `kind` (`command`, `tool`): [`did_you_mean`] the ids, or when there
-/// are none, that nothing has a close name and to search by what it does with `search`.
+/// The ending for an unknown `kind` (`command`): [`did_you_mean`] the ids, or when there are none,
+/// that nothing has a close name and to search by what it does with `search`. Unknown tools keep
+/// [`did_you_mean`]: several of their errors go on with a next step of their own.
 pub fn did_you_mean_or_search(ids: &[&str], first_extra: &str, kind: &str, search: &str) -> String {
     if ids.is_empty() {
         return format!("; no {kind} has a close name. Search the {kind}s by what they do ({search}).");
@@ -286,7 +291,9 @@ fn score(given: &Name, cand: &Name, label: &[String]) -> Option<(i64, bool)> {
     let longer = given.low.chars().count().max(cand.low.chars().count());
     // One edit in a short id can be another name (`sin` for `sim`), so it takes four letters. A
     // near spelling whose verb means something else (`layout.close` for `layout.clone`) is
-    // another command, not a typo.
+    // another command, not a typo. Past one edit, an edit in eight letters: one in four took
+    // `layer.expand` for `layer.export` and `layer.fillLayers` for `layer.listLayers`, three
+    // edits each. Swapped letters (`layer.remvoe`) are one edit, so they still count.
     let other_verb = matches!((&given.verb, &cand.verb), (Some(a), Some(b)) if a != b);
     let typo = !other_verb && ((distance <= 1 && longer >= 4) || distance * 8 <= longer);
     if typo {
@@ -371,24 +378,29 @@ fn split(text: &str, limit: usize) -> Vec<String> {
     out
 }
 
-/// The Levenshtein distance between two short strings, by characters.
+/// The edit distance between two short strings, by characters, with two neighbouring letters
+/// swapped counting as one edit (the optimal string alignment distance).
 fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().take(CLIP).collect();
     let b: Vec<char> = b.chars().take(CLIP).collect();
+    let mut before: Vec<usize> = Vec::new();
     let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().take(CLIP).enumerate() {
-        let mut diagonal = row.first().copied().unwrap_or(0);
-        if let Some(first) = row.first_mut() {
-            *first = i + 1;
-        }
-        for (j, cb) in b.iter().enumerate() {
-            let above = row.get(j + 1).copied().unwrap_or(usize::MAX);
-            let left = row.get(j).copied().unwrap_or(usize::MAX);
-            let next = (diagonal + usize::from(ca != *cb)).min(above.saturating_add(1)).min(left.saturating_add(1));
-            diagonal = above;
-            if let Some(cell) = row.get_mut(j + 1) {
-                *cell = next;
+    for i in 1..=a.len() {
+        let mut next = Vec::with_capacity(b.len() + 1);
+        next.push(i);
+        for j in 1..=b.len() {
+            let same = a.get(i - 1) == b.get(j - 1);
+            let replace = row.get(j - 1).map_or(usize::MAX, |d| d + usize::from(!same));
+            let remove = row.get(j).map_or(usize::MAX, |d| d + 1);
+            let insert = next.get(j - 1).map_or(usize::MAX, |d| d + 1);
+            let mut best = replace.min(remove).min(insert);
+            let swapped = i > 1 && j > 1 && a.get(i - 1) == b.get(j - 2) && a.get(i - 2) == b.get(j - 1);
+            if swapped && let Some(d) = before.get(j - 2) {
+                best = best.min(d + 1);
             }
+            next.push(best);
         }
+        before = std::mem::replace(&mut row, next);
     }
     row.last().copied().unwrap_or(0)
 }
@@ -420,6 +432,7 @@ mod tests {
         assert_eq!(edit_distance("kitten", "sitting"), 3);
         assert_eq!(edit_distance("", "abc"), 3);
         assert_eq!(edit_distance("same", "same"), 0);
+        assert_eq!(edit_distance("remvoe", "remove"), 1, "two letters swapped are one edit");
     }
 
     #[test]

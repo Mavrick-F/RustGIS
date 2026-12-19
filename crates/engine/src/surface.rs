@@ -168,6 +168,9 @@ mod tests {
             // `clone` is `copy`; `layout.close`, one letter away, is another command.
             ("layout.clone", Some("layout.duplicate")),
             ("layer.zomTo", Some("layer.zoomTo")),
+            // Swapped letters are one edit, in the method or the namespace.
+            ("layer.remvoe", Some("layer.remove")),
+            ("lyaer.zoomTo", Some("layer.zoomTo")),
             ("selct.byAttribute", Some("select.byAttributes")),
             // A layer's properties are spread over a command each (symbology, transparency,
             // visibility, …); none of them is the one meant, so none is named.
@@ -225,6 +228,9 @@ mod tests {
         let err = s.run("gp.run", &json!({"tool": "bufer", "params": {}})).unwrap_err();
         assert_eq!(ErrorCode::from_message(&err), Some(ErrorCode::UnknownTool), "{err}");
         assert!(err.contains("no tool 'bufer' is published; did you mean buffer"), "{err}");
+        // Tools match by meaning too: `write` is `export`.
+        let err = s.run("gp.run", &json!({"tool": "writeFeatures", "params": {}})).unwrap_err();
+        assert!(err.contains("did you mean exportFeatures"), "{err}");
     }
 
     /// A removed, renamed or reshaped command or parameter fails here, so it is a decision in the
