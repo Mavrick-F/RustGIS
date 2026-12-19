@@ -498,7 +498,7 @@ def main():
 
     # Buffer: every point within the distance on WGS 84 (see geodesic_buffer). The tool draws its
     # arcs with straight edges and works in azimuthal equidistant planes, so the tolerance is the
-    # documented 0.01 % plus what its arc segments cut off.
+    # documented 0.01 % plus what its arc segments cut off (0.16 % of a circle with 64 edges).
     def buffered(name, rows, d):
         out = []
         for i, g in rows:
@@ -507,7 +507,7 @@ def main():
             out.append((i, ll(b)))
         return write_expected(name, out)
 
-    tol = 1e-3
+    tol = 2e-3
     case("buffer points", "buffer", {"input": "points", "distance": 1, "units": "Kilometers"},
          {"features": buffered("buffer_points_1km", POINTS, 1000.0), "tolerance": tol})
     case("buffer points far", "buffer", {"input": "stations", "distance": 120, "units": "Kilometers"},

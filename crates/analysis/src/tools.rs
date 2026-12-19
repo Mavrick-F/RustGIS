@@ -16316,8 +16316,8 @@ mod tests {
     /// sides of a 2 km buffer of a 96 km east–west line sat up to 190 m off. Every vertex, and every
     /// edge's quarter points and midpoint as the tools draw edges (straight in the analysis plane), is now
     /// within 0.012% of the distance (or 1 cm) along a line's sides, and no further inside an arc
-    /// than 0.031% of the distance in the projection plane (#1221). The old 32-edge circles
-    /// and 15-edge caps cut about 0.5% inside and fail these bounds.
+    /// than 0.12% of the distance in the projection plane, the sag of 64-edge circles and 32-edge
+    /// caps. The old 32-edge circles and 15-edge caps cut about 0.5% inside and fail these bounds.
     #[test]
     fn buffer_outlines_keep_their_distance_between_vertices() {
         let fractions = [0.25, 0.5, 0.75];
@@ -16325,7 +16325,7 @@ mod tests {
             polys.iter().flatten().flatten().copied().chain(along_edges(polys, &fractions)).collect()
         };
         // Bound the geometric error independently of how many vertices the buffer emits.
-        let arc_error = |d: f64| d * 3.1e-4;
+        let arc_error = |d: f64| d * 1.21e-3;
 
         let centre = Coord::new(10.125, 46.125);
         for c in points(&buffered(Geometry::Point(centre), 1.0)) {
@@ -16359,7 +16359,7 @@ mod tests {
             for c in points(&buffered(Geometry::Line(vec![vec![a, b]]), km)) {
                 let (d, beside) = m_to_geodesic(c, &samples);
                 // Along the sides, within 0.012% or 1 cm (and the sampler's millimetre); round the
-                // caps, add the 0.031% arc approximation in the projection plane.
+                // caps, add the 0.12% arc approximation in the projection plane.
                 let side = (d0 * 1.2e-4).max(0.01) + 1e-3;
                 let bound = if beside { side } else { arc_error(d0) + side };
                 assert!(d < d0 + side && d > d0 - bound, "{km} km: {c:?} is {d} m from the line");

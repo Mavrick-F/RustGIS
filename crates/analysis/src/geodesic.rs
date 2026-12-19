@@ -18,10 +18,11 @@
 //! which only a ring of thousands of long edges uses up; past that, its edges are left whole,
 //! and the buffer says so ([`BudgetedBuffer::coarse`]), as Buffer then does.
 //!
-//! Arcs use a 2.8125° step: 128 edges to a point's circle and 64 to a semicircular cap.
-//! Between vertices, those edges cut at most 0.031% of the distance inside the circle in the
-//! projection plane. A short corner can have a step approaching 5.625° when the backend rounds
-//! its segment count down, cutting at most 0.125% inside, on top of the projection error.
+//! Arcs use a 5.625° step: 64 edges to a point's circle and 32 to a semicircular cap.
+//! Between vertices, those edges cut at most 0.12% of the distance inside the circle in the
+//! projection plane, and a circle's area falls 0.16% short of the true one. A short corner can
+//! have a step approaching 11.25° when the backend rounds its segment count down, cutting at most
+//! 0.48% inside, on top of the projection error.
 //!
 //! In a run in a projected system's own plane ([`crate::convert::Plane::Own`], #2032 C2e-3), a
 //! feature is buffered there as it is, the distance measured flat in the system's unit
@@ -76,9 +77,11 @@ const EARTH_R_M: f64 = rustgis_geom::EARTH_RADIUS_M;
 /// a tenth of the turn at 45°, as at about 5.7° of latitude.
 const FLAT_ALLOWANCE: f64 = 0.1;
 
-/// A circle's area deficit is under 0.041% with 128 edges: less than half the reference's
-/// 0.1% bound, leaving room for projection error.
-const ARC_STEP: f64 = std::f64::consts::PI / 64.0;
+/// A circle's area deficit is 0.16% with 64 edges (its sides within 0.12% of the distance),
+/// under the reference's 0.2% bound with room for projection error: half the vertices of the
+/// 128 edges used before, which made buffering a million points slower than tools at their
+/// usual densities.
+const ARC_STEP: f64 = std::f64::consts::PI / 32.0;
 
 pub(crate) const VERTEX_BUDGET_ERROR: &str = "Buffer exceeds its vertex budget; split large features or select fewer features";
 
@@ -583,11 +586,11 @@ mod tests {
     use super::*;
     use crate::parallel::BATCH;
 
-    /// Samples the actual projected outlines: shallow turns exercise a rounded-down join,
-    /// while larger turns would fail this bound at the old default arc density.
+    /// Samples the actual projected outlines: shallow turns exercise a rounded-down join, which
+    /// can make one edge of a turn of nearly two steps (11.25°), cutting 0.48% inside.
     #[test]
     fn round_polygon_corners_and_line_joins_keep_their_error_bound() {
-        for degrees in [0.25_f64, 2.8, 2.9, 5.5, 8.3, 89.0, 179.0] {
+        for degrees in [0.25_f64, 2.8, 2.9, 5.5, 5.7, 8.3, 11.2, 89.0, 179.0] {
             let angle = degrees.to_radians();
             let line = LineString::from(vec![(-100.0, 0.0), (0.0, 0.0), (100.0 * angle.cos(), 100.0 * angle.sin())]);
             for shape in [geo::Geometry::LineString(line.clone()), geo::Geometry::Polygon(Polygon::new(line, vec![]))] {
@@ -600,12 +603,79 @@ mod tests {
                     }
                     for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
                         let distance = (a.x + t * (b.x - a.x)).hypot(a.y + t * (b.y - a.y));
-                        assert!((1.0 - 0.00125 - 1e-5..=1.0 + 1e-5).contains(&distance), "{degrees}°: {distance}");
+                        assert!((1.0 - 0.0049 - 1e-5..=1.0 + 1e-5).contains(&distance), "{degrees}°: {distance}");
                         probes += 1;
                     }
                 }
                 assert!(probes > 0, "no corner samples at {degrees}°");
             }
+        }
+    }
+
+    /// A buffer's area is short of the true shape's (area + perimeter × distance + π distance²,
+    /// for a point, a line and a convex polygon) by what its arcs' 64 edges a circle cut off:
+    /// 0.16% of a point's circle, less where straight sides add area, and never more than 0.2%,
+    /// in a projected system's own plane and on the ellipsoid.
+    #[test]
+    fn buffers_keep_their_area_within_the_stated_bound() {
+        use geo::GeodesicArea;
+        let (r, circle) = (1_000.0, std::f64::consts::PI * 1_000.0 * 1_000.0);
+        let deficit = |got: f64, want: f64| (want - got) / want;
+        let shoelace = |ring: &[Coord]| ring.windows(2).map(|w| w[0].x * w[1].y - w[1].x * w[0].y).sum::<f64>().abs() / 2.0;
+        let planar = |g: &Geometry| match g {
+            Geometry::Polygon(polys) => polys
+                .iter()
+                .map(|rings| rings.first().map_or(0.0, |e| shoelace(e)) - rings.iter().skip(1).map(|h| shoelace(h)).sum::<f64>())
+                .sum(),
+            _ => 0.0,
+        };
+        let on_wgs84 = |g: &Geometry| -> f64 {
+            let Geometry::Polygon(polys) = g else { return 0.0 };
+            let ring = |r: &Vec<Coord>| LineString::new(r.iter().map(|c| GC { x: c.x, y: c.y }).collect());
+            polys
+                .iter()
+                .filter_map(|rings| Some(Polygon::new(ring(rings.first()?), rings.iter().skip(1).map(ring).collect())))
+                .map(|p| p.geodesic_area_unsigned())
+                .sum()
+        };
+
+        // A layer in a projected system, in metres: buffered flat in its own coordinates.
+        {
+            use crate::convert::{EAST_NORTH, Plane as RunIn, RunPlane, install};
+            let _own = install(RunPlane { plane: RunIn::Own, unit_m: 1.0, axes: EAST_NORTH });
+            let (x, y) = (500_000.0, 4_000_000.0);
+            let point = geodesic_buffer(&Geometry::Point(Coord::new(x, y)), r).map_or(0.0, |g| planar(&g));
+            // Exactly the 64-gon's deficit: 1 − sin(2π/64) / (2π/64).
+            assert!((deficit(point, circle) - 1.6056e-3).abs() < 1e-6, "point: {}", deficit(point, circle));
+            let line = Geometry::Line(vec![vec![Coord::new(x, y), Coord::new(x + 5_000.0, y)]]);
+            let square = [(0.0, 0.0), (2_000.0, 0.0), (2_000.0, 2_000.0), (0.0, 2_000.0), (0.0, 0.0)];
+            let square = Geometry::Polygon(vec![vec![square.iter().map(|&(dx, dy)| Coord::new(x + dx, y + dy)).collect()]]);
+            for (g, want) in [(line, 2.0 * 5_000.0 * r + circle), (square, 4e6 + 8_000.0 * r + circle)] {
+                let got = geodesic_buffer(&g, r).map_or(0.0, |b| planar(&b));
+                assert!((0.0..2e-3).contains(&deficit(got, want)), "{g:?}: {got} m² against {want} m²");
+            }
+        }
+
+        // A layer in longitude/latitude: buffered on the ellipsoid, measured there.
+        for at in [Coord::new(10.5, 46.5), Coord::new(-70.0, -33.4), Coord::new(0.0, 0.0)] {
+            let point = geodesic_buffer(&Geometry::Point(at), r).map_or(0.0, |g| on_wgs84(&g));
+            assert!((0.0..2e-3).contains(&deficit(point, circle)), "point at {at:?}: {}", deficit(point, circle));
+            let line = Geometry::Line(vec![vec![at, rustgis_geom::geodesic_destination(at, 90.0, 5_000.0)]]);
+            let got = geodesic_buffer(&line, r).map_or(0.0, |g| on_wgs84(&g));
+            let want = 2.0 * 5_000.0 * r + circle;
+            assert!((0.0..2e-3).contains(&deficit(got, want)), "line at {at:?}: {got} m² against {want} m²");
+            let east = rustgis_geom::geodesic_destination(at, 90.0, 2_000.0);
+            let corners = [
+                at,
+                east,
+                rustgis_geom::geodesic_destination(east, 0.0, 2_000.0),
+                rustgis_geom::geodesic_destination(at, 0.0, 2_000.0),
+                at,
+            ];
+            let input = Polygon::new(LineString::new(corners.iter().map(|c| GC { x: c.x, y: c.y }).collect()), vec![]);
+            let want = input.geodesic_area_unsigned() + input.geodesic_perimeter() * r + circle;
+            let got = geodesic_buffer(&Geometry::Polygon(vec![vec![corners.to_vec()]]), r).map_or(0.0, |g| on_wgs84(&g));
+            assert!((0.0..2e-3).contains(&deficit(got, want)), "square at {at:?}: {got} m² against {want} m²");
         }
     }
 
