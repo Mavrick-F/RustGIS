@@ -59,6 +59,16 @@ def test_rustgis_mcp_takes_the_command_lines_checks():
     assert "choose either --yes or --access" in err, err
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix accepts arbitrary non-UTF-8 bytes in argv")
+def test_rustgis_mcp_refuses_non_utf8_argument():
+    server = start("--data", b"caf\xe9.gpkg")
+    out, err = server.communicate(timeout=60)
+    assert server.returncode == 2, err
+    assert out == ""
+    assert "rustgis-cli:" in err and "isn't valid Unicode" in err, err
+    assert "MCP server ready" not in err, err
+
+
 def stopped(server):
     """Waits for the server to stop by itself, its standard input still open."""
     try:

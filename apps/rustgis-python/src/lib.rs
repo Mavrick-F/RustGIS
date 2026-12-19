@@ -443,9 +443,10 @@ fn load_plugins(py: Python<'_>) -> Vec<String> {
     with_native(py, rustgis_engine::cmd::plugins::load_installed)
 }
 
-/// The command line (`rustgis-cli`) on `args`, the arguments after the program's name, as this
-/// process's work: the package's `rustgis-mcp` command. Returns the exit status. It holds no
-/// GIL while it runs, which for `mcp` is until the client closes its end.
+/// Private entry point for the `rustgis-mcp` console script (`rustgis._cli:mcp`). Runs
+/// `rustgis-cli` on `args` as the whole work of a standalone process (installing the panic hook
+/// and stopping session plugins on exit) and releases the GIL until it returns. Not part of the
+/// typed Python API (`_rustgis.pyi`) and not meant to be called alongside an active `Session`.
 #[pyfunction]
 fn _command_line(py: Python<'_>, args: Vec<String>) -> u8 {
     py.detach(|| rustgis_cli::main_with(args))
