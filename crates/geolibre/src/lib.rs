@@ -15,9 +15,10 @@
 //! in-memory `/work` folder in the browser): raster layers as their own file (or the embedded
 //! copy), vector layers as GeoJSON. Vector data goes in a metric coordinate system (the first
 //! raster input's, or the UTM zone of the data), so distances and areas are in metres. Vector
-//! outputs come back as new layers: in longitude/latitude, as GeoJSON, where the data went in a
-//! WGS 84 system RustGIS stages in, else in the input's own system, as GeoParquet; Reproject
-//! Vector's is always GeoJSON ([`output_ext`]).
+//! outputs come back as new layers: as GeoJSON where the data went in longitude/latitude, else as
+//! GeoParquet, held in the input's own system, or in longitude/latitude where that is a WGS 84 UTM
+//! zone (as the GeoJSON gave them before, #4195); Reproject Vector's is always GeoJSON
+//! ([`output_ext`]).
 //!
 //! Like Add Data, a tool reads any file named in its parameters (a layer name that isn't a
 //! layer is taken as a path, and LiDAR inputs are paths), with the user's permissions. The
@@ -540,9 +541,10 @@ fn working_crs(rasters: &[Crs], vectors: &[Extent], held: &[Crs]) -> Crs {
 /// their extents in longitude/latitude), such as a NAD83 or ETRS89 system (#4645): staged in it, a
 /// layer is written as it is held, as a file named by its path is passed in its own system.
 /// Longitude/latitude, another geographic system, Web Mercator, a system without an EPSG code, and
-/// one on a datum with a shift (ED50, NAD27: the runner's GeoJSON outputs leave the shift out,
-/// [`exact_in_geojson`]) stage as before. The engine gives a GeoLibre tool its map layers held as
-/// they are when this finds their system (`work_system`), in longitude/latitude otherwise.
+/// one on a datum with a shift (ED50, NAD27: the runner leaves the shift out, as its GeoJSON
+/// outputs show, [`exact_in_geojson`]) stage as before. The engine gives a GeoLibre tool its map
+/// layers held as they are when this finds their system (`work_system`), in longitude/latitude
+/// otherwise.
 pub fn own_system(held: &[Crs], vectors: &[Extent]) -> Option<Crs> {
     let first = *held.first()?;
     // Not a map system either: a geocentric one (X, Y and Z from the Earth's centre) or another
@@ -564,14 +566,43 @@ pub fn own_system(held: &[Crs], vectors: &[Extent]) -> Option<Crs> {
     // Where the system's own datum puts the data's centre, against WGS 84: within a centimetre,
     // no shift. A shift that can't be measured (a grid not at hand) counts as one.
     let (def, _) = rustgis_data::raster::crs::definition_and_label(first)?;
-    // A shift by a grid (NAD27's, NZGD49's) isn't measured below, as the datum's longitude/latitude
-    // leaves the grid out: counted as a shift.
-    if def.split_whitespace().any(|t| t.starts_with("+nadgrids=")) {
-        return None;
-    }
     let at = Coord::new((e.min_x + e.max_x) / 2.0, (e.min_y + e.max_y) / 2.0);
-    let on = rustgis_data::raster::crs::lonlat_on_datum_of(&def, at)?;
-    (wgs84_distance_m(at, on) < 0.01).then_some(first)
+    on_wgs84_datum(&def, at).then_some(first)
+}
+
+/// Whether PROJ definition `def` puts `at` (in longitude/latitude) within a centimetre of WGS 84
+/// on its own datum. A blank definition or one with a grid shift (`+nadgrids=`, which
+/// `lonlat_on_datum_of` leaves out) counts as shifted.
+fn on_wgs84_datum(def: &str, at: Coord) -> bool {
+    if def.trim().is_empty() || def.split_whitespace().any(|t| t.starts_with("+nadgrids=")) {
+        return false;
+    }
+    rustgis_data::raster::crs::lonlat_on_datum_of(def, at).is_some_and(|on| wgs84_distance_m(at, on) < 0.01)
+}
+
+/// Whether a system with no EPSG code (a raster's, read from its WKT or `.prj`) is on a datum with
+/// no shift from WGS 84 across `extent` (in longitude/latitude): within a centimetre at the centre
+/// and corners, as [`own_system`] measures. Not for another body or a geocentric system, nor where
+/// it lacks a datum shift (an ellipsoid alone, where `lonlat_on_datum_of` would return a ballpark
+/// identity), has a grid shift or no PROJ definition, or has a WKT whose datum transformation the
+/// PROJ definition doesn't hold ([`CustomCrs::wkt_needed`]): RustGIS then places it by its WKT,
+/// with a shift the definition would leave out.
+///
+/// [`CustomCrs::wkt_needed`]: rustgis_data::raster::crs::CustomCrs::wkt_needed
+fn unshifted_custom(crs: Crs, extent: &Extent) -> bool {
+    let Some(custom) = crs.custom_def() else { return false };
+    if crs.lacks_datum_shift() || crs.is_planetary() || crs.is_geocentric() || custom.wkt_needed() {
+        return false;
+    }
+    let def = &custom.proj4;
+    let samples = [
+        extent.center(),
+        Coord::new(extent.min_x, extent.min_y),
+        Coord::new(extent.min_x, extent.max_y),
+        Coord::new(extent.max_x, extent.min_y),
+        Coord::new(extent.max_x, extent.max_y),
+    ];
+    samples.into_iter().all(|at| on_wgs84_datum(def, at))
 }
 
 /// Whether tool `id` reads its vector input as longitude/latitude: one of [`LONLAT_TOOLS`], or Add
@@ -582,13 +613,19 @@ fn takes_lonlat(id: &str, params: &Value) -> bool {
             && value_of(params, "measurement_mode").and_then(Value::as_str).is_some_and(|m| m.trim().eq_ignore_ascii_case("geodesic")))
 }
 
-/// Whether the runner's GeoJSON holds places of `crs` where they are: longitude/latitude and the
-/// WGS 84 UTM zones, the systems [`working_crs`] picks (layers' own system aside, [`own_system`]). It writes GeoJSON in
-/// longitude/latitude, and leaves the datum shift out for many systems, so ED50, SAD69 or Córrego
+/// Whether the runner's GeoJSON holds places of `crs` where they are: only longitude/latitude, which
+/// it writes GeoJSON in. It leaves the datum shift out for many systems, so ED50, SAD69 or Córrego
 /// Alegre data come back tens of metres away, and a few projections are off by hundreds of metres or
-/// more (#4504). Which ones depends on the runner's version, so no other system is taken as right.
+/// more (#4504); which ones depends on the runner's version. Even a WGS 84 UTM zone's places come
+/// back up to about 0.1 mm away, towards the equator, enough for an exact Select By Location to miss
+/// them (#4195).
 fn exact_in_geojson(crs: Crs) -> bool {
-    crs == Crs::LonLat || matches!(crs.epsg(), 32601..=32660 | 32701..=32760)
+    crs == Crs::LonLat
+}
+
+/// Whether `crs` is a WGS 84 UTM zone (northern or southern hemisphere).
+fn is_wgs84_utm(crs: Crs) -> bool {
+    matches!(crs.epsg(), 32601..=32660 | 32701..=32760)
 }
 
 /// The system the file at `path` holds its places in, as RustGIS reads it from the file's header
@@ -1011,6 +1048,7 @@ fn stage(
     inputs: &dyn Inputs,
     value: &str,
     data: Data,
+    stage_crs: Crs,
     tf: &Transformer,
     job: &mut Job,
     fields: &mut InputFields,
@@ -1075,7 +1113,7 @@ fn stage(
             let text = rustgis_data::io::to_csv(&lonlat).map_err(|e| format!("{value}: {e}"))?;
             return Ok(job.stage(value, "csv", text.into_bytes()));
         }
-        let (bytes, lost) = vector_bytes(ds, inputs.selection(value), job.crs, tf, fields)?;
+        let (bytes, lost) = vector_bytes(ds, inputs.selection(value), stage_crs, tf, fields)?;
         if lost > 0 {
             job.notes.push(Note::loss(
                 LossCode::DroppedGeometry,
@@ -1451,8 +1489,28 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         systems.push(told);
     }
     let own = systems.first().copied().flatten().filter(|c| systems.iter().all(|s| *s == Some(*c)));
+    // A raster's system with no EPSG code can't be declared in the GeoJSON, which would say EPSG:0, a
+    // system the runner refuses (#5030). The vector layers go in longitude/latitude instead, which
+    // the runner reprojects to the raster's WKT itself, where that system's datum has no shift from
+    // WGS 84 over the staged data; else the run is refused, not staged where the runner might
+    // misplace it. `job.crs` keeps the raster's system so outputs without a `.prj` still read back
+    // in it even when `job.own` is `None`.
+    let stage_crs = match crs {
+        Crs::Custom(_) if !vector_extents.is_empty() => {
+            let e = staged_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
+            if !e.is_empty() && !unshifted_custom(crs, &e) {
+                return Err(format!(
+                    "{}: the raster's coordinate system ({}) has no EPSG code, and RustGIS can't confirm its datum is WGS 84's where the data are, so the map's vector layers can't be handed to the tool in it; project the raster to a system with an EPSG code first (Project Raster)",
+                    spec.name,
+                    crs.label()
+                ));
+            }
+            Crs::LonLat
+        }
+        c => c,
+    };
     let geojson = systems.iter().all(|s| s.is_some_and(exact_in_geojson));
-    let tf = crs.transformer()?;
+    let tf = stage_crs.transformer()?;
     // Refused here, before anything is staged or run, on every path: `gp.run` natively and the
     // browser's `external_start` both prepare through this. Reproject Vector converts rather than
     // measures, so it isn't refused.
@@ -1477,10 +1535,11 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         notes: Vec::new(),
         staging,
     };
-    // It keeps GeoJSON ([`output_ext`]), and its input is looked at when it is a file whose places the
-    // runner may move.
+    // It keeps GeoJSON ([`output_ext`]), and its input is looked at when it is a file whose datum
+    // shift the runner may leave out (not WGS 84 longitude/latitude or a WGS 84 UTM zone).
+    let on_wgs84 = systems.iter().all(|s| s.is_some_and(|c| exact_in_geojson(c) || is_wgs84_utm(c)));
     if id == REPROJECT_VECTOR
-        && !geojson
+        && !on_wgs84
         && let Some(path) = value_of("input").and_then(Value::as_str).filter(|n| inputs.dataset(n).is_none() && on_disk(n))
     {
         match first_place(path) {
@@ -1513,8 +1572,10 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                     list = order;
                     job.notes.extend(note.map(|n| Note::plain(format!("{}: {n}", spec.name))));
                 }
-                let files =
-                    list.into_iter().map(|n| stage(inputs, n, p.data, &tf, &mut job, &mut fields)).collect::<Result<Vec<_>, _>>()?;
+                let files = list
+                    .into_iter()
+                    .map(|n| stage(inputs, n, p.data, stage_crs, &tf, &mut job, &mut fields))
+                    .collect::<Result<Vec<_>, _>>()?;
                 if !files.is_empty() {
                     job.args.push((p.name.clone(), Arg::Files(files)));
                 }
@@ -1982,9 +2043,7 @@ fn parquet_crs(ds: &Dataset, assumed: bool, said: Option<&Value>, job: &Job) -> 
         return (assumed || own.is_geographic() || looks_projected(ds)).then_some((own, (!confirmed).then_some(loss)));
     }
     let code = ds.coord_crs().epsg();
-    let asked = |v: &Value| arg_text(v).split(|c: char| !c.is_ascii_digit()).any(|n| n.parse() == Ok(code));
-    let names_a_system = |n: &str| ["epsg", "crs"].iter().any(|s| n.contains(s));
-    if ds.coord_crs() == Crs::LonLat || job.args.iter().any(|(n, a)| names_a_system(n) && matches!(a, Arg::Value(v) if asked(v))) {
+    if ds.coord_crs() == Crs::LonLat || job_names_crs(job, ds.coord_crs()) {
         return None;
     }
     DATUMS_APART.contains(&wgs84_distance_m(place(own)?, place(ds.coord_crs())?)).then(|| {
@@ -1993,6 +2052,17 @@ fn parquet_crs(ds: &Dataset, assumed: bool, said: Option<&Value>, job: &Job) -> 
         );
         (own, Some((LossCode::AssumedCrs, text)))
     })
+}
+
+/// Whether `job` has a coordinate-system parameter (`epsg` or `crs`) naming `crs`'s EPSG code.
+fn job_names_crs(job: &Job, crs: Crs) -> bool {
+    let code = crs.epsg();
+    if code == 0 {
+        return false;
+    }
+    let asked = |v: &Value| arg_text(v).split(|c: char| !c.is_ascii_digit()).any(|n| n.parse() == Ok(code));
+    let names_a_system = |n: &str| ["epsg", "crs"].iter().any(|s| n.contains(s));
+    job.args.iter().any(|(n, a)| names_a_system(n) && matches!(a, Arg::Value(v) if asked(v)))
 }
 
 /// The way out of a run of Reproject Vector on a file whose datum shift the runner may leave out.
@@ -2115,6 +2185,7 @@ fn load(
                     ds.name = layer_name.to_string();
                     // What the reader left out or assumed (features without a geometry it reads, Z
                     // values, a `crs` it doesn't know) is said, as when the file is added.
+                    let read_unplaced = ext == "parquet" && report.messages.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry));
                     let assumed = ext == "parquet" && report.messages.iter().any(|n| n.loss == Some(LossCode::AssumedCrs));
                     let own = if ext == "parquet" { parquet_crs(&ds, assumed, parquet_said_crs(file).as_ref(), job) } else { None };
                     if let Some((code, text)) = own.as_ref().and_then(|(_, loss)| loss.as_ref()) {
@@ -2169,6 +2240,7 @@ fn load(
                     // read; one in the working system that doesn't is relabelled to it.
                     let working = job.own.unwrap_or(job.crs);
                     let unsaid = working != Crs::LonLat && ds.coord_crs() == Crs::LonLat && looks_projected(&ds);
+                    let mut all_placed = None;
                     if let Some(crs) = own.or(unsaid.then_some(working)) {
                         match crs.to(Crs::LonLat) {
                             Ok(to) => {
@@ -2177,16 +2249,36 @@ fn load(
                                 // A feature with a place that can't be given in longitude/latitude
                                 // is kept as read, and counted: it doesn't draw (#2032 C2f-4b). Each
                                 // place is converted to be checked; the layer keeps its own.
-                                let (mut lost, mut beyond, mut placed) = (0usize, 0usize, 0usize);
-                                for g in ds.features.rows().filter_map(|r| r.geometry()) {
-                                    match Dataset::converted_to_lonlat(&to, g) {
-                                        Some(l) => {
-                                            placed += 1;
-                                            beyond += usize::from(l.extent().beyond_lonlat());
+                                let (mut lost, mut beyond, mut placed, mut counted) = (0usize, 0usize, 0usize, 0usize);
+                                let total = ds.features.len();
+                                rustgis_data::progress::begin(total);
+                                for (row, r) in ds.features.rows().enumerate() {
+                                    if row == 0 || row >= counted + 256 {
+                                        if let Err(e) = rustgis_data::progress::step(row - counted) {
+                                            messages.push(format!("{layer_name}: {e}"));
+                                            return None;
                                         }
-                                        None => lost += 1,
+                                        counted = row;
+                                    }
+                                    let Some(g) = r.geometry() else { continue };
+                                    let (mut ok, mut e) = (true, Extent::EMPTY);
+                                    g.for_each_coord(|c| match to.point(c) {
+                                        Some(l) => e.expand(l),
+                                        None if !c.is_finite() => {}
+                                        None => ok = false,
+                                    });
+                                    if ok {
+                                        placed += 1;
+                                        beyond += usize::from(e.beyond_lonlat());
+                                    } else {
+                                        lost += 1;
                                     }
                                 }
+                                if let Err(e) = rustgis_data::progress::step(total - counted) {
+                                    messages.push(format!("{layer_name}: {e}"));
+                                    return None;
+                                }
+                                all_placed = Some(lost == 0);
                                 if beyond > 0 {
                                     let have = if beyond == 1 { "feature has" } else { "features have" };
                                     messages.push(format!(
@@ -2215,6 +2307,22 @@ fn load(
                     if matches!(ext.as_str(), "geojson" | "json") {
                         losses.extend(unshifted_note(&ds, layer_name, job));
                     }
+                    // A GeoParquet in a WGS 84 UTM zone (staged in it, from a file, or a layer's
+                    // own UTM zone, unless the run asked for that zone by parameter) is held in
+                    // longitude/latitude, as when it came back as GeoJSON, then as asked or in the
+                    // project's system like any tool's (#4195). Every place was already checked on
+                    // read (`kept_unplaced_notes`) or in the loop above, so each row's geometry is
+                    // replaced in one pass without holding a second copy; if any place couldn't be
+                    // converted, the layer stays in the zone, where it is right.
+                    if ext == "parquet"
+                        && is_wgs84_utm(ds.held_in)
+                        && !job_names_crs(job, ds.held_in)
+                        && all_placed.unwrap_or(!read_unplaced)
+                        && let Err(e) = hold_in_lonlat_in_place(&mut ds)
+                    {
+                        messages.push(format!("{layer_name}: {e}"));
+                        return None;
+                    }
                     hold_as_asked(&mut ds, layer_name, job, losses);
                     Some(if ds.features.rows().all(|f| f.geometry().is_none()) { OutputLayer::Table(ds) } else { OutputLayer::Vector(ds) })
                 }
@@ -2238,6 +2346,34 @@ fn load(
             None
         }
     }
+}
+
+/// Converts a freshly read dataset's geometry into WGS 84 longitude/latitude one feature at a time
+/// so no second copy of the geometry column is held. Called only after every place has been checked
+/// to convert; looks at Cancel and counts progress every 256 rows so the caller discards a
+/// partially converted layer on cancellation.
+fn hold_in_lonlat_in_place(ds: &mut Dataset) -> rustgis_data::Result<()> {
+    let Ok(to) = ds.held_in.to(Crs::LonLat) else { return Ok(()) };
+    if !to.is_identity() {
+        let total = ds.features.len();
+        let mut counted = 0usize;
+        rustgis_data::progress::begin(total);
+        for row in 0..total {
+            if row == 0 || row >= counted + 256 {
+                rustgis_data::progress::step(row - counted)?;
+                counted = row;
+            }
+            let Some(converted) =
+                ds.features.geometry(row).and_then(|g| Dataset::converted_to_lonlat(&to, g).map(std::borrow::Cow::into_owned))
+            else {
+                continue;
+            };
+            ds.features.set_geometry(row, Some(converted));
+        }
+        rustgis_data::progress::step(total - counted)?;
+    }
+    (ds.held_in, ds.crs) = (Crs::LonLat, Some(Crs::LonLat));
+    Ok(())
 }
 
 /// A GeoTIFF output's bytes for its layer: one of packed colour (a single `UInt32` band of
