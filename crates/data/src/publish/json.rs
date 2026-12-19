@@ -2,10 +2,81 @@
 
 use super::{Published, refuse_link, refused, source_lock};
 use crate::sync::{FileSync, Synced};
-use crate::{Dataset, Result};
+use crate::{DataError, Dataset, Result};
 use serde_json::value::RawValue;
 use serde_json::{Value as Json, json};
+use std::cell::Cell;
 use std::path::Path;
+
+/// Why a pass over the document stopped: its run was cancelled, kept apart so that it is reported
+/// as a cancellation, or a refusal, in words.
+enum Stop {
+    Cancelled,
+    Refused(String),
+}
+
+/// What a pass over the document gives, or why it stopped.
+type Passed<T> = std::result::Result<T, Stop>;
+
+impl Stop {
+    /// As [`geojson`] reports it: [`DataError::Cancelled`], or the refusal of `path`.
+    fn at(self, path: &Path) -> DataError {
+        match self {
+            Stop::Cancelled => DataError::Cancelled,
+            Stop::Refused(why) => refused(path, why),
+        }
+    }
+
+    /// Carried out of a serde visitor, which can only carry words: a cancellation is noted in
+    /// `cancelled` for [`Stop::of_serde`] to tell it apart.
+    fn into_serde<E: serde::de::Error>(self, cancelled: &Cell<bool>) -> E {
+        match self {
+            Stop::Cancelled => {
+                cancelled.set(true);
+                E::custom(DataError::Cancelled)
+            }
+            Stop::Refused(why) => E::custom(why),
+        }
+    }
+
+    /// A serde error back as a [`Stop`]: the cancellation `cancelled` notes, else its words.
+    fn of_serde(e: serde_json::Error, cancelled: &Cell<bool>) -> Stop {
+        if cancelled.get() { Stop::Cancelled } else { Stop::Refused(e.to_string()) }
+    }
+}
+
+impl From<DataError> for Stop {
+    fn from(e: DataError) -> Stop {
+        match e {
+            DataError::Cancelled => Stop::Cancelled,
+            e => Stop::Refused(e.to_string()),
+        }
+    }
+}
+
+impl From<String> for Stop {
+    fn from(why: String) -> Stop {
+        Stop::Refused(why)
+    }
+}
+
+impl From<&str> for Stop {
+    fn from(why: &str) -> Stop {
+        Stop::Refused(why.into())
+    }
+}
+
+impl From<serde_json::Error> for Stop {
+    fn from(e: serde_json::Error) -> Stop {
+        Stop::Refused(e.to_string())
+    }
+}
+
+impl From<std::collections::TryReserveError> for Stop {
+    fn from(e: std::collections::TryReserveError) -> Stop {
+        Stop::Refused(e.to_string())
+    }
+}
 
 /// Publishes a whole-read GeoJSON layer. Checks source bytes and the original read's digest,
 /// then proves that both the original and the edits survive a round trip. Foreign members,
@@ -35,9 +106,7 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
     let bytes = super::read_part(path, crate::io::file_size_error)?.ok_or_else(|| refused(path, "the source file is missing"))?;
     let text = std::str::from_utf8(&bytes).map_err(|e| refused(path, format!("its text isn't UTF-8: {e}")))?;
     // Syntax, nesting and duplicate keys, then number text.
-    let valid = Outline::of(text).and_then(|original| canonical_numbers(text).map(|()| original));
-    crate::progress::check()?;
-    let original = valid.map_err(|e| refused(path, e))?;
+    let original = Outline::of(text).and_then(|original| canonical_numbers(text).map(|()| original)).map_err(|e| e.at(path))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (mut as_read, report) = crate::io::read_geojson(text, &name)?;
     // What the read skipped or said can't be rewritten: refused with what it said, rather than
@@ -82,7 +151,7 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
     {
         return Err(refused(path, "it reads otherwise now than when the layer was read; add the file again to compare it"));
     }
-    if let Some(at) = original.rebuild_differs(&as_read).map_err(|e| refused(path, e))? {
+    if let Some(at) = original.rebuild_differs(&as_read).map_err(|e| e.at(path))? {
         return Err(refused(
             path,
             format!(
@@ -93,7 +162,7 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
     // Only the read's field names are needed from here on: the notes name properties left out.
     let as_read_fields = std::mem::take(&mut as_read.fields);
     drop(as_read);
-    let written = original.write(ds, text.len()).map_err(|e| refused(path, e))?;
+    let written = original.write(ds, text.len()).map_err(|e| e.at(path))?;
     drop(original);
     drop(bytes);
     let output = std::str::from_utf8(&written).map_err(|e| refused(path, e))?;
@@ -105,7 +174,7 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
     }
     // The text written, rebuilt from what it reads as, is the same document: compared a
     // feature at a time, as the original was.
-    if Outline::of(output).and_then(|edited| edited.rebuild_differs(&read)).map_err(|e| refused(path, e))?.is_some() {
+    if Outline::of(output).and_then(|edited| edited.rebuild_differs(&read)).map_err(|e| e.at(path))?.is_some() {
         return Err(refused(path, "the file couldn't hold the edited layer's geometry and values"));
     }
     let removed: Vec<&str> = as_read_fields.iter().filter(|f| !names.contains(f.name.as_str())).map(|f| f.name.as_str()).collect();
@@ -277,7 +346,7 @@ impl serde::Serialize for PropertiesInFieldOrder<'_> {
 /// FeatureCollection: a single Feature or a bare geometry. Comparing the original with its
 /// rebuild catches anything the reader lost. Keeps a feature's external id; ids require the
 /// original one-based row order, since the reader assigns layer ids independently.
-fn document(ds: &Dataset, original: &Json) -> std::result::Result<Json, String> {
+fn document(ds: &Dataset, original: &Json) -> Passed<Json> {
     let kind = original.get("type").and_then(Json::as_str).ok_or("its type is missing")?;
     let originals: Vec<&Json> = match kind {
         // [`Outline::of`] never makes a collection [`Outline::Whole`]; refused rather than taken
@@ -290,14 +359,17 @@ fn document(ds: &Dataset, original: &Json) -> std::result::Result<Json, String> 
     crate::progress::begin(ds.features.len());
     let mut features = Vec::with_capacity(ds.features.len());
     for (i, f) in ds.features.rows().enumerate() {
-        crate::progress::step(1).map_err(|e| e.to_string())?;
+        crate::progress::step(1)?;
         features.push(rows.feature(f, originals.get(i).copied())?);
     }
     let mut out = match kind {
         "Feature" if features.len() == 1 => features.pop().ok_or("the feature is missing")?,
         "Feature" => return Err("a single Feature can't hold added or removed rows; export a collection instead".into()),
         _ if ds.fields.is_empty() && features.len() == 1 => {
-            features.first().and_then(|f| f.get("geometry")).cloned().ok_or("the geometry is missing")?
+            let mut geometry = features.first().and_then(|f| f.get("geometry")).cloned().ok_or("the geometry is missing")?;
+            // A Feature's numbers were kept as its row was built; a bare geometry had no template.
+            keep_numbers(&mut geometry, original)?;
+            geometry
         }
         _ => return Err("a bare geometry can't hold attributes or a different number of rows; export a collection instead".into()),
     };
@@ -307,7 +379,6 @@ fn document(ds: &Dataset, original: &Json) -> std::result::Result<Json, String> 
     {
         object.insert("crs".into(), crs.clone());
     }
-    keep_numbers(&mut out, original)?;
     Ok(out)
 }
 
@@ -374,7 +445,7 @@ impl<'a> Outline<'a> {
     /// keys unique at every depth, without parsing a collection's features into values.
     /// Reading a member, or a feature, is one step: serde_json skips a value without recursing, so
     /// nesting deeper than the limit is refused after it is read, not by overflowing the stack.
-    fn of(text: &'a str) -> std::result::Result<Outline<'a>, String> {
+    fn of(text: &'a str) -> Passed<Outline<'a>> {
         let collection = text.trim_start().starts_with('{').then(|| members(text)).transpose()?.filter(|(members, _)| {
             members
                 .iter()
@@ -382,18 +453,18 @@ impl<'a> Outline<'a> {
         });
         let Some((members, features)) = collection else {
             unique_keys(text, 0)?;
-            return serde_json::from_str(text).map(Outline::Whole).map_err(|e| e.to_string());
+            return Ok(Outline::Whole(serde_json::from_str(text)?));
         };
         let mut root = serde_json::Map::new();
         for (key, raw) in members {
             unique_keys(raw.get(), 1)?;
-            root.insert(key, serde_json::from_str(raw.get()).map_err(|e| e.to_string())?);
+            root.insert(key, serde_json::from_str(raw.get())?);
         }
         let mut frame = Frame::default();
         for feature in features.iter().flatten() {
-            crate::progress::check().map_err(|e| e.to_string())?;
+            crate::progress::check()?;
             unique_keys(feature.get(), 2)?;
-            let (id, properties, bbox) = outline_of_feature(feature.get());
+            let (id, properties, bbox) = outline_of_feature(feature.get())?;
             frame.add(id, properties, bbox);
         }
         Ok(Outline::Collection { root: Json::Object(root), features, frame })
@@ -401,7 +472,7 @@ impl<'a> Outline<'a> {
 
     /// The first place, as [`difference`] names it, where the document `ds` makes in place of this
     /// one differs from it, `None` when it is the same document.
-    fn rebuild_differs(&self, ds: &Dataset) -> std::result::Result<Option<String>, String> {
+    fn rebuild_differs(&self, ds: &Dataset) -> Passed<Option<String>> {
         let (root, features, frame) = match self {
             Outline::Whole(doc) => return document(ds, doc).map(|rebuilt| difference(doc, &rebuilt)),
             Outline::Collection { root, features, frame } => (root, features.as_deref().ok_or("its features aren't an array")?, frame),
@@ -410,8 +481,8 @@ impl<'a> Outline<'a> {
         let mut found = (ds.features.len() != features.len()).then(|| (vec!["features".to_string()], Some("length changes".to_string())));
         crate::progress::begin(ds.features.len());
         for (i, f) in ds.features.rows().enumerate() {
-            crate::progress::step(1).map_err(|e| e.to_string())?;
-            let template = features.get(i).map(|raw| serde_json::from_str::<Json>(raw.get())).transpose().map_err(|e| e.to_string())?;
+            crate::progress::step(1)?;
+            let template = features.get(i).map(|raw| serde_json::from_str::<Json>(raw.get())).transpose()?;
             let feature = rows.feature(f, template.as_ref())?;
             if found.is_none()
                 && let Some(template) = &template
@@ -438,64 +509,52 @@ impl<'a> Outline<'a> {
     /// the layer's fields' order ([`InFieldOrder`]). A collection is written a feature at a time,
     /// with the members a [`Json`] object would hold, in its order; `size` is the room first
     /// set aside for it, the original's length.
-    fn write(&self, ds: &Dataset, size: usize) -> std::result::Result<Vec<u8>, String> {
+    fn write(&self, ds: &Dataset, size: usize) -> Passed<Vec<u8>> {
         let fields = &ds.fields;
         let (root, features, frame) = match self {
             Outline::Whole(doc) => {
                 let edited = document(ds, doc)?;
-                return serde_json::to_vec(&InFieldOrder { doc: &edited, fields }).map_err(|e| e.to_string());
+                return Ok(serde_json::to_vec(&InFieldOrder { doc: &edited, fields })?);
             }
             Outline::Collection { root, features, frame } => (root, features.as_deref().ok_or("its features aren't an array")?, frame),
         };
         let mut rows = Rows::new(ds, features.len(), frame)?;
-        // The collection's box bounds every feature and is written before them: a first pass
-        // finds it, checking each row as the writing pass would.
-        if root.get("bbox").is_some() {
-            crate::progress::begin(ds.features.len());
-            for f in ds.features.rows() {
-                crate::progress::step(1).map_err(|e| e.to_string())?;
-                rows.feature(f, None)?;
-            }
-        }
-        let rebuilt = rows.root(root)?;
         let mut out = Vec::new();
-        out.try_reserve(size.saturating_add(size / 4)).map_err(|e| e.to_string())?;
-        out.push(b'{');
-        // The members in the order a [`Json`] object holds them: `bbox`, `crs`, `features`,
-        // `name`, `type`.
-        let mut written = 0;
-        let mut member = |out: &mut Vec<u8>, key: &str| -> std::result::Result<(), String> {
-            if written > 0 {
-                out.push(b',');
-            }
-            written += 1;
-            serde_json::to_writer(&mut *out, key).map_err(|e| e.to_string())?;
-            out.push(b':');
-            Ok(())
-        };
-        for key in ["bbox", "crs"] {
-            if let Some(value) = rebuilt.get(key) {
-                member(&mut out, key)?;
-                serde_json::to_writer(&mut out, value).map_err(|e| e.to_string())?;
-            }
-        }
-        member(&mut out, "features")?;
+        out.try_reserve(size.saturating_add(size / 4))?;
         out.push(b'[');
         crate::progress::begin(ds.features.len());
         for (i, f) in ds.features.rows().enumerate() {
-            crate::progress::step(1).map_err(|e| e.to_string())?;
-            let template = features.get(i).map(|raw| serde_json::from_str::<Json>(raw.get())).transpose().map_err(|e| e.to_string())?;
+            crate::progress::step(1)?;
+            let template = features.get(i).map(|raw| serde_json::from_str::<Json>(raw.get())).transpose()?;
             let feature = rows.feature(f, template.as_ref())?;
             if i > 0 {
                 out.push(b',');
             }
-            serde_json::to_writer(&mut out, &InFieldOrder { doc: &feature, fields }).map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut out, &InFieldOrder { doc: &feature, fields })?;
         }
         out.push(b']');
+        // The members in the order a [`Json`] object holds them: `bbox`, `crs`, `features`,
+        // `name`, `type`. The collection's box bounds every feature, known once they are written,
+        // so the members before `features` go in front of them then: the text moves along once
+        // rather than every feature being built again to find the box first.
+        let rebuilt = rows.root(root)?;
+        let mut head = vec![b'{'];
+        for key in ["bbox", "crs"] {
+            if let Some(value) = rebuilt.get(key) {
+                serde_json::to_writer(&mut head, key)?;
+                head.push(b':');
+                serde_json::to_writer(&mut head, value)?;
+                head.push(b',');
+            }
+        }
+        head.extend_from_slice(b"\"features\":");
+        out.splice(0..0, head);
         for key in ["name", "type"] {
             if let Some(value) = rebuilt.get(key) {
-                member(&mut out, key)?;
-                serde_json::to_writer(&mut out, value).map_err(|e| e.to_string())?;
+                out.push(b',');
+                serde_json::to_writer(&mut out, key)?;
+                out.push(b':');
+                serde_json::to_writer(&mut out, value)?;
             }
         }
         out.push(b'}');
@@ -510,9 +569,12 @@ impl<'a> Outline<'a> {
 type Members<'a> = (Vec<(String, &'a RawValue)>, Option<Vec<&'a RawValue>>);
 
 /// Reads [`Members`] from `text`.
-fn members(text: &str) -> std::result::Result<Members<'_>, String> {
-    struct Top;
-    impl<'de> serde::de::Visitor<'de> for Top {
+fn members(text: &str) -> Passed<Members<'_>> {
+    /// The top level; `cancelled` is set when Cancel stops the read ([`Stop::into_serde`]).
+    struct Top<'c> {
+        cancelled: &'c Cell<bool>,
+    }
+    impl<'de> serde::de::Visitor<'de> for Top<'_> {
         type Value = Members<'de>;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("a JSON object")
@@ -522,12 +584,12 @@ fn members(text: &str) -> std::result::Result<Members<'_>, String> {
             let mut features = None;
             let mut keys = std::collections::HashSet::new();
             while let Some(key) = map.next_key::<String>()? {
-                crate::progress::check().map_err(serde::de::Error::custom)?;
+                crate::progress::check().map_err(|e| Stop::from(e).into_serde(self.cancelled))?;
                 if !keys.insert(key.clone()) {
                     return Err(serde::de::Error::custom(format!("duplicate key '{}'", key.chars().take(80).collect::<String>())));
                 }
                 if key == "features" {
-                    features = map.next_value_seed(Features)?;
+                    features = map.next_value_seed(Features { cancelled: self.cancelled })?;
                 } else {
                     members.push((key, map.next_value()?));
                 }
@@ -537,14 +599,16 @@ fn members(text: &str) -> std::result::Result<Members<'_>, String> {
     }
     /// The elements of `features` when it is an array, checking Cancel between them; anything
     /// else is skipped.
-    struct Features;
-    impl<'de> serde::de::DeserializeSeed<'de> for Features {
+    struct Features<'c> {
+        cancelled: &'c Cell<bool>,
+    }
+    impl<'de> serde::de::DeserializeSeed<'de> for Features<'_> {
         type Value = Option<Vec<&'de RawValue>>;
         fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
             d.deserialize_any(self)
         }
     }
-    impl<'de> serde::de::Visitor<'de> for Features {
+    impl<'de> serde::de::Visitor<'de> for Features<'_> {
         type Value = Option<Vec<&'de RawValue>>;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("a JSON value")
@@ -552,7 +616,7 @@ fn members(text: &str) -> std::result::Result<Members<'_>, String> {
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
             let mut each = Vec::new();
             while let Some(feature) = seq.next_element()? {
-                crate::progress::check().map_err(serde::de::Error::custom)?;
+                crate::progress::check().map_err(|e| Stop::from(e).into_serde(self.cancelled))?;
                 each.push(feature);
             }
             Ok(Some(each))
@@ -580,16 +644,19 @@ fn members(text: &str) -> std::result::Result<Members<'_>, String> {
             Ok(None)
         }
     }
+    let cancelled = Cell::new(false);
     let mut de = serde_json::Deserializer::from_str(text);
-    let members = serde::de::Deserializer::deserialize_map(&mut de, Top).map_err(|e| e.to_string())?;
-    de.end().map_err(|e| e.to_string())?;
+    let members =
+        serde::de::Deserializer::deserialize_map(&mut de, Top { cancelled: &cancelled }).map_err(|e| Stop::of_serde(e, &cancelled))?;
+    de.end()?;
     Ok(members)
 }
 
 /// What [`Frame`] takes from one feature of a collection, from its text checked by
 /// [`unique_keys`]: whether it has an `id`, whether its `properties` are null (`None`: absent)
-/// and whether it has a `bbox`.
-fn outline_of_feature(text: &str) -> (bool, Option<bool>, bool) {
+/// and whether it has a `bbox`. Refuses an object whose members can't be read, rather than taking
+/// it for one with none of them and skipping the checks that depend on them.
+fn outline_of_feature(text: &str) -> Passed<(bool, Option<bool>, bool)> {
     /// A member that is there, `null` included, which an `Option` alone would take for absent.
     fn present<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<&'de RawValue>, D::Error> {
         serde::Deserialize::deserialize(d).map(Some)
@@ -604,10 +671,11 @@ fn outline_of_feature(text: &str) -> (bool, Option<bool>, bool) {
         bbox: Option<&'a RawValue>,
     }
     // Anything but an object has none of them.
-    match text.starts_with('{').then(|| serde_json::from_str::<Members>(text).ok()).flatten() {
-        Some(m) => (m.id.is_some(), m.properties.map(|p| p.get() == "null"), m.bbox.is_some()),
-        None => (false, None, false),
+    if !text.starts_with('{') {
+        return Ok((false, None, false));
     }
+    let m = serde_json::from_str::<Members>(text)?;
+    Ok((m.id.is_some(), m.properties.map(|p| p.get() == "null"), m.bbox.is_some()))
 }
 
 /// Rows written as features in place of a document's original ones, found by position.
@@ -622,7 +690,7 @@ struct Rows<'d> {
 impl<'d> Rows<'d> {
     /// Refuses rows that can't take the place of `count` originals of `frame`: added, removed or
     /// reordered rows where features have ids or mix absent, null and empty properties.
-    fn new(ds: &'d Dataset, count: usize, frame: &Frame) -> std::result::Result<Rows<'d>, String> {
+    fn new(ds: &'d Dataset, count: usize, frame: &Frame) -> Passed<Rows<'d>> {
         let rows_changed = ds.features.len() != count || ds.features.rows().enumerate().any(|(i, f)| f.id() != i as u64 + 1);
         if frame.has_ids && rows_changed {
             return Err(
@@ -644,7 +712,7 @@ impl<'d> Rows<'d> {
     /// Row `f` as a feature in place of `template`, its original at the same position: its id
     /// and, without fields, its kind of `properties` kept, and its numbers spelled as the
     /// template spells them ([`keep_numbers`]).
-    fn feature(&mut self, f: crate::RowRef, template: Option<&Json>) -> std::result::Result<Json, String> {
+    fn feature(&mut self, f: crate::RowRef, template: Option<&Json>) -> Passed<Json> {
         let ds = self.ds;
         let mut properties = serde_json::Map::new();
         if f.values().len() != ds.fields.len() {
@@ -652,10 +720,10 @@ impl<'d> Rows<'d> {
         }
         for (field, value) in ds.fields.iter().zip(f.values()) {
             if value.is_non_finite() {
-                return Err(format!("field '{}' has a number JSON can't hold", field.name));
+                return Err(Stop::Refused(format!("field '{}' has a number JSON can't hold", field.name)));
             }
             if properties.insert(field.name.clone(), value.to_json()).is_some() {
-                return Err(format!("field name '{}' occurs more than once", field.name));
+                return Err(Stop::Refused(format!("field name '{}' occurs more than once", field.name)));
             }
         }
         let mut feature =
@@ -704,7 +772,7 @@ impl<'d> Rows<'d> {
     /// A collection's members but `features`, made in place of the original's `root` once every
     /// row is built: its type, name and legacy `crs` as they were, and its box, if it had one,
     /// around every feature.
-    fn root(&self, root: &Json) -> std::result::Result<Json, String> {
+    fn root(&self, root: &Json) -> Passed<Json> {
         let mut out = json!({"type": "FeatureCollection"});
         if let Some(name) = root.get("name") {
             out["name"] = name.clone();
@@ -756,8 +824,8 @@ fn grow(acc: &mut Option<[f64; 4]>, [w, s, e, n]: [f64; 4]) {
 /// coordinates are held as f64, but an untouched source `1` need not become `1.0`. Decimal text
 /// is compared as the decimal it says, without rounding through f64, in fixed-point or exponent
 /// form alike (`1e16` and `10000000000000000` match).
-fn keep_numbers(out: &mut Json, original: &Json) -> std::result::Result<(), String> {
-    crate::progress::check().map_err(|e| e.to_string())?;
+fn keep_numbers(out: &mut Json, original: &Json) -> Passed<()> {
+    crate::progress::check()?;
     match (out, original) {
         (Json::Number(a), Json::Number(b)) => {
             if a == b {
@@ -844,12 +912,12 @@ fn differs(a: &Json, b: &Json) -> Option<(Vec<String>, Option<String>)> {
 /// Refuses number text that a JSON writer would spell differently (including -0, trailing
 /// decimal zeros and noncanonical exponent notation). Quotes and escapes are skipped, so numbers inside a
 /// text attribute are untouched. JSON validity is checked separately by the deserializer.
-fn canonical_numbers(text: &str) -> std::result::Result<(), String> {
+fn canonical_numbers(text: &str) -> Passed<()> {
     let b = text.as_bytes();
     let (mut i, mut quoted, mut checked) = (0usize, false, 0usize);
     while let Some(&c) = b.get(i) {
         if i.saturating_sub(checked) >= 65536 {
-            crate::progress::check().map_err(|e| e.to_string())?;
+            crate::progress::check()?;
             checked = i;
         }
         if quoted {
@@ -869,11 +937,16 @@ fn canonical_numbers(text: &str) -> std::result::Result<(), String> {
                 i += 1;
             }
             let raw = text.get(start..i).ok_or("a number's text isn't valid")?;
-            let number: serde_json::Number = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            let number: serde_json::Number = serde_json::from_str(raw)?;
             let spelled = number.to_string();
             if spelled != raw {
                 let clip = |t: &str| if t.len() > 40 { format!("{}…", t.chars().take(40).collect::<String>()) } else { t.to_string() };
-                return Err(format!("a number at byte {} ({}) would be spelled {} by a rewrite", start + 1, clip(raw), clip(&spelled)));
+                return Err(Stop::Refused(format!(
+                    "a number at byte {} ({}) would be spelled {} by a rewrite",
+                    start + 1,
+                    clip(raw),
+                    clip(&spelled)
+                )));
             }
             continue;
         }
@@ -886,9 +959,14 @@ fn canonical_numbers(text: &str) -> std::result::Result<(), String> {
 /// nested deeper than [`DEPTH_LIMIT`] counted from the document's top, `depth` being how many
 /// enclose `text`. Recursively borrowed RawValues are already valid JSON, and the depth bound
 /// bounds the recursion. Containers check Cancel per member.
-fn unique_keys(text: &str, depth: usize) -> std::result::Result<(), String> {
-    struct Keys(usize);
-    impl<'de> serde::de::Visitor<'de> for Keys {
+fn unique_keys(text: &str, depth: usize) -> Passed<()> {
+    /// A container `depth` deep; `cancelled` is set when Cancel stops the read
+    /// ([`Stop::into_serde`]).
+    struct Keys<'c> {
+        depth: usize,
+        cancelled: &'c Cell<bool>,
+    }
+    impl<'de> serde::de::Visitor<'de> for Keys<'_> {
         type Value = ();
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("a JSON object or array")
@@ -897,20 +975,20 @@ fn unique_keys(text: &str, depth: usize) -> std::result::Result<(), String> {
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
             let mut keys = std::collections::HashSet::new();
             while let Some(key) = map.next_key::<String>()? {
-                crate::progress::check().map_err(serde::de::Error::custom)?;
+                crate::progress::check().map_err(|e| Stop::from(e).into_serde(self.cancelled))?;
                 if !keys.insert(key.clone()) {
                     return Err(serde::de::Error::custom(format!("duplicate key '{}'", key.chars().take(80).collect::<String>())));
                 }
                 let raw: &serde_json::value::RawValue = map.next_value()?;
-                unique_keys(raw.get(), self.0 + 1).map_err(serde::de::Error::custom)?;
+                unique_keys(raw.get(), self.depth + 1).map_err(|e| e.into_serde(self.cancelled))?;
             }
             Ok(())
         }
         /// Borrows each element's JSON so the traversal doesn't allocate another array.
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
             while let Some(raw) = seq.next_element::<&serde_json::value::RawValue>()? {
-                crate::progress::check().map_err(serde::de::Error::custom)?;
-                unique_keys(raw.get(), self.0 + 1).map_err(serde::de::Error::custom)?;
+                crate::progress::check().map_err(|e| Stop::from(e).into_serde(self.cancelled))?;
+                unique_keys(raw.get(), self.depth + 1).map_err(|e| e.into_serde(self.cancelled))?;
             }
             Ok(())
         }
@@ -919,9 +997,11 @@ fn unique_keys(text: &str, depth: usize) -> std::result::Result<(), String> {
         return Ok(());
     }
     if depth + 1 >= DEPTH_LIMIT {
-        return Err(format!("its containers nest deeper than {} levels", DEPTH_LIMIT - 1));
+        return Err(Stop::Refused(format!("its containers nest deeper than {} levels", DEPTH_LIMIT - 1)));
     }
-    serde::de::Deserializer::deserialize_any(&mut serde_json::Deserializer::from_str(text), Keys(depth)).map_err(|e| e.to_string())
+    let cancelled = Cell::new(false);
+    serde::de::Deserializer::deserialize_any(&mut serde_json::Deserializer::from_str(text), Keys { depth, cancelled: &cancelled })
+        .map_err(|e| Stop::of_serde(e, &cancelled))
 }
 
 #[cfg(test)]
@@ -1000,6 +1080,32 @@ mod tests {
         let mut rows: Vec<_> = ds.features.iter().cloned().collect();
         rows.first_mut().unwrap().attrs[0] = Value::Text(owner.into());
         ds.features = rows.into();
+    }
+
+    /// A Cancel at any of a publish's checks stops it as a cancellation, not a refusal, and leaves
+    /// the file as it was: in each pass over a collection with a box, and over a single Feature.
+    #[test]
+    fn a_cancel_at_any_check_stops_as_a_cancellation() {
+        use crate::progress::tests::Counted;
+        let boxed = r#"{"type":"FeatureCollection","bbox":[1,2,3,4],"features":[{"type":"Feature","properties":{"owner":"Smith"},"geometry":{"type":"Point","coordinates":[1,2]}},{"type":"Feature","properties":{"owner":"Lee"},"geometry":{"type":"Point","coordinates":[3,4]}}]}"#;
+        let single = r#"{"type":"Feature","properties":{"owner":"Smith"},"geometry":{"type":"Point","coordinates":[1,2]}}"#;
+        for text in [boxed, single] {
+            let finished = (0..1000).find(|&at| {
+                let (_dir, path, mut ds, sync) = loaded(text);
+                rename_owner(&mut ds, "Jones");
+                let probe = std::sync::Arc::new(Counted { after_checks: Some(at), ..Default::default() });
+                let result = {
+                    let _installed = crate::progress::install(Some(probe));
+                    geojson(&ds, &path, &sync)
+                };
+                if let Err(e) = &result {
+                    assert!(matches!(e, crate::DataError::Cancelled), "cancelled at check {at}: {e}");
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+                }
+                result.is_ok()
+            });
+            assert!(finished.is_some_and(|at| at > 0), "{finished:?}");
+        }
     }
 
     #[test]
@@ -1289,7 +1395,7 @@ mod tests {
         let deep = nested(100_000);
         let collection = format!(r#"{{"type":"FeatureCollection","features":[{deep}]}}"#);
         for text in [deep.as_str(), collection.as_str()] {
-            let error = Outline::of(text).err().unwrap();
+            let Some(Stop::Refused(error)) = Outline::of(text).err() else { panic!("not refused") };
             assert!(error.contains("nest deeper than 127 levels"), "{error}");
         }
     }

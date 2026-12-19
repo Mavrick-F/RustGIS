@@ -64,7 +64,9 @@ fn parcels() -> String {
 
 /// Publishing one edit to a GeoJSON file holds a few times the file beside the layer, not a
 /// tree of JSON values for the whole collection, once for the original, once for the edits and
-/// once for the check: those took 27 times the file.
+/// once for the check: those took 27 times the file. Where the peak can't be set back ([`growth`]),
+/// the publish is still checked but its memory isn't, and the test passes unmeasured, except on CI,
+/// where it fails.
 #[test]
 fn a_geojson_publish_holds_a_few_times_the_file() {
     let dir = tempfile::tempdir().unwrap();
