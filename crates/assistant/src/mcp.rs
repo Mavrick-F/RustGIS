@@ -187,6 +187,8 @@ impl ArchiveBatch {
                                 | "raster.imageGrid"
                                 | "layer.sizeBy"
                                 | "analysis.route"
+                                | "labels.convert"
+                                | "labels.report"
                         )
                     )
                 {

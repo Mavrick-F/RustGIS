@@ -35,9 +35,13 @@ const MOST_PIXELS: f64 = 16_000_000.0;
 /// The most characters of a name listed: a longer one is cut, with an ellipsis.
 const MOST_NAME_CHARS: usize = 200;
 
+/// Registers `labels.report`. Unlike single-layer mutating reads (`pins_layer` in
+/// `policy/dispatch.rs`), `labels.report` takes zero, one, or a list of layers and lands directly
+/// from the snapshot captured in [`prepare_report`] without mutating or re-reading the live layer,
+/// so it intentionally stays out of `pins_layer`.
 pub(super) fn command() -> C {
     C::new("labels.report", "Label Report", "Labeling › Map Labeling", report)
-        .read_ahead("Label Report", false, prepare_report)
+        .read_ahead("Label Report", true, prepare_report)
         .roles(&[])
         .effects(crate::policy::Effects::NONE)
         .view()
@@ -240,16 +244,32 @@ fn prepare_report(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> R
     Ok(super::reads::Preparation { work: Some(super::reads::ahead("Label Report", KEY.into(), move || made(job))), ..Default::default() })
 }
 
-/// Keeps the rendering notices that affect label placement (repel approximations, obstacle-budget
-/// warnings, and widened grid steps that shift a layout frame's grid labels) and drops notices
-/// about styling details of the discarded picture (such as dashed lines drawn solid).
+/// Whether a rendering notice bears on the label report.
+///
+/// `ApproximatedLabelRepel`, `ApproximatedGrouping`, and `ChangedGridStep` are kept because they
+/// can change which names are placed, their boxes, or their positions. Obstacle-budget notices
+/// are uncoded and kept by key. `DroppedGlyph` is excluded because the renderer files a layer's
+/// missing glyphs under one notice shared by its feature labels and its character markers, so it
+/// cannot be attributed to the counted labels; moreover, the view target places labels
+/// without drawing their text, so it could only appear for frame reports. A label-specific glyph
+/// notice needs a renderer change and is left as follow-up work. `AssumedTimeZone` is excluded
+/// because it belongs only to graphics/layout dynamic text, which the report does not count, and
+/// substituting UTC does not change the text's length.
+/// Styling-only families (`ApproximatedLevels`, polygons inverted or features merged apart,
+/// `ApproximatedTextHatch`, dropped effects, and the like) affect only the discarded pixels and
+/// are left out. Source, tile, terrain, and page-only losses cannot arise in this source-free map
+/// or map-frame draw; attribution losses happen after placement and are also left out.
+fn bears_on_label_report(note: &Note, key: &str) -> bool {
+    matches!(note.loss, Some(LossCode::ApproximatedLabelRepel | LossCode::ApproximatedGrouping | LossCode::ChangedGridStep))
+        || key.ends_with("\0obstacles")
+}
+
+/// Keeps rendering notices that can affect label placement.
 pub(crate) fn label_notices(said: rustgis_render::ShadowsSaid) -> Vec<Note> {
     said.notices
         .into_iter()
         .zip(said.keys)
-        .filter(|(n, key)| {
-            matches!(n.loss, Some(LossCode::ApproximatedLabelRepel | LossCode::ChangedGridStep)) || key.ends_with("\0obstacles")
-        })
+        .filter(|(note, key)| bears_on_label_report(note, key))
         .map(|(n, _)| n.prefixed("The labels"))
         .collect()
 }

@@ -606,6 +606,13 @@ pub(crate) fn work_off_frame<T, E: From<String>>(name: &str, slot: &Slot<Result<
     work_off_frame_with(|work| std::thread::Builder::new().name(name.into()).spawn(work).map(drop), slot, work);
 }
 
+/// [`work_off_frame`] keeping the thread-refusal error in logical order for callers that
+/// interpolate it into another `i18n::fmt` message.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn work_off_frame_raw<T, E: From<String>>(name: &str, slot: &Slot<Result<T, E>>, work: impl FnOnce() + Send + 'static) {
+    work_off_frame_raw_with(|work| std::thread::Builder::new().name(name.into()).spawn(work).map(drop), slot, work);
+}
+
 /// [`work_off_frame`], its thread started by `spawn`, which a test can make refuse.
 fn work_off_frame_with<T, E: From<String>>(
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
@@ -617,9 +624,26 @@ fn work_off_frame_with<T, E: From<String>>(
     }
 }
 
+/// [`work_off_frame_raw`], its thread started by `spawn`, which a test can make refuse.
+#[cfg(not(target_arch = "wasm32"))]
+fn work_off_frame_raw_with<T, E: From<String>>(
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    slot: &Slot<Result<T, E>>,
+    work: impl FnOnce() + Send + 'static,
+) {
+    if let Err(e) = spawn(Box::new(work)) {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(E::from(thread_refused_raw(&e))));
+    }
+}
+
+/// What a job the system refused a thread for says, in logical order so `i18n::fmt` shapes it once.
+pub(crate) fn thread_refused_raw(e: &std::io::Error) -> String {
+    i18n::fmt_raw("The system refused a thread to do this on ({error}); try again", &[("error", &e.to_string())])
+}
+
 /// What a job the system refused a thread for says, in the interface's language.
 pub(crate) fn thread_refused(e: &std::io::Error) -> String {
-    i18n::fmt("The system refused a thread to do this on ({error}); try again", &[("error", &e.to_string())])
+    i18n::display(&thread_refused_raw(e))
 }
 
 #[cfg(test)]
@@ -636,6 +660,33 @@ mod work_off_frame_tests {
         super::work_off_frame_with(|_| Err(std::io::Error::other("no threads left")), &slot, move || r.store(true, Ordering::Relaxed));
         let landed = slot.lock().unwrap().take();
         assert!(landed.is_some_and(|r| r.is_err_and(|e| e.contains("no threads left"))));
+        assert!(!ran.load(Ordering::Relaxed));
+    }
+
+    /// `work_off_frame_raw_with` records the refusal in logical order without running the closure.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_raw_thread_ends_the_job_in_logical_order() {
+        struct ResetLang(crate::i18n::Lang);
+        impl Drop for ResetLang {
+            fn drop(&mut self) {
+                crate::i18n::set_current(self.0);
+            }
+        }
+        let _reset = ResetLang(crate::i18n::current());
+        crate::i18n::set_current(crate::i18n::Lang::from_code("fa").expect("Persian catalog"));
+        let slot: super::Slot<Result<(), String>> = super::Slot::default();
+        let ran = Arc::new(AtomicBool::new(false));
+        let r = ran.clone();
+        super::work_off_frame_raw_with(
+            |_| Err(std::io::Error::other("no threads left")),
+            &slot,
+            move || {
+                r.store(true, Ordering::Relaxed);
+            },
+        );
+        let err = slot.lock().unwrap().take().unwrap().unwrap_err();
+        assert_eq!(err, "سیستم از دادن یک رشته پردازشی برای انجام این کار خودداری کرد (no threads left)؛ دوباره تلاش کنید");
         assert!(!ran.load(Ordering::Relaxed));
     }
 }
@@ -2342,6 +2393,32 @@ fn sync_state_said(app: &mut RustGisApp, landed: Landed) {
         Some("edited") => i18n::fmt("{layer} was edited since it was read from {file}", &args),
         Some("sourceChanged") => i18n::fmt("{file} changed since {layer} was read from it ({parts})", &args),
         _ => i18n::fmt("{layer} was edited, and {file} changed, since the layer was read from it ({parts})", &args),
+    };
+    app.session.notify(text, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn label_report_said(app: &mut RustGisApp, landed: Landed) {
+    let Landed::Ran(Ok(v)) = landed else { return };
+    let layers = v.get("layers").and_then(Value::as_array);
+    let (mut placed, mut unplaced, mut moved) = (0u64, 0u64, 0u64);
+    for entry in layers.into_iter().flatten() {
+        placed = placed.saturating_add(entry.get("placed").and_then(Value::as_u64).unwrap_or(0));
+        unplaced = unplaced.saturating_add(entry.get("unplaced").and_then(Value::as_u64).unwrap_or(0));
+        moved = moved.saturating_add(entry.get("moved").and_then(Value::as_u64).unwrap_or(0));
+    }
+    let text = if placed == 0 && unplaced == 0 {
+        tl!("Label Report: no labels placed or unplaced").to_string()
+    } else if moved > 0 {
+        i18n::fmt(
+            "Label Report: {placed} placed ({moved} moved), {unplaced} unplaced",
+            &[("placed", &placed.to_string()), ("moved", &moved.to_string()), ("unplaced", &unplaced.to_string())],
+        )
+    } else {
+        i18n::fmt(
+            "Label Report: {placed} placed, {unplaced} unplaced",
+            &[("placed", &placed.to_string()), ("unplaced", &unplaced.to_string())],
+        )
     };
     app.session.notify(text, false);
 }
@@ -5263,8 +5340,7 @@ impl RustGisApp {
                     "project.save" => "project.save",
                     _ => "project.saveAs",
                 };
-                let mark = self.session.notice_mark();
-                return exportjob::start(self, command, params).inspect_err(|e| self.command_failed(id, e, mark));
+                return self.dispatch_background_start(command, params, exportjob::start);
             }
             // Publishing hashes, reads and writes the whole file: on a thread of its own, with
             // progress and Cancel, as an export is.
@@ -5272,28 +5348,24 @@ impl RustGisApp {
                 let params = if params.is_null() { json!({}) } else { params };
                 // Refused before it starts (another export running, no record): said, as Command
                 // Search shows no answer.
-                let mark = self.session.notice_mark();
-                return exportjob::start(self, "source.publish", params).inspect_err(|e| self.command_failed(id, e, mark));
+                return self.dispatch_background_start("source.publish", params, exportjob::start);
             }
             // Exporting a layer to a database writes every feature: on a thread of its own, with
             // progress and Cancel, as an export is.
             if id == "pg.exportLayer" {
                 let params = if params.is_null() { json!({}) } else { params };
-                let mark = self.session.notice_mark();
-                return exportjob::start(self, "pg.exportLayer", params).inspect_err(|e| self.command_failed(id, e, mark));
+                return self.dispatch_background_start("pg.exportLayer", params, exportjob::start);
             }
             // A block's model waits for elevation tiles and draws its texture (#2319).
             if id == "map.exportBlock" {
-                let mark = self.session.notice_mark();
-                return exportjob::start(self, "map.exportBlock", params).inspect_err(|e| self.command_failed(id, e, mark));
+                return self.dispatch_background_start("map.exportBlock", params, exportjob::start);
             }
             // Table exports, field packages and STAC downloads can all work on large inputs; an
             // animation draws up to 3,000 frames (#4600).
             if let Some(command) =
                 ["share.exportTable", "offline.package", "stac.download", "animation.export"].into_iter().find(|c| *c == id)
             {
-                let mark = self.session.notice_mark();
-                return exportjob::start(self, command, params).inspect_err(|e| self.command_failed(id, e, mark));
+                return self.dispatch_background_start(command, params, exportjob::start);
             }
             // A command that makes a raster grows with its input: on a thread of its own, its
             // progress and Cancel in the Workflows pane, when asked here (Command Search; the
@@ -5302,13 +5374,19 @@ impl RustGisApp {
             if params.get("ran").is_none_or(Value::is_null)
                 && let Some((command, name)) = rustgis_engine::cmd::workflows::runs_in_background(id)
             {
-                let mark = self.session.notice_mark();
-                return analysispane::start_from_dispatch(self, command, name, params).inspect_err(|e| self.command_failed(id, e, mark));
+                return self.dispatch_background_start(command, params, |app, command, params| {
+                    analysispane::start_from_dispatch(app, command, name, params)
+                });
             }
             // Placing labels and building annotations can hold the window even when all
             // features are already in memory (#4601).
             if id == "labels.convert" {
                 return readjob::run(self, "labels.convert", params);
+            }
+            // Counting placed/unplaced labels draws a frame of vector layers (#4950).
+            if id == "labels.report" {
+                let params = if params.is_null() { json!({}) } else { params };
+                return readjob::run_then(self, "labels.report", params, Some(label_report_said));
             }
         }
         // While a project is read to open, the one it replaces doesn't change: what changed would
@@ -5356,6 +5434,24 @@ impl RustGisApp {
         let mark = self.session.notice_mark();
         self.command_failed(id, &error, mark);
         error
+    }
+
+    /// Reports a start refusal in Messages and the failure toast, with what it left.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dispatch_background_start(
+        &mut self,
+        command: &'static str,
+        params: Value,
+        start: impl FnOnce(&mut Self, &'static str, Value) -> rustgis_engine::CmdResult,
+    ) -> rustgis_engine::CmdResult {
+        let mark = self.session.begin_background_start(command, &params);
+        let result = start(self, command, params);
+        if let Err(error) = &result {
+            let text = rustgis_engine::Session::redacted(error);
+            log::info!("{command}: {}", text.as_str());
+        }
+        self.session.end_background_start(mark, &result);
+        result
     }
 
     /// Reports failures before engine dispatch as well as execution, without repeating its notice.
