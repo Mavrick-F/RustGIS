@@ -2082,7 +2082,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     } else if globe_view {
         app.map.drape.paint_space(ui.ctx(), &painter, rect, app.session.map(), ppp);
     } else if tilt_draped || fade.is_some() {
-        app.map.tilt_drape.paint(&painter, rect, app.session.map());
+        app.map.tilt_drape.paint(ui.ctx(), &painter, rect, app.session.map());
     } else {
         painter.rect_filled(rect, 0.0, c32(background));
     }

@@ -2,13 +2,17 @@
 //! once in bands (`render::render_tilt_drape`) is laid over the tilted ground as textured meshes,
 //! so a frame only moves vertices, as the globe's drape does; the sky above the horizon is a
 //! gradient. Extruded layers stand up over it in perspective as MapLibre's fill extrusions do:
-//! tessellated once, then projected, lit and ordered far to near every frame. Point markers stand
+//! tessellated once, then projected, lit and ordered far to near for each view off the UI thread,
+//! the last mesh placed for the camera meanwhile (see `Extruded`). Point markers stand
 //! upright over it, facing the viewer, as in the settled frame. The exact frame is drawn again
 //! once the map settles. When the map moves past the drape, or tiles arrive, the next one is drawn
 //! off the UI thread from a copy of the map (it shares the features and caches) while the last one
 //! stays on screen: drawn on the UI thread, a busy map (a tiled overlay, many buildings) stopped
 //! the gesture for a few hundred milliseconds each time. In the browser there are no threads: it
 //! is drawn at once.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::epaint::Vertex;
 use egui::{Color32, Mesh, Painter, Rect, Shape, TextureFilter, TextureHandle, TextureOptions, pos2};
@@ -46,10 +50,51 @@ struct Drape {
     bands: Vec<(Band, TextureHandle)>,
     /// Over terrain: each band's grid of ground heights (map units), its cells a side.
     relief: Option<(usize, Vec<Vec<f64>>)>,
-    /// The extruded features, tessellated.
-    shapes: Vec<ExtrudedShape>,
+    /// The extruded features, tessellated; shared with a worker building their mesh.
+    shapes: Arc<Vec<ExtrudedShape>>,
     /// The point markers standing upright.
     markers: Vec<UprightMarker>,
+    /// Which drape this is (counted up as each is shown): a mesh of its shapes says so.
+    serial: u64,
+}
+
+/// The extruded features' mesh, kept between frames: built from one drape's shapes for one
+/// camera, place on screen and fog. A frame for that view paints it as it is; one for another
+/// view of the same map change places its vertices again for the new camera while the next mesh
+/// is built off the UI thread, as projecting, ordering and meshing every feature held the window
+/// for a second or more on a city's buildings.
+struct Extruded {
+    of: MeshOf,
+    mesh: Arc<Mesh>,
+    /// How far each vertex stands above the ground (logical px at `of.cam`), to place it again.
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop places a kept mesh for another camera"))]
+    up: Vec<f32>,
+}
+
+/// What an extrusion mesh was built for: the drape (`Drape::serial`) whose shapes it holds, that
+/// drape's map change, the camera, the place on screen and the fog.
+#[derive(Clone, Copy)]
+struct MeshOf {
+    serial: u64,
+    key: DrapeKey,
+    cam: Camera,
+    rect: Rect,
+    fog: rustgis_engine::map::Rgba,
+}
+
+impl PartialEq for MeshOf {
+    fn eq(&self, o: &Self) -> bool {
+        self.serial == o.serial && self.key == o.key && self.cam == o.cam && self.rect == o.rect && self.fog == o.fog
+    }
+}
+
+/// The extrusion mesh being built off the UI thread: for which drape and fog, its stop flag,
+/// and where it comes back (nothing when stopped).
+#[cfg(not(target_arch = "wasm32"))]
+struct MeshJob {
+    of: MeshOf,
+    stop: Arc<AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Option<Extruded>>,
 }
 
 /// A drape drawn, its pictures not yet textures.
@@ -94,14 +139,27 @@ pub(crate) struct TiltDrape {
     /// Where its workers hand over what their drapes approximated, for the map view to say
     /// (Never silent); a new drape (another project's) has its own.
     pub relay: render::ApproximationRelay,
+    /// Drapes shown so far (see `Drape::serial`).
+    serials: u64,
+    /// The extruded features' last mesh.
+    extruded: Option<Extruded>,
+    /// The next one, being built.
+    #[cfg(not(target_arch = "wasm32"))]
+    mesh_job: Option<MeshJob>,
+    /// The drape whose mesh a worker couldn't build (it panicked or wasn't started): built on the
+    /// UI thread instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    mesh_failed: Option<u64>,
 }
 
 impl TiltDrape {
     /// Lets go of the textures (the map no longer tilts), and of the drape being drawn.
     pub fn clear(&mut self) {
         self.drape = None;
+        self.extruded = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.stop_mesh_job();
             self.let_job_go();
             // A let-go worker already done needn't hold its map copy until the map tilts again.
             self.let_go_running();
@@ -232,7 +290,9 @@ impl TiltDrape {
             })
             .collect();
         let Drawn { key, ppp, camera, tiles, built, relief, shapes, markers, .. } = drawn;
-        self.drape = Some(Drape { key, ppp, res: camera.res, tiles, built, bands, relief, shapes, markers });
+        self.serials += 1;
+        let serial = self.serials;
+        self.drape = Some(Drape { key, ppp, res: camera.res, tiles, built, bands, relief, shapes: Arc::new(shapes), markers, serial });
     }
 
     /// Shows the drape a worker finished for this map change (`key`, at `drape_ppp`), and lets
@@ -364,7 +424,7 @@ impl TiltDrape {
     }
 
     /// Paints the tilted map in `rect`: the sky, and the drape's bands, farthest first.
-    pub fn paint(&self, painter: &Painter, rect: Rect, map: &Map) {
+    pub fn paint(&mut self, ctx: &egui::Context, painter: &Painter, rect: Rect, map: &Map) {
         let (w, h) = (rect.width() as f64, rect.height() as f64);
         let cam = map.camera;
         let (sky, fog) = render::tilt_sky(map);
@@ -383,8 +443,8 @@ impl TiltDrape {
         for mesh in self.meshes(rect, &cam, w, h) {
             painter.add(Shape::mesh(mesh));
         }
-        if let Some(mesh) = self.extrusions(rect, &cam, fog) {
-            painter.add(Shape::mesh(mesh));
+        if let Some(mesh) = self.extrusions(ctx, rect, &cam, fog) {
+            painter.add(Shape::Mesh(mesh));
         }
         if let Some(mesh) = self.markers(rect, &cam, fog) {
             painter.add(Shape::mesh(mesh));
@@ -425,89 +485,94 @@ impl TiltDrape {
         (!mesh.indices.is_empty()).then_some(mesh)
     }
 
-    /// The extruded features standing on the drape in perspective, as one mesh: features far to
-    /// near, each one's walls (facing the eye, lit by their facing and darker toward their foot,
-    /// far first) then its roof; fading into `fog` with distance. Heights are each
-    /// feature's own, in the camera's units at its place.
-    fn extrusions(&self, rect: Rect, cam: &Camera, fog: rustgis_engine::map::Rgba) -> Option<Mesh> {
+    /// The extruded features standing on the drape in perspective, as one mesh (see
+    /// [`extrusion_mesh`]): the one kept for this view, or the last one of this map change placed
+    /// for it while the next is built off the UI thread. The browser, the first mesh of a map
+    /// change and one a worker couldn't build are built here.
+    fn extrusions(&mut self, ctx: &egui::Context, rect: Rect, cam: &Camera, fog: rustgis_engine::map::Rgba) -> Option<Arc<Mesh>> {
         let d = self.drape.as_ref()?;
-        let (w, h) = (rect.width() as f64, rect.height() as f64);
-        let pos = |p: (f64, f64)| pos2(rect.min.x + p.0 as f32, rect.min.y + p.1 as f32);
-        let ground =
-            |s: &ExtrudedShape, p: &[f32; 2]| cam.ground_px(Coord::new(s.origin.x + f64::from(p[0]), s.origin.y + f64::from(p[1])));
-        // Far (up the screen) first. A feature is drawn while any of its outline is in front of
-        // the eye and within the view's reach (past it is sky); its middle places it and fogs it.
-        let mut order: Vec<(f64, f64, usize)> = d
-            .shapes
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.rings.iter().flatten().any(|c| cam.depth_scale(*c, h).is_some_and(|k| k * FAR >= 1.0)))
-            .map(|(i, s)| {
-                let depth = cam.depth_scale(s.center, h).map_or(1.0, |k| 1.0 / k.max(1e-9));
-                (cam.ground_px(s.center).1, depth, i)
-            })
-            .collect();
-        order.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        type Rings = Vec<Vec<(f64, f64)>>;
-        let to_ground = |rings: &[Vec<Coord>]| -> Rings { rings.iter().map(|r| r.iter().map(|c| cam.ground_px(*c)).collect()).collect() };
-        let shapes: Vec<(&ExtrudedShape, f64, f64, f64, Rings, Rings)> = order
-            .iter()
-            .filter_map(|&(_, depth, i)| {
-                let s = d.shapes.get(i)?;
-                let foot = render::base_within(s.base_height / cam.res.max(1e-9), 1e7);
-                let up = (s.height / cam.res.max(1e-9)).clamp(0.0, 1e7 - foot);
-                Some((s, depth, foot, up, to_ground(&s.rings), to_ground(&s.holes)))
-            })
-            .collect();
-        let mut mesh = Mesh::default();
-        // Shadows on the ground first, under every feature.
-        for (s, _, foot, up, rings, holes) in shapes.iter().filter(|x| x.0.shadows) {
-            let shade = Color32::from_black_alpha((60 * u16::from(s.fill.a()) / 255) as u8);
-            // Raised, a hole's walls cast too: the footprint moved by the base, which no longer sits
-            // under the roof, is the top one's and every edge's sweep between them.
-            let swept: &[Vec<(f64, f64)>] = if *foot > 0.0 { holes } else { &[] };
-            for q in render::tilted_shadow_quads(cam, w, h, rings, *foot, *up)
-                .into_iter()
-                .chain(render::tilted_shadow_quads(cam, w, h, swept, *foot, *up))
-            {
-                fan(&mut mesh, q.into_iter().map(|p| Some(pos(p))), shade);
-            }
-            // The footprint moved away from the light: the roof's triangles on the ground.
-            let (du, dv) = render::shadow_shift(*foot + *up);
-            for [a, b, c] in s.roof_indices.as_chunks::<3>().0 {
-                let tri: Option<Vec<(f64, f64)>> =
-                    [a, b, c].iter().map(|&&k| s.roof.get(k as usize).map(|p| ground(s, p)).map(|(u, v)| (u + du, v + dv))).collect();
-                let Some(tri) = tri else { continue };
-                let cut = render::clip_near(&tri, cam.near_v(0.0, h));
-                fan(&mut mesh, cut.into_iter().map(|(u, v)| cam.project_raised(u, v, 0.0, w, h).map(pos)), shade);
-            }
+        let of = MeshOf { serial: d.serial, key: d.key, cam: *cam, rect, fog };
+        let shapes = Arc::clone(&d.shapes);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.take_mesh(&of);
+        if let Some(e) = self.extruded.as_ref().filter(|e| e.of == of) {
+            return (!e.mesh.indices.is_empty()).then(|| Arc::clone(&e.mesh));
         }
-        for (s, depth, foot, up, rings, holes) in &shapes {
-            let t = ((depth - FAR * 0.5) / (FAR * 0.5)).clamp(0.0, 1.0);
-            // Fog fades the colour, not the layer's transparency (the alpha stays).
-            let base = s.fill.lerp(fog, t * t * (3.0 - 2.0 * t)).with_alpha(s.fill.a());
-            for wall in render::tilted_walls(cam, w, h, rings, holes, *foot, *up, s.face_culling, s.lighting) {
-                let (top_colour, foot_colour) = (c32(base.shade(wall.top)), c32(base.shade(wall.foot)));
-                let [fa, fb, tb, ta] = wall.quad;
-                let k = mesh.vertices.len() as u32;
-                for (p, c) in [(fa, foot_colour), (fb, foot_colour), (tb, top_colour), (ta, top_colour)] {
-                    mesh.colored_vertex(pos(p), c);
-                }
-                mesh.add_triangle(k, k + 1, k + 2);
-                mesh.add_triangle(k, k + 2, k + 3);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.mesh_failed != Some(of.serial)
+            && let Some(last) = self.extruded.as_ref().filter(|e| e.of.key == of.key && e.of.fog == of.fog)
+        {
+            let placed = place(last, rect, cam);
+            if self.mesh_job.is_none() && !self.start_mesh(ctx, shapes, of) {
+                self.mesh_failed = Some(of.serial);
             }
-            // The roof's triangles, each cut where it reaches behind the eye.
-            let color = c32(base);
-            let roof = *foot + *up;
-            let v_max = cam.near_v(roof, h);
-            for [a, b, c] in s.roof_indices.as_chunks::<3>().0 {
-                let tri: Option<Vec<(f64, f64)>> = [a, b, c].iter().map(|&&k| s.roof.get(k as usize).map(|p| ground(s, p))).collect();
-                let Some(tri) = tri else { continue };
-                let cut = render::clip_near(&tri, v_max);
-                fan(&mut mesh, cut.into_iter().map(|(u, v)| cam.project_raised(u, v, roof, w, h).map(pos)), color);
-            }
+            return (!placed.indices.is_empty()).then(|| Arc::new(placed));
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
+        let (mesh, up) = extrusion_mesh(&shapes, rect, cam, fog, &AtomicBool::new(false))?;
+        let mesh = Arc::new(mesh);
+        self.extruded = Some(Extruded { of, mesh: Arc::clone(&mesh), up });
         (!mesh.indices.is_empty()).then_some(mesh)
+    }
+
+    /// Takes the mesh a worker built, when it is of the drape and fog `of` asks for; stops one of
+    /// another drape or fog, whose mesh would be thrown away.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_mesh(&mut self, of: &MeshOf) {
+        let Some(job) = &self.mesh_job else { return };
+        if job.of.serial != of.serial || job.of.fog != of.fog {
+            self.stop_mesh_job();
+            return;
+        }
+        match job.rx.try_recv() {
+            Ok(built) => {
+                self.mesh_job = None;
+                if let Some(built) = built {
+                    self.extruded = Some(built);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            // It panicked: this drape's mesh is built on the UI thread.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.mesh_job = None;
+                self.mesh_failed = Some(of.serial);
+            }
+        }
+    }
+
+    /// Stops the mesh being built, and lets go of it: its worker ends at its next look.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop_mesh_job(&mut self) {
+        if let Some(job) = self.mesh_job.take() {
+            job.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Starts building the mesh of `shapes` (those of the drape `of` names) for its view on a
+    /// worker, waking `ctx` when it is done. False when no thread could be started.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_mesh(&mut self, ctx: &egui::Context, shapes: Arc<Vec<ExtrudedShape>>, of: MeshOf) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new().name("rustgis-tilt-extrusions".into()).spawn(move || {
+            let work = std::panic::AssertUnwindSafe(|| {
+                extrusion_mesh(&shapes, of.rect, &of.cam, of.fog, &flag).map(|(mesh, up)| Extruded { of, mesh: Arc::new(mesh), up })
+            });
+            // Without an answer (a panic) `take_mesh` finds the channel closed, before the frame
+            // it wakes looks.
+            if let Ok(built) = std::panic::catch_unwind(work) {
+                let _ = tx.send(built);
+            }
+            drop(tx);
+            ctx.request_repaint();
+        });
+        if spawned.is_ok() {
+            self.mesh_job = Some(MeshJob { of, stop, rx });
+        }
+        spawned.is_ok()
     }
 
     /// The drape's meshes for `cam` in `rect`, farthest band first. A band with nothing in front
@@ -578,6 +643,198 @@ impl TiltDrape {
             })
             .collect()
     }
+}
+
+/// How many features an extrusion mesh is built for between looks at its stop flag.
+const STOP_EVERY: usize = 512;
+
+/// A mesh with each vertex's height above the ground (logical px), as [`Extruded`] keeps it.
+#[derive(Default)]
+struct Raised {
+    mesh: Mesh,
+    up: Vec<f32>,
+}
+
+impl Raised {
+    /// [`fan`], its points all `up` px above the ground.
+    fn fan(&mut self, pts: impl Iterator<Item = Option<egui::Pos2>>, color: Color32, up: f64) {
+        fan(&mut self.mesh, pts, color);
+        self.up.resize(self.mesh.vertices.len(), up as f32);
+    }
+}
+
+/// The extruded `shapes` standing on the drape in perspective for `cam` in `rect`, as one mesh:
+/// features far to near, each one's walls (facing the eye, lit by their facing and darker toward
+/// their foot, far first) then its roof; fading into `fog` with distance. Heights are each
+/// feature's own, in the camera's units at its place. With it, each vertex's height above the
+/// ground. `None` once `stop` is set (it looks every [`STOP_EVERY`] features).
+fn extrusion_mesh(
+    shapes: &[ExtrudedShape],
+    rect: Rect,
+    cam: &Camera,
+    fog: rustgis_engine::map::Rgba,
+    stop: &AtomicBool,
+) -> Option<(Mesh, Vec<f32>)> {
+    let stopped = |i: usize| i.is_multiple_of(STOP_EVERY) && stop.load(Ordering::Relaxed);
+    let (w, h) = (rect.width() as f64, rect.height() as f64);
+    let pos = |p: (f64, f64)| pos2(rect.min.x + p.0 as f32, rect.min.y + p.1 as f32);
+    let ground = |s: &ExtrudedShape, p: &[f32; 2]| cam.ground_px(Coord::new(s.origin.x + f64::from(p[0]), s.origin.y + f64::from(p[1])));
+    // Far (up the screen) first. A feature is drawn while any of its outline is in front of
+    // the eye and within the view's reach (past it is sky); its middle places it and fogs it.
+    let mut order: Vec<(f64, f64, usize)> = Vec::new();
+    for (i, s) in shapes.iter().enumerate() {
+        if stopped(i) {
+            return None;
+        }
+        if s.rings.iter().flatten().any(|c| cam.depth_scale(*c, h).is_some_and(|k| k * FAR >= 1.0)) {
+            let depth = cam.depth_scale(s.center, h).map_or(1.0, |k| 1.0 / k.max(1e-9));
+            order.push((cam.ground_px(s.center).1, depth, i));
+        }
+    }
+    order.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    type Rings = Vec<Vec<(f64, f64)>>;
+    let to_ground = |rings: &[Vec<Coord>]| -> Rings { rings.iter().map(|r| r.iter().map(|c| cam.ground_px(*c)).collect()).collect() };
+    let mut placed: Vec<(&ExtrudedShape, f64, f64, f64, Rings, Rings)> = Vec::with_capacity(order.len());
+    for (n, &(_, depth, i)) in order.iter().enumerate() {
+        if stopped(n) {
+            return None;
+        }
+        let Some(s) = shapes.get(i) else { continue };
+        let foot = render::base_within(s.base_height / cam.res.max(1e-9), 1e7);
+        let up = (s.height / cam.res.max(1e-9)).clamp(0.0, 1e7 - foot);
+        placed.push((s, depth, foot, up, to_ground(&s.rings), to_ground(&s.holes)));
+    }
+    let mut out = Raised::default();
+    // Shadows on the ground first, under every feature.
+    for (n, (s, _, foot, up, rings, holes)) in placed.iter().filter(|x| x.0.shadows).enumerate() {
+        if stopped(n) {
+            return None;
+        }
+        let shade = Color32::from_black_alpha((60 * u16::from(s.fill.a()) / 255) as u8);
+        // Raised, a hole's walls cast too: the footprint moved by the base, which no longer sits
+        // under the roof, is the top one's and every edge's sweep between them.
+        let swept: &[Vec<(f64, f64)>] = if *foot > 0.0 { holes } else { &[] };
+        for q in render::tilted_shadow_quads(cam, w, h, rings, *foot, *up)
+            .into_iter()
+            .chain(render::tilted_shadow_quads(cam, w, h, swept, *foot, *up))
+        {
+            out.fan(q.into_iter().map(|p| Some(pos(p))), shade, 0.0);
+        }
+        // The footprint moved away from the light: the roof's triangles on the ground.
+        let (du, dv) = render::shadow_shift(*foot + *up);
+        for [a, b, c] in s.roof_indices.as_chunks::<3>().0 {
+            let tri: Option<Vec<(f64, f64)>> =
+                [a, b, c].iter().map(|&&k| s.roof.get(k as usize).map(|p| ground(s, p)).map(|(u, v)| (u + du, v + dv))).collect();
+            let Some(tri) = tri else { continue };
+            let cut = render::clip_near(&tri, cam.near_v(0.0, h));
+            out.fan(cut.into_iter().map(|(u, v)| cam.project_raised(u, v, 0.0, w, h).map(pos)), shade, 0.0);
+        }
+    }
+    for (n, (s, depth, foot, up, rings, holes)) in placed.iter().enumerate() {
+        if stopped(n) {
+            return None;
+        }
+        let t = ((depth - FAR * 0.5) / (FAR * 0.5)).clamp(0.0, 1.0);
+        // Fog fades the colour, not the layer's transparency (the alpha stays).
+        let base = s.fill.lerp(fog, t * t * (3.0 - 2.0 * t)).with_alpha(s.fill.a());
+        let roof = *foot + *up;
+        for wall in render::tilted_walls(cam, w, h, rings, holes, *foot, *up, s.face_culling, s.lighting) {
+            let (top_colour, foot_colour) = (c32(base.shade(wall.top)), c32(base.shade(wall.foot)));
+            let [fa, fb, tb, ta] = wall.quad;
+            let mesh = &mut out.mesh;
+            let k = mesh.vertices.len() as u32;
+            for (p, c) in [(fa, foot_colour), (fb, foot_colour), (tb, top_colour), (ta, top_colour)] {
+                mesh.colored_vertex(pos(p), c);
+            }
+            mesh.add_triangle(k, k + 1, k + 2);
+            mesh.add_triangle(k, k + 2, k + 3);
+            out.up.extend([*foot as f32, *foot as f32, roof as f32, roof as f32]);
+        }
+        // The roof's triangles, each cut where it reaches behind the eye.
+        let color = c32(base);
+        let v_max = cam.near_v(roof, h);
+        for [a, b, c] in s.roof_indices.as_chunks::<3>().0 {
+            let tri: Option<Vec<(f64, f64)>> = [a, b, c].iter().map(|&&k| s.roof.get(k as usize).map(|p| ground(s, p))).collect();
+            let Some(tri) = tri else { continue };
+            let cut = render::clip_near(&tri, v_max);
+            out.fan(cut.into_iter().map(|(u, v)| cam.project_raised(u, v, roof, w, h).map(pos)), color, roof);
+        }
+    }
+    Some((out.mesh, out.up))
+}
+
+/// The perspective of a tilted `h` px tall view of `cam`, worked out once for many points: the
+/// cosine and sine of its pitch and the eye's distance (see `Camera::project_raised`).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct Eye {
+    c: f64,
+    s: f64,
+    d: f64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Eye {
+    fn of(cam: &Camera, h: f64) -> Self {
+        let (_, ds, dc) = cam.eye(h);
+        let d = ds.hypot(dc).max(1e-9);
+        Eye { c: dc / d, s: ds / d, d }
+    }
+}
+
+/// `last`'s mesh placed for `cam` in `rect`: each vertex taken back to the ground point and
+/// height it stood for (exact, but for the f32 of the screen), moved to `cam`'s frame and seen
+/// again in perspective. The order of features and walls, the walls facing away and the cuts
+/// near the eye stay as they were built, until the mesh for this view lands; a triangle with a
+/// point now behind the eye is left out.
+#[cfg(not(target_arch = "wasm32"))]
+fn place(last: &Extruded, rect: Rect, cam: &Camera) -> Mesh {
+    let old = last.of;
+    let (w0, h0) = (f64::from(old.rect.width()), f64::from(old.rect.height()));
+    let (w1, h1) = (f64::from(rect.width()), f64::from(rect.height()));
+    let (e0, e1) = (Eye::of(&old.cam, h0), Eye::of(cam, h1));
+    // From the old camera's ground offsets to the new one's: an affine map, read off three points.
+    let to_new = |u: f64, v: f64| cam.ground_px(old.cam.ground_to_map(u, v));
+    let o = to_new(0.0, 0.0);
+    let (ax, ay) = (to_new(1.0, 0.0), to_new(0.0, 1.0));
+    let (a, b, c, d) = (ax.0 - o.0, ay.0 - o.0, ax.1 - o.1, ay.1 - o.1);
+    let scale = old.cam.res / cam.res.max(1e-9);
+    let near = e1.d * rustgis_engine::map::camera::NEAR;
+    let mut ok = vec![true; last.mesh.vertices.len()];
+    let mut mesh = Mesh::default();
+    mesh.vertices = last
+        .mesh
+        .vertices
+        .iter()
+        .zip(&last.up)
+        .zip(ok.iter_mut())
+        .map(|((vx, &up), ok)| {
+            let up = f64::from(up);
+            let (x, y) = (f64::from(vx.pos.x - old.rect.min.x) - w0 / 2.0, f64::from(vx.pos.y - old.rect.min.y) - h0 / 2.0);
+            // Back to the ground (the inverse of `Camera::project_raised` at this height).
+            let v = (y * (e0.d - up * e0.c) + up * e0.s * e0.d) / (e0.c * e0.d + y * e0.s);
+            let u = x * (e0.d - v * e0.s - up * e0.c) / e0.d;
+            let (u, v, up) = (o.0 + a * u + b * v, o.1 + c * u + d * v, up * scale);
+            let z = e1.d - v * e1.s - up * e1.c;
+            let (sx, sy) = (w1 / 2.0 + u * e1.d / z, h1 / 2.0 + (v * e1.c - up * e1.s) * e1.d / z);
+            *ok = z > near && sx.is_finite() && sy.is_finite();
+            Vertex { pos: pos2(rect.min.x + sx as f32, rect.min.y + sy as f32), uv: vx.uv, color: vx.color }
+        })
+        .collect();
+    mesh.indices = if ok.iter().all(|k| *k) {
+        last.mesh.indices.clone()
+    } else {
+        last.mesh
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|t| t.iter().all(|&i| ok.get(i as usize).copied().unwrap_or(false)))
+            .flatten()
+            .copied()
+            .collect()
+    };
+    mesh
 }
 
 /// Draws the drape of `map` for `view`: its bands flat, at most `max_side` pixels a side, the
@@ -795,7 +1052,7 @@ mod tests {
         let mut d = TiltDrape::default();
         assert!(d.prepare(&ctx, &mut m, key, 0, 800.0, 600.0, 1.0, 0.0));
         let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-        let mesh = d.extrusions(rect, &m.camera, fog()).expect("the block stands up");
+        let mesh = d.extrusions(&ctx, rect, &m.camera, fog()).expect("the block stands up");
         assert!(mesh.is_valid() && mesh.indices.len() > 6);
         // A long block whose first point is behind the eye still stands up where it reaches into
         // view (it was kept or dropped by that point alone, and vanished while moving).
@@ -815,7 +1072,7 @@ mod tests {
         assert!(m.camera.try_to_screen(behind, 800.0, 600.0).is_none(), "the first point is behind the eye");
         let mut d2 = TiltDrape::default();
         assert!(d2.prepare(&ctx, &mut m, DrapeKey::new(1, 0), 0, 800.0, 600.0, 1.0, 0.0));
-        assert!(d2.extrusions(rect, &m.camera, fog()).is_some_and(|mesh| mesh.is_valid() && !mesh.indices.is_empty()));
+        assert!(d2.extrusions(&ctx, rect, &m.camera, fog()).is_some_and(|mesh| mesh.is_valid() && !mesh.indices.is_empty()));
         // Its roof stands above its foot on screen.
         let foot = m.camera.to_screen(rustgis_engine::geom::lonlat_to_merc(Coord::new(10.0, 47.0)), 800.0, 600.0).1 as f32;
         let top = mesh.vertices.iter().map(|v| v.pos.y).fold(f32::MAX, f32::min);
@@ -839,7 +1096,7 @@ mod tests {
             let mut d = TiltDrape::default();
             assert!(d.prepare(&ctx, &mut m, DrapeKey::new(0, 0), 0, 800.0, 600.0, 1.0, 0.0));
             let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-            let mesh = d.extrusions(rect, &m.camera, fog()).expect("the block stands up");
+            let mesh = d.extrusions(&ctx, rect, &m.camera, fog()).expect("the block stands up");
             assert!(mesh.is_valid());
             mesh.vertices.iter().map(|v| v.pos.y).fold(f32::MAX, f32::min)
         };
@@ -875,7 +1132,7 @@ mod tests {
             let mut d = TiltDrape::default();
             assert!(d.prepare(&ctx, &mut m, DrapeKey::new(0, 0), 0, 800.0, 600.0, 1.0, 0.0));
             let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-            let mesh = d.extrusions(rect, &m.camera, fog()).expect("the block stands up");
+            let mesh = d.extrusions(&ctx, rect, &m.camera, fog()).expect("the block stands up");
             mesh.vertices.len()
         };
         // Raised, the hole's 4 walls cast their sweep (a quad each, or more where cut near the eye);
@@ -972,7 +1229,7 @@ mod tests {
         assert!(d.prepare(&ctx, &mut m, key, 0, 800.0, 600.0, 1.0, 0.1));
         assert_eq!(d.drape.as_ref().map(|d| d.built), built);
         // No extruded layer, no extrusion mesh.
-        assert!(d.extrusions(Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0)), &m.camera, fog()).is_none());
+        assert!(d.extrusions(&ctx, Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0)), &m.camera, fog()).is_none());
         // Every band in front of the camera gives a valid mesh.
         let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
         let meshes = d.meshes(rect, &m.camera, 800.0, 600.0);
@@ -1269,6 +1526,149 @@ mod tests {
             markers: Vec::new(),
             archives: Default::default(),
         }
+    }
+
+    /// A tilted map of a few raised blocks casting shadows, and its drape.
+    fn blocks(ctx: &egui::Context) -> (Map, TiltDrape) {
+        use rustgis_engine::data::{Dataset, Geometry, GeometryType};
+        let mut m = tilted(55.0);
+        let mut ds = Dataset::new("blocks", GeometryType::Polygon, vec![]);
+        for (x, y) in [(9.0, 47.5), (10.0, 48.0), (10.8, 48.6), (9.5, 49.0)] {
+            let ring = vec![
+                Coord::new(x - 0.2, y - 0.2),
+                Coord::new(x + 0.2, y - 0.2),
+                Coord::new(x + 0.2, y + 0.2),
+                Coord::new(x - 0.2, y + 0.2),
+                Coord::new(x - 0.2, y - 0.2),
+            ];
+            ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        }
+        let id = m.add_dataset(ds);
+        if let Some(l) = m.layer_mut(id) {
+            l.extrusion = Some(rustgis_engine::map::effects::Extrusion { height: 60_000.0, shadows: true, ..Default::default() });
+        }
+        let mut d = TiltDrape::default();
+        assert!(d.prepare(ctx, &mut m, DrapeKey::new(0, 0), 0, 800.0, 600.0, 1.0, 0.0));
+        (m, d)
+    }
+
+    /// Waits for the extrusion mesh being built to come back (the worker's own answer), leaving
+    /// it for the next frame to take.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn landed(d: &mut TiltDrape) {
+        let job = d.mesh_job.take().expect("a mesh is being built");
+        let built = job.rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the mesh came back");
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(built).expect("kept");
+        d.mesh_job = Some(MeshJob { rx, ..job });
+    }
+
+    /// The mesh of the drape's shapes built at once for `cam` in `rect`.
+    fn at_once(d: &TiltDrape, rect: Rect, cam: &Camera, fog: rustgis_engine::map::Rgba) -> Mesh {
+        let shapes = d.drape.as_ref().map(|d| Arc::clone(&d.shapes)).expect("a drape");
+        extrusion_mesh(&shapes, rect, cam, fog, &AtomicBool::new(false)).expect("not stopped").0
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_extrusion_mesh_is_kept_while_the_view_holds_and_built_off_the_frame_when_it_moves() {
+        let ctx = egui::Context::default();
+        let (mut m, mut d) = blocks(&ctx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let first = d.extrusions(&ctx, rect, &m.camera, fog()).expect("the blocks stand up");
+        assert_eq!(*first, at_once(&d, rect, &m.camera, fog()));
+        // A frame that only paints again builds nothing.
+        let again = d.extrusions(&ctx, rect, &m.camera, fog()).expect("kept");
+        assert!(Arc::ptr_eq(&first, &again) && d.mesh_job.is_none());
+        // A small pan: the last mesh, placed for the new camera, stands where the new one will.
+        m.camera.pan_px(12.0, -7.0);
+        let placed = d.extrusions(&ctx, rect, &m.camera, fog()).expect("placed");
+        let exact = at_once(&d, rect, &m.camera, fog());
+        assert_eq!((placed.vertices.len(), placed.indices.len()), (exact.vertices.len(), exact.indices.len()));
+        let off = placed.vertices.iter().zip(&exact.vertices).map(|(a, b)| (a.pos - b.pos).length()).fold(0.0_f32, f32::max);
+        assert!(off < 0.05, "placed {off} px from where it is built");
+        // Each change of view: placed at once, built off the UI thread, and once that lands, the
+        // same mesh as one built at once.
+        let changes: [(&str, fn(&mut Camera), Rect); 5] = [
+            ("pan", |c| c.pan_px(200.0, 90.0), rect),
+            ("zoom", |c| c.res /= 1.6, rect),
+            ("pitch", |c| c.pitch = 40.0, rect),
+            ("bearing", |c| c.bearing = 75.0, rect),
+            ("size", |_| {}, Rect::from_min_size(pos2(10.0, 20.0), egui::vec2(640.0, 700.0))),
+        ];
+        let mut at = rect;
+        for (what, change, next) in changes {
+            // The last view's mesh is built first.
+            if d.mesh_job.is_some() {
+                landed(&mut d);
+            }
+            let _ = d.extrusions(&ctx, at, &m.camera, fog());
+            assert!(d.mesh_job.is_none() && d.extruded.as_ref().is_some_and(|e| e.of.cam == m.camera && e.of.rect == at));
+            change(&mut m.camera);
+            at = next;
+            let before = d.extruded.as_ref().map(|e| Arc::clone(&e.mesh));
+            assert!(d.extrusions(&ctx, at, &m.camera, fog()).is_some(), "{what}: placed");
+            assert!(d.mesh_job.is_some(), "{what}: built off the UI thread");
+            assert!(before.is_some_and(|b| d.extruded.as_ref().is_some_and(|e| Arc::ptr_eq(&b, &e.mesh))), "{what}: kept meanwhile");
+            landed(&mut d);
+            let built = d.extrusions(&ctx, at, &m.camera, fog()).expect("built");
+            assert!(d.mesh_job.is_none(), "{what}: nothing more to build");
+            assert_eq!(*built, at_once(&d, at, &m.camera, fog()), "{what}: the same mesh as one built at once");
+        }
+        // Letting go of the drape lets go of the mesh and stops the one being built.
+        m.camera.pan_px(40.0, 0.0);
+        let _ = d.extrusions(&ctx, rect, &m.camera, fog());
+        let stop = d.mesh_job.as_ref().map(|j| Arc::clone(&j.stop)).expect("being built");
+        d.clear();
+        assert!(stop.load(Ordering::Relaxed) && d.extruded.is_none() && d.mesh_job.is_none());
+    }
+
+    #[test]
+    fn an_edit_or_another_fog_builds_the_extrusion_mesh_again_rather_than_placing_the_last() {
+        let ctx = egui::Context::default();
+        let (mut m, mut d) = blocks(&ctx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let first = d.extrusions(&ctx, rect, &m.camera, fog()).expect("the blocks stand up");
+        // Another fog (the map's style changed it): built at once in its colours.
+        let other = rustgis_engine::map::Rgba::rgb(20, 30, 40);
+        let fogged = d.extrusions(&ctx, rect, &m.camera, other).expect("built");
+        assert_eq!(*fogged, at_once(&d, rect, &m.camera, other));
+        assert!(d.extruded.as_ref().is_some_and(|e| e.of.fog == other), "kept for the new fog");
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(d.mesh_job.is_none(), "built at once");
+        // An edit (taller blocks) is another map change, with a drape of its own: its mesh is of
+        // the new shapes, at once, even as the view moves, never the last one's placed.
+        if let Some(x) = m.layers.iter_mut().find_map(|l| l.extrusion.as_mut()) {
+            x.height *= 2.0;
+        }
+        m.camera.pan_px(15.0, 5.0);
+        assert!(d.prepare(&ctx, &mut m, DrapeKey::new(1, 0), 0, 800.0, 600.0, 1.0, 1.0));
+        let edited = d.extrusions(&ctx, rect, &m.camera, fog()).expect("built");
+        assert_eq!(*edited, at_once(&d, rect, &m.camera, fog()));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(d.mesh_job.is_none(), "built at once");
+        let top = |mesh: &Mesh| mesh.vertices.iter().map(|v| v.pos.y).fold(f32::MAX, f32::min);
+        assert!(top(&edited) < top(&first) - 5.0, "the taller blocks: {} vs {}", top(&edited), top(&first));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_mesh_being_built_for_a_drape_replaced_is_stopped() {
+        let ctx = egui::Context::default();
+        let (mut m, mut d) = blocks(&ctx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some());
+        m.camera.pan_px(30.0, 0.0);
+        assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some());
+        let stop = d.mesh_job.as_ref().map(|j| Arc::clone(&j.stop)).expect("being built");
+        // The map changed: its drape is drawn again, and the mesh of the last one isn't wanted.
+        assert!(d.prepare(&ctx, &mut m, DrapeKey::new(1, 0), 0, 800.0, 600.0, 1.0, 1.0));
+        assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some());
+        assert!(stop.load(Ordering::Relaxed), "the stale build was told to stop");
+        assert!(d.mesh_job.is_none());
+        // A build told to stop gives nothing.
+        let shapes = d.drape.as_ref().map(|d| Arc::clone(&d.shapes)).expect("a drape");
+        assert!(extrusion_mesh(&shapes, rect, &m.camera, fog(), &AtomicBool::new(true)).is_none());
     }
 
     /// Prepares `d` until the drape being drawn is shown.
