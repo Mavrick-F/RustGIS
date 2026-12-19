@@ -106,7 +106,10 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
     let bytes = super::read_part(path, crate::io::file_size_error)?.ok_or_else(|| refused(path, "the source file is missing"))?;
     let text = std::str::from_utf8(&bytes).map_err(|e| refused(path, format!("its text isn't UTF-8: {e}")))?;
     // Syntax, nesting and duplicate keys, then number text.
-    let original = Outline::of(text).and_then(|original| canonical_numbers(text).map(|()| original)).map_err(|e| e.at(path))?;
+    let original = Outline::of(text).and_then(|original| canonical_numbers(text).map(|()| original));
+    // A Cancel after the last check stops as a cancellation, not as what the checks refused.
+    crate::progress::check()?;
+    let original = original.map_err(|e| e.at(path))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (mut as_read, report) = crate::io::read_geojson(text, &name)?;
     // What the read skipped or said can't be rewritten: refused with what it said, rather than
@@ -863,7 +866,12 @@ fn difference(a: &Json, b: &Json) -> Option<String> {
 
 /// A place [`differs`] found, as [`difference`] names it.
 fn described((path, what): (Vec<String>, Option<String>)) -> String {
-    let path = if path.is_empty() { "the document".to_string() } else { path.join(".") };
+    // Keys are compared whole and clipped only here, where they are shown.
+    let path = if path.is_empty() {
+        "the document".to_string()
+    } else {
+        path.iter().map(|key| key.chars().take(80).collect::<String>()).collect::<Vec<_>>().join(".")
+    };
     match what {
         Some(what) => format!("{path}, whose {what}"),
         None => path,
@@ -892,13 +900,12 @@ fn differs(a: &Json, b: &Json) -> Option<(Vec<String>, Option<String>)> {
     match (a, b) {
         (Json::Object(a), Json::Object(b)) => {
             for (key, value) in a {
-                let shown: String = key.chars().take(80).collect();
-                let Some(other) = b.get(key) else { return Some((vec![shown], None)) };
-                if let Some(found) = within(shown, differs(value, other)) {
+                let Some(other) = b.get(key) else { return Some((vec![key.clone()], None)) };
+                if let Some(found) = within(key.clone(), differs(value, other)) {
                     return Some(found);
                 }
             }
-            b.keys().find(|k| !a.contains_key(*k)).map(|k| (vec![k.chars().take(80).collect()], None))
+            b.keys().find(|k| !a.contains_key(*k)).map(|k| (vec![k.clone()], None))
         }
         (Json::Array(a), Json::Array(b)) if a.len() == b.len() => {
             a.iter().zip(b).enumerate().find_map(|(i, (a, b))| within(format!("[{i}]"), differs(a, b)))
@@ -1106,6 +1113,19 @@ mod tests {
             });
             assert!(finished.is_some_and(|at| at > 0), "{finished:?}");
         }
+    }
+
+    /// A difference in a root member with a long key is named as that member, clipped only where
+    /// it's shown, ahead of a feature that differs too.
+    #[test]
+    fn a_long_root_key_is_named_as_the_difference() {
+        let key = "k".repeat(100);
+        let root = serde_json::json!({ key.clone(): 1, "type": "FeatureCollection" });
+        let rebuilt = serde_json::json!({ "type": "FeatureCollection" });
+        let (path, what) = differs(&root, &rebuilt).unwrap();
+        assert_eq!(path, std::slice::from_ref(&key));
+        assert_eq!(what, None);
+        assert_eq!(described((path, what)), "k".repeat(80));
     }
 
     #[test]
