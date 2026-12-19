@@ -150,8 +150,6 @@ pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis
         "share.webScene",
         "share.linkChart",
         "project.exportLog",
-        "gp.historyCode",
-        "gp.historyScript",
         "raster.georeference",
         "raster.project",
         "raster.rasterize",

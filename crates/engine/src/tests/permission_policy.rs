@@ -3903,6 +3903,7 @@ fn permission_policy_history_code_written_to_a_file_follows_the_access_level() {
     // Without a path it reads only, at every level.
     let ask = outside_agent(AssistantAccess::Ask);
     assert!(matches!(s.review(&ask, &Call::command("gp.historyScript", json!({}))), Outcome::Allowed));
+    assert!(matches!(s.review(&ask, &Call::command("gp.historyScript", json!({"path": null}))), Outcome::Allowed));
     // At Ask it asks; a standalone server, with no one to ask, refuses.
     let inside = project.join("solution.py");
     pending(&s, &ask, &script(&inside));
@@ -3935,6 +3936,16 @@ fn permission_policy_history_code_written_to_a_file_follows_the_access_level() {
             assert!(e.contains(".py, .sh or .txt"), "{e}");
         }
         assert_eq!(std::fs::read(&path).ok(), before, "{}", path.display());
+    }
+    // A .py that is a link to a project: the write would replace the project, so it is refused.
+    #[cfg(unix)]
+    {
+        let link = project.join("export.py");
+        std::os::unix::fs::symlink(project.join("atlas.rgis"), &link).unwrap();
+        let before = std::fs::read(project.join("atlas.rgis")).unwrap();
+        let e = s.run_scoped(full.clone(), &script(&link)).unwrap_err();
+        assert!(e.contains("atlas.rgis") && e.contains(".py, .sh or .txt"), "{e}");
+        assert_eq!(std::fs::read(project.join("atlas.rgis")).unwrap(), before);
     }
     for junk in [json!(""), json!(5), json!(["a.py"])] {
         assert!(s.run("gp.historyScript", &json!({ "path": junk })).is_err(), "{junk}");

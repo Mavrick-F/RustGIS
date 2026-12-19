@@ -30,14 +30,15 @@ pub fn commands() -> Vec<C> {
     ]
 }
 
-/// The extensions a history's code is written to: never a project, data or any other kind of
-/// file, which the text would replace.
+/// The extensions a history's code is written to, so it never replaces a project or a data
+/// format RustGIS writes. A `.txt` can be delimited data: Project folder access writes only new
+/// files, and Full access and the user write where they say.
 pub(crate) const CODE_FILES: &[&str] = &["py", "sh", "txt"];
 
 /// The one file a `path` names, bound for the access check, which the command writes and reads
-/// nothing else.
+/// nothing else. A path it would refuse is refused here, before anyone is asked to approve it.
 fn written_file(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
-    let path = ps(p, "path").filter(|t| !t.trim().is_empty()).map(std::path::PathBuf::from);
+    let path = code_path(p)?.map(std::path::PathBuf::from);
     let mut inputs = super::Inputs::layers(std::iter::empty());
     inputs.file_given = path.clone();
     inputs.file_places = Some(path.into_iter().collect());
@@ -52,19 +53,31 @@ fn code_path(p: &Value) -> Result<Option<&str>, String> {
         .as_str()
         .filter(|t| !t.trim().is_empty())
         .ok_or_else(|| ErrorCode::InvalidParameter.message("path is the .py, .sh or .txt file to write, or left out"))?;
-    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    code_file(std::path::Path::new(path))?;
+    Ok(Some(path))
+}
+
+/// Refuses `path` unless it is a .py, .sh or .txt file.
+fn code_file(path: &std::path::Path) -> Result<(), String> {
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     if !ext.as_deref().is_some_and(|e| CODE_FILES.contains(&e)) {
         let kind = ext.map_or_else(|| "a file with no extension".to_string(), |e| format!("a .{e} one"));
-        return Err(ErrorCode::InvalidParameter.message(format!("code is written to a .py, .sh or .txt file, not {kind}")));
+        return Err(
+            rustgis_data::error::ErrorCode::InvalidParameter.message(format!("code is written to a .py, .sh or .txt file, not {kind}"))
+        );
     }
-    Ok(Some(path))
+    Ok(())
 }
 
 /// Writes `text` to the file `p`'s `path` names, when it names one, and adds that path to the
 /// answer. Where files are downloaded (the browser) the text is offered as a download instead.
 fn written(s: &mut Session, command: &str, p: &Value, text: &str, mut answer: Value) -> CmdResult {
-    if code_path(p)?.is_none() {
-        return Ok(answer);
+    let Some(path) = code_path(p)? else { return Ok(answer) };
+    // A write replaces the file a link leads to: that file has to be a code file too, or a
+    // `.py` link could replace a project.
+    if !s.downloads_files() {
+        let target = rustgis_data::io::link_target(std::path::Path::new(path)).map_err(|e| super::exports::io_error(&e, path))?;
+        code_file(&target).map_err(|e| format!("{path} leads to {}: {e}", target.display()))?;
     }
     let bytes = text.as_bytes().to_vec();
     super::exports::file_command(s, command, p, move |_, out| {
