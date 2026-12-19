@@ -294,6 +294,7 @@ fn errors_name_what_is_wrong() {
     let d = ds();
     let err = |s: &str| parse(s, &d).err().unwrap_or_default();
     assert_eq!(err("nosuch(1)"), "unknown function 'nosuch'");
+    assert_eq!(err("format_number(1)"), "unknown function 'format_number'");
     // A typo names the closest functions, the first as it is called.
     let typo = err("uppr('a')");
     assert!(typo.starts_with("unknown function 'uppr'; did you mean upper(s)"), "{typo}");

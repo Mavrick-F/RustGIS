@@ -12,7 +12,8 @@ pub const MAX: usize = 3;
 const CLIP: usize = 64;
 
 /// The ids among `candidates` (each an id and a label, or other words that describe it) closest
-/// to `given`, best first, at most `n`, and none whose id shares nothing with it. Closeness is mostly
+/// to `given`, best first, at most `n`, and none whose id shares no word with it and isn't a typo
+/// of it. Closeness is mostly
 /// the share of words the two ids have in common, their parts split at dots, underscores and
 /// camelCase humps, so `map.zoomToLayer` finds `layer.zoomTo` (all of whose words it has) ahead of
 /// `map.zoomToTiles`. A word of the given name found only in the label adds a little; a plain typo
@@ -20,6 +21,9 @@ const CLIP: usize = 64;
 /// the rest. Ties keep the candidates' order, so the result is the same on every run.
 pub fn closest<'a>(given: &str, candidates: impl IntoIterator<Item = (&'a str, &'a str)>, n: usize) -> Vec<&'a str> {
     let given_low: String = given.chars().take(CLIP).flat_map(char::to_lowercase).collect();
+    if given_low.is_empty() {
+        return Vec::new();
+    }
     let given_words = words(given);
     let mut scored: Vec<(i64, usize, &str)> = candidates
         .into_iter()
@@ -55,18 +59,10 @@ pub fn did_you_mean(ids: &[&str], first_extra: &str) -> String {
 /// isn't a typo of it either: a word found only in a label (`number` in a description) is too
 /// weak a reason to suggest it.
 fn score(given_low: &str, given_words: &[String], id_low: &str, id_words: &[String], label_words: &[String]) -> Option<i64> {
-    // Each word of the given name pairs with at most one word of the id: the same word first,
-    // then one a typo away.
-    let mut used = vec![false; id_words.len()];
+    let matched_given = pair_words(given_words, id_words);
     let (mut matched, mut in_label) = (0i64, 0i64);
-    for g in given_words {
-        let at = id_words
-            .iter()
-            .zip(&used)
-            .position(|(w, taken)| !*taken && w == g)
-            .or_else(|| id_words.iter().zip(&used).position(|(w, taken)| !*taken && near(g, w)));
-        if let Some(slot) = at.and_then(|at| used.get_mut(at)) {
-            *slot = true;
+    for (g, is_matched) in given_words.iter().zip(matched_given) {
+        if is_matched {
             matched += 1;
         } else if label_words.iter().any(|w| w == g || near(g, w)) {
             in_label += 1;
@@ -82,6 +78,80 @@ fn score(given_low: &str, given_words: &[String], id_low: &str, id_words: &[Stri
     Some(2000 * matched / words + 50 * in_label + if typo { 300 } else { 0 } - distance as i64)
 }
 
+/// Pairs as many words of `given_words` as possible with distinct words of `id_words` (exact
+/// matches first, then `near` typos), returning which given words were matched.
+fn pair_words(given_words: &[String], id_words: &[String]) -> Vec<bool> {
+    let mut matched_given = vec![false; given_words.len()];
+    let mut owner_of_id: Vec<Option<usize>> = vec![None; id_words.len()];
+    for (gi, g) in given_words.iter().enumerate() {
+        if let Some(wi) = id_words.iter().position(|w| w == g)
+            && let Some(slot) = owner_of_id.get_mut(wi)
+            && slot.is_none()
+        {
+            *slot = Some(gi);
+            if let Some(m) = matched_given.get_mut(gi) {
+                *m = true;
+            }
+        }
+    }
+    let mut queue = std::collections::VecDeque::new();
+    for start in 0..given_words.len() {
+        if matched_given.get(start).copied().unwrap_or(true) {
+            continue;
+        }
+        queue.clear();
+        queue.push_back(start);
+        let mut via: Vec<Option<(usize, Option<usize>)>> = vec![None; id_words.len()];
+        let mut prev_id_of_given: Vec<Option<usize>> = vec![None; given_words.len()];
+        let mut free_id: Option<usize> = None;
+        while let Some(gi) = queue.pop_front() {
+            let Some(g) = given_words.get(gi) else {
+                continue;
+            };
+            let prev_wi = prev_id_of_given.get(gi).copied().flatten();
+            for (wi, w) in id_words.iter().enumerate() {
+                if via.get(wi).and_then(|v| *v).is_some() || !(w == g || near(g, w)) {
+                    continue;
+                }
+                if let Some(slot) = via.get_mut(wi) {
+                    *slot = Some((gi, prev_wi));
+                }
+                match owner_of_id.get(wi).copied().flatten() {
+                    None => {
+                        free_id = Some(wi);
+                        break;
+                    }
+                    Some(next_gi) => {
+                        if let Some(slot) = prev_id_of_given.get_mut(next_gi) {
+                            *slot = Some(wi);
+                        }
+                        queue.push_back(next_gi);
+                    }
+                }
+            }
+            if free_id.is_some() {
+                break;
+            }
+        }
+        let mut cur_wi = free_id;
+        while let Some(wi) = cur_wi {
+            let Some((gi, prev_wi)) = via.get(wi).copied().flatten() else {
+                break;
+            };
+            if let Some(slot) = owner_of_id.get_mut(wi) {
+                *slot = Some(gi);
+            }
+            cur_wi = prev_wi;
+        }
+        if free_id.is_some()
+            && let Some(m) = matched_given.get_mut(start)
+        {
+            *m = true;
+        }
+    }
+    matched_given
+}
+
 /// Whether two words differ by a typo: one edit apart (both four letters or more), or one the
 /// start of the other (three letters or more), as `zoom`/`zom` and `prop`/`properties`.
 fn near(a: &str, b: &str) -> bool {
@@ -95,7 +165,7 @@ fn words(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut prev_lower = false;
-    for c in text.chars().take(CLIP * 4) {
+    for c in text.chars().take(CLIP) {
         if !c.is_alphanumeric() {
             if !current.is_empty() {
                 out.push(std::mem::take(&mut current));
@@ -165,6 +235,19 @@ mod tests {
         assert!(closest("qqqq.xxxx", candidates, 3).is_empty(), "nothing close is suggested");
         assert!(closest("view.into", candidates, 3).is_empty(), "a word only a label has isn't enough");
         assert!(closest(&"z".repeat(100_000), candidates, 3).is_empty(), "a long name is compared clipped");
+        assert!(
+            closest(&format!("{}.buffer", "z".repeat(CLIP)), [("buffer", "Buffer")], 3).is_empty(),
+            "text past the 64-character clip does not influence word matching"
+        );
+        assert!(closest("", [("", "")], 3).is_empty(), "empty input suggests nothing");
+    }
+
+    #[test]
+    fn competing_word_matches_find_the_maximum_pairing() {
+        let candidates = [("lay", ""), ("lay.layers.zo", "")];
+        assert_eq!(closest("layer.lays", candidates, 2).first(), Some(&"lay.layers.zo"));
+        let exact_tie = [("lay", "Lay"), ("lay.layers", "Lay Layers")];
+        assert_eq!(closest("lay.lays", exact_tie, 2).first(), Some(&"lay.layers"));
     }
 
     #[test]
