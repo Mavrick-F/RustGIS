@@ -4609,7 +4609,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     rustgis_engine::cmd::gp::geolibre_language_error(crate::i18n::current().code()).filter(|_| !crate::i18n::pseudo_on())
                 {
                     let e = crate::diagnosticlog::lead_code(&e, |e| {
-                        crate::i18n::fmt("The kept tool translations can't be read: {error}", &[("error", e)])
+                        crate::i18n::fmt_raw("The kept tool translations can't be read: {error}", &[("error", e)])
                     });
                     ui.push_id("language_error", |ui| crate::diagnosticlog::error_line(ui, &e, |text| text.size(11.0).color(t.red)));
                 }

@@ -495,7 +495,7 @@ fn landed(app: &mut RustGisApp, landed: crate::Landed) {
         crate::Landed::Ran(res) => res,
         crate::Landed::NotRun(why) => {
             app.mb.log(
-                crate::diagnosticlog::lead_code(&why, |why| crate::i18n::fmt("Run failed: {error}", &[("error", why)])),
+                crate::diagnosticlog::lead_code(&why, |why| crate::i18n::fmt_raw("Run failed: {error}", &[("error", why)])),
                 LogKind::Error,
             );
             return;
@@ -536,9 +536,9 @@ fn landed(app: &mut RustGisApp, landed: crate::Landed) {
             };
             app.mb.log(line, LogKind::Ok);
         }
-        Err(e) => {
-            app.mb.log(crate::diagnosticlog::lead_code(&e, |e| crate::i18n::fmt("Run failed: {error}", &[("error", e)])), LogKind::Error)
-        }
+        Err(e) => app
+            .mb
+            .log(crate::diagnosticlog::lead_code(&e, |e| crate::i18n::fmt_raw("Run failed: {error}", &[("error", e)])), LogKind::Error),
     }
     app.map.invalidate();
 }

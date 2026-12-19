@@ -780,22 +780,25 @@ pub(crate) fn error_line(ui: &mut Ui, message: &str, style: impl FnOnce(RichText
 /// puts the plain cause, or uncoded text as it is, in the sentence.
 pub(crate) fn error_sentence(ui: &mut Ui, message: &str, say: impl FnOnce(&str) -> String, style: impl FnOnce(RichText) -> RichText) {
     match plain_cause(message) {
+        // Selectable, so the words can be copied; each message's details keep their own state.
         Some(cause) => {
-            ui.label(style(RichText::new(crate::i18n::shaped(&say(&cause)))));
-            ui.push_id("error_line", |ui| message_details(ui, message));
+            ui.add(egui::Label::new(style(RichText::new(crate::i18n::shaped(&say(&cause))))).selectable(true));
+            ui.push_id(("error_line", message), |ui| message_details(ui, message));
         }
         None => {
-            ui.label(style(RichText::new(say(message))));
+            ui.add(egui::Label::new(style(RichText::new(say(message)))).selectable(true));
         }
     }
 }
 
 /// A sentence around an error, such as `Run failed: {error}`, that keeps the error's leading code
-/// first, for a line kept as text and shown later with [`error_line`].
+/// first, for a line kept as text and shown later with [`error_line`]. `say` writes the sentence in
+/// logical order (`i18n::fmt_raw`): a coded line stays so, for [`error_line`] to find its cause and
+/// put it in display form; an uncoded one is put in display form here, as it is shown as kept.
 pub(crate) fn lead_code(message: &str, say: impl FnOnce(&str) -> String) -> String {
     match ErrorCode::from_message(message).zip(message.split_once("] ")) {
         Some((code, (_, body))) => code.message(say(body)),
-        None => say(message),
+        None => crate::i18n::shaped(&say(message)),
     }
 }
 
@@ -918,6 +921,23 @@ edit.addPoint {"x":7.44,"y":46.95}"#,
         for plain in ["no code", "[unknown] failure", "a: [error.file-not-found] b", "[error.file-not-found]  "] {
             assert_eq!(plain_cause(plain), None, "{plain}");
         }
+    }
+
+    /// A kept line that leads with a code, such as the model designer's `Run failed: …`, is kept in
+    /// logical order, so a right-to-left language still finds its cause.
+    #[test]
+    fn a_kept_coded_sentence_finds_its_cause_in_a_right_to_left_language() {
+        use super::{ErrorCode, lead_code, plain_cause};
+        let previous = crate::i18n::current();
+        crate::i18n::set_current(crate::i18n::lang_from_tag("fa").unwrap());
+        let coded = "[error.network-unreachable] http://127.0.0.1:9/a.json: io: Connection refused (os error 111)";
+        let line = lead_code(coded, |e| crate::i18n::fmt_raw("Run failed: {error}", &[("error", e)]));
+        let cause = plain_cause(&line);
+        let context = crate::i18n::fmt_raw("Run failed: {error}", &[("error", "http://127.0.0.1:9/a.json")]);
+        let meaning = crate::i18n::t_raw(ErrorCode::NetworkUnreachable.spec().meaning).to_string();
+        crate::i18n::set_current(previous);
+        assert!(line.starts_with("[error.network-unreachable] "), "{line}");
+        assert_eq!(cause, Some(format!("{context}: {meaning}")));
     }
 
     #[test]

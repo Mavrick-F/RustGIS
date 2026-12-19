@@ -125,8 +125,20 @@ fn a_grads_data_file_that_cannot_be_reached_leads_with_the_network_code() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     // The descriptor is answered once; the port closes before the answer is sent, so the data
     // file's request finds nobody listening.
+    // Waits a bounded time for the descriptor's request, so a run that never asks fails, not hangs.
+    listener.set_nonblocking(true).unwrap();
     let served = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polls for the descriptor's request until the deadline
+                }
+                Err(e) => panic!("the descriptor was never asked for: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
         drop(listener);
         let mut buf = [0u8; 4096];
         let _ = stream.read(&mut buf);

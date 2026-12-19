@@ -449,7 +449,7 @@ fn finish_restore(app: &mut RustGisApp, s: Saved, got: Result<Vec<u8>, String>, 
         Err(reason) => {
             if retry {
                 let said = crate::diagnosticlog::lead_code(&reason, |reason| {
-                    crate::i18n::fmt("{id} wasn't loaded: {error}", &[("id", &s.id), ("error", reason)])
+                    crate::i18n::fmt_raw("{id} wasn't loaded: {error}", &[("id", &s.id), ("error", reason)])
                 });
                 app.plugins.message = Some((false, said));
             } else {

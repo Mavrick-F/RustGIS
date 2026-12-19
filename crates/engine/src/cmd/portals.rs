@@ -295,15 +295,22 @@ fn fetch_within(
 }
 
 /// What a portal's fetch that failed says: a timeout or a busy server plainly, the transport's
-/// code, if any, kept first.
+/// code, if any, kept first. A coded failure is a timeout only by its code; uncoded text (the
+/// browser's) by its words.
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch_failed(e: String) -> String {
     use crate::render::rustgis_tiles::cache;
+    use rustgis_data::error::ErrorCode;
     // A refusal's text holds what the server said: its words are no timeout, its status is read as one.
     let status = cache::http_status(&e);
-    if status.is_none() && (e.contains("timeout") || e.contains("timed out")) {
+    let code = ErrorCode::from_message(&e);
+    let timed_out = match code {
+        Some(code) => code == ErrorCode::NetworkTimeout,
+        None => status.is_none() && (e.contains("timeout") || e.contains("timed out")),
+    };
+    if timed_out {
         let said = "the server didn't answer within a minute (it may be busy): try again later, or a smaller area";
-        rustgis_data::error::ErrorCode::from_message(&e).map_or_else(|| said.to_string(), |code| code.message(said))
+        code.map_or_else(|| said.to_string(), |code| code.message(said))
     } else if matches!(status, Some(504 | 429)) || (status.is_none() && (e.contains("504") || e.contains("429"))) {
         format!("{e}: the server is busy, try again in a minute")
     } else {
@@ -352,5 +359,8 @@ mod tests {
         assert_eq!(fetch_failed("timeout: global".into()), said);
         let unreachable = "[error.network-unreachable] https://portal.example.invalid/api: io: Connection refused (os error 111)";
         assert_eq!(fetch_failed(unreachable.into()), unreachable);
+        // Another network failure whose words hold "timeout" isn't said as one.
+        let named = "[error.network-unreachable] https://timeout.example.invalid/api: io: Connection refused (os error 111)";
+        assert_eq!(fetch_failed(named.into()), named);
     }
 }
