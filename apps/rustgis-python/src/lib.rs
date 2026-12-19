@@ -443,6 +443,14 @@ fn load_plugins(py: Python<'_>) -> Vec<String> {
     with_native(py, rustgis_engine::cmd::plugins::load_installed)
 }
 
+/// The command line (`rustgis-cli`) on `args`, the arguments after the program's name, as this
+/// process's work: the package's `rustgis` and `rustgis-mcp` commands. Returns the exit status.
+/// It holds no GIL while it runs, which for `mcp` is until the client closes its end.
+#[pyfunction]
+fn _command_line(py: Python<'_>, args: Vec<String>) -> u8 {
+    py.detach(|| rustgis_cli::main_with(args))
+}
+
 #[pymodule]
 fn _rustgis(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Datum grids: RustGIS's own folder, then those PROJ uses on this computer (#2032 A4).
@@ -456,6 +464,7 @@ fn _rustgis(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("RustGISError", error)?;
     m.add_class::<Engine>()?;
     m.add_function(wrap_pyfunction!(load_plugins, m)?)?;
+    m.add_function(wrap_pyfunction!(_command_line, m)?)?;
     #[cfg(feature = "test-stores")]
     test_support::register(m)?;
     Ok(())

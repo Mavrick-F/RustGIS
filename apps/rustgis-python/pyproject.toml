@@ -32,6 +32,12 @@ jupyter = ["anywidget>=0.9"]
 qt = ["PySide6>=6.6"]
 test = ["pytest>=7", "anywidget>=0.9"]
 
+# The command line built into the package: `rustgis` as `rustgis-cli`, `rustgis-mcp` as
+# `rustgis-cli mcp` (`uvx --from rustgis rustgis-mcp`).
+[project.scripts]
+rustgis = "rustgis._cli:main"
+rustgis-mcp = "rustgis._cli:mcp"
+
 [project.urls]
 Homepage = "https://rustgis.app"
 Documentation = "https://rustgis.app/python/"
