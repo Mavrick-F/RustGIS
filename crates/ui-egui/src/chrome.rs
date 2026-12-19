@@ -3177,13 +3177,16 @@ mod tests {
             app,
         );
         let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while !window.state().map.toasts.iter().any(|toast| toast.error) {
-            assert!(std::time::Instant::now() < end, "no failure toast for {command}");
+        while window.state().export_job.is_some() {
+            assert!(std::time::Instant::now() < end, "background export for {command} never landed");
             window.step();
             std::thread::yield_now();
         }
+        if !window.state().map.toasts.iter().any(|toast| toast.error) {
+            window.step();
+        }
         let app = window.state();
-        let toast = app.map.toasts.iter().find(|toast| toast.error).unwrap();
+        let toast = app.map.toasts.iter().find(|toast| toast.error).unwrap_or_else(|| panic!("no failure toast for {command}"));
         assert_eq!(toast.title.as_deref(), Some(title), "{}", toast.text);
         let errors: Vec<_> = app.session.notices_since(mark).iter().filter(|notice| notice.error).collect();
         let [notice] = errors.as_slice() else { panic!("expected one failure from {command}, got {errors:?}") };

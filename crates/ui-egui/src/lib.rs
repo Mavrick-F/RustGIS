@@ -5277,8 +5277,7 @@ impl RustGisApp {
             // progress and Cancel, as an export is.
             if id == "pg.exportLayer" {
                 let params = if params.is_null() { json!({}) } else { params };
-                let mark = self.session.notice_mark();
-                return exportjob::start(self, "pg.exportLayer", params).inspect_err(|e| self.command_failed(id, e, mark));
+                return self.dispatch_background_start("pg.exportLayer", params, exportjob::start);
             }
             // A block's model waits for elevation tiles and draws its texture (#2319).
             if id == "map.exportBlock" {
@@ -5355,7 +5354,7 @@ impl RustGisApp {
         error
     }
 
-    /// Enriches start refusals on dispatch routes that already report them in Messages.
+    /// Reports a start refusal in Messages and the failure toast, with what it left.
     #[cfg(not(target_arch = "wasm32"))]
     fn dispatch_background_start(
         &mut self,
