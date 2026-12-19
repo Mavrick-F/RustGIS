@@ -161,23 +161,33 @@ mod tests {
             ("layer.delete", Some("layer.remove")),
             ("layer.drop", Some("layer.remove")),
             ("table.delete", Some("table.remove")),
-            ("layer.create", Some("layer.add*")),
             ("map.setBasemap", Some("map.basemap")),
             ("layer.hide", Some("layer.visibility")),
             ("layer.opacity", Some("layer.transparency")),
-            ("layer.export", Some("share.exportLayer")),
-            ("project.export", Some("project.saveAs")),
             ("layer.duplicate", Some("layer.copy")),
+            // `clone` is `copy`; `layout.close`, one letter away, is another command.
+            ("layout.clone", Some("layout.duplicate")),
             ("layer.zomTo", Some("layer.zoomTo")),
             ("selct.byAttribute", Some("select.byAttributes")),
             // A layer's properties are spread over a command each (symbology, transparency,
             // visibility, …); none of them is the one meant, so none is named.
             ("layer.properties", None),
             ("layer.info", None),
+            // Adding a layer takes a source (`layer.addData`, `addUrl`, `addSql`, …), and this
+            // names none, so any of them would be a guess.
+            ("layer.create", None),
+            // "Export the project" may mean a map, a layer or a table (`share.export*`), a package
+            // or a copy; the one `project.*` export writes the command log, which isn't it.
+            ("project.export", None),
+            // A layer exports to a file (`share.exportLayer`) or a database (`pg.exportLayer`), and
+            // this says neither.
+            ("layer.export", None),
             // A general setter: the same, each property has its own command.
             ("layer.update", None),
             // `info.project` lists the layers, but shares no word with this.
             ("layer.list", None),
+            // `layers` restates the namespace, so `layer.copy` ("Copy Layers") shares nothing.
+            ("layer.listLayers", None),
         ];
         let s = crate::Session::new(crate::Project::default());
         let mut wrong = Vec::new();

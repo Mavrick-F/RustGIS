@@ -8,9 +8,10 @@
 //! `delete` meets `remove` and `properties` meets `info`. A matching verb counts most, then the
 //! other words, wherever the candidate has them (its id or its label), then a shared namespace.
 //! Spelling only catches a typo of the whole id (`layer.zomTo`) and breaks ties. A candidate is
-//! suggested only when it shares the verb and the namespace, or a word other than the given
-//! namespace, or is such a typo: one that shares only the namespace (`layer.*`) never is. One
-//! wrong suggestion is worse than none.
+//! suggested only when it shares the verb and the namespace (and names nothing else), or a word
+//! other than the given namespace, or is such a typo: one that shares only the namespace
+//! (`layer.*`) never is, and when several share only the verb, none is. One wrong suggestion is
+//! worse than none.
 //!
 //! Suggestions are text only: nothing here picks an id to run in place of the one asked for.
 
@@ -36,7 +37,7 @@ const CLASSES: &[(&str, &[&str])] = &[
     ("info", &["info", "properties", "property", "describe", "details", "detail", "inspect", "metadata", "props"]),
     ("run", &["run", "execute", "exec", "start", "launch", "invoke"]),
     ("zoom", &["zoom", "fit", "frame", "goto"]),
-    ("export", &["export", "write", "saveas"]),
+    ("export", &["export", "write"]),
     ("list", &["list", "get", "fetch", "ls", "enumerate"]),
     ("open", &["open", "load", "read"]),
     ("copy", &["copy", "duplicate", "clone"]),
@@ -106,14 +107,25 @@ pub fn closest<'a>(given: &str, candidates: impl IntoIterator<Item = (&'a str, &
         return Vec::new();
     }
     let given = Name::read(given);
-    let mut scored: Vec<(i64, usize, &str)> = candidates
+    let mut scored: Vec<(i64, bool, usize, &str)> = candidates
         .into_iter()
         .enumerate()
-        .filter_map(|(at, (id, label))| Some((score(&given, &Name::read(id), &label_words(label))?, at, id)))
+        .filter_map(|(at, (id, label))| {
+            let (score, guess) = score(&given, &Name::read(id), &label_words(label))?;
+            Some((score, guess, at, id))
+        })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    // A match on the verb alone is one guess among several when another matches the same way
+    // (`layer.create`: `layer.addLayerFile`, `pg.addLayer`, `gpkg.addLayer`), so none is named.
+    if scored.iter().filter(|s| s.1).count() > 1 {
+        scored.retain(|s| !s.1);
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(&b.2)));
     let top = scored.first().map_or(0, |s| s.0);
-    scored.into_iter().take(n).filter(|s| s.0.saturating_mul(2) >= top).map(|(_, _, id)| id).collect()
+    // Within half of the best, whatever its sign: a candidate whose id has many words the given
+    // name lacks can score below zero and still be the best.
+    let floor = top.saturating_sub(top.saturating_abs() / 2);
+    scored.into_iter().take(n).filter(|s| s.0 >= floor).map(|(_, _, _, id)| id).collect()
 }
 
 /// The ids written as a reply's ending: `a {keys}, b or c` (the first with `first_extra` after
@@ -157,12 +169,7 @@ impl Name {
         let (space, method) = id.split_once('.').unwrap_or(("", &id));
         let mut verb = None;
         let mut nouns = Vec::new();
-        let mut words = split(method, CLIP);
-        // `saveAs` is one word: it writes a copy, as `export` does.
-        if words.first().is_some_and(|w| w == "save") && words.get(1).is_some_and(|w| w == "as") {
-            words.splice(..2, ["saveas".to_string()]);
-        }
-        for (at, word) in words.iter().enumerate() {
+        for (at, word) in split(method, CLIP).iter().enumerate() {
             let (first, second) = canon(word);
             if at == 0 && VERBS.contains(&first.as_str()) {
                 verb = Some(first);
@@ -216,10 +223,11 @@ fn canon_all(word: &str) -> Vec<String> {
     std::iter::once(first).chain(second).collect()
 }
 
-/// A candidate's score against the given name, or `None` below the floor: it must share the
-/// verb and the namespace, or a word other than the given namespace, or its label must hold all
-/// the given words, or it must be a typo of the whole id.
-fn score(given: &Name, cand: &Name, label: &[String]) -> Option<i64> {
+/// A candidate's score against the given name, or `None` below the floor: it must share a word
+/// other than the given namespace, or be a typo of the whole id, or share the verb, name nothing
+/// the given id doesn't, and share the namespace or have a label that holds all the given words. With the score, whether it matched on
+/// the verb alone (no shared word, no typo), which [`closest`] names only when no other did.
+fn score(given: &Name, cand: &Name, label: &[String]) -> Option<(i64, bool)> {
     let in_label = |w: &String| label.iter().any(|l| near(w, l));
     let mut score = 0i64;
     let mut verb = false;
@@ -236,9 +244,12 @@ fn score(given: &Name, cand: &Name, label: &[String]) -> Option<i64> {
     }
     // Each word pairs with at most one word of the candidate's id, as many pairs as can be made.
     let cand_words: Vec<&String> = cand.words().collect();
-    let paired = pair(&given.nouns, &cand_words);
+    // A noun that only restates the given namespace (`layer.listLayers`) counts as the namespace
+    // below, never as a shared word.
+    let nouns: Vec<String> = given.nouns.iter().filter(|w| !given.space.contains(w)).cloned().collect();
+    let paired = pair(&nouns, &cand_words);
     let mut noun = false;
-    for (word, paired) in given.nouns.iter().zip(&paired) {
+    for (word, paired) in nouns.iter().zip(&paired) {
         if *paired {
             score += 60;
             noun = true;
@@ -263,19 +274,28 @@ fn score(given: &Name, cand: &Name, label: &[String]) -> Option<i64> {
     // Words of the candidate's id that the given name doesn't have: a short id that holds the
     // given words beats a long one that also holds them.
     let given_words: Vec<&String> = given.words().collect();
-    let extra = cand.space.iter().chain(&cand.nouns).filter(|w| !given_words.iter().any(|g| near(g, w))).count();
+    let lacks = |w: &&String| !given_words.iter().any(|g| near(g, w));
+    let extra = cand.space.iter().chain(&cand.nouns).filter(lacks).count();
     score -= 15 * extra as i64;
+    // A method that names something the given id doesn't (`project.exportLog` for
+    // `project.export`, `map.removeTiles`, "Remove Tile Layer", for `layer.delete`) is one guess
+    // among several when the verb is all they share.
+    let names_more = cand.nouns.iter().any(|w| lacks(&w));
     let covered = !given_words.is_empty() && given_words.iter().all(|w| in_label(w));
     let distance = edit_distance(&given.low, &cand.low);
     let longer = given.low.chars().count().max(cand.low.chars().count());
-    let typo = distance <= 1 || distance * 8 <= longer;
+    // One edit in a short id can be another name (`sin` for `sim`), so it takes four letters. A
+    // near spelling whose verb means something else (`layout.close` for `layout.clone`) is
+    // another command, not a typo.
+    let other_verb = matches!((&given.verb, &cand.verb), (Some(a), Some(b)) if a != b);
+    let typo = !other_verb && ((distance <= 1 && longer >= 4) || distance * 8 <= longer);
     if typo {
         score += 150;
     }
-    if !(typo || noun || (verb && (space || covered))) {
+    if !(typo || noun || (verb && !names_more && (space || covered))) {
         return None;
     }
-    Some(score * 100 - distance as i64)
+    Some((score * 100 - distance as i64, !(typo || noun)))
 }
 
 /// Which of `given` pair with a word of `cand`, the same word or one a typo away, as many pairs
@@ -422,6 +442,48 @@ mod tests {
         let candidates = [("layer.remove", "Remove Layer"), ("layer.select", "Select Layer")];
         assert_eq!(closest("layer.delete", candidates, 3), ["layer.remove"], "never layer.select, a near spelling");
         assert!(closest("layer.properties", candidates, 3).is_empty(), "sharing only the namespace isn't enough");
+        let one_guess_of_several = [("project.exportLog", "Export Log")];
+        assert!(closest("project.export", one_guess_of_several, 3).is_empty(), "the verb and namespace, but another thing");
+    }
+
+    /// A noun that restates the namespace isn't a shared word: listing isn't copying.
+    #[test]
+    fn a_noun_restating_the_namespace_is_not_a_shared_word() {
+        assert!(closest("layer.listLayers", [("layer.copy", "Copy Layers")], 3).is_empty());
+    }
+
+    /// The meaning of the verb comes before spelling: `clone` is `copy`, and `close` one letter
+    /// away is another command.
+    #[test]
+    fn a_matching_verb_beats_a_near_spelling() {
+        let candidates = [("layout.close", "Close Layout"), ("layout.duplicate", "Duplicate Layout")];
+        assert_eq!(closest("layout.clone", candidates, 3), ["layout.duplicate"]);
+    }
+
+    /// One edit in an id of three letters can be another name; from four it reads as a typo.
+    #[test]
+    fn a_short_id_one_edit_away_is_not_a_typo() {
+        assert!(closest("sim", [("sin", "")], 3).is_empty());
+        assert_eq!(closest("ceil", [("cell", "")], 3), ["cell"]);
+    }
+
+    /// One candidate that shares only the verb (and the namespace) is named; two are each a
+    /// guess, so neither is.
+    #[test]
+    fn several_matches_on_the_verb_alone_name_none() {
+        assert_eq!(closest("layer.create", [("pg.addLayer", "Add PostGIS Layer")], 3), ["pg.addLayer"]);
+        let two = [("pg.addLayer", "Add PostGIS Layer"), ("gpkg.addLayer", "Add GeoPackage Layer")];
+        assert!(closest("layer.create", two, 3).is_empty());
+        let tiles = [("layer.remove", "Remove"), ("map.removeTiles", "Remove Tile Layer")];
+        assert_eq!(closest("layer.delete", tiles, 3), ["layer.remove"], "the label's other word counts too");
+    }
+
+    /// The best can score below zero (its id has many words the given name lacks) and is still
+    /// named; one far behind it is not.
+    #[test]
+    fn a_best_score_below_zero_is_still_named() {
+        let candidates = [("qq.fooBarBazQux", ""), ("qq.fooBarBazQuxQuux", "")];
+        assert_eq!(closest("zz.foo", candidates, 3), ["qq.fooBarBazQux"]);
     }
 
     /// Words of four letters or more pair by a typo or a prefix; shorter ones (`lay`/`lays`) only
