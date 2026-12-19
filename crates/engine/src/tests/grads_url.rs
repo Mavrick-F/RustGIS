@@ -116,6 +116,31 @@ fn a_grads_address_that_cannot_be_read_is_refused_saying_why() {
     assert!(s.map().layers.is_empty());
 }
 
+/// A data file whose server stopped answering after the descriptor leads with the network code,
+/// before the data file's address and what was being fetched (#4972).
+#[test]
+fn a_grads_data_file_that_cannot_be_reached_leads_with_the_network_code() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    // The descriptor is answered once; the port closes before the answer is sent, so the data
+    // file's request finds nobody listening.
+    let served = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        drop(listener);
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{RAIN}", RAIN.len());
+    });
+    let mut s = Session::new(Project::default());
+    let e = s.run("layer.addUrl", &json!({"url": format!("{base}/r/S1.ctl")})).unwrap_err();
+    served.join().unwrap();
+    assert!(e.starts_with("[error.network-unreachable] "), "{e}");
+    let said = format!("{base}/r/S1.bin: GrADS descriptor: its data file S1.bin couldn't be fetched: io: ");
+    assert!(e.contains(&said) && e.matches("[error.").count() == 1, "{e}");
+    assert!(s.map().layers.is_empty());
+}
+
 /// A grid with nothing to say but its place says only that: the assumed system and where it is kept.
 #[test]
 fn a_clean_grads_address_says_only_what_it_assumed_and_keeps() {

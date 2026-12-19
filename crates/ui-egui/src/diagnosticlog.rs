@@ -672,8 +672,10 @@ fn entry(
 /// first paragraph without its leading error code. Where that paragraph is the operating system's
 /// (`path: i/o: … (os error N)`) and the code already says it ([`ErrorCode::says_system_message`]),
 /// the code's own words and the file's name, or a context that names no file (a layer, a step)
-/// as it was said. `None` for a message without a leading code or with nothing after it, which is
-/// shown as it is. History, its Copy diagnostics and Report a Problem keep the whole message.
+/// as it was said. A network code does the same with the transport's words (`io: …`,
+/// `timeout: …`, `host not found`, …), keeping the address before them. `None` for a message
+/// without a leading code or with nothing after it, which is shown as it is. History, its Copy
+/// diagnostics and Report a Problem keep the whole message.
 /// In logical order: the caller puts it, or the message around it, in display form once.
 pub(crate) fn plain_cause(message: &str) -> Option<String> {
     let code = ErrorCode::from_message(message)?;
@@ -685,8 +687,14 @@ pub(crate) fn plain_cause(message: &str) -> Option<String> {
     if paragraph.is_empty() {
         return None;
     }
-    let system = paragraph.find(": i/o: ").or_else(|| paragraph.starts_with("i/o: ").then_some(0));
-    let Some(at) = system.filter(|_| code.says_system_message()) else {
+    let system = if code.says_system_message() {
+        paragraph.find(": i/o: ").or_else(|| paragraph.starts_with("i/o: ").then_some(0))
+    } else if matches!(code, ErrorCode::NetworkTimeout | ErrorCode::NetworkUnreachable) {
+        transport_words(paragraph)
+    } else {
+        None
+    };
+    let Some(at) = system else {
         return Some(paragraph.to_string());
     };
     // What the system's words are about: the last path before them, by its file name.
@@ -698,6 +706,17 @@ pub(crate) fn plain_cause(message: &str) -> Option<String> {
         (None, Some(context)) => format!("{context}: {meaning}"),
         (None, None) => meaning.to_string(),
     })
+}
+
+/// Where the network transport's own words start in a failure's paragraph: at the start, or at the
+/// `: ` before the first of them. `None` when it holds none of them, such as a TLS library's own
+/// sentence, which is then shown as it is.
+fn transport_words(paragraph: &str) -> Option<usize> {
+    const WORDS: [&str; 5] = ["io: ", "timeout: ", "host not found", "connection failed", "rustls: "];
+    if WORDS.iter().any(|words| paragraph.starts_with(words)) {
+        return Some(0);
+    }
+    WORDS.iter().filter_map(|words| paragraph.find(&format!(": {words}"))).min()
 }
 
 /// The name of the file that ends `context`, the text before a system message, if it surely names
@@ -754,14 +773,29 @@ pub(crate) fn expression_details(ui: &mut Ui, original: &str) {
 /// and, for a coded message, the whole message under Technical details. Uncoded text is shown as
 /// it is.
 pub(crate) fn error_line(ui: &mut Ui, message: &str, style: impl FnOnce(RichText) -> RichText) {
+    error_sentence(ui, message, str::to_string, style);
+}
+
+/// [`error_line`] for an error said inside a sentence, such as `Couldn't restore: {error}`: `say`
+/// puts the plain cause, or uncoded text as it is, in the sentence.
+pub(crate) fn error_sentence(ui: &mut Ui, message: &str, say: impl FnOnce(&str) -> String, style: impl FnOnce(RichText) -> RichText) {
     match plain_cause(message) {
         Some(cause) => {
-            ui.label(style(RichText::new(crate::i18n::shaped(&cause))));
+            ui.label(style(RichText::new(crate::i18n::shaped(&say(&cause)))));
             ui.push_id("error_line", |ui| message_details(ui, message));
         }
         None => {
-            ui.label(style(RichText::new(message)));
+            ui.label(style(RichText::new(say(message))));
         }
+    }
+}
+
+/// A sentence around an error, such as `Run failed: {error}`, that keeps the error's leading code
+/// first, for a line kept as text and shown later with [`error_line`].
+pub(crate) fn lead_code(message: &str, say: impl FnOnce(&str) -> String) -> String {
+    match ErrorCode::from_message(message).zip(message.split_once("] ")) {
+        Some((code, (_, body))) => code.message(say(body)),
+        None => say(message),
     }
 }
 
@@ -859,6 +893,24 @@ edit.addPoint {"x":7.44,"y":46.95}"#,
             ("No layer file was given.\n\nline 2: script".to_string(), "No layer file was given.".to_string()),
         ] {
             assert_eq!(plain_cause(&ErrorCode::FileNotFound.message(&detail)), Some(cause), "{detail}");
+        }
+        // A network code says the transport's words in its own, keeping the address before them.
+        let unreachable = ErrorCode::NetworkUnreachable.spec().meaning;
+        let timeout = ErrorCode::NetworkTimeout.spec().meaning;
+        for (message, cause) in [
+            (
+                "[error.network-unreachable] http://127.0.0.1:9/a.json: io: Connection refused (os error 111)".to_string(),
+                format!("http://127.0.0.1:9/a.json: {unreachable}"),
+            ),
+            ("[error.network-unreachable] host not found".to_string(), unreachable.to_string()),
+            (
+                "[error.network-timeout] Add Data: https://x.test/a.fgb: timeout: global".to_string(),
+                format!("Add Data: https://x.test/a.fgb: {timeout}"),
+            ),
+            // Words the transport didn't write are kept.
+            ("[error.network-unreachable] certificate has expired".to_string(), "certificate has expired".to_string()),
+        ] {
+            assert_eq!(plain_cause(&message), Some(cause), "{message}");
         }
         // Only a code that says the system's words leaves them out.
         assert_eq!(plain_cause("[error.invalid-parameter] a.tif: i/o: odd"), Some("a.tif: i/o: odd".into()));

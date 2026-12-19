@@ -322,7 +322,7 @@ fn list_area(app: &mut RustGisApp, ui: &Ui, frame_r: Rect, list: &[Row], t: &Tok
                     });
                 }
                 if let Some(e) = failed {
-                    note(ui, &e, t.red);
+                    note(ui, &crate::diagnosticlog::plain_cause(&e).unwrap_or(e), t.red);
                 }
                 if matches!(&st.places, Places::Found(p) if p.is_empty()) {
                     note(ui, tl_raw!("No place found"), t.text_dim);
