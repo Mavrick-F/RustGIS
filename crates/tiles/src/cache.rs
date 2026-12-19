@@ -4565,7 +4565,7 @@ mod native {
     }
 
     /// A request that never got an answer: what kind of failure, for the user (#509).
-    fn unanswered(e: ureq::Error) -> Failure {
+    pub(super) fn unanswered(e: ureq::Error) -> Failure {
         let reason = match &e {
             ureq::Error::Timeout(_) => Reason::Timeout,
             ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => Reason::Timeout,
@@ -6153,6 +6153,11 @@ mod tests {
 
         let base = serve_bytes(vec![refusal("404 Not Found", "", b"")]);
         assert_eq!(cause(&native::agent(), &format!("{base}/missing-4972")), None);
+
+        // A time limit the OS reports as an I/O error is a time-out too, not an unreachable server.
+        let timed_out = native::unanswered(ureq::Error::Io(std::io::ErrorKind::TimedOut.into()));
+        assert_eq!(timed_out.reason.transport(), Some(Transport::Timeout));
+        assert!(timed_out.coded_text().starts_with("[error.network-timeout] "), "{}", timed_out.coded_text());
     }
 
     /// A whole download its caller keeps as text (`download_blocking`, the `download*` callbacks)
