@@ -432,8 +432,8 @@ mod tests {
 
     #[test]
     fn widening_so_many_shapes_that_the_result_is_too_detailed_says_so_plainly() {
-        let points: Vec<Geometry> = (0..160).map(|i| point(f64::from(i) * 0.5, 10.0)).collect();
-        let Err(e) = prepare(&points, 1000.0) else { panic!("160 widened points are too many") };
+        let points: Vec<Geometry> = (0..320).map(|i| point(f64::from(i) * 0.5, 10.0)).collect();
+        let Err(e) = prepare(&points, 1000.0) else { panic!("320 widened points are too many") };
         assert!(e.contains("widen fewer") && e.contains("20000"), "{e}");
         assert!(prepare(&points[..100], 1000.0).is_ok(), "fewer fit");
     }

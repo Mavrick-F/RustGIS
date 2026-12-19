@@ -313,7 +313,9 @@ fn a_held_layer_is_analysed_alike() {
     for c in &held_coords(&ss[1], "Wells_Buffer")[0] {
         assert!(((c.x - held_well.x).hypot(c.y - held_well.y) - 100_000.0).abs() < 1e-6, "flat: {c:?}");
     }
-    for (session, (low, high)) in [(&ss[0], (99_999.99, 100_000.01)), (&ss[1], (99_970.0, 100_020.0))] {
+    // In longitude/latitude, the points added along the circle's edges on their way back from its
+    // plane sit inside it by up to the 64-edge arcs' sag, 0.12% of the distance.
+    for (session, (low, high)) in [(&ss[0], (99_879.0, 100_000.01)), (&ss[1], (99_970.0, 100_020.0))] {
         let Some(Geometry::Polygon(rings)) = &lonlat(session, "Wells_Buffer")[0] else { panic!("no buffer") };
         let d: Vec<f64> = rings[0][0].iter().map(|c| rustgis_geom::wgs84_distance_m(well, *c)).collect();
         let (min, max) = (d.iter().copied().fold(f64::INFINITY, f64::min), d.iter().copied().fold(0.0, f64::max));
@@ -2149,7 +2151,7 @@ fn distances_are_measured_flat_in_the_held_system() {
         .unwrap();
     assert_eq!(s.map().layer_by_name("Disc").unwrap().dataset.coord_crs(), UTM);
     let disc = &held_coords(&s, "Disc")[0];
-    assert!(disc.len() > 100, "{}", disc.len());
+    assert!(disc.len() > 60, "{}", disc.len());
     for c in disc {
         assert!(((c.x - x0).hypot(c.y - y0) - 1000.0).abs() < 1e-6, "{c:?}");
     }
