@@ -179,7 +179,7 @@ A network request reached its time limit before it finished.
 
 The request could not connect to or communicate with the remote service.
 
-**What to do:** Check the address, the connection and that the service is available, then retry. The message keeps the original name lookup, secure connection or connection error.
+**What to do:** Check the address, the connection and that the service is available, then retry. A secure connection refused for its certificate won't connect on a retry: check the certificate and the computer's date and time. The message keeps the original name lookup, secure connection or connection error.
 
 ### `error.field-not-found` { #error.field-not-found }
 
