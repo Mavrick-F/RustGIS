@@ -398,6 +398,7 @@ pub(super) fn check_size(ds: &Dataset, sel: &[usize], points: usize, snaps: usiz
     let mut size = 0usize;
     let to = ds.lonlat_conversion()?;
     let mut ambiguous = false;
+    let mut work_exceeded = false;
     for row in selected_rows(sel, ds.features.len()) {
         if pace.stop(4096) {
             return Err(Cancelled.into());
@@ -418,19 +419,21 @@ pub(super) fn check_size(ds: &Dataset, sel: &[usize], points: usize, snaps: usiz
                             .message("Trace Network: too many parts or vertices to reproject. Split the line into smaller features"));
                     }
                 }
-                let mut previous = None;
-                for &c in part {
-                    if pace.stop(4096) {
-                        return Err(Cancelled.into());
+                if !work_exceeded {
+                    let mut previous = None;
+                    for &c in part {
+                        if pace.stop(4096) {
+                            return Err(Cancelled.into());
+                        }
+                        let current = to.point(c).filter(|p| p.is_finite() && p.y.abs() <= 90.);
+                        if let (Some(a), Some(b)) = (previous, current)
+                            && a != b
+                            && crate::network::collapsed(a, b)
+                        {
+                            ambiguous = true;
+                        }
+                        previous = current;
                     }
-                    let current = to.point(c).filter(|p| p.is_finite() && p.y.abs() <= 90.);
-                    if let (Some(a), Some(b)) = (previous, current)
-                        && a != b
-                        && crate::network::collapsed(a, b)
-                    {
-                        ambiguous = true;
-                    }
-                    previous = current;
                 }
             }
         }
@@ -440,8 +443,11 @@ pub(super) fn check_size(ds: &Dataset, sel: &[usize], points: usize, snaps: usiz
                 .message("Trace Network: too many segments or points. Select a smaller network or fewer points"));
         }
         if !crate::control::uncapped() && snaps.saturating_mul(size) > 50_000_000 {
-            return Err("Trace Network: too many segments or points. Select a smaller network or fewer points".into());
+            work_exceeded = true;
         }
+    }
+    if work_exceeded {
+        return Err("Trace Network: too many segments or points. Select a smaller network or fewer points".into());
     }
     Ok(ambiguous)
 }
@@ -640,9 +646,10 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
                                         && let Some(read) = to_lonlat.point(*at)
                                         && let std::collections::hash_map::Entry::Vacant(slot) = by_place.entry(key(read))
                                     {
-                                        slots = slots
-                                            .checked_sub(1)
-                                            .ok_or("Trace Network: too many projected vertices. Combine starts or use selection")?;
+                                        slots = slots.checked_sub(1).ok_or_else(|| {
+                                            ErrorCode::MemoryBudgetExceeded
+                                                .message("Trace Network: too many projected vertices. Combine starts or use selection")
+                                        })?;
                                         slot.insert(at);
                                     }
                                 }
@@ -675,7 +682,7 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
             }
             total += 1;
             if total > max_parts {
-                return Err("Trace Network: too many parts. Reduce the limit or combine starts".into());
+                return Err(ErrorCode::MemoryBudgetExceeded.message("Trace Network: too many parts. Reduce the limit or combine starts"));
             }
             length += distance(from, to);
             parts.push(part.to_vec());

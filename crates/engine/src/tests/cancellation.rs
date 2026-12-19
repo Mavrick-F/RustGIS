@@ -1230,6 +1230,7 @@ fn trace_memory_preflight_keeps_project_and_history_in_direct_and_background_run
     }
     assert_eq!(rustgis_data::memory::source(), "override");
     assert_eq!(rustgis_data::memory::planned(4096, 20_000_000, 1024), 4096);
+    assert_eq!(rustgis_data::memory::planned(4096, 20_000_000, 256), 16_384);
     for background in [false, true] {
         let mut s = Session::new(Project::default());
         let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
@@ -1290,5 +1291,57 @@ fn trace_memory_preflight_keeps_project_and_history_in_direct_and_background_run
         assert_eq!(s.map().layers.len(), 2);
         assert!(s.redo());
         assert_eq!(s.map().layers.len(), 3);
+
+        // Runtime planned-memory refusals during walk output: max_parts and projected vertex index.
+        let mut chain = Dataset::new("chain", GeometryType::Polyline, vec![]);
+        chain.push(Some(Geometry::Line(vec![(0..=500).map(|i| Coord::new(i as f64 * 0.0001, 0.)).collect()])), vec![]);
+        let _ = s.map_mut().add_dataset(chain);
+        s.run("select.rows", &json!({"layer":starts,"rows":(0..35).collect::<Vec<_>>()})).unwrap();
+        let parts_params = json!({"network":"chain","starts":"starts","perStart":true,"snapDistance":0});
+        let run_with = |s: &mut Session, params: &serde_json::Value| {
+            if background {
+                Kind::Tool.run(s, "traceNetwork", params, &Control::stoppable())
+            } else {
+                s.run("gp.run", &json!({"tool":"traceNetwork","params":params}))
+            }
+        };
+        let before = contents(&s.project);
+        let undo = history(&s);
+        let err = run_with(&mut s, &parts_params).unwrap_err();
+        assert_eq!(err, ErrorCode::MemoryBudgetExceeded.message("Trace Network: too many parts. Reduce the limit or combine starts"));
+        let mut after = contents(&s.project);
+        after.project["gp_history"] = before.project["gp_history"].clone();
+        assert!(after == before);
+        assert!(history(&s) == undo);
+
+        let mut projected = Dataset::new("projected", GeometryType::Polyline, vec![]);
+        projected.held_in = rustgis_data::raster::Crs::Epsg(32618);
+        projected.crs = Some(projected.held_in);
+        for r in 0..5 {
+            let mut parts =
+                vec![vec![Coord::new(500_000. + r as f64 * 1000., 4_500_000.), Coord::new(500_000. + (r + 1) as f64 * 1000., 4_500_000.)]];
+            parts.extend((0..2000).map(|i| vec![Coord::new(500_000. + r as f64 * 10_000. + i as f64 + 1., 4_501_000.)]));
+            projected.push(Some(Geometry::Line(parts)), vec![]);
+        }
+        let _ = s.map_mut().add_dataset(projected);
+        let mut proj_starts = Dataset::new("proj_starts", GeometryType::Point, vec![]);
+        proj_starts.held_in = rustgis_data::raster::Crs::Epsg(32618);
+        proj_starts.crs = Some(proj_starts.held_in);
+        for _ in 0..2 {
+            proj_starts.push(Some(Geometry::Point(Coord::new(500_000., 4_500_000.))), vec![]);
+        }
+        let _ = s.map_mut().add_dataset(proj_starts);
+        let proj_params = json!({"network":"projected","starts":"proj_starts","perStart":true,"snapDistance":0});
+        let before = contents(&s.project);
+        let undo = history(&s);
+        let err = run_with(&mut s, &proj_params).unwrap_err();
+        assert_eq!(
+            err,
+            ErrorCode::MemoryBudgetExceeded.message("Trace Network: too many projected vertices. Combine starts or use selection")
+        );
+        let mut after = contents(&s.project);
+        after.project["gp_history"] = before.project["gp_history"].clone();
+        assert!(after == before);
+        assert!(history(&s) == undo);
     }
 }

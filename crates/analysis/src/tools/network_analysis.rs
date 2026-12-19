@@ -940,6 +940,11 @@ mod tests {
         let code = rustgis_data::error::ErrorCode::MemoryBudgetExceeded;
         assert_eq!(memory, code.message(&work));
         assert_eq!(trace::check_size(ds, &[], 2000, 2000, 31_999).unwrap_err(), memory, "memory takes precedence");
+        let mut split = Dataset::new("split", GeometryType::Polyline, vec![]);
+        split.push(Some(Geometry::Line(vec![(0..=25_001).map(|i| c(i as f64 * 0.0001, 0.)).collect()])), vec![]);
+        split.push(Some(Geometry::Line(vec![(0..=4_999).map(|i| c(i as f64 * 0.0001, 0.01)).collect()])), vec![]);
+        assert_eq!(trace::check_size(&split, &[], 2000, 2000, 32_000).unwrap_err(), work);
+        assert_eq!(trace::check_size(&split, &[], 2000, 2000, 31_999).unwrap_err(), memory, "memory takes precedence across rows");
         let _guard = crate::control::install(Some(crate::control::Control::stoppable()));
         assert!(trace::check_size(ds, &[], 2000, 2000, 32_000).is_ok());
         assert_eq!(trace::check_size(ds, &[], 2000, 2000, 31_999).unwrap_err(), memory);
