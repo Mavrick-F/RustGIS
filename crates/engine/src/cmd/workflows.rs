@@ -2260,8 +2260,8 @@ fn wire(v: &mut Value, outputs: &[String], step: usize, depth: usize) -> Result<
 /// ([`Session::shared_step`]): its lines only read the project, moved the view, wrote files
 /// elsewhere, left a request, or said they changed nothing.
 pub(crate) fn run_script(s: &mut Session, p: &Value) -> CmdResult {
-    // Run by itself (not as a step of a task or another script), its lines are its caller's own.
-    let asked = s.depth == 1;
+    // Run by itself (not as a step of a task or another command), its lines are its caller's own.
+    let asked = s.policy_top_level();
     run_script_as(s, p, asked)
 }
 
@@ -2282,6 +2282,14 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool, asked: bool) -> C
     let _ = prepared;
     let script = ps(p, "script").ok_or("script is required")?;
     let lines = script_commands(script)?;
+    // A model's script is refused whole before its first line runs: an earlier line could
+    // otherwise write a file, send a request or move Undo before a later line is refused.
+    if asked
+        && s.policy_model_written()
+        && let Some(why) = s.unread_script_lines_refusal(&lines)
+    {
+        return Err(why);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if prepared {
         check_prepared_prefix(s, &lines)?;

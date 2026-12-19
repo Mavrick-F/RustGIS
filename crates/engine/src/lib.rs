@@ -515,6 +515,14 @@ pub(crate) fn ignored_keys(name: &str, unknown: Vec<&str>, known: &[&str]) -> Op
     Some(format!("{name} ignores {} (it reads {reads})", rustgis_analysis::quoted_keys(unknown)))
 }
 
+/// The keys of `params` that command `spec` doesn't read, with the keys it declares, or None
+/// when `params` isn't an object or `spec`'s parameters are free-form.
+fn unread_command_keys<'a>(spec: &CommandSpec, params: &'a Value) -> Option<(Vec<&'a str>, Vec<&'static str>)> {
+    let (Value::Object(given), Some(known)) = (params, spec.param_keys()) else { return None };
+    let unknown = given.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
+    Some((unknown, known))
+}
+
 /// The refusal of a model's call with keys `unknown` that `name` doesn't read: those keys and the
 /// parameters it reads (`reads`), so the model can correct itself in one call (decision D1 of the
 /// agent plan: run without them, a call could make part of a change that then needs Undo).
@@ -2739,31 +2747,53 @@ impl Session {
         if asked && self.policy_model_written() {
             return self.unread_refusal(spec.id, params).map_or(Ok(()), Err);
         }
-        if let (Value::Object(given), Some(known)) = (params, spec.param_keys()) {
-            let unknown = given.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
-            if let Some(said) = ignored_keys(spec.id, unknown, &known) {
-                self.warn(said);
-            }
+        if let Some((unknown, known)) = unread_command_keys(spec, params)
+            && let Some(said) = ignored_keys(spec.id, unknown, &known)
+        {
+            self.warn(said);
         }
         Ok(())
     }
 
     /// Why a model's call of command `id` with `params` is refused for keys it doesn't read, or
-    /// None: `gp.run`'s, also for the keys its tool doesn't read. A tool this can't resolve (a
-    /// plugin's) is judged as its run starts ([`cmd::gp::admitted_saying`]).
+    /// None: `gp.run` and `gp.batch` also for the keys their tool doesn't read, and `script.run`
+    /// for its script's lines. A tool `resolve_published` can't find is unknown and fails when
+    /// `authorize_tool` or `gp.batch` resolves it, rather than running with a warning.
     pub(crate) fn unread_refusal(&self, id: &str, params: &Value) -> Option<String> {
         let spec = self.registry.get(id)?;
-        if let (Value::Object(given), Some(known)) = (params, spec.param_keys()) {
-            let unknown: Vec<&str> = given.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
-            if !unknown.is_empty() {
-                return Some(unread_refusal_text(spec.id, unknown, &self.command_help(spec)));
-            }
+        if let Some((unknown, _)) = unread_command_keys(spec, params)
+            && !unknown.is_empty()
+        {
+            return Some(unread_refusal_text(spec.id, unknown, &self.command_help(spec)));
         }
-        if spec.id == "gp.run"
+        if matches!(spec.id, "gp.run" | "gp.batch")
             && let Some(tool) = params.get("tool").and_then(Value::as_str)
             && let Some(resolved) = rustgis_analysis::resolve_published(tool)
         {
             return cmd::gp::unread_tool_refusal(resolved.spec(), params.get("params").unwrap_or(&Value::Null));
+        }
+        if spec.id == "script.run"
+            && let Some(script) = params.get("script").and_then(Value::as_str)
+        {
+            return self.unread_script_refusal(script);
+        }
+        None
+    }
+
+    /// Why a model's script is refused whole for any line whose command or tool doesn't read one
+    /// of its keys, naming that line; None when every line's keys are read or the script doesn't
+    /// parse (which the script parser or planner refuses itself).
+    pub(crate) fn unread_script_refusal(&self, script: &str) -> Option<String> {
+        let lines = cmd::workflows::script_commands(script).ok()?;
+        self.unread_script_lines_refusal(&lines)
+    }
+
+    /// [`Self::unread_script_refusal`] over already-parsed script lines.
+    pub(crate) fn unread_script_lines_refusal(&self, lines: &[(usize, String, Value)]) -> Option<String> {
+        for (n, id, params) in lines {
+            if let Some(why) = self.unread_refusal(id, params) {
+                return Some(rustgis_data::error::ErrorCode::with_context(&why, format!("line {n}: {}", project_log::log_identifier(id))));
+            }
         }
         None
     }

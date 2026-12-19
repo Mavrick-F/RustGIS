@@ -498,6 +498,11 @@ impl Session {
     pub(crate) fn policy_model_written(&self) -> bool {
         self.policy.scopes.last().is_some_and(|s| s.kind.model_written())
     }
+    /// Whether the command running now is the root operation (not a step of a task, script,
+    /// notebook or plugin, and not a nested call made by another command's code).
+    pub(crate) fn policy_top_level(&self) -> bool {
+        self.policy.nodes.len() == 1 && self.depth == 1 && !self.task_running
+    }
     /// Only the native user scope may record executable-content provenance.
     pub(crate) fn policy_user(&self) -> bool {
         self.policy.scopes.last().is_none_or(|s| matches!(s.kind, Kind::User))
@@ -570,12 +575,17 @@ impl Session {
     /// Read-only planning and the one engine decision for this call.
     pub fn review(&self, scope: &Scope, call: &Call) -> Outcome {
         let result = (|| {
-            // A model's call with keys it doesn't read is refused before anyone is asked about it.
-            if let CallKind::Command { id, params } = &call.kind
-                && scope.kind.model_written()
-                && let Some(refused) = self.unread_refusal(id, params)
-            {
-                return Err(refused);
+            // A model's call or script with keys it doesn't read is refused before anyone is asked
+            // about it.
+            if scope.kind.model_written() {
+                let refused = match &call.kind {
+                    CallKind::Command { id, params } => self.unread_refusal(id, params),
+                    CallKind::Script(script) => self.unread_script_refusal(script),
+                    CallKind::Adapter { .. } => None,
+                };
+                if let Some(refused) = refused {
+                    return Err(refused);
+                }
             }
             let node = self.call_node(scope, call)?;
             let context = DecisionContext::default();
@@ -733,6 +743,12 @@ impl Session {
         match &call.kind {
             CallKind::Command { .. } => Err("a command runs by its id".into()),
             CallKind::Script(script) => {
+                // A model's script is refused whole before policy or line 1 runs, matching commands.
+                if self.policy_model_written()
+                    && let Some(why) = self.unread_script_refusal(script)
+                {
+                    return Err(why);
+                }
                 // The MCP vehicle is not the reserved script.run command; its lines use the seam.
                 let node = self.call_node(&self.scope(), call)?;
                 let decision = node.decision(self, &self.scope())?;

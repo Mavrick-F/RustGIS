@@ -391,7 +391,8 @@ resolve, and used as given: `sourcecoop.list`'s `path` (a prefix in the bucket),
 An agent's call (`run_command`, each line of `run`, `run_tool`) with a key the command or tool
 doesn't read is refused before it runs, at every access level: run without that key, it could make
 part of a change that then needs Undo, on the desktop in the user's own history. A `run` script with
-such a line keeps nothing, as with any failing line. The command line, Python, plugins and scripts
+such a line is refused before its first line runs, so an earlier line never writes a file or changes
+the project. The command line, Python, plugins and scripts
 the user runs still run without the key and say which it ignores. A failed call also
 returns `structuredContent` with its `message` and, when they are known, its `code` (an
 [error code](user-guide/error-codes.md)), its `subject` (`{"kind": "layer", "id": 3}`, the one layer

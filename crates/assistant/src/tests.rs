@@ -1972,7 +1972,7 @@ fn mcp_run_checks_every_line_before_running() {
     assert!(err && text.contains("line 2") && text.contains("--yes"), "{text}");
     assert_eq!(s.map().layers.len(), layers, "a refused script runs no line");
     assert!(!out.exists());
-    for reserved in ["task.run {\"name\": \"x\"}", "plugin.install {}"] {
+    for reserved in ["task.run {\"task\": \"x\"}", "plugin.install {}"] {
         let (err, text) = call_tool(&server, &mut s, "run", json!({"script": format!("map.zoomIn\n{reserved}")}));
         assert!(err && text.contains("line 2") && text.contains("reserved"), "{reserved}: {text}");
     }
@@ -5915,7 +5915,7 @@ fn permission_policy_pending_effective_share_and_nested_sql() {
     assert!(a.pending_review().unwrap().defaults.is_none());
     answer(&mut a, false, false, &mut s);
     let params = json!({"sql":"FROM t","database":"/data/x.duckdb", "password":"RGSYNTH_direct_review_secret",
-        "metadata":{"script":format!("layer.addUrl {}", json!({"url":"https://example.invalid/data?token=RGSYNTH_url_review_secret","token":"RGSYNTH_nested_review_secret"}))}});
+        "name":{"script":format!("layer.addUrl {}", json!({"url":"https://example.invalid/data?token=RGSYNTH_url_review_secret","token":"RGSYNTH_nested_review_secret"}))}});
     let script = format!("layer.addSql {params}");
     s.run("task.new", &json!({"name":"SQL child","steps":[{"title":"Query","command":"layer.addSql","params":{"sql":"FROM t","database":"/data/x.duckdb"}}]})).unwrap();
     s.run("notebook.new", &json!({"name":"SQL notebook"})).unwrap();
