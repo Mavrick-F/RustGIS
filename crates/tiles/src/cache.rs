@@ -4568,6 +4568,7 @@ mod native {
     fn unanswered(e: ureq::Error) -> Failure {
         let reason = match &e {
             ureq::Error::Timeout(_) => Reason::Timeout,
+            ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => Reason::Timeout,
             // Refused here (an address on this computer or the local network), not unreachable.
             ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => Reason::Other,
             ureq::Error::HostNotFound

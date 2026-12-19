@@ -227,7 +227,7 @@ error_codes! {
     NetworkUnreachable => (
         "error.network-unreachable",
         "The request could not connect to or communicate with the remote service.",
-        "Check the address, the connection and that the service is available, then retry. A secure connection refused for its certificate won't connect on a retry: check the certificate and the computer's date and time. The message keeps the original name lookup, secure connection or connection error.",
+        "Check the address, the connection and that the service is available, then retry. If a secure connection was refused because of its certificate, retrying won't help: check the certificate and the computer's date and time.",
     ),
 }
 
