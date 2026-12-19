@@ -60,9 +60,8 @@ claude mcp add rustgis -- uvx --from rustgis rustgis-mcp --sample
 codex mcp add rustgis -- uvx --from rustgis rustgis-mcp --sample
 ```
 
-`rustgis-mcp` takes the options of `rustgis-cli mcp` (`--data`, `--project`, `--access`, `--save`),
-and the package's `rustgis` command is the whole command line. See the
-[MCP guide](https://rustgis.app/mcp/).
+`rustgis-mcp` takes the options of `rustgis-cli mcp` (`--data`, `--project`, `--access`, `--save`).
+See the [MCP guide](https://rustgis.app/mcp/).
 
 <!-- mcp-name: io.github.opengeos/rustgis -->
 

@@ -86,9 +86,8 @@ codex mcp add rustgis -- uvx --from rustgis rustgis-mcp --sample
 ```
 
 In an `mcpServers` or `servers` configuration, the command is `uvx` and the arguments are
-`["--from", "rustgis", "rustgis-mcp", "--sample"]`. `uvx rustgis mcp --sample` is the same: the
-package's `rustgis` command is the whole command line, as `rustgis-cli`. After `pip install rustgis`,
-`rustgis-mcp` runs without `uvx`. Its notes on standard error still begin `rustgis-cli:`.
+`["--from", "rustgis", "rustgis-mcp", "--sample"]`. After `pip install rustgis`, `rustgis-mcp` runs
+without `uvx`. Its notes on standard error still begin `rustgis-cli:`.
 
 Then ask, for example:
 

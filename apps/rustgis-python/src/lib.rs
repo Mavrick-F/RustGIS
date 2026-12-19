@@ -444,8 +444,8 @@ fn load_plugins(py: Python<'_>) -> Vec<String> {
 }
 
 /// The command line (`rustgis-cli`) on `args`, the arguments after the program's name, as this
-/// process's work: the package's `rustgis` and `rustgis-mcp` commands. Returns the exit status.
-/// It holds no GIL while it runs, which for `mcp` is until the client closes its end.
+/// process's work: the package's `rustgis-mcp` command. Returns the exit status. It holds no
+/// GIL while it runs, which for `mcp` is until the client closes its end.
 #[pyfunction]
 fn _command_line(py: Python<'_>, args: Vec<String>) -> u8 {
     py.detach(|| rustgis_cli::main_with(args))

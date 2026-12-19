@@ -28,6 +28,7 @@ def start(*args, cwd=None):
 
 
 def send(server, *messages):
+    """Writes the messages to the server, leaving its standard input open."""
     for message in messages:
         server.stdin.write(json.dumps(message) + "\n")
     server.stdin.flush()
@@ -39,15 +40,15 @@ def reply(server):
 
 def test_rustgis_mcp_serves_the_tools_on_standard_input_and_output():
     server = start("--sample")
-    send(server, INITIALIZE, INITIALIZED, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    hello = reply(server)
+    requests = [INITIALIZE, INITIALIZED, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]
+    # Closing standard input after the requests ends the server.
+    out, err = server.communicate("".join(json.dumps(r) + "\n" for r in requests), timeout=60)
+    assert server.returncode == 0, err
+    # Standard output holds the two replies and nothing else.
+    hello, tools = [json.loads(line) for line in out.splitlines()]
     assert hello["id"] == 1 and hello["result"]["serverInfo"]["name"] == "rustgis", hello
-    tools = reply(server)
     assert tools["id"] == 2, tools
     assert "run_command" in [t["name"] for t in tools["result"]["tools"]], tools
-    out, err = server.communicate(timeout=60)
-    assert server.returncode == 0, err
-    assert out == ""
     assert "MCP server ready (" in err and "access: ask" in err, err
 
 
@@ -56,6 +57,28 @@ def test_rustgis_mcp_takes_the_command_lines_checks():
     _, err = server.communicate(timeout=60)
     assert server.returncode != 0
     assert "choose either --yes or --access" in err, err
+
+
+def stopped(server):
+    """Waits for the server to stop by itself, its standard input still open."""
+    try:
+        server.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.communicate()
+        raise
+    return server.communicate()[1]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Ctrl+C reaches a console, not a pipe; the Unix runners send SIGINT")
+def test_rustgis_mcp_ends_on_ctrl_c_as_rustgis_cli_does():
+    server = start("--sample")
+    send(server, INITIALIZE)
+    assert reply(server)["id"] == 1
+    # Python's own Ctrl+C handler would leave the server running until its input closed.
+    os.kill(server.pid, signal.SIGINT)
+    stopped(server)
+    assert server.returncode == -signal.SIGINT
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Ctrl+C reaches a console, not a pipe; the Unix runners send SIGINT")
@@ -69,10 +92,9 @@ def test_rustgis_mcp_saves_on_ctrl_c_with_save(tmp_path):
     assert reply(server)["id"] == 1
     renamed = reply(server)
     assert renamed["id"] == 2 and not renamed["result"].get("isError"), renamed
-    # Standard input stays open: the signal alone stops the server, which saves first. Python's
-    # own Ctrl+C handler would leave the server running until its input closed.
+    # Standard input stays open: the signal alone stops the server, which saves first.
     os.kill(server.pid, signal.SIGINT)
-    _, err = server.communicate(timeout=60)
+    err = stopped(server)
     assert server.returncode == 0, err
     assert "Saved out.rgis" in err, err
     assert [layer["name"] for layer in rustgis.Session(tmp_path / "out.rgis").layers()] == ["Renamed records"]

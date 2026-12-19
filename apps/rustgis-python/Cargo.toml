@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+# `docs` links to the repository's docs/ for the sdist (pyproject.toml); the crate itself doesn't use it.
+exclude = ["docs"]
 description = "Python bindings to the RustGIS engine (the `rustgis` package on PyPI)"
 
 [lints]
