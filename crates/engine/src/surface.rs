@@ -58,8 +58,9 @@ impl crate::Session {
         ))
     }
 
-    /// The "; did you mean …?" ending for an unknown command id, or nothing when no command is
-    /// close ([`unknown_command`](Self::unknown_command)).
+    /// The "; did you mean …?" ending for an unknown command id, or, when no command is close,
+    /// the advice to search the commands by what they do
+    /// ([`unknown_command`](Self::unknown_command)).
     pub(crate) fn command_suggestions(&self, id: &str) -> String {
         let candidates = self
             .registry
@@ -70,7 +71,7 @@ impl crate::Session {
             .map(|c| (c.id, c.label));
         let ids = rustgis_data::suggest::closest(id, candidates, rustgis_data::suggest::MAX);
         let first = ids.first().and_then(|top| self.registry.get(top)).map(brief_keys).unwrap_or_default();
-        rustgis_data::suggest::did_you_mean(&ids, &first)
+        rustgis_data::suggest::did_you_mean_or_search(&ids, &first, "command", "search_commands")
     }
 }
 
@@ -138,10 +139,62 @@ mod tests {
         }
         assert!(!s.can_undo(), "a suggestion never runs");
         let err = s.run("qqqq", &json!({})).unwrap_err();
-        assert!(err.ends_with("unknown command 'qqqq'"), "nothing close, nothing suggested: {err}");
+        assert!(
+            err.ends_with("unknown command 'qqqq'; no command has a close name. Search the commands by what they do (search_commands)."),
+            "nothing close, no names: {err}"
+        );
         // A script's line says the same.
         let err = s.run("script.run", &json!({"script": "map.zoomToLayer {}"})).unwrap_err();
         assert!(err.contains("line 1: unknown command 'map.zoomToLayer'; did you mean layer.zoomTo"), "{err}");
+    }
+
+    /// The ids agents invented in benchmark runs, and others like them, with the first suggestion
+    /// each must get (a trailing `*` takes any id that starts so), or `None` for none. A near
+    /// spelling with another meaning is anti-help, so `layer.delete` never gets `layer.select`.
+    #[test]
+    fn invented_ids_get_the_command_they_meant() {
+        let rows: &[(&str, Option<&str>)] = &[
+            ("map.zoomToLayer", Some("layer.zoomTo")),
+            ("tool.run", Some("gp.run")),
+            ("tool.execute", Some("gp.run")),
+            ("layout.delete", Some("layout.remove")),
+            ("layer.delete", Some("layer.remove")),
+            ("layer.drop", Some("layer.remove")),
+            ("table.delete", Some("table.remove")),
+            ("layer.create", Some("layer.add*")),
+            ("map.setBasemap", Some("map.basemap")),
+            ("layer.hide", Some("layer.visibility")),
+            ("layer.opacity", Some("layer.transparency")),
+            ("layer.export", Some("share.exportLayer")),
+            ("project.export", Some("project.saveAs")),
+            ("layer.duplicate", Some("layer.copy")),
+            ("layer.zomTo", Some("layer.zoomTo")),
+            ("selct.byAttribute", Some("select.byAttributes")),
+            // A layer's properties are spread over a command each (symbology, transparency,
+            // visibility, …); none of them is the one meant, so none is named.
+            ("layer.properties", None),
+            ("layer.info", None),
+            // A general setter: the same, each property has its own command.
+            ("layer.update", None),
+            // `info.project` lists the layers, but shares no word with this.
+            ("layer.list", None),
+        ];
+        let s = crate::Session::new(crate::Project::default());
+        let mut wrong = Vec::new();
+        for (invented, expected) in rows {
+            let ending = s.command_suggestions(invented);
+            let first = ending.strip_prefix("; did you mean ").and_then(|rest| rest.split([' ', ',', '?']).next());
+            let ok = match (expected, first) {
+                (Some(want), Some(got)) => want.strip_suffix('*').map_or(got == *want, |prefix| got.starts_with(prefix)),
+                (None, None) => true,
+                _ => false,
+            };
+            if !ok {
+                wrong.push(format!("{invented}: expected {expected:?}, got `{ending}`"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert!(!s.command_suggestions("layer.delete").contains("layer.select"));
     }
 
     /// A command of an extension that is off isn't suggested, as command search leaves it out.

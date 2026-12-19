@@ -1,41 +1,119 @@
-//! "Did you mean": the real ids closest to one that doesn't exist, for the errors that refuse an
-//! unknown command, tool or expression function. A model or a script that guessed a name gets the
-//! likely ones in the same reply instead of searching for them.
+//! "Did you mean": the real ids closest in meaning to one that doesn't exist, for the errors that
+//! refuse an unknown command, tool or expression function. A model or a script that guessed a
+//! name gets the likely ones in the same reply instead of searching for them.
+//!
+//! How a suggestion is chosen: each id is split into its namespace (before the first dot) and the
+//! words of the rest, at dots, underscores and camelCase humps. The first of those words is the
+//! verb when it is one. Words go through a short table of synonym classes ([`CLASSES`]), so
+//! `delete` meets `remove` and `properties` meets `info`. A matching verb counts most, then the
+//! other words, wherever the candidate has them (its id or its label), then a shared namespace.
+//! Spelling only catches a typo of the whole id (`layer.zomTo`) and breaks ties. A candidate is
+//! suggested only when it shares the verb and the namespace, or a word other than the given
+//! namespace, or is such a typo: one that shares only the namespace (`layer.*`) never is. One
+//! wrong suggestion is worse than none.
 //!
 //! Suggestions are text only: nothing here picks an id to run in place of the one asked for.
 
 /// The most ids a suggestion names.
 pub const MAX: usize = 3;
 
-/// How much of a given name, and of a candidate's id and label, is compared: enough for any real
-/// id, and it keeps the comparison cheap however long the given name is.
+/// How much of a given name and of a candidate's id is read: enough for any real id, and it
+/// keeps the comparison cheap however long the given name is. A label is read further
+/// ([`LABEL_CLIP`]).
 const CLIP: usize = 64;
 
+/// How much of a candidate's label is read.
+const LABEL_CLIP: usize = 256;
+
+/// Synonym classes: each word on the right reads as the class's name on the left. Kept to words
+/// the command registry, the tool suite and the expression catalog use, and to the words agents
+/// have been seen to guess for them (`delete` for `remove`, `properties` for `info`). A class
+/// named in [`VERBS`] is a verb; the others are nouns.
+const CLASSES: &[(&str, &[&str])] = &[
+    ("remove", &["remove", "delete", "drop", "erase", "discard", "destroy", "del", "rm"]),
+    ("add", &["add", "create", "new", "insert", "make"]),
+    ("set", &["set", "update", "change", "modify", "edit", "put"]),
+    ("info", &["info", "properties", "property", "describe", "details", "detail", "inspect", "metadata", "props"]),
+    ("run", &["run", "execute", "exec", "start", "launch", "invoke"]),
+    ("zoom", &["zoom", "fit", "frame", "goto"]),
+    ("export", &["export", "write", "saveas"]),
+    ("list", &["list", "get", "fetch", "ls", "enumerate"]),
+    ("open", &["open", "load", "read"]),
+    ("copy", &["copy", "duplicate", "clone"]),
+    ("style", &["style", "symbology", "symbolize", "renderer", "symbol"]),
+    ("transparency", &["transparency", "opacity"]),
+    ("visibility", &["visibility", "visible"]),
+    ("string", &["string", "text", "format", "str"]),
+];
+
+/// Words that stand for a verb and a noun together: `layer.hide` sets the layer's visibility.
+const PAIRS: &[(&str, &str, &str)] =
+    &[("hide", "set", "visibility"), ("show", "set", "visibility"), ("toggle", "set", "visibility"), ("unhide", "set", "visibility")];
+
+/// The verbs: a first word of an id's method part that is one of these (after [`CLASSES`]) is its
+/// verb. A method part that starts with anything else (`layer.visibility`, `map.basemap`) sets
+/// that thing, so it counts as a weaker `set`.
+const VERBS: &[&str] = &[
+    "remove",
+    "add",
+    "set",
+    "info",
+    "run",
+    "zoom",
+    "export",
+    "list",
+    "open",
+    "copy",
+    "save",
+    "import",
+    "move",
+    "rename",
+    "search",
+    "clear",
+    "activate",
+    "paste",
+    "install",
+    "enable",
+    "disable",
+    "convert",
+    "cancel",
+    "close",
+    "select",
+    "apply",
+    "reset",
+    "refresh",
+    "reload",
+    "merge",
+    "split",
+    "download",
+    "upload",
+    "publish",
+    "connect",
+    "disconnect",
+    "find",
+    "calculate",
+    "go",
+];
+
+/// Words too common to say anything.
+const STOP: &[&str] = &["to", "by", "of", "the", "a", "an", "from", "in", "on", "at", "for", "as", "with", "and", "or", "all"];
+
 /// The ids among `candidates` (each an id and a label, or other words that describe it) closest
-/// to `given`, best first, at most `n`, and none whose id shares no word with it and isn't a typo
-/// of it. Closeness is mostly
-/// the share of words the two ids have in common, their parts split at dots, underscores and
-/// camelCase humps, so `map.zoomToLayer` finds `layer.zoomTo` (all of whose words it has) ahead of
-/// `map.zoomToTiles`. A word of the given name found only in the label adds a little; a plain typo
-/// of the whole id (`layer.zomTo`, `select.byAttribute`) adds more, and the edit distance breaks
-/// the rest. Ties keep the candidates' order, so the result is the same on every run.
+/// in meaning to `given`, best first, at most `n`, and none below the floor the module describes
+/// or far behind the best. Ties keep the candidates' order, so the result is the same on every run.
 pub fn closest<'a>(given: &str, candidates: impl IntoIterator<Item = (&'a str, &'a str)>, n: usize) -> Vec<&'a str> {
-    let given_low: String = given.chars().take(CLIP).flat_map(char::to_lowercase).collect();
-    if given_low.is_empty() {
+    if given.trim().is_empty() {
         return Vec::new();
     }
-    let given_words = words(given);
+    let given = Name::read(given);
     let mut scored: Vec<(i64, usize, &str)> = candidates
         .into_iter()
         .enumerate()
-        .filter_map(|(at, (id, label))| {
-            let id_low: String = id.chars().take(CLIP).flat_map(char::to_lowercase).collect();
-            let score = score(&given_low, &given_words, &id_low, &words(id), &words(label))?;
-            Some((score, at, id))
-        })
+        .filter_map(|(at, (id, label))| Some((score(&given, &Name::read(id), &label_words(label))?, at, id)))
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    scored.into_iter().take(n).map(|(_, _, id)| id).collect()
+    let top = scored.first().map_or(0, |s| s.0);
+    scored.into_iter().take(n).filter(|s| s.0.saturating_mul(2) >= top).map(|(_, _, id)| id).collect()
 }
 
 /// The ids written as a reply's ending: `a {keys}, b or c` (the first with `first_extra` after
@@ -55,117 +133,205 @@ pub fn did_you_mean(ids: &[&str], first_extra: &str) -> String {
     }
 }
 
-/// A candidate's score against the given name, or `None` when its id shares no word with it and
-/// isn't a typo of it either: a word found only in a label (`number` in a description) is too
-/// weak a reason to suggest it.
-fn score(given_low: &str, given_words: &[String], id_low: &str, id_words: &[String], label_words: &[String]) -> Option<i64> {
-    let matched_given = pair_words(given_words, id_words);
-    let (mut matched, mut in_label) = (0i64, 0i64);
-    for (g, is_matched) in given_words.iter().zip(matched_given) {
-        if is_matched {
-            matched += 1;
-        } else if label_words.iter().any(|w| w == g || near(g, w)) {
-            in_label += 1;
+/// The ending for an unknown `kind` (`command`, `tool`): [`did_you_mean`] the ids, or when there
+/// are none, that nothing has a close name and to search by what it does with `search`.
+pub fn did_you_mean_or_search(ids: &[&str], first_extra: &str, kind: &str, search: &str) -> String {
+    if ids.is_empty() {
+        return format!("; no {kind} has a close name. Search the {kind}s by what they do ({search}).");
+    }
+    did_you_mean(ids, first_extra)
+}
+
+/// An id read for comparing: its namespace words, its verb, the rest of its words (all after
+/// [`CLASSES`], without [`STOP`] words) and the whole of it in lower case.
+struct Name {
+    space: Vec<String>,
+    verb: Option<String>,
+    nouns: Vec<String>,
+    low: String,
+}
+
+impl Name {
+    fn read(id: &str) -> Name {
+        let id: String = id.chars().take(CLIP).collect();
+        let (space, method) = id.split_once('.').unwrap_or(("", &id));
+        let mut verb = None;
+        let mut nouns = Vec::new();
+        let mut words = split(method, CLIP);
+        // `saveAs` is one word: it writes a copy, as `export` does.
+        if words.first().is_some_and(|w| w == "save") && words.get(1).is_some_and(|w| w == "as") {
+            words.splice(..2, ["saveas".to_string()]);
+        }
+        for (at, word) in words.iter().enumerate() {
+            let (first, second) = canon(word);
+            if at == 0 && VERBS.contains(&first.as_str()) {
+                verb = Some(first);
+            } else {
+                nouns.push(first);
+            }
+            nouns.extend(second);
+        }
+        let space = split(space, CLIP).iter().flat_map(|w| canon_all(w)).collect();
+        Name { space: meaningful(space), verb, nouns: meaningful(nouns), low: id.to_lowercase() }
+    }
+
+    /// Every word of the id, its verb among them.
+    fn words(&self) -> impl Iterator<Item = &String> {
+        self.space.iter().chain(&self.nouns).chain(&self.verb)
+    }
+}
+
+/// A label's words, after [`CLASSES`].
+fn label_words(label: &str) -> Vec<String> {
+    meaningful(split(label, LABEL_CLIP).iter().flat_map(|w| canon_all(w)).collect())
+}
+
+/// Leaves out [`STOP`] words and repeats.
+fn meaningful(mut words: Vec<String>) -> Vec<String> {
+    words.retain(|w| !STOP.contains(&w.as_str()));
+    words.sort();
+    words.dedup();
+    words
+}
+
+/// A word's class ([`CLASSES`]) and, for a word that stands for two ([`PAIRS`]), its second. A
+/// plural is read as its singular (`layers` as `layer`).
+fn canon(word: &str) -> (String, Option<String>) {
+    if let Some((_, verb, noun)) = PAIRS.iter().find(|(w, _, _)| *w == word) {
+        return ((*verb).to_string(), Some((*noun).to_string()));
+    }
+    let class = |w: &str| CLASSES.iter().find(|(_, words)| words.contains(&w)).map(|(class, _)| (*class).to_string());
+    if let Some(c) = class(word) {
+        return (c, None);
+    }
+    match word.strip_suffix('s').filter(|s| s.chars().count() >= 4 && !s.ends_with('s')) {
+        Some(singular) => (class(singular).unwrap_or_else(|| singular.to_string()), None),
+        None => (word.to_string(), None),
+    }
+}
+
+/// [`canon`]'s words as a list.
+fn canon_all(word: &str) -> Vec<String> {
+    let (first, second) = canon(word);
+    std::iter::once(first).chain(second).collect()
+}
+
+/// A candidate's score against the given name, or `None` below the floor: it must share the
+/// verb and the namespace, or a word other than the given namespace, or its label must hold all
+/// the given words, or it must be a typo of the whole id.
+fn score(given: &Name, cand: &Name, label: &[String]) -> Option<i64> {
+    let in_label = |w: &String| label.iter().any(|l| near(w, l));
+    let mut score = 0i64;
+    let mut verb = false;
+    if let Some(v) = &given.verb {
+        if cand.verb.as_ref() == Some(v) {
+            score += 100;
+            verb = true;
+        } else if cand.verb.is_none() && v == "set" {
+            // `map.setBasemap` meets `map.basemap`, which sets the basemap.
+            score += 50;
+        } else if cand.words().any(|w| w == v) || in_label(v) {
+            score += 20;
         }
     }
-    let distance = edit_distance(given_low, id_low);
-    let longer = given_low.chars().count().max(id_low.chars().count());
-    let typo = distance * 4 <= longer;
-    if matched == 0 && !typo {
+    // Each word pairs with at most one word of the candidate's id, as many pairs as can be made.
+    let cand_words: Vec<&String> = cand.words().collect();
+    let paired = pair(&given.nouns, &cand_words);
+    let mut noun = false;
+    for (word, paired) in given.nouns.iter().zip(&paired) {
+        if *paired {
+            score += 60;
+            noun = true;
+        } else if in_label(word) {
+            score += 25;
+            noun = true;
+        }
+    }
+    // The namespace counts toward the score, never toward the floor by itself.
+    let mut space = false;
+    for word in &given.space {
+        if cand.space.iter().chain(&cand.nouns).any(|w| near(word, w)) {
+            score += 15;
+            space = true;
+        } else if in_label(word) {
+            score += 5;
+        }
+    }
+    if !given.space.is_empty() && !space {
+        score -= 15;
+    }
+    // Words of the candidate's id that the given name doesn't have: a short id that holds the
+    // given words beats a long one that also holds them.
+    let given_words: Vec<&String> = given.words().collect();
+    let extra = cand.space.iter().chain(&cand.nouns).filter(|w| !given_words.iter().any(|g| near(g, w))).count();
+    score -= 15 * extra as i64;
+    let covered = !given_words.is_empty() && given_words.iter().all(|w| in_label(w));
+    let distance = edit_distance(&given.low, &cand.low);
+    let longer = given.low.chars().count().max(cand.low.chars().count());
+    let typo = distance <= 1 || distance * 8 <= longer;
+    if typo {
+        score += 150;
+    }
+    if !(typo || noun || (verb && (space || covered))) {
         return None;
     }
-    let words = (given_words.len() + id_words.len()).max(1) as i64;
-    Some(2000 * matched / words + 50 * in_label + if typo { 300 } else { 0 } - distance as i64)
+    Some(score * 100 - distance as i64)
 }
 
-/// Pairs as many words of `given_words` as possible with distinct words of `id_words` (exact
-/// matches first, then `near` typos), returning which given words were matched.
-fn pair_words(given_words: &[String], id_words: &[String]) -> Vec<bool> {
-    let mut matched_given = vec![false; given_words.len()];
-    let mut owner_of_id: Vec<Option<usize>> = vec![None; id_words.len()];
-    for (gi, g) in given_words.iter().enumerate() {
-        if let Some(wi) = id_words.iter().position(|w| w == g)
-            && let Some(slot) = owner_of_id.get_mut(wi)
-            && slot.is_none()
-        {
-            *slot = Some(gi);
-            if let Some(m) = matched_given.get_mut(gi) {
-                *m = true;
-            }
-        }
+/// Which of `given` pair with a word of `cand`, the same word or one a typo away, as many pairs
+/// as can be made: a word that could pair with either of two leaves the one a later word needs.
+fn pair(given: &[String], cand: &[&String]) -> Vec<bool> {
+    let edges: Vec<Vec<usize>> =
+        given.iter().map(|g| cand.iter().enumerate().filter(|(_, w)| near(g, w)).map(|(i, _)| i).collect()).collect();
+    let mut owner: Vec<Option<usize>> = vec![None; cand.len()];
+    let mut paired = vec![false; given.len()];
+    for (g, p) in paired.iter_mut().enumerate() {
+        let mut seen = vec![false; cand.len()];
+        *p = augment(g, &edges, &mut owner, &mut seen);
     }
-    let mut queue = std::collections::VecDeque::new();
-    for start in 0..given_words.len() {
-        if matched_given.get(start).copied().unwrap_or(true) {
+    paired
+}
+
+/// Pairs given word `g` with a free candidate word, or frees one by moving its word to another
+/// (an augmenting path). Each call marks a candidate word as seen before going deeper, so the
+/// depth is at most the number of candidate words.
+fn augment(g: usize, edges: &[Vec<usize>], owner: &mut [Option<usize>], seen: &mut [bool]) -> bool {
+    for &i in edges.get(g).map_or(&[][..], Vec::as_slice) {
+        if seen.get(i).copied().unwrap_or(true) {
             continue;
         }
-        queue.clear();
-        queue.push_back(start);
-        let mut via: Vec<Option<(usize, Option<usize>)>> = vec![None; id_words.len()];
-        let mut prev_id_of_given: Vec<Option<usize>> = vec![None; given_words.len()];
-        let mut free_id: Option<usize> = None;
-        while let Some(gi) = queue.pop_front() {
-            let Some(g) = given_words.get(gi) else {
-                continue;
-            };
-            let prev_wi = prev_id_of_given.get(gi).copied().flatten();
-            for (wi, w) in id_words.iter().enumerate() {
-                if via.get(wi).and_then(|v| *v).is_some() || !(w == g || near(g, w)) {
-                    continue;
-                }
-                if let Some(slot) = via.get_mut(wi) {
-                    *slot = Some((gi, prev_wi));
-                }
-                match owner_of_id.get(wi).copied().flatten() {
-                    None => {
-                        free_id = Some(wi);
-                        break;
-                    }
-                    Some(next_gi) => {
-                        if let Some(slot) = prev_id_of_given.get_mut(next_gi) {
-                            *slot = Some(wi);
-                        }
-                        queue.push_back(next_gi);
-                    }
-                }
-            }
-            if free_id.is_some() {
-                break;
-            }
+        if let Some(s) = seen.get_mut(i) {
+            *s = true;
         }
-        let mut cur_wi = free_id;
-        while let Some(wi) = cur_wi {
-            let Some((gi, prev_wi)) = via.get(wi).copied().flatten() else {
-                break;
-            };
-            if let Some(slot) = owner_of_id.get_mut(wi) {
-                *slot = Some(gi);
+        let current = owner.get(i).copied().flatten();
+        if current.is_none_or(|other| augment(other, edges, owner, seen)) {
+            if let Some(o) = owner.get_mut(i) {
+                *o = Some(g);
             }
-            cur_wi = prev_wi;
-        }
-        if free_id.is_some()
-            && let Some(m) = matched_given.get_mut(start)
-        {
-            *m = true;
+            return true;
         }
     }
-    matched_given
+    false
 }
 
-/// Whether two words differ by a typo: one edit apart (both four letters or more), or one the
-/// start of the other (three letters or more), as `zoom`/`zom` and `prop`/`properties`.
+/// Whether two words are the same or differ by a typo: one edit apart, or one the start of the
+/// other (both four letters or more), as `zoom`/`zoomm` and `prop`/`properties`.
 fn near(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
     let (la, lb) = (a.chars().count(), b.chars().count());
-    (la.min(lb) >= 4 && edit_distance(a, b) <= 1) || (la.min(lb) >= 3 && (a.starts_with(b) || b.starts_with(a)))
+    la.min(lb) >= 4 && (edit_distance(a, b) <= 1 || a.starts_with(b) || b.starts_with(a))
 }
 
-/// The lowercase words of a name or label: its parts split at anything not a letter or digit and
-/// before an upper-case letter that follows a lower-case one (`zoomToLayer` → zoom, to, layer).
-fn words(text: &str) -> Vec<String> {
+/// A name's lowercase words, from its first `limit` characters: its parts split at anything not
+/// a letter or digit and before an upper-case letter that follows a lower-case one
+/// (`zoomToLayer` → zoom, to, layer).
+fn split(text: &str, limit: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut prev_lower = false;
-    for c in text.chars().take(CLIP) {
+    for c in text.chars().take(limit) {
         if !c.is_alphanumeric() {
             if !current.is_empty() {
                 out.push(std::mem::take(&mut current));
@@ -182,8 +348,6 @@ fn words(text: &str) -> Vec<String> {
     if !current.is_empty() {
         out.push(current);
     }
-    out.sort();
-    out.dedup();
     out
 }
 
@@ -213,11 +377,22 @@ fn edit_distance(a: &str, b: &str) -> usize {
 mod tests {
     use super::*;
 
+    /// Words keep their order now, since the first word of the method part is its verb.
     #[test]
     fn words_split_at_humps_and_punctuation() {
-        assert_eq!(words("map.zoomToLayer"), ["layer", "map", "to", "zoom"]);
-        assert_eq!(words("format_number"), ["format", "number"]);
-        assert_eq!(words("Zoom to Layer"), ["layer", "to", "zoom"]);
+        assert_eq!(split("map.zoomToLayer", CLIP), ["map", "zoom", "to", "layer"]);
+        assert_eq!(split("format_number", CLIP), ["format", "number"]);
+        assert_eq!(split("Zoom to Layer", CLIP), ["zoom", "to", "layer"]);
+    }
+
+    #[test]
+    fn ids_read_as_namespace_verb_and_nouns() {
+        let n = Name::read("layer.deleteAllLayers");
+        assert_eq!((n.space, n.verb, n.nouns), (vec!["layer".to_string()], Some("remove".to_string()), vec!["layer".to_string()]));
+        let hide = Name::read("layer.hide");
+        assert_eq!((hide.verb, hide.nouns), (Some("set".to_string()), vec!["visibility".to_string()]));
+        let noun_first = Name::read("map.basemap");
+        assert_eq!((noun_first.verb, noun_first.nouns), (None, vec!["basemap".to_string()]));
     }
 
     #[test]
@@ -243,11 +418,26 @@ mod tests {
     }
 
     #[test]
+    fn meaning_beats_spelling_and_the_namespace_alone_finds_nothing() {
+        let candidates = [("layer.remove", "Remove Layer"), ("layer.select", "Select Layer")];
+        assert_eq!(closest("layer.delete", candidates, 3), ["layer.remove"], "never layer.select, a near spelling");
+        assert!(closest("layer.properties", candidates, 3).is_empty(), "sharing only the namespace isn't enough");
+    }
+
+    /// Words of four letters or more pair by a typo or a prefix; shorter ones (`lay`/`lays`) only
+    /// when they are the same, and a namespace match alone suggests nothing, so the competing
+    /// pairs are built from longer words. `layer` could take `layers` or `layed`, and `layerz`
+    /// needs `layers`: the maximum pairing gives the second candidate both words, where pairing
+    /// `layer` first would leave it one and tie it with the first.
+    #[test]
     fn competing_word_matches_find_the_maximum_pairing() {
-        let candidates = [("lay", ""), ("lay.layers.zo", "")];
-        assert_eq!(closest("layer.lays", candidates, 2).first(), Some(&"lay.layers.zo"));
-        let exact_tie = [("lay", "Lay"), ("lay.layers", "Lay Layers")];
-        assert_eq!(closest("lay.lays", exact_tie, 2).first(), Some(&"lay.layers"));
+        let given = ["layer".to_string(), "layerz".to_string()];
+        let (layers, layed) = ("layers".to_string(), "layed".to_string());
+        assert_eq!(pair(&given, &[&layers, &layed]), [true, true]);
+        let candidates = [("qq.layers", ""), ("qq.layersLayed", "")];
+        assert_eq!(closest("zz.layerLayerz", candidates, 2).first(), Some(&"qq.layersLayed"));
+        let exact_tie = [("qq.layers", ""), ("qq.layer", "")];
+        assert_eq!(closest("zz.layer", exact_tie, 2).first(), Some(&"qq.layer"), "the closer spelling breaks the tie");
     }
 
     #[test]
@@ -255,5 +445,9 @@ mod tests {
         assert_eq!(did_you_mean(&[], "{a}"), "");
         assert_eq!(did_you_mean(&["a"], ""), "; did you mean a?");
         assert_eq!(did_you_mean(&["a", "b", "c"], "{x?}"), "; did you mean a {x?}, b or c?");
+        assert_eq!(
+            did_you_mean_or_search(&[], "", "tool", "search_tools"),
+            "; no tool has a close name. Search the tools by what they do (search_tools)."
+        );
     }
 }
