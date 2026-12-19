@@ -40,7 +40,7 @@ const CLASSES: &[(&str, &[&str])] = &[
     ("set", &["set", "update", "change", "modify", "edit", "put"]),
     ("info", &["info", "properties", "property", "describe", "details", "detail", "inspect", "metadata", "props"]),
     ("run", &["run", "execute", "exec", "start", "launch", "invoke"]),
-    ("zoom", &["zoom", "fit", "frame", "goto"]),
+    ("zoom", &["zoom", "fit", "goto"]),
     ("export", &["export", "write"]),
     ("list", &["list", "get", "fetch", "ls", "enumerate"]),
     ("open", &["open", "load", "read"]),
@@ -48,6 +48,7 @@ const CLASSES: &[(&str, &[&str])] = &[
     ("style", &["style", "symbology", "symbolize", "renderer", "symbol"]),
     ("transparency", &["transparency", "opacity"]),
     ("visibility", &["visibility", "visible"]),
+    ("enable", &["enable", "show"]),
     ("string", &["string", "text", "format", "str"]),
 ];
 
@@ -174,8 +175,12 @@ impl Name {
         let (space, method) = id.split_once('.').unwrap_or(("", &id));
         let mut verb = None;
         let mut nouns = Vec::new();
-        for (at, word) in split(method, CLIP).iter().enumerate() {
-            let (first, second) = canon(word);
+        let words = split(method, CLIP);
+        // `layer.hide` sets the visibility, but `layer.showLabels` shows something else, so a
+        // [`PAIRS`] word stands for two only when it is the whole method part.
+        let alone = words.len() == 1;
+        for (at, word) in words.iter().enumerate() {
+            let (first, second) = if alone { canon(word) } else { (class_of(word), None) };
             if at == 0 && VERBS.contains(&first.as_str()) {
                 verb = Some(first);
             } else {
@@ -212,13 +217,18 @@ fn canon(word: &str) -> (String, Option<String>) {
     if let Some((_, verb, noun)) = PAIRS.iter().find(|(w, _, _)| *w == word) {
         return ((*verb).to_string(), Some((*noun).to_string()));
     }
+    (class_of(word), None)
+}
+
+/// A word's class ([`CLASSES`]), without [`PAIRS`]. A plural is read as its singular.
+fn class_of(word: &str) -> String {
     let class = |w: &str| CLASSES.iter().find(|(_, words)| words.contains(&w)).map(|(class, _)| (*class).to_string());
     if let Some(c) = class(word) {
-        return (c, None);
+        return c;
     }
     match word.strip_suffix('s').filter(|s| s.chars().count() >= 4 && !s.ends_with('s')) {
-        Some(singular) => (class(singular).unwrap_or_else(|| singular.to_string()), None),
-        None => (word.to_string(), None),
+        Some(singular) => class(singular).unwrap_or_else(|| singular.to_string()),
+        None => word.to_string(),
     }
 }
 
@@ -251,7 +261,7 @@ fn score(given: &Name, cand: &Name, label: &[String]) -> Option<(i64, bool)> {
     let cand_words: Vec<&String> = cand.words().collect();
     // A noun that only restates the given namespace (`layer.listLayers`) counts as the namespace
     // below, never as a shared word.
-    let nouns: Vec<String> = given.nouns.iter().filter(|w| !given.space.contains(w)).cloned().collect();
+    let nouns: Vec<String> = given.nouns.iter().filter(|w| !given.space.iter().any(|s| near(s, w))).cloned().collect();
     let paired = pair(&nouns, &cand_words);
     let mut noun = false;
     for (word, paired) in nouns.iter().zip(&paired) {
@@ -435,6 +445,17 @@ mod tests {
         assert_eq!(edit_distance("remvoe", "remove"), 1, "two letters swapped are one edit");
     }
 
+    /// `show` sets the visibility only as the whole method part, and `frame` is a noun (layouts
+    /// add frames), not a way to zoom.
+    #[test]
+    fn pair_words_stand_alone_and_a_frame_is_a_thing() {
+        let candidates = [("layer.visibility", "Visibility"), ("layout.addFrame", "Add Frame"), ("map.zoomTo", "Zoom To")];
+        assert_eq!(closest("layer.show", candidates, 3), ["layer.visibility"]);
+        assert!(closest("layer.showLabels", candidates, 3).is_empty());
+        assert_eq!(closest("layout.insertFrame", candidates, 3), ["layout.addFrame"]);
+        assert_eq!(closest("map.insertFrame", candidates, 3), ["layout.addFrame"], "adding a frame isn't zooming");
+    }
+
     #[test]
     fn shared_words_and_typos_find_the_id() {
         let candidates = [("layer.zoomTo", "Zoom to Layer"), ("map.zoomIn", "Zoom In"), ("layer.remove", "Remove Layer")];
@@ -463,6 +484,7 @@ mod tests {
     #[test]
     fn a_noun_restating_the_namespace_is_not_a_shared_word() {
         assert!(closest("layer.listLayers", [("layer.copy", "Copy Layers")], 3).is_empty());
+        assert!(closest("layer.listLyaers", [("layer.copy", "Copy Layers")], 3).is_empty(), "misspelt, it still restates it");
     }
 
     /// The meaning of the verb comes before spelling: `clone` is `copy`, and `close` one letter

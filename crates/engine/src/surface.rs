@@ -163,6 +163,12 @@ mod tests {
             ("table.delete", Some("table.remove")),
             ("map.setBasemap", Some("map.basemap")),
             ("layer.hide", Some("layer.visibility")),
+            ("layer.setVisible", Some("layer.visibility")),
+            // `show` sets the visibility only alone; with more words it is `enable`, and showing
+            // a layer's labels is `labels.enable`.
+            ("layer.showLabels", Some("labels.enable")),
+            // A frame is a thing a layout holds, not a way to zoom.
+            ("layout.insertFrame", Some("layout.addFrame")),
             ("layer.opacity", Some("layer.transparency")),
             ("layer.duplicate", Some("layer.copy")),
             // `clone` is `copy`; `layout.close`, one letter away, is another command.
@@ -191,6 +197,7 @@ mod tests {
             ("layer.list", None),
             // `layers` restates the namespace, so `layer.copy` ("Copy Layers") shares nothing.
             ("layer.listLayers", None),
+            ("layer.listLyaers", None),
         ];
         let s = crate::Session::new(crate::Project::default());
         let mut wrong = Vec::new();
@@ -208,6 +215,8 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         assert!(!s.command_suggestions("layer.delete").contains("layer.select"));
+        let labels = s.command_suggestions("layer.showLabels");
+        assert!(!labels.contains("layer.visibility") && !labels.contains("labels.move"), "{labels}");
     }
 
     /// A command of an extension that is off isn't suggested, as command search leaves it out.
