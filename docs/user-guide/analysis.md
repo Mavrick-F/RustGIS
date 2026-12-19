@@ -618,7 +618,12 @@ gp.run={"tool":"vectorToPmtiles","params":{"input":"Roads","minZoom":0,"maxZoom"
 least three different, non-collinear corners (plus the closing vertex), so a tolerance larger
 than a polygon produces a small ring instead of restoring its original vertices. Holes and
 multipart rings are retained. This is not a topology-preserving simplifier: check the result
-where holes or neighboring polygons must stay aligned. The default tolerance remains 25 km;
+where holes or neighboring polygons must stay aligned. A polygon feature that was valid and is
+invalid after simplifying (a part now covering another, say) is counted in the run's messages
+under `changed.invalid-geometry`, with the kinds of problem as Check Geometry names them; Repair
+Geometry can make it valid (its default Shells Minus Holes rule joins overlapping parts, while
+Even-Odd excludes the overlap), or use a smaller tolerance. Features too complex to check fully
+aren't counted. The default tolerance remains 25 km;
 use a smaller value for local boundaries. The tolerance is taken at each vertex's latitude (or,
 where the line runs nearer the equator, there), so a feature spanning many latitudes is never
 simplified more than asked: no vertex moves farther on the ground (on the WGS 84 ellipsoid) than
@@ -1899,7 +1904,12 @@ needs different list syntax, and check the tool's own help for what a weight fie
 
 - Raster inputs are passed as their own files; vector layers (or their selection) are written in
   the first raster input's coordinate system, or, with no raster input, the UTM zone around the
-  data. The latter uses metres; data spanning more than 40° of longitude stays in degrees. With
+  data. The latter uses metres; data spanning more than 40° of longitude stays in degrees. Tools
+  that read longitude/latitude (Calculate UTM Zone, Calculate Grid Convergence Angle, Geodetic
+  Densify, and Add Geometry Attributes measuring geodesically) get the layers in WGS 84
+  longitude/latitude instead, the system they read a file in, and the rest of this item doesn't
+  apply to them. A file named by its path is passed as it is, not converted, so give them one in
+  longitude/latitude. With
   no raster input, the run's messages name that system. A tool that measures on the plane
   measures in it, so a feature far from the zone's central meridian comes out too large. At 22°
   of latitude, lengths gain about 0.4% at 6° from the meridian, 1.9% at 12° and 5.4% at 20°, and

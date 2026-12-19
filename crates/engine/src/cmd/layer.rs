@@ -430,7 +430,7 @@ pub fn commands() -> Vec<C> {
                 // name refused, as it would read the first twin; #1955).
                 let own = l.marker_rotation.as_ref().is_some_and(|r| r.field == *f);
                 let fi = if own { l.dataset.field_index(f) } else { super::edit::kept_field(&l.dataset, f, "marker rotation")? }
-                    .ok_or_else(|| format!("no field named '{f}'"))?;
+                    .ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{f}'")))?;
                 if !l.dataset.fields.get(fi).is_some_and(|fd| fd.ty.is_numeric()) {
                     return Err(format!("'{f}' is not a numeric field"));
                 }
@@ -717,7 +717,7 @@ pub fn commands() -> Vec<C> {
             } else {
                 super::edit::kept_field(&l.dataset, &name, "a label class")?.and_then(|i| l.dataset.fields.get(i)).map(|f| f.name.clone())
             };
-            let fname = fname.ok_or_else(|| format!("no field named '{name}'"))?;
+            let fname = fname.ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{name}'")))?;
             let mut was_on = false;
             let done = super::labels::with_labels(s, p, |labels| {
                 was_on = labels.enabled;
@@ -1089,7 +1089,7 @@ fn size_by(s: &mut Session, p: &Value) -> CmdResult {
     // A name given with a case twin is refused; the mapping's own, already there, goes on reading
     // the field it reads (#1955).
     let fi = if given { super::edit::kept_field(&l.dataset, &field, "a size by field")? } else { l.dataset.field_index(&field) }
-        .ok_or_else(|| format!("no field named '{field}'"))?;
+        .ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{field}'")))?;
     if !l.dataset.fields.get(fi).is_some_and(|fd| fd.ty.is_numeric()) {
         return Err(format!("'{field}' is not a numeric field"));
     }
@@ -3687,7 +3687,11 @@ fn read_whole(p: &Value, path: &str) -> WholeRead {
         return Ok(read);
     }
     let encoding = dbf_encoding(p)?;
-    let read = || rustgis_data::io::read_path_with_encoding(Path::new(path), encoding.as_deref()).map_err(|e| whole_read_error(path, e));
+    let read = || {
+        let mut input = rustgis_data::io::ReadInput::path(Path::new(path));
+        input.options.encoding = encoding.as_deref();
+        rustgis_data::io::read_import(input).map_err(|e| whole_read_error(path, e))
+    };
     // A file its edits can be written back to: the files as read, to compare with before then.
     #[cfg(not(target_arch = "wasm32"))]
     if rustgis_data::sync::is_syncable(path) {
@@ -3744,6 +3748,14 @@ fn read_synced(path: &str, read: impl FnOnce() -> WholeRead) -> WholeRead {
     {
         ds.source = Some(full.display().to_string());
     }
+    // A split layer has only part of the source and cannot publish over it.
+    if !report.split.is_empty() {
+        for other in &mut report.split {
+            other.source.clone_from(&ds.source);
+        }
+        report.messages.push(format!("{path}: layers split by geometry type cannot publish edits back to the source file"));
+        return Ok((ds, report));
+    }
     report.synced = match files {
         Some(files) => Some(rustgis_data::sync::Synced::record(files, &ds).map_err(|e| format!("{path}: {e}"))?),
         None => {
@@ -3786,11 +3798,9 @@ fn streams_by_count(count: Option<u64>) -> bool {
 pub(crate) type OpenedRead =
     (Box<dyn rustgis_data::source::FeatureSource>, Option<rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)>>);
 
-/// The Parquet file `name` holds in `bytes`, opened, and read as [`add_source_read`] reads it: a
-/// standalone table whole, with the columns `fields` names; a GeoParquet whole unless it is read
-/// in place (`stream`, or by its count), with its `columns` (`p`'s, #3889). A GeoParquet with
-/// `fields`, and a file with `columns` read in place or that has none to read, are left to the
-/// command, which reads them or refuses them.
+/// Opens a Parquet or FlatGeobuf file from shared bytes and reads it as [`add_source_read`] would.
+/// A standalone Parquet table takes its selected `fields`; a copied vector source takes all its
+/// rows, including any selected GeoParquet `columns` (#3889).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn open_read(
     name: &str,
@@ -3956,7 +3966,7 @@ impl Opened {
         let stamp = file_stamp(path);
         let source = open();
         let whole = match &source {
-            Ok(src) if may_load && !streams_by_count(src.info().count) => Some(rustgis_data::source::materialize(src.as_ref())),
+            Ok(src) if may_load && !streams_by_count(src.info().count) => Some(rustgis_data::source::split::materialize(src.as_ref())),
             _ => None,
         };
         Self { stamp, source, whole }
@@ -4483,14 +4493,56 @@ fn add_reads(
     overlays: Vec<(String, rustgis_data::raster::Raster)>,
     zoom: Option<bool>,
 ) -> CmdResult {
+    let mut q = p.clone();
+    let expanded = reads.iter().any(|read| !read.report.split.is_empty());
+    if expanded {
+        // Expand after picking objects by name, and before stacking their individual layers.
+        reads.sort_by_key(|r| {
+            r.report.split.iter().fold(stack_rank(r.dataset.geometry_type), |rank, ds| rank.min(stack_rank(ds.geometry_type)))
+        });
+        let mut expanded_reads = Vec::new();
+        for (index, mut read) in reads.into_iter().enumerate() {
+            let others = std::mem::take(&mut read.report.split);
+            if !others.is_empty() {
+                let base = if index == 0 { ps(p, "name").map(str::trim).filter(|s| !s.is_empty()) } else { None };
+                let base = base.unwrap_or(&read.dataset.name);
+                for mut dataset in others {
+                    dataset.name = rustgis_data::source::split::layer_name(base, dataset.geometry_type);
+                    expanded_reads.push(rustgis_data::io::LayerRead {
+                        dataset,
+                        report: Default::default(),
+                        styles: Vec::new(),
+                        group: None,
+                    });
+                }
+                read.report.messages = read.report.messages.prefixed(base);
+                read.dataset.name = rustgis_data::source::split::layer_name(base, read.dataset.geometry_type);
+                if index == 0
+                    && let Some(params) = q.as_object_mut()
+                {
+                    params.remove("name");
+                }
+            }
+            expanded_reads.push(read);
+        }
+        reads = expanded_reads;
+    }
+    let frame_expanded = expanded && !reads.is_empty() && zoom.unwrap_or_else(|| super::map_is_empty(s));
     let mut added: Vec<(Value, usize)> = Vec::new();
     let mut failed = Vec::new();
     // Listed after the layers in the result, as before they went in first. On an empty map the
     // first layer added is what is framed, as before, not the first image.
     let mut images: Vec<(Value, usize)> = Vec::new();
-    let frame_first = zoom.is_none() && !reads.is_empty() && super::map_is_empty(s);
-    let image_zoom = if frame_first { Some(false) } else { zoom };
-    let mut read_zoom = if frame_first { Some(true) } else { zoom };
+    let frame_first = !frame_expanded && zoom.is_none() && !reads.is_empty() && super::map_is_empty(s);
+    let image_zoom = if frame_first || frame_expanded { Some(false) } else { zoom };
+    let mut read_zoom = if frame_expanded {
+        Some(false)
+    } else if frame_first {
+        Some(true)
+    } else {
+        zoom
+    };
+    let mut expanded_ids: Vec<u32> = Vec::new();
     for (name, raster) in overlays {
         match super::raster::add_overlay(s, &name, raster, image_zoom) {
             Ok(r) => images.push((r, s.project.active_map)),
@@ -4519,7 +4571,6 @@ fn add_reads(
     let ungrouped = models.len().saturating_sub(room);
     models.truncate(room);
     let slot: std::collections::HashMap<String, usize> = models.iter().enumerate().map(|(i, (m, _))| (m.clone(), i)).collect();
-    let mut q = p.clone();
     // A name given names the group of a model added by itself; a zip's goes to its first layer.
     let group_name = ps(p, "name")
         .map(str::trim)
@@ -4541,12 +4592,15 @@ fn add_reads(
                 let map_idx = s.project.active_map;
                 if let Some(id) = r.get("layer").and_then(Value::as_u64).and_then(|i| u32::try_from(i).ok()) {
                     apply_styles(s, id, &styles);
+                    if frame_expanded && map_idx == s.project.active_map {
+                        expanded_ids.push(id);
+                    }
                     if let Some(at) = group.as_deref().and_then(|g| slot.get(g)) {
                         models[*at].1.push((map_idx, id));
                     }
                 }
                 // A standalone table isn't drawn, so it frames nothing.
-                if r.get("layer").is_some() {
+                if !frame_expanded && r.get("layer").is_some() {
                     read_zoom = zoom;
                 }
                 added.push((r, map_idx));
@@ -4557,8 +4611,11 @@ fn add_reads(
             Err(e) => failed.push(format!("{name}: {e}")),
         }
     }
-    // No layer was added to frame the empty map: the first image frames it, as it did before.
-    if read_zoom == Some(true)
+    // Frame all split layers together once; otherwise, if no layer was added to frame the empty
+    // map, the first image frames it, as it did before.
+    if frame_expanded && !expanded_ids.is_empty() {
+        s.zoom_to_layers(&expanded_ids, rustgis_map::ExtentOf::All);
+    } else if (read_zoom == Some(true) || (frame_expanded && expanded_ids.is_empty()))
         && let Some((first, first_map)) = images.first()
         && *first_map == s.project.active_map
     {
@@ -5247,6 +5304,86 @@ fn gpkg_tables_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
     }))
 }
 
+/// The desktop byte import's table selection and reads, shared by uploads and downloads.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct GpkgBytesRead {
+    selected_raster: Option<GpkgRaster<rustgis_data::raster::Raster>>,
+    contents: Vec<(String, u64)>,
+    total: Option<usize>,
+    skipped: Vec<String>,
+    feature: Option<OpenedRead>,
+    rasters: Vec<GpkgRaster<rustgis_data::Result<rustgis_data::raster::Raster>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type GpkgRaster<T> = (String, rustgis_data::raster::gpkg::RasterDataType, T);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn read_gpkg_bytes(label: &str, bytes: &[u8], p: &Value, ahead: bool) -> Result<GpkgBytesRead, String> {
+    use rustgis_data::source::gpkg::GpkgUpload;
+    let err = |e: rustgis_data::DataError| e.with_context(label);
+    let upload = GpkgUpload::new(bytes).map_err(err)?;
+    let selected = ps(p, "layer").map(str::trim).filter(|t| !t.is_empty());
+    let features = upload.feature_tables().map_err(err)?;
+    let mut read =
+        GpkgBytesRead { selected_raster: None, contents: Vec::new(), total: None, skipped: Vec::new(), feature: None, rasters: Vec::new() };
+    if let Some(wanted) = selected {
+        if !features.iter().any(|t| t.eq_ignore_ascii_case(wanted)) {
+            let rasters = upload.raster_tables().map_err(err)?;
+            if let Some(rt) = rasters.iter().find(|t| t.table_name.eq_ignore_ascii_case(wanted)) {
+                let raster = upload.read_raster(&rt.table_name).map_err(err)?;
+                read.selected_raster = Some((rt.table_name.clone(), rt.data_type, raster));
+                return Ok(read);
+            }
+            let mut names: Vec<&str> = features.iter().map(String::as_str).chain(rasters.iter().map(|r| r.table_name.as_str())).collect();
+            names.sort();
+            return Err(format!("{label}: no feature or raster table '{wanted}' (tables: {})", names.join(", ")));
+        }
+    } else {
+        read.contents = upload.unsupported_table_counts().map_err(err)?;
+        let rasters = upload.raster_tables().map_err(err)?;
+        // Desktop byte imports add the first feature table and as many rasters as there is room for.
+        let room = MAX_TABLES.saturating_sub(usize::from(!features.is_empty()));
+        if rasters.len() > room {
+            read.total = Some(features.len() + rasters.len());
+            read.skipped.extend(rasters.iter().skip(room).map(|r| r.table_name.clone()));
+        }
+        for rt in rasters.into_iter().take(room) {
+            rustgis_data::progress::check().map_err(err)?;
+            let result = upload.read_raster(&rt.table_name);
+            read.rasters.push((rt.table_name, rt.data_type, result));
+        }
+    }
+    if !features.is_empty() {
+        let mut src = upload.open(selected).map_err(|e| match gpkg_contents_note(&read.contents) {
+            Some(note) => format!("{}; {note}", err(e)),
+            None => err(e),
+        })?;
+        let whole = if ahead { copied_read(&mut src, None, p) } else { None };
+        read.feature = Some((Box::new(src), whole));
+    }
+    Ok(read)
+}
+
+/// What a whole-file add omitted from the GeoPackage's catalog.
+fn gpkg_contents_note(contents: &[(String, u64)]) -> Option<String> {
+    let omitted: Vec<String> = contents
+        .iter()
+        .map(|(kind, count)| {
+            if kind == "attributes" {
+                format!("{count} attribute-only table(s) not added: GeoPackage attribute tables are not supported")
+            } else if kind == "features" {
+                format!("{count} feature table(s) not added: no geometry column is registered")
+            } else if kind == "tiles" || kind == "2d-gridded-coverage" {
+                format!("{count} {kind} table(s) not added: {}", rustgis_data::raster::GPKG_RASTER_DESKTOP_ONLY)
+            } else {
+                format!("{count} {kind} table(s) not added: only GeoPackage feature tables are supported")
+            }
+        })
+        .collect();
+    (!omitted.is_empty()).then(|| omitted.join("; "))
+}
+
 /// Says a `"crs"` given with a GeoPackage's raster tables was ignored: their coordinate system is
 /// the one the GeoPackage gives them.
 #[cfg(not(target_arch = "wasm32"))]
@@ -5292,18 +5429,50 @@ fn add_source_with(
 /// on the read thread, #2446) when it is loaded rather than kept in place.
 ///
 /// A GeoPackage on disk has its raster and feature tables read ahead on the read thread
-/// ([`gpkg_tables_ahead`]). A desktop upload's raster tables are read here, as the command runs:
-/// an upload is a file's bytes the app already holds whole within the upload limit, as its feature
-/// tables are read here too, and the desktop opens a GeoPackage it can reach by its path.
+/// ([`gpkg_tables_ahead`]). Desktop GeoPackage downloads also prepare their tables on the worker,
+/// using the same read as desktop byte imports.
 /// Each read looks at Cancel between tiles, tables, and rows, but not inside one table's open
 /// (where counting rows or mandatory Z/M is one table scan).
 pub(crate) fn add_source_read(
     s: &mut Session,
     p: &Value,
     origin: Origin<'_>,
+    opened: Option<Box<dyn rustgis_data::source::FeatureSource>>,
+    whole: Option<rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)>>,
+    zoom: Option<bool>,
+) -> CmdResult {
+    add_source_prepared(
+        s,
+        p,
+        origin,
+        opened,
+        whole,
+        zoom,
+        #[cfg(not(target_arch = "wasm32"))]
+        None,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn add_gpkg_bytes_read(
+    s: &mut Session,
+    p: &Value,
+    name: &str,
+    bytes: std::sync::Arc<Vec<u8>>,
+    read: GpkgBytesRead,
+    zoom: Option<bool>,
+) -> CmdResult {
+    add_source_prepared(s, p, Origin::Bytes(name, bytes), None, None, zoom, Some(read))
+}
+
+fn add_source_prepared(
+    s: &mut Session,
+    p: &Value,
+    origin: Origin<'_>,
     mut opened: Option<Box<dyn rustgis_data::source::FeatureSource>>,
     mut whole: Option<rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)>>,
     zoom: Option<bool>,
+    #[cfg(not(target_arch = "wasm32"))] gpkg_bytes: Option<GpkgBytesRead>,
 ) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     use rustgis_data::raster::gpkg::RasterDataType;
@@ -5326,14 +5495,25 @@ pub(crate) fn add_source_read(
     let mut total = None;
     let selected = ps(p, "layer").map(str::trim).filter(|t| !t.is_empty());
     let is_gpkg = matches!(&origin, Origin::Path(path) | Origin::Bytes(path, _) if rustgis_data::raster::is_gpkg_name(path));
-    // A desktop upload is copied once; inspection and opening share its SQLite connection.
     #[cfg(not(target_arch = "wasm32"))]
-    let upload = match &origin {
-        Origin::Bytes(name, bytes) if rustgis_data::raster::is_gpkg_name(name) && opened.is_none() => {
-            Some(source::gpkg::GpkgUpload::new(bytes.as_slice()).map_err(err)?)
-        }
+    let mut gpkg_bytes = match (&origin, gpkg_bytes) {
+        (_, Some(read)) => Some(read),
+        (Origin::Bytes(name, bytes), None) if is_gpkg => Some(read_gpkg_bytes(name, bytes, p, false)?),
         _ => None,
     };
+    // A desktop byte import that explicitly names one raster adds it directly, as on disk.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Origin::Bytes(file, bytes), Some(read)) = (&origin, gpkg_bytes.as_mut())
+        && let Some((table, kind, raster)) = read.selected_raster.take()
+    {
+        let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| raster.name.clone());
+        let mut rl = rustgis_map::RasterLayer::from_shared(raster, (*file).to_string(), bytes.clone());
+        rl.subdataset = Some(table);
+        gpkg_raster_crs_ignored(s, p, &label);
+        let added = super::raster::add_file_raster(s, &title, rl, zoom, None)?;
+        gpkg_scaled_ignored(s, p, true, kind == RasterDataType::GriddedCoverage);
+        return Ok(added);
+    }
     // A GeoPackage's tables read ahead on the read thread ([`gpkg_tables_ahead`]), while the file
     // is as it was then.
     #[cfg(not(target_arch = "wasm32"))]
@@ -5346,47 +5526,17 @@ pub(crate) fn add_source_read(
     // On desktop, when "layer" explicitly selects a GeoPackage raster table (or names neither a
     // feature nor a raster table), handle it directly before opening a feature source.
     #[cfg(not(target_arch = "wasm32"))]
-    if is_gpkg && let Some(wanted) = selected {
+    if is_gpkg && let (Origin::Path(path), Some(wanted)) = (&origin, selected) {
         // The feature tables first: a feature table named is opened as before, without the raster
         // catalog being looked at.
-        let feature_tables = match (&origin, &upload) {
-            (Origin::Path(path), _) => source::layers(Path::new(path)).map_err(err)?,
-            (Origin::Bytes(_, _), Some(upload)) => upload.feature_tables().map_err(err)?,
-            (Origin::Bytes(_, bytes), None) => {
-                source::gpkg::GpkgUpload::new(bytes.as_slice()).map_err(err)?.feature_tables().map_err(err)?
-            }
-            _ => Vec::new(),
-        };
+        let feature_tables = source::layers(Path::new(path)).map_err(err)?;
         if !feature_tables.iter().any(|t| t.eq_ignore_ascii_case(wanted)) {
-            let raster_tables = match (&origin, &upload) {
-                (Origin::Path(path), _) => rustgis_data::raster::gpkg::list_tables(Path::new(path)).map_err(err)?,
-                (Origin::Bytes(_, _), Some(upload)) => upload.raster_tables().map_err(err)?,
-                (Origin::Bytes(_, bytes), None) => rustgis_data::raster::gpkg::list_tables_bytes(bytes.as_slice()).map_err(err)?,
-                _ => Vec::new(),
-            };
+            let raster_tables = rustgis_data::raster::gpkg::list_tables(Path::new(path)).map_err(err)?;
             if let Some(rt) = raster_tables.iter().find(|t| t.table_name.eq_ignore_ascii_case(wanted)) {
-                let (title, mut rl) = match (&origin, &upload) {
-                    (Origin::Path(path), _) => {
-                        let r = gpkg_raster_read(&mut gpkg_ahead, path, &rt.table_name).map_err(err)?;
-                        let title =
-                            ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
-                        let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| (*path).to_string());
-                        (title, rustgis_map::RasterLayer::from_path(r, full))
-                    }
-                    (Origin::Bytes(file_name, bytes), Some(upload)) => {
-                        let r = upload.read_raster(&rt.table_name).map_err(err)?;
-                        let title =
-                            ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
-                        (title, rustgis_map::RasterLayer::from_shared(r, (*file_name).to_string(), bytes.clone()))
-                    }
-                    (Origin::Bytes(file_name, bytes), None) => {
-                        let r = rustgis_data::raster::gpkg::read_bytes(bytes.as_slice(), Some(&rt.table_name)).map_err(err)?;
-                        let title =
-                            ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
-                        (title, rustgis_map::RasterLayer::from_shared(r, (*file_name).to_string(), bytes.clone()))
-                    }
-                    _ => return Err(format!("{label}: cannot read raster table '{}'", rt.table_name)),
-                };
+                let r = gpkg_raster_read(&mut gpkg_ahead, path, &rt.table_name).map_err(err)?;
+                let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
+                let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| (*path).to_string());
+                let mut rl = rustgis_map::RasterLayer::from_path(r, full);
                 rl.subdataset = Some(rt.table_name.clone());
                 gpkg_raster_crs_ignored(s, p, &label);
                 let added = super::raster::add_file_raster(s, &title, rl, zoom, None)?;
@@ -5418,61 +5568,29 @@ pub(crate) fn add_source_read(
             source::gpkg::unsupported_table_counts(Path::new(path)).map_err(err)?
         }
         #[cfg(not(target_arch = "wasm32"))]
-        (Origin::Bytes(name, bytes), true) if rustgis_data::raster::is_gpkg_name(name) => match &upload {
-            Some(upload) => upload.unsupported_table_counts().map_err(err)?,
-            None => source::gpkg::unsupported_table_counts_bytes(bytes.as_slice()).map_err(err)?,
-        },
+        (Origin::Bytes(_, _), true) => gpkg_bytes.as_ref().map_or_else(Vec::new, |read| read.contents.clone()),
         #[cfg(target_arch = "wasm32")]
         (Origin::Bytes(name, bytes), true) if rustgis_data::raster::is_gpkg_name(name) => {
             source::gpkg_mem::unsupported_table_counts(source::Shared(bytes.clone())).map_err(err)?
         }
         _ => Vec::new(),
     };
-    let omitted: Vec<String> = contents
-        .into_iter()
-        .map(|(kind, count)| {
-            if kind == "attributes" {
-                format!("{count} attribute-only table(s) not added: GeoPackage attribute tables are not supported")
-            } else if kind == "features" {
-                format!("{count} feature table(s) not added: no geometry column is registered")
-            } else if kind == "tiles" || kind == "2d-gridded-coverage" {
-                format!("{count} {kind} table(s) not added: {}", rustgis_data::raster::GPKG_RASTER_DESKTOP_ONLY)
-            } else {
-                format!("{count} {kind} table(s) not added: only GeoPackage feature tables are supported")
-            }
-        })
-        .collect();
-    let attribute_note = (!omitted.is_empty()).then(|| omitted.join("; "));
-    // On desktop, also collect raster tables for whole-file GeoPackage adds (within MAX_TABLES).
+    let attribute_note = gpkg_contents_note(&contents);
     #[cfg(not(target_arch = "wasm32"))]
     let mut gpkg_raster_paths: Vec<(String, RasterDataType)> = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
-    let mut gpkg_raster_uploads: Vec<(String, RasterDataType, rustgis_data::Result<rustgis_data::raster::Raster>)> = Vec::new();
+    let mut gpkg_raster_uploads = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
     let mut gpkg_bytes_has_features = true;
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(upload) = upload {
-        if selected.is_none() {
-            let feature_tables = upload.feature_tables().map_err(err)?;
-            let raster_tables = upload.raster_tables().map_err(err)?;
-            gpkg_bytes_has_features = !feature_tables.is_empty();
-            let used = usize::from(gpkg_bytes_has_features);
-            let room = MAX_TABLES.saturating_sub(used);
-            if raster_tables.len() > room {
-                // Every table the file holds, though an upload adds only its first feature table.
-                total = Some(feature_tables.len() + raster_tables.len());
-                skipped.extend(raster_tables.iter().skip(room).map(|r| r.table_name.clone()));
-            }
-            for rt in raster_tables.into_iter().take(room) {
-                let res = upload.read_raster(&rt.table_name);
-                gpkg_raster_uploads.push((rt.table_name, rt.data_type, res));
-            }
-        }
-        if gpkg_bytes_has_features {
-            opened = Some(Box::new(upload.open(selected).map_err(|e| match &attribute_note {
-                Some(note) => format!("{}; {note}", err(e)),
-                None => err(e),
-            })?));
+    if let Some(read) = gpkg_bytes {
+        total = read.total;
+        skipped = read.skipped;
+        gpkg_raster_uploads = read.rasters;
+        gpkg_bytes_has_features = read.feature.is_some();
+        if let Some((source, rows)) = read.feature {
+            opened = Some(source);
+            whole = rows;
         }
     }
     let tables: Vec<Option<String>> = match (selected, &origin) {
@@ -6195,7 +6313,7 @@ fn add_tables(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Dat
             }
             // A table that fails doesn't stop the others.
             Err(e) if !single => {
-                s.notify(format!("{path}: {}: {e}", t.label()), true);
+                s.notify(e.with_context(format!("{path}: {}", t.label())), true);
                 continue;
             }
             Err(e) => return Err(err(e)),
@@ -6748,13 +6866,21 @@ fn land_live(
                 // The only one: its failure is the command's, carrying what the add left.
                 return Err(with_left(e, &said));
             }
-            s.notify(format!("{label}: {}: {e}", t.label()), true);
+            s.notify(rustgis_data::error::ErrorCode::with_context(&e, format!("{label}: {}", t.label())), true);
+            Ok(())
+        };
+        let fail_data = |s: &mut Session, e: &rustgis_data::DataError| -> Result<(), String> {
+            if single {
+                // The only one: its failure is the command's, carrying what the add left.
+                return Err(with_left(super::data_error_message(e), &said));
+            }
+            s.notify(e.with_context(format!("{label}: {}", t.label())), true);
             Ok(())
         };
         let families = match families {
             Ok(f) => f,
             Err(e) => {
-                fail(s, e.to_string())?;
+                fail_data(s, &e)?;
                 continue;
             }
         };
@@ -6766,7 +6892,7 @@ fn land_live(
                 Ok(src) => src,
                 Err(e) => {
                     failed = true;
-                    fail(s, e.to_string())?;
+                    fail_data(s, &e)?;
                     continue;
                 }
             };
@@ -6874,7 +7000,7 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
                 }
                 out.clone()
             }
-            None => duckdb::run(&duckdb::Query { sql, database: database.as_ref(), crs }).map_err(|e| e.to_string())?,
+            None => duckdb::run(&duckdb::Query { sql, database: database.as_ref(), crs }).map_err(|e| super::data_error_message(&e))?,
         };
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Query");
         let origin = |family| rustgis_map::source::DuckdbOrigin {
@@ -10541,6 +10667,8 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(refused) = package_address(&url) {
         s.downloaded.retain(|(d, _)| *d != id);
         s.downloaded_reach.retain(|(d, _)| *d != id);
+        #[cfg(not(target_arch = "wasm32"))]
+        s.landed_pages.retain(|(d, _)| *d != id);
         return Err(
             rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!("{}: {refused}", crate::sources::address_in_message(&url)))
         );
@@ -10588,13 +10716,15 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     let bounds = if service { super::service::bounds_of(p.get("bounds"))? } else { None };
     let i = s.downloaded.iter().position(|(d, _)| *d == id).ok_or("no such download (it was dropped when another project opened)")?;
     let (_, bytes) = s.downloaded.remove(i);
+    #[cfg(not(target_arch = "wasm32"))]
+    let prepared = s.landed_pages.iter().position(|(d, _)| *d == id).map(|i| s.landed_pages.remove(i).1);
     let read_at = s.downloaded_reach.iter().position(|(d, _)| *d == id).map(|i| s.downloaded_reach.remove(i).1);
     if p.get("geolibreProject").and_then(Value::as_bool) == Some(true) {
         dbf_encoding_ignored(s, encoding.as_deref());
         if bytes.len() > rustgis_map::geolibre::MAX_TEXT {
             return Err("GeoLibre project exceeds 64 MiB".into());
         }
-        let text = String::from_utf8(bytes).map_err(|_| "GeoLibre project must be UTF-8 JSON")?;
+        let text = String::from_utf8(std::sync::Arc::unwrap_or_clone(bytes)).map_err(|_| "GeoLibre project must be UTF-8 JSON")?;
         // Received from where it was read: what it names reaches no wider ([`Session::file_reach`]).
         // The app says where its download connected ([`Session::download_read_at`]; the browser's
         // fetch, by its address's name); one that doesn't say reaches only the internet.
@@ -10608,7 +10738,7 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     if p.get("geolibreLayer").is_some() {
         dbf_encoding_ignored(s, encoding.as_deref());
         let name = if b(p, "geolibreZarr") == Some(true) { "zarr.tif".into() } else { url_file_name(&url, &bytes)? };
-        return super::geolibre::finish_layer(s, p, name, bytes);
+        return super::geolibre::finish_layer(s, p, name, std::sync::Arc::unwrap_or_clone(bytes));
     }
     // A service's features (Add From Service): its answer's axes (against its layer's bounds) and
     // paging.
@@ -10626,7 +10756,7 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
                 crate::sources::address_in_message(&lonlat)
             ));
         }
-        super::service::features_answer(s, &label, &url, bytes, bounds)
+        std::sync::Arc::new(super::service::features_answer(s, &label, &url, std::sync::Arc::unwrap_or_clone(bytes), bounds))
     } else {
         bytes
     };
@@ -10641,9 +10771,9 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     let left_out = parts_left_out(&url, &bytes, p);
     // A coverage is named coverage.tif; a service's features are named from the address too.
     let cut = if coverage { None } else { url_name_cut("Add Downloaded Data", &url, p, &bytes) };
-    // A PDF's page the app drew off the frame as it landed (#2336).
+    // Reuse the worker's read only when it matches this add.
     #[cfg(not(target_arch = "wasm32"))]
-    let drawn = s.landed_pages.iter().position(|(d, _)| *d == id).map(|i| s.landed_pages.remove(i).1);
+    let drawn = prepared.and_then(|read| read.for_request(&name, p));
     #[cfg(target_arch = "wasm32")]
     let drawn = None;
     let asked = if coverage { super::raster::coverage_system(s, p, &url) } else { None };
@@ -10744,7 +10874,8 @@ pub(crate) fn add_data_text_after(s: &mut Session, p: &Value, zoom: Option<bool>
     if let Some(read) = read_delimited(p, name, || Ok(text.as_bytes().to_vec()))? {
         return add_read(s, p, read, zoom);
     }
-    let read = rustgis_data::io::read_bytes(name, text.as_bytes()).map_err(|e| format!("{name}: {e}"))?;
+    let read =
+        rustgis_data::io::read_import(rustgis_data::io::ReadInput::bytes(name, text.as_bytes())).map_err(|e| format!("{name}: {e}"))?;
     add_read(s, p, read, zoom)
 }
 
@@ -10755,12 +10886,30 @@ pub(crate) fn add_read(
     read: (rustgis_data::Dataset, rustgis_data::ReadReport),
     zoom: Option<bool>,
 ) -> CmdResult {
-    let (mut ds, report) = read;
+    let (mut ds, mut report) = read;
     if let Some(n) = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
         ds.name = n.to_string();
     }
     for m in report.messages {
-        s.say(m);
+        s.say(if report.split.is_empty() { m } else { m.prefixed(&ds.name) });
+    }
+    if !report.split.is_empty() {
+        let name = ds.name.clone();
+        let mut layers = std::mem::take(&mut report.split);
+        layers.push(ds);
+        layers.sort_by_key(|ds| stack_rank(ds.geometry_type));
+        let empty_before = super::map_is_empty(s);
+        let mut ids = Vec::new();
+        let mut features = 0usize;
+        for mut ds in layers {
+            ds.name = rustgis_data::source::split::layer_name(&name, ds.geometry_type);
+            features = features.saturating_add(ds.features.len());
+            ids.push(add_dataset(s, ds));
+        }
+        if zoom.unwrap_or(empty_before) {
+            s.zoom_to_layers(&ids, rustgis_map::ExtentOf::All);
+        }
+        return Ok(json!({"layer": ids.first(), "layers": ids, "features": features}));
     }
     if ds.geometry_type == GeometryType::None {
         let name = ds.name.clone();
@@ -12216,7 +12365,10 @@ fn class_ref(p: &Value) -> Result<Option<ClassRef>, String> {
 pub(super) fn ensure_unique_class(l: &mut rustgis_map::Layer, field: &str, value: &str) -> Result<(), String> {
     use rustgis_map::symbology::MAX_UNIQUE;
     rustgis_map::symbology::validate_class_name(value)?;
-    let fi = l.dataset.field_index(field).ok_or_else(|| format!("no field named '{field}'"))?;
+    let fi = l
+        .dataset
+        .field_index(field)
+        .ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{field}'")))?;
     let field = l.dataset.fields.get(fi).map(|f| f.name.clone()).ok_or("no such field")?;
     let g = l.geometry_type();
     let single = match &l.renderer {

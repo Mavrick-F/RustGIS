@@ -13,7 +13,7 @@ use crate::columns::{CellBytes, ReadBuilder};
 use crate::formats::{CrsSupport, by_extension};
 use crate::memory::allocation_block;
 use crate::raster::{Crs, planetary};
-use crate::{Coord, DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
+use crate::{Coord, DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value, ValueRef};
 
 pub use crate::dbf::{CPG_SPELLINGS, DBF_SPELLINGS};
 
@@ -48,7 +48,7 @@ pub const BYTES_CEILING: u64 = 4 << 30;
 ///   7.75.
 ///
 /// Planned at 8: at the limit, even the costliest measured takes about a quarter of the memory.
-const MEMORY_PER_BYTE: u64 = 8;
+pub(crate) const MEMORY_PER_BYTE: u64 = 8;
 
 /// Largest file read into memory on this computer (#2408): on the desktop as much as a quarter of
 /// its memory holds at [`MEMORY_PER_BYTE`] a byte, from [`BYTES_FLOOR`] up to [`BYTES_CEILING`],
@@ -283,7 +283,7 @@ fn read_city_member(file_name: &str, bytes: &[u8], crs: Option<Crs>) -> Result<V
 /// LandXML, RSS, Atom, GeoRSS, XML that isn't a city model) stays within [`BYTES_FLOOR`], as
 /// before #2408; the others take [`max_bytes`].
 pub fn read_layers(file_name: &str, bytes: &[u8]) -> Result<Vec<LayerRead>> {
-    vector_read::read_named(ReadInput::bytes(file_name, bytes), Mode::Layers)
+    vector_read::read_named(ReadInput::bytes(file_name, bytes).for_import(), Mode::Layers)
 }
 
 /// The extension of a file from its first bytes, for a download whose address doesn't say:
@@ -349,6 +349,12 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<(Dataset, ReadReport)
 /// Reads an upload, optionally choosing the encoding for dBASE text in a table or ZIP.
 pub fn read_bytes_with_encoding(file_name: &str, bytes: &[u8], encoding: Option<&str>) -> Result<(Dataset, ReadReport)> {
     vector_read::first(ReadInput::bytes(file_name, bytes).with_encoding(encoding))
+}
+
+/// Reads a whole file for Add Data. Other geometry types from a mixed JSON feature are kept
+/// in the report's split datasets so the caller can add them together.
+pub fn read_import(input: ReadInput<'_>) -> Result<(Dataset, ReadReport)> {
+    vector_read::first(input.for_import())
 }
 
 /// Reads owned vector bytes, letting a provider take the allocation if it needs to retain them.
@@ -1020,7 +1026,7 @@ impl<'a> Row<'a> {
     }
 
     /// Its value in field `field`, or Null where it has none.
-    pub(crate) fn value(&self, field: usize) -> &'a Value {
+    pub(crate) fn value(&self, field: usize) -> ValueRef<'a> {
         self.row.value(field)
     }
 
@@ -2466,10 +2472,60 @@ pub fn read_geojson_with_limit(text: &str, name: &str, bytes: usize) -> Result<(
     read_geojson_budget(text, name, Some(bytes))
 }
 
+#[derive(Clone, Copy, Default)]
+struct GeoJsonBudget {
+    paste: Option<usize>,
+    max_limit: Option<usize>,
+}
+
+impl GeoJsonBudget {
+    fn planned(self) -> u64 {
+        let planned = max_bytes().saturating_mul(MEMORY_PER_BYTE);
+        self.max_limit.map_or(planned, |limit| planned.min(limit as u64))
+    }
+
+    fn limit(self) -> usize {
+        usize::try_from(self.planned()).unwrap_or(usize::MAX).min(self.paste.unwrap_or(usize::MAX))
+    }
+}
+
 fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<(Dataset, ReadReport)> {
-    let planned = max_bytes().saturating_mul(MEMORY_PER_BYTE);
-    let limit = usize::try_from(planned).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
-    let mut scan = CollectionScan { start: text.as_ptr() as usize, limit, paste_budget: budget, ..CollectionScan::default() };
+    read_geojson_impl(text, name, GeoJsonBudget { paste: budget, max_limit: None }, false).map(|(ds, report, _)| (ds, report))
+}
+
+/// Whole imports can give a collection's geometry types separate layers. Retry only when the
+/// ordinary read skipped a GeometryCollection, and retain its loss report when the split exceeds
+/// the budget.
+pub(crate) fn read_geojson_for_import(text: &str, name: &str) -> Result<(Dataset, ReadReport)> {
+    let (ds, report, skipped_collection) = read_geojson_impl(text, name, GeoJsonBudget::default(), false)?;
+    if !skipped_collection {
+        return Ok((ds, report));
+    }
+    drop((ds, report));
+    match read_geojson_collections(text, name) {
+        Err(DataError::Cancelled) => Err(DataError::Cancelled),
+        Err(_) => read_geojson(text, name),
+        read => read,
+    }
+}
+
+/// Reads GeoJSON with multi-member collections preserved and split by geometry type,
+/// without falling back to the single-dataset reader on budget refusal.
+pub(crate) fn read_geojson_collections(text: &str, name: &str) -> Result<(Dataset, ReadReport)> {
+    read_geojson_impl(text, name, GeoJsonBudget::default(), true).map(|(ds, report, _)| (ds, report))
+}
+
+/// [`read_geojson_collections`], further bounded by `limit` bytes of working and decoded memory
+/// (such as a source whole-read budget).
+pub(crate) fn read_geojson_collections_within(text: &str, name: &str, limit: usize) -> Result<(Dataset, ReadReport)> {
+    read_geojson_impl(text, name, GeoJsonBudget { paste: None, max_limit: Some(limit) }, true).map(|(ds, report, _)| (ds, report))
+}
+
+fn read_geojson_impl(text: &str, name: &str, budget: GeoJsonBudget, collections: bool) -> Result<(Dataset, ReadReport, bool)> {
+    let limit = budget.limit();
+    let summary = CollectionSummary { collections, ..Default::default() };
+    let mut scan =
+        CollectionScan { start: text.as_ptr() as usize, limit, summary, paste_budget: budget.paste, ..CollectionScan::default() };
     match stream_features(text, &mut scan) {
         Ok((rest, members)) => match rest.get("type").and_then(Json::as_str) {
             Some("FeatureCollection") => {
@@ -2487,16 +2543,18 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                 }
                 if let DirectGeoJson::Building(columns) = scan.direct {
                     let mut report = geojson_report(scan.summary.skipped, &scan.summary.members);
+                    let skipped_collection = scan.summary.skipped_collection;
                     drop(scan.summary);
                     drop(scan.ranges);
                     let mut ds = Dataset::new(
-                        copy_read_text(name).map_err(|_| geojson_workspace_error(budget))?,
+                        copy_read_text(name).map_err(|_| geojson_workspace_error(budget.paste))?,
                         GeometryType::None,
                         columns.fields,
                     );
                     ds.features = columns.builder.finish();
                     let declared = declared_crs(&rest, &mut report.messages)?;
-                    return settle_geojson(ds, report, declared, columns.zm);
+                    let (ds, report) = settle_geojson(ds, report, declared, columns.zm)?;
+                    return Ok((ds, report, skipped_collection));
                 }
                 let staging = crate::memory::allocation_block(scan.ranges.capacity().saturating_mul(size_of::<(usize, usize)>()));
                 let rows = scan.ranges.into_iter().map(|(start, end)| {
@@ -2504,11 +2562,13 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                         .map(|value| (GeoJsonRow::Raw(value), 0))
                         .ok_or_else(|| DataError::Format("GeoJSON: a feature could not be read a second time".into()))
                 });
-                finish_geojson(name, &rest, scan.summary, budget, staging, 0, rows)
+                let skipped_collection = scan.summary.skipped_collection;
+                let (ds, report) = finish_geojson(name, &rest, scan.summary, budget, staging, 0, rows)?;
+                Ok((ds, report, skipped_collection))
             }
             Some(_) => {
                 drop(scan);
-                read_geojson_value_budget(Json::Object(rest), name, budget, Some(text))
+                read_geojson_value_budget(Json::Object(rest), name, budget, Some(text), collections)
             }
             None => Err(DataError::Format("GeoJSON: missing \"type\"".into())),
         },
@@ -3777,6 +3837,44 @@ pub fn geojson_zm_positions(mut g: &Json) -> usize {
     }
 }
 
+/// Decodes a collection without losing members. The JSON tree is already depth-limited, and
+/// the caller has planned for its geometry workspace. Unreadable members refuse the collection.
+fn geojson_collection(row: &Json) -> Result<Option<(Geometry, Vec<Geometry>, [bool; 3])>> {
+    fn visit(g: &Json, depth: usize, by_kind: &mut [Vec<Geometry>; 3], zm: &mut [bool; 3]) -> Result<bool> {
+        crate::progress::check()?;
+        if depth >= 64 {
+            return Ok(false);
+        }
+        if g.get("type").and_then(Json::as_str) == Some("GeometryCollection") {
+            let Some(members) = g.get("geometries").and_then(Json::as_array) else { return Ok(false) };
+            for member in members {
+                if !visit(member, depth + 1, by_kind, zm)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(!members.is_empty());
+        }
+        let Some(geometry) = geometry_from_geojson(g) else { return Ok(false) };
+        if let Some(slot) = crate::source::split::KINDS.iter().position(|kind| *kind == geometry.kind())
+            && let (Some(parts), Some(had_z)) = (by_kind.get_mut(slot), zm.get_mut(slot))
+        {
+            *had_z |= geojson_zm_positions(g) > 0;
+            parts.push(geometry);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    let Some(g) = row.get("geometry") else { return Ok(None) };
+    let mut by_kind = [Vec::new(), Vec::new(), Vec::new()];
+    let mut zm = [false; 3];
+    if !visit(g, 0, &mut by_kind, &mut zm)? {
+        return Ok(None);
+    }
+    let mut geometries = by_kind.into_iter().filter_map(crate::wkb::merge);
+    Ok(geometries.next().map(|first| (first, geometries.collect(), zm)))
+}
+
 /// A feature's geometry: `Ok(None)` for none, `Err` for one that can't be read.
 pub(crate) fn geojson_geometry(f: &Json) -> std::result::Result<Option<Geometry>, ()> {
     match f.get("geometry").filter(|g| !g.is_null()) {
@@ -3917,6 +4015,8 @@ struct CollectionSummary {
     kept: usize,
     skipped: usize,
     members: FeatureMembers,
+    collections: bool,
+    skipped_collection: bool,
 }
 
 impl CollectionSummary {
@@ -3947,7 +4047,18 @@ impl CollectionSummary {
             self.schema.see_checked(key, value, check, paste_budget)?;
         }
         check(self.schema.bytes().saturating_add(geometry_workspace))?;
-        let geometry = geojson_geometry(feature).ok();
+        let geometry = match geojson_geometry(feature) {
+            Ok(geom) => Some(geom),
+            Err(()) => {
+                let collection = feature.pointer("/geometry/type").and_then(Json::as_str) == Some("GeometryCollection");
+                if self.collections && collection {
+                    Some(None)
+                } else {
+                    self.skipped_collection |= collection;
+                    None
+                }
+            }
+        };
         let valid = geometry.is_some();
         self.kept += usize::from(valid);
         self.skipped += usize::from(!valid);
@@ -4028,12 +4139,14 @@ impl CollectionScan {
 
 impl FeatureSink for CollectionScan {
     fn restart(&mut self) {
-        let direct = if self.paste_budget.is_none() { DirectGeoJson::Start } else { DirectGeoJson::Off };
+        let collections = self.summary.collections;
+        let direct = if self.paste_budget.is_none() && !collections { DirectGeoJson::Start } else { DirectGeoJson::Off };
         *self = Self {
             start: self.start,
             limit: self.limit,
             root_bytes: self.root_bytes,
             paste_budget: self.paste_budget,
+            summary: CollectionSummary { collections, ..Default::default() },
             direct,
             ..Self::default()
         };
@@ -4094,13 +4207,12 @@ fn finish_geojson<'a>(
     name: &str,
     root: &Map<String, Json>,
     summary: CollectionSummary,
-    budget: Option<usize>,
+    budget: GeoJsonBudget,
     staging: usize,
     initial_rows: usize,
     rows: impl Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>,
 ) -> Result<(Dataset, ReadReport)> {
-    let CollectionSummary { schema, kept, skipped, members } = summary;
-    let mut report = geojson_report(skipped, &members);
+    let CollectionSummary { schema, kept, mut skipped, members, collections, skipped_collection: _ } = summary;
     let width = schema.order.len();
     // Every feature gets a cell for every field, those it lacks too: many features with
     // properties spread over many fields would take far more than the file. Refused when the
@@ -4109,7 +4221,7 @@ fn finish_geojson<'a>(
     // guards the desktop, and the browser no less than before #2408.
     let cells = (kept as u64).saturating_mul(width as u64);
     let table = cells.saturating_mul(std::mem::size_of::<Value>() as u64);
-    if let Some(budget) = budget {
+    if let Some(budget) = budget.paste {
         let rows = (kept as u64).saturating_mul(std::mem::size_of::<crate::Feature>() as u64);
         let schema = (width as u64).saturating_mul(PASTE_SCHEMA_BYTES_PER_FIELD as u64);
         if table.saturating_add(rows).saturating_add(schema) > budget as u64 {
@@ -4118,9 +4230,9 @@ fn finish_geojson<'a>(
             )));
         }
     }
-    let planned = max_bytes().saturating_mul(MEMORY_PER_BYTE);
+    let planned = budget.planned();
     let too_large = || {
-        DataError::Format(if let Some(budget) = budget {
+        DataError::Format(if let Some(budget) = budget.paste {
             format!("{name}: the expanded features exceed {budget} bytes of paste preparation; paste fewer features or fields at a time")
         } else {
             format!("{name}: the expanded GeoJSON features exceed the planned memory; use fewer fields or split the file")
@@ -4137,7 +4249,7 @@ fn finish_geojson<'a>(
     }
     let Schema { order, index, .. } = schema;
     drop(index);
-    let limit = usize::try_from(planned).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
+    let limit = budget.limit();
     let scratch = staging.saturating_add(geojson_object_bytes(root));
     let schema_slots = allocation_block(width.saturating_mul(size_of::<Field>())).saturating_add(allocation_block(name.len()));
     let mut schema_peak = scratch
@@ -4157,9 +4269,9 @@ fn finish_geojson<'a>(
     let mut ds = Dataset::new(copy_read_text(name).map_err(|_| too_large())?, GeometryType::None, fields);
     let mut builder = ReadBuilder::new(&ds.fields);
     let left = limit.checked_sub(scratch.saturating_add(read_schema_bytes(&ds))).ok_or_else(too_large)?;
-    let declared = declared_crs(root, &mut report.messages)?;
-    // Only features kept count toward the heights dropped.
-    let mut zm = 0usize;
+    // Only features kept count toward the heights dropped. Split rows share the input row ID.
+    let (mut zm, mut mixed, mut id) = (0usize, 0usize, 0u64);
+    let mut zm_by_kind = [false; 3];
     for row in rows {
         crate::progress::check()?;
         let (row, staged_rows) = row?;
@@ -4181,17 +4293,63 @@ fn finish_geojson<'a>(
         if builder.held_bytes().saturating_add(geometry_workspace) > conversion {
             return Err(too_large());
         }
-        let Ok(geom) = geojson_geometry(&row) else { continue };
-        let had_z = geom.is_some() && geojson_has_z(&row);
-        let fixed = builder.held_bytes().saturating_add(geom.heap_bytes(&allocation_block));
+        let (geom, others, row_zm) = match geojson_geometry(&row) {
+            Ok(geom) => {
+                let had_z = geom.is_some() && geojson_has_z(&row);
+                let by_kind = crate::source::split::KINDS.map(|kind| had_z && geom.as_ref().is_some_and(|g| g.kind() == kind));
+                (geom, Vec::new(), by_kind)
+            }
+            Err(()) if collections && row.pointer("/geometry/type").and_then(Json::as_str) == Some("GeometryCollection") => {
+                let Some((first, others, by_kind)) = geojson_collection(&row)? else {
+                    // Only a collection retried here still needs to be counted as skipped.
+                    skipped += 1;
+                    continue;
+                };
+                (Some(first), others, by_kind)
+            }
+            Err(()) => continue,
+        };
+        let other_bytes = others.iter().map(|g| g.heap_bytes(&allocation_block)).fold(0usize, usize::saturating_add);
+        let fixed = builder.held_bytes().saturating_add(geom.heap_bytes(&allocation_block)).saturating_add(other_bytes);
         let attrs =
             geojson_attrs(&mut row, &ds.fields, |bytes| if fixed.saturating_add(bytes) > conversion { Err(too_large()) } else { Ok(()) })?;
         drop(row);
-        zm += usize::from(had_z);
-        builder.push_next(geom, attrs, row_limit, too_large)?;
+        id += 1;
+        zm += usize::from(row_zm.into_iter().any(|lost| lost));
+        for (seen, lost) in zm_by_kind.iter_mut().zip(row_zm) {
+            *seen |= lost;
+        }
+        mixed += usize::from(!others.is_empty());
+        if !others.is_empty() {
+            let mut pending = other_bytes.saturating_add(geom.heap_bytes(&allocation_block));
+            let attrs_bytes = attrs.iter().fold(allocation_block(attrs.capacity().saturating_mul(size_of::<Value>())), |n, v| {
+                n.saturating_add(v.heap_bytes(&allocation_block))
+            });
+            for other in others {
+                pending = pending.saturating_sub(other.heap_bytes(&allocation_block));
+                let available = row_limit.checked_sub(pending.saturating_add(attrs_bytes)).ok_or_else(too_large)?;
+                if builder.held_bytes().saturating_add(attrs_bytes) > available {
+                    return Err(too_large());
+                }
+                builder.push(id, Some(other), attrs.clone(), available, too_large)?;
+            }
+        }
+        builder.push(id, geom, attrs, row_limit, too_large)?;
     }
     ds.features = builder.finish();
-    settle_geojson(ds, report, declared, zm)
+    let mut report = geojson_report(skipped, &members);
+    let declared = declared_crs(root, &mut report.messages)?;
+    let (mut ds, mut report) = settle_geojson(ds, report, declared, zm)?;
+    if collections && mixed > 0 {
+        report.split = crate::source::split::split(&mut ds, left).map(|split| split.ok_or_else(too_large))??;
+        for layer in std::iter::once(&mut ds).chain(&mut report.split) {
+            layer.zm_dropped = crate::source::split::KINDS.iter().zip(zm_by_kind).any(|(kind, lost)| *kind == layer.geometry_type && lost);
+        }
+        // Selection and rename use the original object name until the layers are added.
+        ds.name = name.to_string();
+        report.messages.push(crate::source::split::mixed_note(mixed));
+    }
+    Ok((ds, report))
 }
 
 fn geojson_report(skipped: usize, members: &FeatureMembers) -> ReadReport {
@@ -4244,7 +4402,13 @@ fn settle_geojson(
 /// Reads a GeoJSON document already parsed: a FeatureCollection, Feature or bare geometry. Only a
 /// FeatureCollection's `crs` is read (a Feature's or a geometry's isn't part of the legacy text).
 /// `text`, the document's, gives a Feature's keys their order.
-fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>, text: Option<&str>) -> Result<(Dataset, ReadReport)> {
+fn read_geojson_value_budget(
+    mut root: Json,
+    name: &str,
+    budget: GeoJsonBudget,
+    text: Option<&str>,
+    collections: bool,
+) -> Result<(Dataset, ReadReport, bool)> {
     let mut feature_text = None;
     let mut top = Map::new();
     let rows = match root.get("type").and_then(Json::as_str) {
@@ -4277,13 +4441,13 @@ fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>, 
         }
         None => return Err(DataError::Format("GeoJSON: missing \"type\"".into())),
     };
-    let mut summary = CollectionSummary::default();
+    let mut summary = CollectionSummary { collections, ..Default::default() };
     let mut decoded = allocation_block(rows.capacity().saturating_mul(size_of::<Json>()));
     for row in &rows {
         crate::progress::check()?;
         decoded = decoded.saturating_add(geojson_decoded_bytes(row));
     }
-    let limit = usize::try_from(max_bytes().saturating_mul(MEMORY_PER_BYTE)).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
+    let limit = budget.limit();
     let fixed = decoded.saturating_add(geojson_object_bytes(&top));
     for row in &rows {
         crate::progress::check()?;
@@ -4291,8 +4455,8 @@ fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>, 
             row,
             feature_text,
             geojson_geometry_workspace(row),
-            &mut |bytes| check_geojson_limit(limit, fixed.saturating_add(bytes), budget),
-            budget,
+            &mut |bytes| check_geojson_limit(limit, fixed.saturating_add(bytes), budget.paste),
+            budget.paste,
         )?;
     }
     let initial_rows = decoded;
@@ -4300,7 +4464,9 @@ fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>, 
         decoded = decoded.saturating_sub(geojson_decoded_bytes(&row));
         Ok((GeoJsonRow::Parsed(row), decoded))
     });
-    finish_geojson(name, &top, summary, budget, 0, initial_rows, rows)
+    let skipped_collection = summary.skipped_collection;
+    let (ds, report) = finish_geojson(name, &top, summary, budget, 0, initial_rows, rows)?;
+    Ok((ds, report, skipped_collection))
 }
 
 fn json_type(v: &Json) -> Option<FieldType> {
@@ -4488,19 +4654,19 @@ impl Serialize for Properties<'_> {
 }
 
 /// An attribute value as a GeoJSON property: what [`Value::to_json`] gives, its text not copied.
-struct Property<'a>(&'a Value);
+struct Property<'a>(ValueRef<'a>);
 
 impl Serialize for Property<'_> {
     /// A date or date-time is written as its text.
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         match self.0 {
-            Value::Null => s.serialize_unit(),
-            Value::Int(i) => s.serialize_i64(*i),
+            ValueRef::Null => s.serialize_unit(),
+            ValueRef::Int(i) => s.serialize_i64(i),
             // JSON writes a number that isn't finite as null.
-            Value::Float(f) => s.serialize_f64(*f),
-            Value::Text(t) => s.serialize_str(t),
-            Value::Bool(b) => s.serialize_bool(*b),
-            v @ (Value::Date(_) | Value::DateTime(_)) => s.collect_str(v),
+            ValueRef::Float(f) => s.serialize_f64(f),
+            ValueRef::Text(t) => s.serialize_str(t),
+            ValueRef::Bool(b) => s.serialize_bool(b),
+            v @ (ValueRef::Date(_) | ValueRef::DateTime(_)) => s.collect_str(&v),
         }
     }
 }
@@ -6448,7 +6614,7 @@ pub(crate) fn type_text_columns_keeping(ds: &mut Dataset, keep: impl Fn(usize, &
             continue;
         }
         let ty = text_type(ds.features.rows().filter_map(|f| match f.get(i) {
-            Some(Value::Text(t)) => Some(t.as_str()),
+            Some(ValueRef::Text(t)) => Some(t),
             _ => None,
         }));
         if ty == FieldType::Text {
@@ -6512,9 +6678,9 @@ pub(crate) fn csv_needs_guard(text: &str) -> bool {
 
 /// What goes before a cell's file text, an apostrophe when the spreadsheet guard applies, and
 /// that text.
-pub(crate) fn csv_cell(v: &Value) -> (&'static str, Cow<'_, str>) {
+pub(crate) fn csv_cell(v: ValueRef<'_>) -> (&'static str, Cow<'_, str>) {
     let guard = match v {
-        Value::Text(t) if csv_needs_guard(t) => "'",
+        ValueRef::Text(t) if csv_needs_guard(t) => "'",
         _ => "",
     };
     (guard, v.file_text())
@@ -7723,10 +7889,9 @@ fn retained_cost(ds: &Dataset) -> usize {
     let fields = ds.fields.iter().fold(0usize, |sum, f| sum.saturating_add(std::mem::size_of::<Field>()).saturating_add(f.name.capacity()));
     ds.features.rows().fold(fields.saturating_mul(2), |sum, f| {
         let coords = f.geometry().map_or(0, |g| g.coord_count().saturating_mul(std::mem::size_of::<crate::Coord>()));
-        let row = f.values().fold(
-            std::mem::size_of::<crate::Feature>()
-                .saturating_add(coords)
-                .saturating_add(f.values().len().saturating_mul(std::mem::size_of::<Value>())),
+        let width = f.values().len();
+        let row = (0..width).filter_map(|i| f.stored_value(i)).fold(
+            std::mem::size_of::<crate::Feature>().saturating_add(coords).saturating_add(width.saturating_mul(std::mem::size_of::<Value>())),
             |row, value| {
                 row.saturating_add(match value {
                     Value::Text(s) => s.capacity(),
@@ -8431,10 +8596,10 @@ fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8]) {
             continue;
         }
         let whole = ds.features.rows().all(|f| match f.get(fi) {
-            Some(Value::Float(v)) => v.fract() == 0.0 && v.abs() < LIMIT,
+            Some(ValueRef::Float(v)) => v.fract() == 0.0 && v.abs() < LIMIT,
             _ => true,
         });
-        let any = ds.features.rows().any(|f| matches!(f.get(fi), Some(Value::Float(_))));
+        let any = ds.features.rows().any(|f| matches!(f.get(fi), Some(ValueRef::Float(_))));
         if !whole || !any {
             continue;
         }
@@ -8629,12 +8794,13 @@ pub fn dates_as_text_note(fields: &[Field], target: &str) -> Option<String> {
 /// Counts, for each field, the date-times at an offset other than UTC's (`+02:00`), which a
 /// GeoPackage holds in UTC: the moment is kept, the offset it was shown at isn't.
 pub fn offset_dates<'a>(features: impl IntoIterator<Item = crate::RowRef<'a>>, fields: &[Field]) -> Vec<usize> {
-    let offset = |v: &Value| matches!(v, Value::DateTime(t) if t.offset().is_some_and(|o| o != 0));
+    let offset = |v: ValueRef<'_>| matches!(v, ValueRef::DateTime(t) if t.offset().is_some_and(|o| o != 0));
     let mut counts = vec![0usize; fields.len()];
     for f in features {
         for ((n, field), v) in counts.iter_mut().zip(fields).zip(f.values()) {
             // Text in a date field that reads as a date is written as that date (as a read takes it).
-            let text = matches!(v, Value::Text(t) if field.ty.is_temporal() && offset(&Value::parse_stored_counted(t, field.ty).0));
+            let text =
+                matches!(v, ValueRef::Text(t) if field.ty.is_temporal() && offset(Value::parse_stored_counted(t, field.ty).0.view()));
             if offset(v) || text {
                 *n += 1;
             }
@@ -8646,17 +8812,17 @@ pub fn offset_dates<'a>(features: impl IntoIterator<Item = crate::RowRef<'a>>, f
 /// Whether a value written to a date field of type `ty` has digits past the millisecond, which a
 /// GeoPackage's DATETIME doesn't keep (text that reads as a date-time counts as that, digits past
 /// the microsecond included).
-pub(crate) fn past_millisecond(v: &Value, ty: FieldType) -> bool {
+pub(crate) fn past_millisecond(v: ValueRef<'_>, ty: FieldType) -> bool {
     // A moment in a date field is written as it is, and reads as null ([`text_in_dates`] counts
     // it); in any other field a date-time is written to the millisecond.
     if ty == FieldType::Date {
         return false;
     }
-    let fine = |v: &Value| matches!(v, Value::DateTime(t) if t.micros().rem_euclid(1000) != 0);
+    let fine = |v: ValueRef<'_>| matches!(v, ValueRef::DateTime(t) if t.micros().rem_euclid(1000) != 0);
     fine(v)
-        || matches!(v, Value::Text(t) if ty.is_temporal() && {
+        || matches!(v, ValueRef::Text(t) if ty.is_temporal() && {
             let (d, cut) = Value::parse_stored_counted(t, ty);
-            cut || fine(&d)
+            cut || fine(d.view())
         })
 }
 
@@ -8742,9 +8908,9 @@ pub fn text_in_dates<'a>(features: impl IntoIterator<Item = crate::RowRef<'a>>, 
     let mut counts = vec![0usize; fields.len()];
     for f in features {
         for ((n, field), v) in counts.iter_mut().zip(fields).zip(f.values()) {
-            let text = matches!(v, Value::Text(t) if !v.asks_null() && Value::parse_stored_counted(t, field.ty).0.is_null());
-            let moment = field.ty == FieldType::Date && matches!(v, Value::DateTime(t) if !t.is_date());
-            let other = matches!(v, Value::Int(_) | Value::Float(_) | Value::Bool(_));
+            let text = matches!(v, ValueRef::Text(t) if !v.asks_null() && Value::parse_stored_counted(t, field.ty).0.is_null());
+            let moment = field.ty == FieldType::Date && matches!(v, ValueRef::DateTime(t) if !t.is_date());
+            let other = matches!(v, ValueRef::Int(_) | ValueRef::Float(_) | ValueRef::Bool(_));
             if field.ty.is_temporal() && (text || moment || other) {
                 *n += 1;
             }
@@ -9017,7 +9183,7 @@ fn shapefile_decimals(ds: &Dataset, check: fn() -> Result<()>) -> Result<Vec<usi
             continue;
         }
         for (k, max) in &mut maxima {
-            if let Some(v) = row.values().nth(*k).and_then(Value::as_f64).filter(|v| v.is_finite()) {
+            if let Some(v) = row.values().nth(*k).and_then(ValueRef::as_f64).filter(|v| v.is_finite()) {
                 *max = max.max(v.abs());
             }
         }
@@ -9039,11 +9205,11 @@ fn dbf_decimals(max: f64) -> usize {
 /// The number a `.dbf` numeric field of type `ty` with `d` decimals holds for `v`: none for a
 /// value that isn't a number, or one rejected by the selected column's `width` and precision.
 /// Rejected numbers are left empty rather than cut short.
-fn dbf_number(v: &Value, ty: FieldType, d: usize, width: usize) -> Option<f64> {
+fn dbf_number(v: ValueRef<'_>, ty: FieldType, d: usize, width: usize) -> Option<f64> {
     let x = v.as_f64().filter(|x| {
         // A whole number past 2^53 would be held only rounded (dBase's decimal text goes through
         // f64), and one too small for the field's decimals would read 0.
-        let exact = !(matches!(v, Value::Int(i) if i.unsigned_abs() > 1 << 53)
+        let exact = !(matches!(v, ValueRef::Int(i) if i.unsigned_abs() > 1 << 53)
             || ty == FieldType::Double && *x != 0.0 && x.abs() < 0.5 * 10f64.powi(-(d as i32)));
         exact && format!("{x:.d$}").len() <= width
     })?;
@@ -9056,8 +9222,8 @@ fn dbf_number(v: &Value, ty: FieldType, d: usize, width: usize) -> Option<f64> {
 /// `None` when the fixed-point text holds it, when the exponent text doesn't fit or doesn't read
 /// back as `v`, or when `v` is a whole number (`Value::Int`) past 2^53, which it would hold only
 /// rounded.
-fn dbf_float_exponent(v: &Value, ty: FieldType, d: usize, width: usize) -> Option<String> {
-    if matches!(v, Value::Int(i) if i.unsigned_abs() > 1 << 53) {
+fn dbf_float_exponent(v: ValueRef<'_>, ty: FieldType, d: usize, width: usize) -> Option<String> {
+    if matches!(v, ValueRef::Int(i) if i.unsigned_abs() > 1 << 53) {
         return None;
     }
     let x = v.as_f64().filter(|x| matches!(ty, FieldType::Double | FieldType::Integer) && x.is_finite())?;
@@ -9075,11 +9241,11 @@ fn dbf_float_exponent(v: &Value, ty: FieldType, d: usize, width: usize) -> Optio
 
 /// The day a `.dbf` date field holds for `v`: a date, a date-time at midnight without a zone, or
 /// text that is one. Anything else is left empty.
-fn dbf_date(v: &Value) -> Option<crate::date::Date> {
+fn dbf_date(v: ValueRef<'_>) -> Option<crate::date::Date> {
     match v {
-        Value::Date(d) => Some(*d),
-        Value::DateTime(t) if t.is_date() => Some(t.date()),
-        Value::Text(t) => match Value::parse_stored(t, FieldType::Date) {
+        ValueRef::Date(d) => Some(d),
+        ValueRef::DateTime(t) if t.is_date() => Some(t.date()),
+        ValueRef::Text(t) => match Value::parse_stored(t, FieldType::Date) {
             Value::Date(d) => Some(d),
             _ => None,
         },
@@ -9088,10 +9254,10 @@ fn dbf_date(v: &Value) -> Option<crate::date::Date> {
 }
 
 /// The Boolean values the dBase writer accepts; an incompatible value is left empty.
-fn dbf_boolean(value: &Value) -> Option<bool> {
+fn dbf_boolean(value: ValueRef<'_>) -> Option<bool> {
     match value {
-        Value::Bool(b) => Some(*b),
-        Value::Int(i) => Some(*i != 0),
+        ValueRef::Bool(b) => Some(b),
+        ValueRef::Int(i) => Some(i != 0),
         _ => None,
     }
 }
@@ -9159,7 +9325,7 @@ impl CsvLosses {
     /// Adds `feature`'s losses, its point written where `place` puts it.
     fn count(&mut self, feature: &Row<'_>, gt: GeometryType, place: &dyn Fn(Coord) -> Option<Coord>) {
         for (count, value) in self.guarded.iter_mut().zip(feature.values()) {
-            *count += usize::from(matches!(value, Value::Text(text) if csv_needs_guard(text)));
+            *count += usize::from(matches!(value, ValueRef::Text(text) if csv_needs_guard(text)));
         }
         let geometry = feature.geometry.as_deref();
         let point = if self.points { geometry.and_then(Geometry::label_point) } else { None };
@@ -9468,7 +9634,7 @@ impl TextLosses {
                         column.add(text);
                     }
                 }
-                let Value::Text(s) = v else { continue };
+                let ValueRef::Text(s) = v else { continue };
                 // A value is counted once, however many copies of it are written (a KML name
                 // field's extended data, a GPX multipoint's waypoints): by its first copy, the
                 // name, whose loss is never less than the extended data's.
@@ -9477,7 +9643,6 @@ impl TextLosses {
                         shapefile_encode::count_dbf_text_loss(s, loss);
                         continue;
                     }
-                    let s = s.as_str();
                     let trimmed = s.trim();
                     let count = match read {
                         TextRead::Cell if s.is_empty() => &mut loss.blank,
@@ -10184,7 +10349,7 @@ fn kept_column(ds: &Dataset, k: usize, name: &str, style: &DbfStyle, new: Spec) 
     let kept = Spec { ty, len: was.len, decimals: was.decimals };
     let encoding = style.encoding.decoder();
     // Bytes of a value's text in the file's code page.
-    let encoded_len = |v: &Value| {
+    let encoded_len = |v: ValueRef<'_>| {
         use shapefile::dbase::encoding::Encoding;
         let text = v.to_string();
         encoding.encode(&text).map_or(text.len(), |b| b.len())
@@ -10982,6 +11147,83 @@ mod tests {
         let city = br#"<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0"></core:CityModel>"#;
         let e = with_max_bytes(8, || crate::citygml::read("a.gml", city, None)).unwrap_err().to_string();
         assert_eq!(e, file_size_error("a.gml", 8));
+    }
+
+    /// When splitting a mixed GeoJSON collection exceeds the planned memory budget, whole import
+    /// falls back to the ordinary loss report (`DroppedFeature`, no split layers). Non-import
+    /// `read_geojson` still reports a multi-member collection as `DroppedFeature`, and a file
+    /// with only non-collection unreadable features does not report a skipped collection.
+    #[test]
+    fn geojson_import_falls_back_to_loss_report_when_split_exceeds_budget() {
+        let payload = "x".repeat(1024);
+        let collection_feature = format!(
+            r#"{{"type":"Feature","properties":{{"a":"{payload}"}},"geometry":{{"type":"GeometryCollection","geometries":[
+                {{"type":"Point","coordinates":[1,2]}},
+                {{"type":"LineString","coordinates":[[2,3],[3,4]]}},
+                {{"type":"Polygon","coordinates":[[[4,4],[5,4],[5,5],[4,4]]]}}
+            ]}}}}"#
+        );
+        let mut features =
+            vec![r#"{"type":"Feature","properties":{"a":"ok"},"geometry":{"type":"Point","coordinates":[0,0]}}"#.to_string()];
+        features.extend(std::iter::repeat_n(collection_feature, 32));
+        let mixed = format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","));
+        // Non-import read skips the valid multi-member collections with DroppedFeature.
+        let (ordinary_ds, ordinary_report) = read_geojson(&mixed, "sites").unwrap();
+        assert_eq!(ordinary_ds.features.len(), 1);
+        assert_eq!(ordinary_report.skipped, 32);
+        assert_eq!(
+            ordinary_report.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedFeature)).count(),
+            1,
+            "{:?}",
+            ordinary_report.messages
+        );
+        // A tight budget fits the ordinary read (which skips the collection rows one at a time)
+        // but refuses the expanded/split rows, so `read_geojson_for_import` falls back to the loss report.
+        let tight = 4096u64;
+        assert!(with_max_bytes(tight, || read_geojson(&mixed, "sites")).is_ok());
+        assert!(with_max_bytes(tight, || read_geojson_collections(&mixed, "sites")).is_err());
+        let (ds, report) = with_max_bytes(tight, || read_geojson_for_import(&mixed, "sites")).unwrap();
+        assert!(report.split.is_empty());
+        assert_eq!(ds.features.len(), 1);
+        assert_eq!(report.skipped, 32);
+        assert_eq!(
+            report.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedFeature)).count(),
+            1,
+            "{:?}",
+            report.messages
+        );
+        // With room to spare, the same input splits into 3 layers with no loss notices.
+        let (ds, report) = read_geojson_for_import(&mixed, "sites").unwrap();
+        assert_eq!(report.split.len(), 2);
+        assert_eq!(report.skipped, 0);
+        assert!(report.messages.iter().all(|m| m.loss.is_none()), "{:?}", report.messages);
+        assert_eq!(ds.features.len(), 33);
+
+        // An unreadable non-collection feature does not mark `skipped_collection`, avoiding a
+        // redundant second pass.
+        let bad_point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"note":"GeometryCollection"},"geometry":{"type":"Point","coordinates":["x",2]}}]}"#;
+        let (_, bad_report, skipped_collection) = read_geojson_impl(bad_point, "sites", GeoJsonBudget::default(), false).unwrap();
+        assert_eq!(bad_report.skipped, 1);
+        assert!(!skipped_collection);
+        let (_, bad_import) = read_geojson_for_import(bad_point, "sites").unwrap();
+        assert_eq!(bad_import.skipped, 1);
+        assert_eq!(bad_import.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedFeature)).count(), 1);
+    }
+
+    #[test]
+    fn geojson_split_marks_only_geometry_types_with_heights() {
+        let mixed = r#"{"type":"GeometryCollection","geometries":[
+            {"type":"Point","coordinates":[1,2,3]},
+            {"type":"Polygon","coordinates":[[[4,4],[5,4],[5,5],[4,4]]]}]}"#;
+        let (ds, report) = read_geojson_for_import(mixed, "sites").unwrap();
+        assert_eq!(report.split.len(), 1);
+        for layer in std::iter::once(&ds).chain(&report.split) {
+            assert_eq!(crate::zm_export_note([layer], "export").is_some(), layer.geometry_type == GeometryType::Point);
+        }
+        let loss = crate::loss::LossCode::DroppedZm;
+        let notices: Vec<_> = report.messages.iter().filter(|m| m.loss == Some(loss)).collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].as_str(), crate::zm_note(Some(1)));
     }
 
     /// A whole-valued Double is read as Integer only when the header declares no decimals for it;
@@ -12783,7 +13025,7 @@ mod tests {
         assert!(rep.messages.iter().any(|m| m.contains("UTF-16") && m.contains("replacement")), "{:?}", rep.messages);
         // A UTF-8 byte-order mark before a Latin-1 byte doesn't end up in the first header.
         let (ds, _) = read_bytes("t.csv", b"\xef\xbb\xbfnome;n\nS\xe3o;1\n").unwrap();
-        assert_eq!((ds.fields[0].name.as_str(), ds.value(0, 0)), ("nome", &Value::Text("São".into())));
+        assert_eq!((ds.fields[0].name.as_str(), ds.value(0, 0)), ("nome", crate::ValueRef::Text("São")));
         // UTF-8 says nothing; binary data named .csv is refused.
         assert!(read_bytes("t.csv", "nome,n\nJosé,1\n".as_bytes()).unwrap().1.messages.is_empty());
         assert!(read_bytes("t.csv", b"a,b\n\x00\xff\x01,2\n").is_err());
@@ -13441,7 +13683,7 @@ mod tests {
         assert_eq!(layers.len(), 1);
         let back = &layers[0].dataset;
         assert_eq!(back.features.len(), 1);
-        assert_eq!(back.field_index("note").map(|i| back.value(0, i).clone()), Some(Value::Null));
+        assert_eq!(back.field_index("note").map(|i| back.value(0, i).to_value()), Some(Value::Null));
         // GPX doesn't write the empty multipoint (said as left out); the other two it skips.
         assert_eq!(text_notes(&ds, "gpx"), [unread("2 features are")]);
         let (bytes, _) = write_bytes(&ds, "gpx").unwrap();
@@ -13523,7 +13765,7 @@ mod tests {
         let csv = "name,lon,lat,affected\nA,0.5,0.5,\"12,345\"\nB,2.5,0.5,\"1,234,567\"\nC,4.5,0.5,900\n";
         let (ds, report) = read_csv(csv, "points").unwrap();
         assert_eq!(ds.fields[3].ty, FieldType::Integer);
-        let column: Vec<_> = (0..3).map(|r| ds.value(r, 3).clone()).collect();
+        let column: Vec<_> = (0..3).map(|r| ds.value(r, 3).to_value()).collect();
         assert_eq!(column, [Value::Int(12345), Value::Int(1234567), Value::Int(900)]);
         assert_eq!(grouped_notes(&report), ["'affected': read as numbers, ',' taken as thousands separator (3 values)"]);
         assert!(report.messages.iter().all(|n| n.loss.is_none()));
@@ -13534,7 +13776,7 @@ mod tests {
         let csv = "id,n\na,\"1.234.567\"\nb,\"12,5\"\nc,7\n";
         let (ds, report) = read_csv(csv, "t").unwrap();
         assert_eq!(ds.fields[1].ty, FieldType::Double);
-        let column: Vec<_> = (0..3).map(|r| ds.value(r, 1).clone()).collect();
+        let column: Vec<_> = (0..3).map(|r| ds.value(r, 1).to_value()).collect();
         assert_eq!(column, [Value::Float(1234567.0), Value::Float(12.5), Value::Float(7.0)]);
         assert_eq!(grouped_notes(&report), ["'n': read as numbers, '.' taken as thousands separator (3 values)"]);
     }
@@ -13544,7 +13786,7 @@ mod tests {
         let csv = "id,n\na,\"-1,234,567\"\nb,\n c ,\" +2,000.5 \"\nd,<Null>\n";
         let (ds, report) = read_csv(csv, "t").unwrap();
         assert_eq!(ds.fields[1].ty, FieldType::Double);
-        let column: Vec<_> = (0..4).map(|r| ds.value(r, 1).clone()).collect();
+        let column: Vec<_> = (0..4).map(|r| ds.value(r, 1).to_value()).collect();
         assert_eq!(column, [Value::Float(-1234567.0), Value::Null, Value::Float(2000.5), Value::Null]);
         assert!(
             grouped_notes(&report).contains(&"'n': read as numbers, ',' taken as thousands separator (2 values)"),
@@ -13589,11 +13831,11 @@ mod tests {
     fn csv_reads_a_column_by_the_grouping_its_other_values_rule_out() {
         let (ds, report) = read_csv("id,n\na,\"1,234\"\nb,\"1.5\"\n", "t").unwrap();
         assert_eq!(ds.fields[1].ty, FieldType::Double);
-        assert_eq!((ds.value(0, 1), ds.value(1, 1)), (&Value::Float(1234.0), &Value::Float(1.5)));
+        assert_eq!((ds.value(0, 1), ds.value(1, 1)), (crate::ValueRef::Float(1234.0), crate::ValueRef::Float(1.5)));
         assert_eq!(grouped_notes(&report), ["'n': read as numbers, ',' taken as thousands separator (2 values)"]);
         // The mirror: `12,5` can only be a decimal comma, so `1,234` is 1.234.
         let (ds, _) = read_csv("id,n\na,\"1,234\"\nb,\"12,5\"\n", "t").unwrap();
-        assert_eq!((ds.value(0, 1), ds.value(1, 1)), (&Value::Float(1.234), &Value::Float(12.5)));
+        assert_eq!((ds.value(0, 1), ds.value(1, 1)), (crate::ValueRef::Float(1.234), crate::ValueRef::Float(12.5)));
     }
 
     /// Dotted codes are not thousands separators unless the column also has a decimal comma.
@@ -13641,7 +13883,7 @@ mod tests {
     fn csv_reads_grouped_columns_by_position_among_other_columns() {
         let csv = "a,t,b,u,c\n\"1,234,567\",x,\"2,500.5\",y,3\n\"8,000,000\",z,,w,\"4,000,000\"\n";
         let (ds, report) = read_csv(csv, "t").unwrap();
-        let row = |r: usize| (0..5).map(|c| ds.value(r, c).clone()).collect::<Vec<_>>();
+        let row = |r: usize| (0..5).map(|c| ds.value(r, c).to_value()).collect::<Vec<_>>();
         let text = |s: &str| Value::Text(s.into());
         assert_eq!(row(0), [Value::Int(1234567), text("x"), Value::Float(2500.5), text("y"), Value::Int(3)]);
         assert_eq!(row(1), [Value::Int(8000000), text("z"), Value::Null, text("w"), Value::Int(4000000)]);
@@ -14150,7 +14392,7 @@ mod tests {
         assert_eq!(ds.value(1, 4), &Value::Float(1e300));
         // A number written to 17 digits, as `%.17g` writes 0.1, is a Double.
         let (ds, _) = read_csv("v\n0.10000000000000001\n2.5\n", "t").unwrap();
-        assert_eq!((ds.fields[0].ty, ds.value(0, 0)), (FieldType::Double, &Value::Float(0.1)));
+        assert_eq!((ds.fields[0].ty, ds.value(0, 0)), (FieldType::Double, crate::ValueRef::Float(0.1)));
         // So is one written out exactly, however many digits that takes.
         assert!(double_holds("0.00000000023283064365386962890625") && !double_holds(&"1".repeat(800)));
         // A whole number past i64 with trailing zeros is held only if exactly.
@@ -14333,7 +14575,7 @@ mod tests {
         let mut bytes = std::fs::read(&dbf).unwrap();
         bytes[1..4].copy_from_slice(&[0, 0, 0]);
         std::fs::write(&dbf, &bytes).unwrap();
-        let names = |ds: &Dataset| (0..ds.features.len()).map(|r| ds.value(r, 0).clone()).collect::<Vec<_>>();
+        let names = |ds: &Dataset| (0..ds.features.len()).map(|r| ds.value(r, 0).to_value()).collect::<Vec<_>>();
         let rows = vec![Value::Text("a".into()), Value::Text("b".into())];
         let (ds, rep) = read_path(&shp).unwrap();
         assert_eq!(names(&ds), rows);
@@ -14795,12 +15037,12 @@ mod tests {
         assert_eq!(ds.features.len(), crate::columns::PART + 1);
         assert_eq!(ds.fields.iter().map(|f| f.ty).collect::<Vec<_>>(), [FieldType::Text, FieldType::Double, FieldType::Text]);
         let first = ds.features.row(0).unwrap();
-        assert_eq!(first.get(0), Some(&Value::Text("12".into())));
-        assert_eq!(first.get(1), Some(&Value::Float(1.0)));
+        assert_eq!(first.get(0), Some(crate::ValueRef::Text("12")));
+        assert_eq!(first.get(1), Some(crate::ValueRef::Float(1.0)));
         let last = ds.features.row(crate::columns::PART).unwrap();
         assert_eq!(last.id(), (crate::columns::PART + 1) as u64);
-        assert_eq!(last.get(0), Some(&Value::Text("008".into())));
-        assert_eq!(last.get(2), Some(&Value::Null));
+        assert_eq!(last.get(0), Some(crate::ValueRef::Text("008")));
+        assert_eq!(last.get(2), Some(crate::ValueRef::Null));
         assert_eq!(last.geometry(), Some(&Geometry::Point(Coord::new(2.0, 3.0))));
         assert!(report.messages.iter().any(|note| {
             note.loss == Some(crate::loss::LossCode::DroppedExtraAttributes)

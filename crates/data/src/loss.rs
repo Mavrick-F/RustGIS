@@ -401,6 +401,12 @@ loss_codes! {
         "Elevation tiles that were asked for couldn't be read or were not heights, or held pixels that were not opaque, so their cells have no value in the elevation raster made from them.",
         "Check the tiles address and that its server has tiles over the box, then make the raster again; a tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for). A smaller bbox or a lower zoom asks for fewer tiles."
     ),
+    DroppedDisplayFilter => (
+        "dropped.display-filter",
+        Dropped,
+        "Display filters that could not be read on a layer's reloaded fields were removed.",
+        "Add the display filters again (Style › Drawing › Display Filters) once the fields return, or rewrite them for the current fields.",
+    ),
     ChangedRepaired => (
         "changed.repaired",
         Changed,
@@ -478,6 +484,12 @@ loss_codes! {
         Changed,
         "Polygons or lines were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border or an end shared with a feature the tool left whole may no longer match.",
         "Where shared borders or ends must match, snap the output to the input layer's vertices, or check it with a topology tool."
+    ),
+    ChangedInvalidGeometry => (
+        "changed.invalid-geometry",
+        Changed,
+        "A valid polygon feature became invalid after simplifying (for example, rings that cross or parts that overlap), because Douglas-Peucker simplification does not preserve topology.",
+        "Run Repair Geometry on the output (its default Shells Minus Holes rule joins overlapping parts; Even-Odd excludes the overlap), or simplify again with a smaller tolerance."
     ),
     ChangedPosition => (
         "changed.position",
@@ -752,7 +764,7 @@ loss_codes! {
     AssumedNoQuery => (
         "assumed.no-query",
         Assumed,
-        "A layer's definition query could not be read, so RustGIS ignored it and read the layer as if it had no query.",
+        "A layer's definition query could not be read, so RustGIS read the layer as if it had no query. A service refresh removes the query; other operations ignore it for that operation.",
         "Fix or clear the layer's definition query (Data › Definition Query)."
     ),
     AssumedTimeZone => (
