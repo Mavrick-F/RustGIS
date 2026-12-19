@@ -1680,12 +1680,14 @@ pub(crate) fn place_shapefile(
             }
             if let Err(e) = std::fs::rename(target, &bak) {
                 let _ = std::fs::remove_file(&bak);
+                #[cfg(windows)]
+                let e = classify_windows_directory_replace_error(e, target);
                 result = Err(e);
                 break;
             }
             backups.push((bak, target.clone()));
         }
-        if let Err(e) = std::fs::rename(tmp, target) {
+        if let Err(e) = rename_file(tmp, target) {
             result = Err(e);
             break;
         }
@@ -2301,13 +2303,31 @@ impl StagedWrite {
             {
                 std::fs::set_permissions(tmp, mode)?;
             }
-            std::fs::rename(tmp, &self.path)?;
+            rename_file(tmp, &self.path)?;
             self.tmp = None;
             (self.reserved, self.folder) = (None, None);
             sync_folder(&self.path);
         }
         Ok(())
     }
+}
+
+/// Installs a staged regular file at `to`. On Windows, renaming a file over an existing directory
+/// fails with `ERROR_ACCESS_DENIED` (`PermissionDenied`); reclassify that case as
+/// [`std::io::ErrorKind::IsADirectory`] so callers do not report it as a permission refusal.
+pub(crate) fn rename_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let result = std::fs::rename(from, to);
+    #[cfg(windows)]
+    let result = result.map_err(|error| classify_windows_directory_replace_error(error, to));
+    result
+}
+
+#[cfg(any(windows, test))]
+fn classify_windows_directory_replace_error(error: std::io::Error, path: &Path) -> std::io::Error {
+    if error.kind() == std::io::ErrorKind::PermissionDenied && std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        return std::io::Error::new(std::io::ErrorKind::IsADirectory, format!("destination is a directory ({error})"));
+    }
+    error
 }
 
 impl Drop for StagedWrite {
@@ -4878,7 +4898,7 @@ const LAT_WORLD: &[&str] = &[
 const X_NAMES: &[&str] = &["easting", "point_x", "xcoord", "x_coord"];
 const Y_NAMES: &[&str] = &["northing", "point_y", "ycoord", "y_coord"];
 /// Columns that may hold WKT geometry.
-const WKT_NAMES: &[&str] = &["wkt", "geometry", "geom", "the_geom", "wkb_geometry", "shape", "ewkt"];
+const WKT_NAMES: &[&str] = &["wkt", "wkt_geom", "geometry", "geom", "the_geom", "wkb_geometry", "shape", "ewkt"];
 
 /// How to read a delimited text file; everything left out is found from the file.
 #[derive(Clone, Debug, Default)]
@@ -7884,21 +7904,14 @@ fn charge_retained_with<'a>(layers: impl IntoIterator<Item = &'a Dataset>, extra
     Ok(())
 }
 
-/// What a layer read whole keeps, for [`charge_retained`].
+/// What a layer read whole keeps, for [`charge_retained`]: each value as it is kept, so a number
+/// kept typed counts its 8 bytes.
 fn retained_cost(ds: &Dataset) -> usize {
     let fields = ds.fields.iter().fold(0usize, |sum, f| sum.saturating_add(std::mem::size_of::<Field>()).saturating_add(f.name.capacity()));
     ds.features.rows().fold(fields.saturating_mul(2), |sum, f| {
         let coords = f.geometry().map_or(0, |g| g.coord_count().saturating_mul(std::mem::size_of::<crate::Coord>()));
-        let width = f.values().len();
-        let row = (0..width).filter_map(|i| f.stored_value(i)).fold(
-            std::mem::size_of::<crate::Feature>().saturating_add(coords).saturating_add(width.saturating_mul(std::mem::size_of::<Value>())),
-            |row, value| {
-                row.saturating_add(match value {
-                    Value::Text(s) => s.capacity(),
-                    _ => 0,
-                })
-            },
-        );
+        let row = (0..f.values().len())
+            .fold(std::mem::size_of::<crate::Feature>().saturating_add(coords), |row, i| row.saturating_add(f.kept_bytes(i)));
         sum.saturating_add(row.saturating_mul(2))
     })
 }
@@ -8051,7 +8064,7 @@ fn read_dbf(
     ds.features = builder.finish();
     report.messages.extend(deleted_records_note(name, left_out, false));
     dbf_notices(&ds, &mut report, &counts);
-    integral_numeric_to_integer(&mut ds, &decimals);
+    integral_numeric_to_integer(&mut ds, &decimals, Some(*budget));
     match report.skipped {
         0 => {}
         1 => report.messages.push(crate::loss::Note::loss(
@@ -8505,7 +8518,7 @@ pub(crate) fn read_shapefile_parts_with_encoding(
     if ds.geometry_type == GeometryType::None {
         ds.geometry_type = if not_numbers > 0 && source_kind != GeometryType::None { source_kind } else { header_kind };
     }
-    integral_numeric_to_integer(&mut ds, &decimals);
+    integral_numeric_to_integer(&mut ds, &decimals, None);
     // Held in its own system when it has one RustGIS converts; only coordinates read as
     // longitude/latitude are checked for being so.
     if let Some(c) = ds.crs.filter(|_| to_lonlat.is_some()) {
@@ -8584,8 +8597,9 @@ pub(crate) fn shapefile_crs(prj: Option<&str>, report: &mut ReadReport) -> Resul
 
 /// A dBASE Numeric column with no decimals declared whose values are all whole numbers
 /// within ±9.0e15 is read as Integer. A column with decimals declared (decimals > 0)
-/// remains Double.
-fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8]) {
+/// remains Double. The values changed are typed again within `scratch` bytes (if given): what the
+/// read has left.
+fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8], scratch: Option<usize>) {
     const LIMIT: f64 = 9.0e15;
     for fi in 0..ds.fields.len() {
         if ds.fields.get(fi).map(|f| f.ty) != Some(FieldType::Double) {
@@ -8607,7 +8621,7 @@ fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8]) {
             f.ty = FieldType::Integer;
         }
         ds.features
-            .try_each_value_mut(fi, |_, v| {
+            .try_each_value_mut_within(fi, scratch, |_, v| {
                 if let Value::Float(x) = *v {
                     *v = Value::Int(x as i64);
                 }
@@ -11236,10 +11250,10 @@ mod tests {
             ds
         };
         let mut missing = layer();
-        integral_numeric_to_integer(&mut missing, &[]);
+        integral_numeric_to_integer(&mut missing, &[], None);
         assert_eq!(missing.fields[0].ty, FieldType::Double);
         let mut none_declared = layer();
-        integral_numeric_to_integer(&mut none_declared, &[0]);
+        integral_numeric_to_integer(&mut none_declared, &[0], None);
         assert_eq!(none_declared.fields[0].ty, FieldType::Integer);
     }
 
@@ -11825,9 +11839,48 @@ mod tests {
         std::fs::create_dir(&destination)?;
         let marker = destination.join("keep.txt");
         std::fs::write(&marker, b"keep destination contents")?;
-        assert!(write_atomic(&destination, b"must not replace directory").is_err());
+        let error = write_atomic(&destination, b"must not replace directory").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::IsADirectory, "{error}");
+        assert_eq!(crate::error::ErrorCode::of_io(&error), None, "{error}");
         assert_eq!(std::fs::read(marker)?, b"keep destination contents");
         assert_eq!(std::fs::read_dir(&root)?.count(), 1, "failed install left a staging file");
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn windows_directory_replace_permission_denied_is_reclassified_as_is_a_directory() -> std::io::Result<()> {
+        use crate::error::ErrorCode;
+        use std::io::{Error, ErrorKind};
+
+        let root = temp_beside(&std::env::temp_dir().join("rustgis-win-dir-replace"))?;
+        std::fs::create_dir(&root)?;
+        let directory = root.join("folder.tif");
+        std::fs::create_dir(&directory)?;
+        let file = root.join("file.tif");
+        std::fs::write(&file, b"kept")?;
+        let missing = root.join("missing.tif");
+
+        let denied = || Error::new(ErrorKind::PermissionDenied, "Access is denied. (os error 5)");
+
+        let dir_err = classify_windows_directory_replace_error(denied(), &directory);
+        assert_eq!(dir_err.kind(), ErrorKind::IsADirectory, "{dir_err}");
+        assert_eq!(ErrorCode::of_io(&dir_err), None, "{dir_err}");
+        assert!(dir_err.to_string().contains("directory"), "{dir_err}");
+        assert!(dir_err.to_string().contains("Access is denied"), "{dir_err}");
+
+        let file_err = classify_windows_directory_replace_error(denied(), &file);
+        assert_eq!(file_err.kind(), ErrorKind::PermissionDenied, "{file_err}");
+        assert_eq!(ErrorCode::of_io(&file_err), Some(ErrorCode::PermissionDenied), "{file_err}");
+
+        let missing_err = classify_windows_directory_replace_error(denied(), &missing);
+        assert_eq!(missing_err.kind(), ErrorKind::PermissionDenied, "{missing_err}");
+        assert_eq!(ErrorCode::of_io(&missing_err), Some(ErrorCode::PermissionDenied), "{missing_err}");
+
+        let full = Error::new(ErrorKind::StorageFull, "disk full");
+        let full_err = classify_windows_directory_replace_error(full, &directory);
+        assert_eq!(full_err.kind(), ErrorKind::StorageFull, "{full_err}");
+        assert_eq!(ErrorCode::of_io(&full_err), Some(ErrorCode::StorageFull), "{full_err}");
+
         std::fs::remove_dir_all(root)
     }
 
@@ -12548,6 +12601,29 @@ mod tests {
             read_csv_with("g|v\nPOLYGON ((0 0, 1000 0, 1000 1000, 0 0))|1\n", "t", &CsvOptions { delimiter: Some(b'|'), ..opts }).unwrap();
         assert_eq!(ds.geometry_type, GeometryType::Polygon);
         assert_eq!(ds.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["v"]);
+    }
+
+    /// `wkt_geom` is the WKT column's name in features copied as text from QGIS, and in files made from them (#5012).
+    #[test]
+    fn a_wkt_geom_column_places_the_features() {
+        use crate::raster::Crs;
+        // As data.gov.tw publishes it (dataset 73231): a byte-order mark, CRLF and TWD97 / TM2 metres.
+        let text = "\u{feff}wkt_geom,MARKID\r\nPoint (305701.83600000012665987 2773003.04199999943375587),A0000011326\r\n";
+        let crs = Crs::parse("EPSG:3826").unwrap();
+        assert_eq!(csv_columns(text, None, Some(crs)).unwrap().wkt.as_deref(), Some("wkt_geom"));
+        let (ds, rep) = read_csv_with(text, "t", &CsvOptions { crs: Some(crs), ..CsvOptions::default() }).unwrap();
+        assert!(rep.messages.is_empty(), "{:?}", rep.messages);
+        assert_eq!(ds.geometry_type, GeometryType::Point);
+        assert_eq!(ds.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["MARKID"]);
+        let ds = ds.in_lonlat().unwrap().into_owned();
+        let Some(Geometry::Point(c)) = &ds.features[0].geometry else { panic!() };
+        assert!((c.x - 121.552113).abs() < 1e-6 && (c.y - 25.064208).abs() < 1e-6, "{c:?}");
+        // Tab-separated, as the clipboard holds it.
+        let (ds, _) = read_csv("wkt_geom\tid\nPoint (5 6)\t9\n", "t").unwrap();
+        assert_eq!(ds.geometry_type, GeometryType::Point);
+        // The name alone isn't enough: other text stays a field of a table.
+        let (ds, _) = read_csv("wkt_geom,id\nsee the map,9\n", "t").unwrap();
+        assert_eq!((ds.geometry_type, ds.fields.len()), (GeometryType::None, 2));
     }
 
     /// Counts affected input values once, even when loss happens at several nesting levels.
@@ -15094,6 +15170,21 @@ mod tests {
         let allowance = retained_cost(&rows_only) + 1024;
         let e = read_zip_budget("books.zip", &zip, None, &mut { allowance }).unwrap_err().to_string();
         assert!(e.contains("a.xlsx") && e.contains("memory budget"), "{e}");
+    }
+
+    /// A layer's numbers kept typed count 8 bytes each against a zip's allowance, not a value's 24,
+    /// and a column with an empty row its bit a row.
+    #[test]
+    fn retained_cost_counts_numbers_as_they_are_kept() {
+        let n = crate::columns::PART;
+        let fields = vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Double)];
+        let mut ds = Dataset::new("n", GeometryType::None, fields.clone());
+        let a = |i: usize| if i == 0 { Value::Null } else { Value::Int(i as i64) };
+        ds.features = crate::Features::from(
+            (0..n).map(|i| crate::Feature::new(i as u64 + 1, None, vec![a(i), Value::Float(i as f64)])).collect::<Vec<_>>(),
+        );
+        let schema = fields.iter().map(|f| size_of::<Field>() + f.name.capacity()).sum::<usize>() * 2;
+        assert_eq!(retained_cost(&ds), schema + (n * (size_of::<crate::Feature>() + 2 * size_of::<i64>()) + n / 8) * 2);
     }
 
     /// A zipped workbook of several sheets names the member and says how to pick another sheet

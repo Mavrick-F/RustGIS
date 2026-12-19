@@ -619,8 +619,20 @@ gp.run={"tool":"vectorToPmtiles","params":{"input":"Roads","minZoom":0,"maxZoom"
 **Simplify** uses Douglas–Peucker with a tolerance in kilometres. Each polygon ring keeps at
 least three different, non-collinear corners (plus the closing vertex), so a tolerance larger
 than a polygon produces a small ring instead of restoring its original vertices. Holes and
-multipart rings are retained. This is not a topology-preserving simplifier: check the result
-where holes or neighboring polygons must stay aligned. A polygon feature that was valid and is
+multipart rings are retained. Without **Preserve Topology** (`preserveTopology`), this is not a
+topology-preserving simplifier: check the result where holes or neighboring polygons must stay
+aligned. With it, a polygon's vertex is put back where its simplified edge would cross another of
+its rings or of a feature whose extent touches its own, or come to cover one of their vertices (the
+vertex farthest from the edge, again until none does, as JTS's TopologyPreservingSimplifier does),
+and a vertex at exactly the same place as one of another ring, as along a border two features
+share, is kept; the run says how many vertices it kept. A shared border keeps its vertices rather
+than being simplified once for both, and the vertices kept are the input's own (but for latitudes
+past a pole, taken as the pole). Borders whose vertices are only near each other aren't shared:
+they keep vertices where they would cross. Where parts or features already cross or overlap
+before simplifying, the vertices around that are kept and they still cross. The work grows with
+the square of a ring's kept vertices: in a script, the Assistant or the web app, a layer that needs
+more than those take is refused, and the desktop app shows its progress and can cancel it. Lines
+are simplified as without it. A polygon feature that was valid and is
 invalid after simplifying (a part now covering another, say) is counted in the run's messages
 under `changed.invalid-geometry`, with the kinds of problem as Check Geometry names them; Repair
 Geometry can make it valid (its default Shells Minus Holes rule joins overlapping parts, while
@@ -875,6 +887,24 @@ are left out and said, once for each kind with its count (`dropped.feature`, `dr
 when fewer than two points are left, the error says how many were left out. The
 **Geostatistical Wizard** is a separate IDW workflow, with its coordinate system from Environments
 (below): it uses 12 nearest neighbours by default (`neighbors`), rather than every point.
+
+**Ordinary Kriging** fits its variogram to the points when `nugget`, `sill` or `range` is left
+empty (`fit`, on by default): it takes the empirical semivariogram over `lags` lags (12 by
+default) of `lagSize` (by default the mean distance to the nearest point were the points spread
+evenly over the extent, at most what has the lags reach half its diagonal), and fits the chosen
+`model` to it by weighted least squares with Cressie's weights, holding any value given (a sill
+given below the nugget given is refused). When finding the pairs would take more than 50 million
+look-ups, it takes 1 point in n, and says so; it also says when the range fitted is the longest it
+searches, which values with a trend give (not for a range given). With `fit: false`, or when too
+few lags hold pairs, the values don't vary, or no model fits the values given, a value left empty
+takes the fixed rule it always had: nugget 0, the sample variance for the sill (1 when the values
+don't vary), a third of the extent's diagonal for the range. Every run says the model and its numbers, and how they were found.
+`crossValidation: true` predicts each point from the others with the same model and neighbours,
+adds the table `<output>_cv` (the point's number, its x and y in the raster's system, the measured
+and predicted values, the error, the standard error and the standardized error), and says the
+mean error, RMS, mean and RMS standardized error and average standard error. The points are the
+ones kriging takes: points at one place are one, with their values averaged. It counts as
+kriging's work, and a run too large for it is refused before the rasters are made.
 
 IDW Interpolation and Ordinary Kriging make their raster in the projected coordinate system given
 as `crs` (such as `EPSG:32616` for UTM zone 16N, or a State Plane code), and then take the
