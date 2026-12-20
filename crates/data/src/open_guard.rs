@@ -7,6 +7,9 @@
 //! it, refusing one that is then in, or links into, one of the folders, in the admission's words.
 //! It installs one too for a run the user approved, or remembered, at a level where every file
 //! asks, for the files that were outside those folders then (#4128).
+//! A run Project folder access admitted also keeps its files to that folder ([`Guard::inside`]):
+//! each is refused as it is opened if it is then a link, hidden, hard-linked, not a regular file,
+//! or no longer in the folder.
 //! Other files the run opens (RustGIS's own results and unpacked packages) aren't checked.
 
 use std::cell::RefCell;
@@ -21,6 +24,8 @@ pub struct Guard {
     roots: Arc<[PathBuf]>,
     bound: Arc<[PathBuf]>,
     yourself: Arc<str>,
+    /// The folder Project folder access admitted the files in (resolved), when it did.
+    inside: Option<Arc<Path>>,
 }
 
 impl Guard {
@@ -28,7 +33,17 @@ impl Guard {
     /// them; `yourself`, the caller's way out ("run it yourself in RustGIS"), ending the refusal.
     pub fn new(roots: Vec<PathBuf>, bound: &[PathBuf], yourself: &str) -> Self {
         let bound = bound.iter().filter_map(|path| std::path::absolute(path).ok()).collect();
-        Self { roots: roots.into(), bound, yourself: yourself.into() }
+        Self { roots: roots.into(), bound, yourself: yourself.into(), inside: None }
+    }
+
+    /// The same guard, also keeping its files to `folder` (resolved, as Project folder access
+    /// admitted them there): each file it binds, as it is opened, is a regular, visible file
+    /// with no other hard link, not a link itself, in `folder` or a visible folder below it. One
+    /// that isn't there passes, so opening it says so. An admission checked the same, but a file
+    /// can be swapped for a link after it, or made after it beside one bound.
+    pub fn inside(mut self, folder: PathBuf) -> Self {
+        self.inside = Some(folder.into());
+        self
     }
 
     /// Whether `path` (absolute) is one of its files, or is in the same folder as one and named
@@ -86,11 +101,62 @@ fn check_for(path: &Path, named: &Path) -> std::io::Result<()> {
             return Ok(());
         }
         match in_root(path, &guard.roots) {
-            Some(false) => Ok(()),
-            Some(true) => Err(std::io::Error::other(Refused(protected(path, false, &guard.yourself)))),
-            None => Err(std::io::Error::other(Refused(unresolved(path, false, &guard.yourself)))),
+            Some(false) => {}
+            Some(true) => return Err(std::io::Error::other(Refused(protected(path, false, &guard.yourself)))),
+            None => return Err(std::io::Error::other(Refused(unresolved(path, false, &guard.yourself)))),
+        }
+        match &guard.inside {
+            Some(folder) if !plain_inside(path, folder) => Err(std::io::Error::other(Refused(outside(path, &guard.yourself)))),
+            _ => Ok(()),
         }
     })
+}
+
+/// Whether `path` may be opened by a run kept to `folder` ([`Guard::inside`]): it isn't there, or
+/// it is a regular visible file with no other hard link, not a link, in `folder` or a visible
+/// folder below it, as its folder resolves now.
+fn plain_inside(path: &Path, folder: &Path) -> bool {
+    let Ok(absolute) = std::path::absolute(path) else { return false };
+    let hidden = |part: &std::ffi::OsStr| part.to_str().is_none_or(|part| part.starts_with('.'));
+    let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else { return false };
+    let in_folder = parent.canonicalize().is_ok_and(|real| real.strip_prefix(folder).is_ok_and(|below| !below.iter().any(hidden)));
+    if !in_folder || hidden(name) {
+        return false;
+    }
+    match std::fs::symlink_metadata(&absolute) {
+        Ok(metadata) => plain_file(&metadata),
+        Err(error) => error.kind() == ErrorKind::NotFound,
+    }
+}
+
+/// A regular file, not a link, with no other hard link on Unix, and neither hidden nor a reparse
+/// point on Windows.
+fn plain_file(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN: u32 = 0x2;
+        const REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & (HIDDEN | REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    metadata.file_type().is_file()
+}
+
+/// Why `path` isn't opened by a run Project folder access admitted ([`Guard::inside`]).
+pub fn outside(path: &Path, yourself: &str) -> String {
+    format!(
+        "{} is no longer a plain file in the project folder it was allowed in (it is a link, hidden, hard-linked or elsewhere); use a file there, or {yourself}",
+        path.display()
+    )
 }
 
 /// [`check`] for an SQLite database (a GeoPackage), and for the files SQLite opens beside it by
