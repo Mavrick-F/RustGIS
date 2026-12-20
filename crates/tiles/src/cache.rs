@@ -2641,15 +2641,16 @@ pub fn download_blocking_omitting_at(url: &str, omit: &'static [u16], ceiling: c
     download_blocking_with_origin_within(url, MAX_DOWNLOAD, BLOCKING_TIMEOUT, omit, ceiling).map(|f| f.bytes).map_err(large_file_hint)
 }
 
+/// What [`large_file_hint`] adds, after a space, to the end of a waited-for download's timeout:
+/// where a large file goes instead. A line that says the transport's words in plain ones keeps it
+/// after them.
+pub const LARGE_FILE_HINT: &str = "(a large file: add it with Home › Add › Add Data › From URL, which downloads in the background)";
+
 /// A waited-for download's error, with where a large file goes instead when it timed out.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn large_file_hint(e: String) -> String {
     // A refusal isn't a timeout, whatever the server's answer says.
-    if http_status(&e).is_none() && (e.contains("timeout") || e.contains("timed out")) {
-        format!("{e} (a large file: add it with Home › Add › Add Data › From URL, which downloads in the background)")
-    } else {
-        e
-    }
+    if http_status(&e).is_none() && (e.contains("timeout") || e.contains("timed out")) { format!("{e} {LARGE_FILE_HINT}") } else { e }
 }
 
 /// Like [`download_blocking_limited`], giving up after `timeout` (with the bare error).
@@ -4148,9 +4149,9 @@ mod native {
             let origin = Origin { url: bound, reach: reached.narrow(ceiling) };
             Ok(Fetched { validators: Default::default(), bytes: buf, origin })
         })();
-        diagnostics
-            .record(answer)
-            .map_err(|failure| if carried_login { crate::logins::scrub_error(&failure.message) } else { failure.message })
+        diagnostics.record(answer).map_err(|failure| {
+            failure.with_code(if carried_login { crate::logins::scrub_error(&failure.message) } else { failure.message.clone() })
+        })
     }
 
     /// [`super::post_named_blocking`] with `agent`.
@@ -4247,7 +4248,7 @@ mod native {
         })();
         diagnostics.record(answer).map_err(|failure| {
             let text = failure.text();
-            if carried_login { crate::logins::scrub_error(&text) } else { text }
+            failure.with_code(if carried_login { crate::logins::scrub_error(&text) } else { text })
         })
     }
 
@@ -4320,7 +4321,13 @@ mod native {
                 }
                 let most = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX)).min(UPLOAD_PIECE);
                 let Some(piece) = buf.get_mut(..most) else { return Ok(0) };
-                let n = self.file.read(piece)?;
+                // The file's own read error stops the upload as said, so the transport doesn't take
+                // it for a connection's and give it a network code (#4972).
+                let n = match self.file.read(piece) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(e),
+                    Err(e) => return Err(self.stop(format!("the file couldn't be read while it was sent: {e}"))),
+                };
                 if n == 0 {
                     return Err(self.stop("the file got shorter while it was sent".into()));
                 }
@@ -6205,6 +6212,24 @@ mod tests {
 
         let base = serve_bytes(vec![refusal("404 Not Found", "", b"")]);
         assert_eq!(download_blocking(&format!("{base}/missing-4972.fgb")).unwrap_err(), "http status: 404");
+    }
+
+    /// A POST that can't connect leads its error with the transport's network code, as a download
+    /// does (#4972); a refused POST keeps its status, uncoded, word for word.
+    #[test]
+    fn a_post_that_cannot_connect_leads_with_its_network_code() {
+        let _turn = turn();
+        use rustgis_data::error::ErrorCode;
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let e = post_json_named_blocking_with_origin(&format!("http://{closed}/search"), "{}").unwrap_err();
+        let words = e.strip_prefix("[error.network-unreachable] ").unwrap_or_default();
+        assert!(!words.is_empty() && ErrorCode::from_message(words).is_none(), "{e}");
+        let e = post_named_blocking(&format!("http://{closed}/apply"), Body::Json("{}"), std::time::Duration::from_secs(5)).unwrap_err();
+        assert!(e.starts_with("[error.network-unreachable] "), "{e}");
+
+        let base = serve_bytes(vec![refusal("404 Not Found", "", b"")]);
+        let e = post_blocking_within(&format!("{base}/missing"), &Post::json("{}".into()), std::time::Duration::from_secs(5), false);
+        assert_eq!(e.unwrap_err(), "http status: 404");
     }
 
     /// A local read (a PMTiles archive's part on disk) that fails is not network traffic: the
