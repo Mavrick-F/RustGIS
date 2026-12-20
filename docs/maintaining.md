@@ -155,6 +155,9 @@ settings, where 0 and `null` are one light),
 `shaded-relief-z-scaling` (a Shaded Relief whose Z factor is adjusted to the scale, stored as `z_adjust`,
 left out when none, or set by a saved step's `"zScaling": "adjusted"` on a Shaded Relief or in a
 recorded relief preset's settings, where `"none"` and `null` are none),
+`shaded-relief-tones` (a grey Shaded Relief's shadow, flat-ground and highlight tones, stored as
+`tones`, left out when none, or set by a saved step's `"tones"` object on a Shaded Relief or in a
+recorded relief preset's settings, where `null` and `false` are none),
 `raster-relief-preset` (a saved `raster.reliefPreset` or `raster.saveReliefPreset` step, which an
 older reader doesn't have; presets themselves are preferences, and a project holds only the values
 applied),
@@ -162,6 +165,14 @@ applied),
 "manual"` or `"breaks"`, which an older reader refuses, or runs as five Natural Breaks classes with
 at most an "ignores 'breaks'" notice (#4074); a Classify layer saved with manual breaks needs
 nothing, as an older reader draws and keeps it as saved),
+`scan-exif` (a placed JPEG's file grid, stored as `scan_exif`, or a saved import that may
+apply JPEG orientation). A box over the original JPEG records a turn or mirror. Reopening checks
+the tag and computes the sampling step anew. A placement embedded as a GeoTIFF keeps the original
+orientation and any sampling step, even for an unturned JPEG, so file-based control points still fit.
+Saving steps never opens linked files or fetches URLs. A linked PNG may contain a JPEG and a KML or
+KMZ may supply an overlay, so these steps also require the capability, even for a genuine linked PNG
+or vector-only KML. Picking a vector layer excludes overlays. An inline upload can be checked by its
+bytes, so an ordinary PNG or plain KML upload needs no marker,
 `raster-scaled` (a raster layer whose values are in physical units, a band's scale and offset
 applied, stored as `scaled`, which an older reader would read as stored and save without; or a
 GeoTIFF tile layer's `#scaled=1`, or a saved step that adds or switches one so),

@@ -16,6 +16,7 @@ pub mod diagram;
 pub mod directions;
 pub mod earthdata;
 pub mod edit;
+pub mod ee;
 pub mod effects;
 pub mod elevation_tiles;
 pub mod embeddings;
@@ -91,6 +92,7 @@ pub mod whole;
 pub mod workflows;
 pub mod workspace;
 pub mod zarr;
+pub(crate) mod zip_range;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -168,6 +170,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(earthdata::commands());
     v.extend(copernicus::commands());
     v.extend(arcgis::commands());
+    v.extend(ee::commands());
     v.extend(nldi::commands());
     v.extend(time::commands());
     v

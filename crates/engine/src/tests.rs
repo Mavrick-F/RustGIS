@@ -48,6 +48,9 @@ mod grads_url;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/shapefile_url_moved.rs"]
 mod shapefile_url_moved;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/zip_member_range.rs"]
+mod zip_member_range;
 
 #[path = "tests/graphics_frames.rs"]
 mod graphics_frames;
@@ -4436,6 +4439,156 @@ fn shaded_relief_keeps_its_coloured_light() {
     assert!(s.notices[mark..].iter().all(|n| !n.text.contains("only a Shaded Relief's light")));
 }
 
+/// Shaded Relief's tones (#3997): a shadow, flat-ground and highlight colour of a grey relief, set,
+/// kept when left out, cleared by null or false, refused by name (a stray key, a see-through or
+/// malformed colour, another kind of value), refused beside a ramp or a light colour, grey without
+/// asking, passed over by another renderer with a notice, and Undo takes a change back.
+#[test]
+fn shaded_relief_keeps_its_tones() {
+    type Tones = Option<(Option<String>, Option<String>, Option<String>)>;
+    let mut s = with_raster();
+    let state = |s: &Session| -> (Tones, bool) {
+        match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+            Some(rustgis_map::RasterRenderer::ShadedRelief { tones, ramp, .. }) => {
+                (tones.map(|t| (t.shadow.map(|c| c.hex()), t.flat.map(|c| c.hex()), t.highlight.map(|c| c.hex()))), ramp.is_some())
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let relief = |s: &mut Session, extra: serde_json::Value| {
+        let mut p = json!({"type": "shadedRelief"});
+        if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        s.run("raster.symbology", &p)
+    };
+    let saved = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    // The saved text of a renderer: its history may name `tones` in a command's parameters, so
+    // look at the Shaded Relief the file holds, not at the words.
+    let saved_tones = |s: &mut Session| {
+        fn find(v: &serde_json::Value) -> Option<bool> {
+            match v {
+                serde_json::Value::Object(o) => {
+                    if let Some(r) = o.get("ShadedRelief") {
+                        return Some(r.get("tones").is_some());
+                    }
+                    o.values().find_map(find)
+                }
+                serde_json::Value::Array(a) => a.iter().find_map(find),
+                _ => None,
+            }
+        }
+        find(&serde_json::from_str::<serde_json::Value>(&saved(s)).unwrap())
+    };
+    relief(&mut s, json!({})).unwrap();
+    assert_eq!(state(&s), (None, true), "no tones, the Terrain ramp");
+    assert_eq!(saved_tones(&mut s), Some(false), "none saves nothing new");
+    // Tones make the relief grey without asking for it, replacing the layer's ramp, which is said.
+    let mark = s.notices.len();
+    relief(&mut s, json!({"tones": {"shadow": "#2B2B6B", "flat": "#E8E0D0"}})).unwrap();
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("color ramp was replaced by tones")), "{:?}", &s.notices[mark..]);
+    let (tones, ramp) = state(&s);
+    let tones = tones.unwrap();
+    assert!(!ramp, "a relief with tones has no ramp");
+    assert!(tones.0.as_ref().is_some_and(|c| c.eq_ignore_ascii_case("#2b2b6b")), "{tones:?}");
+    assert!(tones.1.as_ref().is_some_and(|c| c.eq_ignore_ascii_case("#e8e0d0")), "{tones:?}");
+    assert!(tones.2.is_none(), "a colour left out is the default, saved as none");
+    // Left out, they are kept, and the relief stays grey.
+    relief(&mut s, json!({"azimuth": 200})).unwrap();
+    assert_eq!(state(&s), (Some(tones.clone()), false), "left out, kept");
+    let before = state(&s);
+    for refused in [json!({"flat": "blue"}), json!({"flat": "#FFFFFF80"}), json!({"shadow": 5}), json!({"midtone": "#808080"})] {
+        let e = relief(&mut s, json!({"tones": refused})).unwrap_err();
+        assert!(e.contains("\"tones\""), "{refused}: {e}");
+        assert_eq!(state(&s), before, "{refused}: refused, nothing changed");
+    }
+    for refused in [json!("#808080"), json!(5), json!(true), json!([1])] {
+        let e = relief(&mut s, json!({"tones": refused})).unwrap_err();
+        assert!(e.contains("\"tones\" must be an object"), "{refused}: {e}");
+        assert_eq!(state(&s), before, "{refused}: refused, nothing changed");
+    }
+    // Black is a colour a tone may be; a new object replaces the whole.
+    relief(&mut s, json!({"tones": {"shadow": "#000000"}})).unwrap();
+    assert_eq!(state(&s).0, Some((Some("#000000".into()), None, None)));
+    // Beside a ramp or a light colour they are refused, naming both, and nothing changes.
+    let before = state(&s);
+    let e = relief(&mut s, json!({"tones": {"flat": "#FFFFFF"}, "ramp": "Terrain"})).unwrap_err();
+    assert!(e.contains("\"tones\"") && e.contains("\"ramp\""), "{e}");
+    let e = relief(&mut s, json!({"tones": {"flat": "#FFFFFF"}, "sunColor": "#FFFBF3"})).unwrap_err();
+    assert!(e.contains("\"tones\"") && e.contains("\"sunColor\""), "{e}");
+    let e = relief(&mut s, json!({"sunColor": "#FFFBF3"})).unwrap_err();
+    assert!(e.contains("\"tones\"") && e.contains("\"sunColor\""), "kept tones and a given colour: {e}");
+    let e = relief(&mut s, json!({"shadowColor": "#95A7BB"})).unwrap_err();
+    assert!(e.contains("\"shadowColor\""), "{e}");
+    assert_eq!(state(&s), before, "all refused, nothing changed");
+    // A ramp or a colour of null asks for none: nothing in the way.
+    relief(&mut s, json!({"ramp": null, "sunColor": null})).unwrap();
+    assert_eq!(state(&s), before, "null asks for nothing");
+    assert_eq!(saved_tones(&mut s), Some(true), "saved");
+    // Back when opened.
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("rustgis-tones-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tones.rgis");
+    s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+    let mut t = Session::new(Project::default());
+    let opened = t.run("project.open", &json!({"path": path.display().to_string()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    opened.unwrap();
+    assert_eq!(state(&t), state(&s), "back when opened");
+    // null and false clear them; Undo takes the clearing back.
+    relief(&mut s, json!({"tones": null})).unwrap();
+    assert_eq!(state(&s).0, None, "null clears");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(state(&s).0.is_some(), "undone");
+    relief(&mut s, json!({"tones": false})).unwrap();
+    assert_eq!(state(&s).0, None, "false clears");
+    assert_eq!(saved_tones(&mut s), Some(false), "none saves nothing new");
+    // Cleared, a relief is Terrain again.
+    relief(&mut s, json!({"tones": {"flat": "#CCCCCC"}})).unwrap();
+    relief(&mut s, json!({"tones": null})).unwrap();
+    assert_eq!(state(&s), (None, true));
+    // A color scheme colors the relief as tones do, so it takes over, and that is said: the file
+    // saved then holds a ramp and no tones, and opens without a repair.
+    relief(&mut s, json!({"tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("layer.ramp", &json!({"ramp": "Terrain"})).unwrap();
+    assert_eq!(state(&s), (None, true), "the ramp took over");
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("tones were removed")), "{:?}", &s.notices[mark..]);
+    assert_eq!(saved_tones(&mut s), Some(false));
+    let mut reopened = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut reopened, Project::from_json(&saved(&mut s)).unwrap()).unwrap();
+    assert!(reopened.notices.iter().all(|n| !n.text.contains("tones were set")), "{:?}", reopened.notices);
+    // A panel edit, which sends the layer's ramp, is then taken.
+    relief(&mut s, json!({"azimuth": 200, "ramp": "Terrain"})).unwrap();
+    // A control that turns a ramp or a light color on sends `"tones": null` with it: the tones go,
+    // and that is said; clearing them alone says nothing.
+    relief(&mut s, json!({"tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"ramp": "Terrain", "tones": null})).unwrap();
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("tones were removed")), "{:?}", &s.notices[mark..]);
+    relief(&mut s, json!({"tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"sunColor": "#FFFBF3", "tones": null})).unwrap();
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("tones were removed")), "{:?}", &s.notices[mark..]);
+    relief(&mut s, json!({"sunColor": null})).unwrap();
+    relief(&mut s, json!({"tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"tones": null})).unwrap();
+    assert!(s.notices[mark..].iter().all(|n| !n.text.contains("tones were removed")), "{:?}", &s.notices[mark..]);
+    relief(&mut s, json!({"sunColor": null, "ramp": null})).unwrap();
+    // Given to another renderer they are passed over, and that is said; null says nothing.
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch", "tones": {"flat": "#CCCCCC"}})).unwrap();
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("tones ignored")), "{:?}", &s.notices[mark..]);
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch", "tones": null})).unwrap();
+    assert!(s.notices[mark..].iter().all(|n| !n.text.contains("tones ignored")));
+    // Malformed tones are refused by name on another renderer too.
+    let e = s.run("raster.symbology", &json!({"type": "stretch", "tones": {"flat": "blue"}})).unwrap_err();
+    assert!(e.contains("\"tones\""), "{e}");
+}
+
 /// A raster layer's tone curve (#3148): points set one channel, a curves file every channel, and
 /// reset clears; bad points and files are refused by name, changing nothing; a file's curves past
 /// the composite, red, green and blue that change tones are a counted loss; Save Curve writes the
@@ -4696,6 +4849,77 @@ fn a_relief_preset_keeps_the_z_factor_adjusted_to_the_scale() {
     // A built-in preset says nothing of it: the layer's goes back to none.
     s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
     assert_eq!(adjust(&s), None);
+}
+
+/// A saved relief preset keeps a grey relief's tones (#3997) and applying it brings them back; an
+/// older preset without them clears the layer's; on a layer with a colour ramp, which the preset
+/// leaves as it is, the tones are left out and that is said.
+#[test]
+fn a_relief_preset_keeps_the_tones() {
+    let mut s = with_raster();
+    let tones = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { tones, ramp, .. }) => (tones.map(|t| t.flat.map(|c| c.hex())), ramp.is_some()),
+        other => panic!("{other:?}"),
+    };
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "tones": {"shadow": "#2B2B6B", "flat": "#E8E0D0"}})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"save": "Dusk"})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "tones": null})).unwrap();
+    assert_eq!(tones(&s), (None, true));
+    // On a layer with a ramp the tones are left out, and said; the ramp stays.
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "Dusk"})).unwrap();
+    assert_eq!(tones(&s), (None, true));
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("its tones were left out")), "{:?}", &s.notices[mark..]);
+    // On a grey relief they come back.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "grey": true})).unwrap();
+    s.run("raster.reliefPreset", &json!({"preset": "Dusk"})).unwrap();
+    let (flat, ramp) = tones(&s);
+    assert!(flat.flatten().is_some_and(|c| c.eq_ignore_ascii_case("#e8e0d0")) && !ramp, "{:?}", tones(&s));
+    // A built-in preset says nothing of them: the layer's go back to none.
+    s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
+    assert_eq!(tones(&s).0, None);
+    // A saved preset with tones colors is saved over again, and removed, without a newer-version error.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "tones": {"flat": "#E8E0D0"}})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"save": "Dusk"})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"save": "Dusk"})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"remove": "Dusk"})).unwrap();
+    // A recorded preset step's settings give them the same way.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "grey": true})).unwrap();
+    s.run("raster.reliefPreset", &json!({"preset": "Mine", "settings": {"tones": {"highlight": "#FFF2CC"}}})).unwrap();
+    assert!(tones(&s).0.is_some());
+}
+
+/// A file's Shaded Relief tones set beside a colour ramp or a light colour, which `raster.symbology`
+/// refuses, are taken off as it opens, said as a loss with its code; a clean file says nothing, and
+/// the file requires the capability by name (#3997).
+#[test]
+fn shaded_relief_tones_of_a_file_are_repaired_as_it_opens() {
+    let has_tones = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { tones, .. }) => tones.is_some(),
+        other => panic!("{other:?}"),
+    };
+    let said = |s: &Session| {
+        s.notices.iter().filter(|n| n.text.contains("tones were set")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>()
+    };
+    let clean = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_tones.rgis")).unwrap();
+    assert_eq!(serde_json::to_value(&clean).unwrap()["requires"], json!(["shaded-relief-tones"]));
+    let mut quiet = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut quiet, clean).unwrap();
+    assert!(has_tones(&quiet) && said(&quiet).is_empty(), "{:?}", said(&quiet));
+    // The fixture of a file written by hand: tones beside a ramp and a sun colour.
+    let text = include_str!("../../../schema/fixtures/shaded_relief_tones_repaired.rgis");
+    let mut t = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut t, Project::from_json(text).unwrap()).unwrap();
+    assert!(!has_tones(&t), "taken off");
+    let told = said(&t);
+    assert!(told.len() == 1 && told[0].1 == Some(rustgis_data::loss::LossCode::ChangedRepaired), "{told:?}");
+    // The same, once, by a template and by peer text.
+    let mut templated = Session::new(Project::default());
+    templated.run("project.fromTemplate", &json!({"text": text})).unwrap();
+    assert!(!has_tones(&templated) && said(&templated).len() == 1, "{:?}", said(&templated));
+    let mut peer = Session::new(Project::default());
+    peer.open_peer_text(crate::Peer::Embedder, text).unwrap();
+    assert!(!has_tones(&peer) && said(&peer).len() == 1, "{:?}", said(&peer));
 }
 
 /// Shaded Relief's light adapted to the landforms (#3149) is set, kept when left out, refused by
@@ -5082,6 +5306,14 @@ fn relief_presets_never_overwrite_what_this_version_passed_over() {
     s.run("raster.saveReliefPreset", &json!({"remove": "Fiftieth"})).unwrap();
     s.relief_presets_unread = held;
     s.run("raster.saveReliefPreset", &json!({"save": "p3"})).unwrap();
+    // A preset holding a tone this version can't read (not text) isn't saved over; one with a
+    // color is.
+    s.relief_presets.insert("Tonal".into(), json!({"tones": {"flat": false}}));
+    let e = s.run("raster.saveReliefPreset", &json!({"save": "Tonal"})).unwrap_err();
+    assert!(e.contains("tones.flat"), "{e}");
+    s.relief_presets.insert("Tonal".into(), json!({"tones": {"flat": "#E8E0D0"}}));
+    s.run("raster.saveReliefPreset", &json!({"save": "Tonal"})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"remove": "Tonal"})).unwrap();
     // A refused save after a removal in the same call changes neither.
     let before = (s.relief_presets.clone(), s.relief_presets_unread.clone());
     assert!(s.run("raster.saveReliefPreset", &json!({"remove": "p0", "save": "Alpine"})).is_err(), "a built-in name");
@@ -6917,6 +7149,10 @@ fn hostile_skips(id: &str) -> bool {
                     // Signs every session out, which the process's other tests use (its junk is
                     // covered by an_arcgis_token_in_a_service_address_reaches_its_layers).
                     | "arcgis.signOut"
+                    // Signs out of Earth Engine, which `cmd::ee`'s tests sign in to without sending.
+                    | "ee.signOut"
+                    // Cancels the sign-in `cmd::ee`'s tests check a sign-out cancels.
+                    | "ee.cancelSignIn"
     )
 }
 
@@ -13215,8 +13451,7 @@ fn a_warp_made_ahead_lands_what_the_command_makes_here() {
     assert_eq!(crate::cmd::reads::read_land(&mut s, read).unwrap_err(), here);
     assert!(s.map().layer_by_name("few").is_none());
 
-    // With a file to write, or without a transform, there is nothing to make ahead: the command does
-    // it where it runs, as it always did.
+    // With a file to write the command runs inline.
     let dir = std::env::temp_dir().join(format!("rustgis-warp-ahead-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("warped.tif");
@@ -13228,7 +13463,9 @@ fn a_warp_made_ahead_lands_what_the_command_makes_here() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(wrote && there["path"] == written["path"], "{there}");
     let shifted = json!({"layer": "scan", "points": [[0, 0, 10.0, 50.0], [100, 80, 10.1, 49.92]]});
-    let read = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &shifted).unwrap().run(&Control::new()).unwrap();
+    let job = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &shifted).unwrap();
+    assert!(job.reads());
+    let read = job.run(&Control::new()).unwrap();
     let landed = crate::cmd::reads::read_land(&mut s, read).unwrap();
     // The layer it places is the one the command places on a layer of its own.
     scan_layer(&mut s, "twin");
@@ -48365,7 +48602,28 @@ fn a_qgis_heat_map_style_draws_points_as_a_heat_map() {
     s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
     let r = s.run("style.importQgis", &json!({"layer": "dem", "text": style("renderer-heatmapRenderer-weight-field-faded.qml")})).unwrap();
     assert!(r["notes"].to_string().contains("its heat map renderer, which draws only points"), "{r}");
+    // Each note with its own code, said once.
+    let note = |r: &Value, says: &str| {
+        let found: Vec<&Value> =
+            r["notes"].as_array().into_iter().flatten().filter(|n| n["text"].as_str().is_some_and(|t| t.contains(says))).collect();
+        assert_eq!(found.len(), 1, "{says}: {r}");
+        assert_eq!(found[0]["count"], 1, "{says}: {r}");
+        found[0]["loss"].as_str().unwrap_or("").to_string()
+    };
+    assert_eq!(note(&r, "its heat map renderer, which draws only points"), "approximated.qgis-import");
     assert!(!r["notes"].to_string().contains("colour bar"), "{r}");
+    // Fill outside and Merge features on a raster: said, each with its code.
+    let r = s
+        .run("style.importQgis", &json!({"layer": "dem", "text": style("renderer-mergedFeatureRenderer-invertedPolygonRenderer.qml")}))
+        .unwrap();
+    assert_eq!(note(&r, "which fills only around polygons"), "approximated.polygons-inverted");
+    assert_eq!(note(&r, "which merges only lines and polygons"), "approximated.merged-features");
+    // Around a renderer that draws nothing: said once, as it is read.
+    let empty =
+        style("renderer-mergedFeatureRenderer.qml").replacen("<symbols>", "<symbols-gone>", 1).replacen("</symbols>", "</symbols-gone>", 1);
+    let r = s.run("style.importQgis", &json!({"layer": "dem", "text": empty})).unwrap();
+    assert_eq!(note(&r, "has nothing to draw with"), "approximated.merged-features");
+    assert!(!r["notes"].to_string().contains("which merges only lines and polygons"), "{r}");
 }
 
 /// QGIS's 2.5D renderer comes in as an extrusion where the layer is in metres or feet, and lies
@@ -52924,4 +53182,114 @@ fn measuring_the_view_notes_no_conversion() {
     assert!(e.min_x < -81.0 && e.max_x > -80.8 && e.min_y < 28.0 && e.max_y > 28.3, "{e:?}");
     assert!(crate::cmd::navigate::link_of(s.map()).is_some());
     assert_eq!(take_converted(), Vec::<String>::new());
+}
+
+/// A relief's colours taken by another way of coloring it are a loss with its code, so `--strict`,
+/// Python and MCP see it (#3997): tones over a ramp, a ramp or a light color over tones, a color
+/// scheme over tones, and a preset's tones left out on a ramped layer. A ramp that `"grey": true`
+/// discards takes nothing, so it says nothing.
+#[test]
+fn a_relief_color_taken_by_another_is_a_loss_with_its_code() {
+    use rustgis_data::loss::LossCode::DroppedReliefColor;
+    let mut s = with_raster();
+    let relief = |s: &mut Session, extra: serde_json::Value| {
+        let mut p = json!({"type": "shadedRelief"});
+        if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        s.run("raster.symbology", &p)
+    };
+    let coded = |s: &Session, mark: usize| s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count();
+    let tones = json!({"tones": {"flat": "#CCCCCC"}});
+    // Tones over the layer's ramp.
+    relief(&mut s, json!({})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, tones.clone()).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    // A ramp, or a light color, given with `"tones": null`.
+    let mark = s.notices.len();
+    relief(&mut s, json!({"ramp": "Terrain", "tones": null})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    relief(&mut s, tones.clone()).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"sunColor": "#FFFBF3", "tones": null})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    relief(&mut s, json!({"sunColor": null})).unwrap();
+    // A ramp that `grey` discards takes no tones, so nothing is lost, and nothing said.
+    relief(&mut s, json!({"grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"tones": null, "ramp": "Terrain", "grey": true})).unwrap();
+    assert_eq!(coded(&s, mark), 0, "{:?}", &s.notices[mark..]);
+    // A color scheme over tones.
+    relief(&mut s, json!({"grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("layer.ramp", &json!({"ramp": "Terrain"})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    // A preset's tones left out on a layer with a ramp.
+    relief(&mut s, json!({"grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"save": "Dusk"})).unwrap();
+    relief(&mut s, json!({"tones": null})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "Dusk"})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+}
+
+/// Another Symbology type takes a relief's tones with it, and says so with `dropped.relief-color`;
+/// a saved preset holding a tone color this version can't read (not an opaque `#RRGGBB`) isn't
+/// saved over (#3997).
+#[test]
+fn leaving_a_toned_relief_says_its_tones_go_and_a_preset_keeps_a_color_it_cant_read() {
+    use rustgis_data::loss::LossCode::DroppedReliefColor;
+    let mut s = with_raster();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
+    assert_eq!(s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count(), 1, "{:?}", &s.notices[mark..]);
+    // A relief without tones says nothing on leaving.
+    s.run("raster.symbology", &json!({"type": "shadedRelief"})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
+    assert_eq!(s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count(), 0, "{:?}", &s.notices[mark..]);
+    // A preset is saved from a relief.
+    s.run("raster.symbology", &json!({"type": "shadedRelief"})).unwrap();
+    for bad in ["blue", "#E8E0D080"] {
+        s.relief_presets.insert("Tonal".into(), json!({"tones": {"flat": bad}}));
+        let e = s.run("raster.saveReliefPreset", &json!({"save": "Tonal"})).unwrap_err();
+        assert!(e.contains("tones.flat"), "{bad}: {e}");
+    }
+}
+
+/// A relief preset that holds no tones takes the toned layer's, and says so with its code; one with
+/// tones of its own replaces them, and a layer without tones is told nothing (#3997).
+#[test]
+fn a_relief_preset_says_it_took_the_tones_it_holds_none_of() {
+    use rustgis_data::loss::LossCode::DroppedReliefColor;
+    let mut s = with_raster();
+    let coded = |s: &Session, mark: usize| s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "grey": true})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
+    assert_eq!(coded(&s, mark), 0, "no tones, nothing to say: {:?}", &s.notices[mark..]);
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    // A preset with tones of its own replaces them without a word.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "x", "settings": {"tones": {"flat": "#112233"}}})).unwrap();
+    assert_eq!(coded(&s, mark), 0, "{:?}", &s.notices[mark..]);
+}
+
+/// A preset with a light color and no tones takes a toned relief's tones, and that is said once,
+/// by the command that applies the light color, not again by the preset (#3997).
+#[test]
+fn a_preset_with_a_light_color_says_the_tones_went_once() {
+    use rustgis_data::loss::LossCode::DroppedReliefColor;
+    let mut s = with_raster();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "warm", "settings": {"sunColor": "#FFFBF3"}})).unwrap();
+    let said = s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count();
+    assert_eq!(said, 1, "{:?}", &s.notices[mark..]);
 }

@@ -233,6 +233,7 @@ pub const CAPABILITIES: &[&str] = &[
     HEAT_MAP,
     "raster-relief-preset",
     "raster-scaled",
+    "scan-exif",
     POINT_CLUSTERS,
     FEATURES_MERGED,
     POLYGONS_INVERTED,
@@ -248,6 +249,7 @@ pub const CAPABILITIES: &[&str] = &[
     "shaded-relief-z-scaling",
     EMPTY_GROUP_ORDER,
     TABLE_DEFINITION_QUERY,
+    "shaded-relief-tones",
 ];
 /// A standalone table with a definition query (`Table::definition_query`, #4075): an older reader
 /// would open the table without it and save the project again without the query.

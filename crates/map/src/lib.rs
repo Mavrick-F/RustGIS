@@ -5522,6 +5522,34 @@ impl Map {
             }
         }
     }
+
+    /// Takes the label lock a copy of this map took as it was drawn (#4607): where labels are
+    /// locked and no lock is held yet, the first frame drawn takes one, and a frame drawn on a
+    /// copy (off the UI thread) takes it into the copy. The caller makes sure nothing drawn has
+    /// changed since the copy was made, so its lock covers what this map holds. Kept when this
+    /// map holds one already; not taken while labels are unlocked or paused, or when the copy's
+    /// label switches differ. Returns whether it was taken.
+    pub fn adopt_label_lock(&mut self, drawn: &Map) -> bool {
+        if !self.takes_label_lock_from(drawn) {
+            return false;
+        }
+        // Cloned: the copy may be drawn again (a scene the GPU declined is drawn on the CPU).
+        self.label_lock.clone_from(&drawn.label_lock);
+        self.label_lock_line_anchors.clone_from(&drawn.label_lock_line_anchors);
+        true
+    }
+
+    /// Whether [`Map::adopt_label_lock`] would take `drawn`'s lock: labels locked and not paused,
+    /// the same label switches, no lock held here and one in the copy. Cheap, so a caller can ask
+    /// before its own, costlier checks.
+    pub fn takes_label_lock_from(&self, drawn: &Map) -> bool {
+        self.label_display.locked
+            && !self.label_display.paused
+            && drawn.label_display == self.label_display
+            && self.label_lock.is_none()
+            && drawn.label_lock.is_some()
+    }
+
     pub fn layer_by_name(&self, name: &str) -> Option<&Layer> {
         self.layers.iter().find(|l| l.name.eq_ignore_ascii_case(name))
     }
@@ -5708,6 +5736,12 @@ impl Map {
         let ground_of = |c: &Camera| (old.inverse(c.center).unwrap_or(Coord::new(0.0, 0.0)), c.res * per_unit(was, &old, c.center));
         let camera = ground_of(&self.camera);
         let marks: Vec<_> = self.bookmarks.iter().map(|b| ground_of(&b.camera)).collect();
+        // A label lock taken in another projection is let go (#4607): the next frame takes one
+        // afresh, and says what it hides (only a flat Web Mercator map draws tile layers' labels).
+        if self.projection != p {
+            self.label_lock = None;
+            self.label_lock_line_anchors.clear();
+        }
         self.projection = p;
         let flat = self.flat().unnoted();
         let is = self.projection == Projection::Engineering;
@@ -5750,6 +5784,46 @@ impl Map {
                 source.saved_selection.clear();
             }
         }
+    }
+
+    /// The place of the polygon layer a mask names (a layer's or a tile layer's, #2530): the first
+    /// polygon layer of that name, whatever its case, as `layer.mask` finds it. `None` when there
+    /// is none, so the mask leaves nothing out.
+    pub fn mask_polygon_layer(&self, name: &str) -> Option<usize> {
+        self.layers.iter().position(|l| l.name.eq_ignore_ascii_case(name) && l.geometry_type() == GeometryType::Polygon)
+    }
+
+    /// Whether the mask `by` names ([`Map::mask_polygon_layer`]) leaves out a point in the camera's
+    /// coordinates, as a frame fills it: outside its polygons, which are filled even-odd, all
+    /// rings together, so where two of them overlap is outside too. Every feature counts, as for
+    /// the frame. Only the shapes whose kept box ([`Layer::projected_extents`]) holds the point are
+    /// read. `None` when it leaves nothing out there that this can tell: no polygon layer has that
+    /// name (the layer is drawn whole), or its shapes are streamed from their source, which only
+    /// a frame reads.
+    pub fn mask_leaves_out(&mut self, by: &str, p: Coord) -> Option<bool> {
+        let (flat, key) = (self.flat(), self.projection.code());
+        let mi = self.mask_polygon_layer(by)?;
+        let l = self.layers.get_mut(mi)?;
+        if l.source.is_some() || l.dataset.windowed {
+            return None;
+        }
+        l.projected_in(&flat, &key);
+        let boxes = l.projected_extents();
+        let mut inside = false;
+        for (row, g) in l.projected_cache().iter().enumerate() {
+            if let Some(Geometry::Polygon(polys)) = g
+                && boxes.get(row).is_none_or(|e| e.contains(p))
+            {
+                for ring in polys.iter().flatten() {
+                    // Split at non-finite vertices and close each finite run, matching the
+                    // renderer's `Ctx::ring_path`.
+                    for run in ring.split(|c| !c.is_finite()) {
+                        inside ^= rustgis_data::geometry::ring_contains(run, p);
+                    }
+                }
+            }
+        }
+        Some(!inside)
     }
 
     /// The feature drawn on top under a point in the camera's coordinates, among the visible layers
@@ -7773,6 +7847,44 @@ mod tests {
         assert!(!m.layer(id).unwrap().is_cached("mercator"));
     }
 
+    /// #4607: the lock a copy took as it was drawn, with its line anchors, where labels are
+    /// locked and none is held yet; never over a lock held, nor while unlocked, paused, or with
+    /// the copy's switches different.
+    #[test]
+    fn a_map_takes_the_lock_its_copy_took() {
+        let key: LabelKey = (1, 2, 3, 4);
+        let mut live = Map::new("m");
+        live.label_display.locked = true;
+        let mut copy = live.clone();
+        copy.label_lock = Some(vec![(key, LockedPlace::default())]);
+        copy.label_lock_line_anchors.insert(key, Coord::new(1.0, 2.0));
+        let mut m = live.clone();
+        assert!(m.adopt_label_lock(&copy));
+        assert_eq!(m.label_lock, copy.label_lock);
+        assert_eq!(m.label_lock_line_anchors, copy.label_lock_line_anchors);
+        // A lock held already is kept.
+        let mut m = live.clone();
+        m.label_lock = Some(Vec::new());
+        assert!(!m.adopt_label_lock(&copy));
+        assert_eq!(m.label_lock, Some(Vec::new()));
+        assert!(m.label_lock_line_anchors.is_empty());
+        // Unlocked, paused, or switches that differ: none taken.
+        for change in [
+            |m: &mut Map| m.label_display.locked = false,
+            |m: &mut Map| m.label_display.paused = true,
+            |m: &mut Map| m.label_display.show_unplaced = true,
+        ] {
+            let mut m = live.clone();
+            change(&mut m);
+            assert!(!m.adopt_label_lock(&copy));
+            assert!(m.label_lock.is_none() && m.label_lock_line_anchors.is_empty());
+        }
+        // Nor from a copy that took none.
+        let mut m = live.clone();
+        assert!(!m.adopt_label_lock(&live));
+        assert!(m.label_lock.is_none());
+    }
+
     /// On a map in the system a layer is held in, the geometry frames read for exact positions
     /// (labels, selection: [`Layer::projected_in`]) is its own rows, read in place: no copy is
     /// made or counted, an edit shows at once, and its thinned copy is made from those rows. A map
@@ -9068,6 +9180,29 @@ mod tests {
         m.layers[0].projected_extents = Default::default();
         assert_eq!(m.hits_at(b, 1.0, 1e6, |_| true, false, 10), vec![(id, 1)]);
         assert_eq!(m.hits_in(&Extent::from_points(a, b), 1e6), vec![(id, vec![0, 1])]);
+    }
+
+    /// A mask layer with non-finite projected vertices splits at them and closes each finite run,
+    /// matching the renderer; a streamed or windowed mask layer returns `None` rather than judging
+    /// from partial resident rows (#2530).
+    #[test]
+    fn mask_leaves_out_closes_finite_runs_and_skips_streamed_masks() {
+        let mut m = Map::new("Map");
+        let mut d = Dataset::new("Mask", GeometryType::Polygon, vec![]);
+        let ring = [(f64::NAN, f64::NAN), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0), (10.0, 0.0), (f64::NAN, f64::NAN)];
+        d.push(Some(Geometry::Polygon(vec![vec![ring.iter().map(|(x, y)| Coord::new(*x, *y)).collect()]])), vec![]);
+        m.add_dataset(d);
+        let inside = lonlat_to_merc(Coord::new(5.0, 5.0));
+        let outside = lonlat_to_merc(Coord::new(15.0, 5.0));
+        assert_eq!(m.mask_leaves_out("Mask", inside), Some(false));
+        assert_eq!(m.mask_leaves_out("Mask", outside), Some(true));
+        // A windowed (streamed) mask layer holds only partial resident rows: ask as before.
+        m.layers[0].dataset.windowed = true;
+        assert_eq!(m.mask_leaves_out("Mask", outside), None);
+        m.layers[0].dataset.windowed = false;
+        // Any source-backed mask (even non-chunk or unopened) returns None too.
+        m.layers[0].source = Some(source::SourceLayer::default());
+        assert_eq!(m.mask_leaves_out("Mask", outside), None);
     }
 
     /// A ring with a place the projection can't show has a gap, through which its inside runs on

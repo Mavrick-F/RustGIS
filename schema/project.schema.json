@@ -1462,6 +1462,7 @@
           "heat-map",
           "raster-relief-preset",
           "raster-scaled",
+          "scan-exif",
           "point-clusters",
           "features-merged",
           "polygons-inverted",
@@ -1476,7 +1477,8 @@
           "keyframe-turn",
           "shaded-relief-z-scaling",
           "empty-group-order",
-          "table-definition-query"
+          "table-definition-query",
+          "shaded-relief-tones"
         ],
         "type": "string"
       },
@@ -1692,6 +1694,7 @@
     "heat-map",
     "raster-relief-preset",
     "raster-scaled",
+    "scan-exif",
     "point-clusters",
     "features-merged",
     "polygons-inverted",
@@ -1706,7 +1709,8 @@
     "keyframe-turn",
     "shaded-relief-z-scaling",
     "empty-group-order",
-    "table-definition-query"
+    "table-definition-query",
+    "shaded-relief-tones"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2
