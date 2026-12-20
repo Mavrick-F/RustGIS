@@ -3325,6 +3325,95 @@ fn a_project_within_the_limit_saves_and_opens_and_one_past_it_says_both_sizes() 
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A project file too large to hold whole as text is read from the file a pass at a time (its
+/// format, the project, the label audit) and opens as its text does: the same project and notices,
+/// a login its save left out restored, keys it doesn't read counted, a newer format refused.
+#[test]
+fn a_project_read_in_passes_opens_as_its_text_does() {
+    use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+    let dir = std::env::temp_dir().join(format!("rustgis-project-passes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("passes.rgis");
+    let mut s = world();
+    let secret = "RGSYNTH_passes_secret";
+    let mut ds = Dataset::new("Secret", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+    ds.source = Some(format!("https://passes.invalid/data.geojson?token={secret}"));
+    s.map_mut().add_layer(rustgis_map::Layer::new(99, ds));
+    s.run("project.saveAs", &json!({"path": path})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(secret));
+    // The save, written as it was made, is known again by the read made in passes.
+    let whole = Project::load(&path).unwrap();
+    let passes = crate::project::with_stream_from(0, || Project::load(&path)).unwrap();
+    assert!(serde_json::to_string(&passes).unwrap().contains(secret));
+    assert_eq!(serde_json::to_value(&passes).unwrap(), serde_json::to_value(&whole).unwrap());
+    // A key this version doesn't read, said alike both ways.
+    let unknown = dir.join("unknown.rgis");
+    std::fs::write(&unknown, text.replacen('{', r#"{"notAKey":1,"#, 1)).unwrap();
+    let whole = Project::load(&unknown).unwrap();
+    let passes = crate::project::with_stream_from(0, || Project::load(&unknown)).unwrap();
+    assert!(format!("{:?}", passes.read_notices).contains("notAKey"), "{:?}", passes.read_notices);
+    assert_eq!(format!("{:?}", passes.read_notices), format!("{:?}", whole.read_notices));
+    assert_eq!(serde_json::to_value(&passes).unwrap(), serde_json::to_value(&whole).unwrap());
+    // A newer format is refused before the project is read, and a list isn't a project.
+    let newer = dir.join("newer.rgis");
+    std::fs::write(&newer, text.replacen(r#""format":2"#, r#""format":99"#, 1)).unwrap();
+    let e = crate::project::with_stream_from(0, || Project::load(&newer)).unwrap_err();
+    assert!(e.contains("saved by a newer RustGIS (format 99)"), "{e}");
+    let list = dir.join("list.rgis");
+    std::fs::write(&list, " [] ").unwrap();
+    let e = crate::project::with_stream_from(0, || Project::load(&list)).unwrap_err();
+    assert!(e.starts_with("not a RustGIS project"), "{e}");
+    // Non-UTF-8 bytes in an ignored top-level string value are refused alike both ways.
+    let bad_utf8 = dir.join("bad-utf8.rgis");
+    let mut bad_bytes = br#"{"ignored":""#.to_vec();
+    bad_bytes.push(0xFF);
+    bad_bytes.extend_from_slice(br#"","#);
+    bad_bytes.extend_from_slice(&text.as_bytes()[1..]);
+    std::fs::write(&bad_utf8, &bad_bytes).unwrap();
+    let whole_err = Project::load(&bad_utf8).unwrap_err();
+    let passes_err = crate::project::with_stream_from(0, || Project::load(&bad_utf8)).unwrap_err();
+    assert_eq!(passes_err, whole_err);
+    assert!(passes_err.contains("isn't a RustGIS project"), "{passes_err}");
+    // A multi-byte UTF-8 character split across the 64 KiB read buffer boundary opens alike.
+    let split_utf8 = dir.join("split-utf8.rgis");
+    let prefix = r#"{"ignored":""#;
+    let pad = (64 << 10) - prefix.len() - 2;
+    let mut split_text = String::with_capacity(text.len() + pad + 32);
+    split_text.push_str(prefix);
+    split_text.extend(std::iter::repeat_n('a', pad));
+    split_text.push('🌍');
+    split_text.push_str(r#"","#);
+    split_text.push_str(&text[1..]);
+    std::fs::write(&split_utf8, &split_text).unwrap();
+    let whole = Project::load(&split_utf8).unwrap();
+    let passes = crate::project::with_stream_from(0, || Project::load(&split_utf8)).unwrap();
+    assert_eq!(serde_json::to_value(&passes).unwrap(), serde_json::to_value(&whole).unwrap());
+    // Unsupported `requires` is refused alike both ways.
+    let requires = dir.join("requires.rgis");
+    std::fs::write(&requires, text.replacen('{', r#"{"requires":["future-cap"],"#, 1)).unwrap();
+    let whole_err = Project::load(&requires).unwrap_err();
+    let passes_err = crate::project::with_stream_from(0, || Project::load(&requires)).unwrap_err();
+    assert_eq!(passes_err, whole_err);
+    assert!(passes_err.contains("future-cap"), "{passes_err}");
+    std::fs::remove_dir_all(&dir).ok();
+    // Every project the schema's fixtures hold opens, or is refused, alike both ways.
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/fixtures");
+    let mut opened = 0;
+    for entry in std::fs::read_dir(&fixtures).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rgis") {
+            continue;
+        }
+        let said = |read: Result<Project, String>| read.map(|p| (serde_json::to_value(&p).unwrap(), format!("{:?}", p.read_notices)));
+        let whole = said(Project::load(&path));
+        let passes = said(crate::project::with_stream_from(0, || Project::load(&path)));
+        assert_eq!(passes, whole, "{}", path.display());
+        opened += usize::from(whole.is_ok());
+    }
+    assert!(opened > 100, "{opened} fixtures opened");
+}
+
 #[test]
 fn degenerate_geometry_and_deleted_fields() {
     let mut s = world();
@@ -35001,14 +35090,8 @@ fn rasters_without_coordinates_open_laid_over_the_view() {
     for (name, bytes, (w, h, bands)) in &files {
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
-        // A JPEG is a photo by default (without a GPS position it is named and left out).
-        let jpeg = name.ends_with(".jpg");
-        let mut q = json!({"path": path.display().to_string()});
-        if jpeg {
-            assert!(s.run("layer.addData", &q).is_err(), "a photo without a position is not added");
-            assert!(s.map().layer_by_name("print").is_none());
-            q["as"] = json!("scan");
-        }
+        // A JPEG with no GPS position opens as a scan too, as the TIFF and the PNG do (#4857).
+        let q = json!({"path": path.display().to_string()});
         let r = s.run("layer.addData", &q).unwrap();
         let stem = name.split('.').next().unwrap();
         assert_eq!((r["width"].as_u64(), r["height"].as_u64(), r["bands"].as_u64()), (Some(*w), Some(*h), Some(*bands)), "{r}");
@@ -35023,10 +35106,7 @@ fn rasters_without_coordinates_open_laid_over_the_view() {
         assert!(rl.placement.is_some());
         // The web app's way: the bytes.
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let mut q = json!({"fileName": name, "data": b64, "name": format!("{stem} upload")});
-        if jpeg {
-            q["as"] = json!("scan");
-        }
+        let q = json!({"fileName": name, "data": b64, "name": format!("{stem} upload")});
         let r = s.run("layer.addDataBytes", &q).unwrap();
         assert_eq!((r["georeferenced"].clone(), r["width"].as_u64()), (json!(false), Some(*w)), "{r}");
     }

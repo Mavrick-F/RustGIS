@@ -291,6 +291,26 @@ mod tests {
         Ok((dir, protected, ordinary))
     }
 
+    /// #4857: the check of whether a JPEG has a position doesn't read a protected file, nor one that isn't a regular file.
+    #[test]
+    fn the_jpeg_position_check_leaves_a_protected_file_and_a_folder_alone() {
+        let (_dir, protected, ordinary) = folders("jpeg").unwrap();
+        let (inside, outside) = (protected.join("shot.jpg"), ordinary.join("shot.jpg"));
+        let untagged = crate::photo::example(true, (0.0, "N"), (0.0, "E"));
+        std::fs::write(&inside, &untagged).unwrap();
+        std::fs::write(&outside, &untagged).unwrap();
+        let folder = ordinary.join("folder.jpg");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (a, b, c) = (inside.display().to_string(), outside.display().to_string(), folder.display().to_string());
+        assert!(crate::photo::file_lacks_position(&a));
+        let guard = Guard::new(vec![protected.clone()], &[inside.clone(), outside.clone()], YOURSELF);
+        with_guard(Some(guard), || {
+            assert!(!crate::photo::file_lacks_position(&a), "a protected file isn't read");
+            assert!(crate::photo::file_lacks_position(&b), "an ordinary one is");
+        });
+        assert!(!crate::photo::file_lacks_position(&c), "a folder isn't read");
+    }
+
     /// Without a guard every path passes; with one, a file it binds in a protected folder is
     /// refused with the admission's words, one outside it or not bound passes, and the guard is
     /// gone again afterwards.
@@ -404,7 +424,7 @@ mod tests {
         )
         .unwrap();
         type Writer = fn(&Path, &crate::Dataset, &crate::raster::Raster) -> String;
-        let writers: [(&str, Writer); 8] = [
+        let writers: [(&str, Writer); 9] = [
             ("atomic.txt", |p, _, _| crate::io::write_atomic(p, b"x").unwrap_err().to_string()),
             ("staged.txt", |p, _, _| crate::io::stage_atomic(p, b"x").err().unwrap().to_string()),
             ("streamed.txt", |p, _, _| crate::io::stage_streamed(p, |w| w.write_all(b"x")).err().unwrap().to_string()),
@@ -412,6 +432,7 @@ mod tests {
             ("cog.tif", |p, _, r| crate::raster::cogwrite::write_file(r, 0, p).unwrap_err().to_string()),
             ("roads.geojson", |p, ds, _| crate::io::write_path(ds, p).unwrap_err().to_string()),
             ("roads.shp", |p, ds, _| crate::io::write_path(ds, p).unwrap_err().to_string()),
+            ("roads.zip", |p, ds, _| crate::io::write_path(ds, p).unwrap_err().to_string()),
             ("roads.gpkg", |p, ds, _| crate::io::write_path(ds, p).unwrap_err().to_string()),
         ];
         for (name, write) in writers {

@@ -394,11 +394,6 @@ pub fn name_field(ds: &Dataset) -> Option<usize> {
     ds.fields.iter().position(|f| f.name.eq_ignore_ascii_case("name"))
 }
 
-/// Features a format that holds only features with geometry leaves out.
-fn without_geometry(ds: &Dataset) -> usize {
-    ds.features.rows().filter(|f| f.geometry().is_none()).count()
-}
-
 /// A dataset encoded in the format of extension `ext`, as one file, and the number of features the
 /// format couldn't hold. A Shapefile (`shp` or `zip`) comes as a zip of its files, named after the
 /// dataset. GeoPackage needs a file ([`write_path`]).
@@ -587,6 +582,146 @@ pub(crate) fn project_each_leaving_out(
     }
     let _ = threads;
     project_one_by_one(features, to, count, false).map(|(_, unplaced, placed)| (unplaced, placed))
+}
+
+/// How a writer fed a layer's rows a run at a time ([`ByteWriter::Fed`]) is given each run: as the
+/// rows are held, or converted to the file's system as [`project`] (or, `leaving_out`,
+/// [`project_leaving_out`]) converts them, one run at a time, so no converted copy of the layer is
+/// made. A writer that is fed more than once is given the runs converted again each time.
+pub(crate) struct Placing<'a> {
+    to: Option<&'a crate::raster::Reprojection>,
+    leaving_out: bool,
+    /// Of the last pass, features whose geometry was left out ([`project_leaving_out`]).
+    unplaced: usize,
+    /// Of the last pass, the box of the places converted ([`project_each_leaving_out`]).
+    converted: rustgis_geom::Extent,
+}
+
+/// About how much memory a run of rows converted for [`Placing::visit`] may hold as features. A
+/// run of rows of a usual width is still long enough to convert on several threads
+/// ([`PARALLEL_FEATURES`]); a run of wide rows is shorter, down to one row.
+const PLACED_RUN_BYTES: usize = 64 << 20;
+
+impl<'a> Placing<'a> {
+    /// The rows as they are held.
+    pub(crate) fn held() -> Self {
+        Placing { to: None, leaving_out: false, unplaced: 0, converted: rustgis_geom::Extent::EMPTY }
+    }
+
+    /// The rows converted by `to`; `leaving_out`, a geometry with a place the target can't hold
+    /// is left out rather than failing the export.
+    pub(crate) fn converting(to: &'a crate::raster::Reprojection, leaving_out: bool) -> Self {
+        Placing { to: Some(to), leaving_out, ..Self::held() }
+    }
+
+    /// The box, in the target system, of the places the last pass converted: `None` when nothing
+    /// was to be converted, as [`project_leaving_out_placed`] gives it.
+    pub(crate) fn placed(&self) -> Option<rustgis_geom::Extent> {
+        self.to.filter(|to| self.leaving_out && !to.is_identity()).map(|_| self.converted)
+    }
+
+    /// Gives `add` `ds`'s rows as features, a run at a time, in order, converted when they are to
+    /// be: as they are held, the parts they are kept in ([`crate::Features::visit_row_chunks`]);
+    /// converted, runs of enough rows to convert on several threads, within about
+    /// [`PLACED_RUN_BYTES`].
+    pub(crate) fn visit(&mut self, ds: &Dataset, add: &mut dyn FnMut(&[crate::Feature]) -> Result<()>) -> Result<()> {
+        self.visit_within(ds, PLACED_RUN_BYTES, add)
+    }
+
+    /// [`Placing::visit`], a converted run holding about `budget` bytes of features at most.
+    fn visit_within(&mut self, ds: &Dataset, budget: usize, add: &mut dyn FnMut(&[crate::Feature]) -> Result<()>) -> Result<()> {
+        let features = &ds.features;
+        let Some(to) = self.to else { return features.visit_row_chunks(add) };
+        (self.unplaced, self.converted) = (0, rustgis_geom::Extent::EMPTY);
+        let row =
+            (features.held_bytes() / features.len().max(1)).saturating_add(ds.fields.len().saturating_mul(std::mem::size_of::<Value>()));
+        let n = (budget / row.max(1)).clamp(1, 1 << 16);
+        let mut rows = features.rows();
+        let mut run = Vec::with_capacity(n.min(features.len()));
+        loop {
+            run.clear();
+            run.extend(rows.by_ref().take(n).map(crate::RowRef::to_feature));
+            if run.is_empty() {
+                return Ok(());
+            }
+            self.convert(&mut run, to)?;
+            add(&run)?;
+        }
+    }
+
+    /// Gives `add` `ds`'s rows `n` at a time (the last run can be shorter), in order, read where
+    /// the layer keeps them: only their geometry is converted, when it is to be. Without
+    /// `geometry` (a pass that reads only the values), the rows come without geometry and nothing
+    /// is converted.
+    pub(crate) fn visit_groups(
+        &mut self,
+        ds: &Dataset,
+        n: usize,
+        geometry: bool,
+        add: &mut dyn FnMut(&dyn crate::source::parquet::GroupRows) -> Result<()>,
+    ) -> Result<()> {
+        (self.unplaced, self.converted) = (0, rustgis_geom::Extent::EMPTY);
+        let n = n.max(1);
+        let mut rows = ds.features.rows();
+        let mut group = Vec::with_capacity(n.min(ds.features.len()));
+        loop {
+            group.clear();
+            group.extend(rows.by_ref().take(n));
+            if group.is_empty() {
+                return Ok(());
+            }
+            let converted = match self.to {
+                _ if !geometry => Some(Vec::new()),
+                Some(to) => {
+                    // Each row's geometry alone, as a feature without values, converted as the
+                    // rows would be.
+                    let mut run: Vec<crate::Feature> =
+                        group.iter().map(|row| crate::Feature::new(row.id(), row.geometry().cloned(), Vec::new())).collect();
+                    self.convert(&mut run, to)?;
+                    Some(run.into_iter().map(|f| f.into_parts().1).collect())
+                }
+                None => None,
+            };
+            add(&LayerRows { rows: &group, geometry: converted })?;
+        }
+    }
+
+    /// Converts `run` by `to`, counting what is left out.
+    fn convert(&mut self, run: &mut [crate::Feature], to: &crate::raster::Reprojection) -> Result<()> {
+        if self.leaving_out {
+            let (unplaced, converted) = project_each_leaving_out(run, to, false)?;
+            self.unplaced = self.unplaced.saturating_add(unplaced);
+            self.converted = self.converted.union(&converted);
+            Ok(())
+        } else {
+            project_each(run, to, false)
+        }
+    }
+}
+
+/// Rows of a layer in memory as a GeoParquet row group is encoded from them: read where the layer
+/// keeps them, with their geometry converted for the file when it is (`geometry`, one a row; none
+/// at all for a pass without geometry).
+pub(crate) struct LayerRows<'a> {
+    rows: &'a [crate::RowRef<'a>],
+    geometry: Option<Vec<Option<Geometry>>>,
+}
+
+impl crate::source::parquet::GroupRows for LayerRows<'_> {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn row(&self, i: usize) -> Option<crate::RowRef<'_>> {
+        self.rows.get(i).copied()
+    }
+
+    fn geometry(&self, i: usize) -> Option<&Geometry> {
+        match &self.geometry {
+            Some(converted) => converted.get(i).and_then(Option::as_ref),
+            None => self.rows.get(i).and_then(|row| row.geometry()),
+        }
+    }
 }
 
 /// [`project_each_leaving_out`] on this thread, looking at Cancel before each feature and
@@ -909,7 +1044,7 @@ pub fn write_bytes_noted_within(
     }
     if crs == ds.coord_crs() {
         let (bytes, left_out, notes) = projected_bytes_within(ds, &ext, crs, limit, Some(name))?;
-        return Ok((bytes, left_out, notes, ds.lonlat_extent()));
+        return Ok((bytes, left_out, notes, ds.lonlat_extent_checked()?));
     }
     // A local engineering drawing is written only in its own metres (#1971).
     ds.engineering_line(crs).map_err(DataError::Format)?;
@@ -922,22 +1057,23 @@ pub fn write_bytes_noted_within(
             let (bytes, left_out) = walked_bytes_within(ds, writer, crs, Walk::for_export(ds, &to), &tally, limit)?;
             let Tally { unplaced, placed, .. } = tally.get();
             let notes = unplaced_export_note(name, &ds.name, unplaced, crs).into_iter().collect();
-            return Ok((bytes, left_out, notes, lonlat_extent_placed(ds, crs, (!to.is_identity()).then_some(placed))));
+            return Ok((bytes, left_out, notes, lonlat_extent_placed(ds, crs, (!to.is_identity()).then_some(placed))?));
         }
         copy_fits(ds, crs, limit)?;
     }
     let (projected, unplaced, placed) = project_leaving_out_placed(ds, crs)?;
     let (bytes, left_out, dbf_notes) = projected_bytes_within(&projected, &ext, crs, limit, Some(name))?;
     let notes = unplaced_export_note(name, &ds.name, unplaced, crs).into_iter().chain(dbf_notes).collect();
-    Ok((bytes, left_out, notes, lonlat_extent_placed(ds, crs, placed)))
+    Ok((bytes, left_out, notes, lonlat_extent_placed(ds, crs, placed)?))
 }
 
 /// `ds`'s [`Dataset::lonlat_extent`]: `placed`, the box of the places converted to `crs` for an
-/// export, when `crs` is longitude/latitude, else worked out from `ds`.
-fn lonlat_extent_placed(ds: &Dataset, crs: Crs, placed: Option<rustgis_geom::Extent>) -> rustgis_geom::Extent {
+/// export, when `crs` is longitude/latitude, else worked out from `ds`, stopped by Cancel
+/// ([`Dataset::lonlat_extent_checked`]).
+fn lonlat_extent_placed(ds: &Dataset, crs: Crs, placed: Option<rustgis_geom::Extent>) -> Result<rustgis_geom::Extent> {
     match placed {
-        Some(e) if crs == Crs::LonLat => e,
-        _ => ds.lonlat_extent(),
+        Some(e) if crs == Crs::LonLat => Ok(e),
+        _ => ds.lonlat_extent_checked(),
     }
 }
 
@@ -971,6 +1107,10 @@ fn projected_bytes_within(
             }
             let made = match writer {
                 Some(ByteWriter::Binary(write)) => write(ds, crs, limit),
+                Some(ByteWriter::Fed(write)) => {
+                    let mut out = limit.buffer();
+                    write(ds, crs, &mut Placing::held(), &mut out).map(|left_out| (out.into_inner(), left_out))
+                }
                 _ => Err(DataError::Unsupported(ext.to_string())),
             };
             limit.whole(made).map(|(b, l)| (b, l, Vec::new()))
@@ -1295,7 +1435,7 @@ impl ShapefileSaved {
 /// For the same reason a Shapefile saved over one with a `.prj` in a system that has no `.prj`
 /// form is refused rather than its `.prj` removed unsaid ([`write_path_to`] removes it and says so).
 pub fn write_path_in(ds: &Dataset, path: &Path, crs: Crs) -> Result<usize> {
-    write_path_as(ds, path, crs, &GpkgTable::default(), false, false).map(|(written, _)| written.left_out)
+    write_path_as(ds, path, crs, &GpkgTable::default(), false, false, false).map(|(written, _)| written.left_out)
 }
 
 /// As [`write_path_in`], a GeoPackage's table placed as `gpkg` says (other formats ignore it):
@@ -1309,25 +1449,25 @@ pub fn write_path_to(
     crs: Crs,
     gpkg: &GpkgTable,
 ) -> Result<(usize, Option<GpkgWritten>, Vec<crate::loss::Note>)> {
-    write_path_as(ds, path, crs, gpkg, true, false).map(|(written, _)| (written.left_out, written.table, written.notes))
+    write_path_as(ds, path, crs, gpkg, true, false, false).map(|(written, _)| (written.left_out, written.table, written.notes))
 }
 
 /// As [`write_path_to`], also reporting declaration changes when a Shapefile is overwritten.
 pub fn write_path_compared(ds: &Dataset, path: &Path, crs: Crs, gpkg: &GpkgTable) -> Result<PathWritten> {
-    write_path_as(ds, path, crs, gpkg, true, true).map(|(written, _)| written)
+    write_path_as(ds, path, crs, gpkg, true, true, false).map(|(written, _)| written)
 }
 
 /// [`write_path_compared`], also giving the dataset's [`Dataset::lonlat_extent`]: taken from the
 /// places converted for the file when it is written in longitude/latitude from another system,
-/// so each is converted once, and otherwise from the dataset after the write.
+/// so each is converted once, and otherwise from the dataset before the write, so cancelling the
+/// extent pass never leaves a committed destination behind.
 pub fn write_path_placed(ds: &Dataset, path: &Path, crs: Crs, gpkg: &GpkgTable) -> Result<(PathWritten, rustgis_geom::Extent)> {
-    let (written, placed) = write_path_as(ds, path, crs, gpkg, true, true)?;
-    Ok((written, lonlat_extent_placed(ds, crs, placed)))
+    write_path_as(ds, path, crs, gpkg, true, true, true)
 }
 
 /// [`write_path_to`], leaving out a geometry `crs` can't hold (`leaving_out`, said in the notes)
-/// or refusing it ([`write_path_in`]); also the box, in `crs`, of the places converted when they
-/// were left out that way ([`project_each_leaving_out`]), `None` when none were converted.
+/// or refusing it ([`write_path_in`]); when `want_lonlat` is set, also computes the dataset's
+/// longitude/latitude extent before committing the destination file.
 fn write_path_as(
     ds: &Dataset,
     path: &Path,
@@ -1335,7 +1475,8 @@ fn write_path_as(
     gpkg: &GpkgTable,
     leaving_out: bool,
     compare: bool,
-) -> Result<(PathWritten, Option<rustgis_geom::Extent>)> {
+    want_lonlat: bool,
+) -> Result<(PathWritten, rustgis_geom::Extent)> {
     // Every format's writer, a Shapefile's parts and a GeoPackage's database too, writes beside
     // or at `path`: checked once here as well as by the atomic writes (#4005).
     crate::open_guard::check(path)?;
@@ -1343,36 +1484,77 @@ fn write_path_as(
     if crs != Crs::LonLat && PROJECTED_FORMATS.contains(&ext.as_str()) {
         check_projected(&ext, crs)?;
     }
+    let writer = write_spec(&ext).map_or(PathWriter::Atomic, |write| write.path);
+    if !matches!(writer, PathWriter::Special(_)) {
+        if crs != Crs::LonLat && !holds_a_system(&ext) {
+            return Err(DataError::Unsupported(format!(".{ext} in {} (it holds longitude/latitude only)", crs.label())));
+        }
+        if write_spec(&ext).is_none() {
+            return Err(DataError::Unsupported(ext));
+        }
+    }
     let projected;
+    let to;
+    // GeoParquet and FlatGeobuf go to the file as they are written, each run of rows converted as
+    // it is reached: neither the file nor a converted copy of the layer is held.
+    let fed = match write_spec(&ext).map(|write| write.bytes) {
+        Some(ByteWriter::Fed(write)) => Some(write),
+        _ => None,
+    };
+    let mut placing = None;
     // From the system the dataset holds its coordinates in ([`project_leaving_out`]): as they are
-    // when that is `crs`, and when `crs` is one the format can't hold, which is refused below. A
+    // when that is `crs`, and when `crs` is one the format can't hold, which is refused above. A
     // feature with a place `crs` can't hold is written without its geometry, and said.
     let mut unplaced = 0;
     let mut placed = None;
-    let ds = if crs == ds.coord_crs() || (crs != Crs::LonLat && !holds_a_system(&ext)) {
+    let src = ds;
+    let ds = if crs == ds.coord_crs() {
+        ds
+    } else if fed.is_some() {
+        // A local engineering drawing is written only in its own metres (#1971).
+        ds.engineering_line(crs).map_err(DataError::Format)?;
+        to = ds.coord_crs().to(crs).map_err(DataError::Format)?;
+        placing = Some(Placing::converting(&to, leaving_out));
         ds
     } else {
         (projected, unplaced, placed) = if leaving_out { project_leaving_out_placed(ds, crs)? } else { (project(ds, crs)?, 0, None) };
         &projected
     };
+    // Compute any fallback extent before writing so Cancel never discards a committed file or
+    // replaced GeoPackage table. When a fed writer converts into longitude/latitude on the fly,
+    // `placing.placed()` produces the extent during the write without a second pass.
+    let fed_gives_lonlat = fed.is_some() && crs == Crs::LonLat && placing.as_ref().is_some_and(|p| p.placed().is_some());
+    let pre_lonlat = if want_lonlat && !fed_gives_lonlat { Some(lonlat_extent_placed(src, crs, placed)?) } else { None };
     let target = path.to_string_lossy();
-    let notes = || {
+    let notes = |unplaced| {
         // Both `.shp` (desktop and wasm) and `.zip` count dBase value losses inside their writer loops.
         unplaced_export_note(&target, &ds.name, unplaced, crs).into_iter().collect::<Vec<_>>()
     };
-    let writer = write_spec(&ext).map_or(PathWriter::Atomic, |write| write.path);
     // A text file goes to its staged file as it is made (CSV, GeoJSON, KML, GPX), never held
     // whole: only a KMZ's document is zipped once made.
     let streamed = write_spec(&ext).and_then(|write| match write.bytes {
         ByteWriter::Text(text) if !text.zip_document => Some(text),
         _ => None,
     });
-    let mut written = match (writer, streamed) {
-        (PathWriter::Special(write), _) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare })?,
-        _ if crs != Crs::LonLat && !holds_a_system(&ext) => {
-            return Err(DataError::Unsupported(format!(".{ext} in {} (it holds longitude/latitude only)", crs.label())));
+    let mut written = match (writer, streamed, fed) {
+        (PathWriter::Special(write), _, _) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare })?,
+        (_, _, Some(write)) => {
+            crate::progress::begin(ds.features.len());
+            let mut placing = placing.unwrap_or_else(Placing::held);
+            let left_out = write_atomic_with(path, |file| write(ds, crs, &mut placing, file))?;
+            (unplaced, placed) = (placing.unplaced, placing.placed());
+            PathWritten { left_out, table: None, notes: Vec::new(), declaration_changes: DeclarationChanges::Unchanged }
         }
-        (_, Some(text)) => {
+        // On the desktop, a zipped Shapefile's parts are encoded to files and zipped from them.
+        #[cfg(not(target_arch = "wasm32"))]
+        (PathWriter::Archive, _, _) => {
+            let declaration_changes =
+                if compare && path.try_exists().unwrap_or(true) { DeclarationChanges::Unavailable } else { DeclarationChanges::Unchanged };
+            let base = vector_write::zipped_base(&ds.name);
+            let (left_out, notes) = shapefile_export::write_zipped(ds, path, crs, &base, leaving_out.then_some(target.as_ref()))?;
+            PathWritten { left_out, table: None, notes, declaration_changes }
+        }
+        (_, Some(text), _) => {
             crate::progress::begin(ds.features.len());
             let input = TextInput { ds, walk: Walk::held(ds), tally: &Cell::default(), name_field: name_field(ds), crs };
             let left_out = write_atomic_with(path, |file| text.write(input, file))?;
@@ -1390,8 +1572,9 @@ fn write_path_as(
             PathWritten { left_out, table: None, notes: value_notes, declaration_changes }
         }
     };
-    written.notes.splice(..0, notes());
-    Ok((written, placed))
+    written.notes.splice(..0, notes(unplaced));
+    let lonlat = if want_lonlat { pre_lonlat.or(placed).unwrap_or(rustgis_geom::Extent::EMPTY) } else { rustgis_geom::Extent::EMPTY };
+    Ok((written, lonlat))
 }
 
 /// Stages all parts before replacing any destination. Both writers use the same sidecar
@@ -15468,6 +15651,21 @@ mod tests {
         assert_eq!(retained_cost(&ds), schema + (n * (size_of::<crate::Feature>() + 2 * size_of::<i64>()) + n / 8) * 2);
     }
 
+    /// A layer's packed text counts its bytes and a 4-byte end a row against a zip's allowance,
+    /// not a value's 24 and an allocation a row.
+    #[test]
+    fn retained_cost_counts_text_as_it_is_kept() {
+        let n = crate::columns::PART;
+        let fields = vec![Field::new("t", FieldType::Text)];
+        let mut ds = Dataset::new("n", GeometryType::None, fields.clone());
+        let t = |i: usize| if i == 0 { Value::Null } else { Value::Text(format!("{i:04}é")) };
+        ds.features = crate::Features::from((0..n).map(|i| crate::Feature::new(i as u64 + 1, None, vec![t(i)])).collect::<Vec<_>>());
+        let schema = fields.iter().map(|f| size_of::<Field>() + f.name.capacity()).sum::<usize>() * 2;
+        let text = (n - 1) * "0000é".len();
+        let boxed = size_of::<String>() + size_of::<Vec<u32>>();
+        assert_eq!(retained_cost(&ds), schema + (n * (size_of::<crate::Feature>() + size_of::<u32>()) + boxed + text + n / 8) * 2);
+    }
+
     /// A zipped workbook of several sheets names the member and says how to pick another sheet
     /// (unzipped: `"layer"` inside a zip picks among its layers); added by itself, the advice is
     /// `"layer"`.
@@ -17287,5 +17485,173 @@ mod tests {
             "geographic inference must list every complete planar alias pair: {:?}",
             alias_report.messages
         );
+    }
+
+    /// Cancelling `write_path_placed` on an uncached projected layer exported in its own CRS must
+    /// never leave a created or replaced destination file or GeoPackage table behind when Cancel
+    /// stops the run.
+    #[test]
+    fn write_path_placed_cancelling_at_each_check_leaves_destination_intact() {
+        let utm = Crs::from_epsg(32631).unwrap();
+        let make_ds = |n: i64| {
+            let mut ds = Dataset::new("utm_pts", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+            for i in 0..n {
+                ds.push(
+                    Some(Geometry::Point(Coord::new(500_000.0 + (i as f64) * 5.0, 5_400_000.0 + (i as f64) * 3.0))),
+                    vec![Value::Int(i)],
+                );
+            }
+            (ds.held_in, ds.crs) = (utm, Some(utm));
+            ds
+        };
+        let expected_extent = make_ds(10).lonlat_extent();
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = b"original-destination-bytes\n";
+        let existing = dir.path().join("existing.csv");
+        std::fs::write(&existing, sentinel).unwrap();
+
+        let mut cancelled_runs = 0usize;
+        let mut completed = false;
+        for after in 0..256 {
+            let ds = make_ds(10);
+            let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(after), ..Default::default() });
+            let result = {
+                let _probe = crate::progress::install(Some(probe));
+                write_path_placed(&ds, &existing, utm, &GpkgTable::default())
+            };
+            match result {
+                Err(DataError::Cancelled) => {
+                    cancelled_runs += 1;
+                    assert_eq!(std::fs::read(&existing).unwrap(), sentinel, "destination must stay intact when cancelled at check {after}");
+                }
+                Ok((_, extent)) => {
+                    assert_eq!(extent, expected_extent);
+                    assert_ne!(std::fs::read(&existing).unwrap(), sentinel);
+                    completed = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error at check {after}: {other}"),
+            }
+        }
+        assert!(completed, "write_path_placed(.csv) should finish once checks exceed its total");
+        assert!(cancelled_runs >= 2, "expected extent checks before write to observe cancellation, saw {cancelled_runs}");
+
+        // Same invariant for replacing a GeoPackage table: Cancel at any check leaves the old
+        // table intact, and once committed the returned `PathWritten.table` is preserved.
+        let gpkg_path = dir.path().join("existing.gpkg");
+        let seed = make_ds(2);
+        write_path_to(&seed, &gpkg_path, utm, &GpkgTable::default()).unwrap();
+        let replace = GpkgTable { mode: GpkgMode::ReplaceTable, name: Some("utm_pts".into()) };
+        let mut gpkg_completed = false;
+        for after in 0..256 {
+            let ds = make_ds(10);
+            let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(after), ..Default::default() });
+            let result = {
+                let _probe = crate::progress::install(Some(probe));
+                write_path_placed(&ds, &gpkg_path, utm, &replace)
+            };
+            match result {
+                Err(DataError::Cancelled) => {
+                    let (read_back, _) = read_path(&gpkg_path).unwrap();
+                    assert_eq!(read_back.features.len(), 2, "GeoPackage table must remain unreplaced when cancelled at check {after}");
+                }
+                Ok((written, extent)) => {
+                    assert_eq!(extent, expected_extent);
+                    assert!(written.table.as_ref().is_some_and(|t| t.replaced));
+                    let (read_back, _) = read_path(&gpkg_path).unwrap();
+                    assert_eq!(read_back.features.len(), 10);
+                    gpkg_completed = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error replacing gpkg at check {after}: {other}"),
+            }
+        }
+        assert!(gpkg_completed, "write_path_placed(.gpkg) should finish once checks exceed its total");
+    }
+
+    /// A converted run of wide rows holds no more than its budget: it is shorter, down to one row,
+    /// and the rows all come, in order.
+    #[test]
+    fn a_converted_run_of_wide_rows_stays_within_its_budget() {
+        let utm = Crs::from_epsg(32631).unwrap();
+        let mut ds = Dataset::new("wide", GeometryType::Point, vec![Field::new("TEXT", FieldType::Text)]);
+        for i in 0..64i32 {
+            ds.push(Some(Geometry::Point(Coord::new(451_000.0, 5_411_000.0 + f64::from(i)))), vec![Value::Text("x".repeat(64 << 10))]);
+        }
+        ds.held_in = utm;
+        ds.crs = Some(utm);
+        let to = utm.to(Crs::LonLat).unwrap();
+        let row = ds.features.held_bytes() / ds.features.len();
+        for budget in [1 << 20, 1] {
+            let (mut runs, mut seen) = (Vec::new(), 0);
+            Placing::converting(&to, false)
+                .visit_within(&ds, budget, &mut |run| {
+                    runs.push(run.len());
+                    assert!(run.iter().all(|f| f.geometry.as_ref().is_some_and(|g| g.extent().max_y < 90.0)));
+                    seen += run.len();
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(seen, 64);
+            let longest = runs.iter().copied().max().unwrap_or(0);
+            assert!(longest == 1 || longest * row <= budget, "{budget}: a run of {longest} rows of {row} bytes");
+        }
+    }
+
+    /// GeoParquet and FlatGeobuf written from a layer in memory go to the file as they are made, a
+    /// run of rows at a time, converted to another system run by run, and a zipped Shapefile is
+    /// zipped from its parts' files: each file is the one made of a converted copy of the layer in
+    /// memory, with the same features left out and notes, and a download is the same file.
+    #[test]
+    fn exports_from_memory_give_the_files_a_converted_copy_gave() {
+        let utm = Crs::from_epsg(32631).unwrap();
+        let fields = vec![Field::new("N", FieldType::Integer), Field::new("NAME", FieldType::Text)];
+        let mut ds = Dataset::new("points", GeometryType::Point, fields);
+        // More rows than a converted run, held in UTM zone 31N, a few of them 1e9 m east, which
+        // has no place in longitude/latitude.
+        for i in 0..20_000i32 {
+            let x = if i % 5_000 == 7 { 1e9 } else { 451_000.0 + f64::from(i % 100) * 10.0 };
+            ds.push(
+                Some(Geometry::Point(Coord::new(x, 5_411_000.0 + f64::from(i / 100) * 10.0))),
+                vec![Value::Int(i64::from(i)), Value::Text(format!("p{i}"))],
+            );
+        }
+        ds.held_in = utm;
+        ds.crs = Some(utm);
+        let dir = tempfile::tempdir().unwrap();
+        // GeoParquet keeps a feature without its geometry; FlatGeobuf and a Shapefile leave it out.
+        let cases = [
+            ("fgb", utm, 0, 0),
+            ("fgb", Crs::LonLat, 4, 4),
+            ("parquet", utm, 0, 0),
+            ("parquet", Crs::WebMercator, 4, 0),
+            ("zip", utm, 0, 0),
+            ("zip", Crs::LonLat, 4, 4),
+        ];
+        for (ext, crs, lost, left_out) in cases {
+            let (whole, unplaced, placed) = project_leaving_out_placed(&ds, crs).unwrap();
+            assert_eq!(unplaced, lost, "{ext}");
+            let made = match ext {
+                "fgb" => crate::source::fgb::write_in(&whole, crs).unwrap(),
+                "parquet" => crate::source::parquet::write_in(&whole, crs).unwrap(),
+                _ => vector_write::zipped_shapefile(&whole, crs, &Limit::none()).unwrap().0,
+            };
+            let path = dir.path().join(format!("out.{ext}"));
+            let (written, extent) = write_path_placed(&ds, &path, crs, &GpkgTable::default()).unwrap();
+            assert!(std::fs::read(&path).unwrap() == made, "{ext} in {}: the file differs", crs.label());
+            assert_eq!(written.left_out, left_out, "{ext}");
+            let said: Vec<_> = unplaced_export_note(&path.to_string_lossy(), "points", lost, crs).into_iter().collect();
+            assert_eq!(written.notes, said, "{ext}");
+            assert_eq!(extent, lonlat_extent_placed(&ds, crs, placed).unwrap(), "{ext}");
+            let (bytes, left, notes, extent) = write_bytes_noted(&ds, ext, crs, "points").unwrap();
+            assert!(bytes == made, "{ext} in {}: the download differs", crs.label());
+            assert_eq!(left, left_out, "{ext}");
+            assert_eq!(notes, unplaced_export_note("points", "points", lost, crs).into_iter().collect::<Vec<_>>(), "{ext}");
+            assert_eq!(extent, lonlat_extent_placed(&ds, crs, placed).unwrap(), "{ext}");
+        }
+        // Not leaving them out, a feature with no place fails the write, as converting it whole did.
+        let e = write_path_in(&ds, &dir.path().join("refused.fgb"), Crs::LonLat).unwrap_err().to_string();
+        assert!(e.contains("can't be placed in"), "{e}");
+        assert!(!dir.path().join("refused.fgb").exists());
     }
 }
