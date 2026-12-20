@@ -138,7 +138,7 @@ impl Session {
         }
         let CallKind::Command { id, params } = &call.kind else {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field, routing, label-conversion, label-report, style-apply, paste-symbology or calculate-geometry commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field, routing, label-conversion, label-report, style-apply, paste-symbology, calculate-geometry or package-listing commands can prepare a scoped read".into()
             );
         };
         if !matches!(
@@ -166,9 +166,10 @@ impl Session {
                 | "style.apply"
                 | "layer.pasteSymbology"
                 | "edit.calculateGeometry"
+                | "info.fileLayers"
         ) {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field, routing, label-conversion, label-report, style-apply, paste-symbology or calculate-geometry commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field, routing, label-conversion, label-report, style-apply, paste-symbology, calculate-geometry or package-listing commands can prepare a scoped read".into()
             );
         }
         let capture = |s: &mut Session| s.capture_read(id, params);
@@ -531,6 +532,11 @@ impl Session {
     pub(crate) fn policy_allows_reserved(&self) -> bool {
         self.scope().kind.allows_reserved(self.policy.nodes.last().map(|n| &**n))
     }
+    /// Whether the call running is the user's own native dispatch (no named ingress scope), not an
+    /// Assistant's, agent's, plugin's or other caller's, whatever it was allowed or approved.
+    pub(crate) fn policy_caller_is_user(&self) -> bool {
+        matches!(self.scope().kind, Kind::User)
+    }
     /// Inherits the current named scope; absence is the documented trusted native convention.
     fn scope(&self) -> Scope {
         self.policy.scopes.last().cloned().unwrap_or_else(Scope::user)
@@ -769,6 +775,8 @@ impl Session {
                         s.guarded("Run Script", true, |s| crate::cmd::workflows::run_script_as(s, &json!({"script":script}), true))
                     })
                 });
+                #[cfg(not(target_arch = "wasm32"))]
+                self.sync_live_postgis();
                 // Not a command, so no `command_epilogue`: its lines' declaration check is raised here.
                 #[cfg(any(test, feature = "declaration-check"))]
                 if self.depth == 0 {
@@ -1245,6 +1253,8 @@ impl Session {
         // where every command runs (a script's or a task's lines too), so the next one allocates
         // above them.
         self.keep_field_floors();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_live_postgis();
         result
     }
     /// [`Self::invoke`], before field packages' id floors are kept.

@@ -789,7 +789,8 @@ fn source_open_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     sep(ui, t);
     ui.spinner();
     let mut cancel = size.cancel_first(ui, cancellable);
-    let label = if sources.iter().any(|(source, _)| source.lidar_crs.is_some() || source.is_database()) {
+    // A DuckDB table converted again as its project opens (#4605) is opened, not read for dates.
+    let label = if sources.iter().any(|(source, _)| source.lidar_crs.is_some() || source.is_database() || source.duckdb.is_some()) {
         tl!("Opening layers…")
     } else {
         tl!("Reading dates…")
@@ -1858,6 +1859,7 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "project.importGeolibre" => OpenItem("geolibreProject"),
         "project.importQgis" => OpenItem("qgisProject"),
         "style.save" => SaveItem("styles"),
+        "style.exportQgis" => SaveItem("qgisStyle"),
         "raster.curve" => Pane(RightPane::Symbology),
         "raster.saveCurve" => SaveItem("toneCurve"),
         "ramp.add" => OpenItem("ramps"),

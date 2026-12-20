@@ -335,6 +335,12 @@ loss_codes! {
         "Draw effects of an imported style were left out: the drop shadows and outer glows of annotations', layout items', marker lines' markers, pattern fills', arrow lines', point clusters' and point displacements' own symbols, a group's draw effects where its layers are drawn as one, a second shadow or glow where one is already read (in one effect stack, a renderer inside another, or symbol layers beside the renderer's), shadows and glows that only change the next effect (QGIS's modifier draw mode), and effects RustGIS has none of (inner shadows and glows, blurs, colour effects, transforms, stacks inside a stack and the like).",
         "To draw one, set the layer's Shadow or Glow in RustGIS (its Effects); for an effect RustGIS has none of, change the source style to a drop shadow or an outer glow on its renderer.",
     ),
+    DroppedQgisExport => (
+        "dropped.qgis-export",
+        Dropped,
+        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (labels, drop shadows and glows, classes of an empty value, heat maps, point clusters and displacement, extrusion, merged features and inverted polygons, diagrams, sizes, colours and angles from fields or expressions, reference scales, masks, definition queries and time windows, points' hash marks, lines of markers and arrow lines), or that QGIS has no setting for (hexagon and square bins, display filters, draw priority).",
+        "Set what was left out again in QGIS after loading the style, or keep the layer's own look in a RustGIS project, which holds all of it.",
+    ),
     DroppedArrowLine => (
         "dropped.arrow-line",
         Dropped,
@@ -388,6 +394,12 @@ loss_codes! {
         Dropped,
         "A layout north arrow's own SVG could not be drawn, so the built-in arrow was drawn in its place: the text is not an SVG image, is over 256 KiB, or is one the reader refuses.",
         "Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null (unlock the arrow first if it is locked) to keep the built-in arrow.",
+    ),
+    DroppedStylePicture => (
+        "dropped.style-picture",
+        Dropped,
+        "A marker a QGIS style beside a file draws with a picture it names by file was drawn as a circle: Add Data, called by the Assistant, an agent or a plugin, reads only the pictures embedded in the style, since one it names by file may be anywhere and isn't among the files the call lists.",
+        "Add the file yourself in RustGIS, or apply the style with Import QGIS Style, to read its pictures; or embed the pictures in the style.",
     ),
     DroppedColorTable => (
         "dropped.color-table",
@@ -617,6 +629,12 @@ loss_codes! {
         "Arrow lines of an imported style were drawn otherwise than QGIS draws them: widths, heads, outlines or offsets past what RustGIS draws at the nearest, a length or offset that doesn't read as a number as QGIS's default or none, a kind of head or arrow RustGIS doesn't read at the end or whole, a curve or repeat setting it doesn't read as on, a hairline outline 1 point wide, an outline width too large or not a number as a hairline or QGIS's default width, a fill of a pattern or several layers in one colour with one outline, an arrow line in a line pattern fill as a plain line as wide as its body, without heads or outline, and an annotation's or a print layout line's symbol with an arrow line as one line in its top layer's colour and width (an arrow as wide as its body), without heads, outline, offset, markers or the layers under it, and in an annotation without dashes either.",
         "Check the layer's arrow in RustGIS (its Symbology) and adjust it where the drawing matters.",
     ),
+    ApproximatedMarkOffset => (
+        "approximated.mark-offset",
+        Approximated,
+        "Marks of an imported style were put nearer than QGIS puts them: a point's or a marker line's mark offset (with the line's own offset) past the farthest RustGIS puts a mark, 10,000 points along a line or 100 points to its side, drawn at that, and one that doesn't read as a number, or offsets infinite both ways whose sum isn't a number, drawn at none.",
+        "Check the layer's markers in RustGIS (its Symbology) and move them where the drawing matters.",
+    ),
     ApproximatedResolution => (
         "approximated.resolution",
         Approximated,
@@ -730,6 +748,12 @@ loss_codes! {
         Approximated,
         "A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style, or labels whose priority the style leaves out.",
         "Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again."
+    ),
+    ApproximatedQgisExport => (
+        "approximated.qgis-export",
+        Approximated,
+        "An exported QGIS style (.qml) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression written as RustGIS has it, which QGIS may read otherwise, classes by a field whose name QGIS can't read, image markers written as circles, gradient and shapeburst fills written as their first colour, markers smaller than a point written at a point, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.",
+        "Check the layer in QGIS after loading the style, and set the part the notice names by hand there.",
     ),
     ApproximatedServiceStyle => (
         "approximated.service-style",

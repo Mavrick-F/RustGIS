@@ -661,6 +661,12 @@ pub trait FeatureSource: Send + Sync {
     fn numbers_rows(&self) -> bool {
         false
     }
+    /// Cached PostGIS server-side cluster + database identity (`<system_identifier>:<datname>`),
+    /// non-blocking (never opens a connection or runs a query); `None` for non-PostGIS sources or
+    /// when unavailable.
+    fn postgis_server_id(&self) -> Option<String> {
+        None
+    }
     /// Whether the map draws the source by complete traversal ([`FeatureSource::visit_chunks`])
     /// on every render rather than from a sampled view window. Implies
     /// [`FeatureSource::visits_chunks`].
@@ -1908,7 +1914,10 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
             n.saturating_add(chunk_memory::feature_bytes(f) as u64).saturating_add(pad)
         });
         let needed = features.len().saturating_add(chunk.len());
-        let estimate = held.saturating_add((needed as u64).saturating_mul(row_bytes));
+        // An unfinished last part's packed text and numbers stay held while the chunk's first rows
+        // are added to it as values, which `held` already counts.
+        let tail = features.encoded_tail_bytes() as u64;
+        let estimate = held.saturating_add((needed as u64).saturating_mul(row_bytes)).saturating_add(tail);
         if estimate > budget {
             return Err(too_large());
         }

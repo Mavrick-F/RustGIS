@@ -324,6 +324,11 @@ impl Session {
         {
             asked_now.push((number, asked));
         }
+        if let Some(tracked) = self.last_url_requests.as_mut()
+            && !tracked.contains(&number)
+        {
+            tracked.push(number);
+        }
         self.request_only = true;
         Ok(json!({"pending":true,"url":p.get("url").and_then(Value::as_str).map(crate::sources::redact)}))
     }
@@ -364,6 +369,45 @@ impl Session {
             n => self.notify(format!("{n} deferred URL requests were revoked before they started"), true),
         }
         live
+    }
+    fn is_live_queued_url_request(&self, request: &UrlRequest) -> bool {
+        self.check_delivery_owner(&request.authority).is_ok()
+            && self
+                .policy
+                .work
+                .queued
+                .get(&request.key)
+                .and_then(|q| q.c.upgrade())
+                .is_some_and(|c| self.check_continuation_origin(&c).is_ok())
+    }
+    /// Keys of live, deliverable queued URL requests waiting for [`Self::take_url_requests`].
+    pub fn queued_url_keys(&self) -> Vec<u64> {
+        self.url_requests.iter().filter(|r| self.is_live_queued_url_request(r)).map(|r| r.key).collect()
+    }
+    /// Key of the live, deliverable queued URL request carrying `"request": number`, if present.
+    pub fn queued_url_key_for_request(&self, number: u64) -> Option<u64> {
+        self.url_requests
+            .iter()
+            .find(|r| self.is_live_queued_url_request(r) && r.params.get("request").and_then(Value::as_u64) == Some(number))
+            .map(|r| r.key)
+    }
+    /// Begins collecting request numbers created or joined by [`Self::request_url`], returning any
+    /// outer tracking buffer to pass back into [`Self::take_last_url_requests`] when done (#5123).
+    pub fn track_url_requests(&mut self) -> Option<Vec<u64>> {
+        self.last_url_requests.replace(Vec::new())
+    }
+    /// Stops the current tracking scope, restores `previous`, and returns the request numbers
+    /// created or joined since the matching [`Self::track_url_requests`] call. Numbers collected
+    /// inside a nested scope are returned only to the inner caller and are not merged into
+    /// `previous`.
+    pub fn take_last_url_requests(&mut self, previous: Option<Vec<u64>>) -> Vec<u64> {
+        std::mem::replace(&mut self.last_url_requests, previous).unwrap_or_default()
+    }
+    /// Whether any live, deliverable queued URL request satisfies `predicate` (for example, a
+    /// recordable bbox `layer.addUrl` queued earlier in the same UI frame before the frame loop
+    /// drains [`Self::take_url_requests`]).
+    pub fn has_queued_url_request(&self, mut predicate: impl FnMut(u64, &Value) -> bool) -> bool {
+        self.url_requests.iter().any(|r| self.is_live_queued_url_request(r) && predicate(r.key, &r.params))
     }
     /// Claims one engine-issued request immediately before its first I/O.
     pub fn download_started_for(&mut self, request: &UrlRequest) -> Result<u64, String> {
@@ -573,5 +617,55 @@ mod tests {
         let view = json!({"url": "https://x.org/a.tif", "bbox": "view", "cellSize": null});
         assert!(asked_window(&view, &json!({"bbox": "view"})), "a null cell size is none given");
         assert!(!asked_window(&json!({"url": "https://x.org/a.tif"}), &json!({})), "no box asked");
+    }
+
+    /// Callers that do not opt into `track_url_requests()` must not accumulate request numbers in
+    /// `Session::last_url_requests`, while opt-in tracking captures created and joined requests
+    /// without duplicates and restores outer tracking on completion (#5123).
+    #[test]
+    fn url_request_tracking_is_opt_in_and_clears_on_take() {
+        let mut s = crate::Session::new(crate::Project::default());
+        let first = json!({"url": "https://example.invalid/a.fgb", "bbox": [1.0, 2.0, 3.0, 4.0]});
+        let second = json!({"url": "https://example.invalid/b.fgb", "bbox": [5.0, 6.0, 7.0, 8.0]});
+        let nested_new = json!({"url": "https://example.invalid/nested.fgb", "bbox": [13.0, 14.0, 15.0, 16.0]});
+        let req_num = |s: &crate::Session, url: &str| {
+            s.url_requests
+                .iter()
+                .find(|r| r.params.get("url").and_then(serde_json::Value::as_str) == Some(url))
+                .and_then(|r| r.params.get("request").and_then(serde_json::Value::as_u64))
+                .expect("queued request number")
+        };
+
+        // Untracked calls leave `last_url_requests` as `None`.
+        s.request_url(&first).unwrap();
+        let first_num = req_num(&s, "https://example.invalid/a.fgb");
+        assert!(s.last_url_requests.is_none());
+        assert!(s.take_last_url_requests(None).is_empty());
+
+        // Opt-in tracking records both newly created and joined requests once, and restores `None`.
+        let outer = s.track_url_requests();
+        assert!(outer.is_none());
+        s.request_url(&first).unwrap(); // joins existing `first`
+        s.request_url(&second).unwrap(); // creates `second`
+        let second_num = req_num(&s, "https://example.invalid/b.fgb");
+        s.request_url(&second).unwrap(); // joins `second` (deduped)
+
+        // Nested tracking collects only the inner scope's requests (including newly created ones)
+        // without merging them into the saved outer buffer.
+        let outer_buffer = s.track_url_requests();
+        assert_eq!(outer_buffer, Some(vec![first_num, second_num]));
+        s.request_url(&first).unwrap();
+        s.request_url(&nested_new).unwrap();
+        let nested_num = req_num(&s, "https://example.invalid/nested.fgb");
+        assert_eq!(s.take_last_url_requests(outer_buffer), vec![first_num, nested_num]);
+
+        let tracked = s.take_last_url_requests(outer);
+        assert_eq!(tracked, vec![first_num, second_num]);
+        assert!(s.last_url_requests.is_none());
+
+        // Subsequent untracked calls retain nothing.
+        let third = json!({"url": "https://example.invalid/c.fgb", "bbox": [9.0, 10.0, 11.0, 12.0]});
+        s.request_url(&third).unwrap();
+        assert!(s.last_url_requests.is_none());
     }
 }
