@@ -12045,8 +12045,16 @@ pub(crate) mod tests {
     /// A layer row's tip says a coded read error by its cause, and an uncoded one as it is.
     #[test]
     fn a_layer_tip_says_a_coded_read_error_by_its_cause() {
-        let coded = tip_cause("[error.file-not-found] /data/dem.tif: i/o: No such file");
-        assert!(!coded.contains("[error.") && coded.contains("dem.tif"), "{coded}");
+        assert_eq!(tip_cause("[error.file-not-found] /data/dem.tif: i/o: No such file"), "Couldn't find dem.tif.");
+        let denied = rustgis_engine::data::DataError::from(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Permission denied (os error 13)",
+        ))
+        .with_context("/data/dem.tif");
+        assert_eq!(tip_cause(&denied), "The system refused access to dem.tif.");
+        let ambiguous = "[error.file-not-found] /tmp/i: i/o: terrain.tif: i/o: No such file";
+        let meaning = rustgis_engine::data::error::ErrorCode::FileNotFound.spec().meaning;
+        assert_eq!(tip_cause(ambiguous), format!("/tmp/i: i/o: terrain.tif: {meaning}"));
         assert_eq!(tip_cause("GeoTIFF: format error"), "GeoTIFF: format error");
     }
 
