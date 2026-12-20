@@ -528,7 +528,8 @@ its instructions.
   itself, one above it, a filesystem's root, or a hidden folder (or one inside one). `~` and
   relative paths are read as in your shell. Links on the way to `DIR` are resolved at the start to
   record the target folder and checked again on each file operation; while `DIR` is gone, no longer
-  a folder, or a link leads elsewhere, files ask again.
+  a folder, or a link leads elsewhere, files ask again. Paths may name `DIR` through the link you
+  gave while it still leads there; links below `DIR` still ask.
 - It sets the level, so it can't be combined with `--yes` or another `--access` (`--access project`
   is allowed), nor with `--attach`, where the desktop app's own setting holds.
 - `--sample`, `--project` and `--data` open what they name as before, from anywhere. With

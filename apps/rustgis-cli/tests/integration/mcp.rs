@@ -511,6 +511,12 @@ fn mcp_folder_given_as_a_link_reads_through_it_but_no_link_below() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     let replies: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    for reply in &replies {
+        assert!(reply.get("error").is_none() && reply.get("result").is_some(), "{reply:?}");
+    }
     let failed: Vec<bool> = replies.iter().map(|r| r["result"]["isError"] == true).collect();
     assert_eq!(failed, [false, false, true], "{replies:?}");
+    // Refused by the access policy, not failing for another reason.
+    let refused = replies[2]["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(refused.contains("approval"), "{refused}");
 }

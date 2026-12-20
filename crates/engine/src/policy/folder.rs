@@ -232,9 +232,9 @@ fn has_hidden_attribute(_path: &Path) -> bool {
     false
 }
 
-/// Check each original directory for links before traversing into it.
-/// The root may be spelled through links (a folder given as a link to it), as long as it still
-/// leads to `folder`; below it, no link is followed.
+/// Checks the directories below the root for links before traversing into them. The root itself
+/// may be spelled through links (a folder given as a link to it), as long as it still leads to
+/// `folder`; below it, no link is followed.
 fn visible_directories(root: &Path, below: &Path, folder: &Path) -> bool {
     let mut directory = root.to_path_buf();
     if !visible_directory(folder) || (root != folder && root.canonicalize().ok().as_deref() != Some(folder)) {
@@ -413,6 +413,28 @@ mod tests {
             assert_eq!(s.assistant_project_folder(), Err(NoProjectFolder::Unsaved));
         }
 
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A root spelled through a link is accepted while the link leads to the folder, and refused
+    /// once it leads elsewhere, even to a folder with the same files.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_spelled_through_a_link_counts_only_while_it_leads_to_the_folder() {
+        let base = std::env::temp_dir().join(format!("rustgis-linked-root-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (maps, other, alias) = (base.join("maps"), base.join("other"), base.join("alias"));
+        for folder in [&maps, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("a.geojson"), "{}").unwrap();
+        }
+        std::os::unix::fs::symlink(&maps, &alias).unwrap();
+        let folder = maps.canonicalize().unwrap();
+        let file = alias.join("a.geojson");
+        assert!(local_path(&alias, &folder, &file).is_some());
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&other, &alias).unwrap();
+        assert!(local_path(&alias, &folder, &file).is_none());
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

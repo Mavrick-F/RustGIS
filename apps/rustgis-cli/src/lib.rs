@@ -1365,7 +1365,8 @@ fn cli(args: Vec<String>) -> u8 {
     }
     // Checked and bound once, before plugins load: the server works in this folder, not in
     // whatever the path leads to later.
-    let mut granted = match if cmd == "mcp" { mcp_folder(&args) } else { Ok(None) } {
+    let folder_check = if cmd == "mcp" { mcp_folder(&args) } else { Ok(None) };
+    let mut granted = match folder_check {
         Ok(granted) => granted,
         Err(e) => {
             eprintln!("rustgis-cli: {e}");
