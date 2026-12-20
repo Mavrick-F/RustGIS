@@ -861,7 +861,9 @@ async fn fetch_reached(
         let deadline = limit.map(|limit| web_time::Instant::now() + limit);
         let past_limit = || {
             past.set(true);
-            limit.map_or_else(String::new, |limit| ErrorCode::NetworkTimeout.message(message_with_address(&url, &cache::past_read_limit(limit))))
+            limit.map_or_else(String::new, |limit| {
+                ErrorCode::NetworkTimeout.message(message_with_address(&url, &cache::past_read_limit(limit)))
+            })
         };
         let result = async {
             // A refused fetch is an opaque TypeError ("Failed to fetch") by design. Keep its message

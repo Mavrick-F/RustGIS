@@ -408,6 +408,8 @@ mod tests {
     /// coded twice.
     #[test]
     fn a_coded_message_leads_with_the_transport_code_only() {
+        // Other tests' logins redact words such as these process-wide: their turn is waited for.
+        let _turn = crate::cache::turn();
         let unreachable = Failure::without_answer("", "io: Connection refused (os error 111)", Reason::Unreachable);
         assert_eq!(unreachable.coded_message(), "[error.network-unreachable] io: Connection refused (os error 111)");
         let timeout = Failure::without_answer("", "timeout: global", Reason::Timeout);

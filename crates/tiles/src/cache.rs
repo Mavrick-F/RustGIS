@@ -4323,10 +4323,13 @@ mod native {
                 let Some(piece) = buf.get_mut(..most) else { return Ok(0) };
                 // The file's own read error stops the upload as said, so the transport doesn't take
                 // it for a connection's and give it a network code (#4972).
-                let n = match self.file.read(piece) {
-                    Ok(n) => n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(e),
-                    Err(e) => return Err(self.stop(format!("the file couldn't be read while it was sent: {e}"))),
+                // Interrupted (EINTR) is asked again, as `io::Read` callers do.
+                let n = loop {
+                    match self.file.read(piece) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(self.stop(format!("the file couldn't be read while it was sent: {e}"))),
+                    }
                 };
                 if n == 0 {
                     return Err(self.stop("the file got shorter while it was sent".into()));

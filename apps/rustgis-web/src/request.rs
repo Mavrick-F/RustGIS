@@ -38,7 +38,8 @@ pub(crate) async fn prepare_and_send<T, R, F: Future<Output = Result<T, String>>
 /// Formats a fetch failure without exposing the authenticated request's credentials. The
 /// address is sanitized on its own first, so a secret query doesn't take the reason with it.
 pub(crate) fn fetch_error(url: &str, error: String, authenticated: bool) -> String {
-    use rustgis_ui_egui::rustgis_engine::{data::diagnostics::message_with_address, render::rustgis_tiles::logins};
+    // The engine's form keeps a leading code first (a browser timer's, #4972) before the address.
+    use rustgis_ui_egui::rustgis_engine::{render::rustgis_tiles::logins, sources::message_with_address};
     if authenticated && cache::http_status(&error).is_none() { logins::scrub_error(&message_with_address(url, &error)) } else { error }
 }
 
