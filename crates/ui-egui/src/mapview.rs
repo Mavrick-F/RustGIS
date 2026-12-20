@@ -1438,10 +1438,24 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // step of a turn, on the UI thread, a busy map (a tiled overlay) took over a hundred
     // milliseconds a frame. Its drape is one band round the view; panning it shifts its frame.
     let turned = !globe_view && cam.pitch == 0.0 && cam.bearing != 0.0 && !gpu_ok;
-    let tilted = !globe_view && (cam.pitch != 0.0 || (turned && app.map.tex_camera.bearing != cam.bearing)) && !gpu_ok;
+    // A tilted view the GPU has no scene for yet (just tilted, or tried again: a decline holds at
+    // its revision and zoom level, and every command, a zoom too, is a revision) is tried off the
+    // UI thread, the drape standing in meanwhile and kept, so a decline finds it: made here, a
+    // city's scene held the window for seconds before the GPU declined it and the CPU drew it.
+    let gpu_trying = gpu_ok
+        && cfg!(not(target_arch = "wasm32"))
+        && !app.map.inline_frames
+        && !globe_view
+        && cam.pitch != 0.0
+        && !app.map.gpu_frame.as_ref().is_some_and(|f| !f.has_images && f.follows(&cam));
+    let tilted = !globe_view && (cam.pitch != 0.0 || (turned && app.map.tex_camera.bearing != cam.bearing)) && (!gpu_ok || gpu_trying);
+    // A map change's first drape (the first tilt, a zoom command, an edit) is drawn off the UI
+    // thread too, the last drape, or failing that the last frame, standing in: drawn here, a city's
+    // buildings held the window for seconds. Headless shots draw it at once.
+    let first_off_frame = !app.map.inline_frames;
     let tilt_draped = if tilted && moving {
         let (key, tiles) = drape_state(app);
-        app.map.tilt_drape.prepare(ui.ctx(), app.session.map_mut(), key, tiles, w, h, ppp, time)
+        app.map.tilt_drape.prepare_with(ui.ctx(), app.session.map_mut(), key, tiles, w, h, ppp, time, first_off_frame)
     } else {
         if !tilted && !turned {
             app.map.tilt_drape.clear();
@@ -1758,7 +1772,8 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 app.map.gpu_frame = None;
                 draped = app.map.drape.prepare(ui.ctx(), app.session.map_mut(), drape_key, tiles, w, h, ppp, time);
             } else if tilted {
-                tilt_draped = app.map.tilt_drape.prepare(ui.ctx(), app.session.map_mut(), drape_key, tiles, w, h, ppp, time);
+                tilt_draped =
+                    app.map.tilt_drape.prepare_with(ui.ctx(), app.session.map_mut(), drape_key, tiles, w, h, ppp, time, first_off_frame);
             } else if app.map.preview_attempt != Some(key)
                 && !reprojects
                 // The last frame, shifted, stands in while the worker draws or waits for a
@@ -1788,6 +1803,9 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         let (drape_key, tiles) = drape_state(app);
         app.map.tilt_drape.warm(ui.ctx(), app.session.map_mut(), drape_key, tiles, w, h, ppp, time);
     }
+    // The first drape of a tilt being drawn off the UI thread, none yet to show: the last frame
+    // stands in (as it is, filling the view) until it lands, rather than the view drawn here.
+    let drape_pending = tilted && !tilt_draped && app.map.tilt_drape.pending();
     let interacting = moving && (!globe_view || draped) && (!tilted || tilt_draped);
     if (globe_view || tilted) && moving {
         // Wake up once the motion has settled, for the full-resolution frame.
@@ -2001,6 +2019,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         && !defer_moving
         && !draped
         && !tilt_draped
+        && !drape_pending
         && (motion.is_some()
             || (gpu_ok && !texture_motion)
             || turning
@@ -2095,7 +2114,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             app.session.record_extent();
             app.map.camera_moved = false;
         }
-    } else if stale && !settling && !hold {
+    } else if stale && !settling && !hold && !drape_pending {
         ui.ctx().request_repaint();
     }
 
@@ -10058,6 +10077,163 @@ mod tests {
         stepper.settled(&mut app);
         assert_eq!(state.drawn() - drawn, 2, "once for the query, once for the failure");
         assert_eq!(app.session.map().layers[0].source.as_ref().unwrap().error, None);
+    }
+
+    /// A tilted view the GPU declines (over the device's limits) is tried off the UI thread, its
+    /// drape standing in, and the drape is kept through each try: after a zoom command (a new
+    /// revision) the GPU is tried again and declines again while the drape it finds shows.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tilted_view_the_gpu_declines_keeps_its_drape_through_each_try() {
+        use rustgis_engine::data::{Dataset, Geometry, GeometryType};
+        // A device whose buffers can't hold the block's walls.
+        let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        let defaults = std::sync::Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut d = defaults(adapter);
+            d.required_limits.max_buffer_size = 1 << 18;
+            d.required_limits.max_storage_buffer_binding_size = d.required_limits.max_storage_buffer_binding_size.min(1 << 18);
+            d
+        });
+        let setup = egui_wgpu::WgpuSetup::CreateNew(setup);
+        let instance = pollster::block_on(setup.new_instance());
+        let Ok(rs) = pollster::block_on(egui_wgpu::RenderState::create(
+            &egui_wgpu::WgpuConfiguration { wgpu_setup: setup, ..Default::default() },
+            &instance,
+            None,
+            egui_wgpu::RendererOptions::PREDICTABLE,
+        )) else {
+            return;
+        };
+        let mut session = rustgis_engine::Session::new(rustgis_engine::Project::default());
+        {
+            let m = session.map_mut();
+            m.layers.clear();
+            m.basemap = rustgis_engine::map::Basemap::Blank;
+            let mut ds = Dataset::new("block", GeometryType::Polygon, vec![]);
+            let n = 20_000;
+            let ring: Vec<Coord> = (0..=n)
+                .map(|i| {
+                    let a = std::f64::consts::TAU * f64::from(i % n) / f64::from(n);
+                    Coord::new(10.0 + 0.5 * a.cos(), 48.0 + 0.5 * a.sin())
+                })
+                .collect();
+            ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+            let id = m.add_dataset(ds);
+            if let Some(l) = m.layer_mut(id) {
+                l.extrusion = Some(rustgis_engine::map::effects::Extrusion { height: 20_000.0, ..Default::default() });
+            }
+            m.camera =
+                Camera { center: rustgis_engine::geom::lonlat_to_merc(Coord::new(10.0, 48.0)), res: 200.0, bearing: 0.0, pitch: 0.0 };
+        }
+        let mut app = RustGisApp::new(session);
+        app.set_render_state(Some(rs));
+        app.map.gpu_enabled = true;
+        let mut h =
+            egui_kittest::Harness::builder().with_size(vec2(900.0, 600.0)).with_step_dt(1.0 / 60.0).with_max_steps(10_000).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let step = |h: &mut egui_kittest::Harness<'_, RustGisApp>, what: &str| {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: polling for frames drawn off the UI thread
+            h.step();
+        };
+        let settle = |h: &mut egui_kittest::Harness<'_, RustGisApp>, what: &str| {
+            while h.state().map.key.is_none_or(|k| k.draft || k.rev != h.state().session.revision) || h.state().map.drawing() {
+                assert!(h.state().map.tilt_drape.drawn() || h.state().session.map().camera.pitch == 0.0, "{what}: the drape was let go");
+                step(h, what);
+            }
+        };
+        settle(&mut h, "the flat frame did not arrive");
+        h.state_mut().run("map.setPitch", json!({"pitch": 55})).unwrap();
+        h.step();
+        assert!(h.state().map.drawing(), "the GPU is tried off the UI thread");
+        assert!(h.state().map.tilt_drape.drawn() || h.state().map.tilt_drape.pending(), "with the drape standing in");
+        // It lands with the map moving (at rest, the exact frame shown, it waits for the next move).
+        while !h.state().map.tilt_drape.drawn() {
+            let now = h.ctx.input(|i| i.time);
+            h.state_mut().map.last_interaction = now;
+            step(&mut h, "the drape did not land");
+        }
+        settle(&mut h, "the tilted frame did not arrive");
+        let cam = h.state().session.map().camera;
+        assert_eq!(h.state().map.gpu_turn_declined, Some(super::declined_at(h.state().session.revision, &cam)), "the GPU declined it");
+        assert!(h.state().map.gpu_frame.is_none());
+        // A zoom command: tried again, the drape standing in and kept through the decline.
+        h.state_mut().run("map.zoomIn", json!({})).unwrap();
+        h.step();
+        assert!(h.state().map.drape_painted, "the drape stands in");
+        settle(&mut h, "the zoomed frame did not arrive");
+        let cam = h.state().session.map().camera;
+        assert_eq!(h.state().map.gpu_turn_declined, Some(super::declined_at(h.state().session.revision, &cam)), "tried again");
+        assert!(h.state().map.gpu_frame.is_none() && h.state().map.tilt_drape.drawn());
+    }
+
+    /// A tilt's first drape, and the drape after a zoom command (a change, as every command is),
+    /// are drawn off the UI thread with their buildings: drawn here, a city's held the window for
+    /// seconds. The flat frame stands in for the first, the last drape for the next.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tilts_first_drape_and_a_zoom_commands_are_drawn_off_the_ui_thread() {
+        let mut app = RustGisApp::with_sample();
+        app.session.run("layer.extrusion", &json!({"layer": "Countries", "type": "height", "height": 50})).unwrap();
+        let mut h =
+            egui_kittest::Harness::builder().with_size(vec2(900.0, 600.0)).with_step_dt(1.0 / 60.0).with_max_steps(10_000).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let step = |h: &mut egui_kittest::Harness<'_, RustGisApp>, what: &str| {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: polling for frames drawn off the UI thread
+            h.step();
+        };
+        while h.state().map.key.is_none_or(|k| k.draft) || h.state().map.drawing() {
+            step(&mut h, "the flat frame did not arrive");
+        }
+        // Held, the drape's worker waits to build the buildings' mesh: it can't land early.
+        let held = h.state().map.tilt_drape.hold_mesh_slot();
+        assert!(held.is_some());
+        h.state_mut().run("map.setPitch", json!({"pitch": 55})).unwrap();
+        for _ in 0..3 {
+            h.step();
+            assert!(!h.state().map.tilt_drape.drawn(), "no drape drawn in the frame");
+            assert!(h.state().map.tilt_drape.pending(), "it is drawn off the UI thread");
+            assert!(!h.state().map.drape_painted, "the flat frame stands in");
+        }
+        drop(held);
+        // It lands with the map moving.
+        while !h.state().map.drape_painted {
+            let now = h.ctx.input(|i| i.time);
+            h.state_mut().map.last_interaction = now;
+            step(&mut h, "the drape did not land");
+        }
+        while h.state().map.key.is_none_or(|k| k.draft || k.cam.4 == 0) || h.state().map.drawing() {
+            step(&mut h, "the tilted frame did not arrive");
+        }
+        let held = h.state().map.tilt_drape.hold_mesh_slot();
+        assert!(held.is_some());
+        let zoomed = h.state().session.map().camera.res / 2.0;
+        h.state_mut().run("map.zoomIn", json!({})).unwrap();
+        // The frame that starts the next drape (the exact frame, drawn off the UI thread too, can
+        // land in any later one).
+        h.step();
+        assert!(h.state().map.drape_painted, "the last drape stands in");
+        assert!(h.state().map.tilt_drape.pending(), "the next is drawn off the UI thread");
+        drop(held);
+        while h.state().map.key.is_none_or(|k| k.draft || k.cam.2 != (zoomed * 1000.0) as i64) || h.state().map.drawing() {
+            step(&mut h, "the zoomed frame did not arrive");
+        }
     }
 
     /// Over terrain the settled frame's mesh is finer than the moving drape's (#1523): the
