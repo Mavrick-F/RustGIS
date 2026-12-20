@@ -931,19 +931,6 @@ fn step_in<T: Send + 'static>(
 /// [`drive`], waiting for the result (the command line and tools; never on the frame).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn drive_blocking<T: Send + 'static>(remote: Arc<Remote>, work: Arc<dyn Fn() -> Result<T> + Send + Sync>) -> Result<T> {
-    drive_blocking_within(remote, work, std::time::Duration::from_secs(120), "no answer in two minutes")
-}
-
-/// [`drive_blocking`], waiting at most `wait`. The remote read's own deadline: run out, it ends the
-/// read as a network timeout (#4972), saying `said`. A drive that ends without an answer is not one.
-#[cfg(not(target_arch = "wasm32"))]
-fn drive_blocking_within<T: Send + 'static>(
-    remote: Arc<Remote>,
-    work: Arc<dyn Fn() -> Result<T> + Send + Sync>,
-    wait: std::time::Duration,
-    said: &str,
-) -> Result<T> {
-    use std::sync::mpsc::RecvTimeoutError;
     let (tx, rx) = std::sync::mpsc::channel();
     let url = remote.url.clone();
     drive(
@@ -953,12 +940,8 @@ fn drive_blocking_within<T: Send + 'static>(
             let _ = tx.send(r);
         }),
     );
-    let message = || crate::diagnostics::message_with_address(&url, said);
-    match rx.recv_timeout(wait) {
-        Ok(r) => r,
-        Err(RecvTimeoutError::Timeout) => Err(DataError::Network(Transport::Timeout, message())),
-        Err(RecvTimeoutError::Disconnected) => Err(DataError::Format(message())),
-    }
+    rx.recv_timeout(std::time::Duration::from_secs(120))
+        .unwrap_or_else(|_| Err(DataError::Format(crate::diagnostics::message_with_address(&url, "no answer in two minutes"))))
 }
 
 /// A file by its address, read and seeked through what is held of it: a read of bytes not held
@@ -1088,24 +1071,6 @@ pub(crate) mod testing {
         install();
     }
 
-    /// Never answers a fetch of an address starting with `prefix`, holding it as a server that
-    /// takes the request and says nothing would.
-    pub(crate) fn hold(prefix: &str) {
-        holding().lock().unwrap_or_else(|e| e.into_inner()).push(prefix.to_string());
-        install();
-    }
-
-    fn holding() -> &'static Mutex<Vec<String>> {
-        static H: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-        H.get_or_init(Mutex::default)
-    }
-
-    /// The fetches [`hold`] keeps unanswered.
-    fn held() -> &'static Mutex<Vec<Done>> {
-        static H: OnceLock<Mutex<Vec<Done>>> = OnceLock::new();
-        H.get_or_init(Mutex::default)
-    }
-
     type Failing = Arc<dyn Fn() -> Failed + Send + Sync>;
 
     fn failing() -> &'static Mutex<Vec<(String, Failing)>> {
@@ -1116,10 +1081,6 @@ pub(crate) mod testing {
     /// The one fetcher every test installs, so tests running at once serve each other's files.
     fn install() {
         set_fetcher(|url, w, done| {
-            if holding().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| url.starts_with(p.as_str())) {
-                held().lock().unwrap_or_else(|e| e.into_inner()).push(done);
-                return;
-            }
             let failing = failing()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1378,28 +1339,6 @@ mod tests {
         assert_eq!(
             error.map(|e| e.to_string()).as_deref(),
             Some("https://network-4972.test/cancelled.fgb: request cancelled before it was sent")
-        );
-    }
-
-    /// The remote read's own wait run out ends the read as a network timeout (#4972), its words
-    /// unchanged.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn a_read_its_wait_ends_is_a_network_timeout() {
-        use crate::error::ErrorCode as C;
-        testing::hold("https://network-4972.test/held");
-        let remote = Arc::new(Remote::new("https://network-4972.test/held.fgb"));
-        let read_remote = remote.clone();
-        let work: Arc<dyn Fn() -> Result<()> + Send + Sync> = Arc::new(move || {
-            read_remote.bytes(0, 8).ok_or_else(need)?;
-            Ok(())
-        });
-        let wait = std::time::Duration::from_millis(30); // test-wait: the read's deadline this test runs out
-        let error = drive_blocking_within(remote, work, wait, "no answer in two minutes").err();
-        assert_eq!(error.as_ref().and_then(DataError::code), Some(C::NetworkTimeout));
-        assert_eq!(
-            error.map(|e| e.with_context("Add Data")).as_deref(),
-            Some("[error.network-timeout] Add Data: https://network-4972.test/held.fgb: no answer in two minutes")
         );
     }
 

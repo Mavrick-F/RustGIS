@@ -4278,9 +4278,9 @@ mod native {
 
     /// A file framed as a multipart form, read a piece at a time: what has been sent of it is hashed
     /// and counted, and Cancel is looked at before each piece.
-    struct Upload {
+    pub(super) struct Upload<R = std::fs::File> {
         head: std::io::Cursor<Vec<u8>>,
-        file: std::fs::File,
+        file: R,
         /// What is left of the file to send: the size `Content-Length` was given for.
         left: u64,
         tail: std::io::Cursor<Vec<u8>>,
@@ -4289,8 +4289,8 @@ mod native {
         stopped: Option<String>,
     }
 
-    impl Upload {
-        fn new(head: Vec<u8>, file: std::fs::File, size: u64, tail: Vec<u8>) -> Self {
+    impl<R: std::io::Read> Upload<R> {
+        pub(super) fn new(head: Vec<u8>, file: R, size: u64, tail: Vec<u8>) -> Self {
             use sha2::Digest;
             Upload {
                 head: std::io::Cursor::new(head),
@@ -4302,9 +4302,14 @@ mod native {
             }
         }
 
-        fn digest(self) -> [u8; 32] {
+        pub(super) fn digest(self) -> [u8; 32] {
             use sha2::Digest;
             self.hash.finalize().into()
+        }
+
+        #[cfg(test)]
+        pub(super) fn stopped(&self) -> Option<&str> {
+            self.stopped.as_deref()
         }
 
         fn stop(&mut self, why: String) -> std::io::Error {
@@ -4314,7 +4319,7 @@ mod native {
         }
     }
 
-    impl std::io::Read for Upload {
+    impl<R: std::io::Read> std::io::Read for Upload<R> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             use sha2::Digest;
             if (self.head.position() as usize) < self.head.get_ref().len() {

@@ -320,14 +320,15 @@ fn fetch_failed(e: String) -> String {
     }
 }
 
-/// Whether `text` holds `number` as a whole number, not inside a longer one (port 4290).
+/// Whether `text` holds `number` as a whole number, not inside a longer one (port 4290) or right
+/// after `:` or `/` (a port `:504` or path segment `/429`).
 #[cfg(not(target_arch = "wasm32"))]
 fn says_number(text: &str, number: &str) -> bool {
     let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
     text.match_indices(number).any(|(at, _)| {
         let before = text.get(..at).and_then(|t| t.chars().next_back());
         let after = text.get(at + number.len()..).and_then(|t| t.chars().next());
-        !digit(before) && !digit(after)
+        !digit(before) && !matches!(before, Some(':' | '/')) && !digit(after)
     })
 }
 
@@ -378,8 +379,15 @@ mod tests {
         // A coded failure whose address holds 429 or 504 isn't read as a busy HTTP status.
         let port = "[error.network-unreachable] http://127.0.0.1:4290/a.json: io: Connection refused (os error 111)";
         assert_eq!(fetch_failed(port.into()), port);
-        // Nor does an uncoded one whose numbers only hold those digits; a whole 504 or 429 is busy.
-        for uncoded in ["http://127.0.0.1:4290/a.json: io: Connection reset", "item 15041: io: Connection reset", "error 4291"] {
+        // Nor does an uncoded one whose numbers only hold those digits, or puts 504/429 in a port
+        // or path segment; a whole 504 or 429 is busy.
+        for uncoded in [
+            "http://127.0.0.1:4290/a.json: io: Connection reset",
+            "http://host:504/a.json: io: Connection reset",
+            "https://host/429/a.json: io: Connection reset",
+            "item 15041: io: Connection reset",
+            "error 4291",
+        ] {
             assert_eq!(fetch_failed(uncoded.into()), uncoded);
         }
         for busy in ["Gateway 504", "error 429: slow down", "(504)"] {
