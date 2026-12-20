@@ -76,7 +76,13 @@ pub(super) fn open_guard(
     let seen = context.seen.borrow();
     let mut looks = seen.iter().filter(|(checked, _)| *checked == files).peekable();
     let passed = looks.peek().is_some() && looks.all(|(_, passed)| *passed);
-    let inside = context.inside.borrow().iter().find(|(checked, _)| *checked == files).map(|(_, folder)| folder.clone());
+    let inside = context
+        .inside
+        .borrow()
+        .iter()
+        .find(|(checked, _)| *checked == files)
+        .map(|(_, folder)| folder.clone())
+        .or_else(|| approved.as_ref().and_then(|guard| guard.inside_folder().map(std::path::Path::to_path_buf)));
     match context.protected_roots.get() {
         Some(Some(roots)) if passed || approved.is_some() => {
             let guard = rustgis_data::open_guard::Guard::new(roots.clone(), &files, way_out(&scope.kind).0);
@@ -639,6 +645,21 @@ mod tests {
             });
             std::fs::remove_file(&aux).unwrap();
         }
+        // Rebuilding an approved guard whose context recorded no `inside` keeps the folder rule.
+        let scope = assistant(AssistantAccess::ProjectFolder);
+        let node = s.call_node(&scope, &add).unwrap();
+        let first = DecisionContext::default();
+        assert!(decide(&s, &scope, &node, &first) == Ok(Decision::Allow));
+        let approved = open_guard(&first, &scope, &node, None).expect("project folder guard");
+        let fresh = DecisionContext::default();
+        fresh.check_for_guard(&node);
+        let rebuilt = open_guard(&fresh, &scope, &node, Some(approved)).expect("rebuilt guard");
+        std::os::unix::fs::symlink(outside.join("notes.xml"), &aux).unwrap();
+        rustgis_data::open_guard::with_guard(Some(rebuilt), || {
+            let error = rustgis_data::provenance::read(&aux).unwrap_err().to_string();
+            assert_eq!(error, rustgis_data::open_guard::outside(&aux, YOURSELF));
+        });
+        std::fs::remove_file(&aux).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }

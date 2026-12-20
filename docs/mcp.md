@@ -150,7 +150,7 @@ the agent can also overwrite files in `/data` and use the internet, the server i
 }
 ```
 
-With `"mcp", "--folder", "/data"` in place of `"--access", "full"`, it is the listing's server.
+With `"--folder", "/data"` in place of `"--access", "full"`, it is the listing's server.
 
 The container can't reach the desktop app: `--attach` needs the app's relay on this computer's
 loopback address and its token file, and the container has neither. To work in the open app,

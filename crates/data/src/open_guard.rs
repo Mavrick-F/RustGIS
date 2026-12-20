@@ -46,6 +46,11 @@ impl Guard {
         self
     }
 
+    /// The folder this guard keeps its files to, when [`Self::inside`] was set.
+    pub fn inside_folder(&self) -> Option<&Path> {
+        self.inside.as_deref()
+    }
+
     /// Whether `path` (absolute) is one of its files, or is in the same folder as one and named
     /// after it, in any case: its name, or its stem and a dot (a raster's sidecars, a Shapefile's
     /// other parts). Those are opened under the spelling their reader makes, which needn't be the
@@ -114,19 +119,56 @@ fn check_for(path: &Path, named: &Path) -> std::io::Result<()> {
 
 /// Whether `path` may be opened by a run kept to `folder` ([`Guard::inside`]): it isn't there, or
 /// it is a regular visible file with no other hard link, not a link, in `folder` or a visible
-/// folder below it, as its folder resolves now.
+/// folder below it, with no link or hidden directory below `folder`.
 fn plain_inside(path: &Path, folder: &Path) -> bool {
     let Ok(absolute) = std::path::absolute(path) else { return false };
+    if absolute.components().any(|component| matches!(component, Component::ParentDir)) {
+        return false;
+    }
     let hidden = |part: &std::ffi::OsStr| part.to_str().is_none_or(|part| part.starts_with('.'));
     let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else { return false };
-    let in_folder = parent.canonicalize().is_ok_and(|real| real.strip_prefix(folder).is_ok_and(|below| !below.iter().any(hidden)));
-    if !in_folder || hidden(name) {
+    let Ok(real) = parent.canonicalize() else { return false };
+    if !real.strip_prefix(folder).is_ok_and(|below| !below.iter().any(hidden)) || hidden(name) || !plain_dir(folder) {
         return false;
+    }
+    let mut dir = parent;
+    loop {
+        let matches_root = if dir == parent { real.as_path() == folder } else { dir.canonicalize().ok().as_deref() == Some(folder) };
+        let is_root = matches_root && !dir.parent().and_then(|up| up.canonicalize().ok()).is_some_and(|up| up.starts_with(folder));
+        if is_root {
+            break;
+        }
+        if dir.file_name().is_none_or(hidden) || !plain_dir(dir) {
+            return false;
+        }
+        let Some(up) = dir.parent() else { return false };
+        dir = up;
     }
     match std::fs::symlink_metadata(&absolute) {
         Ok(metadata) => plain_file(&metadata),
         Err(error) => error.kind() == ErrorKind::NotFound,
     }
+}
+
+/// Whether `metadata` is neither hidden nor a reparse point on Windows.
+fn visible_metadata(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN: u32 = 0x2;
+        const REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & (HIDDEN | REPARSE_POINT) == 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        true
+    }
+}
+
+/// A real visible directory, not a link, and neither hidden nor a reparse point on Windows.
+fn plain_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir() && visible_metadata(&metadata))
 }
 
 /// A regular file, not a link, with no other hard link on Unix, and neither hidden nor a reparse
@@ -139,16 +181,7 @@ fn plain_file(metadata: &std::fs::Metadata) -> bool {
             return false;
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const HIDDEN: u32 = 0x2;
-        const REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & (HIDDEN | REPARSE_POINT) != 0 {
-            return false;
-        }
-    }
-    metadata.file_type().is_file()
+    metadata.file_type().is_file() && visible_metadata(metadata)
 }
 
 /// Why `path` isn't opened by a run Project folder access admitted ([`Guard::inside`]).
@@ -245,7 +278,15 @@ impl PartialEq for Kept {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(&a.roots, &b.roots) && Arc::ptr_eq(&a.bound, &b.bound),
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(&a.roots, &b.roots)
+                    && Arc::ptr_eq(&a.bound, &b.bound)
+                    && match (&a.inside, &b.inside) {
+                        (None, None) => true,
+                        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                        _ => false,
+                    }
+            }
             _ => false,
         }
     }
@@ -1118,5 +1159,31 @@ mod tests {
         std::os::unix::fs::symlink(protected.join("roads.dbf"), &dbf).unwrap();
         let read = crate::source::FeatureSource::read(&source, &crate::source::Request::all()).err().map(|e| e.to_string());
         assert!(read.as_deref().is_some_and(|read| read.contains(&protected_text(&dbf))), "{read:?}");
+    }
+
+    /// A guard kept to a folder refuses a subdirectory below the folder swapped for a link, even
+    /// when the link targets another visible directory inside the same folder or the folder itself.
+    #[cfg(unix)]
+    #[test]
+    fn guard_inside_refuses_a_symlinked_subdirectory_inside_the_folder() {
+        let (_dir, protected, ordinary) = folders("inside-subdir").unwrap();
+        let folder = ordinary.canonicalize().unwrap();
+        let sub = folder.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = sub.join("data.csv");
+        std::fs::write(&file, "a\n1\n").unwrap();
+        let guard = Guard::new(vec![protected], std::slice::from_ref(&file), YOURSELF).inside(folder.clone());
+        with_guard(Some(guard.clone()), || assert!(check(&file).is_ok()));
+
+        let visible = folder.join("visible");
+        std::fs::rename(&sub, &visible).unwrap();
+        std::os::unix::fs::symlink(&visible, &sub).unwrap();
+        let err = with_guard(Some(guard.clone()), || check(&file)).unwrap_err().to_string();
+        assert_eq!(err, outside(&file, YOURSELF));
+
+        std::fs::remove_file(&sub).unwrap();
+        std::os::unix::fs::symlink(&folder, &sub).unwrap();
+        let err = with_guard(Some(guard), || check(&file)).unwrap_err().to_string();
+        assert_eq!(err, outside(&file, YOURSELF));
     }
 }
