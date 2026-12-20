@@ -711,12 +711,11 @@ pub(crate) fn plain_cause(message: &str) -> Option<String> {
 /// Where the network transport's own words start in a failure's paragraph: at the start, or at the
 /// `: ` before the first of them. `None` when it holds none of them, such as a TLS library's own
 /// sentence, which is then shown as it is. `host not found` and `connection failed` are the
-/// transport's whole message, so they count only where they end, not inside a longer name such as
-/// an item called `connection failed scene`.
+/// transport's whole message, so they count only where they end the paragraph, not inside a name
+/// such as an item called `connection failed.scene`.
 fn transport_words(paragraph: &str) -> Option<usize> {
     const WORDS: [&str; 5] = ["io: ", "timeout: ", "host not found", "connection failed", "rustls: "];
-    let ends = |rest: &str| rest.chars().next().is_none_or(|next| matches!(next, ';' | ',' | ':' | '.' | ')' | '\n'));
-    let found = |words: &str, at: usize| words.ends_with(' ') || paragraph.get(at + words.len()..).is_some_and(ends);
+    let found = |words: &str, at: usize| words.ends_with(' ') || at + words.len() == paragraph.len();
     if WORDS.iter().any(|words| paragraph.starts_with(words) && found(words, 0)) {
         return Some(0);
     }
@@ -911,9 +910,22 @@ edit.addPoint {"x":7.44,"y":46.95}"#,
             ),
             ("[error.network-unreachable] host not found".to_string(), unreachable.to_string()),
             (
+                "[error.network-unreachable] http://example.invalid/a: host not found".to_string(),
+                format!("http://example.invalid/a: {unreachable}"),
+            ),
+            (
                 "[error.network-unreachable] nothing was downloaded: connection failed scene: io: Connection refused (os error 111)"
                     .to_string(),
                 format!("nothing was downloaded: connection failed scene: {unreachable}"),
+            ),
+            (
+                "[error.network-unreachable] nothing was downloaded: connection failed.scene: io: Connection refused (os error 111)"
+                    .to_string(),
+                format!("nothing was downloaded: connection failed.scene: {unreachable}"),
+            ),
+            (
+                "[error.network-unreachable] nothing was downloaded: connection failed: io: Connection refused (os error 111)".to_string(),
+                format!("nothing was downloaded: connection failed: {unreachable}"),
             ),
             (
                 "[error.network-timeout] Add Data: https://x.test/a.fgb: timeout: global".to_string(),

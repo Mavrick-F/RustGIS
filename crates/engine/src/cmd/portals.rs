@@ -311,7 +311,7 @@ fn fetch_failed(e: String) -> String {
     if timed_out {
         let said = "the server didn't answer within a minute (it may be busy): try again later, or a smaller area";
         code.map_or_else(|| said.to_string(), |code| code.message(said))
-    } else if matches!(status, Some(504 | 429)) || (status.is_none() && (e.contains("504") || e.contains("429"))) {
+    } else if matches!(status, Some(504 | 429)) || (code.is_none() && status.is_none() && (e.contains("504") || e.contains("429"))) {
         format!("{e}: the server is busy, try again in a minute")
     } else {
         e
@@ -362,5 +362,8 @@ mod tests {
         // Another network failure whose words hold "timeout" isn't said as one.
         let named = "[error.network-unreachable] https://timeout.example.invalid/api: io: Connection refused (os error 111)";
         assert_eq!(fetch_failed(named.into()), named);
+        // A coded failure whose address holds 429 or 504 isn't read as a busy HTTP status.
+        let port = "[error.network-unreachable] http://127.0.0.1:4290/a.json: io: Connection refused (os error 111)";
+        assert_eq!(fetch_failed(port.into()), port);
     }
 }

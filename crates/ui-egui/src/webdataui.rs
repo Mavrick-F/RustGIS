@@ -440,7 +440,13 @@ pub fn enviroatlas(app: &mut RustGisApp, ui: &mut egui::Ui) {
                             ui.spinner();
                         }
                         Look::Failed(e) => {
-                            ui.label(RichText::new(crate::diagnosticlog::plain_cause(&e).unwrap_or_else(|| e.clone())).small().weak());
+                            ui.label(
+                                RichText::new(
+                                    crate::diagnosticlog::plain_cause(&e).map_or_else(|| e.clone(), |cause| crate::i18n::shaped(&cause)),
+                                )
+                                .small()
+                                .weak(),
+                            );
                             if ui.small_button(tl!("Retry")).clicked() {
                                 app.ui.web_services.docs.remove(folder.as_str());
                             }
@@ -536,7 +542,11 @@ fn service_tree(app: &mut RustGisApp, ui: &mut egui::Ui, s: &Value) -> Option<(S
                     ui.spinner();
                 }
                 Look::Failed(e) => {
-                    ui.label(RichText::new(crate::diagnosticlog::plain_cause(&e).unwrap_or_else(|| e.clone())).small().weak());
+                    ui.label(
+                        RichText::new(crate::diagnosticlog::plain_cause(&e).map_or_else(|| e.clone(), |cause| crate::i18n::shaped(&cause)))
+                            .small()
+                            .weak(),
+                    );
                 }
             }
         });
@@ -579,7 +589,11 @@ fn service_tree(app: &mut RustGisApp, ui: &mut egui::Ui, s: &Value) -> Option<(S
                 ui.spinner();
             }
             Look::Failed(e) => {
-                ui.label(RichText::new(crate::diagnosticlog::plain_cause(&e).unwrap_or_else(|| e.clone())).small().weak());
+                ui.label(
+                    RichText::new(crate::diagnosticlog::plain_cause(&e).map_or_else(|| e.clone(), |cause| crate::i18n::shaped(&cause)))
+                        .small()
+                        .weak(),
+                );
                 if ui.small_button(tl!("Retry")).clicked() {
                     app.ui.web_services.docs.remove(url.as_str());
                 }
