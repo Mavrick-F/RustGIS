@@ -217,8 +217,8 @@ pub(crate) struct TiltDrape {
     /// is for, and the stop flag of the mesh it builds after.
     #[cfg(not(target_arch = "wasm32"))]
     job: Option<(DrapeKey, std::sync::mpsc::Receiver<(Drawn, Map)>, Stop)>,
-    /// A job let go (its map change is past) whose worker may still be drawing: no other starts
-    /// until it ends, so one worker draws at a time.
+    /// A job let go (its map change is past, or the map no longer tilts) whose worker is stopping:
+    /// no other starts until it ends, so one worker draws at a time.
     #[cfg(not(target_arch = "wasm32"))]
     let_go: Option<std::sync::mpsc::Receiver<(Drawn, Map)>>,
     /// The map change whose drape couldn't be drawn off the UI thread (it panicked): the last one
@@ -322,8 +322,8 @@ impl TiltDrape {
         }
     }
 
-    /// Lets go of the drape being drawn; its worker draws on to the end (see the `let_go` field),
-    /// but builds no mesh after.
+    /// Lets go of the drape being drawn and sets its stop flag, so its worker stops at the
+    /// renderer's next check (see the `let_go` field) and builds no mesh after.
     #[cfg(not(target_arch = "wasm32"))]
     fn let_job_go(&mut self) {
         if let Some((_, rx, _stop)) = self.job.take() {
@@ -348,10 +348,11 @@ impl TiltDrape {
 
     /// Whether a drape is being drawn off the UI thread, or one let go is still stopping before it
     /// can start: with none of this map change shown, the caller shows its last frame meanwhile
-    /// rather than draw the view on the UI thread.
-    pub fn pending(&self) -> bool {
+    /// rather than draw the view on the UI thread. Reaps a finished let-go worker so callers that
+    /// do not invoke `prepare_with` or `warm` do not observe a stale pending state.
+    pub fn pending(&mut self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        return self.job.is_some() || self.let_go.is_some();
+        return self.job.is_some() || self.let_go_running();
         #[cfg(target_arch = "wasm32")]
         return false;
     }
@@ -2328,6 +2329,8 @@ mod tests {
         let mut m = tilted(60.0);
         let mut d = TiltDrape::default();
         let (started, running) = std::sync::mpsc::channel();
+        let (cancelled, saw_cancel) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel::<()>();
         let copy = m.clone();
         let cam = m.camera;
         assert!(d.start_with(&ctx, key, move |_| {
@@ -2338,13 +2341,17 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: a renderer drawing until it is stopped
             }
             assert!(render::cancel::requested(), "never stopped");
+            let _ = cancelled.send(());
+            let _ = wait_release.recv_timeout(std::time::Duration::from_secs(30));
             (nothing(key, cam), copy)
         }));
         running.recv_timeout(std::time::Duration::from_secs(30)).expect("the worker started");
         // Another map change: the job is let go and stopped; the next waits for it to end.
         let next = DrapeKey::new(1, 0);
         assert!(!d.prepare_with(&ctx, &mut m, next, 0, 800.0, 600.0, 1.0, 0.1, true));
+        saw_cancel.recv_timeout(std::time::Duration::from_secs(30)).expect("the worker saw cancel");
         assert!(d.job.is_none() && d.let_go.is_some() && d.pending(), "one worker at a time");
+        drop(release);
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !d.busy() {
             assert!(std::time::Instant::now() < end, "the stopped worker never ended");
@@ -2352,14 +2359,14 @@ mod tests {
             assert!(!d.prepare_with(&ctx, &mut m, next, 0, 800.0, 600.0, 1.0, 0.2, true));
         }
         assert!(d.job.as_ref().is_some_and(|(k, _, _)| *k == next), "the next map change's drape is being drawn");
-        // The map no longer tilts: it is stopped too.
+        // The map no longer tilts: it is stopped too, and `pending()` reaps it once finished.
         d.clear();
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while d.let_go_running() {
+        while d.pending() {
             assert!(std::time::Instant::now() < end, "the cleared worker never ended");
             std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the cleared worker to end
         }
-        assert!(!d.pending() && d.drape.is_none());
+        assert!(d.let_go.is_none() && d.drape.is_none());
     }
 
     /// Prepares `d` until the drape being drawn is shown.
