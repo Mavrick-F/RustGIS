@@ -909,7 +909,7 @@ pub fn write_bytes_noted_within(
     }
     if crs == ds.coord_crs() {
         let (bytes, left_out, notes) = projected_bytes_within(ds, &ext, crs, limit, Some(name))?;
-        return Ok((bytes, left_out, notes, ds.lonlat_extent()));
+        return Ok((bytes, left_out, notes, ds.lonlat_extent_checked()?));
     }
     // A local engineering drawing is written only in its own metres (#1971).
     ds.engineering_line(crs).map_err(DataError::Format)?;
@@ -922,22 +922,23 @@ pub fn write_bytes_noted_within(
             let (bytes, left_out) = walked_bytes_within(ds, writer, crs, Walk::for_export(ds, &to), &tally, limit)?;
             let Tally { unplaced, placed, .. } = tally.get();
             let notes = unplaced_export_note(name, &ds.name, unplaced, crs).into_iter().collect();
-            return Ok((bytes, left_out, notes, lonlat_extent_placed(ds, crs, (!to.is_identity()).then_some(placed))));
+            return Ok((bytes, left_out, notes, lonlat_extent_placed(ds, crs, (!to.is_identity()).then_some(placed))?));
         }
         copy_fits(ds, crs, limit)?;
     }
     let (projected, unplaced, placed) = project_leaving_out_placed(ds, crs)?;
     let (bytes, left_out, dbf_notes) = projected_bytes_within(&projected, &ext, crs, limit, Some(name))?;
     let notes = unplaced_export_note(name, &ds.name, unplaced, crs).into_iter().chain(dbf_notes).collect();
-    Ok((bytes, left_out, notes, lonlat_extent_placed(ds, crs, placed)))
+    Ok((bytes, left_out, notes, lonlat_extent_placed(ds, crs, placed)?))
 }
 
 /// `ds`'s [`Dataset::lonlat_extent`]: `placed`, the box of the places converted to `crs` for an
-/// export, when `crs` is longitude/latitude, else worked out from `ds`.
-fn lonlat_extent_placed(ds: &Dataset, crs: Crs, placed: Option<rustgis_geom::Extent>) -> rustgis_geom::Extent {
+/// export, when `crs` is longitude/latitude, else worked out from `ds`, stopped by Cancel
+/// ([`Dataset::lonlat_extent_checked`]).
+fn lonlat_extent_placed(ds: &Dataset, crs: Crs, placed: Option<rustgis_geom::Extent>) -> Result<rustgis_geom::Extent> {
     match placed {
-        Some(e) if crs == Crs::LonLat => e,
-        _ => ds.lonlat_extent(),
+        Some(e) if crs == Crs::LonLat => Ok(e),
+        _ => ds.lonlat_extent_checked(),
     }
 }
 
@@ -1322,7 +1323,7 @@ pub fn write_path_compared(ds: &Dataset, path: &Path, crs: Crs, gpkg: &GpkgTable
 /// so each is converted once, and otherwise from the dataset after the write.
 pub fn write_path_placed(ds: &Dataset, path: &Path, crs: Crs, gpkg: &GpkgTable) -> Result<(PathWritten, rustgis_geom::Extent)> {
     let (written, placed) = write_path_as(ds, path, crs, gpkg, true, true)?;
-    Ok((written, lonlat_extent_placed(ds, crs, placed)))
+    Ok((written, lonlat_extent_placed(ds, crs, placed)?))
 }
 
 /// [`write_path_to`], leaving out a geometry `crs` can't hold (`leaving_out`, said in the notes)
