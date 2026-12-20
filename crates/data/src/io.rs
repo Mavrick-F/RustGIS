@@ -1296,7 +1296,7 @@ impl ShapefileSaved {
 /// For the same reason a Shapefile saved over one with a `.prj` in a system that has no `.prj`
 /// form is refused rather than its `.prj` removed unsaid ([`write_path_to`] removes it and says so).
 pub fn write_path_in(ds: &Dataset, path: &Path, crs: Crs) -> Result<usize> {
-    write_path_as(ds, path, crs, &GpkgTable::default(), false, false).map(|(written, _)| written.left_out)
+    write_path_as(ds, path, crs, &GpkgTable::default(), false, false, false).map(|(written, _)| written.left_out)
 }
 
 /// As [`write_path_in`], a GeoPackage's table placed as `gpkg` says (other formats ignore it):
@@ -1310,25 +1310,25 @@ pub fn write_path_to(
     crs: Crs,
     gpkg: &GpkgTable,
 ) -> Result<(usize, Option<GpkgWritten>, Vec<crate::loss::Note>)> {
-    write_path_as(ds, path, crs, gpkg, true, false).map(|(written, _)| (written.left_out, written.table, written.notes))
+    write_path_as(ds, path, crs, gpkg, true, false, false).map(|(written, _)| (written.left_out, written.table, written.notes))
 }
 
 /// As [`write_path_to`], also reporting declaration changes when a Shapefile is overwritten.
 pub fn write_path_compared(ds: &Dataset, path: &Path, crs: Crs, gpkg: &GpkgTable) -> Result<PathWritten> {
-    write_path_as(ds, path, crs, gpkg, true, true).map(|(written, _)| written)
+    write_path_as(ds, path, crs, gpkg, true, true, false).map(|(written, _)| written)
 }
 
 /// [`write_path_compared`], also giving the dataset's [`Dataset::lonlat_extent`]: taken from the
 /// places converted for the file when it is written in longitude/latitude from another system,
-/// so each is converted once, and otherwise from the dataset after the write.
+/// so each is converted once, and otherwise from the dataset before the write, so cancelling the
+/// extent pass never leaves a committed destination behind.
 pub fn write_path_placed(ds: &Dataset, path: &Path, crs: Crs, gpkg: &GpkgTable) -> Result<(PathWritten, rustgis_geom::Extent)> {
-    let (written, placed) = write_path_as(ds, path, crs, gpkg, true, true)?;
-    Ok((written, lonlat_extent_placed(ds, crs, placed)?))
+    write_path_as(ds, path, crs, gpkg, true, true, true)
 }
 
 /// [`write_path_to`], leaving out a geometry `crs` can't hold (`leaving_out`, said in the notes)
-/// or refusing it ([`write_path_in`]); also the box, in `crs`, of the places converted when they
-/// were left out that way ([`project_each_leaving_out`]), `None` when none were converted.
+/// or refusing it ([`write_path_in`]); when `want_lonlat` is set, also computes the dataset's
+/// longitude/latitude extent before committing the destination file.
 fn write_path_as(
     ds: &Dataset,
     path: &Path,
@@ -1336,7 +1336,8 @@ fn write_path_as(
     gpkg: &GpkgTable,
     leaving_out: bool,
     compare: bool,
-) -> Result<(PathWritten, Option<rustgis_geom::Extent>)> {
+    want_lonlat: bool,
+) -> Result<(PathWritten, rustgis_geom::Extent)> {
     // Every format's writer, a Shapefile's parts and a GeoPackage's database too, writes beside
     // or at `path`: checked once here as well as by the atomic writes (#4005).
     crate::open_guard::check(path)?;
@@ -1344,24 +1345,36 @@ fn write_path_as(
     if crs != Crs::LonLat && PROJECTED_FORMATS.contains(&ext.as_str()) {
         check_projected(&ext, crs)?;
     }
+    let writer = write_spec(&ext).map_or(PathWriter::Atomic, |write| write.path);
+    if !matches!(writer, PathWriter::Special(_)) {
+        if crs != Crs::LonLat && !holds_a_system(&ext) {
+            return Err(DataError::Unsupported(format!(".{ext} in {} (it holds longitude/latitude only)", crs.label())));
+        }
+        if write_spec(&ext).is_none() {
+            return Err(DataError::Unsupported(ext));
+        }
+    }
     let projected;
     // From the system the dataset holds its coordinates in ([`project_leaving_out`]): as they are
-    // when that is `crs`, and when `crs` is one the format can't hold, which is refused below. A
+    // when that is `crs`, and when `crs` is one the format can't hold, which is refused above. A
     // feature with a place `crs` can't hold is written without its geometry, and said.
     let mut unplaced = 0;
     let mut placed = None;
-    let ds = if crs == ds.coord_crs() || (crs != Crs::LonLat && !holds_a_system(&ext)) {
+    let src = ds;
+    let ds = if crs == ds.coord_crs() {
         ds
     } else {
         (projected, unplaced, placed) = if leaving_out { project_leaving_out_placed(ds, crs)? } else { (project(ds, crs)?, 0, None) };
         &projected
     };
+    // Compute any fallback extent before writing so Cancel never discards a committed file or
+    // replaced GeoPackage table.
+    let lonlat = if want_lonlat { lonlat_extent_placed(src, crs, placed)? } else { rustgis_geom::Extent::EMPTY };
     let target = path.to_string_lossy();
     let notes = || {
         // Both `.shp` (desktop and wasm) and `.zip` count dBase value losses inside their writer loops.
         unplaced_export_note(&target, &ds.name, unplaced, crs).into_iter().collect::<Vec<_>>()
     };
-    let writer = write_spec(&ext).map_or(PathWriter::Atomic, |write| write.path);
     // A text file goes to its staged file as it is made (CSV, GeoJSON, KML, GPX), never held
     // whole: only a KMZ's document is zipped once made.
     let streamed = write_spec(&ext).and_then(|write| match write.bytes {
@@ -1370,9 +1383,6 @@ fn write_path_as(
     });
     let mut written = match (writer, streamed) {
         (PathWriter::Special(write), _) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare })?,
-        _ if crs != Crs::LonLat && !holds_a_system(&ext) => {
-            return Err(DataError::Unsupported(format!(".{ext} in {} (it holds longitude/latitude only)", crs.label())));
-        }
         (_, Some(text)) => {
             crate::progress::begin(ds.features.len());
             let input = TextInput { ds, walk: Walk::held(ds), tally: &Cell::default(), name_field: name_field(ds), crs };
@@ -1392,7 +1402,7 @@ fn write_path_as(
         }
     };
     written.notes.splice(..0, notes());
-    Ok((written, placed))
+    Ok((written, lonlat))
 }
 
 /// Stages all parts before replacing any destination. Both writers use the same sidecar
@@ -17283,5 +17293,87 @@ mod tests {
             "geographic inference must list every complete planar alias pair: {:?}",
             alias_report.messages
         );
+    }
+
+    /// Cancelling `write_path_placed` on an uncached projected layer exported in its own CRS must
+    /// never leave a created or replaced destination file or GeoPackage table behind when Cancel
+    /// stops the run.
+    #[test]
+    fn write_path_placed_cancelling_at_each_check_leaves_destination_intact() {
+        let utm = Crs::from_epsg(32631).unwrap();
+        let make_ds = |n: i64| {
+            let mut ds = Dataset::new("utm_pts", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+            for i in 0..n {
+                ds.push(
+                    Some(Geometry::Point(Coord::new(500_000.0 + (i as f64) * 5.0, 5_400_000.0 + (i as f64) * 3.0))),
+                    vec![Value::Int(i)],
+                );
+            }
+            (ds.held_in, ds.crs) = (utm, Some(utm));
+            ds
+        };
+        let expected_extent = make_ds(10).lonlat_extent();
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = b"original-destination-bytes\n";
+        let existing = dir.path().join("existing.csv");
+        std::fs::write(&existing, sentinel).unwrap();
+
+        let mut cancelled_runs = 0usize;
+        let mut completed = false;
+        for after in 0..256 {
+            let ds = make_ds(10);
+            let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(after), ..Default::default() });
+            let result = {
+                let _probe = crate::progress::install(Some(probe));
+                write_path_placed(&ds, &existing, utm, &GpkgTable::default())
+            };
+            match result {
+                Err(DataError::Cancelled) => {
+                    cancelled_runs += 1;
+                    assert_eq!(std::fs::read(&existing).unwrap(), sentinel, "destination must stay intact when cancelled at check {after}");
+                }
+                Ok((_, extent)) => {
+                    assert_eq!(extent, expected_extent);
+                    assert_ne!(std::fs::read(&existing).unwrap(), sentinel);
+                    completed = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error at check {after}: {other}"),
+            }
+        }
+        assert!(completed, "write_path_placed(.csv) should finish once checks exceed its total");
+        assert!(cancelled_runs >= 2, "expected extent checks before write to observe cancellation, saw {cancelled_runs}");
+
+        // Same invariant for replacing a GeoPackage table: Cancel at any check leaves the old
+        // table intact, and once committed the returned `PathWritten.table` is preserved.
+        let gpkg_path = dir.path().join("existing.gpkg");
+        let seed = make_ds(2);
+        write_path_to(&seed, &gpkg_path, utm, &GpkgTable::default()).unwrap();
+        let replace = GpkgTable { mode: GpkgMode::ReplaceTable, name: Some("utm_pts".into()) };
+        let mut gpkg_completed = false;
+        for after in 0..256 {
+            let ds = make_ds(10);
+            let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(after), ..Default::default() });
+            let result = {
+                let _probe = crate::progress::install(Some(probe));
+                write_path_placed(&ds, &gpkg_path, utm, &replace)
+            };
+            match result {
+                Err(DataError::Cancelled) => {
+                    let (read_back, _) = read_path(&gpkg_path).unwrap();
+                    assert_eq!(read_back.features.len(), 2, "GeoPackage table must remain unreplaced when cancelled at check {after}");
+                }
+                Ok((written, extent)) => {
+                    assert_eq!(extent, expected_extent);
+                    assert!(written.table.as_ref().is_some_and(|t| t.replaced));
+                    let (read_back, _) = read_path(&gpkg_path).unwrap();
+                    assert_eq!(read_back.features.len(), 10);
+                    gpkg_completed = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error replacing gpkg at check {after}: {other}"),
+            }
+        }
+        assert!(gpkg_completed, "write_path_placed(.gpkg) should finish once checks exceed its total");
     }
 }

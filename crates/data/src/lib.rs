@@ -1875,14 +1875,27 @@ impl Dataset {
     fn lonlat_extent_looking<E: Send>(&self, look: impl Fn() -> std::result::Result<(), E> + Sync) -> std::result::Result<Extent, E> {
         let crs = self.coord_crs();
         if let Some(e) = self.features.kept_lonlat_extent(crs) {
+            look()?;
             return Ok(e);
         }
         let generation = raster::crs::grid_generation();
         // Not kept when the system can't be converted (empty, as nothing converts), which a later
         // look should try again. As `lonlat_extent_of` converts: where the map draws them.
-        let Ok(to) = self.drawn_conversion().map(raster::Reprojection::unnoted) else { return Ok(Extent::EMPTY) };
+        let Ok(to) = self.drawn_conversion().map(raster::Reprojection::unnoted) else {
+            look()?;
+            return Ok(Extent::EMPTY);
+        };
         let e = if to.is_identity() {
-            self.lonlat_extent_of(self.features.rows().filter_map(RowRef::geometry))
+            let n = self.features.len();
+            let mut out = Extent::EMPTY;
+            for start in (0..n).step_by(PLACES_PIECE) {
+                look()?;
+                for g in (start..start.saturating_add(PLACES_PIECE).min(n)).filter_map(|i| self.features.geometry(i)) {
+                    out = out.union(&g.extent());
+                }
+            }
+            look()?;
+            out
         } else {
             rows_lonlat_extent(&self.features, &to, io::conversion_threads(self.features.len()), &look)?
         };
@@ -2552,6 +2565,47 @@ mod tests {
         assert_eq!(ds.features.kept_lonlat_extent(utm), None, "a stopped look keeps no box");
         assert_eq!(ds.lonlat_extent_checked().unwrap(), fresh_lonlat_extent(&ds));
         assert_eq!(ds.features.kept_lonlat_extent(utm), Some(fresh_lonlat_extent(&ds)));
+    }
+
+    /// Checked extent lookup honors Cancel on every path: identity scans between pieces (without
+    /// keeping a partial box), cached boxes, and datasets whose CRS cannot be converted.
+    #[test]
+    fn a_cancelled_lonlat_box_stops_on_identity_cached_and_unconvertible() {
+        let mut lonlat = Dataset::new("pts", GeometryType::Point, vec![]);
+        for i in 0..(PLACES_PIECE * 3 + 5) {
+            let x = -10.0 + (i as f64) * 0.01;
+            let y = 40.0 + ((i % 100) as f64) * 0.01;
+            lonlat.push(Some(Geometry::Point(Coord::new(x, y))), vec![]);
+        }
+        let expected = fresh_lonlat_extent(&lonlat);
+        let probe = std::sync::Arc::new(progress::tests::Counted { after_checks: Some(2), ..Default::default() });
+        {
+            let _probe = progress::install(Some(probe));
+            assert!(matches!(lonlat.lonlat_extent_checked(), Err(DataError::Cancelled)));
+        }
+        assert_eq!(lonlat.features.kept_lonlat_extent(raster::Crs::LonLat), None, "a stopped identity look keeps no box");
+        assert_eq!(lonlat.lonlat_extent_checked().unwrap(), expected);
+
+        // Cached box still observes an already-cancelled probe.
+        let cached = utm_lines();
+        let cached_expected = cached.lonlat_extent();
+        assert_eq!(cached.features.kept_lonlat_extent(cached.coord_crs()), Some(cached_expected));
+        let cancelled = std::sync::Arc::new(progress::tests::Counted { after_checks: Some(0), ..Default::default() });
+        {
+            let _probe = progress::install(Some(cancelled));
+            assert!(matches!(cached.lonlat_extent_checked(), Err(DataError::Cancelled)));
+        }
+
+        // Unavailable conversion still observes an already-cancelled probe.
+        let mut unconvertible = Dataset::new("bad", GeometryType::Point, vec![]);
+        unconvertible.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![]);
+        unconvertible.held_in = raster::Crs::Epsg(65_535);
+        assert!(unconvertible.drawn_conversion().is_err());
+        let cancelled = std::sync::Arc::new(progress::tests::Counted { after_checks: Some(0), ..Default::default() });
+        {
+            let _probe = progress::install(Some(cancelled));
+            assert!(matches!(unconvertible.lonlat_extent_checked(), Err(DataError::Cancelled)));
+        }
     }
 
     /// A whole read's pass over each place keeps the layer's box in longitude/latitude, so its
