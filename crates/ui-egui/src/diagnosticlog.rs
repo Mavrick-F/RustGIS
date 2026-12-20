@@ -710,13 +710,17 @@ pub(crate) fn plain_cause(message: &str) -> Option<String> {
 
 /// Where the network transport's own words start in a failure's paragraph: at the start, or at the
 /// `: ` before the first of them. `None` when it holds none of them, such as a TLS library's own
-/// sentence, which is then shown as it is.
+/// sentence, which is then shown as it is. `host not found` and `connection failed` are the
+/// transport's whole message, so they count only where they end, not inside a longer name such as
+/// an item called `connection failed scene`.
 fn transport_words(paragraph: &str) -> Option<usize> {
     const WORDS: [&str; 5] = ["io: ", "timeout: ", "host not found", "connection failed", "rustls: "];
-    if WORDS.iter().any(|words| paragraph.starts_with(words)) {
+    let ends = |rest: &str| rest.chars().next().is_none_or(|next| matches!(next, ';' | ',' | ':' | '.' | ')' | '\n'));
+    let found = |words: &str, at: usize| words.ends_with(' ') || paragraph.get(at + words.len()..).is_some_and(ends);
+    if WORDS.iter().any(|words| paragraph.starts_with(words) && found(words, 0)) {
         return Some(0);
     }
-    WORDS.iter().filter_map(|words| paragraph.find(&format!(": {words}"))).min()
+    WORDS.iter().filter_map(|words| paragraph.match_indices(&format!(": {words}")).map(|(at, _)| at).find(|&at| found(words, at + 2))).min()
 }
 
 /// The name of the file that ends `context`, the text before a system message, if it surely names
@@ -906,6 +910,11 @@ edit.addPoint {"x":7.44,"y":46.95}"#,
                 format!("http://127.0.0.1:9/a.json: {unreachable}"),
             ),
             ("[error.network-unreachable] host not found".to_string(), unreachable.to_string()),
+            (
+                "[error.network-unreachable] nothing was downloaded: connection failed scene: io: Connection refused (os error 111)"
+                    .to_string(),
+                format!("nothing was downloaded: connection failed scene: {unreachable}"),
+            ),
             (
                 "[error.network-timeout] Add Data: https://x.test/a.fgb: timeout: global".to_string(),
                 format!("Add Data: https://x.test/a.fgb: {timeout}"),

@@ -260,7 +260,8 @@ fn status(app: &mut RustGisApp, ui: &mut egui::Ui, look: Option<&Look>) {
             ui.label(RichText::new(n).small().color(t.green));
         }
         Some((false, n)) => {
-            crate::diagnosticlog::error_line(ui, n, |text| text.color(t.red));
+            // A listing failure can be both the panel's look and its note: each gets its own details.
+            ui.push_id("note", |ui| crate::diagnosticlog::error_line(ui, n, |text| text.color(t.red)));
         }
         None => {}
     }
