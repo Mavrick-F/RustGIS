@@ -558,13 +558,15 @@ fn link_choice(ui: &mut egui::Ui, link: &mut Link, t: &Tokens) {
 }
 
 /// A GeoParquet's nested columns (#3889), each a checkbox, none ticked at first: one ticked is
-/// read as a field too, a list, map or struct as its JSON text.
+/// read as a field too, a list, map or struct as its JSON text. At most as many as
+/// `layer.addData` reads can be ticked; past that the others are greyed out.
 fn column_choice(ui: &mut egui::Ui, columns: &mut [(String, String, bool)], t: &Tokens) {
     ui.label(egui::RichText::new(tl!("Nested columns")).strong());
     ui.add(
         egui::Label::new(
-            egui::RichText::new(tl!(
-                "Read the ones ticked as fields too: a list, map or struct as its JSON text. Each takes memory for every row."
+            egui::RichText::new(crate::i18n::fmt(
+                "Read the ones ticked as fields too: a list, map or struct as its JSON text. Each takes memory for every row. At most {n} at once.",
+                &[("n", &rustgis_engine::data::source::parquet::MAX_COLUMNS.to_string())],
             ))
             .color(t.text_dim),
         )
@@ -572,6 +574,7 @@ fn column_choice(ui: &mut egui::Ui, columns: &mut [(String, String, bool)], t: &
     );
     egui::Frame::NONE.stroke(egui::Stroke::new(1.0, t.border)).corner_radius(6).inner_margin(6).show(ui, |ui| {
         egui::ScrollArea::vertical().id_salt("nested_columns").max_height(132.0).auto_shrink([false, true]).show(ui, |ui| {
+            let full = columns.iter().filter(|(_, _, on)| *on).count() >= rustgis_engine::data::source::parquet::MAX_COLUMNS;
             for (path, kind, on) in columns.iter_mut() {
                 let kind = match kind.as_str() {
                     "list" => tl!("list"),
@@ -579,7 +582,8 @@ fn column_choice(ui: &mut egui::Ui, columns: &mut [(String, String, bool)], t: &
                     "struct" => tl!("struct"),
                     _ => tl!("value"),
                 };
-                ui.checkbox(on, format!("{path} ({kind})"));
+                let label = crate::i18n::fmt("{path} ({kind})", &[("path", path.as_str()), ("kind", kind)]);
+                ui.add_enabled(*on || !full, egui::Checkbox::new(on, label));
             }
         });
     });

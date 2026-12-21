@@ -48,7 +48,7 @@ const MAX_SCAN_BYTES: u64 = if cfg!(target_arch = "wasm32") { 64 << 20 } else { 
 const PEEK_BYTES: usize = 1 << 20;
 
 /// The most paths [`ParquetSource::with_columns`] takes; it says the ones past them left out.
-const MAX_COLUMNS: usize = 64;
+pub const MAX_COLUMNS: usize = 64;
 
 /// What the notice of top-level columns not read as fields says of one, then of several.
 const LEFT_OUT: [&str; 2] = ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"];
@@ -338,11 +338,14 @@ impl ParquetSource {
     /// The nested columns not read that [`ParquetSource::add_columns`] reads as fields: each list,
     /// map and struct left out, by its path with its kind (`list`, `map`, `struct`), each followed
     /// by its own columns when a struct (`names.primary`; a plain one's kind is `value`). One it
-    /// would refuse (holding binary values, or the geometry) isn't offered.
+    /// would refuse (holding binary values, the geometry or its bounding box) isn't offered.
     pub fn nested_columns(&self) -> Vec<(String, String)> {
         let md = self.reader.metadata();
         let schema = md.file_metadata().schema_descr();
         let roots = schema.root_schema().get_fields();
+        // Each leaf column by its path, looked up once for every struct's column.
+        let leaves: std::collections::HashMap<String, usize> =
+            (0..schema.num_columns()).map(|i| (schema.column(i).path().string(), i)).collect();
         let readable = |path: &str| match nested::Nested::plan(md, path) {
             Some(Ok(n)) => !n.leaves.contains(&self.geom_col),
             _ => false,
@@ -355,12 +358,13 @@ impl ParquetSource {
             let Some(root) = roots.iter().find(|t| t.name() == name).filter(|_| kind == "struct") else { continue };
             for child in root.get_fields() {
                 let path = format!("{name}.{}", child.name());
-                if self.info.fields.iter().any(|f| f.name == path) {
+                let leaf = leaves.get(&path).copied();
+                if self.info.fields.iter().any(|f| f.name == path) || leaf.is_some_and(|i| self.covering.is_some_and(|c| c.contains(&i))) {
                     continue;
                 }
-                let plain = (0..schema.num_columns()).any(|i| {
+                let plain = leaf.is_some_and(|i| {
                     let c = schema.column(i);
-                    c.path().string() == path && c.max_rep_level() == 0 && field_type(&c).is_some()
+                    c.max_rep_level() == 0 && field_type(&c).is_some()
                 });
                 if plain {
                     out.push((path, "value".to_string()));
