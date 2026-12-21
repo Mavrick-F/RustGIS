@@ -166,7 +166,7 @@ impl Session {
             CmdError::new(message, layer.map(|id| Subject::Layer { id }), outcome)
         });
         if let Err(error) = &result {
-            let file = params.get("path").and_then(Value::as_str).and_then(Failed::file_of);
+            let file = params.get("path").and_then(Value::as_str).and_then(Failed::file_of).map(|name| Self::redacted(&name).into_string());
             self.keep_failed(mark, error, attempt.tool, file);
         }
         result
@@ -368,6 +368,57 @@ mod tests {
         s.run_detailed("layer.addData", &json!({"path": "/no/such/parcels.geojson"})).unwrap_err();
         let kept = s.notices.last().and_then(|n| n.failed()).cloned().unwrap();
         assert_eq!((kept.tool, kept.file.as_deref()), (None, Some("parcels.geojson")));
+        // An address with a login and no path names no file, and a secret-shaped file name is redacted.
+        s.run_detailed("layer.addData", &json!({"path": "https://user:secret@example.invalid"})).unwrap_err();
+        let kept = s.notices.last().and_then(|n| n.failed()).cloned().unwrap();
+        assert_eq!(kept.file, None);
+        s.run_detailed("layer.addData", &json!({"path": "/no/such/token=secret"})).unwrap_err();
+        let kept = s.notices.last().and_then(|n| n.failed()).cloned().unwrap();
+        assert_eq!(kept.file.as_deref(), Some("[REDACTED]"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_gp_finish_from_another_caller_leaks_no_layer_or_tool() {
+        let mut s = Session::new(sample::world_project());
+        let run = crate::cmd::gp::tool_start(&mut s, "buffer", &json!({"input": "Cities", "distance": 10})).unwrap();
+        let id = run.id;
+        let control = rustgis_analysis::control::Control::stoppable();
+        control.cancel();
+        let done = run.run(&control);
+        crate::cmd::gp::tool_complete(&mut s, id, done).unwrap();
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = observed.clone();
+        s.on_run = Some(Box::new(move |run| {
+            if let Some(run) = run {
+                sink.lock().unwrap().push((run.tool.clone(), run.target.clone()));
+            }
+        }));
+        let failed = s.run_scoped(agent(), &Call::command("gp.finish", json!({"id": id}))).unwrap_err();
+        assert!(failed.message().contains("belongs to another caller"), "{failed}");
+        assert_eq!(failed.subject(), None, "{failed}");
+        let kept = s.notices.last().and_then(|n| n.failed()).cloned().unwrap();
+        assert_eq!(kept.tool, None);
+        assert_eq!(observed.lock().unwrap().as_slice(), &[(None, None)]);
+    }
+
+    #[test]
+    fn a_tool_run_target_drops_file_paths_and_keeps_project_names() {
+        let mut s = Session::new(sample::world_project());
+        s.run_detailed("gp.run", &json!({"tool": "buffer", "params": {"input": "Cities", "distance": "x"}})).unwrap_err();
+        let record = s.diagnostics.records().into_iter().last().unwrap();
+        assert_eq!(record.run.as_ref().and_then(|r| r.target.as_deref()), Some("Cities"));
+        s.run_detailed("gp.run", &json!({"tool": "buffer", "params": {"input": "/tmp/secret/roads.geojson", "distance": "x"}}))
+            .unwrap_err();
+        let record = s.diagnostics.records().into_iter().last().unwrap();
+        assert_eq!(record.run.as_ref().and_then(|r| r.target.as_deref()), None);
+        s.run_detailed(
+            "gp.run",
+            &json!({"tool": "buffer", "params": {"input": "https://user:pw@example.invalid/a.geojson", "distance": "x"}}),
+        )
+        .unwrap_err();
+        let record = s.diagnostics.records().into_iter().last().unwrap();
+        assert_eq!(record.run.as_ref().and_then(|r| r.target.as_deref()), None);
     }
 
     #[test]

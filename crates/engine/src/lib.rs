@@ -914,7 +914,7 @@ pub(crate) fn bug(what: &str, payload: &(dyn std::any::Any + Send)) -> String {
 
 impl Session {
     /// The tool a top-level command runs, by name, with the tool's own parameters: `gp.run`'s, or
-    /// the run on another thread that `gp.finish` lands.
+    /// the run on another thread that `gp.finish` lands (only when the current caller owns it).
     fn run_tool(&self, command: &str, params: &Value) -> Option<(String, Value)> {
         match command {
             "gp.run" => {
@@ -923,17 +923,47 @@ impl Session {
             }
             "gp.finish" => {
                 let id = params.get("id").and_then(Value::as_u64)?;
-                self.pending.iter().find(|run| run.id == id).map(|run| (run.tool.clone(), run.params.clone()))
+                self.pending
+                    .iter()
+                    .find(|run| run.id == id && self.same_owner(&run.continuation).is_ok())
+                    .map(|run| (run.tool.clone(), run.params.clone()))
             }
             _ => None,
         }
     }
+
+    /// What a tool's inner parameters worked on: a layer, table or map name, never a file path or
+    /// address (some tools accept an on-disk path in `input`).
+    fn tool_run_target(&self, params: &Value) -> Option<String> {
+        let name = ["layer", "table", "input", "map"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let in_project = self.project.maps.iter().any(|m| m.name.eq_ignore_ascii_case(name) || m.layer_by_name(name).is_some())
+            || crate::project::find_table(&self.project.tables, name).is_some();
+        if !in_project && looks_like_file_path(name) {
+            return None;
+        }
+        format_run_target(name)
+    }
 }
 
-/// What a command run worked on, as its parameters name it, for the messages it says: a layer, a
-/// table or an input by name, cut short. File paths are left out, as they can hold a login.
-fn run_target(params: &Value) -> Option<String> {
-    let name = ["layer", "table", "input", "map"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
+/// Whether `name` looks like a file path or address rather than a layer, table or map name.
+fn looks_like_file_path(name: &str) -> bool {
+    let mut chars = name.chars();
+    let drive = chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.next() == Some(':');
+    if name.contains("://") || name.contains(['/', '\\']) || drive {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::path::Path::new(name).exists() {
+        return true;
+    }
+    false
+}
+
+fn format_run_target(name: &str) -> Option<String> {
     let name = name.trim();
     if name.is_empty() {
         return None;
@@ -945,6 +975,13 @@ fn run_target(params: &Value) -> Option<String> {
         cut.push('…');
     }
     Some(cut)
+}
+
+/// What a command run worked on, as its parameters name it, for the messages it says: a layer, a
+/// table or an input by name, cut short. File paths are left out, as they can hold a login.
+fn run_target(params: &Value) -> Option<String> {
+    let name = ["layer", "table", "input", "map"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
+    format_run_target(name)
 }
 
 /// An undo or redo step: the project before it, the layout open then, its label, who made it,
@@ -2753,7 +2790,7 @@ impl Session {
                 command: source.unwrap_or("unknown command").to_string(),
                 before: self.state,
                 after: None,
-                target: run_target(params).or_else(|| tool.as_ref().and_then(|(_, inner)| run_target(inner))),
+                target: run_target(params).or_else(|| tool.as_ref().and_then(|(_, inner)| self.tool_run_target(inner))),
                 tool: tool.map(|(name, _)| name),
             };
             let previous = self.run.replace(run);
