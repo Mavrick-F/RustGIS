@@ -128,6 +128,9 @@ pub struct Run {
     /// What the run worked on, as its parameters name it (a layer, a table, an input or a map;
     /// never a file path), redacted as a message is.
     pub target: Option<String>,
+    /// The tool it ran, by its English name, when the command runs one (`gp.run`) or lands one
+    /// run on another thread (`gp.finish`): the pane heads the run with it.
+    pub tool: Option<String>,
 }
 
 #[derive(Default)]

@@ -912,6 +912,24 @@ pub(crate) fn bug(what: &str, payload: &(dyn std::any::Any + Send)) -> String {
     rustgis_data::incident::bug(what, payload)
 }
 
+impl Session {
+    /// The tool a top-level command runs, by name, with the tool's own parameters: `gp.run`'s, or
+    /// the run on another thread that `gp.finish` lands.
+    fn run_tool(&self, command: &str, params: &Value) -> Option<(String, Value)> {
+        match command {
+            "gp.run" => {
+                let spec = params.get("tool").and_then(Value::as_str).and_then(crate::cmd::gp::resolve_tool)?;
+                Some((spec.name.to_string(), params.get("params").cloned().unwrap_or(Value::Null)))
+            }
+            "gp.finish" => {
+                let id = params.get("id").and_then(Value::as_u64)?;
+                self.pending.iter().find(|run| run.id == id).map(|run| (run.tool.clone(), run.params.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// What a command run worked on, as its parameters name it, for the messages it says: a layer, a
 /// table or an input by name, cut short. File paths are left out, as they can hold a login.
 fn run_target(params: &Value) -> Option<String> {
@@ -2726,6 +2744,7 @@ impl Session {
         // A run of its own for a top-level command: its messages are grouped by it, and the pane can
         // undo back to before it.
         let previous_run = outermost.then(|| {
+            let tool = self.run_tool(id, params);
             self.runs = self.runs.wrapping_add(1);
             let run = rustgis_data::diagnostics::Run {
                 id: self.runs,
@@ -2734,7 +2753,8 @@ impl Session {
                 command: source.unwrap_or("unknown command").to_string(),
                 before: self.state,
                 after: None,
-                target: run_target(params),
+                target: run_target(params).or_else(|| tool.as_ref().and_then(|(_, inner)| run_target(inner))),
+                tool: tool.map(|(name, _)| name),
             };
             let previous = self.run.replace(run);
             if let Some(on_run) = self.on_run.as_mut() {

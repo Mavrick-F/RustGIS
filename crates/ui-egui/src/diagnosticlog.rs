@@ -1268,8 +1268,12 @@ fn history(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// what it worked on, with Undo to before it while the history still reaches that state.
 fn run_heading(ui: &mut Ui, app: &mut RustGisApp, record: &Record, t: &Tokens) {
     let Some(run) = &record.run else { return };
-    // The command that started the run, whichever step said the message.
-    let name = app.session.registry.get(run.command.as_str()).map_or(run.command.as_str(), |spec| crate::i18n::t(spec.label));
+    // The command that started the run, whichever step said the message; a tool's run by its tool,
+    // as its toast says it.
+    let name = match &run.tool {
+        Some(tool) => crate::i18n::t(tool),
+        None => app.session.registry.get(run.command.as_str()).map_or(run.command.as_str(), |spec| crate::i18n::t(spec.label)),
+    };
     // Only a run that changed the project, whose change is still a step of its own in the history.
     let steps = run.after.filter(|after| *after != run.before).and_then(|after| app.session.undo_steps_back_past(run.before, after));
     ui.horizontal_wrapped(|ui| {

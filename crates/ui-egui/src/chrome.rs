@@ -3368,6 +3368,10 @@ mod tests {
         let toast = app.map.toasts.iter().find(|toast| toast.error).unwrap();
         assert_eq!(toast.title.as_deref(), Some("Couldn't run Buffer on Cities."));
         assert_eq!(toast.failed.as_ref().map(|failed| failed.outcome), Some(Outcome::Unchanged));
+        // Messages › History heads its run with the tool and its input too, not "Finish Tool Run".
+        let record = app.session.diagnostics.records().into_iter().find(|record| Some(record.id) == toast.record).unwrap();
+        let run = record.run.unwrap();
+        assert_eq!((run.command.as_str(), run.tool.as_deref(), run.target.as_deref()), ("gp.finish", Some("Buffer"), Some("Cities")));
     }
 
     /// The phone's toast says what failed, what it left and its fix, as the desktop's does.
