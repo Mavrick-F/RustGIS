@@ -932,35 +932,16 @@ impl Session {
         }
     }
 
-    /// What a tool's inner parameters worked on: a layer, table or map name, never a file path or
-    /// address (some tools accept an on-disk path in `input`).
+    /// What a tool's inner parameters worked on: a layer, table or map name in the project, never
+    /// a file path or address (some tools accept an on-disk path in `input`).
     fn tool_run_target(&self, params: &Value) -> Option<String> {
         let name = ["layer", "table", "input", "map"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
         let name = name.trim();
-        if name.is_empty() {
-            return None;
-        }
-        let in_project = self.project.maps.iter().any(|m| m.name.eq_ignore_ascii_case(name) || m.layer_by_name(name).is_some())
-            || crate::project::find_table(&self.project.tables, name).is_some();
-        if !in_project && looks_like_file_path(name) {
-            return None;
-        }
-        format_run_target(name)
+        let in_project = !name.is_empty()
+            && (self.project.maps.iter().any(|m| m.name.eq_ignore_ascii_case(name) || m.layer_by_name(name).is_some())
+                || crate::project::find_table(&self.project.tables, name).is_some());
+        in_project.then(|| format_run_target(name)).flatten()
     }
-}
-
-/// Whether `name` looks like a file path or address rather than a layer, table or map name.
-fn looks_like_file_path(name: &str) -> bool {
-    let mut chars = name.chars();
-    let drive = chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.next() == Some(':');
-    if name.contains("://") || name.contains(['/', '\\']) || drive {
-        return true;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    if std::path::Path::new(name).exists() {
-        return true;
-    }
-    false
 }
 
 fn format_run_target(name: &str) -> Option<String> {

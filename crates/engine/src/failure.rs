@@ -167,7 +167,11 @@ impl Session {
         });
         if let Err(error) = &result {
             let file = params.get("path").and_then(Value::as_str).and_then(Failed::file_of).map(|name| Self::redacted(&name).into_string());
-            self.keep_failed(mark, error, attempt.tool, file);
+            let tool = attempt.tool.or_else(|| {
+                let name = (id == "gp.run").then(|| params.get("tool").and_then(Value::as_str)).flatten()?;
+                crate::cmd::gp::resolve_tool(name).map(|spec| spec.name.to_string())
+            });
+            self.keep_failed(mark, error, tool, file);
         }
         result
     }
@@ -375,6 +379,10 @@ mod tests {
         s.run_detailed("layer.addData", &json!({"path": "/no/such/token=secret"})).unwrap_err();
         let kept = s.notices.last().and_then(|n| n.failed()).cloned().unwrap();
         assert_eq!(kept.file.as_deref(), Some("[REDACTED]"));
+        // A gp.run refusal before execution (missing required parameter) still names its tool.
+        s.run_detailed("gp.run", &json!({"tool": "buffer", "params": {"distance": 10}})).unwrap_err();
+        let kept = s.notices.last().and_then(|n| n.failed()).cloned().unwrap();
+        assert_eq!(kept.tool.as_deref(), Some("Buffer"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -417,6 +425,9 @@ mod tests {
             &json!({"tool": "buffer", "params": {"input": "https://user:pw@example.invalid/a.geojson", "distance": "x"}}),
         )
         .unwrap_err();
+        let record = s.diagnostics.records().into_iter().last().unwrap();
+        assert_eq!(record.run.as_ref().and_then(|r| r.target.as_deref()), None);
+        s.run_detailed("gp.run", &json!({"tool": "buffer", "params": {"input": "parcels.geojson", "distance": "x"}})).unwrap_err();
         let record = s.diagnostics.records().into_iter().last().unwrap();
         assert_eq!(record.run.as_ref().and_then(|r| r.target.as_deref()), None);
     }
