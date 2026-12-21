@@ -335,6 +335,43 @@ impl ParquetSource {
         }
     }
 
+    /// The nested columns not read that [`ParquetSource::add_columns`] reads as fields: each list,
+    /// map and struct left out, by its path with its kind (`list`, `map`, `struct`), each followed
+    /// by its own columns when a struct (`names.primary`; a plain one's kind is `value`). One it
+    /// would refuse (holding binary values, or the geometry) isn't offered.
+    pub fn nested_columns(&self) -> Vec<(String, String)> {
+        let md = self.reader.metadata();
+        let schema = md.file_metadata().schema_descr();
+        let roots = schema.root_schema().get_fields();
+        let readable = |path: &str| match nested::Nested::plan(md, path) {
+            Some(Ok(n)) => !n.leaves.contains(&self.geom_col),
+            _ => false,
+        };
+        let mut out = Vec::new();
+        for (name, kind) in self.left_out.iter().filter(|(_, k)| matches!(k.as_str(), "list" | "map" | "struct")) {
+            if readable(name) {
+                out.push((name.clone(), kind.clone()));
+            }
+            let Some(root) = roots.iter().find(|t| t.name() == name).filter(|_| kind == "struct") else { continue };
+            for child in root.get_fields() {
+                let path = format!("{name}.{}", child.name());
+                if self.info.fields.iter().any(|f| f.name == path) {
+                    continue;
+                }
+                let plain = (0..schema.num_columns()).any(|i| {
+                    let c = schema.column(i);
+                    c.path().string() == path && c.max_rep_level() == 0 && field_type(&c).is_some()
+                });
+                if plain {
+                    out.push((path, "value".to_string()));
+                } else if readable(&path) {
+                    out.push((path, column_kind(child).to_string()));
+                }
+            }
+        }
+        out
+    }
+
     /// The leaf columns the fields are read from: each field's, and the other leaves of those read
     /// as JSON text.
     fn field_leaves(&self) -> impl Iterator<Item = usize> + '_ {
@@ -797,6 +834,10 @@ impl FeatureSource for ParquetSource {
     fn read_columns(&mut self, paths: &[String]) -> bool {
         self.add_columns(&paths.iter().map(String::as_str).collect::<Vec<_>>());
         true
+    }
+
+    fn nested_columns(&self) -> Vec<(String, String)> {
+        ParquetSource::nested_columns(self)
     }
 
     /// From every row group's statistics of the field's column, which the footer holds: no byte of
