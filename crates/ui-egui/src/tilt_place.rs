@@ -131,7 +131,7 @@ struct PlaceVertex {
 }
 
 /// Vertices written between looks at an upload's stop flag.
-const STOP_EVERY: usize = 1 << 16;
+const STOP_EVERY_VERTICES: usize = 1 << 16;
 
 /// The pipeline that places a kept mesh, the mesh on the GPU, and the next one being sent.
 pub(crate) struct Placer {
@@ -145,6 +145,9 @@ pub(crate) struct Placer {
     sent: Mutex<Option<Arc<Sent>>>,
     /// The kept mesh being sent on a worker: a frame takes it once it is written ([`Placer::land`]).
     upload: Mutex<Option<Upload>>,
+    /// An upload's worker is running, the one in `upload` or one stopped that hasn't returned: one
+    /// runs at a time, so stopped ones don't make their buffers beside the next.
+    working: Arc<AtomicBool>,
     /// The mesh that couldn't be sent (the card ran out of memory, or no thread could be started),
     /// by its `id` (0: none): the CPU places that one, and the next mesh kept is tried on the GPU
     /// again, so one failed send doesn't leave the card unused for the session.
@@ -153,12 +156,15 @@ pub(crate) struct Placer {
     test: TestHooks,
 }
 
-/// Tests: holds an upload before it writes, makes it run out of memory, counts the ones stopped.
+/// Tests: holds an upload before it writes (`hold` until it is stopped, `linger` even then), makes
+/// it run out of memory, counts the workers started and the ones stopped.
 #[cfg(test)]
 #[derive(Default)]
 struct TestHooks {
     hold: Arc<AtomicBool>,
+    linger: Arc<AtomicBool>,
     run_out: Arc<AtomicBool>,
+    started: std::sync::atomic::AtomicUsize,
     stopped: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -187,6 +193,20 @@ struct Upload {
 impl Drop for Upload {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// An upload's worker returning (a panic too): the next may start, in the frame asked for here,
+/// which also takes what it sent.
+struct Ended {
+    working: Arc<AtomicBool>,
+    ctx: egui::Context,
+}
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.working.store(false, Ordering::Release);
+        self.ctx.request_repaint();
     }
 }
 
@@ -257,6 +277,7 @@ impl Placer {
             max_buffer: device.limits().max_buffer_size,
             sent: Mutex::new(None),
             upload: Mutex::new(None),
+            working: Arc::new(AtomicBool::new(false)),
             failed: AtomicU64::new(0),
             #[cfg(test)]
             test: TestHooks::default(),
@@ -280,6 +301,11 @@ impl Placer {
             return None;
         }
         self.land();
+        // Just found to have failed: no worker tries it again.
+        if self.failed.load(Ordering::Relaxed) == kept.id {
+            self.release();
+            return None;
+        }
         let on_gpu = lock(&self.sent).clone();
         if on_gpu.as_ref().is_none_or(|s| s.id != kept.id) {
             self.send_off_frame(ctx, &kept);
@@ -317,7 +343,9 @@ impl Placer {
     }
 
     /// Starts sending `kept` on a worker, unless it is being sent already; one being sent for an
-    /// older mesh is stopped. With no thread, `kept` is left to the CPU (`failed`).
+    /// older mesh is stopped. One worker runs at a time: until a stopped one has returned, `kept`
+    /// waits, and a frame asked for at its end starts the mesh kept then. With no thread, `kept`
+    /// is left to the CPU (`failed`).
     fn send_off_frame(&self, ctx: &egui::Context, kept: &ToPlace<'_>) {
         let mut upload = lock(&self.upload);
         if upload.as_ref().is_some_and(|u| u.id == kept.id) {
@@ -325,17 +353,29 @@ impl Placer {
         }
         // A superseded one stops at its next look and sends nothing.
         *upload = None;
+        if self.working.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let (id, cam) = (kept.id, kept.cam);
         let (mesh, ground, up) = (Arc::clone(kept.mesh), Arc::clone(kept.ground), Arc::clone(kept.up));
-        let (device, layout, flag, ctx) = (self.device.clone(), self.layout.clone(), Arc::clone(&stop), ctx.clone());
+        let (device, layout, flag) = (self.device.clone(), self.layout.clone(), Arc::clone(&stop));
+        let ended = Ended { working: Arc::clone(&self.working), ctx: ctx.clone() };
         #[cfg(test)]
-        let (hold, run_out, stopped) = (Arc::clone(&self.test.hold), Arc::clone(&self.test.run_out), Arc::clone(&self.test.stopped));
+        let (hold, linger, run_out, stopped) =
+            (Arc::clone(&self.test.hold), Arc::clone(&self.test.linger), Arc::clone(&self.test.run_out), Arc::clone(&self.test.stopped));
+        #[cfg(test)]
+        self.test.started.fetch_add(1, Ordering::Relaxed);
         let spawned = std::thread::Builder::new().name("rustgis-tilt-upload".into()).spawn(move || {
+            let ended = ended;
             #[cfg(test)]
             while hold.load(Ordering::Relaxed) && !flag.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: a test holds the upload until it has kept a newer mesh.
+            }
+            #[cfg(test)]
+            while linger.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: a test keeps a stopped upload's worker running.
             }
             let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Running out of memory is caught here rather than by the device's handler, which
@@ -353,15 +393,18 @@ impl Placer {
                 stopped.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            // Without an answer (a panic) `land` finds the channel closed.
+            // Its GPU work is done: the next may start before this one is taken.
+            ended.working.store(false, Ordering::Release);
+            // Without an answer (a panic) `land` finds the channel closed, before `ended` asks for
+            // the frame that looks.
             if let Ok(sent) = sent {
                 let _ = tx.send(sent);
             }
             drop(tx);
-            ctx.request_repaint();
         });
         match spawned {
             Ok(_) => *upload = Some(Upload { id, stop, rx }),
+            // The closure, `ended` with it, is dropped: `working` is clear again.
             Err(_) => self.failed.store(id, Ordering::Relaxed),
         }
     }
@@ -386,7 +429,7 @@ fn fits(max_buffer: u64, mesh: &Mesh) -> bool {
 
 /// Sends a kept mesh to the GPU (on a worker): written straight into the buffers' mapped
 /// memory, no copy kept on the CPU. `None` when a buffer couldn't be made (in an error scope, for
-/// the caller to read) or `stop` was set first; it looks every [`STOP_EVERY`] vertices.
+/// the caller to read) or `stop` was set first; it looks every [`STOP_EVERY_VERTICES`] vertices.
 #[expect(clippy::too_many_arguments, reason = "one mesh's parts and where it goes")]
 fn send(
     device: &wgpu::Device,
@@ -398,7 +441,7 @@ fn send(
     up: &[f32],
     stop: &AtomicBool,
 ) -> Option<Sent> {
-    if ground.len() != mesh.vertices.len() || up.len() != mesh.vertices.len() {
+    if ground.len() != mesh.vertices.len() || up.len() != mesh.vertices.len() || stop.load(Ordering::Relaxed) {
         return None;
     }
     let mapped = |label, size: usize, usage| {
@@ -415,7 +458,7 @@ fn send(
         // Mapped memory may be write-combined: written in order, never read.
         let (out, _) = range.slice(..).into_chunks::<16>();
         for (i, (slot, ((v, g), u))) in out.into_iter().zip(mesh.vertices.iter().zip(ground).zip(up)).enumerate() {
-            if i.is_multiple_of(STOP_EVERY) && stop.load(Ordering::Relaxed) {
+            if i.is_multiple_of(STOP_EVERY_VERTICES) && stop.load(Ordering::Relaxed) {
                 return None;
             }
             slot.write(bytemuck::cast(PlaceVertex { ground: *g, up: *u, color: color_bytes(v) }));
@@ -663,6 +706,29 @@ mod tests {
         assert!(third.load(Ordering::Relaxed) && placer.on_gpu().is_none());
     }
 
+    /// One upload's worker runs at a time: a newer mesh kept while a stopped one's worker still
+    /// runs waits for it to return, then is sent.
+    #[test]
+    fn a_newer_upload_waits_for_the_stopped_one_to_return() {
+        let Some(rs) = render_state() else { return };
+        let placer = Arc::new(Placer::new(&rs));
+        let (mesh, ground, up) = triangle();
+        let cam = Camera::world();
+        let ctx = egui::Context::default();
+        let kept = |id| ToPlace { id, mesh: &mesh, ground: &ground, up: &up, cam };
+        placer.test.linger.store(true, Ordering::Relaxed);
+        assert!(placer.shape(&ctx, kept(1), rect(), &cam).is_none());
+        let first = lock(&placer.upload).as_ref().map(|u| Arc::clone(&u.stop)).expect("being sent");
+        for _ in 0..3 {
+            assert!(placer.shape(&ctx, kept(2), rect(), &cam).is_none());
+            assert!(first.load(Ordering::Relaxed) && lock(&placer.upload).is_none(), "the next waits");
+        }
+        assert_eq!(placer.test.started.load(Ordering::Relaxed), 1);
+        placer.test.linger.store(false, Ordering::Relaxed);
+        assert!(placer.shape_once_sent(&ctx, || kept(2), rect(), &cam).is_some());
+        assert_eq!((placer.on_gpu(), placer.test.started.load(Ordering::Relaxed)), (Some(2), 2));
+    }
+
     /// The card running out of memory while a worker sends the mesh is caught there: that mesh
     /// is left to the CPU, and the next one kept is tried on the GPU again.
     #[test]
@@ -676,7 +742,9 @@ mod tests {
         placer.test.run_out.store(true, Ordering::Relaxed);
         assert!(placer.shape_once_sent(&ctx, || kept(1), rect(), &cam).is_none());
         assert_eq!(placer.failed.load(Ordering::Relaxed), 1);
+        assert_eq!(placer.test.started.load(Ordering::Relaxed), 1, "the frame that found it failed started no other");
         assert!(placer.shape(&ctx, kept(1), rect(), &cam).is_none(), "still the CPU's");
+        assert_eq!(placer.test.started.load(Ordering::Relaxed), 1);
         placer.test.run_out.store(false, Ordering::Relaxed);
         assert!(placer.shape_once_sent(&ctx, || kept(2), rect(), &cam).is_some());
     }

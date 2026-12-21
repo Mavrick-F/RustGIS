@@ -32,6 +32,10 @@ const MARGIN: f64 = render::TILT_DRAPE_MARGIN;
 const MAX_ZOOM_IN: f64 = 2.0;
 /// Seconds between drawing the drape again for tiles that have arrived meanwhile.
 const TILE_REFRESH: f64 = 0.5;
+/// How long a view stays unchanged before it has come to rest: a frame with the same camera
+/// during a drag (a tile landing while the pointer is still) hasn't.
+#[cfg(not(target_arch = "wasm32"))]
+const REST: std::time::Duration = std::time::Duration::from_millis(100);
 /// Mesh cells along each side of a band: fine enough that the texture's straight-line
 /// interpolation across a cell doesn't show the perspective.
 const CELLS: usize = 16;
@@ -254,9 +258,10 @@ pub(crate) struct TiltDrape {
     /// The next one, being built.
     #[cfg(not(target_arch = "wasm32"))]
     mesh_job: Option<MeshJob>,
-    /// The view the last frame's extruded features were for: one the same as it has come to rest.
+    /// The view the last frame's extruded features were for, and when a frame was first for it:
+    /// one unchanged for [`REST`] has come to rest.
     #[cfg(not(target_arch = "wasm32"))]
-    last_view: Option<MeshOf>,
+    last_view: Option<(MeshOf, web_time::Instant)>,
     /// Taken by each build off the UI thread: one at a time in the process.
     #[cfg(not(target_arch = "wasm32"))]
     slot: MeshSlot,
@@ -799,8 +804,8 @@ impl TiltDrape {
     /// tilt the walls facing the eye and the fog are the last view's. With egui's wgpu render
     /// state it is drawn from the GPU (`tilt_place`), the kept mesh for its own view too, the one
     /// sent before it standing in until a worker has sent it; without, or past the device's
-    /// buffer size, it is placed here. Built here: the browser's, the first mesh of a drape drawn on the UI thread, one for
-    /// a view turned or resized (placed, the walls' light and the shadows would turn with it), one
+    /// buffer size, it is placed here. Built here: the browser's, the first mesh of a drape drawn
+    /// on the UI thread, one for a view turned or resized (placed, the walls' light and the shadows would turn with it), one
     /// past the drape's planned limit (not kept) and one a worker couldn't build.
     fn extrusion_shape(&mut self, ctx: &egui::Context, rect: Rect, cam: &Camera, fog: rustgis_engine::map::Rgba) -> Option<Shape> {
         self.standing_in = false;
@@ -808,7 +813,13 @@ impl TiltDrape {
         let of = MeshOf { serial: d.serial, key: d.key, cam: *cam, rect, fog };
         let shapes = Arc::clone(&d.shapes);
         #[cfg(not(target_arch = "wasm32"))]
-        let rested = self.last_view.replace(of) == Some(of);
+        let still = match self.last_view {
+            Some((last, since)) if last == of => since.elapsed(),
+            _ => {
+                self.last_view = Some((of, web_time::Instant::now()));
+                std::time::Duration::ZERO
+            }
+        };
         #[cfg(not(target_arch = "wasm32"))]
         self.take_mesh(&of);
         // The same view at another place on the screen (a drape's own mesh is built at the
@@ -840,11 +851,15 @@ impl TiltDrape {
             // that can't be started leaves the mesh to this frame. One running for a view since
             // left goes on while the map moves: what it builds is placed as this one is, and
             // stopping each for the next would build none until the map rests. Once the view has
-            // come to rest (as the frame before) it is stopped, and the next is built for this
-            // view: what it would build only stands in, and this view's would be built after it,
-            // as at the end of each wheel zoom, which built for the view after its first step.
-            if rested && self.mesh_job.as_ref().is_some_and(|j| j.of != of) {
-                self.stop_mesh_job();
+            // come to rest (unchanged for `REST`, looked at again then) it is stopped, and the
+            // next is built for this view: what it would build only stands in, and this view's
+            // would be built after it, as at the end of each wheel zoom, which built for the view
+            // after its first step.
+            if self.mesh_job.as_ref().is_some_and(|j| j.of != of) {
+                match REST.checked_sub(still).filter(|left| !left.is_zero()) {
+                    None => self.stop_mesh_job(),
+                    Some(left) => ctx.request_repaint_after(left),
+                }
             }
             if self.mesh_job.is_some() || self.busy() || self.slot.busy() || self.start_mesh(ctx, Arc::clone(&shapes), of) {
                 self.standing_in = true;
@@ -2232,8 +2247,9 @@ mod tests {
         assert_eq!(*built, at_once(&d, rect, &m.camera, fog()));
     }
 
-    /// A build for a view the map has moved on from goes on while it moves, and is stopped once
-    /// the view comes to rest on another: the next is built for the view it rests on.
+    /// A build for a view the map has moved on from goes on while it moves, a frame with the view
+    /// unchanged too (a repaint during a drag), and is stopped once the view has rested on another
+    /// for `REST`: the next is built for the view it rests on.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_build_for_a_view_left_stops_once_the_view_rests_and_the_next_is_for_it() {
@@ -2257,7 +2273,14 @@ mod tests {
         m.camera.res /= 1.05;
         assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some());
         assert!(d.standing_in && !stop.load(Ordering::Relaxed), "placed, the build going on");
-        // At rest on that view: the build for the view left stops, and the next is for this one.
+        // A frame with the view unchanged at once, as a repaint mid-drag: not yet at rest.
+        assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some());
+        assert!(d.standing_in && !stop.load(Ordering::Relaxed), "an unchanged frame mid-drag doesn't stop it");
+        // At rest on that view for `REST`: the build for the view left stops, and the next is for
+        // this one.
+        if let Some((_, since)) = d.last_view.as_mut() {
+            *since = since.checked_sub(REST).expect("a moment back");
+        }
         assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some());
         assert!(stop.load(Ordering::Relaxed) && d.standing_in, "stopped, the last still standing in");
         slot_free(&d);
