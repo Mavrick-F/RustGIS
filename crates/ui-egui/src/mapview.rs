@@ -1123,7 +1123,6 @@ pub(crate) fn leave_gpu_if_out_of_memory(app: &mut RustGisApp) {
 /// Shows the active map workspace, discarding stale node gestures after map-tab changes and
 /// before rendering their overlays or consuming pointer releases.
 pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
-    leave_gpu_if_out_of_memory(app);
     // Read before the cache was cleared (a sign-out), a picture goes with it: checked on every
     // frame, whatever is shown (a view with no map frame, a catalog or a layout included).
     app.map.pictures.forget_if_cleared(rustgis_engine::render::rustgis_tiles::cache::clears());
@@ -8000,6 +7999,22 @@ mod tests {
         assert_eq!(cpu.session.notices.len(), before + 1);
         let said = format!("{:?}", cpu.session.notices.last().unwrap());
         assert!(said.contains("window may be drawn wrongly") && !said.contains("Clicking GPU"), "{said}");
+    }
+
+    /// The card running out of memory while the File menu's backstage is open: the map leaves it
+    /// in that frame, its GPU resources let go, not once the map is shown again.
+    #[test]
+    fn running_out_of_gpu_memory_with_the_backstage_open_leaves_the_card_then() {
+        let mut app = RustGisApp::with_sample();
+        app.fonts_frames = 2;
+        app.map.gpu_enabled = true;
+        app.ui.backstage = true;
+        app.map.gpu_errors.note(&egui_wgpu::wgpu::Error::OutOfMemory { source: "no room".into() });
+        let ctx = egui::Context::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui));
+        frame.textures_delta.clear();
+        assert!(app.ui.backstage && !app.map.gpu_enabled);
+        assert!(format!("{:?}", app.session.notices.last()).contains("ran out of memory"));
     }
 
     /// A map whose relief casts shadows is drawn again as the tile cache's generation moves, which
