@@ -1602,6 +1602,8 @@ fn fit_to_windows(s: &Session, res: &mut Result<rustgis_analysis::ToolResult, St
 fn finish(s: &mut Session, p: &Value) -> CmdResult {
     let id = p.get("id").and_then(Value::as_u64).ok_or("id is required")?;
     let i = s.pending.iter().position(|r| r.id == id).ok_or("no finished run with that id")?;
+    let (c, tool) = (s.pending[i].continuation.clone(), s.pending[i].tool.clone());
+    s.name_landing(&c, &tool);
     s.check_gp_finish(&s.pending[i].continuation, landing(&s.pending[i].result))?;
     let r = s.pending.remove(i);
     rustgis_data::provenance::record(r.inputs.clone());

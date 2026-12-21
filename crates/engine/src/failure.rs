@@ -22,6 +22,8 @@ pub(crate) struct Attempt {
     pub(crate) disturbed: bool,
     /// The one layer it was run on.
     pub(crate) layer: Option<LayerKey>,
+    /// The tool it ran, by name: `gp.run`'s, or the one whose run `gp.finish` lands.
+    pub(crate) tool: Option<String>,
 }
 
 /// What a command that left the project alone leaves as it was: compared, since some work around a
@@ -164,7 +166,8 @@ impl Session {
             CmdError::new(message, layer.map(|id| Subject::Layer { id }), outcome)
         });
         if let Err(error) = &result {
-            self.keep_failed(mark, error);
+            let file = params.get("path").and_then(Value::as_str).and_then(Failed::file_of);
+            self.keep_failed(mark, error, attempt.tool, file);
         }
         result
     }
@@ -226,6 +229,8 @@ impl Session {
             subject: on.layer.map(|key| Subject::Layer { id: key.id }),
             map: Some(on.map),
             layer_instance: on.layer.map(|key| key.instance),
+            tool: None,
+            file: None,
         };
         self.attach_failed(mark, &text, failed, Some(command));
     }
@@ -240,7 +245,7 @@ impl Session {
 
     /// Keeps what is known of `error` with the notice its run said it in, since `mark`, and with
     /// that notice's history entry, so the front ends can say what it left and offer what fixes it.
-    fn keep_failed(&mut self, mark: u64, error: &CmdError) {
+    fn keep_failed(&mut self, mark: u64, error: &CmdError, tool: Option<String>, file: Option<String>) {
         let text = Self::redacted(error.message());
         let subject = error.subject().cloned();
         let map = self.map().instance_id();
@@ -248,7 +253,7 @@ impl Session {
             Some(Subject::Layer { id } | Subject::Feature { layer: id, .. }) => self.map().layer(*id).map(|layer| layer.instance_id()),
             None => None,
         };
-        let failed = Failed { outcome: error.outcome(), subject, map: Some(map), layer_instance };
+        let failed = Failed { outcome: error.outcome(), subject, map: Some(map), layer_instance, tool, file };
         self.attach_failed(mark, &text, failed, None);
     }
 
@@ -339,6 +344,30 @@ mod tests {
         assert_eq!(failed.subject(), None, "{failed}");
         let failed = s.run_detailed("gp.run", &json!({"tool": "buffer", "params": {"input": "Cities", "distance": "x"}})).unwrap_err();
         assert_eq!(failed.subject().cloned(), cities(&s), "{failed}");
+    }
+
+    /// A tool's run names its tool beside the failure, and a command given a file names the file,
+    /// for the front ends' headings; the error a program reads (message, code, subject, outcome) is
+    /// as `Session::run` says it, with neither added.
+    #[test]
+    fn a_failure_keeps_the_tool_and_file_beside_the_error() {
+        let mut s = Session::new(sample::world_project());
+        let params = json!({"tool": "buffer", "params": {"input": "Cities", "distance": "x"}});
+        let failed = s.run_detailed("gp.run", &params).unwrap_err();
+        let kept = s.notices.last().and_then(|n| n.failed()).cloned().unwrap();
+        assert_eq!((kept.tool.as_deref(), kept.file), (Some("Buffer"), None));
+        assert_eq!(
+            failed.to_json().as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
+            Some(vec!["code".into(), "message".into(), "outcome".into(), "subject".into()])
+        );
+        assert_eq!(failed.message(), s.run("gp.run", &params).unwrap_err());
+        // A script's step is not what the script is named by.
+        let script = "gp.run {\"tool\":\"buffer\",\"params\":{\"input\":\"Cities\",\"distance\":\"x\"}}";
+        s.run_detailed("script.run", &json!({"script": script})).unwrap_err();
+        assert_eq!(s.notices.iter().rev().find_map(|n| n.failed()).map(|f| f.tool.clone()), Some(None));
+        s.run_detailed("layer.addData", &json!({"path": "/no/such/parcels.geojson"})).unwrap_err();
+        let kept = s.notices.last().and_then(|n| n.failed()).cloned().unwrap();
+        assert_eq!((kept.tool, kept.file.as_deref()), (None, Some("parcels.geojson")));
     }
 
     #[test]
