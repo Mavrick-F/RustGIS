@@ -8067,6 +8067,30 @@ mod tests {
         assert!(format!("{:?}", app.session.notices.last()).contains("ran out of memory"));
     }
 
+    /// A click on the status bar's GPU switch in the frame the card runs out of memory: the map
+    /// leaves the GPU and stays off it, rather than the click turning it back on after the switch
+    /// to the CPU.
+    #[test]
+    fn the_gpu_switch_clicked_as_the_card_runs_out_of_memory_leaves_the_gpu() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.map.gpu_enabled = true;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 800.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(2);
+        // Through AccessKit: one event, so the click is handled in the one frame that finds the
+        // card out of memory (a pointer click takes a frame for each of its three events).
+        h.get_by_label("GPU").click_accesskit();
+        h.state().map.gpu_errors.note(&egui_wgpu::wgpu::Error::OutOfMemory { source: "no room".into() });
+        h.step();
+        assert!(!h.state().map.gpu_enabled && !h.state().map.places_tilt_on_gpu(), "off the GPU");
+    }
+
     /// The tilted map's kept mesh is placed on the GPU with the map on the CPU too (the default),
     /// unless the user turned the GPU off, now or in the saved preference, or the card ran out of
     /// memory. Turned on again, it is placed there again.

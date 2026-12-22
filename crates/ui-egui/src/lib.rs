@@ -11106,9 +11106,14 @@ impl RustGisApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         dialogs::follow_point(self);
-        // Whatever is shown (the File menu's backstage too): once the card has run out of memory,
-        // the map's GPU resources go now, not when the map is next shown (which checks again).
-        mapview::leave_gpu_if_out_of_memory(self);
+        // With the File menu's backstage open no view is drawn: once the card has run out of
+        // memory, the map's GPU resources go now, not when the map is next shown. Every view
+        // looks itself (`mapview::show`, after the status bar): looked at here first, a click on
+        // the status bar's GPU switch in that frame would undo the switch to the CPU. The phone,
+        // which has no such switch, looks here too.
+        if self.ui.backstage || self.chrome.is_some() {
+            mapview::leave_gpu_if_out_of_memory(self);
+        }
         if self.ui.backstage {
             holdwatch::step(self, || tl_raw!("File menu"), |app| backstage::show(app, ui));
         } else if let Some(chrome) = self.chrome {

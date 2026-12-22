@@ -648,6 +648,11 @@ impl Placer {
     pub(crate) fn on_gpu(&self) -> Option<u64> {
         lock(&self.sent).as_ref().map(|s| s.id)
     }
+
+    /// Holds the uploads started from now on before they write (`true`), until let go (`false`).
+    pub(crate) fn hold_uploads(&self, on: bool) {
+        self.test.hold.store(on, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
