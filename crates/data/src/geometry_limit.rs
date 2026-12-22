@@ -5,8 +5,9 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 
-use serde::Deserializer;
 use serde::de::{DeserializeSeed, Error as _, SeqAccess, Visitor};
+use serde::ser::Error as _;
+use serde::{Deserializer, Serialize, Serializer};
 
 use crate::Coord;
 use crate::memory::allocation_block;
@@ -29,9 +30,9 @@ thread_local! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TooMuch;
 
-/// Runs `read`, which deserializes a document on this thread, letting every geometry in it
-/// take at most `limit` bytes together. The one that would pass it isn't built: its
-/// deserialization fails, and this returns [`TooMuch`] whatever `read` made of the failure.
+/// Runs `read`, which deserializes or serializes a document on this thread, letting every geometry
+/// in it take at most `limit` bytes together. The one that would pass it isn't built or written:
+/// its serde pass fails, and this returns [`TooMuch`] whatever `read` made of the failure.
 pub fn within<T>(limit: usize, read: impl FnOnce() -> T) -> Result<T, TooMuch> {
     struct Restore(Left);
     impl Drop for Restore {
@@ -44,6 +45,11 @@ pub fn within<T>(limit: usize, read: impl FnOnce() -> T) -> Result<T, TooMuch> {
     if matches!(LEFT.get(), Left::Passed) { Err(TooMuch) } else { Ok(read) }
 }
 
+/// Whether a limit is active on this thread.
+fn limited() -> bool {
+    !matches!(LEFT.get(), Left::NoLimit)
+}
+
 /// Counts `bytes` against the limit; false past it.
 fn take(bytes: usize) -> bool {
     let left = match LEFT.get() {
@@ -52,6 +58,16 @@ fn take(bytes: usize) -> bool {
     };
     LEFT.set(left);
     !matches!(left, Left::Passed)
+}
+
+/// The heap bytes [`List`] allocates when deserializing a sequence of `len` items of `T`.
+fn list_bytes<T>(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        let cap = len.checked_next_power_of_two().map_or(usize::MAX, |n| n.max(4));
+        allocation_block(cap.saturating_mul(size_of::<T>()))
+    }
 }
 
 /// A list whose items `S` reads, its memory counted before it is allocated.
@@ -108,6 +124,40 @@ pub(crate) fn polygons<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<Vec<Co
     List(List(List::<Coords>(PhantomData))).deserialize(d)
 }
 
+/// Counts `v`'s deserialized heap bytes and serializes [`crate::Geometry::MultiPoint`]'s points.
+pub(crate) fn write_points<S: Serializer>(v: &[Coord], s: S) -> Result<S::Ok, S::Error> {
+    if limited() && !take(list_bytes::<Coord>(v.len())) {
+        return Err(S::Error::custom("the geometry takes too much memory"));
+    }
+    v.serialize(s)
+}
+
+/// Counts `v`'s deserialized heap bytes and serializes [`crate::Geometry::Line`]'s parts.
+pub(crate) fn write_parts<S: Serializer>(v: &[Vec<Coord>], s: S) -> Result<S::Ok, S::Error> {
+    if limited() {
+        let bytes = v.iter().fold(list_bytes::<Vec<Coord>>(v.len()), |acc, part| acc.saturating_add(list_bytes::<Coord>(part.len())));
+        if !take(bytes) {
+            return Err(S::Error::custom("the geometry takes too much memory"));
+        }
+    }
+    v.serialize(s)
+}
+
+/// Counts `v`'s deserialized heap bytes and serializes [`crate::Geometry::Polygon`]'s polygons.
+pub(crate) fn write_polygons<S: Serializer>(v: &[Vec<Vec<Coord>>], s: S) -> Result<S::Ok, S::Error> {
+    if limited() {
+        let bytes = v.iter().fold(list_bytes::<Vec<Vec<Coord>>>(v.len()), |acc, poly| {
+            poly.iter().fold(acc.saturating_add(list_bytes::<Vec<Coord>>(poly.len())), |acc, ring| {
+                acc.saturating_add(list_bytes::<Coord>(ring.len()))
+            })
+        });
+        if !take(bytes) {
+            return Err(S::Error::custom("the geometry takes too much memory"));
+        }
+    }
+    v.serialize(s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,8 +178,10 @@ mod tests {
         ] {
             let geometry = read(&text).unwrap();
             let holds: usize = geometry.iter().map(|g| crate::columns::CellBytes::heap_bytes(g, &allocation_block)).sum();
-            assert_eq!(within(holds, || read(&text).unwrap()), Ok(geometry), "{text}");
+            assert_eq!(within(holds, || read(&text).unwrap()), Ok(geometry.clone()), "{text}");
             assert!(matches!(within(holds - 1, || read(&text).is_err()), Err(TooMuch)), "{text}");
+            assert!(within(holds, || serde_json::to_string(&geometry).unwrap()).is_ok(), "{text}");
+            assert!(matches!(within(holds - 1, || serde_json::to_string(&geometry).is_err()), Err(TooMuch)), "{text}");
         }
     }
 

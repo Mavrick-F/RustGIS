@@ -389,8 +389,9 @@ pub const BYTES_CEILING: u64 = 4 << 30;
 const MEMORY_PER_BYTE: u64 = 3;
 
 /// The memory a document's geometry may take for each byte of the largest file ([`max_bytes`]),
-/// whatever its own size: a third of the memory at most on the desktop. Above
-/// [`MEMORY_PER_BYTE`], so a project of ordinary layers saved at the limit opens.
+/// whatever its own size: a third of the memory at most on the desktop above the [`BYTES_FLOOR`]
+/// floor, and 2 GiB at the floor. Above [`MEMORY_PER_BYTE`], so a project of ordinary layers
+/// saved at the limit opens.
 const GEOMETRY_PER_BYTE: u64 = 4;
 
 /// Reads a `kind` ("project") with `read`, refusing one whose geometry takes more than
@@ -403,6 +404,41 @@ pub(crate) fn within_geometry_limit<T>(kind: &str, read: impl FnOnce() -> T) -> 
             limit_said(limit)
         )
     })
+}
+
+/// Writes a project (`what`: "save" or "keep a recovery copy") with `write`, refusing one whose
+/// shapes would exceed [`GEOMETRY_PER_BYTE`] when opened again (#5388).
+fn within_geometry_limit_to<T>(what: &str, write: impl FnOnce() -> T) -> Result<T, String> {
+    let limit = max_bytes().saturating_mul(GEOMETRY_PER_BYTE);
+    rustgis_data::geometry_limit::within(usize::try_from(limit).unwrap_or(usize::MAX), write).map_err(|_| {
+        format!(
+            "the project's shapes take too much memory to {what} (maximum {}): they would take too much memory to open again. Shapes with very many empty or one-point parts do this: remove those parts before saving.",
+            limit_said(limit)
+        )
+    })
+}
+
+/// Failure from [`Project::read_doc`], carrying whether the geometry memory limit refused it.
+struct ReadError {
+    message: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    geometry_too_large: bool,
+}
+
+impl From<String> for ReadError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            #[cfg(not(target_arch = "wasm32"))]
+            geometry_too_large: false,
+        }
+    }
+}
+
+impl From<&str> for ReadError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_string())
+    }
 }
 
 /// A `kind` ("layer file") read from its text ([`within_geometry_limit`]): the inner error is the
@@ -2461,7 +2497,8 @@ impl Project {
     ) -> Result<(String, crate::durable::Report), String> {
         self.ensure_imports_complete()?;
         let unrecorded = self.bound_address_losses(false);
-        let (text, mut report) = crate::durable::output_remembered(self, dir.and_then(Path::to_str), write)?;
+        let (text, mut report) =
+            crate::durable::output_remembered(self, dir.and_then(Path::to_str), |p| within_geometry_limit_to("save", || write(p))?)?;
         report.addresses = report.addresses.saturating_add(u32::try_from(unrecorded).unwrap_or(u32::MAX));
         Ok((text, report))
     }
@@ -2476,7 +2513,9 @@ impl Project {
     ) -> Result<(R, crate::durable::Report), String> {
         self.ensure_imports_complete()?;
         let unrecorded = self.bound_address_losses(false);
-        let (made, mut report) = crate::durable::output_remembered_identified(self, dir.and_then(Path::to_str), write)?;
+        let (made, mut report) = crate::durable::output_remembered_identified(self, dir.and_then(Path::to_str), |p| {
+            within_geometry_limit_to("save", || write(p))?
+        })?;
         report.addresses = report.addresses.saturating_add(u32::try_from(unrecorded).unwrap_or(u32::MAX));
         Ok((made, report))
     }
@@ -2501,7 +2540,8 @@ impl Project {
         // Refused as a recovery copy, not as a save, and never built past the limit.
         let (text, mut report) = crate::durable::output_owned(self, |p| {
             let max = max_bytes();
-            json_within(p, max)?.ok_or_else(|| format!("the project is too large to keep a recovery copy (maximum {})", limit_said(max)))
+            within_geometry_limit_to("keep a recovery copy", || json_within(p, max))??
+                .ok_or_else(|| format!("the project is too large to keep a recovery copy (maximum {})", limit_said(max)))
         })?;
         report.addresses = report.addresses.saturating_add(u32::try_from(unrecorded).unwrap_or(u32::MAX));
         Ok((text, report))
@@ -2576,6 +2616,24 @@ impl Project {
         Self::read_json(text, false, dir, true, None, Some(reach), defer_point_clouds, false)
     }
 
+    /// [`Project::from_import_json_within`] for desktop recovery restore, distinguishing geometry
+    /// memory refusals so Restore can fall back to an earlier autosave copy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn from_recovery_json_within(
+        text: &str,
+        dir: Option<&Path>,
+        reach: Reach,
+        defer_point_clouds: bool,
+    ) -> Result<(Project, Named), crate::cmd::project::RecoveryBaseError> {
+        Self::read_doc(Doc::Text(text), false, dir, true, None, Some(reach), defer_point_clouds, false).map_err(|e| {
+            if e.geometry_too_large {
+                crate::cmd::project::RecoveryBaseError::TooLarge(e.message)
+            } else {
+                crate::cmd::project::RecoveryBaseError::Other(e.message)
+            }
+        })
+    }
+
     /// [`Project::from_import_json_within`] for Import Styles, which takes label styles from the
     /// map layers alone: a project's saved styles aren't imported, so their losses aren't said.
     pub(crate) fn from_import_styles_json_within(
@@ -2628,7 +2686,7 @@ impl Project {
         defer_point_clouds: bool,
         styles_only: bool,
     ) -> Result<(Project, Named), String> {
-        Self::read_doc(Doc::Text(text), restore, dir, normalize, map_limit, held, defer_point_clouds, styles_only)
+        Self::read_doc(Doc::Text(text), restore, dir, normalize, map_limit, held, defer_point_clouds, styles_only).map_err(|e| e.message)
     }
 
     /// [`Project::read_json`] for its text or, too large to hold whole, its file ([`Doc`]).
@@ -2641,7 +2699,7 @@ impl Project {
         held: Option<Reach>,
         defer_point_clouds: bool,
         styles_only: bool,
-    ) -> Result<(Project, Named), String> {
+    ) -> Result<(Project, Named), ReadError> {
         // Text is checked for its format before its project is read. A file read in passes is
         // read once for the project, and again for its format only where that can refuse it:
         // the project unread, `requires` there, or a newer format. Either way nothing it holds
@@ -2662,7 +2720,11 @@ impl Project {
         // Keys this version doesn't read (a hand-edited file, or one another program wrote) are
         // left out, as before, and now said: counted, a few named (#2639).
         let mut unknown = UnknownKeys::default();
-        let parsed = within_geometry_limit("project", || doc.project(&mut unknown))??;
+        let parsed = within_geometry_limit("project", || doc.project(&mut unknown)).map_err(|message| ReadError {
+            message,
+            #[cfg(not(target_arch = "wasm32"))]
+            geometry_too_large: true,
+        })??;
         if !ahead && (unknown.requires || parsed.as_ref().is_ok_and(|p| p.format > READ_FORMAT) || parsed.is_err()) {
             has_parquet_geometry_column = doc.check_format("project")?.has(PARQUET_GEOMETRY_COLUMN);
         }
@@ -2706,7 +2768,7 @@ impl Project {
         p.ensure_imports_complete().map_err(|_| "a project file cannot contain runtime GeoLibre download reservations".to_string())?;
         // (A backstop: `check_format` has refused it already.)
         if p.format > READ_FORMAT {
-            return Err(format!("this project was saved by a newer RustGIS (format {}). Update RustGIS to open it.", p.format));
+            return Err(format!("this project was saved by a newer RustGIS (format {}). Update RustGIS to open it.", p.format).into());
         }
         if restore {
             doc.restore(&mut p);
@@ -2906,7 +2968,8 @@ impl Project {
                 let tee = tee.map(|t| t as &mut dyn std::io::Write);
                 let mut doc = FileDoc { file: &file, path, size: meta.len(), max, tee, identity: None, labels: None };
                 let (project, named) =
-                    Self::read_doc(Doc::File(&mut doc), true, dir.as_deref(), true, None, held, defer_point_clouds, false)?;
+                    Self::read_doc(Doc::File(&mut doc), true, dir.as_deref(), true, None, held, defer_point_clouds, false)
+                        .map_err(|e| e.message)?;
                 (project, named, doc.identity.map_or(0, |(len, _)| len as u64))
             };
             let (project, named, read) = read;
@@ -5039,6 +5102,7 @@ fn a_document_of_empty_parts_is_refused_before_it_takes_the_memory() {
         layer.to_string().replace("\"SHAPE\"", &shape)
     };
     let ring = r#"[[{"x":0.0,"y":0.0},{"x":1.0,"y":0.0},{"x":1.0,"y":1.0},{"x":0.0,"y":0.0}]]"#;
+    let five_point_ring = r#"[[{"x":0.0,"y":0.0},{"x":1.0,"y":0.0},{"x":1.0,"y":1.0},{"x":0.0,"y":1.0},{"x":0.0,"y":0.0}]]"#;
     let project = |layer: &str| {
         let mut p = serde_json::to_value(Project::default()).unwrap();
         p["maps"][0]["layers"] = serde_json::json!(["LAYER"]);
@@ -5054,9 +5118,15 @@ fn a_document_of_empty_parts_is_refused_before_it_takes_the_memory() {
         let mut s = crate::Session::new(Project::default());
         s.run(command, &serde_json::json!({ "text": text })).map(|_| ()).map_err(|e| e.to_string())
     };
-    let dir = std::env::temp_dir().join(format!("rustgis-empty-parts-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("crafted.rgis");
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Cleanup(std::env::temp_dir().join(format!("rustgis-empty-parts-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("crafted.rgis");
     let open_file = |text: &str| {
         std::fs::write(&path, text).unwrap();
         with_stream_from(0, || Project::load(&path)).map(|_| ())
@@ -5077,15 +5147,48 @@ fn a_document_of_empty_parts_is_refused_before_it_takes_the_memory() {
                 let error = read.unwrap_err();
                 assert!(error.contains(what) && error.contains("shapes take too much memory"), "{geometry} {part}: {error}");
             }
+            // Replayable parameter cleaning refuses the same crafted documents before unbounded decode.
+            let secret_project = project.replace("Crafted", "https://user:secret@example.com/a");
+            let secret_map = map.replace("Crafted", "https://user:secret@example.com/a");
+            for (cmd, text) in [("project.openText", &secret_project), ("map.import", &secret_map)] {
+                let (clean, report) = crate::roles::command(cmd, &serde_json::json!({ "text": text }), 0);
+                assert_eq!(report.withheld, 1, "{geometry} {part} {cmd}: {report:?}");
+                assert_eq!(
+                    clean.and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string)).as_deref(),
+                    Some("[parameters withheld]")
+                );
+            }
         });
     }
-    // Shapes as RustGIS writes them open at the same limit.
-    let ordinary = project(&layer("Polygon", ring));
-    with_max_bytes(ordinary.len() as u64, || {
-        Project::from_json(&ordinary).unwrap();
-        open_file(&ordinary).unwrap();
+    // Save and autosave recovery refuse a project whose shapes exceed the open limit.
+    let crafted_text = project(&layer("Polygon", "[[]]"));
+    let mut crafted = Project::from_json(&crafted_text).unwrap();
+    let save_path = dir.0.join("saved.rgis");
+    std::fs::write(&save_path, b"keep-me").unwrap();
+    with_max_bytes(crafted_text.len() as u64, || {
+        let e = crafted.saved_text(None).unwrap_err();
+        assert!(e.contains("shapes take too much memory to save"), "{e}");
+        let e = crafted.save(&save_path).unwrap_err();
+        assert!(e.contains("shapes take too much memory to save"), "{e}");
+        assert_eq!(std::fs::read(&save_path).unwrap(), b"keep-me");
+        let e = crafted.clone().recovery_text_with_report().unwrap_err();
+        assert!(e.contains("shapes take too much memory to keep a recovery copy"), "{e}");
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(matches!(
+            crate::cmd::project::recovery_base_stamped(&crafted_text, false, None),
+            Err(crate::cmd::project::RecoveryBaseError::TooLarge(_))
+        ));
     });
-    std::fs::remove_dir_all(&dir).unwrap();
+    // Shapes as RustGIS writes them (including 5-point rings that grow Vec<Coord> to 8) open and save at the same limit.
+    for shape_ring in [ring, five_point_ring] {
+        let ordinary = project(&layer("Polygon", shape_ring));
+        with_max_bytes(ordinary.len() as u64, || {
+            let mut opened = Project::from_json(&ordinary).unwrap();
+            open_file(&ordinary).unwrap();
+            opened.saved_text(None).unwrap();
+            opened.recovery_text_with_report().unwrap();
+        });
+    }
 }
 
 #[cfg(test)]
