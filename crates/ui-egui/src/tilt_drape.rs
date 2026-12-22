@@ -222,12 +222,15 @@ struct Drawn {
     extruded: Option<(Rect, rustgis_engine::map::Rgba, Placeable)>,
 }
 
-/// What a moving tilted frame left out, as more than egui's buffers take: the 3D layers painted
-/// by egui (not placed on the GPU), and point markers past the first that fit.
+/// What the last moving tilted frame that left something out left out, as more than egui's
+/// buffers take: the 3D layers painted by egui (not placed on the GPU), and point markers past the
+/// first that fit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LeftOut {
-    pub extrusions: bool,
-    pub markers: bool,
+    /// The 3D shapes left out, all of that frame's.
+    pub shapes: usize,
+    /// The point markers in view left out, and how many were in view.
+    pub markers: (usize, usize),
 }
 
 /// What the tilted map's shapes may still hand egui in a frame. egui puts the vertices of every
@@ -237,7 +240,8 @@ pub(crate) struct LeftOut {
 /// of it never grows one past it, so the tilted map takes up to half of each, less a sixteenth
 /// kept for the rest of the window: its text, panes and the map's overlays come to a few
 /// megabytes (the vertex handles, the largest, stop at 4,000), and a sixteenth of the stock
-/// 256 MiB is 16 MiB, about 800,000 vertices.
+/// 256 MiB (also WebGL2's) is 16 MiB, about 800,000 vertices. The drape's bands are counted
+/// against it but always drawn: a terrain band is 1,681 vertices, about 33 KB.
 struct Room {
     vertex_bytes: u64,
     index_bytes: u64,
@@ -828,7 +832,9 @@ impl TiltDrape {
             // past what its buffers take, it is left out of the moving frame; the settled frame,
             // a picture, has it.
             match &shape {
-                Shape::Mesh(mesh) if !room.fits(mesh) => self.left_out.extrusions = true,
+                Shape::Mesh(mesh) if !room.fits(mesh) => {
+                    self.left_out.shapes = self.drape.as_ref().map_or(0, |d| d.shapes.len());
+                }
                 _ => {
                     if let Shape::Mesh(mesh) = &shape {
                         room.spend(mesh);
@@ -837,8 +843,10 @@ impl TiltDrape {
                 }
             }
         }
-        let (markers, cut) = self.markers(rect, &cam, fog, &room);
-        self.left_out.markers |= cut;
+        let (markers, left, of) = self.markers(rect, &cam, fog, &room);
+        if left > 0 {
+            self.left_out.markers = (left, of);
+        }
         if let Some(mesh) = markers {
             painter.add(Shape::mesh(mesh));
         }
@@ -857,12 +865,13 @@ impl TiltDrape {
 
     /// The point markers standing upright on the drape, as one mesh in their order: each one's
     /// selection halo, fill and outline, sized and fogged by its distance as in the settled frame.
-    /// Those past what `room` takes are left out (`true`), the first in their order kept.
-    fn markers(&self, rect: Rect, cam: &Camera, fog: rustgis_engine::map::Rgba, room: &Room) -> (Option<Mesh>, bool) {
-        let Some(d) = self.drape.as_ref() else { return (None, false) };
+    /// Those past what `room` takes are left out, the first in their order kept: with the mesh,
+    /// how many in view were left out, of how many.
+    fn markers(&self, rect: Rect, cam: &Camera, fog: rustgis_engine::map::Rgba, room: &Room) -> (Option<Mesh>, usize, usize) {
+        let Some(d) = self.drape.as_ref() else { return (None, 0, 0) };
         let (w, h) = (rect.width() as f64, rect.height() as f64);
         let mut mesh = Mesh::default();
-        let mut cut = false;
+        let (mut left, mut of) = (0, 0);
         for m in &d.markers {
             let (vertices, indices) = (mesh.vertices.len(), mesh.indices.len());
             let Some((x, y, k, t)) = m.place(cam, w, h) else { continue };
@@ -871,6 +880,11 @@ impl TiltDrape {
             let r = s.size.max(1.0) / 2.0;
             let reach = r * 1.2 + s.stroke_width.max(0.0) + 4.0;
             if x < rect.min.x - reach || y < rect.min.y - reach || x > rect.max.x + reach || y > rect.max.y + reach {
+                continue;
+            }
+            of += 1;
+            if left > 0 {
+                left += 1;
                 continue;
             }
             let outline = render::marker_outline(s.marker, x, y, r);
@@ -891,11 +905,10 @@ impl TiltDrape {
             if !room.fits(&mesh) {
                 mesh.vertices.truncate(vertices);
                 mesh.indices.truncate(indices);
-                cut = true;
-                break;
+                left = 1;
             }
         }
-        ((!mesh.indices.is_empty()).then_some(mesh), cut)
+        ((!mesh.indices.is_empty()).then_some(mesh), left, of)
     }
 
     /// [`TiltDrape::extrusion_shape`] as a mesh: placed on the CPU, with no GPU to place it.
@@ -2175,8 +2188,9 @@ mod tests {
         let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
         d.set_egui_limit(Some(rs.device.limits().max_buffer_size));
         let input = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
-        let out = ctx.run_ui(input, |ui| d.paint(ui.ctx(), ui.painter(), rect, m));
-        let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let mut out = ctx.run_ui(input, |ui| d.paint(ui.ctx(), ui.painter(), rect, m));
+        out.textures_delta.clear(); // only the buffers are looked at
+        let jobs = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
         let (mut vertices, mut indices) = (0, 0);
         for job in &jobs {
             if let egui::epaint::Primitive::Mesh(mesh) = &job.primitive {
@@ -2223,7 +2237,8 @@ mod tests {
                 let (vertices, indices) = handed_to_egui(&small, &ctx, &mut d, &m);
                 assert!(vertices <= half && indices <= half, "{path}: {vertices} and {indices} bytes past {half}");
             }
-            assert_eq!(d.take_left_out(), LeftOut { extrusions: true, markers: false }, "{path}: said");
+            let left = d.take_left_out();
+            assert!(left.shapes > 0 && left.shapes <= 1600 && left.markers == (0, 0), "{path}: said {left:?}");
             if let Some(p) = &d.placer {
                 p.hold_uploads(false);
             }
@@ -2234,7 +2249,8 @@ mod tests {
         let m = grid(&ctx, &mut d, true);
         let (vertices, indices) = handed_to_egui(&small, &ctx, &mut d, &m);
         assert!(vertices > 0 && vertices <= half && indices <= half, "markers: {vertices} and {indices} bytes past {half}");
-        assert_eq!(d.take_left_out(), LeftOut { extrusions: false, markers: true });
+        let LeftOut { shapes, markers: (left, of) } = d.take_left_out();
+        assert!(shapes == 0 && 0 < left && left < of && of <= 1600, "markers: {left} of {of} left out");
         // A device with room for all of it: nothing left out.
         handed_to_egui(&big, &ctx, &mut d, &m);
         assert_eq!(d.take_left_out(), LeftOut::default());

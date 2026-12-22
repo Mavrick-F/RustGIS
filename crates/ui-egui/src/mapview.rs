@@ -1206,26 +1206,29 @@ pub(crate) fn leave_gpu_if_out_of_memory(app: &mut RustGisApp) {
     );
 }
 
-/// Says, once a session for each, what moving tilted frames left out as more than egui's buffers
-/// on the graphics card take: the 3D layers when the GPU doesn't place them, and point markers
-/// past the first that fit. The settled frame, a picture, shows them all.
+/// Says, once a session for each, what a moving tilted frame left out as more than egui's buffers
+/// on the graphics card take, with the counts of the frame that first did: the 3D layers when the
+/// GPU doesn't place them, and point markers past the first that fit. The settled frame, a
+/// picture, shows them all.
 fn say_tilt_left_out(app: &mut RustGisApp) {
     let left = app.map.tilt_drape.take_left_out();
     let said = &mut app.map.tilt_left_out_said;
-    let extrusions = left.extrusions && !std::mem::replace(&mut said.extrusions, true);
-    let markers = left.markers && !std::mem::replace(&mut said.markers, true);
-    if extrusions {
+    let shapes = left.shapes > 0 && std::mem::replace(&mut said.shapes, left.shapes) == 0;
+    let markers = left.markers.0 > 0 && std::mem::replace(&mut said.markers, left.markers).0 == 0;
+    if shapes {
         app.session.notify(
-            tl!(
-                "The tilted map's 3D layers are more than the graphics card can draw while the map moves, so they are left out until it stops."
+            crate::i18n::fmt(
+                "The tilted map's 3D layers ({shapes} shapes) are more than the graphics card can draw while the map moves, so a moving frame left them out; they are drawn when it stops.",
+                &[("shapes", &left.shapes.to_string())],
             ),
             false,
         );
     }
     if markers {
         app.session.notify(
-            tl!(
-                "The tilted map has more point markers than the graphics card can draw while the map moves, so some are left out until it stops."
+            crate::i18n::fmt(
+                "The tilted map has more point markers than the graphics card can draw while the map moves, so a moving frame left out {left} of the {of} in view; they are drawn when it stops.",
+                &[("left", &left.markers.0.to_string()), ("of", &left.markers.1.to_string())],
             ),
             false,
         );
