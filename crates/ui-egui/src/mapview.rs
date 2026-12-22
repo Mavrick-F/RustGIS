@@ -649,6 +649,9 @@ pub struct MapView {
     pub(crate) placing_ran_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether a graphics card error other than running out of memory was said this session.
     gpu_error_said: bool,
+    /// What a moving tilted map left out as more than egui's buffers take, said once a session
+    /// for each kind.
+    tilt_left_out_said: crate::tilt_drape::LeftOut,
     /// Whether that handler is on the device yet.
     gpu_handler_on: bool,
     /// Rolling map-frame timestamps (for the status-bar FPS readout).
@@ -750,6 +753,7 @@ impl Default for MapView {
             gpu_errors: std::sync::Arc::new(GpuErrors::default()),
             placing_ran_out: std::sync::Arc::default(),
             gpu_error_said: false,
+            tilt_left_out_said: Default::default(),
             gpu_handler_on: false,
             frame_times: std::collections::VecDeque::new(),
         }
@@ -1200,6 +1204,32 @@ pub(crate) fn leave_gpu_if_out_of_memory(app: &mut RustGisApp) {
         ),
         true,
     );
+}
+
+/// Says, once a session for each, what moving tilted frames left out as more than egui's buffers
+/// on the graphics card take: the 3D layers when the GPU doesn't place them, and point markers
+/// past the first that fit. The settled frame, a picture, shows them all.
+fn say_tilt_left_out(app: &mut RustGisApp) {
+    let left = app.map.tilt_drape.take_left_out();
+    let said = &mut app.map.tilt_left_out_said;
+    let extrusions = left.extrusions && !std::mem::replace(&mut said.extrusions, true);
+    let markers = left.markers && !std::mem::replace(&mut said.markers, true);
+    if extrusions {
+        app.session.notify(
+            tl!(
+                "The tilted map's 3D layers are more than the graphics card can draw while the map moves, so they are left out until it stops."
+            ),
+            false,
+        );
+    }
+    if markers {
+        app.session.notify(
+            tl!(
+                "The tilted map has more point markers than the graphics card can draw while the map moves, so some are left out until it stops."
+            ),
+            false,
+        );
+    }
 }
 
 /// Shows the active map workspace, discarding stale node gestures after map-tab changes and
@@ -2292,7 +2322,11 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         // placer and its buffers are let go and the CPU places the kept mesh.
         #[cfg(not(target_arch = "wasm32"))]
         app.map.hand_tilt_placer();
+        // What a frame hands egui stays within what its buffers take (see `tilt_drape::Room`).
+        let limit = app.map.render_state.as_ref().map(|rs| rs.device.limits().max_buffer_size);
+        app.map.tilt_drape.set_egui_limit(limit);
         app.map.tilt_drape.paint(ui.ctx(), &painter, rect, app.session.map());
+        say_tilt_left_out(app);
         // The 3D layers placed from the last view's mesh while the next is built: marked in the
         // top-right corner, below the navigation buttons where there are some, or beside them in
         // a map too short for that (a docked table above or below it).
