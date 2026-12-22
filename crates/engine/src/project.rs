@@ -385,8 +385,31 @@ pub const BYTES_CEILING: u64 = 4 << 30;
 /// Editing such a layer and saving it again took no more than 0.4 a byte beside that. Planned at 3:
 /// at the limit, even the most measured takes about a quarter of the memory. Import Maps and a
 /// recovery copy hold the text beside the project, about 1 more: up to a third. A file made for it
-/// takes more (a line of empty parts, `[],` each, about 8), so two thirds at the limit.
+/// takes far more (polygons of one empty ring, `[[]],` each, 28): [`within_geometry_limit`] refuses it.
 const MEMORY_PER_BYTE: u64 = 3;
+
+/// The memory a document's geometry may take for each byte of the largest file ([`max_bytes`]),
+/// whatever its own size: a third of the memory at most on the desktop. Above
+/// [`MEMORY_PER_BYTE`], so a project of ordinary layers saved at the limit opens.
+const GEOMETRY_PER_BYTE: u64 = 4;
+
+/// Reads a `kind` ("project") with `read`, refusing one whose geometry takes more than
+/// [`GEOMETRY_PER_BYTE`] allows (#5388): the size of a file of empty parts doesn't bound it.
+pub(crate) fn within_geometry_limit<T>(kind: &str, read: impl FnOnce() -> T) -> Result<T, String> {
+    let limit = max_bytes().saturating_mul(GEOMETRY_PER_BYTE);
+    rustgis_data::geometry_limit::within(usize::try_from(limit).unwrap_or(usize::MAX), read).map_err(|_| {
+        format!(
+            "the {kind}'s shapes take too much memory to open (maximum {}). Shapes with very many empty or one-point parts do this: remove those parts in the program that made them, or open the {kind} on a computer with more memory.",
+            limit_said(limit)
+        )
+    })
+}
+
+/// A `kind` ("layer file") read from its text ([`within_geometry_limit`]): the inner error is the
+/// parser's, for the caller to word or to try another kind.
+pub(crate) fn parsed<T: serde::de::DeserializeOwned>(text: &str, kind: &str) -> Result<Result<T, serde_json::Error>, String> {
+    within_geometry_limit(kind, || serde_json::from_str(text))
+}
 
 /// Largest project file read or saved on this computer (#1615): on the desktop as much as a
 /// quarter of its memory holds open at [`MEMORY_PER_BYTE`] a byte, from [`BYTES_FLOOR`] up to
@@ -2639,7 +2662,7 @@ impl Project {
         // Keys this version doesn't read (a hand-edited file, or one another program wrote) are
         // left out, as before, and now said: counted, a few named (#2639).
         let mut unknown = UnknownKeys::default();
-        let parsed = doc.project(&mut unknown)?;
+        let parsed = within_geometry_limit("project", || doc.project(&mut unknown))??;
         if !ahead && (unknown.requires || parsed.as_ref().is_ok_and(|p| p.format > READ_FORMAT) || parsed.is_err()) {
             has_parquet_geometry_column = doc.check_format("project")?.has(PARQUET_GEOMETRY_COLUMN);
         }
@@ -5002,6 +5025,67 @@ fn opening_a_ragged_table_bounds_dense_padding() {
     expanded["tables"][0]["features"] = serde_json::Value::Array(rows);
     let error = Project::from_json(&expanded.to_string()).unwrap_err();
     assert!(error.contains("too much attribute padding"), "{error}");
+}
+
+/// #5388: a file whose shapes are empty or one-point parts opens to many times its size.
+#[cfg(test)]
+#[test]
+fn a_document_of_empty_parts_is_refused_before_it_takes_the_memory() {
+    let layer = |geometry: &str, part: &str| {
+        let shape = format!(r#"{{"{geometry}":[{}]}}"#, vec![part; 50_000].join(","));
+        let data = rustgis_data::Dataset::new("Crafted", rustgis_data::GeometryType::Polygon, Vec::new());
+        let mut layer = serde_json::to_value(rustgis_map::Layer::new(1, data)).unwrap();
+        layer["dataset"]["features"] = serde_json::json!([{"id": 1, "geometry": "SHAPE", "attrs": []}]);
+        layer.to_string().replace("\"SHAPE\"", &shape)
+    };
+    let ring = r#"[[{"x":0.0,"y":0.0},{"x":1.0,"y":0.0},{"x":1.0,"y":1.0},{"x":0.0,"y":0.0}]]"#;
+    let project = |layer: &str| {
+        let mut p = serde_json::to_value(Project::default()).unwrap();
+        p["maps"][0]["layers"] = serde_json::json!(["LAYER"]);
+        p.to_string().replace("\"LAYER\"", layer)
+    };
+    let map = |layer: &str| {
+        let mut m = serde_json::to_value(Map::new("Crafted")).unwrap();
+        m["layers"] = serde_json::json!(["LAYER"]);
+        m.to_string().replace("\"LAYER\"", layer)
+    };
+    let group = |layer: &str| format!(r#"{{"format":2,"requires":["layer-group"],"groups":[],"layers":[{layer}]}}"#);
+    let run = |command: &str, text: &str| {
+        let mut s = crate::Session::new(Project::default());
+        s.run(command, &serde_json::json!({ "text": text })).map(|_| ()).map_err(|e| e.to_string())
+    };
+    let dir = std::env::temp_dir().join(format!("rustgis-empty-parts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("crafted.rgis");
+    let open_file = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        with_stream_from(0, || Project::load(&path)).map(|_| ())
+    };
+    for (geometry, part) in [("Polygon", "[]"), ("Polygon", "[[]]"), ("Polygon", "[[[0,0]]]"), ("Line", "[]"), ("Line", "[[0,0]]")] {
+        let layer = layer(geometry, part);
+        let (project, map, group) = (project(&layer), map(&layer), group(&layer));
+        // As large as a document may be here, the empty parts take over four times it.
+        with_max_bytes(project.len().max(map.len()) as u64, || {
+            for (what, read) in [
+                ("project's", Project::from_json(&project).map(|_| ())),
+                ("project's", open_file(&project)),
+                ("layer file's", run("layer.addLayerFile", &layer)),
+                ("layer file's", run("layer.addLayerFile", &group)),
+                ("map file's", run("map.import", &map)),
+                ("layer file's", run("style.import", &layer)),
+            ] {
+                let error = read.unwrap_err();
+                assert!(error.contains(what) && error.contains("shapes take too much memory"), "{geometry} {part}: {error}");
+            }
+        });
+    }
+    // Shapes as RustGIS writes them open at the same limit.
+    let ordinary = project(&layer("Polygon", ring));
+    with_max_bytes(ordinary.len() as u64, || {
+        Project::from_json(&ordinary).unwrap();
+        open_file(&ordinary).unwrap();
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(test)]

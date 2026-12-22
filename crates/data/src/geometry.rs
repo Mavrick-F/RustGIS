@@ -150,9 +150,9 @@ impl Measure {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Geometry {
     Point(Coord),
-    MultiPoint(Vec<Coord>),
-    Line(Vec<Vec<Coord>>),
-    Polygon(Vec<Vec<Vec<Coord>>>),
+    MultiPoint(#[serde(deserialize_with = "crate::geometry_limit::points")] Vec<Coord>),
+    Line(#[serde(deserialize_with = "crate::geometry_limit::parts")] Vec<Vec<Coord>>),
+    Polygon(#[serde(deserialize_with = "crate::geometry_limit::polygons")] Vec<Vec<Vec<Coord>>>),
 }
 
 impl Geometry {
