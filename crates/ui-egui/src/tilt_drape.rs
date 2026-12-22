@@ -222,7 +222,6 @@ struct Drawn {
     extruded: Option<(Rect, rustgis_engine::map::Rgba, Placeable)>,
 }
 
-/// The drape of the moving tilted map, kept between frames while the map doesn't change.
 /// What a moving tilted frame left out, as more than egui's buffers take: the 3D layers painted
 /// by egui (not placed on the GPU), and point markers past the first that fit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -235,8 +234,10 @@ pub(crate) struct LeftOut {
 /// mesh in a frame in one buffer and their indices in another, grown when too small to twice
 /// their size, or what the frame needs if more (egui-wgpu's `Renderer::update_buffers`). One
 /// past the device's `max_buffer_size` is refused, and egui panics. A frame needing at most half
-/// of it never grows one past it, so the tilted map takes at most a quarter of each, the rest of
-/// the window the other quarter.
+/// of it never grows one past it, so the tilted map takes up to half of each, less a sixteenth
+/// kept for the rest of the window: its text, panes and the map's overlays come to a few
+/// megabytes (the vertex handles, the largest, stop at 4,000), and a sixteenth of the stock
+/// 256 MiB is 16 MiB, about 800,000 vertices.
 struct Room {
     vertex_bytes: u64,
     index_bytes: u64,
@@ -244,8 +245,8 @@ struct Room {
 
 impl Room {
     fn of(limit: Option<u64>) -> Room {
-        let quarter = limit.map_or(u64::MAX, |l| l / 4);
-        Room { vertex_bytes: quarter, index_bytes: quarter }
+        let room = limit.map_or(u64::MAX, |l| l / 2 - l / 16);
+        Room { vertex_bytes: room, index_bytes: room }
     }
 
     /// `mesh`'s bytes in egui's vertex and index buffers.
@@ -266,6 +267,7 @@ impl Room {
     }
 }
 
+/// The drape of the moving tilted map, kept between frames while the map doesn't change.
 #[derive(Default)]
 pub(crate) struct TiltDrape {
     drape: Option<Drape>,
