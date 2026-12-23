@@ -19,7 +19,9 @@ Before changing code in one of these areas, read its file: it holds the rules th
 | a reply to a review comment | [`.agents/skills/review-replies/SKILL.md`](.agents/skills/review-replies/SKILL.md) |
 
 ## Never crash
-- No `unwrap()`, `expect()`, `panic!`, `unreachable!`, `todo!` or `unsafe` in non-test code.
+- No `unwrap()`, `expect()`, `panic!`, `unreachable!`, `todo!` or `unsafe` in non-test code. Each
+  crate root carries the `#![deny(clippy::unwrap_used, …)]` block (the workspace lints cover `unsafe`
+  only), so a new crate needs it too.
 - Input from files and command parameters is hostile: `get()` over indexing, clamp sizes,
   bound recursion. `Session::run` and `analysis::run` catch an escaped panic only as a last
   resort, and the hostile-parameter tests fail on one they catch.
@@ -56,8 +58,9 @@ Work that splits into independent parts runs on several threads where practical:
 - in `analysis`, the shared helpers (`parallel::for_each_row`, `try_map`, `try_map_on`);
   everywhere, the thread count from `rustgis_data::threads` (it follows the user's setting), never a fixed number, and
   scratch memory within `memory::thread_scratch`;
-- a thread the OS refuses costs speed, not the run, and ends only the job that needed it
-  (`Builder::spawn_scoped`, `Builder::spawn`; `work_off_frame` in `ui-egui`).
+- a thread the OS refuses costs speed, not the run, when it comes from `Builder::spawn_scoped`
+  (the work runs on the threads that did start); a job whose `Builder::spawn` thread is refused
+  ends with an error, and only that job (`work_off_frame` in `ui-egui`).
 
 ## Size for real data
 Real data dwarfs the sample project: a parcel layer of half a million rows and a hundred fields
