@@ -193,7 +193,11 @@ where
 /// Makes an entry with `produce` into `sink`, gathered a few pieces at a time.
 fn make<E: From<std::io::Error>>(produce: &mut impl FnMut(&mut dyn Write) -> Result<(), E>, sink: &mut dyn Write) -> Result<(), E> {
     let mut gathered = std::io::BufWriter::with_capacity(GATHERED, sink);
-    produce(&mut gathered)?;
+    if let Err(e) = produce(&mut gathered) {
+        // Drop buffered bytes unflushed so they cannot mark `Deflating::larger` and hide `e`.
+        let _ = gathered.into_parts();
+        return Err(e);
+    }
     gathered.flush()?;
     Ok(())
 }
@@ -314,13 +318,15 @@ struct Storing<'o, W> {
 
 impl<W: Write> Write for Storing<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        check_cancel()?;
         if bytes.len() as u64 > self.left {
             return Err(long_entry());
         }
-        self.out.write_all(bytes)?;
-        self.crc = crc32_update(self.crc, bytes);
-        self.left -= bytes.len() as u64;
+        for chunk in bytes.chunks(PIECE) {
+            check_cancel()?;
+            self.out.write_all(chunk)?;
+            self.crc = crc32_update(self.crc, chunk);
+            self.left -= chunk.len() as u64;
+        }
         Ok(bytes.len())
     }
 
@@ -1246,6 +1252,43 @@ mod tests {
             let entry: Make<'_, std::io::Error> = Box::new(entry);
             assert!(write_streamed(vec![("e", 100, entry)], &mut out).is_err(), "{made}");
         }
+        // A producer error on an incompressible entry is returned, not masked by dropping buffered
+        // bytes into Deflating and replaying into Storing.
+        let mut calls = 0usize;
+        let noisy = whole.get(5).cloned().unwrap_or_default();
+        let small_noisy = noisy.get(..1024).unwrap_or_default();
+        let failing: Make<'_, std::io::Error> = Box::new(|sink: &mut dyn Write| {
+            calls += 1;
+            sink.write_all(small_noisy)?;
+            Err(std::io::Error::other("producer failed"))
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        let err = write_streamed(vec![("e", 1024, failing)], &mut out).unwrap_err();
+        assert_eq!(err.to_string(), "producer failed");
+        assert_eq!(calls, 1);
+        // Storing an incompressible entry writes to `out` in chunks of at most `PIECE` bytes.
+        struct MaxWrite {
+            inner: std::io::Cursor<Vec<u8>>,
+            max_write: usize,
+        }
+        impl Write for MaxWrite {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.max_write = self.max_write.max(buf.len());
+                self.inner.write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        impl Seek for MaxWrite {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        let mut capped_out = MaxWrite { inner: std::io::Cursor::new(Vec::new()), max_write: 0 };
+        let big: Make<'_, std::io::Error> = Box::new(|sink: &mut dyn Write| sink.write_all(&noisy));
+        write_streamed(vec![("e", noisy.len() as u64, big)], &mut capped_out).unwrap();
+        assert!(capped_out.max_write <= PIECE, "stored write {} exceeded PIECE {PIECE}", capped_out.max_write);
         let entries: Vec<(String, Vec<u8>)> = whole.into_iter().enumerate().map(|(i, d)| (i.to_string(), d)).collect();
         assert_eq!(read(&write(&entries).unwrap()).unwrap(), entries);
     }

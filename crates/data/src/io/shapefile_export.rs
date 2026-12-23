@@ -503,6 +503,8 @@ pub(crate) fn write_zipped(
     base: &str,
     loss_target: Option<&str>,
 ) -> Result<(usize, Vec<crate::loss::Note>)> {
+    // Refused before the layer is measured; the archive's own write checks it again as it is made.
+    crate::open_guard::check(path)?;
     let (left_out, counted) =
         zipped_parts(ds, crs, base, &mut |entries| super::write_atomic_with(path, |out| crate::zip::write_streamed(entries, out)))?;
     let notes = loss_target.map(|target| dbf_loss_notes(&ds.fields, &counted.losses.dbf, target)).unwrap_or_default();
@@ -537,31 +539,43 @@ fn zipped_parts(ds: &Dataset, crs: Crs, base: &str, zip: &mut dyn FnMut(Entries<
     let mut measuring = Parts::<dyn Write>::new(&plan, threads, [None, None, None]);
     measuring.write(n, rows, &crate::progress::step)?;
     let (measure, counted) = measuring.finish()?;
-    if let Some(count) = header.get_mut(DBF_COUNT_AT..DBF_COUNT_AT + 4) {
-        count.copy_from_slice(&dbf_count(measure.records)?);
-    }
+    let count = header
+        .get_mut(DBF_COUNT_AT..DBF_COUNT_AT + 4)
+        .ok_or_else(|| DataError::Format("the Shapefile's .dbf header was too short".into()))?;
+    count.copy_from_slice(&dbf_count(measure.records)?);
     let dbf_bytes = measure.dbf_bytes(header.len(), plan.layout.record);
+    u32::try_from(dbf_bytes).map_err(|_| DataError::Format("the Shapefile's .dbf is too large for a zip file".into()))?;
     // What the `.dbf` loses is counted by the pass that writes it (the last, when a part that
-    // isn't made smaller by deflating is made again to be stored); a part made again counts no
-    // more progress.
+    // isn't made smaller by deflating is made again to be stored); a part made again only credits
+    // the rows its deflate pass did not reach, so each part advances progress by `n` once.
     let losses = std::cell::Cell::new(None);
-    let passes = std::cell::Cell::new([false; 3]);
+    let credited = std::cell::Cell::new([0usize; 3]);
     let part = |k: usize, sinks: fn(&mut dyn Write) -> [Option<&mut dyn Write>; 3]| {
-        let (plan, losses, passes, header) = (&plan, &losses, &passes, &header);
+        let (plan, losses, credited, header) = (&plan, &losses, &credited, &header);
         move |sink: &mut dyn Write| -> Result<()> {
-            let again = passes.get().get(k).copied().unwrap_or(true);
-            let mut seen = passes.get();
-            if let Some(seen) = seen.get_mut(k) {
-                *seen = true;
-            }
-            passes.set(seen);
             match k {
                 0 => sink.write_all(&measure.shp_header()?)?,
                 1 => sink.write_all(&measure.shx_header()?)?,
                 _ => sink.write_all(header)?,
             }
             let mut parts = Parts::new(plan, threads, sinks(sink));
-            let step = |done: usize| if again { crate::progress::check() } else { crate::progress::step(done) };
+            let pass_done = std::cell::Cell::new(0usize);
+            let step = |done: usize| {
+                let total = pass_done.get().saturating_add(done);
+                pass_done.set(total);
+                let mut seen = credited.get();
+                let already = seen.get(k).copied().unwrap_or(0);
+                let more = total.saturating_sub(already);
+                if more > 0 {
+                    if let Some(slot) = seen.get_mut(k) {
+                        *slot = total;
+                    }
+                    credited.set(seen);
+                    crate::progress::step(more)
+                } else {
+                    crate::progress::check()
+                }
+            };
             parts.write(n, rows, &step)?;
             if k == 2 {
                 parts.dbf.as_mut().map_or(Ok(()), |dbf| dbf.write_all(&[DBF_EOF]))?;
@@ -958,5 +972,59 @@ mod tests {
         let error = written.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains("links into, RustGIS's own settings, data or plugin folders"), "{error}");
         assert_eq!(std::fs::read_dir(&protected).unwrap().count(), 0);
+    }
+
+    /// Even when a part aborts mid-deflate and is made a second time to be stored, progress
+    /// advances to the declared total without double-counting.
+    #[test]
+    fn a_zipped_export_with_a_stored_part_advances_progress_to_its_total() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        struct Tally {
+            total: AtomicU64,
+            advanced: AtomicU64,
+        }
+        impl crate::progress::Probe for Tally {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn begin(&self, total: u64) {
+                self.total.store(total, Relaxed);
+            }
+            fn advance(&self, done: u64) {
+                self.advanced.fetch_add(done, Relaxed);
+            }
+        }
+        struct FailAfter(usize);
+        impl Write for FailAfter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::Error::other("simulated deflate overflow"));
+                }
+                let take = buf.len().min(self.0);
+                self.0 -= take;
+                Ok(take)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let ds = layers(300).swap_remove(3);
+        let tally = std::sync::Arc::new(Tally { total: AtomicU64::new(0), advanced: AtomicU64::new(0) });
+        let _probe = crate::progress::install(Some(tally.clone()));
+        zipped_parts(&ds, Crs::LonLat, "layer", &mut |entries| {
+            for (i, (_, _, mut make)) in entries.into_iter().enumerate() {
+                if i == 0 {
+                    // First pass aborts mid-part (as Deflating::larger does) before `done` credits it.
+                    let mut short = FailAfter(SHAPEFILE_HEADER + 16);
+                    assert!(make(&mut short).is_err());
+                }
+                // Full pass (as Storing does) runs to completion.
+                make(&mut std::io::sink())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(tally.total.load(Relaxed), 4 * 300);
+        assert_eq!(tally.advanced.load(Relaxed), 4 * 300);
     }
 }
