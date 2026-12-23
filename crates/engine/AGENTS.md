@@ -30,3 +30,5 @@ How the root's "Never hold the window" is declared:
 - A new background raster command or export, or a tool whose work grows with its input, goes in
   `long_commands` (`src/tests/cancellation.rs`), which both cancel tests run. Passing shows the
   work looks at Cancel, not that it looks often.
+- In the browser, GeoLibre tools run asynchronously (`external_start` →
+  `Services::geolibre_run` → `gp.finish`), never as a blocking call.

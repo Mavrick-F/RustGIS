@@ -129,7 +129,8 @@ that, and never loosen the check, its list or its limit to get past it.
   (`duckdb::`, `raster::gdal::`), never on `available()` or `usable()`: CI's GDAL and DuckDB job
   fails a missing program only through `test_runs()`.
 - After changing dependencies, run `cargo xtask notices`: the release build, not the pull
-  request, fails on stale `THIRD-PARTY-LICENSES.txt` files.
+  request, fails on stale `THIRD-PARTY-LICENSES.txt` files. A new dependency also needs a licence
+  `deny.toml` allows (CI runs `cargo deny check licenses`).
 - Pull requests run CI on Linux. Label one that touches platform-specific code, paths or file
   dialogs `ci:windows` or `ci:macos`, or `ci:full` for every platform and the release build.
 
