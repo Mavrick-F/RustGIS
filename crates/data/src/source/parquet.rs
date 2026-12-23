@@ -1719,7 +1719,18 @@ impl ParquetSource {
             }
             _ => sample.items,
         };
-        Ok(Batch { matched, complete, skipped, features, unread_dates, rounded_dates, null_text: Vec::new(), notes, not_utf8: Vec::new() })
+        Ok(Batch {
+            matched,
+            complete,
+            skipped,
+            features,
+            unread_dates,
+            rounded_dates,
+            null_text: Vec::new(),
+            notes,
+            not_utf8: Vec::new(),
+            every_row: None,
+        })
     }
 
     /// A row group at a time, in file order: the features, ids and skipped rows of a complete
@@ -1983,10 +1994,10 @@ fn whole_group_bytes(take: &Vec<bool>, geoms: &Vec<Option<Vec<u8>>>, attrs: &Vec
 /// The footer read first from a file by its address: enough for most files' metadata.
 const FOOTER: u64 = 256 << 10;
 /// The longest footer read.
-const MAX_FOOTER: u64 = 64 << 20;
+pub(crate) const MAX_FOOTER: u64 = 64 << 20;
 
 /// The metadata's length, from a file's last 8 bytes.
-fn footer_length(tail: &[u8]) -> Result<u64> {
+pub(crate) fn footer_length(tail: &[u8]) -> Result<u64> {
     let n = tail.len();
     if n < 12 || tail.get(n - 4..) != Some(b"PAR1".as_slice()) {
         return Err(DataError::Format("not a Parquet file".into()));
