@@ -7347,7 +7347,7 @@ fn hostile_params_never_panic(shard: usize) {
         Err(error) => {
             assert!(
                 !moved || error.outcome().id().is_none(),
-                "{id} changed the project with {p} and said it didn't: {error}. Roll back the change or report the changed outcome"
+                "{id} changed the project with {p} and said it didn't: {error}. Roll back the change or use Outcome::NotStated"
             );
             moved
         }
