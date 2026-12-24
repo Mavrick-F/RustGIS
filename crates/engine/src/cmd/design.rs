@@ -1793,22 +1793,26 @@ fn flip(s: &mut Session) -> CmdResult {
     for id in ids {
         let mut changes = Vec::new();
         let selection = s.map().layer(id).ok_or("no such layer")?.selection.clone();
-        // Every line flipped and checked before any is written: a refusal leaves the layer as
-        // it was.
+        // Check every selected line before writing any, holding only row indices: reversing keeps
+        // emptiness and vertex counts, so a refusal leaves the layer as it was without keeping a
+        // second copy of the selected geometry.
         let l = s.map().layer(id).ok_or("no such layer")?;
-        let mut flips = Vec::new();
+        let mut rows = Vec::new();
         for r in selection {
             let Some(row) = l.dataset.features.row(r) else { continue };
-            let Some(flipped) = row.shape().and_then(|shape| GeometryZ::of(&shape).reversed()) else { continue };
-            let flipped = flipped.into_shape().map_err(|e| e.to_string())?;
-            super::edit::validate(flipped.geometry())?;
-            flips.push((r, row.to_feature(), flipped));
+            let Some(g @ Geometry::Line(_)) = row.geometry() else { continue };
+            super::edit::validate(g)?;
+            rows.push(r);
         }
-        if flips.is_empty() {
+        if rows.is_empty() {
             continue;
         }
         let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
-        for (r, before, flipped) in flips {
+        for r in rows {
+            let Some(row) = l.dataset.features.row(r) else { continue };
+            let Some(flipped) = row.shape().and_then(|shape| GeometryZ::of(&shape).reversed()) else { continue };
+            let flipped = flipped.into_shape().map_err(|e| e.to_string())?;
+            let before = row.to_feature();
             l.dataset.features.set_shape(r, Some(flipped), &mut drops);
             changes.push(Change { before: Some(before), row: Some(r) });
             n += 1;
@@ -1902,13 +1906,18 @@ const MISSING_HEIGHT: &str =
     "The inserted vertex has no Z or M value (height or measure): an end of its edge has none, or it lies past the line's end";
 
 fn say_inserted(s: &mut Session, given: Option<rustgis_data::Inserted>) {
+    use crate::notice_text::NoticeText;
     let Some(given) = given else { return };
-    if given.interpolated {
-        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedZm, crate::notice_text::NoticeText::format(INTERPOLATED_HEIGHT, []));
-    }
-    if given.missing {
-        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedZm, crate::notice_text::NoticeText::format(MISSING_HEIGHT, []));
-    }
+    let text = match (given.interpolated, given.missing) {
+        (true, true) => NoticeText::format(
+            "{interpolated}. {missing}",
+            [("interpolated", NoticeText::term(INTERPOLATED_HEIGHT)), ("missing", NoticeText::term(MISSING_HEIGHT))],
+        ),
+        (true, false) => NoticeText::term(INTERPOLATED_HEIGHT),
+        (false, true) => NoticeText::term(MISSING_HEIGHT),
+        (false, false) => return,
+    };
+    s.notify_loss(rustgis_data::loss::LossCode::ApproximatedZm, text);
 }
 
 /// A place in longitude/latitude in the coordinates of layer `id`, as [`replace_geometry`] writes
@@ -2096,9 +2105,10 @@ pub(crate) fn replace_shape_own(s: &mut Session, id: u32, row: usize, shape: rus
     let mut drops = rustgis_data::ZmDrops::default();
     l.dataset.features.set_shape(row, Some(shape), &mut drops);
     l.touch_geometry();
-    apply(s, id, vec![Change { before: Some(before), row: Some(row) }])?;
+    // Said before `apply`: a standalone rollback withdraws it, while a non-atomic plugin step
+    // that keeps the write on failure keeps the notice.
     super::edit::say_zm_drops(s, &drops, "Edit");
-    Ok(())
+    apply(s, id, vec![Change { before: Some(before), row: Some(row) }])
 }
 
 /// The one layer holding the selection.
@@ -2176,8 +2186,8 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
     changes.push(Change { before: Some(before), row: Some(keep) });
     l.selection = vec![keep];
     l.touch_geometry();
-    apply(s, id, changes)?;
     super::edit::say_zm_drops(s, &drops, "Merge");
+    apply(s, id, changes)?;
     if thin > 0 {
         s.say(rustgis_data::loss::Note::loss(
             rustgis_data::loss::LossCode::DroppedGeometry,
@@ -2221,8 +2231,8 @@ fn explode(s: &mut Session, _: &Json) -> CmdResult {
     l.selection.extend(new_rows);
     l.touch_geometry();
     let n = changes.len();
-    apply(s, id, changes)?;
     super::edit::say_zm_drops(s, &drops, "Explode");
+    apply(s, id, changes)?;
     Ok(json!({"features": n}))
 }
 
@@ -2402,8 +2412,8 @@ fn split(s: &mut Session, p: &Json) -> CmdResult {
         return Err("select a line to split (away from its ends)".into());
     }
     l.touch_geometry();
-    apply(s, id, changes)?;
     super::edit::say_zm_drops(s, &drops, "Split");
+    apply(s, id, changes)?;
     if let Some(said) = unplaced_lines {
         s.warn(format!("{said}, so they weren't split"));
     }
@@ -2494,8 +2504,8 @@ fn split_own(s: &mut Session, id: u32, grid: OwnGrid, at: Coord) -> CmdResult {
         return Err("select a line to split (away from its ends)".into());
     }
     l.touch_geometry();
-    apply(s, id, changes)?;
     super::edit::say_zm_drops(s, &drops, "Split");
+    apply(s, id, changes)?;
     if unmeasured > 0 {
         s.warn(format!("{unmeasured} segment(s) of the selected lines could not be measured because of invalid coordinates; the split search skipped them, so the point found may not be the nearest"));
     }

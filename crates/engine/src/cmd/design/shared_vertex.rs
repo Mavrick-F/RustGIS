@@ -56,8 +56,8 @@ pub(super) fn run(s: &mut Session, p: &Value) -> CmdResult {
     }
     layer.touch_geometry();
     let rows: Vec<usize> = changes.iter().filter_map(|c| c.row).collect();
-    apply(s, id, changes)?;
     super::super::edit::say_zm_drops(s, &drops, "Move Shared Vertex");
+    apply(s, id, changes)?;
     let layer = s.map().layer(id).ok_or("no such layer")?;
     let modified = rows
         .iter()

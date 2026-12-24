@@ -132,6 +132,25 @@ fn inserted_and_deleted_vertices_take_heights_along() {
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].0 == Some(LossCode::ApproximatedZm) && said[0].1.contains("has no Z or M value"), "{said:?}");
 
+        // One edge whose height is interpolated while its measure is missing: still one notice.
+        let mixed = {
+            let g = geometry(&s, 2);
+            let zm = Zm::new(Some(vec![10.0, 20.0, 40.0, 50.0]), Some(vec![0.0, 5.0, f64::NAN, 12.0])).unwrap();
+            Shape::with_zm(g, zm).unwrap()
+        };
+        let id = s.map().layer_by_name("lines").unwrap().id;
+        s.map_mut().layer_mut(id).unwrap().dataset.features.set_shape(2, Some(mixed), &mut ZmDrops::default());
+        let (_, said) =
+            run(&mut s, "edit.vertex", json!({"layer": "lines", "row": 2, "action": "insert", "index": 1, "lon": 10.02, "lat": 45.02}));
+        assert!((z(&s, 2).unwrap()[2] - 30.0).abs() < 0.01 && m(&s, 2).unwrap()[2].is_nan(), "held: {held}");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].0 == Some(LossCode::ApproximatedZm)
+                && said[0].1.contains("interpolated along its edge")
+                && said[0].1.contains("has no Z or M value"),
+            "{said:?}"
+        );
+
         // Clean: the same edits of the line in x and y.
         let (_, said) =
             run(&mut s, "edit.vertex", json!({"layer": "lines", "row": 1, "action": "insert", "index": 1, "lon": 10.02, "lat": 45.01}));
