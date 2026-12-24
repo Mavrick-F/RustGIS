@@ -350,10 +350,31 @@ fn renew_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
     let mut digest = DefaultHasher::new();
     hash_source(&c, &mut digest);
     inputs.state["earthEngine"] = json!(digest.finish());
-    if let Some(sign_in) = ee_auth::SignIn::now() {
-        inputs.state["earthEngineSignIn"] = json!({"project": sign_in.project(), "generation": sign_in.generation()});
-    }
+    inputs.state["earthEngineSignIn"] = sign_in_identity(ee_auth::SignIn::now().as_ref());
     Ok(inputs)
+}
+
+fn sign_in_identity(sign_in: Option<&ee_auth::SignIn>) -> Value {
+    sign_in.map_or(Value::Null, |s| json!({"project": s.project(), "generation": s.generation()}))
+}
+
+/// Dispatch rechecks the plan, but the process-wide session can change afterwards. Pass
+/// exactly the sign-in checked here to the request, including when it waits on a worker.
+#[cfg(not(target_arch = "wasm32"))]
+fn renewal_account(s: &Session) -> Result<Option<ee_auth::SignIn>, String> {
+    if s.policy_user() {
+        return Ok(ee_auth::SignIn::now());
+    }
+    checked_account(s.renewal_sign_in().ok_or(ee_maps::SIGN_IN_CHANGED)?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn checked_account(admitted: &Value) -> Result<Option<ee_auth::SignIn>, String> {
+    let sign_in = ee_auth::SignIn::now();
+    if *admitted != sign_in_identity(sign_in.as_ref()) {
+        return Err(ee_maps::SIGN_IN_CHANGED.into());
+    }
+    Ok(sign_in)
 }
 
 /// Hides saved asset IDs, expressions and palette strings from scoped callers when a stored
@@ -369,7 +390,8 @@ fn scoped_record_error(err: String, user: bool) -> String {
 /// to a scoped caller, while keeping sign-in and cancellation errors.
 #[cfg(not(target_arch = "wasm32"))]
 fn scoped_renew_error(err: String, user: bool) -> String {
-    if user || err == ee_maps::NOT_SIGNED_IN || err == ee_maps::SIGN_IN_CHANGED || err == rustgis_data::DataError::Cancelled.to_string() {
+    let sign_in = [ee_maps::NOT_SIGNED_IN, ee_maps::SIGN_IN_CHANGED, ee_maps::EXPIRED, ee_maps::REFUSED];
+    if user || sign_in.contains(&err.as_str()) || err == rustgis_data::DataError::Cancelled.to_string() {
         return err;
     }
     if ErrorCode::from_message(&err) == Some(ErrorCode::InvalidParameter) {
@@ -400,7 +422,7 @@ fn prepare_renew(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Re
     let (i, source) = renewable(s, p)?;
     let r = request_again(&source).map_err(|e| scoped_record_error(e, user))?;
     let (layer, url) = s.map().tiles.get(i).map(|t| (t.instance_id(), t.url.clone())).ok_or("no tile layer at that index")?;
-    let sign_in = ee_auth::SignIn::now();
+    let sign_in = renewal_account(s)?;
     let image = r.image.clone();
     let work = move || Renewed { layer, url, source, image, map: map_of(sign_in, r.image, &r.look) };
     Ok(Some(super::reads::ahead("Renew Earth Engine Layer", "ee.renew".into(), work)).into())
@@ -433,7 +455,7 @@ fn map_again(s: &mut Session, p: &Value) -> Result<(usize, Given, String), Strin
     let Some(made) = super::reads::take::<Renewed>(s, "ee.renew") else {
         let (i, source) = renewable(s, p)?;
         let r = request_again(&source).map_err(|e| scoped_record_error(e, user))?;
-        let map = map_of(ee_auth::SignIn::now(), r.image.clone(), &r.look).map_err(|e| scoped_renew_error(e, user))?.made()?;
+        let map = map_of(renewal_account(s)?, r.image.clone(), &r.look).map_err(|e| scoped_renew_error(e, user))?.made()?;
         return Ok((i, r.image, map));
     };
     let map = made.map.map_err(|e| scoped_renew_error(e, user))?.made()?;

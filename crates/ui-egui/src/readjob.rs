@@ -1158,6 +1158,13 @@ pub(crate) fn under_way(app: &RustGisApp) -> Option<&'static str> {
     }
 }
 
+/// A renewal records on landing, so it must not cross into a new recording.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn renewal_pending(app: &RustGisApp) -> bool {
+    app.reads.job.as_ref().is_some_and(|job| job.asked.command == "ee.renew")
+        || app.reads.waiting.iter().any(|asked| asked.command == "ee.renew")
+}
+
 /// Name of a queued or running background read/edit whose completion will append a step to the
 /// active task recording, if any.
 #[cfg(not(target_arch = "wasm32"))]
@@ -3941,6 +3948,8 @@ mod tests {
         app.session.map_mut().tiles = vec![tile];
         let before = app.session.notices.iter().filter(|n| n.text.contains(said)).count();
         assert_eq!(app.run_by_user("ee.renew", Value::Null).unwrap(), json!({"started": "Renew Earth Engine Layer"}));
+        assert!(app.run_by_user("ui.taskRecord", Value::Null).unwrap_err().contains("Earth Engine renewal"));
+        assert!(app.ws.recording.is_none());
         landed(&mut app, 60);
         assert_eq!(app.session.notices.iter().filter(|n| n.text.contains(said)).count(), before + 1);
 

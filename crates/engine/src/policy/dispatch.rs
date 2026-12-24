@@ -538,6 +538,12 @@ impl Session {
     pub(crate) fn policy_user(&self) -> bool {
         self.policy.scopes.last().is_none_or(|s| matches!(s.kind, Kind::User))
     }
+    /// The input state admitted for this renewal, including a signed-out session.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn renewal_sign_in(&self) -> Option<&Value> {
+        self.policy.nodes.last().filter(|n| n.id() == "ee.renew")?.places.iter().find_map(|v| v.get("earthEngineSignIn"))
+    }
+
     /// Whether a plugin's authority is in the active scope: one of its commands, or what its
     /// session program asks between them, through any item it runs.
     pub(crate) fn policy_plugin(&self) -> bool {

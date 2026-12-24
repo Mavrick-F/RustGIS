@@ -6089,8 +6089,11 @@ impl RustGisApp {
                 }
                 self.record_step(id, &replay, active);
             } else if id == "ee.renew" && self.ws.recording.is_some() {
-                let replay = r.as_ref().map_or_else(|_| params.clone(), |answer| self.recorded_ee_renew_params(&params, answer));
-                self.record_step(id, &replay, active);
+                if let Ok(answer) = &r
+                    && let Some(replay) = self.recorded_ee_renew_params(answer)
+                {
+                    self.record_step(id, &replay, active);
+                }
             } else {
                 self.record_step(id, &params, active);
             }
@@ -6108,36 +6111,24 @@ impl RustGisApp {
         r
     }
 
-    /// Parameters recorded for `ee.renew`: when none of `name`, `index` or `id` was given, names
-    /// the tile layer that was renewed (by its catalog `id` when it has one, else its `name`), so
-    /// replaying the task renews that layer rather than whichever is selected then.
-    fn recorded_ee_renew_params(&mut self, params: &Value, answer: &Value) -> Value {
-        if ["name", "index", "id"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null())) {
-            return params.clone();
+    /// Record the layer that actually received the map. Even an explicit index can be
+    /// stale after a reorder while Earth Engine was making the map.
+    fn recorded_ee_renew_params(&mut self, answer: &Value) -> Option<Value> {
+        let tiles = &self.session.map().tiles;
+        let index = usize::try_from(answer.get("index")?.as_u64()?).ok()?;
+        let tile = tiles.get(index)?;
+        if !tile.id.is_empty() && tiles.iter().filter(|t| t.id == tile.id).count() == 1 {
+            return Some(json!({"id": tile.id}));
         }
-        let mut replay = if params.is_null() { json!({}) } else { params.clone() };
-        let Some(object) = replay.as_object_mut() else {
-            return replay;
-        };
-        let index = answer.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
-        let tile = index.and_then(|i| self.session.map().tiles.get(i));
-        if let Some(tile) = tile
-            && !tile.id.is_empty()
-        {
-            object.insert("id".into(), json!(tile.id));
-        } else if let Some(name) = answer.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
-            let shared = self.session.map().tiles.iter().filter(|t| t.name.eq_ignore_ascii_case(name)).count() > 1;
-            if shared && !self.ws.recording_shared_said.contains(&name.to_string()) {
-                let text = crate::i18n::fmt(
-                    "Two layers are named {name}: the step names it, so it replays on the first of them. Rename one to tell them apart.",
-                    &[("name", name)],
-                );
-                self.session.notify(text, false);
-                self.ws.recording_shared_said.push(name.to_string());
-            }
-            object.insert("name".into(), json!(name));
+        let name = &tile.name;
+        if !name.is_empty() && name.trim() == name && tiles.iter().filter(|t| t.name.eq_ignore_ascii_case(name)).count() == 1 {
+            return Some(json!({"name": name}));
         }
-        replay
+        self.session.notify(
+            tl!("Renewal wasn't recorded because the layer has no unique ID or name. Give it a unique name and renew it again."),
+            false,
+        );
+        None
     }
 
     /// The name of the active layer, when command `id` would act on it for want of a `layer`
@@ -8193,6 +8184,10 @@ impl RustGisApp {
             // Record Task: starts recording, or stops and makes the task (named `name`, else
             // "Recorded Task"). Says whether it is recording and how many steps it has.
             "ui.taskRecord" => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.ws.recording.is_none() && crate::readjob::renewal_pending(self) {
+                    return Err(tl!("Wait for the Earth Engine renewal to finish or cancel it before starting a recording.").into());
+                }
                 if self.ws.recording.is_some() {
                     #[cfg(not(target_arch = "wasm32"))]
                     let running = crate::exportjob::recorded_running_name(self)
@@ -12634,8 +12629,7 @@ mod record_tests {
         assert_eq!(layers, [Some(&json!(dem.1)), None]);
     }
 
-    /// Recording a parameterless `ee.renew` step pins the renewed tile layer (by catalog id when
-    /// it has one, else by name), while explicit targets stay unchanged.
+    /// Recording a renewal needs a unique catalog ID or a unique name.
     #[test]
     fn an_ee_renew_step_names_the_tile_it_renewed() {
         let mut app = RustGisApp::with_sample();
@@ -12658,15 +12652,12 @@ mod record_tests {
         app.session.map_mut().tiles = vec![first, second, duplicate];
         app.ws.recording = Some(Vec::new());
 
-        let with_id = app.recorded_ee_renew_params(&json!({}), &json!({"index": 0, "name": "SRTM"}));
-        assert_eq!(with_id, json!({"id": "cat-srtm"}));
-
-        let by_name = app.recorded_ee_renew_params(&serde_json::Value::Null, &json!({"index": 1, "name": "NDVI"}));
-        assert_eq!(by_name, json!({"name": "NDVI"}));
-        assert!(app.session.notices.iter().any(|n| n.text.contains("Two layers are named NDVI")), "{:?}", app.session.notices);
-
-        let explicit = app.recorded_ee_renew_params(&json!({"index": 1}), &json!({"index": 1, "name": "NDVI"}));
-        assert_eq!(explicit, json!({"index": 1}));
+        let first = json!({"index": 0});
+        assert_eq!(app.recorded_ee_renew_params(&first), Some(json!({"id": "cat-srtm"})));
+        app.session.map_mut().tiles[1].id = "cat-srtm".into();
+        assert_eq!(app.recorded_ee_renew_params(&first), Some(json!({"name": "SRTM"})));
+        assert_eq!(app.recorded_ee_renew_params(&json!({"index": 1})), None);
+        assert!(app.session.notices.iter().any(|n| n.text.contains("Renewal wasn't recorded")));
     }
 
     /// A data cube's trend or summary records the active layer only when nothing else names its

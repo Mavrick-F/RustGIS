@@ -185,7 +185,16 @@ fn list_inner(s: &Session, redact: bool, archive_metadata: bool) -> Value {
                 }
                 // What it shows of Earth Engine, which `ee.renew` asks for again (#5550).
                 if let Some(source) = &t.earth_engine {
-                    o["earthEngine"] = super::ee::listed(source, !redact && s.policy_user());
+                    let whole = !redact && s.policy_user();
+                    o["earthEngine"] = super::ee::listed(source, whole);
+                    // Provider diagnostics can repeat asset IDs or coordinates from the recipe.
+                    if !whole {
+                        for key in ["error", "fetchError"] {
+                            if let Some(message) = o.get_mut(key).filter(|v| v.is_string()) {
+                                *message = json!("Earth Engine tile request failed");
+                            }
+                        }
+                    }
                 }
                 // The polygon layer it shows only inside of (#2530).
                 if let Some(mask) = &t.mask {

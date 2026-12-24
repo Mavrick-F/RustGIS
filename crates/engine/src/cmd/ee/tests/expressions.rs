@@ -263,9 +263,11 @@ fn listings_for_agents_leave_the_expression_out() {
     let made = r#"{"name":"projects/my-ee-project/maps/m-9"}"#;
     let (mut s, added, _) = run(&json!({"expression": graph()}), "200 OK", made);
     added.unwrap();
+    s.map_mut().tiles[0].error = Some("failed to fetch private-asset".into());
     let mine = s.run("map.tiles", &json!({})).unwrap().to_string();
-    assert!(mine.contains("USGS/SRTMGL1_003"), "{mine}");
+    assert!(mine.contains("USGS/SRTMGL1_003") && mine.contains("private-asset"), "{mine}");
     let project = s.run("info.project", &json!({})).unwrap().to_string();
+    assert!(!project.contains("private-asset"), "{project}");
     assert!(!project.contains("USGS/SRTMGL1_003") && project.contains(r#""earthEngine":{"image":"computed"}"#), "{project}");
 }
 
@@ -303,7 +305,11 @@ fn renewal_approval_binds_the_sign_in_and_scoped_errors_hide_saved_source() {
         Outcome::Allowed => panic!("expected approval for scoped ee.renew, got Allowed"),
         Outcome::Refused(why) => panic!("expected approval for scoped ee.renew, got Refused({why})"),
     };
+    let admitted = sign_in_identity(ee_auth::SignIn::now().as_ref());
     signed_in(None);
+    // Also exercise the narrower race after dispatch has already compared the plans.
+    assert_eq!(checked_account(&admitted).unwrap_err(), ee_maps::SIGN_IN_CHANGED);
+    assert_eq!(checked_account(&Value::Null).unwrap_err(), ee_maps::SIGN_IN_CHANGED);
     let err = s.run_permitted(scope(), permit, &call).unwrap_err();
     assert!(err.message().contains("changed"), "switching sign-in must invalidate renewal permit: {}", err.message());
 
@@ -335,4 +341,13 @@ fn renewal_approval_binds_the_sign_in_and_scoped_errors_hide_saved_source() {
     let _ = ee_auth::sign_out();
     ee_maps::set_test_api(None);
     assert!(!err.message().contains("secret-proj") && !err.message().contains("private_dem"), "{}", err.message());
+}
+
+#[test]
+fn scoped_renewal_tells_the_caller_when_to_sign_in_again() {
+    for reason in [ee_maps::EXPIRED, ee_maps::REFUSED] {
+        assert_eq!(scoped_renew_error(reason.into(), false), reason);
+        let private = format!("{reason} for projects/secret-proj/assets/private_dem");
+        assert!(!scoped_renew_error(private, false).contains("secret-proj"));
+    }
 }
