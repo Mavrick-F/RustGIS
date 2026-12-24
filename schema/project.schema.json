@@ -1506,7 +1506,7 @@
         ],
         "type": "string"
       },
-      "maxItems": 256,
+      "maxItems": 512,
       "type": [
         "array",
         "null"
