@@ -1242,6 +1242,9 @@ pub(crate) fn sync_error(layer: &str, e: String) -> String {
 /// Each conflict's losing version is kept on the area ([`keep_conflicts`]), named by `package`, the
 /// field package that brought `edited` (empty for a sync).
 pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, package: &str) -> CmdResult {
+    // The features whose heights and measures a shape from the area replaced: the area's copy
+    // is in x and y.
+    let mut drops = rustgis_data::ZmDrops::default();
     let area = s.project.offline_areas.get(ai).cloned().ok_or("no such area")?;
     let offline_map = offline_map_index(&s.project, &area);
     let si = s
@@ -1451,7 +1454,7 @@ pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, p
                                 let shape = (x.geometry() != f.geometry()).then(|| x.geometry().cloned());
                                 lost.push(conflict(package, sl_id, &lname, fid, ConflictKind::Replaced, values, shape));
                             }
-                            sl.dataset.features.set_geometry(r, f.geometry().cloned());
+                            sl.dataset.features.set_geometry(r, f.geometry().cloned(), &mut drops);
                             for (i, j) in to_source.iter().enumerate() {
                                 if let Some(j) = *j {
                                     sl.dataset.features.set_value(r, j, f.value(i).to_value());
@@ -1547,6 +1550,9 @@ pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, p
             ),
             false,
         );
+    }
+    if let Some(said) = drops.note(&format!("Offline area '{}'", area.name)) {
+        s.say(said);
     }
     Ok(
         json!({"updated": updated, "added": added, "deleted": deleted, "skipped": skipped, "conflicts": conflicts.len(), "renumbered": renumbered}),

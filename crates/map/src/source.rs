@@ -564,6 +564,17 @@ pub fn row_hash(f: RowRef<'_>) -> u64 {
             h.bytes(&number.to_bits().to_le_bytes());
         }
     }
+    // The heights and measures of the row's vertices, by their bits, so an edit that changes
+    // only a height shows the row edited; nothing for a row without them, which hashes as it
+    // did before rows had any (#726).
+    if let Some(zm) = f.zm() {
+        for (tag, values) in [(&b"\xffz:"[..], zm.z()), (&b"\xffm:"[..], zm.m())] {
+            let Some(values) = values else { continue };
+            h.bytes(tag);
+            h.bytes(&(values.len() as u64).to_le_bytes());
+            values.iter().for_each(|v| h.bytes(&v.to_bits().to_le_bytes()));
+        }
+    }
     h.0
 }
 
@@ -5906,6 +5917,40 @@ mod tests {
         assert_eq!(super::row_hash(f.as_row()), fnv);
         // And the value itself: a change in how rows are written would show every saved row edited.
         assert_eq!(super::row_hash(f.as_row()), 8_547_063_913_914_077_080);
+    }
+
+    /// An edit that changes only a height or a measure shows the row edited (#726); a row
+    /// without either hashes as it always did (`row_hashes_are_fnv_over_the_rows_json`).
+    #[test]
+    fn a_rows_hash_tells_its_heights_and_measures_apart() {
+        use rustgis_data::{Coord, Feature, Geometry, Shape, Value, Zm};
+        let line = Geometry::Line(vec![vec![Coord { x: 0.0, y: 0.0 }, Coord { x: 1.0, y: 1.0 }]]);
+        let hash = |z: Option<Vec<f64>>, m: Option<Vec<f64>>| {
+            let shape = match Zm::new(z, m) {
+                Ok(zm) => Shape::with_zm(line.clone(), zm).unwrap(),
+                Err(_) => Shape::flat(line.clone()),
+            };
+            super::row_hash(Feature::with_shape(1, Some(shape), vec![Value::Int(4)]).as_row())
+        };
+        let flat = hash(None, None);
+        assert_eq!(flat, super::row_hash(Feature::new(1, Some(line.clone()), vec![Value::Int(4)]).as_row()));
+        let all = [
+            flat,
+            hash(Some(vec![1.0, 2.0]), None),
+            hash(Some(vec![1.0, 3.0]), None),
+            hash(Some(vec![2.0, 1.0]), None),
+            hash(None, Some(vec![1.0, 2.0])),
+            hash(Some(vec![1.0, 2.0]), Some(vec![1.0, 2.0])),
+            hash(Some(vec![1.0, f64::NAN]), None),
+            hash(Some(vec![1.0, 0.0]), None),
+            hash(Some(vec![1.0, -0.0]), None),
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b, "{all:?}");
+            }
+        }
+        assert_eq!(hash(Some(vec![1.0, 2.0]), None), all[1]);
     }
 
     /// Clearing a non-finite source cell is a write-back update even though output JSON uses Null.

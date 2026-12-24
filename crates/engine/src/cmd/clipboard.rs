@@ -189,16 +189,20 @@ fn held_source(s: &Session, p: &Value) -> Result<(u32, Dataset, rustgis_data::lo
     // refused across the line between a local engineering drawing and the globe (#1971).
     let steps = super::clipboard_source::operations(from, own)?;
     let mut placed = Vec::with_capacity(src.features.len());
+    // Converted vertex for vertex, so a copied feature keeps its heights and measures; one that
+    // didn't would be counted and said.
+    let mut drops = rustgis_data::ZmDrops::default();
     if !steps.is_empty() {
         for r in 0..src.features.len() {
             let fits = src.features.row(r).and_then(|x| x.geometry()).is_some_and(|g| want == GeometryType::None || g.kind() == want);
-            let Some(Some(g)) = fits.then(|| src.features.set_geometry(r, None)).flatten() else {
+            let Some(Some(shape)) = fits.then(|| src.features.set_shape(r, None, &mut drops)).flatten() else {
                 placed.push(true);
                 continue;
             };
-            match super::clipboard_source::place(g, &steps) {
-                Ok(g) => {
-                    src.features.set_geometry(r, Some(g));
+            // Taken out, not copied: a row left out below has no shape to keep.
+            match shape.moved_by(|g| super::clipboard_source::place(g, &steps), &mut drops) {
+                Ok(shape) => {
+                    src.features.set_shape(r, Some(shape), &mut drops);
                     placed.push(true);
                 }
                 Err(_) => placed.push(false),
@@ -213,6 +217,8 @@ fn held_source(s: &Session, p: &Value) -> Result<(u32, Dataset, rustgis_data::lo
             return Err(format!("Paste: the copied feature(s) have a place that layer {} ({}) can't hold", l.name, own.label()));
         }
     }
+    let mut said = said;
+    said.extend(drops.note("Paste"));
     Ok((id, src, said, unplaced))
 }
 

@@ -3,7 +3,7 @@
 //! Corrections. Every feature edit goes through [`apply`], which enforces the layer's design.
 
 use rustgis_data::value::PastClasses;
-use rustgis_data::{Feature, FieldType, Geometry, GeometryType, RowRef, Value, ValueRef};
+use rustgis_data::{Feature, FieldType, Geometry, GeometryType, GeometryZ, RowRef, Value, ValueRef};
 use rustgis_geom::{
     Aeqd, Coord, Extent, MAX_LAT, POLE_TOLERANCE, SphericalMean, haversine_m, lonlat_to_merc, lonlat_to_plane, merc_to_lonlat,
     plane_to_lonlat,
@@ -1029,13 +1029,7 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_editable_selection)
         .params(r#"{"factor": number}"#),
-        C::new("edit.flip", "Flip Line", "Edit › Features › Modify", |s, _| {
-            // Only the vertices' order changes, so in the layer's own coordinates, as stored.
-            modify_in(s, |_| Space::Own, |_, g| match g {
-                Geometry::Line(parts) => Ok(Some(Geometry::Line(parts.iter().rev().map(|p| p.iter().rev().copied().collect()).collect()))),
-                _ => Ok(None),
-            })
-        }).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.flip", "Flip Line", "Edit › Features › Modify", |s, _| flip(s)).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_editable_selection),
         C::new("edit.setGeometry", "Set Geometry", "Edit › Features › Modify", set_geometry).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_editable)
@@ -1726,6 +1720,7 @@ fn modify_in(
 ) -> CmdResult {
     let mut n = 0;
     let mut unplaced: Vec<(String, usize)> = Vec::new();
+    let mut drops = rustgis_data::ZmDrops::default();
     let ids: Vec<u32> = s.map().layers.iter().filter(|l| !l.selection.is_empty() && !l.is_raster()).map(|l| l.id).collect();
     for id in ids {
         let mut changes = Vec::new();
@@ -1764,7 +1759,8 @@ fn modify_in(
             };
             let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
             let Some(before) = l.dataset.features.row(r).map(RowRef::to_feature) else { continue };
-            l.dataset.features.set_geometry(r, Some(g));
+            // The row's own vertices, moved: each keeps its height and measure.
+            l.dataset.features.move_geometry(r, g, &mut drops);
             changes.push(Change { before: Some(before), row: Some(r) });
             n += 1;
         }
@@ -1783,6 +1779,40 @@ fn modify_in(
     if !unplaced.is_empty() {
         s.warn(format!("{}, so they were left as they were", unplaced_said(&unplaced)));
     }
+    super::edit::say_zm_drops(s, &drops);
+    Ok(json!({"modified": n}))
+}
+
+/// Flip Line: each selected line with its parts and their vertices in the opposite order, in
+/// the layer's own coordinates as stored, as only the order changes. Every vertex takes its
+/// height and measure with it ([`GeometryZ::reversed`]).
+fn flip(s: &mut Session) -> CmdResult {
+    let mut n = 0;
+    let mut drops = rustgis_data::ZmDrops::default();
+    let ids: Vec<u32> = s.map().layers.iter().filter(|l| !l.selection.is_empty() && !l.is_raster()).map(|l| l.id).collect();
+    for id in ids {
+        let mut changes = Vec::new();
+        let selection = s.map().layer(id).ok_or("no such layer")?.selection.clone();
+        for r in selection {
+            // Read first, writing only a row that changes, as `modify_in` does.
+            let l = s.map().layer(id).ok_or("no such layer")?;
+            let Some(row) = l.dataset.features.row(r) else { continue };
+            let Some(flipped) = row.shape().and_then(|shape| GeometryZ::of(&shape).reversed()) else { continue };
+            let flipped = flipped.into_shape().map_err(|e| e.to_string())?;
+            super::edit::validate(flipped.geometry())?;
+            let before = row.to_feature();
+            let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+            l.dataset.features.set_shape(r, Some(flipped), &mut drops);
+            changes.push(Change { before: Some(before), row: Some(r) });
+            n += 1;
+        }
+        s.map_mut().layer_mut(id).ok_or("no such layer")?.touch_geometry();
+        apply(s, id, changes)?;
+    }
+    if n == 0 {
+        return Err("nothing selected can be changed this way".into());
+    }
+    super::edit::say_zm_drops(s, &drops);
     Ok(json!({"modified": n}))
 }
 
@@ -1825,27 +1855,53 @@ fn edit_vertex(s: &mut Session, p: &Json) -> CmdResult {
     let l = s.map().layer(id).ok_or("no such row")?;
     let feature = l.dataset.features.row(row).ok_or("no such row")?;
     let own = feature.geometry().ok_or("the feature has no shape")?;
+    // Each vertex with its height and measure, so the edit takes them along (#726).
+    let stored = GeometryZ::of(&feature.shape().ok_or("the feature has no shape")?);
     // Deleting a vertex, or placing one in the layer's own coordinates, edits the feature as it
     // is stored: no other vertex moves, and a feature with no place in longitude/latitude can be
     // edited too (#2032 C2f-7).
     if action == "delete" || own_at.is_some() {
-        let g = own.clone();
-        let (g, v) = vertex_edit(g, action, v, || own_at.ok_or_else(|| "x and y are both required".to_string()))?;
-        replace_geometry_own(s, id, row, g)?;
+        let (g, v, given) = vertex_edit(stored, action, v, || own_at.ok_or_else(|| "x and y are both required".to_string()))?;
+        replace_shape_own(s, id, row, shape_of(g)?)?;
+        say_inserted(s, given);
         return Ok(json!({"part": v.part, "ring": v.ring, "index": v.index}));
     }
-    // In longitude/latitude, from the layer's own coordinates (`replace_geometry` writes it back).
-    let Ok(g) = l.dataset.feature_to_lonlat(feature.id(), own) else {
+    // In longitude/latitude, from the layer's own coordinates (`replace_shape` writes it back).
+    let lonlat = l.dataset.feature_to_lonlat(feature.id(), own).ok().and_then(|g| stored.clone().placed(&g));
+    let Some(g) = lonlat else {
         // A feature with a place that has no longitude/latitude: edited as stored, the place given
         // in longitude/latitude written in the layer's coordinates (a place snapped to as stored).
-        let g = own.clone();
-        let (g, v) = vertex_edit(g, action, v, || lonlat_in_own(s, id, lonlat_place(p)?))?;
-        replace_geometry_own(s, id, row, g)?;
+        let (g, v, given) = vertex_edit(stored, action, v, || lonlat_in_own(s, id, lonlat_place(p)?))?;
+        replace_shape_own(s, id, row, shape_of(g)?)?;
+        say_inserted(s, given);
         return Ok(json!({"part": v.part, "ring": v.ring, "index": v.index}));
     };
-    let (g, v) = vertex_edit(g.into_owned(), action, v, || lonlat_place(p))?;
-    replace_geometry(s, id, row, g)?;
+    let (g, v, given) = vertex_edit(g, action, v, || lonlat_place(p))?;
+    replace_shape(s, id, row, g)?;
+    say_inserted(s, given);
     Ok(json!({"part": v.part, "ring": v.ring, "index": v.index}))
+}
+
+/// The shape a row stores of an edited geometry.
+fn shape_of(g: GeometryZ) -> Result<rustgis_data::Shape, String> {
+    g.into_shape().map_err(|e| e.to_string())
+}
+
+/// What an inserted vertex's height or measure is, when the edit worked it out or left it
+/// without one: said once the edit is made, and taken back with it.
+const INTERPOLATED_HEIGHT: &str =
+    "The inserted vertex's Z or M value (height or measure) was interpolated along its edge, between the values at the edge's ends";
+const MISSING_HEIGHT: &str =
+    "The inserted vertex has no Z or M value (height or measure): an end of its edge has none, or it lies past the line's end";
+
+fn say_inserted(s: &mut Session, given: Option<rustgis_data::Inserted>) {
+    let Some(given) = given else { return };
+    if given.interpolated {
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedZm, crate::notice_text::NoticeText::format(INTERPOLATED_HEIGHT, []));
+    }
+    if given.missing {
+        s.notify_text(crate::notice_text::NoticeText::format(MISSING_HEIGHT, []), false);
+    }
 }
 
 /// A place in longitude/latitude in the coordinates of layer `id`, as [`replace_geometry`] writes
@@ -1894,18 +1950,18 @@ pub(super) fn lonlat_place(p: &Json) -> Result<Coord, String> {
 /// [`edit_vertex`]'s `action` on vertex `v` of `g`, placing a moved or inserted vertex `at`, with
 /// the vertex edited after it (an inserted one follows `v`).
 fn vertex_edit(
-    g: Geometry,
+    g: GeometryZ,
     action: &str,
     v: rustgis_data::VertexId,
     at: impl FnOnce() -> Result<Coord, String>,
-) -> Result<(Geometry, rustgis_data::VertexId), String> {
+) -> Result<(GeometryZ, rustgis_data::VertexId, Option<rustgis_data::Inserted>), String> {
     match action {
-        "move" => Ok((g.move_vertex(v, at()?).ok_or("no such vertex")?, v)),
+        "move" => Ok((g.move_vertex(v, at()?).ok_or("no such vertex")?, v, None)),
         "insert" => {
-            let g = g.insert_vertex(v, at()?).ok_or("vertices can only be inserted in lines and polygons")?;
-            Ok((g, rustgis_data::VertexId::new(v.part, v.ring, v.index + 1)))
+            let (g, given) = g.insert_vertex(v, at()?).ok_or("vertices can only be inserted in lines and polygons")?;
+            Ok((g, rustgis_data::VertexId::new(v.part, v.ring, v.index + 1), Some(given)))
         }
-        "delete" => Ok((g.delete_vertex(v)?, v)),
+        "delete" => Ok((g.delete_vertex(v)?, v, None)),
         a => Err(format!("unknown action '{a}'")),
     }
 }
@@ -1999,7 +2055,30 @@ pub(crate) fn replace_geometry(s: &mut Session, id: u32, row: usize, g: Geometry
 /// [`replace_geometry`] with `g` in the layer's own coordinates, written as it is: for a shape
 /// built in its own grid (#2032 C2f-6).
 pub(crate) fn replace_geometry_own(s: &mut Session, id: u32, row: usize, g: Geometry) -> Result<(), String> {
-    super::edit::validate(&g)?;
+    replace_shape_own(s, id, row, rustgis_data::Shape::flat(g))
+}
+
+/// [`replace_geometry`] with an edit of the feature's own vertices, each with its height and
+/// measure: written in the layer's own coordinates, the vertices keeping theirs.
+fn replace_shape(s: &mut Session, id: u32, row: usize, g: GeometryZ) -> Result<(), String> {
+    let lonlat = g.geometry();
+    super::edit::validate(&lonlat)?;
+    let original = s.map().layer(id).and_then(|l| l.dataset.features.geometry(row));
+    let held = held_places(s, id, &original.into_iter().collect::<Vec<_>>(), &[&lonlat]);
+    let own = s.map().layer(id).ok_or("no such layer")?.dataset.edit_from_lonlat(lonlat, &held)?;
+    // Written back vertex for vertex; were it not, the shape is in x and y, and the write says so.
+    let shape = match g.placed(&own) {
+        Some(g) => shape_of(g)?,
+        None => rustgis_data::Shape::flat(own),
+    };
+    replace_shape_own(s, id, row, shape)
+}
+
+/// [`replace_geometry_own`] with the heights and measures of the shape's vertices when it has
+/// them. A shape in x and y alone given to a feature that has them drops them, which is said.
+pub(crate) fn replace_shape_own(s: &mut Session, id: u32, row: usize, shape: rustgis_data::Shape) -> Result<(), String> {
+    let g = shape.geometry();
+    super::edit::validate(g)?;
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     if l.geometry_type() != GeometryType::None && l.geometry_type() != g.kind() {
         return Err(format!("a {} can't replace a {}", g.kind().label(), l.geometry_type().label()));
@@ -2007,9 +2086,12 @@ pub(crate) fn replace_geometry_own(s: &mut Session, id: u32, row: usize, g: Geom
     // The row checked before writing: the first write copies the layer's rows when Undo shares
     // them, and frees history set aside for that copy (#2431).
     let before = l.dataset.features.row(row).map(RowRef::to_feature).ok_or("no such row")?;
-    l.dataset.features.set_geometry(row, Some(g));
+    let mut drops = rustgis_data::ZmDrops::default();
+    l.dataset.features.set_shape(row, Some(shape), &mut drops);
     l.touch_geometry();
-    apply(s, id, vec![Change { before: Some(before), row: Some(row) }])
+    apply(s, id, vec![Change { before: Some(before), row: Some(row) }])?;
+    super::edit::say_zm_drops(s, &drops);
+    Ok(())
 }
 
 /// The one layer holding the selection.
@@ -2079,11 +2161,16 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
         }
     }
     let before = l.dataset.features.row(keep).map(RowRef::to_feature).ok_or("no such row")?;
-    l.dataset.features.set_geometry(keep, Some(merged));
+    // The merged shape is no row's own vertices: the heights and measures of the rows merged
+    // are dropped, the removed rows' as the kept one's, and said.
+    let mut drops = rustgis_data::ZmDrops::default();
+    changes.iter().filter(|c| c.before.as_ref().is_some_and(|f| f.zm().is_some())).for_each(|_| drops.add_row());
+    l.dataset.features.set_geometry(keep, Some(merged), &mut drops);
     changes.push(Change { before: Some(before), row: Some(keep) });
     l.selection = vec![keep];
     l.touch_geometry();
     apply(s, id, changes)?;
+    super::edit::say_zm_drops(s, &drops);
     if thin > 0 {
         s.say(rustgis_data::loss::Note::loss(
             rustgis_data::loss::LossCode::DroppedGeometry,
@@ -2096,6 +2183,7 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
 fn explode(s: &mut Session, _: &Json) -> CmdResult {
     let id = selection_layer(s)?;
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+    let mut drops = rustgis_data::ZmDrops::default();
     let mut changes = Vec::new();
     let mut new_rows = Vec::new();
     let mut sel = l.selection.clone();
@@ -2110,7 +2198,7 @@ fn explode(s: &mut Session, _: &Json) -> CmdResult {
         let f = f.to_feature();
         let mut it = parts.into_iter();
         if let Some(first) = it.next() {
-            l.dataset.features.set_geometry(r, Some(first));
+            l.dataset.features.set_geometry(r, Some(first), &mut drops);
             changes.push(Change { before: Some(f.clone()), row: Some(r) });
         }
         for g in it {
@@ -2127,6 +2215,7 @@ fn explode(s: &mut Session, _: &Json) -> CmdResult {
     l.touch_geometry();
     let n = changes.len();
     apply(s, id, changes)?;
+    super::edit::say_zm_drops(s, &drops);
     Ok(json!({"features": n}))
 }
 
@@ -2161,6 +2250,7 @@ fn split(s: &mut Session, p: &Json) -> CmdResult {
     if beyond_pole {
         return Err("a selected line has a latitude past ±90°, which is no place".into());
     }
+    let mut drops = rustgis_data::ZmDrops::default();
     let mut changes = Vec::new();
     let mut steps = SplitSteps { left: SPLIT_STEPS_TOTAL, floor: f64::INFINITY };
     // Lines the search, past its steps, couldn't search in full where a nearer point might lie:
@@ -2281,7 +2371,7 @@ fn split(s: &mut Session, p: &Json) -> CmdResult {
             (l.dataset.edit_from_lonlat(Geometry::Line(a_parts), &held)?, l.dataset.edit_from_lonlat(Geometry::Line(b_parts), &held)?);
         let before = f.to_feature();
         let attrs = f.values().map(|v| v.to_value()).collect();
-        l.dataset.features.set_geometry(r, Some(a));
+        l.dataset.features.set_geometry(r, Some(a), &mut drops);
         changes.push(Change { before: Some(before), row: Some(r) });
         l.dataset.push(Some(b), attrs);
         changes.push(Change { before: None, row: Some(l.dataset.features.len() - 1) });
@@ -2306,6 +2396,7 @@ fn split(s: &mut Session, p: &Json) -> CmdResult {
     }
     l.touch_geometry();
     apply(s, id, changes)?;
+    super::edit::say_zm_drops(s, &drops);
     if let Some(said) = unplaced_lines {
         s.warn(format!("{said}, so they weren't split"));
     }
@@ -2333,6 +2424,7 @@ fn split_own(s: &mut Session, id: u32, grid: OwnGrid, at: Coord) -> CmdResult {
     // A millimetre and a centimetre of the grid, in its units.
     let (mm, cm) = (0.001 / grid.unit_m, 0.01 / grid.unit_m);
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+    let mut drops = rustgis_data::ZmDrops::default();
     let (mut changes, mut unmeasured) = (Vec::new(), 0usize);
     for r in l.selection.clone() {
         let Some(Geometry::Line(parts)) = l.dataset.features.geometry(r) else { continue };
@@ -2381,7 +2473,7 @@ fn split_own(s: &mut Session, id: u32, grid: OwnGrid, at: Coord) -> CmdResult {
         let Some(f) = l.dataset.features.row(r) else { continue };
         let before = f.to_feature();
         let attrs = f.values().map(|v| v.to_value()).collect();
-        l.dataset.features.set_geometry(r, Some(Geometry::Line(a_parts)));
+        l.dataset.features.set_geometry(r, Some(Geometry::Line(a_parts)), &mut drops);
         l.dataset.push(Some(Geometry::Line(b_parts)), attrs);
         changes.push(Change { before: Some(before), row: Some(r) });
         changes.push(Change { before: None, row: Some(l.dataset.features.len() - 1) });
@@ -2396,6 +2488,7 @@ fn split_own(s: &mut Session, id: u32, grid: OwnGrid, at: Coord) -> CmdResult {
     }
     l.touch_geometry();
     apply(s, id, changes)?;
+    super::edit::say_zm_drops(s, &drops);
     if unmeasured > 0 {
         s.warn(format!("{unmeasured} segment(s) of the selected lines could not be measured because of invalid coordinates; the split search skipped them, so the point found may not be the nearest"));
     }
