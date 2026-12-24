@@ -7618,6 +7618,7 @@ fn stroke_json(st: &LineStroke) -> Value {
         "dash": st.dash.map(|d| d.steps().to_vec()),
         "markers": st.markers.map(|m| markers_json(&m)),
         "arrow": st.arrow.map(|a| arrow_json(&a)),
+        "fit": st.fit,
     })
 }
 
@@ -7651,6 +7652,7 @@ fn stroke_changes(cur: LineStroke, was: LineStroke, new: LineStroke) -> LineStro
         dash: pick(cur.dash, was.dash, new.dash),
         markers: pick(cur.markers, was.markers, new.markers),
         arrow: pick(cur.arrow, was.arrow, new.arrow),
+        fit: pick(cur.fit, was.fit, new.fit),
     }
 }
 
@@ -7779,6 +7781,7 @@ fn markers_json(m: &LineMarkers) -> Value {
         "offsetAlong": m.offset_along,
         "rotate": m.rotate,
         "averageAngle": m.average_angle,
+        "ends": m.ends,
         "angle": m.angle,
         "outline": m.outline.map(|c| c.hex8()),
     })

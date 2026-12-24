@@ -67,6 +67,16 @@ fn pattern_json(f: &FillLayer) -> Value {
             "color": color, "pattern": "shapeburst", "color2": color2.hex(), "stops": stops_json(&stops), "discrete": discrete,
             "distance": distance, "blur": blur, "ignoreRings": ignore_rings,
         }),
+        // As the project writes them, which the command takes.
+        FillPattern::Outline { .. } | FillPattern::Grown { .. } | FillPattern::Lines { .. } | FillPattern::Center { .. } => {
+            let mut o = serde_json::to_value(f.pattern).unwrap_or_default();
+            o["pattern"] = o["kind"].take();
+            o["color"] = json!(color);
+            if let Some(o) = o.as_object_mut() {
+                o.remove("kind");
+            }
+            o
+        }
     }
 }
 
@@ -145,6 +155,10 @@ fn kind(f: &FillLayer) -> &'static str {
         FillPattern::Dots { .. } => "Markers",
         FillPattern::Gradient { .. } => "Gradient",
         FillPattern::Shapeburst { .. } => "Shapeburst",
+        FillPattern::Outline { .. } => "Edge line",
+        FillPattern::Grown { .. } => "Grown or shrunk fill",
+        FillPattern::Lines { .. } => "Line pattern",
+        FillPattern::Center { .. } => "Marker in the middle",
     }
 }
 
@@ -394,7 +408,11 @@ pub(crate) fn fills_editor(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tok
                     ui.end_row();
                 }
                 match f.pattern {
-                    FillPattern::Solid => {}
+                    FillPattern::Solid
+                    | FillPattern::Outline { .. }
+                    | FillPattern::Grown { .. }
+                    | FillPattern::Lines { .. }
+                    | FillPattern::Center { .. } => {}
                     FillPattern::Gradient { shape, spread, angle, .. } => {
                         let with = |shape: GradientShape, spread: Spread, a: f32| {
                             let mut pattern = f.pattern;
@@ -595,8 +613,31 @@ pub(crate) fn preview(p: &egui::Painter, r: Rect, fills: &[FillLayer], under: us
         if !f.draws(base.fill) {
             continue;
         }
-        let c = c32(f.color.unwrap_or(base.fill));
-        match f.pattern {
+        let mut c = c32(f.color.unwrap_or(base.fill));
+        // A line pattern shows as its hatch, the marker in the middle as itself, an edge line as one.
+        let pattern = match f.pattern {
+            FillPattern::Lines { angle, spacing, offset, stroke } => {
+                c = c32(stroke.color.or(f.color).unwrap_or(base.fill));
+                FillPattern::Hatch { angle, spacing, width: stroke.width.unwrap_or(1.0), offset }
+            }
+            p => p,
+        };
+        match pattern {
+            FillPattern::Outline { stroke } => {
+                let c = c32(stroke.color.or(f.color).unwrap_or(base.stroke));
+                let w = stroke.width.unwrap_or(base.stroke_width).clamp(0.5, 4.0);
+                p.rect_stroke(r.shrink(stroke.offset.clamp(0.0, 6.0)), CornerRadius::ZERO, Stroke::new(w, c), egui::StrokeKind::Middle);
+            }
+            FillPattern::Grown { distance } => {
+                p.rect_filled(r.shrink((-distance).clamp(0.0, r.height() / 2.0)), CornerRadius::ZERO, c);
+            }
+            FillPattern::Center { marker, size, .. } => match crate::markerimages::image(p.ctx(), marker) {
+                Some(image) => image.paint(&p, r.center(), size.clamp(1.0, r.height()), 0.0),
+                None => {
+                    p.circle_filled(r.center(), (size / 2.0).clamp(0.5, r.height() / 2.0), c);
+                }
+            },
+            FillPattern::Lines { .. } => {}
             FillPattern::Solid => {
                 p.rect_filled(r, CornerRadius::ZERO, c);
             }

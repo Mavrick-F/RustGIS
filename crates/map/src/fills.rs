@@ -11,10 +11,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::color::Rgba;
-use crate::symbology::Marker;
+use crate::symbology::{LineStroke, Marker};
 
 /// The most fills one polygon symbol stacks.
-pub const MAX_FILLS: usize = 8;
+pub const MAX_FILLS: usize = 16;
 /// How far apart a pattern's lines or markers may be (points).
 pub const PATTERN_SPACING: std::ops::RangeInclusive<f32> = 1.0..=500.0;
 /// The widest hatch line (points).
@@ -93,7 +93,25 @@ pub fn de_level<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D:
 
 /// Whether any of `fills` draws an image as its dots' marker that `f` holds true for.
 pub fn fills_have_pictures(fills: &[FillLayer], f: impl Fn(crate::symbology::Picture) -> bool) -> bool {
-    fills.iter().any(|fl| matches!(fl.pattern, FillPattern::Dots { marker: Marker::Picture(p), .. } if f(p)))
+    fills.iter().filter_map(|fl| fl.pattern.picture()).any(f)
+}
+
+impl FillPattern {
+    /// The image it draws, as its dots' or its edge's marker.
+    pub fn picture(&self) -> Option<crate::symbology::Picture> {
+        let marker = match self {
+            FillPattern::Dots { marker, .. } | FillPattern::Center { marker, .. } => Some(*marker),
+            FillPattern::Outline { stroke } => match stroke.markers.map(|m| m.mark) {
+                Some(crate::symbology::LineMark::Marker(m)) => Some(m),
+                _ => None,
+            },
+            _ => None,
+        };
+        match marker {
+            Some(Marker::Picture(p)) => Some(p),
+            _ => None,
+        }
+    }
 }
 
 /// What a fill draws inside its polygon.
@@ -176,6 +194,43 @@ pub enum FillPattern {
         blur: u8,
         #[serde(default)]
         ignore_rings: bool,
+    },
+    /// The polygon's edge drawn as `stroke`: at its place in the stack, so under a later fill too,
+    /// dashed, shifted (positive into the polygon) or with markers along it. A stroke without
+    /// a colour or width takes the symbol's outline's.
+    Outline { stroke: LineStroke },
+    /// The polygon grown `distance` points past its edge on every side, or shrunk (negative), in
+    /// its colour.
+    Grown { distance: f32 },
+    /// Parallel lines laid as [`FillPattern::Hatch`] lays them, each drawn as `stroke` (its dash,
+    /// cap and width; no offset, markers or arrow) in the fill's colour.
+    Lines {
+        #[serde(default)]
+        angle: f32,
+        #[serde(default = "hatch_spacing")]
+        spacing: f32,
+        #[serde(default)]
+        offset: f32,
+        stroke: LineStroke,
+    },
+    /// One marker `size` points across inside each part of the polygon, near its middle, shifted
+    /// `offset` points (right, down); `clip` cuts it at the polygon's edge.
+    Center {
+        #[serde(default)]
+        marker: Marker,
+        #[serde(default = "dot_size")]
+        size: f32,
+        #[serde(default)]
+        outline: Option<Rgba>,
+        #[serde(default)]
+        outline_width: f32,
+        #[serde(default)]
+        offset: [f32; 2],
+        /// Turned, in degrees clockwise.
+        #[serde(default)]
+        angle: f32,
+        #[serde(default)]
+        clip: bool,
     },
 }
 
@@ -427,6 +482,25 @@ impl FillLayer {
                 blur: blur.min(MAX_BURST_BLUR),
                 ignore_rings,
             },
+            FillPattern::Outline { stroke } => FillPattern::Outline { stroke: stroke.clamped() },
+            FillPattern::Grown { distance } => {
+                FillPattern::Grown { distance: within(distance, -MAX_PATTERN_OFFSET, MAX_PATTERN_OFFSET, 0.0) }
+            }
+            FillPattern::Lines { angle, spacing, offset, stroke } => FillPattern::Lines {
+                angle: if angle.is_finite() { angle.rem_euclid(360.0) } else { 0.0 },
+                spacing: within(spacing, *PATTERN_SPACING.start(), *PATTERN_SPACING.end(), hatch_spacing()),
+                offset: within(offset, -MAX_PATTERN_OFFSET, MAX_PATTERN_OFFSET, 0.0),
+                stroke: stroke.clamped(),
+            },
+            FillPattern::Center { marker, size, outline, outline_width, offset, angle, clip } => FillPattern::Center {
+                marker,
+                size: within(size, 0.0, MAX_DOT_SIZE, dot_size()),
+                outline,
+                outline_width: within(outline_width, 0.0, MAX_HATCH_WIDTH, 0.0),
+                offset: offset.map(|o| within(o, -MAX_PATTERN_OFFSET, MAX_PATTERN_OFFSET, 0.0)),
+                angle: if angle.is_finite() { angle.rem_euclid(360.0) } else { 0.0 },
+                clip,
+            },
         };
         FillLayer { pattern, ..self }
     }
@@ -436,10 +510,18 @@ impl FillLayer {
     pub fn draws(&self, feature: Rgba) -> bool {
         let shown = self.color.unwrap_or(feature).a() > 0;
         match self.pattern {
-            FillPattern::Solid => shown,
+            FillPattern::Solid | FillPattern::Grown { .. } => shown,
             FillPattern::Hatch { width, .. } => shown && width > 0.0,
+            // (The symbol's own outline isn't known here: one that follows it may draw.)
+            FillPattern::Outline { stroke } => {
+                stroke.markers.is_some()
+                    || stroke.arrow.is_some()
+                    || (stroke.color.or(self.color).is_none_or(|c| c.a() > 0) && stroke.width.is_none_or(|w| w > 0.0))
+            }
+            FillPattern::Lines { stroke, .. } => stroke.color.map_or(shown, |c| c.a() > 0) && stroke.width.is_none_or(|w| w > 0.0),
             // An image shows whatever its colour, as a point's does.
-            FillPattern::Dots { marker, size, outline, outline_width, .. } => {
+            FillPattern::Dots { marker, size, outline, outline_width, .. }
+            | FillPattern::Center { marker, size, outline, outline_width, .. } => {
                 let image = matches!(marker, Marker::Picture(p) if !p.is_default());
                 size > 0.0 && (image || shown || (outline.is_some_and(|o| o.a() > 0) && outline_width > 0.0))
             }

@@ -13,6 +13,7 @@ mod block;
 pub mod cancel;
 mod canvas;
 mod diagrams;
+mod edge;
 mod effects;
 pub mod families;
 pub mod fonts;
@@ -1165,6 +1166,7 @@ pub(crate) fn line_stroke(st: &LineStroke, width: f32) -> Stroke {
             rustgis_map::LineJoin::Miter => LineJoin::Miter,
             rustgis_map::LineJoin::Bevel => LineJoin::Bevel,
         },
+        miter_limit: st.fit.and_then(|f| f.miter).unwrap_or(Stroke::default().miter_limit),
         ..Stroke::default()
     }
 }
@@ -1509,6 +1511,11 @@ impl Ctx<'_> {
             }
             let Some(path) = path else { continue };
             if w.is_nan() || w <= 0.0 || c.a() == 0 {
+                continue;
+            }
+            if let Some(fit) = st.fit.filter(|f| f.needs_length(st.dash.is_some())) {
+                let runs = runs.get_or_insert_with(|| self.marker_runs(parts));
+                solid |= edge::fitted(pm, runs, st, &fit, c, (w * self.ppp).max(MIN_STROKE_PX), self.ppp);
                 continue;
             }
             if st.offset != 0.0 && !shifted.iter().any(|(o, _)| *o == st.offset) {
@@ -1934,7 +1941,31 @@ fn path_length(path: &tiny_skia::Path) -> f32 {
 pub(crate) fn offset_path(path: &tiny_skia::Path, d: f32) -> Option<tiny_skia::Path> {
     let mut pb = PathBuilder::new();
     let mut run: Vec<(f32, f32)> = Vec::new();
-    let mut flush = |run: &mut Vec<(f32, f32)>| {
+    let mut flush = |run: &mut Vec<(f32, f32)>, closed: bool| {
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1) <= 1e-3;
+        if closed {
+            run.dedup_by(|a, b| near(*a, *b));
+            while run.len() > 1 && matches!((run.first(), run.last()), (Some(a), Some(z)) if near(*a, *z)) {
+                run.pop();
+            }
+        }
+        // A ring's corner where it closes is mitred as its others are: shifted from its last side
+        // round to its first again, less the ends, which aren't corners.
+        if closed
+            && run.len() > 2
+            && let (Some(first), Some(last)) = (run.first().copied(), run.last().copied())
+        {
+            let pts = offset_polyline(&[&[last], run.as_slice(), &[first]].concat(), d);
+            if let Some((a, rest)) = pts.get(1..pts.len().saturating_sub(1)).and_then(<[_]>::split_first) {
+                pb.move_to(a.0, a.1);
+                for p in rest {
+                    pb.line_to(p.0, p.1);
+                }
+                pb.close();
+            }
+            run.clear();
+            return;
+        }
         let pts = offset_polyline(run, d);
         if let Some((first, rest)) = pts.split_first() {
             pb.move_to(first.0, first.1);
@@ -1947,16 +1978,16 @@ pub(crate) fn offset_path(path: &tiny_skia::Path, d: f32) -> Option<tiny_skia::P
     for seg in path.segments() {
         match seg {
             tiny_skia::PathSegment::MoveTo(p) => {
-                flush(&mut run);
+                flush(&mut run, false);
                 run.push((p.x, p.y));
             }
             tiny_skia::PathSegment::LineTo(p) | tiny_skia::PathSegment::QuadTo(_, p) | tiny_skia::PathSegment::CubicTo(_, _, p) => {
                 run.push((p.x, p.y))
             }
-            tiny_skia::PathSegment::Close => {}
+            tiny_skia::PathSegment::Close => flush(&mut run, true),
         }
     }
-    flush(&mut run);
+    flush(&mut run, false);
     pb.finish()
 }
 

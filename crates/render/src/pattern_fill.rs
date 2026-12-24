@@ -95,6 +95,12 @@ impl Ctx<'_> {
                         crate::gradient_fill::draw(pm, &part, exterior, &f.pattern, color, self.ppp);
                     }
                 }
+                FillPattern::Outline { mut stroke } => {
+                    stroke.color = stroke.color.or(f.color);
+                    self.edge(pm, polys, &path, s, stroke);
+                }
+                FillPattern::Grown { distance } => self.grown(pm, &path, distance, color),
+                FillPattern::Center { .. } => self.centred(pm, polys, &f.pattern, color),
                 pattern => {
                     let Some((tile, t)) = pattern_tile(pattern, color, self.ppp, origin) else { continue };
                     let shader = tiny_skia::Pattern::new(
@@ -140,7 +146,7 @@ impl Ctx<'_> {
 
     /// `ring` in device pixels before any clipping, in f64 (its points of no finite place left
     /// out); `None` on the globe or for a ring of under three points.
-    fn device_ring(&self, ring: &[Coord]) -> Option<Vec<(f64, f64)>> {
+    pub(crate) fn device_ring(&self, ring: &[Coord]) -> Option<Vec<(f64, f64)>> {
         if self.globe.is_some() {
             return None;
         }
@@ -156,7 +162,7 @@ impl Ctx<'_> {
 
     /// The centroid of the area `ring` (an outer ring) encloses, in device pixels before any
     /// clipping, held within ±10⁷; `None` on the globe or for no area.
-    fn device_centroid(&self, ring: &[Coord]) -> Option<tiny_skia::Point> {
+    pub(crate) fn device_centroid(&self, ring: &[Coord]) -> Option<tiny_skia::Point> {
         let pts = self.device_ring(ring)?;
         // Taken about its first point, so far-off rings keep their precision.
         let (ox, oy) = *pts.first()?;
@@ -186,7 +192,34 @@ fn reduce(v: f64, m: f64) -> f32 {
 /// its lattice through `origin` (device pixels); `None` for a pattern of no size.
 fn pattern_tile(pattern: FillPattern, color: Rgba, ppp: f32, origin: (f64, f64)) -> Option<(Arc<Pixmap>, Transform)> {
     match pattern {
-        FillPattern::Solid | FillPattern::Gradient { .. } | FillPattern::Shapeburst { .. } => None,
+        FillPattern::Solid
+        | FillPattern::Gradient { .. }
+        | FillPattern::Shapeburst { .. }
+        | FillPattern::Outline { .. }
+        | FillPattern::Grown { .. }
+        | FillPattern::Center { .. } => None,
+        FillPattern::Lines { angle, spacing, offset, stroke } => {
+            // As a hatch's, a round of the dash across.
+            let (period, along) = (spacing * ppp, stroke.dash.map_or(4.0, |d| d.period() * ppp));
+            let k = (MAX_TILE_PX / period.max(along)).min(1.0);
+            let (w, h) = ((along * k).ceil().max(1.0), (period * k).ceil().max(1.0));
+            let color = stroke.color.unwrap_or(color);
+            let tile = tile(
+                &key(&pattern, color, ppp),
+                || true,
+                w,
+                h,
+                |pm| {
+                    crate::edge::hatch_line(pm, &stroke, color, stroke.width.unwrap_or(1.0) * ppp * k, w / along * ppp);
+                },
+            )?;
+            let rad = -angle.to_radians();
+            let (sin, cos) = (f64::from(rad.sin()), f64::from(rad.cos()));
+            let across = reduce(origin.1 * cos - origin.0 * sin + f64::from(offset * ppp), f64::from(period));
+            let first = reduce(origin.0 * cos + origin.1 * sin, f64::from(along));
+            let t = Transform::from_scale(along / w, period / h).post_translate(first, across - period / 2.0).post_rotate(rad.to_degrees());
+            Some((tile, t))
+        }
         FillPattern::Hatch { angle, spacing, width, offset } => {
             // A tile a few pixels across and a period high, its line along the middle, turned to
             // the angle (anticlockwise from east; the screen's y runs down).
@@ -268,7 +301,12 @@ pub(crate) fn tint(fills: &[FillLayer], feature: Rgba) -> Rgba {
     for f in fills.iter().filter(|f| f.draws(feature)) {
         let c = f.color.unwrap_or(feature);
         match f.pattern {
-            FillPattern::Solid => over(c, 1.0),
+            FillPattern::Solid | FillPattern::Grown { .. } => over(c, 1.0),
+            FillPattern::Lines { spacing, stroke, .. } => {
+                over(stroke.color.unwrap_or(c), per(stroke.width.unwrap_or(1.0) * dash_share(&stroke), spacing));
+            }
+            // An edge line or one marker keeps its own size, which a polygon this small has no room for.
+            FillPattern::Outline { .. } | FillPattern::Center { .. } => {}
             FillPattern::Gradient { color2, ref stops, discrete, .. } | FillPattern::Shapeburst { color2, ref stops, discrete, .. } => {
                 over(crate::gradient_fill::average(c, color2, stops, discrete), 1.0)
             }
@@ -307,20 +345,41 @@ pub(crate) fn tint(fills: &[FillLayer], feature: Rgba) -> Rgba {
     Rgba::new(byte(out[0] / out[3]), byte(out[1] / out[3]), byte(out[2] / out[3]), byte(out[3]))
 }
 
+/// How much of a line a stroke's dashes ink.
+fn dash_share(st: &rustgis_map::LineStroke) -> f32 {
+    st.dash.map_or(1.0, |d| {
+        let steps = d.even_steps();
+        steps.iter().step_by(2).sum::<f32>() / steps.iter().sum::<f32>().max(f32::MIN_POSITIVE)
+    })
+}
+
 /// What a tile draws at what size (and whether antialiased): its colour, size and kind, and the
 /// pattern's numbers by their bits; a dot's marker.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     bits: [u32; 11],
+    /// A line pattern's dash.
+    dash: Vec<u32>,
     marker: Option<Marker>,
 }
 
-/// The cache key of a tile (made for each polygon drawn: no allocation).
+/// The cache key of a tile (made for each polygon drawn: no allocation, but for a dash).
 fn key(pattern: &FillPattern, color: Rgba, ppp: f32) -> Key {
-    let mut bits = [0; 11];
+    let (mut bits, mut dash) = ([0; 11], Vec::new());
     bits[..3].copy_from_slice(&[u32::from_le_bytes(color.0), ppp.to_bits(), u32::from(crate::antialiased())]);
     let marker = match *pattern {
-        FillPattern::Solid | FillPattern::Gradient { .. } | FillPattern::Shapeburst { .. } => None,
+        FillPattern::Solid
+        | FillPattern::Gradient { .. }
+        | FillPattern::Shapeburst { .. }
+        | FillPattern::Outline { .. }
+        | FillPattern::Grown { .. }
+        | FillPattern::Center { .. } => None,
+        FillPattern::Lines { spacing, stroke, .. } => {
+            let start = stroke.fit.map_or(0.0, |f| f.dash_offset);
+            bits[3..8].copy_from_slice(&[3, spacing.to_bits(), stroke.width.unwrap_or(1.0).to_bits(), stroke.cap as u32, start.to_bits()]);
+            dash = stroke.dash.map(|d| d.steps().iter().map(|v| v.to_bits()).collect()).unwrap_or_default();
+            None
+        }
         FillPattern::Hatch { spacing, width, .. } => {
             bits[3..6].copy_from_slice(&[1, spacing.to_bits(), width.to_bits()]);
             None
@@ -336,7 +395,7 @@ fn key(pattern: &FillPattern, color: Rgba, ppp: f32) -> Key {
             Some(marker)
         }
     };
-    Key { bits, marker }
+    Key { bits, dash, marker }
 }
 
 /// The tile `key` names, drawn by `draw` on a `w` × `h` pixel picture the first time; `None` for
