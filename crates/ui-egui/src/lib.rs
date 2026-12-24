@@ -5486,6 +5486,10 @@ impl RustGisApp {
             if id == "ee.add" {
                 return readjob::run(self, "ee.add", params);
             }
+            if id == "ee.renew" {
+                let params = if params.is_null() { json!({}) } else { params };
+                return readjob::run(self, "ee.renew", params);
+            }
             // Reading a raster again in its other units reads its whole source.
             if id == "raster.scaled" {
                 return readjob::run(self, "raster.scaled", params);
