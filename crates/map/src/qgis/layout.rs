@@ -54,6 +54,42 @@ pub struct ProjectLayout {
     pub tables: Vec<LayoutTable>,
     /// Its map series, of the QGIS layout's atlas: the engine finds its layer and page names.
     pub series: Option<LayoutSeries>,
+    /// The layers its legends list, where they are chosen by the layers' addresses (an ArcGIS
+    /// layout's): the engine names them as they came in, and leaves out the map's other layers.
+    pub legends: Vec<LayoutLegend>,
+}
+
+/// A legend of a [`ProjectLayout`] and the layers it lists, first to last.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutLegend {
+    /// The element: a legend naming its layers as the file does.
+    pub element: u32,
+    /// Each layer's address in the file, and its name there.
+    pub layers: Vec<(String, String)>,
+}
+
+/// What an ArcGIS layout's map frame shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameView {
+    /// The map's address in the file (`CIMPATH=map/map.json`), which the engine finds among the
+    /// maps that came in.
+    pub map: String,
+    /// The view's centre, in the map's own coordinate system; `None`, the map's view.
+    pub center: Option<[f64; 2]>,
+    /// The scale denominator on paper, in the map's units.
+    pub scale: f64,
+}
+
+impl FrameView {
+    /// The extent ([xmin, ymin, xmax, ymax]) a frame `w` by `h` millimetres shows, on a map whose
+    /// unit is `metres` long (111,319.49 for degrees, as ArcGIS has it): what
+    /// [`LayoutFrame::extent`] is for a frame that has one.
+    pub fn extent(&self, metres: f64, (w, h): (f64, f64)) -> Option<[f64; 4]> {
+        let [x, y] = self.center?;
+        let half = |mm: f64| mm / 2000.0 * self.scale / metres;
+        let e = [x - half(w), y - half(h), x + half(w), y + half(h)];
+        (e.iter().all(|v| v.is_finite()) && e[0] < e[2] && e[1] < e[3]).then_some(e)
+    }
 }
 
 /// The map series a [`ProjectLayout`] has from its QGIS layout's atlas, before the engine finds
@@ -64,6 +100,8 @@ pub struct LayoutSeries {
     pub frame: u32,
     /// The coverage layer, by its index in [`super::Project::layers`].
     pub layer: usize,
+    /// Its address in an ArcGIS file, where that is how it is named ([`ProjectLayout::find_layers`]).
+    pub uri: Option<String>,
     /// Its page name expression, as QGIS writes it: a field's name, raw or in double quotes,
     /// names its pages; empty, none (QGIS prints an empty name).
     pub name: String,
@@ -82,6 +120,23 @@ pub struct LayoutTable {
     pub element: u32,
     /// The layer, by its index in [`super::Project::layers`].
     pub layer: usize,
+    /// Its address in an ArcGIS file, where that is how it is named ([`ProjectLayout::find_layers`]).
+    pub uri: Option<String>,
+}
+
+impl ProjectLayout {
+    /// Gives its tables and series that name their layer by address the layer's index in
+    /// [`super::Project::layers`], by `index`; one it doesn't find keeps none (`usize::MAX`), as
+    /// a layer that didn't come in.
+    pub fn find_layers(&mut self, index: impl Fn(&str) -> Option<usize>) {
+        let find = |uri: &Option<String>, layer: &mut usize| {
+            if let Some(uri) = uri {
+                *layer = index(uri).unwrap_or(usize::MAX);
+            }
+        };
+        self.tables.iter_mut().for_each(|t| find(&t.uri, &mut t.layer));
+        self.series.iter_mut().for_each(|s| find(&s.uri, &mut s.layer));
+    }
 }
 
 /// A map frame of a [`ProjectLayout`] and the extent its QGIS map item shows.
@@ -93,6 +148,8 @@ pub struct LayoutFrame {
     pub extent: [f64; 4],
     /// The item's own coordinate system; `None`, the project's.
     pub crs: Option<String>,
+    /// An ArcGIS map frame's map and camera, in place of `extent` (then all 0) and `crs`.
+    pub view: Option<FrameView>,
 }
 
 /// A picture of a [`ProjectLayout`] and the image it shows.
@@ -480,7 +537,14 @@ fn read_layout(node: Node, dir: &str, title: &Title, room: usize, tally: &mut Ta
         layout.paper = slot.paper;
         tally.papers += usize::from(slot.paper_rough);
         slot.layout = Some(n);
-        layouts.push(ProjectLayout { layout, frames: Vec::new(), pictures: Vec::new(), tables: Vec::new(), series: None });
+        layouts.push(ProjectLayout {
+            layout,
+            frames: Vec::new(),
+            pictures: Vec::new(),
+            tables: Vec::new(),
+            series: None,
+            legends: Vec::new(),
+        });
     }
     // The items bottom first, as QGIS draws them (by `zValue`, ties in the file's order, which
     // lists them top first).
@@ -975,7 +1039,7 @@ fn map_item(item: Node, place: &Placed, id: Option<String>, target: &mut Project
         tally.map_backgrounds += 1;
     }
     let element = target.layout.add(name_or(id, "Map"), (place.x, place.y, place.w, place.h), kind);
-    target.frames.push(LayoutFrame { element, extent, crs });
+    target.frames.push(LayoutFrame { element, extent, crs, view: None });
     atlas::drive(item, element, target, tally);
     // The surrounds and overviews of its map find its frame by its id.
     if let Some(uuid) = item.attribute("uuid").map(str::trim).filter(|u| !u.is_empty()) {

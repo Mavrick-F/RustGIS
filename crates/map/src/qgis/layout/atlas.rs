@@ -194,7 +194,7 @@ pub(super) fn drive(item: Node, element: u32, target: &mut ProjectLayout, tally:
     c.turned += usize::from(turn > 1e-9 && (turn - 180.0).abs() > 1e-9);
     c.clipped += usize::from(child(item, "atlasClippingSettings").is_some_and(|s| s.attribute("enabled") == Some("1")));
     // Its first page is marked once all are read ([`finish`]).
-    target.series = Some(LayoutSeries { frame: element, layer: atlas.layer, name: atlas.name.clone(), margin, first: false });
+    target.series = Some(LayoutSeries { frame: element, layer: atlas.layer, uri: None, name: atlas.name.clone(), margin, first: false });
 }
 
 /// The note for texts printing an atlas's page on a layout left without its map series.

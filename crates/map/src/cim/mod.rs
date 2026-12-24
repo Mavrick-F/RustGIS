@@ -46,6 +46,9 @@ pub struct Ctx<'a, 'i> {
     pub images: &'a mut ReadImage<'i>,
     /// The folder relative paths start from.
     pub dir: String,
+    /// The map being read labels with the Maplex engine, ArcGIS Pro's default, rather than the
+    /// standard one (its `generalPlacementProperties`).
+    pub maplex: bool,
     /// The addresses of the objects read so far (each a node of the document, which doesn't move
     /// while it is read).
     seen: HashSet<usize>,
@@ -53,7 +56,7 @@ pub struct Ctx<'a, 'i> {
 
 impl<'a, 'i> Ctx<'a, 'i> {
     pub fn new(dir: &str, images: &'a mut ReadImage<'i>, report: &'a mut Report) -> Self {
-        Ctx { layer: String::new(), report, images, dir: dir.to_string(), seen: HashSet::new() }
+        Ctx { layer: String::new(), report, images, dir: dir.to_string(), maplex: true, seen: HashSet::new() }
     }
 
     /// Marks `v` as read (or already noted): the closing walk doesn't report it. What it holds is
