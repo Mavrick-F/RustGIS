@@ -107,9 +107,9 @@ Value and Delete act on its own selection.
 Right-click a column header for **Hide Column**, **Move Left**, **Move Right** and **Show All
 Columns**. A hidden column is only left out of the table: export, selection, expressions and the
 map are unchanged. The toolbar says how many columns are hidden, and clicking it shows them all.
-Hiding the column the rows are sorted by clears the sort. The order and hidden columns, like the
-text in **Filter rows…** and **Selected only**, are kept per table until another project is opened,
-and are not saved in the project.
+Hiding the column the rows are sorted by clears the sort. The order, widths and hidden columns, like
+the text in **Filter rows…** and **Selected only**, are kept per table until another project is
+opened, and are not saved in the project.
 
 **Rename Column…** in the same menu opens the column's name for typing: press Enter to show the
 column by the new name, or click elsewhere (including Close Table) to keep it. Escape cancels the
@@ -211,7 +211,8 @@ it belongs to the first of them.
 
 A standalone table opens from its right-click menu in Layers and is edited as a layer is:
 double-click a cell to change it, and use the toolbar to add a row, add a field or calculate a
-field over every row; a column's menu converts its field or deletes it (**Delete Field**).
+field over the selected rows, or every row when none is selected; a column's menu converts its
+field or deletes it (**Delete Field**).
 Cells, new rows and Calculate Field need editing on (**Edit › Edit**); adding, converting and
 deleting fields don't, as for a layer. Each edit is one undo step. On the desktop, table writes
 run in the background with progress or a busy indicator and **Cancel**. Queued edits run in
@@ -237,7 +238,10 @@ by case cannot be changed there.
 The `edit.*` commands take the table as `"table"` (its name or id) instead of `"layer"`:
 `edit.setValue`, `edit.addField`, `edit.deleteField`, `edit.convertField`, `edit.calculateField`,
 `edit.addFeature` with `"attributes"` and no geometry, which adds a row, and `edit.delete` with
-`"rows"`, which deletes them. As for a layer, a notice says when a field can't hold a value whole
+`"rows"`, which deletes them. `edit.calculateField` also accepts optional `"rows"` in that same
+number-and-run form; omitted or null `"rows"` calculates every row. The attribute-table dialog
+sends its view's selected rows explicitly, or omits `"rows"` when none are selected. As for a
+layer, a notice says when a field can't hold a value whole
 (a fraction in a whole-number field), and when an attribute names no field. A new row's
 attributes match exact field names first, then a unique match ignoring case; an ambiguous name is
 refused. When two keys reach the same field, a notice names the key left out.
@@ -1650,8 +1654,8 @@ instead.
   projection, which the `plane` field names. In a projection local to the area (a national or UTM
   system), every cell has about the same area on the ground; in Web Mercator, cells shrink on the
   ground away from the equator, and stop at 85.05° north and south: Generate Tessellation cuts an
-  area past it there and says so in the run's message, and Aggregate Points to Grid leaves a
-  point past it out and counts it in its notice. A cell whose corners the
+  area past it there and says so in a notice (`dropped.cells`), and Aggregate Points to Grid leaves
+  a point past it out and counts it in its notice. A cell whose corners the
   projection can't take back to longitudes and latitudes is left out, and counted too.
 - **Limits:** a run makes at most 200,000 cells, and one whose area would need far more is refused
   before it's covered, with the count in the message.

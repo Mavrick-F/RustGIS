@@ -45,6 +45,8 @@ fn worldview_swaps_only_untouched_sample_countries() {
     let mut s = world();
     s.mark_saved();
     let n = countries(&s);
+    let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+    let sample_names = names(&s);
     // Not before the view's countries are at hand.
     assert!(!sample::ready(japan));
     assert!(!swap_countries(&mut s, View::DEFAULT, japan));
@@ -52,11 +54,27 @@ fn worldview_swaps_only_untouched_sample_countries() {
     assert!(sample::ready(japan));
     // The layer holds the default countries, not Japan's.
     assert!(!swap_countries(&mut s, japan, View::DEFAULT));
+    // The disputed areas fit the default countries only, so their layer goes and comes back.
+    s.active_layer = s.map().layer_by_name("Disputed areas").map(|l| l.id);
+    s.table_layer = s.active_layer;
     assert!(swap_countries(&mut s, View::DEFAULT, japan));
     assert_eq!(countries(&s), n - 1);
+    assert_eq!(names(&s), ["Cities", "Rivers", "Lakes", "Countries"]);
+    assert_eq!((s.active_layer, s.table_layer), (s.map().layer_by_name("Countries").map(|l| l.id), None));
     assert!(!s.dirty());
     assert!(swap_countries(&mut s, japan, View::DEFAULT));
     assert_eq!(countries(&s), n);
+    assert_eq!(names(&s), sample_names);
+    assert!(!s.dirty());
+    // Someone's own layer of that name stays, and isn't joined by the sample's.
+    let mut own = world();
+    let cities = own.map().layer_by_name("Cities").unwrap().dataset.clone();
+    own.map_mut().layers.iter_mut().find(|l| l.name == "Disputed areas").unwrap().dataset = cities;
+    own.mark_saved();
+    assert!(swap_countries(&mut own, View::DEFAULT, japan));
+    assert_eq!(names(&own), sample_names);
+    assert!(swap_countries(&mut own, japan, View::DEFAULT));
+    assert_eq!(names(&own), sample_names);
     // Not in a project with changes, or a saved one; it still holds the sample's countries (the
     // app then says they're kept).
     s.mark_unsaved();
@@ -125,14 +143,14 @@ fn an_original_worldview_downloads_gzipped() {
 fn sample_project_loads() {
     let s = world();
     let names: Vec<&str> = s.map().layers.iter().map(|l| l.name.as_str()).collect();
-    assert_eq!(names, ["Cities", "Rivers", "Lakes", "Countries"]);
+    assert_eq!(names, ["Cities", "Rivers", "Lakes", "Disputed areas", "Countries"]);
     assert!(s.active_layer.is_some());
     assert!(!sample::world_project().map().bookmarks.is_empty());
 }
 
 #[test]
 fn layer_move_reorders_in_one_undo_step() {
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     let depth = s.undo_depth();
     // Down three places: one command, one undo step.
@@ -4611,7 +4629,7 @@ fn project_save_and_open_roundtrip() {
     s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
     let mut t = new_session(Project::default());
     t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
-    assert_eq!(t.map().layers.len(), 4);
+    assert_eq!(t.map().layers.len(), 5);
     let png = dir.join("map.png");
     t.run("share.exportMap", &json!({"path": png.display().to_string(), "width": 320, "height": 200})).unwrap();
     assert!(std::fs::metadata(&png).unwrap().len() > 1000);
@@ -4662,7 +4680,7 @@ fn project_extension_is_rgis_and_legacy_rgisx_opens() {
     std::fs::copy(&saved, &legacy).unwrap();
     let mut t = new_session(Project::default());
     t.run("project.open", &json!({"path": legacy.display().to_string()})).unwrap();
-    assert_eq!(t.map().layers.len(), 4);
+    assert_eq!(t.map().layers.len(), 5);
     for (name, is) in [("a.rgis", true), ("A.RGISX", true), ("a.rgismap", false), ("a.rgispkg", false), ("rgis", false)] {
         assert_eq!(rustgis_engine::project::is_project_file(name), is, "{name}");
     }
@@ -12742,6 +12760,75 @@ fn a_fitted_scan_answers_its_residuals_and_generates_the_definitive_layer_from_i
         assert!(e.contains("pixels are not loaded"), "{e}");
     }
     assert_eq!(s.map().layers.len(), n);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A fine `cellSize` can ask for a much larger output grid than the scan's file or the layer's current
+/// warp grid (#5498). First fit, refit, Generate Result and project reopen all count the requested
+/// output grid before reading the scan file or warping it; normal `cellSize` requests still succeed.
+#[test]
+fn georeference_refuses_fine_cell_size_before_reading_the_file() {
+    let dir = std::env::temp_dir().join(format!("rustgis-georef-cellsize-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("plate.png");
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])))
+        .save_with_format(&png, image::ImageFormat::Png)
+        .unwrap();
+    // 10 m per pixel on a 40 × 20 scan covers 400 × 200 m.
+    let points: Vec<Value> = [(0.0, 0.0), (40.0, 0.0), (0.0, 20.0), (40.0, 20.0), (20.0, 10.0), (10.0, 15.0)]
+        .iter()
+        .map(|&(c, r)| json!([c, r, 500_000.0 + 10.0 * c, 4_000_000.0 - 10.0 * r]))
+        .collect();
+    let call = |extra: Value, cell: f64| {
+        let mut p = json!({
+            "layer": "plate",
+            "transform": "affine",
+            "pointsCrs": 32613,
+            "points": points,
+            "resampling": "nearest",
+            "cellSize": cell,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+
+    let mut s = world();
+    s.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap();
+    // First fit with a very fine cellSize is refused by the pre-admission budget check.
+    let e = s.run("raster.georeference", &call(json!({"keepSource": true}), 0.0001)).unwrap_err();
+    assert!(e.contains("too large to fit"), "{e}");
+
+    // Normal cellSize (5 m -> 80 × 40) succeeds.
+    let ok = s.run("raster.georeference", &call(json!({"keepSource": true}), 5.0)).unwrap();
+    assert_eq!((ok["width"].as_u64(), ok["height"].as_u64()), (Some(80), Some(40)), "{ok}");
+
+    let saved = serde_json::to_string(&s.project).unwrap();
+    // Remove the file so any call that tries to read it fails with a file error instead of the memory refusal.
+    std::fs::remove_file(&png).unwrap();
+    let e = s.run("raster.georeference", &call(json!({"keepSource": true}), 0.0001)).unwrap_err();
+    assert!(e.contains("too large to fit again"), "{e}");
+    let e = s.run("raster.georeference", &call(json!({"name": "copy"}), 0.0001)).unwrap_err();
+    assert!(e.contains("too large to make a layer from its file"), "{e}");
+
+    // Restore the file and reopen a project whose saved georef requests the fine cellSize.
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])))
+        .save_with_format(&png, image::ImageFormat::Png)
+        .unwrap();
+    let mut doc: Value = serde_json::from_str(&saved).unwrap();
+    doc.pointer_mut("/maps/0/layers/0/raster/georef").expect("saved fit")["cellSize"] = json!(0.0001);
+    let mut reopened = new_session(Project::default());
+    let _ = reopened.run("project.openText", &json!({"text": doc.to_string()}));
+    let rl = reopened.map().layer_by_name("plate").unwrap().raster.clone().unwrap();
+    assert!(rl.data.is_none(), "reopen should refuse without loading pixels");
+    assert!(rl.error.as_deref().is_some_and(|e| e.contains("too large to fit as the project opens")), "{:?}", rl.error);
+
+    let fixture = Project::from_json(include_str!("../../../../schema/fixtures/scan_fit_cell_size.rgis")).unwrap();
+    let georef = fixture.maps[0].layers[0].raster.as_ref().unwrap().georef.as_ref().unwrap();
+    assert_eq!(georef["cellSize"], json!(7.5));
+
     std::fs::remove_dir_all(&dir).ok();
 }
 
