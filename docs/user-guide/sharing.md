@@ -194,7 +194,8 @@ adding (with no file there, adding makes a new GeoPackage). Replacing needs a fe
 attribute table of that name, so a misspelt name changes nothing; tiles, views and other tables
 are never replaced, nor is a table in a related-tables relation. A replaced table's own indexes,
 triggers, titles, descriptions, metadata links and extension records go with it, which the export counts
-([`dropped.table-detail`](loss-codes.md#dropped.table-detail)); it also names any views or triggers
+([`dropped.table-detail`](loss-codes.md#dropped.table-detail)), except the spatial index's triggers
+and those that only keep a stored feature count; it also names any views or triggers
 elsewhere that use the table. The GeoPackage's own triggers don't run while the export writes. A layer read in
 place from the GeoPackage it is exported into is read whole first, rather than a chunk at a
 time, as SQLite can't read and write one file in the same export. Writing into a GeoPackage, as an

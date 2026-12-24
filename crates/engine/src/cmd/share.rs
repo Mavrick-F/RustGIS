@@ -244,23 +244,22 @@ fn report_declaration_change(s: &mut Session, note: Option<NoticeText>) {
     }
 }
 
-/// What a replaced table took with it, counted by kind ("2 indexes and 1 trigger"); none when the
-/// new table has all the old one had.
-fn dropped_with_table(dropped: &GpkgDropped) -> Option<String> {
+/// What a replaced table took with it, counted by kind ("2 indexes, 1 trigger"); none when the new
+/// table has all the old one had.
+fn dropped_with_table(dropped: &GpkgDropped) -> Option<NoticeText> {
     let GpkgDropped { indexes, triggers, descriptions, metadata_links, extensions } = *dropped;
-    let mut kinds: Vec<String> = [
-        (indexes, "index", "indexes"),
-        (triggers, "trigger", "triggers"),
-        (descriptions, "title or description record", "title and description records"),
-        (metadata_links, "metadata link", "metadata links"),
-        (extensions, "extension record", "extension records"),
+    let kinds: Vec<NoticeText> = [
+        (indexes, "{count} index", "{count} indexes"),
+        (triggers, "{count} trigger", "{count} triggers"),
+        (descriptions, "{count} title or description record", "{count} title and description records"),
+        (metadata_links, "{count} metadata link", "{count} metadata links"),
+        (extensions, "{count} extension record", "{count} extension records"),
     ]
     .into_iter()
     .filter(|(n, ..)| *n > 0)
-    .map(|(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
+    .map(|(n, one, many)| NoticeText::format(if n == 1 { one } else { many }, [("count", n.to_string().into())]))
     .collect();
-    let last = kinds.pop()?;
-    Some(if kinds.is_empty() { last } else { format!("{} and {last}", kinds.join(", ")) })
+    (!kinds.is_empty()).then(|| NoticeText::list(kinds))
 }
 
 /// File-only GeoPackage diagnostics, available even if delivery cannot refresh live layers, each
@@ -287,14 +286,18 @@ fn table_write_notes(path: &str, gpkg: &GpkgTable, default: &str, table: &GpkgWr
     }
     if gpkg.mode != GpkgMode::NewFile {
         let note = if !table.replaced {
-            (format!("{path}: added the table {}", table.table), None)
+            (format!("{path}: added the table {}", table.table).into(), None)
         } else if let Some(dropped) = dropped_with_table(&table.dropped) {
-            let note = format!("{path}: replaced its table {}, dropping the old table's {dropped}", table.table);
+            let note = NoticeText::format(
+                "{path}: replaced its table {table}, dropping the old table's {dropped}",
+                [("path", path.to_string().into()), ("table", table.table.clone().into()), ("dropped", dropped)],
+            );
             (note, Some(LossCode::DroppedTableDetail))
         } else {
-            (format!("{path}: replaced its table {}", table.table), None)
+            let args = [("path", path.to_string().into()), ("table", table.table.clone().into())];
+            (NoticeText::format("{path}: replaced its table {table}", args), None)
         };
-        notes.push((note.0.into(), note.1));
+        notes.push(note);
         if !table.dependents.is_empty() {
             let n = table.dependents.len();
             notes.push((

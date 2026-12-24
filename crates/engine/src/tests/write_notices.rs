@@ -556,6 +556,8 @@ fn write_notices_withdraw_rolled_back_geopackage_layer_refreshes() {
         assert_eq!(result.is_err(), fails, "{result:?}");
         let notices = s.notices_since(mark);
         assert_eq!(notices.iter().filter(|n| n.text.contains("replaced its table Countries")).count(), 1, "{notices:?}");
+        // The table had only what the export makes again.
+        assert!(notices.iter().all(|n| n.loss != Some(rustgis_data::loss::LossCode::DroppedTableDetail)), "{notices:?}");
         assert_eq!(notices.iter().filter(|n| n.text.contains("in place, now the new table")).count(), usize::from(!fails), "{notices:?}");
         assert_eq!(kind(&s), if fails { GeometryType::Polygon } else { GeometryType::Point });
         assert_eq!(rustgis_data::source::open_path(&path, Some("Countries")).unwrap().info().geometry_type, GeometryType::Point);

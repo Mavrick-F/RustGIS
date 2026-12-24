@@ -330,34 +330,45 @@ fn with_article(kind: &str) -> String {
 /// spatial index that isn't an R-tree is left, and the new table's index then refused. Returns
 /// what the new table is made without.
 fn drop_table(conn: &Connection, table: &str) -> Result<GpkgDropped> {
-    let count = |sql: &str| conn.query_row(sql, [table], |r| r.get::<_, i64>(0)).map(|n| usize::try_from(n).unwrap_or(0));
+    let count = |sql: &str| conn.query_row(sql, [table], |r| r.get::<_, i64>(0)).map(|n| usize::try_from(n).unwrap_or(0)).map_err(err);
+    // A file whose records lack a column has none of what it holds.
+    let count_in = |records: &str, column: &str, sql: &str| {
+        let there: bool = conn
+            .query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE lower(name) = ?2)", [records, column], |r| r.get(0))
+            .map_err(err)?;
+        if there { count(sql) } else { Ok(0) }
+    };
+    let described = count_in(
+        "gpkg_contents",
+        "description",
+        "SELECT count(*) FROM gpkg_contents WHERE lower(table_name) = lower(?1) AND description != ''",
+    )?;
+    // A title that is the table's name, numbered or not, is what any export gives it.
+    let titled = count_in(
+        "gpkg_contents",
+        "identifier",
+        "SELECT count(*) FROM gpkg_contents WHERE lower(table_name) = lower(?1) AND identifier != ''
+            AND lower(identifier) != lower(table_name)
+            AND NOT (lower(substr(identifier, 1, length(table_name) + 1)) = lower(table_name) || '_'
+                AND substr(identifier, length(table_name) + 2) NOT GLOB '*[^0-9]*')",
+    )?;
     let mut dropped = GpkgDropped {
-        indexes: count("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND lower(tbl_name) = lower(?1)").map_err(err)?,
-        // Not the spatial index's, made again, nor those that keep GDAL's feature count.
+        indexes: count("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND lower(tbl_name) = lower(?1)")?,
+        // Not those that keep GDAL's feature count; the spatial index's are taken off below.
         triggers: count(
             "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = lower(?1)
-                AND lower(substr(name, 1, length(tbl_name) + 7)) != 'rtree_' || lower(tbl_name) || '_'
                 AND lower(name) NOT IN ('trigger_insert_feature_count_' || lower(tbl_name), 'trigger_delete_feature_count_' || lower(tbl_name))",
-        )
-        .map_err(err)?,
-        // Its own; a title that is its name, numbered or not, is what any export gives it. A file
-        // whose contents lack these columns has none to lose.
-        descriptions: count("SELECT count(*) FROM gpkg_contents WHERE lower(table_name) = lower(?1) AND description != ''").unwrap_or(0)
-            + count(
-                "SELECT count(*) FROM gpkg_contents WHERE lower(table_name) = lower(?1) AND identifier != ''
-                    AND lower(identifier) != lower(table_name)
-                    AND lower(substr(identifier, 1, length(table_name) + 1)) != lower(table_name) || '_'",
-            )
-            .unwrap_or(0),
+        )?,
+        descriptions: described + titled,
         ..GpkgDropped::default()
     };
-    // The spatial index is made again, and a geometry type's record describes the old rows. Where
-    // they can't be told apart, all are counted.
-    let remade_extensions = count(
+    // The spatial index is made again, and a geometry type's record describes the old rows.
+    let remade_extensions = count_in(
+        "gpkg_extensions",
+        "extension_name",
         "SELECT count(*) FROM gpkg_extensions WHERE lower(table_name) = lower(?1)
             AND (lower(extension_name) = 'gpkg_rtree_index' OR substr(lower(extension_name), 1, 10) = 'gpkg_geom_')",
-    )
-    .unwrap_or(0);
+    )?;
     let has = |t: &str| object(conn, t).map(|k| k.as_deref() == Some("table"));
     let mut sql = String::new();
     if has("gpkg_geometry_columns")? {
@@ -365,6 +376,19 @@ fn drop_table(conn: &Connection, table: &str) -> Result<GpkgDropped> {
         let columns = st.query_map([table], |r| r.get::<_, String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
         for c in columns {
             let index = format!("rtree_{table}_{c}");
+            // The triggers GeoPackage 1.0 to 1.4 keep it with, not another of a like name.
+            let kept_by: usize = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = lower(?1)
+                        AND lower(substr(name, 1, length(?2) + 1)) = lower(?2) || '_'
+                        AND lower(substr(name, length(?2) + 2)) IN
+                            ('insert', 'delete', 'update1', 'update2', 'update3', 'update4', 'update5', 'update6', 'update7')",
+                    [table, &index],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|n| usize::try_from(n).unwrap_or(0))
+                .map_err(err)?;
+            dropped.triggers = dropped.triggers.saturating_sub(kept_by);
             let rtree: bool = conn
                 .query_row(
                     // Its declaration without spaces, line breaks and quotes of any kind, so `USING "rtree" (`

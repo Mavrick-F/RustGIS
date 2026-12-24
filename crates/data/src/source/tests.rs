@@ -5649,7 +5649,8 @@ fn geopackage_replacing_a_table_counts_what_goes_with_it() {
             BEGIN UPDATE gpkg_ogr_contents SET feature_count = feature_count + 1 WHERE lower(table_name) = lower('Permits'); END;
          CREATE TRIGGER \"trigger_delete_feature_count_Permits\" AFTER DELETE ON \"Permits\"
             BEGIN UPDATE gpkg_ogr_contents SET feature_count = feature_count - 1 WHERE lower(table_name) = lower('Permits'); END;
-         INSERT INTO gpkg_extensions VALUES ('Permits', 'geom', 'gpkg_geom_CURVEPOLYGON', 'http://example.test', 'read-write');");
+         INSERT INTO gpkg_extensions VALUES ('Permits', 'geom', 'gpkg_geom_CURVEPOLYGON', 'http://example.test', 'read-write');
+         UPDATE gpkg_contents SET identifier = 'Permits_2' WHERE table_name = 'Permits';");
     assert_eq!(replace(), GpkgDropped::default());
     // Records of another table aren't this one's.
     run("CREATE TABLE gpkg_data_columns (table_name TEXT NOT NULL, column_name TEXT NOT NULL, description TEXT);
@@ -5657,10 +5658,11 @@ fn geopackage_replacing_a_table_counts_what_goes_with_it() {
          CREATE TABLE gpkg_metadata_reference (reference_scope TEXT NOT NULL, table_name TEXT);
          INSERT INTO gpkg_metadata_reference VALUES ('table', 'Permits'), ('geopackage', NULL);
          INSERT INTO gpkg_extensions VALUES ('Permits', 'n', 'acme_units', 'http://example.test', 'read-write');
-         UPDATE gpkg_contents SET description = 'Issued permits', identifier = 'Permits of 2026' WHERE table_name = 'Permits';
+         UPDATE gpkg_contents SET description = 'Issued permits', identifier = 'Permits_2026 issued' WHERE table_name = 'Permits';
          CREATE INDEX by_n ON Permits (n); CREATE UNIQUE INDEX by_place ON Permits (geom);
-         CREATE TRIGGER noted AFTER INSERT ON Permits BEGIN SELECT 1; END;");
-    assert_eq!(replace(), GpkgDropped { indexes: 2, triggers: 1, descriptions: 4, metadata_links: 1, extensions: 1 });
+         CREATE TRIGGER noted AFTER INSERT ON Permits BEGIN SELECT 1; END;
+         CREATE TRIGGER rtree_Permits_audit AFTER INSERT ON Permits BEGIN SELECT 1; END;");
+    assert_eq!(replace(), GpkgDropped { indexes: 2, triggers: 2, descriptions: 4, metadata_links: 1, extensions: 1 });
     assert_eq!(replace(), GpkgDropped::default(), "nothing is left to drop");
 }
 
