@@ -907,7 +907,7 @@ pub fn run(id: &str, inputs: &dyn Inputs, params: &Value) -> Result<ToolResult, 
                 Some((_, runner)) => runner(spec, inputs, &p),
                 None => (spec.run)(inputs, &p),
             };
-            with_pole_loop_notes(result, spec, inputs, &p)
+            with_zm_note(with_pole_loop_notes(result, spec, inputs, &p), spec, &read, &p)
         })
     }))
     .unwrap_or_else(|payload| {
@@ -952,6 +952,46 @@ fn with_pole_loop_notes(result: Result<ToolResult, String>, spec: &ToolSpec, inp
     }
 }
 
+/// A tool's result with a `dropped.zm` loss when the features it read had heights or measures
+/// (Z or M) and the features it made have none, and it said nothing of them itself (#726): most
+/// tools work in x and y and build their output from them, so whatever a tool does, heights given
+/// to it are kept or said to be dropped. A tool that keeps them for some of its features, or
+/// that says `dropped.zm` or `approximated.zm` itself, is left to its own account. A result
+/// without features that have a geometry (a table, a selection, a raster, a file) drops nothing.
+fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &LoopsRead<'_>, p: &Value) -> Result<ToolResult, String> {
+    use rustgis_data::loss::{LossCode, LossMessage};
+    let mut r = result?;
+    if r.losses.iter().any(|l| matches!(l.code, LossCode::DroppedZm | LossCode::ApproximatedZm)) {
+        return Ok(r);
+    }
+    let made: Vec<&Dataset> = match &r.output {
+        Output::Layer(ds) | Output::Update { dataset: ds, .. } => vec![ds],
+        Output::Layers(layers) => layers
+            .iter()
+            .filter_map(|l| match l {
+                OutputLayer::Vector(ds) => Some(ds),
+                OutputLayer::Raster { .. } | OutputLayer::Table(_) => None,
+            })
+            .collect(),
+        Output::Selection { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
+    };
+    let shaped = made.iter().any(|ds| ds.features.rows().any(|row| row.geometry().is_some()));
+    if !shaped || made.iter().any(|ds| ds.features.rows().any(|row| row.zm().is_some())) {
+        return Ok(r);
+    }
+    let n = inputs.zm_rows(spec, p);
+    if n > 0 {
+        r.losses.push(LossMessage {
+            code: LossCode::DroppedZm,
+            text: format!(
+                "{}: {n} feature(s) it read had Z or M values (heights or measures), which its result doesn't have: the tool works in x and y",
+                spec.name
+            ),
+        });
+    }
+    Ok(r)
+}
+
 /// A tool's inputs with the polygons that loop around a pole read as the areas they enclose
 /// ([`pole_loops`], #1354), for the tools that read areas in the analysis plane
 /// ([`READ_AREAS_IN_THE_PLANE`]): each layer the tool names that has such a polygon is given as a
@@ -969,6 +1009,9 @@ struct LoopsRead<'a> {
     /// features ([`Inputs::pieces_pole_loops`]): those with no side to read. By layer name, in
     /// ASCII lowercase.
     pieced_loops: std::cell::RefCell<Vec<(String, (usize, usize))>>,
+    /// The features with heights or measures in the pieces of the layers read a piece at a time
+    /// ([`with_zm_note`]).
+    pieced_zm: std::cell::Cell<u64>,
 }
 
 impl<'a> LoopsRead<'a> {
@@ -996,7 +1039,35 @@ impl<'a> LoopsRead<'a> {
                 }
             }
         }
-        Ok(LoopsRead { inner, active, read, pieced_loops: std::cell::RefCell::new(Vec::new()) })
+        Ok(LoopsRead { inner, active, read, pieced_loops: std::cell::RefCell::new(Vec::new()), pieced_zm: std::cell::Cell::new(0) })
+    }
+
+    /// How many of the features the run of `spec` with `p` read have heights or measures: of each
+    /// layer it names, the rows it reads ([`Inputs::selection`], every row when that is empty), as
+    /// the inputs hold them, and those of the pieces of a layer read a piece at a time.
+    fn zm_rows(&self, spec: &ToolSpec, p: &Value) -> u64 {
+        let mut seen: Vec<String> = Vec::new();
+        let mut n = self.pieced_zm.get();
+        let layers = spec.params.iter().filter(|param| {
+            matches!(
+                param.kind,
+                ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::LineLayer | ParamKind::VectorLayer
+            )
+        });
+        for name in layers.filter_map(|param| p.get(param.name).and_then(Value::as_str)) {
+            let key = name.to_ascii_lowercase();
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let Some(ds) = self.inner.dataset(name) else { continue };
+            let with = match self.inner.selection(name) {
+                [] => ds.features.rows().filter(|row| row.zm().is_some()).count(),
+                rows => rows.iter().filter(|&&row| ds.features.zm(row).is_some()).count(),
+            };
+            n = n.saturating_add(with as u64);
+        }
+        n
     }
 }
 
@@ -1027,12 +1098,20 @@ impl Inputs for LoopsRead<'_> {
         self.inner.query_rows(layer)
     }
     fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+        let count = |piece: &Dataset| {
+            let with = piece.features.rows().filter(|row| row.zm().is_some()).count() as u64;
+            self.pieced_zm.set(self.pieced_zm.get().saturating_add(with));
+        };
         // A tool whose loops aren't read: the pieces as they are.
         if !self.active {
-            return self.inner.pieces(layer, visit);
+            return self.inner.pieces(layer, &mut |piece| {
+                count(piece);
+                visit(piece)
+            });
         }
         let (mut rings, mut features) = (0, 0);
         let done = self.inner.pieces(layer, &mut |piece| {
+            count(piece);
             let read = if piece.geometry_type == rustgis_data::GeometryType::Polygon { pole_loops::read_layer(piece)? } else { None };
             let piece = read.as_ref().unwrap_or(piece);
             let (r, f) = rustgis_data::pole_loop_count((0..piece.features.len()).filter_map(|i| piece.features.geometry(i)));
@@ -1284,7 +1363,7 @@ pub fn run_resolved(
                     Some(runner) => runner(tool.spec, inputs, &params),
                     None => (tool.spec.run)(inputs, &params),
                 };
-                with_pole_loop_notes(result, tool.spec, inputs, &params)
+                with_zm_note(with_pole_loop_notes(result, tool.spec, inputs, &params), tool.spec, &read, &params)
             })
         }))
         .unwrap_or_else(|payload| {

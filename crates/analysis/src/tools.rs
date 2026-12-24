@@ -13836,6 +13836,45 @@ mod tests {
         }
     }
 
+    /// A tool given features with heights or measures keeps them or says it dropped them (#726):
+    /// one that builds its output in x and y gets a `dropped.zm` loss with their count; one that
+    /// keeps them, one that makes no features, and the same runs in x and y alone say nothing.
+    #[test]
+    fn a_tool_given_heights_keeps_them_or_says_it_dropped_them() {
+        use rustgis_data::loss::LossCode;
+        use rustgis_data::{Shape, Zm, ZmDrops};
+        let layer = |tall: &[usize]| {
+            let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Integer)]);
+            for i in 0..3 {
+                ds.push(Some(Geometry::Point(Coord::new(10.0 + i as f64 * 0.01, 45.0))), vec![Value::Int(i)]);
+            }
+            for &row in tall {
+                let geometry = ds.features.geometry(row).unwrap().clone();
+                let zm = Zm::new(Some(vec![100.0 + row as f64]), None).unwrap();
+                ds.features.set_shape(row, Some(Shape::with_zm(geometry, zm).unwrap()), &mut ZmDrops::default());
+            }
+            Map(HashMap::from([("pts".to_string(), ds)]))
+        };
+        let zm_losses =
+            |r: &ToolResult| r.losses.iter().filter(|l| l.code == LossCode::DroppedZm).map(|l| l.text.clone()).collect::<Vec<_>>();
+        let buffer = |m: &Map| crate::run("buffer", m, &serde_json::json!({"input": "pts", "distance": 50})).unwrap();
+        // Lossy: two of the three points had a height, and a buffer has none.
+        let said = zm_losses(&buffer(&layer(&[0, 2])));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Buffer: 2 feature(s) it read had Z or M values"), "{said:?}");
+        // Clean: no point had one.
+        assert!(zm_losses(&buffer(&layer(&[]))).is_empty());
+        // Kept: Export Features copies the rows whole.
+        let kept = crate::run("exportFeatures", &layer(&[0, 2]), &serde_json::json!({"input": "pts"})).unwrap();
+        assert!(zm_losses(&kept).is_empty(), "{:?}", kept.losses);
+        let Output::Layer(out) = &kept.output else { panic!("a layer") };
+        assert_eq!(out.features.zm(2).and_then(Zm::z), Some(&[102.0][..]));
+        assert_eq!(out.features.zm(1), None);
+        // No features made: statistics read values only.
+        let stats = crate::run("summaryStatistics", &layer(&[0, 2]), &serde_json::json!({"input": "pts", "field": "v"})).unwrap();
+        assert!(zm_losses(&stats).is_empty(), "{:?}", stats.losses);
+    }
+
     struct RasterMap<'a> {
         datasets: HashMap<String, Dataset>,
         rasters: HashMap<String, &'a rustgis_data::raster::Raster>,
