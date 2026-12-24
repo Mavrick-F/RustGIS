@@ -5497,7 +5497,13 @@ fn geopackage_export_adds_and_replaces_tables_and_keeps_the_others() {
         written,
         (
             0,
-            Some(GpkgWritten { table: "permits".into(), replaced: false, dependents: vec![], declaration_changes: Default::default() }),
+            Some(GpkgWritten {
+                table: "permits".into(),
+                replaced: false,
+                dependents: vec![],
+                declaration_changes: Default::default(),
+                dropped: Default::default()
+            }),
             Vec::new()
         )
     );
@@ -5552,7 +5558,8 @@ fn geopackage_export_adds_and_replaces_tables_and_keeps_the_others() {
             table: "permits".into(),
             replaced: true,
             dependents: vec!["recent_permits".into()],
-            declaration_changes: Default::default()
+            declaration_changes: Default::default(),
+            dropped: Default::default()
         })
     );
     assert_eq!(stamp(&path), "2999-01-01T00:00:00.001Z");
@@ -5575,7 +5582,13 @@ fn geopackage_export_adds_and_replaces_tables_and_keeps_the_others() {
     let more = write_path_to(&fewer, &path, Crs::WebMercator, &to(GpkgMode::AddTable, Some("permits_2027"))).unwrap();
     assert_eq!(
         more.1,
-        Some(GpkgWritten { table: "permits_2027".into(), replaced: false, dependents: vec![], declaration_changes: Default::default() })
+        Some(GpkgWritten {
+            table: "permits_2027".into(),
+            replaced: false,
+            dependents: vec![],
+            declaration_changes: Default::default(),
+            dropped: Default::default()
+        })
     );
     // Its spatial index triggers mention `permits` within their own table's name, but don't use
     // it, so replacing `permits` again names only the view.
@@ -5586,7 +5599,8 @@ fn geopackage_export_adds_and_replaces_tables_and_keeps_the_others() {
             table: "permits".into(),
             replaced: true,
             dependents: vec!["recent_permits".into()],
-            declaration_changes: Default::default()
+            declaration_changes: Default::default(),
+            dropped: Default::default()
         })
     );
     // Replacing a table not there (a misspelt name) is refused rather than adding one.
@@ -5610,6 +5624,44 @@ fn geopackage_export_adds_and_replaces_tables_and_keeps_the_others() {
     assert_eq!(c.query_row("SELECT count(*) FROM owners", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
     drop(c);
     assert_eq!(read("parcels", None).len(), 1, "untouched throughout");
+}
+
+/// Replacing a table counts what the new one is made without, each kind by itself, and nothing for
+/// a table with only what every export makes (its spatial index) or a program keeps for speed (the
+/// feature count GDAL's triggers keep).
+#[test]
+fn geopackage_replacing_a_table_counts_what_goes_with_it() {
+    use crate::io::{GpkgDropped, GpkgMode, GpkgTable, write_path_to};
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("county.gpkg");
+    let mut permits = Dataset::new("Permits", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    permits.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Int(1)]);
+    crate::io::write_path(&permits, &path).unwrap();
+    let replace = || {
+        let to = GpkgTable { mode: GpkgMode::ReplaceTable, name: None };
+        write_path_to(&permits, &path, Crs::LonLat, &to).unwrap().1.unwrap().dropped
+    };
+    let run = |sql: &str| rusqlite::Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+    // As GDAL leaves a table: its spatial index, and a feature count kept by triggers.
+    run("CREATE TABLE gpkg_ogr_contents (table_name TEXT NOT NULL PRIMARY KEY, feature_count INTEGER DEFAULT NULL);
+         INSERT INTO gpkg_ogr_contents VALUES ('Permits', 1);
+         CREATE TRIGGER \"trigger_insert_feature_count_Permits\" AFTER INSERT ON \"Permits\"
+            BEGIN UPDATE gpkg_ogr_contents SET feature_count = feature_count + 1 WHERE lower(table_name) = lower('Permits'); END;
+         CREATE TRIGGER \"trigger_delete_feature_count_Permits\" AFTER DELETE ON \"Permits\"
+            BEGIN UPDATE gpkg_ogr_contents SET feature_count = feature_count - 1 WHERE lower(table_name) = lower('Permits'); END;
+         INSERT INTO gpkg_extensions VALUES ('Permits', 'geom', 'gpkg_geom_CURVEPOLYGON', 'http://example.test', 'read-write');");
+    assert_eq!(replace(), GpkgDropped::default());
+    // Records of another table aren't this one's.
+    run("CREATE TABLE gpkg_data_columns (table_name TEXT NOT NULL, column_name TEXT NOT NULL, description TEXT);
+         INSERT INTO gpkg_data_columns VALUES ('permits', 'n', 'Number'), ('Permits', 'geom', 'Place'), ('other', 'n', 'Number');
+         CREATE TABLE gpkg_metadata_reference (reference_scope TEXT NOT NULL, table_name TEXT);
+         INSERT INTO gpkg_metadata_reference VALUES ('table', 'Permits'), ('geopackage', NULL);
+         INSERT INTO gpkg_extensions VALUES ('Permits', 'n', 'acme_units', 'http://example.test', 'read-write');
+         UPDATE gpkg_contents SET description = 'Issued permits', identifier = 'Permits of 2026' WHERE table_name = 'Permits';
+         CREATE INDEX by_n ON Permits (n); CREATE UNIQUE INDEX by_place ON Permits (geom);
+         CREATE TRIGGER noted AFTER INSERT ON Permits BEGIN SELECT 1; END;");
+    assert_eq!(replace(), GpkgDropped { indexes: 2, triggers: 1, descriptions: 4, metadata_links: 1, extensions: 1 });
+    assert_eq!(replace(), GpkgDropped::default(), "nothing is left to drop");
 }
 
 /// An export into an existing GeoPackage never replaces what isn't a feature or attribute table

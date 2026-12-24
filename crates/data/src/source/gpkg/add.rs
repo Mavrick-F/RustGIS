@@ -2,6 +2,7 @@
 //! tables replaced, in a single transaction that leaves the file's other tables as they were.
 
 use super::{FEATURE_METADATA, GpkgWritten, Redo, WGS84_WKT, create_table, err, fill, plan, quote, register};
+use crate::io::GpkgDropped;
 use crate::raster::Crs;
 use crate::{DataError, Field, GeometryType, Result};
 use rusqlite::config::DbConfig;
@@ -88,8 +89,8 @@ pub(super) fn write_features(
                 crate::progress::check()?;
                 tx.commit().map_err(err)?;
                 let replace = previous.is_some();
-                let dependents = previous.map(|p| p.dependents).unwrap_or_default();
-                return Ok(GpkgWritten { table: layout.table, replaced: replace, dependents, declaration_changes });
+                let (dependents, dropped) = previous.map(|p| (p.dependents, p.dropped)).unwrap_or_default();
+                return Ok(GpkgWritten { table: layout.table, replaced: replace, dependents, declaration_changes, dropped });
             }
         }
     }
@@ -185,12 +186,13 @@ struct Declarations {
 struct ReplacedTable {
     dependents: Vec<String>,
     declarations: Option<Declarations>,
+    dropped: GpkgDropped,
 }
 
 /// Clears the way for table `table`: nothing of that name, or (with `replace`, which needs one) a
 /// feature or attribute table of it, dropped with its spatial index and its GeoPackage records.
-/// Returns the declarations and dependent views and triggers of a replaced table. Anything
-/// else of the name is refused.
+/// Returns the declarations and dependent views and triggers of a replaced table, and what went
+/// with it. Anything else of the name is refused.
 fn make_room(conn: &Connection, file: &str, table: &str, replace: bool) -> Result<Option<ReplacedTable>> {
     let registered: Option<(String, String)> = conn
         .query_row("SELECT table_name, data_type FROM gpkg_contents WHERE lower(table_name) = lower(?1)", [table], |r| {
@@ -228,8 +230,8 @@ fn make_room(conn: &Connection, file: &str, table: &str, replace: bool) -> Resul
             }
             let dependents = dependents(conn, &old)?;
             let old_declarations = declarations(conn, &old);
-            drop_table(conn, &old)?;
-            Ok(Some(ReplacedTable { dependents, declarations: old_declarations }))
+            let dropped = drop_table(conn, &old)?;
+            Ok(Some(ReplacedTable { dependents, declarations: old_declarations, dropped }))
         }
         (_, Some((old, data_type))) => Err(DataError::Format(format!(
             "{file}: {old} is a {data_type} table, which an export doesn't replace; choose another table name"
@@ -325,8 +327,37 @@ fn with_article(kind: &str) -> String {
 
 /// Drops feature or attribute table `table`, its spatial indexes, and its rows in the GeoPackage
 /// tables that describe it (the optional ones where the file has them). A table named as its
-/// spatial index that isn't an R-tree is left, and the new table's index then refused.
-fn drop_table(conn: &Connection, table: &str) -> Result<()> {
+/// spatial index that isn't an R-tree is left, and the new table's index then refused. Returns
+/// what the new table is made without.
+fn drop_table(conn: &Connection, table: &str) -> Result<GpkgDropped> {
+    let count = |sql: &str| conn.query_row(sql, [table], |r| r.get::<_, i64>(0)).map(|n| usize::try_from(n).unwrap_or(0));
+    let mut dropped = GpkgDropped {
+        indexes: count("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND lower(tbl_name) = lower(?1)").map_err(err)?,
+        // Not the spatial index's, made again, nor those that keep GDAL's feature count.
+        triggers: count(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = lower(?1)
+                AND lower(substr(name, 1, length(tbl_name) + 7)) != 'rtree_' || lower(tbl_name) || '_'
+                AND lower(name) NOT IN ('trigger_insert_feature_count_' || lower(tbl_name), 'trigger_delete_feature_count_' || lower(tbl_name))",
+        )
+        .map_err(err)?,
+        // Its own; a title that is its name, numbered or not, is what any export gives it. A file
+        // whose contents lack these columns has none to lose.
+        descriptions: count("SELECT count(*) FROM gpkg_contents WHERE lower(table_name) = lower(?1) AND description != ''").unwrap_or(0)
+            + count(
+                "SELECT count(*) FROM gpkg_contents WHERE lower(table_name) = lower(?1) AND identifier != ''
+                    AND lower(identifier) != lower(table_name)
+                    AND lower(substr(identifier, 1, length(table_name) + 1)) != lower(table_name) || '_'",
+            )
+            .unwrap_or(0),
+        ..GpkgDropped::default()
+    };
+    // The spatial index is made again, and a geometry type's record describes the old rows. Where
+    // they can't be told apart, all are counted.
+    let remade_extensions = count(
+        "SELECT count(*) FROM gpkg_extensions WHERE lower(table_name) = lower(?1)
+            AND (lower(extension_name) = 'gpkg_rtree_index' OR substr(lower(extension_name), 1, 10) = 'gpkg_geom_')",
+    )
+    .unwrap_or(0);
     let has = |t: &str| object(conn, t).map(|k| k.as_deref() == Some("table"));
     let mut sql = String::new();
     if has("gpkg_geometry_columns")? {
@@ -357,8 +388,14 @@ fn drop_table(conn: &Connection, table: &str) -> Result<()> {
         ["gpkg_geometry_columns", "gpkg_extensions", "gpkg_data_columns", "gpkg_metadata_reference", "gpkg_ogr_contents", "gpkg_contents"]
     {
         if has(records)? {
-            conn.execute(&format!("DELETE FROM {records} WHERE lower(table_name) = lower(?1)"), [table]).map_err(err)?;
+            let n = conn.execute(&format!("DELETE FROM {records} WHERE lower(table_name) = lower(?1)"), [table]).map_err(err)?;
+            match records {
+                "gpkg_data_columns" => dropped.descriptions += n,
+                "gpkg_metadata_reference" => dropped.metadata_links = n,
+                "gpkg_extensions" => dropped.extensions = n.saturating_sub(remade_extensions),
+                _ => {}
+            }
         }
     }
-    Ok(())
+    Ok(dropped)
 }
