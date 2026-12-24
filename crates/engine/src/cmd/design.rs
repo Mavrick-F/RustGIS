@@ -1716,11 +1716,25 @@ enum Space {
 fn modify_in(
     s: &mut Session,
     space: impl Fn(u32) -> Space,
+    change: impl FnMut((u32, usize), &Geometry) -> Result<Option<Geometry>, String>,
+) -> CmdResult {
+    // Said however the edit ends: a standalone rollback withdraws it, while a non-atomic plugin
+    // step that fails on a later layer keeps earlier layers' writes and their notice.
+    let mut drops = rustgis_data::ZmDrops::default();
+    let done = modify_in_counting(s, space, change, &mut drops);
+    super::edit::say_zm_drops(s, &drops, "Modify");
+    done
+}
+
+/// [`modify_in`], counting into `drops` any rows whose heights and measures it dropped.
+fn modify_in_counting(
+    s: &mut Session,
+    space: impl Fn(u32) -> Space,
     mut change: impl FnMut((u32, usize), &Geometry) -> Result<Option<Geometry>, String>,
+    drops: &mut rustgis_data::ZmDrops,
 ) -> CmdResult {
     let mut n = 0;
     let mut unplaced: Vec<(String, usize)> = Vec::new();
-    let mut drops = rustgis_data::ZmDrops::default();
     let ids: Vec<u32> = s.map().layers.iter().filter(|l| !l.selection.is_empty() && !l.is_raster()).map(|l| l.id).collect();
     for id in ids {
         let mut changes = Vec::new();
@@ -1760,7 +1774,7 @@ fn modify_in(
             let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
             let Some(before) = l.dataset.features.row(r).map(RowRef::to_feature) else { continue };
             // The row's own vertices, moved: each keeps its height and measure.
-            l.dataset.features.move_geometry(r, g, &mut drops);
+            l.dataset.features.move_geometry(r, g, drops);
             changes.push(Change { before: Some(before), row: Some(r) });
             n += 1;
         }
@@ -1779,7 +1793,6 @@ fn modify_in(
     if !unplaced.is_empty() {
         s.warn(format!("{}, so they were left as they were", unplaced_said(&unplaced)));
     }
-    super::edit::say_zm_drops(s, &drops, "Modify");
     Ok(json!({"modified": n}))
 }
 
@@ -1873,8 +1886,7 @@ fn edit_vertex(s: &mut Session, p: &Json) -> CmdResult {
     // edited too (#2032 C2f-7).
     if action == "delete" || own_at.is_some() {
         let (g, v, given) = vertex_edit(stored, action, v, || own_at.ok_or_else(|| "x and y are both required".to_string()))?;
-        replace_shape_own(s, id, row, shape_of(g)?)?;
-        say_inserted(s, given);
+        replace_shape_own_given(s, id, row, shape_of(g)?, given)?;
         return Ok(json!({"part": v.part, "ring": v.ring, "index": v.index}));
     }
     // In longitude/latitude, from the layer's own coordinates (`replace_shape` writes it back).
@@ -1883,13 +1895,11 @@ fn edit_vertex(s: &mut Session, p: &Json) -> CmdResult {
         // A feature with a place that has no longitude/latitude: edited as stored, the place given
         // in longitude/latitude written in the layer's coordinates (a place snapped to as stored).
         let (g, v, given) = vertex_edit(stored, action, v, || lonlat_in_own(s, id, lonlat_place(p)?))?;
-        replace_shape_own(s, id, row, shape_of(g)?)?;
-        say_inserted(s, given);
+        replace_shape_own_given(s, id, row, shape_of(g)?, given)?;
         return Ok(json!({"part": v.part, "ring": v.ring, "index": v.index}));
     };
     let (g, v, given) = vertex_edit(g, action, v, || lonlat_place(p))?;
-    replace_shape(s, id, row, g)?;
-    say_inserted(s, given);
+    replace_shape(s, id, row, g, given)?;
     Ok(json!({"part": v.part, "ring": v.ring, "index": v.index}))
 }
 
@@ -2076,23 +2086,35 @@ pub(crate) fn replace_geometry_own(s: &mut Session, id: u32, row: usize, g: Geom
 
 /// [`replace_geometry`] with an edit of the feature's own vertices, each with its height and
 /// measure: written in the layer's own coordinates, the vertices keeping theirs.
-fn replace_shape(s: &mut Session, id: u32, row: usize, g: GeometryZ) -> Result<(), String> {
+fn replace_shape(s: &mut Session, id: u32, row: usize, g: GeometryZ, given: Option<rustgis_data::Inserted>) -> Result<(), String> {
     let lonlat = g.geometry();
     super::edit::validate(&lonlat)?;
     let original = s.map().layer(id).and_then(|l| l.dataset.features.geometry(row));
     let held = held_places(s, id, &original.into_iter().collect::<Vec<_>>(), &[&lonlat]);
     let own = s.map().layer(id).ok_or("no such layer")?.dataset.edit_from_lonlat(lonlat, &held)?;
     // Written back vertex for vertex; were it not, the shape is in x and y, and the write says so.
-    let shape = match g.placed(&own) {
-        Some(g) => shape_of(g)?,
-        None => rustgis_data::Shape::flat(own),
+    let (shape, given) = match g.placed(&own) {
+        Some(g) => (shape_of(g)?, given),
+        None => (rustgis_data::Shape::flat(own), None),
     };
-    replace_shape_own(s, id, row, shape)
+    replace_shape_own_given(s, id, row, shape, given)
 }
 
 /// [`replace_geometry_own`] with the heights and measures of the shape's vertices when it has
 /// them. A shape in x and y alone given to a feature that has them drops them, which is said.
 pub(crate) fn replace_shape_own(s: &mut Session, id: u32, row: usize, shape: rustgis_data::Shape) -> Result<(), String> {
+    replace_shape_own_given(s, id, row, shape, None)
+}
+
+/// [`replace_shape_own`], also saying an inserted vertex's approximation before `apply` runs so
+/// a non-atomic plugin step that retains the write on failure keeps the notice.
+fn replace_shape_own_given(
+    s: &mut Session,
+    id: u32,
+    row: usize,
+    shape: rustgis_data::Shape,
+    given: Option<rustgis_data::Inserted>,
+) -> Result<(), String> {
     let g = shape.geometry();
     super::edit::validate(g)?;
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
@@ -2105,9 +2127,10 @@ pub(crate) fn replace_shape_own(s: &mut Session, id: u32, row: usize, shape: rus
     let mut drops = rustgis_data::ZmDrops::default();
     l.dataset.features.set_shape(row, Some(shape), &mut drops);
     l.touch_geometry();
-    // Said before `apply`: a standalone rollback withdraws it, while a non-atomic plugin step
-    // that keeps the write on failure keeps the notice.
+    // Said before `apply`: a standalone rollback withdraws them, while a non-atomic plugin step
+    // that keeps the write on failure keeps the notices.
     super::edit::say_zm_drops(s, &drops, "Edit");
+    say_inserted(s, given);
     apply(s, id, vec![Change { before: Some(before), row: Some(row) }])
 }
 
