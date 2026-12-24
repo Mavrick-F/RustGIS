@@ -282,8 +282,9 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     // the field can't hold.
     let mut unfit = vec![(Cuts::default(), 0usize); l.dataset.fields.len()];
     let mut wrong_shape = 0usize;
-    for (_, geometry, values) in src.features.into_iter().map(Feature::into_parts) {
-        if geometry.as_ref().is_some_and(|g| want != GeometryType::None && g.kind() != want) {
+    // Each feature's shape whole, with the heights and measures of its vertices (#726).
+    for (_, shape, values) in src.features.into_iter().map(Feature::into_shape_parts) {
+        if shape.as_ref().is_some_and(|shape| want != GeometryType::None && shape.geometry().kind() != want) {
             wrong_shape += 1;
             continue;
         }
@@ -304,7 +305,7 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
                 None => Attr::Null,
             })
             .collect();
-        l.dataset.features.push_parts(next, geometry, attrs);
+        l.dataset.features.push_row(Feature::with_shape(next, shape, attrs));
     }
     let n = l.dataset.features.len() - first;
     l.touch_geometry();

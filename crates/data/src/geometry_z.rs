@@ -134,8 +134,8 @@ impl GeometryZ {
 
     /// Its vertices at the places of `geometry`, each keeping its height and measure: for an
     /// edit that works on the places in another coordinate system and writes them back. `None`
-    /// unless `geometry` has the same kind and the same number of vertices in each part and
-    /// ring, in which case its vertices aren't these moved.
+    /// when `geometry` is of another kind or has another number of vertices in a part or ring:
+    /// its vertices aren't these moved.
     pub fn placed(mut self, geometry: &Geometry) -> Option<GeometryZ> {
         fn path(into: &mut [CoordZ], from: &[Coord]) -> Option<()> {
             if into.len() != from.len() {
@@ -198,7 +198,10 @@ impl GeometryZ {
     pub fn move_vertex(&self, v: VertexId, c: Coord) -> Option<GeometryZ> {
         let mut g = self.clone();
         if let Paths::Point(p) = &mut g.paths {
-            (v.part == 0 && v.ring == 0 && v.index == 0).then(|| p.put(c))?;
+            if v != VertexId::new(0, 0, 0) {
+                return None;
+            }
+            p.put(c);
             return Some(g);
         }
         let (path, ring) = g.path_mut(v.part, v.ring)?;
@@ -210,7 +213,8 @@ impl GeometryZ {
     /// polygons only), as [`Geometry::insert_vertex`] inserts it, and what the vertex was given.
     /// Its height, and its measure, is the one both ends of the edge have, or between two that
     /// differ the value as far along as `c` lies along the edge in x and y; it has none (NaN)
-    /// when an end has none or the vertex follows a line's last.
+    /// when an end has none or the vertex follows a line's last. (At an end of the edge it has
+    /// that end's value, whatever the other's.)
     pub fn insert_vertex(&self, after: VertexId, c: Coord) -> Option<(GeometryZ, Inserted)> {
         if self.kind() == GeometryType::Point {
             return None;
@@ -222,7 +226,9 @@ impl GeometryZ {
             return None;
         }
         let from = *path.get(after.index)?;
-        let to = path.get(after.index + 1).copied();
+        // The edge's other end: the next vertex, or for the last vertex of a ring that doesn't
+        // repeat its first, that first, where the ring's last edge comes back to.
+        let to = path.get(after.index + 1).or_else(|| path.first().filter(|_| ring)).copied();
         let mut given = Inserted { interpolated: false, missing: false };
         let mut along = |has: bool, a: f64, b: Option<f64>| {
             if !has {
@@ -232,10 +238,17 @@ impl GeometryZ {
                 Some(b) if a.to_bits() == b.to_bits() => a,
                 Some(b) => {
                     let t = fraction(from.place(), to.map_or(from.place(), |to| to.place()), c);
-                    let value = a + t * (b - a);
+                    // Each end weighted, so two ends far apart never overflow between them; an
+                    // end's own value at that end. NaN when an end has none.
+                    let value = if t <= 0.0 {
+                        a
+                    } else if t >= 1.0 {
+                        b
+                    } else {
+                        a * (1.0 - t) + b * t
+                    };
                     given.interpolated |= value.is_finite();
-                    // Two finite ends too far apart for a number to hold what lies between.
-                    if value.is_finite() { value } else { f64::NAN }
+                    value
                 }
                 None => f64::NAN,
             };
@@ -383,11 +396,20 @@ mod tests {
         let (g, given) = GeometryZ::of(&Shape::flat(square())).insert_vertex(VertexId::new(0, 0, 0), c(2.0, 0.0)).unwrap();
         assert_eq!(given, Inserted { interpolated: false, missing: false });
         assert!(g.into_shape().unwrap().zm().is_none());
-        // Two ends too far apart for a number between them leave the vertex without one.
+        // Two ends as far apart as numbers go still have a value between them, and their own at
+        // each end.
         let far = GeometryZ::of(&tall(Geometry::Line(vec![vec![c(0.0, 0.0), c(2.0, 0.0)]]), &[-f64::MAX, f64::MAX], None));
-        let (g, given) = far.insert_vertex(VertexId::new(0, 0, 0), c(2.0, 0.0)).unwrap();
-        assert!(z_of(&g.into_shape().unwrap())[1].is_nan());
-        assert_eq!(given, Inserted { interpolated: false, missing: true });
+        for (x, z) in [(0.0, -f64::MAX), (1.0, 0.0), (2.0, f64::MAX)] {
+            let (g, given) = far.insert_vertex(VertexId::new(0, 0, 0), c(x, 0.0)).unwrap();
+            assert_eq!(z_of(&g.into_shape().unwrap())[1], z, "at {x}");
+            assert_eq!(given, Inserted { interpolated: true, missing: false });
+        }
+        // A ring that doesn't repeat its first vertex still has its last edge, back to the first.
+        let open = Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(4.0, 0.0), c(4.0, 4.0), c(0.0, 4.0)]]]);
+        let (g, given) =
+            GeometryZ::of(&tall(open, &[0.0, 2.0, 3.0, 8.0], None)).insert_vertex(VertexId::new(0, 0, 3), c(0.0, 1.0)).unwrap();
+        assert_eq!(z_of(&g.into_shape().unwrap()), [0.0, 2.0, 3.0, 8.0, 2.0]);
+        assert_eq!(given, Inserted { interpolated: true, missing: false });
     }
 
     #[test]

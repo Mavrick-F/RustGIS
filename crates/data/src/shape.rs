@@ -288,12 +288,11 @@ impl ZmDrops {
     /// What to say of the rows counted, as a `dropped.zm` loss, or `None` when none were: `what`
     /// names the work that dropped them ("Merge").
     pub fn note(&self, what: &str) -> Option<crate::loss::Note> {
-        let text = match self.rows {
-            0 => return None,
-            1 => format!("{what}: 1 feature had Z or M values (heights or measures), which were dropped"),
-            n => format!("{what}: {n} features had Z or M values (heights or measures), which were dropped"),
-        };
-        Some(crate::loss::Note::loss(crate::loss::LossCode::DroppedZm, text))
+        let n = self.rows;
+        (n > 0).then(|| {
+            let text = format!("{what}: {n} feature(s) had Z or M values (heights or measures), which were dropped");
+            crate::loss::Note::loss(crate::loss::LossCode::DroppedZm, text)
+        })
     }
 }
 
@@ -728,7 +727,7 @@ mod tests {
         assert!(ZmDrops::default().note("Merge").is_none());
         let note = drops.note("Merge").unwrap();
         assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedZm));
-        assert!(note.text.starts_with("Merge: 2 features had Z or M values"), "{}", note.text);
+        assert_eq!(note.text, "Merge: 2 feature(s) had Z or M values (heights or measures), which were dropped");
     }
 
     #[test]

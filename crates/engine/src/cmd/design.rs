@@ -1779,7 +1779,7 @@ fn modify_in(
     if !unplaced.is_empty() {
         s.warn(format!("{}, so they were left as they were", unplaced_said(&unplaced)));
     }
-    super::edit::say_zm_drops(s, &drops);
+    super::edit::say_zm_drops(s, &drops, "Modify");
     Ok(json!({"modified": n}))
 }
 
@@ -1793,15 +1793,22 @@ fn flip(s: &mut Session) -> CmdResult {
     for id in ids {
         let mut changes = Vec::new();
         let selection = s.map().layer(id).ok_or("no such layer")?.selection.clone();
+        // Every line flipped and checked before any is written: a refusal leaves the layer as
+        // it was.
+        let l = s.map().layer(id).ok_or("no such layer")?;
+        let mut flips = Vec::new();
         for r in selection {
-            // Read first, writing only a row that changes, as `modify_in` does.
-            let l = s.map().layer(id).ok_or("no such layer")?;
             let Some(row) = l.dataset.features.row(r) else { continue };
             let Some(flipped) = row.shape().and_then(|shape| GeometryZ::of(&shape).reversed()) else { continue };
             let flipped = flipped.into_shape().map_err(|e| e.to_string())?;
             super::edit::validate(flipped.geometry())?;
-            let before = row.to_feature();
-            let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+            flips.push((r, row.to_feature(), flipped));
+        }
+        if flips.is_empty() {
+            continue;
+        }
+        let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+        for (r, before, flipped) in flips {
             l.dataset.features.set_shape(r, Some(flipped), &mut drops);
             changes.push(Change { before: Some(before), row: Some(r) });
             n += 1;
@@ -1812,7 +1819,7 @@ fn flip(s: &mut Session) -> CmdResult {
     if n == 0 {
         return Err("nothing selected can be changed this way".into());
     }
-    super::edit::say_zm_drops(s, &drops);
+    super::edit::say_zm_drops(s, &drops, "Flip Line");
     Ok(json!({"modified": n}))
 }
 
@@ -1900,7 +1907,7 @@ fn say_inserted(s: &mut Session, given: Option<rustgis_data::Inserted>) {
         s.notify_loss(rustgis_data::loss::LossCode::ApproximatedZm, crate::notice_text::NoticeText::format(INTERPOLATED_HEIGHT, []));
     }
     if given.missing {
-        s.notify_text(crate::notice_text::NoticeText::format(MISSING_HEIGHT, []), false);
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedZm, crate::notice_text::NoticeText::format(MISSING_HEIGHT, []));
     }
 }
 
@@ -2090,7 +2097,7 @@ pub(crate) fn replace_shape_own(s: &mut Session, id: u32, row: usize, shape: rus
     l.dataset.features.set_shape(row, Some(shape), &mut drops);
     l.touch_geometry();
     apply(s, id, vec![Change { before: Some(before), row: Some(row) }])?;
-    super::edit::say_zm_drops(s, &drops);
+    super::edit::say_zm_drops(s, &drops, "Edit");
     Ok(())
 }
 
@@ -2170,7 +2177,7 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
     l.selection = vec![keep];
     l.touch_geometry();
     apply(s, id, changes)?;
-    super::edit::say_zm_drops(s, &drops);
+    super::edit::say_zm_drops(s, &drops, "Merge");
     if thin > 0 {
         s.say(rustgis_data::loss::Note::loss(
             rustgis_data::loss::LossCode::DroppedGeometry,
@@ -2215,7 +2222,7 @@ fn explode(s: &mut Session, _: &Json) -> CmdResult {
     l.touch_geometry();
     let n = changes.len();
     apply(s, id, changes)?;
-    super::edit::say_zm_drops(s, &drops);
+    super::edit::say_zm_drops(s, &drops, "Explode");
     Ok(json!({"features": n}))
 }
 
@@ -2396,7 +2403,7 @@ fn split(s: &mut Session, p: &Json) -> CmdResult {
     }
     l.touch_geometry();
     apply(s, id, changes)?;
-    super::edit::say_zm_drops(s, &drops);
+    super::edit::say_zm_drops(s, &drops, "Split");
     if let Some(said) = unplaced_lines {
         s.warn(format!("{said}, so they weren't split"));
     }
@@ -2488,7 +2495,7 @@ fn split_own(s: &mut Session, id: u32, grid: OwnGrid, at: Coord) -> CmdResult {
     }
     l.touch_geometry();
     apply(s, id, changes)?;
-    super::edit::say_zm_drops(s, &drops);
+    super::edit::say_zm_drops(s, &drops, "Split");
     if unmeasured > 0 {
         s.warn(format!("{unmeasured} segment(s) of the selected lines could not be measured because of invalid coordinates; the split search skipped them, so the point found may not be the nearest"));
     }

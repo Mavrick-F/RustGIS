@@ -43,7 +43,8 @@ impl Feature {
     }
 
     /// Gives the feature another geometry with the heights and measures of its vertices, or
-    /// none.
+    /// none. A standalone feature is no layer's row: nothing is counted here, and the write
+    /// that stores it in a row counts what that row loses ([`Features::set_shape`]).
     pub fn set_shape(&mut self, shape: Option<Shape>) {
         (self.geometry, self.zm) = Shape::into_feature(shape);
     }
@@ -437,7 +438,8 @@ impl Features {
     /// Replaces row `row` (its id, geometry and values) with `feature`, returning the row it
     /// replaced; gives `feature` back, and nothing changes, when there is no row `row`. The row
     /// has the heights and measures `feature` carries, and none when it carries none; the row
-    /// returned carries those it had. Copies at most the part of each column the row is in.
+    /// returned carries those it had, and nothing is counted: the caller has the row replaced,
+    /// and answers for what it had. Copies at most the part of each column the row is in.
     pub fn replace_row(&mut self, row: usize, feature: Feature) -> Result<Feature, Feature> {
         let Some(old) = self.row(row).map(RowRef::to_feature) else { return Err(feature) };
         let width = self.width();

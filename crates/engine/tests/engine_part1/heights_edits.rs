@@ -123,6 +123,15 @@ fn inserted_and_deleted_vertices_take_heights_along() {
         s.run("edit.undo", &serde_json::Value::Null).unwrap();
         assert_eq!(z(&s, 0).unwrap(), heights, "undone (held: {held})");
 
+        // Past the line's last vertex there is no edge to lie on: the vertex has no height, said
+        // as a loss too.
+        let (_, said) =
+            run(&mut s, "edit.vertex", json!({"layer": "lines", "row": 2, "action": "insert", "index": 2, "lon": 10.04, "lat": 45.02}));
+        assert!(z(&s, 2).unwrap()[3].is_nan() && m(&s, 2).unwrap()[3].is_nan(), "held: {held}");
+        assert_eq!(z(&s, 2).unwrap()[..3], [10.0, 20.0, 40.0]);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].0 == Some(LossCode::ApproximatedZm) && said[0].1.contains("has no Z or M value"), "{said:?}");
+
         // Clean: the same edits of the line in x and y.
         let (_, said) =
             run(&mut s, "edit.vertex", json!({"layer": "lines", "row": 1, "action": "insert", "index": 1, "lon": 10.02, "lat": 45.01}));
@@ -137,13 +146,15 @@ fn inserted_and_deleted_vertices_take_heights_along() {
 /// the same edit of features in x and y says nothing. Undo gives the heights back.
 #[test]
 fn edits_that_give_another_shape_say_the_heights_they_drop() {
-    let dropped = |said: &[(Option<LossCode>, String)], n: usize| {
-        said.len() == 1 && said[0].0 == Some(LossCode::DroppedZm) && said[0].1.starts_with(&format!("{n} feature(s) had Z or M values"))
+    let dropped = |said: &[(Option<LossCode>, String)], what: &str, n: usize| {
+        said.len() == 1
+            && said[0].0 == Some(LossCode::DroppedZm)
+            && said[0].1 == format!("{what}: {n} feature(s) had Z or M values (heights or measures), which were dropped")
     };
     let mut s = session(false);
     let new = json!({"type": "LineString", "coordinates": [[10.0, 45.0], [10.05, 45.05]]});
     let (_, said) = run(&mut s, "edit.setGeometry", json!({"layer": "lines", "row": 0, "geometry": new}));
-    assert!(dropped(&said, 1), "{said:?}");
+    assert!(dropped(&said, "Edit", 1), "{said:?}");
     assert_eq!(z(&s, 0), None);
     s.run("edit.undo", &serde_json::Value::Null).unwrap();
     assert_eq!((z(&s, 0), m(&s, 0)), (Some(vec![10.0, 20.0, 40.0]), Some(vec![0.0, 5.0, 9.0])), "undone");
@@ -154,7 +165,7 @@ fn edits_that_give_another_shape_say_the_heights_they_drop() {
     let mut s = session(false);
     select(&mut s, &[0]);
     let (_, said) = run(&mut s, "edit.split", json!({"lon": 10.02, "lat": 45.0}));
-    assert!(dropped(&said, 1), "{said:?}");
+    assert!(dropped(&said, "Split", 1), "{said:?}");
     assert_eq!(z(&s, 0), None);
     let mut s = session(false);
     select(&mut s, &[1]);
@@ -165,7 +176,7 @@ fn edits_that_give_another_shape_say_the_heights_they_drop() {
     let mut s = session(false);
     select(&mut s, &[0, 2]);
     let (_, said) = run(&mut s, "edit.merge", json!({}));
-    assert!(dropped(&said, 2), "{said:?}");
+    assert!(dropped(&said, "Merge", 2), "{said:?}");
     assert_eq!(z(&s, 0), None);
     s.run("edit.undo", &serde_json::Value::Null).unwrap();
     assert_eq!((z(&s, 0), z(&s, 2)), (Some(vec![10.0, 20.0, 40.0]), Some(vec![10.0, 20.0, 40.0])), "undone");

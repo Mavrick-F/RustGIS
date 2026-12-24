@@ -1243,8 +1243,25 @@ pub(crate) fn sync_error(layer: &str, e: String) -> String {
 /// field package that brought `edited` (empty for a sync).
 pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, package: &str) -> CmdResult {
     // The features whose heights and measures a shape from the area replaced: the area's copy
-    // is in x and y.
+    // is in x and y. Said however the sync ends: run by a plugin, one that fails on a later
+    // layer keeps what it wrote to the layers before.
     let mut drops = rustgis_data::ZmDrops::default();
+    let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
+    let done = sync_area_counting(s, ai, edited, package, &mut drops);
+    if let Some(said) = drops.note(&format!("Offline area '{name}'")) {
+        s.say(said);
+    }
+    done
+}
+
+/// [`sync_area`], counting into `drops` the features whose heights and measures it dropped.
+fn sync_area_counting(
+    s: &mut Session,
+    ai: usize,
+    edited: &rustgis_map::Map,
+    package: &str,
+    drops: &mut rustgis_data::ZmDrops,
+) -> CmdResult {
     let area = s.project.offline_areas.get(ai).cloned().ok_or("no such area")?;
     let offline_map = offline_map_index(&s.project, &area);
     let si = s
@@ -1454,7 +1471,11 @@ pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, p
                                 let shape = (x.geometry() != f.geometry()).then(|| x.geometry().cloned());
                                 lost.push(conflict(package, sl_id, &lname, fid, ConflictKind::Replaced, values, shape));
                             }
-                            sl.dataset.features.set_geometry(r, f.geometry().cloned(), &mut drops);
+                            // Only a shape that differs is written: a feature whose values alone
+                            // changed in the area keeps its shape, heights and measures and all.
+                            if sl.dataset.features.geometry(r) != f.geometry() {
+                                sl.dataset.features.set_geometry(r, f.geometry().cloned(), drops);
+                            }
                             for (i, j) in to_source.iter().enumerate() {
                                 if let Some(j) = *j {
                                     sl.dataset.features.set_value(r, j, f.value(i).to_value());
@@ -1550,9 +1571,6 @@ pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, p
             ),
             false,
         );
-    }
-    if let Some(said) = drops.note(&format!("Offline area '{}'", area.name)) {
-        s.say(said);
     }
     Ok(
         json!({"updated": updated, "added": added, "deleted": deleted, "skipped": skipped, "conflicts": conflicts.len(), "renumbered": renumbered}),

@@ -641,7 +641,7 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
             let mut drops = rustgis_data::ZmDrops::default();
             layer.dataset.features.move_geometry(row, written, &mut drops);
             layer.touch_geometry();
-            super::edit::say_zm_drops(s, &drops);
+            super::edit::say_zm_drops(s, &drops, "Graphics");
         }
         return Ok(answer);
     }
@@ -669,7 +669,7 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
         let mut drops = rustgis_data::ZmDrops::default();
         l.dataset.features.move_geometry(row, g, &mut drops);
         l.touch_geometry();
-        super::edit::say_zm_drops(s, &drops);
+        super::edit::say_zm_drops(s, &drops, "Graphics");
         say_clamped(s, clamped, &plane);
         if !styled(p) {
             return Ok(json!({"placed": 1}));
