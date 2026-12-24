@@ -623,6 +623,30 @@ loss_codes! {
         "A label report placed names approximately: either the map also shows layers read in place whose features weren't read from their sources (only rows already in memory were drawn, so their names and obstacles may differ from the full layers), or the layout's map frame has a non-rectangular shape and the report counts pre-clip placement inside its bounding box.",
         "Load layers read in place whole first (`layer.loadAll`) or hide them before running `labels.report`; for a shaped map frame, check the rendered page to see which labels the frame's shape clips.",
     ),
+    ApproximatedArcgisSymbol => (
+        "approximated.arcgis-symbol",
+        Approximated,
+        "An ArcGIS symbol was drawn with the nearest RustGIS has, such as another font's character, a simpler marker or an effect drawn otherwise.",
+        "Compare the layer with ArcGIS Pro, and set the symbol in the Symbology pane where the difference matters."
+    ),
+    ApproximatedArcgisRenderer => (
+        "approximated.arcgis-renderer",
+        Approximated,
+        "A layer's ArcGIS symbology was drawn with the nearest RustGIS has, such as a continuous colour or size drawn in steps, or bivariate colours drawn as classes.",
+        "Compare the layer with ArcGIS Pro, and change its symbology in the Symbology pane where the difference matters."
+    ),
+    ApproximatedArcgisLabel => (
+        "approximated.arcgis-label",
+        Approximated,
+        "ArcGIS places labels with an engine of its own, and a setting of a label class was carried over as near as RustGIS has it, so some labels may lie elsewhere or be left out.",
+        "Look at the labels, and move them or change their placement in the Labeling pane where it matters."
+    ),
+    ApproximatedArcgisElement => (
+        "approximated.arcgis-element",
+        Approximated,
+        "An element of an ArcGIS layout was drawn with the nearest RustGIS has, such as another style of north arrow or scale bar.",
+        "Look at the layout, and change the element where the difference matters."
+    ),
     ApproximatedDatum => (
         "approximated.datum",
         Approximated,
@@ -796,6 +820,90 @@ loss_codes! {
         Dropped,
         "A layer's data couldn't be read (its file is missing or unreadable, or its source refused the read), so the layer is in the project without its data: maps, exports and tools leave it out until it is read. The layer and its link to the data are kept and saved unchanged.",
         "Restore the file and open the project again, or point the layer at its data with Repair Data Source."
+    ),
+    DroppedArcgisType => (
+        "dropped.arcgis-type",
+        Dropped,
+        "An ArcGIS file held a kind of object RustGIS does not know, which Esri's published CIM specification may not list either, so it was left out. The notice names it.",
+        "Open the file in ArcGIS Pro to see what the object does, and report its name to the RustGIS project so it can be read."
+    ),
+    DroppedArcgisLayer => (
+        "dropped.arcgis-layer",
+        Dropped,
+        "A layer of an ArcGIS map was left out, because it is of a kind RustGIS does not draw or its data is in a source RustGIS does not read. The notice names it.",
+        "In ArcGIS Pro, export the layer's data to a format RustGIS reads, such as GeoPackage or GeoTIFF, and add that."
+    ),
+    DroppedArcgisSymbol => (
+        "dropped.arcgis-symbol",
+        Dropped,
+        "A part of an ArcGIS symbol (a symbol layer, an effect, a placement or an override) could not be drawn, so the symbol is drawn without it.",
+        "Compare the layer with ArcGIS Pro, and set the symbol in the Symbology pane where the difference matters."
+    ),
+    DroppedArcgisRenderer => (
+        "dropped.arcgis-renderer",
+        Dropped,
+        "A layer's ArcGIS symbology is of a kind RustGIS does not draw, or has settings it does not use, so they were left out.",
+        "Choose the nearest symbology in the Symbology pane, or export the layer from ArcGIS Pro with a simpler symbology."
+    ),
+    DroppedArcgisExpression => (
+        "dropped.arcgis-expression",
+        Dropped,
+        "An Arcade, VBScript, JScript or Python expression of an ArcGIS file could not be used, because its language is not Arcade, it does not read, or it calls something RustGIS does not have. What it set is drawn without it.",
+        "Rewrite the expression in Arcade in ArcGIS Pro, or set the label, symbol or class with an expression in RustGIS."
+    ),
+    DroppedArcgisLabel => (
+        "dropped.arcgis-label",
+        Dropped,
+        "A label setting of an ArcGIS layer was left out, such as a Maplex rule, a callout shape or a kind of placement RustGIS does not have.",
+        "Look at the labels, and set their placement in the Labeling pane where the difference matters."
+    ),
+    DroppedArcgisPopup => (
+        "dropped.arcgis-popup",
+        Dropped,
+        "A part of an ArcGIS pop-up was left out, such as a chart, an attachment or a carousel, so the pop-up shows the layer's fields without it.",
+        "Open the attribute table for the full values, or look at the pop-up in ArcGIS."
+    ),
+    DroppedArcgisElement => (
+        "dropped.arcgis-element",
+        Dropped,
+        "An element of an ArcGIS layout or a graphic of its map was left out, because RustGIS has none like it.",
+        "Add the element again in the RustGIS layout, or place a picture of it exported from ArcGIS Pro."
+    ),
+    DroppedArcgis3d => (
+        "dropped.arcgis-3d",
+        Dropped,
+        "A 3D setting or symbol of an ArcGIS scene was left out: RustGIS draws the layer flat, or with its own extrusion.",
+        "Set the layer's extrusion or elevation in RustGIS, or keep the scene in ArcGIS Pro."
+    ),
+    DroppedArcgisChart => (
+        "dropped.arcgis-chart",
+        Dropped,
+        "A chart made on an ArcGIS layer was left out.",
+        "Make the chart again with Infographics or a layout's chart element."
+    ),
+    DroppedArcgisEditing => (
+        "dropped.arcgis-editing",
+        Dropped,
+        "Settings for editing an ArcGIS layer were left out, such as its attribute form, its feature templates or its edit rules. The layer's data is whole.",
+        "Set domains, subtypes and templates in RustGIS under Data › Design."
+    ),
+    DroppedArcgisAnimation => (
+        "dropped.arcgis-animation",
+        Dropped,
+        "An animation, a range slider or a timeline of an ArcGIS map was left out.",
+        "Make the animation again in RustGIS, or bind the layer to the time slider."
+    ),
+    DroppedArcgisAnalysis => (
+        "dropped.arcgis-analysis",
+        Dropped,
+        "An object of an ArcGIS extension or analysis was left out, such as a network analysis, a geostatistical layer, a knowledge graph, a link chart, a business analysis or a simulation.",
+        "In ArcGIS Pro, export the analysis's result to features or a raster, and add that."
+    ),
+    DroppedArcgisSetting => (
+        "dropped.arcgis-setting",
+        Dropped,
+        "A setting of an ArcGIS file that RustGIS has nothing for was left out. It doesn't change where the data is; the notice names what it belonged to.",
+        "Nothing, unless the map looks or behaves otherwise than you need; then set it in RustGIS."
     ),
     DroppedPackageItem => (
         "dropped.package-item",

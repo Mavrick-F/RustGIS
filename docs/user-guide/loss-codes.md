@@ -371,6 +371,118 @@ A layer's data couldn't be read (its file is missing or unreadable, or its sourc
 
 **What to do:** Restore the file and open the project again, or point the layer at its data with Repair Data Source. A raster read as the other kind than its map: add it to a map of its own.
 
+### `dropped.arcgis-type` { #dropped.arcgis-type }
+
+An ArcGIS file held a kind of object RustGIS does not know, which Esri's published CIM specification may not list either, so it was left out. The notice names it.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Open the file in ArcGIS Pro to see what the object does, and report its name to the RustGIS project so it can be read.
+
+### `dropped.arcgis-layer` { #dropped.arcgis-layer }
+
+A layer of an ArcGIS map was left out, because it is of a kind RustGIS does not draw or its data is in a source RustGIS does not read. The notice names it.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** In ArcGIS Pro, export the layer's data to a format RustGIS reads, such as GeoPackage or GeoTIFF, and add that.
+
+### `dropped.arcgis-symbol` { #dropped.arcgis-symbol }
+
+A part of an ArcGIS symbol (a symbol layer, an effect, a placement or an override) could not be drawn, so the symbol is drawn without it.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Compare the layer with ArcGIS Pro, and set the symbol in the Symbology pane where the difference matters.
+
+### `dropped.arcgis-renderer` { #dropped.arcgis-renderer }
+
+A layer's ArcGIS symbology is of a kind RustGIS does not draw, or has settings it does not use, so they were left out.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Choose the nearest symbology in the Symbology pane, or export the layer from ArcGIS Pro with a simpler symbology.
+
+### `dropped.arcgis-expression` { #dropped.arcgis-expression }
+
+An Arcade, VBScript, JScript or Python expression of an ArcGIS file could not be used, because its language is not Arcade, it does not read, or it calls something RustGIS does not have. What it set is drawn without it.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Rewrite the expression in Arcade in ArcGIS Pro, or set the label, symbol or class with an expression in RustGIS.
+
+### `dropped.arcgis-label` { #dropped.arcgis-label }
+
+A label setting of an ArcGIS layer was left out, such as a Maplex rule, a callout shape or a kind of placement RustGIS does not have.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Look at the labels, and set their placement in the Labeling pane where the difference matters.
+
+### `dropped.arcgis-popup` { #dropped.arcgis-popup }
+
+A part of an ArcGIS pop-up was left out, such as a chart, an attachment or a carousel, so the pop-up shows the layer's fields without it.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Open the attribute table for the full values, or look at the pop-up in ArcGIS.
+
+### `dropped.arcgis-element` { #dropped.arcgis-element }
+
+An element of an ArcGIS layout or a graphic of its map was left out, because RustGIS has none like it.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Add the element again in the RustGIS layout, or place a picture of it exported from ArcGIS Pro.
+
+### `dropped.arcgis-3d` { #dropped.arcgis-3d }
+
+A 3D setting or symbol of an ArcGIS scene was left out: RustGIS draws the layer flat, or with its own extrusion.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Set the layer's extrusion or elevation in RustGIS, or keep the scene in ArcGIS Pro.
+
+### `dropped.arcgis-chart` { #dropped.arcgis-chart }
+
+A chart made on an ArcGIS layer was left out.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Make the chart again with Infographics or a layout's chart element.
+
+### `dropped.arcgis-editing` { #dropped.arcgis-editing }
+
+Settings for editing an ArcGIS layer were left out, such as its attribute form, its feature templates or its edit rules. The layer's data is whole.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Set domains, subtypes and templates in RustGIS under Data › Design.
+
+### `dropped.arcgis-animation` { #dropped.arcgis-animation }
+
+An animation, a range slider or a timeline of an ArcGIS map was left out.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Make the animation again in RustGIS, or bind the layer to the time slider.
+
+### `dropped.arcgis-analysis` { #dropped.arcgis-analysis }
+
+An object of an ArcGIS extension or analysis was left out, such as a network analysis, a geostatistical layer, a knowledge graph, a link chart, a business analysis or a simulation.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** In ArcGIS Pro, export the analysis's result to features or a raster, and add that.
+
+### `dropped.arcgis-setting` { #dropped.arcgis-setting }
+
+A setting of an ArcGIS file that RustGIS has nothing for was left out. It doesn't change where the data is; the notice names what it belonged to.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Nothing, unless the map looks or behaves otherwise than you need; then set it in RustGIS.
+
 ### `dropped.package-item` { #dropped.package-item }
 
 An ArcGIS package held a geoprocessing toolbox (.atbx, .tbx, .pyt), an ArcGIS style (.stylx, .style), or a style beside a dataset or a text file (.qml, .sld), none of which is used when the package is added, so it was left out.
@@ -911,6 +1023,38 @@ A companion file was left behind and may no longer match the data written.
 ## Approximated
 
 Approximated means data was kept as a close stand-in for the original.
+
+### `approximated.arcgis-symbol` { #approximated.arcgis-symbol }
+
+An ArcGIS symbol was drawn with the nearest RustGIS has, such as another font's character, a simpler marker or an effect drawn otherwise.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Compare the layer with ArcGIS Pro, and set the symbol in the Symbology pane where the difference matters.
+
+### `approximated.arcgis-renderer` { #approximated.arcgis-renderer }
+
+A layer's ArcGIS symbology was drawn with the nearest RustGIS has, such as a continuous colour or size drawn in steps, or bivariate colours drawn as classes.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Compare the layer with ArcGIS Pro, and change its symbology in the Symbology pane where the difference matters.
+
+### `approximated.arcgis-label` { #approximated.arcgis-label }
+
+ArcGIS places labels with an engine of its own, and a setting of a label class was carried over as near as RustGIS has it, so some labels may lie elsewhere or be left out.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Look at the labels, and move them or change their placement in the Labeling pane where it matters.
+
+### `approximated.arcgis-element` { #approximated.arcgis-element }
+
+An element of an ArcGIS layout was drawn with the nearest RustGIS has, such as another style of north arrow or scale bar.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
+
+**What to do:** Look at the layout, and change the element where the difference matters.
 
 ### `approximated.datum` { #approximated.datum }
 
