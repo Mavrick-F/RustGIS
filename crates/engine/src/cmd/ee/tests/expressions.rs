@@ -197,6 +197,16 @@ fn renewing_needs_one_earth_engine_layer_and_checks_what_it_keeps() {
     assert_eq!(refused(two(), json!({})), "the map has several Earth Engine tile layers: give the name or index of one");
     assert_eq!(refused(two(), json!({"name": "B"})), "sign in to Earth Engine first (ee.signIn)");
     assert!(refused(vec![layer("A", Some("{}"))], json!({})).starts_with(&format!("[error.invalid-parameter] {EXPRESSION}")));
+    let mut bad_asset = layer("A", None);
+    bad_asset.earth_engine = Some(Arc::new(EarthEngineSource { asset: Some("bad asset id".into()), ..Default::default() }));
+    assert!(refused(vec![bad_asset], json!({})).contains("isn't an Earth Engine asset ID"));
+    let mut bad_bands = layer("A", None);
+    bad_bands.earth_engine = Some(Arc::new(EarthEngineSource {
+        asset: Some("USGS/SRTMGL1_003".into()),
+        bands: vec!["B1".into(), "B2".into()],
+        ..Default::default()
+    }));
+    assert!(refused(vec![bad_bands], json!({})).starts_with(&format!("[error.invalid-parameter] {BANDS}")));
 }
 
 /// A map made ahead goes to the layer it was asked for, though another that shows the same is
@@ -257,4 +267,72 @@ fn listings_for_agents_leave_the_expression_out() {
     assert!(mine.contains("USGS/SRTMGL1_003"), "{mine}");
     let project = s.run("info.project", &json!({})).unwrap().to_string();
     assert!(!project.contains("USGS/SRTMGL1_003") && project.contains(r#""earthEngine":{"image":"computed"}"#), "{project}");
+}
+
+/// An approval for `ee.renew` is bound to the active Earth Engine sign-in, and scoped renewal
+/// failures hide saved asset IDs and Earth Engine error details just as scoped listings do.
+#[test]
+fn renewal_approval_binds_the_sign_in_and_scoped_errors_hide_saved_source() {
+    use crate::policy::{Call, Effects, Outcome, Revocation, Scope};
+    use rustgis_map::tiles::{TileKind, TileLayer};
+
+    struct Live;
+    impl Revocation for Live {
+        fn allows(&self, _: Effects) -> bool {
+            true
+        }
+    }
+    let scope = || Scope::assistant(1, Arc::new(Live));
+
+    let _turn = one_at_a_time();
+    let mut tile = TileLayer::new(
+        "Private",
+        TileKind::Raster,
+        "https://earthengine.googleapis.com/v1/projects/my-ee-project/maps/old/tiles/{z}/{x}/{y}",
+    );
+    tile.earth_engine =
+        Some(Arc::new(EarthEngineSource { asset: Some("projects/secret-proj/assets/private_dem".into()), ..Default::default() }));
+    let mut s = Session::new(crate::Project::default());
+    s.map_mut().tiles = vec![tile];
+
+    // An approval granted under one sign-in must not run after switching to another sign-in.
+    signed_in(None);
+    let call = Call::command("ee.renew", json!({"name": "Private"})).with_request("req-1");
+    let permit = match s.review(&scope(), &call) {
+        Outcome::NeedsApproval(pending) => pending.allow(),
+        Outcome::Allowed => panic!("expected approval for scoped ee.renew, got Allowed"),
+        Outcome::Refused(why) => panic!("expected approval for scoped ee.renew, got Refused({why})"),
+    };
+    signed_in(None);
+    let err = s.run_permitted(scope(), permit, &call).unwrap_err();
+    assert!(err.message().contains("changed"), "switching sign-in must invalidate renewal permit: {}", err.message());
+
+    // A scoped caller must not see a quoted saved asset ID in validation errors.
+    s.map_mut().tiles[0].earth_engine =
+        Some(Arc::new(EarthEngineSource { asset: Some("projects/secret-proj/assets/bad id".into()), ..Default::default() }));
+    let bad_call = Call::command("ee.renew", json!({"name": "Private"})).with_request("req-2");
+    let bad_permit = match s.review(&scope(), &bad_call) {
+        Outcome::NeedsApproval(pending) => pending.allow(),
+        Outcome::Allowed => panic!("expected approval for scoped ee.renew, got Allowed"),
+        Outcome::Refused(why) => panic!("expected approval for scoped ee.renew, got Refused({why})"),
+    };
+    let err = s.run_permitted(scope(), bad_permit, &bad_call).unwrap_err();
+    assert!(!err.message().contains("secret-proj") && !err.message().contains("bad id"), "{}", err.message());
+
+    // A scoped caller must not see a provider error message echoing the saved asset ID.
+    s.map_mut().tiles[0].earth_engine =
+        Some(Arc::new(EarthEngineSource { asset: Some("projects/secret-proj/assets/private_dem".into()), ..Default::default() }));
+    let (base, _asked) =
+        earth_engine("400 Bad Request", r#"{"error":{"message":"Image asset 'projects/secret-proj/assets/private_dem' not found."}}"#);
+    ee_maps::set_test_api(Some(&base));
+    let fail_call = Call::command("ee.renew", json!({"name": "Private"})).with_request("req-3");
+    let fail_permit = match s.review(&scope(), &fail_call) {
+        Outcome::NeedsApproval(pending) => pending.allow(),
+        Outcome::Allowed => panic!("expected approval for scoped ee.renew, got Allowed"),
+        Outcome::Refused(why) => panic!("expected approval for scoped ee.renew, got Refused({why})"),
+    };
+    let err = s.run_permitted(scope(), fail_permit, &fail_call).unwrap_err();
+    let _ = ee_auth::sign_out();
+    ee_maps::set_test_api(None);
+    assert!(!err.message().contains("secret-proj") && !err.message().contains("private_dem"), "{}", err.message());
 }

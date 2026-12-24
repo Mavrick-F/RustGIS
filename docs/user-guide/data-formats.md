@@ -803,7 +803,8 @@ tile layer often only as the tiles are drawn). RustGIS itself stops waiting afte
 new map (longer when the expression is large, to send it) and 6 minutes for a part of a box, and
 then says it couldn't reach Earth Engine. A computation can use far more of the project's quota than
 an asset, and Earth Engine computes it again for each tile or part of a box. The project keeps the
-expression with the layer, so `ee.renew` works for it too, and anyone given the project can read the
+expression with the layer, so `ee.renew` works for a computed tile layer too (a tile layer saved
+before this keeps no expression and must be added again), and anyone given the project can read the
 asset IDs and coordinates written in it.
 
 With `bbox` (`[west, south, east, north]` in degrees, or `"view"`) and `cellSize` (in degrees, such as

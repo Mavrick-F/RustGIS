@@ -329,15 +329,53 @@ fn source_of(image: &ee_maps::Image, look: ee_maps::Look, read: Option<([f64; 4]
     Arc::new(EarthEngineSource { asset, expression, bands: look.bands, min, max, palette: look.palette, bbox, cell_size })
 }
 
-/// Binds an approval to the layer and the image asked for.
+/// Hashes what `source` holds without copying its expression text into a JSON string.
+fn hash_source(source: &EarthEngineSource, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    source.asset.hash(hasher);
+    source.expression.hash(hasher);
+    source.bands.hash(hasher);
+    source.min.map(f64::to_bits).hash(hasher);
+    source.max.map(f64::to_bits).hash(hasher);
+    source.palette.hash(hasher);
+    source.bbox.map(|b| b.map(f64::to_bits)).hash(hasher);
+    source.cell_size.map(f64::to_bits).hash(hasher);
+}
+
+/// Binds an approval to the layer, the image asked for, and the active Earth Engine sign-in.
 fn renew_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::hash::{DefaultHasher, Hasher};
     let (i, c) = renewable(input, p)?;
     let mut inputs = super::tiles::tile_inputs(input.map(), [i]);
     let mut digest = DefaultHasher::new();
-    json!(c).to_string().hash(&mut digest);
+    hash_source(&c, &mut digest);
     inputs.state["earthEngine"] = json!(digest.finish());
+    if let Some(sign_in) = ee_auth::SignIn::now() {
+        inputs.state["earthEngineSignIn"] = json!({"project": sign_in.project(), "generation": sign_in.generation()});
+    }
     Ok(inputs)
+}
+
+/// Hides saved asset IDs, expressions and palette strings from scoped callers when a stored
+/// Earth Engine record isn't valid, matching [`listed`].
+fn scoped_record_error(err: String, user: bool) -> String {
+    if user {
+        return err;
+    }
+    ErrorCode::InvalidParameter.message("the layer's saved Earth Engine record isn't valid: add the layer again with ee.add")
+}
+
+/// Hides saved source details that Earth Engine's answer or an expression parse error might echo
+/// to a scoped caller, while keeping sign-in and cancellation errors.
+#[cfg(not(target_arch = "wasm32"))]
+fn scoped_renew_error(err: String, user: bool) -> String {
+    if user || err == ee_maps::NOT_SIGNED_IN || err == ee_maps::SIGN_IN_CHANGED || err == rustgis_data::DataError::Cancelled.to_string() {
+        return err;
+    }
+    if ErrorCode::from_message(&err) == Some(ErrorCode::InvalidParameter) {
+        return scoped_record_error(err, false);
+    }
+    "Earth Engine couldn't renew this layer's map; check the layer in the app".into()
 }
 
 /// A layer's map made again for `ee.renew`, before the command ran: the layer it was made for (its
@@ -352,12 +390,15 @@ struct Renewed {
 }
 
 /// Makes the layer's map off the window's thread, as [`prepare_add`] does: up to four HTTP
-/// requests, with a look at Cancel between them.
+/// requests, with a look at Cancel between them. [`request_again`] checks the saved record's
+/// shape and expression byte limit before spawning; parsing the expression's JSON runs in
+/// [`map_of`] on the worker thread.
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_renew(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     // Refused here, not left to the command: by then another layer may be picked.
+    let user = s.policy_user();
     let (i, source) = renewable(s, p)?;
-    let r = request_again(&source)?;
+    let r = request_again(&source).map_err(|e| scoped_record_error(e, user))?;
     let (layer, url) = s.map().tiles.get(i).map(|t| (t.instance_id(), t.url.clone())).ok_or("no tile layer at that index")?;
     let sign_in = ee_auth::SignIn::now();
     let image = r.image.clone();
@@ -388,13 +429,14 @@ fn renew(s: &mut Session, p: &Value) -> CmdResult {
 /// the layer it was asked for wherever that is by now, or made here (the command line waits).
 #[cfg(not(target_arch = "wasm32"))]
 fn map_again(s: &mut Session, p: &Value) -> Result<(usize, Given, String), String> {
+    let user = s.policy_user();
     let Some(made) = super::reads::take::<Renewed>(s, "ee.renew") else {
         let (i, source) = renewable(s, p)?;
-        let r = request_again(&source)?;
-        let map = map_of(ee_auth::SignIn::now(), r.image.clone(), &r.look)?.made()?;
+        let r = request_again(&source).map_err(|e| scoped_record_error(e, user))?;
+        let map = map_of(ee_auth::SignIn::now(), r.image.clone(), &r.look).map_err(|e| scoped_renew_error(e, user))?.made()?;
         return Ok((i, r.image, map));
     };
-    let map = made.map?.made()?;
+    let map = made.map.map_err(|e| scoped_renew_error(e, user))?.made()?;
     let still = |t: &rustgis_map::TileLayer| {
         t.instance_id() == made.layer && t.url == made.url && t.earth_engine.as_ref().is_some_and(|now| *now == made.source)
     };
@@ -405,7 +447,7 @@ fn map_again(s: &mut Session, p: &Value) -> Result<(usize, Given, String), Strin
 
 #[cfg(target_arch = "wasm32")]
 fn map_again(s: &mut Session, p: &Value) -> Result<(usize, Given, String), String> {
-    let _ = request_again(&renewable(s, p)?.1)?;
+    let _ = request_again(&renewable(s, p)?.1).map_err(|e| scoped_record_error(e, s.policy_user()))?;
     Err("renewing an Earth Engine layer needs the desktop app or the command line, where ee.signIn signs in".into())
 }
 
