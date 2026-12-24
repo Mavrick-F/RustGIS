@@ -286,7 +286,8 @@ fn table_write_notes(path: &str, gpkg: &GpkgTable, default: &str, table: &GpkgWr
     }
     if gpkg.mode != GpkgMode::NewFile {
         let note = if !table.replaced {
-            (format!("{path}: added the table {}", table.table).into(), None)
+            let args = [("path", path.to_string().into()), ("table", table.table.clone().into())];
+            (NoticeText::format("{path}: added the table {table}", args), None)
         } else if let Some(dropped) = dropped_with_table(&table.dropped) {
             let note = NoticeText::format(
                 "{path}: replaced its table {table}, dropping the old table's {dropped}",

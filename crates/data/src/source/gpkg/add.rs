@@ -331,11 +331,23 @@ fn with_article(kind: &str) -> String {
 /// what the new table is made without.
 fn drop_table(conn: &Connection, table: &str) -> Result<GpkgDropped> {
     let count = |sql: &str| conn.query_row(sql, [table], |r| r.get::<_, i64>(0)).map(|n| usize::try_from(n).unwrap_or(0)).map_err(err);
-    // A file whose records lack a column has none of what it holds.
+    // A file whose records lack a column has none of what it holds. Direct PRAGMA avoids
+    // shadowing by a sibling table named `pragma_table_info`.
     let count_in = |records: &str, column: &str, sql: &str| {
-        let there: bool = conn
-            .query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE lower(name) = ?2)", [records, column], |r| r.get(0))
-            .map_err(err)?;
+        let mut st = conn.prepare(&format!("PRAGMA main.table_info({})", quote(records))).map_err(err)?;
+        let mut rows = st.query([]).map_err(err)?;
+        let mut there = false;
+        while let Some(row) = rows.next().map_err(err)? {
+            if matches!(
+                row.get_ref(1).map_err(err)?,
+                rusqlite::types::ValueRef::Text(name) if name.eq_ignore_ascii_case(column.as_bytes())
+            ) {
+                there = true;
+                break;
+            }
+        }
+        drop(rows);
+        drop(st);
         if there { count(sql) } else { Ok(0) }
     };
     let described = count_in(
@@ -343,14 +355,16 @@ fn drop_table(conn: &Connection, table: &str) -> Result<GpkgDropped> {
         "description",
         "SELECT count(*) FROM gpkg_contents WHERE lower(table_name) = lower(?1) AND description != ''",
     )?;
-    // A title that is the table's name, numbered or not, is what any export gives it.
+    // A title that is the table's name, or its numbered form (`<table>_2`, ...), is what `register` gives it.
     let titled = count_in(
         "gpkg_contents",
         "identifier",
         "SELECT count(*) FROM gpkg_contents WHERE lower(table_name) = lower(?1) AND identifier != ''
             AND lower(identifier) != lower(table_name)
             AND NOT (lower(substr(identifier, 1, length(table_name) + 1)) = lower(table_name) || '_'
-                AND substr(identifier, length(table_name) + 2) NOT GLOB '*[^0-9]*')",
+                AND substr(identifier, length(table_name) + 2) GLOB '[1-9]*'
+                AND substr(identifier, length(table_name) + 2) NOT GLOB '*[^0-9]*'
+                AND substr(identifier, length(table_name) + 2) != '1')",
     )?;
     let mut dropped = GpkgDropped {
         indexes: count("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND lower(tbl_name) = lower(?1)")?,

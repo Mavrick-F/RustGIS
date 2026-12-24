@@ -5664,6 +5664,13 @@ fn geopackage_replacing_a_table_counts_what_goes_with_it() {
          CREATE TRIGGER rtree_Permits_audit AFTER INSERT ON Permits BEGIN SELECT 1; END;");
     assert_eq!(replace(), GpkgDropped { indexes: 2, triggers: 2, descriptions: 4, metadata_links: 1, extensions: 1 });
     assert_eq!(replace(), GpkgDropped::default(), "nothing is left to drop");
+    // A sibling table named `pragma_table_info` does not shadow column inspection, and titles
+    // `register` never generates (empty, zero, 1, or leading-zero suffixes) still count.
+    run("CREATE TABLE pragma_table_info (id INTEGER);");
+    for custom in ["Permits_", "Permits_0", "Permits_1", "Permits_01"] {
+        run(&format!("UPDATE gpkg_contents SET identifier = '{custom}' WHERE table_name = 'Permits';"));
+        assert_eq!(replace(), GpkgDropped { descriptions: 1, ..GpkgDropped::default() }, "{custom}");
+    }
 }
 
 /// An export into an existing GeoPackage never replaces what isn't a feature or attribute table
