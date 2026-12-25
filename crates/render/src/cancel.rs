@@ -4,6 +4,8 @@
 //! layers, between a tilted view's bands, before each chunk of a streamed layer and every
 //! [`EVERY`] features or [`EVERY_VERTICES`] vertices of a layer, and a frame stopped that way comes
 //! back as `None`, without its tiles, labels or effects worked out.
+//! The Arcade scripts its symbols and labels run look at it too, so the features drawn between two
+//! looks end at once however long their scripts take.
 //! With none installed (an export, the CLI, the browser) frames always finish. The flag is the
 //! thread's own: threads the renderer starts for a part of the frame (a raster's rows) don't look
 //! at it, and finish their part, except those drawing a layer's bands, which are handed it
@@ -28,11 +30,12 @@ thread_local! {
 /// Makes `flag` stop the frames drawn on this thread until the guard is dropped, which puts back
 /// the one before.
 pub fn install(flag: Arc<AtomicBool>) -> Installed {
-    Installed(FLAG.with(|f| f.replace(Some(flag))))
+    let scripts = rustgis_data::arcade::stop_when(flag.clone());
+    Installed(FLAG.with(|f| f.replace(Some(flag))), scripts)
 }
 
 /// Puts back the flag before when dropped (see [`install`]).
-pub struct Installed(Option<Arc<AtomicBool>>);
+pub struct Installed(Option<Arc<AtomicBool>>, #[expect(dead_code, reason = "held for its drop")] rustgis_data::arcade::Stopping);
 
 impl Drop for Installed {
     fn drop(&mut self) {

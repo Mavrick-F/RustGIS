@@ -129,3 +129,22 @@ fn awkward_texts_are_read_without_harm() {
     }
     assert!(html(&"<b>".repeat(10_000)).0.is_empty());
 }
+
+#[test]
+fn a_popup_is_filled_in_on_another_thread_until_it_is_cancelled() {
+    use std::sync::atomic::AtomicBool;
+    let script = |arcade: &str| Script { name: "n".into(), title: String::new(), arcade: arcade.into() };
+    let popup = |arcade: &str| Popup { title: "{expression/n}".into(), scripts: vec![script(arcade)], ..Popup::default() };
+    let asked = |p: Popup| {
+        let map = map(p);
+        Question::new(&map, &map.layers[0], 0, 1000.0).unwrap()
+    };
+    assert!(!asked(Popup { title: "{NAME}".into(), ..Popup::default() }).runs_scripts());
+    let all = asked(popup("Count($Layer) + Count(FeatureSetByName($map, 'Lakes'))"));
+    assert!(all.runs_scripts());
+    assert_eq!(std::thread::Builder::new().spawn(move || all.answer().unwrap().title).unwrap().join().unwrap(), "4");
+    let long = asked(popup("var n = 0; while (true) { n++ } n"));
+    assert_eq!(long.answer().unwrap().problems.len(), 1, "it ends at its limit, and says so");
+    let _stop = rustgis_data::progress::also_stop_when(Arc::new(AtomicBool::new(true)));
+    assert!(matches!(long.answer(), Err(rustgis_data::DataError::Cancelled)));
+}

@@ -558,7 +558,7 @@ pub struct MapView {
     /// The session revision the popup was last checked against the map at ([`follow_popup`]).
     popup_rev: u64,
     /// The layer's own pop-up last filled in, and what for ([`own_popup`]).
-    own_popup: Option<(OwnPopupKey, Option<std::sync::Arc<Shown>>)>,
+    own_popup: Option<(OwnPopupKey, OwnPopup)>,
     /// A map or layout waiting for the user to confirm its deletion.
     pub deleting: Option<Deletion>,
     pub pointer_lonlat: Option<Coord>,
@@ -842,6 +842,7 @@ impl MapView {
             || self.change_waiting
             || self.filling
             || self.popup.as_ref().is_some_and(|p| p.pixel_read.is_some())
+            || self.own_popup.as_ref().is_some_and(|(_, own)| own.is_filling())
     }
 
     /// egui's wgpu render state from the host (`frame.wgpu_render_state()`), for the GPU map
@@ -5748,6 +5749,10 @@ fn follow_asks(app: &mut RustGisApp, ctx: &egui::Context) {
 fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     follow_asks(app, ui.ctx());
     follow_popup(app);
+    // Closed, its scripts stop.
+    if app.map.popup.is_none() && app.map.own_popup.as_ref().is_some_and(|(_, own)| own.is_filling()) {
+        app.map.own_popup = None;
+    }
     let Some(pp) = &app.map.popup else { return };
     let t = Tokens::get(ui.ctx());
     let at = pp.at;
@@ -5802,10 +5807,27 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
         _ => {}
     }
     // The layer's own pop-up shows in place of the list of all its fields.
-    let own = shown.and_then(|(id, fid)| own_popup(app, id, fid));
-    if own.is_some() {
-        attrs.clear();
-    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut control = pixel_control;
+    let own = match shown.map_or(OwnPopup::None, |(id, fid)| own_popup(app, ui.ctx(), id, fid)) {
+        OwnPopup::None => None,
+        OwnPopup::Filled(own) => {
+            attrs.clear();
+            Some(own)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        OwnPopup::Filling(f) => {
+            attrs.clear();
+            attrs.insert(tl!("Status").into(), json!(tl!("Running the pop-up's scripts…")));
+            control = Some(f.control.clone());
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        OwnPopup::Left(why) => {
+            attrs.insert(tl!("Status").into(), json!(why));
+            None
+        }
+    };
     if info["rounded"].as_u64().unwrap_or(0) > 0 {
         attrs.insert(tl!("Precision").into(), json!(tl!("Values rounded to f32")));
     }
@@ -5886,7 +5908,7 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
                                 close = true;
                             }
                             #[cfg(not(target_arch = "wasm32"))]
-                            if let Some(control) = &pixel_control
+                            if let Some(control) = &control
                                 && ui.button(tl!("Cancel")).clicked()
                             {
                                 control.cancel();
@@ -6069,22 +6091,103 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     }
 }
 
+/// How far a layer's own pop-up is filled in ([`own_popup`]).
+#[derive(Clone)]
+enum OwnPopup {
+    /// The layer has none, or the feature is gone.
+    None,
+    Filled(std::sync::Arc<Shown>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Filling(std::sync::Arc<Filling>),
+    /// It wasn't filled in, and why: the feature's fields show instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    Left(String),
+}
+
+impl OwnPopup {
+    /// Whether its scripts still run (never in the browser, which runs them as it draws).
+    fn is_filling(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return matches!(self, Self::Filling(_));
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+}
+
+/// A pop-up's scripts run on a thread of their own, stopped once nothing waits for them.
+#[cfg(not(target_arch = "wasm32"))]
+struct Filling {
+    slot: crate::Slot<Result<Shown, String>>,
+    control: std::sync::Arc<rustgis_engine::analysis::control::Control>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Filling {
+    fn drop(&mut self) {
+        self.control.cancel();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Filling {
+    fn start(asked: rustgis_engine::map::popup::Question, ctx: &egui::Context) -> Filling {
+        let filling = Filling { slot: crate::Slot::default(), control: rustgis_engine::analysis::control::Control::stoppable() };
+        let (out, control, ctx) = (filling.slot.clone(), filling.control.clone(), ctx.clone());
+        let language = crate::i18n::current();
+        crate::work_off_frame("own-popup", &filling.slot, move || {
+            crate::i18n::set_current(language);
+            let filled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _probe = rustgis_engine::data::progress::install(Some(control));
+                asked.answer().map_err(|e| e.to_string())
+            }))
+            .unwrap_or_else(|payload| Err(crate::bug(tl!("Pop-up"), payload.as_ref())));
+            *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(filled);
+            ctx.request_repaint();
+        });
+        filling
+    }
+
+    /// What came of it, once it is done.
+    fn done(&self) -> Option<OwnPopup> {
+        if self.control.is_cancelled() {
+            return Some(OwnPopup::Left(tl!("The pop-up's scripts were cancelled: the feature's fields are listed").to_string()));
+        }
+        let filled = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()?;
+        Some(filled.map_or_else(OwnPopup::Left, |shown| OwnPopup::Filled(std::sync::Arc::new(shown))))
+    }
+}
+
 /// The layer's own pop-up filled in for the feature `fid`, worked out once for as long as the
-/// project stays as it is: its scripts may read whole layers.
-fn own_popup(app: &mut RustGisApp, id: u32, fid: u64) -> Option<std::sync::Arc<Shown>> {
+/// project stays as it is. One with scripts, each of which may go over whole layers, is filled in
+/// on a thread of its own; the browser, which has none, runs them here, each to its step limit at
+/// most.
+fn own_popup(app: &mut RustGisApp, ctx: &egui::Context, id: u32, fid: u64) -> OwnPopup {
     let map = app.session.map();
-    let layer = map.layer(id)?;
-    layer.popup.as_ref()?;
+    let Some(layer) = map.layer(id).filter(|l| l.popup.is_some()) else { return OwnPopup::None };
     let key = (app.session.opened, app.session.revision, layer.instance_id(), layer.replacement_revision(), fid);
-    if let Some((k, shown)) = &app.map.own_popup
+    if let Some((k, own)) = &mut app.map.own_popup
         && *k == key
     {
-        return shown.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let OwnPopup::Filling(f) = own {
+            match f.done() {
+                Some(done) => *own = done,
+                None => ctx.request_repaint_after(web_time::Duration::from_millis(100)),
+            }
+        }
+        return own.clone();
     }
     let row = layer.dataset.features.rows().position(|f| f.id() == fid);
-    let shown = row.and_then(|row| rustgis_engine::map::popup::show(map, layer, row, app.session.scale())).map(std::sync::Arc::new);
-    app.map.own_popup = Some((key, shown.clone()));
-    shown
+    let own = match row.and_then(|row| rustgis_engine::map::popup::Question::new(map, layer, row, app.session.scale())) {
+        None => OwnPopup::None,
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(asked) if app.reads_off_frame && asked.runs_scripts() => OwnPopup::Filling(std::sync::Arc::new(Filling::start(asked, ctx))),
+        Some(asked) => asked.answer().map_or(OwnPopup::None, |shown| OwnPopup::Filled(std::sync::Arc::new(shown))),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let _ = ctx;
+    app.map.own_popup = Some((key, own.clone()));
+    own
 }
 
 /// The parts of a layer's own pop-up, one below another; `pictured` is the address of the picture
@@ -8180,6 +8283,48 @@ mod tests {
             assert_eq!(popup.info["pixelState"], "failed");
             assert_eq!(popup.info["pixelError"], "pixel read completed");
         }
+    }
+
+    /// A layer's own pop-up runs its scripts off the frame, says so while they run, stops them on
+    /// Cancel and when it closes, and shows what they gave once they are done.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_popups_scripts_run_off_the_frame_until_cancelled() {
+        let ctx = egui::Context::default();
+        let mut app = crate::RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::sample::world_project()));
+        app.reads_off_frame = true;
+        let layer = app.session.map().layer_by_name("Cities").unwrap();
+        let (id, fid) = (layer.id, layer.dataset.features.row(0).unwrap().id());
+        let set = |app: &mut crate::RustGisApp, arcade: &str| {
+            let popup = json!({"title": "{expression/n}", "scripts": [{"name": "n", "arcade": arcade}]});
+            app.session.run("layer.popup", &json!({"layer": id, "popup": popup})).unwrap();
+        };
+        assert!(matches!(own_popup(&mut app, &ctx, id, fid), OwnPopup::None));
+        set(&mut app, "Count($layer) > 0");
+        let OwnPopup::Filling(running) = own_popup(&mut app, &ctx, id, fid) else { panic!("run on the frame") };
+        drop(running);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let filled = loop {
+            match own_popup(&mut app, &ctx, id, fid) {
+                OwnPopup::Filling(_) => assert!(std::time::Instant::now() < until),
+                OwnPopup::Filled(shown) => break shown,
+                _ => panic!("not filled in"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert_eq!(filled.title, "true");
+
+        set(&mut app, "'again'");
+        let OwnPopup::Filling(running) = own_popup(&mut app, &ctx, id, fid) else { panic!("the old one was kept") };
+        running.control.cancel();
+        assert!(matches!(own_popup(&mut app, &ctx, id, fid), OwnPopup::Left(_)));
+
+        set(&mut app, "'closed'");
+        let OwnPopup::Filling(running) = own_popup(&mut app, &ctx, id, fid) else { panic!("the old one was kept") };
+        let control = running.control.clone();
+        drop(running);
+        app.map.own_popup = None;
+        assert!(control.is_cancelled(), "closing the pop-up stops its scripts");
     }
 
     /// A read the popup's Cancel stopped says it was cancelled, not that it failed.

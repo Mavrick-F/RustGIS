@@ -1141,3 +1141,96 @@ fn stated_examples_give_what_they_say() {
     }
     println!("{right} of {all} as stated");
 }
+
+#[test]
+fn a_cancelled_script_stops_part_way() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// Cancelled at the `after`th look.
+    struct At(std::sync::atomic::AtomicUsize, AtomicBool);
+    impl crate::progress::Probe for At {
+        fn cancelled(&self) -> bool {
+            if self.0.load(Ordering::Relaxed) == 0 {
+                self.1.store(true, Ordering::Relaxed);
+                return true;
+            }
+            self.0.fetch_sub(1, Ordering::Relaxed);
+            false
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+    let long = read("var n = 0; for (var i = 0; i < 50000; i++) { n += i } n").unwrap();
+    let ds = places();
+    let row = Row { ds: &ds, row: 0 };
+    let ctx = Context { feature: Some(&row), ..Context::default() };
+    let before = steps_taken();
+    assert!(long.eval(&ctx).is_ok());
+    let whole = steps_taken() - before;
+    for looks in [0, 1, 5] {
+        let probe = Arc::new(At(looks.into(), false.into()));
+        let _on = crate::progress::install(Some(probe.clone()));
+        let before = steps_taken();
+        assert_eq!(long.eval(&ctx).unwrap_err().kind, ErrorKind::Cancelled);
+        assert!(probe.1.load(Ordering::Relaxed));
+        assert!(steps_taken() - before < whole / 2, "stopped at look {looks}");
+    }
+}
+
+#[test]
+fn a_clause_takes_steps_by_its_length_and_runs_no_script() {
+    let e = fails("Count(Filter($layer, \"arcade('1') = 1\"))");
+    assert!(e.message.contains("runs a script"), "{e}");
+    all(&[("Count(Filter($layer, '1 = 1'))", "3")]);
+}
+
+/// How long the costliest scripts take at the step limit, and what common ones do on a feature:
+/// the numbers [`Limits::default`] gives. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "measures time"]
+fn how_long_scripts_take() {
+    let mut ds = places();
+    let ring: Vec<Coord> = (0..=2000)
+        .map(|i| (f64::from(i % 2000) * std::f64::consts::TAU / 2000.0).sin_cos())
+        .map(|(y, x)| Coord::new(500_000.0 + 1000.0 * x, 5_000_000.0 + 1000.0 * y))
+        .collect();
+    ds.features.edit_rows(|rows| rows.iter_mut().for_each(|f| f.geometry = Some(Geometry::Polygon(vec![vec![ring.clone()]]))));
+    let layers = [("$layer", Arc::new(ds.clone())), ("$map", Arc::new(ds.clone()))];
+    let fields = ds.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    println!("{fields:?}");
+    let forever = |body: &str| format!("var x = 0; var a = [3, 1, 2]; var t = 'abcdefghij'; for (var i = 0; true; i++) {{ {body} }}");
+    let scripts = [
+        ("adds", forever("x += i")),
+        ("texts", forever("t = Text(i, '#,##0.00')")),
+        ("replaces", forever("x = Replace('abcabcabcabcabc', 'b', 'xyz')")),
+        ("sorts", forever("Sort(a)")),
+        ("dates", forever("x = Text(DateAdd(Now(), i, 'days'), 'dddd D MMM Y')")),
+        ("areas", forever("x = AreaGeodetic($feature)")),
+        ("buffers", forever("x = Buffer($feature, 10)")),
+        ("intersects", forever("x = Intersection($feature, Buffer($feature, -10))")),
+        ("distances", forever("x = Distance($feature, Centroid($feature))")),
+        ("tables", forever("x = Count(Filter($layer, '1 = 1'))")),
+        ("json", forever("x = FromJSON('{\"a\":[1,2,3],\"b\":{\"c\":1}}')")),
+        ("one field in words", "Upper($feature.Name) + ' (' + Text($feature.Pop, '#,###') + ')'".into()),
+        ("classes", "var p = $feature.Pop; When(p > 100, 'big', p > 10, 'mid', 'small')".into()),
+        ("lines", "var out = []; if (!IsEmpty($feature.Name)) { Push(out, $feature.Name) } if ($feature.Pop > 5) { Push(out, 'x') } Concatenate(out, TextFormatting.NewLine)".into()),
+    ];
+    for (what, script) in scripts {
+        let program = match read(&script) {
+            Ok(p) => p,
+            Err(e) => {
+                println!("{what}: {e}");
+                continue;
+            }
+        };
+        let row = Row { ds: &ds, row: 0 };
+        let ctx = Context { feature: Some(&row), layers: &layers, ..Context::default() };
+        let (t0, before) = (std::time::Instant::now(), steps_taken());
+        let mut runs = 0u32;
+        let mut end = String::new();
+        while runs == 0 || (runs < 20_000 && t0.elapsed().as_millis() < 300) {
+            end = program.eval(&ctx).map_or_else(|e| e.to_string(), |v| v.to_text());
+            runs += 1;
+        }
+        println!("{what}: {:?} a run, {} steps, {end}", t0.elapsed() / runs, (steps_taken() - before) / u64::from(runs));
+    }
+}

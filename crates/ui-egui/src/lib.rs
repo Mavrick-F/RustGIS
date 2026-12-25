@@ -5587,6 +5587,12 @@ impl RustGisApp {
             if id == "layer.sizeBy" {
                 return readjob::run(self, "layer.sizeBy", params);
             }
+            // Classing by a script runs it on every feature, and a pop-up may have many to run.
+            if let Some(command) = ["layer.symbology", "identify.popup"].into_iter().find(|c| *c == id)
+                && rustgis_engine::cmd::reads::runs_scripts_ahead(&self.session, id, &params)
+            {
+                return readjob::run(self, command, params);
+            }
             // A line of sight over a raster read in place reads its file along the line (#4597).
             if id == "analysis.lineOfSight" && rustgis_engine::cmd::workflows::line_of_sight_reads_ahead(&self.session, &params) {
                 return readjob::run(self, "analysis.lineOfSight", params);

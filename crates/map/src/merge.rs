@@ -104,11 +104,21 @@ impl Kept {
             return self.shapes.clone();
         }
         let now = classes();
+        // A cancelled run's scripts gave no classes: the merge kept stays as it is, and the frame
+        // asking for this one is dropped.
+        if rustgis_data::arcade::stopped() {
+            return None;
+        }
         if !(same_key && self.classes == Some(now)) {
             // The old merge goes before the new one is made: the two are never held together.
             self.shapes = None;
             self.at_level.clear();
             self.shapes = make().map(Arc::new);
+            if rustgis_data::arcade::stopped() {
+                self.shapes = None;
+                self.key = None;
+                return None;
+            }
             self.key = Some(key);
         }
         self.renderer = Some(renderer.clone());

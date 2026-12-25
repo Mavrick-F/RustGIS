@@ -1453,6 +1453,11 @@ pub const OPEN_ABOVE: f64 = f64::MAX;
 /// (it is worked out as the Layers pane is drawn): past it, every class is listed.
 pub const MAX_LEGEND_STEPS: usize = 2_000_000;
 
+/// The most steps the scripts of an expression ([`rustgis_data::arcade::steps_taken`]) take to
+/// class the features for a legend, some 0.1 s of common ones (75,000 features): past it, every
+/// class is listed, as past [`MAX_LEGEND_STEPS`].
+pub const MAX_LEGEND_SCRIPT_STEPS: u64 = 1 << 20;
+
 /// One legend row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LegendEntry {
@@ -1816,6 +1821,13 @@ impl Renderer {
         base: Symbol,
         max: usize,
     ) -> Result<(Renderer, PastClasses), String> {
+        Self::unique_by_values(ds, rows, expression, max).map(|found| Self::unique_of(ds, expression, ramp, base, found))
+    }
+
+    /// The values `expression` gives the features `rows` keeps, in the order of their classes: up to
+    /// `max` of them, and how many features have one past them. It counts the features for the
+    /// progress and looks at Cancel between them.
+    pub fn unique_by_values(ds: &Dataset, rows: &[bool], expression: &str, max: usize) -> Result<(Vec<String>, PastClasses), String> {
         let max = max.clamp(1, MAX_UNIQUE_CLASSES);
         let text = expression.trim();
         if text.chars().count() > rustgis_data::query::MAX_LEN {
@@ -1839,7 +1851,12 @@ impl Renderer {
         let mut by_text: FirstValues<String> = FirstValues::new(max);
         let mut by_number: FirstValues<rustgis_data::value::ClassText> = FirstValues::new(max);
         let mut text_seen = false;
-        for r in (0..ds.features.len()).filter(|r| rows.get(*r).copied().unwrap_or(true)) {
+        rustgis_data::progress::begin(ds.features.len());
+        for r in 0..ds.features.len() {
+            rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+            if !rows.get(r).copied().unwrap_or(true) {
+                continue;
+            }
             let v = match rustgis_data::query::value(&e, ds, r, &env) {
                 rustgis_data::Value::Null => continue,
                 rustgis_data::Value::Text(t) => t,
@@ -1862,10 +1879,22 @@ impl Renderer {
         } else {
             (by_text.kept.into_keys().collect(), by_text.rest)
         };
-        let rest = PastClasses { features, by_number: numeric };
+        // A script the Cancel stopped gave no value.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        Ok((vals, PastClasses { features, by_number: numeric }))
+    }
+
+    /// Unique Values of `expression` with a class for each value found ([`Renderer::unique_by_values`]).
+    pub fn unique_of(
+        ds: &Dataset,
+        expression: &str,
+        ramp: Ramp,
+        base: Symbol,
+        (vals, rest): (Vec<String>, PastClasses),
+    ) -> (Renderer, PastClasses) {
         let n = vals.len();
         let classes = vals.into_iter().enumerate().map(|(k, v)| (v, base.with_ramp_fill(ramp.pick(k, n), ds.geometry_type))).collect();
-        Ok((
+        (
             Renderer::Unique {
                 field: String::new(),
                 classes,
@@ -1877,13 +1906,13 @@ impl Renderer {
                 other_strokes: Vec::new(),
                 class_fills: Default::default(),
                 other_fills: Vec::new(),
-                expression: Some(text.to_string()),
+                expression: Some(expression.trim().to_string()),
                 keep_order: false,
                 off: Default::default(),
                 other_off: false,
             },
             rest,
-        ))
+        )
     }
 
     /// Builds a graduated-colours renderer on a numeric `field`, classing the rows `rows` keeps (a
@@ -2517,14 +2546,15 @@ impl Renderer {
 
     /// Which of Unique Values' classes the kept `rows` hold, and whether one matches none of them:
     /// one walk over the rows, which stops once every class and `<all other values>` are seen.
-    /// Nothing for the other renderers.
+    /// All of them when the walk can't be finished ([`Renderer::visit_unique`]). Nothing for the
+    /// other renderers.
     pub(crate) fn used_classes(&self, ds: &Dataset, rows: &[bool], env: rustgis_data::query::Env) -> UsedClasses {
         let Renderer::Unique { classes, .. } = self else { return UsedClasses::default() };
         let mut used = vec![false; classes.len()];
         let mut other_used = false;
         // Distinct classes still unseen: once every class and "other" are in, the rest can't add any.
         let mut unseen = classes.iter().map(|(k, _)| k.as_str()).collect::<std::collections::HashSet<_>>().len() + 1;
-        self.visit_unique(ds, rows, env, |class| {
+        let whole = self.visit_unique(ds, rows, env, MAX_LEGEND_SCRIPT_STEPS, |class| {
             let seen = match class.and_then(|i| used.get_mut(i)) {
                 Some(u) => std::mem::replace(u, true),
                 None => std::mem::replace(&mut other_used, true),
@@ -2534,15 +2564,28 @@ impl Renderer {
             }
             unseen > 0
         });
+        if !whole {
+            return UsedClasses { classes: vec![true; classes.len()], other: true };
+        }
         UsedClasses { classes: used, other: other_used }
     }
 
     /// Gives `visit` the class of each kept row of Unique Values, as an index into `classes`
     /// (`None` for `<all other values>`), until it returns false. A value matches its first class,
     /// as in `symbol_for`; by expression, each feature is classed as it is drawn. Nothing for the
-    /// other renderers.
-    fn visit_unique(&self, ds: &Dataset, rows: &[bool], env: rustgis_data::query::Env, mut visit: impl FnMut(Option<usize>) -> bool) {
-        let Renderer::Unique { field, classes, expression, .. } = self else { return };
+    /// other renderers. False when the expression's scripts took more than `most` steps,
+    /// or the run was cancelled, and rows were left out.
+    fn visit_unique(
+        &self,
+        ds: &Dataset,
+        rows: &[bool],
+        env: rustgis_data::query::Env,
+        most: u64,
+        mut visit: impl FnMut(Option<usize>) -> bool,
+    ) -> bool {
+        let Renderer::Unique { field, classes, expression, .. } = self else { return true };
+        let before = rustgis_data::arcade::steps_taken();
+        let taken = || rustgis_data::arcade::steps_taken().saturating_sub(before);
         let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for (i, (k, _)) in classes.iter().enumerate() {
             index.entry(k.as_str()).or_insert(i);
@@ -2551,7 +2594,10 @@ impl Renderer {
         let classer = expression.as_ref().map(|_| self.classer_with(ds, env));
         // One buffer for every value's text, rather than a string per feature.
         let mut text = String::new();
-        for r in (0..ds.features.len()).filter(|r| rows.get(*r).copied().unwrap_or(true)) {
+        for (i, r) in (0..ds.features.len()).filter(|r| rows.get(*r).copied().unwrap_or(true)).enumerate() {
+            if taken() > most || (i % 1024 == 0 && rustgis_data::arcade::stopped()) {
+                return false;
+            }
             let class = if let Some(c) = &classer {
                 match self.class_in(ds, r, c) {
                     Some(Slot::Class(i)) => classes.get(i).and_then(|(k, _)| index.get(k.as_str()).copied()),
@@ -2569,6 +2615,8 @@ impl Renderer {
                 break;
             }
         }
+        // A script the Cancel stopped gave no class.
+        !rustgis_data::arcade::stopped()
     }
 
     /// Whether classing `features` features by expression takes more than [`MAX_LEGEND_STEPS`].
@@ -2579,12 +2627,13 @@ impl Renderer {
 
     /// Adds to `counts` the kept `rows` of each class (#3237): Unique Values' in `classes` order,
     /// then `<all other values>`; Graduated Colors' in the order of its breaks. Nothing for the
-    /// other renderers.
+    /// other renderers. However many steps scripts take: a layout counts, drawn on a thread of its
+    /// own, and a cancelled run's counts go with its page.
     pub(crate) fn count_classes(&self, ds: &Dataset, rows: &[bool], env: rustgis_data::query::Env, counts: &mut Vec<u64>) {
         match self {
             Renderer::Unique { classes, .. } => {
                 counts.resize(classes.len().saturating_add(1), 0);
-                self.visit_unique(ds, rows, env, |class| {
+                self.visit_unique(ds, rows, env, u64::MAX, |class| {
                     let slot = class.unwrap_or(classes.len()).min(classes.len());
                     if let Some(n) = counts.get_mut(slot) {
                         *n += 1;
@@ -6902,6 +6951,27 @@ mod tests {
         assert_eq!(LabelMatcher::new(&l, &d, Some(5_000.0)).classes_of(&d, 0).count(), 1);
         assert_eq!(LabelMatcher::new(&l, &d, Some(500.0)).classes_of(&d, 0).count(), 0);
         assert_eq!(LabelMatcher::new(&l, &d, None).classes_of(&d, 0).count(), 0);
+    }
+
+    /// A legend's scripts take so many steps and no more: past them every class is listed. Cancelled,
+    /// classing ends without classes, and nothing it found is kept.
+    #[test]
+    fn scripts_over_many_features_stop_at_a_limit_or_a_cancel() {
+        let mut d = Dataset::new("d", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for i in 0..40 {
+            d.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![rustgis_data::Value::Int(i % 2)]);
+        }
+        let base = Symbol::default_for(GeometryType::Point, 0);
+        let (quick, slow) = ("arcade('$feature.n + 1')", "arcade('var i = 0; while (i < 40000) { i++ } $feature.n + 1')");
+        for (by, whole) in [(quick, true), (slow, false)] {
+            let r = Renderer::unique_by(&d, &[], by, Ramp::Harbour, base).unwrap();
+            let Renderer::Unique { classes, .. } = &r else { panic!("{r:?}") };
+            assert_eq!(classes.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["1", "2"]);
+            let used = r.used_classes(&d, &[], Default::default());
+            assert_eq!(used, UsedClasses { classes: vec![true, true], other: !whole }, "{by}");
+            let _stop = rustgis_data::progress::also_stop_when(std::sync::Arc::new(true.into()));
+            assert!(Renderer::unique_by(&d, &[], by, Ramp::Harbour, base).is_err());
+        }
     }
 
     #[test]

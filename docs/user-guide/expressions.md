@@ -264,6 +264,11 @@ text against a pattern of many `%`s) is unknown.
 An Arcade script stops with an error, and gives null, past about 500,000 steps or 16 MB of text and
 items made for one feature, a text of 64 KiB, or 64 of its functions' calls inside one another.
 
+On the desktop, classing a layer by a script and filling in a pop-up that has scripts run in the
+background, with progress and **Cancel**: a cancelled classing changes nothing, and closing the
+pop-up stops its scripts. A legend that shows only the classes in view lists them all where finding
+them would take the scripts more than about a million steps.
+
 ## Calculate Field
 
 Calculate Field fills an existing field; it does not create one. If the target field is missing,
