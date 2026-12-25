@@ -1641,8 +1641,9 @@ pub fn clear() {
 }
 
 /// Forgets everything, as [`clear`], when a login the downloads use without a binding of their
-/// own (Earthdata, ArcGIS, Copernicus) ends, or a sign-in may replace it. A read under way that
-/// answers after this is not kept either, as [`login_gone`] does for a service login.
+/// own (Earthdata, ArcGIS, Copernicus, Earth Engine) ends, or a sign-in may replace it. A read
+/// under way that answers after this is not kept either, as [`login_gone`] does for a service
+/// login.
 pub fn sign_out() {
     // Before the clear: an answer that lands between the two is dropped, one before goes with it.
     SIGNED_OUT.fetch_max(crate::mbtiles::next_epoch(), Ordering::SeqCst);

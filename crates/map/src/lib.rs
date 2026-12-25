@@ -702,10 +702,11 @@ impl Layer {
         self.replacement_rev = next_layer_instance();
     }
 
-    /// Starts a distinct live instance after copying a layer or its owning map.
-    /// Undo and render snapshots must retain the original identity instead.
+    /// Starts a distinct live instance after copying a layer or its owning map, with a merge of
+    /// its own ([`Layer::merged_shapes`]). Undo and render snapshots must retain both instead.
     pub fn renew_instance_id(&mut self) {
         self.instance_id = next_layer_instance();
+        self.merged_shapes = Default::default();
     }
 
     /// Baseline rows for a layer loaded for source editing.
@@ -870,6 +871,7 @@ impl Layer {
         let moved: usize = std::iter::once(&self.labels.default).chain(&self.labels.classes).map(|class| class.moved.len()).sum();
         self.labels.default.moved.clear();
         self.labels.classes.iter_mut().for_each(|class| class.moved.clear());
+        source.saved_count_checked = true;
         let reopened = source.reopen(&self.dataset.fields);
         if moved > 0 {
             source.saw_read_notes(&[format!("{moved} saved label move(s) reset: replacement data may reuse feature ids").into()]);
@@ -879,6 +881,7 @@ impl Layer {
             self.install(Vec::new());
             return Err(error);
         }
+        let fresh_count = source.info().and_then(|i| i.count);
         if let Some(info) = source.info() {
             let removed = Self::removed_fields_note(&self.dataset.fields, &info.fields);
             let fields = Self::replacement_fields(&self.dataset.fields, &info.fields);
@@ -895,6 +898,9 @@ impl Layer {
                 let turned = self.labels.priorities_now_text_note(&was, &self.dataset);
                 self.labels.unread_notes(&self.dataset).chain(turned).for_each(|note| source.saw_read_notes(&[note]));
             }
+        }
+        if let Some(count) = fresh_count {
+            source.saved_count = Some(count);
         }
         self.touch_replacement();
         self.install(Vec::new());
@@ -1079,12 +1085,15 @@ impl Layer {
     /// or export reads. A refusal also closes the direct chunk paths until the schema is reconciled.
     pub fn open_saved_source(&mut self, defer_point_clouds: bool) -> Result<Option<rustgis_data::loss::Note>, String> {
         let Some(source) = &mut self.source else { return Ok(None) };
-        source.open_saved(&self.dataset.fields, defer_point_clouds)?;
+        source.open_saved_for_layer(&self.dataset.fields, defer_point_clouds)?;
         let Some(info) = self.source.as_ref().and_then(source::SourceLayer::info).filter(|info| info.format == "GeoJSON") else {
             return Ok(None);
         };
         match self.fields_from_source(&info.fields, info.format) {
             Ok(fields) => {
+                if let Some(source) = &mut self.source {
+                    source.record_saved_count_drop();
+                }
                 // Project repair checks any saved rows against the schema they were saved with.
                 // A normal linked project has no rows to check and can adopt the fields now.
                 if !self.dataset.features.is_empty() {

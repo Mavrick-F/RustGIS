@@ -1740,6 +1740,8 @@ pub struct UiState {
     pub(crate) recorded_url_requests: std::collections::HashMap<u64, u64>,
     /// Inherited recording owner (`Option<u64>`) while draining a queued `UrlRequest` in `logic()`.
     pub(crate) starting_recording_gen: Option<Option<u64>>,
+    /// The recording the layer read now landing was asked in (`readjob`): its step goes to no other.
+    pub(crate) landing_read_recording: Option<Option<u64>>,
     /// Recording owner (`Option<u64>`) of the tracked `window_reads`/`table_reads` entry currently
     /// landing via `add_download`, checked by `record_step` (#5114).
     pub(crate) landing_download_recording: Option<Option<u64>>,
@@ -2052,6 +2054,7 @@ impl Default for UiState {
             recorded_downloads: std::collections::HashMap::new(),
             recorded_url_requests: std::collections::HashMap::new(),
             starting_recording_gen: None,
+            landing_read_recording: None,
             landing_download_recording: None,
             reads_opened: 0,
             window_reads: Vec::new(),
@@ -6391,8 +6394,10 @@ impl RustGisApp {
     }
 
     /// Active recording generation (`ws.recording_gen`), or `None` when not recording.
-    fn current_recording_gen(&self) -> Option<u64> {
-        self.ws.recording.is_some().then_some(self.ws.recording_gen)
+    /// `None` too while a read asked for outside this recording lands: its step isn't the recording's.
+    pub(crate) fn current_recording_gen(&self) -> Option<u64> {
+        let active = self.ws.recording.is_some().then_some(self.ws.recording_gen);
+        active.filter(|_| self.ui.landing_read_recording.is_none_or(|asked_in| asked_in == active))
     }
 
     /// Whether `id` with `params` will append a step to an active task recording when it succeeds.
@@ -6479,7 +6484,7 @@ impl RustGisApp {
     /// made. Keep the skip rules aligned with `records_command` (desktop Stop Recording guard).
     /// `active` is the active layer's name from [`Self::layer_acted_on`], read before it ran.
     fn record_step(&mut self, id: &str, params: &Value, active: Option<(String, bool)>) {
-        if self.ws.recording.is_none() {
+        if self.current_recording_gen().is_none() {
             return;
         }
         // A tool run in the background is applied by `gp.finish`, whose run id means nothing to a

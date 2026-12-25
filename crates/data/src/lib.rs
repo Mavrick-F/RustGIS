@@ -336,6 +336,8 @@ impl DataError {
 mod engineering_tests;
 #[cfg(test)]
 mod unplaced_out_tests;
+#[cfg(test)]
+mod zm_out_tests;
 
 #[cfg(test)]
 mod ring_side_tests {
@@ -875,10 +877,10 @@ impl Features {
     }
 
     /// Appends a row with the id one past the last row's, keeping the largest id if it is known.
-    fn push_after_last(&mut self, geometry: Option<Geometry>, attrs: Vec<Value>) {
+    fn push_after_last(&mut self, shape: Option<Shape>, attrs: Vec<Value>) {
         let id = self.row(self.len().wrapping_sub(1)).map_or(1, |r| r.id().saturating_add(1));
         let (t, mut copy) = self.table_for_append();
-        t.push(Feature::new(id, geometry, attrs), &mut copy);
+        t.push(Feature::with_shape(id, shape, attrs), &mut copy);
         self.max_id = self.max_id.map(|m| m.max(id));
     }
 
@@ -1516,9 +1518,104 @@ pub fn zm_export_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target:
     let names: Vec<&str> = layers.into_iter().filter(|ds| ds.zm_dropped).map(|ds| ds.name.as_str()).collect();
     let text = match names.as_slice() {
         [] => return None,
-        [one] => format!("{target}: its geometry has no Z or M values, which were dropped when {one} was read"),
-        _ => format!("{target}: its geometry has no Z or M values for {}, which were dropped when they were read", layer_list(&names)),
+        [one] => format!("{target}: its geometry lacks the Z or M values that were dropped when {one} was read"),
+        _ => format!("{target}: its geometry lacks the Z or M values of {} that were dropped when they were read", layer_list(&names)),
     };
+    Some(loss::Note::loss(loss::LossCode::DroppedZm, text))
+}
+
+/// Which of the heights (Z) and measures (M) of its vertices a written feature holds beside its
+/// places in x and y. A writer that doesn't say holds neither, so what it leaves out is told
+/// ([`zm_left_out_note`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZmHeld {
+    #[default]
+    Neither,
+    /// GeoJSON's: a position's third number is a height, and nothing in it is a measure
+    /// (RFC 7946 §3.1.1).
+    Heights,
+    /// Both, so nothing is left out; or what is left out is counted elsewhere.
+    Both,
+}
+
+impl ZmHeld {
+    /// What a file of the extension or text format `format` holds as RustGIS writes it.
+    pub fn of(format: &str) -> ZmHeld {
+        match format.to_ascii_lowercase().as_str() {
+            "geojson" | "json" => ZmHeld::Heights,
+            _ => ZmHeld::Neither,
+        }
+    }
+
+    /// How many of `rows` have a height or measure that writing them leaves out, a missing one
+    /// (NaN) not counted.
+    pub fn left_out<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
+        rows.into_iter().filter(|row| row.zm().is_some_and(|zm| self.leaves_out(zm))).count()
+    }
+
+    /// Whether writing `zm` leaves out some of it: a value, not the lack of one (NaN).
+    pub(crate) fn leaves_out(self, zm: &Zm) -> bool {
+        let any = |values: Option<&[f64]>| values.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
+        match self {
+            ZmHeld::Neither => any(zm.z()) || any(zm.m()),
+            ZmHeld::Heights => any(zm.m()),
+            ZmHeld::Both => false,
+        }
+    }
+
+    /// How many of `rows` are written with a height at some of their vertices and none at others,
+    /// which GeoJSON gives as positions of three numbers and of two.
+    pub(crate) fn heights_in_part<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
+        if self != ZmHeld::Heights {
+            return 0;
+        }
+        let in_part = |z: &[f64]| z.iter().any(|v| v.is_nan()) && z.iter().any(|v| !v.is_nan());
+        rows.into_iter().filter(|row| row.zm().and_then(Zm::z).is_some_and(in_part)).count()
+    }
+}
+
+/// What writing `n` features of `whose` to GeoJSON `target` with a height at some of their vertices
+/// only says ([`ZmHeld::heights_in_part`]): the file is right, so it is no loss, but a program that
+/// gives a geometry one number of dimensions (GDAL) reads a height of 0 where there is none.
+pub(crate) fn heights_in_part_of(whose: &str, n: usize, target: &str) -> Option<loss::Note> {
+    (n > 0).then(|| {
+        loss::Note::plain(format!(
+            "{target}: {n} feature(s) of {whose} have heights at some of their vertices only: the others are written without one, which some programs, such as GDAL, read as 0"
+        ))
+    })
+}
+
+/// What writing `layers` to `target`, which holds `held` of their features' heights and measures,
+/// leaves out of it: one notice counting the features that lose some and naming their layers, or
+/// `None` when none does.
+pub fn zm_left_out_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target: &str, held: ZmHeld) -> Option<loss::Note> {
+    let (mut names, mut n) = (Vec::new(), 0usize);
+    for ds in layers {
+        let lost = held.left_out(ds.features.rows());
+        if lost > 0 {
+            names.push(ds.name.as_str());
+            n = n.saturating_add(lost);
+        }
+    }
+    let whose = match names.as_slice() {
+        [] => return None,
+        [one] => (*one).to_string(),
+        many => layer_list(many),
+    };
+    zm_left_out_of(&whose, n, target, held)
+}
+
+/// [`zm_left_out_note`] for `n` features of `whose`, counted ([`ZmHeld::left_out`]) as they
+/// were written.
+pub fn zm_left_out_of(whose: &str, n: usize, target: &str, held: ZmHeld) -> Option<loss::Note> {
+    if n == 0 {
+        return None;
+    }
+    let (what, holds) = match held {
+        ZmHeld::Heights => ("M values (measures)", "x, y and heights only"),
+        ZmHeld::Neither | ZmHeld::Both => ("Z or M values (heights or measures)", "x and y only"),
+    };
+    let text = format!("{target}: {n} feature(s) of {whose} have {what}, which are left out: it holds {holds}");
     Some(loss::Note::loss(loss::LossCode::DroppedZm, text))
 }
 
@@ -1543,8 +1640,10 @@ pub fn unplaced_note(target: &str, layer: &str, n: usize) -> Option<loss::Note> 
 
 /// What an export of `layers` written in `crs` says its geometry lacks, one notice per kind. Each
 /// layer comes with its whole extent in longitude/latitude (for a layer read in place, its
-/// source's). `target` names what was written. The notices:
-/// - Z or M values dropped on import ([`zm_export_note`]).
+/// source's). `target` names what was written, which holds its features in x and y alone
+/// ([`export_notes_holding`] for one that holds more). The notices:
+/// - Z or M values dropped on import ([`zm_export_note`]), and those left out now
+///   ([`zm_left_out_note`]); and heights written for some of a feature's vertices only.
 /// - Positions only approximate, because their system had no shift to WGS 84
 ///   ([`raster::Crs::lacks_datum_shift`]). Nothing is said when they are written back in it.
 /// - Another body's longitude/latitude written as the Earth's, or its system written without the
@@ -1558,9 +1657,21 @@ pub fn export_notes<'a>(
     target: &str,
     crs: raster::Crs,
 ) -> loss::Notes {
+    export_notes_holding(layers, target, crs, ZmHeld::Neither)
+}
+
+/// [`export_notes`] for what holds `held` of its features' heights and measures.
+pub fn export_notes_holding<'a>(
+    layers: impl IntoIterator<Item = (&'a Dataset, rustgis_geom::Extent)>,
+    target: &str,
+    crs: raster::Crs,
+    held: ZmHeld,
+) -> loss::Notes {
     use loss::{LossCode, Note};
     let layers: Vec<_> = layers.into_iter().collect();
     let mut notes: loss::Notes = zm_export_note(layers.iter().map(|(ds, _)| *ds), target).into_iter().collect();
+    notes.extend(zm_left_out_note(layers.iter().map(|(ds, _)| *ds), target, held));
+    notes.extend(layers.iter().filter_map(|(ds, _)| heights_in_part_of(&ds.name, held.heights_in_part(ds.features.rows()), target)));
     let approximate: Vec<&Dataset> =
         layers.iter().map(|(ds, _)| *ds).filter(|ds| ds.crs.is_some_and(|c| c != crs && c.lacks_datum_shift())).collect();
     match approximate.as_slice() {
@@ -2557,9 +2668,28 @@ impl Dataset {
     /// Pushes a feature with the id one past the last feature's, padding/truncating attributes:
     /// for readers filling a new dataset. The ids are unique only while the rows are in id order;
     /// [`Dataset::push`] gives unique ids in any order, until an id reaches `u64::MAX`.
-    pub fn push_next(&mut self, geometry: Option<Geometry>, mut attrs: Vec<Value>) {
+    pub fn push_next(&mut self, geometry: Option<Geometry>, attrs: Vec<Value>) {
+        self.push_next_shape(geometry.map(Shape::flat), attrs);
+    }
+
+    /// [`Dataset::push_next`] of a geometry with the heights and measures of its vertices, when
+    /// `shape` has them.
+    pub fn push_next_shape(&mut self, shape: Option<Shape>, mut attrs: Vec<Value>) {
         attrs.resize(self.fields.len(), Value::Null);
-        self.features.push_after_last(geometry, attrs);
+        self.features.push_after_last(shape, attrs);
+    }
+
+    /// [`Dataset::push_next_shape`], its memory asked for first.
+    pub fn try_push_next_shape(
+        &mut self,
+        shape: Option<Shape>,
+        mut attrs: Vec<Value>,
+    ) -> std::result::Result<(), std::collections::TryReserveError> {
+        attrs.try_reserve_exact(self.fields.len().saturating_sub(attrs.len()))?;
+        attrs.resize(self.fields.len(), Value::Null);
+        let last = self.features.row(self.features.len().wrapping_sub(1));
+        let id = last.map_or(1, |r| r.id().saturating_add(1));
+        self.features.try_push_shape(id, shape, attrs)
     }
 
     /// Adds a field (if missing) and returns its index.

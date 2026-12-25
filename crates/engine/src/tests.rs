@@ -190,6 +190,8 @@ mod feature_heights;
 mod held_layers;
 #[path = "tests/polygon_on_left.rs"]
 mod polygon_on_left;
+#[path = "tests/zm_exports.rs"]
+mod zm_exports;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/engineering_crs.rs"]
@@ -24676,7 +24678,7 @@ fn dropped_z_values_are_said_on_import_and_export() {
             let loss = if stream {
                 format!("wells: {}", rustgis_data::zm_note(Some(1)))
             } else {
-                "its geometry has no Z or M values, which were dropped when wells was read".into()
+                "its geometry lacks the Z or M values that were dropped when wells was read".into()
             };
             assert_eq!(notes, [&format!("{}: {loss}", path.display())], "stream {stream}");
         };
@@ -24727,7 +24729,11 @@ fn exporting_a_table_says_its_dropped_z_values() {
         let out = dir.join(format!("wells.{ext}")).display().to_string();
         let mark = s.notice_mark();
         s.run("share.exportTable", &json!({"table": "wells", "path": out})).unwrap();
-        assert_eq!(said(&s, mark), [format!("{out}: its geometry has no Z or M values, which were dropped when wells was read")], ".{ext}");
+        assert_eq!(
+            said(&s, mark),
+            [format!("{out}: its geometry lacks the Z or M values that were dropped when wells was read")],
+            ".{ext}"
+        );
     }
     // The file holds x and y only.
     assert!(std::fs::read_to_string(dir.join("wells.geojson")).unwrap().contains("[1.0,2.0]"));
@@ -24748,7 +24754,7 @@ fn exporting_a_table_says_its_dropped_z_values() {
     let out = dir.join("opened.geojson").display().to_string();
     let mark = t.notice_mark();
     t.run("share.exportTable", &json!({"table": "wells", "path": out})).unwrap();
-    assert_eq!(said(&t, mark), [format!("{out}: its geometry has no Z or M values, which were dropped when wells was read")]);
+    assert_eq!(said(&t, mark), [format!("{out}: its geometry lacks the Z or M values that were dropped when wells was read")]);
     // A write that fails says nothing of what the file would have lacked.
     let missing = dir.join("missing").join("wells.geojson").display().to_string();
     let mark = s.notice_mark();
@@ -36810,6 +36816,82 @@ fn dem_tiles_mosaic_clip_by_polygon_share_a_stretch_and_report_overviews() {
     assert!(e.to_string().contains("overview"), "{e}");
 }
 
+/// `raster.process` clips to the polygons the tools read: the selection or every one, as
+/// `selectedOnly` says, less those the layer's definition query hides.
+#[test]
+fn a_raster_is_not_clipped_to_polygons_a_definition_query_hides() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    use rustgis_geom::Coord;
+    let mut s = world();
+    let add = |s: &mut Session, name: &str, boxes: &[(f64, f64)]| {
+        let mut ds = Dataset::new(name, GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+        for (n, &(x0, x1)) in boxes.iter().enumerate() {
+            let ring = [(x0, 0.0), (x1, 0.0), (x1, 2.0), (x0, 2.0), (x0, 0.0)].map(|(x, y)| Coord::new(x, y));
+            ds.push(Some(Geometry::Polygon(vec![vec![ring.to_vec()]])), vec![V::Int(n as i64)]);
+        }
+        crate::cmd::layer::add_dataset(s, ds);
+    };
+    // A raster of 22 × 2 cells of 1°, and three plots of 2 × 2 of them, 10° apart.
+    add(&mut s, "ground", &[(0.0, 22.0)]);
+    s.run("raster.rasterize", &json!({"layer": "ground", "cellSize": 1, "name": "dem"})).unwrap();
+    add(&mut s, "plots", &[(0.0, 2.0), (10.0, 12.0), (20.0, 22.0)]);
+    let id = s.map().layer_by_name("plots").unwrap().id;
+    // The clip's width and cells with a value, its messages, and the notices.
+    let mut clip = |query: &str, selection: &[usize], selected_only: Value| {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.definition_query = Some(query.into());
+        l.selection = selection.to_vec();
+        let mark = s.notice_mark();
+        let v =
+            s.run("raster.process", &json!({"layer": "dem", "operation": "clip", "polygon": "plots", "selectedOnly": selected_only}))?;
+        let r = out_raster(&s, &v);
+        let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss(), n.translated(|key, _| key.into()))).collect();
+        Ok::<_, String>(((r.width, r.bands[0].stats.count), v["messages"].clone(), said))
+    };
+
+    // The hidden plot is neither kept nor in the clip's extent, selected or not.
+    for (selection, selected_only, kept) in
+        [(&[][..], Value::Null, (12, 8)), (&[0, 2], Value::Null, (2, 4)), (&[0, 2], json!(true), (2, 4)), (&[2], json!(false), (12, 8))]
+    {
+        let (clipped, messages, said) = clip("n < 2", selection, selected_only.clone()).unwrap();
+        assert_eq!(clipped, kept, "{selection:?} {selected_only}");
+        assert!(messages.is_null() && said.is_empty(), "a query's own doing is no loss: {messages} {said:?}");
+    }
+    // With nothing left to clip to, the run is refused, in the tools' words.
+    for (query, selection, selected_only) in [("n > 5", &[][..], Value::Null), ("n < 2", &[2], Value::Null), ("n < 2", &[2], json!(true))] {
+        let e = clip(query, selection, selected_only).unwrap_err();
+        assert!(e.contains("plots: its definition query hides every feature the tool would read"), "{query}: {e}");
+    }
+    // A query that can't be read isn't applied, as on the map, and that is said with its code.
+    let (clipped, messages, said) = clip("no_such_field = 1", &[], Value::Null).unwrap();
+    assert_eq!(clipped, (22, 12));
+    assert!(
+        matches!(&said[..], [(text, Some(LossCode::AssumedNoQuery), Some(key))]
+            if messages == json!([text]) && text.contains("plots: ")
+                && key == "{count} layer with an unreadable definition query; reading without that query: {layers}"),
+        "{messages} {said:?}"
+    );
+}
+
+/// A polygon clip matches the layer's definition query in its work, off the window's thread, and
+/// looks at Cancel there: cancelled as it starts, it stops before the query is found to hide all.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_raster_clip_matches_its_query_in_the_work_and_stops_on_cancel() {
+    use rustgis_analysis::control::Control;
+    let mut s = world();
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
+    let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().name.clone();
+    s.run("layer.definitionQuery", &json!({"layer": "Countries", "where": "1 = 0"})).unwrap();
+    let p = json!({"layer": dem, "operation": "clip", "polygon": "Countries"});
+    let mut run = |control| crate::cmd::workflows::raster_start(&mut s, "raster.process", &p).unwrap().run(&control).err().unwrap();
+    let e = run(std::sync::Arc::new(Control::default()));
+    assert!(e.contains("Countries: its definition query hides every feature the tool would read"), "{e}");
+    let e = run(Control::cancelled_once_started());
+    assert!(e.contains("cancelled"), "{e}");
+}
+
 /// Model Designer graphs: validated, run in flow order, intermediate results dropped, outputs named.
 fn model_graphs(s: &mut Session) {
     let graph = json!({
@@ -47731,6 +47813,8 @@ fn bundled_ca_roots_are_said_once_a_session() {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod archive_render_revision;
+
+mod value_edit_copies;
 
 /// `gp.threads` sets the shared count every place that starts threads for CPU work takes (#1562),
 /// says it, the default's and the cores, refuses what it can't take, and `null` goes back to the

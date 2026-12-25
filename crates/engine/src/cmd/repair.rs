@@ -113,7 +113,7 @@ fn reload_data(s: &mut Session, p: &Value) -> CmdResult {
         let result = if prepared.input.id != id || prepared.input.discard != (super::b(p, "discardEdits") == Some(true)) {
             Err("the reload target or discard confirmation changed while reading; retry Reload Data".into())
         } else {
-            install(s, prepared)
+            install(s, prepared, true)
         };
         result.map_err(|why: String| {
             let layer = s.map().layer(id);
@@ -313,7 +313,7 @@ fn replace_linked(
             note.text
         ));
     }
-    install(s, prepared)
+    install(s, prepared, false)
 }
 
 /// The note saying DuckDB left out rows of another geometry type, found by what it counts, not
@@ -330,7 +330,7 @@ fn other_family_only(notes: &rustgis_data::loss::Notes) -> Option<&rustgis_data:
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
+fn install(s: &mut Session, prepared: Prepared, reloading: bool) -> Result<(), String> {
     let Prepared { input, candidate } = prepared;
     let id = input.id;
     let l = s.map().layer(id).ok_or("the layer no longer exists")?;
@@ -415,6 +415,11 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
             compatible(l, info.geometry_type, &info.fields, &input.path)?;
             let mut notes = info.notes.clone();
             notes.extend(l.removed_source_fields_note(&info.fields).map(rustgis_data::loss::Note::plain));
+            let (before, when) = match prior.info().and_then(|i| i.count).filter(|_| !prior.is_schema_refused()) {
+                Some(count) => (Some(count), if reloading { "before reloading" } else { "before" }),
+                None => (prior.saved_count, "when the project was saved"),
+            };
+            notes.extend(rustgis_map::source::fewer_features_note(info.count, before, when));
             let moved = s.map_mut().layer_mut(id).ok_or("the layer no longer exists")?.replace_source(*new);
             reset_labels(s, id, moved);
             let name = s.map().layer(id).map_or_else(|| "Layer".to_string(), |l| l.name.clone());
@@ -439,6 +444,10 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
             super::gpkg::kind_kept(&l.name, &l.dataset, &dataset)?;
             let l = s.map_mut().layer_mut(id).ok_or("the layer no longer exists")?;
             notes.extend(l.removed_source_fields_note(&dataset.fields).map(rustgis_data::loss::Note::plain));
+            let before = u64::try_from(prior.versions.len()).ok();
+            let now = u64::try_from(dataset.features.len()).ok();
+            let when = if reloading { "before reloading" } else { "before" };
+            notes.extend(rustgis_map::source::fewer_features_note(now, before, when));
             l.keep_field_settings(&mut dataset.fields);
             let moved = l.labels.in_order().map(|class| class.moved.len()).sum();
             l.labels.default.moved.clear();

@@ -171,6 +171,30 @@ impl Shape {
         Ok(Some(Shape::from_rings(rings, parts_of(before))))
     }
 
+    /// `before` with only its vertices `at` kept: their places, in order, among those of its rings as
+    /// stored, whose lengths are `lens`. A ring stored open is closed in `before` by a last vertex
+    /// more, its first's place given again. Unlike [`Shape::new`] it tells apart two vertices at one
+    /// place, whose heights may differ. `None` when `at` isn't its vertices in order.
+    /// [`Halt::Memory`] when there isn't room for its copy.
+    pub(crate) fn kept(before: &MultiPolygon<f64>, lens: impl Iterator<Item = usize>, at: &[usize]) -> Result<Option<Shape>, Halt> {
+        let mut rings = Vec::new();
+        rings.try_reserve_exact(rings_of(before).count()).map_err(|_| Halt::Memory)?;
+        let (mut at, mut start) = (at.iter().copied().peekable(), 0usize);
+        for (rb, len) in rings_of(before).zip(lens) {
+            let mut keep = try_filled(rb.0.len(), false)?;
+            let mut any = false;
+            while let Some(i) = at.next_if(|i| (start..start + len).contains(i)) {
+                let own = i - start;
+                let Some(k) = keep.get_mut(if any && own == 0 { len } else { own }) else { return Ok(None) };
+                *k = true;
+                any = true;
+            }
+            start += len;
+            rings.push(Ring::new(try_copy(&rb.0)?, keep)?);
+        }
+        Ok(at.next().is_none().then(|| Shape::from_rings(rings, parts_of(before))))
+    }
+
     fn from_rings(rings: Vec<Ring>, parts: Vec<usize>) -> Shape {
         let bbox = rings.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, r| {
             [b[0].min(r.bbox[0]), b[1].min(r.bbox[1]), b[2].max(r.bbox[2]), b[3].max(r.bbox[3])]
@@ -462,6 +486,20 @@ mod tests {
         let after = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]);
         let shape = Shape::new(&before, &after).unwrap().unwrap();
         assert_eq!(shape.masks().next().unwrap(), &[true, true, true, true, false, true]);
+    }
+
+    /// Of two vertices at one place the one kept is told by its place in the ring, a ring stored open
+    /// is closed again, and places that aren't the rings' own are refused.
+    #[test]
+    fn a_vertex_kept_is_told_from_another_at_its_place() {
+        let corners = [(0.0, 0.0), (2.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 0.0)];
+        let before = polygon(&[&corners, &corners]);
+        // The second is stored open, of 4 vertices.
+        let shape = |at: &[usize]| Shape::kept(&before, [5, 4].into_iter(), at).unwrap();
+        let masks = [vec![true, false, true, true, true], vec![true, false, true, true, true]];
+        assert_eq!(kept(&shape(&[0, 2, 3, 4, 5, 7, 8, 5]).unwrap()), masks);
+        assert!(shape(&[0, 2, 3, 4, 5, 7, 8, 9]).is_none());
+        assert!(shape(&[5, 0]).is_none());
     }
 
     /// Segments whose plain determinants round to 0 at large coordinates still cross (CodeRabbit on

@@ -397,6 +397,29 @@ pub struct SourceLayer {
     /// For a layer read live from a SQL Server table (desktop only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sqlserver: Option<SqlServerOrigin>,
+    /// Feature count when this linked source was last saved or opened (`None` for older projects,
+    /// embedded uploads, live databases, or sources that did not report a count). Used on reopen
+    /// and Reload Data to report when features have disappeared from a linked file (#5509).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_count: Option<u64>,
+    /// Whether `saved_count` has already been compared against an opening that reported a count
+    /// in this session. Deserialized projects and `Default` start `false` so the first opening
+    /// with a known count checks once; constructors (`from_path`, `from_bytes`, database
+    /// constructors) and reloads start `true`.
+    #[serde(skip)]
+    pub(crate) saved_count_checked: bool,
+}
+
+/// Plain notice when a linked source now has fewer features than a previous count
+/// (`when`: e.g. `"when the project was saved"` or `"before reloading"`).
+/// Returns `None` when the count stayed the same, grew, or either count is unknown (#5509).
+pub fn fewer_features_note(now: Option<u64>, before: Option<u64>, when: &str) -> Option<rustgis_data::loss::Note> {
+    let (now, before) = (now?, before?);
+    if now >= before {
+        return None;
+    }
+    let noun = if now == 1 { "feature" } else { "features" };
+    Some(rustgis_data::loss::Note::plain(format!("{now} {noun}, {before} {when}")))
 }
 
 /// What measuring the extent of a definition query's features found ([`ShownMeasure::run`]).
@@ -524,7 +547,8 @@ fn fnv1a(h: u64, bytes: &[u8]) -> u64 {
 
 /// How a loaded row is told apart from the same row edited: a hash of its geometry and
 /// attributes (FNV-1a over their JSON, the same in every build). Non-finite attributes also
-/// contribute their position and native bits, since output JSON substitutes Null for them.
+/// contribute their position and native bits, since output JSON substitutes Null for them, and so
+/// do the heights and measures of a row that has them.
 pub fn row_hash(f: RowRef<'_>) -> u64 {
     struct Values<'a>(RowRef<'a>);
     impl Serialize for Values<'_> {
@@ -562,6 +586,19 @@ pub fn row_hash(f: RowRef<'_>) -> u64 {
             h.bytes(b"\xffnon-finite:");
             h.bytes(&(index as u64).to_le_bytes());
             h.bytes(&number.to_bits().to_le_bytes());
+        }
+    }
+    // Heights and measures beside the geometry, so an edit of them alone is a changed row. A row
+    // without any hashes as it always has: projects hold those hashes.
+    if let Some(zm) = f.zm() {
+        for (name, values) in [(b"\xffz:", zm.z()), (b"\xffm:", zm.m())] {
+            let Some(values) = values else { continue };
+            h.bytes(name);
+            for value in values {
+                // One NaN is as another: no value.
+                let bits = if value.is_nan() { f64::NAN.to_bits() } else { value.to_bits() };
+                h.bytes(&bits.to_le_bytes());
+            }
         }
     }
     h.0
@@ -1689,6 +1726,8 @@ impl SourceLayer {
             postgis: _,
             mysql: _,
             sqlserver: _,
+            saved_count: _,
+            saved_count_checked: _,
         } = self;
         shapefile_crs.is_some_and(pred) || lidar_crs.is_some_and(pred) || parquet_crs.is_some_and(pred)
     }
@@ -2181,6 +2220,8 @@ impl SourceLayer {
         if self.duckdb.is_none() && (lower.ends_with(".parquet") || lower.ends_with(".geoparquet")) {
             new.table = new.handle.as_deref().and_then(|h| h.geometry_column()).map(str::to_string);
         }
+        new.saved_count = new.info().and_then(|i| i.count);
+        new.saved_count_checked = true;
         Ok(new)
     }
 
@@ -2434,22 +2475,30 @@ impl SourceLayer {
 
     /// A source read from a file on disk.
     pub fn from_path(path: impl Into<String>, table: Option<String>, handle: Box<dyn FeatureSource>) -> Self {
-        SourceLayer { path: Some(path.into()), table, handle: Some(Arc::from(handle)), ..SourceLayer::default() }
+        let saved_count = handle.info().count;
+        SourceLayer {
+            path: Some(path.into()),
+            table,
+            handle: Some(Arc::from(handle)),
+            saved_count,
+            saved_count_checked: true,
+            ..SourceLayer::default()
+        }
     }
 
     /// A PostGIS table read live.
     pub fn from_postgis(origin: PostgisOrigin, handle: Box<dyn FeatureSource>) -> Self {
-        SourceLayer { postgis: Some(origin), handle: Some(Arc::from(handle)), ..SourceLayer::default() }
+        SourceLayer { postgis: Some(origin), handle: Some(Arc::from(handle)), saved_count_checked: true, ..SourceLayer::default() }
     }
 
     /// A MySQL or MariaDB table read live.
     pub fn from_mysql(origin: MysqlOrigin, handle: Box<dyn FeatureSource>) -> Self {
-        SourceLayer { mysql: Some(origin), handle: Some(Arc::from(handle)), ..SourceLayer::default() }
+        SourceLayer { mysql: Some(origin), handle: Some(Arc::from(handle)), saved_count_checked: true, ..SourceLayer::default() }
     }
 
     /// A SQL Server table read live.
     pub fn from_sqlserver(origin: SqlServerOrigin, handle: Box<dyn FeatureSource>) -> Self {
-        SourceLayer { sqlserver: Some(origin), handle: Some(Arc::from(handle)), ..SourceLayer::default() }
+        SourceLayer { sqlserver: Some(origin), handle: Some(Arc::from(handle)), saved_count_checked: true, ..SourceLayer::default() }
     }
 
     /// A source read from a file's bytes, kept in the project.
@@ -2459,7 +2508,39 @@ impl SourceLayer {
             embedded: Some(bytes),
             table,
             handle: Some(Arc::from(handle)),
+            saved_count_checked: true,
             ..SourceLayer::default()
+        }
+    }
+
+    /// Whether the last open refused this source's header for a schema mismatch.
+    pub fn is_schema_refused(&self) -> bool {
+        self.schema_refused
+    }
+
+    /// Compares a newly opened linked source's count against `saved_count` once per deserialized
+    /// project, returning a plain notice when features disappeared and updating `saved_count`.
+    /// Keeps the check pending when the open reports no count; skips embedded uploads and live
+    /// databases.
+    fn take_saved_count_drop_note(&mut self, current: Option<u64>) -> Option<rustgis_data::loss::Note> {
+        if self.embedded.is_some() || self.is_database() {
+            self.saved_count_checked = true;
+            return None;
+        }
+        let note =
+            if !self.saved_count_checked { fewer_features_note(current, self.saved_count, "when the project was saved") } else { None };
+        if current.is_some() {
+            self.saved_count = current;
+            self.saved_count_checked = true;
+        }
+        note
+    }
+
+    /// Records the one-time saved-count check for an already opened source after the owning
+    /// layer has accepted its schema.
+    pub(crate) fn record_saved_count_drop(&mut self) {
+        if let Some(note) = self.take_saved_count_drop_note(self.info().and_then(|i| i.count)) {
+            self.saw_read_notes(&[note]);
         }
     }
 
@@ -2473,6 +2554,9 @@ impl SourceLayer {
                 self.handle = new.handle;
                 self.conversion_info = new.conversion_info;
                 self.conversion_notes_unsaid = self.conversion_info.as_ref().map(|info| info.notes.clone()).unwrap_or_default();
+                if let Some(note) = self.take_saved_count_drop_note(self.info().and_then(|i| i.count)) {
+                    self.conversion_notes_unsaid.push(note);
+                }
                 self.conversion_notes_said = None;
                 self.opening_notes.clear();
                 self.opening_notes_said = None;
@@ -2498,12 +2582,19 @@ impl SourceLayer {
 
     /// Opens a linked layer with its saved field order where the file supports name-based reads.
     pub(crate) fn open_for_fields(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
-        self.open_fields(fields, false, false)
+        self.open_fields(fields, false, false, false)
     }
 
     /// Restores a saved source, reopening point clouds off the frame when the session asks.
+    #[cfg(test)]
     pub(crate) fn open_saved(&mut self, fields: &[rustgis_data::Field], defer_point_clouds: bool) -> Result<(), String> {
-        self.open_fields(fields, true, defer_point_clouds)
+        self.open_fields(fields, true, defer_point_clouds, false)
+    }
+
+    /// Restores a saved source for a [`crate::Layer`], deferring the saved-count check on
+    /// synchronous GeoJSON opens until the layer accepts the file's schema.
+    pub(crate) fn open_saved_for_layer(&mut self, fields: &[rustgis_data::Field], defer_point_clouds: bool) -> Result<(), String> {
+        self.open_fields(fields, true, defer_point_clouds, true)
     }
 
     /// The DuckDB database file whose table this layer shows converted, when it shows a table of a
@@ -2665,7 +2756,13 @@ impl SourceLayer {
         name.is_some_and(rustgis_data::vpc::is_cloud_path)
     }
 
-    fn open_fields(&mut self, fields: &[rustgis_data::Field], restoring: bool, defer_point_clouds: bool) -> Result<(), String> {
+    fn open_fields(
+        &mut self,
+        fields: &[rustgis_data::Field],
+        restoring: bool,
+        defer_point_clouds: bool,
+        defer_geojson_count: bool,
+    ) -> Result<(), String> {
         #[cfg(target_arch = "wasm32")]
         let _ = (restoring, defer_point_clouds);
         rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
@@ -2850,6 +2947,7 @@ impl SourceLayer {
             Ok(s) => {
                 let handle: Arc<dyn FeatureSource> = Arc::from(s);
                 let notes = handle.info().notes.clone();
+                let defer_count = defer_geojson_count && handle.info().format == "GeoJSON";
                 self.conversion_info = None;
                 self.handle = Some(handle);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -2862,6 +2960,9 @@ impl SourceLayer {
                 self.opening_notes.clear();
                 self.opening_notes_said = None;
                 self.saw_read_notes(&notes);
+                if !defer_count {
+                    self.record_saved_count_drop();
+                }
                 Ok(())
             }
             Err(e) => {
@@ -3149,8 +3250,12 @@ impl SourceLayer {
         });
         match r {
             Ok(s) => {
-                let notes = s.info().notes.clone();
+                let mut notes = s.info().notes.clone();
+                let count = s.info().count;
                 self.handle = Some(s);
+                if let Some(note) = self.take_saved_count_drop_note(count) {
+                    notes.push(note);
+                }
                 self.forget_window();
                 self.clear_error();
                 if let Some(said) = notes_said {
@@ -3527,6 +3632,8 @@ impl SourceLayer {
             postgis,
             mysql,
             sqlserver,
+            saved_count: _,
+            saved_count_checked: _,
         } = self;
         let embedded_same = match (embedded, &other.embedded) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -3592,6 +3699,10 @@ impl SourceLayer {
             self.conversion_notes_said = copy.conversion_notes_said.take();
             self.opening_notes = std::mem::take(&mut copy.opening_notes);
             self.opening_notes_said = copy.opening_notes_said.take();
+            if copy.handle.is_some() {
+                self.saved_count = copy.saved_count;
+                self.saved_count_checked = copy.saved_count_checked;
+            }
             (self.login, self.schema_refused) = (copy.login, copy.schema_refused);
         }
     }
@@ -4241,6 +4352,8 @@ impl SourceLayer {
             postgis,
             mysql,
             sqlserver,
+            saved_count: _,
+            saved_count_checked: _,
         } = self;
         use crate::{LayerRole as R, paths};
         let mut out = Vec::new();
@@ -5908,6 +6021,33 @@ mod tests {
         assert_eq!(super::row_hash(f.as_row()), 8_547_063_913_914_077_080);
     }
 
+    /// An edit of a row's heights or measures alone is an edit of the row (#726): each height,
+    /// a height taken for a measure, a height of 0 and a missing one all tell rows apart.
+    #[test]
+    fn heights_and_measures_are_part_of_a_rows_hash() {
+        use rustgis_data::{Coord, Dataset, Geometry, GeometryType, Shape, Zm, ZmDrops};
+        let hash = |zm: Option<Zm>| {
+            let mut ds = Dataset::new("pts", GeometryType::Point, vec![]);
+            let g = Geometry::Point(Coord::new(1.0, 2.0));
+            ds.push(Some(g.clone()), vec![]);
+            if let Some(zm) = zm {
+                ds.features.set_shape(0, Some(Shape::with_zm(g, zm).unwrap()), &mut ZmDrops::default());
+            }
+            super::row_hash(ds.features.row(0).unwrap())
+        };
+        let z = |v: f64| Zm::new(Some(vec![v]), None).unwrap();
+        let hashes = [
+            hash(None),
+            hash(Some(z(0.0))),
+            hash(Some(z(5.0))),
+            hash(Some(z(f64::NAN))),
+            hash(Some(Zm::new(None, Some(vec![5.0])).unwrap())),
+            hash(Some(Zm::new(Some(vec![5.0]), Some(vec![5.0])).unwrap())),
+        ];
+        assert_eq!(hashes.iter().collect::<std::collections::HashSet<_>>().len(), hashes.len(), "{hashes:?}");
+        assert_eq!(hash(Some(z(5.0))), hashes[2]);
+    }
+
     /// Clearing a non-finite source cell is a write-back update even though output JSON uses Null.
     #[test]
     fn clearing_nonfinite_source_values_is_a_row_update() {
@@ -6016,5 +6156,50 @@ mod tests {
             inputs.iter().any(|f| f.path.ends_with("survey.vpc") && f.incomplete.is_some()),
             "expected incomplete tile marker in provenance: {inputs:?}"
         );
+    }
+
+    #[test]
+    fn take_saved_count_drop_note_keeps_check_pending_when_count_is_unknown() {
+        let mut src = super::SourceLayer { path: Some("pts.fgb".into()), saved_count: Some(5), ..Default::default() };
+        assert!(src.take_saved_count_drop_note(None).is_none());
+        assert_eq!(src.saved_count, Some(5));
+        assert!(!src.saved_count_checked);
+
+        let note = src.take_saved_count_drop_note(Some(4)).expect("expected drop note once count is known");
+        assert!(note.loss.is_none());
+        assert_eq!(note.text, "4 features, 5 when the project was saved");
+        assert_eq!(src.saved_count, Some(4));
+        assert!(src.saved_count_checked);
+
+        assert!(src.take_saved_count_drop_note(Some(2)).is_none());
+        assert_eq!(src.saved_count, Some(2));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn take_open_transfers_saved_count_state() {
+        let dir = Dir::new("5509-take-open-saved-count");
+        let geojson = dir.0.join("pts.geojson");
+        let features: Vec<serde_json::Value> = (0..4)
+            .map(|i| {
+                serde_json::json!({
+                    "type": "Feature",
+                    "properties": {"id": i as i64},
+                    "geometry": {"type": "Point", "coordinates": [i as f64, 1.0]}
+                })
+            })
+            .collect();
+        std::fs::write(&geojson, serde_json::json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
+
+        let mut live = super::SourceLayer { path: Some(geojson.display().to_string()), saved_count: Some(5), ..Default::default() };
+        let mut copy = live.clone();
+        copy.open_saved(&[], false).unwrap();
+        assert_eq!(copy.saved_count, Some(4));
+        assert!(copy.saved_count_checked);
+
+        live.take_open(&mut copy);
+        assert!(live.is_open());
+        assert_eq!(live.saved_count, Some(4));
+        assert!(live.saved_count_checked);
     }
 }

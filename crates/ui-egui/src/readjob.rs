@@ -134,6 +134,8 @@ struct Asked {
     then: Option<Completion>,
     /// A direct relay archive call owns its real completion, rather than a Native callback.
     relay: Option<rustgis_assistant::relay::Relay>,
+    /// The recording it was asked in, the only one its step goes to ([`RustGisApp::current_recording_gen`]).
+    recording: Option<u64>,
     /// Bounds automatic background retries when an image overview lands during shape fitting.
     #[cfg(not(target_arch = "wasm32"))]
     retried_overview: bool,
@@ -473,6 +475,7 @@ fn run_presented(
         origin,
         then,
         relay: None,
+        recording: app.current_recording_gen(),
         #[cfg(not(target_arch = "wasm32"))]
         retried_overview: false,
         replaces: (command == "project.open").then(|| revision(app)),
@@ -549,6 +552,7 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
         origin: None,
         then: None,
         relay: Some(relay),
+        recording: app.current_recording_gen(),
         #[cfg(not(target_arch = "wasm32"))]
         retried_overview: false,
         replaces: None,
@@ -959,7 +963,9 @@ fn complete_here(app: &mut RustGisApp, asked: Asked, p: Value, done: Result<read
     let before = app.session.sources.changes();
     let was = app.session.opened;
     let file = added(&asked);
+    let outer = app.ui.landing_read_recording.replace(asked.recording);
     let r = app.run_read(asked.command, p, read, asked.frame_map, file, asked.layer);
+    app.ui.landing_read_recording = outer;
     // What was asked for after the open (data dropped with it, data named after it on the command
     // line, a file chosen from meanwhile) goes into the project it opened.
     if asked.command == "project.open" && r.is_ok() {
@@ -1186,17 +1192,19 @@ pub(crate) fn earth_engine_pending(app: &RustGisApp) -> bool {
 /// active task recording, if any.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn recorded_running_name(app: &RustGisApp) -> Option<&'static str> {
+    // One asked for before the recording started leaves no step in it, so isn't waited for.
+    let records = |asked: &Asked| asked.recording == app.current_recording_gen() && app.records_command(asked.command, &asked.params);
     if let Some(job) = &app.reads.job
         && job.gone.is_none()
         && !job.control.is_cancelled()
-        && app.records_command(job.asked.command, &job.asked.params)
+        && records(&job.asked)
     {
         return Some(job.name);
     }
     // Always inspect queued edits until they are actually discarded (a gone/cancelled front job
     // may still allow later queued edits to run on landing).
     app.reads.waiting.iter().find_map(|asked| {
-        app.records_command(asked.command, &asked.params).then(|| {
+        records(asked).then(|| {
             asked
                 .ahead
                 .as_ref()
@@ -4881,6 +4889,31 @@ mod tests {
         assert_eq!(dataset.value(1, 0).to_string(), "not a date");
         assert_eq!(app.session.undo_depth(), depth);
         assert!(app.session.notices.iter().any(|n| n.text.contains("changed after its date preview")));
+    }
+
+    /// A read asked for before Record Task starts leaves no step in the new recording, running or
+    /// queued, and isn't waited for when the recording stops (#5764).
+    #[test]
+    fn a_read_asked_before_a_recording_leaves_no_step_in_it() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let add = |layer: &str| json!({"layer": layer, "name": "note", "type": "text"});
+        assert_eq!(run(&mut app, "edit.addField", add("Countries")).unwrap()["started"], "Add Field");
+        assert_eq!(run(&mut app, "edit.addField", add("Lakes")).unwrap()["waiting"], 1);
+        app.run("ui.taskRecord", json!({})).unwrap();
+        assert!(recorded_running_name(&app).is_none(), "neither is the recording's");
+        assert_eq!(run(&mut app, "edit.addField", add("Rivers")).unwrap()["waiting"], 2);
+        assert_eq!(recorded_running_name(&app), Some("Add Field"));
+        landed(&mut app, 60);
+        for name in ["Countries", "Lakes", "Rivers"] {
+            let layer = app.session.map().layers.iter().find(|l| l.name == name).unwrap();
+            assert!(layer.dataset.fields.iter().any(|f| f.name == "note"), "{name} has the field");
+        }
+        let steps = app.ws.recording.as_ref().unwrap();
+        assert_eq!(steps.iter().map(|s| s.params["layer"].as_str()).collect::<Vec<_>>(), [Some("Rivers")]);
+        // What is run after them is recorded as before.
+        app.run("layer.rename", json!({"layer": "Cities", "name": "Towns"})).unwrap();
+        assert_eq!(app.ws.recording.as_ref().unwrap().len(), 2);
     }
 
     /// Stopping Record Task (`ui.taskRecord`) is blocked while a recorded mutating readjob is
