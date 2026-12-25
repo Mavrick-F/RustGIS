@@ -203,6 +203,20 @@ fn attributes_and_missing_values_of_images() {
     assert_eq!(file.read(&data, empty, &window, &Control::default()).unwrap(), Values::Short(vec![300, 7, 300, 7]));
 }
 
+#[test]
+fn a_group_of_images_without_a_class() {
+    let mut data = hdf("hdf4_images");
+    // Its name and then its class, each after its length.
+    let both = b"\0\x06RIG0.0\0\x06RIG0.0";
+    let at = data.windows(both.len()).position(|w| w == both).unwrap();
+    // The version is found from the back, so what is left over in between does no harm.
+    data[at + 8..at + 16].fill(0);
+    let file = File::open(&data).unwrap();
+    assert_eq!(file.groups.len(), 1);
+    assert_eq!(file.groups[0].attribute("campaign").unwrap().text().unwrap(), "summer");
+    assert_eq!(file.variables[find(&file, "wide")].path, "wide");
+}
+
 struct Beside(Vec<u8>);
 
 impl Files for Beside {
