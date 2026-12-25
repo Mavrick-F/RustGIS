@@ -9,6 +9,7 @@
 mod draw;
 mod features;
 mod labels;
+mod popup;
 
 use serde_json::{Map, Value, json};
 
@@ -524,7 +525,7 @@ fn sublayers(l: &Value, url: &str, notes: &mut Notes) -> String {
         if word(def, "definitionExpression").is_some() {
             notes.dropped(SETTING, "the map's filters on layers of its service, drawn whole");
         }
-        if popup(s).is_some() {
+        if object(s, "popupInfo").is_some() && flag(s, "disablePopup") != Some(true) {
             notes.dropped(LossCode::DroppedArcgisPopup, "pop-ups of layers of its service");
         }
     }
@@ -540,14 +541,6 @@ fn sublayers(l: &Value, url: &str, notes: &mut Notes) -> String {
             url.to_string()
         }
     }
-}
-
-/// A layer's pop-up, as the CIM has one, for its readers to take or report.
-fn popup(l: &Value) -> Option<Value> {
-    if flag(l, "disablePopup") == Some(true) {
-        return None;
-    }
-    object(l, "popupInfo").map(|p| json!({"type": "CIMPopupInfo", "title": p.get("title")}))
 }
 
 /// The connection to a layer of a feature or map service, by its address (`…/FeatureServer/0`).
@@ -658,7 +651,7 @@ fn features_part(l: &Value, def: &Value, connection: Option<Value>, notes: &mut 
             o.insert("labelVisibility".into(), json!(labelled));
             o.insert("labelClasses".into(), json!(labels));
         }
-        if let Some(p) = popup(l) {
+        if let Some(p) = popup::read(l, notes) {
             o.insert("popupInfo".into(), p);
         }
     }

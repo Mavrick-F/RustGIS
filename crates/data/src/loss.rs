@@ -824,7 +824,7 @@ loss_codes! {
     DroppedArcgisType => (
         "dropped.arcgis-type",
         Dropped,
-        "An ArcGIS file held a kind of object RustGIS does not know, which Esri's published CIM specification may not list either, so it was left out. The notice names it.",
+        "An ArcGIS file held a kind of object, or a value of a setting, RustGIS does not know, which Esri's published CIM specification may not list either, so it was left out. The notice names it.",
         "Open the file in ArcGIS Pro to see what the object does, and report its name to the RustGIS project so it can be read."
     ),
     DroppedArcgisFile => (
@@ -890,7 +890,7 @@ loss_codes! {
     DroppedArcgisEditing => (
         "dropped.arcgis-editing",
         Dropped,
-        "Settings for editing an ArcGIS layer were left out, such as its attribute form, its feature templates or its edit rules. The layer's data is whole.",
+        "Settings for editing an ArcGIS layer were left out, such as its attribute form, its edit rules, or values of its feature templates its fields can't hold. The layer's data is whole.",
         "Set domains, subtypes and templates in RustGIS under Data › Design."
     ),
     DroppedArcgisAnimation => (

@@ -191,6 +191,7 @@ group.setParent group parent before?
 group.ungroup group
 identify lon lat tolerancePx? defer? mode?
 identify.featureInfo layer lon? lat? text? url? capabilities? request?
+identify.popup layer? row fid?
 imagery.hostedImagery layer path minZoom? maxZoom?
 imagery.mesh layer path? step?
 imagery.mosaic name ran?
@@ -283,6 +284,7 @@ layer.outdent layer?
 layer.outline layer? color? width?
 layer.paste map? group? to?
 layer.pasteSymbology layer?
+layer.popup layer? popup
 layer.priority layer? value
 layer.ramp layer? ramp
 layer.referenceScale layer? scale

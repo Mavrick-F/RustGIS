@@ -373,7 +373,7 @@ A layer's data couldn't be read (its file is missing or unreadable, or its sourc
 
 ### `dropped.arcgis-type` { #dropped.arcgis-type }
 
-An ArcGIS file held a kind of object RustGIS does not know, which Esri's published CIM specification may not list either, so it was left out. The notice names it.
+An ArcGIS file held a kind of object, or a value of a setting, RustGIS does not know, which Esri's published CIM specification may not list either, so it was left out. The notice names it.
 
 **Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
 
@@ -461,7 +461,7 @@ A chart made on an ArcGIS layer was left out.
 
 ### `dropped.arcgis-editing` { #dropped.arcgis-editing }
 
-Settings for editing an ArcGIS layer were left out, such as its attribute form, its feature templates or its edit rules. The layer's data is whole.
+Settings for editing an ArcGIS layer were left out, such as its attribute form, its edit rules, or values of its feature templates its fields can't hold. The layer's data is whole.
 
 **Where you see it:** opening an ArcGIS Pro project, map, layer file, layout or style, or an ArcGIS web map.
 

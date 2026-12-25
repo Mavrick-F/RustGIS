@@ -112,6 +112,10 @@ fn step() -> impl Strategy<Value = (&'static str, Value)> {
             "layer.displayFilters",
             json!({"layer": l, "filters": [{"name": n, "minScale": 1e8, "maxScale": 1e3, "where": "pop > 1"}]})
         )),
+        (layer.clone(), name()).prop_map(|(l, n)| (
+            "layer.popup",
+            json!({"layer": l, "popup": {"title": n, "parts": [{"text": [{"text": "{pop}", "bold": true}]}, {"fields": {"rows": [{"field": "pop", "format": "#,##0"}]}}]}})
+        )),
         (layer.clone(), color())
             .prop_map(|(l, c)| ("layer.fillLayers", json!({"layer": l, "fills": [{"color": c}, {"pattern": "hatch", "angle": 135}]}))),
         layer.clone().prop_map(|l| ("layer.markerRotation", json!({"layer": l, "field": "pop", "counterclockwise": true}))),

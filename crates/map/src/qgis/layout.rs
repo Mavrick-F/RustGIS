@@ -64,8 +64,22 @@ pub struct ProjectLayout {
 pub struct LayoutLegend {
     /// The element: a legend naming its layers as the file does.
     pub element: u32,
-    /// Each layer's address in the file, and its name there.
-    pub layers: Vec<(String, String)>,
+    pub layers: Vec<ListedLayer>,
+}
+
+/// A layer a [`LayoutLegend`] lists.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListedLayer {
+    /// Its address in the file, and its name there.
+    pub uri: String,
+    pub name: String,
+    /// What the legend says beside its one symbol, where that isn't its name.
+    pub label: Option<String>,
+    /// Its classes are listed without its name over them.
+    pub unnamed: bool,
+    /// Whether the text its renderer has over its classes shows, and that text.
+    pub headed: bool,
+    pub heading: Option<String>,
 }
 
 /// What an ArcGIS layout's map frame shows.

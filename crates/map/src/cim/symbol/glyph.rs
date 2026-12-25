@@ -3,7 +3,7 @@
 //! the characters maps use most is a circle, polygon, star, cross or arrow drawn from scratch, of
 //! about the character's size; an unknown one is a small disc. The caller notes both.
 
-use super::shape::{Affine, Path, Seg, moved};
+use super::shape::{Affine, Bounds, Path, Seg, bounds, moved};
 
 /// A shape of an em's size about its middle, y up: filled areas (even-odd) and lines `f64` ems wide.
 pub(super) enum Part {
@@ -26,9 +26,25 @@ pub(super) fn shape(font: &str, code: u32) -> (Vec<Part>, bool) {
         _ => None,
     };
     match known {
-        Some(parts) => (parts, true),
+        // ArcGIS places a character by the middle of its shape, not of its em.
+        Some(parts) => (centred(parts), true),
         None => (vec![Part::Fill(disc(0.4))], false),
     }
+}
+
+/// `parts` with the middle of their box at the em's.
+fn centred(parts: Vec<Part>) -> Vec<Part> {
+    let boxes = parts.iter().filter_map(|p| match p {
+        Part::Fill(p) | Part::Line(p, _) => bounds(p),
+    });
+    let Some(all) = boxes.reduce(Bounds::with) else { return parts };
+    let [x, y] = all.middle();
+    let by = Affine::shift(-x, -y);
+    let at = |p: Part| match p {
+        Part::Fill(p) => Part::Fill(moved(&p, by)),
+        Part::Line(p, w) => Part::Line(moved(&p, by), w),
+    };
+    parts.into_iter().map(at).collect()
 }
 
 /// Whether a font's characters are pictures rather than text.
@@ -68,15 +84,15 @@ pub(super) fn is_symbol_font(font: &str, code: u32) -> bool {
 }
 
 fn esri_default(code: u32) -> Option<Vec<Part>> {
-    // Seven shapes, then the same as outlines.
+    // Seven shapes, then the same as outlines: each about 0.62 em wide, as ArcGIS draws them.
     let of = |i: u32| {
         Some(match i {
-            0 => disc(0.7),
+            0 => disc(0.635),
             1 => square(0.62),
-            2 => polygon(3, 0.42, 90.0),
-            3 => polygon(5, 0.38, 90.0),
-            4 => polygon(6, 0.38, 0.0),
-            5 => polygon(8, 0.38, 22.5),
+            2 => polygon(3, 0.359, 90.0),
+            3 => polygon(5, 0.327, 90.0),
+            4 => polygon(6, 0.311, 0.0),
+            5 => polygon(8, 0.337, 22.5),
             6 => square(0.6),
             _ => return None,
         })
@@ -246,7 +262,7 @@ fn square(side: f64) -> Path {
 /// A regular polygon with a corner at `angle` degrees, `r` from its middle.
 fn polygon(n: u32, r: f64, angle: f64) -> Path {
     let at = |i: u32| (angle + 360.0 * f64::from(i) / f64::from(n)).to_radians().sin_cos();
-    ring(&(0..n).map(|i| at(i)).map(|(sin, cos)| [r * cos, r * sin]).collect::<Vec<_>>())
+    ring(&(0..n).map(at).map(|(sin, cos)| [r * cos, r * sin]).collect::<Vec<_>>())
 }
 
 /// A star of `n` points, one up.
@@ -291,7 +307,6 @@ fn north() -> Vec<Part> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cim::symbol::shape::bounds;
 
     #[test]
     fn every_character_is_a_shape_within_its_em() {

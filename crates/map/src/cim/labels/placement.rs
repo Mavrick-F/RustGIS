@@ -193,6 +193,7 @@ fn read_maplex(m: &Value, geometry: GeometryType, class: &mut LabelClass, ctx: &
     if let Some(r) = object(m, "rotationProperties").filter(|r| flag(r, "enable")) {
         rotation(r, num(r, "additionalAngle").unwrap_or(0.0), class, ctx);
     }
+    kinds(m, along, geometry == GeometryType::Polygon, ctx);
     let mut left = Vec::new();
     for (on, what) in [
         (flag(m, "canAbbreviateLabel"), "abbreviated"),
@@ -241,6 +242,33 @@ fn maplex_point(m: &Value, class: &mut LabelClass, ctx: &mut Ctx) {
         _ => Some(0.0),
     };
     point_gap(gap.unwrap_or(POINT_GAP), class);
+}
+
+/// Says which of Maplex's rules for a kind of feature are drawn as the general ones.
+fn kinds(m: &Value, along: bool, area: bool, ctx: &mut Ctx) {
+    let is = |key: &str, all: &[&str]| all.contains(&word(m, key));
+    let contour = along && is("lineFeatureType", &["Contour"]);
+    let anchored = area && flag(m, "enablePolygonFixedPosition");
+    for (on, what) in [
+        (contour && is("contourAlignmentType", &["Uphill"]), "contour labels turned uphill, drawn upright on the page"),
+        (contour && is("contourLadderType", &["Straight", "Curved"]), "contour labels in ladders, each placed on its own"),
+        (along && is("lineFeatureType", &["Street", "StreetAddress", "River"]), "street, address and river labels, placed as other lines'"),
+        (
+            area && is("polygonFeatureType", &["LandParcel", "River", "Boundary"]),
+            "land parcel, river and boundary labels, placed as other polygons'",
+        ),
+        (
+            anchored && !is("polygonAnchorPointType", &["", "GeometricCenter"]),
+            "labels anchored to a set point of their polygon, placed by its middle",
+        ),
+        (area && flag(m, "preferHorizontalPlacement"), "labels level where they fit, drawn as the class's placement says"),
+        (flag(m, "backgroundLabel"), "background labels, which others can cover, placed with the others"),
+        (area && is("multiPartOption", &["OneLabelPerSegment"]), "labels for each segment, drawn once a feature"),
+    ] {
+        if on {
+            ctx.approximated(APPROXIMATED, what.to_string());
+        }
+    }
 }
 
 fn maplex_line(m: &Value, class: &mut LabelClass, ctx: &mut Ctx) {
