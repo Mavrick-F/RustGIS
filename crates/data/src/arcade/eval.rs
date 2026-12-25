@@ -898,8 +898,9 @@ impl<'a> Interp<'a> {
         self.stack.truncate(self.base);
         self.base = base;
         Ok(match end? {
-            Flow::Return(v) => v,
-            _ => Val::Null,
+            // One that doesn't say `return` gives its last statement's value, as a script does.
+            Flow::Return(v) | Flow::On(v) => v,
+            Flow::Break | Flow::Continue => Val::Null,
         })
     }
 

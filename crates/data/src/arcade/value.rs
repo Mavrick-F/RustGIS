@@ -103,7 +103,7 @@ impl Moment {
 
     /// `2026-03-05T14:30:00+02:00`, without the offset when it has no zone.
     pub fn text(self) -> String {
-        let pattern = if self.0.offset().is_some() { "YYYY-MM-DD[T]HH:mm:ssZ" } else { "YYYY-MM-DD[T]HH:mm:ss" };
+        let pattern = if self.0.offset().is_some() { "YYYY-MM-DD[T]HH:mm:ssZZ" } else { "YYYY-MM-DD[T]HH:mm:ss" };
         format::date_by(&self, pattern)
     }
 }

@@ -4,7 +4,7 @@ use super::catalog::F;
 use super::eval::{Interp, Items, Res, find, put, stop, text_number, wrong};
 use super::shape::{self, Shape};
 use super::value::{Set, Val, Value};
-use super::{ErrorKind, format};
+use super::{ErrorKind, direction, format};
 use crate::raster::Crs;
 use crate::{Dataset, Field, FieldType, Geometry, GeometryType};
 use rustgis_geom::Coord;
@@ -187,8 +187,16 @@ impl<'a> Interp<'a> {
             }
             F::StandardizeFilename => {
                 let text = self.text(a)?;
-                let out = text.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c });
-                self.new_text(out.collect())
+                let mut out = String::with_capacity(text.len());
+                for c in text.chars() {
+                    match c {
+                        '/' | '\\' | '|' => out.push('-'),
+                        '*' | '<' | '>' | '?' => out.push('_'),
+                        ':' => out.push_str(", "),
+                        c => out.push(c),
+                    }
+                }
+                self.new_text(out)
             }
             F::StandardizeGuid => {
                 let (text, form) = (self.text(a)?, self.text(b)?);
@@ -236,7 +244,29 @@ impl<'a> Interp<'a> {
             F::Atan2 => Ok(Val::Num(self.number(a).atan2(self.number(b)))),
             F::Cos => one(f64::cos, self),
             F::Exp => one(f64::exp, self),
-            F::Log => one(f64::ln, self),
+            F::Log => {
+                let n = self.number(a);
+                Ok(Val::Num(match args.get(1).map(|b| self.number(b)) {
+                    None => n.ln(),
+                    Some(by) if n <= 0.0 || by <= 0.0 || by == 1.0 => f64::NAN,
+                    Some(10.0) => n.log10(),
+                    Some(2.0) => n.log2(),
+                    Some(by) => n.ln() / by.ln(),
+                }))
+            }
+            F::Sign => {
+                let n = self.number(a);
+                Ok(Val::Num(if n == 0.0 || n.is_nan() { n } else { n.signum() }))
+            }
+            F::Product => {
+                let mut product = 1.0;
+                for v in self.list(&args)? {
+                    self.spend(1)?;
+                    // An array in the array is no number.
+                    product *= if matches!(v, Val::Array(_) | Val::Dict(_)) { f64::NAN } else { self.number(&v) };
+                }
+                Ok(Val::Num(product))
+            }
             F::Pow => Ok(Val::Num(self.number(a).powf(self.number(b)))),
             F::Sin => one(f64::sin, self),
             F::Sqrt => one(f64::sqrt, self),
@@ -277,9 +307,25 @@ impl<'a> Interp<'a> {
                 Val::Text(t) if t.eq_ignore_ascii_case("true") => Ok(Val::Bool(true)),
                 Val::Text(t) if t.eq_ignore_ascii_case("false") || t.is_empty() => Ok(Val::Bool(false)),
                 Val::Text(t) if !text_number(t).is_nan() => Ok(Val::Bool(text_number(t) != 0.0)),
+                Val::Text(_) => Ok(Val::Bool(false)),
                 v => wrong(format!("this {} is neither true nor false", v.type_name())),
             },
-            F::IsEmpty => Ok(Val::Bool(is_empty(a))),
+            F::IsEmpty => {
+                let empty = is_empty(a)
+                    || matches!(b, Val::Bool(true))
+                        && match a {
+                            Val::Array(i) => self.arrays.get(*i).is_none_or(Vec::is_empty),
+                            Val::Dict(i) => self.dicts.get(*i).is_none_or(Vec::is_empty),
+                            Val::Set(s) => s.rows.is_empty(),
+                            Val::Feature(i) => self
+                                .made
+                                .get(*i)
+                                .is_none_or(|f| f.shape.is_none() && self.dicts.get(f.attributes).is_none_or(Vec::is_empty)),
+                            _ => false,
+                        };
+                Ok(Val::Bool(empty))
+            }
+            F::ConvertDirection => self.direction(a, b, c),
             F::IsNan => Ok(Val::Bool(matches!(a, Val::Num(n) if n.is_nan()))),
             F::TypeOf => Ok(Val::text(a.type_name())),
             F::Equals => self.equals(a, b),
@@ -341,6 +387,8 @@ impl<'a> Interp<'a> {
             | F::First
             | F::FromJson
             | F::Front
+            | F::GetKeys
+            | F::GetValues
             | F::HasKey
             | F::HasValue
             | F::Includes
@@ -363,8 +411,10 @@ impl<'a> Interp<'a> {
             | F::DomainName
             | F::Expects
             | F::Feature
+            | F::FeatureInFilter
             | F::FeatureSet
             | F::FeatureSetByName
+            | F::FilterBySubtypeCode
             | F::GroupBy
             | F::OrderBy
             | F::Schema
@@ -577,6 +627,15 @@ impl<'a> Interp<'a> {
                 }
                 Ok(acc)
             }
+            F::Array if matches!(a, Val::Array(_)) => {
+                if matches!(b, Val::Bool(true)) {
+                    let whole = self.export(a, 0)?;
+                    return self.import(&whole, 0);
+                }
+                let i = self.array_of(f, a)?;
+                let items = self.items(i)?;
+                self.new_array(items)
+            }
             F::Array => {
                 let n = self.number(a);
                 if n.is_nan() || !(0.0..=MAX_ARRAY).contains(&n) {
@@ -627,6 +686,19 @@ impl<'a> Interp<'a> {
                         self.new_array(items)
                     }
                 }
+            }
+            F::Insert | F::Erase if matches!(a, Val::Dict(_)) => {
+                let (Val::Dict(i), key) = (a, self.text(b)?) else { return Ok(Val::Null) };
+                self.hold(32)?;
+                self.spend(self.dicts.get(*i).map_or(0, Vec::len) / 8)?;
+                if let Some(dict) = self.dicts.get_mut(*i) {
+                    if f == F::Insert {
+                        put(dict, key.into(), c.clone());
+                    } else {
+                        dict.retain(|(k, _)| !k.eq_ignore_ascii_case(&key));
+                    }
+                }
+                Ok(Val::Null)
             }
             F::Push | F::Insert => {
                 let i = self.array_of(f, a)?;
@@ -698,6 +770,14 @@ impl<'a> Interp<'a> {
             F::Distinct => self.distinct(args),
             F::Sort => self.sort(a, args.get(1)),
             F::HasKey | F::HasValue => self.has(f, a, b),
+            F::GetKeys | F::GetValues => {
+                let Val::Dict(i) = a else { return wrong(format!("{} needs a dictionary, not a {}", f.name(), a.type_name())) };
+                let mut items = self.dicts.get(*i).cloned().unwrap_or_default();
+                self.spend(items.len())?;
+                items.sort_by(|a, b| a.0.cmp(&b.0));
+                let keep = |(k, v): (Arc<str>, Val)| if f == F::GetKeys { Val::Text(k) } else { v };
+                self.new_array(items.into_iter().map(keep).collect())
+            }
             F::Dictionary => self.dictionary(args),
             F::FromJson => {
                 let t = self.text(a)?;
@@ -709,14 +789,7 @@ impl<'a> Interp<'a> {
 
     fn distinct(&mut self, args: &[Val]) -> Res<Val> {
         if let [Val::Set(s), by] = args {
-            let names = match by {
-                Val::Array(i) => self.items(*i)?,
-                v => vec![v.clone()],
-            };
-            let mut fields = Vec::new();
-            for n in &names {
-                fields.push((self.text(n)?, self.text(n)?));
-            }
+            let fields: Vec<_> = self.named(by)?.into_iter().map(|(n, e, _)| (n, e)).collect();
             return self.group(&s.clone(), &fields, &[]);
         }
         let items = self.list(args)?;
@@ -801,7 +874,11 @@ impl<'a> Interp<'a> {
                 let v = args.first().map_or(Ok(Value::Null), |v| self.export(v, 0))?;
                 self.read_json(&v.to_text())
             }
-            [Val::Dict(i)] => {
+            [v @ Val::Dict(i)] | [v @ Val::Dict(i), Val::Bool(_)] => {
+                if matches!(args.get(1), Some(Val::Bool(true))) {
+                    let whole = self.export(v, 0)?;
+                    return self.import(&whole, 0);
+                }
                 let items = self.dicts.get(*i).cloned().unwrap_or_default();
                 self.new_dict(items)
             }
@@ -893,6 +970,30 @@ impl<'a> Interp<'a> {
                 }
                 [] => Ok(Val::Null),
             },
+            F::FeatureInFilter => {
+                let sql = if is_empty(b) { String::new() } else { self.text(b)? };
+                if matches!(a, Val::Null) || sql.trim().is_empty() {
+                    return Ok(Val::Bool(!matches!(a, Val::Null)));
+                }
+                let s = self.alone(a)?;
+                let kept = self.where_rows(&s, &sql)?;
+                Ok(Val::Bool(matches!(kept, Val::Set(s) if !s.rows.is_empty())))
+            }
+            F::FilterBySubtypeCode => {
+                let Val::Set(s) = a else { return wrong("FilterBySubtypeCode needs a FeatureSet") };
+                let own = self.ctx.layers.iter().any(|(n, ds)| *n == "$layer" && Arc::ptr_eq(ds, &s.ds));
+                let Some(field) = self.ctx.codes.and_then(|c| c.subtype_field.clone()).filter(|_| own) else {
+                    return stop(ErrorKind::Unsupported, "RustGIS has FilterBySubtypeCode of a $layer with subtypes only");
+                };
+                let code = self.number(b);
+                let mut rows = Vec::new();
+                for (row, v) in s.rows.iter().zip(self.column(&s.clone(), &field)?) {
+                    if v.as_f64() == Some(code) {
+                        rows.push(*row);
+                    }
+                }
+                Ok(Val::Set(Rc::new(Set { ds: s.ds.clone(), rows: Rc::new(rows) })))
+            }
             F::FeatureSet => {
                 let v = if let Val::Text(t) = a { self.read_json(&t.clone())? } else { a.clone() };
                 match v {
@@ -920,19 +1021,123 @@ impl<'a> Interp<'a> {
                 self.group(&s.clone(), &fields, &stats)
             }
             F::Schema => {
-                let fields: Vec<(String, FieldType)> = match a {
-                    Val::Set(s) => s.ds.fields.iter().map(|f| (f.name.clone(), f.ty)).collect(),
-                    _ => return stop(ErrorKind::Unsupported, "RustGIS has Schema of a FeatureSet only"),
+                let (ds, shape) = match a {
+                    Val::Set(s) => (s.ds.clone(), s.ds.geometry_type),
+                    // The types are those of the values it holds.
+                    a => {
+                        let shape = match self.export(a, 0)? {
+                            Value::Feature { geometry: Some((Geometry::Point(_) | Geometry::MultiPoint(_), _)), .. } => GeometryType::Point,
+                            Value::Feature { geometry: Some((Geometry::Line(_), _)), .. } => GeometryType::Polyline,
+                            Value::Feature { geometry: Some((Geometry::Polygon(_), _)), .. } => GeometryType::Polygon,
+                            _ => GeometryType::None,
+                        };
+                        (self.alone(a)?.ds, shape)
+                    }
                 };
                 let mut out = Vec::new();
-                for (name, ty) in fields {
-                    let item = vec![("name".into(), Val::text(name)), ("type".into(), Val::text(esri_type(ty)))];
+                for f in &ds.fields {
+                    let alias = f.alias.as_deref().unwrap_or(&f.name);
+                    let item = vec![
+                        ("name".into(), Val::text(f.name.as_str())),
+                        ("alias".into(), Val::text(alias)),
+                        ("type".into(), Val::text(esri_type(f.ty))),
+                    ];
                     out.push(self.new_dict(item)?);
                 }
                 let fields = self.new_array(out)?;
-                self.new_dict(vec![("fields".into(), fields)])
+                let shape = match shape {
+                    GeometryType::Point => "esriGeometryPoint",
+                    GeometryType::Polyline => "esriGeometryLine",
+                    GeometryType::Polygon => "esriGeometryPolygon",
+                    GeometryType::None => "esriGeometryNull",
+                };
+                self.new_dict(vec![
+                    ("fields".into(), fields),
+                    ("geometryType".into(), Val::text(shape)),
+                    ("globalIdField".into(), Val::text("")),
+                    ("objectIdField".into(), Val::text("")),
+                ])
             }
             f => wrong(format!("{} isn't a function of features", f.name())),
+        }
+    }
+
+    /// A table of the one feature's attributes, for a clause to be read against.
+    fn alone(&mut self, v: &Val) -> Res<Set> {
+        let whole = self.export(v, 0)?;
+        let Value::Feature { attributes, .. } = whole else { return wrong(format!("a {} is not a feature", v.type_name())) };
+        let (mut fields, mut row) = (Vec::new(), Vec::new());
+        for (name, v) in attributes {
+            let v = v.to_cell();
+            let ty = match &v {
+                crate::Value::Int(_) => FieldType::Integer,
+                crate::Value::Float(_) => FieldType::Double,
+                crate::Value::Bool(_) => FieldType::Boolean,
+                crate::Value::Date(_) => FieldType::Date,
+                crate::Value::DateTime(_) => FieldType::DateTime,
+                _ => FieldType::Text,
+            };
+            fields.push(Field::new(name, ty));
+            row.push(v);
+        }
+        let mut ds = Dataset::new("Feature", GeometryType::None, fields);
+        ds.push(None, row);
+        Ok(Set { ds: Arc::new(ds), rows: Rc::new(vec![0]) })
+    }
+
+    fn direction(&mut self, input: &Val, of: &Val, to: &Val) -> Res<Val> {
+        use direction::Item;
+        let said = |i: &mut Self, v: &Val, key: &str| -> Res<Option<String>> {
+            let Val::Dict(d) = v else { return wrong("ConvertDirection needs dictionaries that say how to read and write it") };
+            match i.dicts.get(*d).and_then(|d| find(d, key)).cloned() {
+                None | Some(Val::Null) => Ok(None),
+                Some(v) => i.text(&v).map(Some),
+            }
+        };
+        let spec = |i: &mut Self, v: &Val| -> Res<(direction::Angle, direction::From)> {
+            let angle = said(i, v, "angleType")?.unwrap_or_else(|| "degrees".into());
+            let from = said(i, v, "directionType")?.unwrap_or_else(|| "north".into());
+            Ok((direction::angle(&angle).or_else(wrong)?, direction::from(&from).or_else(wrong)?))
+        };
+        let (angle, from) = spec(self, of)?;
+        let (out_angle, out_from) = spec(self, to)?;
+        let items = match input {
+            Val::Null => return Ok(Val::Null),
+            Val::Text(t) => direction::items(t),
+            Val::Array(i) => {
+                let mut out = Vec::new();
+                for v in self.items(*i)? {
+                    self.spend(1)?;
+                    match &v {
+                        Val::Text(t) => out.extend(direction::items(t)),
+                        v => out.push(Item::Number(self.number(v))),
+                    }
+                }
+                out
+            }
+            v => vec![Item::Number(self.number(v))],
+        };
+        let north = direction::read(&items, angle, from).or_else(wrong)?;
+        if said(self, to, "outputType")?.is_some_and(|t| t.eq_ignore_ascii_case("text")) {
+            let Some(format) = said(self, to, "format")? else {
+                return stop(ErrorKind::Unsupported, "RustGIS writes a direction as text only by a format");
+            };
+            self.spend(format.len())?;
+            return self.new_text(direction::text(north, out_from, &format));
+        }
+        let mut out: Vec<Val> = direction::value(north, out_angle, out_from)
+            .into_iter()
+            .map(|i| match i {
+                Item::Number(n) => Val::Num(n),
+                Item::Letter(c) => Val::text(c.to_string()),
+            })
+            .collect();
+        match (out.len(), out.pop()) {
+            (1, Some(v)) => Ok(v),
+            (_, last) => {
+                out.extend(last);
+                self.new_array(out)
+            }
         }
     }
 
@@ -1233,6 +1438,7 @@ impl<'a> Interp<'a> {
         };
         match f {
             F::SubtypeCode => return Ok(own),
+            F::Subtypes if codes.subtype_field.is_none() => return Ok(Val::Null),
             F::SubtypeName => {
                 let name = codes.subtypes.iter().find(|s| matches!(own, Val::Num(n) if n == s.0 as f64));
                 return Ok(Val::text(name.map_or("", |s| s.1.as_str())));
@@ -1251,7 +1457,15 @@ impl<'a> Interp<'a> {
         }
         let field = self.text(args.get(1).unwrap_or(&Val::Null))?;
         let last = if f == F::Domain { args.get(2) } else { args.get(3) };
-        let subtype = last.filter(|v| !matches!(v, Val::Null)).unwrap_or(&own).clone();
+        let subtype = match last {
+            None | Some(Val::Null) => own,
+            // By its name, or its code.
+            Some(v) => {
+                let name = self.text(v)?;
+                let named = codes.subtypes.iter().find(|s| matches!(v, Val::Text(_)) && s.1 == name);
+                Val::Num(named.map_or_else(|| self.number(v), |s| s.0 as f64))
+            }
+        };
         let subtype = matches!(subtype, Val::Num(_)).then(|| self.number(&subtype));
         let of_field = || codes.domains.iter().filter(|d| d.field.eq_ignore_ascii_case(&field));
         let domain =
@@ -1267,8 +1481,24 @@ impl<'a> Interp<'a> {
                 let name = self.new_text(name.clone())?;
                 list.push(self.new_dict(vec![("code".into(), code), ("name".into(), name)])?);
             }
-            let list = self.new_array(list)?;
-            return self.new_dict(vec![("type".into(), Val::text("codedValue")), ("codedValues".into(), list)]);
+            let ty = match self.ctx.feature.and_then(|r| r.field(&field)) {
+                Some(crate::Value::Int(_)) => "esriFieldTypeInteger",
+                Some(crate::Value::Float(_)) => "esriFieldTypeDouble",
+                Some(crate::Value::Date(_) | crate::Value::DateTime(_)) => "esriFieldTypeDate",
+                Some(crate::Value::Text(_)) => "esriFieldTypeString",
+                // An empty field says nothing of its type: its codes do.
+                _ if domain.range.is_some() => "esriFieldTypeDouble",
+                _ if matches!(domain.codes.first(), Some((crate::Value::Int(_), _))) => "esriFieldTypeInteger",
+                _ => "esriFieldTypeString",
+            };
+            let kind = if domain.range.is_some() { "range" } else { "codedValue" };
+            let mut out: Items =
+                vec![("type".into(), Val::text(kind)), ("name".into(), Val::text(domain.name.clone())), ("dataType".into(), Val::text(ty))];
+            match domain.range {
+                Some((lo, hi)) => out.extend([("min".into(), Val::Num(lo)), ("max".into(), Val::Num(hi))]),
+                None => out.push(("codedValues".into(), self.new_array(list)?)),
+            }
+            return self.new_dict(out);
         }
         let v = match args.get(2) {
             Some(v) => v.clone(),
@@ -1432,6 +1662,17 @@ impl<'a> Interp<'a> {
                 _ => {}
             }
         }
+        let curve = match f {
+            F::AreaGeodetic | F::LengthGeodetic => args.get(2),
+            F::DistanceGeodetic => args.get(3),
+            _ => None,
+        };
+        if let Some(v) = curve.filter(|v| !matches!(v, Val::Null)) {
+            let name = self.text(v)?;
+            if !name.eq_ignore_ascii_case("geodesic") {
+                return stop(ErrorKind::Unsupported, format!("RustGIS measures along geodesics, not by '{name}'"));
+            }
+        }
         // The area or length of a table is that of its shapes together.
         if let (F::Area | F::AreaGeodetic | F::Length | F::LengthGeodetic, Val::Set(s)) = (f, a) {
             let mut sum = 0.0;
@@ -1492,6 +1733,21 @@ impl<'a> Interp<'a> {
                 }
                 return Ok(Val::Null);
             }
+            // An array's is the mean of its points.
+            F::Centroid if matches!(a, Val::Array(_)) => {
+                let points = self.coords(a)?;
+                let first = match a {
+                    Val::Array(i) => self.arrays.get(*i).and_then(|p| p.first()).cloned(),
+                    _ => None,
+                };
+                let crs = first.and_then(|v| if let Val::Shape(s) = v { s.crs } else { None });
+                let n = points.len() as f64;
+                if points.is_empty() {
+                    return Ok(Val::Null);
+                }
+                let (x, y) = points.iter().fold((0.0, 0.0), |(x, y), p| (x + p.x, y + p.y));
+                return self.new_shape(shape::point(Coord::new(x / n, y / n), crs));
+            }
             _ => {}
         }
         let Some(s) = self.shape_of(a)? else {
@@ -1518,6 +1774,14 @@ impl<'a> Interp<'a> {
                     _ => shape::length_geodetic,
                 };
                 return of(&s, unit.as_deref()).map_or_else(refuse, |n| Ok(Val::Num(n)));
+            }
+            F::Centroid if !matches!(b, Val::Null) => {
+                let how = self.text(b)?;
+                return match how.to_ascii_lowercase().as_str() {
+                    "geometric" => self.shaped(Ok(shape::centroid(&s))),
+                    "labelpoint" => self.shaped(Ok(s.geom.label_point().map(|c| shape::point(c, s.crs)))),
+                    _ => wrong(format!("Centroid has no algorithm '{how}'")),
+                };
             }
             F::Centroid => return self.shaped(Ok(shape::centroid(&s))),
             F::LabelPoint => return self.shaped(Ok(s.geom.label_point().map(|c| shape::point(c, s.crs)))),

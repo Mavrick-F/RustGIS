@@ -233,7 +233,9 @@ dictionary or a shape is its JSON text.
 RustGIS has the language and nearly all of its text, math, logical, date, array, dictionary and
 geometry functions. A script is refused, with the names of what is missing, when it uses functions
 that need a portal, an attachment, a utility network, a track or a knowledge graph; `import`; or, in an
-expression, other layers (`$map`, `$layer`, `$datastore`).
+expression, other layers (`$map`, `$layer`, `$datastore`). A [pop-up's](editing.md#clipboard-and-pop-ups) scripts do
+read the map's other layers. A time zone is `UTC`, `unknown` or an offset (`+07:00`): one named by its
+city (`America/New_York`) is an error.
 `DomainName`, `DomainCode`, `Domain`, `SubtypeName`, `SubtypeCode` and `Subtypes` need the layer's coded
 values, given as the second argument, JSON text:
 
@@ -242,7 +244,8 @@ arcade('DomainName($feature, "TYPE")', '{"domains": [{"field": "TYPE", "codes": 
 ```
 
 With subtypes, the JSON also has `"subtypeField": "SUB"` and `"subtypes": [[1, "Main"]]`, and a domain
-that holds for one subtype alone names it with `"subtype": 1`.
+that holds for one subtype alone names it with `"subtype": 1`. A domain can also have a `"name"`, and
+`"range": [0, 100]` in place of `"codes"`.
 
 A few results can differ from ArcGIS's: the current time (`Now`, `Today`) is in UTC, a shape's Z and M
 are null, and a buffer's round corners have 96 sides to the circle. Planar measures (`Area`, `Length`)
