@@ -12,6 +12,10 @@ use rustgis_geom::{Coord, Extent};
 /// Most corners a buffer is made of, and points a densified line has.
 const MAX_CORNERS: usize = 1 << 18;
 
+/// Largest coordinate and distance the overlay code is given: past any system of the Earth's, and
+/// within what it can place on its grid.
+const MAX_PLACE: f64 = 1e12;
+
 /// A shape and what it is in.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Shape {
@@ -207,8 +211,12 @@ fn made(s: &Shape, geom: Geometry) -> Option<Shape> {
 /// The system two shapes share, refused when they are in different ones or a coordinate isn't a
 /// number, which the overlay and relate code can't take.
 fn together(a: &Shape, b: &Shape) -> Res<Option<Crs>> {
-    if !a.geom.is_finite() || !b.geom.is_finite() {
-        return Err("a shape has a coordinate that isn't a number".into());
+    let mut fits = true;
+    for g in [&a.geom, &b.geom] {
+        g.for_each_coord(|c| fits &= c.x.abs() <= MAX_PLACE && c.y.abs() <= MAX_PLACE);
+    }
+    if !fits {
+        return Err("a shape has a coordinate that is too large or isn't a number".into());
     }
     match (a.crs, b.crs) {
         (Some(x), Some(y)) if x != y => Err("the shapes are in different coordinate systems".into()),
@@ -369,8 +377,8 @@ fn circle(c: Coord, r: f64) -> Polygon<f64> {
 pub(super) fn buffer(s: &Shape, by: f64, unit: Option<&str>) -> Res<Option<Shape>> {
     together(s, s)?;
     let by = by / plane_unit(s.crs, unit, false)?;
-    if !by.is_finite() {
-        return Err("the distance of a buffer must be a number".into());
+    if by.is_nan() || by.abs() > MAX_PLACE {
+        return Err("the distance of a buffer is too large or isn't a number".into());
     }
     if by == 0.0 && matches!(s.geom, Geometry::Polygon(_)) {
         return Ok(Some(s.clone()));

@@ -777,7 +777,12 @@ impl Parser {
                 Ok(Expr::Field(field_ref(&mut self.out.fields, &field, Some(span))))
             }
             ("feature", None) => {
-                self.bare += 1;
+                // `$feature[name]` can be any field, but not the shape.
+                if self.is("[") {
+                    self.out.reads_all = true;
+                } else {
+                    self.bare += 1;
+                }
                 Ok(Expr::Feature)
             }
             ("view", Some((prop, _, n))) => {

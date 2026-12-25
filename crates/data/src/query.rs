@@ -20,7 +20,8 @@
 //! too costly to match ([`MAX_LIKE_STEPS`]) is unknown, as is any that would take an expression's
 //! `LIKE`s past what they may take for one row together ([`MAX_ROW_LIKE_STEPS`]). Arithmetic on a
 //! null, a division by zero or an overflow gives null ([`value_or_fault`] says which error it
-//! was); `+` joins text that isn't a number.
+//! was); `+` joins text that isn't a number. `arcade('…')` runs an Arcade script ([`crate::arcade`])
+//! by that language's own rules.
 //!
 //! The vocabulary lives in catalogs the parser reads, with a signature and description for
 //! each entry: [`functions`], [`VARS`] and [`Kw`]. Whatever helps write expressions reads them too,
@@ -31,10 +32,12 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Range;
 
+mod arcade;
 mod complete;
 #[cfg(test)]
 mod legacy;
 
+pub use arcade::ArcadeCall;
 pub use complete::{
     Call, Completion, FieldValue, FieldValues, Follows, Place, VALUE_CHARS, VALUES_READ, brackets, complete_at, field_values, follows,
     literal,
@@ -99,6 +102,8 @@ pub enum Expr {
         otherwise: Option<Box<Expr>>,
     },
     Call(Func, Vec<Expr>),
+    /// `arcade('…')`, its script compiled.
+    Arcade(std::sync::Arc<ArcadeCall>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -200,6 +205,8 @@ pub enum Fault {
     /// `$area`, `$perimeter` or `$length` of a feature with a place its system can't give in
     /// longitude/latitude, where it is measured.
     Unmeasurable,
+    /// An Arcade script that stopped with an error on the feature, or gave what a cell can't hold.
+    Arcade,
 }
 
 impl Fault {
@@ -215,6 +222,7 @@ impl Fault {
             Fault::Date => "a date used as a number",
             Fault::ClampBounds => "a clamp whose low bound is above its high bound",
             Fault::Unmeasurable => "a feature with a place that can't be given in longitude/latitude",
+            Fault::Arcade => "an Arcade script that stopped with an error",
         }
     }
 
@@ -317,6 +325,9 @@ pub enum Func {
     Area,
     Perimeter,
     LineLength,
+    /// Parsed into [`Expr::Arcade`], like the one below.
+    Arcade,
+    ArcadeText,
 }
 }
 
@@ -393,7 +404,9 @@ fn number_func(f: Func) -> bool {
         | Func::Concat
         | Func::Area
         | Func::Perimeter
-        | Func::LineLength => false,
+        | Func::LineLength
+        | Func::Arcade
+        | Func::ArcadeText => false,
     }
 }
 
@@ -506,6 +519,22 @@ impl Func {
             Func::LineLength => {
                 ("line_length", 0, 1, "line_length([unit])", "A line's length, in metres or the unit given", "line_length('km')")
             }
+            Func::Arcade => (
+                "arcade",
+                1,
+                2,
+                "arcade(script[, codes])",
+                "What an Arcade script, ArcGIS's expression language, gives for the feature; codes are the layer's coded values as JSON",
+                "arcade('Round(2.567, 1) * 2')",
+            ),
+            Func::ArcadeText => (
+                "arcade_text",
+                1,
+                2,
+                "arcade_text(script[, codes])",
+                "As arcade, the result written as text as ArcGIS writes it in a label",
+                "arcade_text('0.1 + 0.2')",
+            ),
         };
         FuncSpec { func: self, name, min, max, signature, description, example }
     }
@@ -677,7 +706,13 @@ pub fn reads_series_page(text: &str) -> bool {
 pub fn reads_drawing_context(text: &str) -> bool {
     lex(text).is_ok_and(|tokens| {
         tokens.iter().any(|t| {
-            let Tok::Var(name) = t else { return false };
+            let name = match t {
+                Tok::Var(name) => name,
+                // An Arcade script that reads the view's scale. Any text is looked at: one that only
+                // looks like such a script is taken for one, which costs a notice's exactness alone.
+                Tok::Str(s) if s.contains('$') => return crate::arcade::read(s).is_ok_and(|p| p.uses_scale()),
+                _ => return false,
+            };
             VARS.iter().any(|s| {
                 matches!(s.var, Var::MapScale | Var::RowNumber | Var::PageFeatureId | Var::PageName | Var::PageNumber)
                     && s.names.iter().any(|n| n.eq_ignore_ascii_case(name))
@@ -1434,7 +1469,8 @@ impl Parser<'_> {
         match e {
             Expr::Lit(v) => !matches!(v, Value::Int(_) | Value::Float(_) | Value::Bool(_)),
             Expr::Field(i) => self.ds.fields.get(*i).is_some_and(|f| matches!(f.ty, crate::FieldType::Text) || f.ty.is_temporal()),
-            Expr::Concat(_) | Expr::Var(Var::PageName) => true,
+            // What a script gives isn't known before it runs.
+            Expr::Concat(_) | Expr::Var(Var::PageName) | Expr::Arcade(_) => true,
             Expr::Call(Func::If, args) => args.iter().skip(1).all(|a| self.text_or_date(a)),
             Expr::Call(Func::Coalesce, args) => args.iter().all(|a| self.text_or_date(a)),
             Expr::Call(Func::NullIf, args) => args.first().is_some_and(|a| self.text_or_date(a)),
@@ -1512,14 +1548,20 @@ impl Parser<'_> {
             let hint = if m == Measure::Length { " (use perimeter on polygons)" } else { "" };
             return Err(format!("'{name}' measures {} layers{hint}", want.label().to_ascii_lowercase()).into());
         }
+        if m == Measure::Area {
+            self.check_areas()?;
+        }
+        Ok(Expr::Var(Var::Measure(m, size)))
+    }
+    /// Refuses a layer with polygons whose area on the globe is ambiguous.
+    fn check_areas(&self) -> Result<(), ParseFailure> {
         if self.validate_areas
-            && m == Measure::Area
             && let Some(message) =
                 self.area_check.get_or_init(|| self.ds.ambiguous_area_message(self.ds.features.rows().filter_map(|f| f.geometry())))
         {
             return Err(format!("{}: {message}", self.ds.name).into());
         }
-        Ok(Expr::Var(Var::Measure(m, size)))
+        Ok(())
     }
     /// A value: a literal, a field, a variable (a measure only on a layer it fits), a call, a
     /// `CASE` or a bracketed expression.
@@ -1652,6 +1694,7 @@ impl Parser<'_> {
             Func::Area => Measure::Area,
             Func::Perimeter => Measure::Perimeter,
             Func::LineLength => Measure::Length,
+            Func::Arcade | Func::ArcadeText => return self.arcade(f, &args),
             _ => return Ok(Expr::Call(f, args)),
         };
         // The unit is fixed text, so an unknown one is an error here rather than a null per row.
@@ -1755,9 +1798,14 @@ fn any_in(e: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
     let any = |es: &[Expr]| es.iter().any(of);
     hit(e)
         || match e {
-            Expr::Field(_) | Expr::Cmp { .. } | Expr::Like { .. } | Expr::IsNull { .. } | Expr::In { .. } | Expr::Lit(_) | Expr::Var(_) => {
-                false
-            }
+            Expr::Field(_)
+            | Expr::Cmp { .. }
+            | Expr::Like { .. }
+            | Expr::IsNull { .. }
+            | Expr::In { .. }
+            | Expr::Lit(_)
+            | Expr::Var(_)
+            | Expr::Arcade(_) => false,
             Expr::And(es) | Expr::Or(es) | Expr::Concat(es) | Expr::Call(_, es) => any(es),
             Expr::Not(e) | Expr::IsNullExpr { e, .. } => of(e),
             Expr::Compare(_, a, b) | Expr::LikeExpr { e: a, pattern: b, .. } => of(a) || of(b),
@@ -1778,6 +1826,7 @@ pub fn reads_field(e: &Expr, field: usize) -> bool {
         | Expr::Like { field: f, .. }
         | Expr::IsNull { field: f, .. }
         | Expr::In { field: f, .. } => *f == field,
+        Expr::Arcade(a) => a.reads_field(field),
         _ => false,
     })
 }
@@ -2044,6 +2093,7 @@ fn uses_measure(e: &Expr, measure: fn(Measure) -> bool) -> bool {
     let any = |es: &[Expr]| es.iter().any(|e| uses_measure(e, measure));
     match e {
         Expr::Var(Var::Measure(kind, _)) => measure(*kind),
+        Expr::Arcade(a) => a.measures(measure),
         Expr::And(es) | Expr::Or(es) | Expr::Concat(es) | Expr::Call(_, es) => any(es),
         Expr::Not(e) | Expr::IsNullExpr { e, .. } => uses_measure(e, measure),
         Expr::Compare(_, a, b) | Expr::LikeExpr { e: a, pattern: b, .. } => uses_measure(a, measure) || uses_measure(b, measure),
@@ -2531,6 +2581,7 @@ impl<'a> Eval<'a> {
                 }
             }
             Expr::Call(f, args) => self.call(*f, args),
+            Expr::Arcade(a) => Cow::Owned(self.or_fail(a.value(self.ds, self.feature, self.row, self.env))),
             logical => Cow::Owned(bool3(self.cond(logical))),
         }
     }
@@ -2765,8 +2816,8 @@ impl<'a> Eval<'a> {
                 (Some(r), Some(g), Some(b), Some(a)) => Value::Text(format!("{},{},{},{}", channel(r), channel(g), channel(b), channel(a))),
                 _ => Value::Null,
             },
-            // Parsed into variables, so never called.
-            Func::Area | Func::Perimeter | Func::LineLength => Value::Null,
+            // Parsed into variables and scripts, so never called.
+            Func::Area | Func::Perimeter | Func::LineLength | Func::Arcade | Func::ArcadeText => Value::Null,
         })
     }
 }

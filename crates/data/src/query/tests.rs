@@ -1211,3 +1211,61 @@ fn whole_digit_rounding_with_long_literals() {
     assert!(!whole_digits_round("1e307"));
     assert!(whole_digits_round("1.2345678901234567891e19"));
 }
+
+/// An Arcade script is a value like any other, and says which fields and shape it reads.
+#[test]
+fn arcade_scripts_are_values() {
+    use crate::Geometry;
+    use rustgis_geom::Coord;
+    let mut d = Dataset::new(
+        "roads",
+        GeometryType::Polyline,
+        vec![Field::new("NAME", FieldType::Text), Field::new("lanes", FieldType::Integer), Field::new("KIND", FieldType::Integer)],
+    );
+    let line = Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(0.0, 1.0)]]);
+    d.push(Some(line.clone()), vec![Value::Text("Main St".into()), Value::Int(4), Value::Int(1)]);
+    d.push(None, vec![Value::Null, Value::Int(2), Value::Int(2)]);
+    let env = Env { map_scale: Some(5000.0), ..Env::default() };
+    let give = |t: &str, row: usize| value(&parse(t, &d).unwrap_or_else(|e| panic!("{t}: {e}")), &d, row, &env);
+    assert_eq!(give("arcade('Upper($feature.name) + $feature.LANES')", 0), Value::Text("MAIN ST4".into()));
+    assert_eq!(give("arcade('Upper($feature.name) + $feature.LANES')", 1), Value::Text("2".into()));
+    assert_eq!(give("arcade('$feature.lanes / 8') * 2 + 1", 0), Value::Float(2.0));
+    assert_eq!(give("arcade('$feature.lanes * 2')", 0), Value::Int(8));
+    assert_eq!(give("arcade_text('0.1 + 0.2')", 0), Value::Text("0.30000000000000004".into()));
+    assert_eq!(give("arcade_text('$feature.NAME')", 1), Value::Null);
+    assert_eq!(give("arcade('$view.scale')", 0), Value::Int(5000));
+    assert_eq!(give("arcade('Length($feature) > 0')", 0), Value::Bool(true));
+    assert_eq!(give("arcade('Count($feature)')", 0), Value::Int(3));
+    let codes = r#"'{"domains": [{"field": "KIND", "codes": [[1, "Paved"]]}]}'"#;
+    assert_eq!(give(&format!("arcade('DomainName($feature, ''KIND'')', {codes})"), 0), Value::Text("Paved".into()));
+    // Rows and features read the same.
+    let e = parse("arcade('$feature.lanes == 4 && Length($feature) > 0')", &d).unwrap();
+    assert_eq!((eval(&e, &d, 0), eval(&e, &d, 1)), (true, false));
+    let feature = crate::Feature { id: 1, geometry: Some(line), attrs: vec![Value::Null, Value::Int(4), Value::Int(1)] };
+    assert!(matches_feature(&e, &d, &feature, 0));
+
+    // A script that is only a field is that field.
+    assert_eq!(parse("arcade('$feature.name')", &d).unwrap(), Expr::Field(0));
+    let reads = |t: &str| {
+        let e = parse(t, &d).unwrap();
+        ((0..3).map(|i| reads_field(&e, i)).collect::<Vec<_>>(), uses_geometry(&e))
+    };
+    assert_eq!(reads("1 + arcade('$feature.lanes + 1')"), (vec![false, true, false], false));
+    assert_eq!(reads("arcade('HasKey($feature, \"kind\")')"), (vec![false, false, true], false));
+    assert_eq!(reads("arcade('var f = \"lanes\"; $feature[f]')"), (vec![true; 3], false));
+    assert_eq!(reads("arcade('Length($feature)')"), (vec![false; 3], true));
+    assert!(reads_drawing_context("arcade('$view.scale > 5')"));
+    assert!(!reads_drawing_context("arcade('$feature.lanes > 5')"));
+
+    let failure = |t: &str| parse(t, &d).unwrap_err();
+    assert!(failure("arcade('$feature.nope + 1')").contains("no field named 'nope'"));
+    assert!(failure("arcade('Portal(1)')").contains("Portal"));
+    assert!(failure("arcade('1 +')").contains("line 1"));
+    assert!(failure("arcade(NAME)").contains("text"));
+    assert!(failure("arcade('Count($layer)')").contains("$layer"));
+    assert!(failure("arcade('SubtypeName($feature)')").contains("second argument"));
+    assert!(failure("arcade('1', 'x')").contains("coded values"));
+    // An error on a row is a null that says why.
+    let e = parse("arcade('[1][$feature.lanes]')", &d).unwrap();
+    assert_eq!(value_or_fault(&e, &d, 0, &env), (Value::Null, Some(Fault::Arcade)));
+}
