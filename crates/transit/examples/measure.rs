@@ -10,6 +10,7 @@
 //! - `pairs <pairs.csv> <date> <HH:MM> <out.csv>`: a travel time for each row `lon1,lat1,lon2,lat2`.
 //! - `regional <date> <HH:MM> <origins.csv> <places.csv> <minutes> <out.csv> [window]`: how many of the places each
 //!   origin reaches, leaving every minute for `window` minutes (the median counts).
+//! - `times <date> <HH:MM> <pairs.csv> <window> <out.csv>`: the median time of each pair over a window, up to two hours.
 //! - `matrix <date> <HH:MM> <pairs.csv>`: times between the first 100 origins and first 100 destinations.
 //! - `isochrone <lon> <lat> <date> <HH:MM>`: areas within 15, 30 and 45 minutes.
 
@@ -61,6 +62,16 @@ fn main() {
     }
     if let Some(v) = setting("TRANSFER_SLACK") {
         rules.transfer_slack = v as i32;
+    }
+    if let Some(v) = setting("BOARD_SLACK") {
+        rules.board_slack = v as i32;
+    }
+    for (name, limit) in
+        [("ACCESS", &mut rules.access), ("EGRESS", &mut rules.egress), ("TRANSFER", &mut rules.transfer), ("DIRECT", &mut rules.direct)]
+    {
+        if let Some(v) = setting(name) {
+            *limit = (v * 60.0) as i32;
+        }
     }
     if let Some(v) = setting("RIDES") {
         rules.rides = v as usize;
@@ -184,10 +195,12 @@ fn main() {
             let (day, depart) = (day(arg(4)), clock(arg(5), arg(4)));
             let links = |path: &str| numbers(path).iter().map(|r| net.link(Coord::new(r[0], r[1]))).collect::<Vec<_>>();
             let (from, to) = (links(arg(6)), links(arg(7)));
+            // A third column is what each place counts for, such as its jobs.
+            let weights: Vec<f64> = numbers(arg(7)).iter().map(|r| r.get(2).copied().unwrap_or(1.0)).collect();
             let cutoff = arg(8).parse::<i32>().unwrap() * 60;
             let departures = Departures::window(depart, args.get(10).and_then(|m| m.parse().ok()).unwrap_or(1), 0.5);
             let t = Instant::now();
-            let sums = access::reachable(&net, &day, &from, &to, &vec![1.0; to.len()], &departures, &[cutoff]).unwrap();
+            let sums = access::reachable(&net, &day, &from, &to, &weights, &departures, &[cutoff]).unwrap();
             eprintln!(
                 "regional: {} origins, {} places, {} departures, {} threads, mean {:.1}, {:.2?}, {} MB peak",
                 from.len(),
@@ -199,6 +212,16 @@ fn main() {
                 peak_mb()
             );
             std::fs::write(arg(9), sums.iter().map(|s| format!("{}\n", s[0])).collect::<String>()).unwrap();
+        }
+        "times" => {
+            let (day, depart) = (day(arg(4)), clock(arg(5), arg(4)));
+            let rows = numbers(arg(6));
+            let side = |k: usize| rows.iter().map(|r| net.link(Coord::new(r[k], r[k + 1]))).collect::<Vec<_>>();
+            let departures = Departures::window(depart, arg(7).parse().unwrap(), 0.5);
+            let lines = access::from_each(&net, &day, &side(0), &side(2), &departures, 2 * 3600, |i, t| {
+                t.get(i).filter(|t| **t != rustgis_transit::router::NEVER).map_or(String::new(), |t| t.to_string())
+            });
+            std::fs::write(arg(8), lines.unwrap().join("\n") + "\n").unwrap();
         }
         "matrix" => {
             let (day, depart) = (day(arg(4)), clock(arg(5), arg(4)));
