@@ -956,3 +956,74 @@ fn a_ring_outside_the_others_is_a_part() {
         ("Schema(Feature(Point({x: 1, y: 2}), 'n', 5)).geometryType", "'esriGeometryPoint'"),
     ]);
 }
+
+/// Whether `got` is what a page says an example gives: a literal, words after it aside; a number to
+/// the decimals it is given with.
+fn as_stated(got: &Value, stated: &str) -> bool {
+    let bare = |t: &str| t.chars().filter(|c| !c.is_whitespace() && !"'\"`[]{}".contains(*c)).collect::<String>().to_lowercase();
+    let near = |a: &str, b: &str| {
+        a == b
+            || a.parse::<f64>().ok().zip(b.parse::<f64>().ok()).is_some_and(|(x, y)| {
+                let decimals = b.split_once('.').map_or(0, |(_, d)| d.len() as i32);
+                x == y || (decimals > 0 && (x - y).abs() <= 10f64.powi(-decimals))
+            })
+    };
+    let text = bare(&got.to_text());
+    let whole = stated.trim().trim_end_matches('.');
+    let cuts =
+        [Some(whole), whole.split(", for").next(), whole.split(" - ").next(), whole.split(" because").next(), whole.split(". ").next()];
+    cuts.into_iter().flatten().any(|s| {
+        let (a, b): (Vec<_>, Vec<_>) = (text.split(',').collect(), s.split(',').map(bare).collect());
+        a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| near(a, b))
+    })
+}
+
+/// Runs the examples of the file `RUSTGIS_ARCADE_STATED` names and counts those that give what
+/// their page says; a page's comment on a line is about the script up to it. One that uses the
+/// variables of the example before it follows it.
+#[test]
+#[ignore = "needs a file of examples"]
+fn stated_examples_give_what_they_say() {
+    let path = std::env::var("RUSTGIS_ARCADE_STATED").unwrap();
+    let file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let text = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let mut before: Vec<(String, String)> = Vec::new();
+    let (mut right, mut all) = (0, 0);
+    for e in file["examples"].as_array().unwrap() {
+        let (function, code) = (text(e, "function"), text(e, "code"));
+        before.retain(|(f, _)| *f == function);
+        if e["checkable"].as_bool() == Some(true) {
+            all += 1;
+            let gives = |code: &str| {
+                let run = |src: &str| compile(src).map(|_| run_with(src, Context::default()).map_err(|e| e.to_string()));
+                match (run(code), before.first()) {
+                    (Err(CompileError::Syntax { .. }), Some((_, first))) => run(&format!("{first}\n{}", code.replace("return ", ""))),
+                    (r, _) => r,
+                }
+                .unwrap_or_else(|e| Err(format!("doesn't compile: {e}")))
+            };
+            let mut stated: Vec<&serde_json::Value> = e["stated"].as_array().unwrap().iter().collect();
+            if stated.iter().any(|s| s["where"] == "comment") {
+                stated.retain(|s| s["where"] == "comment");
+            }
+            let mut wrong = Vec::new();
+            for s in stated {
+                let upto = s["line"].as_u64().map_or(usize::MAX, |n| n as usize);
+                let part = code.lines().take(upto).collect::<Vec<_>>().join("\n");
+                let only_said = part.lines().all(|l| l.trim().is_empty() || l.trim().starts_with("//"));
+                let got = gives(if only_said { &code } else { &part });
+                let want = text(s, "value");
+                if !got.as_ref().is_ok_and(|v| as_stated(v, &want)) {
+                    wrong.push(format!("  wants {want}\n  got   {}", got.map_or_else(|e| e, |v| v.to_text())));
+                }
+            }
+            if wrong.is_empty() {
+                right += 1;
+            } else {
+                println!("#### {}\n{code}\n{}", text(e, "id"), wrong.join("\n"));
+            }
+        }
+        before.push((function, code));
+    }
+    println!("{right} of {all} as stated");
+}
