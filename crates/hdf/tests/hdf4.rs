@@ -289,6 +289,166 @@ fn grids_and_swaths() {
     assert_eq!(Eos::read(&data, &File::open(&data).unwrap()).unwrap(), None);
 }
 
+/// A source that gets all the ranges it is told of at once, and counts how often it has to.
+struct Remote {
+    bytes: Vec<u8>,
+    /// Whether it listens to `prepare`.
+    listens: bool,
+    held: Mutex<Vec<Range<u64>>>,
+    told: Mutex<Vec<Range<u64>>>,
+}
+
+impl Remote {
+    fn has(&self, range: &Range<u64>) -> bool {
+        let held = self.held.lock().unwrap();
+        let mut at = range.start;
+        while at < range.end {
+            let Some(end) = held.iter().filter(|h| h.start <= at && h.end > at).map(|h| h.end).max() else { return false };
+            at = end;
+        }
+        true
+    }
+
+    /// Runs a step to its end: its result, the round trips it took and the bytes.
+    fn run<T>(&self, step: impl Fn() -> Result<T>) -> (T, usize, u64) {
+        let (mut trips, mut bytes) = (0, 0);
+        loop {
+            let (at, len) = match step() {
+                Err(Error::Missing { at, len }) => (at, len),
+                result => return (result.unwrap(), trips, bytes),
+            };
+            let mut ranges = std::mem::take(&mut *self.told.lock().unwrap());
+            ranges.push(at..at + len);
+            trips += 1;
+            let ranges = rustgis_hdf::coalesce(&ranges, 0, u64::MAX, 0);
+            bytes += ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+            self.held.lock().unwrap().extend(ranges);
+        }
+    }
+}
+
+impl Source for Remote {
+    fn len(&self) -> Option<u64> {
+        Some(self.bytes.len() as u64)
+    }
+
+    fn read(&self, at: u64, len: usize) -> Result<Cow<'_, [u8]>> {
+        if at + len as u64 > self.bytes.len() as u64 || self.has(&(at..at + len as u64)) {
+            return self.bytes.read(at, len);
+        }
+        Err(Error::Missing { at, len: len as u64 })
+    }
+
+    fn prepare(&self, ranges: &[Range<u64>]) -> Result<()> {
+        let missing: Vec<_> = ranges.iter().filter(|r| self.listens && !self.has(r)).cloned().collect();
+        let Some(first) = missing.first().cloned() else { return Ok(()) };
+        *self.told.lock().unwrap() = missing;
+        Err(Error::Missing { at: first.start, len: first.end - first.start })
+    }
+}
+
+/// A dataset of `rows` rows of 400 bytes, each a chunk packed as run lengths: 130 times the row's
+/// number, 130 times 7 and then noise.
+fn many_chunks(rows: u16) -> Vec<u8> {
+    const COUNT: usize = 20;
+    let mut random = Random(5);
+    // The elements in the order of the file, with what each holds.
+    let mut elements: Vec<(u16, u16, Vec<u8>)> = vec![(30, 1, vec![0; 92])];
+    for row in 0..rows {
+        let mut noise = vec![0_u8; 300 + random.below(60) as usize];
+        noise.iter_mut().for_each(|b| *b = random.below(256) as u8);
+        // One run of one value, then others as they are.
+        let mut packed = vec![255, (row % 251) as u8, 255, 7];
+        noise.chunks(128).for_each(|part| {
+            packed.push(part.len() as u8 - 1);
+            packed.extend(part);
+        });
+        let [high, low] = (row + 2).to_be_bytes();
+        elements.push((0x4000 | 61, row + 2, vec![0, 3, 0, 0, 0, 0, 1, 144, high, low, 0, 0, 0, 1]));
+        elements.push((40, row + 2, packed));
+    }
+    let text = |text: &str| [&(text.len() as u16).to_be_bytes(), text.as_bytes()].concat();
+    // The table of chunks: a row and a column, a tag and a reference number.
+    let class = "_HDF_CHK_TBL_0";
+    let mut table = [&[0, 0][..], &u32::from(rows).to_be_bytes(), &[0, 12, 0, 3], &[0, 24, 0, 23, 0, 23], &[0, 8, 0, 2, 0, 2]].concat();
+    table.extend([0, 0, 0, 8, 0, 10, 0, 2, 0, 1, 0, 1]);
+    [text("origin"), text("chk_tag"), text("chk_ref"), text("table"), text(class)].iter().for_each(|t| table.extend(t));
+    table.extend([0, 0, 0, 0, 0, 3, 0, 0, 0]);
+    let places = (0..rows).flat_map(|row| [&u32::from(row).to_be_bytes()[..], &[0; 4], &[0, 61], &(row + 2).to_be_bytes()].concat());
+    elements.push((1963, 9000, places.collect()));
+    elements.push((1962, 9000, table));
+    // The dataset, as one from before Vgroups.
+    let mut special = [&[0, 5, 0, 0, 0, 71, 0, 0, 0, 0, 3][..], &(u32::from(rows) * 400).to_be_bytes(), &400_u32.to_be_bytes()].concat();
+    special.extend([0, 0, 0, 1, 0x07, 0xaa, 0x23, 0x28, 0, 0, 0, 0, 0, 0, 0, 2]);
+    for (len, chunk) in [(u32::from(rows), 1_u32), (400, 400)] {
+        special.extend([1_u32, len, chunk].iter().flat_map(|n| n.to_be_bytes()));
+    }
+    special.extend([0, 0, 0, 1, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 1]);
+    elements.push((0x4000 | 702, 9001, special));
+    elements.push((106, 9002, vec![1, 21, 8, 1]));
+    elements.push((701, 9001, [&[0, 2][..], &u32::from(rows).to_be_bytes(), &400_u32.to_be_bytes(), &[0, 106, 0x23, 0x2a]].concat()));
+    elements.push((720, 9001, [701_u16, 9001, 702, 9001].iter().flat_map(|n| n.to_be_bytes()).collect()));
+    let mut file = vec![0x0e, 3, 0x13, 1];
+    let blocks = elements.chunks(COUNT);
+    let last = blocks.len() - 1;
+    for (n, block) in blocks.enumerate() {
+        let mut at = file.len() + 6 + 12 * COUNT;
+        let end = at + block.iter().map(|e| e.2.len()).sum::<usize>();
+        file.extend((COUNT as u16).to_be_bytes());
+        file.extend((if n == last { 0 } else { end as u32 }).to_be_bytes());
+        for (tag, reference, bytes) in block {
+            file.extend([tag.to_be_bytes(), reference.to_be_bytes()].concat());
+            file.extend([(at as u32).to_be_bytes(), (bytes.len() as u32).to_be_bytes()].concat());
+            at += bytes.len();
+        }
+        file.extend([0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].repeat(COUNT - block.len()));
+        block.iter().for_each(|e| file.extend(&e.2));
+    }
+    file
+}
+
+#[test]
+fn a_long_directory_takes_few_round_trips() {
+    // 401 blocks of descriptors.
+    let data = many_chunks(4000);
+    let src = Remote { bytes: data.clone(), listens: true, held: Mutex::default(), told: Mutex::default() };
+    let (file, trips, bytes) = src.run(|| File::open(&src));
+    assert!(trips < 10 && bytes < data.len() as u64, "opened in {trips} round trips, {bytes} bytes of {}", data.len());
+    let whole = File::open(&data).unwrap();
+    let described = |f: &File| format!("{:?} {:?} {:?} {:?}", f.variables, f.groups, f.dimensions, f.notes);
+    assert_eq!(described(&file), described(&whole));
+    let variable = file.variables.iter().position(|v| v.shape == [4000, 400]).unwrap();
+    let window = Selection::new(vec![1500, 100], vec![90, 300]);
+    let (values, trips, _) = src.run(|| file.read(&src, variable, &window, &Control::default()));
+    assert!(trips <= 3, "read in {trips} round trips");
+    assert_eq!(values, whole.read(&data, variable, &window, &Control::default()).unwrap());
+    let Values::UByte(values) = values else { panic!("not bytes") };
+    assert_eq!((values.len(), values[0], values[89 * 300]), (27_000, (1500 % 251) as u8, (1589 % 251) as u8));
+    // Damage to the directory gives what it does without a network.
+    let mut random = Random(9);
+    let data = many_chunks(2800);
+    assert!(data.len() > 1 << 20, "a small file is fetched whole");
+    for _ in 0..40 {
+        let mut data = data.clone();
+        let block = random.below(data.len() as u64 - 400) as usize;
+        // The next start of a block, or some other byte.
+        let block = (block..data.len() - 6).find(|&at| data[at..at + 2] == [0, 20]).unwrap_or(block);
+        let at = block + random.below(20) as usize;
+        data[at] = random.below(256) as u8;
+        let opened = |src: &dyn Source| match File::open(src) {
+            Err(missing @ Error::Missing { .. }) => Err(missing),
+            other => Ok(other.map(|f| described(&f))),
+        };
+        let src = Remote { bytes: data.clone(), listens: true, held: Mutex::default(), told: Mutex::default() };
+        assert_eq!(src.run(|| opened(&src)).0, opened(&data).unwrap(), "byte {at}");
+    }
+    let data = many_chunks(4000);
+    // One that gets a range at a time isn't made to get guesses: a round trip a block and few more.
+    let src = Remote { bytes: data, listens: false, held: Mutex::default(), told: Mutex::default() };
+    let (_, trips, bytes) = src.run(|| File::open(&src));
+    assert!(trips < 440 && bytes < 300_000, "{trips} round trips, {bytes} bytes");
+}
+
 /// Opens a file and reads everything in it, whatever comes of it.
 fn try_all(data: &[u8]) {
     let data = &data.to_vec();
