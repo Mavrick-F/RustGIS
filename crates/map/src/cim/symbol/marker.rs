@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::colour::{average, colour, ramp};
 use super::glyph;
 use super::image;
-use super::shape::{self, Affine, Bounds, Path, bounds, circle, moved, square, svg};
+use super::shape::{self, Affine, Bounds, Path, Seg, bounds, circle, moved, square, svg};
 use super::value::{flag, get, list, num, num_or, text, word};
 use super::{Effects, layers};
 use crate::cim::{Ctx, PT, kind};
@@ -224,10 +224,32 @@ fn vector(v: &Value, ctx: &mut Ctx, depth: usize) -> Vec<Piece> {
             break;
         }
     }
-    if get(v, "clippingPath").is_some_and(|c| !kind(c).is_empty()) {
-        ctx.approximated(LossCode::ApproximatedArcgisSymbol, "markers clipped to a shape, drawn whole");
+    if let Some(c) = get(v, "clippingPath").filter(|c| kind(c) == "CIMClippingPath") {
+        ctx.seen(c);
+        // Its own frame, mostly, which cuts nothing.
+        let by = get(c, "path").and_then(|p| shape::path(p)).and_then(|p| bounds(&p).map(|b| (b, rectangle(&p, b))));
+        let within = |b: Bounds, all: Bounds| {
+            let near = 0.01 * (b.width() + b.height());
+            all.0[0] >= b.0[0] - near && all.0[1] >= b.0[1] - near && all.0[2] <= b.0[2] + near && all.0[3] <= b.0[3] + near
+        };
+        let whole = by.is_some_and(|(b, upright)| upright && ink().is_none_or(|all| within(b, all)));
+        if !whole {
+            ctx.approximated(LossCode::ApproximatedArcgisSymbol, "markers clipped to a shape, drawn whole");
+        }
     }
     joined(out)
+}
+
+/// Whether a path is the upright rectangle `b` it takes.
+fn rectangle(path: &Path, b: Bounds) -> bool {
+    let near = 1e-6 * (b.width() + b.height());
+    path.iter().all(|s| match s {
+        Seg::Move([x, y]) | Seg::Line([x, y]) => {
+            ((x - b.0[0]).abs() <= near || (x - b.0[2]).abs() <= near) && ((y - b.0[1]).abs() <= near || (y - b.0[3]).abs() <= near)
+        }
+        Seg::Close => true,
+        _ => false,
+    })
 }
 
 /// A shape's area and, next, its line as one piece: how graphics made from an SVG have them.

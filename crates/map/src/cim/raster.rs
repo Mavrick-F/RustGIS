@@ -51,8 +51,16 @@ pub(super) fn read(colorizer: &Value, style: &mut Style, ctx: &mut Ctx) {
         // The rest are reported as they are found unread, the raster drawn as RustGIS would.
         _ => None,
     };
+    // (Unique values of a table's field are noted.)
+    if found.is_some() || kind(v) == "CIMRasterUniqueValueColorizer" {
+        ctx.seen(v);
+    }
+    for k in ["stretchStats", "stretchStatsRed", "stretchStatsGreen", "stretchStatsBlue"] {
+        if let Some(s) = get(v, k).filter(|s| kind(s) == "StatsHistogram") {
+            ctx.seen(s);
+        }
+    }
     let Some((renderer, stretch)) = found else { return };
-    ctx.seen(v);
     for k in ["noDataColor", "backgroundColor", "exclusionColor"] {
         if let Some(c) = get(v, k) {
             let shown = colour(c, ctx).is_some_and(|c| c.a() > 0);

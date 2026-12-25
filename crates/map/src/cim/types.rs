@@ -170,7 +170,7 @@ pub const TYPES: &[Fate] = &[
     t("CIMClassBreak", true, LossCode::DroppedArcgisRenderer),
     t("CIMClassBreaksRenderer", true, LossCode::DroppedArcgisRenderer),
     t("CIMClassBreaksRendererAuthoringInfo", false, LossCode::DroppedArcgisRenderer),
-    t("CIMClippingPath", false, LossCode::DroppedArcgisSymbol),
+    t("CIMClippingPath", true, LossCode::DroppedArcgisSymbol),
     t("CIMCloudyWeatherEffect", false, LossCode::DroppedArcgisSymbol),
     t("CIMClusteringFeatureReduction", false, LossCode::DroppedArcgisSetting),
     t("CIMColorClassBreak", false, LossCode::DroppedArcgis3d),
