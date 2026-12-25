@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use crate::decode::{Run, Want, Work, decoded_components, lock, precincts, tile as decode_tile, want};
 use crate::geometry::Tile;
 use crate::header::Main;
+use crate::index::Index;
 use crate::progression::Key;
 use crate::read::Rect;
-use crate::tile::{Index, Packets};
+use crate::tile::Packets;
 use crate::wavelet::Grid;
 use crate::{Error, Result, Source, boxes, header};
 
@@ -208,6 +209,12 @@ impl Cache {
         Some(c.packets.clone())
     }
 
+    fn remove(&mut self, tile: u32) {
+        if let Some(old) = self.tiles.remove(&tile) {
+            self.bytes -= old.bytes;
+        }
+    }
+
     /// Adds a tile or updates its size, and drops others while that passes the limit.
     fn put(&mut self, tile: u32, packets: &Arc<Mutex<Packets>>, bytes: usize) {
         self.clock += 1;
@@ -275,6 +282,13 @@ impl Image {
         self.inner.main.siz.image.height() as u32
     }
 
+    /// The image's upper left corner on the codestream's reference grid, (0, 0) in most files. It
+    /// decides which samples a reduced image keeps.
+    pub fn origin(&self) -> (u32, u32) {
+        let image = self.inner.main.siz.image;
+        (image.x0 as u32, image.y0 as u32)
+    }
+
     pub fn components(&self) -> &[Component] {
         &self.inner.main.siz.components
     }
@@ -319,8 +333,12 @@ impl Image {
     pub fn probe(&self, src: &dyn Source, request: &Request) -> Result<Need> {
         let window = self.window(request)?;
         let mut ranges = Vec::new();
-        let mut headers = Vec::new();
+        // Tiles not found yet are looked for together.
+        let mut headers = lock(&self.inner.index).resolve(src, &self.inner.main, self.inner.end, &window.tiles)?;
         for &tile in &window.tiles {
+            if !headers.is_empty() && !lock(&self.inner.index).is_found(tile) {
+                continue;
+            }
             let mut keep = |e: Error| match e {
                 Error::Missing { at, len } => {
                     headers.push(at..at.saturating_add(len));
@@ -336,6 +354,21 @@ impl Image {
         let complete = headers.is_empty();
         ranges.append(&mut headers);
         Ok(Need { ranges: merge(ranges), complete })
+    }
+
+    /// Where the tiles are in the file, in a form to keep with the file's address: opening it
+    /// again, [`Image::restore_index`] saves following the tiles one by one. `None` until every
+    /// tile was found, as after a [`Image::probe`] of the whole image that is complete, and for a
+    /// damaged file.
+    pub fn save_index(&self) -> Option<Vec<u8>> {
+        lock(&self.inner.index).save(&self.inner.main, self.inner.end)
+    }
+
+    /// Takes what [`Image::save_index`] gave for the same file. Refuses one for a file of another
+    /// length or header; each tile is checked against it when read, and if the file did change
+    /// the index is dropped with a note.
+    pub fn restore_index(&self, saved: &[u8]) -> Result<()> {
+        lock(&self.inner.index).restore(&self.inner.main, self.inner.end, saved)
     }
 
     /// Decodes a window. A window that passes the image's edge is cut there.
@@ -422,7 +455,7 @@ impl Image {
         if more > 0 {
             out.push(format!("and {more} more"));
         }
-        out.extend(lock(&self.inner.index).notes.iter().take(NOTES).cloned());
+        out.extend(lock(&self.inner.index).notes().take(NOTES).cloned());
         out
     }
 
@@ -479,7 +512,7 @@ impl Image {
                 Err(_) => {
                     let mut index = lock(&self.inner.index);
                     if index.is_listed() {
-                        index.distrust_list(main);
+                        index.distrust_list(main, self.inner.end);
                     }
                 }
             }
@@ -500,16 +533,26 @@ impl Image {
 
     /// Finds a tile's packets for a window; `None` when the file doesn't have the tile.
     fn find(&self, src: &dyn Source, window: &Window, tile: u32) -> Result<Option<Found>> {
-        let Some(packets) = self.packets(src, tile)? else { return Ok(None) };
-        let (info, wants, keys);
-        {
+        loop {
+            let Some(packets) = self.packets(src, tile)? else { return Ok(None) };
             let mut p = lock(&packets);
-            info = p.tile.clone();
-            wants = self.wants(&info, window);
-            keys = precincts(&info, &wants)?;
-            p.locate(src, &keys, window.layers, window.reduce.into())?;
+            let info = p.tile.clone();
+            let wants = self.wants(&info, window);
+            let keys = precincts(&info, &wants)?;
+            let missing = p.locate(src, &keys, window.layers, window.reduce.into())?;
+            if missing > 0 && p.ran_out() {
+                let parts = p.parts();
+                drop(p);
+                if lock(&self.inner.index).more(src, &self.inner.main, self.inner.end, tile, parts)? {
+                    lock(&self.inner.cache).remove(tile);
+                    continue;
+                }
+                p = lock(&packets);
+            }
+            let note = (missing > 0).then(|| p.missing(missing));
+            drop(p);
+            return Ok(Some(Found { packets, info, wants, keys, note }));
         }
-        Ok(Some(Found { packets, info, wants, keys }))
     }
 
     fn prepare(&self, src: &dyn Source, window: &Window, tile: u32) -> Result<Option<Prepared>> {
@@ -528,7 +571,7 @@ impl Image {
             p.load(src, *key, window.layers)?;
         }
         let work = Work::new(&p, found.wants, &found.keys, window.layers);
-        let notes = p.notes.clone();
+        let notes = p.notes.iter().cloned().chain(found.note).collect();
         p.shed(CACHE / 2);
         let bytes = p.bytes();
         drop(p);
@@ -576,6 +619,7 @@ struct Found {
     info: Arc<Tile>,
     wants: Vec<Want>,
     keys: Vec<Key>,
+    note: Option<String>,
 }
 
 /// Sorts ranges and joins those that touch or nearly do.

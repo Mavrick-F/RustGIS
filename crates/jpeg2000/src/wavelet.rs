@@ -124,8 +124,11 @@ impl Kernel for Reversible {
 /// The irreversible 9/7 (F.3.8.1, Table F.4).
 pub(crate) struct Irreversible;
 
-const LIFT: [f32; 4] = [0.443_506_85, 0.882_911_1, -0.052_980_12, -1.586_134_3];
-const K: f32 = 1.230_174_1;
+const LIFT: [f32; 4] = [0.443_506_852_f64 as f32, 0.882_911_075_f64 as f32, -0.052_980_118_f64 as f32, -1.586_134_342_f64 as f32];
+const K: f32 = 1.230_174_105_f64 as f32;
+/// 1/K to 13 bits (13318 / 2^14). The standard says 0.812 893 1; this 0.003 % off is what the
+/// results of OpenJPEG fit, so lossy files read the same in both.
+const INVERSE_K: f32 = 0.812_866_210_937_5;
 
 impl Kernel for Irreversible {
     type Sample = f32;
@@ -142,7 +145,7 @@ impl Kernel for Irreversible {
 
     #[inline(always)]
     fn scale(high: bool, row: &mut [f32]) {
-        let k = if high { 1.0 / K } else { K };
+        let k = if high { INVERSE_K } else { K };
         for v in row {
             *v *= k;
         }
