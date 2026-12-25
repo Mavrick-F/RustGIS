@@ -39,8 +39,6 @@ struct Found {
 struct Numbered {
     id: u64,
     dimension: Dimension,
-    /// Whether it was made up for a dataset that names no dimensions.
-    made_up: bool,
 }
 
 struct Reader<'a> {
@@ -220,14 +218,15 @@ impl Reader<'_> {
                 group: found.group,
             };
             found.scale_of = Some(self.dimensions.len());
-            self.dimensions.push(Numbered { id, dimension, made_up: false });
+            self.dimensions.push(Numbered { id, dimension });
         }
         Ok(())
     }
 
     fn finish(mut self, format: Format, properties: Option<String>) -> Result<File> {
         let found = std::mem::take(&mut self.found);
-        let by_address: HashMap<u64, usize> = found.iter().filter_map(|f| Some((f.address, f.scale_of?))).collect();
+        // The first name wins for a scale with several.
+        let by_address: HashMap<u64, usize> = found.iter().rev().filter_map(|f| Some((f.address, f.scale_of?))).collect();
         let by_id: HashMap<u64, usize> = self.dimensions.iter().enumerate().map(|(i, d)| (d.id, i)).collect();
         let mut variables: Vec<(Variable, Found)> = Vec::new();
         let mut places: Vec<Vec<Option<usize>>> = Vec::new();
@@ -363,8 +362,8 @@ impl Reader<'_> {
         Ok(places)
     }
 
-    /// Gives the sizes no scale names a dimension: one for each size in a group, or more where
-    /// one dataset has a size twice. Groups inside go before the group around them.
+    /// Gives the sizes no scale names a dimension: one of the group's that has the size, or a new
+    /// one. NetCDF's library does the same, groups inside before the group around them.
     fn make_up_dimensions(&mut self, variables: &[(Variable, Found)], places: &mut [Vec<Option<usize>>]) {
         let mut next = self.dimensions.iter().map(|d| d.id.saturating_add(1)).max().unwrap_or(0);
         for foreign in [false, true] {
@@ -378,12 +377,12 @@ impl Reader<'_> {
                         let len = f.dataset.shape().get(i).copied().unwrap_or(0);
                         let unlimited = f.dataset.max_shape().get(i) == Some(&None);
                         let same = self.dimensions.iter().enumerate().position(|(n, d)| {
-                            let d = (&d.dimension, d.made_up && !places.contains(&Some(n)));
-                            d.1 && d.0.group == group && d.0.len == len && d.0.unlimited == unlimited
+                            let d = &d.dimension;
+                            d.group == group && d.len == len && d.unlimited == unlimited && !places.contains(&Some(n))
                         });
                         let place = same.unwrap_or_else(|| {
                             let dimension = Dimension { name: format!("phony_dim_{next}"), len, unlimited, group };
-                            self.dimensions.push(Numbered { id: next, dimension, made_up: true });
+                            self.dimensions.push(Numbered { id: next, dimension });
                             next = next.saturating_add(1);
                             self.dimensions.len() - 1
                         });
