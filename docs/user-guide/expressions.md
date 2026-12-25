@@ -234,8 +234,8 @@ RustGIS has the language and nearly all of its text, math, logical, date, array,
 geometry functions. A script is refused, with the names of what is missing, when it uses functions
 that need a portal, an attachment, a utility network, a track or a knowledge graph; `import`; or, in an
 expression, other layers (`$map`, `$layer`, `$datastore`). A [pop-up's](editing.md#clipboard-and-pop-ups) scripts do
-read the map's other layers. A time zone is `UTC`, `unknown` or an offset (`+07:00`): one named by its
-city (`America/New_York`) is an error.
+read the map's other layers. A time zone is `UTC`, `unknown`, an offset (`+07:00`) or a name of the IANA database
+(`America/New_York`). Without one a date is in UTC, not in the machine's own zone (`system`, an error).
 `DomainName`, `DomainCode`, `Domain`, `SubtypeName`, `SubtypeCode` and `Subtypes` need the layer's coded
 values, given as the second argument, JSON text:
 

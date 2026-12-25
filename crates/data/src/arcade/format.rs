@@ -450,6 +450,11 @@ fn part(d: &Moment, letters: &str) -> String {
         "ZZ" => offset(d.offset(), true),
         "ZZZ" => offset(d.offset(), false),
         // Only UTC has a name here.
+        "ZZZZ" | "ZZZZZ" if d.shown().is_some() => d.shown().map_or_else(String::new, |(z, s)| {
+            let long = if letters == "ZZZZZ" { super::zones::long_name(&s.letters, z.name()).map(str::to_string) } else { None };
+            // People there use no letters: `+03`.
+            long.unwrap_or_else(|| if s.letters.starts_with(['+', '-']) { format!("UTC{}", offset(d.offset(), true)) } else { s.letters })
+        }),
         "ZZZZ" | "ZZZZZ" if d.offset() == 0 => "UTC".into(),
         "ZZZZ" | "ZZZZZ" => format!("UTC{}", offset(d.offset(), true)),
         "X" => d.epoch_ms().div_euclid(1000).to_string(),

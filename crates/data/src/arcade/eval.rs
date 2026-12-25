@@ -627,8 +627,8 @@ impl<'a> Interp<'a> {
             crate::Value::Float(f) => Val::Num(f),
             crate::Value::Text(t) => return self.new_text(t),
             crate::Value::Bool(b) => Val::Bool(b),
-            crate::Value::Date(d) => Val::Date(Moment(DateTime::from_date(d))),
-            crate::Value::DateTime(d) => Val::Date(Moment(d)),
+            crate::Value::Date(d) => Val::Date(Moment::of(DateTime::from_date(d))),
+            crate::Value::DateTime(d) => Val::Date(Moment::of(d)),
         })
     }
 
@@ -1049,7 +1049,7 @@ impl<'a> Interp<'a> {
             Value::Bool(b) => Ok(Val::Bool(*b)),
             Value::Number(n) => Ok(Val::Num(*n)),
             Value::Text(t) => self.new_text(t.clone()),
-            Value::Date(d) => Ok(Val::Date(Moment(*d))),
+            Value::Date(d) => Ok(Val::Date(Moment::of(*d))),
             Value::DateOnly(d) => Ok(Val::DateOnly(*d)),
             Value::Time(t) => Ok(Val::Time(*t)),
             Value::Array(list) => {

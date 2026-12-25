@@ -50,6 +50,8 @@ image = { workspace = true, features = ["jpeg"] }
 # Geotagged photos keep a thumbnail as a data: address.
 base64 = { workspace = true }
 lz4_flex = { workspace = true }
+# The time zones Arcade names (200 KB of the IANA database, without a program of its own).
+jiff-tzdb = "0.1.5"
 # FFTs for texture shading (#3146): pure Rust, MIT or Apache-2.0, builds for wasm32.
 rustfft = "6.4"
 ruzstd = { workspace = true }
