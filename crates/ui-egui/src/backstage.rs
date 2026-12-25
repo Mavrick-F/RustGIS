@@ -141,6 +141,10 @@ fn start(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let _ = app.run("ui.openItem", json!({"kind": "qgisProject"}));
             app.ui.backstage = false;
         }
+        if card(ui, t, "ArcGIS Project…", "An .aprx, .mapx or .lyrx file as maps", "project_layers") {
+            let _ = app.run("ui.openItem", json!({"kind": "arcgisProject"}));
+            app.ui.backstage = false;
+        }
     });
     if app.opens_files() {
         ui.add_space(28.0);

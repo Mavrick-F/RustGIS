@@ -587,6 +587,8 @@ fn gate_rules() {
     // A QGIS project given as text names its files and addresses inside: asked, as with a path.
     let qgis = g("run_command", json!({"command": "project.importQgis", "params": {"text": "<qgis/>"}}));
     assert!(qgis.as_deref().is_some_and(|w| w.contains("before reading")), "{qgis:?}");
+    let arcgis = g("run_command", json!({"command": "project.importArcgis", "params": {"text": "{}"}}));
+    assert!(arcgis.as_deref().is_some_and(|w| w.contains("before reading")), "{arcgis:?}");
     assert!(g("run_command", json!({"command": "script.run", "params": {"script": "map.zoomFull {}"}})).is_some());
     assert!(g("run_command", json!({"command": "plugin.install", "params": {"path": "x.rgplugin"}})).is_some());
     assert!(g("run_command", json!({"command": "map.addTiles", "params": {"url": "https://tile.example/{z}/{x}/{y}.png"}})).is_some());

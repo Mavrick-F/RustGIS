@@ -4374,7 +4374,7 @@ Projected, on a map projection	投影座標 (地図投影法)
 Projection	投影法
 Projections	投影法
 Projective	射影変換
-Projects and JSON data (RustGIS, QGIS, GeoLibre)	プロジェクトと JSON データ (RustGIS、QGIS、GeoLibre)
+Projects and JSON data (RustGIS, QGIS, ArcGIS, GeoLibre)	プロジェクトと JSON データ (RustGIS、QGIS、ArcGIS、GeoLibre)
 Projects, ArcGIS packages and JSON data (RustGIS, QGIS, ArcGIS, GeoLibre)	プロジェクト、ArcGIS パッケージ、JSON データ (RustGIS、QGIS、ArcGIS、GeoLibre)
 Properties	プロパティ
 Properties…	プロパティ…

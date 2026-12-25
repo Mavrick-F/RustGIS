@@ -15,6 +15,9 @@ pub fn report_unread(doc: &Value, ctx: &mut Ctx) {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut todo = vec![doc];
     while let Some(v) = todo.pop() {
+        if ctx.was_passed(v) {
+            continue;
+        }
         let name = kind(v);
         if !name.is_empty() && !ctx.was_seen(v) {
             *counts.entry(name.chars().take(80).collect()).or_default() += 1;

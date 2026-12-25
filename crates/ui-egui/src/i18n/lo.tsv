@@ -4374,7 +4374,7 @@ Projected, on a map projection	ແບບສາຍ, ເທິງການສາ�
 Projection	ການສາຍແຜນທີ່
 Projections	ການສາຍແຜນທີ່
 Projective	ໂປຣເຈັກທີບ (Projective)
-Projects and JSON data (RustGIS, QGIS, GeoLibre)	ໂຄງການ ແລະ ຂໍ້ມູນ JSON (RustGIS, QGIS, GeoLibre)
+Projects and JSON data (RustGIS, QGIS, ArcGIS, GeoLibre)	ໂຄງການ ແລະ ຂໍ້ມູນ JSON (RustGIS, QGIS, ArcGIS, GeoLibre)
 Projects, ArcGIS packages and JSON data (RustGIS, QGIS, ArcGIS, GeoLibre)	ໂຄງການ, ແພັກເກດ ArcGIS ແລະ ຂໍ້ມູນ JSON (RustGIS, QGIS, ArcGIS, GeoLibre)
 Properties	ຄຸນສົມບັດ
 Properties…	ຄຸນສົມບັດ…

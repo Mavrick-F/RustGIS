@@ -14,6 +14,8 @@ pub enum Source {
     /// XYZ tiles (`wms` with `type=xyz`), raster or vector (`vectortile`, `xyzvectortiles`), and
     /// the MapLibre style QGIS made a vector tile layer's style from (`styleUrl`), for the note.
     Xyz { url: String, zmin: Option<u8>, zmax: Option<u8>, vector: bool, style: Option<String> },
+    /// Vector tiles drawn in a MapLibre style (`root.json`), by the style's web address.
+    MapStyle { url: String },
     /// A tile archive: an MBTiles file (`mbtilesvectortiles`, or `wms` with `type=mbtiles`) or a
     /// PMTiles archive (`xyzvectortiles` whose address is one), by its path or web address, as
     /// `map.addTiles` takes it (`kind`: `mbtiles` or `pmtiles`).

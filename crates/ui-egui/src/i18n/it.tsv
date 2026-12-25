@@ -4374,7 +4374,7 @@ Projected, on a map projection	Proiettato, su una proiezione cartografica
 Projection	Proiezione
 Projections	Proiezioni
 Projective	Proiettiva
-Projects and JSON data (RustGIS, QGIS, GeoLibre)	Progetti e dati JSON (RustGIS, QGIS, GeoLibre)
+Projects and JSON data (RustGIS, QGIS, ArcGIS, GeoLibre)	Progetti e dati JSON (RustGIS, QGIS, ArcGIS, GeoLibre)
 Projects, ArcGIS packages and JSON data (RustGIS, QGIS, ArcGIS, GeoLibre)	Progetti, pacchetti ArcGIS e dati JSON (RustGIS, QGIS, ArcGIS, GeoLibre)
 Properties	Proprietà
 Properties…	Proprietà…

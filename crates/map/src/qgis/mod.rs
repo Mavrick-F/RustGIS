@@ -77,9 +77,30 @@ const MAX_PAST: usize = 200_000;
 /// scales (reference scales, visibility ranges) are multiplied by it.
 pub const QGIS_SCALE: f64 = (25.4 / 96.0) / 0.28;
 
+/// The program whose files an import reads: the ArcGIS reader ([`crate::cim`]) gives the engine
+/// the same types, and what is said of them names it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum App {
+    #[default]
+    Qgis,
+    ArcGis,
+}
+
+impl App {
+    pub fn name(self) -> &'static str {
+        match self {
+            App::Qgis => "QGIS",
+            App::ArcGis => "ArcGIS",
+        }
+    }
+}
+
 /// What an import carried over only in part, or left out, layer by layer.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Report {
+    /// The program whose file is read, which notes name.
+    #[serde(skip)]
+    pub app: App,
     /// Added to by [`Report::note`] only, which keeps `index` in step.
     pub notes: Vec<Note>,
     /// Where each note is in `notes`, by layer, kind and text: a hostile project can make
@@ -201,9 +222,27 @@ fn past_key(layer: &str, kind: NoteKind, loss: Option<LossCode>, text: &str) -> 
 }
 
 impl Report {
+    /// An import from `app`, with nothing to say yet.
+    pub fn of(app: App) -> Report {
+        Report { app, ..Report::default() }
+    }
+
     /// Notes `text` about `layer`, counting a repeat rather than listing it again.
     pub fn note(&mut self, layer: &str, kind: NoteKind, text: impl Into<String>) {
         self.note_coded(layer, kind, None, text.into());
+    }
+
+    /// The code a note is kept with: every note of an ArcGIS file's import has one of its own, the
+    /// plain ones of the shared landing too.
+    fn code(&self, kind: NoteKind, loss: Option<LossCode>) -> Option<LossCode> {
+        match (self.app, loss, kind) {
+            (App::Qgis, loss, _) => loss,
+            (App::ArcGis, None | Some(LossCode::ApproximatedQgisImport), NoteKind::Approximated) => {
+                Some(LossCode::ApproximatedArcgisRenderer)
+            }
+            (App::ArcGis, None | Some(LossCode::ApproximatedQgisImport), NoteKind::Skipped) => Some(LossCode::DroppedArcgisSetting),
+            (App::ArcGis, loss, _) => loss,
+        }
     }
 
     /// Moves notes recorded for `from` (including any counted past [`MAX_NOTES`]) to `to`, when a
@@ -252,6 +291,7 @@ impl Report {
     }
 
     fn note_coded(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: String) -> usize {
+        let loss = self.code(kind, loss);
         let key: NoteKey = (layer.to_string(), kind, loss, text);
         if let Some(&i) = self.index.get(&key)
             && let Some(n) = self.notes.get_mut(i)
@@ -366,6 +406,7 @@ impl Report {
         if count == 0 {
             return;
         }
+        let loss = self.code(kind, loss);
         if let Some(at) = self.notes.iter().position(|n| n.layer == layer && n.kind == kind && n.loss == loss && n.text == text) {
             if let Some(note) = self.notes.get_mut(at)
                 && note.count > count
@@ -1347,6 +1388,8 @@ pub struct Project {
     pub relations: Vec<ProjectRelation>,
     /// Its print layouts, each page a layout of its own ([`layout`]).
     pub layouts: Vec<ProjectLayout>,
+    /// The colour its map is drawn on, where it sets one.
+    pub background: Option<crate::Rgba>,
 }
 
 /// A group of a QGIS project's layer tree.
@@ -1404,6 +1447,20 @@ pub struct ProjectLayer {
     /// An annotation layer's annotations, bottom first, in its coordinates (`crs`, else the
     /// project's).
     pub annotations: Vec<Annotation>,
+    /// What the layer is shown as when its data isn't found, kept with its style to be repaired;
+    /// `None`: it is left out.
+    pub stand_in: Option<StandIn>,
+    /// The names its fields are shown by, where they aren't their own.
+    pub aliases: Vec<(String, String)>,
+    /// Its filters between scales.
+    pub display_filters: Vec<crate::effects::DisplayFilter>,
+}
+
+/// A layer whose data isn't found, as its file describes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StandIn {
+    /// [`rustgis_data::GeometryType::None`] when it isn't known.
+    pub geometry: rustgis_data::GeometryType,
 }
 
 /// Reads a QGIS project. `dir` is the folder the project is in, which its relative paths start
@@ -1474,6 +1531,7 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
         bookmarks: Vec::new(),
         relations: Vec::new(),
         layouts: Vec::new(),
+        background: None,
     };
     // The layer tree (QGIS 2's legend before it): the order layers draw in (top first), which
     // are checked, and their groups.
@@ -1599,6 +1657,9 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
                 definition_query,
                 style,
                 annotations,
+                stand_in: None,
+                aliases: Vec::new(),
+                display_filters: Vec::new(),
             },
         ));
     }
@@ -2058,6 +2119,9 @@ fn main_annotations(node: Node, dir: &str, report: &mut Report) -> Option<Projec
         definition_query: None,
         style: read_style_node(node, NAME, report),
         annotations,
+        stand_in: None,
+        aliases: Vec::new(),
+        display_filters: Vec::new(),
     })
 }
 

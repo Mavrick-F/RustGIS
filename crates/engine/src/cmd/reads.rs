@@ -439,7 +439,7 @@ pub(crate) fn is_layer_calculation(command: &str, params: &Value) -> bool {
     command == "edit.calculateField" && params.get("table").is_none_or(Value::is_null)
 }
 
-/// An import of a QGIS project's first part, which the desktop app makes on a thread of its own
+/// An import of a QGIS or ArcGIS project's first part, which the desktop app makes on a thread of its own
 /// before [`read_ahead_scanned`] (`control` stops it): its file read and parsed and the web
 /// addresses its layers name found, so that the window opens their logins and starts the import
 /// without reading the file. Its failure (a file that isn't a project, too large) is the import's.
@@ -450,26 +450,28 @@ pub fn scan_import(
     p: &Value,
     control: &std::sync::Arc<rustgis_analysis::control::Control>,
     capture_inputs: bool,
+    app: rustgis_map::qgis::App,
 ) -> Result<super::qgis::ImportScan, String> {
     let mut scanned = Err(String::new());
     let capture = capture_inputs.then(rustgis_data::provenance::Capture::start);
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rustgis_analysis::run_under("Import QGIS Project", control, || {
-            scanned = super::qgis::scan(p);
+        rustgis_analysis::run_under(super::qgis::import_label(app), control, || {
+            scanned = super::qgis::scan(p, app);
             Ok(())
         })
     }))
-    .unwrap_or_else(|payload| Err(crate::bug("Import QGIS Project", payload.as_ref())));
+    .unwrap_or_else(|payload| Err(crate::bug(super::qgis::import_label(app), payload.as_ref())));
     let inputs = capture.as_ref().map_or_else(Vec::new, rustgis_data::provenance::Capture::inputs);
     res?;
     scanned.map(|scan| scan.with_inputs(inputs))
 }
 
-/// [`read_ahead`] for `project.importQgis`, given the project [`scan_import`] read for `p`.
+/// [`read_ahead`] for `project.importQgis` or `project.importArcgis`, given the project [`scan_import`] read for `p`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_ahead_scanned(s: &mut Session, p: &Value, scan: super::qgis::ImportScan) -> Result<ReadAhead, String> {
+    let command = super::qgis::import_command(scan.app());
     s.import_scanned = Some(scan);
-    let read = s.start_read("project.importQgis", p);
+    let read = s.start_read(command, p);
     s.import_scanned = None;
     read
 }

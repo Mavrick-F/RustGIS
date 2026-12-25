@@ -469,6 +469,7 @@ project.connections
 project.coordinateSystem crs? fromFirstLayer?
 project.exportLog path format?
 project.fromTemplate path? text? data? name?
+project.importArcgis path? text? data? name? dir? map?
 project.importGeolibre path? url? text? data? dir?
 project.importQgis path? text? data? dir?
 project.log since? until? command? failed? limit?

@@ -1032,6 +1032,11 @@ impl RasterLayer {
         }
     }
 
+    /// A raster whose file isn't found (`why`), kept with its look for Repair Data Source.
+    pub fn missing(path: Option<String>, subdataset: Option<String>, why: String) -> RasterLayer {
+        RasterLayer { path, in_place: false, subdataset, error: Some(why), ..RasterLayer::unread_in_place("") }
+    }
+
     /// Marks the raster layer as read without implicit S3 or saved web-service credentials.
     pub fn with_anonymous(mut self, anonymous: bool) -> RasterLayer {
         self.anonymous = anonymous;

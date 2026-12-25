@@ -511,7 +511,7 @@ fn an_import_scanned_first_makes_the_map_an_import_here_makes() {
     let mut here = Session::new(Project::default());
     let made = here.run("project.importQgis", &p).unwrap();
     let mut s = Session::new(Project::default());
-    let scan = crate::cmd::reads::scan_import(&p, &Control::new(), false).unwrap();
+    let scan = crate::cmd::reads::scan_import(&p, &Control::new(), false, rustgis_map::qgis::App::Qgis).unwrap();
     // Gone once read: the import reads it no more.
     std::fs::remove_file(&path).unwrap();
     let read = crate::cmd::reads::read_ahead_scanned(&mut s, &p, scan).unwrap();
@@ -523,7 +523,7 @@ fn an_import_scanned_first_makes_the_map_an_import_here_makes() {
     // Cancelled while it reads: no project, and nothing here.
     let control = Control::new();
     control.cancel();
-    assert!(crate::cmd::reads::scan_import(&p, &control, false).is_err());
+    assert!(crate::cmd::reads::scan_import(&p, &control, false, rustgis_map::qgis::App::Qgis).is_err());
 }
 
 /// With the processing log on, the files the scan read (the project's) are the import's inputs,
@@ -537,7 +537,7 @@ fn an_import_scanned_first_logs_the_project_file_as_an_input() {
     for on in [true, false] {
         let mut s = Session::new(Project::default());
         s.log.set_on(on);
-        let scan = crate::cmd::reads::scan_import(&p, &Control::new(), on).unwrap();
+        let scan = crate::cmd::reads::scan_import(&p, &Control::new(), on, rustgis_map::qgis::App::Qgis).unwrap();
         let read = crate::cmd::reads::read_ahead_scanned(&mut s, &p, scan).unwrap();
         let done = read.run(&Control::new()).unwrap();
         let logged = done.inputs.iter().any(|i| i.path.ends_with("ahead.qgs"));

@@ -22,12 +22,14 @@ mod structure;
 mod symbol;
 pub mod types;
 mod webmap;
+mod xml;
+mod xml_text;
 
 use std::collections::HashSet;
 
 use serde_json::Value;
 
-pub use crate::qgis::{NoteKind, Project, ProjectGroup, ProjectLayer, ProjectLayout, ReadImage, Report, Source, Style};
+pub use crate::qgis::{App, NoteKind, Project, ProjectGroup, ProjectLayer, ProjectLayout, ReadImage, Report, Source, Style};
 use rustgis_data::loss::LossCode;
 
 /// RustGIS's points (1/96 inch) to an ArcGIS point (1/72 inch), in which the CIM gives sizes.
@@ -49,11 +51,15 @@ pub struct Ctx<'a, 'i> {
     /// The addresses of the objects read so far (each a node of the document, which doesn't move
     /// while it is read).
     seen: HashSet<usize>,
+    /// Those settled with all they hold ([`Ctx::pass`]).
+    passed: HashSet<usize>,
+    /// The map being read is a scene: what a flat map has no use for is a loss of one.
+    pub scene: bool,
 }
 
 impl<'a, 'i> Ctx<'a, 'i> {
     pub fn new(dir: &str, images: &'a mut ReadImage<'i>, report: &'a mut Report) -> Self {
-        Ctx { layer: String::new(), report, images, dir: dir.to_string(), seen: HashSet::new() }
+        Ctx { layer: String::new(), report, images, dir: dir.to_string(), seen: HashSet::new(), passed: HashSet::new(), scene: false }
     }
 
     /// Marks `v` as read (or already noted): the closing walk doesn't report it. What it holds is
@@ -64,6 +70,16 @@ impl<'a, 'i> Ctx<'a, 'i> {
 
     pub fn was_seen(&self, v: &Value) -> bool {
         self.seen.contains(&std::ptr::from_ref(v).addr())
+    }
+
+    /// Settles `v` with all it holds: what it sets changes nothing of what is drawn, or was noted
+    /// as a whole. The closing walk doesn't look into it.
+    pub fn pass(&mut self, v: &Value) {
+        self.passed.insert(std::ptr::from_ref(v).addr());
+    }
+
+    pub fn was_passed(&self, v: &Value) -> bool {
+        self.passed.contains(&std::ptr::from_ref(v).addr())
     }
 
     /// Notes a loss about the layer being read.
@@ -83,6 +99,35 @@ impl<'a, 'i> Ctx<'a, 'i> {
 }
 
 /// An object's `type`, such as `CIMSolidFill`; empty when it has none.
+/// A field's own `type` (`esriFieldTypeDouble`), where a table's columns are listed, names no object.
 pub fn kind(v: &Value) -> &str {
-    v.get("type").and_then(Value::as_str).unwrap_or_default()
+    v.get("type").and_then(Value::as_str).filter(|t| !t.starts_with("esri")).unwrap_or_default()
 }
+
+/// The text `v` holds at `key`.
+fn strs<'v>(v: &'v Value, key: &str) -> Option<&'v str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+/// The kinds of file read here, by their extensions.
+pub const EXTENSIONS: [&str; 4] = ["aprx", "mapx", "lyrx", "pagx"];
+
+/// Whether a file name or path is one of theirs, ignoring case.
+pub fn is_file(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, e)| EXTENSIONS.iter().any(|x| e.trim_end().eq_ignore_ascii_case(x)))
+}
+
+/// Reads an ArcGIS Pro file (`.lyrx`, `.mapx`, `.pagx`, `.aprx`, told by its content): its maps,
+/// each a project of its own, a layer file one of its layers. `dir` is the folder it is in, which
+/// its relative paths start from; `images` reads its symbols' pictures. What can't be carried over
+/// goes to `report`.
+pub fn read_projects(bytes: &[u8], dir: &str, images: &mut ReadImage, report: &mut Report) -> Result<Vec<Project>, String> {
+    let doc = open::open(bytes)?;
+    report.app = App::ArcGis;
+    let mut ctx = Ctx::new(dir, images, report);
+    let projects = structure::read(&doc, &mut ctx);
+    if projects.is_empty() { Err("the file holds no map, layer or layout".into()) } else { Ok(projects) }
+}
+
+#[cfg(test)]
+mod tests;

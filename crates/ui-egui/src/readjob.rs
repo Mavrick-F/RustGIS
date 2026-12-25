@@ -394,7 +394,7 @@ fn run_presented(
         params.insert("layer".into(), json!(id));
     }
     // A QGIS project's import is admitted once its file has been read, on a thread ([`scan`]).
-    let mut ahead = if command == "project.importQgis" && cfg!(not(target_arch = "wasm32")) {
+    let mut ahead = if crate::imports_project(command) && cfg!(not(target_arch = "wasm32")) {
         None
     } else {
         match reads::read_ahead(&mut app.session, command, &p) {
@@ -630,6 +630,7 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "layer.pasteSymbology") => tl_raw!("Paste Symbology"),
         (true, "style.importQgis") => tl_raw!("Import QGIS Style"),
         (true, "project.importQgis") => tl_raw!("Import QGIS Project"),
+        (true, "project.importArcgis") => tl_raw!("Import ArcGIS Project"),
         (true, "service.add") => tl_raw!("Add Service Layer"),
         (true, "service.layers") => tl_raw!("List Service Layers"),
         (true, "info.fileLayers") => tl_raw!("List Layers in File"),
@@ -701,7 +702,7 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
     }
     // A project's import makes a map of its own, and an open replaces them all: neither needs the
     // map open when it was asked to stay active.
-    if !matches!(asked.command, "project.importQgis" | "project.open") && app.session.map().instance_id() != asked.map {
+    if asked.command != "project.open" && !crate::imports_project(asked.command) && app.session.map().instance_id() != asked.map {
         return Err(Gone::Map);
     }
     if let Some((i, original)) = &asked.archive
@@ -726,7 +727,7 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
 /// can't start).
 fn start(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, String> {
     #[cfg(not(target_arch = "wasm32"))]
-    if asked.command == "project.importQgis" && asked.ahead.is_none() {
+    if crate::imports_project(asked.command) && asked.ahead.is_none() {
         return scan(app, asked, p);
     }
     let Some(ahead) = asked.ahead.take() else {
@@ -837,11 +838,15 @@ fn scan(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, Strin
     }
     asked.params = params.clone();
     let capture_inputs = app.session.capture_project_inputs();
+    let (program, label) = match asked.command {
+        "project.importArcgis" => (rustgis_engine::map::qgis::App::ArcGis, "Import ArcGIS Project"),
+        _ => (rustgis_engine::map::qgis::App::Qgis, "Import QGIS Project"),
+    };
     let diagnostics = app.session.diagnostics.capture();
     let spawn = || {
         std::thread::Builder::new().name(name.into()).spawn(move || {
             let _diagnostics = diagnostics.enter();
-            let scanned = reads::scan_import(&params, &ctl, capture_inputs);
+            let scanned = reads::scan_import(&params, &ctl, capture_inputs, program);
             *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scanned);
         })
     };
@@ -856,7 +861,7 @@ fn scan(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, Strin
     app.reads.job = Some(ReadJob {
         asked,
         gone: None,
-        name: "Import QGIS Project",
+        name: label,
         control,
         cancel_waiting: true,
         slot: crate::Slot::default(),

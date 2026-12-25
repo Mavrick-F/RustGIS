@@ -4374,7 +4374,7 @@ Projected, on a map projection	투영, 지도 투영법 사용
 Projection	투영
 Projections	투영
 Projective	사영
-Projects and JSON data (RustGIS, QGIS, GeoLibre)	프로젝트 및 JSON 데이터 (RustGIS, QGIS, GeoLibre)
+Projects and JSON data (RustGIS, QGIS, ArcGIS, GeoLibre)	프로젝트 및 JSON 데이터 (RustGIS, QGIS, ArcGIS, GeoLibre)
 Projects, ArcGIS packages and JSON data (RustGIS, QGIS, ArcGIS, GeoLibre)	프로젝트, ArcGIS 패키지 및 JSON 데이터(RustGIS, QGIS, ArcGIS, GeoLibre)
 Properties	속성
 Properties…	속성…
