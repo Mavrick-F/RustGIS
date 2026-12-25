@@ -446,7 +446,7 @@ impl Decoder {
             if frame.has_checksum {
                 let sum = u32_le(rest, 0).ok_or(EARLY)?;
                 rest = rest.get(4..).unwrap_or_default();
-                if xxh64(out.as_mut().get(start..at).unwrap_or_default()) as u32 != sum {
+                if xxh64(out.as_mut().get(start..at).unwrap_or_default()) as u32 != sum && !cfg!(fuzzing) {
                     return Err(Stop::Damaged("its Zstandard checksum is wrong"));
                 }
             }

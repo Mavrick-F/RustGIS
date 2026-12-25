@@ -217,7 +217,7 @@ impl<'a> FractalHeap<'a> {
                 field.fill(0);
                 Some(u32::from_le_bytes(sum))
             });
-            if sum != Some(super::bytes::lookup3(&bytes)) {
+            if sum != Some(super::bytes::lookup3(&bytes)) && !cfg!(fuzzing) {
                 return format_error("the checksum of a heap block is wrong: the file is damaged");
             }
         }
