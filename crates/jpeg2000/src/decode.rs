@@ -319,7 +319,7 @@ pub(crate) fn tile(
     for w in &work.wants {
         coefficients.push(if comp(w)?.coding.reversible { Coefficients::Whole(grids(w)?) } else { Coefficients::Real(grids(w)?) });
     }
-    let damaged = AtomicUsize::new(0);
+    let damaged = Mutex::new((0, None));
     let cut = AtomicUsize::new(0);
     run.each(work.jobs.len(), Scratch::default, |scratch, i| {
         let Some(job) = work.jobs.get(i) else { return Ok(()) };
@@ -361,10 +361,9 @@ pub(crate) fn tile(
         let Some(c) = components.get(w.comp) else { continue };
         out.push(finish(s, w, c)?);
     }
-    let count = |n: AtomicUsize| n.into_inner();
-    let (damaged, cut) = (count(damaged), count(cut));
-    if damaged > 0 {
-        notes.push(format!("{damaged} code-blocks are damaged and were decoded as far as possible"));
+    let cut = cut.into_inner();
+    if let (damaged, Some(first)) = damaged.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        notes.push(format!("{damaged} code-blocks are damaged and were decoded as far as possible (such as {first})"));
     }
     if cut > 0 {
         notes.push(format!("{cut} code-blocks are cut off and were decoded as far as possible"));
@@ -380,7 +379,7 @@ fn block(
     pieces: &[Piece],
     scratch: &mut Scratch,
     out: &Coefficients,
-    damaged: &AtomicUsize,
+    damaged: &Mutex<(usize, Option<String>)>,
     cut: &AtomicUsize,
 ) -> Result<()> {
     let Scratch { data, segments, narrow, wide } = scratch;
@@ -433,19 +432,28 @@ fn block(
             Some((1.0 + f32::from(m) / 2048.0) * ((range - e) as f32).exp2() * 0.5)
         }
     };
-    let grid = |r: u8, b: u8| (usize::from(r), usize::from(b));
-    let (r, b) = grid(job.res, job.band);
-    let roi = comp.roi;
-    if planes <= u32::PLANES {
-        if !narrow.decode(size, orient, style, planes, data, segments, ends_early) {
-            damaged.fetch_add(1, Ordering::Relaxed);
-        }
-        store(narrow, job.rect, out, (r, b), roi, real);
+    let at = (usize::from(job.res), usize::from(job.band));
+    let whole = if planes <= u32::PLANES {
+        let whole = narrow.decode(size, orient, style, planes, data, segments, ends_early);
+        store(narrow, job.rect, out, at, comp.roi, real);
+        whole
     } else {
-        if !wide.decode(size, orient, style, planes, data, segments, ends_early) {
-            damaged.fetch_add(1, Ordering::Relaxed);
+        let whole = wide.decode(size, orient, style, planes, data, segments, ends_early);
+        store(wide, job.rect, out, at, comp.roi, real);
+        whole
+    };
+    if !whole {
+        let passes: u32 = segments.iter().map(|s| u32::from(s.passes)).sum();
+        let mut damaged = lock(damaged);
+        damaged.0 += 1;
+        // The same one, whichever thread had it.
+        let what = format!(
+            "component {}, resolution {}, band {}, at {}, {}: {passes} passes for {planes} bit-planes",
+            job.want, job.res, job.band, job.rect.x0, job.rect.y0
+        );
+        if damaged.1.as_ref().is_none_or(|w| what < *w) {
+            damaged.1 = Some(what);
         }
-        store(wide, job.rect, out, (r, b), roi, real);
     }
     Ok(())
 }
