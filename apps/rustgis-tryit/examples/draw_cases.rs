@@ -23,19 +23,22 @@ fn read(path: &Path) -> Res<Value> {
 /// A service's or web map's layers with their features, as one feature collection, bottom first.
 fn collection(dir: &Path, case: &Value) -> Res<Value> {
     let service = case["tier"] == "service";
-    let root = if service { read(&dir.join("service.json"))? } else { Value::Null };
+    let root = read(&dir.join(if service { "service.json" } else { "webmap.json" }))?;
     let mut layers = Vec::new();
     for (i, d) in case["data"].as_array().into_iter().flatten().enumerate() {
-        let mut set = read(&dir.join(d["file"].as_str().unwrap_or_default()))?;
+        let file = d["file"].as_str().unwrap_or_default();
+        let mut set = read(&dir.join(file))?;
         let (place, mut def) = if service {
             let all = root["layers"].as_array().cloned().unwrap_or_default();
             let at = all.iter().position(|l| l["id"] == d["layer"]).ok_or("no such layer")?;
             (all.len() - at, all[at].clone())
         } else {
-            (i, read(&dir.join(format!("layer{i}.definition.json")))?)
+            (i, read(&dir.join(file.replace(".json", ".definition.json")))?)
         };
         for k in ["definitionExpression", "parentLayer", "subLayers"] {
-            def.as_object_mut().map(|o| o.remove(k));
+            if let Some(o) = def.as_object_mut() {
+                o.remove(k);
+            }
         }
         if set["spatialReference"].is_null() {
             set["spatialReference"] = json!({"wkid": case["wkid"]});
@@ -44,10 +47,25 @@ fn collection(dir: &Path, case: &Value) -> Res<Value> {
             set["fields"] = def["fields"].clone();
         }
         def["defaultVisibility"] = json!(true);
-        layers.push((place, json!({"layerDefinition": def, "featureSet": set})));
+        let mut layer = json!({"title": def["name"], "visibility": true,
+            "featureCollection": {"layers": [{"layerDefinition": def, "featureSet": set}]}});
+        // What the map says of the layer itself.
+        let over = d["layer"].as_str().and_then(|id| layer_of(&root["operationalLayers"], id));
+        for k in ["opacity", "blendMode", "effect"] {
+            if let Some(v) = over.and_then(|o| o.get(k)) {
+                layer[k] = v.clone();
+            }
+        }
+        layers.push((place, layer));
     }
     layers.sort_by_key(|l| l.0);
-    Ok(json!({"layers": layers.into_iter().map(|l| l.1).collect::<Vec<_>>()}))
+    let layers: Vec<_> = layers.into_iter().map(|l| l.1).collect();
+    Ok(json!({"operationalLayers": layers, "baseMap": {"baseMapLayers": []}, "spatialReference": {"wkid": case["wkid"]}}))
+}
+
+/// The web map's layer of an id, in its groups too.
+fn layer_of<'v>(layers: &'v Value, id: &str) -> Option<&'v Value> {
+    layers.as_array()?.iter().find_map(|l| if l["id"] == id { Some(l) } else { layer_of(&l["layers"], id) })
 }
 
 fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
@@ -92,13 +110,10 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
     let (w, h) = (num(&case["size"][0]), num(&case["size"][1]));
     s.view_size = (w, h);
     let map = s.map_mut();
-    map.basemap = rustgis_map::Basemap::None;
+    map.basemap = rustgis_map::Basemap::Blank;
     map.paper = Some(rustgis_map::Rgba::rgb(255, 255, 255));
-    let mut box_ = Extent::EMPTY;
-    box_.add(Coord::new(x0, y0));
-    box_.add(Coord::new(x1, y1));
     (map.camera.bearing, map.camera.pitch) = (0.0, 0.0);
-    map.camera.fit_extent(&box_, w, h);
+    map.camera.fit_extent(&Extent::from_points(Coord::new(x0, y0), Coord::new(x1, y1)), w, h);
     for l in &mut map.layers {
         l.visible = true;
     }
@@ -116,7 +131,13 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
     for l in &mut s.map_mut().layers {
         l.labels.enabled = false;
     }
-    let png = rustgis_engine::cmd::share::map_png(&mut s, Some(w), Some(h), Some(384.0))?;
+    // Without the scale bar and credits of an exported map, which ArcGIS's picture hasn't.
+    let map = s.map_mut();
+    let view = rustgis_render::View { width: w, height: h, pixels_per_point: 4.0, camera: map.camera, sky: false };
+    let Some(rustgis_render::RenderOutput::Cpu(drawn)) = rustgis_render::render_backend(map, &view, rustgis_render::Backend::Cpu) else {
+        return Err("not drawn".into());
+    };
+    let png = drawn.pixmap.encode_png().map_err(|e| e.to_string())?;
     std::fs::write(to("png"), png).map_err(|e| e.to_string())?;
     std::fs::write(to("notes.json"), answer["notes"].to_string()).map_err(|e| e.to_string())
 }

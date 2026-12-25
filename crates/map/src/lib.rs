@@ -6597,6 +6597,7 @@ impl Map {
             fast: _,
             navigator: _,
             first_person: _,
+            plane_scale: _,
         } = view;
         if let Some(view::Terrain { source, exaggeration: _, block: _, water: _ }) = terrain {
             match source {

@@ -457,6 +457,7 @@ fn add_library(s: &mut Session, p: &Value) -> CmdResult {
 // ---- Packages --------------------------------------------------------------------------------
 
 /// Whether `path` is named like an ArcGIS package.
+#[cfg(not(target_arch = "wasm32"))]
 fn is_package(path: &str) -> bool {
     cfg!(not(target_arch = "wasm32"))
         && std::path::Path::new(path)

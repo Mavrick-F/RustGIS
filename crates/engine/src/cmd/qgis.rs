@@ -78,6 +78,7 @@ pub(super) struct Parsed {
 }
 
 /// The command that imports a project file of `app`'s.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn import_command(app: App) -> &'static str {
     match app {
         App::Qgis => "project.importQgis",
