@@ -1,6 +1,7 @@
 //! Groups, datasets and named datatypes, with their links and attributes.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 use super::btree1::Walk;
 use super::btree2::Tree;
@@ -94,12 +95,12 @@ impl Object {
     }
 
     pub fn dataset(&self, src: &dyn Source) -> Result<Dataset> {
-        self.dataset_in(Place::new(src, None))
+        self.dataset_in(Place::new(src, None, &AtomicU32::new(0)))
     }
 
     /// The dataset, with the size of one made of growing datasets in other files taken from them.
     pub fn dataset_with(&self, src: &dyn Source, files: &dyn Files) -> Result<Dataset> {
-        self.dataset_in(Place::new(src, Some(files)))
+        self.dataset_in(Place::new(src, Some(files), &AtomicU32::new(0)))
     }
 
     pub(crate) fn dataset_in(&self, place: Place<'_>) -> Result<Dataset> {

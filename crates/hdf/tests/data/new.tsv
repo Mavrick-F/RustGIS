@@ -1,0 +1,29 @@
+/both	26,19	de042479b5a70ca7
+/both_z	26,19	53605fa1361b8e88
+/columns	26,19	de042479b5a70ca7
+/columns_z	26,19	53605fa1361b8e88
+/compact	5,3	cef8b5e0e3b34e38
+/contiguous	26,19	cda6ede074d2537a
+/cube	5,6,7	0e422382b13bd162
+/empty	0,5	cbf29ce484222325
+/fixed	26,19	de042479b5a70ca7
+/fixed_z	26,19	53605fa1361b8e88
+/implicit	26,19	de042479b5a70ca7
+/links/sub/value		89cd31291d2aefa4
+/long	500	68fde24923d1c140
+/masked	8,6	01dc3aea679dd3b3
+/paged	1100	c466fa263e62f0c1
+/rows	26,19	de042479b5a70ca7
+/rows_z	26,19	53605fa1361b8e88
+/scalar		a8b3543228087a0f
+/shrunk	9,10	3687d5cdd2db7eba
+/single	26,19	de042479b5a70ca7
+/single_z	26,19	de042479b5a70ca7
+/types/compound	4	297b43e85a9ad822
+/types/enum	3	138486d6c3b59fa5
+/types/f2	6	0839c5bedef52e6e
+/types/i1	4	28c63aa98394b8df
+/types/i8	4	74ffac9e8e48ce9e
+/types/u2	4	b9625528934ff8b4
+/types/u8	4	74d19b6e5e335d9e
+/unwritten	4,5	8676598d4b911325

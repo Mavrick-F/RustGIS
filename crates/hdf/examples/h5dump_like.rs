@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use rustgis_hdf::hdf5::{Attribute, Class, Datatype, File, Files, Kind, Layout, Object, Order, Selection, Target, Value, Values};
-use rustgis_hdf::{Control, Error, Source};
+use rustgis_hdf::{Control, Error, LocalFile, Source};
 use serde_json::{Map, Value as Json, json};
 
 struct Options {
@@ -61,7 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(out) = &options.out {
         std::fs::create_dir_all(out)?;
     }
-    let bytes = std::fs::read(&path)?;
+    let bytes = LocalFile::open(std::path::Path::new(&path))?;
     let file = File::open(&bytes)?;
     let (superblock, user_block) = (file.superblock_version(), file.user_block());
     let notes = file.notes().to_vec();

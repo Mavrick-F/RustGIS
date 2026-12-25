@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::bytes::{checked, text};
 use super::chunks::MAX_CHUNKS;
@@ -15,6 +16,9 @@ use crate::{Control, Error, Result, Source, format_error, zeroed};
 /// Virtual datasets may be made of virtual datasets, this deep.
 const MAX_DEPTH: u8 = 8;
 
+/// The most sources one call looks up, those of nested virtual datasets included.
+const MAX_SOURCES: u32 = 1 << 18;
+
 /// The files next to the one being read, for links, virtual datasets and values that lead there.
 pub trait Files: Sync {
     /// The file with a name as the first file gives it, or none when there is no such file.
@@ -27,11 +31,14 @@ pub(crate) struct Place<'a> {
     pub src: &'a dyn Source,
     pub files: Option<&'a dyn Files>,
     pub depth: u8,
+    /// The sources looked up so far, by the whole call.
+    looked_up: &'a AtomicU32,
 }
 
 impl<'a> Place<'a> {
-    pub fn new(src: &'a dyn Source, files: Option<&'a dyn Files>) -> Self {
-        Self { src, files, depth: 0 }
+    /// `looked_up` starts at zero.
+    pub fn new(src: &'a dyn Source, files: Option<&'a dyn Files>, looked_up: &'a AtomicU32) -> Self {
+        Self { src, files, depth: 0, looked_up }
     }
 }
 
@@ -137,6 +144,9 @@ enum Found<'a> {
 fn find<'a>(shared: &Arc<Shared>, place: Place<'a>, mapping: &Mapping) -> Result<Found<'a>> {
     if place.depth >= MAX_DEPTH {
         return format_error("virtual datasets are made of each other");
+    }
+    if place.looked_up.fetch_add(1, Ordering::Relaxed) >= MAX_SOURCES {
+        return Err(Error::TooLarge("a virtual dataset of too many parts: read a smaller part".into()));
     }
     let mut place = Place { depth: place.depth + 1, ..place };
     let other;
@@ -297,6 +307,8 @@ pub(crate) fn parts<'a>(
     notes: &mut Vec<String>,
 ) -> Result<Vec<Part<'a>>> {
     let mut parts = Vec::new();
+    // How many sources aren't there, and the first of them.
+    let mut missing: Option<(usize, String)> = None;
     let mut add = |mapping: &Mapping| -> Result<()> {
         let target = mapping.target.resolve(shape)?;
         // Whether the window has any of it, before looking for the source.
@@ -310,7 +322,7 @@ pub(crate) fn parts<'a>(
             Found::Dataset(dataset, place) => (dataset, place),
             Found::Nothing => {
                 let file = mapping.file.as_ref().map_or_else(String::new, |f| format!(" in \"{f}\""));
-                notes.push(format!("\"{}\"{file} isn't there: its values read as the fill value", mapping.dataset));
+                missing.get_or_insert_with(|| (0, format!("\"{}\"{file}", mapping.dataset))).0 += 1;
                 return Ok(());
             }
         };
@@ -359,6 +371,13 @@ pub(crate) fn parts<'a>(
                 }
             }
             _ => add(mapping)?,
+        }
+    }
+    match missing {
+        None => {}
+        Some((1, first)) => notes.push(format!("{first} isn't there: its values read as the fill value")),
+        Some((count, first)) => {
+            notes.push(format!("{first} and {} more sources aren't there: their values read as the fill value", count - 1));
         }
     }
     Ok(parts)

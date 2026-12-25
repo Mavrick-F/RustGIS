@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 use super::bytes::Cursor;
 use super::chunks::{Found, Grid, Index, Request, Span};
@@ -214,7 +215,7 @@ impl Dataset {
     /// For a virtual dataset these are the bytes of its sources in this file, each with its place
     /// in its own dataset.
     pub fn plan(&self, src: &dyn Source, selection: &Selection) -> Result<Vec<Chunk>> {
-        self.plan_window(Place::new(src, None), &Window::new(self, selection)?)
+        self.plan_window(Place::new(src, None, &AtomicU32::new(0)), &Window::new(self, selection)?)
     }
 
     fn plan_window(&self, place: Place<'_>, window: &Window) -> Result<Vec<Chunk>> {
@@ -326,13 +327,13 @@ impl Dataset {
 
     /// Reads a window. Elements nobody wrote are the fill value.
     pub fn read(&self, src: &dyn Source, selection: &Selection, control: &Control<'_>) -> Result<Values> {
-        self.read_in(Place::new(src, None), selection, control)
+        self.read_in(Place::new(src, None, &AtomicU32::new(0)), selection, control)
     }
 
     /// Reads a window, with the values that virtual datasets and external storage keep in other
     /// files taken from `files`.
     pub fn read_with(&self, src: &dyn Source, files: &dyn Files, selection: &Selection, control: &Control<'_>) -> Result<Values> {
-        self.read_in(Place::new(src, Some(files)), selection, control)
+        self.read_in(Place::new(src, Some(files), &AtomicU32::new(0)), selection, control)
     }
 
     fn read_in(&self, place: Place<'_>, selection: &Selection, control: &Control<'_>) -> Result<Values> {
