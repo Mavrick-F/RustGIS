@@ -505,6 +505,7 @@ impl Image {
         for _ in 0..2 {
             let (parts, listed) = {
                 let mut index = lock(&self.inner.index);
+                index.check_packed(src, main, self.inner.end, tile)?;
                 (index.tile(src, main, self.inner.end, tile)?, index.is_listed())
             };
             if parts.is_empty() {

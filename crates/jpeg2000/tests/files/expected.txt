@@ -13,6 +13,9 @@ large_97.j2k 2 ce0a64b3fe85e42e
 large_97.j2k 3 2d8ab220471b694f
 large_97.j2k 4 07b1df553e6f8d2a
 large_97.j2k 5 64cbe41989ea251a
+layer_parts.j2k 0 2c68ef20441a7641
+layer_parts.j2k 1 22e975cd2265a5f4
+layer_parts.j2k 2 50bb4fa1c01e09a7
 lrcp_53_tiles_precincts.j2k 0 b7b1f74aecd9d8e9
 lrcp_53_tiles_precincts.j2k 1 21e7aeacb262cf4c
 lrcp_53_tiles_precincts.j2k 2 5d25d2da5328e5a4
