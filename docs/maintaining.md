@@ -345,6 +345,11 @@ blended and saving it again without the setting. So do projects with a saved `ma
 `map.setTiles` step (in a task, a model or a script) that sets it: an older reader would run the
 step without it, saying nothing.
 
+Projects and map files that keep what an Earth Engine layer shows (`earthEngine` on a tile layer or a
+raster read from a box, written by `ee.add`) require `earth-engine-source`, as do saved `ee.add` steps
+with an expression and `ee.renew` steps: an older reader would save the layer again without it, so an
+expired tile layer couldn't be renewed, nor a raster say where its cells came from.
+
 Projects with an ink on a legend, colorbar, table or chart (`color` on those elements) require
 `layout-element-ink`, so an older reader refuses them instead of drawing those elements in dark
 grey and saving them again without it. Saved `layout.addElement` and `layout.update` commands
@@ -946,6 +951,14 @@ A layer or table whose source says each polygon lies on the left of its rings (G
 pole then encloses the side on its left rather than its smaller side. Projects, map files and layer
 files with it require `polygon-on-left`, as an older reader would read such a ring as its smaller
 side and save the project again without the flag.
+
+A feature whose vertices have heights (Z) or measures (M) is saved with `z` and `m` beside its
+`geometry` (#726): a number for each vertex, in the order the geometry lists them, and `null` for a
+vertex without one; a feature in x and y alone has neither key. Projects, map files and layer files
+with either require `feature-heights`, in a layer, a table or a layer's archive of edits, as an
+older reader would open the features in x and y alone, say nothing, and save the project again
+without them. Lists that aren't one value for each vertex of the geometry are refused as the file
+is read, naming the feature: there is no telling which vertices the values are of.
 
 A coordinate system read from WKT is saved with its PROJ definition, which older readers read,
 and its WKT beside it (`wkt`), which this release reads first. Projects, map files and layer

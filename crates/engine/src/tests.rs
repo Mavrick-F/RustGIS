@@ -183,6 +183,8 @@ mod browser_exports;
 
 #[path = "tests/crs_block.rs"]
 mod crs_block;
+#[path = "tests/feature_heights.rs"]
+mod feature_heights;
 #[path = "tests/held_layers.rs"]
 mod held_layers;
 #[path = "tests/polygon_on_left.rs"]
@@ -7340,6 +7342,7 @@ fn hostile_skips(id: &str) -> bool {
                     // Asks Earth Engine with the session `cmd::ee`'s tests keep for their mock (its
                     // junk is covered by add_refuses_bad_parameters_and_a_missing_sign_in).
                     | "ee.add"
+                    | "ee.renew"
     )
 }
 
