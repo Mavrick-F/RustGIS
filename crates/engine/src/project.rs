@@ -257,6 +257,9 @@ pub const CAPABILITIES: &[&str] = &[
     POINT_CLUSTERS,
     FEATURES_MERGED,
     POLYGONS_INVERTED,
+    DRAWN_BY_CLASS,
+    MAP_UNITS_SCALE,
+    DEGREES_MAP,
     "layout-element-anchor",
     POINT_DISPLACEMENT,
     DISPLACEMENT_CENTRE_OUTLINE,
@@ -321,6 +324,14 @@ pub(crate) const POINT_CLUSTERS: &str = "point-clusters";
 /// A layer whose features of one class are merged before they're drawn (#882 piece 8d): an older
 /// reader would draw each feature with its own outline, and save it so.
 pub(crate) const FEATURES_MERGED: &str = "features-merged";
+/// A layer of unique values drawn class by class (`Layer::class_order`): an older reader would draw
+/// its features in their own order and save it so.
+pub(crate) const DRAWN_BY_CLASS: &str = "drawn-by-class";
+/// A map whose scale is of its own units (`ViewSettings::plane_scale`), as ArcGIS's: an older
+/// reader would show other layers at a scale, taking it for the ground's, and save it so.
+pub(crate) const MAP_UNITS_SCALE: &str = "map-units-scale";
+/// A map drawn in plain degrees (the `degrees` projection), which an older reader doesn't know.
+pub(crate) const DEGREES_MAP: &str = "degrees-map";
 /// A polygon layer filled outside its polygons (#882 piece 8d): an older reader would fill the
 /// polygons themselves, the study area a mask is around, and save it so.
 pub(crate) const POLYGONS_INVERTED: &str = "polygons-inverted";

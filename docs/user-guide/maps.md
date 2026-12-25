@@ -938,7 +938,7 @@ two-point oblique Mercators (`ESRI:53025`, `ESRI:54025`) are refused as unknown 
 
 | Preset | Kind |
 | --- | --- |
-| Equirectangular, Miller | World, cylindrical |
+| Equirectangular, Degrees, Miller | World, cylindrical |
 | Mollweide, Lambert Cylindrical Equal Area, Equal Earth, Eckert IV | World, equal-area |
 | Robinson, Natural Earth, Winkel Tripel | World, compromise |
 | North / South Polar Stereographic | Polar |

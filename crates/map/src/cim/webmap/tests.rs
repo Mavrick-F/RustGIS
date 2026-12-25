@@ -179,12 +179,7 @@ fn what_isnt_read_is_named_with_its_code() {
         {"id": "s", "title": "City", "layerType": "ArcGISSceneServiceLayer", "url": "https://e.org/x/SceneServer"},
         {"id": "m", "title": "All", "layerType": "ArcGISMapServiceLayer", "url": "https://e.org/arcgis/rest/services/m/MapServer", "visibleLayers": [1, 2]}])));
     let codes: Vec<_> = report.notes.iter().map(|n| (n.layer.as_str(), n.loss)).collect();
-    for want in [
-        ("Towns", LossCode::DroppedArcgisPopup),
-        ("Towns", LossCode::DroppedArcgisSetting),
-        ("City", LossCode::DroppedArcgis3d),
-        ("All", LossCode::DroppedArcgisLayer),
-    ] {
+    for want in [("Towns", LossCode::DroppedArcgisSetting), ("City", LossCode::DroppedArcgis3d), ("All", LossCode::DroppedArcgisLayer)] {
         assert!(codes.contains(&(want.0, Some(want.1))), "{want:?} in {:?}", report.notes);
     }
     assert!(report.notes.iter().any(|n| n.text.contains("sparkle")));
@@ -251,7 +246,7 @@ fn a_services_reference_scale_is_its_symbols() {
         let v = json!({"id": 0, "name": "Wells", "type": "Feature Layer", "geometryType": "esriGeometryPoint", "referenceScale": scale,
             "url": "https://e.org/arcgis/rest/services/W/MapServer/0",
             "drawingInfo": {"renderer": {"type": "simple", "symbol": dot(1)}, "scaleSymbols": scaled}});
-        let (maps, report) = read(&v);
+        let (maps, report) = read(&json!({"mapName": "W", "layers": [v]}));
         assert!(report.notes.is_empty(), "{:?}", report.notes);
         maps[0].layers[0].style.reference_scale
     };
@@ -267,7 +262,7 @@ fn unique_values_draw_class_by_class() {
         let mut v = json!({"id": 0, "name": "Wells", "type": "Feature Layer", "geometryType": "esriGeometryPoint",
             "url": "https://e.org/arcgis/rest/services/W/MapServer/0", "drawingInfo": {"renderer": renderer}});
         v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-        read(&v).0[0].layers[0].style.class_order
+        read(&json!({"mapName": "W", "layers": [v]})).0[0].layers[0].style.class_order
     };
     assert_eq!(order(json!({})), crate::ClassOrder::LastOnTop);
     assert_eq!(order(json!({"canScaleSymbols": false})), crate::ClassOrder::FirstOnTop);

@@ -32,8 +32,8 @@ pub(super) struct Beside {
     pub codes: Option<rustgis_data::arcade::Codes>,
     /// The scale its symbols are drawn at their own size at, growing and shrinking with the map's.
     pub reference_scale: Option<f64>,
-    /// Whether a map service draws it: its classes of unique values the first on top, where
-    /// ArcGIS's own maps draw the last there.
+    /// Whether a map service draws it: its classes the first on top, where ArcGIS's own maps
+    /// draw the last unique value there and class breaks in the features' order.
     pub served: bool,
 }
 

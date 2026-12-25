@@ -4138,6 +4138,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (clusters(layer), super::POINT_CLUSTERS),
         (layer.merged, super::FEATURES_MERGED),
         (layer.inverted, super::POLYGONS_INVERTED),
+        (!layer.class_order.is_features(), super::DRAWN_BY_CLASS),
         (displaced(layer), super::POINT_DISPLACEMENT),
         (outlines_centre(layer), super::DISPLACEMENT_CENTRE_OUTLINE),
         (layer.has_picture_markers(), "picture-markers"),
@@ -4258,6 +4259,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut clustered = false;
     let mut merged = false;
     let mut inverted = false;
+    let (mut by_class, mut units_scale, mut degrees) = (false, false, false);
     let mut displacing = false;
     let mut texture = false;
     let mut raster_class_style = false;
@@ -4345,6 +4347,9 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         clustered |= map.layers.iter().any(clusters);
         merged |= map.layers.iter().any(|l| l.merged);
         inverted |= map.layers.iter().any(|l| l.inverted);
+        by_class |= map.layers.iter().any(|l| !l.class_order.is_features());
+        units_scale |= map.view.plane_scale;
+        degrees |= rustgis_map::projection::parse_preset(&map.projection.code()).is_ok_and(|p| p.is_some_and(|(id, _)| id == "degrees"));
         displacing |= map.layers.iter().any(displaced);
         centre_outline |= map.layers.iter().any(outlines_centre);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
@@ -4404,6 +4409,9 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (clustered, super::POINT_CLUSTERS),
         (merged, super::FEATURES_MERGED),
         (inverted, super::POLYGONS_INVERTED),
+        (by_class, super::DRAWN_BY_CLASS),
+        (units_scale, super::MAP_UNITS_SCALE),
+        (degrees, super::DEGREES_MAP),
         (displacing, super::POINT_DISPLACEMENT),
         (centre_outline, super::DISPLACEMENT_CENTRE_OUTLINE),
         (pictures, "picture-markers"),
