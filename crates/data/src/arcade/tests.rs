@@ -1,1 +1,711 @@
-//! Tests.
+//! Tests: each function against what Esri's reference says of it, the rules values follow, and
+//! scripts meant to run for ever or fill the memory.
+
+use super::*;
+use crate::{Field, FieldType, GeometryType};
+use rustgis_geom::Coord;
+
+/// A table of made-up places in UTM zone 33N, held in it.
+fn places() -> Dataset {
+    let fields = vec![
+        Field::new("NAME", FieldType::Text),
+        Field::new("Pop", FieldType::Integer),
+        Field::new("Area_km", FieldType::Double),
+        Field::new("Seen", FieldType::DateTime),
+        Field::new("t.Kind", FieldType::Text),
+        Field::new("Empty", FieldType::Text),
+    ];
+    let mut ds = Dataset::new("places", GeometryType::Polygon, fields);
+    ds.hold_as(Crs::Epsg(32633), Some(Crs::Epsg(32633))).unwrap();
+    for (i, (name, pop, km, kind)) in
+        [("Oak Hill", 1234, 12.5, "town"), ("Elm", 50, 3.25, "village"), ("Ash", 7000, 40.0, "town")].iter().enumerate()
+    {
+        let x = 500_000.0 + 1000.0 * i as f64;
+        let ring = [(0.0, 0.0), (100.0, 0.0), (100.0, 200.0), (0.0, 200.0), (0.0, 0.0)];
+        let ring = ring.iter().map(|(a, b)| Coord::new(x + a, 5_000_000.0 + b)).collect();
+        ds.push(
+            Some(Geometry::Polygon(vec![vec![ring]])),
+            vec![
+                crate::Value::Text(name.to_string()),
+                crate::Value::Int(*pop),
+                crate::Value::Float(*km),
+                crate::Value::DateTime(DateTime::parse("2021-03-04 15:06:07").unwrap()),
+                crate::Value::Text(kind.to_string()),
+                crate::Value::Null,
+            ],
+        );
+    }
+    ds
+}
+
+fn run_with(src: &str, ctx: Context<'_>) -> Result<Value, EvalError> {
+    let ds = places();
+    let row = Row { ds: &ds, row: 0 };
+    let layers = [("$layer", Arc::new(ds.clone())), ("Places", Arc::new(ds.clone()))];
+    let ctx = Context { feature: Some(&row), layers: &layers, now: DateTime::parse("2024-02-29T10:00:00Z"), ..ctx };
+    compile(src).unwrap_or_else(|e| panic!("{src}: {e}")).eval(&ctx)
+}
+
+fn run(src: &str) -> Value {
+    run_with(src, Context { scale: Some(5000.0), ..Context::default() }).unwrap_or_else(|e| panic!("{src}: {e}"))
+}
+
+fn fails(src: &str) -> EvalError {
+    match run_with(src, Context::default()) {
+        Err(e) => e,
+        Ok(v) => panic!("{src} gave {v:?}"),
+    }
+}
+
+/// Each script gives the value beside it, written as JSON (a number, text or list).
+#[track_caller]
+fn all(cases: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for (src, want) in cases {
+        let got = match run_with(src, Context { scale: Some(5000.0), ..Context::default() }) {
+            Ok(Value::Text(t)) => format!("'{t}'"),
+            Ok(Value::Null) => "null".into(),
+            Ok(v) => v.to_text(),
+            Err(e) => format!("{e}"),
+        };
+        if got != *want {
+            wrong.push(format!("{src}\n   gives {got}\n   not   {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn values_follow_arcades_rules() {
+    all(&[
+        ("'1' + 1", "'11'"),
+        ("1 + '1'", "'11'"),
+        ("1 + 1", "2"),
+        ("null + 1", "1"),
+        ("null + 'a'", "'a'"),
+        ("true + 1", "2"),
+        ("true + 'x'", "'truex'"),
+        ("'5' * '2'", "10"),
+        ("'a' * 2", "NaN"),
+        ("7 % 4", "3"),
+        ("-7 % 4", "-3"),
+        ("1 / 0", "Infinity"),
+        ("0.1 + 0.2", "0.30000000000000004"),
+        ("1e21", "1e+21"),
+        ("0xFF", "255"),
+        ("1 == '1'", "false"),
+        ("null == null", "true"),
+        ("null == ''", "false"),
+        ("null == 0", "false"),
+        ("'a' == 'A'", "false"),
+        ("'a' != 'A'", "true"),
+        ("1 === 1", "true"),
+        ("'b' > 'a'", "true"),
+        ("'10' < '9'", "true"),
+        ("10 < '9'", "false"),
+        ("null < 1", "true"),
+        ("null >= null", "true"),
+        ("null > null", "false"),
+        ("6 & 3", "2"),
+        ("6 | 3", "7"),
+        ("6 ^ 3", "5"),
+        ("~5", "-6"),
+        ("1 << 4", "16"),
+        ("-16 >> 2", "-4"),
+        ("-1 >>> 28", "15"),
+        ("!true", "false"),
+        ("-'3'", "-3"),
+        ("2 + 3 * 4", "14"),
+        ("(2 + 3) * 4", "20"),
+        ("true || 1 / 'x' == 2", "true"),
+        ("1 > 2 ? 'a' : 2 > 1 ? 'b' : 'c'", "'b'"),
+        ("`a${1 + 1}b${null}c`", "'a2bc'"),
+        (r#"'it\'s' + "\n" + '\\'"#, "'it's\n\\'"),
+        ("[1, 'a', null, true] + ''", r#"'[1,"a",null,true]'"#),
+        ("[1, [2, 3]]", "[1,[2,3]]"),
+        ("({a: 1, 'b c': [2]})", r#"{"a":1,"b c":[2]}"#),
+    ]);
+    assert_eq!(fails("if (1) { return 2 }").kind, ErrorKind::Value);
+    assert_eq!(fails("1 && true").kind, ErrorKind::Value);
+}
+
+#[test]
+fn statements_run_as_written() {
+    all(&[
+        ("var a = 1; a + 1", "2"),
+        ("VAR A = 1\nReturn a", "1"),
+        ("1; 2; 3", "3"),
+        ("var a = 5;", "null"),
+        ("return;", "null"),
+        ("if (2 > 1) { 'yes' } else { 'no' }", "'yes'"),
+        ("if (2 < 1) 'yes' else if (1 < 0) 'maybe' else 'no'", "'no'"),
+        ("if (true) { var x = 3 } return x", "3"),
+        ("var s = 0; for (var i = 0; i < 5; i++) { if (i == 2) continue; if (i == 4) break; s += i } s", "4"),
+        ("var s = 0; for (var i = 0; i < 5; i++) { s += i } return s", "10"),
+        ("var s = ''; for (var i in ['a', 'b']) { s += i } return s", "'01'"),
+        ("var s = ''; for (var v of ['a', 'b']) { s += v } return s", "'ab'"),
+        ("var s = ''; for (var k in {x: 1, y: 2}) { s += k } return s", "'xy'"),
+        ("var n = 0; while (n < 7) { n += 2 } return n", "8"),
+        ("function f(n) { if (n < 2) { return 1 } return n * f(n - 1) } f(5)", "120"),
+        ("function f() { 5 } f()", "null"),
+        ("var f = 2; function g(a, b) { var f = a - b; return f } g(5, 1) + f", "6"),
+        ("var a = [1, 2]; a[2] = 3; a[0] += 5; a[-1]", "3"),
+        ("var a = [1, 2]; a[0] = 9; a", "[9,2]"),
+        ("var d = {}; d.x = 1; d['y'] = 2; d.X + d.y", "3"),
+        ("var i = 1; i++ + ++i", "4"),
+        ("var x = 10; x -= 1; x *= 2; x /= 3; x %= 4; x", "2"),
+        ("/* a */ 1 // b", "1"),
+        ("var a = [1, 2]; var b = a; Push(b, 3); Count(a)", "3"),
+    ]);
+    assert_eq!(fails("[1, 2][2]").kind, ErrorKind::Missing);
+    assert_eq!(fails("({a: 1}).b").kind, ErrorKind::Missing);
+    assert_eq!(fails("var a = 1;\n\nvar b = $feature['no' + 'pe'];").line, 3);
+}
+
+#[test]
+fn text_functions() {
+    all(&[
+        ("Concatenate(['red', 'blue', 'green'], '/')", "'red/blue/green'"),
+        ("Concatenate('a', 1, null, 'b')", "'a1b'"),
+        ("Concatenate([1.5, 2.25], ', ', '0.00')", "'1.50, 2.25'"),
+        ("Find('@', 'name@example.com')", "4"),
+        ("Find('b', 'abcb', 2)", "3"),
+        ("Find('z', 'abc')", "-1"),
+        ("FromCharCode(65, 66)", "'AB'"),
+        ("FromCodePoint(128512)", "'😀'"),
+        ("ToCharCode('A')", "65"),
+        ("ToCodePoint('😀')", "128512"),
+        ("Left('the quick', 5)", "'the q'"),
+        ("Right('the quick', 5)", "'quick'"),
+        ("Left(12345, 2)", "'12'"),
+        ("Mid('The quick brown fox', 4, 5)", "'quick'"),
+        ("Mid('The quick', 4)", "'quick'"),
+        ("Mid('abc', 9)", "''"),
+        ("Lower('HELLO')", "'hello'"),
+        ("Upper('Hello')", "'HELLO'"),
+        ("Proper('the quick BROWN fox')", "'The Quick Brown Fox'"),
+        ("Proper('the quick BROWN fox', 'firstword')", "'The quick brown fox'"),
+        ("Replace('hello', 'l', 'L')", "'heLLo'"),
+        ("Replace('hello', 'l', 'L', false)", "'heLlo'"),
+        ("Split('a,b,,c', ',')", r#"["a","b","","c"]"#),
+        ("Split('a,b,,c', ',', -1, true)", r#"["a","b","c"]"#),
+        ("Split('a,b,c', ',', 2)", r#"["a","b"]"#),
+        ("Split('abc', '')", r#"["a","b","c"]"#),
+        ("Trim('  a b ')", "'a b'"),
+        ("Count('héllo')", "5"),
+        ("UrlEncode('a b&c')", "'a%20b%26c'"),
+        ("UrlEncode({a: 1, b: 'x y'})", "'a=1&b=x%20y'"),
+        ("ToHex(255)", "'ff'"),
+        ("StandardizeGuid('{A0B1C2D3-0000-1111-2222-333344445555}', 'digits')", "'a0b1c2d3000011112222333344445555'"),
+        ("StandardizeGuid('a0b1c2d3000011112222333344445555', 'digits-hyphen-braces')", "'{a0b1c2d3-0000-1111-2222-333344445555}'"),
+        ("StandardizeFilename('a/b:c')", "'a_b_c'"),
+        ("'a' + TextFormatting.NewLine + 'b'", "'a\nb'"),
+        ("TextFormatting.DoubleQuote", "'\"'"),
+    ]);
+}
+
+#[test]
+fn numbers_are_written_by_a_pattern() {
+    all(&[
+        ("Text(123456789.99, '#,###.#')", "'123,456,790'"),
+        ("Text(123456789.99, '#,###.##')", "'123,456,789.99'"),
+        ("Text(1234.5, '#,###.00')", "'1,234.50'"),
+        ("Text(1234.567, '###0.0#')", "'1234.57'"),
+        ("Text(.5, '#0%')", "'50%'"),
+        // Zeros alone give as many digits as there are.
+        ("Text(1234, '00')", "'34'"),
+        ("Text(0.123, '#.#%')", "'12.3%'"),
+        ("Text(5, '000')", "'005'"),
+        ("Text(45.27, '$#,###.00')", "'$45.27'"),
+        ("Text(-1234.5, '#,##0.0')", "'-1,234.5'"),
+        ("Text(-5, '#0;(#0)')", "'(5)'"),
+        ("Text(0, '#,###')", "'0'"),
+        ("Text(1.005, '0.00')", "'1.00'"),
+        ("Text(1.015, '0.0')", "'1.0'"),
+        ("Text(2.5, '0')", "'3'"),
+        ("Text(null, '0.0')", "''"),
+        ("Text(1500)", "'1500'"),
+        ("Text('abc', '0')", "'abc'"),
+        ("Number('1,234.5', '#,###.##')", "1234.5"),
+        ("Number('5%', '#%')", "0.05"),
+        ("Number('12abc')", "NaN"),
+        ("Number('')", "0"),
+        ("Number(null)", "0"),
+        ("Number(true)", "1"),
+        ("Number(' 1e3 ')", "1000"),
+        ("Number('inf')", "NaN"),
+    ]);
+}
+
+#[test]
+fn math_functions() {
+    all(&[
+        ("Abs(-2)", "2"),
+        ("Round(2.5)", "3"),
+        ("Round(-2.5)", "-2"),
+        ("Round(1.005, 2)", "1.01"),
+        ("Round(1234.5678, 2)", "1234.57"),
+        ("Round('3.7')", "4"),
+        ("Round(null)", "0"),
+        ("Ceil(2136.0987, 2)", "2136.1"),
+        ("Floor(2316.2562, 2)", "2316.25"),
+        ("Floor(-1.5)", "-2"),
+        ("Constrain(-3, 0, 10)", "0"),
+        ("Constrain(553, 0, 10)", "10"),
+        ("Pow(2, 10)", "1024"),
+        ("Sqrt(9)", "3"),
+        ("Log(1)", "0"),
+        ("Exp(0)", "1"),
+        ("Round(Sin(PI / 2), 6)", "1"),
+        ("Round(Atan2(1, 1) * 4, 5)", "3.14159"),
+        ("Round(Acos(-1) - PI, 9) + Asin(0) + Atan(0) + Tan(0) + Cos(0)", "1"),
+        ("Max([23, 5, 654])", "654"),
+        ("Min(23, 5, 654)", "5"),
+        ("Max([])", "null"),
+        ("Mean(1, 2, 3, 6)", "3"),
+        ("Average([1, 3])", "2"),
+        ("Sum(1, null, 3)", "4"),
+        ("Round(Variance([12, 32, 27, 2, 98]), 6)", "1131.36"),
+        ("Round(Stdev(23, 56, 123, 0), 4)", "46.3492"),
+        ("IsNan(Number('a'))", "true"),
+        ("IsNan('a')", "false"),
+        ("Infinity > 1", "true"),
+        ("Random() < 1", "true"),
+        ("Random() == Random()", "false"),
+    ]);
+    assert_eq!(run("Random()"), run("Random()"));
+}
+
+#[test]
+fn logical_functions() {
+    all(&[
+        ("Boolean('true')", "true"),
+        ("Boolean(0)", "false"),
+        ("Decode(2, 1, 'one', 2, 'two', 'other')", "'two'"),
+        ("Decode('2', 1, 'one', 2, 'two', 'other')", "'other'"),
+        ("DefaultValue($feature.Empty, 'n/a')", "'n/a'"),
+        ("DefaultValue(0, 'n/a')", "0"),
+        ("DefaultValue({a: {b: 3}}, ['a', 'b'], 0)", "3"),
+        ("DefaultValue({a: {b: 3}}, ['a', 'c'], 0)", "0"),
+        ("DefaultValue([1], 5, 0)", "0"),
+        ("IIf(1 < 2, 'below', 'above')", "'below'"),
+        ("When(1 > 2, 'a', 2 > 1, 'b', 'c')", "'b'"),
+        ("When(1 > 2, 'a', 'c')", "'c'"),
+        ("IsEmpty('')", "true"),
+        ("IsEmpty(null)", "true"),
+        ("IsEmpty(' ')", "false"),
+        ("IsEmpty([])", "false"),
+        ("IsEmpty(0)", "false"),
+        ("Equals('a', 'a')", "true"),
+        ("TypeOf('')", "'String'"),
+        ("TypeOf(1)", "'Number'"),
+        ("TypeOf(Now())", "'Date'"),
+        ("TypeOf([])", "'Array'"),
+        ("TypeOf({})", "'Dictionary'"),
+        ("TypeOf(null)", "'Null'"),
+        ("TypeOf($feature)", "'Feature'"),
+        ("TypeOf(Geometry($feature))", "'Polygon'"),
+        ("Console('hello')", "null"),
+        // What isn't picked isn't run.
+        ("IIf(true, 1, [][5])", "1"),
+        ("When(true, 1, [][5])", "1"),
+    ]);
+}
+
+#[test]
+fn array_and_dictionary_functions() {
+    all(&[
+        ("All([1, 2], isPos); function isPos(v) { return v > 0 }", "true"),
+        ("Any([1, -2], isNeg); function isNeg(v) { return v < 0 }", "true"),
+        ("None([1, 2], IsEmpty)", "true"),
+        ("Map(['a', 'b'], Upper)", r#"["A","B"]"#),
+        ("Filter([1, 2, 3], odd); function odd(v) { return v % 2 == 1 }", "[1,3]"),
+        ("Reduce([1, 2, 3], add); function add(a, b) { return a + b }", "6"),
+        ("Reduce([1, 2, 3], add, 10); function add(a, b) { return a + b }", "16"),
+        ("Array(3, 'x')", r#"["x","x","x"]"#),
+        ("Back([1, 2]) + Front([5, 6])", "7"),
+        ("First([])", "null"),
+        ("Top([5, 6, 7], 2)", "[5,6]"),
+        ("Distinct([1, 2, 1, 'a', 'a'])", r#"[1,2,"a"]"#),
+        ("Distinct('a', 'b', 'a')", r#"["a","b"]"#),
+        ("Includes([1, 2], 2)", "true"),
+        ("IndexOf(['a', 'b'], 'b')", "1"),
+        ("IndexOf(['a'], 'z')", "-1"),
+        ("var a = [1, 2, 3]; Erase(a, 1); a", "[1,3]"),
+        ("var a = [1, 3]; Insert(a, 1, 2); a", "[1,2,3]"),
+        ("var a = [1, 3]; var b = Pop(a); [a, b]", "[[1],3]"),
+        ("var a = [1]; Resize(a, 3, 0); a", "[1,0,0]"),
+        ("Reverse([1, 2, 3])", "[3,2,1]"),
+        ("Slice([1, 2, 3, 4], 1, 3)", "[2,3]"),
+        ("Slice([1, 2, 3, 4], -2)", "[3,4]"),
+        ("Splice([1, 2], 3, [4])", "[1,2,3,4]"),
+        ("Sort([23, 1, 7])", "[1,7,23]"),
+        ("Sort(['b', 'a', 'C'])", r#"["C","a","b"]"#),
+        ("Sort([1, 7, 3], down); function down(a, b) { return b - a }", "[7,3,1]"),
+        ("Dictionary('a', 1, 'b', 2)", r#"{"a":1,"b":2}"#),
+        ("Dictionary('{\"a\": [1]}').a[0]", "1"),
+        ("FromJSON('[1, {\"x\": null}]')", r#"[1,{"x":null}]"#),
+        ("HasKey({Fruit: 1}, 'fruit')", "true"),
+        ("HasKey($feature, 'pop')", "true"),
+        ("HasKey($feature, 'nope')", "false"),
+        ("HasValue({a: {b: null}}, ['a', 'b'])", "false"),
+        ("HasValue({a: {b: 1}}, ['a', 'b'])", "true"),
+        ("Count([1, 2])", "2"),
+        ("Text([1, 'a'])", r#"'[1,"a"]'"#),
+    ]);
+}
+
+#[test]
+fn date_functions() {
+    all(&[
+        ("Year(Date(1996, 10, 11))", "1996"),
+        ("Month(Date(1996, 10, 11))", "10"),
+        ("IsoMonth(Date(1996, 10, 11))", "11"),
+        ("Day($feature.Seen)", "4"),
+        ("Hour($feature.Seen) + ':' + Minute($feature.Seen) + ':' + Second($feature.Seen)", "'15:6:7'"),
+        ("Millisecond(Date(2020, 0, 1, 0, 0, 0, 25))", "25"),
+        ("Weekday(Date(2024, 1, 29))", "4"),
+        ("IsoWeekday(Date(2024, 2, 3))", "7"),
+        ("Week(Date(1974, 4, 28))", "21"),
+        ("Week(Date(1945, 5, 11), 3)", "23"),
+        ("IsoWeek(Date(1974, 4, 28))", "22"),
+        ("IsoYear(Date(1978, 0, 1))", "1977"),
+        ("Text(Date(2020, 0, 31), 'M/D/YYYY')", "'1/31/2020'"),
+        ("Text($feature.Seen, 'MMMM D, Y')", "'March 4, 2021'"),
+        ("Text($feature.Seen, 'ddd, DD MMM YY')", "'Thu, 04 Mar 21'"),
+        ("Text($feature.Seen, 'M/D/YYYY h:mm A')", "'3/4/2021 3:06 PM'"),
+        ("Text($feature.Seen, 'HH:mm:ss')", "'15:06:07'"),
+        ("Text(DateAdd(Date(2020, 0, 31), 1, 'months'), 'Y-MM-DD')", "'2020-02-29'"),
+        ("Text(DateAdd(Date(2020, 0, 31), 1.5, 'days'), 'Y-MM-DD HH')", "'2020-02-01 12'"),
+        ("Text(DateAdd(Date(2020, 0, 31), -1, 'year'), 'Y')", "'2019'"),
+        ("DateDiff(Date(2020, 0, 3), Date(2020, 0, 1), 'days')", "2"),
+        ("DateDiff(Date(2020, 0, 1), Date(2020, 0, 3), 'hours')", "-48"),
+        ("DateDiff(Date(2021, 0, 1), Date(2020, 0, 1), 'years')", "1"),
+        ("DateDiff(Date(2020, 0, 1), Date(2020, 0, 1, 0, 0, 1))", "-1000"),
+        ("Number(Date(1970, 0, 2))", "86400000"),
+        ("Date(null)", "null"),
+        ("Year(null)", "null"),
+        ("Text(Today(), 'Y-MM-DD HH')", "'2024-02-29 00'"),
+        ("Hour(Now()) + Hour(Timestamp())", "20"),
+        ("Text(DateOnly(2020, 5, 1))", "'2020-06-01'"),
+        ("Day(DateAdd(DateOnly(2020, 5, 1), 1, 'days'))", "2"),
+        ("Hour(Time(14, 30))", "14"),
+        ("Text(Time(14, 30), 'h:mm A')", "'2:30 PM'"),
+        ("Date(2020, 0, 1) < Date(2020, 0, 2)", "true"),
+        ("Date(2020, 0, 1) == Date(2020, 0, 1)", "true"),
+        ("TimeZone(Now())", "'UTC'"),
+        ("TimeZoneOffset(ChangeTimeZone(Now(), '+02:00'))", "7200000"),
+        ("Hour(ToUTC(ChangeTimeZone(Now(), '+02:00')))", "10"),
+        ("Year(Date('2015-06-01T00:00:00Z'))", "2015"),
+    ]);
+    assert_eq!(fails("Date(2020, 12, 1)").kind, ErrorKind::Value);
+    assert_eq!(fails("DateAdd(Now(), 1, 'moons')").kind, ErrorKind::Value);
+}
+
+#[test]
+fn geometry_functions() {
+    let square = "var s = Polygon({rings: [[[0,0],[0,10],[10,10],[10,0],[0,0]]], spatialReference: {wkid: 32633}});";
+    let other = "var t = Polygon({rings: [[[5,0],[5,10],[15,10],[15,0],[5,0]]], spatialReference: {wkid: 32633}});";
+    let line = "var l = Polyline({paths: [[[0,0],[3,4],[3,10]]], spatialReference: {wkid: 32633}});";
+    let p = "function P(x, y) { return Point({x: x, y: y, spatialReference: {wkid: 32633}}) }";
+    let with: Vec<(String, &str)> = [
+        ("Area($feature)", "20000"),
+        ("Area($feature, 'hectares')", "2"),
+        ("Round(Area(s, 'square-kilometers') * 1000000, 6)", "100"),
+        ("Length(s)", "40"),
+        ("Length(l)", "11"),
+        ("Length(l, 'feet') > 36", "true"),
+        ("Round(AreaGeodetic($feature, 'square-meters') / 100)", "200"),
+        ("Round(LengthGeodetic($feature, 'meters'))", "600"),
+        ("Centroid(s).x", "5"),
+        ("LabelPoint(s).y", "5"),
+        ("Extent(l).ymax", "10"),
+        ("Extent(l).width", "3"),
+        ("Geometry($feature).extent.xmin", "500000"),
+        ("Geometry($feature).spatialReference.wkid", "32633"),
+        ("Geometry($feature).type", "'polygon'"),
+        ("Count(Geometry($feature).rings[0])", "5"),
+        ("RingIsClockwise(s.rings[0])", "true"),
+        ("l.paths[0][1].y", "4"),
+        ("P(1, 2).z", "null"),
+        ("Distance(P(0, 0), P(3, 4))", "5"),
+        ("Distance(P(0, 0), P(3, 4), 'centimeters')", "500"),
+        ("Distance(s, P(13, 14))", "5"),
+        ("Contains(s, P(5, 5))", "true"),
+        ("Within(P(5, 5), s)", "true"),
+        ("Intersects(s, t)", "true"),
+        ("Overlaps(s, t)", "true"),
+        ("Disjoint(s, P(50, 5))", "true"),
+        ("Touches(s, P(0, 5))", "true"),
+        ("Crosses(s, Polyline({paths: [[[-5, 5], [15, 5]]], spatialReference: {wkid: 32633}}))", "true"),
+        ("EnvelopeIntersects(s, t)", "true"),
+        ("Relate(s, P(5, 5), 'T********')", "true"),
+        ("Round(Area(Intersection(s, t)), 3)", "50"),
+        ("Round(Area(Union(s, t)), 3)", "150"),
+        ("Round(Area(Union([s, t])), 3)", "150"),
+        ("Round(Area(Difference(s, t)), 3)", "50"),
+        ("Round(Area(SymmetricDifference(s, t)), 3)", "100"),
+        ("Round(Length(Clip(l, s)), 3)", "11"),
+        ("Round(Length(Clip(l, Extent(t))), 3)", "0"),
+        ("Intersection(s, P(50, 50))", "null"),
+        ("Round(Area(Buffer(P(0, 0), 10)))", "314"),
+        ("Round(Area(Buffer(s, 1, 'meters')))", "143"),
+        ("Round(Area(Buffer(s, -1)))", "64"),
+        ("Round(Area(Buffer(l, 1)))", "25"),
+        ("Count(Densify(l, 1).paths[0])", "12"),
+        ("Count(Generalize(Densify(l, 1), 0.1).paths[0])", "3"),
+        ("Round(Rotate(P(1, 0), 90, P(0, 0)).y, 9)", "1"),
+        ("Angle(P(0, 0), P(0, 1))", "90"),
+        ("Bearing(P(0, 0), P(1, 0))", "90"),
+        ("Angle(P(1, 0), P(0, 0), P(0, 1))", "90"),
+        ("Count(MultiPartToSinglePart(Polyline({paths: [[[0,0],[1,1]], [[2,2],[3,3]]]})))", "2"),
+        ("Area(ConvexHull(l))", "9"),
+        ("NearestCoordinate(s, P(13, 14)).distance", "5"),
+        ("NearestVertex(l, P(3, 5)).coordinate.y", "4"),
+        ("DistanceToCoordinate(l, 6).coordinate.y", "5"),
+        ("PointToCoordinate(l, P(9, 6)).distanceAlong", "7"),
+        ("Equals(s, Polygon({rings: [[[0,0],[0,5],[0,10],[10,10],[10,0],[0,0]]], spatialReference: {wkid: 32633}}))", "true"),
+        ("TypeOf(Extent(s))", "'Extent'"),
+        ("Area(Extent({xmin: 0, ymin: 0, xmax: 2, ymax: 3}))", "6"),
+        ("var f = Feature(s, 'a', 1); SetGeometry(f, t); Extent(f).xmax + f.a", "16"),
+    ]
+    .iter()
+    .map(|(src, want)| (format!("{p} {square} {other} {line} {src}"), *want))
+    .collect();
+    all(&with.iter().map(|(s, w)| (s.as_str(), *w)).collect::<Vec<_>>());
+    all(&[
+        (
+            "Round(DistanceGeodetic(Point({x: 0, y: 0, spatialReference: {wkid: 4326}}), Point({x: 1, y: 0, spatialReference: {wkid: 4326}}), 'kilometers'), 1)",
+            "111.3",
+        ),
+        ("Area(null)", "0"),
+        ("Intersects(null, null)", "false"),
+    ]);
+    // A planar measure in metres has no meaning in degrees.
+    assert_eq!(fails("Length(Polyline({paths: [[[0,0],[1,1]]], spatialReference: {wkid: 4326}}), 'meters')").kind, ErrorKind::Value);
+}
+
+#[test]
+fn tables() {
+    all(&[
+        ("Count($layer)", "3"),
+        ("Count(FeatureSetByName($datastore, 'places'))", "3"),
+        ("Count(Filter($layer, 'Pop > 100'))", "2"),
+        ("var least = 100; var k = 'town'; Count(Filter($layer, 'Pop > @least AND \"t.Kind\" = @k'))", "2"),
+        ("function f(n) { return Count(Filter($layer, 'Pop > @n')) } f(5000)", "1"),
+        ("First(OrderBy($layer, 'Pop DESC')).NAME", "'Ash'"),
+        ("var s = ''; for (var f in Top(OrderBy($layer, 'NAME'), 2)) { s += f.NAME } return s", "'AshElm'"),
+        ("Sum($layer, 'Pop')", "8284"),
+        ("Max($layer, 'Area_km')", "40"),
+        ("Mean(Filter($layer, 'Pop < 0'), 'Pop')", "null"),
+        ("Count(Distinct($layer, 't.Kind'))", "2"),
+        ("First(GroupBy($layer, 't.Kind', {name: 'n', expression: 'Pop', statistic: 'SUM'})).n", "8234"),
+        ("Count(Intersects($layer, Buffer($feature, 10)))", "1"),
+        ("Count(Contains($feature, $layer))", "1"),
+        ("Area($layer)", "60000"),
+        ("Schema($layer).fields[1].name", "'Pop'"),
+        (
+            "Sum(FeatureSet({fields: [{name: 'a', type: 'esriFieldTypeDouble'}], geometryType: '', features: \
+             [{attributes: {a: 1.5}}, {attributes: {a: 2}}]}), 'a')",
+            "3.5",
+        ),
+    ]);
+    assert_eq!(fails("FeatureSetByName($map, 'other')").kind, ErrorKind::Unsupported);
+    assert_eq!(fails("Filter($layer, 'nope = 1')").kind, ErrorKind::Value);
+}
+
+#[test]
+fn coded_values_come_with_the_layer() {
+    let codes = Codes::from_json(
+        r#"{"domains": [{"field": "pop", "codes": [[1234, "Mid"], [50, "Low"]]},
+            {"field": "t.Kind", "subtype": 1234, "codes": [["town", "A town"]]}],
+            "subtypeField": "Pop", "subtypes": [[1234, "Main"]]}"#,
+    )
+    .unwrap();
+    assert_eq!(Codes::from_json(&codes.to_json()).unwrap(), codes);
+    let text = |src: &str| run_with(src, Context { codes: Some(&codes), ..Context::default() }).unwrap().to_text();
+    assert_eq!(text("DomainName($feature, 'Pop')"), "Mid");
+    assert_eq!(text("DomainName($feature, 'Pop', 50)"), "Low");
+    assert_eq!(text("DomainCode($feature, 'Pop', 'Low')"), "50");
+    assert_eq!(text("DomainName($feature, 't.Kind')"), "A town");
+    assert_eq!(text("SubtypeName($feature)"), "Main");
+    assert_eq!(text("SubtypeCode($feature)"), "1234");
+    assert_eq!(text("Subtypes($feature).subtypes[0].name"), "Main");
+    assert_eq!(text("Domain($feature, 'Pop').codedValues[1].code"), "50");
+    assert_eq!(fails("DomainName($feature, 'Pop')").kind, ErrorKind::Unsupported);
+    for bad in ["", "[]", r#"{"domains": 1}"#, r#"{"domains": [{"codes": []}]}"#, r#"{"subtypes": [[1]]}"#] {
+        assert!(Codes::from_json(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_program_says_what_it_reads() {
+    let p = compile("var x = $feature.NAME + $feature['t.Kind'] + $feature.name; if (HasKey($feature, 'c')) x += Area($feature)").unwrap();
+    assert_eq!(p.fields().collect::<Vec<_>>(), ["NAME", "t.Kind"]);
+    assert_eq!(p.asked_fields().collect::<Vec<_>>(), ["c"]);
+    assert!(p.uses_geometry() && !p.reads_all_fields() && !p.uses_scale() && !p.uses_codes());
+    assert!(compile("var f = 'a'; $feature[f]").unwrap().reads_all_fields());
+    assert!(!compile("$feature.a").unwrap().uses_geometry());
+    assert!(compile("$view.scale > 5").unwrap().uses_scale());
+    assert!(compile("AreaGeodetic($feature)").unwrap().uses_geodetic_area());
+    assert!(compile("DomainName($feature, 'a')").unwrap().uses_codes());
+    assert_eq!(compile("$map; $value").unwrap().globals().collect::<Vec<_>>(), ["map", "value"]);
+    assert_eq!(compile("Now()").unwrap().approximations().len(), 1);
+    assert!(compile("$feature.a").unwrap().approximations().is_empty());
+}
+
+#[test]
+fn what_is_missing_is_named() {
+    let e = compile("var p = Portal('https://example.com'); FeatureSetByPortalItem(p, 'x', 0); Portal('b')").unwrap_err();
+    assert_eq!(e, CompileError::Unsupported(vec!["Portal".into(), "FeatureSetByPortalItem".into()]));
+    let p = read("IIf(true, 1, Portal('x'))").unwrap();
+    assert_eq!(p.unsupported(), ["Portal"]);
+    assert_eq!(p.eval(&Context::default()).unwrap(), Value::Number(1.0));
+    assert_eq!(read("Portal('x')").unwrap().eval(&Context::default()).unwrap_err().kind, ErrorKind::Unsupported);
+    assert_eq!(compile("import {a} from 'x'; a()").unwrap_err(), CompileError::Import { line: 1 });
+    for name in unsupported_functions() {
+        assert_eq!(compile(&format!("{name}()")).unwrap_err(), CompileError::Unsupported(vec![name.into()]));
+        assert!(!supported_functions().any(|f| f.eq_ignore_ascii_case(name)), "{name}");
+    }
+}
+
+#[test]
+fn what_is_wrongly_written_is_refused() {
+    for src in [
+        "",
+        "// only a comment",
+        "1 +",
+        "var",
+        "foo",
+        "Upperr('a')",
+        "Left('a')",
+        "'open",
+        "/* open",
+        "`${1`",
+        "(1",
+        "[1, 2",
+        "{a: 1",
+        "if (true",
+        "break",
+        "var if = 1",
+        "function f() { function g() {} }",
+        "function f() {} function F() {} 1",
+        "[ORIENT]",
+        "1 = 2",
+        "$feature.a = 1 2",
+        "#",
+    ] {
+        assert!(matches!(compile(src), Err(CompileError::Syntax { .. })), "{src}: {:?}", compile(src));
+    }
+    let e = compile("1;\nUpperr('a')").unwrap_err().to_string();
+    assert!(e.contains("line 2") && e.contains("Upper"), "{e}");
+}
+
+/// Scripts that would run for ever, recurse without end or fill the memory stop with an error, on a
+/// thread with a small stack.
+#[test]
+fn hostile_scripts_end() {
+    let scripts = [
+        "while (true) {}".to_string(),
+        "for (;;) {}".into(),
+        "function f() { return f() } f()".into(),
+        "function f(n) { return [f(n + 1)] } f(0)".into(),
+        "var s = 'aaaaaaaa'; while (true) { s += s }".into(),
+        "var a = []; while (true) { Push(a, 'x') }".into(),
+        "var a = [1]; for (var v of a) { Push(a, v) }".into(),
+        "var a = []; a[0] = a; Text(a)".into(),
+        "var a = []; a[0] = a; a".into(),
+        "var a = [1, 1]; while (true) { a = [a, a, a, a]; Text(a) }".into(),
+        "Array(1e9, 1)".into(),
+        "var a = Array(100000, 1); for (var i = 0; i < 1000; i++) { Splice(a, a) }".into(),
+        "Replace(Concatenate(Array(9999, 'aaa')), 'a', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaa')".into(),
+        "var a = Array(90000, 1); while (true) { IndexOf(a, 2) }".into(),
+        "var d = {}; for (var i = 0; true; i++) { d['k' + i] = i }".into(),
+        "function c(a, b) { return Sort([2, 1], c) } Sort([2, 1], c)".into(),
+        "Densify(Polyline({paths: [[[0, 0], [1e9, 1e9]]]}), 1e-9)".into(),
+        "Split(Concatenate(Array(9999, 'aaa')), '')[50000]".into(),
+        "Buffer(Polyline({paths: [[[0, 0], [1/0, 1]]]}), 1)".into(),
+    ];
+    let start = std::time::Instant::now();
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            for s in &scripts {
+                fails(s);
+            }
+            // Deep nesting is refused, or runs.
+            for (open, close) in [("(", ")"), ("[", "]"), ("[{a:", "}]"), ("Abs(", ")"), ("!", ""), ("- ", ""), ("`${", "}`"), ("1+(", ")")]
+            {
+                let n = 20_000;
+                assert!(compile(&format!("{}1{}", open.repeat(n), close.repeat(n))).is_err(), "{open}");
+                let n = 25;
+                let nested = format!("{}true{}", open.repeat(n), close.repeat(n));
+                if compile(&nested).is_ok() {
+                    let _ = run_with(&nested, Context::default());
+                }
+            }
+            assert!(compile(&"if (true) { ".repeat(20_000)).is_err());
+            // Long, but not deep.
+            assert_eq!(run(&format!("1{}", "+1".repeat(20_000))), Value::Number(20_001.0));
+            // Functions that nest their calls as deeply as they may.
+            let deep = "function f(n) { if (n == 0) { return 0 } else { if (true) { return Abs(Abs(Abs(1 + f(n - 1)))) } } } f(60)";
+            let _ = run_with(deep, Context::default());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+#[test]
+fn sorting_with_a_function_that_makes_no_sense_ends() {
+    let v = run("Sort([3, 1, 2, 5, 4, 9, 8], r); function r(a, b) { return Random() - 0.5 }");
+    assert!(matches!(v, Value::Array(a) if a.len() == 7));
+}
+
+#[test]
+fn plain_scripts_are_plain_expressions() {
+    for (src, want) in [
+        ("$feature.NAME", Some("NAME")),
+        ("return $feature.NAME;", Some("NAME")),
+        ("$feature['a.b']", Some("\"a.b\"")),
+        ("$feature.like", Some("\"like\"")),
+        ("'it\\'s'", Some("'it''s'")),
+        ("12.5", Some("12.5")),
+        ("$feature.a + 1", None),
+        ("var a = 1", None),
+        ("Portal('x')", None),
+    ] {
+        assert_eq!(to_sql(src).as_deref(), want, "{src}");
+    }
+    assert_eq!(to_expression("'a' + 1"), "arcade('''a'' + 1')");
+}
+
+#[test]
+fn fields_can_be_renamed() {
+    let rename = |n: &str| (n.eq_ignore_ascii_case("t.name")).then(|| "na\"me".to_string());
+    let src = "$feature['t.NAME'] + $feature.other + HasKey($feature, \"t.name\") // t.NAME";
+    assert_eq!(rename_fields(src, rename).unwrap(), "$feature[\"na\\\"me\"] + $feature.other + HasKey($feature, \"na\\\"me\") // t.NAME");
+    assert_eq!(rename_fields("$feature.old", |_| Some("a.b".into())).unwrap(), "$feature[\"a.b\"]");
+    assert_eq!(rename_fields("$feature.old", |_| None).unwrap(), "$feature.old");
+}
+
+/// Compiles the scripts of the file `RUSTGIS_ARCADE_SCRIPTS` names, a JSON list of texts, and says
+/// which don't compile and why.
+#[test]
+#[ignore = "needs a file of scripts"]
+fn scripts_from_a_file_compile() {
+    let path = std::env::var("RUSTGIS_ARCADE_SCRIPTS").unwrap();
+    let list: Vec<String> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut why: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut ok = 0;
+    for (i, s) in list.iter().enumerate() {
+        match compile(s) {
+            Ok(_) => ok += 1,
+            Err(CompileError::Unsupported(names)) => names.into_iter().for_each(|n| *why.entry(format!("lacks {n}")).or_default() += 1),
+            Err(e) => *why.entry(format!("#{i} {e}")).or_default() += 1,
+        }
+    }
+    println!("{ok} of {} compile", list.len());
+    why.iter().for_each(|(w, n)| println!("{n:4} {w}"));
+}

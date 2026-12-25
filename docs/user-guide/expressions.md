@@ -184,6 +184,8 @@ Rules shared by all of them:
 | `area([unit])` | A polygon's area in `'m2'` (the default), `'km2'`, `'ha'`, `'ac'`, `'ft2'` or `'mi2'` |
 | `perimeter([unit])` | The length of a polygon's rings in `'m'` (the default), `'km'`, `'ft'` or `'mi'` |
 | `line_length([unit])` | A line's length, in the same units as `perimeter` |
+| `arcade(script[, codes])` | What an [Arcade script](#arcade) gives for the feature |
+| `arcade_text(script[, codes])` | The same, as the text ArcGIS shows it as in a label |
 
 Areas and lengths are measured on the WGS 84 ellipsoid, as
 [Calculate Geometry](editing.md) in the attribute table measures them, whatever
@@ -207,6 +209,45 @@ Live expression editors check fields and syntax while typing, so a retained area
 not claim that clean features have lost their labels. **Check** and **Apply** still validate
 the data and report an ambiguous area.
 
+## Arcade
+
+ArcGIS writes its labels, classes and pop-ups in a language of its own, Arcade. `arcade('…')` runs an
+Arcade script for each feature, anywhere an expression goes, so what a map from ArcGIS shows doesn't
+have to be written again:
+
+```sql
+arcade('$feature.NAME + TextFormatting.NewLine + Text($feature.POP, ''#,###'')')
+arcade('if ($view.scale < 50000) { return $feature.NAME } return Left($feature.NAME, 3)')
+```
+
+The script is text, so each `'` in it is doubled, or written as `"`. It is checked when the expression
+is: a mistake is named with its line, and so is a field the layer lacks. Inside the script, Arcade's
+rules hold, not this page's: a null joins text as nothing and counts as 0 in arithmetic, `==` minds
+letter case and never finds `1` and `'1'` equal, months count from 0, and the last statement's value is
+the result when nothing is returned. A script that stops with an error on a feature gives null there.
+
+A script that gives a number gives it to the expression as one; `arcade_text` writes any result as
+ArcGIS does in a label (`0.30000000000000004` for `0.1 + 0.2`). A result that is an array, a
+dictionary or a shape is its JSON text.
+
+RustGIS has the language and nearly all of its text, math, logical, date, array, dictionary and
+geometry functions. A script is refused, with the names of what is missing, when it uses functions
+that need a portal, an attachment, a utility network, a track or a knowledge graph; `import`; or, in an
+expression, other layers (`$map`, `$layer`, `$datastore`).
+`DomainName`, `DomainCode`, `Domain`, `SubtypeName`, `SubtypeCode` and `Subtypes` need the layer's coded
+values, given as the second argument, JSON text:
+
+```sql
+arcade('DomainName($feature, "TYPE")', '{"domains": [{"field": "TYPE", "codes": [[1, "Road"], [2, "Path"]]}]}')
+```
+
+With subtypes, the JSON also has `"subtypeField": "SUB"` and `"subtypes": [[1, "Main"]]`, and a domain
+that holds for one subtype alone names it with `"subtype": 1`.
+
+A few results can differ from ArcGIS's: the current time (`Now`, `Today`) is in UTC, a shape's Z and M
+are null, and a buffer's round corners have 96 sides to the circle. Planar measures (`Area`, `Length`)
+are in the units of the layer's coordinate system, and the geodetic ones on the WGS 84 ellipsoid.
+
 ## Limits
 
 A number too large to represent (`1e999`) is an error. An expression is at most 10,000 characters and nests at most 64 levels: each parenthesis,
@@ -216,6 +257,9 @@ function call, `NOT`, sign before something other than a number, `^` and `CASE` 
 Text an expression makes is cut at 64 KiB, and a `LIKE` pattern longer than 10,000 characters
 matches nothing. A `LIKE` that would take more than about 16 million steps to match (a very long
 text against a pattern of many `%`s) is unknown.
+
+An Arcade script stops with an error, and gives null, past about 500,000 steps or 16 MB of text and
+items made for one feature, a text of 64 KiB, or 64 of its functions' calls inside one another.
 
 ## Calculate Field
 

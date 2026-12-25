@@ -1077,7 +1077,11 @@ impl<'a> Interp<'a> {
 
     /// What a field, or an expression of fields, is on each row of a table.
     fn column(&mut self, s: &Set, by: &str) -> Res<Vec<crate::Value>> {
-        let e = self.clause(s, by)?;
+        // A field's name alone needs no quotes, whatever is in it.
+        let e = match s.ds.field_index(by.trim()) {
+            Some(i) => crate::query::Expr::Field(i),
+            None => self.clause(s, by)?,
+        };
         self.spend(s.rows.len())?;
         self.hold(s.rows.len() * 32)?;
         let env = crate::query::Env::default();
