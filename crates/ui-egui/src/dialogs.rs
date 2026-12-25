@@ -89,6 +89,9 @@ pub struct Dialogs {
     pub open: Option<&'static str>,
     /// The open dialog was asked for again: it comes to the front.
     pub(crate) forward: bool,
+    /// Frames until the open dialog is raised over a feature pop-up that appeared beside it: egui
+    /// keeps a new area on top through the frame it appears in (#5850).
+    pub(crate) raise_in: u8,
     pub layer: String,
     /// The standalone table Add Field and Calculate Field act on, when opened from its view: the
     /// project it is in ([`Session::opened`]) and its id, which another project may give again;
@@ -690,12 +693,41 @@ fn explorer_center(map: &rustgis_engine::map::Map) -> Option<(f64, f64)> {
     map.body().is_earth().then(|| map.to_lonlat(map.camera.center)).flatten().map(|c| (c.x, c.y))
 }
 
+/// The layer of the window of the dialog `which`, the ones with windows of their own too.
+/// (Reload Data is a modal, above the windows' layer: no layer of this name is shown for it.)
+pub(crate) fn window_layer(which: &'static str) -> egui::LayerId {
+    let window = match which {
+        "calculateGeometry" => egui::Id::unique("geometry_calculator_compact"),
+        "publicationWizard" => egui::Id::unique("publication_wizard"),
+        "repairSource" => egui::Id::unique("repair_source"),
+        "offlineConflicts" => egui::Id::unique("offline_conflicts"),
+        _ => egui::Id::unique(("dialog", which)),
+    };
+    egui::LayerId::new(egui::Order::Middle, window)
+}
+
+/// Counts down [`Dialogs::raise_in`] and then raises the window of the dialog `which`.
+fn raise_over_pop_up(app: &mut RustGisApp, ctx: &egui::Context, which: &'static str) {
+    if app.dialogs.raise_in == 0 {
+        return;
+    }
+    app.dialogs.raise_in -= 1;
+    ctx.request_repaint();
+    if app.dialogs.raise_in == 0 {
+        ctx.move_to_top(window_layer(which));
+    }
+}
+
 /// Draws the active dialog and leaves it open on validation failure or a newly opened dialog.
 pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     // From the app's first frame, so a dialog's first frame has the focus it began with.
     record_focus_at_pass_start(ctx);
     crate::crsexplorer::show_for(app, ctx, explorer_center(app.session.map()));
-    let Some(which) = app.dialogs.open else { return };
+    let Some(which) = app.dialogs.open else {
+        app.dialogs.raise_in = 0;
+        return;
+    };
+    raise_over_pop_up(app, ctx, which);
     if which == "calculateGeometry" {
         crate::geometrycalc::show(app, ctx);
         return;
