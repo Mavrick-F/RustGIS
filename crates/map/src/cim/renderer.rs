@@ -80,6 +80,13 @@ pub(super) fn read(v: &Value, geometry: GeometryType, style: &mut Style, ctx: &m
     read_with(v, geometry, None, style, ctx);
 }
 
+/// Whether the renderer draws sized symbols of polygons above all the map's layers.
+fn above_layers(v: &Value) -> bool {
+    let sizes = text(v, "classBreakType") == "GraduatedSymbol" && flag(v, "drawGraduatedSymbolsAboveAllLayers");
+    let variable = |vv: &Value| kind(vv) == "CIMSizeClassBreaksVisualVariable" && flag(vv, "drawSizeMarkerSymbolsAboveAllLayers");
+    sizes || flag(v, "drawProportionalSymbolsAboveAllLayers") || list(v, "visualVariables").iter().any(variable)
+}
+
 fn read_with(v: &Value, geometry: GeometryType, levels: Option<&Levels>, style: &mut Style, ctx: &mut Ctx) {
     let mut r = Reader { geometry, levels, style, ctx };
     for k in ["patch", "defaultSymbolPatch"] {
@@ -114,6 +121,9 @@ fn read_with(v: &Value, geometry: GeometryType, levels: Option<&Levels>, style: 
     for vv in list(v, "visualVariables").iter().take(64) {
         r.variable(vv, v);
     }
+    if geometry == GeometryType::Polygon && above_layers(v) {
+        r.ctx.approximated(APPROXIMATED, "symbols of areas drawn above every layer, drawn with their own");
+    }
     r.style.symbol_by.get_or_insert_with(SymbolBy::default);
     r.style.size_by.get_or_insert(None);
     r.style.stroke_levels = Some(levels.is_some());
@@ -130,6 +140,11 @@ struct Reader<'s, 'c, 'a, 'i> {
     levels: Option<&'s Levels>,
     style: &'s mut Style,
     ctx: &'c mut Ctx<'a, 'i>,
+}
+
+/// The number `v` holds as `k`: 0 where it has none, as ArcGIS's files leave a 0 out.
+pub(super) fn number_kept(v: &Value, k: &str) -> Option<f64> {
+    if v.get(k).is_none() { Some(0.0) } else { num(v, k) }
 }
 
 impl Reader<'_, '_, '_, '_> {
@@ -157,7 +172,7 @@ impl Reader<'_, '_, '_, '_> {
     /// The symbol of what is in no class: none where the renderer doesn't draw it.
     fn default_symbol(&mut self, v: &Value) -> Option<Drawn> {
         let s = get(v, "defaultSymbol")?;
-        if !flag(v, "useDefaultSymbol") {
+        if !flag(v, "useDefaultSymbol") || get(v, "isDefaultSymbolVisible") == Some(&Value::Bool(false)) {
             symbol::off(s, self.ctx, 0);
             return None;
         }
@@ -301,7 +316,7 @@ impl Reader<'_, '_, '_, '_> {
             if let Some(under) = under.as_ref().filter(|_| self.geometry == GeometryType::Polygon) {
                 d = over(d, under);
             }
-            let Some(bound) = num(b, "upperBound") else { continue };
+            let Some(bound) = number_kept(b, "upperBound") else { continue };
             found.push((bound, d, text(b, "label").to_string()));
         }
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -326,7 +341,7 @@ impl Reader<'_, '_, '_, '_> {
         if get(v, "showInAscendingOrder").and_then(Value::as_bool) == Some(false) {
             self.ctx.approximated(APPROXIMATED, "classes listed from the highest, listed from the lowest");
         }
-        let low = num(v, "minimumBreak").filter(|m| found.first().is_some_and(|f| *m <= f.0)).unwrap_or(OPEN_BELOW);
+        let low = number_kept(v, "minimumBreak").filter(|m| found.first().is_some_and(|f| *m <= f.0)).unwrap_or(OPEN_BELOW);
         let excluded = text(v, "exclusionClause").trim();
         let Some(by) = value_of(v, None, self.ctx) else {
             self.ctx.dropped(DROPPED, "classes of no field or expression");
@@ -526,7 +541,7 @@ impl Reader<'_, '_, '_, '_> {
             .filter_map(|b| {
                 let s = get(b, "symbol").map(|s| get(s, "symbol").unwrap_or(s))?;
                 let size = list(s, "symbolLayers").iter().filter_map(|l| num(l, "size")).fold(0.0, f64::max);
-                Some((num(b, "upperBound")?, size)).filter(|b| b.0.is_finite() && b.1 > 0.0)
+                Some((number_kept(b, "upperBound")?, size)).filter(|b| b.0.is_finite() && b.1 > 0.0)
             })
             .collect();
         if own != "Expression" && (breaks.is_empty() || breaks.len() > 64) {

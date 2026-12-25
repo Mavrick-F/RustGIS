@@ -510,7 +510,14 @@ pub fn commands() -> Vec<C> {
             if let Some(level) = outline {
                 l.fill_outline_level = level;
             }
-            let answer = json!({"on": l.stroke_levels, "outlineLevel": l.fill_outline_level, "classOrder": l.class_order, "domainPatterns": l.domain_patterns});
+            let mut answer = json!({"on": l.stroke_levels, "outlineLevel": l.fill_outline_level});
+            // (Few layers have either.)
+            if !l.class_order.is_features() {
+                answer["classOrder"] = json!(l.class_order);
+            }
+            if l.domain_patterns {
+                answer["domainPatterns"] = json!(true);
+            }
             if unseen {
                 let text =
                     format!("{}: no polygons among the features loaded for this view; the outline level shows only if the source has some", l.name);
@@ -519,7 +526,7 @@ pub fn commands() -> Vec<C> {
             Ok(answer)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
-        .params(r#"{"layer"?, "on"?: bool (draw every feature's stacked strokes (a point layer's marks, a polygon layer's fills) of one level before the next, so casings join under the cores; a point with no marks draws its marker at level 0, a polygon with no stacked fills its fill; a layer read in place from its file draws its levels a batch of features at a time, and displaced points their marks a point at a time, both said), "outlineLevel"?: 0..255|null (for a layer with polygons: the level its outlines draw at, over that level's fills, so they lie over every neighbour's fill; null: each with its own top fill), "classOrder"?: bool|"last"|"first" (true or last: a layer of Unique Values draws its other values' features first, then its first class's and its last class's on top, each class in the data's order, as ArcGIS does; first: the first class on top, as its map services do; false: all in the data's order; a layer read in place from its file does so a batch of features at a time), "domainPatterns"?: bool (lays the hatches and marker patterns of its fills from where ArcGIS does in the map's coordinate system; false: from the system's origin)} (one of on, outlineLevel, classOrder and domainPatterns at least; the answer gives them all)"#),
+        .params(r#"{"layer"?, "on"?: bool (draw every feature's stacked strokes (a point layer's marks, a polygon layer's fills) of one level before the next, so casings join under the cores; a point with no marks draws its marker at level 0, a polygon with no stacked fills its fill; a layer read in place from its file draws its levels a batch of features at a time, and displaced points their marks a point at a time, both said), "outlineLevel"?: 0..255|null (for a layer with polygons: the level its outlines draw at, over that level's fills, so they lie over every neighbour's fill; null: each with its own top fill), "classOrder"?: bool|"last"|"first" (true or last: a layer of Unique Values draws its other values' features first, then its first class's and its last class's on top, each class in the data's order, as ArcGIS does; first: the first class on top, as its map services do; false: all in the data's order; a layer read in place from its file does so a batch of features at a time), "domainPatterns"?: bool (lays the hatches and marker patterns of its fills from where ArcGIS does in the map's coordinate system; false: from the system's origin)} (one of on, outlineLevel, classOrder and domainPatterns at least; the answer gives on and outlineLevel, and the others where set)"#),
         C::new("layer.invertPolygons", "Fill Outside Polygons", "Style › Drawing", |s, p| {
             let on = b(p, "on").ok_or("give on (true or false)")?;
             let id = s.layer_id(p)?;
@@ -606,7 +613,7 @@ pub fn commands() -> Vec<C> {
                     // A new character keeps the family of the one before; a family alone changes a character's.
                     match (ch, was, font) {
                         (Some(c), _, _) => sym.marker = Marker::Char(Glyph::new(c, font.unwrap_or(was.map_or("", |g| g.font.as_str())))),
-                        (None, Some(g), Some(fam)) => sym.marker = Marker::Char(Glyph::new(g.ch, fam)),
+                        (None, Some(g), Some(fam)) => sym.marker = Marker::Char(Glyph { ink_middle: g.ink_middle, ..Glyph::new(g.ch, fam) }),
                         _ => {}
                     }
                     if let Some(sz) = size {
@@ -2234,7 +2241,7 @@ fn keep_pictures<'a>(slots: impl Iterator<Item = &'a mut Picture>, new: Vec<&str
 /// the call can't be refused any more, so a refused one keeps no font name.
 fn keep_font(m: &mut Marker, v: &Value) {
     if let Marker::Char(g) = m {
-        *g = Glyph::new(g.ch, v.get("font").and_then(Value::as_str).unwrap_or_default());
+        *g = Glyph { ink_middle: g.ink_middle, ..Glyph::new(g.ch, v.get("font").and_then(Value::as_str).unwrap_or_default()) };
     }
 }
 

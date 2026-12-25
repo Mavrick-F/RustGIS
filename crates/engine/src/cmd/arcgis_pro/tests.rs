@@ -122,7 +122,7 @@ fn a_layer_takes_the_look_of_a_files_layer() {
 }
 
 /// A small style: a point symbol, one stored with the NUL Pro ends some with, a colour and a text symbol.
-fn style_file(dir: &std::path::Path) -> String {
+pub(crate) fn style_file(dir: &std::path::Path) -> String {
     let path = dir.join("small.stylx");
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(

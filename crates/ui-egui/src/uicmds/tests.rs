@@ -38,7 +38,7 @@ fn ui_commands_handle_hostile_params() {
     for id in ui_command_ids() {
         let cases = match id {
             // The native folder chooser bypasses the unit-test picker.
-            "ui.addFolder" => continue,
+            "ui.addFolder" | "ui.convertArcgis" => continue,
             // This reads the user's installed theme files.
             "ui.themeReload" => continue,
             // Default arguments change process-wide settings or start the loopback listener.

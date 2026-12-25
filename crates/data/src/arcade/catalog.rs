@@ -148,6 +148,8 @@ functions! {
     GroupBy "GroupBy" 3 3;
     OrderBy "OrderBy" 2 2;
     Schema "Schema" 1 1;
+    GdbVersion "GdbVersion" 1 1;
+    TimeReceived "TimeReceived" 1 1;
     SubtypeCode "SubtypeCode" 1 1;
     SubtypeName "SubtypeName" 1 1;
     Subtypes "Subtypes" 1 1;
@@ -210,7 +212,6 @@ pub(super) const UNSUPPORTED: &[&str] = &[
     "FeatureSetByPortalItem",
     "FeatureSetByRelationshipClass",
     "FeatureSetByRelationshipName",
-    "GdbVersion",
     "GetEnvironment",
     "GetFeatureSet",
     "GetFeatureSetInfo",
@@ -228,7 +229,6 @@ pub(super) const UNSUPPORTED: &[&str] = &[
     "Portal",
     "QueryGraph",
     "Simplify",
-    "TimeReceived",
     "ToLocal",
     "TrackAccelerationAt",
     "TrackAccelerationWindow",

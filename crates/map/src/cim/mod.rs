@@ -25,12 +25,15 @@ mod popup_tests;
 mod raster;
 mod renderer;
 mod source;
+#[cfg(test)]
+mod spec_tests;
 mod structure;
 #[cfg(test)]
 mod style_tests;
 pub mod stylx;
 mod symbol;
 pub mod types;
+mod unlooked;
 mod webmap;
 mod xml;
 mod xml_text;
@@ -153,6 +156,9 @@ fn strs<'v>(v: &'v Value, key: &str) -> Option<&'v str> {
 
 /// The kinds of file read here, by their extensions.
 pub const EXTENSIONS: [&str; 4] = ["aprx", "mapx", "lyrx", "pagx"];
+
+/// The kinds of file `project.importArcgis` opens on the desktop: those, and the packages of them.
+pub const DESKTOP_EXTENSIONS: [&str; 7] = ["aprx", "mapx", "lyrx", "pagx", "ppkx", "mpkx", "lpkx"];
 
 /// Whether a file name or path is one of theirs, ignoring case.
 pub fn is_file(name: &str) -> bool {

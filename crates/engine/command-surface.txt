@@ -299,7 +299,7 @@ layer.select layer? mode?
 layer.selectable layer? on?
 layer.shadow layer? dx? dy? blur? color? opacity? off?
 layer.sizeBy layer? field? min? max? minSize? maxSize? scaling?
-layer.strokeLevels layer? classOrder? domainPatterns? on? outlineLevel?
+layer.strokeLevels layer? on? outlineLevel? classOrder? domainPatterns?
 layer.swipe layer? position? off?
 layer.symbolBy layer? size? fill? stroke? strokeWidth? angle?
 layer.symbology layer? type field? expression? classes? maxClasses? method? breaks? ramp? min? max? minSize? maxSize?
@@ -472,7 +472,7 @@ project.convertArcgis path? url? folder overwrite?
 project.coordinateSystem crs? fromFirstLayer?
 project.exportLog path format?
 project.fromTemplate path? text? data? name?
-project.importArcgis path? text? data? name? url? dir? map?
+project.importArcgis path? text? data? name? url? dir? map? sources?
 project.importGeolibre path? url? text? data? dir?
 project.importQgis path? text? data? dir?
 project.log since? until? command? failed? limit?

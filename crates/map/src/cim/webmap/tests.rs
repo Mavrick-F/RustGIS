@@ -265,7 +265,7 @@ fn corpus() {
         }
     }
     let mut said: Vec<_> = said.into_iter().collect();
-    said.sort_by(|a, b| b.1.cmp(&a.1));
+    said.sort_by_key(|s| std::cmp::Reverse(s.1));
     println!("{read} read, {clean} with no loss, {layers} layers");
     said.iter().take(80).for_each(|(t, n)| println!("{n:6} {t}"));
 }
@@ -331,6 +331,13 @@ fn features_own_symbols_go_before_their_layers_renderer() {
     let fill = |row: usize| r.symbol_for(ds, row).fill.r();
     assert_eq!([fill(0), fill(1), fill(2)], [1, 9, 2]);
     assert!(report.notes.is_empty(), "{:?}", report.notes);
+    // Symbols fixed by the layer's renderer.
+    let mut fixed = map(json!([feature(dot(1))]));
+    fixed["operationalLayers"][0]["featureCollection"]["layers"][0]["layerDefinition"]["drawingInfo"]["fixedSymbols"] = json!(true);
+    let (maps, report) = read(&fixed);
+    let l = maps[0].layers.iter().find(|l| l.name == "Notes").unwrap();
+    assert!(matches!(&l.style.renderer, Some(Renderer::Single(s)) if s.fill.r() == 9));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
 }
 
 #[test]
@@ -348,7 +355,7 @@ fn a_services_reference_scale_is_its_symbols() {
 }
 
 #[test]
-fn a_map_services_first_class_is_on_top() {
+fn a_map_service_draws_its_classes_by_value() {
     let order = |renderer: Value| {
         let v = json!({"id": 0, "name": "Wells", "type": "Feature Layer", "geometryType": "esriGeometryPoint", "canModifyLayer": false,
             "drawingInfo": {"renderer": renderer}});
@@ -357,4 +364,24 @@ fn a_map_services_first_class_is_on_top() {
     let breaks = json!({"type": "classBreaks", "field": "N", "classBreakInfos": [{"classMaxValue": 5, "symbol": dot(1)}]});
     assert_eq!(order(breaks), Some(crate::ClassOrder::FirstOnTop));
     assert_eq!(order(json!({"type": "simple", "symbol": dot(1)})), Some(crate::ClassOrder::Features));
+    let values = |all: [&str; 2]| {
+        let all = all.map(|v| json!({"value": v, "symbol": dot(1)}));
+        json!({"type": "uniqueValue", "field1": "KIND", "uniqueValueInfos": all})
+    };
+    assert_eq!(order(values(["1", "0"])), Some(crate::ClassOrder::FirstOnTop));
+    assert_eq!(order(values(["0", "1"])), Some(crate::ClassOrder::LastOnTop));
+}
+
+#[test]
+fn a_picture_cut_to_whole_points_is_as_large_as_its_image() {
+    use base64::Engine as _;
+    let sized = |pixels: u32, points: i32| {
+        let mut head = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        head.extend([pixels.to_be_bytes(), pixels.to_be_bytes()].concat());
+        let data = base64::engine::general_purpose::STANDARD.encode(head);
+        let s = json!({"type": "esriPMS", "imageData": data, "contentType": "image/png", "width": points, "height": points});
+        let made = draw::renderer(&json!({"type": "simple", "symbol": s}), "esriGeometryPoint", &mut Notes::default());
+        made["symbol"]["symbol"]["symbolLayers"][0]["size"].as_f64()
+    };
+    assert_eq!((sized(23, 17), sized(32, 24), sized(32, 12)), (Some(17.25), Some(24.0), Some(12.0)));
 }

@@ -543,6 +543,7 @@ fn is_foreign_project_file(lower: &str) -> bool {
 
 /// The commands that import another program's project on a copy of the session, on a thread of its
 /// own, as maps of this one.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn imports_project(command: &str) -> bool {
     matches!(command, "project.importQgis" | "project.importArcgis")
 }
@@ -559,7 +560,7 @@ const OPEN_ITEMS: &[(&str, &str, &[&str], &str, &str)] = &[
     (
         "arcgisProject",
         "project.importArcgis",
-        &rustgis_engine::map::cim::EXTENSIONS,
+        &rustgis_engine::map::cim::DESKTOP_EXTENSIONS,
         "ArcGIS Pro project, map, layer file or layout",
         "arcgisProject",
     ),
@@ -8094,6 +8095,21 @@ impl RustGisApp {
                 }
                 #[cfg(target_arch = "wasm32")]
                 return Err("folder connections need the desktop app".into());
+            }
+            // A folder of ArcGIS Pro files, then where their projects go. The pickers are native.
+            "ui.convertArcgis" => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    return self.ask_folder(Some(tl!("Folder of ArcGIS Files")), move |app, from| {
+                        let Some(from) = from else { return Ok(Value::Null) };
+                        app.ask_folder(Some(tl!("Folder for the Converted Projects")), move |app, to| {
+                            let Some(to) = to else { return Ok(Value::Null) };
+                            app.run_by_user("project.convertArcgis", json!({"path": from, "folder": to}))
+                        })
+                    });
+                }
+                #[cfg(target_arch = "wasm32")]
+                return Err("converting a folder of ArcGIS files needs the desktop app".into());
             }
             "ui.captureMap" => {
                 let session = &mut self.session;

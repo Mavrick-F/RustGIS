@@ -208,9 +208,9 @@ fn codes_of(table: &str, domains: &std::collections::HashMap<String, String>) ->
                 let code = match (whole, code.parse::<i64>(), code.parse::<f64>()) {
                     (true, Ok(i), _) => Value::Int(i),
                     // (A text domain's `007` is no number: its field is text.)
-                    _ if child(doc.root_element(), "FieldType").is_some_and(|t| t.contains("String")) => Value::Text(code.into()),
+                    _ if child(doc.root_element(), "FieldType").is_some_and(|t| t.contains("String")) => Value::Text(code),
                     (_, _, Ok(f)) => float(f),
-                    _ => Value::Text(code.into()),
+                    _ => Value::Text(code),
                 };
                 Some((code, child(n, "Name").unwrap_or_default()))
             })

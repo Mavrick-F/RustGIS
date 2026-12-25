@@ -144,3 +144,35 @@ fn templates_come_with_their_values_and_datum_transformations_are_said_once() {
     let (_, notes) = read(map(json!([step(9, "Here_1"), step(9, "Here_1"), step(8, "There_2")])));
     assert_eq!(notes, [("the datum transformations its map chose (Here_1 and others): RustGIS's own are used".to_string(), 1)]);
 }
+
+#[test]
+fn what_a_map_asks_of_all_its_labels_is_said() {
+    let notes = |placement: Value| {
+        let (_, report) = read(&json!({"type": "CIMMapDocument", "mapDefinition": {"type": "CIMMap", "name": "m",
+            "layers": ["CIMPATH=a.json"], "generalPlacementProperties": placement}, "layerDefinitions": [roads("a", "CIMPATH=a.json")]}));
+        report.notes.iter().filter(|n| n.loss == Some(LossCode::DroppedArcgisLabel)).count()
+    };
+    let group = |name: &str| json!({"type": "CIMMaplexKeyNumberGroup", "name": name});
+    let maplex = |more: Value| {
+        let mut v =
+            json!({"type": "CIMMaplexGeneralPlacementProperties", "placementQuality": "High", "keyNumberGroups": [group("Default")]});
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        v
+    };
+    assert_eq!(notes(maplex(json!({"dictionaries": [{"type": "CIMMaplexDictionary", "name": "d"}]}))), 0);
+    assert_eq!(notes(maplex(json!({"dictionaries": [{"type": "CIMMaplexDictionary", "maplexDictionary": [{"text": "Street"}]}]}))), 1);
+    assert_eq!(notes(maplex(json!({"drawUnplacedLabels": true, "keyNumberGroups": [group("a"), group("b")]}))), 2);
+}
+
+#[test]
+fn filters_to_choose_by_hand_are_said_when_those_by_scale_are_used() {
+    let mut layer = roads("a", "CIMPATH=a.json");
+    layer["displayFilters"] = json!([{"type": "CIMDisplayFilter", "name": "near", "whereClause": "A = 1"}]);
+    let notes = |layer: &Value| {
+        let (_, report) = read(&json!({"type": "CIMLayerDocument", "layers": ["CIMPATH=a.json"], "layerDefinitions": [layer]}));
+        report.notes.iter().filter(|n| n.text.contains("display filters")).count()
+    };
+    assert_eq!(notes(&layer), 0);
+    layer["displayFilterChoices"] = json!([{"type": "CIMDisplayFilter", "name": "mine", "whereClause": "A = 2"}]);
+    assert_eq!(notes(&layer), 1);
+}

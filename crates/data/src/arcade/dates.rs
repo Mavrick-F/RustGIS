@@ -209,7 +209,11 @@ impl Interp<'_> {
             [] => return Ok(Val::Date(self.now()?)),
             // A null is read as 0.
             [Val::Null] => return Ok(Moment::from_epoch_ms(0.0).map_or(Val::Null, Val::Date)),
-            [v @ (Val::Num(_) | Val::Text(_) | Val::Date(_) | Val::DateOnly(_))] => {
+            // A text's own offset says when it is; it is shown in the scripts' zone all the same.
+            [v @ Val::Text(_)] => {
+                return Ok(self.moment(v).and_then(|d| Moment::at(d.0.micros(), Place::Ahead(0))).map_or(Val::Null, Val::Date));
+            }
+            [v @ (Val::Num(_) | Val::Date(_) | Val::DateOnly(_))] => {
                 return Ok(self.moment(v).map_or(Val::Null, Val::Date));
             }
             [Val::DateOnly(d), rest @ ..] if rest.len() <= 2 => {
@@ -234,7 +238,8 @@ impl Interp<'_> {
         // The zone can come last, as text.
         let (parts, zoned) = match args.split_last() {
             Some((Val::Text(z), parts)) if args.len() == 8 || zone(z).is_some() => (parts, self.zoned(z)?),
-            _ => (args, Place::Unknown),
+            // The scripts' own zone, UTC.
+            _ => (args, Place::Ahead(0)),
         };
         let Some(n) = self.whole(parts).filter(|_| parts.len() >= 3) else {
             return wrong("Date needs a year, a month and a day as numbers");

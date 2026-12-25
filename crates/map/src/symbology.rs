@@ -48,11 +48,15 @@ pub struct Glyph {
     pub ch: char,
     #[serde(default, skip_serializing_if = "FontName::is_default")]
     pub font: FontName,
+    /// The middle of its ink's height is at the point, as ArcGIS has it; false: its baseline is
+    /// half the font's ascent below the point.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ink_middle: bool,
 }
 
 impl Glyph {
     pub fn new(ch: char, font: &str) -> Glyph {
-        Glyph { ch, font: FontName::new(font) }
+        Glyph { ch, font: FontName::new(font), ink_middle: false }
     }
 }
 

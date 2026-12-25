@@ -2834,8 +2834,14 @@ fn render_pass(
                 && !source.is_open()
                 && is_local_shapefile(source)
             {
+                // The map view draws the rest of a map past a source known to be missing (as an
+                // imported layer's, which waits for Repair Data Source); an export says it.
+                let known = source.error.is_some() && raster::on_screen();
                 if let Err(e) = source.open() {
                     source.error = Some(e);
+                    if known {
+                        continue;
+                    }
                     *failed_source = Some(layer.instance_id());
                     return None;
                 }
@@ -24771,6 +24777,9 @@ mod tests {
         m.layer_mut(id).unwrap().class_order = rustgis_map::ClassOrder::LastOnTop;
         assert_eq!(top(&mut m), red, "the last class");
         assert_eq!(m.layers[0].rows_by_class(3, |_| true), Some(vec![2, 1, 0]));
+        m.layer_mut(id).unwrap().class_order = rustgis_map::ClassOrder::FirstOnTop;
+        assert_eq!(top(&mut m), green, "the first class");
+        m.layer_mut(id).unwrap().class_order = rustgis_map::ClassOrder::LastOnTop;
         assert_eq!(m.layers[0].rows_by_class(3, |r| r != 1), Some(vec![2, 0]), "those drawn alone");
     }
 
@@ -25936,8 +25945,6 @@ mod layer_tone_tests;
 #[cfg(test)]
 mod transparent_tests;
 
-#[cfg(test)]
-mod class_order_tests;
 #[cfg(test)]
 mod cluster_tests;
 #[cfg(test)]

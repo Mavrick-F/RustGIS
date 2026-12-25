@@ -1027,7 +1027,7 @@ impl Parser {
             _ => None,
         };
         match f {
-            F::SubtypeCode | F::SubtypeName | F::Subtypes | F::Schema | F::TypeOf => self.bare -= 1,
+            F::SubtypeCode | F::SubtypeName | F::Subtypes | F::Schema | F::TypeOf | F::GdbVersion | F::TimeReceived => self.bare -= 1,
             F::Domain | F::DomainCode | F::DomainName => {
                 if let Some((name, span)) = text(1) {
                     field_ref(&mut self.out.fields, &name, span);

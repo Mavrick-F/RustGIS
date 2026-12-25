@@ -261,10 +261,12 @@ fn places_but(
         }
     }
     // A first or last vertex already marked as a vertex isn't marked again.
-    if m.at.has(Placements::FIRST) && !vertices {
+    // (Nor is one that far along the line that the line ends before it.)
+    let past_it = along > len;
+    if m.at.has(Placements::FIRST) && !vertices && !past_it {
         push(&mut out, &mut capped, run.at_dist(along));
     }
-    if m.at.has(Placements::LAST) && !vertices {
+    if m.at.has(Placements::LAST) && !vertices && !past_it {
         let (p, dir) = run.at_dist(len - along);
         push(&mut out, &mut capped, (p, if along == 0.0 { run.dir(last.saturating_sub(1)) } else { dir }));
     }
@@ -497,6 +499,9 @@ mod tests {
         assert_eq!(at(&r, shifted), vec![(2.0, 0.0), (7.0, 0.0), (10.0, 2.0), (10.0, 7.0)]);
         let ends = LineMarkers { at: Placements::FIRST.with(Placements::LAST), ..LineMarkers::default() };
         assert_eq!(at(&r, ends), vec![(0.0, 0.0), (10.0, 10.0)]);
+        // Neither where the line ends before it.
+        assert_eq!(at(&r, LineMarkers { offset_along: 19.0, ..ends }), vec![(10.0, 9.0), (1.0, 0.0)]);
+        assert_eq!(at(&r, LineMarkers { offset_along: 21.0, ..ends }), vec![]);
         let middle = LineMarkers { at: Placements::MIDDLE, ..LineMarkers::default() };
         assert_eq!(at(&r, middle), vec![(10.0, 0.0)]);
         let inner = LineMarkers { at: Placements::INNER_VERTICES.with(Placements::SEGMENT_MIDDLES), ..LineMarkers::default() };

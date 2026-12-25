@@ -609,8 +609,13 @@ rather than drawing a plain line and saving it without the arrow.
 of Unique Values opened from an ArcGIS project draws the other values' features first, then its
 first class's, and its last class's on top, as ArcGIS does;
 `layer.strokeLevels={"layer":"Roads","classOrder":true}` does the same for any such layer, and
-`false` turns it off. Such a project, and one with a
-symbol kind only ArcGIS's symbols use, requires the `arcgis-drawing` capability.
+`false` turns it off. A layer opened from an ArcGIS map service draws its values in their order
+and its lowest class break on top (`"classOrder":"first"` where that is the first class).
+
+`layer.strokeLevels={"layer":"Parcels","domainPatterns":true}` lays the hatches and marker patterns
+of a layer's fills from where ArcGIS lays them in the map's coordinate system; layers opened from
+ArcGIS files have it on. A project with either, or with a symbol kind only ArcGIS's symbols use,
+requires the `arcgis-drawing` capability.
 
 ### Fills
 

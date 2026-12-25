@@ -18,6 +18,7 @@ This guide walks through RustGIS by task. Each page covers one part of the app:
 | [Layouts and Reports](layouts.md) | Page layouts, map series, reports, presentations and notebooks |
 | [Sharing](sharing.md) | Exports, packages and open-format web maps, layers, styles and scenes |
 | [Workspace](workspace.md) | Linked views, the Browser view, animation, profiles, offline areas, customizing the ribbon |
+| [Coming from ArcGIS Pro](from-arcgis.md) | Opening ArcGIS Pro projects, layer files, styles and web maps: what is carried over, what is reported, and converting a whole folder |
 | [Field Work](field-work.md) | The phone apps: capturing and editing by touch, the device's position and tracks, photos, offline basemaps and field packages |
 | [AI Assistant](assistant.md) | A chat pane that answers questions and acts on the map through commands |
 
