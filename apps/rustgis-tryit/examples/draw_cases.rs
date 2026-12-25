@@ -127,7 +127,11 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     if case["label_words"].is_string() {
-        let pdf = rustgis_engine::cmd::share::map_pdf(&mut s, 96.0)?;
+        // Without the scale bar and credits of an exported map, whose words ArcGIS's drawing hasn't.
+        let map = s.map_mut();
+        let view = rustgis_render::View { width: w, height: h, pixels_per_point: 1.0, camera: map.camera, sky: false };
+        let page = rustgis_render::pdf::Page::drawing(rustgis_render::render_bare_drawing(map, &view)?, w * 25.4 / 96.0, h * 25.4 / 96.0);
+        let pdf = rustgis_render::pdf::write(&[page], "case");
         std::fs::write(to("pdf"), pdf).map_err(|e| e.to_string())?;
     }
     for l in &mut s.map_mut().layers {

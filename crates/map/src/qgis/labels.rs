@@ -315,6 +315,7 @@ fn class(
         farthest: None,
         placement,
         other_positions: false,
+        in_view: None,
         stack: false,
         min_size: None,
         italic,

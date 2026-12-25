@@ -45,6 +45,7 @@ mod raster;
 pub mod raster_export;
 mod repel;
 pub mod report;
+mod seen_labels;
 mod shadow;
 mod single_image;
 mod square_labels;
@@ -9211,6 +9212,7 @@ fn render_frame_attempt(
                 };
                 let any_inside =
                     labels.in_order().zip(&label_fields).any(|(c, f)| f.is_some() && c.other_positions && c.places_inside_polygons());
+                let any_part = labels.in_order().zip(&label_fields).any(|(c, f)| f.is_some() && c.parts_in_view().is_some());
                 // Labels moved by hand (the Move Label tool): any class's, its feature known by
                 // its id. Where one was put is in view or not whatever its feature's place.
                 let any_moved = labels.in_order().zip(&label_fields).any(|(c, f)| f.is_some() && !c.moved.is_empty());
@@ -9346,7 +9348,7 @@ fn render_frame_attempt(
                             && classes.classes_of(ds_ptr, row).any(|(_, c)| moved_to(c, fid).is_some())
                     };
                     let reaches_view = || {
-                        ((any_along && matches!(g, Geometry::Line(_))) || (any_inside && matches!(g, Geometry::Polygon(_))))
+                        ((any_along && matches!(g, Geometry::Line(_))) || ((any_inside || any_part) && matches!(g, Geometry::Polygon(_))))
                             && extent_in_view()
                     };
                     let held_round = || matches!(g, Geometry::Polygon(_)) && locked_rounds.contains(&label_id(row));
@@ -9380,7 +9382,12 @@ fn render_frame_attempt(
                         }
                         // Moved by hand: one label, upright, where it was put.
                         let moved = if any_moved { moved_to(class, fid) } else { None };
-                        if point.is_none() && moved.is_none() && !along_line(class.placement, g) && !goes_inside(class, g) {
+                        if point.is_none()
+                            && moved.is_none()
+                            && !along_line(class.placement, g)
+                            && !goes_inside(class, g)
+                            && !(class.parts_in_view().is_some() && matches!(g, Geometry::Polygon(_)))
+                        {
                             continue;
                         }
                         // Its feature's place, for a callout's line back to it: off the screen too
@@ -9859,6 +9866,72 @@ fn render_frame_attempt(
                             places.push((0, cx, cy, None, glyphs));
                             text = unwrapped.take().unwrap_or_default();
                             box_area = box_of(&text);
+                        } else if let (Some(parts), Geometry::Polygon(_)) = (class.parts_in_view(), g) {
+                            // In the middle of what shows of it. Locked, where it was on the map.
+                            let held = lock.as_ref().and(map.label_lock_line_anchors.get(&(lid, label_id(row), ci, 0))).copied();
+                            let shape = unmerged.get(row).copied().flatten().unwrap_or(drawn);
+                            let size = (f64::from(bw * label_factor), f64::from(bh * label_factor));
+                            let rings: Vec<Vec<Vec<(f64, f64)>>> = match shape {
+                                Geometry::Polygon(polys) => area_labels::screen_parts(ctx, polys).unwrap_or_default(),
+                                _ => Vec::new(),
+                            }
+                            .into_iter()
+                            .map(|part| {
+                                let there = |p| to_shown(p).map(|(x, y)| (f64::from(x), f64::from(y)));
+                                part.into_iter().map(|ring| ring.into_iter().filter_map(there).collect()).collect()
+                            })
+                            .collect();
+                            let mut found = seen_labels::places(rings, (shown_w, shown_h), size);
+                            if parts == rustgis_map::symbology::LabelParts::Largest {
+                                found.truncate(1);
+                            }
+                            let turned = exprs
+                                .and_then(|e| e.angle(ds_ptr, row))
+                                .map(|a| rustgis_tiles::symbols::upright(a.to_radians()))
+                                .filter(|a| *a != 0.0);
+                            let mut at: Vec<(f32, f32)> = found.iter().filter_map(|f| from_shown((f.at.0 as f32, f.at.1 as f32))).collect();
+                            let held = held.and_then(|anchor| match &globe {
+                                Some(globe) => globe.forward(anchor),
+                                None => flat.forward(anchor).map(|p| view.to_screen(p)),
+                            });
+                            if let Some((x, y)) = held {
+                                let here = (x as f32, y as f32);
+                                match at.first_mut() {
+                                    Some(first) => *first = here,
+                                    None => at.push(here),
+                                }
+                            }
+                            if let Some(&(fx, fy)) = at.first()
+                                && from.is_none()
+                            {
+                                anchor = Some((f64::from(fx), f64::from(fy)));
+                            }
+                            // Whether its text is whole inside, on one line and on two (#4855).
+                            if may_stack
+                                && turned.is_none()
+                                && lock.is_none()
+                                && let Some(first) = found.first()
+                                && let Some(two) = rustgis_map::symbology::stacked(&text)
+                            {
+                                let two = (text::spaced_block_width(&two, csize, face, class.spacing), text::block_height(&two, csize));
+                                let holds =
+                                    |(w, h): (f32, f32)| u8::from(first.holds((f64::from(w * label_factor), f64::from(h * label_factor))));
+                                inside = (holds((bw, bh)) * AS_BUILT) | (holds(two) * ON_TWO);
+                            }
+                            if display.locked && lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
+                                let on_map = |(x, y): (f32, f32)| match &globe {
+                                    Some(globe) => globe.inverse(f64::from(x), f64::from(y)),
+                                    None => flat.inverse(view.camera.to_map(f64::from(x), f64::from(y), view.width, view.height)),
+                                };
+                                line_places = Some(LinePlaces {
+                                    anchors: at.first().map(|p| on_map(*p)).into_iter().collect(),
+                                    ..Default::default()
+                                });
+                            }
+                            for (i, at) in at.into_iter().enumerate() {
+                                let (x, y) = place_at(at, class.placement);
+                                places.push((i, x, y, turned, Vec::new()));
+                            }
                         } else {
                             let (lx, ly) = place(class.placement);
                             // Turned by its angle expression (degrees clockwise), about its centre,
@@ -14768,16 +14841,26 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
 /// without view effects; anything else, and what is pixels by nature, as pictures.
 /// Returns an actionable error if a linked archive changes during the complete drawing.
 pub fn render_drawing(map: &mut Map, view: &View) -> Result<vector::Drawing, String> {
+    drawing_with(map, view, true)
+}
+
+/// [`render_drawing`] without the scale bar and credits an exported map has, for a map set in a
+/// page or a comparison that has its own: the caller says the credits.
+pub fn render_bare_drawing(map: &mut Map, view: &View) -> Result<vector::Drawing, String> {
+    drawing_with(map, view, false)
+}
+
+fn drawing_with(map: &mut Map, view: &View, furnished: bool) -> Result<vector::Drawing, String> {
     let revisions = archive_revisions([&*map]);
     let mut failed_source = None;
-    match render_drawing_inner(map, view, &mut failed_source) {
+    match render_drawing_inner(map, view, furnished, &mut failed_source) {
         Ok(drawing) => revisions.finish(map, failed_source, Some(drawing), "could not draw the map"),
         Err(why) => revisions.finish(map, failed_source, None, &why),
     }
 }
 
 /// Completes the recording, retaining a fatal source's identity through the pixel fallback.
-fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u64>) -> Result<vector::Drawing, String> {
+fn render_drawing_inner(map: &mut Map, view: &View, furnished: bool, failed_source: &mut Option<u64>) -> Result<vector::Drawing, String> {
     let r = render_complete_recorded(map, view, failed_source).ok_or_else(|| "could not draw the map".to_string())?;
     refuse_incomplete(map, (&r.partial, &r.pending_in_place), "drawing")?;
     let mut pm = match r.recorded {
@@ -14791,8 +14874,10 @@ fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u
         }
     };
     draw_labels(&mut pm, (&r.unplaced, &r.labels, &r.label_layers), map, view.pixels_per_point as f32);
-    text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
-    draw_export_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32);
+    if furnished {
+        text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
+        draw_export_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32);
+    }
     pm.into_drawing().ok_or_else(|| "could not complete the drawing".to_string())
 }
 
