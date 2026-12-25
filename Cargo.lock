@@ -5503,9 +5503,11 @@ dependencies = [
 name = "rustgis-hdf"
 version = "0.12.0"
 dependencies = [
+ "fdeflate",
  "lz4_flex",
- "miniz_oxide 0.9.1",
  "ruzstd",
+ "serde_json",
+ "snap",
  "thiserror 2.0.21",
 ]
 
