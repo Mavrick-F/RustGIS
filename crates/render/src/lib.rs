@@ -25730,6 +25730,8 @@ mod cluster_tests;
 #[cfg(test)]
 mod displacement_tests;
 #[cfg(test)]
+mod edge_tests;
+#[cfg(test)]
 mod inverted_tests;
 #[cfg(test)]
 mod merge_tests;

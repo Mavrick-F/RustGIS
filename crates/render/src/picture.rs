@@ -761,6 +761,80 @@ pub(crate) fn marker_aspect(p: Picture) -> Option<f32> {
     marker_drawn(p).ok()
 }
 
+/// The most images a thread keeps halved, a few sizes of each marker of a map.
+const HALVED: usize = 256;
+
+/// An image's halvings, by where it is and how many times it was halved; each with the image, so
+/// one at the address of another let go isn't taken for it.
+type Halvings = std::collections::HashMap<(usize, u32), (std::sync::Weak<Pixmap>, Arc<Pixmap>)>;
+
+thread_local! {
+    static HALVINGS: RefCell<Halvings> = RefCell::new(Halvings::new());
+}
+
+/// `img` halved (each pixel the mean of four) as often as leaves it no narrower than `width`
+/// pixels, where that is at least once.
+fn halved(img: &Arc<Pixmap>, width: f32) -> Option<Arc<Pixmap>> {
+    let (mut w, mut times) = (img.width(), 0);
+    while w >= 4 && w / 2 >= width.max(1.0).ceil() as u32 && times < 12 {
+        w /= 2;
+        times += 1;
+    }
+    if times == 0 {
+        return None;
+    }
+    let at = Arc::as_ptr(img).addr();
+    HALVINGS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let mut have = |n: u32| {
+            let (of, half) = kept.get(&(at, n))?;
+            of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, img)).then(|| half.clone())
+        };
+        // From the smallest already kept.
+        let (mut n, mut now) = (1..=times).rev().find_map(|n| Some((n, have(n)?))).unwrap_or((0, img.clone()));
+        while n < times {
+            now = Arc::new(half(&now)?);
+            n += 1;
+            if kept.len() >= HALVED {
+                kept.clear();
+            }
+            kept.insert((at, n), (Arc::downgrade(img), now.clone()));
+        }
+        Some(now)
+    })
+}
+
+/// `img` at half its size, each pixel the mean of the four it covers (as many as there are at an
+/// odd edge).
+fn half(img: &Pixmap) -> Option<Pixmap> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
+    let mut out = Pixmap::new(u32::try_from(nw).ok()?, u32::try_from(nh).ok()?)?;
+    let from = img.pixels();
+    for (y, row) in out.pixels_mut().chunks_mut(nw).enumerate() {
+        for (x, to) in row.iter_mut().enumerate() {
+            let (mut sum, mut n) = ([0u32; 4], 0);
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let (sx, sy) = (2 * x + dx, 2 * y + dy);
+                if sx < w
+                    && let Some(p) = from.get(sy * w + sx)
+                {
+                    for (s, c) in sum.iter_mut().zip([p.red(), p.green(), p.blue(), p.alpha()]) {
+                        *s += u32::from(c);
+                    }
+                    n += 1;
+                }
+            }
+            let [r, g, b, a] = sum.map(|s| ((s + n / 2) / n.max(1)) as u8);
+            // (Premultiplied colours average as they are; rounded, no more than the alpha.)
+            if let Some(c) = tiny_skia::PremultipliedColorU8::from_rgba(r.min(a), g.min(a), b.min(a), a) {
+                *to = c;
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Draws picture marker `p` `width` pixels wide (as tall as its proportions make it), centred at
 /// `t`'s origin and turned with it. False if its image doesn't decode.
 pub(crate) fn draw_marker(pm: &mut Canvas, p: Picture, width: f32, t: Transform, opacity: f32) -> bool {
@@ -768,6 +842,10 @@ pub(crate) fn draw_marker(pm: &mut Canvas, p: Picture, width: f32, t: Transform,
     let pack = pm.is_recording();
     with_marker(p, pack, |img, aspect, packed| {
         let height = width * aspect;
+        // Drawn far smaller than it is, from the image halved: a bilinear sample reads four pixels
+        // only, and a thin line between them would be lost. (A vector export keeps the whole image.)
+        let less = if pack { None } else { halved(img, width) };
+        let img = less.as_ref().unwrap_or(img);
         let at = t.pre_translate(-width / 2.0, -height / 2.0).pre_scale(width / img.width() as f32, height / img.height() as f32);
         let paint = PixmapPaint { opacity, quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
         pm.draw_shared(img, packed, &paint, at);
@@ -924,6 +1002,21 @@ fn format(b64: &str) -> Option<Format> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thin line of a large picture drawn small keeps its share of ink, wherever it falls.
+    #[test]
+    fn a_picture_drawn_small_is_averaged() {
+        let mut img = Pixmap::new(257, 3).unwrap();
+        for y in 0..3 {
+            img.pixels_mut()[y * 257 + 101] = tiny_skia::PremultipliedColorU8::from_rgba(255, 0, 0, 255).unwrap();
+        }
+        let img = Arc::new(img);
+        assert!(halved(&img, 200.0).is_none(), "drawn near its size, it is itself");
+        let small = halved(&img, 16.0).unwrap();
+        assert_eq!((small.width(), small.height()), (17, 1));
+        assert!(small.pixels().iter().any(|p| (15..=17).contains(&p.alpha())), "{:?}", small.pixels());
+        assert!(Arc::ptr_eq(&small, &halved(&img, 16.0).unwrap()), "kept for the next marker");
+    }
 
     /// Picture markers take PNG and JPEG images read from their first bytes (SVG too, tested
     /// below): not a GIF (which the desktop's decoder reads and the web's doesn't), nor what isn't

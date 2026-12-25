@@ -19,6 +19,8 @@ mod raster;
 mod renderer;
 mod source;
 mod structure;
+#[cfg(test)]
+mod style_tests;
 mod symbol;
 pub mod types;
 mod webmap;
