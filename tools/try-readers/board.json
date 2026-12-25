@@ -6,13 +6,13 @@
 ],
 [
 "Pixels match OpenJPEG on 1,000 Sentinel-2 files",
-"328 of 328 so far",
+"627 of 627 so far",
 "Drawn at random by the checker, and none from a scene the builders have used. The rest are still running."
 ],
 [
 "HDF5 values match h5dump",
 "1,504 of 1,506 files",
-"The first run, before any feedback, got 1,437. One of the two left is arguable, and one may be the checker’s own script. The answers come from the checker’s own program on the official HDF5 library; comparing that program with h5dump itself is running now."
+"The first run, before any feedback, got 1,437. One of the two left is arguable, and one may be the checker’s own script. The answers come from the checker’s own program on the official HDF5 library. On a random sample of number datasets it agrees with h5dump wherever h5dump gives an answer."
 ],
 [
 "NetCDF values match NetCDF’s own library",
@@ -27,7 +27,12 @@
 [
 "HDF4 values match its own library",
 "4,698 of 4,758",
-"284 small test files. The first run got 4,261, with two wrong images and no warning; both are fixed. What is left is mostly two old image compressions, refused with a clear message. No real NASA HDF4 file has been read yet."
+"284 small test files. The first run got 4,261, with two wrong images and no warning; both are fixed. What is left is mostly two old image compressions, refused with a clear message. Real NASA files are the next line."
+],
+[
+"Real NASA MODIS files read right",
+"30 of 30",
+"First run, before the builder heard anything. 19 products from 2003 to 2026, drawn at random: every value and attribute matches the HDF4 library, and every grid sits within 2 mm of the published MODIS tiles. All are land tiles in one map projection, so other kinds of MODIS file are still untested."
 ],
 [
 "Within 1.5 times the C libraries’ time",
@@ -47,7 +52,7 @@
 [
 "Unseen NASA and Copernicus files open",
 "Last step",
-"144 fresh files are already locked away for a single final run. The NASA and Copernicus files are chosen only after the builders finish."
+"164 fresh files, 20 of them from NASA’s MODIS, are already locked away for a single final run. More NASA and Copernicus files are chosen only after the builders finish."
 ],
 [
 "Opens in RustGIS on desktop, browser and phone",
