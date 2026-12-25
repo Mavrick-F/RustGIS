@@ -749,7 +749,7 @@ fn an_installed_symbol_font_draws_its_own_characters() {
         let (d, notes) = read(font, code, glyphs);
         assert!(d.is_some() && notes.len() == 1 && notes[0].contains(font) && notes[0].contains(what), "{notes:?}");
     };
-    said("Made Up Signs", 66, Some(here), "hasn't them");
+    said("Made Up Signs", 66, Some(here), "character 66 ");
     said("Wingdings", 108, Some(here), "isn't installed here");
     said("Wingdings", 108, None, "plain shapes");
     said("Wingdings", 108, Some(|_, _, _| FontGlyph::OutOfReach), "browser");
@@ -775,4 +775,30 @@ fn symbols_sized_in_metres_go_by_the_scale_of_a_metre_a_point() {
     assert!((scale.unwrap() - 0.75 / 0.000_28).abs() < 1.0, "{scale:?}");
     assert!(fixed && !said);
     assert_eq!(read(false), (None, false, false));
+}
+
+#[test]
+fn other_values_turned_off_are_not_drawn() {
+    let v = |shown: bool| {
+        json!({"type": "CIMUniqueValueRenderer", "fields": ["ZONE"], "useDefaultSymbol": true, "isDefaultSymbolVisible": shown,
+        "defaultSymbol": poly(json!([fill(rgb(9, 9, 9))])),
+        "groups": [{"type": "CIMUniqueValueGroup", "classes": [class("A", "", "First", rgb(1, 2, 3))]}]})
+    };
+    for shown in [true, false] {
+        let (s, notes) = style(&v(shown), GeometryType::Polygon);
+        let Some(Renderer::Unique { other_off, .. }) = s.renderer else { panic!() };
+        assert!(notes.is_empty() && other_off != shown, "{shown} {notes:?}");
+    }
+}
+
+#[test]
+fn symbols_of_areas_above_every_layer_are_said() {
+    let v = |how: &str| {
+        json!({"type": "CIMClassBreaksRenderer", "classBreakType": how, "field": "POP",
+        "drawGraduatedSymbolsAboveAllLayers": true,
+        "breaks": [{"type": "CIMClassBreak", "upperBound": 10, "symbol": poly(json!([fill(rgb(1, 1, 1))]))}]})
+    };
+    let said = |how: &str, g| style(&v(how), g).1.iter().any(|n| n.contains("above every layer"));
+    assert!(said("GraduatedSymbol", GeometryType::Polygon));
+    assert!(!said("GraduatedColor", GeometryType::Polygon) && !said("GraduatedSymbol", GeometryType::Point));
 }

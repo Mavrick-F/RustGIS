@@ -535,13 +535,15 @@ fn character(v: &Value, ctx: &mut Ctx) -> Vec<Piece> {
         FontGlyph::Drawn(shape) if shape.is_empty() => return Vec::new(),
         FontGlyph::Drawn(shape) => return vec![Piece::Ink { path: moved(&shape, scaled), wound: true, fill, pen: outline }],
         FontGlyph::NotInstalled => "which isn't installed here (install it and import again)",
-        FontGlyph::NoCharacter => "which hasn't them as it is installed here",
+        FontGlyph::NoCharacter => "whose copy installed here lacks that",
         FontGlyph::OutOfReach => "which the browser can't read even where it is installed (the desktop app can)",
     };
     let (parts, known) = glyph::shape(font, code);
-    let how = if known { "plain shapes like them" } else { "circles" };
+    // (One whose shape isn't known is named by its number, to be looked up in the font's table.)
+    let which = if known { "characters".to_string() } else { format!("character {code}") };
+    let how = if known { "plain shapes like them" } else { "a circle" };
     let font: String = font.chars().take(40).collect();
-    ctx.approximated(LossCode::ApproximatedArcgisSymbol, format!("characters of the font {font:?}, {why}, drawn as {how}"));
+    ctx.approximated(LossCode::ApproximatedArcgisSymbol, format!("{which} of the font {font:?}, {why}, drawn as {how}"));
     parts
         .into_iter()
         .flat_map(|p| match p {
