@@ -5631,55 +5631,25 @@ impl RustGisApp {
             if id == "project.open" {
                 return readjob::run(self, "project.open", params);
             }
-            // Saving writes the whole project, up to a gigabyte, on a thread of its own, with
-            // progress and Cancel; the project is marked saved as it was when Save was asked.
-            if matches!(id, "project.save" | "project.saveAs") && self.services.download.is_none() {
-                let command = match id {
-                    "project.save" => "project.save",
-                    _ => "project.saveAs",
-                };
-                return self.dispatch_background_start(command, params, exportjob::start);
-            }
-            // Publishing hashes, reads and writes the whole file: on a thread of its own, with
-            // progress and Cancel, as an export is.
-            if id == "source.publish" {
-                let params = if params.is_null() { json!({}) } else { params };
-                // Refused before it starts (another export running, no record): said, as Command
-                // Search shows no answer.
-                return self.dispatch_background_start("source.publish", params, exportjob::start);
-            }
-            // Exporting a layer to a database writes every feature: on a thread of its own, with
-            // progress and Cancel, as an export is.
-            if id == "pg.exportLayer" {
-                let params = if params.is_null() { json!({}) } else { params };
-                return self.dispatch_background_start("pg.exportLayer", params, exportjob::start);
-            }
-            // A block's model waits for elevation tiles and draws its texture (#2319).
-            if id == "map.exportBlock" {
-                return self.dispatch_background_start("map.exportBlock", params, exportjob::start);
-            }
-            // Table exports, field packages, Share As / Manage shares and STAC downloads can all
-            // work on large inputs; an animation draws up to 3,000 frames (#4600, #2922).
-            if let Some(command) = [
-                "share.exportTable",
-                "offline.package",
-                "stac.download",
-                "animation.export",
-                "share.webMap",
-                "share.webLayer",
-                "share.locator",
-                "share.geodataService",
-                "share.webScene",
-                "share.linkChart",
-                "share.saveWebMap",
-                "share.replaceWebLayer",
-                "share.saveWebScene",
-                "share.saveWebLinkChart",
-                "share.upload",
-            ]
-            .into_iter()
-            .find(|c| *c == id)
-            {
+            // The same writer the export dialogs use. Save offered to a download service and
+            // conversion returning text need their inline answers. A map export waits inline
+            // for a pending style view, which must move the map before the export captures it.
+            let export_inline = match id {
+                "project.save" | "project.saveAs" => self.services.download.is_some(),
+                "data.convert" => params.get("path").and_then(Value::as_str).is_none(),
+                "share.exportMap" if self.session.style_view.is_some() => {
+                    if let Err(error) = exportjob::idle(self) {
+                        let mark = self.session.notice_mark();
+                        self.command_failed(id, &error, mark);
+                        return Err(error);
+                    }
+                    true
+                }
+                "share.analyzeGeoLens" | "share.publishGeoLens" => true,
+                _ => false,
+            };
+            if !export_inline && let Some((command, _)) = rustgis_engine::cmd::exports::runs_in_background(id) {
+                let params = if params.is_null() && matches!(command, "source.publish" | "pg.exportLayer") { json!({}) } else { params };
                 return self.dispatch_background_start(command, params, exportjob::start);
             }
             // A command that makes a raster grows with its input: on a thread of its own, its

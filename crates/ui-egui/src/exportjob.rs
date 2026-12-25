@@ -811,6 +811,31 @@ mod tests {
     }
 
     #[test]
+    fn export_by_id_lands_the_requested_layer_file() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cities.geojson");
+        let params = json!({"layer": "Cities", "path": path});
+        let mark = app.session.notice_mark();
+        app.run("share.exportLayer", params.clone()).unwrap();
+        let error = app.run("share.exportLayer", params).unwrap_err();
+        assert!(error.contains("Export Features") && error.contains("still running"), "{error}");
+        assert!(app.session.notices_since(mark).iter().any(|n| n.error && n.text == error));
+
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while land(&mut app) {
+            assert!(std::time::Instant::now() < end, "the export never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: export workers publish completion to the frame's polled slot
+        }
+        let (written, _) = rustgis_engine::data::io::read_path(&path).unwrap();
+        let cities = &app.session.map().layer_by_name("Cities").unwrap().dataset;
+        assert_eq!(written.features.len(), cities.features.len());
+        let exported = format!("Exported {}", path.display());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text == exported && !n.error));
+    }
+
+    #[test]
     fn export_features_writes_on_a_thread_and_lands() {
         let mut app = RustGisApp::with_sample();
         app.session.active_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);

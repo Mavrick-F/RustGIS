@@ -2891,12 +2891,9 @@ mod tests {
         // These commands have no direct desktop route. An ID call can still hold the window
         // (#5705), even if a pane or dialog has a worker for the same command.
         const EXCEPTIONS: &[(&str, &str)] = &[
-            ("data.convert", "Writes inline by ID (#5705). Workflows has a worker"),
             ("ee.signIn", "Sign-in flow owns its worker. Direct calls can run inline (#5705)"),
             ("layer.addData", "Picker queues reads. Direct reads can run inline (#5705)"),
             ("layer.reloadData", "Layer controls and watcher queue reloads. Inline by ID (#5705)"),
-            ("layout.export", "Writes inline by ID (#5705). layout export has a worker"),
-            ("map.exportOrbit", "Writes inline by ID (#5705). Export Orbit has a worker"),
             ("model.run", "Model pane prepares a copy. Inline by ID (#5705)"),
             ("profile.alongLine", "Profile pane owns the chart job. Inline by ID (#5705)"),
             ("profile.alongSelected", "Profile pane owns the chart job. Inline by ID (#5705)"),
@@ -2905,12 +2902,8 @@ mod tests {
             ("profile.crossSection", "Profile pane owns the chart job. Inline by ID (#5705)"),
             ("raster.gcpFit", "Georeference pane queues the fit. Inline by ID (#5705)"),
             ("raster.georeference", "Georeference pane queues the warp. Inline by ID (#5705)"),
-            ("report.export", "Writes inline by ID (#5705). report export has a worker"),
             ("script.run", "Script pane prepares a copy. Inline by ID (#5705)"),
             ("share.analyzeGeoLens", "Runs inline by ID (#5705)"),
-            ("share.exportLayer", "Writes inline by ID (#5705). Export Layer has a worker"),
-            ("share.exportMap", "Writes inline by ID (#5705). Export Map has a worker"),
-            ("share.exportRaster", "Writes inline by ID (#5705). Export Raster has a worker"),
             ("share.publishGeoLens", "Runs inline by ID (#5705)"),
         ];
 
@@ -2955,6 +2948,7 @@ mod tests {
             // Exercise inputs that make each conditional route eligible.
             let params = match id {
                 "analysis.lineOfSight" => json!({"layer": dem_id, "from": [0.5, 0.5], "to": [1.5, 1.5]}),
+                "data.convert" => json!({"path": "sites.geojson", "format": "geojson"}),
                 "info.fileLayers" => json!({"path": "layers.lpk"}),
                 "layer.addDatabase" => json!({"database": "layers.duckdb"}),
                 "layer.addDataBytes" => json!({"fileName": "grid.asc"}),
