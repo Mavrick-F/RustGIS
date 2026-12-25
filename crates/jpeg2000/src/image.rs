@@ -414,14 +414,12 @@ impl Image {
                     lock(&notes).push((tile, "it isn't in the file, and its samples were left at 0".into()));
                     return Ok(());
                 };
+                lock(&notes).extend(prepared.notes.into_iter().map(|n| (tile, n)));
                 if prepared.work.wants.is_empty() {
                     return Ok(());
                 }
                 let (samples, more) = decode_tile(src, &prepared.tile, &siz.components, &prepared.work, inner)?;
-                {
-                    let mut notes = lock(&notes);
-                    notes.extend(prepared.notes.into_iter().chain(more).map(|n| (tile, n)));
-                }
+                lock(&notes).extend(more.into_iter().map(|n| (tile, n)));
                 for (grid, w) in samples.iter().zip(&prepared.work.wants) {
                     for (plane, _) in planes.iter().zip(&window.components).filter(|(_, c)| **c == w.comp) {
                         let mut plane = lock(plane);

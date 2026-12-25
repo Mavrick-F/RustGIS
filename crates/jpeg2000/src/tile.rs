@@ -79,7 +79,10 @@ impl Packets {
         let mut packed: Option<Vec<u8>> = None;
         for part in parts {
             let hint = PART_HINT.min(part.end.saturating_sub(part.at));
-            let (marker, body, mut at) = segment(src, part.at, hint)?;
+            let (marker, body, mut at) = match segment(src, part.at, hint) {
+                Err(Error::Format(_) | Error::Truncated { .. }) if listed => return Ok(Err(Mismatch)),
+                other => other?,
+            };
             if listed {
                 let mut c = Cur::new(&body);
                 let same = marker == SOT
