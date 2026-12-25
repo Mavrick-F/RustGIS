@@ -34031,6 +34031,15 @@ fn layer_rename_preserves_ambiguous_model_input_spelling() {
     s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("1 project reference(s)")));
     assert_eq!(s.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some(" Cities "));
+
+    let table = rustgis_data::Dataset::new("People", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    s.run("layer.rename", &json!({"layer":"Towns","name":"9001"})).unwrap();
+    s.project.models.last_mut().unwrap().graph.as_mut().unwrap().nodes[0].layer = Some(" 9001 ".into());
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"9001","name":"Places"})).unwrap();
+    assert_eq!(s.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some(" 9001 "));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("standalone table")));
 }
 
 #[test]

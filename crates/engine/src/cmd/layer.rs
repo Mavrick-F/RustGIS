@@ -14177,8 +14177,17 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
         project_reference(&mut report.layer);
     }
     let mut saved_inputs = 0;
+    // A graph can run on another map where the same input selects a table by name or id.
+    let table_fallback = s.project.maps.len() > 1 && crate::project::find_table(&s.project.tables, old).is_some();
+    let mut table_inputs = 0usize;
     for model in &mut s.project.models {
-        saved_inputs += crate::model::follow_layer_rename(model, old, &mut project_reference);
+        saved_inputs += crate::model::follow_layer_rename(model, old, &mut |name| {
+            if table_fallback && name.eq_ignore_ascii_case(old) {
+                table_inputs += 1;
+            } else {
+                project_reference(name);
+            }
+        });
     }
     for workspace in &mut s.project.workspaces {
         for image in &mut workspace.images {
@@ -14189,6 +14198,12 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
         for model in &s.project.models {
             project_destination_refs += crate::model::count_parameter_inputs(model, |name| name.eq_ignore_ascii_case(new));
         }
+    }
+    if table_inputs > 0 {
+        s.notify_text(NoticeText::format(
+            "{count} saved model input(s) still name '{old}' because that name can select a standalone table on another map. Check the intended input.",
+            [("count", table_inputs.to_string().into()), ("old", old.to_string().into())],
+        ), false);
     }
     if saved_inputs > 0 {
         let key = if saved_inputs == 1 {
