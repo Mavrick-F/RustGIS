@@ -5650,6 +5650,7 @@ dependencies = [
  "rustgis-engine",
  "rustgis-geom",
  "rustgis-map",
+ "rustgis-render",
  "serde_json",
  "wasm-bindgen",
 ]

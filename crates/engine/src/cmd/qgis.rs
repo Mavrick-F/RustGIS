@@ -1199,7 +1199,9 @@ fn add_styled_layer(
             }
         }
         // (Said where they were read: what of them RustGIS doesn't keep.)
-        Source::Features(ds) => super::layer::add_dataset(s, ds.as_ref().clone()),
+        Source::Features(ds) => {
+            super::layer::add_dataset(s, ds.as_ref().clone());
+        }
         Source::Web { url, x, y } => {
             let before = s.active_layer;
             let mut q = json!({"url": url, "name": name, "zoom": false});
