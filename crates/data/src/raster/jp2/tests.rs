@@ -1,5 +1,7 @@
 //! The files `testdata/jp2/*.j2k` are made for these tests with `opj_compress` from the formulas
-//! named here; the boxes around them are written here.
+//! named here; the boxes around them are written here. What a read loses is tested here both ways,
+//! lossy and clean, as the other raster readers' losses are in their own tests:
+//! `reading_loss_table.rs` compares feature layers.
 
 use super::*;
 use crate::raster;
@@ -239,4 +241,27 @@ fn a_world_file_places_it() {
     let r = raster::read_path(&path).unwrap();
     assert!(r.georeferenced, "{:?}", r.lost);
     assert_eq!((r.transform.origin_x, r.transform.origin_y, r.transform.pixel_width), (10.0, 50.0, 0.5));
+}
+
+/// Read in place, a block of a damaged file is an error or the whole file's pixels, never others.
+#[test]
+fn a_block_of_a_damaged_file_isnt_drawn_as_if_whole() {
+    use super::super::cog;
+    let whole = placed_grey();
+    let decode = |bytes: &[u8]| {
+        let have = Sparse::default().with(0, bytes.to_vec()).with_len(bytes.len() as u64);
+        let Ok(Parse::Done(layout)) = cog::layout(&have) else { panic!("its header is whole") };
+        (0..layout.levels[0].tiles())
+            .map(|i| cog::decode_tile(&have, &layout, 0, i, Vec::new()).map(|b| b[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    };
+    let good = decode(&whole);
+    assert!(good.iter().all(|b| b.is_ok()));
+    let cut = decode(&whole[..whole.len() - GREY.len() / 3]);
+    assert!(cut.iter().any(|b| b.is_err()), "part of it is missing");
+    for (a, b) in good.iter().zip(&cut) {
+        if let (Ok(a), Ok(b)) = (a, b) {
+            assert_eq!(a, b);
+        }
+    }
 }

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use rustgis_hdf::netcdf::{Attribute, File, Selection, Type, Values, Variable};
+use rustgis_hdf::netcdf::{Attribute, File, Files, Selection, Type, Values, Variable};
 use rustgis_hdf::{Control, Error, Source};
 use serde_json::{Map, Number, Value};
 
@@ -71,13 +71,39 @@ fn bad(m: impl Into<String>) -> DataError {
 pub struct Opened {
     file: File,
     store: Store,
+    /// Whether the file ends before the values its header places in it, which read as 0.
+    cut: bool,
 }
 
+/// Whether a classic file is shorter than the values its variables have. (An HDF5 file cut short
+/// doesn't open, or the part missing doesn't read.)
+fn is_cut(file: &File, src: &dyn Source) -> bool {
+    let Some(len) = src.len().filter(|_| is_classic(file)) else { return false };
+    file.variables.iter().enumerate().any(|(i, v)| {
+        let Some(last) = v.shape.iter().map(|n| n.checked_sub(1)).collect::<Option<Vec<u64>>>() else { return false };
+        let one = vec![1; last.len()];
+        file.plan(src, i, &Selection::new(last, one)).is_ok_and(|ranges| ranges.iter().any(|r| r.end > len))
+    })
+}
+
+fn is_classic(file: &File) -> bool {
+    file.dataset(0).is_none() && !file.variables.is_empty()
+}
+
+/// Whether `bytes` are a NetCDF file that ends before its values do.
+pub fn is_cut_short(bytes: &[u8]) -> bool {
+    let src = Held(bytes);
+    File::open(&src).is_ok_and(|file| is_cut(&file, &src))
+}
+
+/// What a download that ends early is refused with.
+pub const CUT_SHORT: &str = "the file is cut short: it ends before the values its header says it holds. Try the download again";
+
 impl Opened {
-    fn open(src: &dyn Source) -> std::result::Result<Opened, Error> {
-        let file = File::open(src)?;
-        let store = store_of(&file);
-        Ok(Opened { file, store })
+    fn open(src: &dyn Source, files: Option<&dyn Files>) -> std::result::Result<Opened, Error> {
+        let file = File::open_with(src, files)?;
+        let (store, cut) = (store_of(&file), is_cut(&file, src));
+        Ok(Opened { file, store, cut })
     }
 
     pub fn store(&self) -> &Store {
@@ -111,15 +137,16 @@ impl Opened {
     }
 
     /// The bytes of the piece `key`, filled out to a whole one at the variable's edge; `None` for
-    /// one there isn't.
-    fn read(&self, src: &dyn Source, key: &str) -> std::result::Result<Option<Vec<u8>>, Error> {
+    /// one there isn't. What the decoder says of them is kept with the store ([`zarr::losses_of`]).
+    fn read(&self, src: &dyn Source, files: Option<&dyn Files>, key: &str) -> std::result::Result<Option<Vec<u8>>, Error> {
         let Some((variable, start, count, whole)) = self.piece(key) else { return Ok(None) };
         let Some(array) = key.rsplit_once('/').and_then(|(path, _)| self.store.array(path)) else { return Ok(None) };
         let size = array.dtype.size as u64;
         let bytes = whole.checked_mul(size).filter(|n| *n <= zarr::MAX_CHUNK_FILE);
         let bytes = bytes.ok_or_else(|| Error::TooLarge(format!("{}: a chunk of {whole} values is too large to read", array.path)))?;
         let control = Control { threads: crate::threads::max(), ..Control::default() };
-        let values = self.file.read(src, variable, &Selection::new(start, count.clone()), &control)?;
+        let (values, notes) = self.file.read_with(src, files, variable, &Selection::new(start, count.clone()), &control)?;
+        self.store.said.add(key, notes);
         let read = little_endian(&values).ok_or_else(|| Error::Unsupported(format!("{}: its values aren't numbers", array.path)))?;
         if count == array.chunks || count.is_empty() {
             return Ok(Some(read));
@@ -309,7 +336,7 @@ fn store_of(file: &File) -> Store {
         arrays.push(array);
     }
     name_coordinates(&mut arrays);
-    Store { arrays, notes: file.notes.clone() }
+    Store { arrays, notes: file.notes.clone(), ..Store::default() }
 }
 
 /// Gives a dimension without a coordinate variable of its own name the one variable that lies
@@ -432,9 +459,10 @@ const MOST: u64 = 16 << 20;
 
 impl Reader {
     /// The bytes read from `at`; `asked` were asked for, so fewer mean the file ends there.
-    pub fn give(&mut self, at: u64, bytes: Vec<u8>, asked: u64) {
-        let short = (bytes.len() as u64) < asked && !self.values.len_known();
-        let end = at.saturating_add(bytes.len() as u64);
+    /// `length` is the whole file's, when its server says.
+    pub fn give(&mut self, at: u64, bytes: Vec<u8>, asked: u64, length: Option<u64>) {
+        let short = ((bytes.len() as u64) < asked || length.is_some()) && !self.values.len_known();
+        let end = length.unwrap_or_else(|| at.saturating_add(bytes.len() as u64));
         let mut held = std::mem::take(&mut self.values).with(at, bytes);
         if short {
             held = held.with_len(end);
@@ -473,7 +501,8 @@ impl Reader {
         if let Some(opened) = &self.opened {
             return Ok(Step::Ready(opened.clone()));
         }
-        Ok(match self.step(|src| Opened::open(src))? {
+        Ok(match self.step(|src| Opened::open(src, None))? {
+            Step::Ready(opened) if opened.cut => return Err(bad(CUT_SHORT)),
             Step::Ready(opened) => {
                 let opened = Arc::new(opened);
                 self.opened = Some(opened.clone());
@@ -500,7 +529,8 @@ impl Reader {
                 continue;
             }
             crate::progress::check()?;
-            match self.step(|src| opened.read(src, key))? {
+            match self.step(|src| opened.read(src, None, key))? {
+                Step::Ready(_) if is_classic(&opened.file) && opened.store.said.has(key) => return Err(bad(CUT_SHORT)),
                 Step::Ready(Some(bytes)) => drop(self.done.insert(key.clone(), bytes)),
                 Step::Ready(None) => {}
                 Step::Need(ranges) => {
@@ -573,6 +603,7 @@ pub fn is_file(path: &std::path::Path) -> bool {
 pub struct Local {
     opened: Arc<Opened>,
     file: super::jp2::OpenFile,
+    beside: beside::Beside,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -595,18 +626,22 @@ pub fn open(path: &std::path::Path) -> Result<Local> {
     if let Some(revision) = &revision {
         let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, opened)) = kept.iter().find(|(p, r, _)| p == path && r == revision) {
-            return Ok(Local { opened: opened.clone(), file });
+            return Ok(Local { opened: opened.clone(), file, beside: beside::Beside::new(path) });
         }
     }
-    let opened = Arc::new(Opened::open(&file).map_err(fail)?);
-    if let Some(revision) = revision {
+    let beside = beside::Beside::new(path);
+    let mut opened = Opened::open(&file, Some(&beside)).map_err(|e| beside.refused_or(e))?;
+    opened.store.notes.extend(beside.take_refusals());
+    let opened = Arc::new(opened);
+    // What one with parts in other files holds changes as they do.
+    if let Some(revision) = revision.filter(|_| !beside.asked()) {
         let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         kept.retain(|(p, ..)| p != path);
         kept.push((path.to_path_buf(), revision, opened.clone()));
         let excess = kept.len().saturating_sub(4);
         kept.drain(..excess);
     }
-    Ok(Local { opened, file })
+    Ok(Local { opened, file, beside })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -614,7 +649,9 @@ impl Local {
     /// The piece `key` names, `None` for one there isn't.
     pub fn piece(&self, key: &str) -> Result<Option<Vec<u8>>> {
         crate::progress::check()?;
-        self.opened.read(&self.file, key).map_err(fail)
+        let read = self.opened.read(&self.file, Some(&self.beside), key).map_err(|e| self.beside.refused_or(e))?;
+        self.opened.store.said.add(key, self.beside.take_refusals());
+        Ok(read)
     }
 }
 
@@ -635,11 +672,11 @@ pub fn read_path(path: &std::path::Path, layer: Option<&str>, crs: Option<&str>)
 /// As [`read_path`], from a file's bytes (an upload, a download).
 pub fn read_bytes(name: &str, bytes: &[u8], layer: Option<&str>, crs: Option<&str>) -> Result<(String, Raster)> {
     let src = Held(bytes);
-    let opened = Opened::open(&src).map_err(fail)?;
+    let opened = Opened::open(&src, None).map_err(fail)?;
     let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
     let mut piece = |key: &str| {
         crate::progress::check()?;
-        opened.read(&src, key).map_err(fail)
+        opened.read(&src, None, key).map_err(fail)
     };
     read(&opened, &mut piece, stem, layer, crs)
 }
@@ -756,11 +793,6 @@ fn read_steps(opened: &Opened, piece: Pieces, stem: &str, layer: Option<&str>, c
             r.lost.push(Note::plain(format!("it has {} more variables ({shown}{tail}): add one with \"layer\"", more.len())));
         }
     }
-    if !store.notes.is_empty() {
-        let shown = store.notes.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
-        let tail = if store.notes.len() > 3 { format!("; and {} more", store.notes.len() - 3) } else { String::new() };
-        r.lost.push(Note::loss(LossCode::DroppedValue, format!("parts of the file aren't read: {shown}{tail}")));
-    }
     Ok((sel.label(), r))
 }
 
@@ -843,5 +875,7 @@ pub fn read_or_convert(path: &std::path::Path, layer: Option<&str>, crs: Option<
 
 const NO_VARIABLE: &str = "the file has no variable that can be read as a map (one with two dimensions or more)";
 
+#[cfg(not(target_arch = "wasm32"))]
+mod beside;
 #[cfg(test)]
 mod tests;

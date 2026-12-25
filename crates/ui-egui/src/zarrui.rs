@@ -136,7 +136,7 @@ impl State {
         }
         file.version.learn(got.validators);
         if let (_, Some((a, b))) = cache::split_range(key) {
-            file.reader.give(a, got.bytes, cache::range_len(a, b).unwrap_or(0));
+            file.reader.give(a, got.bytes, cache::range_len(a, b).unwrap_or(0), file.version.length);
         }
         Ok(())
     }

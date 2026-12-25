@@ -1,5 +1,6 @@
 //! The files `testdata/netcdf/*.nc` are made for these tests with `ncgen`: their values follow the
-//! formulas named here.
+//! formulas named here. What a read loses is tested here both ways, lossy and clean, as the other
+//! raster readers' losses are in their own tests: `reading_loss_table.rs` compares feature layers.
 
 use super::*;
 use crate::raster;
@@ -119,7 +120,7 @@ fn a_file_reads_from_the_ranges_asked_for() {
         let answer = |reader: &mut Reader, ranges: Vec<(u64, u64)>| {
             for (a, b) in ranges {
                 let end = (b as usize).min(bytes.len());
-                reader.give(a, bytes[(a as usize).min(end)..end].to_vec(), b - a);
+                reader.give(a, bytes[(a as usize).min(end)..end].to_vec(), b - a, None);
             }
         };
         let mut rounds = 0;
@@ -164,4 +165,127 @@ fn a_file_on_disk_reads_by_its_name_and_a_grd_by_its_contents() {
     let surfer = dir.path().join("s.grd");
     std::fs::write(&surfer, "DSAA\n2 2\n").unwrap();
     assert!(!is_file(&surfer));
+}
+
+/// HDF5: `t(lat=3, lon=4)`, a virtual dataset whose rows are `/row` (1, 2, 3, 4) of `part.h5`, of
+/// `../part.h5` and of `leads.h5`.
+const VIRTUAL: &[u8] = include_bytes!("../../../testdata/netcdf/virtual.h5");
+const PART: &[u8] = include_bytes!("../../../testdata/netcdf/part.h5");
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn values_in_other_files_are_read_beside_the_file_only() {
+    let outer = tempfile::tempdir().unwrap();
+    let folder = outer.path().join("data");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(outer.path().join("part.h5"), PART).unwrap();
+    std::fs::write(folder.join("part.h5"), PART).unwrap();
+    let path = folder.join("virtual.h5");
+    std::fs::write(&path, VIRTUAL).unwrap();
+    let row = |r: &Raster, y: usize| r.bands[0].data[y * 4..(y + 1) * 4].to_vec();
+    let empty = |v: Vec<f32>| v.iter().all(|v| v.is_nan());
+    let said = |r: &Raster, what: &str| r.lost.iter().filter(|n| n.loss == Some(LossCode::DroppedValue) && n.contains(what)).count();
+
+    // The one in the folder above is there, but isn't read; the third isn't there.
+    let r = raster::read_path_with(&path, Some("t"), None).unwrap();
+    assert_eq!(row(&r, 0), [1.0, 2.0, 3.0, 4.0]);
+    assert!(empty(row(&r, 1)) && empty(row(&r, 2)), "{:?}", r.bands[0].data);
+    assert_eq!(said(&r, "\"../part.h5\" it takes values from isn't read: only a file in the same folder"), 1, "{:?}", r.lost);
+
+    // The third, a symbolic link to the one above, leads out; within the folder it is followed.
+    #[cfg(unix)]
+    {
+        let link = folder.join("leads.h5");
+        std::os::unix::fs::symlink("../part.h5", &link).unwrap();
+        let r = raster::read_path_with(&path, Some("t"), None).unwrap();
+        assert!(empty(row(&r, 2)));
+        assert_eq!(said(&r, "a symbolic link leads out"), 1, "{:?}", r.lost);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("part.h5", &link).unwrap();
+        let r = raster::read_path_with(&path, Some("t"), None).unwrap();
+        assert_eq!(row(&r, 2), [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(said(&r, "a symbolic link"), 0, "{:?}", r.lost);
+    }
+
+    // From bytes alone (an upload, the browser) none is read, and that is said.
+    let r = read_bytes("virtual.h5", VIRTUAL, Some("t"), None);
+    match r {
+        Ok((_, r)) => assert!(empty(r.bands[0].data.clone()) && said(&r, "") > 0, "{:?}", r.lost),
+        Err(e) => assert!(e.to_string().contains("other file"), "{e}"),
+    }
+}
+
+/// Every way a name can lead out of the file's folder.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_name_that_leads_out_of_the_folder_is_refused_and_said() {
+    use rustgis_hdf::netcdf::Files;
+    let outer = tempfile::tempdir().unwrap();
+    let folder = outer.path().join("data");
+    std::fs::create_dir_all(folder.join("below/deeper")).unwrap();
+    for place in ["out.h5", "data/in.h5", "data/below/in.h5"] {
+        std::fs::write(outer.path().join(place), PART).unwrap();
+    }
+    let open = |name: &str| {
+        let beside = beside::Beside::new(&folder.join("main.h5"));
+        let found = beside.open(name).unwrap().is_some();
+        (found, beside.take_refusals())
+    };
+    for name in ["in.h5", "./in.h5", "below/in.h5"] {
+        assert_eq!(open(name), (true, Vec::new()), "{name}");
+    }
+    assert_eq!(open("nowhere.h5"), (false, Vec::new()), "the reader says it isn't there");
+    let absolute = outer.path().join("out.h5").display().to_string();
+    let inside = folder.join("in.h5").display().to_string();
+    let long = "a".repeat(5000);
+    let mut refused = vec![
+        "../out.h5", "below/../../out.h5", "below/../in.h5", "..", ".", "", "below", &absolute, &inside, "http://127.0.0.1/in.h5",
+        "file:in.h5", "C:in.h5", "\\\\host\\in.h5", "..\\out.h5", "in.h5\0", &long,
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("../out.h5", folder.join("link.h5")).unwrap();
+        symlink("..", folder.join("up")).unwrap();
+        symlink(outer.path(), folder.join("below/far")).unwrap();
+        refused.extend(["link.h5", "up/out.h5", "below/far/out.h5"]);
+        // Opening a pipe would wait for a writer.
+        if std::process::Command::new("mkfifo").arg(folder.join("pipe.h5")).status().is_ok_and(|s| s.success()) {
+            refused.push("pipe.h5");
+        }
+    }
+    for name in refused {
+        let (found, said) = open(name);
+        assert!(!found && said.len() == 1 && said[0].contains("isn't read"), "{name}: {found} {said:?}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn only_so_many_other_files_are_opened() {
+    use rustgis_hdf::netcdf::Files;
+    let dir = tempfile::tempdir().unwrap();
+    (0..260).for_each(|i| std::fs::write(dir.path().join(format!("{i}.h5")), PART).unwrap());
+    let beside = beside::Beside::new(&dir.path().join("main.h5"));
+    let opened = (0..260).filter(|i| beside.open(&format!("{i}.h5")).unwrap().is_some()).count();
+    assert_eq!(opened, 256);
+    assert!(beside.take_refusals().iter().all(|n| n.contains("over 256 other files")));
+    // Those open stay so, and a file naming no end of them ends in an error.
+    assert!(beside.open("0.h5").unwrap().is_some());
+    assert!((0..5000).any(|i| beside.open(&format!("no{i}.h5")).is_err()));
+}
+
+/// Values a classic file ends before read as 0: said of a file, refused of a download.
+#[test]
+fn a_classic_file_cut_short_says_so_and_a_download_is_refused() {
+    let cut = &LCC[..LCC.len() - 6];
+    assert!(is_cut_short(cut) && !is_cut_short(LCC) && !is_cut_short(AIR));
+    let loss = |r: &Raster| r.lost.iter().any(|n| n.loss == Some(LossCode::DroppedValue) && n.contains("ends before"));
+    let ((_, whole), (_, short)) = (read_bytes("a.nc", LCC, None, None).unwrap(), read_bytes("a.nc", cut, None, None).unwrap());
+    assert!(!loss(&whole), "{:?}", whole.lost);
+    assert!(loss(&short), "{:?}", short.lost);
+    let mut reader = Reader::default();
+    reader.give(0, cut.to_vec(), cut.len() as u64, Some(cut.len() as u64));
+    let e = reader.store().err().unwrap().to_string();
+    assert!(e.contains("cut short"), "{e}");
 }

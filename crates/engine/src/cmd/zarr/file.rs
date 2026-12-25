@@ -74,7 +74,7 @@ fn run<T>(
                         return Err(said("the file changed on its server since it was opened: add it again"));
                     }
                     version.learn(got.validators);
-                    reader.give(at, got.bytes, asked);
+                    reader.give(at, got.bytes, asked, version.length);
                 }
             }
         }

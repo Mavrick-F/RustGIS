@@ -353,8 +353,12 @@ impl Picture {
     /// image's edge) in the type the layout says.
     pub(super) fn block(&self, src: &dyn Source, l: &Level, index: u32) -> Result<DecodingResult> {
         let request = self.request(l, index).ok_or_else(|| err("no such block"))?;
-        let (samples, _, _) = self.samples(src, &request, 1).map_err(fail)?;
-        Ok(self.typed(samples))
+        let (samples, _, notes) = self.samples(src, &request, 1).map_err(fail)?;
+        // Drawn with what is missing made up, a damaged block would look like any other.
+        match notes.first() {
+            Some(note) => Err(err(format!("part of the picture is damaged: {note}"))),
+            None => Ok(self.typed(samples)),
+        }
     }
 
     fn typed(&self, samples: Vec<i32>) -> DecodingResult {

@@ -9623,6 +9623,13 @@ fn unread_pages_note(p: &Value, url: &str, bytes: &[u8]) -> Option<rustgis_data:
     Some(if said { Note::plain(text) } else { Note::loss(LossCode::DroppedOverLimit, text) })
 }
 
+/// Refuses a NetCDF download that ends before its values do: a file's missing values read as 0,
+/// said, but a download can be done again.
+fn whole_download(name: &str, bytes: &[u8]) -> Result<(), String> {
+    use rustgis_data::raster::netcdf;
+    if netcdf::is_upload(name, bytes) && netcdf::is_cut_short(bytes) { Err(netcdf::CUT_SHORT.to_string()) } else { Ok(()) }
+}
+
 pub(crate) fn url_names_format(name: &str, ext: &str) -> bool {
     (ext != "json"
         && (rustgis_data::io::READ_EXTENSIONS.contains(&ext)
@@ -10264,6 +10271,7 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
             Some((name, _)) => name.clone(),
             None => url_file_name(url, &bytes).map_err(named)?,
         };
+        whole_download(&name, &bytes).map_err(named)?;
         let left_out = parts_left_out(url, &bytes, p);
         let cut = url_name_cut("Add Data From URL", url, p, &bytes);
         let unread = unread_pages_note(p, url, &bytes);
@@ -13256,6 +13264,7 @@ fn add_download_ready(s: &mut Session, p: &Value, id: u64, url: &str, encoding: 
     } else {
         url_file_name(url, &bytes).map_err(|e| crate::sources::message_with_address(url, &e))?
     };
+    whole_download(&name, &bytes).map_err(|e| crate::sources::message_with_address(url, &e))?;
     let left_out = parts_left_out(url, &bytes, p);
     // A coverage is named coverage.tif; a service's features are named from the address too.
     let cut = if coverage { None } else { url_name_cut("Add Downloaded Data", url, p, &bytes) };

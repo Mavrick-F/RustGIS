@@ -1888,6 +1888,8 @@ impl SeriesRun {
         // is decoded, so no part of a series is given.
         before(0)?;
         let values = zarr::assemble_series(&store, &plan, &chunks).map_err(|e| e.to_string())?;
+        keys.extend(plan.keys);
+        notes.extend(zarr::losses_of(&store, &keys).into_iter().map(|n| n.prefixed(&var)));
         let picked = &dates[from..from + count];
         let labels: Vec<String> = picked.iter().map(|d| rustgis_data::time::format(*d, "YYYY-MM-DD HH:mm")).collect();
         let values: Vec<Value> = values.iter().map(|v| if v.is_finite() { serde_json::json!(v) } else { Value::Null }).collect();

@@ -477,6 +477,79 @@ pub struct Store {
     pub arrays: Vec<Array>,
     /// What of a NetCDF or HDF5 file isn't read.
     pub notes: Vec<String>,
+    /// What reading its pieces said.
+    pub(super) said: Said,
+}
+
+/// What the decoder said of the pieces of a file it read (values missing, a part in another file
+/// that isn't there), by piece, so that whatever is made of a piece says it, also when the piece
+/// was read earlier.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Said(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>>>);
+
+impl Said {
+    /// The most pieces whose notes are kept apart; those of more are said of every read.
+    const APART: usize = 100_000;
+
+    pub(super) fn add(&self, key: &str, notes: Vec<String>) {
+        if notes.is_empty() {
+            return;
+        }
+        let mut said = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if said.len() < Self::APART || said.contains_key(key) {
+            let held = said.entry(key.to_string()).or_default();
+            for note in notes {
+                if !held.contains(&note) {
+                    held.push(note);
+                }
+            }
+        } else {
+            said.entry(String::new()).or_insert(notes);
+        }
+    }
+
+    pub(super) fn has(&self, key: &str) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).contains_key(key)
+    }
+}
+
+/// What a read of the pieces `keys` of a NetCDF or HDF5 file loses: what of the file isn't read,
+/// and what the decoder said of those pieces, once a kind, a count they begin with added up.
+/// None for a store's.
+pub fn losses_of(store: &Store, keys: &[String]) -> Vec<crate::loss::Note> {
+    let loss = |text: String| crate::loss::Note::loss(crate::loss::LossCode::DroppedValue, text);
+    let mut out = Vec::new();
+    if !store.notes.is_empty() {
+        let shown = store.notes.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+        let tail = if store.notes.len() > 3 { format!("; and {} more", store.notes.len() - 3) } else { String::new() };
+        out.push(loss(format!("not all of the file is read: {shown}{tail}")));
+    }
+    // Each kind of note: the count it begins with, its text after it, and how many pieces said it.
+    let mut kinds: Vec<(Option<u64>, String, u64)> = Vec::new();
+    let said = store.said.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = std::collections::BTreeSet::new();
+    for key in keys.iter().map(String::as_str).chain([""]).filter(|k| seen.insert(*k)) {
+        for note in said.get(key).into_iter().flatten() {
+            let text = note.trim_start_matches(|c: char| c.is_ascii_digit());
+            let count = note.get(..note.len() - text.len()).and_then(|n| n.parse::<u64>().ok());
+            match kinds.iter_mut().find(|(c, t, _)| t == text && c.is_some() == count.is_some()) {
+                Some((c, _, pieces)) => {
+                    *c = c.zip(count).map(|(a, b)| a.saturating_add(b));
+                    *pieces += 1;
+                }
+                None => kinds.push((count, text.to_string(), 1)),
+            }
+        }
+    }
+    let more = kinds.len().saturating_sub(8);
+    for (count, text, pieces) in kinds.into_iter().take(8) {
+        let pieces = if pieces > 1 { format!(" (in {pieces} parts of the file)") } else { String::new() };
+        out.push(loss(format!("{}{text}{pieces}", count.map(|c| c.to_string()).unwrap_or_default())));
+    }
+    if more > 0 {
+        out.push(loss(format!("{more} more kinds of damage in the parts read")));
+    }
+    out
 }
 
 impl Store {
@@ -592,7 +665,7 @@ pub fn parse_store(docs: &[(String, Vec<u8>)]) -> Result<Store> {
     for a in arrays.iter_mut().filter(|_| !groups.is_empty()) {
         inherit_georeferencing(a, &groups, &mut parts);
     }
-    Ok(Store { arrays, notes: Vec::new() })
+    Ok(Store { arrays, ..Store::default() })
 }
 
 /// `docs` parsed as JSON, those over [`MAX_METADATA`] left out (as [`parse_store`] refuses them),
@@ -2605,6 +2678,7 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
             a.dim_names().get(plan.x).map_or("", String::as_str)
         ));
     }
+    r.lost.extend(losses_of(store, &plan.keys));
     Ok(r)
 }
 
