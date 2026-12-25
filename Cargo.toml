@@ -14,6 +14,8 @@ repository = "https://github.com/opengeos/RustGIS"
 # internal
 rustgis-geom = { path = "crates/geom" }
 rustgis-data = { path = "crates/data" }
+rustgis-hdf = { path = "crates/hdf" }
+rustgis-jpeg2000 = { path = "crates/jpeg2000" }
 rustgis-map = { path = "crates/map" }
 rustgis-analysis = { path = "crates/analysis" }
 rustgis-render = { path = "crates/render" }
@@ -180,6 +182,13 @@ opt-level = 0
 opt-level = 1
 
 [profile.dev.package.rustgis-data]
+opt-level = 1
+
+# Decoders: a test reads real files with them.
+[profile.dev.package.rustgis-hdf]
+opt-level = 1
+
+[profile.dev.package.rustgis-jpeg2000]
 opt-level = 1
 
 [profile.dev.package.rustgis-analysis]

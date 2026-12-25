@@ -141,7 +141,10 @@ fn hold(
     progress::begin(n);
     progress::check()?;
     // Walker work is bounded by the number of retained and skipped IFDs in the layout scan.
-    let metadata_ranges = crate::raster::geotiff::metadata_ranges(header.reader(), MAX_LEVELS + MAX_SKIPPED)?;
+    let metadata_ranges = match layout.picture {
+        Some(_) => Vec::new(),
+        None => crate::raster::geotiff::metadata_ranges(header.reader(), MAX_LEVELS + MAX_SKIPPED)?,
+    };
     // Its workers open the file by path: checked here, on the thread whose run admitted it, and
     // again by each worker under the same guard just before it opens the file (#4005).
     crate::open_guard::check(path)?;
@@ -172,6 +175,22 @@ fn hold(
         let metadata = file.metadata()?;
         if &FileRevision::capture(&metadata)? != revision {
             return Err(err("the file changed since its header was read"));
+        }
+        // JPEG 2000: the decoder reads what each block needs from the file itself.
+        if let Some(picture) = &layout.picture {
+            let source = crate::raster::jp2::OpenFile::new(file)?;
+            while !stop.load(Ordering::Relaxed) {
+                check()?;
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= n {
+                    break;
+                }
+                let samples = picture.block(&source, l, index as u32)?;
+                let tile = tile_of(samples, None, false, layout, l, index as u32, &[])?;
+                out.lock().map_err(|_| err("an overview block couldn't be copied"))?.copy_tile(l, layout.planar, index, &tile)?;
+                progress::step(1)?;
+            }
+            return Ok(());
         }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(compressed as usize).map_err(err)?;

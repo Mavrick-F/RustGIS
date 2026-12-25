@@ -144,7 +144,7 @@ impl Found {
             }
             (None, None) => return Err(DataError::Format(format!("{}: {}", self.unplaced, geotiff::GIVE_CRS))),
         };
-        notes.extend(super::super::planetary::note_of(crs));
+        notes.extend(super::super::planetary::note_of(crs).map(Note::plain));
         Ok((Some(Place { affine, crs, assumed, given: by_given, notes: notes.clone() }), notes))
     }
 }

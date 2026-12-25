@@ -99,8 +99,15 @@ fn vector_bytes<T>(values: &Vec<T>) -> usize {
 impl CachedTile {
     pub fn stored(header: &Sparse, layout: &Layout, level: usize, index: u32, bytes: Vec<u8>) -> Result<Self> {
         let l = layout.levels.get(level).ok_or_else(|| err("no such level"))?;
-        let mut dec = chunk_decoder(header, l, index, bytes)?;
-        let (samples, gaps) = geotiff::read_chunk(&mut dec, index, &mut lerc::Table::default())?;
+        let (samples, gaps, ycbcr) = match &layout.picture {
+            Some(picture) => (picture.block(header, l, index)?, None, false),
+            None => {
+                let mut dec = chunk_decoder(header, l, index, bytes)?;
+                let (samples, gaps) = geotiff::read_chunk(&mut dec, index, &mut lerc::Table::default())?;
+                let ycbcr = geotiff::is_ycbcr_jpeg(&mut dec);
+                (samples, gaps, ycbcr)
+            }
+        };
         let bands = layout.chunk_bands();
         let tile = if layout.planar { index % l.tiles().max(1) } else { index };
         let (col, row) = (tile % l.across().max(1), tile / l.across().max(1));
@@ -121,7 +128,7 @@ impl CachedTile {
             stride,
             nodata: layout.nodata.map(|v| v as f32),
             exact: layout.nodata_exact,
-            ycbcr: bands == 3 && geotiff::is_ycbcr_jpeg(&mut dec),
+            ycbcr: bands == 3 && ycbcr,
         };
         Ok(Self::new(Pixels::Stored(stored), bytes))
     }

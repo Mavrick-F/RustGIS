@@ -53,6 +53,18 @@ pub struct Sparse {
     len: Option<u64>,
 }
 
+/// How many parts before a byte are looked at for one holding it: parts seldom overlap.
+const OVERLAPS: usize = 64;
+
+/// Why bytes can't be given ([`Sparse::span`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Gap {
+    /// They reach past the file's end.
+    PastEnd,
+    /// Bytes not held: from where, and how many.
+    Missing(u64, u64),
+}
+
 /// What a container of a file's parts ([`Sparse::container`]) starts with.
 const CONTAINER_MAGIC: &[u8; 16] = b"RustGIS parts 1\n";
 /// The most parts a container may hold.
@@ -74,6 +86,52 @@ impl Sparse {
     /// Whether the file's length is known ([`Sparse::with_len`]).
     pub fn len_known(&self) -> bool {
         self.len.is_some()
+    }
+
+    /// The file's length, when known ([`Sparse::with_len`]).
+    pub fn length(&self) -> Option<u64> {
+        self.len
+    }
+
+    /// The `len` bytes from `at`, borrowed when one part holds them all, or what is missing.
+    pub(crate) fn span(&self, at: u64, len: usize) -> std::result::Result<std::borrow::Cow<'_, [u8]>, Gap> {
+        use std::borrow::Cow;
+        let end = at.checked_add(len as u64).ok_or(Gap::PastEnd)?;
+        if self.len.is_some_and(|l| end > l) {
+            return Err(Gap::PastEnd);
+        }
+        if len == 0 {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        // The part holding byte `pos` that reaches furthest past it.
+        let holding = |pos: u64| {
+            self.chunks
+                .range(..=pos)
+                .rev()
+                .take(OVERLAPS)
+                .filter_map(|(start, c)| c.get(usize::try_from(pos - start).ok()?..).filter(|s| !s.is_empty()))
+                .max_by_key(|s| s.len())
+        };
+        if let Some(whole) = holding(at).and_then(|s| s.get(..len)) {
+            return Ok(Cow::Borrowed(whole));
+        }
+        // Checked to be all there before anything is copied, so a hostile length costs nothing.
+        let mut pos = at;
+        while pos < end {
+            match holding(pos) {
+                Some(s) => pos = pos.saturating_add(s.len() as u64),
+                None => {
+                    let upto = self.next_start(pos).map_or(end, |n| n.min(end));
+                    return Err(Gap::Missing(pos, upto - pos));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let Some(s) = holding(at + out.len() as u64) else { return Err(Gap::Missing(at + out.len() as u64, (len - out.len()) as u64)) };
+            out.extend_from_slice(s.get(..s.len().min(len - out.len())).unwrap_or(s));
+        }
+        Ok(Cow::Owned(out))
     }
 
     /// Where the next part held after `at` starts, if any.
@@ -279,9 +337,76 @@ pub struct Layout {
     /// image and `RowsPerStrip` rows tall. A window is read from them in place; the map draws such
     /// a file from it read whole, as before.
     pub strips: bool,
+    /// The file is JPEG 2000, not a GeoTIFF: the opened picture its blocks are decoded with. Its
+    /// levels' `offsets` and `counts` are stand-ins ([`Layout::needs`] says what a block needs).
+    pub picture: Option<Arc<super::jp2::Picture>>,
+}
+
+/// The bytes a block needs before it can be decoded ([`Layout::needs`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Needs {
+    /// None: everything is held.
+    Nothing,
+    /// These ranges (first, end), all at once; ask again with them held, as more may follow.
+    Ranges(Vec<(u64, u64)>),
 }
 
 impl Layout {
+    /// A JPEG 2000 picture's layout.
+    #[allow(clippy::too_many_arguments)] // The one constructor of a layout without a TIFF header.
+    pub(super) fn of_picture(
+        levels: Vec<Level>,
+        crs: Crs,
+        transform: GeoTransform,
+        nodata_exact: Option<super::Exact>,
+        sidecar: Option<Arc<super::pam::Pam>>,
+        pam_colour_loss: Option<crate::loss::Note>,
+        (bands, color, palette): (usize, ColorHint, Option<Vec<[u8; 4]>>),
+        data_type: &'static str,
+        sample_bits: Option<u8>,
+        lost: crate::loss::Notes,
+        picture: Arc<super::jp2::Picture>,
+    ) -> Layout {
+        Layout {
+            levels,
+            scan_complete: true,
+            discarded_overviews: false,
+            crs,
+            transform,
+            nodata: nodata_exact.map(super::Exact::wide),
+            nodata_exact,
+            sidecar,
+            pam_override: None,
+            pam_colour_loss,
+            bands,
+            color,
+            data_type,
+            planar: false,
+            palette,
+            described: None,
+            lost,
+            white_is_zero: false,
+            sample_bits,
+            copyright: None,
+            strips: false,
+            picture: Some(picture),
+        }
+    }
+
+    /// What the file is, for a message.
+    pub fn format_name(&self) -> &'static str {
+        if self.picture.is_some() { "JPEG 2000" } else { "GeoTIFF" }
+    }
+
+    /// The bytes block `index` of `level` of a JPEG 2000 file still needs, of those `have` holds.
+    /// A GeoTIFF's tile needs the one range its level says, and none here.
+    pub fn needs(&self, have: &Sparse, level: usize, index: u32) -> Result<Needs> {
+        let Some(picture) = &self.picture else { return Ok(Needs::Nothing) };
+        let l = self.levels.get(level).ok_or_else(|| err("no such level"))?;
+        let ranges = picture.block_needs(have, l, index)?;
+        Ok(if ranges.is_empty() { Needs::Nothing } else { Needs::Ranges(ranges.into_iter().map(|r| (r.start, r.end)).collect()) })
+    }
+
     /// Applies band metadata from the captured header and sidecar, with the same precedence
     /// as a whole-file read. The caller has already built the raster in the layout's pixel grid.
     pub fn apply_band_metadata(&self, raster: &mut super::Raster) {
@@ -428,6 +553,12 @@ pub fn layout_with_pam(bytes: &Sparse, pam: Option<&super::pam::Pam>) -> Result<
 
 /// Parse while sharing the adjacent metadata with the local TIFF's retained snapshot.
 pub fn layout_with_shared_pam(bytes: &Sparse, pam: Option<&Arc<super::pam::Pam>>) -> Result<Parse> {
+    // A JPEG 2000 file, by its first bytes.
+    if let Ok(head) = bytes.span(0, 12)
+        && super::jpeg2000_extension(&head).is_some()
+    {
+        return super::jp2::layout(bytes, pam);
+    }
     let r = bytes.reader();
     let watch = r.clone();
     match read_layout(r, pam) {
@@ -836,6 +967,7 @@ fn read_layout(r: Sparse, sidecar: Option<&Arc<super::pam::Pam>>) -> Result<Pars
         sample_bits: u8::try_from(bits).ok().filter(|b| matches!(b, 1 | 2 | 4)),
         copyright,
         strips,
+        picture: None,
     })))
 }
 
@@ -884,7 +1016,8 @@ impl std::ops::Deref for Tile {
 
 /// Decodes one chunk (a tile, or one band of a tile when the bands are stored apart, see
 /// [`Layout::chunk`]): its bands, each `tile_width × tile_height` samples (row by row; NaN past
-/// the image's edge). `header` holds the file's IFDs, `bytes` the chunk's own bytes.
+/// the image's edge). `header` holds the file's IFDs, `bytes` the chunk's own bytes. For JPEG 2000,
+/// `header` holds everything the block needs ([`Layout::needs`]) and `bytes` is empty.
 pub fn decode_tile(header: &Sparse, layout: &Layout, level: usize, index: u32, bytes: Vec<u8>) -> Result<Vec<Vec<f32>>> {
     decode_tile_counted(header, layout, level, index, bytes).map(|t| t.bands)
 }
@@ -992,6 +1125,9 @@ pub fn decode_tile_as(
     scalings: &[Option<super::pam::Scaling>],
 ) -> Result<Tile> {
     let l = layout.levels.get(level).ok_or_else(|| err("no such level"))?;
+    if let Some(picture) = &layout.picture {
+        return tile_of(picture.block(header, l, index)?, None, false, layout, l, index, scalings);
+    }
     let mut dec = chunk_decoder(header, l, index, bytes)?;
     decode_chunk(&mut dec, layout, l, index, &mut super::lerc::Table::default(), scalings)
 }
@@ -1015,6 +1151,22 @@ fn decode_chunk<R: Read + Seek>(
     scalings: &[Option<super::pam::Scaling>],
 ) -> Result<Tile> {
     let (buf, gaps) = super::geotiff::read_chunk(dec, index, table)?;
+    // Each level by its own header, as the whole-file reader reads the level it picks (#2761).
+    let ycbcr = super::geotiff::is_ycbcr_jpeg(dec);
+    tile_of(buf, gaps, ycbcr, layout, l, index, scalings)
+}
+
+/// A chunk's samples as they were decoded (`gaps`: those its own encoding marks invalid; `ycbcr`:
+/// colours still to be turned into RGB), as a tile.
+fn tile_of(
+    buf: DecodingResult,
+    gaps: Option<Vec<bool>>,
+    ycbcr: bool,
+    layout: &Layout,
+    l: &Level,
+    index: u32,
+    scalings: &[Option<super::pam::Scaling>],
+) -> Result<Tile> {
     let changed = super::geotiff::rounded_bits(&buf, super::Uncounted::new(layout.nodata_exact, None));
     // Whether this level's samples are whole numbers, by its own sample format (an overview's
     // may differ from the full image's).
@@ -1061,8 +1213,7 @@ fn decode_chunk<R: Read + Seek>(
             }
         }
     }
-    // Each level by its own header, as the whole-file reader reads the level it picks (#2761).
-    if super::geotiff::is_ycbcr_jpeg(dec) {
+    if ycbcr {
         super::geotiff::ycbcr_to_rgb(&mut out);
     }
     if let Some(nd) = layout.nodata {

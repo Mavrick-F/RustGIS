@@ -28,6 +28,7 @@ pub mod grads;
 pub mod grib;
 pub mod hgt;
 mod image_grid;
+pub mod jp2;
 mod lerc;
 mod lzw;
 mod mask;
@@ -176,10 +177,10 @@ fn void_note(voids: u64, total: u64, value: i16) -> Option<String> {
 pub const MAX_ASCII_BYTES: u64 = 1 << 30;
 /// File extensions read as rasters. SRTM height tiles (`.hgt`) and DTED (`.dt0`–`.dt2`) are
 /// read natively ([`hgt`], [`dted`]), on the desktop and in the browser: the last four are
-/// [`ELEVATION_EXTENSIONS`] (a test holds them to it). A GrADS descriptor (`.ctl`, [`grads`]) is
+/// [`ELEVATION_EXTENSIONS`] (a test holds them to it). JPEG 2000 is read by [`jp2`]. A GrADS descriptor (`.ctl`, [`grads`]) is
 /// read by its path only, as it names a data file beside it.
 pub const READ_EXTENSIONS: &[&str] =
-    &["tif", "tiff", "asc", "png", "jpg", "jpeg", "grb", "grib", "grb2", "grib2", "ctl", "hgt", "dt0", "dt1", "dt2"];
+    &["tif", "tiff", "asc", "png", "jpg", "jpeg", "grb", "grib", "grb2", "grib2", "ctl", "jp2", "j2k", "j2c", "jpc", "jpx", "hgt", "dt0", "dt1", "dt2"];
 /// The extensions of the elevation files read natively: SRTM height tiles and DTED levels 0–2.
 pub const ELEVATION_EXTENSIONS: [&str; 4] = ["hgt", "dt0", "dt1", "dt2"];
 
@@ -201,7 +202,7 @@ pub fn is_raster_name(name: &str) -> bool {
 /// or `.hdf` files). (Not `.vrt`, which can point GDAL at any file on the machine, nor `.xyz`,
 /// more often a point cloud than a grid.)
 pub const GDAL_RASTER_EXTENSIONS: &[&str] = &[
-    "jp2", "j2k", "img", "dem", "nc", "nc4", "hdf", "hdf5", "h5", "he5", "bil", "bsq", "bip", "envi", "grd", "rst", "sdat", "kea", "ers",
+    "img", "dem", "nc", "nc4", "hdf", "hdf5", "h5", "he5", "bil", "bsq", "bip", "envi", "grd", "rst", "sdat", "kea", "ers",
     "ntf", "nitf", "ecw", "sid", "gsb", "bt", "rsw",
 ];
 
@@ -297,11 +298,10 @@ fn read_pdf_page(path: &Path, page: Option<&str>, place: bool) -> Result<Raster>
     }
 }
 
-/// Whether a file name is JPEG 2000's (`.jp2`, `.j2k`): read through GDAL on the desktop, from a
-/// download too (`gdal::convert_jpeg2000`).
+/// Whether a file name is JPEG 2000's ([`jp2::EXTENSIONS`]), read by [`jp2`].
 pub fn is_jpeg2000_name(name: &str) -> bool {
     let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    matches!(ext.as_str(), "jp2" | "j2k")
+    jp2::EXTENSIONS.contains(&ext.as_str())
 }
 
 /// The extension of JPEG 2000 contents, from their first bytes: `jp2` for a JP2 file's signature
@@ -2539,10 +2539,11 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
     if is_pdf_name(&path.to_string_lossy()) {
         return read_pdf_page(path, None, world);
     }
+    let jpeg2000 = is_jpeg2000_name(&path.to_string_lossy());
     // The `.aux.xml` sidecar, read first: a no-data value it gives (for a file that has none) keeps
     // those pixels out of the rounded count as they are read.
     #[cfg(not(target_arch = "wasm32"))]
-    let snapshot = matches!(ext.as_str(), "tif" | "tiff").then(|| pam::Snapshot::capture(path)).transpose().map_err(DataError::Format)?;
+    let snapshot = (matches!(ext.as_str(), "tif" | "tiff") || jpeg2000).then(|| pam::Snapshot::capture(path)).transpose().map_err(DataError::Format)?;
     #[cfg(not(target_arch = "wasm32"))]
     let other_pam = snapshot.is_none().then(|| pam::read(path)).transpose().map_err(DataError::Format)?.flatten();
     #[cfg(not(target_arch = "wasm32"))]
@@ -2580,6 +2581,11 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
             r
         }
         "png" | "jpg" | "jpeg" => read_scan(&name, std::io::BufReader::new(crate::provenance::open(path)?))?,
+        _ if jpeg2000 => match read_jpeg2000_file(path, &name, pam, crs, !world)? {
+            Jpeg2000::Read(r) => *r,
+            #[cfg(not(target_arch = "wasm32"))]
+            Jpeg2000::ByGdal(r) => return Ok(*r),
+        },
         "asc" => {
             if meta.len() > MAX_ASCII_BYTES {
                 return Err(DataError::Format("the ASCII grid is too large to open".into()));
@@ -2634,7 +2640,7 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
         };
     }
     if let Some(p) = pam {
-        if matches!(ext.as_str(), "tif" | "tiff") {
+        if jpeg2000 || matches!(ext.as_str(), "tif" | "tiff") {
             r.apply_tiff_pam(p);
         } else {
             r.apply_pam(p, pam::SIDECAR);
@@ -2649,7 +2655,7 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
         }
         r.set_pam_snapshot(snapshot);
     }
-    if world && matches!(ext.as_str(), "tif" | "tiff" | "png" | "jpg" | "jpeg") {
+    if world && (jpeg2000 || matches!(ext.as_str(), "tif" | "tiff" | "png" | "jpg" | "jpeg")) {
         r = apply_world_file(path, r)?;
     }
     // A picture its world file placed lost nothing by leaving its GPS position unused.
@@ -2660,6 +2666,69 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
     Ok(r)
 }
 
+/// What reading a JPEG 2000 file came to.
+enum Jpeg2000 {
+    Read(Box<Raster>),
+    /// GDAL read it, for a part of the format [`jp2`] doesn't read: a finished read.
+    #[cfg(not(target_arch = "wasm32"))]
+    ByGdal(Box<Raster>),
+}
+
+/// Reads the JPEG 2000 file at `path` ([`jp2::read`]): in the system `crs` gives when it names
+/// none, or as a `scan`. One that uses a part of the format RustGIS doesn't read is read through
+/// GDAL where it is installed, and says so.
+fn read_jpeg2000_file(path: &Path, name: &str, pam: Option<&pam::Pam>, crs: Option<&str>, scan: bool) -> Result<Jpeg2000> {
+    let given = crs.map(str::trim).filter(|c| !c.is_empty() && !scan).map(ascii_crs).transpose()?;
+    let asked = jp2::Asked { crs: given.as_ref().map(|(c, _)| *c), scan, pam };
+    #[cfg(not(target_arch = "wasm32"))]
+    let read = {
+        let file = crate::provenance::open(path)?;
+        let revision = file.metadata().and_then(|m| file_revision::FileRevision::capture(&m)).map_err(|e| e.to_string());
+        jp2::read(&jp2::OpenFile::new(file)?, name, max_samples(), None, asked).map(|r| {
+            r.map(|mut r| {
+                r.raster.source_file = Some(revision);
+                r.raster
+            })
+        })
+    };
+    #[cfg(target_arch = "wasm32")]
+    let read = jp2::read(&jp2::Held(&crate::provenance::read(path)?), name, max_samples(), None, asked).map(|r| r.map(|r| r.raster));
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(DataError::Unsupported(why)) = &read {
+        let mut r = gdal::convert(path, None, crs).and_then(|c| read_converted(path, &c)).map_err(|e| match e {
+            DataError::Cancelled => DataError::Cancelled,
+            e => DataError::Unsupported(format!("{why}; nor could GDAL read it: {e}")),
+        })?;
+        r.lost.push(crate::loss::Note::plain(format!("read through GDAL, as RustGIS doesn't read this kind itself ({why})")));
+        return Ok(Jpeg2000::ByGdal(Box::new(r)));
+    }
+    let mut r = read?.ok_or_else(|| DataError::Format("the picture couldn't be read".into()))?;
+    said_of_given(&mut r, given);
+    Ok(Jpeg2000::Read(Box::new(r)))
+}
+
+/// What a JPEG 2000 picture says of the `"crs"` given with it: ignored without coordinates, and
+/// what reading it approximated when it is the one used.
+fn said_of_given(r: &mut Raster, given: Option<(Crs, Vec<crate::loss::Note>)>) {
+    let Some((crs, notes)) = given else { return };
+    if !r.georeferenced {
+        r.lost.push(crate::loss::Note::plain("the \"crs\" given is ignored: the picture has no coordinates for it to place"));
+    } else if r.crs == crs {
+        r.lost.extend(notes);
+    }
+}
+
+/// A JPEG 2000 file's `bytes` (an upload, a download, a zip's member), as [`read_path`] reads one:
+/// with the system `crs` gives, or as a scan when `place` is false.
+fn read_jpeg2000_bytes(name: &str, bytes: &[u8], crs: Option<&str>, place: bool) -> Result<Raster> {
+    let given = crs.map(str::trim).filter(|c| !c.is_empty() && place).map(ascii_crs).transpose()?;
+    let asked = jp2::Asked { crs: given.as_ref().map(|(c, _)| *c), scan: !place, pam: None };
+    let read = jp2::read(&jp2::Held(bytes), name, max_samples(), None, asked)?;
+    let mut r = read.ok_or_else(|| DataError::Format("the picture couldn't be read".into()))?.raster;
+    said_of_given(&mut r, given);
+    Ok(r)
+}
+
 /// Reads a displayed local TIFF at the finest level that fits, using its admitted metadata.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_displayed_tiff(path: &Path, displayed: &Raster) -> Result<Raster> {
@@ -2667,7 +2736,13 @@ pub fn read_displayed_tiff(path: &Path, displayed: &Raster) -> Result<Raster> {
     let snapshot = displayed.original_pam_snapshot().map_err(DataError::Format)?;
     snapshot.record_inputs(path);
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
-    let mut raster = geotiff::read_file_with_pam(path, name, snapshot.metadata(), Some(displayed), geotiff::Asked::kept(displayed))?;
+    let mut raster = if is_jpeg2000_name(&path.to_string_lossy()) {
+        read_jpeg2000_displayed(path, name, snapshot.metadata(), None, max_samples(), Some(displayed))?
+            .map(|p| p.raster)
+            .ok_or_else(|| DataError::Format("the picture changed since it was loaded. Use Reload Data, then retry the operation".into()))?
+    } else {
+        geotiff::read_file_with_pam(path, name, snapshot.metadata(), Some(displayed), geotiff::Asked::kept(displayed))?
+    };
     snapshot.check(path).map_err(DataError::Format)?;
     if let Some(pam) = snapshot.metadata() {
         raster.apply_tiff_pam(pam);
@@ -2781,9 +2856,9 @@ pub fn stored_sample_bits(path: &Path) -> Option<u16> {
 /// capture the sidecar revision is an error.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Raster>) -> Result<Option<PartRead>> {
-    // Not a GeoTIFF: nothing to read by part, and no world file looked for.
+    // Neither a GeoTIFF nor JPEG 2000: nothing to read by part, and no world file looked for.
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if !matches!(ext.as_str(), "tif" | "tiff") {
+    if !matches!(ext.as_str(), "tif" | "tiff") && !is_jpeg2000_name(&path.to_string_lossy()) {
         return Ok(None);
     }
     if !std::fs::metadata(path)?.is_file() {
@@ -2834,7 +2909,8 @@ pub(crate) fn read_tile_part(path: &Path, list: &Path, part: Part, max: usize) -
 #[cfg(not(target_arch = "wasm32"))]
 fn read_path_part_by_tags(path: &Path, part: Part, max: usize, same_as: Option<&Raster>) -> Result<Option<PartRead>> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if !matches!(ext.as_str(), "tif" | "tiff") {
+    let jpeg2000 = is_jpeg2000_name(&path.to_string_lossy());
+    if !matches!(ext.as_str(), "tif" | "tiff") && !jpeg2000 {
         return Ok(None);
     }
     if !std::fs::metadata(path)?.is_file() {
@@ -2858,12 +2934,56 @@ fn read_path_part_by_tags(path: &Path, part: Part, max: usize, same_as: Option<&
         snapshot
     };
     snapshot.record_inputs(path);
-    let Some(mut read) = geotiff::read_file_part(path, &name, snapshot.metadata(), part, max, same_as)? else { return Ok(None) };
+    let read = if jpeg2000 {
+        match read_jpeg2000_displayed(path, &name, snapshot.metadata(), Some(part), max, same_as) {
+            // A kind only GDAL reads: read whole.
+            Err(DataError::Unsupported(_)) => None,
+            read => read?,
+        }
+    } else {
+        geotiff::read_file_part(path, &name, snapshot.metadata(), part, max, same_as)?
+    };
+    let Some(mut read) = read else { return Ok(None) };
     snapshot.check(path).map_err(DataError::Format)?;
     if let Some(p) = snapshot.metadata() {
         read.raster.apply_tiff_pam(p);
     }
     read.raster.source = Some(path.display().to_string());
+    Ok(Some(read))
+}
+
+/// A JPEG 2000 file, or `part` of it, placed as the raster `same_as` shown from it is: `Ok(None)`
+/// when the file isn't the one that was read from, or can't be read by part.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_jpeg2000_displayed(
+    path: &Path,
+    name: &str,
+    pam: Option<&pam::Pam>,
+    part: Option<Part>,
+    max: usize,
+    same_as: Option<&Raster>,
+) -> Result<Option<PartRead>> {
+    let file = crate::provenance::open(path)?;
+    let revision = file.metadata().and_then(|m| file_revision::FileRevision::capture(&m));
+    if let Some(shown) = same_as
+        && !revision.as_ref().is_ok_and(|r| shown.is_from(r))
+    {
+        return Ok(None);
+    }
+    let kept = same_as.and_then(geotiff::Asked::kept);
+    let asked = jp2::Asked {
+        crs: same_as.filter(|r| r.crs_given).map(|r| r.crs),
+        scan: kept == Some(geotiff::Asked::Scan),
+        pam,
+    };
+    let Some(mut read) = jp2::read(&jp2::OpenFile::new(file)?, name, max, part, asked)? else { return Ok(None) };
+    // Said when it was shown.
+    if asked.crs.is_some() {
+        read.raster.lost.retain(|n| !n.contains("the coordinate system given"));
+    }
+    if part.is_none() {
+        read.raster.source_file = Some(revision.map_err(|e| e.to_string()));
+    }
     Ok(Some(read))
 }
 
@@ -2900,7 +3020,7 @@ pub(crate) fn place_by_world_file(
     let wf = match read {
         Ok(wf) => wf,
         Err(e) => {
-            let then = if r.georeferenced { "the GeoTIFF's own coordinates are used" } else { unplaced };
+            let then = if r.georeferenced { "the file's own coordinates are used" } else { unplaced };
             r.lost.push(crate::loss::Note::loss(loss, format!("the world file {name} can't be read ({e}): {then}")));
             return Ok(r);
         }
@@ -2909,7 +3029,7 @@ pub(crate) fn place_by_world_file(
         if !world_file_agrees(&r, &wf) {
             r.lost.push(crate::loss::Note::loss(
                 loss,
-                format!("the world file {name} places it differently from the GeoTIFF's own tags, which are used"),
+                format!("the world file {name} places it differently from the file's own coordinates, which are used"),
             ));
         }
         return Ok(r);
@@ -3060,6 +3180,9 @@ fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<
     let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset, crs);
     let mut r = read_path_placing_in(path, world, crs, grids)?;
     r.lost.extend(ignored);
+    if subdataset.is_some_and(|s| !s.trim().is_empty()) && is_jpeg2000_name(&path.to_string_lossy()) {
+        r.lost.push(crate::loss::Note::plain("the \"layer\" given is ignored: a JPEG 2000 file holds one picture"));
+    }
     Ok(r)
 }
 
@@ -3780,6 +3903,10 @@ pub fn read_shared_page_with_crs(
         let name = Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
         return read_tiff_asked(name, &bytes, given);
     }
+    if is_jpeg2000_name(file_name) && (!place || given.is_some()) {
+        let name = Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
+        return read_jpeg2000_bytes(name, &bytes, given, place);
+    }
     // Nor do they open as a scan: a refusal for want of a system says what does (#4500).
     let mut r = read_shared_page(file_name, bytes, page, place).map_err(|e| match e {
         DataError::Format(m) if sparse && !place && m.ends_with(geotiff::IN_PARTS) => {
@@ -3877,6 +4004,7 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
         }
         "tif" | "tiff" => geotiff::read(std::io::Cursor::new(bytes), &name),
         "png" | "jpg" | "jpeg" => read_scan(&name, std::io::Cursor::new(bytes)),
+        _ if is_jpeg2000_name(file_name) => read_jpeg2000_bytes(&name, bytes, None, true),
         "asc" => read_ascii_bytes(file_name, bytes, None),
         "grb" | "grib" | "grb2" | "grib2" => grib::read_bytes(bytes, &name),
         // An upload keeps its file name, which places an SRTM tile.
