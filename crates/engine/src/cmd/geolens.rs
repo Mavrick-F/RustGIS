@@ -508,8 +508,13 @@ mod desktop {
             let exported = export(&plan, caps.ext, &dir)?;
             drop(dir);
             notes.extend(exported.notes);
-            let fields: Vec<Value> =
-                plan.layer.dataset.fields.iter().map(|f| json!({"name": f.name, "type": f.ty.label(), "alias": f.alias})).collect();
+            let fields: Vec<Value> = plan
+                .layer
+                .dataset
+                .fields
+                .iter()
+                .map(|f| json!({"name": f.name, "type": f.ty.label(), "alias": f.alias, "timeZone": f.zone}))
+                .collect();
             notes.push(format!("{layer}: fields hidden in the attribute table are published too"));
             if exported.features == 0 {
                 notes.push(Note::plain(format!("{layer} has no features with a shape to publish (publish.empty)")));

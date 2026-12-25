@@ -5174,6 +5174,7 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     // their counts and statistics, and counted.
     let mut not_polygons = 0usize;
     let input_rows = each_once(rows(inp, p, "input", ds));
+    let zone = fi.and_then(|fi| ds.mixed_zone(fi, input_rows.iter().copied()));
     crate::control::begin(input_rows.len());
     for (done, r) in input_rows.into_iter().enumerate() {
         crate::control::check()?;
@@ -5184,7 +5185,7 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         }
         let value = fi.map_or(ValueRef::Null, |fi| ds.value(r, fi));
         // A NaN equals no value, so each one stays a group of its own; −0 is 0, as it compares.
-        let part = crate::stats::equal_key(value);
+        let part = crate::stats::equal_key(value, zone);
         match part.as_ref().and_then(|k| index.get(k)).and_then(|&g| groups.get_mut(g)) {
             Some(g) => g.1.push(r),
             None => {
@@ -10714,7 +10715,11 @@ fn statistic_fields(ds: &Dataset, requests: &[crate::stats::Request], as_numbers
     let mut out: Vec<Field> = Vec::with_capacity(requests.len());
     for r in requests {
         let (name, ty) = ds.fields.get(r.field).map(|f| (f.name.as_str(), f.ty)).unwrap_or(("", FieldType::Text));
-        let field = Field::new(format!("{}_{name}", r.stat.name()), r.stat.output_type(ty, as_numbers));
+        let mut field = Field::new(format!("{}_{name}", r.stat.name()), r.stat.output_type(ty, as_numbers));
+        // Its earliest or latest is one of its own date-times, in the same zone.
+        if field.ty == FieldType::DateTime {
+            field.zone = ds.zone_of(r.field);
+        }
         if taken.iter().chain(&out).any(|f| f.name.eq_ignore_ascii_case(&field.name)) {
             return Err(format!("the output would have two fields named '{}'", field.name));
         }
@@ -16270,7 +16275,7 @@ mod tests {
     #[test]
     fn feature_vertices_to_points_keeps_same_named_fields() {
         let c = Coord::new;
-        let old = Field { name: "VERTEX_PART_INDEX".into(), ty: FieldType::Text, alias: Some("Old".into()) };
+        let old = Field { name: "VERTEX_PART_INDEX".into(), ty: FieldType::Text, alias: Some("Old".into()), zone: None };
         let mut clash = Dataset::new("clash", GeometryType::Polyline, vec![old.clone(), Field::new("vertex_part", FieldType::Integer)]);
         clash.push(Some(Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 1.0)]])), vec![Value::Text("old".into()), Value::Int(9)]);
         let m = Map(HashMap::from([("clash".to_string(), clash)]));

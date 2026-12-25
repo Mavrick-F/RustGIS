@@ -1295,6 +1295,7 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
             };
             let env = rustgis_data::query::Env::default();
             let (mut no_value, mut no_polygon, mut hidden) = (0, 0, 0usize);
+            let zone = field.and_then(|(i, _)| ds.mixed_zone(i, rows.iter().copied()));
             let mut burns: Vec<(Vec<Vec<Vec<Coord>>>, rustgis_data::Value)> = Vec::new();
             for (k, row) in rows.into_iter().enumerate() {
                 // Each checked and copied: Cancel is looked at every few thousand.
@@ -1332,8 +1333,9 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                 Instant(i64),
                 Text(String),
             }
-            let key =
-                |v: &rustgis_data::Value| if temporal { v.temporal_key().map(ClassKey::Instant) } else { text_of(v).map(ClassKey::Text) };
+            let key = |v: &rustgis_data::Value| {
+                if temporal { v.view().moment_key(zone).map(ClassKey::Instant) } else { text_of(v).map(ClassKey::Text) }
+            };
             let mut labels = std::collections::BTreeMap::new();
             // Each pass over the features looks at Cancel every few thousand, as the first.
             let look = |k: usize| if k.is_multiple_of(4096) { rustgis_data::progress::check().map_err(|e| e.to_string()) } else { Ok(()) };

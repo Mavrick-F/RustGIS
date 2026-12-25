@@ -508,7 +508,7 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
             l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol::default_for(dataset.geometry_type, id));
         }
         notes.extend(l.removed_source_fields_note(&dataset.fields).map(rustgis_data::loss::Note::plain));
-        l.keep_aliases(&mut dataset.fields);
+        l.keep_field_settings(&mut dataset.fields);
         // The project's record of the layer, not the file's rows: discarding edits keeps it.
         dataset.crs_block = l.dataset.crs_block.clone();
         l.dataset = dataset;

@@ -1328,6 +1328,14 @@ The computer's time zone could not be read, so `{date}` and `{time}` printed the
 
 **What to do:** Set the computer's time zone (on Linux, a TZ that names a zone the system has, or its time zone data installed), then draw or export again.
 
+### `assumed.clock-time` { #assumed.clock-time }
+
+A date-time field with a time zone set holds clock times that aren't one moment there: skipped when clocks go forward, taken as the later moment, or shown twice when they go back, taken as the earlier one. Or layers merged into one set different time zones on the same field, which then has none, so its clock times are taken as UTC.
+
+**Where you see it:** setting a field's time zone (`edit.fieldTimeZone`), saving edits or exporting a layer to a PostGIS `timestamptz` column, and the Merge tool.
+
+**What to do:** Check those times where the hour matters: write them with their offset from UTC (2026-11-01T01:30:00-06:00), which is kept, or correct them. For merged layers, set the same time zone on the field in each first.
+
 ### `assumed.colour-depth` { #assumed.colour-depth }
 
 A virtual point cloud (`.vpc`) lists tiles whose colours pass 255 and tiles whose colours never do, so all were read as 16-bit colours, as LAS asks: if the dimmer tiles hold 8-bit colours, they show dark.

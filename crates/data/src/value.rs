@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use crate::date::{Date, DateTime};
+use crate::zone::Zone;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,14 +47,38 @@ pub struct Field {
     /// Display name (the field alias).
     #[serde(default)]
     pub alias: Option<String>,
+    /// For a date-time field, the time zone its values without one are in (`None`: taken as UTC).
+    /// The values stay as written; it is read only where one has to be a moment
+    /// ([`ValueRef::moment_key`]), and saved in the project, never in the data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<Zone>,
 }
 
 impl Field {
     pub fn new(name: impl Into<String>, ty: FieldType) -> Self {
-        Field { name: name.into(), ty, alias: None }
+        Field { name: name.into(), ty, alias: None, zone: None }
     }
     pub fn display(&self) -> &str {
         self.alias.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// Whose clock a date-time without a zone reads ([`ValueRef::cmp_moments`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Clock {
+    /// Nobody said: a literal, or a value worked out. It is in the zone of what it meets.
+    #[default]
+    Unsaid,
+    /// A field's: its zone, or UTC when it has none set.
+    Field(Option<Zone>),
+}
+
+impl Clock {
+    fn zone(self) -> Option<Zone> {
+        match self {
+            Clock::Unsaid => None,
+            Clock::Field(zone) => zone,
+        }
     }
 }
 
@@ -265,6 +290,49 @@ impl<'a> ValueRef<'a> {
             ValueRef::DateTime(t) => Some(t.sort_key()),
             _ => None,
         }
+    }
+
+    /// The moment a date or date-time of a field in `zone` is, in microseconds since 1970: its
+    /// own when it has an offset, otherwise its clock time there (a date's, its midnight). With no
+    /// zone it is [`temporal_key`](Self::temporal_key).
+    #[inline]
+    pub fn moment_key(self, zone: Option<Zone>) -> Option<i64> {
+        let key = self.temporal_key()?;
+        match (self, zone) {
+            (ValueRef::DateTime(t), Some(_)) if t.offset().is_some() => Some(key),
+            (_, Some(z)) => Some(z.instant(key)),
+            (_, None) => Some(key),
+        }
+    }
+
+    /// Orders two values as moments when one is a date or date-time and the other is one too (or
+    /// text that reads as one), and either is of a field with a time zone; `None` otherwise, for
+    /// the usual order. A literal, a day or a text without a zone is in the other's: `seen <
+    /// '2026-03-05'` means that day where `seen` was recorded. A date-time of a field with no zone
+    /// set is in UTC. Two clock times in one zone compare as they read.
+    pub fn cmp_moments(self, clock: Clock, other: ValueRef<'_>, others: Clock) -> Option<std::cmp::Ordering> {
+        fn read(v: ValueRef<'_>) -> Option<DateTime> {
+            match v {
+                ValueRef::Text(s) => DateTime::parse(s),
+                ValueRef::Date(d) => Some(DateTime::from_date(d)),
+                ValueRef::DateTime(t) => Some(t),
+                _ => None,
+            }
+        }
+        // Only a date-time can have been recorded by a clock: a day, or text, is one where it is asked.
+        let said = |v: ValueRef<'_>, clock: Clock| if matches!(v, ValueRef::DateTime(_)) { clock } else { Clock::Unsaid };
+        let (clock, others) = (said(self, clock), said(other, others));
+        let (mine, theirs) = (clock.zone(), others.zone());
+        if (mine.is_none() && theirs.is_none()) || (self.temporal_key().is_none() && other.temporal_key().is_none()) {
+            return None;
+        }
+        let zone = |own: Clock, others: Option<Zone>| if own == Clock::Unsaid { others } else { own.zone() };
+        let (a_zone, b_zone) = (zone(clock, theirs), zone(others, mine));
+        let (a, b) = (read(self)?, read(other)?);
+        if a_zone == b_zone && a.offset().is_none() && b.offset().is_none() {
+            return Some(a.sort_key().cmp(&b.sort_key()));
+        }
+        Some(ValueRef::DateTime(a).moment_key(a_zone).cmp(&ValueRef::DateTime(b).moment_key(b_zone)))
     }
 
     /// The comparison keys of two values when one is a date or date-time and the other is one

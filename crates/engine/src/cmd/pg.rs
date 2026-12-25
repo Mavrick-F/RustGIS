@@ -200,6 +200,11 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         for note in postgis::saved_dates_notes(&fields, &saved, &super::saved_target(&name, &table)) {
             s.say(note);
         }
+        // The last says which were taken as UTC: a zone set on their field settles it.
+        let taken = saved.assumed_utc.iter().zip(&fields).find(|(n, f)| **n > 0 && f.ty == rustgis_data::FieldType::DateTime);
+        if let Some((_, field)) = taken {
+            s.offer_time_zone(id, &field.name);
+        }
         s.retain_written_notices(written);
         Ok(json!({
             "saved": true,
@@ -353,7 +358,9 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
         // `limit` (not `features.len()`) avoids treating skipped undecodable geometries as a cut.
         let partial = editable.matched > limit as u64;
         let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
-        let old_fields = std::mem::replace(&mut l.dataset.fields, src.info().fields.clone());
+        let mut fields = src.info().fields.clone();
+        l.keep_field_settings(&mut fields);
+        let old_fields = std::mem::replace(&mut l.dataset.fields, fields);
         l.dataset.features = editable.features.into();
         // Read again as the table holds it now, which a layer a project saved before RustGIS
         // kept a table's own coordinates takes too.

@@ -73,4 +73,8 @@ pub struct Saved {
     /// For each of the layer's fields, the date-times without a zone written to a column that
     /// holds instants: taken as UTC.
     pub assumed_utc: Vec<usize>,
+    /// For each of the layer's fields, the date-times without a zone written to such a column in
+    /// the field's own ([`crate::Field::zone`]), and those of them that aren't one moment there.
+    pub in_zone: Vec<usize>,
+    pub unclear: Vec<crate::zone::Unclear>,
 }

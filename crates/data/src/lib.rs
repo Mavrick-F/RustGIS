@@ -88,6 +88,7 @@ pub mod wkb;
 pub mod xml;
 pub mod zip;
 pub mod zip_range;
+pub mod zone;
 
 pub use date::{Date, DateTime};
 pub use geometry::{AMBIGUOUS_WHY, Geometry, GeometryType, Measure, VertexId, ambiguous_area_message, pole_loop_count, pole_loop_message};
@@ -96,6 +97,7 @@ pub use row_access::{RowRef, RowsIter, SavedValues, Values};
 pub use rustgis_geom::{Coord, Extent};
 pub use shape::{Shape, Zm, ZmDrops, ZmError};
 pub use value::{Field, FieldType, Value, ValueRef};
+pub use zone::Zone;
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -2141,6 +2143,31 @@ impl Dataset {
     /// Value of `field` for feature `row` (Null when out of range).
     pub fn value(&self, row: usize, field: usize) -> ValueRef<'_> {
         self.features.value(row, field)
+    }
+
+    /// The time zone field `field`'s date-times without one are in, where one is set.
+    pub fn zone_of(&self, field: usize) -> Option<Zone> {
+        self.fields.get(field).and_then(|f| f.zone)
+    }
+
+    /// [`zone_of`](Self::zone_of), where `rows` hold date-times both with a zone of their own and
+    /// without: only then are statistics by moment ([`ValueRef::moment_key`]) and not by the clock
+    /// times as written. Reads no row of a field without a zone, and otherwise stops at the first
+    /// of each kind: one flat look at a column, so it doesn't check Cancel.
+    pub fn mixed_zone(&self, field: usize, rows: impl IntoIterator<Item = usize>) -> Option<Zone> {
+        let zone = self.zone_of(field)?;
+        let (mut with, mut without) = (false, false);
+        for r in rows {
+            match self.value(r, field) {
+                ValueRef::DateTime(t) if t.offset().is_some() => with = true,
+                ValueRef::DateTime(_) | ValueRef::Date(_) => without = true,
+                _ => {}
+            }
+            if with && without {
+                return Some(zone);
+            }
+        }
+        None
     }
 
     /// The box around its features' geometry, in its own coordinates ([`Dataset::coord_crs`]), as

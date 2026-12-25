@@ -167,6 +167,7 @@ pub(crate) fn publish_work(s: &Session, p: &Value) -> Result<super::exports::Wor
                 for field in &mut read.fields {
                     if let Some(was) = dataset.fields.iter().find(|was| was.name == field.name) {
                         field.alias = was.alias.clone();
+                        field.zone = was.zone;
                     }
                 }
                 // In the system the file is read in, which a layer a project saved before RustGIS
