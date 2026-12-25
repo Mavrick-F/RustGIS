@@ -5504,7 +5504,6 @@ version = "0.12.0"
 dependencies = [
  "fdeflate",
  "lz4_flex",
- "ruzstd",
  "serde_json",
  "snap",
  "thiserror 2.0.21",

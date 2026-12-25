@@ -185,6 +185,34 @@ impl Values {
         }
     }
 
+    /// Adds numbers or characters with the highest byte first, one of every `step`.
+    pub(crate) fn extend_be(&mut self, bytes: &[u8], step: usize) {
+        macro_rules! numbers {
+            ($to:expr, $type:ty) => {{
+                let values = bytes.as_chunks().0.iter().map(|b| <$type>::from_be_bytes(*b));
+                if step == 1 { $to.extend(values) } else { $to.extend(values.step_by(step)) }
+            }};
+        }
+        match self {
+            Self::Byte(to) => numbers!(to, i8),
+            Self::Char(to) | Self::UByte(to) => numbers!(to, u8),
+            Self::Short(to) => numbers!(to, i16),
+            Self::Int(to) => numbers!(to, i32),
+            Self::Float(to) => numbers!(to, f32),
+            Self::Double(to) => numbers!(to, f64),
+            Self::UShort(to) => numbers!(to, u16),
+            Self::UInt(to) => numbers!(to, u32),
+            Self::Int64(to) => numbers!(to, i64),
+            Self::UInt64(to) => numbers!(to, u64),
+            Self::String(_) | Self::User(_) => {}
+        }
+    }
+
+    /// Makes room for `count` more values, or fails when there is no memory for them.
+    pub(crate) fn reserve(&mut self, count: usize) -> Result<(), std::collections::TryReserveError> {
+        each!(self, v => v.try_reserve_exact(count))
+    }
+
     /// Integers in a type at least as wide as they are.
     pub(crate) fn from_integers(datatype: Type, numbers: impl Iterator<Item = i128>) -> Self {
         match datatype {

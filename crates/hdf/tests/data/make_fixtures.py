@@ -1,5 +1,6 @@
 """Makes the .h5 files next to it with h5py, and the .tsv files of what they hold as HDF5's own
 library reads it. Run after make_fixtures.c: python make_fixtures.py (h5py 3.16, HDF5 2.0)."""
+import ctypes
 import glob
 import os
 
@@ -66,6 +67,39 @@ def types(f):
     g.create_dataset("regions", data=np.array([region], dtype=h5py.regionref_dtype))
 
 
+def revised_references(name):
+    """References as HDF5 1.12 writes them, which h5py has no calls for."""
+    library = ctypes.CDLL(glob.glob(os.path.join(os.path.dirname(h5py.__file__), "../h5py.libs/libhdf5-*.so*"))[0])
+    hid, none = ctypes.c_int64, ctypes.c_int64(0)
+    for function in ("H5Tvlen_create", "H5Dcreate2", "H5Screate_simple"):
+        getattr(library, function).restype = hid
+    library.H5open()
+    reference = hid(hid.in_dll(library, "H5T_STD_REF_g").value)
+
+    class List(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_size_t), ("data", ctypes.c_void_p)]
+
+    with h5py.File(name, "w", libver="v112") as f:
+        f["values"] = GRID
+        f["values"].attrs["units"] = "m"
+        region = h5s.create_simple(GRID.shape)
+        region.select_hyperslab((1, 2), (2, 3), (2, 2), (1, 2))
+        references = ((ctypes.c_uint8 * 64) * 3)()
+        at = hid(f.id.id)
+        library.H5Rcreate_object(at, b"/values", none, references[0])
+        library.H5Rcreate_region(at, b"/values", hid(region.id), none, references[1])
+        library.H5Rcreate_attr(at, b"/values", b"units", none, references[2])
+        lists = List(3, ctypes.addressof(references))
+        for path, kind, count, data in (
+            (b"plain", reference, 3, references),
+            (b"lists", hid(library.H5Tvlen_create(reference)), 1, ctypes.byref(lists)),
+        ):
+            space = hid(library.H5Screate_simple(1, (ctypes.c_uint64 * 1)(count), None))
+            dataset = hid(library.H5Dcreate2(at, path, kind, space, none, none, none))
+            library.H5Dwrite(dataset, kind, none, none, none, data)
+            library.H5Dclose(dataset)
+
+
 def names(f, version):
     f.attrs["title"] = "small"
     f.attrs["numbers"] = np.arange(3, dtype=">f4")
@@ -84,6 +118,9 @@ def names(f, version):
     links["loop"] = h5py.SoftLink("/links/loop")
     links["outside"] = h5py.ExternalLink("other.h5", "/a/b")
     links["up"] = f["/"]
+    latin1 = f.create_group("latin1")
+    latin1.id.links.create_soft("Höhe".encode("latin-1"), b"/cube")
+    latin1.attrs["text"] = np.array("Höhe".encode("latin-1"), "S4")
 
 
 def fnv(data):
@@ -129,7 +166,10 @@ for name, version in (("old", "earliest"), ("new", "latest")):
 with h5py.File("user_block.h5", "w", userblock_size=512, libver="earliest") as f:
     f["values"] = GRID
     f.create_dataset("chunks", data=GRID, chunks=(8, 8))
+revised_references("references.h5")
 for path in sorted(glob.glob("*.h5")):
-    if path != "outside.h5":
+    # h5py's HDF5 2.0 can't read image.h5; its values are those of edges.h5.
+    if path not in ("outside.h5", "image.h5"):
         expected(path)
-open("outside.tsv", "w").close()
+for name in ("outside.tsv", "image.tsv"):
+    open(name, "w").close()

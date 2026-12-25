@@ -13,6 +13,7 @@ mod lz;
 mod nbit;
 mod scaleoffset;
 mod szip;
+mod zstd;
 
 pub const DEFLATE: u16 = 1;
 pub const SHUFFLE: u16 = 2;
@@ -187,7 +188,7 @@ pub fn apply<'a>(id: u16, client: &[u32], input: Cow<'a, [u8]>, expected_len: us
         SNAPPY => lz::snappy(&input, limit)?.into(),
         LZ4 => lz::lz4_framed(&input, limit)?.into(),
         BITSHUFFLE => bitshuffle::decode(client, &input, limit)?.into(),
-        ZSTD => zstd(&input, expected_len, limit)?.into(),
+        ZSTD => zstd::Decoder::new().decode(&input, expected_len, limit)?.into(),
         BITGROOM | GRANULAR_BITROUND => input,
         _ => {
             return Err(Error::Unsupported(match name(id) {
@@ -233,23 +234,6 @@ fn inflate_into(input: &[u8], out: &mut [u8]) -> Result<Option<usize>> {
             return if at == out.len() { Ok(None) } else { Err(bad("its deflate stream ends early")) };
         }
     }
-}
-
-fn zstd(input: &[u8], hint: usize, limit: usize) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let mut decoder =
-        ruzstd::decoding::StreamingDecoder::new(input).map_err(|e| bad(&format!("its Zstandard frame is not valid ({e})")))?;
-    let mut out = Vec::new();
-    out.try_reserve(hint.min(limit).saturating_add(1)).map_err(|_| too_large(limit))?;
-    decoder
-        .by_ref()
-        .take((limit as u64).saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|e| bad(&format!("its Zstandard frame is not valid ({e})")))?;
-    if out.len() > limit {
-        return Err(too_large(limit));
-    }
-    Ok(out)
 }
 
 /// Puts back together values whose first bytes, second bytes and so on were stored apart. Bytes

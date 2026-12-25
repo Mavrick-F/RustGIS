@@ -32,11 +32,8 @@ impl Packing {
         let unsigned = variable.attribute("_Unsigned").and_then(Values::text).map(|t| t.to_ascii_lowercase());
         let signed = matches!(datatype, Type::Byte | Type::Short | Type::Int | Type::Int64);
         let wrap = if signed && unsigned.as_deref() == Some("true") { width } else { 0.0 };
-        let unwrap = if datatype.is_number() && !datatype.is_float() && !signed && unsigned.as_deref() == Some("false") {
-            width
-        } else {
-            0.0
-        };
+        let unwrap =
+            if datatype.is_number() && !datatype.is_float() && !signed && unsigned.as_deref() == Some("false") { width } else { 0.0 };
         let mut packing = Self {
             scale: number("scale_factor").unwrap_or(1.0),
             offset: number("add_offset").unwrap_or(0.0),
@@ -410,10 +407,10 @@ impl Calendar {
         let leap_day = i64::from(month >= 2 && self.is_leap(year));
         // Leap days in the years before this one.
         let last = year - 1;
-        let julian = || 365 * year + last.div_euclid(4) + before + leap_day + day + 1_721_058;
+        let julian = || 365 * year + last.div_euclid(4) + before + leap_day + day + 1_721_059;
         let gregorian = || {
             let leap_days = last.div_euclid(4) - last.div_euclid(100) + last.div_euclid(400);
-            365 * year + leap_days + before + leap_day + day + 1_721_060
+            365 * year + leap_days + before + leap_day + day + 1_721_061
         };
         match self {
             Self::Standard if (year, month, day) >= (1582, 9, 14) => gregorian(),
@@ -429,7 +426,7 @@ impl Calendar {
     fn date(self, number: i64) -> (i64, u8, u8) {
         // A year that is right or one too early or late, then the month from its first day.
         let mut year = match self {
-            Self::Standard | Self::Julian | Self::ProlepticGregorian => ((number - 1_721_060) as f64 / 365.2425).floor() as i64,
+            Self::Standard | Self::Julian | Self::ProlepticGregorian => ((number - 1_721_061) as f64 / 365.2425).floor() as i64,
             Self::NoLeap => number.div_euclid(365),
             Self::AllLeap => number.div_euclid(366),
             Self::Days360 => number.div_euclid(360),
@@ -623,7 +620,7 @@ fn parse_date(text: &str, calendar: Calendar) -> Option<(i64, i64)> {
         Some(rest) => (-1, rest),
         None => (1, text.strip_prefix('+').unwrap_or(text)),
     };
-    let end = digits.find(|c: char| c == ' ' || c == 'T' || c == 't').unwrap_or(digits.len());
+    let end = digits.find([' ', 'T', 't']).unwrap_or(digits.len());
     let (date, time) = digits.split_at_checked(end)?;
     let mut parts = date.split('-');
     let mut next = |default: Option<i64>| match parts.next() {

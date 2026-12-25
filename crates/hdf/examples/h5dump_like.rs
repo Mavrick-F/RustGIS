@@ -264,6 +264,7 @@ fn element(value: &Value) -> Json {
         Value::Integer(n) => json!(i64::try_from(*n).map_or_else(|_| json!(n.to_string()), |n| json!(n))),
         Value::Float(x) => number(*x),
         Value::Text(text) => json!(text),
+        Value::Unset => Json::Null,
         Value::Bytes(bytes) => json!({ "bytes": hex(bytes) }),
         Value::Enum(n, name) => json!({ "enum": n.to_string(), "name": name }),
         Value::Compound(members) => Json::Array(members.iter().map(|(name, value)| json!([name, element(value)])).collect()),

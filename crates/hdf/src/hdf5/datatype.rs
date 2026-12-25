@@ -1,6 +1,6 @@
 //! Datatypes: what the bytes of an element mean.
 
-use super::bytes::{Cursor, text, width_of};
+use super::bytes::{Cursor, is_latin1, text, width_of};
 use super::convert::Order;
 use crate::{Error, Result, format_error};
 
@@ -14,6 +14,8 @@ pub struct Datatype {
     pub class: Class,
     /// The address of the named (committed) datatype this is, when it is one.
     pub committed: Option<u64>,
+    /// Whether names of members in it aren't UTF-8, and are read as Latin-1.
+    pub latin1_names: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -116,6 +118,8 @@ pub enum StringPad {
 pub enum Charset {
     Ascii,
     Utf8,
+    /// Neither, whatever the file says: read as Latin-1.
+    Latin1,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +164,8 @@ fn parse(c: &mut Cursor<'_>, depth: u8) -> Result<Datatype> {
     if size == 0 {
         return format_error("a datatype has no size");
     }
+    let mut found = false;
+    let latin1 = &mut found;
     let bit = |n: u32| flags >> n & 1 != 0;
     let order = if bit(0) { Order::Big } else { Order::Little };
     let class = match class {
@@ -178,7 +184,7 @@ fn parse(c: &mut Cursor<'_>, depth: u8) -> Result<Datatype> {
             let tag = c.bytes((flags & 0xff) as usize)?;
             Class::Opaque { tag: text(tag.split(|&b| b == 0).next().unwrap_or_default()) }
         }
-        6 => Class::Compound(compound(c, version, size, flags & 0xffff, depth)?),
+        6 => Class::Compound(compound(c, version, size, flags & 0xffff, depth, latin1)?),
         7 => Class::Reference(match flags & 15 {
             0 => ReferenceKind::Object,
             1 => ReferenceKind::Region,
@@ -190,12 +196,17 @@ fn parse(c: &mut Cursor<'_>, depth: u8) -> Result<Datatype> {
         8 => {
             let base = parse(c, depth + 1)?;
             let count = flags & 0xffff;
-            let names = (0..count).map(|_| name(c, version)).collect::<Result<Vec<String>>>()?;
+            let names = (0..count).map(|_| name(c, version, latin1)).collect::<Result<Vec<String>>>()?;
             let members = names.into_iter().map(|name| Ok((name, c.bytes(base.size)?.to_vec()))).collect::<Result<Vec<_>>>()?;
             Class::Enum { base: Box::new(base), members }
         }
         9 => {
-            let base = parse(c, depth + 1)?;
+            let mut base = parse(c, depth + 1)?;
+            // In a list, libhdf5 writes down the size a revised reference has in memory. The
+            // elements still take what they do elsewhere: a header, a length and a heap ID.
+            if matches!(base.class, Class::Reference(ReferenceKind::Object2 | ReferenceKind::Region2 | ReferenceKind::Attribute)) {
+                base.size = 2 + 4 + usize::from(c.widths().offset) + 4;
+            }
             match flags & 15 {
                 0 => Class::Sequence(Box::new(base)),
                 1 => Class::VarText { pad: pad(flags >> 4 & 15)?, charset: charset(flags >> 8 & 15)? },
@@ -222,7 +233,13 @@ fn parse(c: &mut Cursor<'_>, depth: u8) -> Result<Datatype> {
         }
         class => return Err(Error::Unsupported(format!("datatype class {class} isn't one this reader knows"))),
     };
-    Ok(Datatype { size, class, committed: None })
+    let latin1_names = found
+        || match &class {
+            Class::Compound(members) => members.iter().any(|m| m.datatype.latin1_names),
+            Class::Enum { base, .. } | Class::Sequence(base) | Class::Array { base, .. } | Class::Complex(base) => base.latin1_names,
+            _ => false,
+        };
+    Ok(Datatype { size, class, committed: None, latin1_names })
 }
 
 fn array(shape: Vec<u32>, base: Datatype, size: usize) -> Result<Class> {
@@ -297,9 +314,12 @@ fn charset(value: u32) -> Result<Charset> {
 }
 
 /// A member's name. Before version 3 it's padded to 8 bytes.
-fn name(c: &mut Cursor<'_>, version: u8) -> Result<String> {
+/// Reads a member's name, and notes in `latin1` when it isn't UTF-8.
+fn name(c: &mut Cursor<'_>, version: u8, latin1: &mut bool) -> Result<String> {
     let start = c.position();
-    let name = text(c.text()?);
+    let bytes = c.text()?;
+    *latin1 |= is_latin1(bytes);
+    let name = text(bytes);
     if version < 3 {
         let len = c.position() - start;
         c.skip(len.next_multiple_of(8) - len)?;
@@ -307,10 +327,10 @@ fn name(c: &mut Cursor<'_>, version: u8) -> Result<String> {
     Ok(name)
 }
 
-fn compound(c: &mut Cursor<'_>, version: u8, size: usize, count: u32, depth: u8) -> Result<Vec<Member>> {
+fn compound(c: &mut Cursor<'_>, version: u8, size: usize, count: u32, depth: u8, latin1: &mut bool) -> Result<Vec<Member>> {
     (0..count)
         .map(|_| {
-            let name = name(c, version)?;
+            let name = name(c, version, latin1)?;
             let offset = if version < 3 { c.uint(4)? } else { c.uint(width_of(size as u64))? } as usize;
             let mut shape = Vec::new();
             if version == 1 {
@@ -323,7 +343,8 @@ fn compound(c: &mut Cursor<'_>, version: u8, size: usize, count: u32, depth: u8)
             if !shape.is_empty() {
                 let whole = shape.iter().try_fold(datatype.size, |n, &d| n.checked_mul(d as usize));
                 let Some(whole) = whole else { return format_error("a member of a compound type is too large") };
-                datatype = Datatype { size: whole, class: array(shape, datatype, whole)?, committed: None };
+                let latin1_names = datatype.latin1_names;
+                datatype = Datatype { size: whole, class: array(shape, datatype, whole)?, committed: None, latin1_names };
             }
             if offset.checked_add(datatype.size).is_none_or(|end| end > size) {
                 return format_error(format!("the member \"{name}\" is outside its compound type"));

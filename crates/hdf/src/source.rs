@@ -15,6 +15,16 @@ pub trait Source: Sync {
     /// [`Error::Truncated`] past the file's end.
     fn read(&self, at: u64, len: usize) -> Result<Cow<'_, [u8]>>;
 
+    /// Fills `out` from byte `at` on, as [`Source::read`] does.
+    fn read_into(&self, at: u64, out: &mut [u8]) -> Result<()> {
+        let bytes = self.read(at, out.len())?;
+        if bytes.len() != out.len() {
+            return Err(Error::Truncated { at });
+        }
+        out.copy_from_slice(&bytes);
+        Ok(())
+    }
+
     /// Told before a step reads all of `ranges`. A source that fetches can note every range it
     /// doesn't hold, fail with [`Error::Missing`] for the first, and get them all at once; one
     /// that holds everything needs nothing here.
@@ -106,7 +116,14 @@ impl Source for LocalFile {
             return Err(Error::Truncated { at });
         }
         let mut out = crate::zeroed(len)?;
-        self.fill(&mut out, at).map_err(|error| Error::Read(format!("the file can't be read: {error}")))?;
+        self.read_into(at, &mut out)?;
         Ok(Cow::Owned(out))
+    }
+
+    fn read_into(&self, at: u64, out: &mut [u8]) -> Result<()> {
+        self.fill(out, at).map_err(|error| match error.kind() {
+            std::io::ErrorKind::UnexpectedEof => Error::Truncated { at },
+            _ => Error::Read(format!("the file can't be read: {error}")),
+        })
     }
 }
