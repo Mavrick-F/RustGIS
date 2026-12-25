@@ -1,9 +1,29 @@
 //! Character markers of symbol fonts, drawn as plain shapes: the fonts (Esri's, Microsoft's
 //! Wingdings and Webdings) come with other programs, and none of their outlines is here. Each of
 //! the characters maps use most is a circle, polygon, star, cross or arrow drawn from scratch, of
-//! about the character's size; an unknown one is a small disc. The caller notes both.
+//! about the character's size; an unknown one is a small disc. The caller notes both. Where the font
+//! itself is installed, [`FindGlyph`] gives the character's own outline and none of this is used.
 
-use super::shape::{Affine, Bounds, Path, Seg, bounds, moved};
+pub use super::shape::Seg;
+use super::shape::{Affine, Bounds, Path, bounds, moved};
+
+/// Finds a character of an installed font: the family's name, whether its bold face is meant, and
+/// the character's number.
+pub type FindGlyph = fn(&str, bool, u32) -> FontGlyph;
+
+/// What [`FindGlyph`] finds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FontGlyph {
+    /// The character's outline, one em to a unit and y up, its advance centred on x = 0 and its ink
+    /// on y = 0, as ArcGIS centres a character marker; filled by its turns (nonzero). Empty for a
+    /// character that draws nothing (a space).
+    Drawn(Vec<Seg>),
+    /// The font is installed but has no such character.
+    NoCharacter,
+    NotInstalled,
+    /// Installed fonts can't be read here (the browser).
+    OutOfReach,
+}
 
 /// A shape of an em's size about its middle, y up: filled areas (even-odd) and lines `f64` ems wide.
 pub(super) enum Part {

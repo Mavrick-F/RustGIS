@@ -1,0 +1,235 @@
+data/geometry::VertexId: part ring index
+data/lib::Feature: id geometry attrs
+data/ogc::Legend: url min_scale max_scale
+data/ogc_info::FeatureInfo: url version layer map_format formats crs lat_first
+data/provenance::FileStamp: size modified_ns xxh3_128
+data/provenance::Fingerprint: path size modified_ns sha256 hash_unavailable incomplete
+data/raster/crs::SavedCrs::Proj: proj4 label wkt
+data/raster/mod::GeoTransform: origin_x origin_y pixel_width pixel_height
+data/raster/mod::ScanExif: orientation reduction
+data/source/gdal::LayerInfo: name geometry_column family count has_srs has_zm
+data/source/gdal::Listing: key layers
+data/subject::Subject::Feature: layer fingerprint
+data/subject::Subject::Layer: id
+data/sync::FileStamp: len sha256
+data/sync::FileSync: files every_spelling
+data/sync::StoredFileSync: files
+data/sync::Synced: files rows native
+data/value::Field: name ty alias
+engine/box_edit::BoxSpec: frame center width height angle
+engine/box_edit::Frame: epsg width height affine
+engine/circle_edit::CircleSpec: frame center radius tolerance
+engine/cmd/deeplearning::DlModel: name model accuracy
+engine/cmd/field_changes::BaseLayer: layer name fields rows crs
+engine/cmd/field_changes::Changes: version package layers
+engine/cmd/field_changes::Given: id values geometry
+engine/cmd/field_changes::LayerChanges: layer added deleted edited removed fields crs
+engine/cmd/imagery::Workspace: name kind images cell_size crs projected_cell_size method
+engine/cmd/notebook::Cell: kind source output error jupyter
+engine/cmd/notebook::Notebook: name cells jupyter
+engine/cmd/sharing::DataStore: name path
+engine/cmd/sharing::Locator: name fields entries
+engine/cmd/sharing::RemoteItem: server connection dataset_key dataset_id project map layer_id
+engine/cmd/sharing::SharedItem: id kind name source path created updated bytes remote
+engine/connection_tile_test::Sample: zoom vector
+engine/connections::Connection: id name group kind address options saved_keys remembered auth user key_name
+engine/connections::Connections: version next connections
+engine/journal::Context: map layer layout editing layers selected table_selected view
+engine/journal::Record: command revision before after caller parameters read_without_style stop inputs context shape merge new_map_basemap
+engine/journal::Shape: layers tables
+engine/journal::ViewContext: size cameras tiles presentation report notebook
+engine/lib::GpRecord: tool id params command at ok messages millis outputs
+engine/project::AreaConflict: at package layer layer_name feature kind values shape geometry
+engine/project::FieldOrigin: project area generation package ids
+engine/project::GpEnvironment: extent cell_size projected
+engine/project::Job: id name description status assigned extent created updated
+engine/project::Model: name steps graph
+engine/project::ModelEdge: from from_port to to_port
+engine/project::ModelGraph: nodes edges
+engine/project::ModelNode: id kind x y layer tool params name
+engine/project::ModelStep: tool params
+engine/project::OfflineArea: id name map extent created synced generation returned ids conflicts data
+engine/project::Project: format name origin_id field_origin maps active_map tables next_table_id gp_history layouts open_layout folders styles ramps tasks gp_env models workspaces link_views thumbnail jobs offline_areas reports presentations notebooks dl_models shared data_stores coordinate_system crs_from_first_layer
+engine/project::ProjectedCells: crs cell_size
+engine/project::StyleItem: name geometry renderer labels transparency
+engine/project::Table: id dataset definition_query
+engine/project::Task: name description steps
+engine/project::TaskStep: title instructions command params
+engine/project_log::LogEntry: at command params ok error millis project partial plugin rustgis_version inputs inputs_omitted
+engine/shape_conversion::Proposal: request layer row feature_id map_instance layer_instance replacement revision source_geometry shape
+engine/sources::Source: kind name address extra
+engine/sources::Sources: favourites recent saved
+geom/lib::Coord: x y
+geom/lib::Extent: min_x min_y max_x max_y
+map/camera::Camera: center res bearing pitch
+map/color::CustomRamp: name kind stops
+map/color::CustomRampFile: name kind stops
+map/color::StopFile::At: pos color
+map/curve::ToneCurve: all red green blue
+map/design::ArchiveEntry: time id before after
+map/design::AttributeRule: name kind field expression
+map/design::ContingentSet: name fields combos
+map/design::Design: domains subtypes rules contingent archive templates
+map/design::Domain: field kind
+map/design::DomainKind::Range: min max
+map/design::EditSettings: enabled show_vertices elevation ground_to_grid
+map/design::FeatureTemplate: name description defaults
+map/design::MapEditing: relationships snapping topology settings
+map/design::Relationship: name origin origin_key destination destination_key
+map/design::Snapping: enabled tolerance_px vertex edge end midpoint intersection center quadrant geometric_center
+map/design::Subtype: code name defaults
+map/design::Subtypes: field subtypes
+map/design::TopologyRule::MustBeCoveredBy: layer by
+map/design::TopologyRule::MustNotHaveDangles: layer
+map/design::TopologyRule::MustNotHaveGaps: layer
+map/design::TopologyRule::MustNotOverlap: layer
+map/design::TopologyRule::MustNotSelfIntersect: layer
+map/diagram::DiagramCategory: field colour
+map/diagram::DiagramSettings: kind categories size start_angle background stroke stroke_width labels
+map/diagram::DiagramSize::Scaled: min_size max_size min max
+map/effects::Aggregation: hexagons size heat cluster displacement
+map/effects::Cluster: distance size fill outline count
+map/effects::Displacement: distance placement ring ring_width gap centre centre_size centre_outline
+map/effects::DisplayFilter: name min_scale max_scale where_
+map/effects::DropShadow: dx dy blur color opacity
+map/effects::Extrusion: field height factor face_culling lighting shadows base_field base
+map/effects::HeatMap: radius metres weight max ramp
+map/effects::OuterGlow: spread blur color opacity
+map/effects::Tone: saturation brightness contrast mask
+map/effects::ToneMask: layer inside feather
+map/effects::ValueMask: raster min max inside feather
+map/fills::FillLayer: color pattern level
+map/fills::FillPattern::Center: marker size outline outline_width offset angle clip
+map/fills::FillPattern::Dots: marker size outline outline_width spacing displacement offset scatter
+map/fills::FillPattern::Gradient: shape color2 stops discrete from to spread angle in_view
+map/fills::FillPattern::Grown: distance
+map/fills::FillPattern::Hatch: angle spacing width offset
+map/fills::FillPattern::Lines: angle spacing offset stroke
+map/fills::FillPattern::Outline: stroke
+map/fills::FillPattern::Shapeburst: color2 stops discrete distance blur ignore_rings
+map/fills::Scatter: amount seed
+map/fills::Stop: at color
+map/fills::Stops: len list
+map/label_by::LabelBy: text size color angle
+map/layout/bivariate::BivariateKey: frame layer x_title y_title x_classes y_classes shares color text_size
+map/layout/chart::ChartOutline: color width
+map/layout/elements::ElementKind::Chart: frame layer field label color group statistic order bars other orientation values decimals title bar_color label_align classes stack mirror max hide_labels bar_outline form percent field2 end_colors end_names min
+map/layout/elements::ElementKind::Colorbar: frame layer title orientation ticks tick_side reverse color text_size decimals
+map/layout/elements::ElementKind::Ellipse: fill outline width dash
+map/layout/elements::ElementKind::Legend: frame title all_classes hide_other show_no_data exclude layer_order column_breaks one_row columns labels color text_size fit show_layer_names class_labels hidden_classes headings class_details patches show_counts subtitle sizes patch_width patch_height patch_shape wrap_width font font_name styles halo spacing
+map/layout/elements::ElementKind::Line: color width dir head dash
+map/layout/elements::ElementKind::MapFrame: map center scale shape grid grids sections extent_of extent_color extent_width extent_fill more_extents extent_numbers hide_graticule border_color border_width bearing pitch
+map/layout/elements::ElementKind::NorthArrow: frame style fill outline font font_name halo svg
+map/layout/elements::ElementKind::Picture: image source clip radius
+map/layout/elements::ElementKind::Rectangle: fill outline width radius dash
+map/layout/elements::ElementKind::ScaleBar: frame units divisions style color fill text_size subdivisions divisions_before_zero label_position unit_label unit_label_position decimals fit division_value font font_name halo marks
+map/layout/elements::ElementKind::Table: frame layer rows color fields text_size header sort descending selected_only in_frame_only
+map/layout/elements::ElementKind::Text: text size color bold italic align justify letter_spacing font font_name rotation wrap valign line_spacing case halo outline fill
+map/layout/frame::ExtentIndicator: of color width fill
+map/layout/frame::FrameShape::Layer: layer filter buffer
+map/layout/grid::Grid: step step_y color labels style tick_length width format hemisphere edges label_orientation label_position kind crs short mgrs label_size halo
+map/layout/grid::GridEdges: top bottom left right
+map/layout/legend::LegendPatch: fill outline width shape
+map/layout/profile::Profile: frame section layer band side gap thickness title unit line_color line_width fill min max units guides color
+map/layout/section::Section: name line color width dash
+map/layout/spacing::LegendSpacing: text_size title name class item patch column min_text unnamed over over_text over_gap groups bare
+map/layout/spacing::ScaleMarks: division subdivision width bar double gap unit_gap midpoint
+map/layout::Anchor: frame lon lat
+map/layout::Background: fill outline width radius padding
+map/layout::Element: id name x y w h visible locked background rotation anchor shadow kind
+map/layout::Guides: x y
+map/layout::Layout: name width height elements series guides decimal_comma day_first_date paper next_id
+map/layout::MapSeries: frame layer name_field margin page keep_scale
+map/layout::Shadow: dx dy blur color opacity
+map/lib::Bookmark: name camera description
+map/lib::HiddenFills: alphas fills class_fills partial
+map/lib::LabelDisplay: paused locked show_unplaced
+map/lib::Layer: id name visible dataset renderer labels transparency min_scale max_scale definition_query time selection expanded selectable graphics blend mask raster_mask shadow glow tone display_filters aggregation extrusion merged inverted line_strokes fill_layers no_fill hidden_fills stroke_levels fill_outline_level marker_rotation diagram symbol_by size_by reference_scale priority design raster source postgis gpkg synced connection anonymous credit exclusions geometry_rev class_order domain_patterns popup fixed_labels
+map/lib::LayerGroup: id name visible expanded transparency min_scale max_scale children parent before
+map/lib::Map: name offline_area_id layers service_groups groups basemap paper tiles camera bookmarks graticule graticule_type graticule_crs graticule_on_top graticule_color projection popup_mode label_display editing swipe view thumbnail animation time body next_layer_id
+map/lib::ServiceChild: layer collection source_url
+map/lib::ServiceGroup: id name url kind anonymous expanded children
+map/popup::FieldRow: field label format
+map/popup::Part::Arcade: title script
+map/popup::Part::Fields: title rows
+map/popup::Part::Image: title url link
+map/popup::Popup: off title scripts parts
+map/popup::Run: text bold link
+map/popup::Script: name title arcade
+map/popup::Shown: title parts problems
+map/popup::ShownPart::Fields: title rows
+map/popup::ShownPart::Image: title url link
+map/presentation::Page: title kind notes seconds
+map/presentation::PageKind::Blank: text background
+map/presentation::PageKind::Image: image caption
+map/presentation::PageKind::Map: map center width_m
+map/presentation::PageKind::Video: source poster caption
+map/presentation::Presentation: name width height pages
+map/raster::AddressLook: bands range
+map/raster::Flats: amount size
+map/raster::RasterDefaults: ramp invert stretch resampling
+map/raster::RasterLayer: path in_place scaled file_name embedded embedded_same subdataset crs time_zarr placement scan_exif georef rows undef_kept style restyle look
+map/raster::RasterMask: values min max inside
+map/raster::RasterRenderer::Classify: band method ramp breaks classes class_labels class_colors
+map/raster::RasterRenderer::Colormap: class_labels class_colors
+map/raster::RasterRenderer::Rgb: red green blue
+map/raster::RasterRenderer::ShadedRelief: band ramp azimuth altitude z_factor shadow sky texture fill rock ambient balanced shadow_softness aerial terrain_type flats generalize sun_color shadow_color adapt z_adjust tones
+map/raster::RasterRenderer::Stretch: band ramp invert
+map/raster::RasterRenderer::UniqueValues: band ramp values class_labels
+map/raster::RasterStyle: renderer stretch dra resampling brightness contrast gamma rotation mask curve
+map/raster::ReliefTones: shadow flat highlight
+map/raster::Rock: from to color
+map/raster::RowsOf: url bytes bbox
+map/raster::Stretch::Custom: min max bands
+map/raster::Stretch::PercentClip: low high
+map/raster::Stretch::StandardDeviation: n
+map/raster::ZAdjust: power factor
+map/raster::ZarrTime: store variable index dim offset dates crs window
+map/report::Report: name title layer where_clause selected_only width height fields groups sort descending stats picture_field attachments_field chart sections
+map/report::ReportChart: category value
+map/report::Section::Layout: layout end
+map/report::Section::Page: title text end
+map/report::Section::Related: report
+map/report::Section::Subreport: relationship fields
+map/report::Stat: field kind
+map/source::DuckdbOrigin: sql database table crs family
+map/source::GdalOrigin: path layer family crs
+map/source::GpkgEdit: path table key geometry srs_id geometry_type z m revision writable limit versions
+map/source::MysqlOrigin: database table family crs
+map/source::PostgisEdit: origin key srid writable condition limit versions
+map/source::PostgisOrigin: database table family crs
+map/source::SourceLayer: path file_name table shapefile_crs lidar_crs dbf_encoding columns parquet_crs embedded gdal duckdb postgis mysql sqlserver
+map/source::SqlServerOrigin: database table family crs
+map/symbol_by::SizeBy: field min max min_size max_size scaling
+map/symbol_by::SymbolBy: size fill stroke stroke_width angle
+map/symbology::Glyph: ch font ink_middle
+map/symbology::LabelBackground: fill stroke stroke_width padding radius
+map/symbology::LabelClass: name visible where_ field size color halo bold min_scale max_scale closest farthest placement other_positions stack min_size italic font halo_color halo_width spacing offset background wrap_char wrap_length line_align repeat line_offset overrun show_all weight priority priority_reversed clearance remove_duplicates callout repel callout_from square_to guide fit abbreviations stretch moved by callout_dot line_style in_view hugs
+map/symbology::LabelGuide: layer field
+map/symbology::Labeling: enabled default classes obstacle_weight
+map/symbology::LineArrow: start_width end_width head_length head_thickness heads half curved per_segment outline
+map/symbology::LineFit: miter dash_offset ends corner corner_ends trim
+map/symbology::LineMarkers: mark size at interval offset_along rotate average_angle angle outline ends
+map/symbology::LineStroke: color width offset cap join level dash markers arrow fit
+map/symbology::MarkerRotation: field counterclockwise
+map/symbology::MovedLabel: id at
+map/symbology::Renderer::Graduated: field breaks symbols ramp method min classes class_labels class_strokes class_fills off rest
+map/symbology::Renderer::Proportional: field base min_size max_size min max
+map/symbology::Renderer::Unique: field classes other ramp class_labels other_label class_strokes other_strokes class_fills other_fills expression keep_order off other_off
+map/symbology::SquareTo: layer within side
+map/symbology::Symbol: fill stroke stroke_width size marker
+map/tiles::TileLayer: name kind url bounds subdomains min_zoom max_zoom tile_size tms attribution visible opacity overlay over blend resampling mask tone id layers style_layers hidden_layers time_url time_at time_urls legends expanded connection anonymous single_image
+map/time::TimeBinding: field
+map/time::TimeSlider: start end current unit interval dates before after cumulative speed_ms looping format
+map/view::BandThickness::Field: field
+map/view::BlockShape::Circle: radius
+map/view::BlockShape::Polygon: layer filter
+map/view::BlockWater: depth field bed
+map/view::Keyframe: center scale seconds bearing pitch
+map/view::Terrain: source exaggeration block water
+map/view::TerrainBlock: extent depth walls walls_layer walls_top shape water
+map/view::TerrainSource::Tiles: url encoding
+map/view::TerrainWater: layer level glint shore
+map/view::ViewEffects: stars sun_time weather vignette edges tilt_shift grain brightness contrast saturation sepia
+map/view::ViewSettings: effects wireframe clip_distance terrain plane_scale
+map/view::WallsTop: layer thickness

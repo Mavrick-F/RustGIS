@@ -115,6 +115,24 @@ fn corners_hold_a_dash_pattern() {
     }
 }
 
+/// Between an end that holds a whole dash and a corner that holds half of one, 100 long with
+/// dashes and gaps of 10: rounds of 20 and half a dash more.
+#[test]
+fn a_pattern_meets_two_ends_that_ask_for_different_things() {
+    use crate::edge::pattern_fit;
+    let (full, half) = (DashEnds::FullDash, DashEnds::HalfDash);
+    let fit = |ends, len| pattern_fit(ends, &[10.0, 10.0], 0.0, len, false);
+    let near =
+        |(s, k): (f64, f64), (start, stretch): (f64, f64)| assert!((s - start).abs() < 1e-9 && (k - stretch).abs() < 1e-9, "{s} {k}");
+    // (100 - 5) / 20 is 4.75, five rounds: 105 of the pattern in 100.
+    near(fit([full, half], 100.0), (0.0, 100.0 / 105.0));
+    near(fit([half, full], 100.0), (5.0 * 100.0 / 105.0, 100.0 / 105.0));
+    // One too short for a round is all dash, between two half dashes never.
+    near(fit([full, half], 14.0), (0.0, 14.0 / 5.0));
+    near(fit([half, half], 4.0), (1.0, 4.0 / 20.0));
+    near(fit([DashEnds::Free, half], 50.0), (0.0, 1.0));
+}
+
 #[test]
 fn a_lines_ends_are_left_undrawn() {
     let r = row(None, Some(LineFit { trim: [8.0, 20.0], ..LineFit::default() }));

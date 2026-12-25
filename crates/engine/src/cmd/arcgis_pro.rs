@@ -41,7 +41,7 @@ pub fn commands() -> Vec<C> {
             .when(need_layer)
             .read_ahead("Import ArcGIS Style", false, prepare_style)
             .params(
-                r#"{"layer"?, "path"?: "*.lyrx|*.mapx|*.aprx|*.stylx", "text"?: "a .lyrx or .mapx file's text, or a web map's or service layer's JSON", "url"?: "instead of a file, on the desktop: as project.importArcgis takes", "data"?: "any of them, base64", "from"?: "the name of the file's layer to take the look of, or its place from 1 (default: the one that fits, or the one of the layer's name); of a .stylx, the symbol's name"} → notes on what wasn't carried over; for Assistant, MCP and plugin calls, only pictures embedded in the file are read"#,
+                r#"{"layer"?, "path"?: "*.lyrx|*.mapx|*.aprx|*.stylx", "text"?: "a .lyrx or .mapx file's text, or a web map's or service layer's JSON", "url"?: "instead of a file, on the desktop: as project.importArcgis takes", "data"?: "any of them, base64", "dir"?: "the folder its relative paths start from (default: the file's)", "from"?: "the name of the file's layer to take the look of, or its place from 1 (default: the one that fits, or the one of the layer's name); of a .stylx, the symbol's name"} → notes on what wasn't carried over; for Assistant, MCP and plugin calls, only pictures embedded in the file are read"#,
             ),
         C::new("style.addArcgis", "Add ArcGIS Style", "Style › Styles", add_library)
             .roles(&[])
@@ -86,7 +86,7 @@ pub(super) fn parse(p: &Value, embedded_only: bool) -> Result<Parsed, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut finder = beside::Finder::new(&given.dir);
-        let mut parsed = parse_given(&given, &mut images, Some(&mut |source: &cim::Source| finder.codes(source)))?;
+        let mut parsed = parse_given(&given, &mut images, Some(&mut finder))?;
         finder.find(&mut parsed.projects, &mut parsed.report)?;
         Ok(parsed)
     }
@@ -160,7 +160,7 @@ fn fetched<'p>(p: &'p Value, url: &str, dir: String) -> Result<Given<'p>, String
 fn parse_given<'a, 'i>(
     given: &Given,
     images: &'a mut cim::ReadImage<'i>,
-    codes: Option<&'a mut cim::FindCodes<'i>>,
+    look: Option<&'a mut (dyn cim::LookUp + 'i)>,
 ) -> Result<Parsed, String> {
     let Given { p, bytes, dir, others } = given;
     let mut report = Report::of(App::ArcGis);
@@ -168,7 +168,7 @@ fn parse_given<'a, 'i>(
         report.lost("", NoteKind::Skipped, LossCode::DroppedPackageDocument, format!("{others} more files like it in the package"));
     }
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
-    let mut projects = cim::read_projects_with(bytes, dir, images, codes, &mut report)?;
+    let mut projects = cim::read_projects_with(bytes, dir, images, look, Some(rustgis_render::symbol_fonts::glyph), &mut report)?;
     if let Some(name) = ps(p, "map").map(str::trim).filter(|n| !n.is_empty()) {
         let Some(at) = projects.iter().position(|m| m.title.eq_ignore_ascii_case(name) || qgis::same_address(&m.uri, name)) else {
             let names: Vec<_> = projects.iter().map(|m| m.title.as_str()).take(20).collect();
@@ -278,6 +278,7 @@ fn read_style(p: &Value, target: &Target, embedded_only: bool) -> StyleRead {
             .find(|i| i.name.eq_ignore_ascii_case(from))
             .ok_or_else(|| format!("no {} symbol '{from}' in the style; it has: {}", geometry.label(), names()))?;
         let mut ctx = Ctx::new("", &mut images, &mut report);
+        ctx.glyphs = Some(rustgis_render::symbol_fonts::glyph);
         let style = item.style(&mut ctx).ok_or_else(|| format!("the symbol '{from}' draws nothing RustGIS reads"))?;
         report.rename_layer(&item.name, &target.name);
         return Ok((style, report));
@@ -390,6 +391,7 @@ fn read_library(p: &Value, embedded_only: bool) -> Result<Library, String> {
     let mut report = Report::of(App::ArcGis);
     let mut images = qgis::marker_images(embedded_only.then_some(IMAGE_NOT_LISTED));
     let mut ctx = Ctx::new("", &mut images, &mut report);
+    ctx.glyphs = Some(rustgis_render::symbol_fonts::glyph);
     let (mut styles, mut ramps) = (Vec::new(), Vec::new());
     let symbols = items.iter().filter(|i| matches!(i.kind, ItemKind::Symbol(_))).count();
     for item in &items {

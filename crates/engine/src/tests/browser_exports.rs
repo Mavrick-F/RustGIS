@@ -245,6 +245,7 @@ const REFUSED: &[(&str, &str, &str)] = &[
     ("source.publish", "unused", "publish from the desktop app"),
     ("pg.exportLayer", "unused", "PostGIS databases are edited in the desktop app"),
     ("stac.download", "unused", "download STAC assets in the desktop app"),
+    ("project.convertArcgis", "unused", "convert projects in the desktop app or on the command line"),
     ("share.analyzeGeoLens", "unused", "publishing to GeoLens runs in the desktop app"),
     ("share.publishGeoLens", "unused", "publishing to GeoLens runs in the desktop app"),
 ];

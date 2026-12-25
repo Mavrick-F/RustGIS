@@ -84,10 +84,13 @@ fn get_json(url: &str) -> Result<Value, String> {
     match v.get("error").filter(|e| e.is_object()) {
         Some(e) => {
             let code = e.get("code").and_then(Value::as_i64).unwrap_or_default();
+            let said: Option<String> = e.get("message").and_then(Value::as_str).map(|m| m.chars().take(300).collect());
             if matches!(code, 401 | 403 | 498 | 499) {
-                return Err("it isn't public: RustGIS asks for it without a login; save it as a file and import that".into());
+                // Its own reason too: a cancelled subscription is refused as a private item is.
+                let said = said.map(|m| format!(" (it answered: {m})")).unwrap_or_default();
+                return Err(format!("it isn't public: RustGIS asks for it without a login; save it as a file and import that{said}"));
             }
-            Err(e.get("message").and_then(Value::as_str).unwrap_or("the service answered an error").chars().take(300).collect())
+            Err(said.unwrap_or_else(|| "the service answered an error".to_string()))
         }
         None => Ok(v),
     }

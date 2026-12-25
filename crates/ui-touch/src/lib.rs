@@ -2894,6 +2894,33 @@ mod tests {
         assert!(app.session.map().layers.is_empty());
     }
 
+    /// An ArcGIS Pro layer file picked on the phone becomes a map of the project, its layer in the
+    /// Layers sheet, and one Undo takes it away.
+    #[test]
+    fn an_arcgis_layer_file_picked_on_the_phone_is_imported() {
+        let path = std::env::temp_dir().join(format!("rustgis-touch-{}.lyrx", std::process::id()));
+        let layer = json!({"type": "CIMFeatureLayer", "name": "Phone towns", "uRI": "CIMPATH=map/a.json", "visibility": true,
+            "featureTable": {"type": "CIMFeatureTable", "dataConnection": {"type": "CIMStandardDataConnection",
+                "workspaceFactory": "Shapefile", "workspaceConnectionString": "DATABASE=.", "dataset": "gone"}},
+            "renderer": {"type": "CIMSimpleRenderer", "symbol": {"type": "CIMSymbolReference", "symbol": {"type": "CIMPointSymbol"}}}});
+        let text = json!({"type": "CIMLayerDocument", "version": "3.3.0", "layers": ["CIMPATH=map/a.json"], "layerDefinitions": [layer]});
+        std::fs::write(&path, text.to_string()).unwrap();
+        let mut held = Held::new();
+        let maps = held.app.session.project.maps.len();
+        held.open(path.clone());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(held.app.session.project.maps.len(), maps + 1, "{:?}", held.app.session.notices);
+        assert!(held.app.session.map().layer_by_name("Phone towns").is_some());
+        // Its data isn't on the phone: said, not silent.
+        assert!(held.app.session.notices.iter().any(|n| n.loss().is_some()), "{:?}", held.app.session.notices);
+        set_sheet(&held.ctx, Sheet::Layers);
+        held.frame(Vec::new());
+        let words = held.frame(Vec::new());
+        assert!(words.iter().any(|(w, _)| w.contains("Phone towns")), "{words:?}");
+        run(&mut held.app, "edit.undo", Value::Null);
+        assert_eq!(held.app.session.project.maps.len(), maps);
+    }
+
     /// The whole app in the touch interface, in a phone's window, worked by one finger.
     pub(crate) struct Held {
         pub(crate) app: RustGisApp,
@@ -2938,6 +2965,31 @@ mod tests {
                 .collect();
             output.drop_without_applying_deltas();
             words
+        }
+
+        /// Opens the file at `path` as one picked on the phone is: by its path, through the frame.
+        pub(crate) fn open(&mut self, path: std::path::PathBuf) {
+            #[derive(Debug)]
+            struct Picked(std::path::PathBuf);
+            impl egui::DroppedFile for Picked {
+                fn path(&self) -> &std::path::Path {
+                    &self.0
+                }
+                fn bytes(&self) -> Result<Vec<u8>, String> {
+                    std::fs::read(&self.0).map_err(|e| e.to_string())
+                }
+            }
+            self.time += 0.1;
+            let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, self.screen));
+            let dropped_files = vec![std::sync::Arc::new(Picked(path)) as _];
+            let input = egui::RawInput { screen_rect, time: Some(self.time), dropped_files, ..Default::default() };
+            let app = &mut self.app;
+            self.ctx
+                .run_ui(input, |ui| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                })
+                .drop_without_applying_deltas();
         }
 
         /// A finger put down at the first of `path`, moved through the rest and lifted, a frame

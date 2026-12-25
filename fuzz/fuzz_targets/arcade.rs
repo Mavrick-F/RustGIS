@@ -1,5 +1,7 @@
 //! Arcade scripts: read, their fields renamed, brought to the expression language where they can
 //! be, and run over a few features.
+//!
+//! Run so far without coverage guidance only (see `README.md`).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

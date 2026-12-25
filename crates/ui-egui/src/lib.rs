@@ -4132,7 +4132,7 @@ impl RustGisApp {
             p if p.starts_with("georefPoints:") => {
                 analysispane::georef_points_cancelled(self, p.strip_prefix("georefPoints:").unwrap_or_default());
             }
-            "item" | "geolibre" | "qgisProject" | "ramp" | "video" => self.ui.pending_open = None,
+            "item" | "geolibre" | "qgisProject" | "arcgisProject" | "ramp" | "video" => self.ui.pending_open = None,
             "picture" => {
                 self.ui.pending_layout_picture = false;
                 self.ui.pending_layout_picture_for = None;

@@ -1,4 +1,4 @@
-//! `cargo xtask ci | changed [--list] [base] | layers | attribution | memory [--cli <path>] [--update] | rows [--update] [--list] | commands | test-hygiene | notices [--check] | schema [--check] | web-pwa <dir>`
+//! `cargo xtask ci | changed [--list] [base] | layers | attribution | memory [--cli <path>] [--update] | rows [--update] [--list] | commands | saved-fields [--update] | test-hygiene | notices [--check] | schema [--check] | web-pwa <dir>`
 //!
 //! - `layers`: enforces the crate layering (nothing below L6 may depend on egui/eframe/rfd, a
 //!   crate may only depend on lower layers, and every crate under `crates/` has a layer).
@@ -11,6 +11,8 @@
 //! - `commands`: writes the snapshot of command ids and parameters
 //!   (`crates/engine/command-surface.txt`) from the registry; an engine test fails when the
 //!   committed file and the registry disagree.
+//! - `saved-fields [--update]`: the fields of saved types keep their order, as files hold them in
+//!   lists too (`xtask/saved-fields.txt`; see `saved_fields.rs`).
 //! - `test-hygiene`: timer waits in tests need same-line reasons; ignored tests need reasons.
 //! - `ci`: test hygiene, fmt, clippy -D warnings, tests, layering, direct row uses and the
 //!   project schema check.
@@ -28,6 +30,7 @@ mod changed;
 mod memory;
 mod notices;
 mod rows;
+mod saved_fields;
 mod test_hygiene;
 
 use serde_json::Value;
@@ -131,6 +134,7 @@ fn cargo(args: &[&str]) -> Result<(), String> {
 /// rows, direct row uses and the project schema check, on the whole workspace.
 fn ci() -> Result<(), String> {
     test_hygiene::run(&root())?;
+    saved_fields::run(&root(), &[])?;
     cargo(&["fmt", "--all", "--check"])
         .and_then(|_| cargo(&["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))
         .and_then(|_| cargo(&["test", "--workspace", "-q"]))
@@ -264,6 +268,7 @@ fn main() -> ExitCode {
         "layers" => layers(),
         "attribution" => attribution::run(&root()),
         "test-hygiene" => test_hygiene::run(&root()),
+        "saved-fields" => saved_fields::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "rows" => rows::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "memory" => memory::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "commands" => commands(),
@@ -292,7 +297,7 @@ fn main() -> ExitCode {
             Some(other) => Err(format!("unknown argument {other}: usage: cargo xtask schema [--check]")),
         },
         "web-pwa" => web_pwa(std::env::args().nth(2)),
-        _ => Err("usage: cargo xtask ci | changed [--list] [base] | layers | attribution | memory [--cli <path>] [--update] | rows [--update] [--list] | commands | test-hygiene | notices [--check] | schema [--check] | web-pwa <dir>".into()),
+        _ => Err("usage: cargo xtask ci | changed [--list] [base] | layers | attribution | memory [--cli <path>] [--update] | rows [--update] [--list] | commands | saved-fields [--update] | test-hygiene | notices [--check] | schema [--check] | web-pwa <dir>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

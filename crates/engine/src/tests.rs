@@ -33084,6 +33084,9 @@ fn params_name_every_key_a_command_reads() {
         ("sources.remove", "extra"),
         // Checked only for a new group; a refresh names one that exists.
         ("service.refresh", "name"),
+        // Read by what these share with Import ArcGIS Project; a `.stylx` isn't text.
+        ("style.addArcgis", "text"),
+        ("project.importQgis", "url"),
     ];
     let s = Session::new(Project::default());
     let mut missing = Vec::new();

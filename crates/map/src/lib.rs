@@ -357,14 +357,6 @@ pub struct Layer {
     /// instead of cutting across them where lines meet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stroke_levels: bool,
-    /// Whether a layer of classes draws class by class, and which class ends up on top
-    /// ([`ClassOrder`]). A layer read in place orders each batch it reads.
-    #[serde(default, skip_serializing_if = "ClassOrder::is_features")]
-    pub class_order: ClassOrder,
-    /// Lays its fills' hatches and markers from where ArcGIS does in the map's coordinate system
-    /// ([`projection::pattern_origin`]), not from the system's origin.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub domain_patterns: bool,
     /// When a polygon layer draws in levels, the level its outlines draw at: every feature's
     /// outline goes down with that level's fills, over them (QGIS's outline layer at a pass of its
     /// own, so outlines lie over every neighbour's fill). `None` draws each outline with its
@@ -400,9 +392,6 @@ pub struct Layer {
     /// Domains, subtypes, attribute rules, contingent values, archive and templates.
     #[serde(default, skip_serializing_if = "design::Design::is_empty")]
     pub design: design::Design,
-    /// What a click on a feature shows; none: all its fields.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub popup: Option<popup::Popup>,
     /// Set for raster layers (whose `dataset` is empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raster: Option<RasterLayer>,
@@ -559,6 +548,21 @@ pub struct Layer {
     /// Repairs of this layer's saved strokes, kept until its reader reports them.
     #[serde(skip)]
     pub stroke_reads: StrokeReads,
+    /// Whether a layer of classes draws class by class, and which class ends up on top
+    /// ([`ClassOrder`]). A layer read in place orders each batch it reads.
+    #[serde(default, skip_serializing_if = "ClassOrder::is_features")]
+    pub class_order: ClassOrder,
+    /// Lays its fills' hatches and markers from where ArcGIS does in the map's coordinate system
+    /// ([`projection::pattern_origin`]), not from the system's origin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub domain_patterns: bool,
+    /// What a click on a feature shows; none: all its fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup: Option<popup::Popup>,
+    /// Its labels keep their size on screen while its symbols go by the reference scale (ArcGIS's
+    /// symbols sized in metres on the ground, beside labels sized in points).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_labels: bool,
 }
 
 /// How many of a layer's fill and outline levels were read as other than saved
@@ -684,6 +688,7 @@ impl Layer {
             symbol_by: _,
             size_by: _,
             reference_scale: _,
+            fixed_labels: _,
             priority: _,
             design: _,
             popup: _,
@@ -1001,6 +1006,7 @@ impl Layer {
             symbol_by: Default::default(),
             size_by: None,
             reference_scale: None,
+            fixed_labels: false,
             priority: 0,
             design: design::Design::default(),
             popup: None,
@@ -2029,7 +2035,7 @@ impl Layer {
         (symbol, strokes.unwrap_or(&self.line_strokes))
     }
 
-    /// How much its symbol and label sizes are multiplied by at the map scale 1:`scale`: its
+    /// How much its symbol sizes (and its labels': [`Layer::label_factor`]) are multiplied by at the map scale 1:`scale`: its
     /// reference scale over that ([`Layer::reference_scale`]), kept within [`SIZE_FACTORS`]; 1
     /// without one.
     pub fn size_factor(&self, scale: f64) -> f32 {
@@ -2037,6 +2043,11 @@ impl Layer {
             Some(r) if scale.is_finite() && scale > 0.0 => (r / scale).clamp(SIZE_FACTORS.0, SIZE_FACTORS.1) as f32,
             _ => 1.0,
         }
+    }
+
+    /// [`Layer::size_factor`] for its labels: 1 where they keep their size ([`Layer::fixed_labels`]).
+    pub fn label_factor(&self, scale: f64) -> f32 {
+        if self.fixed_labels { 1.0 } else { self.size_factor(scale) }
     }
 
     /// Whether some feature may be drawn with stacked strokes ([`Layer::strokes`]).
@@ -2136,13 +2147,14 @@ impl Layer {
     pub fn draws_as_arcgis(&self) -> bool {
         !self.class_order.is_features()
             || self.domain_patterns
+            || (self.fixed_labels && self.reference_scale.is_some())
             || symbology::strokes_are_fitted(&self.line_strokes)
-            || self.fill_layers.iter().any(|f| f.pattern.about_edges())
+            || self.fill_layers.iter().any(|f| f.pattern.of_arcgis())
             || self.renderer.draws_as_arcgis()
             || self
                 .hidden_fills
                 .as_ref()
-                .is_some_and(|h| h.fills.iter().chain(h.class_fills.iter().flat_map(|(_, f)| f)).any(|f| f.pattern.about_edges()))
+                .is_some_and(|h| h.fills.iter().chain(h.class_fills.iter().flat_map(|(_, f)| f)).any(|f| f.pattern.of_arcgis()))
     }
 
     /// Whether any marker the layer keeps is an image ([`Marker::Picture`]): its renderer's, its
@@ -6751,6 +6763,7 @@ impl Layer {
             symbol_by: _,
             size_by: _,
             reference_scale: _,
+            fixed_labels: _,
             priority: _,
             design: _,
             popup: _,
@@ -8061,6 +8074,7 @@ mod tests {
                 spacing: [6.0, 6.0],
                 displacement: [0.0, 0.0],
                 offset: [0.0, 0.0],
+                scatter: None,
             },
         };
         assert!(!l.has_picture_markers());

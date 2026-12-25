@@ -1,5 +1,7 @@
 //! ArcGIS documents: Pro's projects, maps, layer files and layouts (JSON, XML or the archive of an
 //! `.aprx`), web maps and services' layers, and styles (`.stylx`), whose items are read too.
+//!
+//! Run so far without coverage guidance only (see `README.md`).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

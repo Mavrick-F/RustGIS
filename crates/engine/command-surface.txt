@@ -287,7 +287,7 @@ layer.pasteSymbology layer?
 layer.popup layer? popup
 layer.priority layer? value
 layer.ramp layer? ramp
-layer.referenceScale layer? scale
+layer.referenceScale layer? scale labels?
 layer.reloadData layer? discardEdits?
 layer.remove layer?
 layer.rename layer? name
@@ -623,7 +623,7 @@ style.addArcgis path? data?
 style.apply layer? name
 style.exportQgis layer? path
 style.import path? text? data?
-style.importArcgis layer? path? text? url? data? from?
+style.importArcgis layer? path? text? url? data? dir? from?
 style.importQgis layer? path? text? data?
 style.new layer? name?
 style.remove name

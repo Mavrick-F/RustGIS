@@ -58,7 +58,8 @@ pub fn opens_as_project(name: &str) -> bool {
 /// dropped on its window do: native projects replace it, GeoLibre projects and
 /// ArcGIS Pro's files (`.aprx`, `.mapx`, `.lyrx`, `.pagx`) import their maps, a
 /// Photoshop curves file (`.acv`, any case) is the selected raster's tone curve, as Tone Curve's
-/// Open… and the browser's item list read it, and other files are added as data.
+/// Open… and the browser's item list read it, an ArcGIS Pro style (`.stylx`) adds its symbols to
+/// the project's styles, and other files are added as data.
 pub fn open_command(path: &str) -> &'static str {
     if rustgis_map::geolibre::is_project_file(path) {
         "project.importGeolibre"
@@ -68,6 +69,8 @@ pub fn open_command(path: &str) -> &'static str {
         "project.open"
     } else if path.trim().to_ascii_lowercase().ends_with(".acv") {
         "raster.curve"
+    } else if path.trim().to_ascii_lowercase().ends_with(".stylx") {
+        "style.addArcgis"
     } else {
         "layer.addData"
     }
