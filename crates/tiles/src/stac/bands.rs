@@ -102,10 +102,10 @@ pub fn available_indices(bands: &[Band]) -> Vec<&'static Index> {
 }
 
 /// Every band of the item's GeoTIFF assets, asset by asset (as the item lists them) and in file
-/// order. An asset the catalog describes no bands for is one band.
+/// order, then those only its JPEG 2000 files hold. An asset the catalog describes no bands for is one band.
 pub fn bands(item: &Item) -> Vec<Band> {
     let mut out = Vec::new();
-    for asset in item.assets.iter().filter(|a| a.is_geotiff()) {
+    for asset in read_assets(item) {
         let count = asset.bands.len().max(1);
         for i in 0..count {
             if out.len() >= MAX_BANDS {
@@ -204,34 +204,29 @@ pub fn cut_note(item: &Item) -> Option<String> {
             super::MAX_NAME
         ));
     }
-    let total: usize = item.assets.iter().filter(|a| a.is_geotiff()).map(|a| a.bands.len().max(1)).sum();
+    let total: usize = read_assets(item).iter().map(|a| a.bands.len().max(1)).sum();
     if total > MAX_BANDS {
         return Some(format!("the item has more than {MAX_BANDS} bands and only the first {MAX_BANDS} are listed"));
     }
-    let jp2 = jp2_only(item);
-    (!jp2.is_empty())
-        .then(|| format!("JPEG 2000 files hold bands no GeoTIFF of the item has ({}), and only GeoTIFF files are read", jp2.join(", ")))
+    None
 }
 
-/// The common names of bands that only a JPEG 2000 file of the item holds: files of other formats
-/// are not read, so an item that mixes them with GeoTIFFs offers no combination or index that needs
-/// one of these. A JPEG 2000 file whose band a GeoTIFF has too (Sentinel-2's `red-jp2` beside `red`)
-/// costs nothing and is not named.
-fn jp2_only(item: &Item) -> Vec<String> {
-    let is_jp2 = |a: &super::Asset| {
-        let path = crate::logins::inner(&a.href).split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
-        let t = a.media_type.to_ascii_lowercase();
-        !a.is_geotiff() && (t.contains("jp2") || t.contains("jpeg2000") || path.ends_with(".jp2"))
+/// The assets whose bands are read: the item's GeoTIFFs, then its JPEG 2000 files holding a band no
+/// GeoTIFF of it has. One that repeats a GeoTIFF's (Sentinel-2's `red-jp2` beside `red`) is left
+/// out, as the GeoTIFF reads faster.
+fn read_assets(item: &Item) -> Vec<&super::Asset> {
+    let mut read: Vec<&super::Asset> = item.assets.iter().filter(|a| a.is_geotiff()).collect();
+    let mut names: std::collections::BTreeSet<&str> =
+        read.iter().flat_map(|a| a.bands.iter().map(|b| b.common.as_str()).filter(|n| !n.is_empty())).collect();
+    names.extend(read.iter().map(|a| a.key.as_str()));
+    let repeats = |a: &super::Asset| {
+        let named: Vec<&str> = a.bands.iter().map(|b| b.common.as_str()).filter(|n| !n.is_empty()).collect();
+        let key = a.key.strip_suffix("-jp2").unwrap_or(&a.key);
+        if named.is_empty() { names.contains(key) } else { names.contains(key) || named.iter().all(|n| names.contains(n)) }
     };
-    let read: std::collections::BTreeSet<&str> =
-        item.assets.iter().filter(|a| a.is_geotiff()).flat_map(|a| a.bands.iter().map(|b| b.common.as_str())).collect();
-    let mut names: Vec<String> = Vec::new();
-    for b in item.assets.iter().filter(|a| is_jp2(a)).flat_map(|a| a.bands.iter()) {
-        if !b.common.is_empty() && !read.contains(b.common.as_str()) && !names.contains(&b.common) {
-            names.push(b.common.clone());
-        }
-    }
-    names
+    let more: Vec<&super::Asset> = item.assets.iter().filter(|a| a.is_jpeg2000() && !repeats(a)).collect();
+    read.extend(more);
+    read
 }
 
 /// The combinations the item can make, each with the bands found for its red, green and blue:
@@ -746,18 +741,23 @@ mod tests {
     }
 
     #[test]
-    fn an_exact_asset_key_picks_its_file_and_a_jpeg_2000_only_band_is_said() {
+    fn an_exact_asset_key_picks_its_file_and_a_jpeg_2000_only_band_is_read() {
         // B08 and B8A are both near infrared: the key B8A is that file, though `nir` is B08.
         let b = bands(&item(&[("B08", named("nir")), ("B8A", named("nir")), ("visual", json!({"eo:bands": [{}, {}, {}]}))]));
         assert_eq!(find_key(&b, "b8a").map(|b| b.asset.as_str()), Some("B8A"));
         assert_eq!(find_key(&b, "visual").map(|b| b.asset.as_str()), None, "a file of several bands is not chosen by its key");
         assert_eq!(find_key(&b, "nir").map(|b| b.asset.as_str()), None, "a name is not a key");
-        // A JPEG 2000 file holding a band no GeoTIFF has is said; one that repeats a GeoTIFF's is not.
+        // A JPEG 2000 file holding a band no GeoTIFF has is read, after the GeoTIFFs'; one
+        // that repeats a GeoTIFF's is left out.
         let jp2 =
             |name: &str| json!({"href": format!("https://x.org/{name}.jp2"), "type": "image/jp2", "eo:bands": [{"common_name": name}]});
         let tiff = |name: &str| json!({"href": format!("https://x.org/{name}.tif"), "type": "image/tiff; application=geotiff", "eo:bands": [{"common_name": name}]});
         let mixed = item(&[("red", tiff("red")), ("nir-jp2", jp2("nir"))]);
-        assert!(cut_note(&mixed).is_some_and(|n| n.contains("JPEG 2000") && n.contains("nir")), "{:?}", cut_note(&mixed));
+        assert_eq!(cut_note(&mixed), None);
+        let keys = |i: &Item| bands(i).iter().map(|b| b.asset.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(&mixed), ["red", "nir-jp2"]);
+        assert_eq!(find(&bands(&mixed), "nir").map(|b| b.href.as_str()), Some("https://x.org/nir.jp2"));
+        assert_eq!(keys(&item(&[("red-jp2", jp2("red")), ("red", tiff("red"))])), ["red"]);
         assert_eq!(cut_note(&item(&[("red", tiff("red")), ("red-jp2", jp2("red"))])), None);
         assert_eq!(cut_note(&item(&[("red", tiff("red")), ("nir", tiff("nir"))])), None);
     }

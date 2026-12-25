@@ -90,7 +90,7 @@ mod desktop {
         };
         let all = sb::bands(&item);
         if all.is_empty() {
-            return Err(format!("{}: it has no GeoTIFF asset to make {to} from", item.id));
+            return Err(format!("{}: it has no GeoTIFF or JPEG 2000 asset to make {to} from", item.id));
         }
         Ok((item, all))
     }

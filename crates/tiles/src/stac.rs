@@ -1034,6 +1034,13 @@ impl Asset {
         t.contains("geotiff") || t.starts_with("image/tiff") || path.ends_with(".tif") || path.ends_with(".tiff")
     }
 
+    /// Whether it is a JPEG 2000 picture, read in place as a GeoTIFF is.
+    pub fn is_jpeg2000(&self) -> bool {
+        let t = self.media_type.to_ascii_lowercase();
+        let path = crate::logins::inner(&self.href).split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+        !self.is_geotiff() && (t.contains("jp2") || t.contains("jpeg2000") || path.ends_with(".jp2") || path.ends_with(".j2k"))
+    }
+
     /// Whether it is a LiDAR point cloud (LAS, LAZ or COPC).
     pub fn is_point_cloud(&self) -> bool {
         let t = self.media_type.to_ascii_lowercase();
@@ -1044,7 +1051,7 @@ impl Asset {
 
 impl Item {
     /// The asset `key` names, else the one a map most likely wants: `visual` (a true-colour
-    /// image), else the first GeoTIFF, else the first data asset.
+    /// image), else the first GeoTIFF, else the first JPEG 2000 file, else the first data asset.
     pub fn pick(&self, key: Option<&str>) -> Result<&Asset, String> {
         if let Some(k) = key.map(str::trim).filter(|k| !k.is_empty()) {
             return self.assets.iter().find(|a| a.key == k).ok_or_else(|| {
@@ -1061,6 +1068,7 @@ impl Item {
                 .filter(ok)
                 .find(|a| a.key == "visual")
                 .or_else(|| self.assets.iter().filter(ok).find(|a| a.is_geotiff()))
+                .or_else(|| self.assets.iter().filter(ok).find(|a| a.is_jpeg2000() && !a.roles.iter().any(|r| r == "thumbnail" || r == "overview")))
                 .or_else(|| self.assets.iter().filter(ok).find(|a| a.is_point_cloud()))
                 .or_else(|| self.assets.iter().filter(ok).find(|a| a.roles.iter().any(|r| r == "data")))
         };

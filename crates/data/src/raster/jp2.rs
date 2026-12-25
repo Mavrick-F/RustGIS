@@ -662,3 +662,6 @@ fn decode_whole(
     }
     Ok((bands, rounded))
 }
+
+#[cfg(test)]
+mod tests;

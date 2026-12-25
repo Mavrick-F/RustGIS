@@ -968,6 +968,7 @@ mod desktop {
             (_, Some(cloud)) => cloud.to_string(),
             (Some((_, e)), None) if !e.is_empty() && e.len() <= 8 => e.to_string(),
             _ if media.contains("tiff") => "tif".into(),
+            _ if media_lower.contains("jp2") || media_lower.contains("jpeg2000") => "jp2".into(),
             _ => "dat".into(),
         };
         let named = id.is_empty() || stem == id || stem.starts_with(&format!("{id}_"));
