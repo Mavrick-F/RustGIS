@@ -26,6 +26,7 @@ function open(source, label, reference) {
 worker.onmessage = ({ data: m }) => {
   if (m.gen !== undefined && m.gen !== gen) return;
   if (m.stats) { stats.bytes = m.stats.bytes; stats.requests = m.stats.requests; }
+  if (m.t === 'progress' && !stats.pixels) say(`Finding the image’s tiles… ${stats.requests} reads`);
   if (m.t === 'opened') { info = m.info; opened(); }
   if (m.t === 'block') {
     wanted.delete(m.key); stats.ms += m.ms; stats.pixels += m.w * m.h;
@@ -114,7 +115,8 @@ function render() {
       else if (r === r0) ask.push({ key, r, x: bx * span, y: by * span, w: a - bx * span, h: e - by * span, far: Math.hypot(bx * span + span / 2 - view.x, by * span + span / 2 - view.y) });
     }
   }
-  ask.sort((p, q) => p.far - q.far); wanted = new Set(ask.map(a => a.key)); if (failed) return; worker.postMessage({ t: 'blocks', gen, ask }); say(ask.length ? 'Decoding…' : '');
+  // Many files keep no list of their tiles, which are then found from the top down: draw them in that order at first.
+  ask.sort((p, q) => blocks.size < 9 ? p.y - q.y || p.x - q.x : p.far - q.far); wanted = new Set(ask.map(a => a.key)); if (failed) return; worker.postMessage({ t: 'blocks', gen, ask }); say(ask.length ? 'Decoding…' : '');
 }
 
 function zoom(f, px, py) { if (!info) return; const W = canvas.clientWidth, H = canvas.clientHeight, [w, h] = dims(), least = Math.min(W / w, H / h) * .8;

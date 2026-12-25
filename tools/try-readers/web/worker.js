@@ -42,7 +42,7 @@ async function get(need) {
   let at = 0; await Promise.all(Array.from({ length: Math.min(6, runs.length) }, async () => { while (at < runs.length) { const [a, b] = runs[at++]; reader.put(a, await range(a, b - a)); } }));
 }
 async function until(call) {
-  for (let i = 0; i < 2000; i++) { const r = JSON.parse(call()); if (!r.need) return r; await get(r.need); }
+  for (let i = 0; i < 2000; i++) { const r = JSON.parse(call()); if (!r.need) return r; await get(r.need); if (i % 4 === 3) send({ t: 'progress' }); }
   throw new Error('The file needs too many small reads.');
 }
 async function open(m) {
