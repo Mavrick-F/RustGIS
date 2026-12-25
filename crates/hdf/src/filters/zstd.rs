@@ -588,7 +588,7 @@ impl Decoder {
     /// Reads a block's sequences and does what they say, writing from `at` in `out`.
     fn sequences(&mut self, data: &[u8], literals: &[u8], out: &mut [u8], mut at: usize) -> Step<usize> {
         let (&first, mut data) = data.split_first().ok_or(EARLY)?;
-        let mut byte = |data: &mut &[u8]| data.split_off_first().copied().map(usize::from).ok_or(EARLY);
+        let byte = |data: &mut &[u8]| data.split_off_first().copied().map(usize::from).ok_or(EARLY);
         let count = match usize::from(first) {
             255 => byte(&mut data)? + (byte(&mut data)? << 8) + 0x7F00,
             n @ 128.. => ((n - 128) << 8) + byte(&mut data)?,
@@ -625,7 +625,7 @@ impl Decoder {
                 let mut word = bits.peek();
                 let mut taken = 0;
                 let mut take = |word: &mut u64, count: u8| {
-                    let value = *word >> 1 >> (63 - count & 63);
+                    let value = *word >> 1 >> ((63 - count) & 63);
                     *word <<= count & 63;
                     taken += usize::from(count);
                     value as usize

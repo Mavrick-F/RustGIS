@@ -620,7 +620,7 @@ fn parse_date(text: &str, calendar: Calendar) -> Option<(i64, i64)> {
         Some(rest) => (-1, rest),
         None => (1, text.strip_prefix('+').unwrap_or(text)),
     };
-    let end = digits.find(|c: char| c == ' ' || c == 'T' || c == 't').unwrap_or(digits.len());
+    let end = digits.find([' ', 'T', 't']).unwrap_or(digits.len());
     let (date, time) = digits.split_at_checked(end)?;
     let mut parts = date.split('-');
     let mut next = |default: Option<i64>| match parts.next() {
