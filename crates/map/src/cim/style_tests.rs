@@ -339,7 +339,8 @@ fn a_raster_class_that_ends_at_0_is_kept() {
     let b = |to: Value, red: u8| json!({"type": "CIMRasterClassBreak", "upperBound": to, "label": "", "color": rgb(red, 2, 3)});
     let mut zero = b(json!(0), 2);
     zero.as_object_mut().unwrap().remove("upperBound");
-    let mut v = json!({"type": "CIMRasterClassifyColorizer", "minimumBreak": -4.1, "classBreaks": [b(json!(-2), 1), zero, b(json!(0.1), 3)]});
+    let mut v =
+        json!({"type": "CIMRasterClassifyColorizer", "minimumBreak": -4.1, "classBreaks": [b(json!(-2), 1), zero, b(json!(0.1), 3)]});
     let r = raster(&v).0.unwrap();
     let RasterRenderer::Classify { breaks, .. } = &r.renderer else { panic!() };
     assert_eq!(breaks.as_slice(), [-2.0, 0.0, 0.1]);
@@ -366,8 +367,10 @@ fn values_excluded_from_raster_classes_are_hidden() {
 /// The numbers Esri's documentation gives each stretch.
 #[test]
 fn a_composites_bands_are_stretched_each_by_its_own_statistics() {
-    let of = |lo: i32, hi: i32| json!({"type": "StatsHistogram", "min": lo, "max": hi, "mean": (lo + hi) / 2, "stddev": 10,
-        "limitMin": lo, "limitMax": hi, "histogram": [5, 45, 45, 5]});
+    let of = |lo: i32, hi: i32| {
+        json!({"type": "StatsHistogram", "min": lo, "max": hi, "mean": (lo + hi) / 2, "stddev": 10,
+        "limitMin": lo, "limitMax": hi, "histogram": [5, 45, 45, 5]})
+    };
     let mut v = json!({"type": "CIMRasterRGBColorizer", "stretchType": "StandardDeviations", "standardDeviationsParam": 1.5,
         "redBandIndex": 3, "greenBandIndex": 2, "blueBandIndex": 1, "stretchStatsRed": of(0, 100), "stretchStatsGreen": of(-40, 0),
         "stretchStatsBlue": of(100, 120), "saturation": 100, "useAlphaBand": true, "alphaBandIndex": 3});
