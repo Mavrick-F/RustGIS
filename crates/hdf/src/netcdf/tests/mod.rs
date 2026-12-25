@@ -71,15 +71,24 @@ fn counts_the_records_of_an_unfinished_file() {
     }
 }
 
-/// What a file that ends early lost reads as an error, and the file says so when it is opened.
+/// Values a file ends before are 0, as NetCDF's library reads them: a file may end early because
+/// they were never written. The file says so when it is opened, and so does each read.
 #[test]
 fn says_when_a_classic_file_ends_early() {
     let mut data = bytes(files::MANY);
     data.truncate(data.len() - 40);
     let file = File::open(&data).unwrap();
     assert_eq!(file.notes.len(), 1, "{:?}", file.notes);
-    assert!(part(&file, &data, "v", &[3, 0, 0], &[1, 3, 5], &[]).is_err());
-    assert!(part(&file, &data, "v", &[0, 0, 0], &[1, 3, 5], &[]).is_ok());
+    let v = file.variables.iter().position(|v| v.name == "v").unwrap();
+    let read = |start: Vec<u64>, count: Vec<u64>| {
+        let window = Selection::new(start, count);
+        assert!(file.plan(&data, v, &window).unwrap().iter().all(|r| r.end <= data.len() as u64));
+        file.read_with(&data, None, v, &window, &Control::default()).unwrap()
+    };
+    let (Values::Float(values), notes) = read(vec![0, 0, 0], vec![4, 3, 5]) else { panic!("not floats") };
+    assert_eq!(values.iter().rev().take_while(|&&v| v == 0.0).count(), 10);
+    assert!(notes.len() == 1 && notes[0].starts_with("10 values are 0"), "{notes:?}");
+    assert_eq!(read(vec![0, 0, 0], vec![1, 3, 5]).1, Vec::<String>::new());
     let mut newer = bytes(files::MANY);
     newer[3] = 9;
     assert!(File::open(&newer).is_err());

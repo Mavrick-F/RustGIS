@@ -306,7 +306,11 @@ impl File {
         control: &Control<'_>,
     ) -> Result<(Values, Vec<String>)> {
         match &self.store {
-            Store::Classic(file) => Ok((file.read(src, variable, selection, control)?, Vec::new())),
+            Store::Classic(file) => {
+                let (values, absent) = file.read(src, variable, selection, control)?;
+                let note = (absent > 0).then(|| format!("{absent} values are 0 because the file ends before them"));
+                Ok((values, note.into_iter().collect()))
+            }
             Store::Hdf5(datasets) => {
                 let description = self.variable(variable)?;
                 check_selection(selection, &description.shape)?;
