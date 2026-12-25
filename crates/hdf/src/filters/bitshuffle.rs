@@ -2,7 +2,7 @@
 //! or without LZ4 or Zstandard after it.
 
 use super::lz::lz4_block;
-use super::{bad, buffer, interleave, too_large, u32_be, u64_be, unshuffle_into, zstd};
+use super::{bad, buffer, interleave, too_large, u32_be, u64_be, unshuffle_into, zstd::Decoder};
 use crate::{Error, Result};
 
 /// The block size bitshuffle picks when the parameters leave it open, in bytes.
@@ -42,6 +42,7 @@ pub(super) fn decode(client: &[u32], input: &[u8], limit: usize) -> Result<Vec<u
     let (body, tail) = out.split_at_mut(shuffled);
     let block_len = block.saturating_mul(size);
     let mut unpacked = Vec::new();
+    let mut zstd = None;
     for dest in body.chunks_mut(block_len) {
         if packing == 0 {
             let end = at + dest.len();
@@ -58,10 +59,8 @@ pub(super) fn decode(client: &[u32], input: &[u8], limit: usize) -> Result<Vec<u
             unpacked.resize(dest.len(), 0);
             lz4_block(source, &mut unpacked)?;
         } else {
-            unpacked = zstd(source, dest.len(), dest.len())?;
-            if unpacked.len() != dest.len() {
-                return Err(bad("a Zstandard block has the wrong size"));
-            }
+            unpacked.resize(dest.len(), 0);
+            zstd.get_or_insert_with(Decoder::new).decode_into(source, &mut unpacked)?;
         }
         unbitshuffle(size, &unpacked, dest);
     }
