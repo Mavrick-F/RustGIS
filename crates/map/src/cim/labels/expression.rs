@@ -22,6 +22,8 @@ pub(in crate::cim) struct Text {
 const MAX_SCRIPT: usize = 60_000;
 /// Deepest nesting of brackets and calls read.
 const MAX_DEPTH: usize = 40;
+/// The most parts a named step of a script comes to: each can use the ones before it twice.
+const MAX_PARTS: usize = 300;
 
 /// Text as a literal of the expression language.
 pub(in crate::cim) fn literal(s: &str) -> String {
@@ -66,7 +68,8 @@ fn arcade_text(source: &str) -> Text {
 
 fn script_text(engine: &str, source: &str) -> Text {
     let syntax = if engine.eq_ignore_ascii_case("VBScript") { Syntax::Vb } else { Syntax::Python };
-    match body(source, syntax).and_then(|b| parse(b, syntax)) {
+    let python = || if syntax == Syntax::Python { steps(source) } else { None };
+    match body(source, syntax).and_then(|b| parse(b, syntax)).or_else(python) {
         Some(e) => from_expr(e),
         None => Text { field: first_bracketed(source), unread: true, ..Text::default() },
     }
@@ -98,6 +101,38 @@ fn body(source: &str, syntax: Syntax) -> Option<&str> {
     }
 }
 
+/// What a Python `FindLabel` of plain steps returns: names given a value, then `return`.
+fn steps(source: &str) -> Option<Expr> {
+    if !source.starts_with("def ") {
+        return None;
+    }
+    let open = source.get(source.find(')')? + 1..)?.trim_start().strip_prefix(':')?;
+    let mut names: Vec<(String, Expr)> = Vec::new();
+    let mut lines = open.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+    while let Some(line) = lines.next() {
+        if let Some(value) = line.strip_prefix("return").filter(|v| v.starts_with([' ', '(', '\t'])) {
+            return if lines.next().is_none() { parse_with(value, Syntax::Python, names) } else { None };
+        }
+        let (name, value) = line.split_once('=')?;
+        // A name can say its type: `x: str = …`.
+        let name = name.split(':').next().unwrap_or_default().trim();
+        if !is_name(name) || names.len() >= MAX_DEPTH {
+            return None;
+        }
+        let value = parse_with(value, Syntax::Python, names.clone())?;
+        if value.size() > MAX_PARTS {
+            return None;
+        }
+        names.retain(|(n, _)| n != name);
+        names.push((name.to_string(), value));
+    }
+    None
+}
+
+fn is_name(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_alphabetic() || c == '_') && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
 fn from_expr(e: Expr) -> Text {
     let mut field = String::new();
     e.first_field(&mut field);
@@ -115,7 +150,7 @@ enum Syntax {
     Python,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Expr {
     Field(String),
     Text(String),
@@ -125,6 +160,14 @@ enum Expr {
 }
 
 impl Expr {
+    /// How many parts it has.
+    fn size(&self) -> usize {
+        match self {
+            Expr::Join(all) | Expr::Call(_, all) => all.iter().map(Expr::size).sum::<usize>() + 1,
+            _ => 1,
+        }
+    }
+
     fn first_field(&self, out: &mut String) {
         if !out.is_empty() {
             return;
@@ -151,14 +194,22 @@ impl Expr {
     }
 
     fn is_text(&self) -> bool {
-        matches!(self, Expr::Text(_) | Expr::Join(_) | Expr::Call("upper" | "lower" | "trim" | "to_string", _))
+        matches!(
+            self,
+            Expr::Text(_) | Expr::Join(_) | Expr::Call("upper" | "lower" | "trim" | "to_string" | "left" | "right" | "replace", _)
+        )
     }
 }
 
 /// Reads an expression made of fields, text, joins and a few text functions; `None` for any other.
 fn parse(source: &str, syntax: Syntax) -> Option<Expr> {
+    parse_with(source, syntax, Vec::new())
+}
+
+/// The same with the `names` a script gave values before.
+fn parse_with(source: &str, syntax: Syntax, names: Vec<(String, Expr)>) -> Option<Expr> {
     let chars: Vec<char> = source.chars().collect();
-    let mut p = Parser { chars, at: 0, syntax };
+    let mut p = Parser { chars, at: 0, syntax, names };
     let e = p.join(0)?;
     p.space();
     (p.at == p.chars.len()).then_some(e)
@@ -168,6 +219,7 @@ struct Parser {
     chars: Vec<char>,
     at: usize,
     syntax: Syntax,
+    names: Vec<(String, Expr)>,
 }
 
 impl Parser {
@@ -251,7 +303,13 @@ impl Parser {
                 n.parse::<f64>().ok()?;
                 Expr::Number(n)
             }
-            c if c.is_alphabetic() => self.named(depth)?,
+            'f' | 'F' if self.syntax == Syntax::Python && matches!(self.chars.get(self.at + 1), Some('"' | '\'')) => {
+                self.at += 1;
+                let quote = self.peek()?;
+                let text = self.quoted(quote)?;
+                self.filled(&text)?
+            }
+            c if c.is_alphabetic() || c == '_' => self.named(depth)?,
             _ => return None,
         };
         // Python's text methods.
@@ -261,14 +319,60 @@ impl Parser {
                 "upper" => "upper",
                 "lower" => "lower",
                 "strip" => "trim",
+                "replace" => "replace",
                 _ => return None,
             };
+            if name == "replace" {
+                let args = self.arguments(depth)?;
+                e = Expr::Call(name, std::iter::once(e).chain(args).collect());
+                if !matches!(&e, Expr::Call(_, all) if all.len() == 3) {
+                    return None;
+                }
+                continue;
+            }
             if !(self.take('(') && self.take(')')) {
                 return None;
             }
             e = Expr::Call(name, vec![e]);
         }
         Some(e)
+    }
+
+    /// A formatted string of Python: `text` with the fields and names in its braces.
+    fn filled(&self, text: &str) -> Option<Expr> {
+        let mut all = Vec::new();
+        let mut rest = text;
+        while let Some((before, after)) = rest.split_once('{') {
+            let (inside, more) = after.split_once('}')?;
+            // Doubled braces and number formats aren't read.
+            if before.contains('}') || inside.contains(['{', ':', '!']) || all.len() > MAX_PARTS {
+                return None;
+            }
+            if !before.is_empty() {
+                all.push(Expr::Text(before.to_string()));
+            }
+            all.push(parse_with(inside, Syntax::Python, self.names.clone())?);
+            rest = more;
+        }
+        if rest.contains('}') {
+            return None;
+        }
+        if !rest.is_empty() || all.is_empty() {
+            all.push(Expr::Text(rest.to_string()));
+        }
+        Some(Expr::Join(all))
+    }
+
+    /// The arguments of a call, its brackets included.
+    fn arguments(&mut self, depth: usize) -> Option<Vec<Expr>> {
+        if !self.take('(') {
+            return None;
+        }
+        let mut args = vec![self.join(depth + 1)?];
+        while self.take(',') {
+            args.push(self.join(depth + 1)?);
+        }
+        self.take(')').then_some(args)
     }
 
     /// `$feature.NAME` or `$feature["NAME"]`.
@@ -313,25 +417,35 @@ impl Parser {
         if let Some(c) = constant {
             return Some(Expr::Text(c.to_string()));
         }
+        if let Some((_, value)) = self.names.iter().find(|(n, _)| *n == word) {
+            return Some(value.clone());
+        }
         let name = match (self.syntax, lower.as_str()) {
+            (Syntax::Vb, "left") => "left",
+            (Syntax::Vb, "right") => "right",
+            (Syntax::Vb, "replace") => "replace",
             (Syntax::Vb, "ucase") | (Syntax::Arcade, "upper") => "upper",
             (Syntax::Vb, "lcase") | (Syntax::Arcade, "lower") => "lower",
             (Syntax::Vb | Syntax::Arcade, "trim") => "trim",
             (Syntax::Vb, "cstr") | (Syntax::Python, "str" | "unicode") => "to_string",
-            (Syntax::Vb, "round") => "round",
+            (Syntax::Vb | Syntax::Python, "round") => "round",
             _ => return None,
         };
-        if !self.take('(') {
+        let mut args = self.arguments(depth)?;
+        let wanted = match name {
+            "left" | "right" => 2..=2,
+            "replace" => 3..=3,
+            "round" => 1..=2,
+            _ => 1..=1,
+        };
+        if !wanted.contains(&args.len()) {
             return None;
         }
-        let mut args = vec![self.join(depth + 1)?];
         if name == "round" {
-            args = vec![Expr::Call("to_real", args)];
-            if self.take(',') {
-                args.push(self.join(depth + 1)?);
-            }
+            let first = args.remove(0);
+            args.insert(0, Expr::Call("to_real", vec![first]));
         }
-        self.take(')').then_some(Expr::Call(name, args))
+        Some(Expr::Call(name, args))
     }
 
     fn quoted(&mut self, quote: char) -> Option<String> {
@@ -375,7 +489,7 @@ fn first_bracketed(source: &str) -> String {
 fn first_arcade_field(source: &str) -> String {
     let lower = source.to_ascii_lowercase();
     let rest = lower.find("$feature").and_then(|i| source.get(i..));
-    let mut p = Parser { chars: rest.unwrap_or_default().chars().take(400).collect(), at: 0, syntax: Syntax::Arcade };
+    let mut p = Parser { chars: rest.unwrap_or_default().chars().take(400).collect(), at: 0, syntax: Syntax::Arcade, names: Vec::new() };
     match p.feature() {
         Some(Expr::Field(f)) => f,
         _ => String::new(),
@@ -496,6 +610,25 @@ mod tests {
     }
 
     #[test]
+    fn text_functions_and_plain_steps_are_read() {
+        let made = |s: &str| Some(s.to_string());
+        assert_eq!(expr("VBScript", "Left([A], 24)").1, made("left(\"A\", 24)"));
+        assert_eq!(expr("VBScript", "Replace([A], \"_\", \" \")").1, made("replace(\"A\", '_', ' ')"));
+        assert_eq!(expr("VBScript", "Round([A], 1) & \" m\"").1, made("concat(round(to_real(\"A\"), 1), ' m')"));
+        assert_eq!(expr("Python", "[A].replace('_', ' ')").1, made("replace(\"A\", '_', ' ')"));
+        let script = "def FindLabel([A], [B]):\n  # two lines\n  a: str = [A]\n  b = round(float, 1)\n  return f'{a}\\n{[B]} m'";
+        assert!(read("Python", script).unread, "a name that has no value");
+        let script = script.replace("round(float, 1)", "[B]").replace("{[B]}", "{b}");
+        assert_eq!(expr("Python", &script), ("A".into(), made("concat(\"A\", '\n', \"B\", ' m')")));
+        for no in ["f'{[A]:.2f}'", "f'{{[A]}}'", "[A].replace('_')", "def FindLabel([A]):\n  x = [A]"] {
+            assert!(read("Python", no).unread, "{no}");
+        }
+        assert!(read("VBScript", "Left([A])").unread);
+        let doubling = (0..39).map(|i| format!("  a{} = a{i} + a{i}\n", i + 1)).collect::<String>();
+        assert!(read("Python", &format!("def FindLabel([A]):\n  a0 = [A]\n{doubling}  return a39")).unread);
+    }
+
+    #[test]
     fn other_arcade_is_kept_for_the_interpreter() {
         let t = read("Arcade", "Round($feature.level, 1)");
         assert_eq!((t.field.as_str(), t.expr.as_deref()), ("level", Some("arcade('Round($feature.level, 1)')")));
@@ -505,7 +638,7 @@ mod tests {
 
     #[test]
     fn a_script_that_isnt_read_keeps_its_first_field() {
-        let t = read("Python", "def FindLabel ( [A], [B] ):\n  x = [B]\n  return x");
+        let t = read("Python", "def FindLabel ( [A], [B] ):\n  if [B]:\n    return [A]\n  return x");
         assert_eq!((t.field.as_str(), t.unread, t.expr), ("A", true, None));
         assert!(read("VBScript", "[A] * 2").unread);
         assert!(read("Python", &"(".repeat(5000)).unread);

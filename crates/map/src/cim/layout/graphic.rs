@@ -56,10 +56,22 @@ pub(super) fn read(v: &Value, made: &mut Making, ctx: &mut Ctx) {
     }
 }
 
+/// What a text with dynamic parts last read, where the file keeps it.
+fn last_shown(g: &Value) -> Option<&str> {
+    let items = list(object(g, "attributes")?, "propertySetItems");
+    let at = items.iter().step_by(2).position(|k| k.as_str() == Some("ParsedText"))?;
+    items.get(at * 2 + 1)?.as_str().filter(|t| !t.trim().is_empty())
+}
+
 /// A text's words and look.
 fn words(g: &Value, made: &Making, ctx: &mut Ctx) -> (String, TextLook) {
     let mut look = object(g, "symbol").map(|s| text::read(s, LAYOUT_TEXT, ctx)).unwrap_or_default();
-    let d = dynamic::read(word(g, "text"), made.page_name.as_deref());
+    let mut d = dynamic::read(word(g, "text"), made.page_name.as_deref());
+    if let Some(shown) = last_shown(g).filter(|_| !d.dropped.is_empty()) {
+        // What a table's text came to when the file was saved stands for what isn't worked out.
+        d = dynamic::Dynamic { text: dynamic::own(shown), ..Default::default() };
+        ctx.approximated(APPROXIMATED, "dynamic text of a layout as it read when the file was saved".to_string());
+    }
     for what in &d.dropped {
         ctx.dropped(DROPPED, format!("dynamic text of a layout: {what}"));
     }
@@ -524,5 +536,10 @@ mod tests {
     fn dynamic_text_that_isnt_carried_is_said() {
         let g = json!({"type": "CIMTextGraphic", "text": "<dyn type=\"project\" property=\"path\"/>", "shape": {"x": 1, "y": 1}});
         assert_eq!(layout(json!([element(g)])).1, 1);
+        let kept = json!({"type": "PropertySet", "propertySetItems": ["IsCached", true, "ParsedText", "Sheet {3}"]});
+        let g =
+            json!({"type": "CIMTextGraphic", "text": "<dyn type=\"table\" field=\"a\"/>", "shape": {"x": 1, "y": 1}, "attributes": kept});
+        let (l, notes) = layout(json!([element(g)]));
+        assert!(matches!(&l.layout.elements[0].kind, ElementKind::Text { text, .. } if text == "Sheet (3)") && notes == 1);
     }
 }
