@@ -624,9 +624,21 @@ fn picture(s: &Value, notes: &mut Notes) -> Value {
         notes.dropped(SYMBOL, "picture markers whose image isn't in the map, drawn as grey circles");
         return shape("esriSMSCircle", size, rgb(GREY), Vec::new(), s);
     };
+    let size = whole_pixels(s, size).unwrap_or(size);
     let marker = json!({"type": "CIMPictureMarker", "enable": true, "url": url, "size": size, "scaleX": 1.0,
         "rotation": num(s, "angle").unwrap_or(0.0), "offsetX": num(s, "xoffset").unwrap_or(0.0), "offsetY": num(s, "yoffset").unwrap_or(0.0)});
     json!({"type": "CIMPointSymbol", "symbolLayers": [marker]})
+}
+
+/// The size of a picture given as tall as its image is, one pixel to a 96th of an inch, but cut to
+/// whole points, as map services write it: the image's own height, which ArcGIS draws it at.
+fn whole_pixels(s: &Value, size: f64) -> Option<f64> {
+    use base64::Engine as _;
+    // A PNG's header: its height is the four bytes from the 21st.
+    let head = base64::engine::general_purpose::STANDARD.decode(word(s, "imageData")?.get(..32)?).ok()?;
+    let height = head.strip_prefix(b"\x89PNG\r\n\x1a\n")?.get(12..16)?;
+    let own = f64::from(u32::from_be_bytes(height.try_into().ok()?)) * 0.75;
+    (own > size && own.floor() == size).then_some(own)
 }
 
 /// A text symbol on a point: a marker of its characters.

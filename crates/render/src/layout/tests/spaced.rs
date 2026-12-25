@@ -57,3 +57,17 @@ fn a_scale_bars_marks_are_as_tall_as_given() {
     };
     assert!((bar(15.0) - bar(7.5)).abs_diff(10) <= 1);
 }
+
+#[test]
+fn a_group_is_named_over_its_first_layer_and_a_bare_one_is_its_patch() {
+    let map = two_layers();
+    let own = LegendSpacing { text_size: rustgis_map::layout::LEGEND_TEXT_PT, ..Default::default() };
+    let before = drawn(&map, &own, true);
+    let grouped = drawn(&map, &LegendSpacing { groups: vec![("Parks".into(), "Land".into())], ..own.clone() }, true);
+    let last = |pm: &Pixmap| runs(pm, 0..12).last().unwrap().1;
+    assert!(last(&grouped) > last(&before) + 10);
+    let bare = drawn(&map, &LegendSpacing { bare: vec!["Parks".into(), "Lakes".into()], ..own }, true);
+    // Past the patches there is no ink.
+    let right = |pm: &Pixmap| (0..300).rev().find(|x| !runs(pm, *x..*x + 1).is_empty()).unwrap();
+    assert!(right(&bare) + 10 < right(&before), "{} {}", right(&bare), right(&before));
+}

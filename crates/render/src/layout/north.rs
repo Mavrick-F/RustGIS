@@ -25,7 +25,8 @@ pub(super) fn north_arrow(
     let label_h = if solid { r.height() * SOLID_N } else { (r.height() * 0.25).min(14.0 * ppp as f32) };
     let gap = if solid { r.height() * SOLID_GAP } else { 2.0 };
     let (tip, base) = (top + label_h + gap, r.y() + r.height());
-    let face = if solid { text::Face { serif: true, family: crate::families::find_ready("Times New Roman"), ..face } } else { face };
+    let face =
+        if solid { text::Face { serif: true, bold: false, family: crate::families::find_ready("Times New Roman"), ..face } } else { face };
     // North lies `bearing` anticlockwise of the page's up.
     let (sin, cos) = if bearing.is_finite() { (-bearing.to_radians()).sin_cos() } else { (0.0, 1.0) };
     let (sin, cos) = (sin as f32, cos as f32);
@@ -90,7 +91,7 @@ pub(super) fn north_arrow(
 /// The shares of a solid arrow's box its N and the room under it take, and of the arrowhead's
 /// height, its half width and how far down its notch is.
 const SOLID_N: f32 = 0.18;
-const SOLID_GAP: f32 = 0.13;
+const SOLID_GAP: f32 = 0.118;
 const SOLID_HALF: f32 = 0.335;
 const SOLID_NOTCH: f32 = 0.79;
 /// How tall a serif's capitals are, in text sizes.

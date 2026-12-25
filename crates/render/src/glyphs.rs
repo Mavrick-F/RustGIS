@@ -58,15 +58,16 @@ fn read(g: Glyph) -> (Option<Arc<CharShape>>, bool) {
     let (named, settled) = crate::text::marker_font(g.font.as_str());
     let from = |f: &ab_glyph::FontRef<'static>| {
         let id = f.glyph_id(g.ch);
-        (id.0 != 0).then(|| outline(f, id)).flatten()
+        (id.0 != 0).then(|| outline(f, id, g.ink_middle)).flatten()
     };
     let s = named.and_then(from).or_else(|| {
-        crate::text::marker_fallback(g.ch, crate::text::bold_name(g.font.as_str()).is_some()).and_then(|(f, id)| outline(f, id))
+        crate::text::marker_fallback(g.ch, crate::text::bold_name(g.font.as_str()).is_some())
+            .and_then(|(f, id)| outline(f, id, g.ink_middle))
     });
     (s.map(Arc::new), settled)
 }
 
-fn outline(f: &ab_glyph::FontRef<'static>, id: ab_glyph::GlyphId) -> Option<CharShape> {
+fn outline(f: &ab_glyph::FontRef<'static>, id: ab_glyph::GlyphId, ink_middle: bool) -> Option<CharShape> {
     let upm = f.units_per_em().filter(|u| u.is_finite() && *u > 0.0)?;
     let advance = f.h_advance_unscaled(id);
     let ascent = f.ascent_unscaled();
@@ -106,7 +107,11 @@ fn outline(f: &ab_glyph::FontRef<'static>, id: ab_glyph::GlyphId) -> Option<Char
     if last.is_some() {
         pb.close();
     }
-    let path = pb.finish()?;
+    let mut path = pb.finish()?;
+    if ink_middle {
+        let b = path.bounds();
+        path = path.transform(tiny_skia::Transform::from_translate(0.0, -(b.top() + b.bottom()) / 2.0))?;
+    }
     let b = path.bounds();
     let reach = b.left().abs().max(b.right().abs()).max(b.top().abs()).max(b.bottom().abs());
     reach.is_finite().then_some(CharShape { path, reach })
@@ -147,6 +152,10 @@ mod tests {
     #[test]
     fn a_missing_family_or_character_draws_in_the_label_font_and_a_space_draws_nothing() {
         let label = shape(Glyph::new('H', "")).unwrap();
+        for c in ['-', 'g', 'L'] {
+            let b = shape(Glyph { ink_middle: true, ..Glyph::new(c, "") }).unwrap().path.bounds();
+            assert!((b.top() + b.bottom()).abs() < 1e-3, "{c}: {b:?}");
+        }
         let missing = shape(Glyph::new('H', "No Such Family Anywhere")).unwrap();
         assert_eq!(label.path.bounds(), missing.path.bounds());
         assert!(shape(Glyph::new(' ', "")).is_none());

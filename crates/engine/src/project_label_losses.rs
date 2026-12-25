@@ -452,7 +452,7 @@ fn adjusted_duplicates(value: Option<&serde_json::Value>) -> bool {
     })
 }
 
-/// A smallest label size (#3898) that isn't a number from 4 to 72 (held to it, or off when it isn't
+/// A smallest label size (#3898) that isn't a number from 1 to 72 (held to it, or off when it isn't
 /// a number); null is off.
 fn adjusted_min_size(value: Option<&serde_json::Value>) -> bool {
     value.is_some_and(|v| !v.is_null() && v.as_f64().is_none_or(|n| !rustgis_map::symbology::LABEL_SIZE.contains(&n)))
@@ -747,7 +747,7 @@ fn count<'a>(
         messages.push(format!("{name}: {stacks} label stacking setting(s) that were not true or false read as off while opening {what}"));
     }
     if least > 0 {
-        messages.push(format!("{name}: {least} label minimum size(s) not a number from 4 to 72 adjusted while opening {what}"));
+        messages.push(format!("{name}: {least} label minimum size(s) not a number from 1 to 72 adjusted while opening {what}"));
     }
     if weights > 0 {
         messages.push(format!("{name}: {weights} label weight(s) not a whole number from 0 to 10 adjusted while opening {what}"));

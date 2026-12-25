@@ -11,8 +11,10 @@
 //! file, no portal, no log.
 //!
 //! Known differences: a date without a zone is taken as UTC, and `Now` and `Today` are in UTC;
-//! shapes have no Z or M ([`Program::approximations`]); characters are counted as Unicode ones
-//! rather than UTF-16 units; `Random` gives a feature the same numbers each time it is drawn.
+//! shapes have no Z or M ([`Program::approximations`]), and a polygon's outer rings run clockwise
+//! however the script made them; characters are counted as Unicode ones rather than UTF-16 units,
+//! but in `ToCharCode` and `ToCodePoint`; `Random` and `Guid` give a feature the same each time it is
+//! drawn; a machine's own time zone (`ToLocal`, `system`) isn't known.
 
 mod catalog;
 mod dates;

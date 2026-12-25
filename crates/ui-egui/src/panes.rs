@@ -11918,7 +11918,7 @@ pub(crate) mod tests {
     #[test]
     fn turned_and_pointed_marks_fit_their_patches() {
         let base = Symbol::default_for(GeometryType::Point, 0);
-        let glyph = rustgis_engine::map::Glyph { ch: 'A', font: Default::default() };
+        let glyph = rustgis_engine::map::Glyph::new('A', "");
         for marker in [Marker::Picture(rustgis_engine::map::Picture::default()), Marker::Char(glyph)] {
             let reach = |angle: f32| {
                 let m = LineMarkers { mark: LineMark::Marker(marker), size: 14.0, angle, ..LineMarkers::default() };

@@ -365,6 +365,11 @@ impl<'a> LegendOptions<'a> {
         Look { patch: self.patch, face: self.face, styles: self.styles, wrap: self.wrap, flush: !self.names }
     }
 
+    /// The row over the layer named `name` and those after it, where the legend has one.
+    fn group_over(&self, name: &str) -> Option<LegendRow<'static>> {
+        self.spacing.and_then(|s| s.group_over(name)).map(|text| LegendRow::Heading(text.to_string().into()))
+    }
+
     /// What the legend shows for the layer named `name`: its label (by name, any case), or the
     /// name when it has none (#1654).
     pub(super) fn shown(&self, name: &'a str) -> &'a str {
@@ -1729,7 +1734,9 @@ pub(super) fn legend_rows_headed<'a>(
                     LayerPatches::Layer(patch) => Some(*patch),
                     LayerPatches::Classes(_) => None,
                 });
-                rows.push(LegendRow::Plain(l, counted_name(opts.shown(&l.name), total), patch));
+                rows.extend(opts.group_over(&l.name));
+                let name = if opts.spacing.is_some_and(|s| s.is_bare(&l.name)) { "" } else { opts.shown(&l.name) };
+                rows.push(LegendRow::Plain(l, counted_name(name, total), patch));
             }
             continue;
         }
@@ -1740,6 +1747,7 @@ pub(super) fn legend_rows_headed<'a>(
             // Nested, its sizes make one row: it goes under the heading that names one of them.
             blocks.sizes = entries.iter().filter(|e| nested && e.sized).map(|e| e.label.clone()).collect();
         }
+        rows.extend(opts.group_over(&l.name));
         if opts.names && !opts.spacing.is_some_and(|s| s.hides_name(&l.name)) {
             // A one-symbol layer counts beside its name over its diagram's rows too; a classed
             // layer's numbers are on its rows.
@@ -1755,6 +1763,11 @@ pub(super) fn legend_rows_headed<'a>(
         let patches = opts.patches.of(&l.name);
         let details = details.and_then(|d| d.of(&l.name));
         let entries = entries.into_iter().map(|mut en| {
+            // With its own spacing it stands as ArcGIS draws it, a raster's patches without an edge.
+            if opts.spacing.is_some() && l.is_raster() {
+                en.symbol.stroke_width = 0.0;
+                en.symbol.stroke = Rgba::TRANSPARENT;
+            }
             let patch = patches.and_then(|p| p.for_row(&en.label)).copied();
             // Nested sizes keep their labels, which is said.
             let detail = details.and_then(|d| d.get(&en.label));

@@ -199,15 +199,20 @@ fn paragraph(v: &Value, g: &Value, made: &mut Making, ctx: &mut Ctx) {
     let id = made.add(v, turned(v, at, degrees, made.units), text_element(text, &look, true, degrees));
     dress(id, framed, made, ctx);
     let Some(e) = id.and_then(|id| made.out.layout.element_mut(id)) else { return };
+    // `Bottom` is what every text symbol says, and ArcGIS fills a box from its top with it.
+    if let ElementKind::Text { valign, .. } = &mut e.kind
+        && *valign == TextVAlign::Bottom
+    {
+        *valign = TextVAlign::Top;
+    }
     if let Some(back) = &mut e.background {
         back.padding = (back.padding + inset).min(crate::layout::MAX_BACKGROUND_PADDING);
     } else if degrees == 0.0 && e.h < need {
         // RustGIS leaves out lines past the box, which nothing here shows.
         let room = need - e.h;
         e.y -= match look.down.as_str() {
-            "Top" => 0.0,
             "Center" => room / 2.0,
-            _ => room,
+            _ => 0.0,
         };
         e.h = need;
     }

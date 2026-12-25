@@ -172,7 +172,20 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
         answer
     } else {
         let text = collection(dir, &case)?.to_string();
-        s.run("project.importArcgis", &json!({"text": text, "name": "case"})).map_err(|e| e.to_string())?
+        let answer = s.run("project.importArcgis", &json!({"text": text, "name": "case"})).map_err(|e| e.to_string())?;
+        if case["tier"] == "service" {
+            // Its features came as a web map's own; its classes draw in a map service's order, as
+            // the importer reads one.
+            let mut service = Session::new(Project::default());
+            let text = read(&dir.join("service.json"))?.to_string();
+            service.run("project.importArcgis", &json!({"text": text, "name": "service"})).map_err(|e| e.to_string())?;
+            for l in &mut s.map_mut().layers {
+                if let Some(of) = service.map().layers.iter().find(|of| of.name == l.name) {
+                    l.class_order = of.class_order;
+                }
+            }
+        }
+        answer
     };
     let num = |v: &Value| v.as_f64().unwrap_or_default();
     let wkid = case["wkid"].as_i64().unwrap_or(3857);
@@ -189,11 +202,18 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
     s.run("map.projection", &json!({"type": kind})).map_err(|e| e.to_string())?;
     let e: Vec<f64> = case["extent"].as_array().into_iter().flatten().map(num).collect();
     let [x0, y0, x1, y1] = e[..] else { return Err("no extent".into()) };
-    // A map in degrees draws in meters, as the projection has them.
-    // (An extent may lie past the poles or the 180th meridian, where a projector refuses or wraps.)
-    let to_plane = if degrees { 1f64.to_radians() * 6_378_137.0 } else { 1.0 };
-    let at = |x: f64, y: f64| Coord::new(x * to_plane, y * to_plane);
-    let (low, high) = (at(x0, y0), at(x1, y1));
+    // A map in degrees draws in meters, as the projection has them (along the ellipsoid).
+    let flat = s.map().flat();
+    let at = |x: f64, y: f64| {
+        if !degrees {
+            return Ok(Coord::new(x, y));
+        }
+        // An extent may lie past the poles or the 180th meridian, where a projector refuses or
+        // wraps: as far again as the degrees say.
+        let (u, v) = ((x.abs() / 170.0).max(1.0), (y.abs() / 85.0).max(1.0));
+        flat.forward(Coord::new(x / u, y / v)).map(|c| Coord::new(c.x * u, c.y * v)).ok_or("no extent")
+    };
+    let (low, high) = (at(x0, y0)?, at(x1, y1)?);
     let (w, h) = (num(&case["size"][0]), num(&case["size"][1]));
     s.view_size = (w, h);
     let map = s.map_mut();

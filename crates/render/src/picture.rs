@@ -835,6 +835,14 @@ fn half(img: &Pixmap) -> Option<Pixmap> {
     Some(out)
 }
 
+/// `at` moved to whole pixels where it draws an image upright with each of its pixels 1 to 4
+/// whole ones wide (to 2%), so that a small icon keeps its edges as sharp as they are.
+fn on_pixels(at: Transform) -> Option<Transform> {
+    let times = at.sx.round();
+    let whole = (1.0..=4.0).contains(&times) && (at.sx - times).abs() <= 0.02 * times && (at.sy - times).abs() <= 0.02 * times;
+    (whole && at.kx == 0.0 && at.ky == 0.0).then(|| Transform::from_row(times, 0.0, 0.0, times, at.tx.round(), at.ty.round()))
+}
+
 /// Draws picture marker `p` `width` pixels wide (as tall as its proportions make it), centred at
 /// `t`'s origin and turned with it. False if its image doesn't decode.
 pub(crate) fn draw_marker(pm: &mut Canvas, p: Picture, width: f32, t: Transform, opacity: f32) -> bool {
@@ -847,7 +855,11 @@ pub(crate) fn draw_marker(pm: &mut Canvas, p: Picture, width: f32, t: Transform,
         let less = if pack { None } else { halved(img, width) };
         let img = less.as_ref().unwrap_or(img);
         let at = t.pre_translate(-width / 2.0, -height / 2.0).pre_scale(width / img.width() as f32, height / img.height() as f32);
-        let paint = PixmapPaint { opacity, quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+        let (at, quality) = match on_pixels(at) {
+            Some(on) if !pack => (on, FilterQuality::Nearest),
+            _ => (at, FilterQuality::Bilinear),
+        };
+        let paint = PixmapPaint { opacity, quality, ..PixmapPaint::default() };
         pm.draw_shared(img, packed, &paint, at);
     })
     .is_ok()
@@ -1040,6 +1052,15 @@ mod tests {
 
     /// A marker's image comes scaled down to the side asked for, keeping its proportions from
     /// before; one the map draws as a circle gives none.
+    #[test]
+    fn a_small_icon_at_its_own_size_lands_on_whole_pixels() {
+        let at = |scale: f32, x: f32| on_pixels(Transform::from_row(scale, 0.0, 0.0, scale, x, 3.0)).map(|t| (t.sx, t.tx));
+        assert_eq!(at(1.0, 7.4), Some((1.0, 7.0)));
+        assert_eq!(at(1.99, 7.6), Some((2.0, 8.0)));
+        assert_eq!((at(1.4, 7.0), at(0.5, 7.0), at(9.0, 7.0)), (None, None, None));
+        assert_eq!(on_pixels(Transform::from_rotate(30.0)), None);
+    }
+
     #[test]
     fn a_marker_image_fits_the_side_asked_for() {
         let mut bytes = Vec::new();

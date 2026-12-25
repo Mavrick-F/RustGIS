@@ -735,6 +735,96 @@ fn later_functions_and_arguments() {
     assert_eq!(fails("LengthGeodetic($feature, 'meters', 'Loxodrome')").kind, ErrorKind::Unsupported);
 }
 
+/// What Esri's function reference says of each function besides its examples: options, empty and
+/// null input, and what is an error (developers.arcgis.com/arcade/function-reference).
+#[test]
+fn functions_do_what_the_reference_says() {
+    all(&[
+        ("[Abs(null), Abs(-3.5), Sqrt(16), Pow(2, -1), Exp(0)]", "[0,3.5,4,0.5,1]"),
+        (
+            "[IsNan(Acos(2)), IsNan(Asin(-1.5)), IsNan(Log(-1, 10)), IsNan(Log(8, 1)), IsNan(Log(8, 0)), IsNan(Log(8, 'x'))]",
+            "[true,true,true,true,true,true]",
+        ),
+        ("[Log(8, 2), Log(1000, 10), Log(1)]", "[3,3,0]"),
+        ("[Ceil(1.234, 1), Floor(-1.234, 2), Round(1234.5, -2), Ceil(1201, -2), Floor(1299, -2)]", "[1.3,-1.24,1200,1300,1200]"),
+        ("[Sign(-7), Sign(0), Sign(0.2), IsNan(Sign('x'))]", "[-1,0,1,true]"),
+        ("[Product(), Product([]), IsNan(Product([2, 'x'])), Product(2, 3, 4)]", "[1,1,true,24]"),
+        ("[Variance([1, 2, 3, 4]), Stdev(2, 4), Mean([1, 2]), Average(1, 2, 6)]", "[1.25,1,1.5,3]"),
+        ("[Constrain(5, 7, 9), Constrain(10, 7, 9), Constrain(8, 7, 9)]", "[7,9,8]"),
+        ("[IsNan(0 / 0), IsNan(Infinity * 0), IsNan(Number('abc')), IsNan(4)]", "[true,true,true,false]"),
+        ("[Number('1,234.5', '#,###.0'), Number('45%', '##%')]", "[1234.5,0.45]"),
+        ("[Boolean('true'), Boolean('FALSE'), Boolean(1), Boolean(0)]", "[true,false,true,false]"),
+        ("Decode(5, 1, 'a', 2, 'b', 'none') + Decode('x', 'x', 1, 2)", "'none1'"),
+        ("[DefaultValue('', 'd'), DefaultValue(null, 'd'), DefaultValue(0, 'd'), DefaultValue([], 'd')]", "[\"d\",\"d\",0,[]]"),
+        (
+            "[DefaultValue([1, null], 1, 9), DefaultValue([1], 4, 9), DefaultValue({a: ''}, 'a', 9), DefaultValue({a: {b: [3]}}, ['a', 'b', 0], 9)]",
+            "[9,9,9,3]",
+        ),
+        ("var a = [1]; [Equals(a, a), Equals([1], [1]), Equals('a', 'a'), Equals({}, {})]", "[true,false,true,false]"),
+        (
+            "[IsEmpty(null), IsEmpty(''), IsEmpty([]), IsEmpty({}), IsEmpty([], true), IsEmpty({}, true), IsEmpty([1], true), IsEmpty(0)]",
+            "[true,true,false,false,true,true,false,false]",
+        ),
+        (
+            "[TypeOf([]), TypeOf('a'), TypeOf(1), TypeOf(true), TypeOf({}), TypeOf(Now()), TypeOf(TypeOf), TypeOf(DateOnly()), TypeOf(Time())]",
+            "[\"Array\",\"String\",\"Number\",\"Boolean\",\"Dictionary\",\"Date\",\"Function\",\"DateOnly\",\"Time\"]",
+        ),
+        ("When(false, 1, 2 > 1, 'yes', 3)", "'yes'"),
+        ("[GdbVersion($feature), TimeReceived($feature)]", "[\"\",null]"),
+        ("Concatenate([1.5, 2], '; ', '0.00') + Concatenate(['a', null, 'b'], '-')", "'1.50; 2.00a--b'"),
+        ("[Find('b', 'abcb'), Find('b', 'abcb', 2), Find('*', 'abc'), Find('a', 'abc', 1)]", "[1,3,-1,-1]"),
+        ("FromCharCode(72, 105) + FromCodePoint(128512) + FromCharCode(55357, 56832)", "'Hi😀😀'"),
+        ("[ToCharCode('Az', 1), ToCodePoint('😀'), ToCodePoint('😀', 1), ToCharCode('😀')]", "[122,128512,56832,55357]"),
+        ("Left('abc', 9) + Right('abc', 2) + Mid('abcdef', 2) + Mid(12345, 1, 2) + Left('abc', 0)", "'abcbccdef23'"),
+        ("Proper('the RIVER bank') + Proper('the river bank', 'firstword')", "'The River BankThe river bank'"),
+        ("Replace('a-a-a', 'a', 'b') + Replace('a-a-a', 'a', 'b', false)", "'b-b-bb-a-a'"),
+        ("[Split('a,,b', ','), Split('a,,b', ',', -1, true), Split('a,b,c', ',', 2)]", "[[\"a\",\"\",\"b\"],[\"a\",\"b\"],[\"a\",\"b\"]]"),
+        ("StandardizeFilename('a/b\\\\c|d*e<f>g?h:i')", "'a-b-c-d_e_f_g_h, i'"),
+        ("Trim('  a b ') + Upper('é') + Lower('É')", "'a bÉé'"),
+        ("UrlEncode('a b/ü&')", "'a%20b%2F%C3%BC%26'"),
+        ("[Array(2), Array(2, 7), Array([1, 2])]", "[[null,null],[7,7],[1,2]]"),
+        ("var a = [[1]]; var b = Array(a); var c = Array(a, true); a[0][0] = 5; [b, c]", "[[[5]],[[1]]]"),
+        ("var a = {x: [1]}; var b = Dictionary(a); var c = Dictionary(a, true); a.x[0] = 5; [b.x, c.x]", "[[5],[1]]"),
+        ("[First([]), First([4]), Back([1, 2]), Front([1, 2]), Top([1, 2, 3], 2), Top([1], 5)]", "[null,4,2,1,[1,2],[1]]"),
+        ("[Distinct(1, 1, 'a', 'a'), Distinct([2, 1, 2])]", "[[1,\"a\"],[2,1]]"),
+        ("var a = [1, 2, 3]; Erase(a, -2); Insert(a, 2, 9); Insert(a, 0, 8); a", "[8,1,3,9]"),
+        ("var a = [1, 2, 3]; Resize(a, 4); Resize(a, 5, 0); var b = [1, 2]; Resize(b, 1); [a, b]", "[[1,2,3,null,0],[1]]"),
+        ("var a = [1, 2]; [Pop(a), Push(a, 7), a]", "[2,2,[1,7]]"),
+        ("function f(a, b) { return a - b } [Reduce([9, 2, 3], f), Reduce([1, 2], f, 10)]", "[4,7]"),
+        ("[Slice([1, 2, 3, 4], 1, -1), Slice([1, 2, 3], -2), Slice([1, 2], 5), Slice([1, 2])]", "[[2,3],[2,3],[],[1,2]]"),
+        (
+            "[Sort([10, 9, null, 1]), Sort(['b', 'B', 'a']), Sort([{b: 2}, {a: 1}])]",
+            "[[1,9,10,null],[\"B\",\"a\",\"b\"],[{\"b\":2},{\"a\":1}]]",
+        ),
+        ("[Splice(1, [2, 3], 'x'), Splice()]", "[[1,2,3,\"x\"],[]]"),
+        (
+            "[HasValue([1, null], 0), HasValue([1, null], 1), HasValue([1], 3), HasValue({a: [{b: 1}]}, ['a', 0, 'b']), HasValue({a: 1}, ['a', 'b'])]",
+            "[true,false,false,true,false]",
+        ),
+        (
+            "var d = {b: 1, a: null}; Insert(d, 'c', 3); Insert(d, 'b', 2); var k = GetKeys(d); Erase(d, 'c'); [k, GetValues(d), HasKey(d, 'a'), HasValue(d, 'a'), HasKey(d, 'c'), Count(d)]",
+            "[[\"a\",\"b\",\"c\"],[null,2],true,false,false,2]",
+        ),
+        ("[FromJSON('[1, \"a\", {\"b\": true}]')[2].b, FromJSON('4.5'), FromJSON('\"x\"'), FromJSON('false')]", "[true,4.5,\"x\",false]"),
+        ("Dictionary('a', 1, 'b', [2]).b[0] + Dictionary('{\"q\": 3}').q", "5"),
+        (
+            "[Any([], IsEmpty), All([], IsEmpty), None([], IsEmpty), Filter([1, null], IsEmpty), Map([-1, 2], Abs)]",
+            "[false,true,true,[null],[1,2]]",
+        ),
+        ("[Includes([1, 'a'], 'a'), IndexOf([1, 'a'], 'b'), IndexOf([1, 'a'], 'a')]", "[true,-1,1]"),
+    ]);
+    for script in [
+        "Back([])",
+        "Front([])",
+        "Pop([])",
+        "Insert([1], 5, 2)",
+        "Erase([1], 4)",
+        "StandardizeGuid('4e6f776dc2984b4b86a457103b4d0f4a', 'other')",
+    ] {
+        fails(script);
+    }
+}
+
 #[test]
 fn zones_and_their_letters() {
     all(&[
@@ -757,11 +847,16 @@ fn zones_and_their_letters() {
         ),
         ("Text(Time(8119800)) + Text(Time(8119000))", "'02:15:19.80002:15:19'"),
         // A date of no zone keeps its clock when it is given one.
-        ("Hour(ChangeTimeZone(Date(2024, 2, 4, 8), '+02:00'))", "8"),
+        ("Hour(ChangeTimeZone(Date(2024, 2, 4, 8, 0, 0, 0, 'unknown'), '+02:00'))", "8"),
+        // One made without a zone is in the scripts' own, UTC, as is one read from text.
+        (
+            "[TimeZone(Date(2024, 2, 4)), Hour(Date('2024-03-04T08:00:00+02:00')), Hour(ChangeTimeZone(Date(2024, 2, 4, 8), '+02:00'))]",
+            "[\"UTC\",6,10]",
+        ),
         ("TimeZone(ChangeTimeZone(Now(), 'unknown'))", "'Unknown'"),
         // And is in the zone of the other, or the one named.
-        ("DateDiff(Date(2024, 2, 4, 8), Date(2024, 2, 4, 5, 0, 0, 0, '-05:00'), 'hours')", "3"),
-        ("DateDiff(Date(2024, 2, 4, 8), Date(2024, 2, 4, 5, 0, 0, 0, '-05:00'), 'hours', '-08:00')", "6"),
+        ("DateDiff(Date(2024, 2, 4, 8, 0, 0, 0, 'unknown'), Date(2024, 2, 4, 5, 0, 0, 0, '-05:00'), 'hours')", "3"),
+        ("DateDiff(Date(2024, 2, 4, 8, 0, 0, 0, 'unknown'), Date(2024, 2, 4, 5, 0, 0, 0, '-05:00'), 'hours', '-08:00')", "6"),
     ]);
 }
 

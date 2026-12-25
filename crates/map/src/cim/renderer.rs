@@ -132,6 +132,11 @@ struct Reader<'s, 'c, 'a, 'i> {
     ctx: &'c mut Ctx<'a, 'i>,
 }
 
+/// The number `v` holds as `k`: 0 where it has none, as ArcGIS's files leave a 0 out.
+pub(super) fn number_kept(v: &Value, k: &str) -> Option<f64> {
+    if v.get(k).is_none() { Some(0.0) } else { num(v, k) }
+}
+
 impl Reader<'_, '_, '_, '_> {
     /// A symbol, or nothing drawn where there is none.
     fn symbol(&mut self, v: Option<&Value>) -> Drawn {
@@ -301,7 +306,7 @@ impl Reader<'_, '_, '_, '_> {
             if let Some(under) = under.as_ref().filter(|_| self.geometry == GeometryType::Polygon) {
                 d = over(d, under);
             }
-            let Some(bound) = num(b, "upperBound") else { continue };
+            let Some(bound) = number_kept(b, "upperBound") else { continue };
             found.push((bound, d, text(b, "label").to_string()));
         }
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -326,7 +331,7 @@ impl Reader<'_, '_, '_, '_> {
         if get(v, "showInAscendingOrder").and_then(Value::as_bool) == Some(false) {
             self.ctx.approximated(APPROXIMATED, "classes listed from the highest, listed from the lowest");
         }
-        let low = num(v, "minimumBreak").filter(|m| found.first().is_some_and(|f| *m <= f.0)).unwrap_or(OPEN_BELOW);
+        let low = number_kept(v, "minimumBreak").filter(|m| found.first().is_some_and(|f| *m <= f.0)).unwrap_or(OPEN_BELOW);
         let excluded = text(v, "exclusionClause").trim();
         let Some(by) = value_of(v, None, self.ctx) else {
             self.ctx.dropped(DROPPED, "classes of no field or expression");
@@ -526,7 +531,7 @@ impl Reader<'_, '_, '_, '_> {
             .filter_map(|b| {
                 let s = get(b, "symbol").map(|s| get(s, "symbol").unwrap_or(s))?;
                 let size = list(s, "symbolLayers").iter().filter_map(|l| num(l, "size")).fold(0.0, f64::max);
-                Some((num(b, "upperBound")?, size)).filter(|b| b.0.is_finite() && b.1 > 0.0)
+                Some((number_kept(b, "upperBound")?, size)).filter(|b| b.0.is_finite() && b.1 > 0.0)
             })
             .collect();
         if own != "Expression" && (breaks.is_empty() || breaks.len() > 64) {

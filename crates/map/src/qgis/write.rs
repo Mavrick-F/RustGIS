@@ -920,6 +920,9 @@ fn marker_layer(s: &Symbol, said: &mut Said) -> SymbolLayer {
                 "A".to_string()
             };
             props.push(("chr", ch));
+            if glyph.ink_middle {
+                said.approximated("characters centred on their ink, which QGIS sets by their font's height");
+            }
             say_control(glyph.font.as_str(), said);
             props.push(("font", glyph.font.as_str().to_string()));
             "FontMarker"
