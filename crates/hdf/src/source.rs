@@ -2,6 +2,7 @@
 //! doesn't hold yet fails with [`Error::Missing`], naming the range to get before trying again.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use crate::{Error, Result};
 
@@ -13,6 +14,14 @@ pub trait Source: Sync {
     /// Exactly `len` bytes from `at`: [`Error::Missing`] for bytes not held yet, and
     /// [`Error::Truncated`] past the file's end.
     fn read(&self, at: u64, len: usize) -> Result<Cow<'_, [u8]>>;
+
+    /// Told before a step reads all of `ranges`. A source that fetches can note every range it
+    /// doesn't hold, fail with [`Error::Missing`] for the first, and get them all at once; one
+    /// that holds everything needs nothing here.
+    fn prepare(&self, ranges: &[Range<u64>]) -> Result<()> {
+        let _ = ranges;
+        Ok(())
+    }
 
     /// Whether the file is known to be empty.
     fn is_empty(&self) -> bool {

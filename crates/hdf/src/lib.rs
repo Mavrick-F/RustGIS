@@ -1,6 +1,11 @@
 //! HDF5, NetCDF-4 and classic NetCDF files, read in place from the byte ranges the caller holds.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub mod classic;
 pub mod filters;
+pub mod hdf5;
+pub mod netcdf;
 mod source;
 
 pub use source::Source;
@@ -29,3 +34,43 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// How a read of values runs.
+#[derive(Debug, Clone, Copy)]
+pub struct Control<'a> {
+    /// Threads to decode chunks on; the values are the same for any number. The browser always
+    /// uses one.
+    pub threads: usize,
+    /// Set to true to stop the read with [`Error::Cancelled`].
+    pub cancel: Option<&'a AtomicBool>,
+    /// The most bytes one read may produce, and the largest chunk it may decode.
+    pub max_bytes: u64,
+}
+
+impl Default for Control<'_> {
+    fn default() -> Self {
+        let max_bytes = if usize::BITS < 64 { 1 << 30 } else { 1 << 34 };
+        Self { threads: 1, cancel: None, max_bytes }
+    }
+}
+
+impl Control<'_> {
+    pub(crate) fn check(&self) -> Result<()> {
+        match self.cancel {
+            Some(flag) if flag.load(Ordering::Relaxed) => Err(Error::Cancelled),
+            _ => Ok(()),
+        }
+    }
+}
+
+pub(crate) fn format_error<T>(text: impl Into<String>) -> Result<T> {
+    Err(Error::Format(text.into()))
+}
+
+/// `len` zero bytes, or an error when the memory isn't there.
+pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| Error::TooLarge(format!("no memory for {len} bytes")))?;
+    out.resize(len, 0);
+    Ok(out)
+}
