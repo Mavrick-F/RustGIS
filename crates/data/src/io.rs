@@ -4390,9 +4390,9 @@ struct CollectionScan {
     direct: DirectGeoJson,
     /// A later features member can replace a collection that exceeds its workspace.
     refused: Option<DataError>,
-    /// The features of this `"features"` member looked at, those after a refusal too, and how
-    /// many were kept before it: how far the read got, for what the refusal says reading the
-    /// whole file needs.
+    /// The features of this `"features"` member seen, those after a refusal too, and how
+    /// many were completed before it: how far the read got, for what the refusal says reading
+    /// the whole file needs.
     seen: usize,
     refused_after: usize,
     /// A feature names a LAS or LAZ file among its assets ([`crate::vpc::NAMES_POINT_CLOUDS`]).
@@ -4581,13 +4581,12 @@ impl CollectionScan {
         check_geojson_limit(self.limit, held, self.paste_budget)
     }
 
-    fn defer_refusal(&mut self, error: DataError) {
-        // The feature refused is counted, not kept.
+    fn defer_refusal(&mut self, error: DataError, after: usize) {
         let seen = self.seen;
         self.restart();
         self.direct = DirectGeoJson::Off;
         self.refused = Some(error);
-        (self.seen, self.refused_after) = (seen, seen.saturating_sub(1));
+        (self.seen, self.refused_after) = (seen, after);
     }
 
     /// [`FeatureSink::feature`] for a feature's text read from a file, starting `offset` bytes in:
@@ -4698,7 +4697,7 @@ impl FeatureSink for CollectionScan {
         };
         match self.observe_raw(raw, &check_budget) {
             Err(error) if refused.get() => {
-                self.defer_refusal(error);
+                self.defer_refusal(error, self.seen.saturating_sub(1));
                 Ok(())
             }
             result => result,
@@ -4719,7 +4718,7 @@ impl FeatureSink for CollectionScan {
         self.root_bytes = bytes;
         self.check_limit(bytes)?;
         if let Err(error) = self.check_limit(held) {
-            self.defer_refusal(error);
+            self.defer_refusal(error, self.seen);
         } else {
             self.direct.make_room(self.limit, held);
         }
@@ -4806,11 +4805,19 @@ fn finish_geojson<'a>(
     // Only features kept count toward the heights dropped. Split rows share the input row ID.
     let (mut zm, mut mixed, mut id) = (0usize, 0usize, 0u64);
     let mut zm_by_kind = [false; 3];
-    // Refused partway, a file's read says what all its features need, judged from those taken.
-    let taken = std::cell::Cell::new(0u64);
+    // Refused partway, a file's read says what all its features need, judged from what those taken held.
+    let (taken, kept_bytes) = (std::cell::Cell::new(0u64), std::cell::Cell::new(builder.held_bytes()));
     let refuse = || match budget.paste {
         Some(_) => too_large(),
-        None => crate::source::needing(too_large(), crate::source::Need::Judged { held: left as u64, read: taken.get(), of: kept as u64 }),
+        None => {
+            let (read, of, held) = (taken.get(), kept as u64, kept_bytes.get() as u64);
+            let scaled = (read > 0 && read < of && held > 0)
+                .then(|| u64::try_from(u128::from(held) * u128::from(of) / u128::from(read)).unwrap_or(u64::MAX));
+            match scaled {
+                Some(all) if all > limit as u64 => crate::source::needing(too_large(), crate::source::Need::Judged { held, read, of }),
+                _ => too_large(),
+            }
+        }
     };
     let mut rows = rows;
     loop {
@@ -4881,10 +4888,12 @@ fn finish_geojson<'a>(
                     return Err(refuse());
                 }
                 builder.push(id, Some(other), attrs.clone(), available, refuse)?;
+                kept_bytes.set(builder.held_bytes());
             }
         }
         builder.push(id, geom, attrs, row_limit, refuse)?;
         taken.set(taken.get().saturating_add(1));
+        kept_bytes.set(builder.held_bytes());
     }
     ds.features = builder.finish();
     let mut report = geojson_report(skipped, &members);

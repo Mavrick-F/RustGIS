@@ -503,8 +503,19 @@ impl SecondPass {
         // features need, judged from those read before it (#4678 B7).
         if allocation_block(len) > self.room.get() {
             let read = self.features.saturating_sub(self.ranges.len()).saturating_sub(1) as u64;
-            let need = crate::source::Need::Judged { held: self.limit as u64, read, of: self.features as u64 };
-            return Err(crate::source::needing(one_too_large("GeoJSON"), need));
+            let of = self.features as u64;
+            let held = self.limit.saturating_sub(self.room.get()) as u64;
+            let asked = held.saturating_add(allocation_block(len) as u64);
+            let scaled = (read > 0 && read < of && held > 0)
+                .then(|| u64::try_from(u128::from(held) * u128::from(of) / u128::from(read)).unwrap_or(u64::MAX));
+            let err = one_too_large("GeoJSON");
+            return Err(match scaled {
+                Some(all) if all > self.limit as u64 && all >= asked => {
+                    crate::source::needing(err, crate::source::Need::Judged { held, read, of })
+                }
+                _ if asked > self.limit as u64 => crate::source::needing(err, crate::source::Need::AtLeast(asked)),
+                _ => err,
+            });
         }
         // Features sit a separator apart, so the next one is a little way on: skipped to within
         // what is read ahead. A seek would drop it, and each feature would cost a read of BUFFER.
@@ -744,6 +755,29 @@ mod tests {
         let refused = read(fits * 3 / 4).unwrap_err().to_string();
         assert!(refused.contains("the whole-read budget is") && refused.contains(" Read whole, it needs about "), "{refused}");
         assert!(refused.ends_with("% read."), "{refused}");
+    }
+
+    /// When trailing root metadata after all features exceeds the workspace budget, every feature
+    /// was already scanned: the refusal must not report a partial-read percentage.
+    #[test]
+    fn root_workspace_refusal_after_all_features_omits_partial_estimate() {
+        let trailing: String = (0..5000).map(|i| format!(r#","k{i}":0"#)).collect();
+        let text = |features: &str| format!(r#"{{"type":"FeatureCollection","features":[{features}]{trailing}}}"#);
+        let (_empty_dir, empty) = file(&text(""));
+        let (mut lo, mut hi) = (1usize, 64 << 20);
+        while hi - lo > 64 {
+            let mid = lo + (hi - lo) / 2;
+            if read_limited(&empty, false, mid).is_ok() { hi = mid } else { lo = mid }
+        }
+        let (_dir, path) = file(&text(&format!("{POINT},{POINT}")));
+        let needed = Cell::new(None);
+        let budget = GeoJsonBudget { paste: None, max_limit: None, file: Some(hi) };
+        let err = read_within(&path, "sites", budget, false, &needed).unwrap_err();
+        let refused = match needed.get() {
+            Some(need) => crate::source::needing(err, need).to_string(),
+            None => err.to_string(),
+        };
+        assert!(!refused.contains(" Read whole, it needs about "), "{refused}");
     }
 
     /// The root's members before `"features"`, with the map holding them, stay counted while the

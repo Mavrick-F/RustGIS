@@ -2189,7 +2189,7 @@ pub(crate) fn needing(e: DataError, need: Need) -> DataError {
     let mib = |bytes: u64| bytes.div_ceil(1 << 20);
     let said = match need {
         Need::AtLeast(bytes) => format!("{NEED_SAID}at least {} MiB.", mib(bytes)),
-        Need::Judged { held, read, of } if read > 0 && read < of => {
+        Need::Judged { held, read, of } if held > 0 && read > 0 && read < of => {
             let all = u64::try_from(u128::from(held) * u128::from(of) / u128::from(read)).unwrap_or(u64::MAX);
             let part = (read.saturating_mul(100) / of).max(1);
             format!("{NEED_SAID}about {} MiB, judged from the first {part}% read.", mib(all))
@@ -2248,7 +2248,7 @@ fn read_whole_rows(
     // Whether the budget refused the read, and what a workspace refused asked for in all: for what
     // the refusal says the read needs.
     let (refused, asked) = (std::cell::Cell::new(false), std::cell::Cell::new(0));
-    let too_large = || {
+    let refuse_budget = || {
         refused.set(true);
         too_large()
     };
@@ -2256,8 +2256,10 @@ fn read_whole_rows(
         let total = held.get().saturating_add(scratch);
         if total > budget {
             asked.set(total);
-            Err(too_large())
+            Err(refuse_budget())
         } else {
+            refused.set(false);
+            asked.set(0);
             Ok(())
         }
     };
@@ -2266,13 +2268,17 @@ fn read_whole_rows(
     let taken = || DataError::Format(format!("{}: rows handed to the reader while it was taking others", src.info().name));
     let mut push = |row: Feature, decoder: usize| {
         let mut builder = builder.try_borrow_mut().map_err(|_| taken())?;
-        builder.push(row.id, row.geometry, row.attrs, budget.saturating_sub(decoder), too_large)?;
+        refused.set(false);
+        asked.set(0);
+        builder.push(row.id, row.geometry, row.attrs, budget.saturating_sub(decoder), refuse_budget)?;
         held.set(builder.held_bytes());
         Ok(())
     };
     let mut parts = |rows: crate::columns::BuiltRows, beside: usize| {
         let mut builder = builder.try_borrow_mut().map_err(|_| taken())?;
-        let result = builder.append(rows.0, budget.saturating_sub(beside), too_large);
+        refused.set(false);
+        asked.set(0);
+        let result = builder.append(rows.0, budget.saturating_sub(beside), refuse_budget);
         held.set(builder.held_bytes());
         result
     };
@@ -2282,13 +2288,28 @@ fn read_whole_rows(
         None => src.visit_whole_rows_in_parts(&check_workspace, &workspace_left, &mut push, &mut parts),
     }?;
     let builder = builder.into_inner();
-    // Refused for the budget: what all of it needs, judged from the rows taken, or, before any
-    // was, at least what the workspace refused asked for.
-    let result = result.map_err(|e| match (builder.len() as u64, src.info().count) {
-        _ if !refused.get() || matches!(e, DataError::Cancelled) => e,
-        (0, _) if asked.get() > 0 => needing(e, Need::AtLeast(asked.get() as u64)),
-        (read, Some(of)) => needing(e, Need::Judged { held: held.get().max(budget) as u64, read, of }),
-        _ => e,
+    // Refused for the budget: what all of it needs, judged from what the rows taken actually held,
+    // or at least what a refused workspace check asked for when transient workspace dominated.
+    let result = result.map_err(|e| {
+        if !refused.get() || matches!(e, DataError::Cancelled) {
+            return e;
+        }
+        if !matches!((&e, too_large()), (DataError::Format(a), DataError::Format(b)) if a == &b) {
+            return e;
+        }
+        let read = builder.len() as u64;
+        let kept = held.get() as u64;
+        let asked = asked.get() as u64;
+        let scaled = src
+            .info()
+            .count
+            .filter(|&of| read > 0 && read < of && kept > 0)
+            .map(|of| (u64::try_from(u128::from(kept) * u128::from(of) / u128::from(read)).unwrap_or(u64::MAX), of));
+        match scaled {
+            Some((all, of)) if all > budget as u64 && all >= asked => needing(e, Need::Judged { held: kept, read, of }),
+            _ if asked > budget as u64 => needing(e, Need::AtLeast(asked)),
+            _ => e,
+        }
     });
     Some(result.and_then(|batch| {
         use crate::memory::allocation_block as block;

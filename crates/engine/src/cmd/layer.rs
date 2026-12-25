@@ -4305,11 +4305,11 @@ fn read_shapefile_with(path: &str, name: &str, crs: Option<rustgis_data::raster:
 /// compared with its file later.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_synced(path: &str, read: impl FnOnce() -> WholeRead) -> WholeRead {
-    // A file past what the readers take (a Shapefile's `.dbf` too) is refused by the read: not
-    // hashed first.
+    // A file past what the whole-file readers take (a Shapefile's `.dbf` too) is read from its
+    // file a part at a time (or refused by the read): not hashed first.
     let over = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.len() > rustgis_data::io::max_bytes());
     let shp = path.to_ascii_lowercase().ends_with(".shp");
-    if over(Path::new(path)) || (shp && over(&Path::new(path).with_extension("dbf"))) {
+    if over(Path::new(path)) || (shp && over(&rustgis_data::io::dbf_sidecar(Path::new(path)))) {
         // Read from its file a part at a time, it opens; Publish to Source reads it whole: said.
         let (ds, mut report) = read()?;
         report.messages.extend(super::publish::past_publish_limit(path));
@@ -7087,7 +7087,8 @@ fn lidar_renderer(src: &dyn rustgis_data::source::FeatureSource, seed: u32) -> O
 fn past_cap_shapefile(path: &str, p: &Value) -> Option<Value> {
     let shp = Path::new(path);
     let past = |f: &Path| std::fs::metadata(f).is_ok_and(|m| m.len() > rustgis_data::io::BYTES_FLOOR);
-    if !path.to_ascii_lowercase().ends_with(".shp") || b(p, "stream").is_some() || !(past(shp) || past(&shp.with_extension("dbf"))) {
+    if !path.to_ascii_lowercase().ends_with(".shp") || b(p, "stream").is_some() || !(past(shp) || past(&rustgis_data::io::dbf_sidecar(shp)))
+    {
         return None;
     }
     let mut q = p.clone();
