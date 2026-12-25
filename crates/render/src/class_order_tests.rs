@@ -1,23 +1,23 @@
 //! Unique values drawn class by class ([`rustgis_map::ClassOrder`]).
 
 use super::*;
-use rustgis_data::{AttributeType, Dataset, Field, Value};
-use rustgis_map::ClassOrder;
+use rustgis_data::{Dataset, Field, FieldType, Value};
+use rustgis_map::{ClassOrder, Ramp, Renderer};
 
 /// The colour at the middle of three features of classes `a`, `b` and none at one place, in the
 /// order `rows` gives them.
 fn top(rows: [&str; 3], order: ClassOrder) -> (u8, u8, u8) {
-    let mut ds = Dataset::new("d", GeometryType::Point, vec![Field::new("KIND", AttributeType::Text)]);
+    let mut ds = Dataset::new("d", GeometryType::Point, vec![Field::new("KIND", FieldType::Text)]);
     for kind in rows {
-        ds.push(Geometry::Point(Coord::new(0.0, 0.0)), vec![Value::Text(kind.into())]);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Text(kind.into())]);
     }
-    let dot = |r, g, b| Symbol { fill: Rgba::rgb(r, g, b), stroke_width: 0.0, size: 20.0, ..Symbol::default() };
+    let dot = |r, g, b| Symbol { fill: Rgba::rgb(r, g, b), stroke_width: 0.0, size: 20.0, ..Symbol::default_for(GeometryType::Point, 0) };
     let mut l = rustgis_map::Layer::new(1, ds);
     l.renderer = Renderer::Unique {
         field: "KIND".into(),
         classes: vec![("a".into(), dot(255, 0, 0)), ("b".into(), dot(0, 255, 0))],
         other: dot(0, 0, 255),
-        ramp: rustgis_map::symbology::Ramp::default(),
+        ramp: Ramp::default(),
         class_labels: Default::default(),
         other_label: None,
         class_strokes: Default::default(),
