@@ -34235,12 +34235,25 @@ fn layer_rename_keeps_case_sensitive_selectors_current() {
     }
     s.project.layouts.push(other_layout);
     s.map_mut().editing.settings.elevation = Elevation::Surface("Countries".into());
+    s.run(
+        "model.new",
+        &json!({"name":"Case","graph":{
+            "nodes":[
+                {"id":"i","kind":"input","x":0,"y":0,"layer":"Countries"},
+                {"id":"b","kind":"tool","x":240,"y":0,"tool":"buffer","params":{"distance":10}}
+            ],"edges":[{"from":"i","fromPort":"out","to":"b","toPort":"input"}]
+        }}),
+    )
+    .unwrap();
     let before = renamed_project_state(&s);
     let mark = s.notice_mark();
     s.run("layer.rename", &json!({"layer": "Countries", "name": "countries"})).unwrap();
     assert_eq!(s.map().editing.settings.elevation, Elevation::Surface("countries".into()));
     assert_eq!(s.project.layouts[0].series.as_ref().unwrap().layer, "countries");
     assert_eq!(s.project.layouts[1].series.as_ref().unwrap().layer, "Countries");
+    let graph = s.project.models.last().unwrap().graph.as_ref().unwrap();
+    assert_eq!(graph.nodes[0].layer.as_deref(), Some("Countries"));
+    assert!(crate::model::validate(&s, graph).is_empty());
     assert!(s.notices_since(mark).is_empty());
     s.run("edit.undo", &Value::Null).unwrap();
     assert_eq!(renamed_project_state(&s), before);

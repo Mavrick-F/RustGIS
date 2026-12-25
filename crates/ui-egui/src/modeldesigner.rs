@@ -71,6 +71,9 @@ pub struct ModelDesigner {
     pub graph: ModelGraph,
     /// The graph as last opened or saved, to tell unsaved changes.
     saved: ModelGraph,
+    /// Live layer identities of saved inputs, keyed by node id. A project Undo
+    /// of a model edit changes the selected layer, unlike Undo of a rename.
+    saved_inputs: HashMap<String, u64>,
     pub selected: Option<String>,
     selected_edge: Option<usize>,
     /// Canvas offset (in graph units) and scale.
@@ -166,6 +169,7 @@ impl ModelDesigner {
     fn load(&mut self, name: &str, saved_as: Option<String>, graph: ModelGraph, imported: bool) {
         self.name = name.to_string();
         self.saved_as = saved_as;
+        self.saved_inputs.clear();
         self.imported = imported;
         self.saved = graph.clone();
         self.graph = graph;
@@ -383,11 +387,73 @@ fn load_saved(app: &mut RustGisApp, name: &str) -> Result<(), String> {
     let imported = !app.session.item_trusted("model", &m.name);
     let n = m.name.clone();
     app.mb.load(&n, Some(n.clone()), graph, imported);
+    remember_inputs(app);
     Ok(())
+}
+
+fn remember_inputs(app: &mut RustGisApp) {
+    let mb = &mut app.mb;
+    mb.saved_inputs.clear();
+    let inputs = mb.saved.nodes.iter().filter(|n| n.kind == ModelNodeKind::Input);
+    if inputs.clone().next().is_none() {
+        return;
+    }
+    let layers: HashMap<_, _> =
+        app.session.project.maps.iter().flat_map(|m| &m.layers).map(|l| (l.name.to_ascii_lowercase(), l.instance_id())).collect();
+    for node in inputs {
+        if let Some(name) = &node.layer
+            && let Some(&layer) = layers.get(&name.trim().to_ascii_lowercase())
+        {
+            mb.saved_inputs.insert(node.id.clone(), layer);
+        }
+    }
+}
+
+/// A layer rename (or its Undo) can change the saved inputs while the canvas
+/// is open. Carry those changes through local history without replacing a layer
+/// the user chose on the canvas. The saved graph keeps its node ids and order.
+fn refresh_inputs(app: &mut RustGisApp) {
+    let mb = &mut app.mb;
+    let Some(name) = &mb.saved_as else { return };
+    let Some(current) = app.session.project.models.iter().find(|m| m.name.eq_ignore_ascii_case(name)).and_then(|m| m.graph.as_ref()) else {
+        return;
+    };
+    if current == &mb.saved {
+        return;
+    }
+    let live: HashMap<_, _> = app.session.project.maps.iter().flat_map(|m| &m.layers).map(|l| (l.instance_id(), l.name.as_str())).collect();
+    let mut changes = HashMap::new();
+    for (saved, node) in mb.saved.nodes.iter_mut().zip(&current.nodes) {
+        if saved.kind == ModelNodeKind::Input
+            && node.kind == ModelNodeKind::Input
+            && saved.id == node.id
+            && let (Some(old), Some(new)) = (&mut saved.layer, &node.layer)
+            && old != new
+            && let Some(&id) = mb.saved_inputs.get(&node.id)
+            && live.get(&id).is_some_and(|name| name.eq_ignore_ascii_case(new.trim()))
+        {
+            changes.insert(node.id.as_str(), (std::mem::replace(old, new.clone()), new));
+        }
+    }
+    if changes.is_empty() {
+        return;
+    }
+    for graph in std::iter::once(&mut mb.graph).chain(&mut mb.undo).chain(&mut mb.redo) {
+        for node in &mut graph.nodes {
+            if node.kind == ModelNodeKind::Input
+                && let Some((old, new)) = changes.get(node.id.as_str())
+                && node.layer.as_deref().is_some_and(|name| name.trim().eq_ignore_ascii_case(old.trim()))
+            {
+                node.layer = Some((*new).clone());
+            }
+        }
+    }
+    mb.status.clear();
 }
 
 /// Saves the canvas as a project model.
 fn save(app: &mut RustGisApp) -> bool {
+    refresh_inputs(app);
     let name = app.mb.name.trim().to_string();
     let name = if name.is_empty() { untitled(app) } else { name };
     let mut p = json!({"name": app.mb.saved_as.clone().unwrap_or_else(|| name.clone()), "graph": app.mb.graph});
@@ -402,6 +468,7 @@ fn save(app: &mut RustGisApp) -> bool {
             app.mb.name = saved.clone();
             app.mb.saved_as = Some(saved.clone());
             app.mb.saved = app.mb.graph.clone();
+            remember_inputs(app);
             app.mb.log(crate::i18n::fmt("Saved {name}.", &[("name", &saved)]), LogKind::Ok);
             true
         }
@@ -746,6 +813,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
 
     let fresh = matches!(&app.mb.problems, Some((rev, g, _)) if *rev == app.session.revision && *g == app.mb.graph);
     if !fresh {
+        refresh_inputs(app);
         let p = model::validate(&app.session, &app.mb.graph);
         app.mb.problems = Some((app.session.revision, app.mb.graph.clone(), p));
     }
@@ -2061,6 +2129,83 @@ mod tests {
             },
             app,
         )
+    }
+
+    #[test]
+    fn a_clean_canvas_follows_layer_rename_and_project_undo() {
+        let mut app = RustGisApp::with_sample();
+        app.run(
+            "model.new",
+            json!({"name":"Places","graph":{
+                "nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":"Cities"}],"edges":[]
+            }}),
+        )
+        .unwrap();
+        open(&mut app, Some("Places")).unwrap();
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        refresh_inputs(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
+        assert!(!app.mb.dirty());
+        app.session.run("edit.undo", &Value::Null).unwrap();
+        refresh_inputs(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+        assert!(!app.mb.dirty());
+    }
+
+    #[test]
+    fn undoing_a_model_save_does_not_rewrite_canvas_history() {
+        let mut app = RustGisApp::with_sample();
+        app.run(
+            "model.new",
+            json!({"name":"Places","graph":{
+                "nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":"Cities"}],"edges":[]
+            }}),
+        )
+        .unwrap();
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].layer = Some("Countries".into());
+        assert!(save(&mut app));
+        app.session.run("edit.undo", &Value::Null).unwrap();
+        refresh_inputs(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Countries"));
+        app.session.run("edit.redo", &Value::Null).unwrap();
+        refresh_inputs(&mut app);
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+    }
+
+    #[test]
+    fn saving_an_open_model_keeps_layer_renames_and_canvas_edits() {
+        let mut app = RustGisApp::with_sample();
+        app.run(
+            "model.new",
+            json!({"name":"Places","graph":{
+                "nodes":[
+                    {"id":"a","kind":"input","x":0,"y":0,"layer":" Cities "},
+                    {"id":"b","kind":"input","x":0,"y":100,"layer":"Cities"}
+                ],"edges":[]
+            }}),
+        )
+        .unwrap();
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].x = 70.0;
+        app.mb.graph.nodes[0].layer = Some("CITIES".into());
+        app.mb.graph.nodes[1].layer = Some("Countries".into());
+        app.mb.active = false;
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        open(&mut app, Some("Places")).unwrap();
+        assert!(save(&mut app));
+        let saved = app.session.project.models.iter().find(|m| m.name == "Places").unwrap().graph.as_ref().unwrap();
+        assert_eq!(saved.nodes[0].layer.as_deref(), Some("Towns"));
+        assert_eq!(saved.nodes[0].x, 70.0);
+        assert_eq!(saved.nodes[1].layer.as_deref(), Some("Countries"));
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
+        assert_eq!(app.mb.graph.nodes[1].layer.as_deref(), Some("Towns"));
+        app.mb.redo();
+        assert_eq!(app.mb.graph.nodes[1].layer.as_deref(), Some("Countries"));
     }
 
     #[test]
