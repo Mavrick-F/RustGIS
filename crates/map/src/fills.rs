@@ -425,6 +425,14 @@ fn within(v: f32, lo: f32, hi: f32, none: f32) -> f32 {
     if v.is_nan() { none } else { v.clamp(lo, hi) }
 }
 
+impl FillPattern {
+    /// Whether it is a fill along or about a polygon's edge or middle, or dashed lines: the
+    /// kinds ArcGIS's symbols brought.
+    pub fn about_edges(&self) -> bool {
+        matches!(self, FillPattern::Outline { .. } | FillPattern::Grown { .. } | FillPattern::Lines { .. } | FillPattern::Center { .. })
+    }
+}
+
 impl FillLayer {
     /// A fill in the feature's colour, hatched `angle` degrees `spacing` points apart.
     pub fn hatch(angle: f32, spacing: f32, width: f32) -> FillLayer {

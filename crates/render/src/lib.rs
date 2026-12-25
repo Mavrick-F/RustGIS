@@ -8304,7 +8304,12 @@ fn render_frame_attempt(
                     // A layer filled outside its polygons draws its classes in their order.
                     let in_order: Box<dyn Iterator<Item = (usize, &Option<&Geometry>)>> = match &inverted {
                         Some(inv) => Box::new(inv.hosts.iter().chain(&others).filter_map(|&r| Some((r, drawn.get(r)?)))),
-                        None => Box::new(drawn.iter().enumerate()),
+                        None => match layer
+                            .rows_by_class(drawn.len(), |r| rows.get(r) == Some(&true) && drawn.get(r).is_some_and(Option::is_some))
+                        {
+                            Some(order) => Box::new(order.into_iter().filter_map(|r| Some((r, drawn.get(r)?)))),
+                            None => Box::new(drawn.iter().enumerate()),
+                        },
                     };
                     for (row, g) in in_order {
                         // And every few thousand features, or vertices, of a large layer.
@@ -24562,6 +24567,50 @@ mod tests {
         assert_eq!((p.red(), p.green(), p.blue()), (255, 0, 0), "the polygon, last, is over the line");
         let notes = approximations::take();
         assert!(!notes.iter().any(|n| n.contains("a feature at a time")), "{notes:?}");
+    }
+
+    #[test]
+    fn unique_values_draw_class_by_class_where_the_layer_says_so() {
+        // Three points on one spot: "a" (the last class), "b" (the first), and one of neither.
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let kind = rustgis_data::Field::new("kind", rustgis_data::FieldType::Text);
+        let mut d = Dataset::new("towns", GeometryType::Point, vec![kind]);
+        for k in ["a", "b", "c"] {
+            d.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![rustgis_data::Value::Text(k.into())]);
+        }
+        let id = m.add_dataset(d);
+        let of = |c: Rgba| Symbol { fill: c, stroke_width: 0.0, size: 20.0, ..Symbol::default_for(GeometryType::Point, 0) };
+        let (red, green, blue) = (Rgba::rgb(255, 0, 0), Rgba::rgb(0, 255, 0), Rgba::rgb(0, 0, 255));
+        m.layer_mut(id).unwrap().renderer = rustgis_map::Renderer::Unique {
+            field: "kind".into(),
+            classes: vec![("b".into(), of(green)), ("a".into(), of(red))],
+            other: of(blue),
+            ramp: rustgis_map::Ramp::Ember,
+            class_labels: Default::default(),
+            other_label: None,
+            class_strokes: Default::default(),
+            other_strokes: Vec::new(),
+            class_fills: Default::default(),
+            other_fills: Vec::new(),
+            expression: None,
+            keep_order: false,
+            off: Default::default(),
+            other_off: false,
+        };
+        let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 100.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        let top = |m: &mut Map| {
+            let r = render(m, &view).unwrap();
+            let p = r.pixmap.pixel(50, 50).unwrap();
+            Rgba::rgb(p.red(), p.green(), p.blue())
+        };
+        assert_eq!(top(&mut m), blue, "the data's last feature");
+        assert!(m.layers[0].rows_by_class(3, |_| true).is_none());
+        m.layer_mut(id).unwrap().class_order = true;
+        assert_eq!(top(&mut m), red, "the last class");
+        assert_eq!(m.layers[0].rows_by_class(3, |_| true), Some(vec![2, 1, 0]));
+        assert_eq!(m.layers[0].rows_by_class(3, |r| r != 1), Some(vec![2, 0]), "those drawn alone");
     }
 
     #[test]

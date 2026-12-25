@@ -221,6 +221,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (styles.iter().any(|s| s.renderer.any_class_fills(sets_fill_level)), super::FILL_LEVELS),
         // And its classes' arrows: an older reader would apply the style with plain lines.
         (styles.iter().any(|s| s.renderer.any_class_strokes(rustgis_map::symbology::strokes_have_arrows)), super::LINE_ARROWS),
+        // And what ArcGIS's symbols brought: an older reader would apply the style without it.
+        (styles.iter().any(|s| s.renderer.draws_as_arcgis()), super::ARCGIS_DRAWING),
         // And its label guide line (#2262): an older reader would apply the style without it.
         (labels().any(|c| c.guide.is_some()), "label-guide"),
         // And its obstacle weight (#3526): an older reader would apply the style without it.
@@ -965,6 +967,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layer-shadow", command_casts_shadow),
     (super::FILL_LEVELS, command_sets_fill_levels),
     (super::LINE_ARROWS, command_draws_arrows),
+    (super::ARCGIS_DRAWING, command_draws_as_arcgis),
     ("layer-glow", command_casts_glow),
     ("layer-tone", command_sets_tone),
     ("layer-tone-mask", command_masks_tone),
@@ -1381,6 +1384,21 @@ fn command_sets_fill_levels(id: &str, params: &Value) -> bool {
         }
         "layer.strokeLevels" => params.get("outlineLevel").is_some(),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_fill_levels)),
+        _ => false,
+    }
+}
+
+/// A saved step setting what ArcGIS's symbols brought ([`super::ARCGIS_DRAWING`]).
+fn command_draws_as_arcgis(id: &str, params: &Value) -> bool {
+    let any = |key: &str, f: &dyn Fn(&Value) -> bool| params.get(key).and_then(Value::as_array).is_some_and(|l| l.iter().any(f));
+    let given = |v: &Value, key: &str| v.get(key).is_some_and(|v| !v.is_null());
+    match id {
+        "layer.strokeLevels" => given(params, "classOrder"),
+        "layer.lineStrokes" => any("strokes", &|s| given(s, "fit") || s.get("markers").is_some_and(|m| given(m, "ends"))),
+        "layer.fillLayers" => any("fills", &|f| {
+            f.get("pattern").and_then(Value::as_str).is_some_and(|p| matches!(p, "outline" | "grown" | "lines" | "center"))
+        }),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_draws_as_arcgis)),
         _ => false,
     }
 }
@@ -4166,6 +4184,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.keeps_fill_levels(), super::FILL_LEVELS),
         // An arrow along a line (#882 piece 9b): an older reader would draw a plain line.
         (layer.draws_arrows(), super::LINE_ARROWS),
+        (layer.draws_as_arcgis(), super::ARCGIS_DRAWING),
         (label_guide(layer), "label-guide"),
         (label_weight(layer), "label-weight"),
         (label_obstacle(layer), "label-obstacles"),
@@ -4224,6 +4243,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut classes_off = false;
     let mut fill_levels = false;
     let mut arrows = false;
+    let mut as_arcgis = false;
     let mut centre_outline = false;
     let (mut shadow, mut glow, mut tone, mut tone_mask) = (false, false, false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
@@ -4368,6 +4388,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         classes_off |= map.layers.iter().any(|layer| layer.renderer.has_off());
         fill_levels |= map.layers.iter().any(Layer::keeps_fill_levels);
         arrows |= map.layers.iter().any(Layer::draws_arrows);
+        as_arcgis |= map.layers.iter().any(Layer::draws_as_arcgis);
         shared |= shares_embedded_files(map);
         legends |= map.tiles.iter().any(|tile| {
             tile.legends.iter().any(|legend| rustgis_data::login_address::inner(&legend.url).len() > rustgis_map::tiles::MAX_LEGEND_URL)
@@ -4424,6 +4445,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (classes_off, super::CLASSES_OFF),
         (fill_levels, super::FILL_LEVELS),
         (arrows, super::LINE_ARROWS),
+        (as_arcgis, super::ARCGIS_DRAWING),
         (guided, "label-guide"),
         (weighed, "label-weight"),
         (obstructing, "label-obstacles"),
@@ -6564,6 +6586,13 @@ mod tests {
             (&[], "raster.symbology", json!({"type": "stretch", "method": "manual"})),
             (&["layout-multi-grid"], "layout.addElement", json!({"kind": "grid", "index": 1})),
             // An arrow on a line stroke (#882 piece 9b); a null one draws the line as before.
+            (&[crate::project::ARCGIS_DRAWING], "layer.strokeLevels", json!({"layer": "Lakes", "classOrder": true})),
+            (&[crate::project::ARCGIS_DRAWING], "layer.lineStrokes", json!({"strokes": [{"width": 1, "fit": {"dashOffset": 2}}]})),
+            (
+                &[crate::project::ARCGIS_DRAWING],
+                "layer.fillLayers",
+                json!({"layer": "Lakes", "fills": [{"pattern": "grown", "distance": 3}]}),
+            ),
             (&["line-arrows"], "layer.lineStrokes", json!({"strokes": [{"width": 1, "arrow": {"heads": "both"}}]})),
             (&[], "layer.lineStrokes", json!({"strokes": [{"width": 1, "arrow": null}]})),
             // A Z factor adjusted to the scale (#4000): only "adjusted", on a Shaded Relief, in a
