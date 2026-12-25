@@ -1,0 +1,17 @@
+[package]
+name = "rustgis-transit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RustGIS L2: door-to-door travel times by walking and transit, from GTFS timetables and OpenStreetMap streets"
+
+[lints]
+workspace = true
+
+# On `geom` and `data` only, so that the same library can ship built in, as a WebAssembly plugin or
+# as a process plugin: nothing here knows the session, the tools or the interface.
+[dependencies]
+rustgis-geom = { workspace = true }
+rustgis-data = { workspace = true }
+csv = { workspace = true }
+foldhash = "0.2"

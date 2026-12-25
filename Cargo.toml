@@ -23,6 +23,7 @@ rustgis-ui-touch = { path = "crates/ui-touch" }
 rustgis-geolibre = { path = "crates/geolibre" }
 rustgis-plugins = { path = "crates/plugins" }
 rustgis-tiles = { path = "crates/tiles" }
+rustgis-transit = { path = "crates/transit" }
 rustgis-assistant = { path = "crates/assistant" }
 rustgis-keychain = { path = "crates/keychain" }
 rustgis-cli = { path = "apps/rustgis-cli" }
@@ -183,6 +184,9 @@ opt-level = 1
 opt-level = 1
 
 [profile.dev.package.rustgis-analysis]
+opt-level = 1
+
+[profile.dev.package.rustgis-transit]
 opt-level = 1
 
 # `rustgis-plugins` (wasmi 2) hits `0xc0000005` access violations on x86_64-pc-windows-msvc at opt-level 0.
