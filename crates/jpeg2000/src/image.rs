@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use crate::decode::{Run, Want, Work, decoded_components, lock, precincts, tile as decode_tile, want};
 use crate::geometry::Tile;
 use crate::header::Main;
+use crate::index::Index;
 use crate::progression::Key;
 use crate::read::Rect;
-use crate::tile::{Index, Packets};
+use crate::tile::Packets;
 use crate::wavelet::Grid;
 use crate::{Error, Result, Source, boxes, header};
 
@@ -332,8 +333,12 @@ impl Image {
     pub fn probe(&self, src: &dyn Source, request: &Request) -> Result<Need> {
         let window = self.window(request)?;
         let mut ranges = Vec::new();
-        let mut headers = Vec::new();
+        // Tiles not found yet are looked for together.
+        let mut headers = lock(&self.inner.index).resolve(src, &self.inner.main, self.inner.end, &window.tiles)?;
         for &tile in &window.tiles {
+            if !headers.is_empty() && !lock(&self.inner.index).is_found(tile) {
+                continue;
+            }
             let mut keep = |e: Error| match e {
                 Error::Missing { at, len } => {
                     headers.push(at..at.saturating_add(len));
@@ -349,6 +354,21 @@ impl Image {
         let complete = headers.is_empty();
         ranges.append(&mut headers);
         Ok(Need { ranges: merge(ranges), complete })
+    }
+
+    /// Where the tiles are in the file, in a form to keep with the file's address: opening it
+    /// again, [`Image::restore_index`] saves following the tiles one by one. `None` until every
+    /// tile was found, as after a [`Image::probe`] of the whole image that is complete, and for a
+    /// damaged file.
+    pub fn save_index(&self) -> Option<Vec<u8>> {
+        lock(&self.inner.index).save(&self.inner.main, self.inner.end)
+    }
+
+    /// Takes what [`Image::save_index`] gave for the same file. Refuses one for a file of another
+    /// length or header; each tile is checked against it when read, and if the file did change
+    /// the index is dropped with a note.
+    pub fn restore_index(&self, saved: &[u8]) -> Result<()> {
+        lock(&self.inner.index).restore(&self.inner.main, self.inner.end, saved)
     }
 
     /// Decodes a window. A window that passes the image's edge is cut there.
@@ -435,7 +455,7 @@ impl Image {
         if more > 0 {
             out.push(format!("and {more} more"));
         }
-        out.extend(lock(&self.inner.index).notes.iter().take(NOTES).cloned());
+        out.extend(lock(&self.inner.index).notes().take(NOTES).cloned());
         out
     }
 
@@ -492,7 +512,7 @@ impl Image {
                 Err(_) => {
                     let mut index = lock(&self.inner.index);
                     if index.is_listed() {
-                        index.distrust_list(main);
+                        index.distrust_list(main, self.inner.end);
                     }
                 }
             }

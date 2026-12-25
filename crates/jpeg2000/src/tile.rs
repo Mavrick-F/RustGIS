@@ -1,11 +1,12 @@
-//! Finding things in the codestream: where each tile's parts are, and where each packet of a tile
-//! is. Both are found once and kept, a step at a time, so [`Error::Missing`] loses no work.
+//! Finding a tile's packets. What is found is kept, a step at a time, so [`Error::Missing`] loses
+//! no work.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::geometry::Tile;
 use crate::header::{Main, Params, Pieces, SOD, SOT, packet_lengths, segment};
+use crate::index::Part;
 use crate::packet::{Precinct, ReadStop, Stop};
 use crate::progression::{Key, Progression};
 use crate::read::{Cur, need};
@@ -17,161 +18,6 @@ const PART_HINT: u64 = 4 << 10;
 const HEADER: u64 = 1 << 10;
 /// Packets one tile may have; more is refused.
 const PACKETS: usize = 1 << 25;
-
-/// One tile-part.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Part {
-    pub at: u64,
-    /// Where it ends, at most the codestream's end.
-    pub end: u64,
-    /// Its place in the codestream, for the packed headers of the main header.
-    pub ordinal: u32,
-    number: u8,
-    /// Whether it has no length of its own and runs to the codestream's end.
-    open: bool,
-}
-
-/// Every tile-part found so far.
-pub(crate) struct Index {
-    parts: HashMap<u32, Vec<Part>>,
-    /// The number of parts a tile says it has.
-    counts: HashMap<u32, u8>,
-    found: u32,
-    next: u64,
-    done: bool,
-    listed: bool,
-    pub notes: Vec<String>,
-}
-
-impl Index {
-    pub fn new(main: &Main, end: u64) -> Self {
-        let mut index =
-            Self { parts: HashMap::new(), counts: HashMap::new(), found: 0, next: main.end, done: false, listed: false, notes: Vec::new() };
-        let tiles = main.siz.tiles();
-        let total: u64 = main.tlm.iter().map(|l| u64::from(l.len)).sum();
-        let fits = main.end.saturating_add(total) <= end;
-        if !main.tlm.is_empty() && fits && main.tlm.iter().all(|l| l.len >= 14 && l.tile < tiles) {
-            let mut at = main.end;
-            for (i, l) in main.tlm.iter().enumerate() {
-                let next = at + u64::from(l.len);
-                let part = Part { at, end: next, ordinal: i as u32, number: 0, open: false };
-                index.parts.entry(l.tile).or_default().push(part);
-                at = next;
-            }
-            index.done = true;
-            index.listed = true;
-        }
-        index
-    }
-
-    /// The parts of a tile, walking the codestream as far as that takes.
-    pub fn tile(&mut self, src: &dyn Source, main: &Main, end: u64, tile: u32) -> Result<Vec<Part>> {
-        loop {
-            let parts = self.parts.get(&tile);
-            let count = self.counts.get(&tile).copied().unwrap_or(0);
-            let whole = parts.is_some_and(|p| count > 0 && p.len() >= usize::from(count));
-            if self.done || whole {
-                let mut parts = parts.cloned().unwrap_or_default();
-                parts.sort_by_key(|p| p.number);
-                return Ok(parts);
-            }
-            self.step(src, main, end)?;
-        }
-    }
-
-    /// The tile's packets go on past its last part: some writers declare one part too few. Looks
-    /// through the whole codestream for more, and says whether there are any.
-    pub fn more(&mut self, src: &dyn Source, main: &Main, end: u64, tile: u32, known: usize) -> Result<bool> {
-        if self.parts.get(&tile).map_or(0, Vec::len) > known {
-            return Ok(true);
-        }
-        while !self.done {
-            self.counts.remove(&tile);
-            self.step(src, main, end)?;
-        }
-        Ok(self.parts.get(&tile).map_or(0, Vec::len) > known)
-    }
-
-    /// The tile-part list was wrong: walk instead.
-    pub fn distrust_list(&mut self, main: &Main) {
-        *self = Self {
-            parts: HashMap::new(),
-            counts: HashMap::new(),
-            found: 0,
-            next: main.end,
-            done: false,
-            listed: false,
-            notes: std::mem::take(&mut self.notes),
-        };
-        self.notes.push("the tile-part list (TLM) doesn't match the file and was ignored".into());
-    }
-
-    pub fn is_listed(&self) -> bool {
-        self.listed
-    }
-
-    fn step(&mut self, src: &dyn Source, main: &Main, end: u64) -> Result<()> {
-        let at = self.next;
-        if at.saturating_add(2) > end {
-            self.stop("the codestream ends without its end marker");
-            return Ok(());
-        }
-        let sot = match need(src, at, 2, PART_HINT) {
-            Ok(b) => Cur::new(&b).u16()?,
-            Err(Error::Truncated { .. }) => {
-                self.stop("the file ends early");
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
-        if sot != SOT {
-            self.done = true;
-            if sot != 0xffd9 {
-                self.stop("there is no tile-part where one should start");
-            }
-            return Ok(());
-        }
-        let head = match need(src, at, 12, PART_HINT) {
-            Ok(b) => b,
-            Err(Error::Truncated { .. }) => {
-                self.stop("the file ends early");
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
-        let mut c = Cur::new(&head);
-        c.take(4)?;
-        let (tile, len, number, count) = (u32::from(c.u16()?), c.u32()?, c.u8()?, c.u8()?);
-        if len != 0 && len < 14 {
-            self.stop("a tile-part is shorter than its header");
-            return Ok(());
-        }
-        let open = len == 0;
-        let mut part_end = if open { end } else { at + u64::from(len) };
-        if part_end > end {
-            part_end = end;
-            self.notes.push(format!("the file ends inside tile {tile}"));
-        }
-        if tile < main.siz.tiles() {
-            let part = Part { at, end: part_end, ordinal: self.found, number, open };
-            self.parts.entry(tile).or_default().push(part);
-            if count > 0 {
-                self.counts.insert(tile, count);
-            }
-        } else {
-            self.notes.push(format!("a tile-part names tile {tile}, which the image doesn't have"));
-        }
-        self.found += 1;
-        self.next = part_end;
-        self.done = open || part_end >= end;
-        Ok(())
-    }
-
-    fn stop(&mut self, why: &str) {
-        self.done = true;
-        self.notes.push(format!("{why} (at byte {}); later tiles are missing", self.next));
-    }
-}
 
 /// A tile-part's packets.
 struct Body {

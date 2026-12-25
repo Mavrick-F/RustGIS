@@ -14,6 +14,7 @@ mod decode;
 mod geometry;
 mod header;
 mod image;
+mod index;
 mod mq;
 mod packet;
 mod progression;
