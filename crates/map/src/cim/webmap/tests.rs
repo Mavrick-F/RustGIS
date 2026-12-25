@@ -175,16 +175,11 @@ fn a_services_layers_are_a_tree() {
 #[test]
 fn what_isnt_read_is_named_with_its_code() {
     let (_, report) = read(&web_map(json!([
-        towns(json!({"popupInfo": {"title": "{NAME}"}, "sparkle": 5, "refreshInterval": 1, "blendMode": "multiply"})),
+        towns(json!({"sparkle": 5, "refreshInterval": 1, "blendMode": "multiply"})),
         {"id": "s", "title": "City", "layerType": "ArcGISSceneServiceLayer", "url": "https://e.org/x/SceneServer"},
         {"id": "m", "title": "All", "layerType": "ArcGISMapServiceLayer", "url": "https://e.org/arcgis/rest/services/m/MapServer", "visibleLayers": [1, 2]}])));
     let codes: Vec<_> = report.notes.iter().map(|n| (n.layer.as_str(), n.loss)).collect();
-    for want in [
-        ("Towns", LossCode::DroppedArcgisPopup),
-        ("Towns", LossCode::DroppedArcgisSetting),
-        ("City", LossCode::DroppedArcgis3d),
-        ("All", LossCode::DroppedArcgisLayer),
-    ] {
+    for want in [("Towns", LossCode::DroppedArcgisSetting), ("City", LossCode::DroppedArcgis3d), ("All", LossCode::DroppedArcgisLayer)] {
         assert!(codes.contains(&(want.0, Some(want.1))), "{want:?} in {:?}", report.notes);
     }
     assert!(report.notes.iter().any(|n| n.text.contains("sparkle")));
@@ -226,4 +221,50 @@ fn corpus() {
     said.sort_by(|a, b| b.1.cmp(&a.1));
     println!("{read} read, {clean} with no loss, {layers} layers");
     said.iter().take(80).for_each(|(t, n)| println!("{n:6} {t}"));
+}
+
+#[test]
+fn a_pop_up_is_read_in_both_its_forms() {
+    use crate::popup::{Part, Popup};
+    let popup = |p: Value| -> (Popup, Vec<String>) {
+        let (maps, report) = read(&web_map(json!([towns(json!({"popupInfo": p}))])));
+        let l = maps[0].layers.iter().find(|l| l.name == "Towns").unwrap();
+        (l.popup.clone().unwrap(), report.notes.iter().map(|n| n.text.clone()).collect())
+    };
+    let fields = json!([{"fieldName": "NAME", "label": "Name", "visible": true},
+        {"fieldName": "POP", "label": "People", "visible": true, "format": {"places": 1, "digitSeparator": true}},
+        {"fieldName": "ID", "visible": false, "format": {"dateFormat": "longDate"}}]);
+    let picture = json!({"type": "image", "title": "Seal", "value": {"sourceURL": "https://e.org/{NAME}.png", "linkURL": "https://e.org"}});
+    let (p, notes) =
+        popup(json!({"title": "{NAME}", "description": null, "fieldInfos": fields, "mediaInfos": [picture], "showAttachments": false}));
+    assert_eq!(p.title, "{NAME}");
+    let [Part::Fields { rows, .. }, Part::Image { title, url, .. }] = p.parts.as_slice() else { panic!("{p:?}") };
+    assert_eq!(
+        rows.iter().map(|r| (r.field.as_str(), r.label.as_str(), r.format.as_str())).collect::<Vec<_>>(),
+        [("NAME", "Name", ""), ("POP", "People", "#,##0.0")]
+    );
+    assert_eq!((title.as_str(), url.as_str()), ("Seal", "https://e.org/{NAME}.png"));
+    assert_eq!(notes, [""; 0]);
+
+    let (p, notes) = popup(json!({"title": "T", "fieldInfos": fields, "description": "About {NAME}",
+        "expressionInfos": [{"name": "x", "title": "Twice", "expression": "$feature.POP * 2"}],
+        "popupElements": [{"type": "text"}, {"type": "fields", "title": "More", "fieldInfos": [{"fieldName": "expression/x", "visible": true}]},
+            {"type": "expression", "expressionInfo": {"expression": "'a'"}}]}));
+    assert_eq!((p.scripts.len(), p.parts.len()), (1, 3), "{p:?}");
+    assert!(matches!(&p.parts[1], Part::Fields { title, rows } if title == "More" && rows[0].field == "expression/x"));
+    assert_eq!(notes, [""; 0]);
+
+    let (_, mut notes) = popup(json!({"title": "T", "sparkle": 1, "showAttachments": true,
+        "fieldInfos": [{"fieldName": "D", "visible": true, "format": {"dateFormat": "longDate"}}],
+        "mediaInfos": [{"type": "piechart", "value": {"fields": ["A"]}}]}));
+    notes.sort();
+    assert_eq!(
+        notes,
+        [
+            "a chart in its pop-up",
+            "its pop-up's sparkle, not read",
+            "the attachments its pop-up shows",
+            "the way its pop-up writes dates, written as RustGIS writes them"
+        ]
+    );
 }
