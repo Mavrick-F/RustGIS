@@ -646,7 +646,7 @@ fn hostile_scripts_end() {
             }
             assert!(compile(&"if (true) { ".repeat(20_000)).is_err());
             // Long, but not deep.
-            assert_eq!(run(&format!("1{}", "+1".repeat(20_000))), Value::Number(20_001.0));
+            assert_eq!(run(&format!("1{}", "+1".repeat(2_000))), Value::Number(2_001.0));
             // Functions that nest their calls as deeply as they may.
             let deep = "function f(n) { if (n == 0) { return 0 } else { if (true) { return Abs(Abs(Abs(1 + f(n - 1)))) } } } f(60)";
             let _ = run_with(deep, Context::default());

@@ -259,7 +259,7 @@ impl<'a> Interp<'a> {
                     n
                 }))
             }
-            F::Number => self.to_number(a, args.get(1)),
+            F::Number => self.parse_number(a, args.get(1)),
             F::Random => {
                 // SplitMix64, from the feature's own number, so a redraw gives the same.
                 self.random = self.random.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -438,7 +438,7 @@ impl<'a> Interp<'a> {
         self.new_text(out)
     }
 
-    fn to_number(&mut self, v: &Val, by: Option<&Val>) -> Res<Val> {
+    fn parse_number(&mut self, v: &Val, by: Option<&Val>) -> Res<Val> {
         if let (Val::Text(t), Some(by)) = (v, by)
             && !matches!(by, Val::Null)
         {
@@ -701,7 +701,7 @@ impl<'a> Interp<'a> {
             F::Dictionary => self.dictionary(args),
             F::FromJson => {
                 let t = self.text(a)?;
-                self.from_json_text(&t)
+                self.read_json(&t)
             }
             f => wrong(format!("{} isn't a function of arrays", f.name())),
         }
@@ -794,12 +794,12 @@ impl<'a> Interp<'a> {
     fn dictionary(&mut self, args: &[Val]) -> Res<Val> {
         match args {
             [Val::Text(t)] => {
-                let v = self.from_json_text(&t.clone())?;
+                let v = self.read_json(&t.clone())?;
                 if matches!(v, Val::Dict(_)) { Ok(v) } else { wrong("the text is not a dictionary") }
             }
             [Val::Row | Val::Feature(_) | Val::Shape(_)] => {
                 let v = args.first().map_or(Ok(Value::Null), |v| self.export(v, 0))?;
-                self.from_json_text(&v.to_text())
+                self.read_json(&v.to_text())
             }
             [Val::Dict(i)] => {
                 let items = self.dicts.get(*i).cloned().unwrap_or_default();
@@ -821,15 +821,15 @@ impl<'a> Interp<'a> {
         }
     }
 
-    fn from_json_text(&mut self, text: &str) -> Res<Val> {
+    fn read_json(&mut self, text: &str) -> Res<Val> {
         self.spend(text.len() / 32)?;
         match serde_json::from_str::<serde_json::Value>(text) {
-            Ok(v) => self.from_json(&v, 0),
+            Ok(v) => self.json_value(&v, 0),
             Err(_) => wrong("the text is not JSON"),
         }
     }
 
-    fn from_json(&mut self, v: &serde_json::Value, depth: usize) -> Res<Val> {
+    fn json_value(&mut self, v: &serde_json::Value, depth: usize) -> Res<Val> {
         use serde_json::Value as J;
         if depth > 32 {
             return stop(ErrorKind::Limit, "arrays and dictionaries are nested too deeply");
@@ -843,14 +843,14 @@ impl<'a> Interp<'a> {
             J::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for v in items {
-                    out.push(self.from_json(v, depth + 1)?);
+                    out.push(self.json_value(v, depth + 1)?);
                 }
                 self.new_array(out)
             }
             J::Object(items) => {
                 let mut out = Items::new();
                 for (k, v) in items {
-                    let v = self.from_json(v, depth + 1)?;
+                    let v = self.json_value(v, depth + 1)?;
                     out.push((k.as_str().into(), v));
                 }
                 self.new_dict(out)
@@ -872,7 +872,7 @@ impl<'a> Interp<'a> {
                 [Val::Row] => Ok(Val::Row),
                 [Val::Feature(i)] => Ok(Val::Feature(*i)),
                 [v @ (Val::Dict(_) | Val::Text(_))] => {
-                    let v = if let Val::Text(t) = v { self.from_json_text(&t.clone())? } else { v.clone() };
+                    let v = if let Val::Text(t) = v { self.read_json(&t.clone())? } else { v.clone() };
                     let Val::Dict(d) = v else { return wrong("Feature needs a dictionary") };
                     self.feature_from(d)
                 }
@@ -894,7 +894,7 @@ impl<'a> Interp<'a> {
                 [] => Ok(Val::Null),
             },
             F::FeatureSet => {
-                let v = if let Val::Text(t) = a { self.from_json_text(&t.clone())? } else { a.clone() };
+                let v = if let Val::Text(t) = a { self.read_json(&t.clone())? } else { a.clone() };
                 match v {
                     Val::Dict(d) => self.feature_set(d),
                     Val::Set(s) => Ok(Val::Set(s)),
@@ -1326,7 +1326,7 @@ impl<'a> Interp<'a> {
             Val::Feature(i) => Ok(self.made.get(*i).and_then(|f| f.shape.clone())),
             Val::Null => Ok(None),
             Val::Dict(i) => self.shape_from(*i).map(Some),
-            Val::Text(t) => match self.from_json_text(&t.clone())? {
+            Val::Text(t) => match self.read_json(&t.clone())? {
                 Val::Dict(i) => self.shape_from(i).map(Some),
                 _ => wrong("the text is not a geometry"),
             },
