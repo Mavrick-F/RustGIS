@@ -179,6 +179,25 @@ fn any_window_is_cut_from_the_whole() {
 }
 
 #[test]
+fn pieces_cover_a_dataset_in_order() {
+    for name in FILES {
+        let bytes = load(name);
+        for (path, _, hash) in expected(name) {
+            let dataset = dataset(&bytes, &path);
+            for most in [1, 100, 700, 1 << 20] {
+                let mut all = Vec::new();
+                for piece in dataset.pieces(most) {
+                    let values = dataset.read(&bytes, &piece, &Control::default()).unwrap();
+                    assert!(values.bytes().len() as u64 <= most.max(dataset.datatype().size as u64), "{name} {path} {piece:?}");
+                    all.extend_from_slice(values.bytes());
+                }
+                assert_eq!(fnv(&all), hash, "{name} {path} in pieces of {most}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_window_fetches_what_was_planned() {
     let mut random = Random(2);
     for name in FILES {

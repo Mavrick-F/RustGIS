@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use crate::hdf5::Value;
+use crate::{Error, Result};
 
 /// The type of a variable's or attribute's values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,6 +106,10 @@ impl Type {
     }
 }
 
+fn no_memory(count: usize) -> Error {
+    Error::TooLarge(format!("not enough memory for {count} values"))
+}
+
 /// 15 times 2 to the power of 119, exactly.
 const FILL_FLOAT: f64 = 9.969_209_968_386_869e36;
 
@@ -151,46 +156,37 @@ macro_rules! each {
 }
 
 impl Values {
-    /// Numbers or characters from bytes with the highest first. Bytes past the last whole value
-    /// are left out.
-    pub(crate) fn from_be_bytes(datatype: Type, bytes: &[u8]) -> Self {
-        Self::from_bytes(datatype, bytes, true)
-    }
-
-    pub(crate) fn from_bytes(datatype: Type, bytes: &[u8], big_endian: bool) -> Self {
-        macro_rules! numbers {
-            ($variant:ident, $type:ty) => {{
-                let bytes = bytes.as_chunks().0.iter();
-                Self::$variant(if big_endian {
-                    bytes.map(|b| <$type>::from_be_bytes(*b)).collect()
-                } else {
-                    bytes.map(|b| <$type>::from_le_bytes(*b)).collect()
-                })
-            }};
-        }
+    /// No values, of a type.
+    pub(crate) fn none_of(datatype: Type) -> Self {
         match datatype {
-            Type::Byte => Self::Byte(bytes.iter().map(|&b| b as i8).collect()),
-            Type::Char => Self::Char(bytes.to_vec()),
-            Type::Short => numbers!(Short, i16),
-            Type::Int => numbers!(Int, i32),
-            Type::Float => numbers!(Float, f32),
-            Type::Double => numbers!(Double, f64),
-            Type::UByte => Self::UByte(bytes.to_vec()),
-            Type::UShort => numbers!(UShort, u16),
-            Type::UInt => numbers!(UInt, u32),
-            Type::Int64 => numbers!(Int64, i64),
-            Type::UInt64 => numbers!(UInt64, u64),
+            Type::Byte => Self::Byte(Vec::new()),
+            Type::Char => Self::Char(Vec::new()),
+            Type::Short => Self::Short(Vec::new()),
+            Type::Int => Self::Int(Vec::new()),
+            Type::Float => Self::Float(Vec::new()),
+            Type::Double => Self::Double(Vec::new()),
+            Type::UByte => Self::UByte(Vec::new()),
+            Type::UShort => Self::UShort(Vec::new()),
+            Type::UInt => Self::UInt(Vec::new()),
+            Type::Int64 => Self::Int64(Vec::new()),
+            Type::UInt64 => Self::UInt64(Vec::new()),
             Type::String => Self::String(Vec::new()),
             Type::User(_) => Self::User(Vec::new()),
         }
     }
 
-    /// Adds numbers or characters with the highest byte first, one of every `step`.
-    pub(crate) fn extend_be(&mut self, bytes: &[u8], step: usize) {
+    /// Adds the numbers or characters in `bytes`, one of every `step`. Bytes past the last whole
+    /// value are left out.
+    pub(crate) fn extend_bytes(&mut self, bytes: &[u8], big_endian: bool, step: usize) {
         macro_rules! numbers {
             ($to:expr, $type:ty) => {{
-                let values = bytes.as_chunks().0.iter().map(|b| <$type>::from_be_bytes(*b));
-                if step == 1 { $to.extend(values) } else { $to.extend(values.step_by(step)) }
+                let bytes = bytes.as_chunks().0.iter();
+                match (big_endian, step) {
+                    (true, 1) => $to.extend(bytes.map(|b| <$type>::from_be_bytes(*b))),
+                    (false, 1) => $to.extend(bytes.map(|b| <$type>::from_le_bytes(*b))),
+                    (true, _) => $to.extend(bytes.step_by(step).map(|b| <$type>::from_be_bytes(*b))),
+                    (false, _) => $to.extend(bytes.step_by(step).map(|b| <$type>::from_le_bytes(*b))),
+                }
             }};
         }
         match self {
@@ -208,9 +204,30 @@ impl Values {
         }
     }
 
+    /// Adds values of the same type; others are left out.
+    pub(crate) fn append(&mut self, more: Self) {
+        match (self, more) {
+            (Self::Byte(to), Self::Byte(mut from)) => to.append(&mut from),
+            (Self::Char(to), Self::Char(mut from)) => to.append(&mut from),
+            (Self::Short(to), Self::Short(mut from)) => to.append(&mut from),
+            (Self::Int(to), Self::Int(mut from)) => to.append(&mut from),
+            (Self::Float(to), Self::Float(mut from)) => to.append(&mut from),
+            (Self::Double(to), Self::Double(mut from)) => to.append(&mut from),
+            (Self::UByte(to), Self::UByte(mut from)) => to.append(&mut from),
+            (Self::UShort(to), Self::UShort(mut from)) => to.append(&mut from),
+            (Self::UInt(to), Self::UInt(mut from)) => to.append(&mut from),
+            (Self::Int64(to), Self::Int64(mut from)) => to.append(&mut from),
+            (Self::UInt64(to), Self::UInt64(mut from)) => to.append(&mut from),
+            (Self::String(to), Self::String(mut from)) => to.append(&mut from),
+            (Self::User(to), Self::User(mut from)) => to.append(&mut from),
+            _ => {}
+        }
+    }
+
     /// Makes room for `count` more values, or fails when there is no memory for them.
-    pub(crate) fn reserve(&mut self, count: usize) -> Result<(), std::collections::TryReserveError> {
-        each!(self, v => v.try_reserve_exact(count))
+    pub(crate) fn reserve(&mut self, count: usize) -> Result<()> {
+        let result = each!(self, v => v.try_reserve_exact(count));
+        result.map_err(|_| no_memory(count))
     }
 
     /// Integers in a type at least as wide as they are.
@@ -296,11 +313,18 @@ impl Values {
     }
 
     /// `count` copies of the first value.
-    pub(crate) fn repeated(&self, count: usize) -> Self {
+    pub(crate) fn repeated(&self, count: usize) -> Result<Self> {
         macro_rules! repeat {
             ($($variant:ident)*) => {
                 match self {
-                    $(Self::$variant(v) => Self::$variant(v.first().map_or_else(Vec::new, |first| vec![first.clone(); count])),)*
+                    $(Self::$variant(v) => {
+                        let mut all = Vec::new();
+                        if let Some(first) = v.first() {
+                            all.try_reserve_exact(count).map_err(|_| no_memory(count))?;
+                            all.resize(count, first.clone());
+                        }
+                        Ok(Self::$variant(all))
+                    })*
                 }
             };
         }

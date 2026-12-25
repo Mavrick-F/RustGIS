@@ -48,14 +48,14 @@ pub struct Control<'a> {
     pub threads: usize,
     /// Set to true to stop the read with [`Error::Cancelled`].
     pub cancel: Option<&'a AtomicBool>,
-    /// The most bytes one read may produce, and the largest chunk it may decode.
+    /// The most bytes one read may produce, and the largest chunk it may decode: 1 GiB unless set.
+    /// Larger datasets are read in parts, such as those of [`hdf5::Dataset::pieces`].
     pub max_bytes: u64,
 }
 
 impl Default for Control<'_> {
     fn default() -> Self {
-        let max_bytes = if usize::BITS < 64 { 1 << 30 } else { 1 << 34 };
-        Self { threads: 1, cancel: None, max_bytes }
+        Self { threads: 1, cancel: None, max_bytes: 1 << 30 }
     }
 }
 
@@ -79,4 +79,13 @@ pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>> {
     probe.try_reserve_exact(len).map_err(|_| Error::TooLarge(format!("no memory for {len} bytes")))?;
     drop(probe);
     Ok(vec![0; len])
+}
+
+/// The items in a `Vec`, or an error when the memory isn't there.
+pub(crate) fn collect<T>(items: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    let len = items.len();
+    out.try_reserve_exact(len).map_err(|_| Error::TooLarge(format!("no memory for {len} values")))?;
+    out.extend(items);
+    Ok(out)
 }

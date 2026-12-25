@@ -4,10 +4,12 @@
 use std::collections::HashMap;
 
 use super::{Attribute, Dimension, File, Format, Group, Member, Store, Type, UserKind, UserType, Values, Variable};
-use crate::hdf5::{self, Class, Dataset, Datatype, Kind, Object, Order, Selection, Target, Value};
+use crate::hdf5::{self, Class, Dataset, Datatype, Files, Kind, Object, Order, Selection, Target, Value};
 use crate::{Control, Error, Result, Source, format_error};
 
 const MAX_DEPTH: usize = 64;
+/// About how many bytes of a variable are read before they are made into numbers.
+const PIECE: u64 = 64 << 20;
 /// The most objects a file's groups may name, which bounds what links that go round add up to.
 const MAX_OBJECTS: usize = 1 << 20;
 /// About what an object's header takes, for asking for many at once.
@@ -16,6 +18,8 @@ const HEADER_LEN: u64 = 512;
 const ONLY_DIMENSION: &str = "This is a netCDF dimension but not a netCDF variable";
 /// In front of the name of a variable that has a dimension's name but isn't its coordinate.
 const NOT_COORDINATE: &str = "_nc4_non_coord_";
+
+const LATIN1: &str = "names that aren't UTF-8 read as Latin-1";
 
 /// Attributes NetCDF keeps for itself.
 const HIDDEN: &[&str] =
@@ -33,6 +37,8 @@ struct Found {
     only_dimension: bool,
     /// The dimension it is the scale of.
     scale_of: Option<usize>,
+    /// How many of the file's types were read before it.
+    types_before: usize,
 }
 
 /// A dimension with NetCDF's number for it.
@@ -43,10 +49,13 @@ struct Numbered {
 
 struct Reader<'a> {
     src: &'a dyn Source,
+    files: Option<&'a dyn Files>,
     file: hdf5::File,
     groups: Vec<Group>,
-    types: Vec<(UserType, Datatype, Option<u64>)>,
+    types: Vec<(UserType, Datatype)>,
     found: Vec<Found>,
+    /// Those of each group, read once all types are known. In the order of `groups`.
+    group_attributes: Vec<Vec<hdf5::Attribute>>,
     dimensions: Vec<Numbered>,
     notes: Notes,
     objects: usize,
@@ -73,12 +82,22 @@ impl Notes {
     }
 }
 
-pub(super) fn open(src: &dyn Source) -> Result<File> {
+pub(super) fn open(src: &dyn Source, files: Option<&dyn Files>) -> Result<File> {
     let file = hdf5::File::open(src)?;
     let root = file.root(src)?;
     let notes = Notes { all: file.notes().to_vec(), ..Notes::default() };
-    let mut reader =
-        Reader { src, file, groups: Vec::new(), types: Vec::new(), found: Vec::new(), dimensions: Vec::new(), notes, objects: 0 };
+    let mut reader = Reader {
+        src,
+        files,
+        file,
+        groups: Vec::new(),
+        types: Vec::new(),
+        found: Vec::new(),
+        group_attributes: Vec::new(),
+        dimensions: Vec::new(),
+        notes,
+        objects: 0,
+    };
     reader.group(&root, "/".into(), None, &mut Vec::new())?;
     let root_attributes = root.attributes(src)?;
     let own = |name: &str| root_attributes.iter().find(|a| a.name == name);
@@ -124,6 +143,9 @@ impl Reader<'_> {
         self.prepare(headers)?;
         let mut children = Vec::new();
         for link in links {
+            if link.charset == hdf5::Charset::Latin1 {
+                self.notes.count(LATIN1, &link.name);
+            }
             let path = if path == "/" { link.name.clone() } else { format!("{path}/{}", link.name) };
             let child = match &link.target {
                 Target::Object(address) => self.file.object_at(self.src, *address),
@@ -148,16 +170,13 @@ impl Reader<'_> {
                 Kind::Dataset => self.dataset(index, link.name, &child)?,
                 Kind::Datatype => {
                     let datatype = child.datatype(self.src)?;
-                    self.named_type(index, link.name, datatype, child.address());
+                    self.named_type(index, link.name, datatype);
                 }
                 Kind::Unknown => self.notes.count("objects of an unknown kind left out", &path),
             }
         }
         let attributes = object.attributes(self.src)?;
-        let attributes = self.attributes(attributes, index, path.trim_start_matches('/'))?;
-        if let Some(group) = self.groups.get_mut(index) {
-            group.attributes = attributes;
-        }
+        self.group_attributes.push(attributes);
         above.push(object.address());
         for (name, child) in children {
             if above.contains(&child.address()) {
@@ -185,7 +204,13 @@ impl Reader<'_> {
     }
 
     fn dataset(&mut self, group: usize, name: String, object: &Object) -> Result<()> {
-        let dataset = object.dataset(self.src)?;
+        let dataset = match self.files {
+            Some(files) => object.dataset_with(self.src, files),
+            None => object.dataset(self.src),
+        }?;
+        for note in dataset.notes() {
+            self.notes.count(note, &name);
+        }
         let attributes = object.attributes(self.src)?;
         let text = |name: &str| -> Result<Option<String>> {
             match attributes.iter().find(|a| a.name == name) {
@@ -196,7 +221,18 @@ impl Reader<'_> {
         let is_scale = text("CLASS")?.is_some_and(|c| c == "DIMENSION_SCALE");
         let only_dimension = is_scale && text("NAME")?.is_some_and(|n| n.starts_with(ONLY_DIMENSION));
         let name = name.strip_prefix(NOT_COORDINATE).map_or(name.clone(), str::to_owned);
-        self.found.push(Found { group, name, address: object.address(), dataset, attributes, is_scale, only_dimension, scale_of: None });
+        let types_before = self.types.len();
+        self.found.push(Found {
+            group,
+            name,
+            address: object.address(),
+            dataset,
+            attributes,
+            is_scale,
+            only_dimension,
+            scale_of: None,
+            types_before,
+        });
         Ok(())
     }
 
@@ -224,6 +260,13 @@ impl Reader<'_> {
     }
 
     fn finish(mut self, format: Format, properties: Option<String>) -> Result<File> {
+        for (index, attributes) in std::mem::take(&mut self.group_attributes).into_iter().enumerate() {
+            let path = self.path_of(index).trim_start_matches('/').to_owned();
+            let attributes = self.attributes(attributes, index, &path)?;
+            if let Some(group) = self.groups.get_mut(index) {
+                group.attributes = attributes;
+            }
+        }
         let found = std::mem::take(&mut self.found);
         // The first name wins for a scale with several.
         let by_address: HashMap<u64, usize> = found.iter().rev().filter_map(|f| Some((f.address, f.scale_of?))).collect();
@@ -236,7 +279,7 @@ impl Reader<'_> {
                 "/" => f.name.clone(),
                 path => format!("{}/{}", path.trim_start_matches('/'), f.name),
             };
-            let Some((datatype, foreign)) = self.datatype(f.dataset.datatype(), group, false, &path) else {
+            let Some((datatype, foreign)) = self.datatype(f.dataset.datatype(), group, Some(f.types_before), &path) else {
                 self.notes.count("variables of a type NetCDF has no form for left out", &path);
                 continue;
             };
@@ -381,6 +424,8 @@ impl Reader<'_> {
                             d.group == group && d.len == len && d.unlimited == unlimited && !places.contains(&Some(n))
                         });
                         let place = same.unwrap_or_else(|| {
+                            // NetCDF takes a size of 0 for one that can grow.
+                            let unlimited = unlimited || len == 0;
                             let dimension = Dimension { name: format!("phony_dim_{next}"), len, unlimited, group };
                             self.dimensions.push(Numbered { id: next, dimension });
                             next = next.saturating_add(1);
@@ -420,10 +465,13 @@ impl Reader<'_> {
                 continue;
             }
             let path = format!("{owner}:{}", a.name);
+            if a.charset == hdf5::Charset::Latin1 {
+                self.notes.count(LATIN1, &path);
+            }
             let scalar = a.space.shape().is_empty();
             let datatype = match &a.datatype.class {
                 Class::Text { .. } if scalar => Some((Type::Char, false)),
-                _ => self.datatype(&a.datatype, group, true, &path),
+                _ => self.datatype(&a.datatype, group, None, &path),
             };
             let Some((datatype, _)) = datatype else {
                 self.notes.count("attributes of a type NetCDF has no form for left out", &path);
@@ -432,21 +480,28 @@ impl Reader<'_> {
             if a.space.shape().len() > 1 {
                 self.notes.count("attributes of several dimensions read as lists", &path);
             }
-            let values = convert(a.read(self.src)?, datatype)?;
+            let read = a.read(self.src)?;
+            for note in read.notes() {
+                self.notes.count(note, &path);
+            }
+            let mut values = Values::none_of(datatype);
+            extend(&mut values, read, datatype)?;
             seen.push(Attribute { name: a.name, values, datatype });
         }
         Ok(seen)
     }
 
-    fn named_type(&mut self, group: usize, name: String, datatype: Datatype, address: u64) {
+    fn named_type(&mut self, group: usize, name: String, datatype: Datatype) {
         match self.user_kind(&datatype, group, 0) {
-            Some(kind) => self.types.push((UserType { name, group, kind, named: true }, plain(&datatype), Some(address))),
+            Some(kind) => self.types.push((UserType { name, group, kind, named: true }, datatype)),
             None => self.notes.count("named types NetCDF has no form for left out", &name),
         }
     }
 
-    /// NetCDF's type for an HDF5 one, and whether NetCDF's own library doesn't read it.
-    fn datatype(&mut self, datatype: &Datatype, group: usize, attribute: bool, name: &str) -> Option<(Type, bool)> {
+    /// NetCDF's type for an HDF5 one, and whether NetCDF's own library doesn't read it: it knows
+    /// a type of the file's own only from a name read before the variable, `types_before` of
+    /// them. None is for an attribute, which it reads later.
+    fn datatype(&mut self, datatype: &Datatype, group: usize, types_before: Option<usize>, name: &str) -> Option<(Type, bool)> {
         if let Some(simple) = simple(datatype) {
             let odd = match &datatype.class {
                 Class::Float(_) => datatype.size > 8,
@@ -458,19 +513,19 @@ impl Reader<'_> {
             }
             let foreign = matches!(datatype.class, Class::Bitfield { .. } | Class::Time { .. });
             // A single character is a character, but a list of them in an attribute is texts.
-            let simple = if attribute && simple == Type::Char { Type::String } else { simple };
+            let simple = if types_before.is_none() && simple == Type::Char { Type::String } else { simple };
             return Some((simple, foreign));
         }
         let place = self.user_type(datatype, group, 0)?;
-        let foreign = self.types.get(place).is_none_or(|(t, ..)| !t.named);
+        let foreign = self.types.get(place).is_none_or(|(t, ..)| !t.named) || types_before.is_some_and(|n| place >= n);
         Some((Type::User(place), foreign))
     }
 
     /// The place of the type among the file's own, made up if none of them is it.
     fn user_type(&mut self, datatype: &Datatype, group: usize, depth: usize) -> Option<usize> {
-        let by_address = datatype.committed.and_then(|at| self.types.iter().position(|(.., address)| *address == Some(at)));
-        let bare = plain(datatype);
-        if let Some(place) = by_address.or_else(|| self.types.iter().position(|(_, d, _)| *d == bare)) {
+        // As NetCDF does, the first named type that holds the same, whatever its bytes' order.
+        let same = |named: bool| self.types.iter().position(|(t, d)| t.named == named && holds_same(d, datatype, 0));
+        if let Some(place) = same(true).or_else(|| same(false)) {
             return Some(place);
         }
         let kind = self.user_kind(datatype, group, depth)?;
@@ -481,7 +536,7 @@ impl Reader<'_> {
             UserKind::Opaque(_) => "opaque",
         };
         let name = format!("unnamed_{what}_{}", self.types.len());
-        self.types.push((UserType { name, group, kind, named: false }, bare, None));
+        self.types.push((UserType { name, group, kind, named: false }, datatype.clone()));
         Some(self.types.len() - 1)
     }
 
@@ -518,27 +573,48 @@ impl Reader<'_> {
     }
 }
 
-/// A datatype without the names the file gives it and its parts, to compare with others.
-fn plain(datatype: &Datatype) -> Datatype {
-    Datatype { committed: None, ..datatype.clone() }
+/// Whether values of two types are the same once read, however the file stores them.
+fn holds_same(a: &Datatype, b: &Datatype, depth: usize) -> bool {
+    let same = |a: &Datatype, b: &Datatype| depth < MAX_DEPTH && holds_same(a, b, depth + 1);
+    match (&a.class, &b.class) {
+        (Class::Compound(a), Class::Compound(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.name == b.name && same(&a.datatype, &b.datatype))
+        }
+        (Class::Enum { base: x, members: a }, Class::Enum { base: y, members: b }) => {
+            let equal = |(a, b): (&(String, Vec<u8>), &(String, Vec<u8>))| a.0 == b.0 && integer(x, &a.1) == integer(y, &b.1);
+            same(x, y) && a.len() == b.len() && a.iter().zip(b).all(equal)
+        }
+        (Class::Sequence(a), Class::Sequence(b)) => same(a, b),
+        (Class::Array { shape: x, base: a }, Class::Array { shape: y, base: b }) => x == y && same(a, b),
+        (Class::Opaque { .. } | Class::Text { .. }, _) => a.size == b.size && a.class == b.class,
+        (Class::VarText { .. }, Class::VarText { .. }) => true,
+        (a_class, b_class) => {
+            let kinds = std::mem::discriminant(a_class) == std::mem::discriminant(b_class);
+            kinds && simple(a).is_some() && simple(a) == simple(b)
+        }
+    }
 }
 
-/// NetCDF's type for numbers and text, the next larger for a size it doesn't have.
+/// NetCDF's type for numbers and text: for integers the smallest that holds the bits they use.
 fn simple(datatype: &Datatype) -> Option<Type> {
     let size = datatype.size;
+    let bits = match &datatype.class {
+        Class::Fixed { precision, .. } if size <= 16 => usize::from(*precision),
+        _ => size.checked_mul(8)?,
+    };
     Some(match &datatype.class {
-        Class::Fixed { signed: true, .. } | Class::Time { .. } => match size {
-            1 => Type::Byte,
-            2 => Type::Short,
-            3 | 4 => Type::Int,
-            5..=16 => Type::Int64,
+        Class::Fixed { signed: true, .. } | Class::Time { .. } => match bits {
+            0..=8 => Type::Byte,
+            9..=16 => Type::Short,
+            17..=32 => Type::Int,
+            33..=128 => Type::Int64,
             _ => return None,
         },
-        Class::Fixed { signed: false, .. } | Class::Bitfield { .. } => match size {
-            1 => Type::UByte,
-            2 => Type::UShort,
-            3 | 4 => Type::UInt,
-            5..=16 => Type::UInt64,
+        Class::Fixed { signed: false, .. } | Class::Bitfield { .. } => match bits {
+            0..=8 => Type::UByte,
+            9..=16 => Type::UShort,
+            17..=32 => Type::UInt,
+            33..=128 => Type::UInt64,
             _ => return None,
         },
         Class::Float(_) => match size {
@@ -565,13 +641,44 @@ fn integer(base: &Datatype, bytes: &[u8]) -> Option<i128> {
     Some(if negative { value - (1 << bits) } else { value })
 }
 
+/// Text up to its first zero, read as Latin-1 when it isn't UTF-8.
+fn until_zero(bytes: &[u8]) -> String {
+    let text = bytes.split(|&b| b == 0).next().unwrap_or_default();
+    std::str::from_utf8(text).map_or_else(|_| text.iter().map(|&b| char::from(b)).collect(), str::to_owned)
+}
+
+/// Adds values read from HDF5 to those of NetCDF's type for them.
+fn extend(out: &mut Values, values: hdf5::Values, datatype: Type) -> Result<()> {
+    let from = values.datatype();
+    if let Some(big_endian) = plain_order(from, datatype) {
+        out.extend_bytes(values.bytes(), big_endian, 1);
+    } else {
+        out.append(convert(values, datatype)?);
+    }
+    Ok(())
+}
+
+/// Whether numbers have the highest byte first, when they are otherwise as the machine's are.
+fn plain_order(from: &Datatype, datatype: Type) -> Option<bool> {
+    let order = match &from.class {
+        Class::Fixed { order, offset: 0, precision, .. } if usize::from(*precision) == from.size * 8 => order,
+        Class::Float(f) if is_ieee(f) => &f.order,
+        _ => return None,
+    };
+    let is_plain = matches!(order, Order::Little | Order::Big) && from.size == datatype.size();
+    is_plain.then_some(*order == Order::Big)
+}
+
 /// Values read from HDF5 as NetCDF's type for them.
 fn convert(values: hdf5::Values, datatype: Type) -> Result<Values> {
     let from = values.datatype();
     let size = from.size;
-    let whole = |offset: u16, precision: u16| offset == 0 && usize::from(precision) == size * 8 && size == datatype.size();
     Ok(match &from.class {
         Class::Text { .. } if datatype == Type::Char => Values::Char(values.into_bytes()),
+        Class::Text { pad: hdf5::StringPad::SpacePadded, .. } => {
+            // NetCDF's library keeps the spaces, which may mean something.
+            Values::String(values.bytes().chunks_exact(size.max(1)).map(|text| Some(until_zero(text))).collect())
+        }
         Class::Text { .. } => Values::String(values.strings()?.into_iter().map(Some).collect()),
         Class::VarText { .. } => {
             // A length, the address of the text, and an index there. Address 0 is no text.
@@ -584,10 +691,6 @@ fn convert(values: hdf5::Values, datatype: Type) -> Result<Values> {
             let texts = values.strings()?.into_iter().zip(unset);
             Values::String(texts.map(|(text, unset)| (!unset).then_some(text)).collect())
         }
-        Class::Fixed { order: order @ (Order::Little | Order::Big), offset, precision, .. } if whole(*offset, *precision) => {
-            Values::from_bytes(datatype, values.bytes(), *order == Order::Big)
-        }
-        Class::Float(f) if is_ieee(f) && size == datatype.size() => Values::from_bytes(datatype, values.bytes(), f.order == Order::Big),
         Class::Float(_) if datatype == Type::Float => Values::Float(values.to_f64()?.into_iter().map(|n| n as f32).collect()),
         Class::Float(_) => Values::Double(values.to_f64()?),
         Class::Fixed { .. } | Class::Bitfield { .. } | Class::Time { .. } => Values::from_integers(datatype, values.to_i128()?.into_iter()),
@@ -616,16 +719,16 @@ pub(super) fn written(dataset: &Dataset, selection: &Selection) -> Selection {
 }
 
 pub(super) fn read(
-    src: &dyn Source,
+    (src, files): (&dyn Source, Option<&dyn Files>),
     variable: &Variable,
     dataset: &Dataset,
     selection: &Selection,
     control: &Control<'_>,
-) -> Result<Values> {
+) -> Result<(Values, Vec<String>)> {
     let part = written(dataset, selection);
-    let values = convert(dataset.read(src, &part, control)?, variable.datatype)?;
+    let (values, notes) = read_written((src, files), variable, dataset, &part, control)?;
     if part.count == selection.count {
-        return Ok(values);
+        return Ok((values, notes));
     }
     let len = selection.count.iter().try_fold(1_u64, |n, &c| n.checked_mul(c));
     let size = variable.datatype.size().max(8) as u64;
@@ -645,9 +748,69 @@ pub(super) fn read(
         None => dataset_fill(dataset, variable.datatype).or_else(|| variable.datatype.default_fill()).unwrap_or(Values::User(Vec::new())),
     };
     let fill = if fill.is_empty() { Values::User(vec![Value::Bytes(Vec::new())]) } else { fill };
-    let mut all = fill.repeated(len);
+    let mut all = fill.repeated(len)?;
     all.overlay(&selection.count, values, &part.count);
-    Ok(all)
+    Ok((all, notes))
+}
+
+/// Reads a selection the dataset has all of. A large one goes in pieces, so the bytes and the
+/// numbers made of them aren't all held at once.
+fn read_written(
+    (src, files): (&dyn Source, Option<&dyn Files>),
+    variable: &Variable,
+    dataset: &Dataset,
+    selection: &Selection,
+    control: &Control<'_>,
+) -> Result<(Values, Vec<String>)> {
+    let read_bytes = |selection: &Selection| match files {
+        Some(files) => dataset.read_with(src, files, selection, control),
+        None => dataset.read(src, selection, control),
+    };
+    let datatype = variable.datatype;
+    let mut out = Values::none_of(datatype);
+    let count = selection.count.iter().try_fold(1_u64, |n, &c| n.checked_mul(c)).unwrap_or(u64::MAX);
+    let size = dataset.datatype().size.max(datatype.size()) as u64;
+    let axis = selection.count.iter().position(|&n| n > 1);
+    let total = count.saturating_mul(size);
+    let mut notes: Vec<String> = Vec::new();
+    let Some(axis) = axis.filter(|_| total > PIECE) else {
+        let values = read_bytes(selection)?;
+        notes.extend_from_slice(values.notes());
+        out.reserve(values.len())?;
+        extend(&mut out, values, datatype)?;
+        return Ok((out, notes));
+    };
+    let values = usize::try_from(count).ok().filter(|_| total <= control.max_bytes);
+    let Some(values) = values else {
+        return Err(Error::TooLarge(format!("the selection is over the limit of {} bytes: read a smaller part", control.max_bytes)));
+    };
+    let ranges: Vec<_> = dataset.plan(src, selection)?.into_iter().map(|c| c.range).collect();
+    src.prepare(&ranges)?;
+    out.reserve(values)?;
+    let along = |list: &[u64], none: u64| list.get(axis).copied().unwrap_or(none);
+    let (start, all, step) = (along(&selection.start, 0), along(&selection.count, 1), along(&selection.step, 1).max(1));
+    let chunk = dataset.chunk_shape().map_or(1, |c| along(c, 1)).max(1);
+    let reach = (PIECE / (total / all).max(1)).max(1).saturating_mul(step);
+    let mut done = 0;
+    while done < all {
+        // Up to the end of a chunk, so none is unpacked twice.
+        let from = start.saturating_add(done.saturating_mul(step));
+        let end = from.saturating_add(reach).div_ceil(chunk).saturating_mul(chunk);
+        let count = (end - from).div_ceil(step).min(all - done);
+        let mut piece = selection.clone();
+        if let (Some(s), Some(c)) = (piece.start.get_mut(axis), piece.count.get_mut(axis)) {
+            (*s, *c) = (from, count);
+        }
+        let values = read_bytes(&piece)?;
+        for note in values.notes() {
+            if !notes.contains(note) {
+                notes.push(note.clone());
+            }
+        }
+        extend(&mut out, values, datatype)?;
+        done += count;
+    }
+    Ok((out, notes))
 }
 
 fn same_type(a: &Values, b: &Values) -> bool {
@@ -662,5 +825,7 @@ fn dataset_fill(dataset: &Dataset, datatype: Type) -> Option<Values> {
         Class::Float(f) if is_ieee(f) => f.order == Order::Big,
         _ => return None,
     };
-    Some(Values::from_bytes(datatype, bytes, big_endian)).filter(|v| v.len() == 1)
+    let mut fill = Values::none_of(datatype);
+    fill.extend_bytes(bytes, big_endian, 1);
+    Some(fill).filter(|v| v.len() == 1)
 }
