@@ -32,11 +32,8 @@ impl Packing {
         let unsigned = variable.attribute("_Unsigned").and_then(Values::text).map(|t| t.to_ascii_lowercase());
         let signed = matches!(datatype, Type::Byte | Type::Short | Type::Int | Type::Int64);
         let wrap = if signed && unsigned.as_deref() == Some("true") { width } else { 0.0 };
-        let unwrap = if datatype.is_number() && !datatype.is_float() && !signed && unsigned.as_deref() == Some("false") {
-            width
-        } else {
-            0.0
-        };
+        let unwrap =
+            if datatype.is_number() && !datatype.is_float() && !signed && unsigned.as_deref() == Some("false") { width } else { 0.0 };
         let mut packing = Self {
             scale: number("scale_factor").unwrap_or(1.0),
             offset: number("add_offset").unwrap_or(0.0),
