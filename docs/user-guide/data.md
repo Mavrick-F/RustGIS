@@ -129,8 +129,9 @@ others are added, and Cancel adds none.
 a notice says so.
 What isn't data is left out and said once, with its
 [loss code](loss-codes.md): the package's project, maps and layers (`.aprx`, `.mapx`, `.lyrx`,
-`dropped.package-document`), which RustGIS doesn't read yet, so the layers are added with
-RustGIS's own symbols, and its toolboxes and styles (`dropped.package-item`). A QGIS style
+`dropped.package-document`), so the layers are added with RustGIS's own symbols
+([`project.importArcgis`](workspace.md#arcgis-pro-projects-layer-files-and-styles) opens the package
+as ArcGIS draws it), and its toolboxes and styles (`dropped.package-item`). A QGIS style
 (`.qml`) beside a dataset or a text file inside a package isn't applied either, and is counted with
 them. One beside a file, with exactly its name (`roads.qml` beside `roads.shp`), is applied when
 that file is added by itself, from the folder the package was unpacked to; one beside a geodatabase

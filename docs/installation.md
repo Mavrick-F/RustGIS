@@ -339,7 +339,7 @@ when the object, or a member, is missing. Under `?embed` the whole object is ign
 ```
 
 - `pick` is given the app's own word for what is asked (`data`, `project`, `shapefile`, `item`,
-  `geolibre`, `qgisProject`, `ramp`, `layout`, `plugin`, `shortcuts`, `script`, `picture`,
+  `geolibre`, `qgisProject`, `arcgisProject`, `ramp`, `layout`, `plugin`, `shortcuts`, `script`, `picture`,
   `assistantPicture`, `dxf`, `text`, `marker` or `toolfile`; answer `null` for one you don't
   know), the file extensions the app's own dialog offers for it (lowercase, no dots; empty when
   that dialog has no filter), and whether several files may be picked. It answers a list of `{name, bytes}` (a

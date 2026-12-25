@@ -822,6 +822,48 @@ gets a plain notice: a weight below 0, if there is one, takes heat off in QGIS (
 nothing), and a field of text's values that aren't numbers count 1 there. A raster's or a graphics
 layer's style isn't written.
 
+### ArcGIS Pro projects, layer files and styles
+
+An ArcGIS Pro project (`.aprx`), map (`.mapx`), layer file (`.lyrx`) or layout (`.pagx`) opens as
+new maps of the current project: **Open** on the desktop or in the browser, a drop on the window, or
+**Project › New › ArcGIS Project…**
+(`project.importArcgis={"path": "…/towns.aprx"}`). The files of ArcGIS Pro 1 to 3 are read, in the
+XML of the older versions too. A project of several maps brings them all, the first one shown;
+`"map"` picks one by its name. On the desktop, a package (`.ppkx`, `.mpkx`, `.lpkx`) given to
+`project.importArcgis` is unpacked as [Add Data](data.md) unpacks it, and its project, map or layer
+file opened with the data beside it. The import is one undo step; on the desktop it runs in the
+background, with progress and Cancel.
+
+What comes with a map:
+
+- its layers in their drawing order, in their groups, each with its visibility, transparency,
+  blending, scale range, definition query and display filters, and its fields' aliases;
+- its symbols, renderers and labels, in ArcGIS's sizes (a point is 1/72 inch);
+- its coordinate system, the view it was saved with, its rotation, background colour, reference
+  scale and bookmarks, its standalone tables and its layouts.
+
+Data is read where the file says it is: shapefiles, file geodatabases, GeoPackages, text and Excel
+files and rasters by their path, relative ones from the file's folder (`"dir"` names another), and
+map, feature, image, tile, WMS, WMTS, WFS and OGC API services by their address. **A layer whose
+data isn't found is kept with its look**, to be given its data with **Repair Data Source**, and
+noted ([`dropped.unreadable-layer`](loss-codes.md#dropped.unreadable-layer)). An enterprise
+geodatabase isn't connected to on import: on the desktop a connection to its host and database is
+saved without a password, to log in to. A password saved in a file is never read.
+
+Every object of the file that RustGIS doesn't use is named in the import's notes with a
+[loss code](loss-codes.md), such as
+[`dropped.arcgis-setting`](loss-codes.md#dropped.arcgis-setting) for a project's toolboxes and
+folder connections. A scene opens as a flat map; charts, pop-ups, editing templates and animations
+aren't carried over. Of a layer joined to a table, the join is noted and the layer's own fields are
+read.
+
+**Import ArcGIS Style** (`style.importArcgis={"layer": "Roads", "path": "…/roads.lyrx"}`) gives a
+layer the look of a layer of such a file: the one that fits, the one of the same name when several
+do, or the one `"from"` names. Of a style (`.stylx`), `"from"` names the symbol.
+**Add ArcGIS Style** (`style.addArcgis={"path": "…/town.stylx"}`) adds a style's point, line and
+polygon symbols to the project's styles and its colour schemes to the project's colour ramps; its
+text symbols, label placements and layout parts are noted.
+
 ## Layers pane terminology
 
 - **Active layer**: the one layer that commands needing a layer act on, including the
