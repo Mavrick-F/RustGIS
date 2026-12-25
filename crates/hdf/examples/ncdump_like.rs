@@ -499,9 +499,7 @@ fn pieces(v: &Variable, element: usize) -> impl Iterator<Item = Selection> + use
         let start = next.take()?;
         let mut selection = Selection::all(&shape);
         let Some((axis, step)) = cut else { return Some(selection) };
-        for i in 0..axis {
-            selection.count[i] = 1;
-        }
+        selection.count.iter_mut().take(axis).for_each(|n| *n = 1);
         selection.count[axis] = step.min(shape[axis] - start[axis]);
         selection.start.clone_from(&start);
         // The next start, carried over to the dimensions before.
