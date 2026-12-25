@@ -1697,8 +1697,10 @@ project** or **Link to the file**. The size rule above picks the answer already 
 **Add** (or Enter) takes the file as before; a `.geojson` file is taken as the answer shows (one
 past 32 MiB starts at Link, and stays linked even when it holds few features). A linked layer is read in place, and the project keeps
 the file's path (relative to the project's folder when it can, so a folder moved whole keeps it),
-not its features: to edit it or define its projection, choose **Load All Features** first. A file
-too large to read whole can only be linked. A GeoPackage of several tables asks once, at the foot
+not its features: to edit it or define its projection, choose **Load All Features** first. A
+Shapefile or `.geojson` file past the size read into memory whole (`fileBytes` in
+[Environments](analysis.md)) can still be copied: it is read from its file within the whole-read
+budget. A GeoPackage of several tables asks once, at the foot
 of **Choose Layers**, starting at **Link to the file** if any table would be linked. While that
 answer is untouched, a note says each table follows its own size (a large one is linked, a small
 one copied); clicking either answer sends it for every table. A GeoPackage table's size is the
@@ -1781,7 +1783,9 @@ three-quarters of the computer's memory, less what RustGIS already holds, and no
 free less a margin, so the last quarter stays for drawing and the window. A cap of 256 MiB or
 less is always given in full, and a larger one never gets less than 256 MiB. When the cap is
 more than RustGIS can give, it says so when you set it, and a read it refuses names the smaller
-budget. When it can't determine total memory, the cap is given up to 4 GiB. The web app allows
+budget. A read refused for the budget also says what reading it whole needs: at least what its
+feature count takes, when that alone is too much, or about what the part it read took, scaled to
+the whole file. When it can't determine total memory, the cap is given up to 4 GiB. The web app allows
 caps up to 1,024 MiB to leave space for the rest of the app. The preference is kept with the
 app's settings.
 For a command-line invocation, use `--read-budget-mib N`. In Python use
@@ -1794,7 +1798,8 @@ are read at once, up to 2 million features (500,000 in the web app; a source tha
 that, since a read that reaches the limit is refused). A source past its limit, memory or
 count, is refused rather than processed as a sample, and these limits also apply to a file added
 without streaming (`layer.addData` with `"stream": false`) or given to a geoprocessing tool as a
-file path (a Shapefile so added goes through the Shapefile reader and its file-size limit). An
+file path (a Shapefile so added goes through the whole-file Shapefile reader up to its file-size
+limit, `fileBytes`, and past it through its in-place reader, within the budget). An
 incomplete read is an error, not a successful sample. In the web app, a GeoParquet or FlatGeobuf
 file read in place by its web address isn't read whole: download it to load it. A tool given a
 streamed layer with a selection uses the selected features read for the view.

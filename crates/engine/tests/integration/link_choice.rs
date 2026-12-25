@@ -74,16 +74,25 @@ fn other_files_are_not_asked_about() {
 }
 
 #[test]
-fn a_file_too_large_to_read_whole_can_only_be_linked() {
-    let f = Fixture::new("link-only");
+fn a_file_past_the_whole_file_readers_cap_is_still_copied() {
+    // Past what the whole-file reader takes, a file can still be copied: "stream": false reads a
+    // Shapefile through its in-place reader within the whole-read budget, and a GeoJSON
+    // FeatureCollection a part at a time within it. A layer that fits the budget isn't refused for
+    // the size of its file (#4678 B7). Whether it is linked unasked doesn't follow this cap.
+    let f = Fixture::new("link-past-cap");
     let ds = points(200);
-    let mut s = session();
     for ext in ["geojson", "shp"] {
         let path = f.file(&format!("points.{ext}"));
         rustgis_engine::data::io::write_path(&ds, &path).unwrap();
-        let v = rustgis_engine::data::io::with_max_bytes(1024, || listed(&mut s, &path));
-        assert_eq!(v["link"]["copy"], false, "{ext}: {v}");
-        assert_eq!(listed(&mut s, &path)["link"]["copy"], true, "{ext}");
+        let mut s = session();
+        rustgis_engine::data::io::with_max_bytes(1024, || {
+            let v = listed(&mut s, &path);
+            assert_eq!(v["link"], json!({"linked": false, "copy": true}), "{ext}: {v}");
+            let added = s.run("layer.addData", &json!({"path": path, "stream": false})).unwrap();
+            let layer = s.map().layer(added["layer"].as_u64().unwrap() as u32).unwrap();
+            assert!(!layer.is_streamed(), "{ext}: copied into the project: {added}");
+            assert_eq!(layer.dataset.features.len(), 200, "{ext}: {added}");
+        });
     }
 }
 

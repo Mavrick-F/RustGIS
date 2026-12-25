@@ -1604,6 +1604,11 @@ impl ReadBuilder {
         self.held
     }
 
+    /// The rows taken so far.
+    pub(crate) fn len(&self) -> usize {
+        self.table.len()
+    }
+
     pub(crate) fn push_next(
         &mut self,
         geometry: Option<Geometry>,

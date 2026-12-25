@@ -984,6 +984,44 @@ fn whole_reads_by_chunk_stay_within_the_memory_budget() {
     }
 }
 
+/// A whole read refused for its budget says what reading it whole needs (#4678 B7): at least what
+/// its rows' count holds, refused before they are read, and about what the rows read held, scaled
+/// to all of them, refused partway (at least what was asked for, refused before any row was taken).
+#[test]
+fn a_refused_whole_read_says_what_it_needs() {
+    let d = dir().join("need");
+    std::fs::create_dir_all(&d).unwrap();
+    let n = 20_000;
+    let mut ds = Dataset::new("lines", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
+    for i in 0..n {
+        let x = f64::from(i) * 0.01;
+        ds.push_next(Some(Geometry::Line(vec![vec![Coord::new(x, 1.0), Coord::new(x, 2.0)]])), vec![Value::Text(format!("line {i}"))]);
+    }
+    let rows = (n as u64) * size_of::<Feature>() as u64;
+    for ext in ["gpkg", "fgb", "parquet", "shp"] {
+        let p = d.join(format!("lines.{ext}"));
+        let _ = std::fs::remove_file(&p);
+        crate::io::write_path(&ds, &p).unwrap();
+        let src = open_path(&p, None).unwrap();
+        let error = read_chunks(src.as_ref(), rows - 1, None).unwrap_err().to_string();
+        assert!(error.ends_with(&format!(" Read whole, it needs at least {} MiB.", rows.div_ceil(1 << 20))), "{ext}: {error}");
+        // Refused partway: about what the rows read held, scaled to all; refused as it read the
+        // first rows (a GeoParquet's one row group), at least what that asked for.
+        let error = read_chunks(src.as_ref(), rows, None).unwrap_err().to_string();
+        assert!(error.contains("Clip or filter it first"), "{ext}: {error}");
+        let (about, least) =
+            (error.contains(" Read whole, it needs about ") && error.ends_with("% read."), error.contains(" needs at least "));
+        assert!(about || least, "{ext}: {error}");
+    }
+    // Nothing more is said where nothing of it was read, or all of it.
+    let refused = || DataError::Format("refused".into());
+    for need in [Need::Judged { held: 1 << 20, read: 0, of: 10 }, Need::Judged { held: 1 << 20, read: 10, of: 10 }] {
+        assert_eq!(needing(refused(), need).to_string(), refused().to_string(), "{need:?}");
+    }
+    let said = needing(refused(), Need::Judged { held: 3 << 20, read: 1, of: 4 }).to_string();
+    assert!(said.ends_with("refused Read whole, it needs about 12 MiB, judged from the first 25% read."), "{said}");
+}
+
 /// A source as its provider answers, counting its whole reads and the features it walks.
 struct Counted {
     inner: Box<dyn FeatureSource>,
@@ -1067,7 +1105,7 @@ fn linked_geojson_budget_counts_the_decoded_tree_beside_serialized_properties() 
     let budget = kept_bytes as u64 + (128 << 10);
     assert!(matches!(
         materialize_up_to(source.as_ref(), budget, "over the budget"),
-        Err(DataError::Format(e)) if e == "over the budget"
+        Err(DataError::Format(e)) if e.starts_with("over the budget Read whole, it needs ")
     ));
     let (ds, report) = materialize_up_to(source.as_ref(), budget + (1 << 20), "over the budget").unwrap();
     assert_eq!(ds.features.value(0, 0), &Value::Text(nested));
@@ -4511,7 +4549,9 @@ fn shapefile_complete_chunks_keep_all_rows_order_attributes_and_budget() {
     let expected = source.read(&Request::all()).unwrap();
     assert!(source.streams_chunks());
     // The shape and attribute read buffers alone take 2 MiB, before any rows are kept.
-    assert!(matches!(materialize_up_to(&source, 2 << 20, "test budget"), Err(DataError::Format(e)) if e == "test budget"));
+    assert!(
+        matches!(materialize_up_to(&source, 2 << 20, "test budget"), Err(DataError::Format(e)) if e.starts_with("test budget Read whole, it needs at least "))
+    );
     let (whole, report) = materialize_up_to(&source, 4 << 20, "test budget").unwrap();
     assert_eq!(whole.features.to_rows(), expected.features);
     assert!(report.messages.is_empty());
