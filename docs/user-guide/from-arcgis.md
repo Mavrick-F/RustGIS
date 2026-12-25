@@ -50,7 +50,11 @@ with a [loss code](loss-codes.md) you can look up. Expect notes for these:
 - **Enterprise geodatabases**. A connection is saved without a password, for you to log in to.
 - **Joins and relates**. A joined layer reads its own fields only.
 - **3D scenes**, which open as flat maps, and charts, animations, toolboxes and tasks.
-- **Fonts** of ArcGIS that aren't installed on your computer: install them, or pick another.
+- **Fonts** of ArcGIS that aren't installed on your computer. A symbol font's characters (ESRI
+  Default Marker, Wingdings and the like) are drawn from the font where it is installed; the project
+  keeps the shapes its symbols use, not the font. Without it the notes name the font and count the
+  symbols, which are drawn as plain shapes: install the font and import again. The browser can't read
+  installed fonts, so import such a file in the desktop app.
 
 ## Convert a folder
 

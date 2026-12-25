@@ -70,6 +70,7 @@ struct FeatureLook {
     symbol_by: SymbolBy,
     size_by: Option<SizeBy>,
     reference_scale: Option<f64>,
+    fixed_labels: bool,
 }
 
 /// A raster's symbology.
@@ -117,6 +118,7 @@ impl Look {
                 symbol_by: l.symbol_by.clone(),
                 size_by: l.size_by.clone(),
                 reference_scale: l.reference_scale,
+                fixed_labels: l.fixed_labels,
             })),
         }
     }
@@ -459,6 +461,7 @@ fn put_features(l: &mut Layer, look: &FeatureLook) -> super::items::LabelsPut {
     l.symbol_by.clone_from(&look.symbol_by);
     l.size_by.clone_from(&look.size_by);
     l.reference_scale = look.reference_scale;
+    l.fixed_labels = look.fixed_labels;
     // The copied labels as they are: no field of this layer's in place of theirs.
     super::items::put_labels(l, look.labels.clone(), true)
 }

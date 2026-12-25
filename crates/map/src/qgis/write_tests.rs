@@ -169,6 +169,7 @@ fn graduated_polygons_with_stacked_fills_read_back_as_written() {
                 spacing: [20.0, 24.0],
                 displacement: [10.0, 0.0],
                 offset: [0.0, 0.0],
+                scatter: None,
             },
         },
     ];
@@ -728,6 +729,7 @@ fn fills_under_no_fill_and_small_dots_are_written_as_drawn() {
             spacing: [20.0, 20.0],
             displacement: [0.0, 0.0],
             offset: [0.0, 0.0],
+            scatter: None,
         },
         ..FillLayer::default()
     };

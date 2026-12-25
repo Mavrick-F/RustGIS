@@ -81,6 +81,7 @@ fn bare(layer: &Layer) -> Layer {
         symbol_by,
         size_by,
         reference_scale,
+        fixed_labels,
         priority,
         design,
         popup: _,
@@ -177,6 +178,7 @@ fn bare(layer: &Layer) -> Layer {
         symbol_by: symbol_by.clone(),
         size_by: size_by.clone(),
         reference_scale: *reference_scale,
+        fixed_labels: *fixed_labels,
         priority: *priority,
         design: crate::design::Design {
             domains: domains.clone(),
@@ -305,6 +307,7 @@ impl LayerLook {
             symbol_by,
             size_by,
             reference_scale,
+            fixed_labels,
             priority,
             design,
             popup: _,
@@ -394,6 +397,7 @@ impl LayerLook {
             && *symbol_by == layer.symbol_by
             && *size_by == layer.size_by
             && *reference_scale == layer.reference_scale
+            && *fixed_labels == layer.fixed_labels
             && *priority == layer.priority
             && *design == layer.design
             && *instance_id == layer.instance_id

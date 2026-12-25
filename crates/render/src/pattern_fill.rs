@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::Canvas;
 use rustgis_geom::Coord;
-use rustgis_map::fills::{FillLayer, FillPattern};
+use rustgis_map::fills::{FillLayer, FillPattern, Scatter};
 use rustgis_map::{Marker, Rgba, Symbol};
 use tiny_skia::{FillRule, Paint, Pixmap, Transform};
 
@@ -246,11 +246,12 @@ fn pattern_tile(pattern: FillPattern, color: Rgba, ppp: f32, origin: (f64, f64))
             let t = Transform::from_scale(1.0, period / h).post_translate(0.0, across - period / 2.0).post_rotate(rad.to_degrees());
             Some((tile, t))
         }
-        FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset } => {
-            // Two cells each way, for the odd rows' and columns' displacement.
+        FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset, scatter } => {
+            // Two cells each way, for the odd rows' and columns' displacement; more of strewn markers.
+            let n = scatter.map_or(2, |_| Scatter::cells(spacing));
             let [dx, dy] = spacing.map(|s| s * ppp);
             let [sx, sy] = displacement.map(|d| d * ppp);
-            let (tw, th) = (2.0 * dx, 2.0 * dy);
+            let (tw, th) = (n as f32 * dx, n as f32 * dy);
             let k = (MAX_TILE_PX / tw.max(th)).min(1.0);
             let symbol =
                 Symbol { fill: color, stroke: outline.unwrap_or(Rgba::new(0, 0, 0, 0)), stroke_width: outline_width, size, marker };
@@ -262,14 +263,20 @@ fn pattern_tile(pattern: FillPattern, color: Rgba, ppp: f32, origin: (f64, f64))
                 _ => true,
             };
             let tile = tile(&key(&pattern, color, ppp), settled, (tw * k).ceil().max(1.0), (th * k).ceil().max(1.0), |pm| {
-                for (col, row) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                for (col, row) in (0..n).flat_map(|row| (0..n).map(move |col| (col, row))) {
                     // A marker in each cell's middle, odd rows shifted across, odd columns down;
                     // drawn again a tile away each way where it crosses the tile's edges.
-                    let x = (col as f32 + 0.5) * dx + if row == 1 { sx } else { 0.0 };
-                    let y = (row as f32 + 0.5) * dy + if col == 1 { sy } else { 0.0 };
+                    let [mx, my] = scatter.map_or([0.0; 2], |s| s.shift(col, row, spacing)).map(|m| m * ppp);
+                    let x = (col as f32 + 0.5) * dx + if row % 2 == 1 { sx } else { 0.0 } + mx;
+                    let y = (row as f32 + 0.5) * dy + if col % 2 == 1 { sy } else { 0.0 } + my;
                     // Copies two tiles out each way: a marker up to about three times its spacing
-                    // still reaches across the tile's edge whole.
+                    // still reaches across the tile's edge whole. (Of a tile of many cells, those that
+                    // reach it: most markers have none.)
                     for (ox, oy) in (-2..=2).flat_map(|i| (-2..=2).map(move |j| (i as f32 * tw, j as f32 * th))) {
+                        let reach = 4.0 * size.max(1.0) * ppp;
+                        if n > 2 && !((-reach..=tw + reach).contains(&(x + ox)) && (-reach..=th + reach).contains(&(y + oy))) {
+                            continue;
+                        }
                         crate::draw_marker(pm, (x + ox) * k, (y + oy) * k, &symbol, 1.0, None, ppp * k);
                     }
                 }
@@ -357,7 +364,7 @@ fn dash_share(st: &rustgis_map::LineStroke) -> f32 {
 /// pattern's numbers by their bits; a dot's marker.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
-    bits: [u32; 11],
+    bits: [u32; 13],
     /// A line pattern's dash.
     dash: Vec<u32>,
     marker: Option<Marker>,
@@ -365,7 +372,7 @@ struct Key {
 
 /// The cache key of a tile (made for each polygon drawn: no allocation, but for a dash).
 fn key(pattern: &FillPattern, color: Rgba, ppp: f32) -> Key {
-    let (mut bits, mut dash) = ([0; 11], Vec::new());
+    let (mut bits, mut dash) = ([0; 13], Vec::new());
     bits[..3].copy_from_slice(&[u32::from_le_bytes(color.0), ppp.to_bits(), u32::from(crate::antialiased())]);
     let marker = match *pattern {
         FillPattern::Solid
@@ -384,8 +391,10 @@ fn key(pattern: &FillPattern, color: Rgba, ppp: f32) -> Key {
             bits[3..6].copy_from_slice(&[1, spacing.to_bits(), width.to_bits()]);
             None
         }
-        FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, .. } => {
+        FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, scatter, .. } => {
             bits[3..7].copy_from_slice(&[2, size.to_bits(), outline_width.to_bits(), outline.map_or(0, |o| u32::from_le_bytes(o.0))]);
+            // (An amount of 0 is a grid, as none is, on a larger tile.)
+            bits[11..13].copy_from_slice(&scatter.map_or([0; 2], |s| [(s.amount + 1.0).to_bits(), s.seed]));
             bits[7..11].copy_from_slice(&[
                 spacing[0].to_bits(),
                 spacing[1].to_bits(),
@@ -477,6 +486,7 @@ mod tests {
             spacing: [10.0, 10.0],
             displacement: [5.0, 0.0],
             offset: [0.0, 0.0],
+            scatter: None,
         };
         let red = Rgba::rgb(255, 0, 0);
         assert!(key(&dots(Marker::Circle), red, 1.0) != key(&dots(Marker::Square), red, 1.0));
@@ -536,6 +546,7 @@ mod tests {
             spacing: [10.0, 10.0],
             displacement: [5.0, 0.0],
             offset: [0.0, 0.0],
+            scatter: None,
         };
         let t = tint(&[FillLayer { level: None, color: Some(Rgba::new(0, 0, 0, 0)), pattern: hollow }], white);
         assert!(t.r() == 255 && t.g() == 0 && t.a() > 0, "{t:?}");
@@ -551,6 +562,7 @@ mod tests {
                 spacing,
                 displacement: [0.0, 0.0],
                 offset: [0.0, 0.0],
+                scatter: None,
             };
             tint(&[FillLayer { level: None, color: Some(green), pattern }], green)
         };

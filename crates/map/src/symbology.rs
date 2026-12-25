@@ -3260,7 +3260,7 @@ impl Renderer {
     /// Whether a class is drawn with what ArcGIS's symbols brought ([`crate::Layer::draws_as_arcgis`]).
     pub fn draws_as_arcgis(&self) -> bool {
         self.any_class_strokes(strokes_are_fitted)
-            || self.any_class_fills(|f| f.iter().any(|f| f.pattern.about_edges()))
+            || self.any_class_fills(|f| f.iter().any(|f| f.pattern.of_arcgis()))
             || matches!(self, Renderer::Graduated { rest: Some(_), .. })
     }
 
@@ -5767,6 +5767,7 @@ mod tests {
                 spacing: [6.0, 6.0],
                 displacement: [0.0, 0.0],
                 offset: [0.0, 0.0],
+                scatter: None,
             },
         };
         assert!(crate::fills::fills_have_pictures(&[dots(Marker::Circle), dots(m)], |_| true));
@@ -7684,5 +7685,43 @@ mod tests {
             let case = format!("{} fills", fills.len());
             assert_eq!((n, reds(&r)), if hides { (Some(1), vec![1, 3, 2]) } else { (Some(0), vec![3, 2, 1]) }, "{case}");
         }
+    }
+
+    /// A file may hold these as lists, their fields by place: one written before the last field
+    /// came opens as it was.
+    #[test]
+    fn list_forms_from_before_arcgis_symbols_still_open() {
+        use crate::fills::{FillLayer, FillPattern};
+        use serde_json::json;
+        let glyph: Glyph = serde_json::from_value(json!(["A", "Arial"])).unwrap();
+        assert_eq!(glyph, Glyph::new('A', "Arial"));
+        let markers: LineMarkers =
+            serde_json::from_value(json!([{"marker": "Circle"}, 4.0, ["interval"], 20.0, 1.0, true, 4.0, 0.0, null])).unwrap();
+        assert_eq!((markers.size, markers.ends), (4.0, MarkerEnds::Free));
+        let stroke: LineStroke = serde_json::from_value(json!([null, 2.0, 1.0, "Round", "Round", null, null, null, null])).unwrap();
+        assert_eq!((stroke.width, stroke.fit), (Some(2.0), None));
+        // The tag comes first in a pattern's list.
+        let dots = json!([null, ["dots", "Circle", 3.0, null, 0.0, [8.0, 8.0], [4.0, 0.0], [1.0, 0.0]]]);
+        let dots: FillLayer = serde_json::from_value(dots).unwrap();
+        assert!(matches!(dots.pattern, FillPattern::Dots { offset: [1.0, 0.0], scatter: None, .. }), "{dots:?}");
+        let symbol = Symbol::default_for(rustgis_data::GeometryType::Polygon, 0);
+        let whole = Renderer::Graduated {
+            field: "A".into(),
+            breaks: vec![1.0],
+            symbols: vec![symbol],
+            ramp: Ramp::default(),
+            method: ClassMethod::Manual,
+            min: 0.0,
+            classes: 1,
+            class_labels: BTreeMap::new(),
+            class_strokes: BTreeMap::new(),
+            class_fills: BTreeMap::new(),
+            off: BTreeSet::new(),
+            rest: None,
+        };
+        let g = serde_json::to_value(&whole).unwrap();
+        let g = &g["Graduated"];
+        let list = json!({"Graduated": [g["field"], g["breaks"], g["symbols"], g["ramp"], g["method"], g["min"], 1, {}, {}, {}, []]});
+        assert_eq!(serde_json::from_str::<Renderer>(&list.to_string()).unwrap(), whole);
     }
 }

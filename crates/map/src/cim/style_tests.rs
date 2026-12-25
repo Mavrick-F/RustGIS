@@ -191,8 +191,14 @@ fn markers_in_a_polygon_are_its_dots() {
     let Some(FillPattern::Dots { size, spacing, displacement, .. }) = d.fills.first().map(|f| f.pattern) else { panic!("{d:?}") };
     assert_eq!((spacing, displacement), ([12.0, 8.0], [6.0, 0.0]));
     assert!((size - 4.0 / 0.9).abs() < 1e-4);
-    m["markerPlacement"]["gridType"] = json!("Random");
-    assert_eq!(drawn(&poly(json!([m])), GeometryType::Polygon).1.len(), 1);
+    // Strewn as far as it says from the seed it gives; ArcGIS's own places aren't written down.
+    for (key, value) in [("gridType", json!("Random")), ("randomness", json!(85)), ("seed", json!(13))] {
+        m["markerPlacement"][key] = value;
+    }
+    let (d, notes) = drawn(&poly(json!([m])), GeometryType::Polygon);
+    assert!(notes.len() == 1 && notes[0].contains("randomly placed"), "{notes:?}");
+    let Some(FillPattern::Dots { scatter: Some(s), .. }) = d.fills.first().map(|f| f.pattern) else { panic!("{d:?}") };
+    assert_eq!((s.amount, s.seed), (0.85, 13));
 }
 
 #[test]
@@ -697,4 +703,76 @@ fn a_symbol_that_turns_with_a_turned_map_is_said() {
     assert_eq!(of(&poly, true).len(), 1);
     poly["symbol"]["angleAlignment"] = json!("Display");
     assert!(of(&poly, true).is_empty());
+}
+
+/// A character marker of `font`.
+fn sign(font: &str, code: u32) -> Value {
+    json!({"type": "CIMSymbolReference", "symbol": {"type": "CIMPointSymbol", "symbolLayers": [
+        {"type": "CIMCharacterMarker", "enable": true, "size": 10, "scaleX": 1, "characterIndex": code, "fontFamilyName": font,
+         "fontStyleName": "Regular", "symbol": {"type": "CIMPolygonSymbol", "symbolLayers": [fill(rgb(0, 0, 255))]}}]}})
+}
+
+#[test]
+fn an_installed_symbol_font_draws_its_own_characters() {
+    use super::{FontGlyph, GlyphSeg};
+    // A font that has one character, a wedge half an em wide.
+    fn here(font: &str, bold: bool, code: u32) -> FontGlyph {
+        match (font, bold, code) {
+            ("Made Up Signs", false, 65) => FontGlyph::Drawn(vec![
+                GlyphSeg::Move([-0.25, -0.5]),
+                GlyphSeg::Line([0.25, 0.0]),
+                GlyphSeg::Line([-0.25, 0.5]),
+                GlyphSeg::Close,
+            ]),
+            ("Made Up Signs", false, 32) => FontGlyph::Drawn(Vec::new()),
+            ("Made Up Signs", ..) => FontGlyph::NoCharacter,
+            _ => FontGlyph::NotInstalled,
+        }
+    }
+    let read = |font: &str, code: u32, glyphs: Option<super::FindGlyph>| {
+        with(&sign(font, code), |v, ctx| {
+            ctx.glyphs = glyphs;
+            symbol::read(v, GeometryType::Point, ctx)
+        })
+    };
+    let (d, notes) = read("Made Up Signs", 65, Some(here));
+    assert_eq!(notes, Vec::<String>::new());
+    let Marker::Picture(p) = d.unwrap().symbol.marker else { panic!("a shape") };
+    use base64::Engine;
+    let svg = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(p.base64()).unwrap()).unwrap();
+    // Ten points to the em, y down; filled by its turns, as fonts are.
+    assert!(svg.contains(r##"<path d="M-2.5 5L2.5 0L-2.5 -5Z" fill="#0000ff"/>"##), "{svg}");
+    let (_, notes) = read("Made Up Signs", 32, Some(here));
+    assert!(notes.iter().all(|n| !n.contains("font")), "{notes:?}");
+    // What can't be read from the font says which, and why.
+    let said = |font: &str, code: u32, glyphs: Option<super::FindGlyph>, what: &str| {
+        let (d, notes) = read(font, code, glyphs);
+        assert!(d.is_some() && notes.len() == 1 && notes[0].contains(font) && notes[0].contains(what), "{notes:?}");
+    };
+    said("Made Up Signs", 66, Some(here), "hasn't them");
+    said("Wingdings", 108, Some(here), "isn't installed here");
+    said("Wingdings", 108, None, "plain shapes");
+    said("Wingdings", 108, Some(|_, _, _| FontGlyph::OutOfReach), "browser");
+}
+
+#[test]
+fn symbols_sized_in_metres_go_by_the_scale_of_a_metre_a_point() {
+    let read = |real: bool| {
+        let doc = json!({"type": "CIMLayerDocument", "layers": ["CIMPATH=a.json"], "layerDefinitions": [
+            {"type": "CIMFeatureLayer", "name": "A", "uRI": "CIMPATH=a.json", "visibility": true, "useRealWorldSymbolSizes": real,
+             "featureTable": {"type": "CIMFeatureTable"},
+             "renderer": {"type": "CIMSimpleRenderer", "symbol": {"type": "CIMSymbolReference", "symbol": {"type": "CIMLineSymbol",
+                "useRealWorldSymbolSizes": real, "symbolLayers": [line(6.0, rgb(0, 0, 0), json!([]))]}}}}]});
+        let mut report = Report::default();
+        let mut images = |_: &str, _: Option<&crate::qgis::SvgColours>| Err(("", false));
+        let maps = read_projects(doc.to_string().as_bytes(), "", &mut images, &mut report).unwrap();
+        let said = report.notes.iter().any(|n| n.text.contains("meters"));
+        (maps[0].layers[0].style.reference_scale, maps[0].layers[0].style.fixed_labels, said)
+    };
+    let (scale, fixed, said) = read(true);
+    // A line of "6" is 6 m wide: at 1:s it is 6 / s m of paper, 6 points of 0.0254 / 72 m, and
+    // RustGIS's scale takes a 96th of an inch to be 0.28 mm: s = 0.75 / 0.00028.
+    assert!((scale.unwrap() - 0.75 / 0.000_28).abs() < 1.0, "{scale:?}");
+    assert!(fixed && !said);
+    assert_eq!(read(false), (None, false, false));
 }

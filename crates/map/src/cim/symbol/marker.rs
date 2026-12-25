@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use super::colour::{average, colour, ramp};
 use super::glyph;
+use super::glyph::FontGlyph;
 use super::image;
 use super::shape::{self, Affine, Bounds, Path, Seg, bounds, circle, moved, square, svg};
 use super::value::{flag, get, list, num, num_or, text, word};
@@ -39,17 +40,38 @@ pub(super) struct Pen {
 /// Something a marker draws, in ArcGIS points about the marker's point, y up.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Piece {
-    Ink { path: Path, fill: Option<Rgba>, pen: Option<Pen> },
-    Glyph { glyph: Glyph, size: f64, at: [f64; 2], angle: f64, colour: Rgba, outline: Option<(Rgba, f64)> },
-    Image { picture: Picture, width: f64, aspect: f64, at: [f64; 2], angle: f64 },
+    /// An area and its line; `wound` where a font's outline is filled by its turns (nonzero), so
+    /// parts lying over each other leave no hole.
+    Ink {
+        path: Path,
+        wound: bool,
+        fill: Option<Rgba>,
+        pen: Option<Pen>,
+    },
+    Glyph {
+        glyph: Glyph,
+        size: f64,
+        at: [f64; 2],
+        angle: f64,
+        colour: Rgba,
+        outline: Option<(Rgba, f64)>,
+    },
+    Image {
+        picture: Picture,
+        width: f64,
+        aspect: f64,
+        at: [f64; 2],
+        angle: f64,
+    },
 }
 
 impl Piece {
     /// It moved by `t`, its lines `pen` times as wide.
     fn moved(self, t: Affine, pen: f64) -> Piece {
         match self {
-            Piece::Ink { path, fill, pen: line } => Piece::Ink {
+            Piece::Ink { path, wound, fill, pen: line } => Piece::Ink {
                 path: moved(&path, t),
+                wound,
                 fill,
                 pen: line.map(|l| Pen { width: l.width * pen, dash: l.dash.iter().map(|d| d * pen).collect(), ..l }),
             },
@@ -138,8 +160,9 @@ pub(super) fn by_layer(v: &Value, ctx: &mut Ctx, depth: usize) -> Vec<(String, V
 fn halo_of(pieces: &[Piece], c: Rgba, width: f64) -> Vec<Piece> {
     let round = |w: f64| Pen { colour: c, width: w, cap: LineCap::Round, join: LineJoin::Round, miter: 4.0, dash: Vec::new() };
     let grown = pieces.iter().filter_map(|p| match p {
-        Piece::Ink { path, fill, pen } => Some(Piece::Ink {
+        Piece::Ink { path, wound, fill, pen } => Some(Piece::Ink {
             path: path.clone(),
+            wound: *wound,
             fill: fill.map(|_| c),
             pen: Some(round(pen.as_ref().map_or(0.0, |p| p.width) + 2.0 * width)),
         }),
@@ -273,7 +296,7 @@ fn rectangle(path: &Path, b: Bounds) -> bool {
 fn joined(pieces: Vec<Piece>) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
     for p in pieces {
-        if let Piece::Ink { path, fill: None, pen: Some(pen) } = &p
+        if let Piece::Ink { path, fill: None, pen: Some(pen), .. } = &p
             && let Some(Piece::Ink { path: under, pen: line @ None, .. }) = out.last_mut()
             && under == path
         {
@@ -389,7 +412,7 @@ fn painted(path: &Path, v: &Value, ctx: &mut Ctx) -> Vec<Piece> {
                 ctx.seen(l);
                 let c = get(l, "color").and_then(|c| colour(c, ctx));
                 if let Some(c) = c.filter(|c| area && c.a() > 0) {
-                    out.push(Piece::Ink { path: path.clone(), fill: Some(c), pen: None });
+                    out.push(Piece::Ink { path: path.clone(), wound: false, fill: Some(c), pen: None });
                 }
             }
             "CIMSolidStroke" => {
@@ -397,12 +420,12 @@ fn painted(path: &Path, v: &Value, ctx: &mut Ctx) -> Vec<Piece> {
                 match out.last_mut() {
                     // The area's own outline.
                     Some(Piece::Ink { path: p, pen: line @ None, .. }) if p == path => *line = Some(pen),
-                    _ => out.push(Piece::Ink { path: path.clone(), fill: None, pen: Some(pen) }),
+                    _ => out.push(Piece::Ink { path: path.clone(), wound: false, fill: None, pen: Some(pen) }),
                 }
             }
             "CIMGradientFill" | "CIMHatchFill" | "CIMPictureFill" => {
                 if let Some(c) = flat(l, ctx).filter(|c| area && c.a() > 0) {
-                    out.push(Piece::Ink { path: path.clone(), fill: Some(c), pen: None });
+                    out.push(Piece::Ink { path: path.clone(), wound: false, fill: Some(c), pen: None });
                 }
             }
             "CIMVectorMarker" | "CIMCharacterMarker" | "CIMPictureMarker" => {
@@ -506,24 +529,28 @@ fn character(v: &Value, ctx: &mut Ctx) -> Vec<Piece> {
                 .moved(anchor(v, size, size, ctx), 1.0),
         ];
     }
-    let (parts, known) = glyph::shape(font, code);
-    if known {
-        ctx.approximated(LossCode::ApproximatedArcgisSymbol, "characters of symbol fonts, drawn as plain shapes like them");
-    } else {
-        ctx.approximated(
-            LossCode::ApproximatedArcgisSymbol,
-            format!("characters of the font {:?} RustGIS has no shape for, drawn as circles", font.chars().take(40).collect::<String>()),
-        );
-    }
     let scaled = Affine::scale(size, size).then(to);
+    let found = ctx.glyphs.map_or(FontGlyph::NotInstalled, |find| find(font, styled(v).ends_with(" Bold"), code));
+    let why = match found {
+        FontGlyph::Drawn(shape) if shape.is_empty() => return Vec::new(),
+        FontGlyph::Drawn(shape) => return vec![Piece::Ink { path: moved(&shape, scaled), wound: true, fill, pen: outline }],
+        FontGlyph::NotInstalled => "which isn't installed here (install it and import again)",
+        FontGlyph::NoCharacter => "which hasn't them as it is installed here",
+        FontGlyph::OutOfReach => "which the browser can't read even where it is installed (the desktop app can)",
+    };
+    let (parts, known) = glyph::shape(font, code);
+    let how = if known { "plain shapes like them" } else { "circles" };
+    let font: String = font.chars().take(40).collect();
+    ctx.approximated(LossCode::ApproximatedArcgisSymbol, format!("characters of the font {font:?}, {why}, drawn as {how}"));
     parts
         .into_iter()
         .flat_map(|p| match p {
-            glyph::Part::Fill(p) => vec![Piece::Ink { path: moved(&p, scaled), fill, pen: outline.clone() }],
+            glyph::Part::Fill(p) => vec![Piece::Ink { path: moved(&p, scaled), wound: false, fill, pen: outline.clone() }],
             glyph::Part::Line(p, w) => {
                 let path = moved(&p, scaled);
                 let line = |colour: Rgba, width: f64| Piece::Ink {
                     path: path.clone(),
+                    wound: false,
                     fill: None,
                     pen: Some(Pen { colour, width, cap: LineCap::Butt, join: LineJoin::Miter, miter: 4.0, dash: Vec::new() }),
                 };
@@ -551,10 +578,10 @@ fn picture(v: &Value, ctx: &mut Ctx) -> Vec<Piece> {
 /// point itself.
 pub(super) fn marks(pieces: &[Piece], ctx: &mut Ctx) -> Vec<Mark> {
     let mut out = Vec::new();
-    let mut inks: Vec<(&Path, Option<Rgba>, Option<&Pen>)> = Vec::new();
+    let mut inks: Vec<Ink> = Vec::new();
     for p in pieces {
         match p {
-            Piece::Ink { path, fill, pen } => inks.push((path, *fill, pen.as_ref())),
+            Piece::Ink { path, wound, fill, pen } => inks.push((path, *wound, *fill, pen.as_ref())),
             Piece::Glyph { glyph, size, at, angle, colour, outline } => {
                 out.extend(drawing(&std::mem::take(&mut inks), ctx));
                 out.push(Mark {
@@ -606,16 +633,19 @@ fn before(at: [f64; 2], angle: f64) -> [f32; 2] {
     [tidy(x), tidy(-y)]
 }
 
+/// A [`Piece::Ink`]'s parts.
+type Ink<'a> = (&'a Path, bool, Option<Rgba>, Option<&'a Pen>);
+
 /// Areas and lines as one mark about the point.
-fn drawing(inks: &[(&Path, Option<Rgba>, Option<&Pen>)], ctx: &mut Ctx) -> Option<Mark> {
-    if let [(path, fill, pen)] = inks
+fn drawing(inks: &[Ink], ctx: &mut Ctx) -> Option<Mark> {
+    if let [(path, _, fill, pen)] = inks
         && let Some(mark) = plain(path, *fill, *pen)
     {
         return Some(mark);
     }
     let reach = inks
         .iter()
-        .filter_map(|(path, _, pen)| Piece::Ink { path: path.to_vec(), fill: None, pen: pen.cloned() }.reach())
+        .filter_map(|(path, wound, _, pen)| Piece::Ink { path: path.to_vec(), wound: *wound, fill: None, pen: pen.cloned() }.reach())
         .reduce(Bounds::with)?;
     // As far each way from the point, so the picture's middle is the point.
     let half = |a: f64, b: f64| (a.abs().max(b.abs()) + 0.1).max(0.25);
@@ -633,8 +663,8 @@ fn drawing(inks: &[(&Path, Option<Rgba>, Option<&Pen>)], ctx: &mut Ctx) -> Optio
         let a = if c.a() == 255 { String::new() } else { format!(r#" {what}-opacity="{:.4}""#, f64::from(c.a()) / 255.0) };
         format!(r##" {what}="#{:02x}{:02x}{:02x}"{a}"##, c.r(), c.g(), c.b())
     };
-    for (path, fill, pen) in inks {
-        s.push_str(r#"<path fill-rule="evenodd" d=""#);
+    for (path, wound, fill, pen) in inks {
+        s.push_str(if *wound { r#"<path d=""# } else { r#"<path fill-rule="evenodd" d=""# });
         s.push_str(&svg(path));
         s.push('"');
         s.push_str(&fill.map_or_else(|| r#" fill="none""#.to_string(), |c| paint(c, "fill")));
@@ -663,7 +693,7 @@ fn drawing(inks: &[(&Path, Option<Rgba>, Option<&Pen>)], ctx: &mut Ctx) -> Optio
     }
     s.push_str("</svg>");
     let data = base64::engine::general_purpose::STANDARD.encode(s);
-    let first = inks.iter().find_map(|(_, fill, pen)| fill.or(pen.map(|p| p.colour))).unwrap_or(Rgba::rgb(0, 0, 0));
+    let first = inks.iter().find_map(|(_, _, fill, pen)| fill.or(pen.map(|p| p.colour))).unwrap_or(Rgba::rgb(0, 0, 0));
     let picture = match Picture::kept(&data) {
         Some(p) => Some(p),
         None => image::keep(&data, ctx).map(|(p, _)| p),

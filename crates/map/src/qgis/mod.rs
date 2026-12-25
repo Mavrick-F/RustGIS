@@ -506,6 +506,8 @@ pub struct Style {
     /// Its sizes, or a line's widths, by a field's range of values (`Some(None)`: none).
     pub size_by: Option<Option<crate::symbol_by::SizeBy>>,
     pub reference_scale: Option<f64>,
+    /// Its reference scale is its symbols' alone ([`crate::Layer::fixed_labels`]).
+    pub fixed_labels: bool,
     pub labels: Option<Labeling>,
     /// Its polygons raised (QGIS's 2.5D renderer), the height in the layer's units until
     /// [`Style::check_extrusion`] makes it metres where the layer is added; `Some(None)`: the
@@ -894,6 +896,7 @@ impl Style {
         }
         if let Some(r) = self.reference_scale {
             layer.reference_scale = Some(r);
+            layer.fixed_labels = self.fixed_labels;
         }
         if let Some(l) = &self.labels {
             layer.labels = l.clone();

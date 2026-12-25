@@ -34,11 +34,14 @@ fn pattern_json(f: &FillLayer) -> Value {
         FillPattern::Hatch { angle, spacing, width, offset } => {
             json!({"color": color, "pattern": "hatch", "angle": angle, "spacing": spacing, "width": width, "offset": offset})
         }
-        FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset } => {
+        FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset, scatter } => {
             let mut o = json!({
                 "color": color, "pattern": "dots", "marker": marker.label(), "size": size, "outline": outline.map(|c| c.hex()),
                 "outlineWidth": outline_width, "spacing": spacing, "displacement": displacement, "offset": offset,
             });
+            if let Some(s) = scatter {
+                o["scatter"] = json!({"amount": s.amount, "seed": s.seed});
+            }
             // A character of a font (from a QGIS font marker): its char and family, as the command takes them.
             if let Marker::Char(g) = marker {
                 o["marker"] = Value::Null;
@@ -117,10 +120,13 @@ fn fills_params(class: Option<&ClassRef>, fills: &[FillLayer]) -> (Value, usize)
     let fills: Vec<FillLayer> = fills
         .iter()
         .map(|f| match f.pattern {
-            FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset } => {
+            FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset, scatter } => {
                 let (marker, lost) = crate::panes::drawn_marker(marker);
                 replaced += usize::from(lost);
-                FillLayer { pattern: FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset }, ..*f }
+                FillLayer {
+                    pattern: FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset, scatter },
+                    ..*f
+                }
             }
             _ => *f,
         })
@@ -289,6 +295,7 @@ pub(crate) fn fills_editor(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tok
                                     spacing: [8.0, 8.0],
                                     displacement: [4.0, 0.0],
                                     offset: [0.0, 0.0],
+                                    scatter: None,
                                 },
                                 ..f
                             },
@@ -500,9 +507,9 @@ pub(crate) fn fills_editor(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tok
                             set(app, hatch(angle, spacing, width, o));
                         }
                     }
-                    FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset } => {
+                    FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset, scatter } => {
                         let dots = |marker, size, spacing: [f32; 2], displacement: [f32; 2]| FillLayer {
-                            pattern: FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset },
+                            pattern: FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset, scatter },
                             ..f
                         };
                         let input_label = ui.label(tl!("Marker"));
@@ -766,6 +773,7 @@ mod tests {
                 spacing: [10.0, 10.0],
                 displacement: [0.0, 0.0],
                 offset: [0.0, 0.0],
+                scatter: None,
             },
         };
         let base = Symbol { stroke_width: 0.0, ..Symbol::default_for(rustgis_engine::data::GeometryType::Polygon, 0) };

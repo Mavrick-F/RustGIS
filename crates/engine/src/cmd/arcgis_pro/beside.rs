@@ -5,9 +5,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use rustgis_data::Dataset;
 use rustgis_data::arcade::Codes;
 use rustgis_data::loss::LossCode;
-use rustgis_map::cim::{NoteKind, Source};
+use rustgis_map::cim::{LookUp, NoteKind, Source, table_value};
 use rustgis_map::qgis::{Project, Report};
 
 /// How deep the folders below the document are looked in, and those of the folder that holds its.
@@ -125,8 +126,25 @@ impl Finder {
         Ok(new)
     }
 
-    /// The coded values of the geodatabase table a source names.
-    pub(super) fn codes(&mut self, source: &Source) -> Option<Codes> {
+    /// The attribute table of the raster at `path` (the raster `layer` of a geodatabase): the file
+    /// `<raster>.vat.dbf` beside it, or its table in the geodatabase.
+    fn values(&mut self, path: &str, layer: Option<&str>) -> Option<Dataset> {
+        let at = self.instead(path, layer).ok()?.unwrap_or_else(|| PathBuf::from(path));
+        if at.extension().is_some_and(|e| e.eq_ignore_ascii_case("gdb")) {
+            let table = format!("VAT_{}", layer?);
+            let read = rustgis_data::filegdb::read_dir(&at, Some(&table)).ok()?;
+            return read.layers.into_iter().map(|(d, _)| d).next();
+        }
+        let name = at.file_name()?.to_str()?;
+        let stem = at.file_stem()?.to_str()?;
+        let files = [format!("{name}.vat.dbf"), format!("{name}.VAT.DBF"), format!("{stem}.vat.dbf"), format!("{stem}.VAT.DBF")];
+        let file = files.into_iter().map(|f| at.with_file_name(f)).find(|f| f.is_file())?;
+        rustgis_data::io::read_path(&file).ok().map(|(d, _)| d)
+    }
+}
+
+impl LookUp for Finder {
+    fn codes(&mut self, source: &Source) -> Option<Codes> {
         let Source::File { path, layer: Some(table), .. } = source else { return None };
         // (Stopped, the search for data that follows says so.)
         let at = self.instead(path, Some(table)).ok()?.unwrap_or_else(|| PathBuf::from(path));
@@ -137,6 +155,23 @@ impl Finder {
         self.codes.entry(key).or_insert_with(|| rustgis_data::filegdb::codes(&at, table)).clone()
     }
 
+    fn cells(&mut self, source: &Source, field: &str) -> Option<HashMap<String, Vec<f64>>> {
+        let Source::File { path, layer, .. } = source else { return None };
+        let table = self.values(path, layer.as_deref())?;
+        // (A joined or DBF field may be cut to its first ten characters.)
+        let short: String = field.chars().take(10).collect();
+        let (cell, field) = (table.field_index("Value")?, table.field_index(field).or_else(|| table.field_index(&short))?);
+        let mut out: HashMap<String, Vec<f64>> = HashMap::new();
+        for row in 0..table.len() {
+            if let Some(n) = table.value(row, cell).as_f64() {
+                out.entry(table_value(&table.value(row, field).to_string())).or_default().push(n);
+            }
+        }
+        Some(out)
+    }
+}
+
+impl Finder {
     /// Points each layer whose data isn't where the document says at the same data around it, and
     /// notes it.
     pub(super) fn find(&mut self, projects: &mut [Project], report: &mut Report) -> Result<(), String> {
@@ -205,5 +240,41 @@ mod tests {
         let mut around = Around::of(&root.0).unwrap();
         assert_eq!(around.instead("/no/such/quite-unlikely-name.shp", None), None);
         assert_eq!(around.instead("/no/such/quite-unlikely-name.gdb", Some("quite unlikely")), None);
+    }
+
+    /// A dBASE III table of a number and a text of `width`.
+    fn dbf(rows: &[(i64, &str)]) -> Vec<u8> {
+        let (number, text) = (6usize, 10usize);
+        let mut out = vec![3, 124, 1, 1];
+        out.extend((rows.len() as u32).to_le_bytes());
+        out.extend((32 + 2 * 32 + 1u16).to_le_bytes());
+        out.extend((1 + number as u16 + text as u16).to_le_bytes());
+        out.extend([0; 20]);
+        for (name, kind, width) in [("VALUE", b'N', number), ("COVER", b'C', text)] {
+            let mut field = [0u8; 32];
+            field[..name.len()].copy_from_slice(name.as_bytes());
+            field[11] = kind;
+            field[16] = width as u8;
+            out.extend(field);
+        }
+        out.push(13);
+        for (n, t) in rows {
+            out.extend(format!(" {n:>number$}{t:<text$}").bytes());
+        }
+        out.push(26);
+        out
+    }
+
+    #[test]
+    fn a_rasters_attribute_table_beside_it_gives_the_cells_of_a_class() {
+        let root = super::super::portal::Scratch::new().unwrap();
+        std::fs::write(root.0.join("land.tif"), b"x").unwrap();
+        std::fs::write(root.0.join("land.tif.vat.dbf"), dbf(&[(4, "Wood"), (5, "Lake"), (7, "Wood")])).unwrap();
+        // The document names a folder of another computer: the raster is found around it, and its table.
+        let source = |file: &str| Source::File { path: format!("/no/such/folder/{file}"), layer: None, subset: None, ignored: Vec::new() };
+        let mut finder = Finder::new(&root.0.to_string_lossy());
+        let cells = finder.cells(&source("land.tif"), "Cover").unwrap();
+        assert_eq!((cells["Wood"].as_slice(), cells["Lake"].as_slice()), ([4.0, 7.0].as_slice(), [5.0].as_slice()));
+        assert!(finder.cells(&source("land.tif"), "Other").is_none() && finder.cells(&source("sea.tif"), "Cover").is_none());
     }
 }

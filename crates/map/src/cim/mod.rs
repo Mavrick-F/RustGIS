@@ -23,6 +23,8 @@ mod popup;
 #[cfg(test)]
 mod popup_tests;
 mod raster;
+#[cfg(test)]
+mod raster_tests;
 mod renderer;
 mod source;
 mod structure;
@@ -35,7 +37,8 @@ mod webmap;
 mod xml;
 mod xml_text;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+pub use symbol::{FindGlyph, FontGlyph, Seg as GlyphSeg};
 
 use serde_json::Value;
 
@@ -56,9 +59,12 @@ pub struct Ctx<'a, 'i> {
     pub report: &'a mut Report,
     /// Turns an image (`base64:…`) into one RustGIS keeps, or says why not.
     pub images: &'a mut ReadImage<'i>,
-    /// Finds the coded values of the table a layer's data is in, where whoever reads the document
-    /// can look.
-    pub codes: Option<&'a mut FindCodes<'i>>,
+    /// Looks in the layers' data, where whoever reads the document can.
+    pub look: Option<&'a mut (dyn LookUp + 'i)>,
+    /// The data of the raster layer being read.
+    pub raster: Option<Source>,
+    /// Finds characters in the fonts installed here, where whoever reads the document can look.
+    pub glyphs: Option<symbol::FindGlyph>,
     /// The folder relative paths start from.
     pub dir: String,
     /// The map being read labels with the Maplex engine, ArcGIS Pro's default, rather than the
@@ -73,6 +79,9 @@ pub struct Ctx<'a, 'i> {
     passed: HashSet<usize>,
     /// The map being read is a scene: what a flat map has no use for is a loss of one.
     pub scene: bool,
+    /// The layer being read sizes its symbols in metres on the ground, which its reference scale
+    /// carries.
+    pub ground_sizes: bool,
     /// The map being read opens turned from north up.
     pub turned: bool,
     /// A layer of the file goes by time: the settings of its maps' time sliders mean something.
@@ -85,13 +94,16 @@ impl<'a, 'i> Ctx<'a, 'i> {
             layer: String::new(),
             report,
             images,
-            codes: None,
+            look: None,
+            raster: None,
+            glyphs: None,
             dir: dir.to_string(),
             maplex: true,
             ranks: Vec::new(),
             seen: HashSet::new(),
             passed: HashSet::new(),
             scene: false,
+            ground_sizes: false,
             turned: false,
             timed: false,
         }
@@ -167,25 +179,42 @@ pub fn is_file(name: &str) -> bool {
 /// its relative paths start from; `images` reads its symbols' pictures. What can't be carried over
 /// goes to `report`.
 pub fn read_projects(bytes: &[u8], dir: &str, images: &mut ReadImage, report: &mut Report) -> Result<Vec<Project>, String> {
-    read_projects_with(bytes, dir, images, None, report)
+    read_projects_with(bytes, dir, images, None, None, report)
 }
 
-/// Finds the coded values and subtypes of the table a source names.
-pub type FindCodes<'i> = dyn FnMut(&Source) -> Option<rustgis_data::arcade::Codes> + 'i;
+/// Looks in the data of a document's layers for what the document leaves to it.
+pub trait LookUp {
+    /// The coded values and subtypes of the table a source names.
+    fn codes(&mut self, source: &Source) -> Option<rustgis_data::arcade::Codes>;
 
-/// [`read_projects`], its labels and scripts given the coded values `codes` finds.
+    /// The cell values each value of `field` (as [`table_value`] writes it) stands for in a raster's
+    /// attribute table; `None` without the table or the field.
+    fn cells(&mut self, source: &Source, field: &str) -> Option<HashMap<String, Vec<f64>>>;
+}
+
+/// A value of a raster's attribute table as classes and table are matched by it: a number however
+/// it is written, else the text without the spaces round it.
+pub fn table_value(text: &str) -> String {
+    let text = text.trim();
+    text.parse::<f64>().ok().filter(|n| n.is_finite()).map_or_else(|| text.to_string(), |n| (n + 0.0).to_string())
+}
+
+/// [`read_projects`], its labels and scripts given the coded values `look` finds, and its
+/// character markers the shapes `glyphs` finds in the fonts installed here.
 pub fn read_projects_with<'a, 'i>(
     bytes: &[u8],
     dir: &str,
     images: &'a mut ReadImage<'i>,
-    codes: Option<&'a mut FindCodes<'i>>,
+    look: Option<&'a mut (dyn LookUp + 'i)>,
+    glyphs: Option<symbol::FindGlyph>,
     report: &'a mut Report,
 ) -> Result<Vec<Project>, String> {
     let mut doc = open::open(bytes)?;
     doc.parts.iter_mut().for_each(|p| source::unjoin(&mut p.value));
     report.app = App::ArcGis;
     let mut ctx = Ctx::new(dir, images, report);
-    ctx.codes = codes;
+    ctx.look = look;
+    ctx.glyphs = glyphs;
     let projects = structure::read(&doc, &mut ctx);
     if projects.is_empty() { Err("the file holds no map, layer or layout".into()) } else { Ok(projects) }
 }
