@@ -38,9 +38,17 @@ pub(super) struct Beside {
     pub served: bool,
 }
 
-/// Whether a layer's description is a map service's (a feature service has none of these).
+/// Whether a map service draws the layer with ArcGIS Pro's engine (a feature service has no
+/// `canModifyLayer`).
 fn served(def: &Value) -> bool {
-    def.get("canScaleSymbols").is_some() || def.get("canModifyLayer").is_some()
+    def.get("canModifyLayer").is_some() && !old_engine(def)
+}
+
+/// Whether a map service published from ArcMap draws the layer, whose engine draws all in the
+/// data's order: a service from ArcGIS Pro gives its CIM version.
+fn old_engine(def: &Value) -> bool {
+    let old = num(def, "currentVersion").is_some_and(|v| v < 11.0) && def.get("canModifyLayer").is_some();
+    old && word(def, "cimVersion").is_none()
 }
 
 /// The reference scale of a layer as its service describes it.
@@ -643,7 +651,11 @@ fn features_part(l: &Value, def: &Value, connection: Option<Value>, notes: &mut 
     let labels = labels::classes(list(drawing, "labelingInfo"), geometry, notes);
     if let Some(o) = more.as_object_mut() {
         if let Some(r) = object(drawing, "renderer") {
-            o.insert("renderer".into(), draw::renderer(r, geometry, notes));
+            let mut made = draw::renderer(r, geometry, notes);
+            if let Some(m) = made.as_object_mut().filter(|_| old_engine(def)) {
+                m.insert(super::renderer::DATA_ORDER.into(), json!(true));
+            }
+            o.insert("renderer".into(), made);
         }
         if !labels.is_empty() {
             o.insert("labelVisibility".into(), json!(labelled));
@@ -679,6 +691,7 @@ fn service_word(k: &str) -> bool {
         "parentLayer",
         "subLayers",
         "canModifyLayer",
+        "cimVersion",
         "canScaleSymbols",
         "sourceSpatialReference",
         "dateFieldsTimeReference",

@@ -472,8 +472,17 @@ pub fn commands() -> Vec<C> {
                 Some(Value::Null) => Some(None),
                 Some(v) => Some(Some(v.as_u64().and_then(|l| u8::try_from(l).ok()).ok_or("outlineLevel is a whole number from 0 to 255, or null")?)),
             };
-            if on.is_none() && outline.is_none() {
-                return Err("give on (true or false) or outlineLevel".into());
+            let class_order = match p.get("classOrder") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(on)) => {
+                    Some(if *on { rustgis_map::ClassOrder::LastOnTop } else { rustgis_map::ClassOrder::Features })
+                }
+                Some(Value::String(v)) if v == "last" => Some(rustgis_map::ClassOrder::LastOnTop),
+                Some(Value::String(v)) if v == "first" => Some(rustgis_map::ClassOrder::FirstOnTop),
+                Some(_) => return Err("classOrder is true or \"last\" (the last class on top), \"first\" or false".into()),
+            };
+            if on.is_none() && outline.is_none() && class_order.is_none() {
+                return Err("give on (true or false), outlineLevel or classOrder".into());
             }
             let id = s.layer_id(p)?;
             let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
@@ -491,10 +500,13 @@ pub fn commands() -> Vec<C> {
             if let Some(on) = on {
                 l.stroke_levels = on;
             }
+            if let Some(on) = class_order {
+                l.class_order = on;
+            }
             if let Some(level) = outline {
                 l.fill_outline_level = level;
             }
-            let answer = json!({"on": l.stroke_levels, "outlineLevel": l.fill_outline_level});
+            let answer = json!({"on": l.stroke_levels, "outlineLevel": l.fill_outline_level, "classOrder": l.class_order});
             if unseen {
                 let text =
                     format!("{}: no polygons among the features loaded for this view; the outline level shows only if the source has some", l.name);
@@ -503,7 +515,7 @@ pub fn commands() -> Vec<C> {
             Ok(answer)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
-        .params(r#"{"layer"?, "on"?: bool (draw every feature's stacked strokes (a point layer's marks, a polygon layer's fills) of one level before the next, so casings join under the cores; a point with no marks draws its marker at level 0, a polygon with no stacked fills its fill; a layer read in place from its file draws its levels a batch of features at a time, and displaced points their marks a point at a time, both said), "outlineLevel"?: 0..255|null (for a layer with polygons: the level its outlines draw at, over that level's fills, so they lie over every neighbour's fill; null: each with its own top fill)} (one of on and outlineLevel at least; the answer gives both)"#),
+        .params(r#"{"layer"?, "on"?: bool (draw every feature's stacked strokes (a point layer's marks, a polygon layer's fills) of one level before the next, so casings join under the cores; a point with no marks draws its marker at level 0, a polygon with no stacked fills its fill; a layer read in place from its file draws its levels a batch of features at a time, and displaced points their marks a point at a time, both said), "outlineLevel"?: 0..255|null (for a layer with polygons: the level its outlines draw at, over that level's fills, so they lie over every neighbour's fill; null: each with its own top fill), "classOrder"?: bool|"last"|"first" (true or last: a layer of Unique Values draws its other values' features first, then its first class's and its last class's on top, each class in the data's order, as ArcGIS does; first: the first class on top, as its map services do; false: all in the data's order; a layer read in place from its file does so a batch of features at a time)} (one of on, outlineLevel and classOrder at least; the answer gives them all)"#),
         C::new("layer.invertPolygons", "Fill Outside Polygons", "Style › Drawing", |s, p| {
             let on = b(p, "on").ok_or("give on (true or false)")?;
             let id = s.layer_id(p)?;

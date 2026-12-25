@@ -18,6 +18,8 @@ const APPROXIMATED: LossCode = LossCode::ApproximatedArcgisRenderer;
 const DROPPED: LossCode = LossCode::DroppedArcgisRenderer;
 /// The most classes read of one renderer.
 const MAX_CLASSES: usize = 10_000;
+/// Set by the reader of map services: its features are drawn in the data's order, not by class.
+pub(super) const DATA_ORDER: &str = "rustgisDataOrder";
 /// The shapes a legend draws a class's symbol on (`LegendItemPatch`).
 const PATCHES: &[&str] = &[
     "Default",
@@ -115,11 +117,10 @@ fn read_with(v: &Value, geometry: GeometryType, levels: Option<&Levels>, style: 
     r.style.symbol_by.get_or_insert_with(SymbolBy::default);
     r.style.size_by.get_or_insert(None);
     r.style.stroke_levels = Some(levels.is_some());
-    // ArcGIS draws unique values class by class, the last class on top, and class breaks in the
-    // features' order.
-    if kind(v) == "CIMUniqueValueRenderer" {
-        r.style.class_order = crate::ClassOrder::LastOnTop;
-    }
+    // ArcGIS Pro draws unique values class by class, the last on top (and classes of numbers in
+    // the data's order), but its older engine didn't ([`DATA_ORDER`]).
+    let by_class = matches!(r.style.renderer, Some(Renderer::Unique { .. })) && !flag(v, DATA_ORDER);
+    r.style.class_order = Some(if by_class { crate::ClassOrder::LastOnTop } else { crate::ClassOrder::Features });
     r.style.marker_rotation.get_or_insert(None);
 }
 

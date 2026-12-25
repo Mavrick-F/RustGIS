@@ -104,21 +104,21 @@ fn drawn(s: &Session, layer: &str) -> String {
 fn a_layers_symbol_comes_with_it() {
     let mut s = sample();
     s.run("project.importArcgis", &json!({"text": styled("gone", 200), "dir": "/nowhere"})).unwrap();
-    assert!(drawn(&s, "Towns").contains("c80000"), "{}", drawn(&s, "Towns"));
+    assert!(drawn(&s, "Towns").contains("[200,0,0,"), "{}", drawn(&s, "Towns"));
 }
 
 #[test]
 fn a_layer_takes_the_look_of_a_files_layer() {
     let mut s = sample();
     s.run("style.importArcgis", &json!({"layer": "Cities", "text": styled("gone", 201), "from": "Towns"})).unwrap();
-    assert!(drawn(&s, "Cities").contains("c90000"));
+    assert!(drawn(&s, "Cities").contains("[201,0,0,"));
     // The one layer that fits, its place, and refusals.
     s.run("style.importArcgis", &json!({"layer": "Cities", "text": styled("gone", 202)})).unwrap();
-    assert!(drawn(&s, "Cities").contains("ca0000"));
+    assert!(drawn(&s, "Cities").contains("[202,0,0,"));
     let e = s.run("style.importArcgis", &json!({"layer": "Cities", "text": styled("gone", 203), "from": "Roads"})).unwrap_err();
     assert!(e.contains("Towns"), "{e}");
     assert!(s.run("style.importArcgis", &json!({"layer": "Countries", "text": styled("gone", 203)})).is_err());
-    assert!(drawn(&s, "Cities").contains("ca0000"));
+    assert!(drawn(&s, "Cities").contains("[202,0,0,"));
 }
 
 /// A small style: a point symbol, one stored with the NUL Pro ends some with, a colour and a text symbol.
@@ -158,7 +158,7 @@ fn a_styles_symbols_are_added_or_put_on_a_layer() {
     let notes = out["notes"].to_string();
     assert!(notes.contains("single colours") && notes.contains(LossCode::DroppedArcgisLabel.spec().id), "{notes}");
     s.run("style.importArcgis", &json!({"layer": "Cities", "path": path, "from": "dark dot"})).unwrap();
-    assert!(drawn(&s, "Cities").contains("640000"));
+    assert!(drawn(&s, "Cities").contains("[100,0,0,"));
     let e = s.run("style.importArcgis", &json!({"layer": "Cities", "path": path})).unwrap_err();
     assert!(e.contains("Red dot"), "{e}");
     assert!(s.run("style.addArcgis", &json!({"text": "{}"})).is_err());
@@ -277,7 +277,7 @@ fn a_services_layer_comes_with_its_look() {
     assert_eq!(out["layers"], json!(["Notes"]), "{out}");
     let l = s.map().layer_by_name("Notes").unwrap();
     assert_eq!((l.dataset.features.len(), l.geometry_type()), (1, GeometryType::Point));
-    assert!(drawn(&s, "Notes").contains("c80a14"), "{}", drawn(&s, "Notes"));
+    assert!(drawn(&s, "Notes").contains("[200,10,20,"), "{}", drawn(&s, "Notes"));
 }
 
 /// Imports every file of the folder `RUSTGIS_ARCGIS_FILES` names, for a person looking at what real
@@ -354,10 +354,10 @@ fn addresses() {
 fn pop_ups_and_templates_come_with_the_layer_and_what_its_fields_cant_hold_is_said() {
     let dir = std::env::temp_dir().join(format!("rustgis-arcgis-templates-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("trees.csv"), "KIND,AGE\noak,120\n").unwrap();
+    std::fs::write(dir.join("trees.csv"), "KIND,AGE,X,Y\noak,120,1,2\n").unwrap();
     let doc = |dataset: &str| {
         json!({"type": "CIMMapDocument", "mapDefinition": {"type": "CIMMap", "name": "m", "standaloneTables": ["CIMPATH=t.json"]}, "tableDefinitions": [
-        {"type": "CIMStandaloneTable", "name": "Trees", "uRI": "CIMPATH=t.json", "displayField": "KIND",
+        {"type": "CIMStandaloneTable", "name": "Trees", "uRI": "CIMPATH=t.json", "displayField": "KIND", "definitionExpression": "AGE > 5",
             "dataConnection": {"type": "CIMStandardDataConnection", "workspaceFactory": "DelimitedTextFile", "workspaceConnectionString": "DATABASE=.", "dataset": dataset},
             "popupInfo": {"type": "CIMPopupInfo", "title": "A {KIND}", "mediaInfos": [{"type": "CIMTableMediaInfo", "fields": ["AGE"]}]},
             "rowTemplates": [{"type": "CIMRowTemplate", "name": "Oak", "defaultValues": {"type": "PropertySet", "propertySetItems": ["kind", "oak", "AGE", "old", "GONE", 1]}}]}]})
@@ -374,9 +374,11 @@ fn pop_ups_and_templates_come_with_the_layer_and_what_its_fields_cant_hold_is_sa
     let id = l.id;
     let shown = s.run("identify.popup", &json!({"layer": id, "row": 0})).unwrap();
     assert_eq!((shown["title"].as_str(), &shown["parts"][0]["fields"]["rows"]), (Some("A oak"), &json!([["AGE", "120"]])));
-    // Data that isn't found: both wait for it.
-    s.run("project.importArcgis", &json!({"text": doc("gone.csv"), "dir": dir.to_string_lossy()})).unwrap();
-    let l = s.map().layers.first().unwrap();
-    assert!(l.popup.is_some() && l.design.templates.len() == 1);
+    // A table of the project has neither: said.
+    std::fs::write(dir.join("kinds.csv"), "KIND,AGE\noak,120\n").unwrap();
+    let out = s.run("project.importArcgis", &json!({"text": doc("kinds.csv"), "dir": dir.to_string_lossy()})).unwrap();
+    assert_eq!(s.project.tables.last().and_then(|t| t.definition_query.as_deref()), Some("AGE > 5"));
+    let notes = out["notes"].to_string();
+    assert!(notes.contains(LossCode::DroppedArcgisPopup.spec().id) && notes.contains(LossCode::DroppedArcgisEditing.spec().id), "{notes}");
     std::fs::remove_dir_all(&dir).ok();
 }

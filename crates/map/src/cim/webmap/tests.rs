@@ -75,6 +75,54 @@ fn classes_and_values_come_with_their_symbols() {
     assert_eq!(symbols.iter().map(|s| s.fill.r()).collect::<Vec<_>>(), [30, 40]);
 }
 
+/// As ArcGIS Pro's engine draws them (its print service's own lengths, widths and shapes).
+#[test]
+fn simple_symbols_are_as_long_wide_and_far_apart_as_arcgis_draws_them() {
+    let made = |s: Value, g: &str| {
+        let mut notes = Notes::default();
+        let v = draw::renderer(&json!({"type": "simple", "symbol": s}), g, &mut notes);
+        assert!(notes.said.is_empty(), "{:?}", notes.said);
+        v["symbol"]["symbol"]["symbolLayers"].clone()
+    };
+    let line =
+        |style: &str, w: f64| made(json!({"type": "esriSLS", "style": style, "color": [0, 0, 0, 255], "width": w}), "esriGeometryPolyline");
+    let dash = |style: &str, w: f64| line(style, w)[0]["effects"][0]["dashTemplate"].clone();
+    // In the line's widths, a thin line's too.
+    assert_eq!(dash("esriSLSDash", 0.5), json!([1.5, 1.0]));
+    assert_eq!(dash("esriSLSDashDot", 2.0), json!([6.0, 4.0, 2.0, 4.0]));
+    assert!(line("esriSLSSolid", 2.0)[0].get("effects").is_none());
+    let hatch = made(json!({"type": "esriSFS", "style": "esriSFSDiagonalCross", "color": [0, 0, 0, 255]}), "esriGeometryPolygon");
+    let lines = hatch.as_array().unwrap();
+    assert_eq!(
+        lines.iter().map(|l| (l["rotation"].as_f64(), l["separation"].as_f64())).collect::<Vec<_>>(),
+        [(Some(45.0), Some(5.25)), (Some(-45.0), Some(5.25))]
+    );
+    // A cross has an area of its own, filled.
+    let cross = made(json!({"type": "esriSMS", "style": "esriSMSCross", "color": [9, 0, 0, 255], "size": 10}), "esriGeometryPoint");
+    let graphic = &cross[0]["markerGraphics"][0];
+    assert_eq!(graphic["geometry"]["rings"][0].as_array().unwrap().len(), 13);
+    assert_eq!(graphic["symbol"]["symbolLayers"][0]["type"], "CIMSolidFill");
+}
+
+/// ArcGIS Pro draws unique values class by class, its map services with the first on top; a service
+/// published from ArcMap doesn't.
+#[test]
+fn unique_values_draw_class_by_class() {
+    let of = |more: Value| {
+        let mut def = json!({"drawingInfo": {"renderer": {"type": "uniqueValue", "field1": "KIND",
+            "uniqueValueInfos": [{"value": "a", "symbol": dot(10)}]}}});
+        def.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let (maps, report) = read(&web_map(json!([towns(json!({"layerDefinition": def}))])));
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        maps[0].layers[1].style.class_order
+    };
+    use crate::ClassOrder::{Features, FirstOnTop, LastOnTop};
+    assert_eq!(of(json!({})), Some(LastOnTop));
+    assert_eq!(of(json!({"currentVersion": 11.5, "canModifyLayer": true})), Some(FirstOnTop));
+    assert_eq!(of(json!({"currentVersion": 10.61, "canModifyLayer": true})), Some(Features));
+    assert_eq!(of(json!({"currentVersion": 10.61, "canModifyLayer": true, "cimVersion": "2.2.0"})), Some(FirstOnTop));
+}
+
 #[test]
 fn several_fields_are_split_at_their_delimiter() {
     let r = json!({"type": "uniqueValue", "field1": "A", "field2": "B", "fieldDelimiter": ", ",
@@ -301,17 +349,13 @@ fn a_services_reference_scale_is_its_symbols() {
 }
 
 #[test]
-fn unique_values_draw_class_by_class() {
-    let renderer = json!({"type": "uniqueValue", "field1": "KIND", "uniqueValueInfos": [
-        {"value": "a", "symbol": dot(10)}, {"value": "b", "symbol": dot(20)}]});
-    let order = |more: Value| {
-        let mut v = json!({"id": 0, "name": "Wells", "type": "Feature Layer", "geometryType": "esriGeometryPoint",
-            "url": "https://e.org/arcgis/rest/services/W/MapServer/0", "drawingInfo": {"renderer": renderer}});
-        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+fn a_map_services_first_class_is_on_top() {
+    let order = |renderer: Value| {
+        let v = json!({"id": 0, "name": "Wells", "type": "Feature Layer", "geometryType": "esriGeometryPoint", "canModifyLayer": false,
+            "drawingInfo": {"renderer": renderer}});
         read(&json!({"url": "https://e.org/arcgis/rest/services/W/MapServer", "layers": [v]})).0[0].layers[0].style.class_order
     };
-    assert_eq!(order(json!({})), crate::ClassOrder::LastOnTop);
-    assert_eq!(order(json!({"canScaleSymbols": false})), crate::ClassOrder::FirstOnTop);
-    let simple = json!({"type": "simple", "symbol": dot(1)});
-    assert_eq!(order(json!({"drawingInfo": {"renderer": simple}, "canScaleSymbols": false})), crate::ClassOrder::Features);
+    let breaks = json!({"type": "classBreaks", "field": "N", "classBreakInfos": [{"classMaxValue": 5, "symbol": dot(1)}]});
+    assert_eq!(order(breaks), Some(crate::ClassOrder::FirstOnTop));
+    assert_eq!(order(json!({"type": "simple", "symbol": dot(1)})), Some(crate::ClassOrder::Features));
 }

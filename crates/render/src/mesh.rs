@@ -588,8 +588,11 @@ pub(crate) fn collect_layer(
     // band's tiles are many times the layer's size, so most of a layer on its tiles can be off
     // its ground.
     let off_ground = tiling.as_ref().and_then(|t| Some((t.band?, ground_reach(layer, t, side?, wireframe, ppp, map_per_px)? + t.margin)));
-    for (row, g) in geoms.iter().enumerate() {
-        let Some(g) = g else { continue };
+    let by_class = layer.rows_by_class(geoms.len(), |r| rows.get(r) == Some(&true) && geoms.get(r).is_some_and(Option::is_some));
+    let sequence = by_class.as_ref().map_or(geoms.len(), Vec::len);
+    for at in 0..sequence {
+        let row = by_class.as_ref().map_or(Some(at), |o| o.get(at).copied()).unwrap_or(at);
+        let Some(Some(g)) = geoms.get(row) else { continue };
         // Culled on the extent the CPU path culls on (the full geometry's, cached), so both
         // backends keep the same features; the globe has none cached.
         let e = extents.get(row).copied().unwrap_or_else(|| g.extent());

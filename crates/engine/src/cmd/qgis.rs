@@ -803,6 +803,26 @@ fn add_layer(
                 f.alias = Some(alias.clone());
             }
         }
+    } else if matches!(added, Ok(Some(_))) {
+        // A table of the project, or pictures: neither is clicked on the map nor drawn into.
+        use rustgis_map::popup::Part;
+        let whole = |p: &Part| matches!(p, Part::Fields { title, rows } if title.is_empty() && rows.is_empty());
+        if layer.popup.as_ref().is_some_and(|p| !p.scripts.is_empty() || !p.parts.iter().all(whole)) {
+            report.lost(
+                &layer.name,
+                NoteKind::Skipped,
+                LossCode::DroppedArcgisPopup,
+                "its pop-up: a table without places and a layer of pictures have none",
+            );
+        }
+        if !layer.templates.is_empty() {
+            report.lost(
+                &layer.name,
+                NoteKind::Skipped,
+                LossCode::DroppedArcgisEditing,
+                format!("its feature templates ({}): a table without places has none", layer.templates.len()),
+            );
+        }
     }
     if !(this && feature_layer(s, s.active_layer)) {
         layer.style.not_pictured(&layer.name, report);
@@ -932,6 +952,7 @@ fn add_styled_layer(
     }
     // The filter a web feature layer's source sets, read as its definition query.
     let mut service_filter = None;
+    let last_table = s.project.tables.last().map(|t| t.id);
     match &layer.source {
         Source::File { path, layer: table, ignored, .. } => {
             if !ignored.is_empty() {
@@ -1364,6 +1385,18 @@ fn add_styled_layer(
     }
     // A standalone table goes with the project's tables: no layer to style.
     if layer.kind == "table" {
+        if let Some(q) = &layer.definition_query {
+            let filtered = match s.project.tables.last_mut().filter(|t| Some(t.id) != last_table) {
+                Some(t) => {
+                    let q = if report.app == App::ArcGis { by_feature_id(q, &t.dataset).into_owned() } else { q.clone() };
+                    parse_imported(&q, &t.dataset).map(|_| t.definition_query = Some(q))
+                }
+                None => Err("it isn't a table of the project here".into()),
+            };
+            if let Err(e) = filtered {
+                report.skipped(name, format!("its filter `{q}` ({e})"));
+            }
+        }
         return Ok(Some(name.to_string()));
     }
     let id = s.active_layer.ok_or("the layer wasn't added")?;

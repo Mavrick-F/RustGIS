@@ -45,6 +45,7 @@ mod raster;
 pub mod raster_export;
 mod repel;
 pub mod report;
+mod seen_labels;
 mod shadow;
 mod single_image;
 mod square_labels;
@@ -8039,8 +8040,6 @@ fn render_frame_attempt(
                 && !layer.has_fills()
                 // Outlines at a level of their own go down after every fill below it.
                 && !layer.draws_fill_levels()
-                // Class by class, as the CPU draws it.
-                && layer.class_order.is_features()
                 && layer.marker_rotation.is_none()
                 && layer.diagram.is_none()
                 // Symbols and classes by expression are styled per feature on the CPU.
@@ -8303,20 +8302,13 @@ fn render_frame_attempt(
                     let level_room = if levels || fill_levels { *level_room_cell.get_or_init(levels_room) } else { 0 };
                     // Vertices drawn since the stop was last looked at (see `cancel`).
                     let mut since_look = 0usize;
-                    // Class by class, each class's features in their own order ([`ClassOrder`]).
-                    let by_class: Option<Vec<usize>> = (!layer.class_order.is_features() && inverted.is_none()).then(|| {
-                        let mut turns: Vec<(usize, usize)> = (0..drawn.len())
-                            .filter(|r| rows.get(*r) == Some(&true))
-                            .map(|r| (layer.class_order.turn(styler.class_key(r)), r))
-                            .collect();
-                        turns.sort_unstable();
-                        turns.into_iter().map(|(_, r)| r).collect()
-                    });
                     // A layer filled outside its polygons draws its classes in their order.
                     let in_order: Box<dyn Iterator<Item = (usize, &Option<&Geometry>)>> = match &inverted {
                         Some(inv) => Box::new(inv.hosts.iter().chain(&others).filter_map(|&r| Some((r, drawn.get(r)?)))),
-                        None => match &by_class {
-                            Some(order) => Box::new(order.iter().filter_map(|&r| Some((r, drawn.get(r)?)))),
+                        None => match layer
+                            .rows_by_class(drawn.len(), |r| rows.get(r) == Some(&true) && drawn.get(r).is_some_and(Option::is_some))
+                        {
+                            Some(order) => Box::new(order.into_iter().filter_map(|r| Some((r, drawn.get(r)?)))),
                             None => Box::new(drawn.iter().enumerate()),
                         },
                     };
@@ -9220,6 +9212,7 @@ fn render_frame_attempt(
                 };
                 let any_inside =
                     labels.in_order().zip(&label_fields).any(|(c, f)| f.is_some() && c.other_positions && c.places_inside_polygons());
+                let any_part = labels.in_order().zip(&label_fields).any(|(c, f)| f.is_some() && c.parts_in_view().is_some());
                 // Labels moved by hand (the Move Label tool): any class's, its feature known by
                 // its id. Where one was put is in view or not whatever its feature's place.
                 let any_moved = labels.in_order().zip(&label_fields).any(|(c, f)| f.is_some() && !c.moved.is_empty());
@@ -9355,7 +9348,7 @@ fn render_frame_attempt(
                             && classes.classes_of(ds_ptr, row).any(|(_, c)| moved_to(c, fid).is_some())
                     };
                     let reaches_view = || {
-                        ((any_along && matches!(g, Geometry::Line(_))) || (any_inside && matches!(g, Geometry::Polygon(_))))
+                        ((any_along && matches!(g, Geometry::Line(_))) || ((any_inside || any_part) && matches!(g, Geometry::Polygon(_))))
                             && extent_in_view()
                     };
                     let held_round = || matches!(g, Geometry::Polygon(_)) && locked_rounds.contains(&label_id(row));
@@ -9389,7 +9382,12 @@ fn render_frame_attempt(
                         }
                         // Moved by hand: one label, upright, where it was put.
                         let moved = if any_moved { moved_to(class, fid) } else { None };
-                        if point.is_none() && moved.is_none() && !along_line(class.placement, g) && !goes_inside(class, g) {
+                        if point.is_none()
+                            && moved.is_none()
+                            && !along_line(class.placement, g)
+                            && !goes_inside(class, g)
+                            && !(class.parts_in_view().is_some() && matches!(g, Geometry::Polygon(_)))
+                        {
                             continue;
                         }
                         // Its feature's place, for a callout's line back to it: off the screen too
@@ -9868,6 +9866,72 @@ fn render_frame_attempt(
                             places.push((0, cx, cy, None, glyphs));
                             text = unwrapped.take().unwrap_or_default();
                             box_area = box_of(&text);
+                        } else if let (Some(parts), Geometry::Polygon(_)) = (class.parts_in_view(), g) {
+                            // In the middle of what shows of it. Locked, where it was on the map.
+                            let held = lock.as_ref().and(map.label_lock_line_anchors.get(&(lid, label_id(row), ci, 0))).copied();
+                            let shape = unmerged.get(row).copied().flatten().unwrap_or(drawn);
+                            let size = (f64::from(bw * label_factor), f64::from(bh * label_factor));
+                            let rings: Vec<Vec<Vec<(f64, f64)>>> = match shape {
+                                Geometry::Polygon(polys) => area_labels::screen_parts(ctx, polys).unwrap_or_default(),
+                                _ => Vec::new(),
+                            }
+                            .into_iter()
+                            .map(|part| {
+                                let there = |p| to_shown(p).map(|(x, y)| (f64::from(x), f64::from(y)));
+                                part.into_iter().map(|ring| ring.into_iter().filter_map(there).collect()).collect()
+                            })
+                            .collect();
+                            let mut found = seen_labels::places(rings, (shown_w, shown_h), size);
+                            if parts == rustgis_map::symbology::LabelParts::Largest {
+                                found.truncate(1);
+                            }
+                            let turned = exprs
+                                .and_then(|e| e.angle(ds_ptr, row))
+                                .map(|a| rustgis_tiles::symbols::upright(a.to_radians()))
+                                .filter(|a| *a != 0.0);
+                            let mut at: Vec<(f32, f32)> = found.iter().filter_map(|f| from_shown((f.at.0 as f32, f.at.1 as f32))).collect();
+                            let held = held.and_then(|anchor| match &globe {
+                                Some(globe) => globe.forward(anchor),
+                                None => flat.forward(anchor).map(|p| view.to_screen(p)),
+                            });
+                            if let Some((x, y)) = held {
+                                let here = (x as f32, y as f32);
+                                match at.first_mut() {
+                                    Some(first) => *first = here,
+                                    None => at.push(here),
+                                }
+                            }
+                            if let Some(&(fx, fy)) = at.first()
+                                && from.is_none()
+                            {
+                                anchor = Some((f64::from(fx), f64::from(fy)));
+                            }
+                            // Whether its text is whole inside, on one line and on two (#4855).
+                            if may_stack
+                                && turned.is_none()
+                                && lock.is_none()
+                                && let Some(first) = found.first()
+                                && let Some(two) = rustgis_map::symbology::stacked(&text)
+                            {
+                                let two = (text::spaced_block_width(&two, csize, face, class.spacing), text::block_height(&two, csize));
+                                let holds =
+                                    |(w, h): (f32, f32)| u8::from(first.holds((f64::from(w * label_factor), f64::from(h * label_factor))));
+                                inside = (holds((bw, bh)) * AS_BUILT) | (holds(two) * ON_TWO);
+                            }
+                            if display.locked && lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
+                                let on_map = |(x, y): (f32, f32)| match &globe {
+                                    Some(globe) => globe.inverse(f64::from(x), f64::from(y)),
+                                    None => flat.inverse(view.camera.to_map(f64::from(x), f64::from(y), view.width, view.height)),
+                                };
+                                line_places = Some(LinePlaces {
+                                    anchors: at.first().map(|p| on_map(*p)).into_iter().collect(),
+                                    ..Default::default()
+                                });
+                            }
+                            for (i, at) in at.into_iter().enumerate() {
+                                let (x, y) = place_at(at, class.placement);
+                                places.push((i, x, y, turned, Vec::new()));
+                            }
                         } else {
                             let (lx, ly) = place(class.placement);
                             // Turned by its angle expression (degrees clockwise), about its centre,
@@ -14782,16 +14846,26 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
 /// without view effects; anything else, and what is pixels by nature, as pictures.
 /// Returns an actionable error if a linked archive changes during the complete drawing.
 pub fn render_drawing(map: &mut Map, view: &View) -> Result<vector::Drawing, String> {
+    drawing_with(map, view, true)
+}
+
+/// [`render_drawing`] without the scale bar and credits an exported map has, for a map set in a
+/// page or a comparison that has its own: the caller says the credits.
+pub fn render_bare_drawing(map: &mut Map, view: &View) -> Result<vector::Drawing, String> {
+    drawing_with(map, view, false)
+}
+
+fn drawing_with(map: &mut Map, view: &View, furnished: bool) -> Result<vector::Drawing, String> {
     let revisions = archive_revisions([&*map]);
     let mut failed_source = None;
-    match render_drawing_inner(map, view, &mut failed_source) {
+    match render_drawing_inner(map, view, furnished, &mut failed_source) {
         Ok(drawing) => revisions.finish(map, failed_source, Some(drawing), "could not draw the map"),
         Err(why) => revisions.finish(map, failed_source, None, &why),
     }
 }
 
 /// Completes the recording, retaining a fatal source's identity through the pixel fallback.
-fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u64>) -> Result<vector::Drawing, String> {
+fn render_drawing_inner(map: &mut Map, view: &View, furnished: bool, failed_source: &mut Option<u64>) -> Result<vector::Drawing, String> {
     let r = render_complete_recorded(map, view, failed_source).ok_or_else(|| "could not draw the map".to_string())?;
     refuse_incomplete(map, (&r.partial, &r.pending_in_place), "drawing")?;
     let mut pm = match r.recorded {
@@ -14805,8 +14879,10 @@ fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u
         }
     };
     draw_labels(&mut pm, (&r.unplaced, &r.labels, &r.label_layers), map, view.pixels_per_point as f32);
-    text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
-    draw_export_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32);
+    if furnished {
+        text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
+        draw_export_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32);
+    }
     pm.into_drawing().ok_or_else(|| "could not complete the drawing".to_string())
 }
 
@@ -24581,6 +24657,50 @@ mod tests {
         assert_eq!((p.red(), p.green(), p.blue()), (255, 0, 0), "the polygon, last, is over the line");
         let notes = approximations::take();
         assert!(!notes.iter().any(|n| n.contains("a feature at a time")), "{notes:?}");
+    }
+
+    #[test]
+    fn unique_values_draw_class_by_class_where_the_layer_says_so() {
+        // Three points on one spot: "a" (the last class), "b" (the first), and one of neither.
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let kind = rustgis_data::Field::new("kind", rustgis_data::FieldType::Text);
+        let mut d = Dataset::new("towns", GeometryType::Point, vec![kind]);
+        for k in ["a", "b", "c"] {
+            d.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![rustgis_data::Value::Text(k.into())]);
+        }
+        let id = m.add_dataset(d);
+        let of = |c: Rgba| Symbol { fill: c, stroke_width: 0.0, size: 20.0, ..Symbol::default_for(GeometryType::Point, 0) };
+        let (red, green, blue) = (Rgba::rgb(255, 0, 0), Rgba::rgb(0, 255, 0), Rgba::rgb(0, 0, 255));
+        m.layer_mut(id).unwrap().renderer = rustgis_map::Renderer::Unique {
+            field: "kind".into(),
+            classes: vec![("b".into(), of(green)), ("a".into(), of(red))],
+            other: of(blue),
+            ramp: rustgis_map::Ramp::Ember,
+            class_labels: Default::default(),
+            other_label: None,
+            class_strokes: Default::default(),
+            other_strokes: Vec::new(),
+            class_fills: Default::default(),
+            other_fills: Vec::new(),
+            expression: None,
+            keep_order: false,
+            off: Default::default(),
+            other_off: false,
+        };
+        let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 100.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        let top = |m: &mut Map| {
+            let r = render(m, &view).unwrap();
+            let p = r.pixmap.pixel(50, 50).unwrap();
+            Rgba::rgb(p.red(), p.green(), p.blue())
+        };
+        assert_eq!(top(&mut m), blue, "the data's last feature");
+        assert!(m.layers[0].rows_by_class(3, |_| true).is_none());
+        m.layer_mut(id).unwrap().class_order = rustgis_map::ClassOrder::LastOnTop;
+        assert_eq!(top(&mut m), red, "the last class");
+        assert_eq!(m.layers[0].rows_by_class(3, |_| true), Some(vec![2, 1, 0]));
+        assert_eq!(m.layers[0].rows_by_class(3, |r| r != 1), Some(vec![2, 0]), "those drawn alone");
     }
 
     #[test]

@@ -226,6 +226,7 @@ pub const CAPABILITIES: &[&str] = &[
     CLASSES_OFF,
     FILL_LEVELS,
     LINE_ARROWS,
+    ARCGIS_DRAWING,
     "tile-resampling",
     "tile-mask",
     "layout-page-color",
@@ -257,7 +258,6 @@ pub const CAPABILITIES: &[&str] = &[
     POINT_CLUSTERS,
     FEATURES_MERGED,
     POLYGONS_INVERTED,
-    DRAWN_BY_CLASS,
     MAP_UNITS_SCALE,
     DEGREES_MAP,
     "layout-element-anchor",
@@ -324,9 +324,6 @@ pub(crate) const POINT_CLUSTERS: &str = "point-clusters";
 /// A layer whose features of one class are merged before they're drawn (#882 piece 8d): an older
 /// reader would draw each feature with its own outline, and save it so.
 pub(crate) const FEATURES_MERGED: &str = "features-merged";
-/// A layer of unique values drawn class by class (`Layer::class_order`): an older reader would draw
-/// its features in their own order and save it so.
-pub(crate) const DRAWN_BY_CLASS: &str = "drawn-by-class";
 /// A map whose scale is of its own units (`ViewSettings::plane_scale`), as ArcGIS's: an older
 /// reader would show other layers at a scale, taking it for the ground's, and save it so.
 pub(crate) const MAP_UNITS_SCALE: &str = "map-units-scale";
@@ -348,6 +345,9 @@ pub(crate) const FILL_LEVELS: &str = "fill-levels";
 /// A line drawn with an arrow along it (`LineStroke::arrow`, #882 piece 9b): an older reader
 /// would draw the stroke as a plain line and save the project without the arrow.
 pub(crate) const LINE_ARROWS: &str = "line-arrows";
+/// Drawn with what ArcGIS's symbols brought (`Layer::draws_as_arcgis`): an older reader would
+/// draw it otherwise, or refuse a fill's kind, and save the project without it.
+pub(crate) const ARCGIS_DRAWING: &str = "arcgis-drawing";
 /// A point layer drawn displaced (`Aggregation::displacement`, #882 piece 8c): an older reader
 /// would draw it as bins and save it so.
 pub(crate) const POINT_DISPLACEMENT: &str = "point-displacement";

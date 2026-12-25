@@ -227,7 +227,7 @@ impl LegendCount {
     }
 }
 
-/// The order a layer of unique values draws its features in.
+/// The order a layer of classes draws its features in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClassOrder {
@@ -246,12 +246,13 @@ impl ClassOrder {
         *self == ClassOrder::Features
     }
 
-    /// The turn a feature of `class` (as [`symbology::Renderer::class_key`] numbers it) draws at.
-    pub fn turn(self, class: Option<usize>) -> usize {
+    /// The turn a feature of `class` (as [`symbology::Renderer::class_key`] numbers it) draws at;
+    /// those of no class first.
+    pub fn turn(self, class: Option<usize>) -> u32 {
         match (self, class.filter(|c| *c < usize::MAX)) {
             (ClassOrder::Features, _) | (_, None) => 0,
-            (ClassOrder::LastOnTop, Some(c)) => c + 1,
-            (ClassOrder::FirstOnTop, Some(c)) => usize::MAX - c,
+            (ClassOrder::LastOnTop, Some(c)) => u32::try_from(c).unwrap_or(u32::MAX).saturating_add(1),
+            (ClassOrder::FirstOnTop, Some(c)) => u32::MAX - u32::try_from(c).unwrap_or(u32::MAX - 1),
         }
     }
 }
@@ -356,7 +357,7 @@ pub struct Layer {
     /// instead of cutting across them where lines meet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stroke_levels: bool,
-    /// Whether a layer of unique values draws class by class, and which class ends up on top
+    /// Whether a layer of classes draws class by class, and which class ends up on top
     /// ([`ClassOrder`]). A layer read in place orders each batch it reads.
     #[serde(default, skip_serializing_if = "ClassOrder::is_features")]
     pub class_order: ClassOrder,
@@ -2072,6 +2073,20 @@ impl Layer {
         (symbol, strokes.unwrap_or(&self.line_strokes), fills.unwrap_or(&self.fill_layers))
     }
 
+    /// The rows `drawn` holds true for in the order they draw, while it draws them class by class
+    /// ([`Layer::class_order`]) and has classes; `None` in the data's order. Holds 8 bytes a row.
+    pub fn rows_by_class(&self, rows: usize, drawn: impl Fn(usize) -> bool) -> Option<Vec<usize>> {
+        if self.class_order.is_features() || self.graphics || !matches!(self.renderer, Renderer::Unique { .. } | Renderer::Graduated { .. })
+        {
+            return None;
+        }
+        let classer = self.renderer.classer(&self.dataset, None);
+        let key = |row: usize| self.class_order.turn(self.renderer.class_key(&self.dataset, row, &classer));
+        let mut order: Vec<(u32, u32)> = (0..rows).filter(|r| drawn(*r)).filter_map(|r| Some((key(r), u32::try_from(r).ok()?))).collect();
+        order.sort_unstable();
+        Some(order.into_iter().map(|(_, r)| r as usize).collect())
+    }
+
     /// Whether its polygons draw in levels: symbol levels on, with stacked fills (each at its level)
     /// or an outline level; a polygon of one fill and its outline is otherwise drawn whole at level 0.
     pub fn draws_fill_levels(&self) -> bool {
@@ -2107,6 +2122,20 @@ impl Layer {
     /// ([`symbology::LineStroke::arrow`]).
     pub fn draws_arrows(&self) -> bool {
         symbology::strokes_have_arrows(&self.line_strokes) || self.renderer.any_class_strokes(symbology::strokes_have_arrows)
+    }
+
+    /// Whether it is drawn with what ArcGIS's symbols brought: features class by class
+    /// ([`Layer::class_order`]), strokes fitted to their lines, markers at a line's ends, fills
+    /// along or about an edge, or a symbol for the values of no class.
+    pub fn draws_as_arcgis(&self) -> bool {
+        !self.class_order.is_features()
+            || symbology::strokes_are_fitted(&self.line_strokes)
+            || self.fill_layers.iter().any(|f| f.pattern.about_edges())
+            || self.renderer.draws_as_arcgis()
+            || self
+                .hidden_fills
+                .as_ref()
+                .is_some_and(|h| h.fills.iter().chain(h.class_fills.iter().flat_map(|(_, f)| f)).any(|f| f.pattern.about_edges()))
     }
 
     /// Whether any marker the layer keeps is an image ([`Marker::Picture`]): its renderer's, its

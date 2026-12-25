@@ -1208,3 +1208,49 @@ fn a_lock_keeps_a_place_inside() {
         assert!((after.x - before.x).abs() < 2e-3 && (after.y - before.y).abs() < 2e-3, "{taken}: {before:?} {after:?}");
     }
 }
+
+/// [`map`], its labels in the middle of what shows of their polygons.
+fn seen(geometry: Geometry, parts: rustgis_map::symbology::LabelParts) -> (Map, u32) {
+    let (mut m, id) = map(geometry, false);
+    m.layer_mut(id).unwrap().labels.default.in_view = Some(parts);
+    (m, id)
+}
+
+#[test]
+fn a_label_in_the_part_in_view_moves_with_the_view() {
+    use rustgis_map::symbology::LabelParts;
+    let v = view();
+    // Its left side is far out of view: the label is in the middle of the strip in view.
+    let wide = ring(&[(-9.0, -0.1), (0.1, -0.1), (0.1, 0.1), (-9.0, 0.1)]);
+    let (mut m, _) = seen(Geometry::Polygon(vec![vec![wide.clone()]]), LabelParts::Largest);
+    let (right, _) = v.camera.to_screen(lonlat_to_merc(c(0.1, 0.0)), v.width, v.height);
+    assert!(near(one(&mut m, &v), (right as f32 / 2.0, 300.0)), "{:?}", places(&mut m, &v));
+    // Without the setting, at its label point, out of view: none.
+    let (mut m, _) = map(Geometry::Polygon(vec![vec![wide]]), false);
+    assert_eq!(places(&mut m, &v), []);
+}
+
+#[test]
+fn the_largest_part_or_each_is_labelled() {
+    use rustgis_map::symbology::LabelParts;
+    let v = view();
+    let two = || Geometry::Polygon(vec![vec![square(-0.2, 0.0, 0.05)], vec![square(0.2, 0.0, 0.1)]]);
+    let (mut m, _) = seen(two(), LabelParts::Largest);
+    let (x, _) = one(&mut m, &v);
+    assert!(x > 400.0, "{x}");
+    let (mut m, _) = seen(two(), LabelParts::Each);
+    assert_eq!(places(&mut m, &v).len(), 2);
+}
+
+#[test]
+fn a_locked_label_in_the_part_in_view_stays_on_the_map() {
+    use rustgis_map::symbology::LabelParts;
+    let wide = ring(&[(-9.0, -0.1), (0.1, -0.1), (0.1, 0.1), (-9.0, 0.1)]);
+    let (mut m, _) = seen(Geometry::Polygon(vec![vec![wide]]), LabelParts::Largest);
+    m.label_display.locked = true;
+    let v = view();
+    let before = at(&v, one(&mut m, &v));
+    let moved = view_at(-0.1, 0.0);
+    let after = at(&moved, one(&mut m, &moved));
+    assert!((before.x - after.x).abs() < 1e-3, "{before:?} {after:?}");
+}
