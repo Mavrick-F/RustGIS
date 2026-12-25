@@ -135,7 +135,9 @@ impl Surface {
         let value = |i: usize, j: usize| outside.get(j * self.columns + i).map_or(f64::INFINITY, |v| f64::from(*v));
         let inside = |i: usize, j: usize| value(i, j) <= 0.0;
         for j in 0..self.rows.saturating_sub(1) {
-            crate::progress::check()?;
+            if j.is_multiple_of(64) {
+                crate::progress::check()?;
+            }
             for i in 0..self.columns.saturating_sub(1) {
                 let corners = [inside(i, j), inside(i + 1, j), inside(i + 1, j + 1), inside(i, j + 1)];
                 let case = corners.iter().enumerate().fold(0, |c, (k, on)| c | usize::from(*on) << k);

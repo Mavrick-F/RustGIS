@@ -661,7 +661,7 @@ fn areas(
         return Err(format!("{TOOL}: nothing is reached within {} of the facilities", breaks.last().copied().unwrap_or(0.0)));
     }
     let made = || -> rustgis_data::Result<Vec<_>> {
-        let mut surface = rustgis_data::reach::Surface::new(area, (trim / 4.0).clamp(5.0, 100.0), 0.0, trim)?;
+        let mut surface = rustgis_data::reach::Surface::new(area, (trim / 4.0).max(5.0), 0.0, trim)?;
         for (a, ca, b, cb) in &pieces {
             surface.line(*a, *ca, *b, *cb);
         }
