@@ -159,6 +159,9 @@ variables along its records. Raster images are variables of rows, columns and co
   packed with deflate, SZIP, RLE, skipping Huffman or n-bit; dimensions and their scales;
   attributes; tables; images of any type of number, whole or in chunks, and IMCOMP ones; labels and
   descriptions. Values kept in another file are read through `File::read_with`, as in HDF5.
+- A file with many chunks has its directory in hundreds of blocks all over it. A source that gets
+  what `Source::prepare` names in one go opens a 57 MB MODIS file in 7 round trips instead of 258.
+  It should fetch those ranges as they are: rounding each up to 64 KB takes four times the bytes.
 - An error that says so: JPEG images, SZIP by releases before its second revision, which weren't
   tried, and chunks in another file.
 - A chunked image that isn't square takes whole rows of chunks for any window: HDF4 numbers the
