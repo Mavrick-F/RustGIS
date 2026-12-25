@@ -135,7 +135,10 @@ impl Dump<'_> {
         }
         if !self.options.header_only {
             let wanted = |v: &Variable| {
-                self.options.only.as_ref().is_none_or(|only| only.iter().any(|name| *name == v.name || name.trim_start_matches('/') == v.path))
+                self.options
+                    .only
+                    .as_ref()
+                    .is_none_or(|only| only.iter().any(|name| *name == v.name || name.trim_start_matches('/') == v.path))
             };
             let wanted: Vec<usize> = variables.into_iter().filter(|&v| wanted(&file.variables[v])).collect();
             if !wanted.is_empty() {
@@ -259,9 +262,16 @@ impl Dump<'_> {
                     Value::List(list) if !member.shape.is_empty() => {
                         if member.datatype == Type::Char {
                             // Rows of text.
-                            let bytes: Vec<u8> = list.iter().flat_map(|c| match c { Value::Text(c) if !c.is_empty() => c.as_bytes().to_vec(), _ => vec![0] }).collect();
+                            let bytes: Vec<u8> = list
+                                .iter()
+                                .flat_map(|c| match c {
+                                    Value::Text(c) if !c.is_empty() => c.as_bytes().to_vec(),
+                                    _ => vec![0],
+                                })
+                                .collect();
                             let row = member.shape.last().map_or(1, |&n| n.max(1) as usize);
-                            let rows: Vec<String> = bytes.chunks(row).map(|r| String::from_utf8_lossy(&quote(r, None)).into_owned()).collect();
+                            let rows: Vec<String> =
+                                bytes.chunks(row).map(|r| String::from_utf8_lossy(&quote(r, None)).into_owned()).collect();
                             return format!("{{{}}}", rows.join(", "));
                         }
                         let list: Vec<String> = list.iter().map(|v| self.value(v, member.datatype)).collect();
