@@ -178,7 +178,9 @@ fn own_symbols(features: &[Value], def: &mut Value, fields: &mut Vec<Field>) -> 
 fn cell(v: Option<&Value>, ty: FieldType, lost: &mut Lost) -> Cell {
     let Some(v) = v.filter(|v| !v.is_null()) else { return Cell::Null };
     let read = match ty {
-        FieldType::Integer => v.as_i64().or_else(|| v.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 9e15).map(|f| f as i64)).map(Cell::Int),
+        FieldType::Integer => {
+            v.as_i64().or_else(|| v.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 9e15).map(|f| f as i64)).map(Cell::Int)
+        }
         FieldType::Double => v.as_f64().filter(|f| f.is_finite()).map(Cell::Float),
         // Milliseconds since 1970.
         FieldType::DateTime => v.as_i64().and_then(|ms| DateTime::local(ms.checked_mul(1000)?)).map(Cell::DateTime),

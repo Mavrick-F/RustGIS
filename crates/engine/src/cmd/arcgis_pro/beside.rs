@@ -38,7 +38,8 @@ impl Around {
             if !met.insert(std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())) {
                 continue;
             }
-            let mut here: Vec<_> = std::fs::read_dir(&dir).into_iter().flatten().flatten().take(MAX_LOOKED.saturating_sub(looked)).collect();
+            let mut here: Vec<_> =
+                std::fs::read_dir(&dir).into_iter().flatten().flatten().take(MAX_LOOKED.saturating_sub(looked)).collect();
             looked += here.len();
             here.sort_by_key(std::fs::DirEntry::file_name);
             for e in here {
@@ -124,7 +125,11 @@ pub(super) fn find(projects: &mut [Project], dir: &str, report: &mut Report) -> 
                 let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 p.parent().map_or_else(|| name(p), |d| format!("{}/{}", name(d), name(p)))
             };
-            let text = format!("its data, not found where the file says ({}): read from {} beside it", shown(Path::new(path.as_str())), shown(new));
+            let text = format!(
+                "its data, not found where the file says ({}): read from {} beside it",
+                shown(Path::new(path.as_str())),
+                shown(new)
+            );
             *path = new.to_string_lossy().into_owned();
             report.lost(&l.name, NoteKind::Approximated, LossCode::AssumedArcgisData, text);
         }
