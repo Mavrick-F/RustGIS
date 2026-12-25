@@ -105,6 +105,10 @@ fn open(dir: &Path, case: &Value, kept: &Path) -> Res<(Session, Value)> {
     for m in &mut s.project.maps {
         m.basemap = rustgis_map::Basemap::Blank;
         m.tiles.iter_mut().for_each(|t| t.visible = false);
+        // Nor have the layers a case leaves out, which wait here for their files.
+        for l in m.layers.iter_mut().filter(|l| l.source.as_ref().is_some_and(|s| s.error.is_some())) {
+            l.visible = false;
+        }
     }
     Ok((s, answer))
 }

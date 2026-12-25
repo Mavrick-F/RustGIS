@@ -2830,8 +2830,14 @@ fn render_pass(
                 && !source.is_open()
                 && is_local_shapefile(source)
             {
+                // The map view draws the rest of a map past a source known to be missing (as an
+                // imported layer's, which waits for Repair Data Source); an export says it.
+                let known = source.error.is_some() && raster::on_screen();
                 if let Err(e) = source.open() {
                     source.error = Some(e);
+                    if known {
+                        continue;
+                    }
                     *failed_source = Some(layer.instance_id());
                     return None;
                 }

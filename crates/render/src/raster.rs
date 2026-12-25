@@ -51,6 +51,11 @@ impl Drop for ScaleView {
     }
 }
 
+/// Whether the map view's picture is being drawn, not an export's.
+pub(crate) fn on_screen() -> bool {
+    SCREEN_TILES.get()
+}
+
 pub(crate) fn with_screen_tiles<T>(screen: bool, draw: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
