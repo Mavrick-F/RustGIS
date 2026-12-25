@@ -331,6 +331,13 @@ fn features_own_symbols_go_before_their_layers_renderer() {
     let fill = |row: usize| r.symbol_for(ds, row).fill.r();
     assert_eq!([fill(0), fill(1), fill(2)], [1, 9, 2]);
     assert!(report.notes.is_empty(), "{:?}", report.notes);
+    // Symbols fixed by the layer's renderer.
+    let mut fixed = map(json!([feature(dot(1))]));
+    fixed["operationalLayers"][0]["featureCollection"]["layers"][0]["layerDefinition"]["drawingInfo"]["fixedSymbols"] = json!(true);
+    let (maps, report) = read(&fixed);
+    let l = maps[0].layers.iter().find(|l| l.name == "Notes").unwrap();
+    assert!(matches!(&l.style.renderer, Some(Renderer::Single(s)) if s.fill.r() == 9));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
 }
 
 #[test]
