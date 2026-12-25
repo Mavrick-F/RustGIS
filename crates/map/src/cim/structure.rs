@@ -30,16 +30,16 @@ const MAX_ALIAS: usize = 1000;
 /// The most filters between scales of a layer read.
 const MAX_FILTERS: usize = 100;
 
-fn num(v: &Value, key: &str) -> Option<f64> {
+pub(super) fn num(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(Value::as_f64).filter(|n| n.is_finite())
 }
 
 /// Whether a setting is on; what the file leaves out is off.
-fn on(v: &Value, key: &str) -> bool {
+pub(super) fn on(v: &Value, key: &str) -> bool {
     v.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn list<'v>(v: &'v Value, key: &str) -> &'v [Value] {
+pub(super) fn list<'v>(v: &'v Value, key: &str) -> &'v [Value] {
     v.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
@@ -361,6 +361,17 @@ fn layers(doc: &Document, top: &[String], tables: &[String], reference_scale: f6
                 l.source = source.clone();
             }
             l.style.cluster.clone_from(&beside.cluster);
+        }
+        if let Some(l) = read.as_mut().filter(|l| l.vector) {
+            let own = doc.beside.get(&uri).and_then(|b| b.codes.clone());
+            let codes = own.or_else(|| ctx.codes.as_mut().and_then(|find| find(&l.source)));
+            let classes: Vec<&Value> = list(v, "labelClasses").iter().filter(|c| kind(c) == "CIMLabelClass").collect();
+            if super::codes::give(&mut l.style, codes.as_ref(), &classes) {
+                ctx.dropped(
+                    LossCode::DroppedArcgisExpression,
+                    "expressions that read its fields' coded values, which its data doesn't give here (or gives too many of to keep)",
+                );
+            }
         }
         project.layers.extend(read);
     }

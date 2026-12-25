@@ -2245,3 +2245,49 @@ fn catalog_items_past_the_limit_are_counted_and_said() {
     assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedOverLimit));
     assert!(note.text.contains("DS_0512") && note.text.contains("DS_0513"), "{}", note.text);
 }
+
+/// A field's domain and a table's subtypes give what its codes stand for.
+#[test]
+fn coded_values_and_subtypes_are_read_from_the_item_definitions() {
+    let domain = |name: &str, ty: &str, codes: &[(&str, &str)]| {
+        let codes: String = codes
+            .iter()
+            .map(|(c, n)| {
+                format!("<CodedValue xsi:type='typens:CodedValue'><Name>{n}</Name><Code xsi:type='xs:string'>{c}</Code></CodedValue>")
+            })
+            .collect();
+        format!(
+            "<typens:GPCodedValueDomain2 xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance' xmlns:typens='http://example.com/t'><DomainName>{name}</DomainName><FieldType>esriFieldType{ty}</FieldType><CodedValues>{codes}</CodedValues></typens:GPCodedValueDomain2>"
+        )
+    };
+    let field = |name: &str, domain: &str| format!("<GPFieldInfoEx><Name>{name}</Name><DomainName>{domain}</DomainName></GPFieldInfoEx>");
+    let table_def = format!(
+        "<DETableInfo><SubtypeFieldName>S</SubtypeFieldName><GPFieldInfoExs>{}{}{}</GPFieldInfoExs><Subtypes><Subtype><SubtypeName>Town</SubtypeName><SubtypeCode>3</SubtypeCode><FieldInfos><SubtypeFieldInfo><FieldName>N</FieldName><DomainName>T</DomainName></SubtypeFieldInfo></FieldInfos></Subtype></Subtypes></DETableInfo>",
+        field("KIND", "K"),
+        field("PLAIN", ""),
+        field("LOST", "gone")
+    );
+    let items: Vec<Vec<V>> = [
+        ("K", domain("K", "SmallInteger", &[("1", "Road &amp; path"), ("2", "Rail")])),
+        ("T", domain("T", "String", &[("007", "Seven")])),
+        ("Roads", table_def),
+    ]
+    .into_iter()
+    .map(|(name, definition)| vec![V::Text(Some(name)), V::Text(Some(definition.leak()))])
+    .collect();
+    let dir = tempfile::tempdir().unwrap();
+    for (file, bytes) in geodatabase(vec![("GDB_Items", table(0, &[F::Oid, F::Text("Name"), F::Text("Definition")], &items))]) {
+        std::fs::write(dir.path().join(file), bytes).unwrap();
+    }
+    let codes = codes(dir.path(), "roads").unwrap();
+    assert_eq!((codes.subtype_field.as_deref(), &codes.subtypes[..]), (Some("S"), &[(3, "Town".to_string())][..]));
+    let got: Vec<_> = codes.domains.iter().map(|d| (d.field.as_str(), d.subtype, d.codes.clone())).collect();
+    assert_eq!(
+        got,
+        [
+            ("KIND", None, vec![(Value::Int(1), "Road & path".to_string()), (Value::Int(2), "Rail".to_string())]),
+            ("N", Some(3), vec![(Value::Text("007".into()), "Seven".to_string())]),
+        ]
+    );
+    assert!(super::codes(dir.path(), "other").is_none());
+}

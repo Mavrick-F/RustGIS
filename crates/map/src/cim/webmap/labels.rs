@@ -16,16 +16,37 @@ pub(super) fn classes(all: &[Value], geometry: &str, notes: &mut Notes) -> Vec<V
 
 fn class(l: &Value, geometry: &str, notes: &mut Notes) -> Value {
     const KNOWN: [&str; 25] = [
-        "labelExpression", "labelExpressionInfo", "labelPlacement", "symbol", "minScale", "maxScale", "where", "useCodedValues", "fieldInfos",
-        "name", "priority", "repeatLabel", "repeatLabelDistance", "removeDuplicates", "removeDuplicatesDistance", "deconflictionStrategy",
-        "allowOverrun", "stackLabel", "stackRowLength", "stackAlignment", "lineConnection", "lineOrientation", "multiPart", "offsetDistance",
+        "labelExpression",
+        "labelExpressionInfo",
+        "labelPlacement",
+        "symbol",
+        "minScale",
+        "maxScale",
+        "where",
+        "useCodedValues",
+        "fieldInfos",
+        "name",
+        "priority",
+        "repeatLabel",
+        "repeatLabelDistance",
+        "removeDuplicates",
+        "removeDuplicatesDistance",
+        "deconflictionStrategy",
+        "allowOverrun",
+        "stackLabel",
+        "stackRowLength",
+        "stackAlignment",
+        "lineConnection",
+        "lineOrientation",
+        "multiPart",
+        "offsetDistance",
         "clippingStrategy",
     ];
     notes.rest(l, &KNOWN, "its labels' ", DROPPED);
     let (engine, expression) = expression(l);
     let place = strs(l, "labelPlacement").unwrap_or_default();
     json!({"type": "CIMLabelClass", "name": word(l, "name").unwrap_or("Class 1"), "expressionEngine": engine, "expression": expression,
-        "featuresToLabel": "AllVisibleFeatures", "visibility": true, "priority": num(l, "priority").unwrap_or(-1.0),
+        "featuresToLabel": "AllVisibleFeatures", "useCodedValue": l.get("useCodedValues").and_then(Value::as_bool).unwrap_or(false), "visibility": true, "priority": num(l, "priority").unwrap_or(-1.0),
         "whereClause": word(l, "where"), "minimumScale": num(l, "minScale"), "maximumScale": num(l, "maxScale"),
         "textSymbol": {"type": "CIMSymbolReference", "symbol": text(object(l, "symbol"), geometry, notes)},
         "maplexLabelPlacementProperties": placement(l, place, geometry, notes)})
@@ -91,9 +112,9 @@ fn joined(e: &str) -> Option<String> {
                 after
             }
             _ => {
-                let after = ["CONCAT", "||", "&", "+"].iter().find_map(|w| {
-                    rest.get(..w.len()).filter(|h| h.eq_ignore_ascii_case(w)).and(rest.get(w.len()..))
-                });
+                let after = ["CONCAT", "||", "&", "+"]
+                    .iter()
+                    .find_map(|w| rest.get(..w.len()).filter(|h| h.eq_ignore_ascii_case(w)).and(rest.get(w.len()..)));
                 match after {
                     Some(after) if !wants => {
                         wants = true;
@@ -118,8 +139,23 @@ fn text(s: Option<&Value>, geometry: &str, notes: &mut Notes) -> Value {
     let none = json!({});
     let s = s.unwrap_or(&none);
     let known = [
-        "type", "color", "font", "haloColor", "haloSize", "horizontalAlignment", "verticalAlignment", "kerning", "xoffset", "yoffset",
-        "angle", "backgroundColor", "borderLineColor", "borderLineSize", "rightToLeft", "rotated", "text",
+        "type",
+        "color",
+        "font",
+        "haloColor",
+        "haloSize",
+        "horizontalAlignment",
+        "verticalAlignment",
+        "kerning",
+        "xoffset",
+        "yoffset",
+        "angle",
+        "backgroundColor",
+        "borderLineColor",
+        "borderLineSize",
+        "rightToLeft",
+        "rotated",
+        "text",
     ];
     notes.rest(s, &known, "its labels' symbol's ", DROPPED);
     let font = object(s, "font").unwrap_or(&Value::Null);
@@ -133,9 +169,7 @@ fn text(s: Option<&Value>, geometry: &str, notes: &mut Notes) -> Value {
         notes.dropped(DROPPED, "the box behind labels");
     }
     let decoration = strs(font, "decoration").unwrap_or_default();
-    let fill = |c: Option<&Value>, notes: &mut Notes| {
-        json!({"type": "CIMPolygonSymbol", "symbolLayers": [{"type": "CIMSolidFill", "enable": true, "color": colour(c, notes)}]})
-    };
+    let fill = |c: Option<&Value>, notes: &mut Notes| json!({"type": "CIMPolygonSymbol", "symbolLayers": [{"type": "CIMSolidFill", "enable": true, "color": colour(c, notes)}]});
     // A line's and a polygon's labels go where they are placed, whatever the symbol says.
     let at = |key: &str| num(s, key).filter(|_| geometry != "esriGeometryPolyline").unwrap_or(0.0);
     let mut out = json!({"type": "CIMTextSymbol", "fontFamilyName": word(font, "family").unwrap_or("Arial"), "fontStyleName": style,
@@ -162,8 +196,11 @@ fn placement(l: &Value, place: &str, geometry: &str, notes: &mut Notes) -> Value
         "thinningDistance": num(l, "removeDuplicatesDistance").unwrap_or(0.0), "thinningDistanceUnit": "Point"});
     let Some(o) = out.as_object_mut() else { return out };
     if let Some(n) = num(l, "stackRowLength").filter(|n| *n > 0.0) {
-        o.insert("labelStackingProperties".into(), json!({"type": "CIMMaplexLabelStackingProperties", "stackAlignment": "ChooseBest",
-            "preferToStackLongLabels": true, "maximumNumberOfCharsPerLine": n}));
+        o.insert(
+            "labelStackingProperties".into(),
+            json!({"type": "CIMMaplexLabelStackingProperties", "stackAlignment": "ChooseBest",
+            "preferToStackLongLabels": true, "maximumNumberOfCharsPerLine": n}),
+        );
     }
     let mut put = |key: &str, v: Value| {
         o.insert(key.into(), v);

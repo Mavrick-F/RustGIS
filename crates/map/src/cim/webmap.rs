@@ -28,6 +28,8 @@ const MAX_DEPTH: usize = 16;
 pub(super) struct Beside {
     pub source: Option<Source>,
     pub cluster: Option<Cluster>,
+    /// What its fields' codes stand for, as its service describes them.
+    pub codes: Option<rustgis_data::arcade::Codes>,
 }
 
 /// A loss met while a web map is brought to parts: its layer, whether it is only drawn
@@ -196,9 +198,26 @@ fn taken(v: &mut Value, key: &str) -> Vec<Value> {
 fn web_map(mut root: Value, b: &mut Build) {
     // How the page around the map behaves, and who made it.
     const KNOWN: [&str; 20] = [
-        "operationalLayers", "baseMap", "spatialReference", "authoringApp", "authoringAppVersion", "version", "initialState", "timeZone",
-        "applicationProperties", "tables", "bookmarks", "showLegend", "viewingMode", "background", "title", "name", "_ssl", "mapOptions",
-        "transportationNetworks", "utilityNetworks",
+        "operationalLayers",
+        "baseMap",
+        "spatialReference",
+        "authoringApp",
+        "authoringAppVersion",
+        "version",
+        "initialState",
+        "timeZone",
+        "applicationProperties",
+        "tables",
+        "bookmarks",
+        "showLegend",
+        "viewingMode",
+        "background",
+        "title",
+        "name",
+        "_ssl",
+        "mapOptions",
+        "transportationNetworks",
+        "utilityNetworks",
     ];
     b.notes.rest(&root, &KNOWN, "the map's ", SETTING);
     for (key, what) in [("transportationNetworks", "transportation networks"), ("utilityNetworks", "utility networks")] {
@@ -309,10 +328,44 @@ fn common(l: &Value, more: Value, notes: &mut Notes) -> Value {
 
 /// What layers of every kind may set that is read, or that no map drawn from it shows.
 const COMMON: [&str; 38] = [
-    "id", "title", "name", "layerType", "type", "url", "itemId", "opacity", "visibility", "defaultVisibility", "minScale", "maxScale",
-    "blendMode", "effect", "featureEffect", "refreshInterval", "showLegend", "layerDefinition", "popupInfo", "disablePopup", "showLabels",
-    "capabilities", "isReference", "attribution", "copyright", "listMode", "legendEnabled", "timeAnimation", "resourceInfo", "layers",
-    "visibilityTimeExtent", "fullExtent", "initialExtent", "mode", "charts", "formInfo", "editingInfo", "customParameters",
+    "id",
+    "title",
+    "name",
+    "layerType",
+    "type",
+    "url",
+    "itemId",
+    "opacity",
+    "visibility",
+    "defaultVisibility",
+    "minScale",
+    "maxScale",
+    "blendMode",
+    "effect",
+    "featureEffect",
+    "refreshInterval",
+    "showLegend",
+    "layerDefinition",
+    "popupInfo",
+    "disablePopup",
+    "showLabels",
+    "capabilities",
+    "isReference",
+    "attribution",
+    "copyright",
+    "listMode",
+    "legendEnabled",
+    "timeAnimation",
+    "resourceInfo",
+    "layers",
+    "visibilityTimeExtent",
+    "fullExtent",
+    "initialExtent",
+    "mode",
+    "charts",
+    "formInfo",
+    "editingInfo",
+    "customParameters",
 ];
 
 /// One layer of a web map as a part; its address.
@@ -375,7 +428,12 @@ fn layer(mut l: Value, depth: usize, b: &mut Build) -> Option<String> {
             json!({"type": "CIMDynamicServiceLayer", "serviceConnection": server(&at)})
         }
         "ArcGISImageServiceLayer" | "ArcGISImageServiceVectorLayer" | "ArcGISTiledImageServiceLayer" => {
-            b.notes.rest(&l, &[&COMMON[..], &["format", "compressionQuality"]].concat(), "its image service's ", LossCode::DroppedArcgisRenderer);
+            b.notes.rest(
+                &l,
+                &[&COMMON[..], &["format", "compressionQuality"]].concat(),
+                "its image service's ",
+                LossCode::DroppedArcgisRenderer,
+            );
             json!({"type": "CIMImageServiceLayer", "dataConnection": server(&url)})
         }
         "VectorTileLayer" => {
@@ -392,7 +450,12 @@ fn layer(mut l: Value, depth: usize, b: &mut Build) -> Option<String> {
             json!({"type": "CIMVectorTileLayer", "dataConnection": {"type": "CIMVectorTileDataConnection", "uRI": style}})
         }
         "WebTiledLayer" | "OpenStreetMap" => {
-            b.notes.rest(&l, &[&COMMON[..], &["templateUrl", "subDomains", "tileInfo", "wmtsInfo", "tileServers"]].concat(), "its ", SETTING);
+            b.notes.rest(
+                &l,
+                &[&COMMON[..], &["templateUrl", "subDomains", "tileInfo", "wmtsInfo", "tileServers"]].concat(),
+                "its ",
+                SETTING,
+            );
             let mut at = word(&l, "templateUrl").unwrap_or_default().to_string();
             if kind == "OpenStreetMap" {
                 at = "https://tile.openstreetmap.org/{level}/{col}/{row}.png".into();
@@ -484,12 +547,54 @@ fn feature_connection(url: &str) -> Value {
 
 /// What a layer's definition may say that is read, or that describes its data and its service.
 const DEFINITION: [&str; 48] = [
-    "drawingInfo", "definitionExpression", "minScale", "maxScale", "geometryType", "objectIdField", "fields", "name", "type", "id",
-    "templates", "types", "typeIdField", "subtypes", "subtypeField", "defaultSubtypeCode", "displayField", "featureReduction", "timeInfo",
-    "fieldConfigurations", "extent", "spatialReference", "currentVersion", "capabilities", "hasAttachments", "hasZ", "hasM", "effect",
-    "featureEffect", "globalIdField", "description", "copyrightText", "defaultVisibility", "maxRecordCount", "relationships", "indexes",
-    "advancedQueryCapabilities", "htmlPopupType", "attachmentInfos", "source", "visibilityField", "standardMaxRecordCount", "url",
-    "tileMaxRecordCount", "supportedQueryFormats", "geometryProperties", "allowGeometryUpdates", "overrideSymbols",
+    "drawingInfo",
+    "definitionExpression",
+    "minScale",
+    "maxScale",
+    "geometryType",
+    "objectIdField",
+    "fields",
+    "name",
+    "type",
+    "id",
+    "templates",
+    "types",
+    "typeIdField",
+    "subtypes",
+    "subtypeField",
+    "defaultSubtypeCode",
+    "displayField",
+    "featureReduction",
+    "timeInfo",
+    "fieldConfigurations",
+    "extent",
+    "spatialReference",
+    "currentVersion",
+    "capabilities",
+    "hasAttachments",
+    "hasZ",
+    "hasM",
+    "effect",
+    "featureEffect",
+    "globalIdField",
+    "description",
+    "copyrightText",
+    "defaultVisibility",
+    "maxRecordCount",
+    "relationships",
+    "indexes",
+    "advancedQueryCapabilities",
+    "htmlPopupType",
+    "attachmentInfos",
+    "source",
+    "visibilityField",
+    "standardMaxRecordCount",
+    "url",
+    "tileMaxRecordCount",
+    "supportedQueryFormats",
+    "geometryProperties",
+    "allowGeometryUpdates",
+    "overrideSymbols",
 ];
 
 /// The part of a layer of features: `def`, its definition (its `drawingInfo` and what filters
@@ -503,7 +608,12 @@ fn features_part(l: &Value, def: &Value, connection: Option<Value>, notes: &mut 
         notes.rest(&Value::Object(rest), &["elevationInfo"], "its definition's ", SETTING);
     }
     let drawing = object(def, "drawingInfo").unwrap_or(&Value::Null);
-    notes.rest(drawing, &["renderer", "labelingInfo", "transparency", "showLabels", "scaleSymbols", "fixedSymbols"], "its drawing's ", LossCode::DroppedArcgisRenderer);
+    notes.rest(
+        drawing,
+        &["renderer", "labelingInfo", "transparency", "showLabels", "scaleSymbols", "fixedSymbols"],
+        "its drawing's ",
+        LossCode::DroppedArcgisRenderer,
+    );
     let geometry = strs(def, "geometryType").unwrap_or_default();
     let mut table = json!({"type": "CIMFeatureTable", "definitionExpression": word(def, "definitionExpression")});
     let aliases: Vec<Value> = list(def, "fields")
@@ -546,7 +656,8 @@ fn features_part(l: &Value, def: &Value, connection: Option<Value>, notes: &mut 
     let mut merged = l.clone();
     if let (Some(o), None) = (merged.as_object_mut(), definition(l)) {
         // (Its own transparency and scales.)
-        let kept: Map<String, Value> = ["drawingInfo", "minScale", "maxScale"].iter().filter_map(|k| Some((k.to_string(), def.get(*k)?.clone()))).collect();
+        let kept: Map<String, Value> =
+            ["drawingInfo", "minScale", "maxScale"].iter().filter_map(|k| Some((k.to_string(), def.get(*k)?.clone()))).collect();
         o.insert("layerDefinition".into(), Value::Object(kept));
     }
     let part = common(&merged, more, notes);
@@ -556,16 +667,72 @@ fn features_part(l: &Value, def: &Value, connection: Option<Value>, notes: &mut 
 /// Words with which a service describes itself, not its drawing.
 fn service_word(k: &str) -> bool {
     [
-        "syncEnabled", "editFieldsInfo", "editingInfo", "ownershipBasedAccessControlForFeatures", "serviceItemId", "parentLayer",
-        "subLayers", "canModifyLayer", "canScaleSymbols", "sourceSpatialReference", "dateFieldsTimeReference", "preferredTimeReference",
-        "datesInUnknownTimezone", "useStandardizedQueries", "maxSelectionCount", "minExtentScale", "clusteringInfo", "useDatumTransformations",
-        "archivingInfo", "collation", "uniqueIdField", "zDefault", "enableZDefaults", "enabledZDefaults", "layerId", "parentLayerId",
-        "visibility", "popupInfo", "title", "cacheMaxAge", "parent", "sublayers", "sourceHeightModelInfo", "heightModelInfo", "orderBy",
-        "defaultSubtypeCode", "supportedAppendFormats", "supportedExportFormats", "supportedContingentValuesFormats", "supportedConvertFileFormats",
-        "supportedConvertContentFormats", "supportedAppendSourceFilterFormats", "supportedSpatialRelationships", "supportedSyncDataOptions",
-        "geometryField", "infoInEstimates", "changeTrackingInfo", "viewSourceHasAttachments", "sourceSchemaChangesAllowed", "maxRecordCountFactor",
-        "standardMaxRecordCountNoGeometry", "floorInfo", "layerOverrides", "lastEditDate", "schemaLastEditDate", "opacity", "subtypeCode",
-        "changeTrackingInfo", "ownerInfo", "assetType", "attributeRules", "timeReferences", "referenceScale", "status", "layers", "tables",
+        "syncEnabled",
+        "editFieldsInfo",
+        "editingInfo",
+        "ownershipBasedAccessControlForFeatures",
+        "serviceItemId",
+        "parentLayer",
+        "subLayers",
+        "canModifyLayer",
+        "canScaleSymbols",
+        "sourceSpatialReference",
+        "dateFieldsTimeReference",
+        "preferredTimeReference",
+        "datesInUnknownTimezone",
+        "useStandardizedQueries",
+        "maxSelectionCount",
+        "minExtentScale",
+        "clusteringInfo",
+        "useDatumTransformations",
+        "archivingInfo",
+        "collation",
+        "uniqueIdField",
+        "zDefault",
+        "enableZDefaults",
+        "enabledZDefaults",
+        "layerId",
+        "parentLayerId",
+        "visibility",
+        "popupInfo",
+        "title",
+        "cacheMaxAge",
+        "parent",
+        "sublayers",
+        "sourceHeightModelInfo",
+        "heightModelInfo",
+        "orderBy",
+        "defaultSubtypeCode",
+        "supportedAppendFormats",
+        "supportedExportFormats",
+        "supportedContingentValuesFormats",
+        "supportedConvertFileFormats",
+        "supportedConvertContentFormats",
+        "supportedAppendSourceFilterFormats",
+        "supportedSpatialRelationships",
+        "supportedSyncDataOptions",
+        "geometryField",
+        "infoInEstimates",
+        "changeTrackingInfo",
+        "viewSourceHasAttachments",
+        "sourceSchemaChangesAllowed",
+        "maxRecordCountFactor",
+        "standardMaxRecordCountNoGeometry",
+        "floorInfo",
+        "layerOverrides",
+        "lastEditDate",
+        "schemaLastEditDate",
+        "opacity",
+        "subtypeCode",
+        "changeTrackingInfo",
+        "ownerInfo",
+        "assetType",
+        "attributeRules",
+        "timeReferences",
+        "referenceScale",
+        "status",
+        "layers",
+        "tables",
     ]
     .contains(&k)
 }
@@ -585,7 +752,8 @@ fn clusters(r: &Value, notes: &mut Notes) -> Option<Cluster> {
     // Its circles take from the smallest to the largest size by how many points they hold.
     let (small, large) = (num(r, "clusterMinSize").unwrap_or(9.0), num(r, "clusterMaxSize").unwrap_or(37.5));
     if (large - small).abs() > 1.0 || own.is_some() {
-        notes.approximated(LossCode::ApproximatedArcgisRenderer, "clusters' symbols and sizes by their count, drawn as circles of one size");
+        notes
+            .approximated(LossCode::ApproximatedArcgisRenderer, "clusters' symbols and sizes by their count, drawn as circles of one size");
     }
     let bound = |v: f64, (lo, hi): (f64, f64)| (v * super::PT).clamp(lo, hi);
     let radius = num(r, "clusterRadius").unwrap_or(60.0);
@@ -604,8 +772,18 @@ fn clusters(r: &Value, notes: &mut Notes) -> Option<Cluster> {
 /// A layer of a feature service, or features at an address of another kind.
 fn feature_layer(l: &Value, kind: &str, url: &str, b: &mut Build) -> Option<String> {
     let known = [
-        "wfsInfo", "locationInfo", "columnDelimiter", "collectionId", "subtypeCode", "subtypeField", "featureCollectionType", "orderBy",
-        "spatialReference", "screenSizePerspective", "syncEnabled", "floorInfo",
+        "wfsInfo",
+        "locationInfo",
+        "columnDelimiter",
+        "collectionId",
+        "subtypeCode",
+        "subtypeField",
+        "featureCollectionType",
+        "orderBy",
+        "spatialReference",
+        "screenSizePerspective",
+        "syncEnabled",
+        "floorInfo",
     ];
     b.notes.rest(l, &[&COMMON[..], &known].concat(), "its ", SETTING);
     let mut beside = Beside::default();
@@ -708,7 +886,7 @@ fn collected(mut one: Value, l: &Value, b: &mut Build) -> Option<String> {
     }
     let (part, cluster) = features_part(&over, &def, None, &mut b.notes);
     let source = Some(Source::Features(std::sync::Arc::new(dataset)));
-    b.part(part, Beside { source, cluster })
+    b.part(part, Beside { source, cluster, codes: super::codes::of_service(&def) })
 }
 
 // ---- Services ----------------------------------------------------------------------------------
@@ -773,7 +951,7 @@ fn described(l: &Value, url: Option<&str>, b: &mut Build) -> Option<String> {
         return b.part(part, Beside::default());
     }
     let (part, cluster) = features_part(l, l, at.as_deref().map(feature_connection), &mut b.notes);
-    b.part(part, Beside { source: None, cluster })
+    b.part(part, Beside { source: None, cluster, codes: super::codes::of_service(l) })
 }
 
 #[cfg(test)]

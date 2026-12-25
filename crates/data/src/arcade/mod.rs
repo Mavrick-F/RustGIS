@@ -19,6 +19,8 @@ mod dates;
 mod eval;
 mod format;
 mod funcs;
+#[cfg(test)]
+mod hostile_tests;
 mod lex;
 mod parse;
 mod shape;

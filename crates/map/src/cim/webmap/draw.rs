@@ -67,8 +67,18 @@ fn by(v: &Value, field: &str, out: &mut Value) {
 
 /// What of every renderer is read, or describes how it was made.
 const RENDERER: [&str; 12] = [
-    "type", "label", "description", "visualVariables", "authoringInfo", "defaultSymbol", "defaultLabel", "valueExpression",
-    "valueExpressionTitle", "legendOptions", "rotationExpression", "rotationType",
+    "type",
+    "label",
+    "description",
+    "visualVariables",
+    "authoringInfo",
+    "defaultSymbol",
+    "defaultLabel",
+    "valueExpression",
+    "valueExpressionTitle",
+    "legendOptions",
+    "rotationExpression",
+    "rotationType",
 ];
 
 /// A renderer over features of `geometry` (`esriGeometryPolygon`).
@@ -130,7 +140,16 @@ fn default_symbol(r: &Value, out: &mut Value, notes: &mut Notes) {
 }
 
 fn unique(r: &Value, notes: &mut Notes) -> Value {
-    let known = ["field1", "field2", "field3", "fieldDelimiter", "uniqueValueInfos", "uniqueValueGroups", "backgroundFillSymbol", "orderByClassesEnabled"];
+    let known = [
+        "field1",
+        "field2",
+        "field3",
+        "fieldDelimiter",
+        "uniqueValueInfos",
+        "uniqueValueGroups",
+        "backgroundFillSymbol",
+        "orderByClassesEnabled",
+    ];
     notes.rest(r, &[&RENDERER[..], &known].concat(), "its renderer's ", DROPPED);
     if object(r, "backgroundFillSymbol").is_some() {
         notes.dropped(DROPPED, "the fill under markers on polygons");
@@ -187,7 +206,13 @@ fn unique(r: &Value, notes: &mut Notes) -> Value {
 
 fn breaks(r: &Value, geometry: &str, notes: &mut Notes) -> Value {
     let known = [
-        "field", "minValue", "classBreakInfos", "normalizationType", "normalizationField", "normalizationTotal", "backgroundFillSymbol",
+        "field",
+        "minValue",
+        "classBreakInfos",
+        "normalizationType",
+        "normalizationField",
+        "normalizationTotal",
+        "backgroundFillSymbol",
         "classificationMethod",
     ];
     notes.rest(r, &[&RENDERER[..], &known].concat(), "its renderer's ", DROPPED);
@@ -215,7 +240,9 @@ fn breaks(r: &Value, geometry: &str, notes: &mut Notes) -> Value {
             gaps |= from - last > 1.0 + 1e-9;
         }
         last = Some(top);
-        made.push(json!({"type": "CIMClassBreak", "upperBound": top, "label": word(c, "label"), "symbol": reference(object(c, "symbol"), notes)}));
+        made.push(
+            json!({"type": "CIMClassBreak", "upperBound": top, "label": word(c, "label"), "symbol": reference(object(c, "symbol"), notes)}),
+        );
     }
     if gaps {
         notes.approximated(APPROXIMATED, "values between its classes, drawn in the class above");
@@ -231,7 +258,17 @@ fn breaks(r: &Value, geometry: &str, notes: &mut Notes) -> Value {
 }
 
 fn heat(r: &Value, notes: &mut Notes) -> Value {
-    let known = ["blurRadius", "radius", "field", "colorStops", "maxPixelIntensity", "minPixelIntensity", "maxDensity", "minDensity", "referenceScale"];
+    let known = [
+        "blurRadius",
+        "radius",
+        "field",
+        "colorStops",
+        "maxPixelIntensity",
+        "minPixelIntensity",
+        "maxDensity",
+        "minDensity",
+        "referenceScale",
+    ];
     notes.rest(r, &[&RENDERER[..], &known].concat(), "its heat map's ", DROPPED);
     if num(r, "referenceScale").is_some_and(|s| s > 0.0) {
         notes.dropped(DROPPED, "its heat map keeping its look at every scale");
@@ -284,8 +321,20 @@ fn by_scale(v: &Value) -> bool {
 
 fn variable(v: &Value, geometry: &str, notes: &mut Notes) -> Option<Value> {
     const KNOWN: [&str; 14] = [
-        "type", "field", "valueExpression", "valueExpressionTitle", "normalizationField", "legendOptions", "stops", "expression", "theme",
-        "minDataValue", "maxDataValue", "target", "valueRepresentation", "axis",
+        "type",
+        "field",
+        "valueExpression",
+        "valueExpressionTitle",
+        "normalizationField",
+        "legendOptions",
+        "stops",
+        "expression",
+        "theme",
+        "minDataValue",
+        "maxDataValue",
+        "target",
+        "valueRepresentation",
+        "axis",
     ];
     match strs(v, "type").unwrap_or_default() {
         "rotationInfo" => {
@@ -299,11 +348,8 @@ fn variable(v: &Value, geometry: &str, notes: &mut Notes) -> Option<Value> {
         }
         "colorInfo" => {
             notes.rest(v, &KNOWN, "its colours' ", APPROXIMATED);
-            let stops: Vec<(f64, [f64; 4])> = list(v, "stops")
-                .iter()
-                .take(MAX_CLASSES)
-                .filter_map(|s| Some((num(s, "value")?, parts(s.get("color")?)?)))
-                .collect();
+            let stops: Vec<(f64, [f64; 4])> =
+                list(v, "stops").iter().take(MAX_CLASSES).filter_map(|s| Some((num(s, "value")?, parts(s.get("color")?)?))).collect();
             let (lo, hi) = ends(stops.iter().map(|s| s.0))?;
             let mut out = json!({"type": "CIMColorVisualVariable", "minValue": lo, "maxValue": hi, "colorRamp": ramp(stops)});
             by(v, "field", &mut out);
@@ -315,7 +361,12 @@ fn variable(v: &Value, geometry: &str, notes: &mut Notes) -> Option<Value> {
             Some(out)
         }
         "sizeInfo" => {
-            notes.rest(v, &[&KNOWN[..], &["minSize", "maxSize", "valueUnit", "minSliderValue", "maxSliderValue"]].concat(), "its sizes' ", APPROXIMATED);
+            notes.rest(
+                v,
+                &[&KNOWN[..], &["minSize", "maxSize", "valueUnit", "minSliderValue", "maxSliderValue"]].concat(),
+                "its sizes' ",
+                APPROXIMATED,
+            );
             let outline = strs(v, "target") == Some("outline");
             if by_scale(v) {
                 let what = if outline || geometry == "esriGeometryPolygon" { "outline widths" } else { "sizes" };
@@ -332,7 +383,8 @@ fn variable(v: &Value, geometry: &str, notes: &mut Notes) -> Option<Value> {
                 (Some(a), Some(b)) if b.0 > a.0 => {
                     let even = stops.iter().all(|s| (a.1 + (b.1 - a.1) * (s.0 - a.0) / (b.0 - a.0) - s.1).abs() < 0.5);
                     if !even {
-                        notes.approximated(APPROXIMATED, "sizes by a value at more than two stops, drawn evenly from the first to the last");
+                        notes
+                            .approximated(APPROXIMATED, "sizes by a value at more than two stops, drawn evenly from the first to the last");
                     }
                     (a.0, b.0, a.1, b.1)
                 }
@@ -451,7 +503,10 @@ fn stroke(s: Option<&Value>, notes: &mut Notes) -> Vec<Value> {
             // In line widths, at least a pixel wide.
             let steps: Vec<f64> = steps.iter().map(|d| f64::from(*d) * width.max(0.75)).collect();
             if let Some(o) = out.as_object_mut() {
-                o.insert("effects".into(), json!([{"type": "CIMGeometricEffectDashes", "dashTemplate": steps, "lineDashEnding": "NoConstraint"}]));
+                o.insert(
+                    "effects".into(),
+                    json!([{"type": "CIMGeometricEffectDashes", "dashTemplate": steps, "lineDashEnding": "NoConstraint"}]),
+                );
             }
         }
         None => notes.approximated(NEAR, "line styles RustGIS doesn't know, drawn solid"),

@@ -70,8 +70,7 @@ pub(super) fn address(text: &str) -> Result<Address, String> {
 
 fn get(url: &str, most: usize) -> Result<Vec<u8>, String> {
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
-    download_blocking_within(url, most, BLOCKING_TIMEOUT)
-        .map_err(|e| crate::sources::message_with_address(url, &e))
+    download_blocking_within(url, most, BLOCKING_TIMEOUT).map_err(|e| crate::sources::message_with_address(url, &e))
 }
 
 /// An answer in JSON; a service's own error is one.

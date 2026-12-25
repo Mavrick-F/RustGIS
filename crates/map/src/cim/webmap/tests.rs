@@ -110,8 +110,10 @@ fn labels_read_a_servers_expression_or_arcade() {
         let made = labels::classes(&[l], "esriGeometryPoint", &mut notes);
         (made[0].clone(), notes.said.len())
     };
-    let (c, said) = class(json!({"labelExpression": "[A B] CONCAT \" (\" CONCAT [C] CONCAT \")\"", "labelPlacement": "esriServerPointLabelPlacementAboveCenter",
-        "symbol": {"type": "esriTS", "color": [1, 2, 3, 255], "font": {"family": "Arial", "size": 9, "weight": "bold"}}}));
+    let (c, said) = class(
+        json!({"labelExpression": "[A B] CONCAT \" (\" CONCAT [C] CONCAT \")\"", "labelPlacement": "esriServerPointLabelPlacementAboveCenter",
+        "symbol": {"type": "esriTS", "color": [1, 2, 3, 255], "font": {"family": "Arial", "size": 9, "weight": "bold"}}}),
+    );
     assert_eq!(c["expression"], "$feature[\"A B\"] + \" (\" + $feature[\"C\"] + \")\"");
     assert_eq!((c["maplexLabelPlacementProperties"]["pointPlacementMethod"].as_str(), said), (Some("NorthOfPoint"), 0));
     let (c, _) = class(json!({"labelExpressionInfo": {"value": "{NAME}!"}}));
@@ -133,7 +135,8 @@ fn a_layers_own_features_come_with_it() {
                 "symbol": {"type": "esriSFS", "style": "esriSFSSolid", "color": [7, 0, 0, 255]}},
             {"attributes": {"OID": 2}, "geometry": {"rings": [square(20.0, 0.0, 5.0)], "spatialReference": {"wkid": 102100}},
                 "symbol": {"type": "esriSFS", "style": "esriSFSSolid", "color": [8, 0, 0, 255]}}]}}]});
-    let (maps, report) = read(&web_map(json!([{"id": "n", "title": "My notes", "layerType": "ArcGISFeatureLayer", "featureCollection": c}])));
+    let (maps, report) =
+        read(&web_map(json!([{"id": "n", "title": "My notes", "layerType": "ArcGISFeatureLayer", "featureCollection": c}])));
     let l = &maps[0].layers[1];
     let Source::Features(ds) = &l.source else { panic!() };
     assert_eq!((l.name.as_str(), ds.features.len(), ds.geometry_type), ("My notes", 2, GeometryType::Polygon));
@@ -160,7 +163,10 @@ fn a_services_layers_are_a_tree() {
         {"id": 2, "name": "Hill", "type": "Raster Layer", "parentLayer": null, "defaultVisibility": true}]}));
     let m = &maps[0];
     assert_eq!(m.groups.len(), 1);
-    assert_eq!(m.layers.iter().map(|l| (l.name.as_str(), l.group, l.checked)).collect::<Vec<_>>(), [("Wells", Some(0), false), ("Hill", None, true)]);
+    assert_eq!(
+        m.layers.iter().map(|l| (l.name.as_str(), l.group, l.checked)).collect::<Vec<_>>(),
+        [("Wells", Some(0), false), ("Hill", None, true)]
+    );
     assert_eq!((m.layers[0].style.transparency, m.layers[0].aliases.clone()), (Some(10.0), vec![("NM".to_string(), "Name".to_string())]));
     assert!(matches!(&m.layers[1].source, Source::ArcGis { layer, .. } if layer == "map:2"));
     assert!(report.notes.is_empty(), "{:?}", report.notes);
