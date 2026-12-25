@@ -152,7 +152,9 @@ fn belongs(property: &str, t: &str) -> bool {
         "layerDefinitions" => t.ends_with("Layer") && t != "CIMElevationSurfaceLayer",
         "elevationSurfaceLayerDefinitions" => t == "CIMElevationSurfaceLayer",
         // Settled with the layer: any symbol can stand there too.
-        "selectionSymbol" => false,
+        "selectionSymbol" | "featureElevationExpressionInfo" | "defaultCamera" => false,
+        // Read at the frame of a layout, where the camera is the map's.
+        "views" => t != "CIMMapView",
         "tableDefinitions" => t.ends_with("Table"),
         "linkChartDefinitions" => t.contains("LinkChart"),
         "timelineDefinitions" => t.contains("Timeline"),
@@ -172,6 +174,11 @@ fn usual(of: &str) -> Value {
             "featureTable": {"type": "CIMFeatureTable", "dataConnection": {"type": "CIMStandardDataConnection",
                 "workspaceFactory": "FileGDB", "workspaceConnectionString": "DATABASE=b.gdb", "dataset": "a"}},
             "renderer": {"type": "CIMSimpleRenderer", "symbol": {"type": "CIMSymbolReference", "symbol": {"type": "CIMPointSymbol"}}}}),
+        "CIMRowTemplate" | "CIMFeatureTemplate" => json!({"name": "a", "defaultValues": {"propertySetItems": ["a", "b"]}}),
+        "CIMPopupInfo" => json!({"mediaInfos": [{"type": "CIMTableMediaInfo", "fields": ["a"]}]}),
+        "CIMFloorAwareMapProperties" => json!({"siteLayerProperties": {"type": "CIMSiteLayerProperties", "layerURI": URI}}),
+        "CIMPopupFieldDescription" => json!({"fieldName": "a", "alias": "b"}),
+        "CIMDatumTransform" => json!({"geoTransformation": {"geoTransforms": [{"wkid": 1, "name": "A_To_B"}]}}),
         _ => json!({"frame": ring, "enable": true, "visible": true, "name": "a", "uRI": URI}),
     }
 }
@@ -229,6 +236,8 @@ const QUIET: &[(&str, &str)] = &[
         "GenericView LayoutView MapTableView ExternalTableView DataEngineeringView \
         DataEngineeringStatisticColumn DataEngineeringFieldStatistics DataEngineeringPreviewChart DataEngineeringStatisticValue",
     ),
+    ("the times a view shows, of a map with no layer whose times are used", "MapTimeDisplay"),
+    ("a list in a part of a pop-up that is noted itself", "PopupUtilityNetworkAssociation"),
     ("the table behind a raster's classes, which are read", "RasterTable"),
 ];
 

@@ -41,7 +41,7 @@ pub fn report_unread(doc: &Value, ctx: &mut Ctx) {
             continue;
         }
         for (key, value) in v.as_object().into_iter().flatten() {
-            let own = || unlooked::odd(name, key, value).map(|(code, text)| (code, text.to_string()));
+            let own = || unlooked::odd(name, key, value, v).map(|(code, text)| (code, text.to_string()));
             if let Some((code, text)) = odd(name, key, value).or_else(own) {
                 count(if code == LossCode::DroppedArcgisType { NoteKind::Skipped } else { NoteKind::Approximated }, code, text);
             }
@@ -99,7 +99,9 @@ fn settled(v: &Value, name: &str, holder: &str, at: &str, ctx: &Ctx) -> bool {
         "CIMTimeDataDefinition" => !on(v, "useTime"),
         // The steps of times that aren't used, or are as they are in the data.
         "CIMTimeDisplayDefinition" => is("timeInterval", 0.0),
-        "CIMSliderSettings" | "CIMMapTimeDisplay" => !ctx.timed || (name == "CIMMapTimeDisplay" && whole_time(v)),
+        "CIMSliderSettings" | "CIMMapTimeDisplay" if at != "rangeSliderSettings" => {
+            !ctx.timed || (name == "CIMMapTimeDisplay" && whole_time(v))
+        }
         // A frame with no border, background or shadow.
         "CIMGraphicFrame" => ["borderSymbol", "backgroundSymbol", "shadowSymbol"].iter().all(|k| v.get(k).is_none_or(plain)),
         // What a layer is called by, where its pop-up names itself.
@@ -112,10 +114,13 @@ fn settled(v: &Value, name: &str, holder: &str, at: &str, ctx: &Ctx) -> bool {
             !on(v, "enabled")
                 || (is("constantScaleFactor", 1.0) && is("directionOffset", 0.0) && strs(v, "scaleType") == Some("ConstantFactor"))
         }
-        // It filters by floor once a layer has one chosen.
+        // It filters by floor once a layer has one chosen, or a map names the layers of its sites.
         "CIMFloorAwareMapProperties" | "CIMFloorFilterSettings" => {
             let floors = v.get("defaultFloorFilterSettings").unwrap_or(v);
-            !["buildings", "floors", "sites"].iter().any(|k| !list(floors, k).is_empty()) && !on(floors, "enabled")
+            let named = |k: &str| v.get(k).is_some_and(|p| strs(p, "layerURI").is_some_and(|u| !u.is_empty()));
+            !["siteLayerProperties", "facilityLayerProperties", "levelLayerProperties"].iter().any(|k| named(k))
+                && !["buildings", "floors", "sites"].iter().any(|k| !list(floors, k).is_empty())
+                && !on(floors, "enabled")
         }
         // Not a layer of the map: a scene's ground, whose loss is the scene's.
         "CIMElevationSurfaceLayer" | "CIMMapElevationSurface" => true,
@@ -160,6 +165,20 @@ mod tests {
         ctx.seen(doc);
         report_unread(doc, &mut ctx);
         report.notes.iter().map(|n| (n.loss, n.text.clone())).collect()
+    }
+
+    #[test]
+    fn a_property_no_reader_looks_at_is_noted_when_it_asks_for_something() {
+        assert_eq!(notes(&json!({"type": "CIMTextSymbol", "wordSpacing": 100, "kerning": false})), []);
+        let said = notes(&json!({"type": "CIMTextSymbol", "wordSpacing": 150}));
+        assert_eq!(said, [(Some(LossCode::DroppedArcgisSymbol), "the space between words of text".into())]);
+    }
+
+    #[test]
+    fn a_map_that_names_the_layers_of_its_sites_loses_them() {
+        let floors = |site: Value| json!({"type": "CIMMap", "f": {"type": "CIMFloorAwareMapProperties", "siteLayerProperties": site}});
+        assert_eq!(notes(&floors(json!({"type": "CIMSiteLayerProperties"}))), []);
+        assert_eq!(notes(&floors(json!({"type": "CIMSiteLayerProperties", "layerURI": "CIMPATH=a.json"}))).len(), 1);
     }
 
     #[test]

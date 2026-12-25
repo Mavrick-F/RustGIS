@@ -97,7 +97,6 @@ pub const LOST: &[Lost] = &[
     l("sizeValues", "", ApproximatedArcgisRenderer, "sizes at values in between, drawn straight from the smallest to the largest"),
     l("maxPixelIntensityReferenceScale searchRadius", "0", ApproximatedArcgisRenderer, HEAT),
     l("minLabel maxLabel", "", DroppedArcgisRenderer, "a heat map's labels in the legend"),
-    of("CIMSizeVisualVariable", "axis", "HeightAxis", ApproximatedArcgisRenderer, "sizes of one side of a symbol"),
     // Rasters.
     of("CIMRasterColorMapColorizer", "bandID", "-1 0", DroppedArcgisRenderer, "a color map of a band but the first"),
     l("hillshadeZFactor", "0 1", ApproximatedArcgisRenderer, HILLSHADE),
@@ -150,7 +149,7 @@ pub const LOST: &[Lost] = &[
     of("CIMTableFrameField", "enableWordWrapping group", "false", ApproximatedArcgisElement, TABLE),
     of("CIMTableFrameField", "displayName", "", ApproximatedArcgisElement, "the headings of a table frame's fields"),
     of("CIMNumericFormat CIMPercentageFormat", "suffix", "", ApproximatedArcgisElement, "text after a number"),
-    l("startingPageNumber scaleRounding", "0 1", ApproximatedArcgisElement, SERIES),
+    l("startingPageNumber scaleRounding", "0 1 1000", ApproximatedArcgisElement, SERIES),
     l("sortAscending", "true", ApproximatedArcgisElement, SERIES),
     l("numberField categoryField", "", ApproximatedArcgisElement, SERIES),
     l("syncRotation", "false", ApproximatedArcgisElement, "a map frame turned with another's view"),
@@ -247,9 +246,30 @@ pub fn lost(of: &str, name: &str) -> Option<&'static Lost> {
     rows.get(name)?.iter().find(|r| r.of.is_empty() || r.of.split_whitespace().any(|t| t == of)).copied()
 }
 
-/// What is lost of the value the property `name` of a read object of the type `of` has.
-pub fn odd(of: &str, name: &str, value: &Value) -> Option<(LossCode, &'static str)> {
+/// Rules of label placement that hold for the labels of one kind of feature only, whatever the
+/// others' labels have there.
+const FOR: &[(&str, &str)] = &[
+    (
+        "Polygon",
+        "labelLargestPolygon avoidPolygonHoles polygonBoundaryWeight boundaryLabelingAllowHoles boundaryLabelingAllowSingleSided \
+         boundaryLabelingSingleSidedOnLine avoidOverlappingLabeledPolygonsAsIfHoles polygonAnchorPointPerimeterInset \
+         isMinimumSizeBasedOnArea placeOnlyInsidePolygon",
+    ),
+    (
+        "Line",
+        "enableConnection contourMaximumAngle minimumEndOfStreetClearance preferredEndOfStreetClearance preferLabelNearJunction \
+         alignLabelToLineDirection canFlipStackedStreetLabel canPlaceLabelOnTopOfFeature allowStraddleStacking",
+    ),
+];
+
+/// What is lost of the value the property `name` of the read object `v`, of the type `of`, has.
+pub fn odd(of: &str, name: &str, value: &Value, v: &Value) -> Option<(LossCode, &'static str)> {
     let row = lost(of, name)?;
+    let labels = v.get("featureType").and_then(Value::as_str);
+    let others = |(kind, names): &(&str, &str)| labels.is_some_and(|l| l != *kind) && names.split_whitespace().any(|n| n == name);
+    if FOR.iter().any(others) {
+        return None;
+    }
     let value = said(value)?;
     (!row.usual.split_whitespace().any(|u| u == value)).then_some((row.code, row.text))
 }
@@ -268,18 +288,21 @@ mod tests {
 
     #[test]
     fn a_property_no_reader_looks_at_is_lost_only_where_it_is_unusual() {
-        assert_eq!(odd("CIMTextSymbol", "wordSpacing", &json!(100)), None);
-        assert_eq!(odd("CIMTextSymbol", "wordSpacing", &json!(100.0)), None);
-        assert_eq!(odd("CIMTextSymbol", "wordSpacing", &json!(150)).unwrap().0, DroppedArcgisSymbol);
-        assert_eq!(odd("CIMTextSymbol", "kerning", &json!(false)), None);
+        let none = json!({});
+        let labels = |of: &str| odd("CIMMaplexLabelPlacementProperties", "labelLargestPolygon", &json!(false), &json!({"featureType": of}));
+        assert!(labels("Polygon").is_some() && labels("Line").is_none());
+        assert_eq!(odd("CIMTextSymbol", "wordSpacing", &json!(100), &none), None);
+        assert_eq!(odd("CIMTextSymbol", "wordSpacing", &json!(100.0), &none), None);
+        assert_eq!(odd("CIMTextSymbol", "wordSpacing", &json!(150), &none).unwrap().0, DroppedArcgisSymbol);
+        assert_eq!(odd("CIMTextSymbol", "kerning", &json!(false), &none), None);
         // One type's alone.
-        assert_eq!(odd("CIMLegend", "autoVisibility", &json!(true)), None);
-        assert!(odd("CIMHorizontalLegendItem", "autoVisibility", &json!(true)).is_some());
+        assert_eq!(odd("CIMLegend", "autoVisibility", &json!(true), &none), None);
+        assert!(odd("CIMHorizontalLegendItem", "autoVisibility", &json!(true), &none).is_some());
         // Nothing in it.
         for v in [json!(null), json!([]), json!("")] {
-            assert_eq!(odd("CIMFeatureLayer", "layerMasks", &v), None);
+            assert_eq!(odd("CIMFeatureLayer", "layerMasks", &v, &none), None);
         }
-        assert!(odd("CIMFeatureLayer", "layerMasks", &json!(["CIMPATH=a.json"])).is_some());
+        assert!(odd("CIMFeatureLayer", "layerMasks", &json!(["CIMPATH=a.json"]), &none).is_some());
     }
 
     /// A row a reader has made needless would note what is drawn.
