@@ -1,6 +1,6 @@
 # rustgis-hdf
 
-HDF5, NetCDF-4 and classic NetCDF files, read in place from the byte ranges the caller holds.
+HDF5, NetCDF-4, classic NetCDF and HDF4 files, read in place from the byte ranges the caller holds.
 
 ## HDF5
 
@@ -22,11 +22,16 @@ let values = dataset.read(&src, &window, &Control::default())?.to_f64()?;
 ```
 
 - A call that needs bytes the source doesn't hold fails with `Error::Missing`: fetch at least that
-  range, then call again. `Source::prepare` names all the ranges of a step, to fetch them at once.
+  range, then call again. `Source::prepare` names all the ranges of a step, to fetch them at once,
+  and `coalesce` joins those with little between them.
+- `Control::max_bytes` limits what one read may give, 1 GiB unless set. `Dataset::pieces` splits a
+  larger dataset into windows along its chunks. A size a file declares is never allocated before
+  the bytes for it are there.
 - Only the parts of a chunk index that the window needs are read. `Dataset::chunk_at` finds one
   chunk, and `Dataset::decode_chunk` decodes it from its bytes alone.
 - `File`, `Dataset` and `Values` can be shared between threads. `Control::threads` decodes chunks
   on several, with the same output.
+- `Values::into_le_bytes` gives a little-endian machine's bytes without a second copy.
 - `File::notes`, `Dataset::notes` and `Values::notes` say what was assumed. Show them.
 - Virtual datasets and external storage read other files through `Dataset::read_with`. Without
   them, values in other files are an error that names the files.
@@ -55,6 +60,19 @@ cmp ours/0.bin theirs.bin
 - It exits with 2 when some part couldn't be read; each such part has an `error`.
 
 `examples/hdf_speed.rs` times whole reads: `hdf_speed FILE REPEATS THREADS PATH...`.
+
+Processor time against libhdf5 1.10.10, December 2026, one thread, medians of 5 runs on a busy
+machine, the time to read the file taken off both:
+
+| | libhdf5, ms | here, ms | ratio |
+|---|---|---|---|
+| ABI L1b `Rad`, deflate | 111 | 61 | 0.55 |
+| ABI L2 `CMI`, shuffle and deflate | 803 | 467 | 0.58 |
+| ABI L2 `DQF`, deflate | 125 | 103 | 0.82 |
+| VIIRS `Radiance`, plain | 118 | 71 | 0.60 |
+| VIIRS `Latitude`, plain | 49 | 20 | 0.40 |
+| ERA5 `CL` | 10.6 | 4.0 | 0.38 |
+| CESM2 `tas` | 1621 | 938 | 0.58 |
 
 ### Test files
 
@@ -130,3 +148,39 @@ error. Files that the one given leads to are looked up from its folder. Known di
 - text of a fixed length over 1 inside a compound or a list, which `ncdump` takes for single
   characters;
 - names that aren't UTF-8, which are shown as Latin-1.
+
+## HDF4
+
+`netcdf::File` opens HDF4 files too, the format of the MODIS, MISR and ASTER products, with the same
+plans, limits and errors. Datasets are variables, Vgroups are groups, and the fields of a table are
+variables along its records. Raster images are variables of rows, columns and colours.
+
+- Read: datasets of the SD interface and of the one before it, plain, chunked, in linked blocks, and
+  packed with deflate, RLE, skipping Huffman or n-bit; dimensions and their scales; attributes;
+  tables; images, plain or RLE; labels and descriptions.
+- An error that says so: SZIP, JPEG and IMCOMP coding, and elements kept in another file.
+- Palettes are counted in `File::notes`, not read.
+- `cf::Packing` follows HDF4's own rule, `scale * (n - offset)`, where a dataset has the attributes
+  that `SDsetcal` writes (`calibrated_nt` is the sign). Some products, such as MODIS vegetation
+  indices, mean a division by `scale_factor`, and nothing in the file says so.
+- A packed element that isn't chunked has to be read and unpacked from its start.
+
+`tests/data/make_hdf4.c` makes the test files with libhdf4 and writes down what it reads in them.
+`tests/hdf4.rs` compares every dataset and image with that, and any window with the whole.
+
+## HDF-EOS
+
+`eos::Eos::read` gives the grids and swaths of an HDF-EOS2 or HDF-EOS5 file, and none for others:
+
+```rust
+let eos = Eos::read(&src, &file)?.ok_or("not HDF-EOS")?;
+if let Some(placed) = eos.grid_of(&file, variable) {
+    let transform = placed.grid.geo_transform();    // metres, or degrees for longitude-latitude
+    let system = placed.grid.projection.proj();     // a PROJ string, where PROJ has an equal
+}
+```
+
+- `Eos::swath_of` finds a variable's swath, whose `map` says which value each coordinate goes with.
+- No PROJ string: State Plane, Robinson (GCTP's has another scale), and the oblique and interrupted
+  projections other than Goode's homolosine. `Projection` still has GCTP's number and parameters.
+- Points and zonal averages are counted in `Eos::notes`, not read.

@@ -126,7 +126,7 @@ impl<'a> Meta<'a> {
             wanted.extend((range.start / BLOCK..range.end.div_ceil(BLOCK)).filter(|n| !blocks.borrow().contains_key(n)));
         }
         let wanted: Vec<_> = wanted.into_iter().map(|n| n * BLOCK..((n + 1) * BLOCK).min(file)).collect();
-        self.src.prepare(&crate::coalesce(&wanted, 0, u64::MAX))
+        self.src.prepare(&crate::coalesce(&wanted, 0, u64::MAX, 0))
     }
 }
 

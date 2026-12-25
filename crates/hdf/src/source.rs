@@ -41,21 +41,42 @@ pub trait Source: Sync {
 }
 
 /// Joins ranges to fetch, so that there are fewer: those at most `gap` bytes apart become one, as
-/// long as it stays within `most` bytes. They come back in the order of the file, without empty
+/// long as it stays within `most` bytes. Of the bytes between them at most `waste` are fetched in
+/// all, spent on the smallest gaps first. They come back in the order of the file, without empty
 /// ones or overlaps. Nothing a range asks for is left out, so one over `most` bytes stays whole.
+///
+/// Where rows are long, a narrow window has far more between its rows than in them. Limit `waste`
+/// by what the window needs, such as a few times that or 1 MiB, whichever is more.
 ///
 /// ```
 /// # use rustgis_hdf::coalesce;
-/// assert_eq!(coalesce(&[500..600, 0..100, 110..200], 50, 1 << 20), [0..200, 500..600]);
+/// assert_eq!(coalesce(&[500..600, 0..100, 110..200], 50, 1 << 20, 1 << 20), [0..200, 500..600]);
 /// ```
-pub fn coalesce(ranges: &[Range<u64>], gap: u64, most: u64) -> Vec<Range<u64>> {
+pub fn coalesce(ranges: &[Range<u64>], gap: u64, most: u64, waste: u64) -> Vec<Range<u64>> {
     let mut sorted: Vec<Range<u64>> = ranges.iter().filter(|r| r.start < r.end).cloned().collect();
     sorted.sort_unstable_by_key(|r| (r.start, r.end));
-    let mut out: Vec<Range<u64>> = Vec::new();
+    let mut apart: Vec<Range<u64>> = Vec::new();
     for range in sorted {
-        match out.last_mut() {
+        match apart.last_mut() {
             Some(last) if range.start < last.end => last.end = last.end.max(range.end),
-            Some(last) if range.start - last.end <= gap && range.end - last.start <= most => last.end = range.end,
+            _ => apart.push(range),
+        }
+    }
+    let mut gaps: Vec<(u64, usize)> = apart.windows(2).zip(1..).filter_map(|(w, n)| Some((w.last()?.start - w.first()?.end, n))).collect();
+    gaps.sort_unstable();
+    let mut joined = vec![false; apart.len()];
+    let mut left = waste;
+    for (between, n) in gaps {
+        if between > gap || between > left {
+            break;
+        }
+        left -= between;
+        joined.get_mut(n).into_iter().for_each(|j| *j = true);
+    }
+    let mut out: Vec<Range<u64>> = Vec::new();
+    for (range, joined) in apart.into_iter().zip(joined) {
+        match out.last_mut() {
+            Some(last) if joined && range.end - last.start <= most => last.end = range.end,
             _ => out.push(range),
         }
     }
@@ -158,12 +179,15 @@ mod tests {
     #[test]
     fn near_ranges_are_joined() {
         let rows: Vec<Range<u64>> = (0..300).map(|n| n * 1000..n * 1000 + 300).collect();
-        assert_eq!(coalesce(&rows, 700, u64::MAX), vec![0..299_300]);
-        assert_eq!(coalesce(&rows, 699, u64::MAX), rows);
+        assert_eq!(coalesce(&rows, 700, u64::MAX, u64::MAX), vec![0..299_300]);
+        assert_eq!(coalesce(&rows, 699, u64::MAX, u64::MAX), rows);
         // Ten rows to a request, and none past the limit.
-        let joined = coalesce(&rows, 700, 10_000);
+        let joined = coalesce(&rows, 700, 10_000, u64::MAX);
         assert_eq!((joined.len(), &joined[0]), (30, &(0..9300)));
         assert!(joined.iter().all(|r| r.end - r.start <= 10_000));
+        // Bytes nobody wants for ten gaps only, the smallest ones first.
+        assert_eq!(coalesce(&rows, 700, u64::MAX, 7699).len(), 290);
+        assert_eq!(coalesce(&[0..1, 100..101, 110..111], 700, u64::MAX, 50), [0..1, 100..111]);
     }
 
     #[test]
@@ -171,7 +195,7 @@ mod tests {
         let ranges = [50..60, 0..10, 5..20, 30..30, 55..58, 100..500, 90..95, u64::MAX - 5..u64::MAX];
         for gap in [0, 10, 40, u64::MAX] {
             for most in [0, 25, 1000, u64::MAX] {
-                let joined = coalesce(&ranges, gap, most);
+                let joined = coalesce(&ranges, gap, most, 60);
                 assert!(joined.windows(2).all(|w| w[0].end <= w[1].start), "{joined:?}");
                 for range in ranges.iter().filter(|r| !r.is_empty()) {
                     assert_eq!(
@@ -182,6 +206,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(coalesce(&[], 1, 1), []);
+        assert_eq!(coalesce(&[], 1, 1, 1), []);
     }
 }
