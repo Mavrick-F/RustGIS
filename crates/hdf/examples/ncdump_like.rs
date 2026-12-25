@@ -499,9 +499,7 @@ fn pieces(v: &Variable, element: usize) -> impl Iterator<Item = Selection> + use
         let start = next.take()?;
         let mut selection = Selection::all(&shape);
         let Some((axis, step)) = cut else { return Some(selection) };
-        for i in 0..axis {
-            selection.count[i] = 1;
-        }
+        selection.count.iter_mut().take(axis).for_each(|n| *n = 1);
         selection.count[axis] = step.min(shape[axis] - start[axis]);
         selection.start.clone_from(&start);
         // The next start, carried over to the dimensions before.
@@ -597,6 +595,12 @@ impl Formats {
     }
 
     fn text(&self, dump: &Dump<'_>, values: &Values, i: usize, datatype: Type) -> String {
+        // `ncdump` takes the number next to the fill value for it as well.
+        macro_rules! is_fill {
+            ($v:expr, $fill:expr, $t:ident) => {
+                $fill == $v || $fill.is_nan() && $v.is_nan() || ($v - $fill).abs() <= $t::EPSILON * $v.abs().min($fill.abs())
+            };
+        }
         macro_rules! or_fill {
             ($v:expr, $variant:ident, $text:expr) => {
                 match &self.fill {
@@ -615,12 +619,12 @@ impl Formats {
             Values::Int64(v) => or_fill!(v, Int64, v[i].to_string()),
             Values::UInt64(v) => or_fill!(v, UInt64, v[i].to_string()),
             Values::Float(v) => match (&self.fill, self.fixed) {
-                (Some(Values::Float(fill)), _) if fill.first().is_some_and(|f| f == &v[i] || f.is_nan() && v[i].is_nan()) => "_".into(),
+                (Some(Values::Float(fill)), _) if fill.first().is_some_and(|&f| is_fill!(v[i], f, f32)) => "_".into(),
                 (_, Some(places)) if v[i].is_finite() => format!("{:.places$}", v[i]),
                 _ => float_data(v[i].into(), self.float_digits),
             },
             Values::Double(v) => match (&self.fill, self.fixed) {
-                (Some(Values::Double(fill)), _) if fill.first().is_some_and(|f| f == &v[i] || f.is_nan() && v[i].is_nan()) => "_".into(),
+                (Some(Values::Double(fill)), _) if fill.first().is_some_and(|&f| is_fill!(v[i], f, f64)) => "_".into(),
                 (_, Some(places)) if v[i].is_finite() => format!("{:.places$}", v[i]),
                 _ => general(v[i], self.double_digits),
             },

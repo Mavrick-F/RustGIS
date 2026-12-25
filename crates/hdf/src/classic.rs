@@ -65,6 +65,8 @@ pub struct File {
     pub variables: Vec<Variable>,
     /// What was assumed or looks wrong.
     pub notes: Vec<String>,
+    /// The file's length, where the source knew it.
+    len: Option<u64>,
 }
 
 /// Bytes of the header, taken from the front.
@@ -131,11 +133,11 @@ impl<'a> Head<'a> {
         Ok(String::from_utf8_lossy(name).into_owned())
     }
 
-    /// The number of entries of a list that starts with `tag`, or with zeros when it is empty.
+    /// The number of entries of a list that starts with `tag`, or with anything when it is empty.
     fn list(&mut self, tag: u32, what: &str) -> Parsed<u64> {
         let found = self.u32()?;
         let count = self.count()?;
-        if found != tag && (found != 0 || count != 0) {
+        if found != tag && count != 0 {
             return wrong(format!("the list of {what} doesn't start with its tag"));
         }
         Ok(count)
@@ -187,7 +189,7 @@ impl<'a> Head<'a> {
         for _ in 0..self.list(11, "variables")? {
             variables.push(self.variable(&dimensions)?);
         }
-        let mut file = File { version: self.version, dimensions, attributes, variables, notes: Vec::new() };
+        let mut file = File { version: self.version, dimensions, attributes, variables, notes: Vec::new(), len };
         file.lay_out(records, streaming, len, self.at as u64)?;
         Ok(file)
     }
@@ -302,7 +304,7 @@ impl File {
             }
         }
         if let Some(len) = len.filter(|&len| len < end) {
-            self.notes.push(format!("the file is {len} bytes long but its header needs {end}: some values are missing"));
+            self.notes.push(format!("the file is {len} bytes long but its header needs {end}: the values after its end read as 0"));
         }
         Ok(())
     }
@@ -316,18 +318,22 @@ impl File {
         while window.count(depth) > MAX_RANGES as u64 {
             depth -= 1;
         }
+        let end = self.len.unwrap_or(u64::MAX);
         window.each(depth, &mut |at, len| {
+            let stop = at.saturating_add(len).min(end);
             match ranges.last_mut() {
-                Some(last) if last.end == at => last.end += len,
-                _ => ranges.push(at..at + len),
+                Some(last) if last.end == at => last.end = stop.max(at),
+                _ if at < stop => ranges.push(at..stop),
+                _ => {}
             }
             Ok(())
         })?;
         Ok(ranges)
     }
 
-    /// Reads a window of a variable.
-    pub fn read(&self, src: &dyn Source, variable: usize, selection: &Selection, control: &Control<'_>) -> Result<Values> {
+    /// Reads a window of a variable, and counts its values that are 0 because the file ends before
+    /// them, as it may when they were never written.
+    pub fn read(&self, src: &dyn Source, variable: usize, selection: &Selection, control: &Control<'_>) -> Result<(Values, u64)> {
         control.check()?;
         let window = self.window(variable, selection)?;
         let datatype = self.variable(variable)?.datatype;
@@ -345,6 +351,8 @@ impl File {
         // Whole steps, so each piece starts with a value that is wanted.
         let piece = PIECE / (size * step) as u64 * (size * step) as u64;
         let mut runs = 0_u32;
+        let end = self.len.unwrap_or(u64::MAX);
+        let mut absent = 0;
         window.each(window.outer.len(), &mut |mut from, mut len| {
             while len > 0 {
                 runs = runs.wrapping_add(1);
@@ -352,7 +360,20 @@ impl File {
                     control.check()?;
                 }
                 let part = len.min(piece);
-                out.extend_bytes(&src.read(from, part as usize)?, true, step);
+                let there = part.min(end.saturating_sub(from));
+                let bytes = if there == 0 { Cow::default() } else { src.read(from, there as usize)? };
+                if there == part {
+                    out.extend_bytes(&bytes, true, step);
+                } else {
+                    let mut padded = bytes.into_owned();
+                    padded.resize(part as usize, 0);
+                    let before = out.len();
+                    out.extend_bytes(&padded, true, step);
+                    let whole = there.div_ceil((size * step) as u64);
+                    absent += ((out.len() - before) as u64).saturating_sub(whole);
+                    // A value cut in two is missing too.
+                    absent += u64::from(there % (size * step) as u64 != 0 && there % ((size * step) as u64) < size as u64);
+                }
                 from += part;
                 len -= part;
             }
@@ -361,7 +382,7 @@ impl File {
         if out.len() != values {
             return format_error("a window doesn't add up to its rows");
         }
-        Ok(out)
+        Ok((out, absent))
     }
 
     fn variable(&self, index: usize) -> Result<&Variable> {
