@@ -306,6 +306,9 @@ pub(crate) fn parts<'a>(
     window: &Window,
     notes: &mut Vec<String>,
 ) -> Result<Vec<Part<'a>>> {
+    if window.axes.iter().try_fold(1_u64, |n, a| n.checked_mul(a.count)).is_none() {
+        return Err(Error::TooLarge("the selection has more elements than 64 bits count: read a smaller part".into()));
+    }
     let mut parts = Vec::new();
     // How many sources aren't there, and the first of them.
     let mut missing: Option<(usize, String)> = None;

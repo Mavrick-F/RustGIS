@@ -23,6 +23,7 @@ const CONTINUATION: u16 = 0x10;
 pub(crate) const SYMBOL_TABLE: u16 = 0x11;
 pub(crate) const MODIFIED: u16 = 0x12;
 pub(crate) const DRIVER: u16 = 0x14;
+pub(crate) const METADATA_IMAGE: u16 = 0x18;
 pub(crate) const ATTRIBUTE_INFO: u16 = 0x15;
 /// The last message type of the specification.
 const LAST_KNOWN: u16 = 0x18;
@@ -189,6 +190,11 @@ pub(crate) fn follow(shared: &Shared, src: &dyn Source, kind: u16, c: &mut Curso
     let address = match version {
         1 => {
             c.skip(6)?;
+            // Releases before 1.6 put the object's symbol table entry here, which starts with
+            // where its name is; the specification now has the address alone.
+            if c.remaining() >= usize::from(c.widths().length) + usize::from(c.widths().offset) + 24 {
+                c.length()?;
+            }
             c.address()?
         }
         2 => c.address()?,
@@ -218,4 +224,33 @@ pub(crate) fn follow(shared: &Shared, src: &dyn Source, kind: u16, c: &mut Curso
     let data =
         if message.shared { follow(shared, src, kind, &mut shared.cursor(&message.data), depth + 1)?.data } else { message.data.clone() };
     Ok(Resolved { data, committed: (kind == DATATYPE).then_some(address) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hdf5::bytes::Widths;
+
+    /// The first releases put a whole symbol table entry in a shared message, whose first field
+    /// is where the name is. No library around today writes it.
+    #[test]
+    fn a_shared_message_of_the_first_releases() {
+        let shared = Shared {
+            base: 0,
+            widths: Widths { offset: 8, length: 8 },
+            root: 0,
+            shared_messages: Vec::new(),
+            image: std::collections::BTreeMap::new(),
+        };
+        // An object header at 64 with one message: a datatype of eight bytes.
+        let mut file = vec![0; 64];
+        file.extend([1, 0, 1, 0, 1, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0]);
+        file.extend([3, 0, 8, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        let head = [1, 0, 0, 0, 0, 0, 0, 0];
+        let entry = [24_u64, 64, 0, 0, 0].map(u64::to_le_bytes).concat();
+        for place in [[&head[..], &entry].concat(), [&head[..], &entry[8..16]].concat()] {
+            let found = follow(&shared, &file, DATATYPE, &mut shared.cursor(&place), 0).unwrap();
+            assert_eq!((found.data, found.committed), (vec![1, 2, 3, 4, 5, 6, 7, 8], Some(64)));
+        }
+    }
 }

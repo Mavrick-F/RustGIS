@@ -196,6 +196,20 @@ static void outside(void) {
     H5Fclose(f);
 }
 
+/* Metadata left together at the file's end. */
+static void image(void) {
+    hid_t access = H5Pcreate(H5P_FILE_ACCESS), create = H5Pcreate(H5P_DATASET_CREATE);
+    H5AC_cache_image_config_t config = {H5AC__CURR_CACHE_IMAGE_CONFIG_VERSION, 1, 0, H5AC__CACHE_IMAGE__ENTRY_AGEOUT__NONE};
+    hsize_t dims[2] = {N, M}, chunk[2] = {4, 3};
+    H5Pset_fclose_degree(access, H5F_CLOSE_STRONG);
+    H5Pset_libver_bounds(access, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST);
+    H5Pset_mdc_image_config(access, &config);
+    hid_t f = H5Fcreate("image.h5", H5F_ACC_TRUNC, H5P_DEFAULT, access);
+    H5Pset_chunk(create, 2, chunk);
+    add(f, "values", H5T_STD_I16LE, H5T_NATIVE_SHORT, H5Screate_simple(2, dims, 0), create, grid);
+    H5Fclose(f);
+}
+
 int main(void) {
     for (int i = 0; i < N; i++)
         for (int j = 0; j < M; j++) grid[i][j] = (short)(i * 31 + j * j % 113);
@@ -207,5 +221,6 @@ int main(void) {
     packed_names();
     virtual();
     outside();
+    image();
     return 0;
 }

@@ -129,9 +129,23 @@ pub(crate) fn uint_le(bytes: &[u8]) -> u64 {
     bytes.iter().take(8).rev().fold(0, |n, &b| n << 8 | u64::from(b))
 }
 
-/// A name or a piece of text as the file holds it, UTF-8 or not.
+/// Text in UTF-8. What isn't is read as Latin-1, which has a character for every byte, so that
+/// no two texts read the same; [`is_latin1`] says when.
 pub(crate) fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => bytes.iter().copied().map(char::from).collect(),
+    }
+}
+
+pub(crate) fn is_latin1(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_err()
+}
+
+/// The bytes that [`text`] reads as `name` for not being UTF-8, when there are such bytes.
+pub(crate) fn latin1_bytes(name: &str) -> Option<Vec<u8>> {
+    let bytes = name.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect::<Option<Vec<u8>>>()?;
+    is_latin1(&bytes).then_some(bytes)
 }
 
 /// How many bytes hold every number up to `max`.

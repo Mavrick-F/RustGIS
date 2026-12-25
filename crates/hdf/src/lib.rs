@@ -74,8 +74,9 @@ pub(crate) fn format_error<T>(text: impl Into<String>) -> Result<T> {
 
 /// `len` zero bytes, or an error when the memory isn't there.
 pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(len).map_err(|_| Error::TooLarge(format!("no memory for {len} bytes")))?;
-    out.resize(len, 0);
-    Ok(out)
+    // `vec!` gets memory the system already zeroed, but aborts when there is none.
+    let mut probe = Vec::<u8>::new();
+    probe.try_reserve_exact(len).map_err(|_| Error::TooLarge(format!("no memory for {len} bytes")))?;
+    drop(probe);
+    Ok(vec![0; len])
 }

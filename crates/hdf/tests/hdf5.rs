@@ -6,11 +6,24 @@ use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Mutex;
 
-use rustgis_hdf::hdf5::{Dataset, Datatype, File, Files, Kind, Layout, Object, Region, Selection, Target, Value, Values};
+use rustgis_hdf::hdf5::{Charset, Dataset, Datatype, File, Files, Kind, Layout, Object, Region, Selection, Target, Value, Values};
 use rustgis_hdf::{Control, Error, LocalFile, Result, Source};
 
-const FILES: [&str; 11] =
-    ["old", "new", "user_block", "edges", "small_nodes", "types", "shared_list", "shared_tree", "packed_names", "virtual", "outside"];
+const FILES: [&str; 13] = [
+    "old",
+    "new",
+    "user_block",
+    "edges",
+    "small_nodes",
+    "types",
+    "shared_list",
+    "shared_tree",
+    "packed_names",
+    "virtual",
+    "outside",
+    "image",
+    "references",
+];
 
 fn path(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name)
@@ -284,6 +297,41 @@ fn other_types_of_value() {
 }
 
 #[test]
+fn revised_references() {
+    let bytes = load("references");
+    let values = File::open(&bytes).unwrap().object(&bytes, "values").unwrap().address();
+    let all = |path: &str| read(&bytes, path).values().collect::<Result<Vec<Value>>>().unwrap();
+    let plain = all("/plain");
+    assert_eq!(plain[0], Value::Object(Some(values)));
+    assert!(
+        matches!(&plain[1], Value::Region { object: Some(at), region: Region::Regular(along) } if *at == values && along[1].start == 2)
+    );
+    assert_eq!(plain[2], Value::Attribute { object: values, name: "units".into() });
+    assert_eq!(all("/lists"), [Value::List(plain)]);
+}
+
+#[test]
+fn metadata_in_an_image() {
+    let bytes = load("image");
+    assert_eq!(read(&bytes, "/values").bytes(), read(&load("edges"), "/fixed").bytes());
+}
+
+#[test]
+fn text_that_is_not_utf8() {
+    let bytes = load("old");
+    for bytes in [bytes, load("new")] {
+        let file = File::open(&bytes).unwrap();
+        let group = file.object(&bytes, "latin1").unwrap();
+        assert_eq!(group.link(&bytes, "Höhe").unwrap().unwrap().charset, Charset::Latin1);
+        assert_eq!(file.object(&bytes, "/latin1/Höhe").unwrap().kind(), Kind::Dataset);
+        let text = group.attribute(&bytes, "text").unwrap().unwrap().read(&bytes).unwrap();
+        assert_eq!(text.strings().unwrap(), ["Höhe"]);
+        assert_eq!(text.notes(), ["1 texts aren't UTF-8: they are read as Latin-1"]);
+        assert!(read(&bytes, "/types/text").notes().is_empty());
+    }
+}
+
+#[test]
 fn links_and_attributes() {
     for name in ["old", "new"] {
         let bytes = load(name);
@@ -434,7 +482,7 @@ fn explore(src: &dyn Source) -> usize {
 fn cut_files_end_in_errors() {
     for name in FILES {
         let bytes = load(name);
-        assert!(explore(&bytes) > 0 || matches!(name, "packed_names" | "outside"), "{name}");
+        assert!(explore(&bytes) > 0 || matches!(name, "packed_names" | "outside" | "references"), "{name}");
         let step = (bytes.len() / 60).max(1);
         for end in (0..bytes.len()).step_by(step) {
             explore(&bytes[..end].to_vec());
@@ -481,5 +529,5 @@ fn damaged_files_end_in_errors_new() {
 
 #[test]
 fn damaged_files_end_in_errors_small() {
-    damage(&["types", "shared_list", "shared_tree", "packed_names", "virtual", "outside"], 5, rounds(200));
+    damage(&["types", "shared_list", "shared_tree", "packed_names", "virtual", "outside", "image", "references"], 5, rounds(200));
 }
