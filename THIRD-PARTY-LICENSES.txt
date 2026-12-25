@@ -9596,7 +9596,7 @@ Used by: untrusted
 
 ====================================================================================================
 MIT License
-Used by: aho-corasick, byteorder, byteorder-lite, csv, csv-core, memchr
+Used by: aho-corasick, byteorder, byteorder-lite, csv, csv-core, jiff-tzdb, memchr
 ====================================================================================================
 
 The MIT License (MIT)

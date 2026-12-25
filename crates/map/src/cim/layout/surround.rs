@@ -102,7 +102,7 @@ fn scale_bar(v: &Value, bar: &str, ctx: &mut Ctx) -> ElementKind {
     let marks = ScaleMarks {
         division: if bar == "CIMScaleLine" { size("divisionMarkHeight", 7.0) } else { 0.0 },
         subdivision: if bar == "CIMScaleLine" && shows("Subdivision") { size("subdivisionMarkHeight", 5.0) } else { 0.0 },
-        width: line.map_or(1.0, |(_, w)| f64::from(w) / PT),
+        width: line.map_or(1.0, |(_, w)| w / PT),
         bar: size("barHeight", 10.0),
         double: word(v, "style").starts_with("Double"),
         gap: size("labelGap", 3.0),
