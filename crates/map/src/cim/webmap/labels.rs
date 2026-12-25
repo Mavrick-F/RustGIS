@@ -190,9 +190,11 @@ fn placement(l: &Value, place: &str, geometry: &str, notes: &mut Notes) -> Value
     let place = place.strip_prefix("esriServer").unwrap_or(place);
     // The web's labels stand off by a point or so.
     let gap = num(l, "offsetDistance").unwrap_or(1.0);
+    // Polygons of one text side by side are each labelled by ArcGIS's servers, whatever this says.
+    let thinned = geometry != "esriGeometryPolygon" && strs(l, "removeDuplicates").is_some_and(|r| r != "none");
     let mut out = json!({"type": "CIMMaplexLabelPlacementProperties", "featureType": "Point", "primaryOffset": gap, "primaryOffsetUnit": "Point",
         "neverRemoveLabel": strs(l, "deconflictionStrategy") == Some("none"), "canStackLabel": l.get("stackLabel").and_then(Value::as_bool).unwrap_or(true),
-        "thinDuplicateLabels": strs(l, "removeDuplicates").is_some_and(|r| r != "none"),
+        "thinDuplicateLabels": thinned,
         "thinningDistance": num(l, "removeDuplicatesDistance").unwrap_or(0.0), "thinningDistanceUnit": "Point"});
     let Some(o) = out.as_object_mut() else { return out };
     if let Some(n) = num(l, "stackRowLength").filter(|n| *n > 0.0) {
@@ -257,4 +259,18 @@ fn placement(l: &Value, place: &str, geometry: &str, notes: &mut Notes) -> Value
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_polygons_keep_labels_of_one_text_side_by_side() {
+        let l = json!({"labelExpressionInfo": {"expression": "$feature.name"}, "removeDuplicates": "all", "removeDuplicatesDistance": 216});
+        let thinned = |geometry: &str, l: &Value| placement(l, "", geometry, &mut Notes::default())["thinDuplicateLabels"].clone();
+        assert_eq!(thinned("esriGeometryPolygon", &l), false);
+        assert_eq!(thinned("esriGeometryPolyline", &l), true);
+        assert_eq!(thinned("esriGeometryPolyline", &json!({"removeDuplicates": "none"})), false);
+    }
 }

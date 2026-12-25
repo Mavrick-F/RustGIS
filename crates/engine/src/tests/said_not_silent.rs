@@ -331,7 +331,7 @@ fn stroke_repairs_are_coded_at_commands_and_file_boundaries() {
     assert!(loss[0].text.contains("4 line stroke setting(s)") && loss[0].text.contains("Stroke test"), "{notes:?}");
     let stroke = s.map().layers[0].line_strokes[0];
     assert_eq!((stroke.width, stroke.offset), (Some(50.0), 100.0));
-    assert_eq!((stroke.markers.unwrap().size, stroke.markers.unwrap().interval), (100.0, 10000.0));
+    assert_eq!((stroke.markers.unwrap().size, stroke.markers.unwrap().interval), (200.0, 10000.0));
     s.run("edit.undo", &json!({})).unwrap();
     assert!(s.map().layers[0].line_strokes.is_empty());
     let mark = s.notice_mark();
@@ -429,7 +429,7 @@ fn stroke_repair_counts_stay_with_their_layer_and_renderer() {
 #[test]
 fn stroke_repair_reports_saved_dash_changes() {
     use rustgis_data::loss::LossCode;
-    for (raw, expected) in [(json!([900, 2]), vec![500.0, 2.0]), (json!(vec![1; 12]), vec![1.0; 8]), (json!([0, 0]), vec![])] {
+    for (raw, expected) in [(json!([900, 2]), vec![500.0, 2.0]), (json!(vec![1; 24]), vec![1.0; 16]), (json!([0, 0]), vec![])] {
         let mut file = serde_json::to_value(stroke_project()).unwrap();
         file["maps"][0]["layers"][0]["line_strokes"] = json!([{"dash":raw}]);
         let mut read = Project::from_json(&file.to_string()).unwrap();

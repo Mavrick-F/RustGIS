@@ -101,6 +101,7 @@ fn scale_bar(v: &Value, bar: &str, ctx: &mut Ctx) -> ElementKind {
     let shows = |what: &str| word(v, "markFrequency").contains(what);
     if !matches!(word(v, "markFrequency"), "" | "None" | "Divisions" | "DivisionsAndSubdivisions")
         || !matches!(word(v, "labelFrequency"), "" | "Divisions" | "DivisionsAndFirstMidpoint")
+        || word(v, "markPosition").starts_with("On")
     {
         ctx.approximated(APPROXIMATED, "where a scale bar has its numbers and marks".to_string());
     }

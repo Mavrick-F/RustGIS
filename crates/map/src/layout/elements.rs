@@ -271,10 +271,6 @@ pub enum ElementKind {
         /// keep their bytes.
         #[serde(default, skip_serializing_if = "LegendPatchShape::is_rectangle")]
         patch_shape: LegendPatchShape,
-        /// The room between its parts at sizes of their own, as an ArcGIS layout gives them; left
-        /// out, RustGIS's own.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        spacing: Option<Box<LegendSpacing>>,
         /// The width in mm its layer names and class labels are broken to (#3854), within
         /// [`LEGEND_WRAP_RANGE`]; left out when none, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,6 +290,10 @@ pub enum ElementKind {
         /// before keep their bytes.
         #[serde(default, deserialize_with = "de_text_halo", skip_serializing_if = "is_default")]
         halo: TextHalo,
+        /// The room between its parts at sizes of their own, as an ArcGIS layout gives them; left
+        /// out, RustGIS's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spacing: Option<Box<LegendSpacing>>,
     },
     /// The colour scale of a raster layer in a frame's map: a gradient bar for a stretch, steps
     /// for classes, a block per value for unique values and colour tables (#326); or a vector

@@ -424,7 +424,7 @@ fn a_layouts_tables_list_the_imported_layer() {
         "attribute tables' frames past their first, their rows left out (1)",
         "attribute tables' columns headed in words of their own, headed by their fields' names (2)",
         "attribute tables' columns of an expression, of a field their layer hasn't (such as a GeoPackage's fid) or of a field shown again (2)",
-        "attribute tables widened to hold their columns as RustGIS draws them (QGIS sizes a table's columns to their text) (2)",
+        "attribute tables widened to hold their columns as RustGIS draws them (sized to their text there) (2)",
     ] {
         assert!(notes.iter().any(|n| n.contains(part)), "{part}: {notes:?}");
     }

@@ -431,6 +431,8 @@ fn cjk_candidates(region: CjkRegion) -> &'static [(&'static str, u32)] {
             ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 2),
             ("/usr/share/fonts/noto-cjk/NotoSansSC-Regular.otf", 0),
             ("/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", 0),
+            ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+            ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
         ],
         // PingFang TC has no fixed place in its collection: see `cjk_named_candidates`.
         CjkRegion::TraditionalChinese => &[
@@ -447,6 +449,7 @@ fn cjk_candidates(region: CjkRegion) -> &'static [(&'static str, u32)] {
             ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
             ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 0),
             ("/usr/share/fonts/noto-cjk/NotoSansJP-Regular.otf", 0),
+            ("/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf", 0),
         ],
         CjkRegion::Korean => &[
             ("C:\\Windows\\Fonts\\malgun.ttf", 0),

@@ -539,4 +539,4 @@ mod convert;
 #[cfg(not(target_arch = "wasm32"))]
 mod portal;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

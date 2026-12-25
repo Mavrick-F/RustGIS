@@ -80,7 +80,7 @@ const THE_REST: &[(&str, &str)] = &[
     ("linePlacementMethod MaplexLinePlacementMethod", "CenteredCurvedOnLine"),
     ("mapType MapType", "Basemap NetworkDiagram ContainmentMap LinkChart"),
     ("markFrequency ScaleBarFrequency", "One MajorDivisions DivisionsAndFirstSubdivisions DivisionsFirstSubdivisionFirstMidpoint EndsAndFirstDivision"),
-    ("markPosition ScaleBarVerticalPosition", "On OnRight OnLeft"),
+    ("markPosition ScaleBarVerticalPosition", "OnRight OnLeft"),
     ("marginType UnitType", "MapUnits PageUnits"),
     ("maximumLabelOverrunUnit MaplexUnit", "MM Inch Percentage"),
     ("method GeometricEffectDonutMethod", "TrueBuffer"),

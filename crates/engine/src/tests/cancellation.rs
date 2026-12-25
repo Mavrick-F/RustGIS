@@ -756,6 +756,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
             "workspaceFactory": "DelimitedTextFile", "dataset": "place.csv", "datasetType": "esriDTTable"}}}]});
     std::fs::write(out("import.lyrx"), layers.to_string()).unwrap();
     read(&s, "project.importArcgis", &json!({"path": out("import.lyrx")}));
+    // A layer's look from it, and the symbols of a style.
+    read(&s, "style.importArcgis", &json!({"layer": "Cities", "path": out("import.lyrx")}));
+    let style = crate::cmd::arcgis_pro::tests::style_file(std::path::Path::new(&out("")));
+    read(&s, "style.addArcgis", &json!({"path": style}));
     // A project file: read and parsed on that queue, Cancel looked at between the file's chunks
     // and a layer's rows; the project it replaces stays until it lands.
     {

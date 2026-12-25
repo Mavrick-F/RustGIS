@@ -1613,6 +1613,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "jiff-tzdb"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
+
+[[package]]
 name = "jni"
 version = "0.22.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2662,6 +2668,7 @@ dependencies = [
  "geozero",
  "i_overlay 9.2.1",
  "image",
+ "jiff-tzdb",
  "laz",
  "lerc-core",
  "lerc-reader",
@@ -2700,6 +2707,7 @@ dependencies = [
  "url",
  "webpki-roots",
  "weezl 0.2.1",
+ "winapi-util",
 ]
 
 [[package]]
