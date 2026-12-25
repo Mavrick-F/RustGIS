@@ -117,7 +117,8 @@ impl Kernel for Reversible {
     fn scale(_: bool, _: &mut [i32]) {}
 
     fn single(v: i32) -> i32 {
-        v >> 1
+        // Odd only in files whose encoder didn't double it; OpenJPEG rounds those towards 0.
+        v / 2
     }
 }
 
@@ -128,7 +129,7 @@ const LIFT: [f32; 4] = [0.443_506_852_f64 as f32, 0.882_911_075_f64 as f32, -0.0
 const K: f32 = 1.230_174_105_f64 as f32;
 /// 1/K to 13 bits (13318 / 2^14). The standard says 0.812 893 1; this 0.003 % off is what the
 /// results of OpenJPEG fit, so lossy files read the same in both.
-const INVERSE_K: f32 = 0.812_866_210_937_5;
+const INVERSE_K: f32 = 13318.0 / 16384.0;
 
 impl Kernel for Irreversible {
     type Sample = f32;

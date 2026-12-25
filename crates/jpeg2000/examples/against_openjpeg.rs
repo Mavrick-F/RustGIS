@@ -4,13 +4,13 @@
 //! file, every sample of every component at the resolutions asked for; `--windows` also checks
 //! that many random windows a resolution against crops of the full decode; `--time` runs both
 //! that many times on one thread and prints the medians; `--dump FILE` writes our samples, plane
-//! by plane, 8-bit or big-endian 16-bit.
+//! by plane, 8-bit or big-endian 16-bit; `--hash` prints a hash of OpenJPEG's samples.
 
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
-use rustgis_jpeg2000::{Control, Decoded, Image, Request};
+use rustgis_jpeg2000::{Control, Decoded, Image, Request, Source};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -111,11 +111,8 @@ fn differ(ours: &Decoded, theirs: &[Pgx]) -> Result<(usize, u32), String> {
         if (a.width as usize, a.height as usize) != (b.width, b.height) {
             return Err(format!("{}x{}, theirs {}x{}", a.width, a.height, b.width, b.height));
         }
-        for (i, (x, y)) in a.data.iter().zip(&b.data).enumerate() {
+        for (x, y) in a.data.iter().zip(&b.data) {
             if x != y {
-                if std::env::var("WHERE").is_ok() {
-                    println!("  at {}, {}: {x}, theirs {y}", i % b.width, i / b.width.max(1));
-                }
                 count += 1;
                 most = most.max(x.abs_diff(*y));
             }
@@ -124,7 +121,7 @@ fn differ(ours: &Decoded, theirs: &[Pgx]) -> Result<(usize, u32), String> {
     Ok((count, most))
 }
 
-fn windows(image: &Image, data: &Vec<u8>, full: &Decoded, reduce: u8, count: u64, control: &Control) -> Result<usize, Failure> {
+fn windows(image: &Image, data: &dyn Source, full: &Decoded, reduce: u8, count: u64, control: &Control) -> Result<usize, Failure> {
     let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(reduce);
     let mut next = |n: u32| {
         seed ^= seed << 13;
@@ -157,6 +154,12 @@ fn windows(image: &Image, data: &Vec<u8>, full: &Decoded, reduce: u8, count: u64
     Ok(wrong)
 }
 
+/// FNV-1a over the planes' samples, as `tests/files/expected.txt` has it.
+fn fnv(planes: &[Pgx]) -> u64 {
+    let bytes = planes.iter().flat_map(|p| &p.data).flat_map(|v| v.to_le_bytes());
+    bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v.get(v.len() / 2).copied().unwrap_or(0.0)
@@ -164,13 +167,14 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 fn main() -> Result<(), Failure> {
     let mut args = std::env::args().skip(1);
-    let mut dump = None;
+    let (mut dump, mut hash) = (None, false);
     let (mut reduce, mut count, mut times, mut threads) = (Some(0u8), 0, 0, 1);
     let mut files = Vec::new();
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or("a value is missing");
         match a.as_str() {
             "--reduce" => reduce = value()?.parse().ok(),
+            "--hash" => hash = true,
             "--dump" => dump = Some(value()?),
             "--windows" => count = value()?.parse()?,
             "--time" => times = value()?.parse()?,
@@ -212,6 +216,9 @@ fn main() -> Result<(), Failure> {
                 println!("  note: {n}");
             }
             let theirs = openjpeg(file, r, &dir);
+            if hash && let Ok(t) = &theirs {
+                println!("{} {r} {:016x}", file.rsplit('/').next().unwrap_or(file), fnv(t));
+            }
             let by_plane = theirs.as_ref().map(|t| differ_by_plane(&ours, t)).unwrap_or_default();
             match theirs.map(|t| differ(&ours, &t)) {
                 Ok(Ok((0, _))) => {

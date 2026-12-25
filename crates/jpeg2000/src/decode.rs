@@ -1,6 +1,7 @@
 //! Decoding a window: which precincts and code-blocks it takes, their samples, the inverse
 //! wavelet over just that region, and the colour transform.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -275,6 +276,9 @@ struct Scratch {
     wide: Decoder<u64>,
 }
 
+/// How many code-blocks were damaged, and one of them in words, with what it is chosen by.
+type Damaged = (usize, Option<((Reverse<u8>, u32, u8, i64, i64), String)>);
+
 /// The bands of a component, by resolution then band.
 type Bands<T> = Vec<Vec<Mutex<Grid<T>>>>;
 
@@ -351,10 +355,10 @@ pub(crate) fn tile(
     let mut samples: Vec<Samples> =
         samples.into_iter().filter_map(|s| s.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)).collect();
     let mut notes = Vec::new();
-    if tile.transform {
-        if let Err(why) = unmix(&work.wants, &mut samples) {
-            notes.push(why);
-        }
+    if tile.transform
+        && let Err(why) = unmix(&work.wants, &mut samples)
+    {
+        notes.push(why);
     }
     let mut out = Vec::with_capacity(samples.len());
     for (s, w) in samples.into_iter().zip(&work.wants) {
@@ -362,7 +366,7 @@ pub(crate) fn tile(
         out.push(finish(s, w, c)?);
     }
     let cut = cut.into_inner();
-    if let (damaged, Some(first)) = damaged.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+    if let (damaged, Some((_, first))) = damaged.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
         notes.push(format!("{damaged} code-blocks are damaged and were decoded as far as possible (such as {first})"));
     }
     if cut > 0 {
@@ -379,7 +383,7 @@ fn block(
     pieces: &[Piece],
     scratch: &mut Scratch,
     out: &Coefficients,
-    damaged: &Mutex<(usize, Option<String>)>,
+    damaged: &Mutex<Damaged>,
     cut: &AtomicUsize,
 ) -> Result<()> {
     let Scratch { data, segments, narrow, wide } = scratch;
@@ -442,17 +446,27 @@ fn block(
         store(wide, job.rect, out, at, comp.roi, real);
         whole
     };
-    if !whole {
+    // More than 64 bits a sample can't be the block's own.
+    let too_long = data.len() > size.0 * size.1 * 8 + 256;
+    if !whole || too_long {
         let passes: u32 = segments.iter().map(|s| u32::from(s.passes)).sum();
         let mut damaged = lock(damaged);
         damaged.0 += 1;
-        // The same one, whichever thread had it.
+        // The first at the highest resolution, whichever thread had it.
+        let key = (Reverse(job.res), job.want, job.band, job.rect.y0, job.rect.x0);
         let what = format!(
-            "component {}, resolution {}, band {}, at {}, {}: {passes} passes for {planes} bit-planes",
-            job.want, job.res, job.band, job.rect.x0, job.rect.y0
+            "component {}, resolution {}, band {}, at {}, {}: {passes} passes for {planes} bit-planes, {} bytes for {} x {} samples",
+            job.want,
+            job.res,
+            job.band,
+            job.rect.x0,
+            job.rect.y0,
+            data.len(),
+            size.0,
+            size.1
         );
-        if damaged.1.as_ref().is_none_or(|w| what < *w) {
-            damaged.1 = Some(what);
+        if damaged.1.as_ref().is_none_or(|(first, _)| key < *first) {
+            damaged.1 = Some((key, what));
         }
     }
     Ok(())
