@@ -356,3 +356,44 @@ fn dates_in_every_calendar() {
     assert_eq!(Time::parse("days since 2000-01-01", None).unwrap().value(&far), None);
     assert_eq!(Calendar::Standard.days_in_month(1900, 2), 28);
 }
+
+/// What NetCDF's library makes of types that aren't its own, as `ncdump` shows.
+#[test]
+fn types_of_plain_hdf5() {
+    let bytes = bytes(files::ODD);
+    let file = File::open(&bytes).unwrap();
+    let by_name = |name: &str| file.variables.iter().position(|v| v.name == name).unwrap();
+    let eight = by_name("a_eight");
+    assert_eq!(file.variables[eight].datatype, Type::Byte);
+    assert_eq!(file.read(&bytes, eight, &Selection::all(&[2]), &Control::default()), Ok(Values::Byte(vec![-3, 100])));
+    // Its type is named after it, too late for NetCDF's library.
+    assert!(file.variables[by_name("b_early")].foreign);
+    assert!(matches!(file.variables[by_name("z_late")].datatype, Type::User(_)));
+    // Mostly chunks that were never written.
+    let fill = by_name("fill");
+    let window = Selection::new(vec![69_998], vec![4]);
+    assert_eq!(file.read(&bytes, fill, &window, &Control::default()), Ok(Values::Int(vec![7, 7, 1, 7])));
+    let little = Control { max_bytes: 1 << 20, ..Control::default() };
+    assert!(matches!(file.read(&bytes, fill, &Selection::all(&[1 << 20]), &little), Err(Error::TooLarge(_))));
+}
+
+#[test]
+fn a_virtual_dataset_and_its_other_file() {
+    struct One(Vec<u8>);
+    impl Files for One {
+        fn open(&self, name: &str) -> Result<Option<&dyn Source>> {
+            Ok((name == "part.h5").then_some(&self.0 as &dyn Source))
+        }
+    }
+    let (bytes, other) = (bytes(files::WHOLE), One(bytes(files::PART)));
+    let file = File::open_with(&bytes, Some(&other)).unwrap();
+    assert_eq!(file.variables[0].shape, [2, 3]);
+    let all = Selection::all(&[2, 3]);
+    let (values, notes) = file.read_with(&bytes, Some(&other), 0, &all, &Control::default()).unwrap();
+    assert_eq!((values, notes), (Values::Int64((0..6).collect()), vec![]));
+    // Without the other file nothing passes for its values in silence.
+    let alone = File::open(&bytes).unwrap();
+    let shape = alone.variables[0].shape.clone();
+    let read = alone.read_with(&bytes, None, 0, &Selection::all(&shape), &Control::default());
+    assert!(!alone.notes.is_empty() || read.is_err() || read.is_ok_and(|(_, notes)| !notes.is_empty()));
+}
