@@ -1,9 +1,11 @@
-//! HDF5, NetCDF-4 and classic NetCDF files, read in place from the byte ranges the caller holds.
+//! HDF5, NetCDF-4, classic NetCDF and HDF4 files, read in place from the byte ranges the caller holds.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod classic;
+pub mod eos;
 pub mod filters;
+mod hdf4;
 pub mod hdf5;
 pub mod netcdf;
 mod source;
