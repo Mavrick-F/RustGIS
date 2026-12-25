@@ -114,7 +114,15 @@ impl<'a> Interp<'a> {
             F::ToCharCode | F::ToCodePoint => {
                 let text = self.text(a)?;
                 let at = count(self.number(b));
-                let n = if f == F::ToCharCode { text.encode_utf16().nth(at).map(u32::from) } else { text.chars().nth(at).map(u32::from) };
+                // Positions count UTF-16 units; a pair is one code point from its first half.
+                let mut units = text.encode_utf16().skip(at);
+                let first = units.next();
+                let n = match (first, units.next()) {
+                    (Some(h @ 0xD800..=0xDBFF), Some(l @ 0xDC00..=0xDFFF)) if f == F::ToCodePoint => {
+                        Some(0x10000 + ((u32::from(h) - 0xD800) << 10) + (u32::from(l) - 0xDC00))
+                    }
+                    _ => first.map(u32::from),
+                };
                 match n {
                     Some(n) => Ok(Val::Num(f64::from(n))),
                     None => wrong("the text has no such character"),
@@ -353,11 +361,11 @@ impl<'a> Interp<'a> {
                         Val::Array(i) => self.items(*i)?,
                         k => vec![k.clone()],
                     };
-                    for k in &keys {
+                    for (depth, k) in keys.iter().enumerate() {
                         v = match self.item(&v, k) {
                             Ok(v) => v,
                             Err(e) if e.kind == ErrorKind::Missing => return Ok(default.clone()),
-                            Err(_) if is_empty(&v) => return Ok(default.clone()),
+                            Err(_) if depth > 0 || is_empty(&v) => return Ok(default.clone()),
                             Err(e) => return Err(e),
                         };
                     }
@@ -434,6 +442,8 @@ impl<'a> Interp<'a> {
             | F::GroupBy
             | F::OrderBy
             | F::Schema
+            | F::GdbVersion
+            | F::TimeReceived
             | F::SubtypeCode
             | F::SubtypeName
             | F::Subtypes => self.tables(f, &args),
@@ -733,7 +743,7 @@ impl<'a> Interp<'a> {
                 if let Some(array) = self.arrays.get_mut(i) {
                     array.insert(at, v.clone());
                 }
-                Ok(Val::Null)
+                Ok(if f == F::Push { Val::Num((len + 1) as f64) } else { Val::Null })
             }
             F::Pop | F::Erase => {
                 let i = self.array_of(f, a)?;
@@ -835,7 +845,15 @@ impl<'a> Interp<'a> {
         let i = self.array_of(F::Sort, a)?;
         let mut items = self.items(i)?;
         let by = by.filter(|v| !matches!(v, Val::Null));
-        let numeric = |v: &Val| matches!(v, Val::Num(_) | Val::Bool(_));
+        let mut nulls = Vec::new();
+        if by.is_none() {
+            // Dictionaries have no order of their own, and nulls go last.
+            if items.iter().any(|v| matches!(v, Val::Dict(_))) {
+                return self.new_array(items);
+            }
+            (nulls, items) = items.into_iter().partition(|v| matches!(v, Val::Null));
+        }
+        let numeric = |v: &Val| matches!(v, Val::Num(n) if !n.is_nan()) || matches!(v, Val::Bool(_));
         let same = items.iter().all(numeric) || items.iter().all(|v| matches!(v, Val::Date(_) | Val::DateOnly(_)));
         let mut width = 1;
         while width < items.len() {
@@ -857,6 +875,7 @@ impl<'a> Interp<'a> {
             items = out;
             width *= 2;
         }
+        items.append(&mut nulls);
         self.new_array(items)
     }
 
@@ -869,11 +888,12 @@ impl<'a> Interp<'a> {
             k => vec![k.clone()],
         };
         let mut v = of.clone();
-        for k in &keys {
+        for (depth, k) in keys.iter().enumerate() {
             v = match self.item(&v, k) {
                 Ok(v) => v,
                 Err(e) if e.kind == ErrorKind::Missing => return Ok(Val::Bool(false)),
-                Err(_) if f == F::HasValue && is_empty(&v) => return Ok(Val::Bool(false)),
+                // Nor has a number or a text further in anything at a key.
+                Err(_) if f == F::HasValue && (depth > 0 || is_empty(&v)) => return Ok(Val::Bool(false)),
                 Err(e) => return Err(e),
             };
         }
@@ -959,7 +979,9 @@ impl<'a> Interp<'a> {
         let b = args.get(1).unwrap_or(&null);
         match f {
             // Messages for whoever writes the script, and what it says it reads.
-            F::Console | F::Expects => Ok(Val::Null),
+            // No layer is a stream, and no data is read from a version of a geodatabase.
+            F::Console | F::Expects | F::TimeReceived => Ok(Val::Null),
+            F::GdbVersion => self.new_text(String::new()),
             F::Domain | F::DomainCode | F::DomainName | F::SubtypeCode | F::SubtypeName | F::Subtypes => self.codes(f, args),
             F::Feature => match args {
                 [Val::Row] => Ok(Val::Row),
