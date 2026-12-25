@@ -547,7 +547,7 @@ pub const TYPES: &[Fate] = &[
     t("CIMMarkerPlacementAlongLineSameSize", false, LossCode::DroppedArcgisSymbol),
     t("CIMMarkerPlacementAlongLineVariableSize", false, LossCode::DroppedArcgisSymbol),
     t("CIMMarkerPlacementAroundPolygon", false, LossCode::DroppedArcgisSymbol),
-    t("CIMMarkerPlacementAtExtremities", false, LossCode::DroppedArcgisSymbol),
+    t("CIMMarkerPlacementAtExtremities", true, LossCode::DroppedArcgisSymbol),
     t("CIMMarkerPlacementAtMeasuredUnits", false, LossCode::DroppedArcgisSymbol),
     t("CIMMarkerPlacementAtRatioPositions", false, LossCode::DroppedArcgisSymbol),
     t("CIMMarkerPlacementInsidePolygon", false, LossCode::DroppedArcgisSymbol),

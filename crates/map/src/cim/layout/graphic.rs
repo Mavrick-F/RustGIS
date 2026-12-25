@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use super::surround::halo;
-use super::{APPROXIMATED, CLEAR, DROPPED, FRAME, MM_PER_PT, Making, Place, bounds, dress, dynamic, place, point, turn, turned};
+use super::{APPROXIMATED, CLEAR, DROPPED, FRAME, MM_PER_PT, Making, Place, bounds, dress, dynamic, place, point, settle, turn, turned};
 use crate::cim::labels::expression::untagged;
 use crate::cim::labels::text::{self, LAYOUT_TEXT, Says, TextLook, list, num, object, word};
 use crate::cim::{Ctx, PT, kind, symbol};
@@ -287,7 +287,53 @@ fn line(v: &Value, g: &Value, made: &mut Making, ctx: &mut Ctx) {
     if shape.get("curvePaths").is_some() {
         ctx.dropped(DROPPED, "a layout's curved lines".to_string());
     }
-    edges(v, list(shape, "paths"), (color, width * PT), made, ctx);
+    let paths = list(shape, "paths");
+    let before = made.out.layout.elements.len();
+    edges(v, paths, (color, width * PT), made, ctx);
+    if heads(g) != (false, false) {
+        // Its arrowheads are drawn as RustGIS's, which `plain` has said.
+        object(g, "symbol").iter().for_each(|s| settle(s, ctx, 0));
+    }
+    put_heads(g, paths, &mut made.out.layout.elements, before);
+}
+
+/// Puts the arrowheads of a line's symbol on its edges, the `elements` from `before` on.
+fn put_heads(g: &Value, paths: &[Value], elements: &mut [crate::layout::Element], before: usize) {
+    let (begin, end) = heads(g);
+    let last = elements.len().checked_sub(1).filter(|l| *l >= before);
+    let (Some(last), 1) = (last, paths.len()) else { return };
+    let points: Vec<[f64; 2]> = paths.first().and_then(Value::as_array).map(|p| p.iter().filter_map(point).collect()).unwrap_or_default();
+    // An edge's own start is its left end, an upright one's its top.
+    let upright = |i: usize| elements.get(before + i).is_some_and(|e| matches!(e.kind, ElementKind::Line { dir: LineDir::Vertical, .. }));
+    let forward = |i: usize| match (points.get(i), points.get(i + 1)) {
+        (Some(a), Some(b)) if upright(i) => a[1] > b[1],
+        (Some(a), Some(b)) => a[0] < b[0],
+        _ => true,
+    };
+    let ends = [(before, forward(0), begin), (last, !forward(last - before), end)];
+    for (at, own_start, on) in ends {
+        if let Some(ElementKind::Line { head, .. }) = elements.get_mut(at).filter(|_| on).map(|e| &mut e.kind) {
+            *head = match (*head, own_start) {
+                (LineHead::None, true) => LineHead::Start,
+                (LineHead::None, false) => LineHead::End,
+                _ => LineHead::Both,
+            };
+        }
+    }
+}
+
+/// Whether a line's symbol has a marker, an arrowhead, at its beginning and at its end.
+fn heads(g: &Value) -> (bool, bool) {
+    let layers = object(g, "symbol").and_then(|r| object(r, "symbol")).map(|s| list(s, "symbolLayers")).unwrap_or_default();
+    let at = |place: &str| {
+        layers
+            .iter()
+            .filter(|l| l.get("enable").and_then(Value::as_bool).unwrap_or(true))
+            .filter_map(|l| object(l, "markerPlacement"))
+            .filter(|p| kind(p) == "CIMMarkerPlacementAtExtremities")
+            .any(|p| matches!(word(p, "extremityPlacement"), "" | "Both") || word(p, "extremityPlacement") == place)
+    };
+    (at("JustBegin"), at("JustEnd"))
 }
 
 /// Each edge of `parts` as a line element.
@@ -368,6 +414,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The heads of the edges of the line graphic `g`.
+    fn with_heads(g: &Value) -> Vec<LineHead> {
+        let paths = g["line"]["paths"].as_array().unwrap();
+        let mut l = crate::layout::Layout::new("L", 100.0, 100.0);
+        for _ in 1..paths[0].as_array().unwrap().len() {
+            let kind = ElementKind::Line { color: CLEAR, width: 1.0, dir: LineDir::Falling, head: LineHead::None, dash: None };
+            l.add("E", (0.0, 0.0, 9.0, 9.0), kind);
+        }
+        put_heads(g, paths, &mut l.elements, 0);
+        l.elements.iter().map(|e| if let ElementKind::Line { head, .. } = &e.kind { *head } else { LineHead::None }).collect()
+    }
+
     fn element(graphic: Value) -> Value {
         json!({"type": "CIMGraphicElement", "name": "G", "visible": true, "graphic": graphic})
     }
@@ -430,6 +488,20 @@ mod tests {
         assert_eq!(edge([10.0, 0.0], [0.0, 5.0]).1, LineDir::Rising);
         assert_eq!(edge([0.0, 5.0], [10.0, 5.0]).1, LineDir::Horizontal);
         assert_eq!(edge([5.0, 0.0], [5.0, 9.0]).1, LineDir::Vertical);
+    }
+
+    #[test]
+    fn a_line_keeps_its_arrowheads() {
+        let line = |placed: &str, path: Value| {
+            let g = json!({"line": {"paths": [path]}, "symbol": {"symbol": {"symbolLayers": [
+                {"markerPlacement": {"type": "CIMMarkerPlacementAtExtremities", "extremityPlacement": placed}}]}}});
+            with_heads(&g)
+        };
+        assert_eq!(line("Both", json!([[0, 0], [1, 1]])), vec![LineHead::Both]);
+        assert_eq!(line("JustEnd", json!([[0, 0], [1, 1]])), vec![LineHead::End]);
+        assert_eq!(line("JustEnd", json!([[1, 1], [0, 0]])), vec![LineHead::Start]);
+        assert_eq!(line("Both", json!([[0, 0], [1, 1], [2, 0]])), vec![LineHead::Start, LineHead::End]);
+        assert_eq!(line("Other", json!([[0, 0], [1, 1]])), vec![LineHead::None]);
     }
 
     #[test]

@@ -116,6 +116,13 @@ pub(super) fn read(layout: &Value, ctx: &mut Ctx) -> Option<ProjectLayout> {
         cut: 0,
     };
     guides(page, &mut made, ctx);
+    // How it was printed and when it was saved draw nothing.
+    for v in [page.get("printerPreferences"), layout.get("dateExported"), layout.get("datePrinted"), layout.get("sourceModifiedTime")]
+        .into_iter()
+        .flatten()
+    {
+        settle(v, ctx, 0);
+    }
     let series = object(layout, "mapSeries").filter(|s| flag(s, "enabled"));
     made.page_name = series.map(|s| word(s, "nameField").trim().to_string()).filter(|n| !n.is_empty());
     elements(list(layout, "elements"), &mut made, ctx, (true, 0));
@@ -147,6 +154,21 @@ fn unit_mm(units: Option<&Value>) -> Option<f64> {
         109_016 => MM_PER_PT,
         _ => return None,
     })
+}
+
+/// Marks `v` and what it holds as read: the parts of an element RustGIS draws its own way.
+fn settle(v: &Value, ctx: &mut Ctx, depth: usize) {
+    if depth > 12 {
+        return;
+    }
+    match v {
+        Value::Object(o) => {
+            ctx.seen(v);
+            o.values().for_each(|c| settle(c, ctx, depth + 1));
+        }
+        Value::Array(a) => a.iter().take(10_000).for_each(|c| settle(c, ctx, depth + 1)),
+        _ => {}
+    }
 }
 
 fn guides(page: &Value, made: &mut Making, ctx: &mut Ctx) {
@@ -303,8 +325,22 @@ fn map_frame(v: &Value, made: &mut Making, ctx: &mut Ctx) {
     if let Some(c) = camera {
         ctx.seen(c);
     }
+    // Settings of a view with no time and no floors shown; others are for the closing walk.
+    let idle = |k: &&str, c: &Value| match *k {
+        "timeDisplay" => {
+            c.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "type" | "defaultTimeIntervalUnits" | "timeRelation")))
+        }
+        _ => {
+            c.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "type" | "longNames" | "enabled" | "floorVisibilityMode")))
+        }
+    };
+    for k in ["timeDisplay", "floorFilterSettings"] {
+        if let Some(c) = view.and_then(|m| object(m, k)).filter(|c| idle(&k, c)) {
+            settle(c, ctx, 0);
+        }
+    }
     if let Some(a) = object(v, "autoCamera").filter(|a| kind(a) == "CIMAutoCamera") {
-        ctx.seen(a);
+        settle(a, ctx, 0);
         if word(a, "source") == "MapFrameLink" {
             ctx.dropped(DROPPED, "a map frame that follows another's view, kept at the view it had".to_string());
         }
