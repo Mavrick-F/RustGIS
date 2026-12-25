@@ -1,0 +1,576 @@
+//! Prints a NetCDF file as `ncdump` does (NetCDF 4.9), to compare the two byte for byte:
+//! `ncdump_like [-h] [-p FLOAT_DIGITS[,DOUBLE_DIGITS]] [-v NAME,...] [-n NAME] FILE`.
+
+use std::fs;
+use std::io::{self, BufWriter, Write};
+use std::process::ExitCode;
+
+use rustgis_hdf::netcdf::{Attribute, Dimension, File, Format, Selection, Type, UserKind, Value, Values, Variable};
+use rustgis_hdf::{Control, Source};
+
+type Failure = Box<dyn std::error::Error>;
+
+const USAGE: &str = "usage: ncdump_like [-h] [-p FLOAT_DIGITS[,DOUBLE_DIGITS]] [-v NAME,...] [-n NAME] FILE";
+/// A line is broken before a value that would take it past this.
+const LINE: usize = 78;
+/// About how many bytes of a variable are held at once.
+const PIECE: u64 = 64 << 20;
+
+struct Options {
+    header_only: bool,
+    float_digits: usize,
+    double_digits: usize,
+    only: Option<Vec<String>>,
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("ncdump_like: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Failure> {
+    let mut options = Options { header_only: false, float_digits: 7, double_digits: 15, only: None };
+    let (mut path, mut name) = (None, None);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(USAGE);
+        match arg.as_str() {
+            "-h" => options.header_only = true,
+            "-p" => {
+                let digits = value()?;
+                let (float, double) = digits.split_once(',').unwrap_or((&digits, ""));
+                options.float_digits = float.parse()?;
+                if !double.is_empty() {
+                    options.double_digits = double.parse()?;
+                }
+            }
+            "-v" => options.only = Some(value()?.split(',').map(str::to_owned).collect()),
+            "-n" => name = Some(value()?),
+            _ if arg.starts_with('-') => return Err(USAGE.into()),
+            _ => path = Some(arg),
+        }
+    }
+    let path = path.ok_or(USAGE)?;
+    let stem = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = stem.rsplit_once('.').map_or(stem.as_str(), |(stem, _)| stem).to_owned();
+    let bytes = fs::read(&path)?;
+    let file = File::open(&bytes)?;
+    for note in &file.notes {
+        eprintln!("note: {note}");
+    }
+    let mut dump = Dump { file: &file, src: &bytes, options, out: BufWriter::new(io::stdout().lock()) };
+    writeln!(dump.out, "netcdf {} {{", escape_name(&name.unwrap_or(stem)))?;
+    dump.group(0, 0)?;
+    writeln!(dump.out, "}}")?;
+    dump.out.flush()?;
+    Ok(())
+}
+
+struct Dump<'a> {
+    file: &'a File,
+    src: &'a dyn Source,
+    options: Options,
+    out: BufWriter<io::StdoutLock<'a>>,
+}
+
+impl Dump<'_> {
+    fn group(&mut self, index: usize, depth: usize) -> Result<(), Failure> {
+        let file = self.file;
+        let group = &file.groups[index];
+        let pad = " ".repeat(2 * depth);
+        let types: Vec<usize> = group.types.iter().copied().filter(|&t| file.types[t].named).collect();
+        if !types.is_empty() {
+            writeln!(self.out, "{pad}types:")?;
+            for t in types {
+                let text = self.type_text(t, &pad);
+                writeln!(self.out, "{text}")?;
+            }
+        }
+        if !group.dimensions.is_empty() {
+            let used = |d: usize| {
+                let made_up = file.dimensions[d].name.starts_with("phony_dim_");
+                !made_up || file.variables.iter().any(|v| !v.foreign && v.dimensions.contains(&d))
+            };
+            let dimensions: Vec<&Dimension> = group.dimensions.iter().filter(|&&d| used(d)).map(|&d| &file.dimensions[d]).collect();
+            if !dimensions.is_empty() {
+                writeln!(self.out, "{pad}dimensions:")?;
+            }
+            for d in dimensions {
+                let name = escape_name(&d.name);
+                if d.unlimited {
+                    writeln!(self.out, "{pad}\t{name} = UNLIMITED ; // ({} currently)", d.len)?;
+                } else {
+                    writeln!(self.out, "{pad}\t{name} = {} ;", d.len)?;
+                }
+            }
+        }
+        let variables: Vec<usize> = group.variables.iter().copied().filter(|&v| !file.variables[v].foreign).collect();
+        if !variables.is_empty() {
+            writeln!(self.out, "{pad}variables:")?;
+        }
+        for &v in &variables {
+            let v = &file.variables[v];
+            let name = escape_name(&v.name);
+            write!(self.out, "{pad}\t{} {name}", self.type_name(v.datatype))?;
+            if !v.dimensions.is_empty() {
+                let names: Vec<String> = v.dimensions.iter().map(|&d| self.dimension_name(index, d)).collect();
+                write!(self.out, "({})", names.join(", "))?;
+            }
+            writeln!(self.out, " ;")?;
+            for a in &v.attributes {
+                self.attribute(&pad, &name, a)?;
+            }
+        }
+        if group.attributes.iter().any(|a| self.is_shown(a)) {
+            let what = if depth == 0 { "global" } else { "group" };
+            writeln!(self.out, "\n{pad}// {what} attributes:")?;
+            for a in &group.attributes {
+                self.attribute(&pad, "", a)?;
+            }
+        }
+        if !self.options.header_only {
+            let wanted = |v: &Variable| {
+                self.options
+                    .only
+                    .as_ref()
+                    .is_none_or(|only| only.iter().any(|name| *name == v.name || name.trim_start_matches('/') == v.path))
+            };
+            let wanted: Vec<usize> = variables.into_iter().filter(|&v| wanted(&file.variables[v])).collect();
+            if !wanted.is_empty() {
+                writeln!(self.out, "{pad}data:")?;
+                for v in wanted {
+                    self.data(v, &pad)?;
+                }
+            }
+        }
+        for &child in &group.groups {
+            writeln!(self.out, "\n{pad}group: {} {{", escape_name(&file.groups[child].name))?;
+            self.group(child, depth + 1)?;
+            writeln!(self.out, "{pad}  }} // group {}", escape_name(&file.groups[child].name))?;
+        }
+        Ok(())
+    }
+
+    fn type_name(&self, datatype: Type) -> String {
+        match datatype {
+            Type::User(t) => escape_name(&self.file.types[t].name),
+            simple => simple.name().to_owned(),
+        }
+    }
+
+    fn type_text(&self, index: usize, pad: &str) -> String {
+        let t = &self.file.types[index];
+        let name = escape_name(&t.name);
+        match &t.kind {
+            UserKind::Compound(members) => {
+                let mut text = format!("{pad}  compound {name} {{\n");
+                for m in members {
+                    let shape: Vec<String> = m.shape.iter().map(u32::to_string).collect();
+                    let shape = if shape.is_empty() { String::new() } else { format!("({})", shape.join(", ")) };
+                    text += &format!("{pad}    {} {}{shape} ;\n", self.type_name(m.datatype), escape_name(&m.name));
+                }
+                text + &format!("{pad}  }}; // {name}")
+            }
+            UserKind::Enum { base, members } => {
+                let members: Vec<String> = members.iter().map(|(name, value)| format!("{} = {value}", escape_name(name))).collect();
+                format!("{pad}  {} enum {name} {{{}}} ;", base.name(), members.join(", "))
+            }
+            UserKind::Vlen(base) => format!("{pad}  {}(*) {name} ;", self.type_name(*base)),
+            UserKind::Opaque(size) => format!("{pad}  opaque({size}) {name} ;"),
+        }
+    }
+
+    /// A dimension's name, with its path when a nearer group has one of the same name.
+    fn dimension_name(&self, group: usize, dimension: usize) -> String {
+        let d = &self.file.dimensions[dimension];
+        let mut at = Some(group);
+        while let Some(g) = at {
+            let group = &self.file.groups[g];
+            if let Some(&nearest) = group.dimensions.iter().find(|&&n| self.file.dimensions[n].name == d.name) {
+                if nearest == dimension {
+                    return escape_name(&d.name);
+                }
+                break;
+            }
+            at = group.parent;
+        }
+        let path = &self.file.groups[d.group].path;
+        format!("{}/{}", if path == "/" { "" } else { path }, escape_name(&d.name))
+    }
+
+    fn is_shown(&self, a: &Attribute) -> bool {
+        !matches!(a.datatype, Type::User(t) if !self.file.types[t].named)
+    }
+
+    fn attribute(&mut self, pad: &str, owner: &str, a: &Attribute) -> Result<(), Failure> {
+        if !self.is_shown(a) {
+            return Ok(());
+        }
+        let name = escape_name(&a.name);
+        write!(self.out, "{pad}\t\t")?;
+        if matches!(a.datatype, Type::String | Type::User(_)) && !a.values.is_empty() {
+            write!(self.out, "{} ", self.type_name(a.datatype))?;
+        }
+        write!(self.out, "{owner}:{name} = ")?;
+        if let Values::Char(text) = &a.values {
+            // Classic files' text is shown a line at a time.
+            let split = !matches!(self.file.format, Format::NetCdf4);
+            self.out.write_all(&quote(text, split.then_some("\n\t\t\t")))?;
+        } else if a.values.is_empty() {
+            write!(self.out, "\"\"")?;
+        } else {
+            for i in 0..a.values.len() {
+                if i > 0 {
+                    write!(self.out, ", ")?;
+                }
+                let text = match &a.values {
+                    Values::Byte(v) => format!("{}b", v[i]),
+                    Values::Short(v) => format!("{}s", v[i]),
+                    Values::Int(v) => v[i].to_string(),
+                    Values::UByte(v) => format!("{}UB", v[i]),
+                    Values::UShort(v) => format!("{}US", v[i]),
+                    Values::UInt(v) => format!("{}U", v[i]),
+                    Values::Int64(v) => format!("{}LL", v[i]),
+                    Values::UInt64(v) => format!("{}ULL", v[i]),
+                    Values::Float(v) => format!("{}f", with_point(general(v[i].into(), self.options.float_digits))),
+                    Values::Double(v) => with_point(general(v[i], self.options.double_digits)),
+                    Values::String(v) => string_text(v[i].as_deref()),
+                    Values::User(v) => self.value(&v[i], a.datatype),
+                    Values::Char(_) => String::new(),
+                };
+                write!(self.out, "{text}")?;
+            }
+        }
+        writeln!(self.out, " ;")?;
+        Ok(())
+    }
+
+    /// A value of one of the file's own types, or a part of one.
+    fn value(&self, value: &Value, datatype: Type) -> String {
+        let user = match datatype {
+            Type::User(t) => Some(&self.file.types[t].kind),
+            _ => None,
+        };
+        match (value, user) {
+            (Value::Compound(parts), Some(UserKind::Compound(members))) => {
+                let parts = parts.iter().zip(members).map(|((_, part), member)| match part {
+                    Value::List(list) if !member.shape.is_empty() => {
+                        if member.datatype == Type::Char {
+                            // Rows of text.
+                            let bytes: Vec<u8> = list
+                                .iter()
+                                .flat_map(|c| match c {
+                                    Value::Text(c) if !c.is_empty() => c.as_bytes().to_vec(),
+                                    _ => vec![0],
+                                })
+                                .collect();
+                            let row = member.shape.last().map_or(1, |&n| n.max(1) as usize);
+                            let rows: Vec<String> =
+                                bytes.chunks(row).map(|r| String::from_utf8_lossy(&quote(r, None)).into_owned()).collect();
+                            return format!("{{{}}}", rows.join(", "));
+                        }
+                        let list: Vec<String> = list.iter().map(|v| self.value(v, member.datatype)).collect();
+                        format!("{{{}}}", list.join(", "))
+                    }
+                    part => self.value(part, member.datatype),
+                });
+                format!("{{{}}}", parts.collect::<Vec<_>>().join(", "))
+            }
+            (Value::List(list), Some(UserKind::Vlen(base))) => {
+                let list: Vec<String> = list.iter().map(|v| self.value(v, *base)).collect();
+                format!("{{{}}}", list.join(", "))
+            }
+            (Value::Enum(number, name), _) => name.clone().unwrap_or_else(|| number.to_string()),
+            (Value::Bytes(bytes), _) => format!("0X{}", bytes.iter().map(|b| format!("{b:02X}")).collect::<String>()),
+            (Value::Text(text), _) => string_text(Some(text)),
+            (Value::Integer(n), _) => n.to_string(),
+            (Value::Float(n), _) if datatype == Type::Float => float_data(*n, self.options.float_digits),
+            (Value::Float(n), _) => general(*n, self.options.double_digits),
+            (value, _) => format!("{value:?}"),
+        }
+    }
+
+    fn data(&mut self, index: usize, pad: &str) -> Result<(), Failure> {
+        let v = &self.file.variables[index];
+        // A variable with no values isn't mentioned.
+        if v.shape.contains(&0) {
+            return Ok(());
+        }
+        let name = escape_name(&v.name);
+        let rank = v.shape.len();
+        write!(self.out, "\n{pad} {name} =")?;
+        let mut text = Vec::new();
+        let mut lines = Lines { out: &mut text, at: pad.len() + name.len() + 4, pad: pad.len() };
+        if rank <= 1 {
+            lines.raw(" ");
+        }
+        let formats = Formats::new(v, &self.options);
+        let row = v.shape.last().copied().unwrap_or(1);
+        let is_text = v.datatype == Type::Char;
+        let unlimited: Vec<bool> = v.dimensions.iter().map(|&d| self.file.dimensions[d].unlimited).collect();
+        // Rows in pieces of whole slices of the first dimension.
+        let slice: u64 = v.shape.iter().skip(1).product::<u64>().max(1);
+        let size = v.datatype.size().max(16) as u64;
+        let first = if rank > 1 { v.shape[0] } else { 1 };
+        let mut step = (PIECE / (slice * size).max(1)).max(1);
+        if let Some(chunk) = v.chunk_shape.as_ref().filter(|_| rank > 1).map(|c| c[0].max(1)) {
+            step = (step / chunk).max(1) * chunk;
+        }
+        let rows = v.shape.iter().rev().skip(1).product::<u64>();
+        let mut done = 0_u64;
+        let mut from = 0;
+        while from < first {
+            let mut selection = Selection::all(&v.shape);
+            if rank > 1 {
+                selection.start[0] = from;
+                selection.count[0] = step.min(first - from);
+            }
+            from += step;
+            let values = self.file.read(self.src, index, &selection, &Control::default())?;
+            let width = row as usize;
+            for r in 0..values.len() / width {
+                if rank > 1 {
+                    lines.new_row();
+                }
+                let braces = edges(&v.shape, &unlimited, done, false);
+                lines.raw(&"{".repeat(braces));
+                lines.at += braces;
+                if let (true, Values::Char(bytes)) = (is_text, &values) {
+                    let end = "\n    ";
+                    lines.out.extend(quote(&bytes[r * width..(r + 1) * width], Some(end)));
+                    lines.raw(&"}".repeat(edges(&v.shape, &unlimited, done, true)));
+                } else {
+                    let ends = "}".repeat(edges(&v.shape, &unlimited, done, true));
+                    for i in 0..width {
+                        let mut text = formats.text(self, &values, r * width + i, v.datatype);
+                        if i + 1 == width {
+                            text += &ends;
+                        }
+                        lines.value(&text, i + 1 == width);
+                    }
+                }
+                done += 1;
+                if done < rows {
+                    lines.raw(",");
+                }
+                if lines.out.len() > 1 << 16 {
+                    self.out.write_all(lines.out)?;
+                    lines.out.clear();
+                }
+            }
+        }
+        self.out.write_all(lines.out)?;
+        writeln!(self.out, " ;")?;
+        Ok(())
+    }
+}
+
+/// How many unlimited dimensions after the first start, or end, at a row: each is in braces.
+fn edges(shape: &[u64], unlimited: &[bool], row: u64, end: bool) -> usize {
+    let mut row = row;
+    let mut count = 0;
+    let mut at_edge = true;
+    for i in (1..shape.len()).rev() {
+        if !at_edge {
+            break;
+        }
+        if unlimited[i] {
+            count += 1;
+        }
+        // Whether the next dimension out is also at its edge.
+        let len = shape[i - 1];
+        at_edge = row % len == if end { len - 1 } else { 0 };
+        row /= len;
+    }
+    count
+}
+
+/// Values of a variable broken into lines.
+struct Lines<'a> {
+    out: &'a mut Vec<u8>,
+    at: usize,
+    pad: usize,
+}
+
+impl Lines<'_> {
+    fn raw(&mut self, text: &str) {
+        self.out.extend(text.as_bytes());
+    }
+
+    fn new_row(&mut self) {
+        self.raw("\n  ");
+        self.at = 2 + self.pad;
+    }
+
+    fn value(&mut self, text: &str, last: bool) {
+        // The comma and space count, and what is as short as they are never starts a line.
+        let len = text.len() + if last { 0 } else { 2 };
+        if self.at + len > LINE && len > 2 {
+            self.raw("\n    ");
+            self.raw(&" ".repeat(self.pad));
+            self.at = 4 + self.pad;
+        }
+        self.raw(text);
+        if !last {
+            self.raw(", ");
+        }
+        self.at += len;
+    }
+}
+
+/// How a variable's values are written.
+struct Formats {
+    float_digits: usize,
+    double_digits: usize,
+    /// Digits after the point, from a `C_format` such as `%.2f`.
+    fixed: Option<usize>,
+    fill: Option<Values>,
+}
+
+impl Formats {
+    fn new(v: &Variable, options: &Options) -> Self {
+        let format = v.attribute("C_format").and_then(Values::text);
+        let fixed = format.and_then(|f| f.trim_start_matches('%').strip_prefix('.')?.strip_suffix('f')?.parse().ok());
+        let fill = match v.attribute("_FillValue") {
+            Some(fill) => Some(fill.clone()),
+            // Every byte is a value unless the file says otherwise.
+            None if matches!(v.datatype, Type::Byte | Type::UByte) => None,
+            None => v.datatype.default_fill(),
+        };
+        Self { float_digits: options.float_digits, double_digits: options.double_digits, fixed, fill }
+    }
+
+    fn text(&self, dump: &Dump<'_>, values: &Values, i: usize, datatype: Type) -> String {
+        macro_rules! or_fill {
+            ($v:expr, $variant:ident, $text:expr) => {
+                match &self.fill {
+                    Some(Values::$variant(fill)) if fill.first() == Some(&$v[i]) => "_".to_owned(),
+                    _ => $text,
+                }
+            };
+        }
+        match values {
+            Values::Byte(v) => or_fill!(v, Byte, v[i].to_string()),
+            Values::Short(v) => or_fill!(v, Short, v[i].to_string()),
+            Values::Int(v) => or_fill!(v, Int, v[i].to_string()),
+            Values::UByte(v) => or_fill!(v, UByte, v[i].to_string()),
+            Values::UShort(v) => or_fill!(v, UShort, v[i].to_string()),
+            Values::UInt(v) => or_fill!(v, UInt, v[i].to_string()),
+            Values::Int64(v) => or_fill!(v, Int64, v[i].to_string()),
+            Values::UInt64(v) => or_fill!(v, UInt64, v[i].to_string()),
+            Values::Float(v) => match (&self.fill, self.fixed) {
+                (Some(Values::Float(fill)), _) if fill.first().is_some_and(|f| f == &v[i] || f.is_nan() && v[i].is_nan()) => "_".into(),
+                (_, Some(places)) if v[i].is_finite() => format!("{:.places$}", v[i]),
+                _ => float_data(v[i].into(), self.float_digits),
+            },
+            Values::Double(v) => match (&self.fill, self.fixed) {
+                (Some(Values::Double(fill)), _) if fill.first().is_some_and(|f| f == &v[i] || f.is_nan() && v[i].is_nan()) => "_".into(),
+                (_, Some(places)) if v[i].is_finite() => format!("{:.places$}", v[i]),
+                _ => general(v[i], self.double_digits),
+            },
+            Values::String(v) => or_fill!(v, String, string_text(v[i].as_deref())),
+            Values::User(v) => or_fill!(v, User, dump.value(&v[i], datatype)),
+            Values::Char(v) => (v[i] as char).to_string(),
+        }
+    }
+}
+
+fn float_data(n: f64, digits: usize) -> String {
+    let text = general(n, digits);
+    if n.is_finite() { text } else { text + "f" }
+}
+
+/// A number as C's `%.{digits}g` writes it.
+fn general(n: f64, digits: usize) -> String {
+    if n.is_nan() {
+        return "NaN".into();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+    }
+    let digits = digits.max(1);
+    let exact = format!("{:.*e}", digits - 1, n);
+    let (mantissa, exponent) = exact.split_once('e').unwrap_or((&exact, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let trim = |text: &str| {
+        if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text.to_owned() }
+    };
+    if exponent < -4 || exponent >= digits as i32 {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        return format!("{}e{sign}{:02}", trim(mantissa), exponent.abs());
+    }
+    trim(&format!("{:.*}", (digits as i32 - 1 - exponent).max(0) as usize, n))
+}
+
+/// A number in an attribute always has a point, which tells it from an integer.
+fn with_point(text: String) -> String {
+    if text.contains('.') || !text.ends_with(|c: char| c.is_ascii_digit()) {
+        return text;
+    }
+    match text.split_once('e') {
+        Some((mantissa, exponent)) => format!("{mantissa}.e{exponent}"),
+        None => text + ".",
+    }
+}
+
+fn string_text(text: Option<&str>) -> String {
+    match text {
+        Some(text) => String::from_utf8_lossy(&escape(text.as_bytes())).into_owned(),
+        None => "NIL".into(),
+    }
+}
+
+/// Text in quotes, without the zeros that pad it; broken after each line's end when there is
+/// something to put there.
+fn quote(text: &[u8], line_end: Option<&str>) -> Vec<u8> {
+    let end = text.iter().rposition(|&b| b != 0).map_or(0, |at| at + 1);
+    let text = &text[..end];
+    let Some(line_end) = line_end else { return escape(text) };
+    let mut out = Vec::new();
+    for (i, line) in text.split(|&b| b == b'\n').enumerate() {
+        if i > 0 {
+            out.pop();
+            out.extend(b"\\n\",");
+            out.extend(line_end.as_bytes());
+        }
+        out.extend(escape(line));
+    }
+    out
+}
+
+fn escape(text: &[u8]) -> Vec<u8> {
+    let mut out = vec![b'"'];
+    for &b in text {
+        match b {
+            b'\n' => out.extend(b"\\n"),
+            b'\t' => out.extend(b"\\t"),
+            b'\r' => out.extend(b"\\r"),
+            0x08 => out.extend(b"\\b"),
+            0x0c => out.extend(b"\\f"),
+            0x0b => out.extend(b"\\v"),
+            b'\\' | b'"' | b'\'' => out.extend([b'\\', b]),
+            0..0x20 | 0x7f => out.extend(format!("\\{b:03o}").as_bytes()),
+            _ => out.push(b),
+        }
+    }
+    out.push(b'"');
+    out
+}
+
+/// A name with what CDL gives a meaning escaped.
+fn escape_name(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        let special = " !\"#$%&'()*,:;<=>?[]\\^`{|}~".contains(c);
+        if special || (i == 0 && c.is_ascii_digit()) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
