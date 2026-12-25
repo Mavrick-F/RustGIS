@@ -264,6 +264,7 @@ fn variable(datatype: Type, attributes: &[(&str, Values)]) -> Variable {
         chunk_shape: None,
         filters: vec![],
         foreign: false,
+        file: None,
     }
 }
 
@@ -388,12 +389,6 @@ fn types_of_plain_hdf5() {
 
 #[test]
 fn a_virtual_dataset_and_its_other_file() {
-    struct One(Vec<u8>);
-    impl Files for One {
-        fn open(&self, name: &str) -> Result<Option<&dyn Source>> {
-            Ok((name == "part.h5").then_some(&self.0 as &dyn Source))
-        }
-    }
     let (bytes, other) = (bytes(files::WHOLE), One(bytes(files::PART)));
     let file = File::open_with(&bytes, Some(&other)).unwrap();
     assert_eq!(file.variables[0].shape, [2, 3]);
@@ -405,4 +400,43 @@ fn a_virtual_dataset_and_its_other_file() {
     let shape = alone.variables[0].shape.clone();
     let read = alone.read_with(&bytes, None, 0, &Selection::all(&shape), &Control::default());
     assert!(!alone.notes.is_empty() || read.is_err() || read.is_ok_and(|(_, notes)| !notes.is_empty()));
+}
+
+/// The other file the test files lead to.
+struct One(Vec<u8>);
+
+impl Files for One {
+    fn open(&self, name: &str) -> Result<Option<&dyn Source>> {
+        Ok((name == "part.h5").then_some(&self.0 as &dyn Source))
+    }
+}
+
+#[test]
+fn follows_links_to_other_files() {
+    let (data, other) = (bytes(files::LINKS), One(bytes(files::PART)));
+    let file = File::open_with(&data, Some(&other)).unwrap();
+    assert_eq!(file.notes, ["links to other files left out: 1, the first is \"gone\""]);
+    let far = file.variables.iter().position(|v| v.path == "far/d").unwrap();
+    assert_eq!((file.variables[far].file.as_deref(), &file.variables[far].shape), (Some("part.h5"), &vec![2, 3]));
+    let window = Selection::new(vec![1, 0], vec![1, 3]);
+    let read = |files| file.read_with(&data, files, far, &window, &Control::default());
+    assert_eq!(read(Some(&other)).unwrap().0, Values::Int64(vec![3, 4, 5]));
+    assert!(matches!(read(None), Err(Error::Unsupported(message)) if message.contains("part.h5")));
+    let alone = File::open(&data).unwrap();
+    assert_eq!(alone.notes, ["links to other files left out: 2, the first is \"gone\""]);
+    // Of several scales, the last names the dimension.
+    let two = file.variables.iter().find(|v| v.name == "two").unwrap();
+    assert_eq!(file.dimensions[two.dimensions[0]].name, "b");
+}
+
+/// Along an unlimited dimension another variable made longer.
+#[test]
+fn values_nobody_wrote_of_the_files_own_types() {
+    let data = bytes(files::UNSET);
+    let file = File::open(&data).unwrap();
+    let pair =
+        Value::Compound(vec![("a".into(), Value::Integer(0)), ("b".into(), Value::List(vec![Value::Float(0.0), Value::Float(0.0)]))]);
+    for (name, value) in [("c", pair), ("e", Value::Enum(255, Some("none".into()))), ("l", Value::List(vec![]))] {
+        assert_eq!(all(&file, &data, name), Values::User(vec![value; 3]), "{name}");
+    }
 }
