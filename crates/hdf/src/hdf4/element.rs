@@ -1,0 +1,569 @@
+//! Data elements: where the bytes that a tag and reference number stand for are, and how to get
+//! them.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::rc::Rc;
+
+use super::coders::{self, Coder, NBit, Szip};
+use super::table::{Field, Vdata};
+use crate::{Control, Error, Result, Source, filters, format_error, zeroed};
+
+/// Metadata is read in blocks of this many bytes, so that a file over the network takes few
+/// requests.
+const BLOCK: u64 = 1 << 16;
+/// The largest piece of metadata.
+const MAX_META: u64 = 1 << 26;
+/// Elements inside elements.
+const MAX_DEPTH: u32 = 4;
+
+const NULL: u16 = 1;
+const LINKED: u16 = 20;
+const COMPRESSED: u16 = 40;
+pub(super) const VDATA: u16 = 1962;
+pub(super) const VDATA_BYTES: u16 = 1963;
+
+/// A tag, which says what kind of thing an element is, and a reference number.
+pub(super) type Id = (u16, u16);
+
+/// A big-endian record, taken from the front.
+pub(super) struct Record<'a>(pub &'a [u8]);
+
+impl<'a> Record<'a> {
+    pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+        match self.0.split_at_checked(len) {
+            Some((bytes, rest)) => {
+                self.0 = rest;
+                Ok(bytes)
+            }
+            None => format_error("a record in the file's directory ends early"),
+        }
+    }
+
+    pub fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?.iter().fold(0, |_, &b| b))
+    }
+
+    pub fn u16(&mut self) -> Result<u16> {
+        Ok(self.take(2)?.iter().fold(0, |n, &b| n << 8 | u16::from(b)))
+    }
+
+    pub fn u32(&mut self) -> Result<u32> {
+        Ok(self.take(4)?.iter().fold(0, |n, &b| n << 8 | u32::from(b)))
+    }
+
+    pub fn id(&mut self) -> Result<Id> {
+        Ok((self.u16()?, self.u16()?))
+    }
+
+    /// Text after its length.
+    pub fn text(&mut self) -> Result<String> {
+        let len = self.u16()?;
+        Ok(text(self.take(len.into())?))
+    }
+}
+
+/// Text up to a zero: UTF-8, or else Latin-1.
+pub(super) fn text(bytes: &[u8]) -> String {
+    let bytes = bytes.split(|&b| b == 0).next().unwrap_or_default();
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
+/// Reads metadata: in blocks that are kept while a file is opened, or just the bytes asked for.
+pub(super) struct Meta<'a> {
+    src: &'a dyn Source,
+    blocks: Option<RefCell<HashMap<u64, Rc<[u8]>>>>,
+}
+
+impl<'a> Meta<'a> {
+    pub fn in_blocks(src: &'a dyn Source) -> Self {
+        Self { src, blocks: Some(RefCell::default()) }
+    }
+
+    pub fn exact(src: &'a dyn Source) -> Self {
+        Self { src, blocks: None }
+    }
+
+    pub fn bytes(&self, at: u64, len: u64) -> Result<Vec<u8>> {
+        let end = at.checked_add(len).ok_or(Error::Truncated { at })?;
+        if len > MAX_META {
+            return Err(Error::TooLarge(format!("a record of {len} bytes in the file's directory")));
+        }
+        if self.src.len().is_some_and(|file| end > file) {
+            return Err(Error::Truncated { at });
+        }
+        let (Some(blocks), Some(file)) = (&self.blocks, self.src.len()) else {
+            return Ok(self.src.read(at, len as usize)?.into_owned());
+        };
+        let mut out = Vec::new();
+        out.try_reserve_exact(len as usize).map_err(|_| Error::TooLarge(format!("no memory for {len} bytes")))?;
+        for n in at / BLOCK..end.div_ceil(BLOCK) {
+            let start = n * BLOCK;
+            let held = blocks.borrow().get(&n).cloned();
+            let block = match held {
+                Some(block) => block,
+                None => {
+                    let block: Rc<[u8]> = self.src.read(start, (file - start).min(BLOCK) as usize)?.into();
+                    blocks.borrow_mut().insert(n, Rc::clone(&block));
+                    block
+                }
+            };
+            let part = (at.max(start) - start) as usize..(end.min(start + BLOCK) - start) as usize;
+            out.extend_from_slice(block.get(part).ok_or(Error::Truncated { at })?);
+        }
+        Ok(out)
+    }
+
+    /// Tells the source which bytes are needed next, so it can get them together.
+    pub fn prepare(&self, ranges: impl Iterator<Item = Range<u64>>) -> Result<()> {
+        let (Some(blocks), Some(file)) = (&self.blocks, self.src.len()) else { return Ok(()) };
+        let mut wanted = HashSet::new();
+        for range in ranges.filter(|r| r.end <= file && r.start < r.end && r.end - r.start <= MAX_META) {
+            wanted.extend((range.start / BLOCK..range.end.div_ceil(BLOCK)).filter(|n| !blocks.borrow().contains_key(n)));
+        }
+        let wanted: Vec<_> = wanted.into_iter().map(|n| n * BLOCK..((n + 1) * BLOCK).min(file)).collect();
+        self.src.prepare(&crate::coalesce(&wanted, 0, u64::MAX))
+    }
+}
+
+/// Adds a range, joined to the last one when they touch.
+fn add(ranges: &mut Vec<Range<u64>>, more: Range<u64>) {
+    match ranges.last_mut() {
+        _ if more.is_empty() => {}
+        Some(last) if last.end == more.start => last.end = more.end,
+        _ => ranges.push(more),
+    }
+}
+
+/// Where an element is.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Place {
+    at: u64,
+    len: u64,
+    /// Whether what is there describes how the element is stored.
+    pub special: bool,
+}
+
+impl Place {
+    pub fn range(&self) -> Range<u64> {
+        self.at..self.at.saturating_add(self.len)
+    }
+}
+
+/// The file's list of data descriptors.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Directory {
+    places: HashMap<Id, Place>,
+    /// The elements in the order of the list.
+    pub order: Vec<Id>,
+    /// Compressed bytes by where they start: they mostly follow the header that names them.
+    compressed: HashMap<u64, u64>,
+}
+
+impl Directory {
+    pub fn read(meta: &Meta<'_>) -> Result<Self> {
+        let mut out = Self::default();
+        let mut at = 4;
+        let mut seen = HashSet::new();
+        while at != 0 {
+            if !seen.insert(at) {
+                return format_error("the file's list of data descriptors goes in a circle");
+            }
+            let head = meta.bytes(at, 6)?;
+            let mut head = Record(&head);
+            let count = head.u16()?;
+            let next = head.u32()?;
+            let list = meta.bytes(at + 6, u64::from(count) * 12)?;
+            let mut list = Record(&list);
+            for _ in 0..count {
+                let (tag, reference) = list.id()?;
+                let (at, len) = (u64::from(list.u32()?), u64::from(list.u32()?));
+                if tag <= NULL {
+                    continue;
+                }
+                let special = tag & 0xc000 == 0x4000;
+                let id = (if special { tag & 0x3fff } else { tag }, reference);
+                // All ones: made, but never written.
+                let written = at != u64::from(u32::MAX) && len != u64::from(u32::MAX);
+                let place = if written { Place { at, len, special } } else { Place { at: 0, len: 0, special: false } };
+                if out.places.insert(id, place).is_none() {
+                    out.order.push(id);
+                }
+                if id.0 == COMPRESSED && !special && written {
+                    out.compressed.insert(at, len);
+                }
+            }
+            at = u64::from(next);
+        }
+        Ok(out)
+    }
+
+    pub fn get(&self, id: Id) -> Option<Place> {
+        self.places.get(&id).copied()
+    }
+
+    /// The reference numbers of the elements with a tag.
+    pub fn of(&self, tag: u16) -> impl Iterator<Item = u16> + '_ {
+        self.order.iter().filter(move |id| id.0 == tag).map(|id| id.1)
+    }
+
+    /// All of a small element, whatever way it is stored.
+    pub fn bytes(&self, meta: &Meta<'_>, id: Id) -> Result<Vec<u8>> {
+        let place = self.get(id).ok_or_else(|| Error::Format(format!("the file has no element {} {}", id.0, id.1)))?;
+        if !place.special {
+            return meta.bytes(place.at, place.len);
+        }
+        let body = self.resolve(meta, id)?;
+        if body.len() > MAX_META {
+            return Err(Error::TooLarge(format!("a record of {} bytes in the file's directory", body.len())));
+        }
+        body.load(meta.src, body.len() as usize, &Control::default())
+    }
+
+    pub fn resolve(&self, meta: &Meta<'_>, id: Id) -> Result<Body> {
+        self.resolve_in(meta, id, 0)
+    }
+
+    fn resolve_in(&self, meta: &Meta<'_>, id: Id, depth: u32) -> Result<Body> {
+        let Some(place) = self.get(id).filter(|p| p.len > 0) else { return Ok(Body::Empty) };
+        if !place.special {
+            return Ok(Body::Plain(place.range()));
+        }
+        if depth > MAX_DEPTH {
+            return format_error("an element is stored inside itself");
+        }
+        let bytes = meta.bytes(place.at, place.len)?;
+        let mut head = Record(&bytes);
+        match head.u16()? {
+            1 => self.linked(meta, &mut head),
+            2 => {
+                let len = u64::from(head.u32()?);
+                head.u32()?;
+                let size = head.u32()?;
+                Ok(Body::External { name: text(head.take(size as usize)?), len })
+            }
+            3 => {
+                head.u16()?;
+                let len = u64::from(head.u32()?);
+                let reference = head.u16()?;
+                let coder = coder(&mut head)?;
+                let stored = self.resolve_in(meta, (COMPRESSED, reference), depth + 1)?;
+                Ok(Body::Compressed { len, coder, stored: Box::new(stored) })
+            }
+            5 => Ok(Body::Chunked(Box::new(chunked(&mut head)?))),
+            kind => Err(Error::Unsupported(format!("an element is stored in a way this reader doesn't know ({kind})"))),
+        }
+    }
+
+    fn linked(&self, meta: &Meta<'_>, head: &mut Record<'_>) -> Result<Body> {
+        let len = u64::from(head.u32()?);
+        let step = u64::from(head.u32()?);
+        head.u32()?;
+        let mut table = head.u16()?;
+        let mut blocks: Vec<(u64, Option<Range<u64>>)> = Vec::new();
+        let (mut end, mut seen) = (0, HashSet::new());
+        while end < len && table != 0 {
+            if !seen.insert(table) {
+                return format_error("the blocks of an element go in a circle");
+            }
+            let list = self.get((LINKED, table)).filter(|p| !p.special);
+            let list = list.ok_or_else(|| Error::Format("the list of an element's blocks is missing".into()))?;
+            let list = meta.bytes(list.at, list.len)?;
+            let mut list = Record(&list);
+            table = list.u16()?;
+            while end < len
+                && let Ok(block) = list.u16()
+            {
+                let place = self.get((LINKED, block)).filter(|p| block != 0 && !p.special);
+                // The first block is what was there before the element grew.
+                let size = if blocks.is_empty() { place.map_or(step, |p| p.len) } else { step };
+                if size == 0 && !blocks.is_empty() {
+                    return format_error("an element is stored in blocks of no bytes");
+                }
+                blocks.push((end, place.map(|p| p.range())));
+                end = end.saturating_add(size);
+            }
+        }
+        Ok(Body::Linked { len, blocks })
+    }
+
+    pub fn vdata(&self, meta: &Meta<'_>, reference: u16) -> Result<Vdata> {
+        Vdata::parse(&self.bytes(meta, (VDATA, reference))?, reference)
+    }
+
+    /// Where each chunk of an array is, by its place in the grid of chunks.
+    pub fn chunk_table(&self, meta: &Meta<'_>, chunked: &Chunked) -> Result<HashMap<Vec<u64>, Id>> {
+        let table = self.vdata(meta, chunked.table)?;
+        let rank = chunked.shape.len();
+        let [origin, tag, reference] = table.fields.as_slice() else {
+            return format_error("the table of an array's chunks isn't one");
+        };
+        if origin.size != 4 * rank || tag.size != 2 || reference.size != 2 {
+            return format_error("the table of an array's chunks isn't one");
+        }
+        if table.count as usize > self.places.len() {
+            return format_error("the table of an array's chunks has more of them than the file");
+        }
+        let bytes = self.bytes(meta, (VDATA_BYTES, chunked.table))?;
+        let mut out = HashMap::new();
+        for n in 0..u64::from(table.count) {
+            let part = |field: &Field| {
+                let (start, step) = table.places(field);
+                let at = start.saturating_add(step.saturating_mul(n)) as usize;
+                let part = bytes.get(at..at.saturating_add(field.size));
+                part.ok_or_else(|| Error::Format("the table of an array's chunks ends early".into()))
+            };
+            let place = part(origin)?.as_chunks().0.iter().map(|b| u32::from_be_bytes(*b).into()).collect();
+            out.insert(place, (Record(part(tag)?).u16()?, Record(part(reference)?).u16()?));
+        }
+        Ok(out)
+    }
+
+    /// The file's bytes that hold a chunk, with the header that says how it is compressed.
+    pub fn chunk_ranges(&self, meta: &Meta<'_>, id: Id, ranges: &mut Vec<Range<u64>>) -> Result<()> {
+        let Some(place) = self.get(id) else { return Ok(()) };
+        add(ranges, place.range());
+        if place.special {
+            let end = place.range().end;
+            match self.compressed.get(&end) {
+                // Reading follows the header itself, so a wrong guess here costs a request.
+                Some(more) => add(ranges, end..end.saturating_add(*more)),
+                None => {
+                    let body = self.resolve(meta, id)?;
+                    body.ranges(0..body.len(), ranges);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn coder(head: &mut Record<'_>) -> Result<Coder> {
+    // How numbers go to the coder: only one way is defined.
+    let model = head.u16()?;
+    if model != 0 {
+        return Ok(Coder::Other(format!("the unknown model {model}")));
+    }
+    Ok(match head.u16()? {
+        0 => Coder::None,
+        1 => Coder::Rle,
+        2 => {
+            let number = head.u32()?;
+            let (signed, ones) = (head.u16()? != 0, head.u16()? != 0);
+            let (start, count) = (head.u32()?, head.u32()?);
+            match super::table::number(number) {
+                Some((_, size)) => Coder::NBit(NBit { size, signed, ones, start, count }),
+                None => Coder::Other(format!("n-bit, for the unknown type {number}")),
+            }
+        }
+        3 => Coder::Huffman(head.u32()? as usize),
+        4 => Coder::Deflate(head.u16()?.into()),
+        5 => {
+            head.u32()?;
+            let (scanline, mask) = (head.u32()?, head.u32()?);
+            Coder::Szip(Szip { mask, scanline, bits: head.u8()?, block: head.u8()? })
+        }
+        6 => Coder::Other("IMCOMP".into()),
+        7 => Coder::Other("JPEG".into()),
+        n => Coder::Other(format!("the unknown coder {n}")),
+    })
+}
+
+/// An array stored in chunks of one shape.
+#[derive(Debug, Clone)]
+pub(super) struct Chunked {
+    pub shape: Vec<u64>,
+    /// The shape of a chunk.
+    pub chunk: Vec<u64>,
+    /// Bytes of one value.
+    pub size: usize,
+    /// The number of values in the array.
+    count: u64,
+    table: u16,
+    /// The value that chunks nobody wrote hold.
+    pub fill: Vec<u8>,
+    pub coder: Option<Coder>,
+}
+
+fn chunked(head: &mut Record<'_>) -> Result<Chunked> {
+    head.u32()?;
+    head.u8()?;
+    let flags = head.u32()?;
+    let count = u64::from(head.u32()?);
+    head.u32()?;
+    let size = head.u32()? as usize;
+    let table = head.id()?;
+    head.id()?;
+    let rank = head.u32()?;
+    if rank == 0 || rank > 32 || !(1..=8).contains(&size) || table.0 != VDATA {
+        return format_error("an array's chunks are described wrongly");
+    }
+    let (mut shape, mut chunk) = (Vec::new(), Vec::new());
+    for _ in 0..rank {
+        head.u32()?;
+        shape.push(u64::from(head.u32()?));
+        chunk.push(u64::from(head.u32()?));
+    }
+    if chunk.contains(&0) {
+        return format_error("an array has chunks with no values");
+    }
+    let fill = head.u32()?;
+    let fill = head.take(fill as usize)?.to_vec();
+    let coder = if flags & 0xff == 3 {
+        head.u16()?;
+        head.u32()?;
+        Some(coder(head)?)
+    } else {
+        None
+    };
+    Ok(Chunked { shape, chunk, size, count, table: table.1, fill, coder })
+}
+
+/// How an element's bytes are stored.
+#[derive(Debug, Clone)]
+pub(super) enum Body {
+    /// Nobody wrote it.
+    Empty,
+    Plain(Range<u64>),
+    /// In blocks, each with the place in the element where it starts. Some may be missing.
+    Linked {
+        len: u64,
+        blocks: Vec<(u64, Option<Range<u64>>)>,
+    },
+    /// In another file.
+    External {
+        name: String,
+        len: u64,
+    },
+    Compressed {
+        len: u64,
+        coder: Coder,
+        stored: Box<Body>,
+    },
+    Chunked(Box<Chunked>),
+}
+
+impl Body {
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Empty => 0,
+            Self::Plain(range) => range.end - range.start,
+            Self::Linked { len, .. } | Self::External { len, .. } | Self::Compressed { len, .. } => *len,
+            Self::Chunked(chunked) => chunked.count.saturating_mul(chunked.size as u64),
+        }
+    }
+
+    /// The parts of the file that hold `part` of the element, each with its place in the element;
+    /// none where a block is missing. For an element stored as it is.
+    fn parts(&self, part: Range<u64>, mut each: impl FnMut(u64, u64, Option<u64>)) {
+        match self {
+            Self::Plain(range) => {
+                let end = part.end.min(range.end - range.start);
+                if part.start < end {
+                    each(part.start, end - part.start, Some(range.start + part.start));
+                }
+            }
+            Self::Linked { len, blocks } => {
+                let first = blocks.partition_point(|(at, _)| *at <= part.start).saturating_sub(1);
+                for (n, (at, block)) in blocks.iter().enumerate().skip(first).take_while(|(_, (at, _))| *at < part.end) {
+                    let from = part.start.max(*at);
+                    let end = blocks.get(n + 1).map_or(*len, |(next, _)| *next).min(*len).min(part.end);
+                    // A block can be shorter than the place it has.
+                    let held = block.as_ref().map_or(end, |b| end.min(at.saturating_add(b.end - b.start))).max(from);
+                    if from < held {
+                        each(from, held - from, block.as_ref().map(|b| b.start + (from - at)));
+                    }
+                    if held < end {
+                        each(held, end - held, None);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Adds the bytes of the file behind a part of the element: all of them for one that is
+    /// compressed.
+    pub fn ranges(&self, part: Range<u64>, out: &mut Vec<Range<u64>>) {
+        match self {
+            Self::Compressed { stored, .. } => stored.ranges(0..stored.len(), out),
+            _ => self.parts(part, |_, len, at| {
+                if let Some(at) = at {
+                    add(out, at..at.saturating_add(len));
+                }
+            }),
+        }
+    }
+
+    /// Fills `out` from byte `at` of an element that isn't compressed. Bytes past its end are left
+    /// as they are, and missing blocks are zeros.
+    pub fn read_into(&self, src: &dyn Source, at: u64, out: &mut [u8]) -> Result<()> {
+        if let Self::External { name, .. } = self {
+            return Err(Error::Unsupported(format!("the values are in another file, \"{name}\", which isn't opened")));
+        }
+        let mut result = Ok(());
+        self.parts(at..at.saturating_add(out.len() as u64), |place, len, from| {
+            let start = (place - at) as usize;
+            if let (Ok(()), Some(out)) = (&result, out.get_mut(start..start + len as usize)) {
+                match from {
+                    Some(from) => result = src.read_into(from, out),
+                    None => out.fill(0),
+                }
+            }
+        });
+        result
+    }
+
+    /// The first `len` bytes of an element.
+    pub fn load(&self, src: &dyn Source, len: usize, control: &Control<'_>) -> Result<Vec<u8>> {
+        if len as u64 > self.len() {
+            return format_error("an element is shorter than its values");
+        }
+        if len as u64 > control.max_bytes {
+            return Err(Error::TooLarge(format!("{len} bytes stored in one piece are over the limit of {}", control.max_bytes)));
+        }
+        let Self::Compressed { len: whole, coder, stored } = self else {
+            let mut ranges = Vec::new();
+            self.ranges(0..len as u64, &mut ranges);
+            check_ends(src, &ranges)?;
+            let mut out = zeroed(len)?;
+            self.read_into(src, 0, &mut out)?;
+            return Ok(out);
+        };
+        let size = usize::try_from(stored.len()).unwrap_or(usize::MAX);
+        let raw = stored.load(src, size, control)?;
+        control.check()?;
+        match coder {
+            Coder::None if raw.len() < len => format_error("an element is shorter than its values"),
+            Coder::None => Ok(raw.into_iter().take(len).collect()),
+            Coder::Rle => coders::rle(&raw, len, 3, 1),
+            Coder::RasterRle => coders::rle(&raw, len, 0, 0),
+            Coder::NBit(coder) => coders::nbit(&raw, len, coder),
+            Coder::Huffman(trees) => coders::huffman(&raw, len, *trees),
+            Coder::Deflate(_) => {
+                coders::check_ratio(raw.len(), 1032, len)?;
+                let whole = usize::try_from((*whole).min(control.max_bytes)).unwrap_or(usize::MAX);
+                let mut out = filters::apply(filters::DEFLATE, &[], raw.into(), whole, whole)?.into_owned();
+                if out.len() < len {
+                    return format_error("compressed data ends early");
+                }
+                out.truncate(len);
+                Ok(out)
+            }
+            Coder::Szip(_) => Err(Error::Unsupported("values compressed with szip in an HDF4 file can't be read".into())),
+            Coder::Other(name) => Err(Error::Unsupported(format!("values compressed with {name} can't be read"))),
+        }
+    }
+}
+
+/// Refuses bytes past the file's end, before memory is asked for them.
+pub(super) fn check_ends(src: &dyn Source, ranges: &[Range<u64>]) -> Result<()> {
+    match src.len().and_then(|len| ranges.iter().find(|range| range.end > len)) {
+        Some(range) => Err(Error::Truncated { at: range.start }),
+        None => Ok(()),
+    }
+}

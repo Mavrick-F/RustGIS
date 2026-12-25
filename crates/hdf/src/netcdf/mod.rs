@@ -3,7 +3,8 @@
 //! [`File::open`] reads a classic file's header, or finds the model in an HDF5 file by NetCDF-4's
 //! conventions: dimensions are dimension scales, and what NetCDF keeps for itself is left out as
 //! NetCDF's own tools leave it out. An HDF5 file from another program opens too, with a made-up
-//! dimension for each size. [`File::plan`] says which bytes a window needs, and [`File::read`]
+//! dimension for each size. HDF4 files, such as those of NASA's MODIS, are put in the same form.
+//! [`File::plan`] says which bytes a window needs, and [`File::read`]
 //! reads it.
 
 use std::ops::Range;
@@ -17,7 +18,7 @@ pub use values::{Type, Values};
 
 use crate::classic::{self, check_selection};
 use crate::filters::Filter;
-use crate::{Control, Error, Result, Source, format_error, hdf5};
+use crate::{Control, Error, Result, Source, format_error, hdf4, hdf5};
 
 /// How a file is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,8 @@ pub enum Format {
     NetCdf4,
     /// HDF5, kept to what classic files can hold.
     NetCdf4Classic,
+    /// HDF4, which isn't NetCDF but fits its model.
+    Hdf4,
 }
 
 impl Format {
@@ -43,6 +46,7 @@ impl Format {
             Self::Data64 => "cdf5",
             Self::NetCdf4 => "netCDF-4",
             Self::NetCdf4Classic => "netCDF-4 classic model",
+            Self::Hdf4 => "HDF4",
         }
     }
 }
@@ -68,6 +72,7 @@ enum Store {
     Classic(classic::File),
     /// The dataset of each variable.
     Hdf5(Vec<hdf5::Dataset>),
+    Hdf4(hdf4::Store),
 }
 
 /// A group, with indexes into the file's lists of what is right inside it.
@@ -178,7 +183,7 @@ impl File {
     /// Whether a file starting with `bytes` may be one this reads. An HDF5 file can have its
     /// signature further on.
     pub fn is_netcdf(bytes: &[u8]) -> bool {
-        classic::File::is_classic(bytes) || hdf5::File::is_hdf5(bytes)
+        classic::File::is_classic(bytes) || hdf4::is_hdf4(bytes) || hdf5::File::is_hdf5(bytes)
     }
 
     pub fn open(src: &dyn Source) -> Result<Self> {
@@ -186,11 +191,17 @@ impl File {
         if classic::File::is_classic(&head) {
             return Ok(Self::from_classic(classic::File::open(src)?));
         }
-        if *head == [0x0e, 0x03, 0x13, 0x01] {
-            return Err(Error::Unsupported("this is an HDF4 file, an older format than HDF5: it needs converting first".into()));
+        if hdf4::is_hdf4(&head) {
+            return Ok(Self::from_hdf4(hdf4::open(src)?));
         }
         drop(head);
         enhanced::open(src)
+    }
+
+    fn from_hdf4(model: hdf4::Model) -> Self {
+        let hdf4::Model { groups, dimensions, variables, notes, store } = model;
+        let types = Vec::new();
+        Self { format: Format::Hdf4, groups, dimensions, variables, types, notes, properties: None, store: Store::Hdf4(store) }
     }
 
     fn from_classic(file: classic::File) -> Self {
@@ -272,6 +283,10 @@ impl File {
     pub fn plan(&self, src: &dyn Source, variable: usize, selection: &Selection) -> Result<Vec<Range<u64>>> {
         match &self.store {
             Store::Classic(file) => file.plan(variable, selection),
+            Store::Hdf4(store) => {
+                check_selection(selection, &self.variable(variable)?.shape)?;
+                store.plan(src, variable, selection)
+            }
             Store::Hdf5(datasets) => {
                 check_selection(selection, &self.variable(variable)?.shape)?;
                 let Some(dataset) = datasets.get(variable) else {
@@ -299,6 +314,11 @@ impl File {
     ) -> Result<(Values, Vec<String>)> {
         match &self.store {
             Store::Classic(file) => Ok((file.read(src, variable, selection, control)?, Vec::new())),
+            Store::Hdf4(store) => {
+                let description = self.variable(variable)?;
+                check_selection(selection, &description.shape)?;
+                Ok((store.read(src, variable, description.datatype, selection, control)?, Vec::new()))
+            }
             Store::Hdf5(datasets) => {
                 let description = self.variable(variable)?;
                 check_selection(selection, &description.shape)?;
@@ -310,10 +330,10 @@ impl File {
         }
     }
 
-    /// The HDF5 dataset behind a variable; none in a classic file.
+    /// The HDF5 dataset behind a variable; none in a classic or HDF4 file.
     pub fn dataset(&self, variable: usize) -> Option<&hdf5::Dataset> {
         match &self.store {
-            Store::Classic(_) => None,
+            Store::Classic(_) | Store::Hdf4(_) => None,
             Store::Hdf5(datasets) => datasets.get(variable),
         }
     }
