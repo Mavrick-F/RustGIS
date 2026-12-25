@@ -5933,9 +5933,24 @@ impl Map {
         if self.projection == Projection::Engineering { 1.0 } else { self.flat().ground_per_unit(at) }
     }
 
-    /// Map scale denominator at the centre of view.
+    /// Map scale denominator at the centre of view: of the ground there, or of the map's own units
+    /// ([`view::ViewSettings::plane_scale`]).
     pub fn scale(&self) -> f64 {
-        self.ground_res() / rustgis_geom::PIXEL_M
+        self.scale_at(&self.camera)
+    }
+
+    /// [`Self::scale`] for another camera on this map (an export's view).
+    pub fn scale_at(&self, camera: &Camera) -> f64 {
+        camera.res * self.scale_per_unit(camera.center) / rustgis_geom::PIXEL_M
+    }
+
+    /// The metres the map's scale counts for one map unit at `at`.
+    fn scale_per_unit(&self, at: Coord) -> f64 {
+        if self.view.plane_scale && self.projection != Projection::Engineering {
+            self.flat().metres_per_unit()
+        } else {
+            self.ground_per_unit(at)
+        }
     }
 
     /// Sets the resolution from a scale denominator.
@@ -5943,7 +5958,7 @@ impl Map {
         if !scale.is_finite() || scale <= 0.0 {
             return;
         }
-        let per = self.ground_per_unit(self.camera.center).max(1e-9);
+        let per = self.scale_per_unit(self.camera.center).max(1e-9);
         self.camera.res = scale * rustgis_geom::PIXEL_M / per;
         self.camera.clamp();
     }
@@ -6622,6 +6637,7 @@ impl Map {
             fast: _,
             navigator: _,
             first_person: _,
+            plane_scale: _,
         } = view;
         if let Some(view::Terrain { source, exaggeration: _, block: _, water: _ }) = terrain {
             match source {
@@ -7909,6 +7925,28 @@ mod tests {
         // Only what's given: the rest is the default.
         v["line_strokes"][0]["markers"] = serde_json::json!({});
         assert_eq!(read(&v), LineMarkers::default());
+    }
+
+    /// ArcGIS's scale is of the map's own units, whatever its projection stretches there.
+    #[test]
+    fn a_maps_scale_can_be_of_its_own_units() {
+        let mut m = Map::new("m");
+        m.camera.center = rustgis_geom::lonlat_to_merc(Coord::new(10.0, 60.0));
+        m.set_scale(100_000.0);
+        assert!((m.scale() - 100_000.0).abs() < 1e-6);
+        let ground = m.camera.res;
+        m.view.plane_scale = true;
+        assert!((m.scale() / 200_000.0 - 1.0).abs() < 1e-6, "{}", m.scale());
+        m.set_scale(100_000.0);
+        assert!((m.scale() - 100_000.0).abs() < 1e-6 && (m.camera.res * 2.0 / ground - 1.0).abs() < 1e-6);
+        // In degrees, as at the equator.
+        m.projection = Projection::from_code("equirectangular").unwrap();
+        m.camera.res = 28.0;
+        assert!((m.scale() - 100_000.0).abs() < 1e-6, "{}", m.scale());
+        // Saved only when set.
+        assert!(serde_json::to_string(&m).unwrap().contains("\"plane_scale\":true"));
+        m.view.plane_scale = false;
+        assert!(!serde_json::to_string(&m).unwrap().contains("plane_scale"));
     }
 
     #[test]

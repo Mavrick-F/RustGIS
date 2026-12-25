@@ -247,21 +247,10 @@ fn compound() -> Vec<u8> {
 /// Writes each target's seed files into `corpus/<target>/`, from RustGIS's own writers where there is one
 /// and from hand-encoded bytes where there isn't.
 /// ArcGIS documents, each small and well formed.
-const ARCGIS: &[&str] = &[
-    r##"{"type":"CIMLayerDocument","version":"3.1.0","layers":["CIMPATH=a.json"],"layerDefinitions":[{"type":"CIMFeatureLayer","name":"Roads","uRI":"CIMPATH=a.json","visibility":true,"minScale":50000,"transparency":20,"featureTable":{"type":"CIMFeatureTable","displayField":"NAME","definitionExpression":"CLASS > 1","dataConnection":{"type":"CIMStandardDataConnection","workspaceConnectionString":"DATABASE=.\\data.gdb","workspaceFactory":"FileGDB","dataset":"Roads","datasetType":"esriDTFeatureClass"}},"labelVisibility":true,"labelClasses":[{"type":"CIMLabelClass","name":"Class 1","expression":"$feature.NAME","expressionEngine":"Arcade","visibility":true,"textSymbol":{"type":"CIMSymbolReference","symbol":{"type":"CIMTextSymbol","height":10,"fontFamilyName":"Tahoma","symbol":{"type":"CIMPolygonSymbol","symbolLayers":[{"type":"CIMSolidFill","enable":true,"color":{"type":"CIMRGBColor","values":[0,0,0,100]}}]}}}}],"renderer":{"type":"CIMUniqueValueRenderer","fields":["CLASS"],"groups":[{"type":"CIMUniqueValueGroup","classes":[{"type":"CIMUniqueValueClass","label":"Major","visible":true,"values":[{"type":"CIMUniqueValue","fieldValues":["1"]}],"symbol":{"type":"CIMSymbolReference","symbol":{"type":"CIMLineSymbol","symbolLayers":[{"type":"CIMSolidStroke","enable":true,"width":2,"capStyle":"Round","joinStyle":"Round","color":{"type":"CIMHSVColor","values":[20,80,90,100]},"effects":[{"type":"CIMGeometricEffectDashes","dashTemplate":[4,2]}]}]}}}]}]}}]}"##,
-    r##"{"type":"CIMMapDocument","mapDefinition":{"type":"CIMMap","name":"Map","layers":["CIMPATH=a.json"],"spatialReference":{"wkid":3857},"defaultExtent":{"xmin":0,"ymin":0,"xmax":10,"ymax":10,"spatialReference":{"wkid":3857}}},"layerDefinitions":[{"type":"CIMGroupLayer","name":"G","uRI":"CIMPATH=a.json","layers":[]}]}"##,
-    r##"{"operationalLayers":[{"id":"a","title":"Points","layerType":"ArcGISFeatureLayer","url":"https://example.com/arcgis/rest/services/P/FeatureServer/0","opacity":0.5,"layerDefinition":{"definitionExpression":"N > 1","drawingInfo":{"renderer":{"type":"classBreaks","field":"N","minValue":0,"classBreakInfos":[{"classMaxValue":5,"symbol":{"type":"esriSMS","style":"esriSMSCircle","color":[255,0,0,255],"size":6,"outline":{"color":[0,0,0,255],"width":1}}}]},"labelingInfo":[{"labelExpressionInfo":{"expression":"$feature.N"},"labelPlacement":"esriServerPointLabelPlacementAboveRight","symbol":{"type":"esriTS","color":[0,0,0,255],"font":{"size":10}}}]}}}],"baseMap":{"title":"B","baseMapLayers":[]},"spatialReference":{"wkid":102100}}"##,
-    r##"{"layers":[{"featureSet":{"geometryType":"esriGeometryPolygon","features":[{"geometry":{"rings":[[[0,0],[0,9],[9,9],[0,0]]],"spatialReference":{"wkid":4326}},"attributes":{"A":1}}]},"layerDefinition":{"name":"Notes","geometryType":"esriGeometryPolygon","drawingInfo":{"renderer":{"type":"simple","symbol":{"type":"esriSFS","style":"esriSFSSolid","color":[1,2,3,99]}}},"fields":[{"name":"A","type":"esriFieldTypeInteger"}]}}]}"##,
-];
+const ARCGIS: &[&str] = include!("../../../crates/map/src/cim/seeds.rs");
 
 /// Arcade scripts.
-const ARCADE: &[&str] = &[
-    "$feature.name + TextFormatting.NewLine + Text($feature.n, '#,###.0')",
-    "var n = $feature['n'];\nif (IsEmpty(n)) { return 'none'; }\nreturn When(n > 1, 'high', n > 0, `${n} low`, 'under');",
-    "function f(a) { return a * 2 }\nvar t = 0; for (var i in [1, 2, 3]) { t += f(i) }\nreturn Round(t / 7, 2)",
-    "Text(DateAdd($feature.d, 3, 'days'), 'MMM D, Y')",
-    "IIf(Area($feature, 'acres') > 3, Upper($feature.name), Decode($feature.n, 1, 'a', 'b'))",
-];
+const ARCADE: &[&str] = include!("../../../crates/data/src/arcade/seeds.rs");
 
 fn main() -> Result<()> {
     let (project, layers) = layers()?;

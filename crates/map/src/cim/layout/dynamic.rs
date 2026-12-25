@@ -13,7 +13,7 @@ pub(super) struct Dynamic {
 const MAX_TAGS: usize = 200;
 
 /// Braces in the layout's own text, which would read as tokens.
-fn own(text: &str) -> String {
+pub(super) fn own(text: &str) -> String {
     text.replace('{', "(").replace('}', ")")
 }
 

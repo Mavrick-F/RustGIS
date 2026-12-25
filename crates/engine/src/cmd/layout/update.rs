@@ -213,6 +213,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             font,
             font_name,
             halo,
+            marks,
         } => {
             let keys = SCALE_BAR_LOOK_KEYS.iter().chain(SCALE_BAR_KEYS.iter()).chain(["font", "fallback"].iter()).chain(HALO_KEYS.iter());
             if keys.into_iter().all(|k| p.get(k).is_none()) {
@@ -297,6 +298,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                 font,
                 font_name,
                 halo,
+                marks: *marks,
             }))
         }
         ElementKind::Rectangle { fill, outline, width, dash, .. } | ElementKind::Ellipse { fill, outline, width, dash } => {

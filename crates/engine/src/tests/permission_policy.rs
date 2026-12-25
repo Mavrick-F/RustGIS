@@ -2653,6 +2653,7 @@ fn permission_policy_assistant_full_access_refuses_generated_imports() {
     for (id, params) in [
         ("project.importQgis", json!({"text":"<qgis/>"})),
         ("project.importArcgis", json!({"text":"{}"})),
+        ("project.convertArcgis", json!({"path":"/none","folder":"/none/to"})),
         ("project.importGeolibre", json!({"text":"{}"})),
     ] {
         let call = Call::command(id, params);

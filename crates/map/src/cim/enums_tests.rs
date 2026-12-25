@@ -23,7 +23,10 @@ fn every_property_is_used_as_its_row_says() {
         let whole = p.used == Use::Whole;
         assert!(read.iter().all(|r| *r != whole), "{} of {}: `Whole` is for types that aren't read, and only for them", p.name, p.types);
         if !whole {
-            assert_eq!(p.used == Use::Read, named(p.name), "{} of {}: should it say `Read`?", p.name, p.types);
+            // One that says less than the readers do is only out of date, but a note of its own would double theirs.
+            let named = named(p.name);
+            assert!(named || p.used != Use::Read, "{} of {}: no reader looks at it", p.name, p.types);
+            assert!(!named || !matches!(p.used, Use::Noted { .. }), "{} of {}: a reader looks at it now, make it `Read`", p.name, p.types);
         }
         if let Use::Noted { usual, .. } = p.used
             && let Some(all) = values(p.holds)
@@ -37,15 +40,12 @@ fn every_property_is_used_as_its_row_says() {
 /// rest. Those are known here, so that a new one is looked at when it comes.
 #[test]
 fn a_value_no_reader_names_is_a_known_one() {
-    let mut found: Vec<(String, String)> = Vec::new();
     for p in PROPERTIES.iter().filter(|p| p.used == Use::Read) {
-        let rest: Vec<&str> = values(p.holds).unwrap_or("").split(' ').filter(|v| !v.is_empty() && !named(v)).collect();
-        if !rest.is_empty() {
-            found.push((format!("{} {}", p.name, p.holds), rest.join(" ")));
+        let known = THE_REST.iter().find(|(of, _)| of.split(' ').eq([p.name, p.holds])).map_or("", |(_, v)| *v);
+        for value in values(p.holds).unwrap_or("").split(' ').filter(|v| !v.is_empty() && !named(v)) {
+            assert!(has(known, value), "{}: no reader names its value {value}; note it, or add it to THE_REST", p.name);
         }
     }
-    let known: Vec<(String, String)> = THE_REST.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    assert_eq!(found, known);
 }
 
 #[rustfmt::skip]
@@ -70,8 +70,6 @@ const THE_REST: &[(&str, &str)] = &[
     ("fittingStrategy TableFrameFittingStrategy", "AdjustSize AdjustFrame"),
     ("fontEffects FontEffects", "Subscript"),
     ("gradientMethod GradientStrokeMethod", "AcrossLine AlongLine"),
-    ("hillShadeType ColorizerHillshadeType", "Multidirectional"),
-    ("interpolationSpace ColorSpaceType", "Spot"),
     ("labelPosition ScaleBarVerticalPosition", "On OnRight OnLeft"),
     ("layout LinkChartLayoutAlgorithm", "Clustered Organic Hierarchy_TopToBottom Hierarchy_BottomToTop Hierarchy_LeftToRight Hierarchy_RightToLeft Circular_Default Circular_Substructures Organic_Substructures Organic_Clustered_Substructures Organic_Clustered Tree_Multi_Parent_Tree_TopToBottom Tree_Multi_Parent_Tree_BottomToTop Tree_Multi_Parent_Tree_LeftToRight Tree_Multi_Parent_Tree_RightToLeft Tree_Mindmap_TopToBottom Tree_Mindmap_BottomToTop Tree_Mindmap_LeftToRight Tree_Mindmap_RightToLeft Tree_Compact_TopToBottom Tree_Compact_BottomToTop Tree_Compact_LeftToRight Tree_Compact_RightToLeft Balloon_Default Balloon_Ray_Like Radial_Default Radial_Dendrogram Hierarchy_Curves_TopToBottom Hierarchy_Curves_BottomToTop Hierarchy_Curves_LeftToRight Hierarchy_Curves_RightToLeft Hierarchy_Flowchart_TopToBottom Hierarchy_Flowchart_BottomToTop Hierarchy_Flowchart_LeftToRight Hierarchy_Flowchart_RightToLeft"),
     ("linePlacementMethod MaplexLinePlacementMethod", "CenteredCurvedOnLine"),
@@ -79,22 +77,18 @@ const THE_REST: &[(&str, &str)] = &[
     ("marginType UnitType", "MapUnits PageUnits"),
     ("maximumLabelOverrunUnit MaplexUnit", "MM Inch Percentage"),
     ("method GeometricEffectDonutMethod", "TrueBuffer"),
-    ("method PlacementPolygonCenterMethod", "OnPolygon CenterOfMass BoundingBoxCenter"),
     ("numLabelsOption StandardNumLabelsOption", "NoLabelRestrictions OneLabelPerShape OneLabelPerPart"),
     ("placementMethod MaplexOffsetAlongLineMethod", "BeforeStartOfLine AlongLineFromStart AlongLineFromEnd AfterEndOfLine"),
     ("polygonPlacementMethod StandardPolygonPlacementMethod", "AlwaysHorizontal MixedStrategy"),
     ("position PlacementAroundPolygonPosition", "TopLeft TopRight BottomLeft BottomRight"),
     ("primaryOffsetUnit MaplexUnit", "MM Inch Percentage"),
     ("repetitionIntervalUnit MaplexUnit", "MM Inch Percentage"),
-    ("resamplingType RasterResamplingType", "BilinearGaussianBlur BilinearGaussianBlurPlus Average Minimum Maximum VectorAverage"),
     ("roundingOption esriRoundingOptionEnum", "esriRoundNumberOfSignificantDigits"),
     ("sortInfo FieldSortInfo", "Asc AscCase DescCase"),
     ("sortOrder SortOrderType", "Ascending Descending"),
     ("source AutoCameraSource", "MapSeriesLink"),
     ("stackAlignment MaplexStackingAlignment", "ChooseBest ConstrainLeftOrRight"),
-    ("stretchType RasterStretchType", "HistogramSpecification Count SquareRoot Logarithm"),
     ("style DoubleFillScaleBarStyle", "Hollow"),
-    ("textCase TextCase", "LowerCase"),
     ("thinningDistanceUnit MaplexUnit", "MM Inch Percentage"),
     ("unitLabelPosition ScaleBarLabelPosition", "BeforeLabels BeforeAndAfterLabels BeforeAndAfterBar BelowLeft BelowRight BelowEnds OnBarAfterFirstDivision"),
     ("viewingMode MapViewingMode", "SceneLocal SceneGlobal MapStereo"),

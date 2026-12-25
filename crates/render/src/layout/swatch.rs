@@ -450,6 +450,8 @@ pub(super) struct PatchSize {
     pub(super) width: f32,
     pub(super) height: f32,
     pub(super) shape: LegendPatchShape,
+    /// A line's swatch goes straight across, without the zigzag.
+    pub(super) straight: bool,
 }
 
 /// The three points of a line swatch `across` pixels in the box, in pixels.
@@ -457,6 +459,9 @@ pub(super) fn swatch_line((x, y, w, h): (f32, f32, f32, f32), size: PatchSize) -
     let (x, w) = swatch_across(x, w, size.width);
     let tall = size.height;
     let cy = y + h / 2.0;
+    if size.straight {
+        return [(x, cy), (x + w * 0.5, cy), (x + w, cy)];
+    }
     // A third of the patch's height either way: 3 points at the default 9, the 3 a row of 15 always had.
     let bend = tall / 3.0;
     [(x, cy + bend), (x + w * 0.4, cy - bend), (x + w, cy + bend / 2.0)]
@@ -726,7 +731,7 @@ mod tests {
         // `at`: the cell's top left corner on a canvas 200 by 40.
         let said = |scale: f64, opacity: f32, at: (f32, f32)| {
             let mut pm = Canvas::new(200, 40).unwrap();
-            let across = PatchSize { width: 150.0, height: 9.0, shape: LegendPatchShape::Rectangle };
+            let across = PatchSize { width: 150.0, height: 9.0, shape: LegendPatchShape::Rectangle, straight: false };
             crate::approximations::take();
             swatch(&mut pm, (at.0, at.1, 160.0, 20.0), &l, (&s, &strokes, &[]), opacity, scale, (1.0, across, (0.0, 0.0)));
             crate::approximations::take().into_iter().map(|n| n.text).collect::<Vec<_>>()
@@ -751,7 +756,7 @@ mod tests {
     fn a_composited_line_or_polygon_swatch_without_memory_says_so() {
         use rustgis_data::{Dataset, loss::LossCode};
         use rustgis_map::{LineStroke, Map, Rgba};
-        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle };
+        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle, straight: false };
         let run = |l: &rustgis_map::Layer, strokes: &[LineStroke], opacity: f32, record: bool, fail: bool| {
             let mut pm = if record { Canvas::recording(60, 40).unwrap() } else { Canvas::new(60, 40).unwrap() };
             let s = l.symbol(0);
@@ -803,7 +808,7 @@ mod tests {
     fn a_point_swatch_without_memory_says_so() {
         use rustgis_data::{Dataset, loss::LossCode};
         use rustgis_map::{Map, Rgba};
-        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle };
+        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle, straight: false };
         let run = |l: &rustgis_map::Layer, s: &rustgis_map::Symbol, opacity: f32, record: bool, fail: bool| {
             let mut pm = if record { Canvas::recording(60, 40).unwrap() } else { Canvas::new(60, 40).unwrap() };
             let _ = crate::approximations::take();
@@ -857,7 +862,7 @@ mod tests {
         use rustgis_map::{LineStroke, Map, Rgba, Symbol};
         let clear = Rgba::new(0, 0, 0, 0);
         let red = Rgba::rgb(200, 0, 0);
-        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle };
+        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle, straight: false };
         let run = |l: &rustgis_map::Layer, s: &Symbol, strokes: &[LineStroke], record: bool, fail: bool| {
             let mut pm = if record { Canvas::recording(60, 40).unwrap() } else { Canvas::new(60, 40).unwrap() };
             let _ = crate::approximations::take();
@@ -926,7 +931,7 @@ mod tests {
         use rustgis_data::{Dataset, loss::LossCode};
         use rustgis_map::{LineMarkers, LineStroke, Map, Rgba};
         let red = Rgba::rgb(200, 0, 0);
-        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle };
+        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle, straight: false };
         let mut map = Map::new("Map");
         let id = map.add_dataset(Dataset::new("Roads", GeometryType::Polyline, Vec::new()));
         let line = map.layer(id).unwrap().clone();
@@ -988,7 +993,7 @@ mod tests {
     fn a_row_whose_line_ink_lies_above_the_canvas_says_nothing_when_unallocated() {
         use rustgis_data::Dataset;
         use rustgis_map::{Map, Rgba, Symbol};
-        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle };
+        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle, straight: false };
         let mut map = Map::new("Map");
         let id = map.add_dataset(Dataset::new("Roads", GeometryType::Polyline, Vec::new()));
         let line = map.layer(id).unwrap().clone();
@@ -1025,7 +1030,7 @@ mod tests {
     fn a_row_whose_line_ink_meets_the_canvas_says_so_when_unallocated() {
         use rustgis_data::{Dataset, loss::LossCode};
         use rustgis_map::{Map, Rgba, Symbol};
-        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle };
+        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle, straight: false };
         let mut map = Map::new("Map");
         let id = map.add_dataset(Dataset::new("Roads", GeometryType::Polyline, Vec::new()));
         let line = map.layer(id).unwrap().clone();
@@ -1069,7 +1074,7 @@ mod tests {
         use rustgis_data::{Dataset, loss::LossCode};
         use rustgis_map::effects::DropShadow;
         use rustgis_map::{Map, Rgba, Symbol};
-        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle };
+        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle, straight: false };
         let mut map = Map::new("Map");
         let id = map.add_dataset(Dataset::new("Parks", GeometryType::Polygon, Vec::new()));
         let mut l = map.layer(id).unwrap().clone();

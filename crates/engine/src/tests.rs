@@ -3430,6 +3430,7 @@ fn a_qgis_project_opens_as_a_map_and_a_qgis_style_styles_a_layer() {
     // Plugins can't run the import: a project names files and web addresses its layers come from.
     assert!(crate::cmd::plugins::user_only("project.importQgis"));
     assert!(crate::cmd::plugins::user_only("project.importArcgis"));
+    assert!(crate::cmd::plugins::user_only("project.convertArcgis"));
     std::fs::remove_dir_all(&dir).ok();
 }
 

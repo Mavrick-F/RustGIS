@@ -21,6 +21,7 @@ fn file_keys(id: &str) -> &'static [&'static str] {
     match id {
         // `dir` is the folder an import's relative data paths start from.
         "project.importQgis" | "project.importArcgis" | "project.importGeolibre" => &["path", "dir"],
+        "project.convertArcgis" => &["path", "folder"],
         "sourcecoop.list" | "gp.setGeolibre" => &[],
         "layout.publication" => &["path", "coverage"],
         _ => &["path"],

@@ -291,6 +291,8 @@ pub(super) struct LegendOptions<'a> {
     pub(super) styles: LegendStyles,
     /// The halo behind its texts (#3722).
     pub(super) halo: TextHalo,
+    /// The room between its parts at sizes of their own.
+    pub(super) spacing: Option<&'a rustgis_map::layout::LegendSpacing>,
 }
 
 /// How a legend's rows are measured: how big their patches are, the face of their texts and the
@@ -946,7 +948,7 @@ pub fn legends_pending(layout: &Layout, maps: &[Map]) -> bool {
         };
         let Some(m) = maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)) else { return false };
         let cam = frame_camera(m, *center, *scale, *bearing, *pitch);
-        tile_legends_pending(m, m.ground_res_at(&cam) / rustgis_geom::PIXEL_M, exclude)
+        tile_legends_pending(m, m.scale_at(&cam), exclude)
     })
 }
 
@@ -1171,7 +1173,7 @@ impl Patch {
     /// The patch's sides in pixels, at `size` times the default and `ppp` pixels a point, and its
     /// shape.
     pub(super) fn across(self, size: f32, ppp: f32) -> swatch::PatchSize {
-        swatch::PatchSize { width: self.width * size * ppp, height: self.height * size * ppp, shape: self.shape }
+        swatch::PatchSize { width: self.width * size * ppp, height: self.height * size * ppp, shape: self.shape, straight: false }
     }
 }
 
@@ -1738,11 +1740,14 @@ pub(super) fn legend_rows_headed<'a>(
             // Nested, its sizes make one row: it goes under the heading that names one of them.
             blocks.sizes = entries.iter().filter(|e| nested && e.sized).map(|e| e.label.clone()).collect();
         }
-        if opts.names {
+        if opts.names && !opts.spacing.is_some_and(|s| s.hides_name(&l.name)) {
             // A one-symbol layer counts beside its name over its diagram's rows too; a classed
             // layer's numbers are on its rows.
             let single = matches!(l.renderer, rustgis_map::Renderer::Single(_));
             rows.push(LegendRow::Head(counted_name(opts.shown(&l.name), total.filter(|_| single))));
+        }
+        if let Some(text) = opts.spacing.and_then(|s| s.text_over(&l.name)) {
+            rows.push(LegendRow::Heading(text.to_string().into()));
         }
         // The legend's own text for a class, by the label the layer gives it (#3187), and its own
         // patch (#3735), by the same label.
@@ -2018,6 +2023,18 @@ pub(super) fn legend_headed(
     ppp: f64,
 ) -> (bool, Option<Fitted>) {
     let ppp = ppp as f32;
+    if let Some(spacing) = opts
+        .spacing
+        .filter(|_| !opts.one_row && subtitle.is_empty() && opts.wrap.is_none() && rows.0.is_empty() && opts.column_breaks.is_empty())
+    {
+        let (made, missing, _) = legend_rows_headed(map, drawn, &opts, rows);
+        // A row of all other values that draws nothing says nothing.
+        let made: Vec<LegendRow> = made
+            .into_iter()
+            .filter(|row| !matches!(row, LegendRow::Class(l, en, _) if en.fallback && en.strokes.is_empty() && en.fills.is_empty() && !en.symbol.draws(l.geometry_type())))
+            .collect();
+        return (missing, spaced::draw(pm, r, map, (title, columns, fit.kept()), &made, (&opts, spacing), ink, ppp));
+    }
     let mut y = r.y();
     // The title's lines and the subtitle, drawn with the rows so their halos go first too.
     let mut head = Vec::new();
@@ -2570,6 +2587,7 @@ fn asked_rows<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl FnOn
         face: legend_face(font.0, font.1),
         styles,
         // A halo changes no measure.
+        spacing: None,
         halo: Default::default(),
     };
     let (rows, _, unshown) = legend_rows_headed(map, drawn.as_deref(), &opts, (headings, class_details));
@@ -2786,3 +2804,4 @@ pub fn legend_head_mm(title: &str, subtitle: &str, text_size: f64) -> f64 {
 mod count_tests;
 mod details;
 mod nested;
+mod spaced;

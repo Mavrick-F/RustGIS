@@ -96,7 +96,7 @@ pub(crate) fn drawing_series_env(layout: &Layout, maps: &[Map], source_error: &m
 /// The environment a map frame's features are styled in on the page: `env` (the series page) at
 /// the scale the frame draws at, its map's ground resolution in screen pixels.
 pub fn frame_style_env(map: &Map, camera: &rustgis_map::Camera, env: &Env) -> Env {
-    env.at_scale(Some(map.ground_res_at(camera) / rustgis_geom::PIXEL_M))
+    env.at_scale(Some(map.scale_at(camera)))
 }
 
 /// Map frame `frame`'s map and the environment its features are styled in on `layout`'s current
@@ -793,7 +793,7 @@ fn draw_page(
             let view = View { width: fw, height: fh, pixels_per_point: 1.0, camera: cam, sky: false };
             let lonlat = crate::view_lonlat(map, &view);
             let view_own = crate::view_own(map, &view);
-            let scale = map.ground_res_at(&cam) / rustgis_geom::PIXEL_M;
+            let scale = map.scale_at(&cam);
             // The distance the frame's draw reads label classes' `closest`/`farthest` against (#5507).
             let distance = Some(crate::viewing_distance(map.ground_res_at(&cam), view.height));
             map.sync_sources_in(&lonlat, view_own.as_ref(), scale, distance, true, env);
@@ -829,7 +829,7 @@ fn draw_page(
             && let Some(&(_, mi, cam, _, _)) = frame(key.frame)
             && let Some(map) = maps.get_mut(mi)
         {
-            let scale = map.ground_res_at(&cam) / rustgis_geom::PIXEL_M;
+            let scale = map.scale_at(&cam);
             let mut failed_source = None;
             let Some(counts) = counted_classes(map, key, scale, &mut failed_source, env) else {
                 *source_error = failed_source_error(map, failed_source);
@@ -1162,6 +1162,7 @@ fn draw_page(
                 font_name,
                 styles,
                 halo,
+                spacing,
             } => {
                 if let Some(&(_, mi, cam, ..)) = frame(*f)
                     && let Some(map) = maps.get(mi)
@@ -1173,7 +1174,7 @@ fn draw_page(
                             .map(|(_, _, v)| v.as_slice())
                             .unwrap_or(&[])
                     });
-                    let scale = map.ground_res_at(&cam) / rustgis_geom::PIXEL_M;
+                    let scale = map.scale_at(&cam);
                     // A legend wholly off the canvas (off the page, or outside the element asked
                     // for) shows none of its pictures: nothing to wait for or to be missing. A turned
                     // one drawn alone to be placed shows them only when its box is on the page,
@@ -1212,6 +1213,7 @@ fn draw_page(
                         face: legend_face(*font, font_name.as_deref()),
                         styles: *styles,
                         halo: *halo,
+                        spacing: spacing.as_deref(),
                     };
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
@@ -2073,6 +2075,7 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            spacing: None,
             wrap_width: None,
             font: Default::default(),
             font_name: None,

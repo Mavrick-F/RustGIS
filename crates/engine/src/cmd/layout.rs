@@ -823,6 +823,7 @@ pub(crate) fn new_layout(s: &mut Session, p: &Value) -> CmdResult {
                     patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
                     patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
                     patch_shape: Default::default(),
+                    spacing: None,
                     wrap_width: None,
                     font: Default::default(),
                     font_name: None,

@@ -1123,6 +1123,9 @@ fn layer_popup(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let popup: Option<Popup> = match p.get("popup") {
         None => return Err("popup is required (null for none of its own)".into()),
+        Some(v) if v.as_object().is_some_and(|o| o.keys().any(|k| !["off", "title", "scripts", "parts"].contains(&k.as_str()))) => {
+            return Err("a pop-up has \"off\", \"title\", \"scripts\" and \"parts\"".into());
+        }
         Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("the pop-up can't be read: {e}"))?,
     };
     if let Some(popup) = &popup {
@@ -1189,6 +1192,37 @@ mod tests {
     use crate::{Project, Tool};
     use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as DataValue};
     use rustgis_geom::{lonlat_to_merc, merc_to_lonlat};
+
+    /// A layer's own pop-up is set, filled in for a feature, undone, and passes the layer over when off.
+    #[test]
+    fn a_layers_own_popup_is_filled_in_and_undone() {
+        let mut s = Session::new(Project::default());
+        let mut ds =
+            Dataset::new("Wells", GeometryType::Point, vec![Field::new("NAME", FieldType::Text), Field::new("DEPTH", FieldType::Double)]);
+        ds.push(Some(Geometry::Point(lonlat_to_merc(Coord::new(0.0, 0.0)))), vec![DataValue::Text("A".into()), DataValue::Float(1234.5)]);
+        let id = s.map_mut().add_dataset(ds);
+        s.active_layer = Some(id);
+        assert_eq!(s.run("identify.popup", &json!({"row": 0})).unwrap(), Value::Null);
+        let popup = json!({
+            "title": "Well {NAME}",
+            "scripts": [{"name": "deep", "arcade": "$feature.DEPTH > 1000"}],
+            "parts": [{"fields": {"rows": [{"field": "DEPTH", "label": "Depth", "format": "#,##0.0"}, {"field": "expression/deep", "label": "Deep"}]}}]
+        });
+        s.run("layer.popup", &json!({"popup": popup})).unwrap();
+        let shown = s.run("identify.popup", &json!({"row": 0})).unwrap();
+        assert_eq!(shown["title"], "Well A");
+        assert_eq!(shown["parts"][0]["fields"]["rows"], json!([["Depth", "1,234.5"], ["Deep", "true"]]));
+        for bad in [json!({"scripts": [{"name": "x", "arcade": "1 +"}]}), json!({"titel": 1}), json!(3)] {
+            assert!(s.run("layer.popup", &json!({"popup": bad})).is_err(), "{bad}");
+        }
+        assert!(s.run("identify.popup", &json!({"row": 5})).is_err());
+        s.run("edit.undo", &json!({})).unwrap();
+        assert!(s.map().layer(id).unwrap().popup.is_none());
+        let found = |s: &mut Session| s.run("identify", &json!({"lon": 0, "lat": 0, "mode": "visible"})).unwrap()["layerId"] == json!(id);
+        assert!(found(&mut s));
+        s.run("layer.popup", &json!({"popup": {"off": true}})).unwrap();
+        assert!(!found(&mut s));
+    }
 
     /// The pole warning states the search's limits from the constants that set them.
     #[test]

@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod marked;
+
 /// A scale bar label for `v`, a multiple of `step`: with the decimals the step needs (up to 6), so
 /// 0.0125 km stays 0.0125 rather than rounding to 0.01. A step with no exact decimal (a third)
 /// keeps two significant digits of it.
@@ -201,6 +203,8 @@ pub(super) struct BarOptions<'a> {
     pub(super) face: text::Face,
     /// The halo behind its labels.
     pub(super) halo: TextHalo,
+    /// Its marks and gaps at sizes of their own.
+    pub(super) marks: Option<rustgis_map::layout::ScaleMarks>,
 }
 
 impl<'a> BarOptions<'a> {
@@ -222,6 +226,7 @@ impl<'a> BarOptions<'a> {
             font,
             font_name,
             halo,
+            marks,
             ..
         } = kind
         else {
@@ -243,6 +248,7 @@ impl<'a> BarOptions<'a> {
             division_value: *division_value,
             face,
             halo: *halo,
+            marks: *marks,
         })
     }
 }
@@ -579,6 +585,9 @@ pub(super) fn scale_bar_kept(spans: &[(f32, f32)], before: usize, gap: f32) -> V
 /// subdivisions. `ground_per_pt` is ground metres per logical point of paper; `colors` are its
 /// lines, dark divisions and labels, then the alternating bar's light divisions.
 pub(super) fn scale_bar(pm: &mut Canvas, r: Rect, ground_per_pt: f64, bar: &BarOptions<'_>, colors: (Rgba, Rgba), ppp: f64, comma: bool) {
+    if let Some(marks) = bar.marks.as_ref().filter(|_| bar.style != ScaleBarStyle::Stepped) {
+        return marked::draw(pm, r, ground_per_pt, (bar, marks), colors, ppp, comma);
+    }
     let Some(BarLayout { x0, y0, len, bar_h, px, label_y, labels, before, divs, parts, unit, .. }) =
         bar_layout(r, ground_per_pt, bar, ppp, comma)
     else {

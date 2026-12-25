@@ -8,17 +8,21 @@ use crate::cim::labels::text::{self, LAYOUT_TEXT, Says, TextLook, flag, list, nu
 use crate::cim::{Ctx, PT, kind, symbol};
 use crate::layout::{
     ElementKind, LEGEND_LEVEL_SIZE, LEGEND_PATCH_HEIGHT_RANGE, LEGEND_PATCH_WIDTH_RANGE, LEGEND_TEXT_PT, LayerNames, LegendFit,
-    LegendLevel, LegendStyles, MAX_LEGEND_COLUMNS, MAX_SCALE_BEFORE_ZERO, MAX_SCALE_DECIMALS, MAX_SCALE_DIVISION_VALUE,
+    LegendLevel, LegendSpacing, LegendStyles, MAX_LEGEND_COLUMNS, MAX_SCALE_BEFORE_ZERO, MAX_SCALE_DECIMALS, MAX_SCALE_DIVISION_VALUE,
     MAX_SCALE_DIVISIONS, MAX_SCALE_SUBDIVISIONS, MAX_UNIT_LABEL_CHARS, MIN_SCALE_DIVISION_VALUE, ScaleBarFit, ScaleBarStyle,
-    ScaleLabelPosition, ScaleUnits, TextHalo, UnitLabelPosition,
+    ScaleLabelPosition, ScaleMarks, ScaleUnits, TextHalo, UnitLabelPosition,
 };
-use crate::qgis::{LayoutLegend, LayoutTable};
+use crate::qgis::{LayoutLegend, LayoutTable, ListedLayer};
 use rustgis_data::GeometryType;
 
 const BAR: Says = Says { what: "scale bars", ..FRAME };
 
 /// The size a legend's title has in RustGIS for its usual text size.
 const LEGEND_TITLE_PT: f64 = 12.0;
+/// The size a class's label has in RustGIS where a legend's text is [`LEGEND_TEXT_PT`].
+const LEGEND_LABEL_PT: f64 = 8.5;
+/// How wide and how tall the usual arrow of ESRI North is, in character sizes.
+const ARROW: (f64, f64) = (0.333, 0.692);
 /// The most rows of a table drawn.
 const MAX_ROWS: f64 = 500.0;
 
@@ -36,12 +40,17 @@ pub(super) fn read(v: &Value, made: &mut Making, ctx: &mut Ctx) {
 
 /// Adds a surround in its box, with its frame's look, showing the map frame it names.
 fn add(v: &Value, element: ElementKind, made: &mut Making, ctx: &mut Ctx) -> Option<u32> {
-    let Some(at) = frame_place(v, made.units) else {
+    let Some(mut at) = frame_place(v, made.units) else {
         ctx.dropped(DROPPED, "a layout element with no box".to_string());
         return None;
     };
-    // A north arrow's turn is the north it was last worked out to: RustGIS's follows its frame.
-    let degrees = if matches!(element, ElementKind::NorthArrow { .. }) { 0.0 } else { turn(v) };
+    if let (ElementKind::NorthArrow { .. }, Some((175, size))) = (&element, glyph(v)) {
+        // The usual arrow has its character's size, about the middle of a frame that can be older.
+        let (w, h) = (size * ARROW.0 * MM_PER_PT, size * ARROW.1 * MM_PER_PT);
+        at = (at.0 + (at.2 - w) / 2.0, at.1 + (at.3 - h) / 2.0, w, h);
+    }
+    // A north arrow's turn is the north it was last worked out to, its frame's own turn included.
+    let degrees = turn(v);
     let id = made.add(v, turned(v, at, degrees, made.units), element)?;
     if let Some(e) = made.out.layout.element_mut(id) {
         e.set_rotation(degrees);
@@ -74,8 +83,8 @@ fn scale_bar(v: &Value, bar: &str, ctx: &mut Ctx) -> ElementKind {
         }
         _ => {
             let (one, two) = (look_of("fillSymbol1", ctx), look_of("fillSymbol2", ctx));
-            if word(v, "style") != "Alternating" {
-                ctx.approximated(APPROXIMATED, "scale bars of two rows or hollow, drawn as one alternating row".to_string());
+            if !matches!(word(v, "style"), "" | "Alternating" | "DoubleAlternating") {
+                ctx.approximated(APPROXIMATED, "scale bars drawn hollow, drawn as alternating".to_string());
             }
             let dark = two.fill.or(two.stroke.map(|(c, _)| c)).unwrap_or(look.color);
             (ScaleBarStyle::Alternating, dark, one.fill.unwrap_or(Rgba::rgb(255, 255, 255)))
@@ -87,7 +96,27 @@ fn scale_bar(v: &Value, bar: &str, ctx: &mut Ctx) -> ElementKind {
             settle(s, ctx, 0);
         }
     }
-    let unit = object(v, "units").and_then(|u| num(u, "uwkid").or(num(u, "wkid"))).unwrap_or(0.0) as i64;
+    let size = |key: &str, usual: f64| num(v, key).unwrap_or(usual).max(0.0);
+    let line = look_of(if bar == "CIMScaleLine" { "lineSymbol" } else { "frameSymbol" }, ctx).stroke;
+    let shows = |what: &str| word(v, "markFrequency").contains(what);
+    let marks = ScaleMarks {
+        division: if bar == "CIMScaleLine" { size("divisionMarkHeight", 7.0) } else { 0.0 },
+        subdivision: if bar == "CIMScaleLine" && shows("Subdivision") { size("subdivisionMarkHeight", 5.0) } else { 0.0 },
+        width: line.map_or(1.0, |(_, w)| f64::from(w) / PT),
+        bar: size("barHeight", 10.0),
+        double: word(v, "style").starts_with("Double"),
+        gap: size("labelGap", 3.0),
+        unit_gap: size("unitLabelGap", 3.0),
+        midpoint: word(v, "labelFrequency").contains("FirstMidpoint"),
+    };
+    let under = |key: &str| matches!(word(v, key), "Below" | "Bottom");
+    if bar == "CIMScaleLine" && under("markPosition") != under("labelPosition") && marks.division > 0.0 {
+        ctx.approximated(APPROXIMATED, "scale lines whose marks point away from their numbers, drawn towards them".to_string());
+    }
+    let unit = v.get("units").and_then(super::unit_code).unwrap_or(0);
+    if let Some(u) = object(v, "units") {
+        ctx.seen(u);
+    }
     let (units, factor) = match unit {
         9001 => (ScaleUnits::Meters, 1.0),
         9036 => (ScaleUnits::Kilometers, 1.0),
@@ -133,6 +162,7 @@ fn scale_bar(v: &Value, bar: &str, ctx: &mut Ctx) -> ElementKind {
         font: Default::default(),
         halo: halo(&look),
         font_name: look.font,
+        marks: Some(marks),
     }
 }
 
@@ -142,12 +172,23 @@ fn north_arrow(v: &Value, ctx: &mut Ctx) -> ElementKind {
         settle(s, ctx, 0);
     }
     ctx.approximated(APPROXIMATED, "north arrows of ArcGIS's fonts and symbols, drawn as RustGIS's own".to_string());
+    // ESRI North's 174 is a compass rose; most others are arrowheads.
+    let rose = glyph(v).is_some_and(|(code, _)| code == 174);
     let mut arrow = ElementKind::north_arrow(0);
-    if let ElementKind::NorthArrow { fill, outline, .. } = &mut arrow {
+    if let ElementKind::NorthArrow { fill, outline, style, .. } = &mut arrow {
+        *style = if rose { crate::layout::ArrowStyle::Star } else { crate::layout::ArrowStyle::Solid };
         let color = drawn.map(|d| d.symbol.fill).filter(|c| c.a() > 0).unwrap_or(Rgba::rgb(0, 0, 0));
         (*fill, *outline) = (color, color);
     }
     arrow
+}
+
+/// The character of ESRI North a north arrow is drawn with, and its size in points.
+fn glyph(v: &Value) -> Option<(i64, f64)> {
+    let symbol = object(v, "pointSymbol").and_then(|s| object(s, "symbol"))?;
+    let marker =
+        list(symbol, "symbolLayers").iter().find(|l| kind(l) == "CIMCharacterMarker" && word(l, "fontFamilyName") == "ESRI North")?;
+    Some((num(marker, "characterIndex")? as i64, num(marker, "size").filter(|s| *s > 0.0)?))
 }
 
 /// A legend's level `size` points high where RustGIS's usual is `usual`.
@@ -166,10 +207,10 @@ fn legend(v: &Value, made: &mut Making, ctx: &mut Ctx) {
     if let Some(d) = object(v, "defaultLegendItem") {
         settle(d, ctx, 0);
     }
-    let mut layers: Vec<(String, String)> = Vec::new();
+    let mut layers: Vec<ListedLayer> = Vec::new();
     let mut hidden: Vec<String> = Vec::new();
-    let (mut named, mut unnamed, mut counted, mut other) = (0usize, 0usize, false, 0usize);
-    let (mut label, mut layer_name, mut patch) = (None, None, None);
+    let (mut named, mut counted, mut broken, mut other, mut grouped) = (0usize, false, false, 0usize, 0usize);
+    let (mut label, mut layer_name, mut heading, mut patch) = (None, None, None, None);
     for item in list(v, "items").iter().take(1000) {
         let k = kind(item);
         if !matches!(k, "CIMHorizontalLegendItem" | "CIMVerticalLegendItem" | "CIMNestedLegendItem" | "CIMHorizontalBarLegendItem") {
@@ -181,6 +222,7 @@ fn legend(v: &Value, made: &mut Making, ctx: &mut Ctx) {
             let look = |key: &str, ctx: &mut Ctx| object(item, key).map(|s| text::read(s, LAYOUT_TEXT, ctx));
             label = look("labelSymbol", ctx);
             layer_name = look("layerNameSymbol", ctx);
+            heading = look("headingSymbol", ctx);
             let side = |key: &str| num(item, key).filter(|s| *s > 0.0);
             patch = Some((side("patchWidth"), side("patchHeight")));
         }
@@ -193,35 +235,65 @@ fn legend(v: &Value, made: &mut Making, ctx: &mut Ctx) {
         other += usize::from(
             k != "CIMHorizontalLegendItem" || !matches!(word(item, "arrangement"), "" | "PatchLabelDescription" | "PatchDescriptionLabel"),
         );
-        *(if flag(item, "showLayerName") { &mut named } else { &mut unnamed }) += 1;
+        let shows = flag(item, "showLayerName");
+        named += usize::from(shows);
+        broken |= flag(item, "newColumn");
         counted |= flag(item, "showCounts");
-        layers.push((word(item, "layer").to_string(), name));
+        grouped += usize::from(flag(item, "showGroupLayerName"));
+        layers.push(ListedLayer {
+            uri: word(item, "layer").to_string(),
+            name,
+            label: None,
+            unnamed: !shows,
+            headed: flag(item, "showHeading"),
+            heading: None,
+        });
     }
     if other > 0 {
         ctx.approximated(APPROXIMATED, "legend items laid out otherwise than patch then label, drawn patch first".to_string());
     }
-    if named > 0 && unnamed > 0 {
-        ctx.approximated(APPROXIMATED, "legends naming only some of their layers, drawn naming them all".to_string());
+    if grouped > 0 {
+        ctx.approximated(APPROXIMATED, "legend items that name their layer's group, left without it".to_string());
+    }
+    if broken {
+        ctx.approximated(APPROXIMATED, "legend items that start a column, placed where the columns fill".to_string());
     }
     if flag(v, "rightToLeft") {
         ctx.approximated(APPROXIMATED, "legends read right to left, drawn left to right".to_string());
     }
     let look = label.unwrap_or_default();
+    // RustGIS draws a class's label a little smaller than the legend's text size.
+    let text_size = look.size * LEGEND_TEXT_PT / LEGEND_LABEL_PT;
     let title = object(v, "titleSymbol").map(|s| text::read(s, LAYOUT_TEXT, ctx));
     // RustGIS scales a legend's patches with its text.
-    let grown = (look.size / LEGEND_TEXT_PT).max(0.01);
+    let grown = (text_size / LEGEND_TEXT_PT).max(0.01);
     let (own_w, own_h) = patch.unwrap_or((None, None));
     let side = |own: Option<f64>, key: &str, usual: f64, range: std::ops::RangeInclusive<f64>| {
         (own.or(num(v, key).filter(|s| *s > 0.0)).unwrap_or(usual) * PT / grown).clamp(*range.start(), *range.end())
     };
     let mut order: Vec<String> = Vec::new();
-    for (_, name) in &layers {
+    for ListedLayer { name, .. } in &layers {
         if !order.contains(name) {
             order.push(name.clone());
         }
     }
     hidden.retain(|n| !order.contains(n));
     hidden.dedup();
+    let gap = |key: &str| num(v, key).unwrap_or(5.0).max(0.0);
+    let spacing = LegendSpacing {
+        text_size,
+        title: gap("titleGap"),
+        name: gap("layerNameGap"),
+        class: gap("classGap"),
+        item: gap("itemGap"),
+        patch: gap("patchGap"),
+        column: gap("horizontalItemGap"),
+        min_text: num(v, "minFontSize").unwrap_or(4.0),
+        unnamed: Vec::new(),
+        over: Vec::new(),
+        over_text: heading.map_or(look.size, |h: text::TextLook| h.size),
+        over_gap: gap("headingGap"),
+    };
     let element = ElementKind::Legend {
         frame: 0,
         title: if flag(v, "showTitle") { word(v, "title").chars().take(500).collect() } else { String::new() },
@@ -235,13 +307,14 @@ fn legend(v: &Value, made: &mut Making, ctx: &mut Ctx) {
         columns: num(v, "columns").unwrap_or(1.0).clamp(1.0, MAX_LEGEND_COLUMNS as f64) as usize,
         labels: Default::default(),
         color: Some(look.color),
-        text_size: look.size,
+        text_size,
         fit: match word(v, "fittingStrategy") {
             "AdjustColumns" => LegendFit::AdjustColumns,
             "AdjustColumnsAndSize" => LegendFit::AdjustColumnsAndSize,
             "ManualColumns" => LegendFit::Manual,
-            // A frame that follows its rows has the size they took: a little more shrinks to it.
-            _ => LegendFit::AdjustSize,
+            "AdjustSize" | "AdjustFontSize" => LegendFit::AdjustSize,
+            // A frame that follows its rows has the size they took.
+            _ => LegendFit::Manual,
         },
         show_layer_names: if named > 0 { LayerNames::Shown } else { LayerNames::Hidden },
         class_labels: Default::default(),
@@ -255,11 +328,12 @@ fn legend(v: &Value, made: &mut Making, ctx: &mut Ctx) {
         patch_width: side(own_w, "defaultPatchWidth", 24.0, LEGEND_PATCH_WIDTH_RANGE),
         patch_height: side(own_h, "defaultPatchHeight", 12.0, LEGEND_PATCH_HEIGHT_RANGE),
         patch_shape: Default::default(),
+        spacing: Some(Box::new(spacing)),
         wrap_width: None,
         font: Default::default(),
         styles: LegendStyles {
             title: level(title.as_ref(), LEGEND_TITLE_PT * grown, true, look.color),
-            layer: level(layer_name.as_ref(), look.size, true, look.color),
+            layer: level(layer_name.as_ref(), text_size, true, look.color),
             label: LegendLevel { bold: look.bold.then_some(true), ..LegendLevel::default() },
             damaged: false,
         },
@@ -332,9 +406,15 @@ mod tests {
     fn a_scale_line_keeps_its_divisions() {
         let bar = json!({"type": "CIMScaleLine", "name": "Bar", "visible": true, "frame": ring(1.0, 1.0, 3.0, 1.5), "mapFrame": "B",
             "division": 100, "divisions": 2, "subdivisions": 4, "units": {"uwkid": 9093}, "unitLabel": "Miles",
-            "unitLabelPosition": "AfterLabels", "labelPosition": "Above", "labelSymbol": font(10.0)});
+            "unitLabelPosition": "AfterLabels", "labelPosition": "Above", "labelSymbol": font(10.0),
+            "divisionMarkHeight": 6, "subdivisionMarkHeight": 4, "markFrequency": "DivisionsAndSubdivisions", "labelGap": 2});
         let (l, notes) = layout(json!([bar, frame("A"), frame("B")]));
         assert_eq!(notes, 0);
+        let marks = match &l.layout.elements[0].kind {
+            ElementKind::ScaleBar { marks: Some(m), .. } => (m.division, m.subdivision, m.gap),
+            _ => panic!("marks"),
+        };
+        assert_eq!(marks, (6.0, 4.0, 2.0));
         let ElementKind::ScaleBar { frame, units, divisions, subdivisions, division_value, text_size, style, .. } =
             &l.layout.elements[0].kind
         else {
@@ -358,24 +438,29 @@ mod tests {
     fn a_legend_lists_the_layers_it_shows() {
         let item = |name: &str, shown: bool| {
             json!({"type": "CIMHorizontalLegendItem", "name": name, "layer": format!("CIMPATH=m/{name}.json"), "isVisible": shown,
-                "showLabels": true, "labelSymbol": font(12.0), "arrangement": "PatchLabelDescription"})
+                "showLabels": true, "showHeading": name == "a", "headingSymbol": font(9.0), "labelSymbol": font(12.0), "arrangement": "PatchLabelDescription"})
         };
         let v = json!({"type": "CIMLegend", "visible": true, "frame": ring(1.0, 1.0, 3.0, 4.0), "title": "Key", "showTitle": true,
-            "titleSymbol": font(16.0), "columns": 2, "fittingStrategy": "AdjustColumnsAndSize", "defaultPatchWidth": 24,
+            "titleSymbol": font(16.0), "columns": 2, "classGap": 3, "itemGap": 7, "fittingStrategy": "AdjustColumnsAndSize", "defaultPatchWidth": 24,
             "defaultPatchHeight": 12, "items": [item("a", true), item("b", false), item("c", true)]});
         let (l, notes) = layout(json!([frame("A"), v]));
         assert_eq!(notes, 0);
-        let ElementKind::Legend { title, layer_order, exclude, columns, text_size, show_layer_names, styles, patch_width, .. } =
+        let ElementKind::Legend { title, layer_order, exclude, columns, text_size, show_layer_names, styles, patch_width, spacing, .. } =
             &l.layout.elements[1].kind
         else {
             panic!("a legend")
         };
         assert_eq!((title.as_str(), layer_order.join(","), exclude.join(",")), ("Key", "a,c".into(), "b".into()));
-        assert_eq!((*columns, *text_size, *show_layer_names), (2, 12.0, LayerNames::Hidden));
+        assert_eq!((*columns, *show_layer_names), (2, LayerNames::Hidden));
+        // A class's label comes out at its 12 points.
+        assert!((text_size * LEGEND_LABEL_PT / LEGEND_TEXT_PT - 12.0).abs() < 1e-9);
         assert_eq!((styles.title.size, styles.title.bold), (None, Some(false)));
         // 24 points, as the legend scales them with its text.
-        assert!((patch_width * 12.0 / 9.0 - 32.0).abs() < 1e-9);
-        assert_eq!(l.legends[0].layers[1], ("CIMPATH=m/c.json".to_string(), "c".to_string()));
+        assert!((patch_width * text_size / LEGEND_TEXT_PT - 32.0).abs() < 1e-9);
+        assert!(l.legends[0].layers[0].headed && !l.legends[0].layers[1].headed && l.legends[0].layers[1].unnamed);
+        let gaps = spacing.as_deref().map(|s| (s.class, s.item, s.patch, s.over_text));
+        assert_eq!(gaps, Some((3.0, 7.0, 5.0, 9.0)));
+        assert_eq!((l.legends[0].layers[1].uri.as_str(), l.legends[0].layers[1].name.as_str()), ("CIMPATH=m/c.json", "c"));
     }
 
     #[test]
@@ -390,10 +475,27 @@ mod tests {
     }
 
     #[test]
-    fn a_north_arrow_ignores_the_turn_it_was_worked_out_to() {
+    fn a_north_arrow_keeps_the_turn_it_was_worked_out_to() {
         let v =
             json!({"type": "CIMMarkerNorthArrow", "rotation": 0.4, "rotationCenter": {"x": 1, "y": 1}, "frame": ring(1.0, 1.0, 2.0, 2.0)});
         let (l, notes) = layout(json!([frame("A"), v]));
-        assert_eq!((l.layout.elements[1].rotation, notes), (0.0, 1));
+        assert!((l.layout.elements[1].rotation + 0.4).abs() < 1e-9 && notes == 1);
+    }
+
+    #[test]
+    fn a_usual_north_arrow_has_its_characters_size() {
+        let arrow = |code: i64| {
+            let marker = json!({"type": "CIMCharacterMarker", "fontFamilyName": "ESRI North", "characterIndex": code, "size": 72});
+            let v = json!({"type": "CIMMarkerNorthArrow", "frame": ring(1.0, 1.0, 5.0, 3.0),
+                "pointSymbol": {"symbol": {"type": "CIMPointSymbol", "symbolLayers": [marker]}}});
+            let e = layout(json!([frame("A"), v])).0.layout.elements.remove(1);
+            let ElementKind::NorthArrow { style, .. } = e.kind else { panic!("a north arrow") };
+            (style, e.x + e.w / 2.0, e.w, e.h)
+        };
+        let (style, middle, w, h) = arrow(175);
+        assert_eq!(style, crate::layout::ArrowStyle::Solid);
+        assert!((middle - 76.2).abs() < 1e-6 && (w - 25.4 * ARROW.0).abs() < 1e-6 && (h - 25.4 * ARROW.1).abs() < 1e-6);
+        let (style, _, w, _) = arrow(174);
+        assert!(style == crate::layout::ArrowStyle::Star && (w - 101.6).abs() < 1e-6);
     }
 }

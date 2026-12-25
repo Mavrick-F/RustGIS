@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use rustgis_data::arcade::Codes;
 use rustgis_data::loss::LossCode;
 use rustgis_map::cim::{NoteKind, Source};
 use rustgis_map::qgis::{Project, Report};
@@ -88,53 +89,80 @@ impl Around {
     }
 }
 
-/// Points each layer whose data isn't where the document says at the same data around `dir`, and
-/// notes it.
-pub(super) fn find(projects: &mut [Project], dir: &str, report: &mut Report) -> Result<(), String> {
-    if dir.is_empty() {
-        return Ok(());
+/// Finds the data of one document's layers, and what its codes stand for.
+pub(super) struct Finder {
+    dir: String,
+    around: Option<Around>,
+    moved: HashMap<(String, Option<String>), Option<PathBuf>>,
+    codes: HashMap<(String, String), Option<Codes>>,
+}
+
+impl Finder {
+    /// For a document in the folder `dir` (empty when it has none).
+    pub(super) fn new(dir: &str) -> Finder {
+        Finder { dir: dir.to_string(), around: None, moved: HashMap::new(), codes: HashMap::new() }
     }
-    let mut around = None;
-    let mut moved: HashMap<(String, Option<String>), Option<PathBuf>> = HashMap::new();
-    for l in projects.iter_mut().flat_map(|p| &mut p.layers) {
-        let (path, table) = match &mut l.source {
-            Source::File { path, layer, .. } => (path, layer.clone()),
-            Source::Csv { path, .. } => (path, None),
-            _ => continue,
+
+    /// Where the data at `path` is instead, when it isn't there but around the document.
+    fn instead(&mut self, path: &str, table: Option<&str>) -> Result<Option<PathBuf>, String> {
+        if self.dir.is_empty() || path.contains("://") || path.trim().is_empty() {
+            return Ok(None);
+        }
+        let key = (path.to_string(), table.map(str::to_string));
+        if let Some(known) = self.moved.get(&key) {
+            return Ok(known.clone());
+        }
+        let new = if Path::new(path).exists() {
+            None
+        } else {
+            let around = match &mut self.around {
+                Some(a) => a,
+                none => none.insert(Around::of(Path::new(&self.dir))?),
+            };
+            around.instead(path, table)
         };
-        if path.contains("://") || path.trim().is_empty() {
-            continue;
+        self.moved.insert(key, new.clone());
+        Ok(new)
+    }
+
+    /// The coded values of the geodatabase table a source names.
+    pub(super) fn codes(&mut self, source: &Source) -> Option<Codes> {
+        let Source::File { path, layer: Some(table), .. } = source else { return None };
+        // (Stopped, the search for data that follows says so.)
+        let at = self.instead(path, Some(table)).ok()?.unwrap_or_else(|| PathBuf::from(path));
+        if !at.extension().is_some_and(|e| e.eq_ignore_ascii_case("gdb")) || !at.is_dir() {
+            return None;
         }
-        let key = (path.clone(), table);
-        if !moved.contains_key(&key) {
-            let there = Path::new(path.as_str());
-            // A geodatabase that is there but not this table's may be an empty one Pro made.
-            let new = if there.exists() {
-                None
-            } else {
-                let around = match &mut around {
-                    Some(a) => a,
-                    none => none.insert(Around::of(Path::new(dir))?),
-                };
-                around.instead(path, key.1.as_deref())
+        let key = (at.to_string_lossy().into_owned(), table.to_lowercase());
+        self.codes.entry(key).or_insert_with(|| rustgis_data::filegdb::codes(&at, table)).clone()
+    }
+
+    /// Points each layer whose data isn't where the document says at the same data around it, and
+    /// notes it.
+    pub(super) fn find(&mut self, projects: &mut [Project], report: &mut Report) -> Result<(), String> {
+        for l in projects.iter_mut().flat_map(|p| &mut p.layers) {
+            let (path, table) = match &mut l.source {
+                Source::File { path, layer, .. } => (path, layer.clone()),
+                Source::Csv { path, .. } => (path, None),
+                _ => continue,
             };
-            moved.insert(key.clone(), new);
-        }
-        if let Some(Some(new)) = moved.get(&key) {
-            let shown = |p: &Path| {
-                let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                p.parent().map_or_else(|| name(p), |d| format!("{}/{}", name(d), name(p)))
-            };
+            let Some(new) = self.instead(path, table.as_deref())? else { continue };
             let text = format!(
                 "its data, not found where the file says ({}): read from {} beside it",
                 shown(Path::new(path.as_str())),
-                shown(new)
+                shown(&new)
             );
             *path = new.to_string_lossy().into_owned();
             report.lost(&l.name, NoteKind::Approximated, LossCode::AssumedArcgisData, text);
         }
+        Ok(())
     }
-    Ok(())
+}
+
+/// A path by its last two names.
+fn shown(p: &Path) -> String {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    p.parent().map_or_else(|| name(p), |d| format!("{}/{}", name(d), name(p)))
 }
 
 #[cfg(test)]
@@ -159,7 +187,7 @@ mod tests {
             let mut images = |_: &str, _: Option<&rustgis_map::qgis::SvgColours>| Err(("", false));
             let dir = docs.to_string_lossy().into_owned();
             let mut made = rustgis_map::cim::read_projects(text.to_string().as_bytes(), &dir, &mut images, &mut report).unwrap();
-            find(&mut made, &dir, &mut report).unwrap();
+            Finder::new(&dir).find(&mut made, &mut report).unwrap();
             let Source::File { path, .. } = made[0].layers[0].source.clone() else { panic!("{:?}", made[0].layers[0].source) };
             (path, report.notes.iter().any(|n| n.loss == Some(LossCode::AssumedArcgisData)))
         };

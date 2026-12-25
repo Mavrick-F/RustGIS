@@ -5670,6 +5670,7 @@ impl RustGisApp {
                 "share.exportTable",
                 "offline.package",
                 "stac.download",
+                "project.convertArcgis",
                 "animation.export",
                 "share.webMap",
                 "share.webLayer",

@@ -42,6 +42,22 @@ fn a_layer_whose_data_is_missing_is_kept_with_its_style() {
     assert_eq!(s.project.maps.len(), maps);
 }
 
+/// A Shapefile's `FID`, which counts from 0, is no field of it here.
+#[test]
+fn a_definition_query_by_feature_id_reads_the_id() {
+    let dir = portal::Scratch::new().unwrap();
+    let mut s = sample();
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": dir.0.join("towns.shp")})).unwrap();
+    let mut file: Value = serde_json::from_str(&layer_file("towns")).unwrap();
+    file["layerDefinitions"][1]["featureTable"]["definitionExpression"] = json!("\"FID\" IN (0, 2) AND NAME <> 'FID'");
+    s.run("project.importArcgis", &json!({"text": file.to_string(), "dir": dir.0})).unwrap();
+    let l = s.map().layer_by_name("Towns").unwrap();
+    assert_eq!(l.definition_query.as_deref(), Some("($id - 1) IN (0, 2) AND NAME <> 'FID'"));
+    let q = rustgis_data::query::parse(l.definition_query.as_deref().unwrap(), &l.dataset).unwrap();
+    let rows: Vec<usize> = (0..l.dataset.features.len()).filter(|r| rustgis_data::query::eval(&q, &l.dataset, *r)).collect();
+    assert_eq!(rows, [0, 2]);
+}
+
 #[test]
 fn a_file_that_is_no_arcgis_file_is_refused() {
     let mut s = sample();
@@ -149,8 +165,6 @@ fn a_styles_symbols_are_added_or_put_on_a_layer() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Imports every file of the folder `RUSTGIS_ARCGIS_FILES` names, for a person looking at what real
-/// files lose: none may panic or take long.
 /// A folder of files to convert, and one to convert them to.
 fn to_convert() -> (portal::Scratch, String, std::path::PathBuf) {
     let dir = portal::Scratch::new().unwrap();
@@ -204,6 +218,32 @@ fn a_folder_is_converted_with_a_report_of_each_files_losses() {
 }
 
 #[test]
+fn a_stopped_conversion_keeps_what_it_finished() {
+    let (_dir, from, to) = to_convert();
+    let p = json!({"path": from, "folder": to});
+    let run = |control: std::sync::Arc<rustgis_analysis::control::Control>| {
+        let mut s = sample();
+        let run = crate::cmd::exports::export_start(&mut s, "project.convertArcgis", &p).unwrap();
+        let started = run.started();
+        let done = run.run(&control);
+        crate::cmd::exports::export_land(&mut s, started, done)
+    };
+    let mut stopped = 0;
+    for n in 1..60 {
+        let _ = std::fs::remove_dir_all(&to);
+        let Err(e) = run(rustgis_analysis::control::Control::cancelled_at_look(n)) else { break };
+        assert!(e.contains("cancelled"), "{e}");
+        stopped += 1;
+        // Whatever is there opens, and the next run finishes the rest.
+        let out = run(rustgis_analysis::control::Control::new()).unwrap();
+        let sum = out["converted"].as_u64().unwrap() + out["kept"].as_u64().unwrap();
+        assert_eq!((sum, &out["failed"]), (3, &json!(1)), "{n}: {out}");
+        assert!(to.join("a.lyrx.losses.json").is_file() && to.join("deeper/b.mapx.rgis").is_file());
+    }
+    assert!(stopped > 3, "{stopped}");
+}
+
+#[test]
 fn what_cant_be_converted_is_refused() {
     let dir = portal::Scratch::new().unwrap();
     let mut s = sample();
@@ -240,6 +280,8 @@ fn a_services_layer_comes_with_its_look() {
     assert!(drawn(&s, "Notes").contains("c80a14"), "{}", drawn(&s, "Notes"));
 }
 
+/// Imports every file of the folder `RUSTGIS_ARCGIS_FILES` names, for a person looking at what real
+/// files lose: none may panic or take long.
 #[test]
 #[ignore = "needs a folder of ArcGIS Pro files"]
 fn corpus() {
@@ -280,43 +322,54 @@ fn corpus() {
     assert!(!errors.keys().any(|e| e.contains("panic") || e.contains("internal")), "{errors:?}");
 }
 
-/// Draws each case of `RUSTGIS_SERVICE_CASES` (a service's layers with what they hold, and the
-/// view its server drew) to `<case>.png` in `RUSTGIS_SERVICE_OUT`, to compare with that drawing.
+/// Imports each address of `RUSTGIS_ARCGIS_URLS`, or converts it into `RUSTGIS_ARCGIS_TO`.
 #[test]
-#[ignore = "needs a folder of services"]
-fn service_corpus() {
-    let (Ok(root), Ok(to)) = (std::env::var("RUSTGIS_SERVICE_CASES"), std::env::var("RUSTGIS_SERVICE_OUT")) else { return };
-    let mut dirs: Vec<_> = std::fs::read_dir(root).unwrap().flatten().map(|e| e.path()).collect();
-    dirs.sort();
-    for dir in dirs {
-        let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
-        let (Some(case), Some(service)) = (read("case.json"), read("service.json")) else { continue };
-        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-        let mut layers = Vec::new();
-        for d in case["data"].as_array().unwrap() {
-            let layer = service["layers"].as_array().unwrap().iter().find(|l| l["id"] == d["layer"]);
-            let (Some(layer), Some(rows)) = (layer, read(d["file"].as_str().unwrap())) else { continue };
-            layers.push(json!({"title": layer["name"], "visibility": true,
-                "featureCollection": {"layers": [{"layerDefinition": layer, "featureSet": rows}]}}));
-        }
-        // A web map lists what is drawn first, first.
-        layers.reverse();
-        let e = case["extent"].as_array().unwrap();
-        let reference = json!({"wkid": case["wkid"]});
-        let map = json!({"operationalLayers": layers, "baseMap": {"baseMapLayers": []}, "spatialReference": reference,
-            "initialState": {"viewpoint": {"targetGeometry":
-                {"xmin": e[0], "ymin": e[1], "xmax": e[2], "ymax": e[3], "spatialReference": reference}}}});
+#[ignore = "asks web services"]
+fn addresses() {
+    let Ok(urls) = std::env::var("RUSTGIS_ARCGIS_URLS") else { return };
+    for url in urls.split_whitespace() {
         let mut s = Session::new(crate::Project::default());
-        s.view_size = (800.0, 600.0);
-        let out = match s.run("project.importArcgis", &json!({"text": map.to_string(), "name": "x.json"})) {
-            Ok(out) => out,
-            Err(e) => {
-                println!("{name}: {e}");
-                continue;
-            }
+        let out = match std::env::var("RUSTGIS_ARCGIS_TO") {
+            Ok(to) => s.run("project.convertArcgis", &json!({"url": url, "folder": to})),
+            Err(_) => s.run("project.importArcgis", &json!({"url": url})),
         };
-        println!("{name}: {} of {}; {}", out["layers"].as_array().map_or(0, Vec::len), layers.len(), out["notes"]);
-        let png = crate::cmd::share::map_png(&mut s, Some(800.0), Some(600.0), Some(96.0)).unwrap();
-        std::fs::write(std::path::Path::new(&to).join(format!("{name}.png")), png).unwrap();
+        match out {
+            Ok(out) => println!("{url}: {out:#}"),
+            Err(e) => println!("{url}: {e}"),
+        }
+        for l in s.project.maps.iter().flat_map(|m| &m.layers) {
+            println!("  {}: {} features, {:?}", l.name, l.dataset.features.len(), l.source.as_ref().and_then(|s| s.error.clone()));
+        }
     }
+}
+
+#[test]
+fn pop_ups_and_templates_come_with_the_layer_and_what_its_fields_cant_hold_is_said() {
+    let dir = std::env::temp_dir().join(format!("rustgis-arcgis-templates-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("trees.csv"), "KIND,AGE\noak,120\n").unwrap();
+    let doc = |dataset: &str| {
+        json!({"type": "CIMMapDocument", "mapDefinition": {"type": "CIMMap", "name": "m", "standaloneTables": ["CIMPATH=t.json"]}, "tableDefinitions": [
+        {"type": "CIMStandaloneTable", "name": "Trees", "uRI": "CIMPATH=t.json", "displayField": "KIND",
+            "dataConnection": {"type": "CIMStandardDataConnection", "workspaceFactory": "DelimitedTextFile", "workspaceConnectionString": "DATABASE=.", "dataset": dataset},
+            "popupInfo": {"type": "CIMPopupInfo", "title": "A {KIND}", "mediaInfos": [{"type": "CIMTableMediaInfo", "fields": ["AGE"]}]},
+            "rowTemplates": [{"type": "CIMRowTemplate", "name": "Oak", "defaultValues": {"type": "PropertySet", "propertySetItems": ["kind", "oak", "AGE", "old", "GONE", 1]}}]}]})
+        .to_string()
+    };
+    let mut s = sample();
+    let out = s.run("project.importArcgis", &json!({"text": doc("trees.csv"), "dir": dir.to_string_lossy()})).unwrap();
+    let Some(l) = s.map().layers.first() else { panic!("{out}") };
+    assert_eq!(l.name, "Trees");
+    let [t] = l.design.templates.as_slice() else { panic!("{:?}", l.design.templates) };
+    assert_eq!(t.defaults, [("KIND".to_string(), rustgis_data::Value::Text("oak".into()))]);
+    let note = out["notes"].as_array().unwrap().iter().find(|n| n["loss"] == LossCode::DroppedArcgisEditing.spec().id).unwrap();
+    assert!(note.to_string().contains("can't hold"), "{note}");
+    let id = l.id;
+    let shown = s.run("identify.popup", &json!({"layer": id, "row": 0})).unwrap();
+    assert_eq!((shown["title"].as_str(), &shown["parts"][0]["fields"]["rows"]), (Some("A oak"), &json!([["AGE", "120"]])));
+    // Data that isn't found: both wait for it.
+    s.run("project.importArcgis", &json!({"text": doc("gone.csv"), "dir": dir.to_string_lossy()})).unwrap();
+    let l = s.map().layers.first().unwrap();
+    assert!(l.popup.is_some() && l.design.templates.len() == 1);
+    std::fs::remove_dir_all(&dir).ok();
 }

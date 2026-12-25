@@ -72,13 +72,28 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view(),
         C::new("map.setScale", "Set Scale", "Status Bar", |s, p| {
-            let sc = f(p, "scale").ok_or("scale is required")?;
-            s.map_mut().set_scale(sc);
+            let of = match ps(p, "of") {
+                None => None,
+                Some("ground") => Some(false),
+                Some("map") => Some(true),
+                Some(other) => return Err(format!("of is \"ground\" or \"map\", not {other:?}")),
+            };
+            let sc = f(p, "scale");
+            if sc.is_none() && of.is_none() {
+                return Err("scale is required".into());
+            }
+            let m = s.map_mut();
+            if let Some(plane) = of {
+                m.view.plane_scale = plane;
+            }
+            if let Some(sc) = sc {
+                m.set_scale(sc);
+            }
             s.record_extent();
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"scale": number}"#),
+        .params(r#"{"scale"?: number (needed without of), "of"?: "ground"|"map" (what the map's scale, and the scales its layers, groups and labels draw at, are measured on: the ground at the view's centre, as a new map's; or the map's own units, as ArcGIS's and an imported ArcGIS map's: Web Mercator not corrected for latitude. Saved with the map)}"#),
         C::new("map.basemap", "Basemap", "Home › Add", basemap).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r##"{"name": "paper"|"midnight"|"ocean"|"atlas"|"blank" (or "none"), "keepTiles"?: bool (keeps the web tile basemaps over it), "color"?: "#RRGGBB" (blank: the paper's colour, drawn where a blank map draws white, the tilted view's sky included; null: reset to default paper; default: as it was. Another basemap takes the paper off and keeps its own colours; a color given with it is said as a warning)}"##),
         C::new("map.graticule", "Graticule", "View › Display", graticule).roles(&[]).effects(crate::policy::Effects::NONE)
