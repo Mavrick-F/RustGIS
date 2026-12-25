@@ -81,6 +81,7 @@ fn bare(layer: &Layer) -> Layer {
         reference_scale,
         priority,
         design,
+        popup: _,
         // Compared by its own look.
         raster: _,
         source,
@@ -191,6 +192,7 @@ fn bare(layer: &Layer) -> Layer {
         anonymous: *anonymous,
         credit: credit.clone(),
         // Not drawn, so not compared.
+        popup: None,
         exclusions: Default::default(),
         instance_id: *instance_id,
         replacement_rev: *replacement_rev,
@@ -299,6 +301,7 @@ impl LayerLook {
             reference_scale,
             priority,
             design,
+            popup: _,
             // Compared above, and `of` turns down a layer with a source.
             raster: _,
             source: _,

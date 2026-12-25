@@ -14,9 +14,13 @@
 #[cfg(test)]
 mod corpus_tests;
 pub mod coverage;
+mod enums;
 mod labels;
 mod layout;
 mod open;
+mod popup;
+#[cfg(test)]
+mod popup_tests;
 mod raster;
 mod renderer;
 mod source;
@@ -63,6 +67,8 @@ pub struct Ctx<'a, 'i> {
     passed: HashSet<usize>,
     /// The map being read is a scene: what a flat map has no use for is a loss of one.
     pub scene: bool,
+    /// A layer of the file goes by time: the settings of its maps' time sliders mean something.
+    pub timed: bool,
 }
 
 impl<'a, 'i> Ctx<'a, 'i> {
@@ -76,6 +82,7 @@ impl<'a, 'i> Ctx<'a, 'i> {
             seen: HashSet::new(),
             passed: HashSet::new(),
             scene: false,
+            timed: false,
         }
     }
 

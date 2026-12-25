@@ -1454,6 +1454,10 @@ pub struct ProjectLayer {
     pub aliases: Vec<(String, String)>,
     /// Its filters between scales.
     pub display_filters: Vec<crate::effects::DisplayFilter>,
+    /// Its own pop-up.
+    pub popup: Option<crate::popup::Popup>,
+    /// Its feature templates, their values as the file has them.
+    pub templates: Vec<crate::design::FeatureTemplate>,
 }
 
 /// A layer whose data isn't found, as its file describes it.
@@ -1660,6 +1664,8 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
                 stand_in: None,
                 aliases: Vec::new(),
                 display_filters: Vec::new(),
+                popup: None,
+                templates: Vec::new(),
             },
         ));
     }
@@ -2122,6 +2128,8 @@ fn main_annotations(node: Node, dir: &str, report: &mut Report) -> Option<Projec
         stand_in: None,
         aliases: Vec::new(),
         display_filters: Vec::new(),
+        popup: None,
+        templates: Vec::new(),
     })
 }
 

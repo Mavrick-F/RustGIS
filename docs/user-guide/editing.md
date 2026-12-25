@@ -685,6 +685,12 @@ raster's pixel only when no feature is under the click. The magnifier in
 the pop-up's header zooms to it. Long feature titles and layer names are shortened with an
 ellipsis to leave room for the header controls; hover over either name to read it in full.
 
+A layer can have a pop-up of its own, with a title, texts, tables of chosen fields, pictures and
+[Arcade](expressions.md#arcade) scripts, which shows in place of the list of all its fields. An imported
+ArcGIS map brings its layers' pop-ups with it; `layer.popup={"popup": {"title": "Well {ID}", "parts":
+[{"fields": {"rows": [{"field": "DEPTH", "label": "Depth (m)", "format": "#,##0.0"}]}}]}}` sets one, and
+`{"popup": null}` takes it away. What a part can't show for a feature is named at the pop-up's end.
+
 A value that is a web address is a link: click it to open the page in your browser (a new tab in the
 web app), or right-click it for **Copy Link**. It must be the whole value: `http://` or `https://`
 (in any case), a host name or IP address with no user name before it

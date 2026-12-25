@@ -55,7 +55,7 @@ fn a_maps_layers_and_groups_come_in_drawing_order() {
 #[test]
 fn a_layer_file_is_a_map_of_its_layers_and_what_is_unread_is_coded() {
     let mut a = roads("a", "CIMPATH=x/a.json");
-    a["charts"] = json!([{"type": "CIMChart"}]);
+    a["charts"] = json!([{"type": "CIMChart", "name": "c"}]);
     let (projects, report) = read(&json!({"type": "CIMLayerDocument", "layerDefinitions": [a]}));
     assert_eq!(projects.first().map(|p| (p.title.as_str(), p.layers.len())), Some(("a", 1)));
     assert!(report.notes.iter().any(|n| n.loss == Some(LossCode::DroppedArcgisChart) && n.layer == "a"));
@@ -119,4 +119,28 @@ fn corpus() {
     for ((code, text), n) in losses.iter().take(150) {
         println!("{n:7} {code:32} {text}");
     }
+}
+
+#[test]
+fn templates_come_with_their_values_and_datum_transformations_are_said_once() {
+    let template = |name: &str, items: serde_json::Value| json!({"type": "CIMRowTemplate", "name": name, "defaultValues": {"type": "PropertySet", "propertySetItems": items}});
+    let mut layer = roads("a", "CIMPATH=a.json");
+    layer["featureTemplates"] = json!([
+        template("Oak", json!(["KIND", "oak", "AGE", 5, "NOTE", null])),
+        template("oak", json!(["KIND", "x"])),
+        template("Any", json!([]))
+    ]);
+    let step = |wkid: u32, name: &str| json!({"type": "CIMDatumTransform", "forward": true, "geoTransformation": {"geoTransforms": [{"wkid": wkid, "name": name}]}});
+    let map = |steps: serde_json::Value| json!({"type": "CIMMapDocument", "mapDefinition": {"type": "CIMMap", "name": "m", "layers": ["CIMPATH=a.json"], "datumTransforms": steps}, "layerDefinitions": [layer.clone()]});
+    let read = |v: Value| {
+        let (projects, report) = read(&v);
+        (projects.into_iter().next().unwrap(), report.notes.iter().map(|n| (n.text.clone(), n.count)).collect::<Vec<_>>())
+    };
+    let (project, notes) = read(map(json!([step(1188, "Nothing_1")])));
+    let t = &project.layers[0].templates;
+    assert_eq!(t.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Oak", "oak (2)"]);
+    assert_eq!(t[0].defaults.len(), 2);
+    assert_eq!(notes, []);
+    let (_, notes) = read(map(json!([step(9, "Here_1"), step(9, "Here_1"), step(8, "There_2")])));
+    assert_eq!(notes, [("the datum transformations its map chose (Here_1 and others): RustGIS's own are used".to_string(), 1)]);
 }
