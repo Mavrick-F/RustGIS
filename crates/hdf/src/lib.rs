@@ -2,10 +2,14 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub mod classic;
 pub mod filters;
 pub mod hdf5;
+pub mod netcdf;
 mod source;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use source::LocalFile;
 pub use source::Source;
 
 /// What can go wrong reading a file.
@@ -26,6 +30,9 @@ pub enum Error {
     /// Reading it would pass a size limit.
     #[error("{0}")]
     TooLarge(String),
+    /// The system couldn't read the file.
+    #[error("{0}")]
+    Read(String),
     /// The caller stopped the work.
     #[error("cancelled")]
     Cancelled,

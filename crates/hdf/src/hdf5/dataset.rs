@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 use super::bytes::Cursor;
 use super::chunks::{Found, Grid, Index, Request, Span};
@@ -12,6 +13,7 @@ use super::header::{self, Header};
 use super::heap::LocalHeap;
 use super::space::Dataspace;
 use super::values::Values;
+use super::virtual_data::{self, Files, Mapping, Place};
 use crate::filters::{self, Filter};
 use crate::{Control, Error, Result, Source, format_error, zeroed};
 
@@ -50,7 +52,7 @@ pub enum Layout {
     /// In other files.
     External(Vec<ExternalFile>),
     /// Mapped from other datasets.
-    Virtual,
+    Virtual(Vec<Mapping>),
 }
 
 /// A part of a dataset that is kept outside the file.
@@ -100,7 +102,7 @@ enum Storage {
     Contiguous { address: Option<u64>, size: u64 },
     Chunked { index: Index, whole_edges: bool },
     External(Vec<ExternalFile>),
-    Virtual,
+    Virtual(Arc<[Mapping]>),
 }
 
 /// A dataset's description. It holds no data, and can be kept and used from several threads.
@@ -114,26 +116,40 @@ pub struct Dataset {
     chunk: Vec<u64>,
     filters: Vec<Filter>,
     fill: Fill,
+    notes: Vec<String>,
 }
 
 impl Dataset {
-    pub(crate) fn read_header(shared: &Arc<Shared>, src: &dyn Source, header: &Header) -> Result<Self> {
+    pub(crate) fn read_header(shared: &Arc<Shared>, place: Place<'_>, header: &Header) -> Result<Self> {
+        let src = place.src;
         let need = |kind, what: &str| header.find(shared, src, kind)?.ok_or_else(|| Error::Format(format!("a dataset has no {what}")));
         let datatype = need(header::DATATYPE, "datatype")?;
         let mut parsed = Datatype::parse(&mut shared.cursor(&datatype.data))?;
         parsed.committed = datatype.committed;
-        let space = Dataspace::parse(shared, &need(header::DATASPACE, "shape")?.data)?;
+        let mut space = Dataspace::parse(shared, &need(header::DATASPACE, "shape")?.data)?;
         let filters = match header.find(shared, src, header::FILTERS)? {
             Some(message) => parse_filters(&mut shared.cursor(&message.data))?,
             None => Vec::new(),
         };
         let fill = Fill::read(shared, src, header, parsed.size)?;
         let layout = need(header::LAYOUT, "layout")?;
-        let (mut storage, chunk) = parse_layout(shared, &layout.data, &space, parsed.size)?;
+        let (mut storage, chunk) = parse_layout(shared, src, &layout.data, &space, parsed.size)?;
         if let Some(message) = header.find(shared, src, header::EXTERNAL_FILES)? {
             storage = Storage::External(external_files(shared, src, &message.data)?);
         }
-        Ok(Self { shared: shared.clone(), space, datatype: Arc::new(parsed), storage, chunk, filters, fill })
+        let mut notes = Vec::new();
+        let mut chunk = chunk;
+        if let (Storage::Virtual(mappings), Dataspace::Simple { shape, max }) = (&storage, &mut space) {
+            match virtual_data::extent(shared, place, mappings, shape, max) {
+                Err(Error::Unsupported(why)) => {
+                    notes.push(format!("the dataset's size is the one it had when it was made: {why}"));
+                }
+                result => result?,
+            }
+            chunk.clone_from(shape);
+        }
+        let datatype = Arc::new(parsed);
+        Ok(Self { shared: shared.clone(), space, datatype, storage, chunk, filters, fill, notes })
     }
 
     /// The size along each dimension; empty for one element.
@@ -161,13 +177,18 @@ impl Dataset {
         &self.fill
     }
 
+    /// What was assumed about the dataset.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
     pub fn layout(&self) -> Layout {
         match &self.storage {
             Storage::Compact(_) => Layout::Compact,
             Storage::Contiguous { address, size } => Layout::Contiguous { address: *address, size: *size },
             Storage::Chunked { .. } => Layout::Chunked(self.chunk.clone()),
             Storage::External(files) => Layout::External(files.clone()),
-            Storage::Virtual => Layout::Virtual,
+            Storage::Virtual(mappings) => Layout::Virtual(mappings.to_vec()),
         }
     }
 
@@ -190,17 +211,31 @@ impl Dataset {
 
     /// The bytes `selection` needs, in the order of its elements. A chunk nobody wrote isn't
     /// there: it reads as the fill value.
+    ///
+    /// For a virtual dataset these are the bytes of its sources in this file, each with its place
+    /// in its own dataset.
     pub fn plan(&self, src: &dyn Source, selection: &Selection) -> Result<Vec<Chunk>> {
-        let window = Window::new(self, selection)?;
+        self.plan_window(Place::new(src, None, &AtomicU32::new(0)), &Window::new(self, selection)?)
+    }
+
+    fn plan_window(&self, place: Place<'_>, window: &Window) -> Result<Vec<Chunk>> {
         if window.is_empty() {
             return Ok(Vec::new());
         }
         match &self.storage {
             Storage::Compact(_) | Storage::Contiguous { address: None, .. } => Ok(Vec::new()),
-            Storage::Contiguous { address: Some(address), size } => self.runs(*address, *size, &window),
-            Storage::Chunked { index, .. } => self.chunks(src, index, &window),
-            Storage::External(files) => Err(external(files)),
-            Storage::Virtual => Err(Error::Unsupported("a virtual dataset".into())),
+            Storage::Contiguous { address: Some(address), size } => self.runs(*address, *size, window),
+            Storage::Chunked { index, .. } => self.chunks(place.src, index, window),
+            Storage::External(files) => {
+                let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+                Err(Error::Unsupported(format!("the dataset's values are in other files: {}", names.join(", "))))
+            }
+            Storage::Virtual(mappings) => {
+                let window = window.covering();
+                let parts = virtual_data::parts(&self.shared, place, mappings, self.shape(), &window, &mut Vec::new())?;
+                let plans = parts.iter().map(|part| part.dataset.plan_window(part.place, &part.window));
+                Ok(plans.collect::<Result<Vec<_>>>()?.concat())
+            }
         }
     }
 
@@ -292,14 +327,26 @@ impl Dataset {
 
     /// Reads a window. Elements nobody wrote are the fill value.
     pub fn read(&self, src: &dyn Source, selection: &Selection, control: &Control<'_>) -> Result<Values> {
-        control.check()?;
-        let window = Window::new(self, selection)?;
-        let bytes = self.read_bytes(src, &window, control)?;
-        let shape = if self.shape().is_empty() { Vec::new() } else { selection.count.clone() };
-        Values::load(&self.shared, src, self.datatype.clone(), shape, bytes)
+        self.read_in(Place::new(src, None, &AtomicU32::new(0)), selection, control)
     }
 
-    fn read_bytes(&self, src: &dyn Source, window: &Window, control: &Control<'_>) -> Result<Vec<u8>> {
+    /// Reads a window, with the values that virtual datasets and external storage keep in other
+    /// files taken from `files`.
+    pub fn read_with(&self, src: &dyn Source, files: &dyn Files, selection: &Selection, control: &Control<'_>) -> Result<Values> {
+        self.read_in(Place::new(src, Some(files), &AtomicU32::new(0)), selection, control)
+    }
+
+    fn read_in(&self, place: Place<'_>, selection: &Selection, control: &Control<'_>) -> Result<Values> {
+        control.check()?;
+        let window = Window::new(self, selection)?;
+        let mut notes = self.notes.clone();
+        let bytes = self.read_bytes(place, &window, control, &mut notes)?;
+        let shape = if self.shape().is_empty() { Vec::new() } else { selection.count.clone() };
+        Ok(Values::load(&self.shared, place.src, self.datatype.clone(), shape, bytes)?.with_notes(notes))
+    }
+
+    pub(super) fn read_bytes(&self, place: Place<'_>, window: &Window, control: &Control<'_>, notes: &mut Vec<String>) -> Result<Vec<u8>> {
+        let src = place.src;
         let element = self.datatype.size;
         let total = window.axes.iter().try_fold(element as u64, |n, axis| n.checked_mul(axis.count));
         let Some(total) = total.filter(|&n| n <= control.max_bytes) else {
@@ -329,8 +376,39 @@ impl Dataset {
                 self.read_chunks(src, &chunks, window, &mut out, control)?;
                 Ok(out)
             }
-            Storage::External(files) => Err(external(files)),
-            Storage::Virtual => Err(Error::Unsupported("a virtual dataset".into())),
+            Storage::External(files) => {
+                let mut out = zeroed(total)?;
+                let (runs, len) = window.runs(element as u64, &self.chunk, u64::MAX)?;
+                let len = usize::try_from(len).map_err(|_| Error::TooLarge(format!("a row of {len} bytes")))?;
+                let step = window.axes.last().map_or(1, |axis| axis.step as usize);
+                let mut row = zeroed(len)?;
+                for ((at, _), out) in runs.into_iter().zip(out.chunks_mut(len.div_ceil(element * step) * element)) {
+                    control.check()?;
+                    virtual_data::read_external(place, files, at, &mut row)?;
+                    for (from, to) in row.chunks(element * step).zip(out.chunks_exact_mut(element)) {
+                        if let Some(from) = from.get(..element) {
+                            to.copy_from_slice(from);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            Storage::Virtual(mappings) => {
+                let whole = window.covering();
+                if whole.axes.iter().zip(&window.axes).any(|(a, b)| a.count != b.count) {
+                    let bytes = self.read_bytes(place, &whole, control, notes)?;
+                    let (origin, shape): (Vec<u64>, Vec<u64>) = whole.axes.iter().map(|a| (a.start, a.count)).unzip();
+                    let mut out = zeroed(total)?;
+                    window.copy(&bytes, &origin, &shape, element, &mut out);
+                    return Ok(out);
+                }
+                let mut out = self.filled(total)?;
+                let parts = virtual_data::parts(&self.shared, place, mappings, self.shape(), window, notes)?;
+                for part in parts {
+                    part.read(window, self, control, &mut out, notes)?;
+                }
+                Ok(out)
+            }
         }
     }
 
@@ -405,15 +483,15 @@ impl Dataset {
 
 /// One dimension of a window.
 #[derive(Debug, Clone, Copy)]
-struct Axis {
-    start: u64,
-    count: u64,
-    step: u64,
+pub(super) struct Axis {
+    pub start: u64,
+    pub count: u64,
+    pub step: u64,
 }
 
 /// A selection checked against its dataset, with a dimension of 1 for a scalar.
-struct Window {
-    axes: Vec<Axis>,
+pub(super) struct Window {
+    pub axes: Vec<Axis>,
 }
 
 impl Window {
@@ -443,7 +521,13 @@ impl Window {
         Ok(Self { axes })
     }
 
-    fn is_empty(&self) -> bool {
+    /// The window with the elements it steps over.
+    fn covering(&self) -> Self {
+        let whole = |a: &Axis| Axis { start: a.start, count: a.count.saturating_sub(1) * a.step + a.count.min(1), step: 1 };
+        Self { axes: self.axes.iter().map(whole).collect() }
+    }
+
+    pub fn is_empty(&self) -> bool {
         self.axes.iter().any(|axis| axis.count == 0)
     }
 
@@ -576,7 +660,7 @@ fn copy_dims(block: &[u8], from: usize, out: &mut [u8], to: usize, run: usize, d
 }
 
 /// Moves `turn` on by one, the last dimension fastest.
-fn advance(turn: &mut [u64], count: impl Fn(usize) -> u64) {
+pub(super) fn advance(turn: &mut [u64], count: impl Fn(usize) -> u64) {
     for (d, n) in turn.iter_mut().enumerate().rev() {
         *n += 1;
         if *n < count(d) {
@@ -584,11 +668,6 @@ fn advance(turn: &mut [u64], count: impl Fn(usize) -> u64) {
         }
         *n = 0;
     }
-}
-
-fn external(files: &[ExternalFile]) -> Error {
-    let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
-    Error::Unsupported(format!("the dataset's values are in other files: {}", names.join(", ")))
 }
 
 impl Fill {
@@ -669,7 +748,7 @@ pub(super) fn parse_filters(c: &mut Cursor<'_>) -> Result<Vec<Filter>> {
         .collect()
 }
 
-fn parse_layout(shared: &Shared, message: &[u8], space: &Dataspace, element: usize) -> Result<(Storage, Vec<u64>)> {
+fn parse_layout(shared: &Shared, src: &dyn Source, message: &[u8], space: &Dataspace, element: usize) -> Result<(Storage, Vec<u64>)> {
     let mut c = shared.cursor(message);
     let version = c.u8()?;
     let mut whole = space.shape().to_vec();
@@ -757,7 +836,13 @@ fn parse_layout(shared: &Shared, message: &[u8], space: &Dataspace, element: usi
                 };
                 Ok((Storage::Chunked { index, whole_edges: flags & 1 != 0 }, chunk(sizes)?))
             }
-            3 if version >= 4 => Ok((Storage::Virtual, whole)),
+            3 if version >= 4 => {
+                let mappings = match c.address()? {
+                    Some(address) => Mapping::read_all(shared, src, address, c.u32()?)?,
+                    None => Vec::new(),
+                };
+                Ok((Storage::Virtual(mappings.into()), whole))
+            }
             class => Err(Error::Unsupported(format!("layout class {class} isn't one this reader knows"))),
         },
         v => Err(Error::Unsupported(format!("layout version {v} isn't one this reader knows"))),
