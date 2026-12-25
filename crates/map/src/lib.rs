@@ -361,6 +361,10 @@ pub struct Layer {
     /// ([`ClassOrder`]). A layer read in place orders each batch it reads.
     #[serde(default, skip_serializing_if = "ClassOrder::is_features")]
     pub class_order: ClassOrder,
+    /// Lays its fills' hatches and markers from where ArcGIS does in the map's coordinate system
+    /// ([`projection::pattern_origin`]), not from the system's origin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub domain_patterns: bool,
     /// When a polygon layer draws in levels, the level its outlines draw at: every feature's
     /// outline goes down with that level's fills, over them (QGIS's outline layer at a pass of its
     /// own, so outlines lie over every neighbour's fill). `None` draws each outline with its
@@ -673,6 +677,7 @@ impl Layer {
             hidden_fills: _,
             stroke_levels: _,
             class_order: _,
+            domain_patterns: _,
             fill_outline_level: _,
             marker_rotation: _,
             diagram: _,
@@ -989,6 +994,7 @@ impl Layer {
             hidden_fills: None,
             stroke_levels: false,
             class_order: ClassOrder::default(),
+            domain_patterns: false,
             fill_outline_level: None,
             marker_rotation: None,
             diagram: None,
@@ -2125,10 +2131,11 @@ impl Layer {
     }
 
     /// Whether it is drawn with what ArcGIS's symbols brought: features class by class
-    /// ([`Layer::class_order`]), strokes fitted to their lines, markers at a line's ends, fills
+    /// ([`Layer::class_order`]), patterns from where it lays them, strokes fitted to their lines, markers at a line's ends, fills
     /// along or about an edge, or a symbol for the values of no class.
     pub fn draws_as_arcgis(&self) -> bool {
         !self.class_order.is_features()
+            || self.domain_patterns
             || symbology::strokes_are_fitted(&self.line_strokes)
             || self.fill_layers.iter().any(|f| f.pattern.about_edges())
             || self.renderer.draws_as_arcgis()
@@ -6738,6 +6745,7 @@ impl Layer {
             hidden_fills: _,
             stroke_levels: _,
             class_order: _,
+            domain_patterns: _,
             fill_outline_level: _,
             marker_rotation: _,
             symbol_by: _,

@@ -60,7 +60,9 @@ fn read(g: Glyph) -> (Option<Arc<CharShape>>, bool) {
         let id = f.glyph_id(g.ch);
         (id.0 != 0).then(|| outline(f, id)).flatten()
     };
-    let s = named.and_then(from).or_else(|| crate::text::marker_fallback(g.ch).and_then(|(f, id)| outline(f, id)));
+    let s = named.and_then(from).or_else(|| {
+        crate::text::marker_fallback(g.ch, crate::text::bold_name(g.font.as_str()).is_some()).and_then(|(f, id)| outline(f, id))
+    });
     (s.map(Arc::new), settled)
 }
 

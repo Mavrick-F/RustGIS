@@ -12,6 +12,7 @@ use crate::Rgba;
 use crate::cim::{Ctx, kind};
 use crate::symbology::{MAX_PICTURE_BYTES, Picture};
 use rustgis_data::loss::LossCode;
+use rustgis_data::png::recoloured;
 
 /// The largest bitmap read, in pixels.
 const MAX_PIXELS: usize = 1 << 20;
@@ -94,7 +95,11 @@ pub(super) fn read(layer: &Value, ctx: &mut Ctx) -> Option<(Picture, f64)> {
         };
         data = STANDARD.encode(png);
     } else if !changes.none() {
-        ctx.approximated(LossCode::ApproximatedArcgisSymbol, "symbol pictures recolored in ArcGIS, drawn in their own colors");
+        let made = STANDARD.decode(&data).ok().and_then(|b| recoloured(&b, MAX_PIXELS as u32, |c| changes.on(Rgba(c)).0));
+        match made {
+            Some(png) => data = STANDARD.encode(png),
+            None => ctx.approximated(LossCode::ApproximatedArcgisSymbol, "symbol pictures recolored in ArcGIS, drawn in their own colors"),
+        }
     }
     keep(&data, ctx).or_else(|| lost(ctx, "RustGIS can't read"))
 }
@@ -247,6 +252,35 @@ mod tests {
         let mut ctx = Ctx::new("", &mut images, &mut report);
         assert!(read(&v, &mut ctx).is_some());
         assert_eq!(given, ["base64:/9j/4AAQSkZJ"]);
+    }
+
+    #[test]
+    fn a_picture_takes_its_tint() {
+        let mut white = Vec::new();
+        rustgis_data::png::write_rgba(&mut white, 2, 1, |row| row.copy_from_slice(&[255, 255, 255, 200, 0, 0, 0, 255])).unwrap();
+        let read_with = |tint: serde_json::Value, bytes: &[u8]| {
+            let mut report = crate::cim::Report::default();
+            let mut given = String::new();
+            let mut images = |s: &str, _: Option<&crate::qgis::SvgColours>| {
+                given = s.trim_start_matches("base64:").to_string();
+                Ok::<_, (&'static str, bool)>((given.clone(), 0.5f32, false))
+            };
+            let v = serde_json::json!({"type": "CIMPictureMarker", "url": format!("data:image/png;base64,{}", STANDARD.encode(bytes)),
+                "tintColor": {"type": "CIMRGBColor", "values": tint}});
+            let mut ctx = Ctx::new("", &mut images, &mut report);
+            assert!(read(&v, &mut ctx).is_some());
+            (STANDARD.decode(given).unwrap(), report.notes.len())
+        };
+        let (blue, notes) = read_with(serde_json::json!([102, 133, 255, 100]), &white);
+        let pixels = std::cell::RefCell::new(Vec::new());
+        recoloured(&blue, 10, |c| {
+            pixels.borrow_mut().push(c);
+            c
+        });
+        assert_eq!((pixels.into_inner(), notes), (vec![[102, 133, 255, 200], [0, 0, 0, 255]], 0));
+        // Untinted, the picture stays as it is; one that doesn't decode is said.
+        assert_eq!(read_with(serde_json::json!([255, 255, 255, 100]), &white), (white.clone(), 0));
+        assert_eq!(read_with(serde_json::json!([1, 2, 3, 100]), b"GIF89a").1, 1);
     }
 
     #[test]

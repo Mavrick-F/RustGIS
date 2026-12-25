@@ -132,15 +132,143 @@ fn pieces(
     Some(out)
 }
 
+/// The dashes of `steps` (in pixels) on `runs` for a `fit` whose corners hold the pattern, those near
+/// the picture as one path; `None` with too many ([`crate::MAX_DASHES`]). A dash that ends at a
+/// corner and the one that starts there are one, so the corner is drawn whole.
+fn cornered(runs: &[Run], fit: &LineFit, steps: &[f32], ppp: f32, size: (f64, f64), reach: f64) -> Option<Option<Path>> {
+    let turn = f64::from(fit.corner.unwrap_or(180.0)).to_radians();
+    let period: f64 = steps.iter().map(|v| f64::from(*v)).sum();
+    let mut pb = PathBuilder::new();
+    let mut dashes = 0.0;
+    for run in runs {
+        let pts = run.points();
+        let closed = pts.len() > 3 && pts.first() == pts.last();
+        let held = |a: &(f64, f64), b: &(f64, f64), c: &(f64, f64)| {
+            let (u, v) = ((b.0 - a.0, b.1 - a.1), (c.0 - b.0, c.1 - b.1));
+            (u.0 * v.1 - u.1 * v.0).atan2(u.0 * v.0 + u.1 * v.1).abs() > turn
+        };
+        // A ring starts at its first corner.
+        let inner = |p: &[(f64, f64)]| p.windows(3).position(|w| matches!(w, [a, b, c] if held(a, b, c)));
+        let turned = if closed { inner(pts) } else { None }.and_then(|i| {
+            let ring = pts.get(..pts.len() - 1)?;
+            Run::new(ring.iter().cycle().skip(i + 1).take(pts.len()).copied())
+        });
+        let run = turned.as_ref().unwrap_or(run);
+        let pts = run.points();
+        let [cut0, cut1] = if closed { [0.0; 2] } else { fit.trim.map(|t| f64::from(t * ppp)) };
+        let (from, to) = (cut0, run.length() - cut1);
+        if to - from <= 1e-6 {
+            continue;
+        }
+        let end = |corner: bool| if corner { fit.corner_ends } else { fit.ends };
+        // Its corners, between its two ends.
+        let mut stops = vec![(from, end(turned.is_some()), turned.is_some())];
+        for (i, w) in pts.windows(3).enumerate() {
+            if let ([a, b, c], Some((_, d))) = (w, run.span(i))
+                && d > from
+                && d < to
+                && held(a, b, c)
+            {
+                stops.push((d, fit.corner_ends, true));
+            }
+        }
+        stops.push((to, end(turned.is_some()), turned.is_some()));
+        // Where there is ink, along the line.
+        let mut on: Vec<(f64, f64)> = Vec::new();
+        for w in stops.windows(2) {
+            let [(a, starts, _), (b, ends, corner)] = w else { continue };
+            let len = b - a;
+            let ends = if *corner { *ends } else { *starts };
+            let whole = closed && turned.is_none();
+            let (start, k) = pattern_fit(ends, steps, f64::from(fit.dash_offset * ppp), len, whole);
+            let round = period * k;
+            dashes += len / round * (steps.len() / 2) as f64;
+            if !(round.is_finite() && dashes <= f64::from(crate::MAX_DASHES)) {
+                return None;
+            }
+            let mut put = |s: f64, e: f64| {
+                let (s, e) = (s.max(*a), e.min(*b));
+                match on.last_mut() {
+                    Some(last) if s - last.1 <= 1e-6 => last.1 = last.1.max(e),
+                    _ if e - s > 1e-6 => on.push((s, e)),
+                    _ => {}
+                }
+            };
+            // One too fine to see is solid.
+            if round < 1.0 {
+                put(*a, *b);
+                continue;
+            }
+            let mut at = a - start.rem_euclid(round);
+            while at < *b {
+                for d in steps.chunks_exact(2) {
+                    let [ink, gap] = d else { continue };
+                    let ink = f64::from(*ink) * k;
+                    if ink > 0.0 {
+                        put(at, at + ink);
+                    }
+                    at += ink + f64::from(*gap) * k;
+                }
+            }
+        }
+        // Each dash through the vertices it covers; a ring's last runs on into its first.
+        let between = |s: f64, e: f64| -> Vec<(f64, f64)> {
+            let place = |d: f64, i: usize| {
+                let (([a, b], Some((d0, d1))), true) = ((pts.get(i..i + 2).unwrap_or_default(), run.span(i)), i + 1 < pts.len()) else {
+                    return pts.last().copied();
+                };
+                let t = if d1 > d0 { ((d - d0) / (d1 - d0)).clamp(0.0, 1.0) } else { 0.0 };
+                Some((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+            };
+            let first = run.segment(s);
+            let mut out: Vec<(f64, f64)> = place(s, first).into_iter().collect();
+            let mut i = first;
+            while let Some((_, d1)) = run.span(i).filter(|(_, d1)| *d1 < e) {
+                if d1 > s {
+                    out.extend(pts.get(i + 1));
+                }
+                i += 1;
+            }
+            out.extend(place(e, i));
+            out
+        };
+        let joined = closed && on.len() > 1 && on.first().is_some_and(|f| f.0 <= 1e-6) && on.last().is_some_and(|l| to - l.1 <= 1e-6);
+        let head = if joined { on.first().copied() } else { None };
+        let last = on.len().saturating_sub(1);
+        for (i, (s, e)) in on.iter().enumerate().skip(usize::from(joined)) {
+            let mut line = between(*s, *e);
+            if let Some((s, e)) = head.filter(|_| i == last) {
+                line.extend(between(s, e).into_iter().skip(1));
+            }
+            let side = |f: fn(&(f64, f64)) -> f64| {
+                line.iter().map(f).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)))
+            };
+            let ((x0, x1), (y0, y1)) = (side(|p| p.0), side(|p| p.1));
+            if x1 < -reach || x0 > size.0 + reach || y1 < -reach || y0 > size.1 + reach {
+                continue;
+            }
+            for (n, (x, y)) in line.iter().enumerate() {
+                if n == 0 { pb.move_to(*x as f32, *y as f32) } else { pb.line_to(*x as f32, *y as f32) }
+            }
+        }
+    }
+    Some(pb.finish())
+}
+
 /// Draws `runs` as the stroke `st` of colour `c`, `width` device pixels wide, run as its
 /// [`LineStroke::fit`] says. Gives whether its dashes were drawn solid, too fine or too many.
 pub(crate) fn fitted(pm: &mut Canvas, runs: &[Run], st: &LineStroke, fit: &LineFit, c: Rgba, width: f32, ppp: f32) -> bool {
     let steps: Option<Vec<f32>> = st.dash.map(|d| d.even_steps().iter().map(|v| v * ppp).collect());
     let reach = f64::from(width * fit.miter.unwrap_or(4.0).max(1.5) + (st.offset * ppp).abs() * 4.0) + 2.0;
     let size = (f64::from(pm.width()), f64::from(pm.height()));
-    let (drawn, solid) = match pieces(runs, fit, steps.as_deref(), ppp, size, reach) {
-        Some(p) => (p, false),
-        None => (pieces(runs, fit, None, ppp, size, reach).unwrap_or_default(), true),
+    let held = steps.as_deref().filter(|_| fit.corner.is_some()).map(|steps| cornered(runs, fit, steps, ppp, size, reach));
+    let (drawn, solid) = match held {
+        Some(Some(path)) => (path.map(|p| (p, None)).into_iter().collect(), false),
+        Some(None) => (pieces(runs, fit, None, ppp, size, reach).unwrap_or_default(), true),
+        None => match pieces(runs, fit, steps.as_deref(), ppp, size, reach) {
+            Some(p) => (p, false),
+            None => (pieces(runs, fit, None, ppp, size, reach).unwrap_or_default(), true),
+        },
     };
     let stroke = crate::line_stroke(st, width);
     for (path, dash) in drawn {
