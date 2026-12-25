@@ -382,3 +382,244 @@ fn losses_carry_their_code() {
     assert!(!report.notes.is_empty());
     assert!(report.notes.iter().all(|n| n.loss == Some(LossCode::ApproximatedArcgisRenderer)), "{:?}", report.notes);
 }
+
+/// Every enumeration of the specification that changes how a symbol, renderer or colorizer is
+/// drawn: the values read without a word, those said to be drawn otherwise, and one unknown, said.
+#[test]
+fn every_enumerated_value_is_drawn_or_said() {
+    fn put(mut v: Value, at: &str, k: &str, to: &str) -> Value {
+        v.pointer_mut(at).and_then(Value::as_object_mut).unwrap().insert(k.into(), to.into());
+        v
+    }
+    let effect = |e: Value| path(json!([line(1.0, rgb(0, 0, 0), json!([e]))]));
+    let on_line = |p: Value| {
+        let mut m = dot(6.0);
+        m["markerPlacement"] = p;
+        path(json!([m]))
+    };
+    let in_area = |p: Value| {
+        let mut m = dot(6.0);
+        m["markerPlacement"] = p;
+        poly(json!([m]))
+    };
+    let clipped = {
+        let mut m = dot(6.0);
+        m["clippingPath"] = json!({"type": "CIMClippingPath", "path": {"rings": [[[-1, -1], [-1, 1], [1, 1], [1, -1], [-1, -1]]]}});
+        json!({"type": "CIMPointSymbol", "symbolLayers": [m]})
+    };
+    let worded = {
+        let mut m = dot(6.0);
+        m["markerGraphics"][0] = json!({"type": "CIMMarkerGraphic", "geometry": {"x": 0, "y": 0}, "textString": "a",
+            "symbol": {"type": "CIMTextSymbol", "height": 4, "fontFamilyName": "Arial", "symbol": {"type": "CIMPolygonSymbol", "symbolLayers": [fill(rgb(1, 1, 1))]}}});
+        json!({"type": "CIMPointSymbol", "symbolLayers": [m]})
+    };
+    let l = "/symbol/symbolLayers/0";
+    let (e, p) = ("/symbol/symbolLayers/0/effects/0", "/symbol/symbolLayers/0/markerPlacement");
+    let m = "/symbolLayers/0";
+    let t = "/symbolLayers/0/markerGraphics/0/symbol";
+    let dashes = effect(json!({"type": "CIMGeometricEffectDashes", "dashTemplate": [3, 3]}));
+    let offset = effect(json!({"type": "CIMGeometricEffectOffset", "offset": 2}));
+    let along = on_line(json!({"type": "CIMMarkerPlacementAlongLineSameSize", "placementTemplate": [9]}));
+    let middle = on_line(json!({"type": "CIMMarkerPlacementOnLine"}));
+    let ends = on_line(json!({"type": "CIMMarkerPlacementAtExtremities"}));
+    let inside = in_area(json!({"type": "CIMMarkerPlacementInsidePolygon", "stepX": 9, "stepY": 9}));
+    let centre = in_area(json!({"type": "CIMMarkerPlacementPolygonCenter"}));
+    let stroked = path(json!([line(1.0, rgb(0, 0, 0), json!([]))]));
+    let anchored = json!({"type": "CIMPointSymbol", "symbolLayers": [dot(6.0)]});
+    type Row<'a> = (&'a Value, GeometryType, &'a str, &'a str, &'a [&'a str], &'a [&'a str]);
+    let (on, area, at) = (GeometryType::Polyline, GeometryType::Polygon, GeometryType::Point);
+    let rows: [Row; 16] = [
+        (&dashes, on, e, "lineDashEnding", &["NoConstraint", "HalfPattern", "HalfGap", "FullPattern", "FullGap"], &["Custom"]),
+        (&offset, on, e, "method", &["Mitered", "Bevelled", "Rounded", "Square"], &[]),
+        (&along, on, p, "endings", &["NoConstraint", "WithMarkers", "WithFullGap", "WithHalfGap"], &["Custom"]),
+        (&middle, on, p, "relativeTo", &["LineMiddle", "LineBeginning", "LineEnd", "SegmentMidpoint"], &[]),
+        (&ends, on, p, "extremityPlacement", &["Both", "JustBegin", "JustEnd", "None"], &[]),
+        (&inside, area, p, "gridType", &["Fixed"], &["Random", "RandomFixedQuantity"]),
+        (&inside, area, p, "clipping", &["ClipAtBoundary"], &["RemoveIfCenterOutsideBoundary", "DoNotTouchBoundary", "DoNotClip"]),
+        (&centre, area, p, "method", &["OnPolygon"], &["CenterOfMass", "BoundingBoxCenter"]),
+        (&stroked, on, l, "capStyle", &["Butt", "Round", "Square"], &[]),
+        (&stroked, on, l, "joinStyle", &["Bevel", "Round", "Miter"], &[]),
+        (&stroked, area, l, "joinStyle", &["Bevel", "Round", "Miter"], &[]),
+        (&anchored, at, m, "anchorPointUnits", &[], &[]),
+        (&clipped, at, "/symbolLayers/0/clippingPath", "clippingType", &["Intersect"], &["Subtract"]),
+        (&worded, at, t, "horizontalAlignment", &["Left", "Center", "Right", "Justify"], &[]),
+        (&worded, at, t, "verticalAlignment", &["Top", "Center", "Baseline", "Bottom"], &[]),
+        (&worded, at, t, "textCase", &["Normal", "LowerCase", "Allcaps"], &[]),
+    ];
+    for (v, g, where_, k, drawn_so, said) in rows {
+        for value in drawn_so {
+            let (d, notes) = drawn(&put(v.clone(), where_, k, value), g);
+            assert!(notes.is_empty(), "{k} {value}: {notes:?}");
+            assert!(d.draws(g) || *value == "None", "{k} {value}");
+        }
+        // An anchor's units are read only of a marker with an anchor.
+        for value in said.iter().chain(if where_ == m { [].iter() } else { ["Sideways"].iter() }) {
+            assert_eq!(drawn(&put(v.clone(), where_, k, value), g).1.len(), 1, "{k} {value}");
+        }
+    }
+
+    let colours = json!({"type": "CIMLinearContinuousColorRamp", "fromColor": rgb(0, 0, 0), "toColor": rgb(255, 255, 255)});
+    let round = json!({"type": "CIMPolarContinuousColorRamp", "fromColor": rgb(0, 0, 200), "toColor": rgb(200, 0, 0)});
+    let stretched = json!({"type": "CIMRasterStretchColorizer", "stretchType": "MinimumMaximum", "colorRamp": colours.clone()});
+    let polar = json!({"type": "CIMRasterStretchColorizer", "stretchType": "MinimumMaximum", "colorRamp": round});
+    let classed = json!({"type": "CIMRasterClassifyColorizer", "classBreaks": [{"type": "CIMRasterClassBreak", "upperBound": 5, "color": rgb(1, 2, 3)}]});
+    let relief = json!({"type": "CIMRasterShadedReliefColorizer"});
+    type Raster<'a> = (&'a Value, &'a str, &'a str, &'a [&'a str], &'a [&'a str]);
+    let rows: [Raster; 8] = [
+        (
+            &stretched,
+            "",
+            "stretchType",
+            &["None", "DefaultFromSource", "Custom", "StandardDeviations", "HistogramEqualize", "MinimumMaximum", "PercentMinimumMaximum"],
+            &["HistogramSpecification", "Count", "ESRI", "SquareRoot", "Logarithm"],
+        ),
+        (
+            &stretched,
+            "",
+            "resamplingType",
+            &["NearestNeighbor", "BilinearInterpolation", "BilinearInterpolationPlus"],
+            &[
+                "CubicConvolution",
+                "Majority",
+                "BilinearGaussianBlur",
+                "BilinearGaussianBlurPlus",
+                "Average",
+                "Minimum",
+                "Maximum",
+                "VectorAverage",
+            ],
+        ),
+        (&polar, "/colorRamp", "interpolationSpace", &["HSV", "HLS", "LAB"], &["RGB", "CMYK", "Gray", "XYZ", "Spot"]),
+        (&polar, "/colorRamp", "polarDirection", &["Auto", "Clockwise", "Counterclockwise"], &[]),
+        (&classed, "", "normalizationType", &["Nothing"], &["Field", "Log", "PercentOfTotal"]),
+        (&relief, "", "hillShadeType", &["Traditional"], &["Multidirectional"]),
+        (&relief, "", "scalingType", &["None", "Adjusted"], &[]),
+        (&stretched, "", "statsType", &["AreaOfView", "Dataset", "GlobalStats"], &[]),
+    ];
+    for (v, where_, k, drawn_so, said) in rows {
+        for value in drawn_so {
+            let (r, notes) = raster(&put(v.clone(), where_, k, value));
+            assert!(r.is_some() && notes.is_empty(), "{k} {value}: {notes:?}");
+        }
+        for value in said.iter().chain(&["Sideways"]) {
+            assert!(!raster(&put(v.clone(), where_, k, value)).1.is_empty(), "{k} {value}");
+        }
+    }
+
+    // Renderers.
+    let mark = json!({"type": "CIMSymbolReference", "symbol": anchored});
+    let sized = json!({"type": "CIMSimpleRenderer", "symbol": mark, "visualVariables": [
+        {"type": "CIMSizeVisualVariable", "field": "POP", "minValue": 1, "maxValue": 9, "minSize": 2, "maxSize": 20}]});
+    let turned = json!({"type": "CIMSimpleRenderer", "symbol": mark, "visualVariables": [
+        {"type": "CIMRotationVisualVariable", "visualVariableInfoZ": {"type": "CIMVisualVariableInfo", "expression": "[KIND]"}}]});
+    let shaded = json!({"type": "CIMClassBreaksRenderer", "classBreakType": "UnclassedColor", "field": "POP",
+        "breaks": [{"type": "CIMClassBreak", "upperBound": 9, "symbol": poly(json!([line(1.0, rgb(0, 0, 0), json!([])), fill(rgb(1, 1, 1))]))}],
+        "visualVariables": [{"type": "CIMColorVisualVariable", "field": "POP", "minValue": 0, "maxValue": 9, "colorRamp": colours}]});
+    let vv = "/visualVariables/0";
+    let rows: [(&Value, GeometryType, &str, &str, usize, &[&str], &[&str]); 5] = [
+        (&sized, at, vv, "variableType", 0, &["None", "Expression", "Graduated"], &["Random", "Proportional"]),
+        (&sized, at, vv, "normalizationType", 0, &["Nothing", "Field", "Log", "PercentOfTotal"], &[]),
+        (&sized, at, "", "patch", 0, &["Default"], &["AreaCircle", "Custom"]),
+        (&turned, at, vv, "rotationTypeZ", 0, &["Geographic", "Arithmetic"], &[]),
+        // (Blended colours are said to be drawn in classes, whatever they are on.)
+        (&shaded, area, vv, "polygonSymbolColorTarget", 1, &["Fill", "Outline", "FillOutline"], &[]),
+    ];
+    for (v, g, where_, k, usual, drawn_so, said) in rows {
+        for value in drawn_so {
+            let (_, notes) = style(&put(v.clone(), where_, k, value), g);
+            assert_eq!(notes.len(), usual, "{k} {value}: {notes:?}");
+        }
+        for value in said.iter().chain(&["Sideways"]) {
+            assert_eq!(style(&put(v.clone(), where_, k, value), g).1.len(), usual + 1, "{k} {value}");
+        }
+    }
+}
+
+#[test]
+fn point_symbols_draw_in_levels() {
+    let layer = |name: &str, size: f64| {
+        let mut l = dot(size);
+        l["name"] = json!(name);
+        l
+    };
+    let symbol = json!({"type": "CIMPointSymbol", "symbolLayers": [layer("Core", 4.0), layer("Ring", 8.0)]});
+    let of = |on: bool| {
+        json!({"type": "CIMFeatureLayer", "renderer": {"type": "CIMSimpleRenderer", "symbol": {"type": "CIMSymbolReference", "symbol": symbol}},
+            "symbolLayerDrawing": {"type": "CIMSymbolLayerDrawing", "useSymbolLayerDrawing": on, "symbolLayers": [
+                {"type": "CIMSymbolLayerIdentifier", "symbolLayerName": "Core"},
+                {"type": "CIMSymbolLayerIdentifier", "symbolLayerName": "Ring"}]}})
+    };
+    let read = |on: bool| {
+        with(&of(on), |v, ctx| {
+            let mut style = Style::default();
+            renderer::read_layer(v, GeometryType::Point, &mut style, ctx);
+            style
+        })
+    };
+    let (levels, notes) = read(true);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(levels.stroke_levels, Some(true));
+    let at: Vec<_> = levels.line_strokes.unwrap().iter().map(|s| s.level).collect();
+    assert_eq!(at, [Some(0), Some(1)]);
+    let (plain, _) = read(false);
+    assert_eq!(plain.stroke_levels, Some(false));
+    assert!(plain.line_strokes.unwrap().iter().all(|s| s.level.is_none()));
+}
+
+#[test]
+fn a_value_sizes_points_beside_classes() {
+    let point = |size: f64| json!({"type": "CIMPointSymbol", "symbolLayers": [dot(size)]});
+    let two = |sizes: Value| {
+        json!({"type": "CIMUniqueValueRenderer", "fields": ["KIND"], "visualVariables": [sizes], "groups": [{"type": "CIMUniqueValueGroup",
+            "classes": [class("a", "", "A", rgb(1, 2, 3))]}]})
+    };
+    let mut ranged =
+        two(json!({"type": "CIMSizeVisualVariable", "variableType": "Graduated", "field": "POP", "minValue": 1, "maxValue": 9,
+        "minSize": 2, "maxSize": 20}));
+    ranged["groups"][0]["classes"][0]["symbol"] = json!({"type": "CIMSymbolReference", "symbol": point(6.0)});
+    let (s, notes) = style(&ranged, GeometryType::Point);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(s.symbol_by.unwrap().size.unwrap(), format!("(scale_linear(\"POP\", 1, 9, 2, 20)) * {PT:.6}"));
+    let step = |to: f64, size: f64| json!({"type": "CIMClassBreak", "upperBound": to, "symbol": {"type": "CIMSymbolReference", "symbol": point(size)}});
+    let mut classed = two(json!({"type": "CIMSizeClassBreaksVisualVariable", "variableType": "Graduated", "field": "POP",
+        "breaks": [step(5.0, 4.0), step(9.0, 12.0)]}));
+    classed["groups"][0]["classes"][0]["symbol"] = json!({"type": "CIMSymbolReference", "symbol": point(6.0)});
+    let (s, notes) = style(&classed, GeometryType::Point);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert!(s.symbol_by.unwrap().size.unwrap().starts_with("(CASE WHEN \"POP\" <= 5 THEN 4 WHEN \"POP\" <= 9 THEN 12 END)"));
+    // Without a size to go by, said.
+    classed["visualVariables"][0]["breaks"] = json!([]);
+    assert_eq!(style(&classed, GeometryType::Point).1.len(), 1);
+}
+
+#[test]
+fn a_pattern_held_at_corners_is_said_only_when_it_is_fitted() {
+    let with_ends = |at_corners: &str| {
+        path(json!([line(
+            1.0,
+            rgb(0, 0, 0),
+            json!([{"type": "CIMGeometricEffectAddControlPoints", "angleTolerance": 120},
+                {"type": "CIMGeometricEffectDashes", "dashTemplate": [4, 2], "controlPointEnding": at_corners}])
+        )]))
+    };
+    assert!(drawn(&with_ends("NoConstraint"), GeometryType::Polyline).1.is_empty());
+    assert_eq!(drawn(&with_ends("HalfPattern"), GeometryType::Polyline).1.len(), 1);
+}
+
+#[test]
+fn a_symbol_that_turns_with_a_turned_map_is_said() {
+    let mut poly = poly(json!([{"type": "CIMHatchFill", "enable": true, "rotation": 45, "separation": 5,
+        "lineSymbol": path(json!([line(1.0, rgb(0, 0, 0), json!([]))]))["symbol"]}]));
+    poly["symbol"]["angleAlignment"] = json!("Map");
+    let of = |v: &Value, turned: bool| {
+        with(v, |v, ctx| {
+            ctx.turned = turned;
+            symbol::read(v, GeometryType::Polygon, ctx)
+        })
+        .1
+    };
+    assert!(of(&poly, false).is_empty());
+    assert_eq!(of(&poly, true).len(), 1);
+    poly["symbol"]["angleAlignment"] = json!("Display");
+    assert!(of(&poly, true).is_empty());
+}

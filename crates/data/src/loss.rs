@@ -827,6 +827,12 @@ loss_codes! {
         "An ArcGIS file held a kind of object RustGIS does not know, which Esri's published CIM specification may not list either, so it was left out. The notice names it.",
         "Open the file in ArcGIS Pro to see what the object does, and report its name to the RustGIS project so it can be read."
     ),
+    DroppedArcgisFile => (
+        "dropped.arcgis-file",
+        Dropped,
+        "Converting a folder of ArcGIS files or a portal's group left out files or items that couldn't be converted: of a kind that holds no map, unreadable, not public, or past the number one run converts. The others were converted.",
+        "Look up each one's reason in the summary.json written with the converted projects, and convert it by itself with `project.importArcgis`."
+    ),
     DroppedArcgisLayer => (
         "dropped.arcgis-layer",
         Dropped,
@@ -952,6 +958,12 @@ loss_codes! {
         Approximated,
         "A map or feature service layer's own symbology was drawn otherwise than the service draws it, or left out in part or in whole, such as a symbol size or line width past RustGIS's largest drawn at it, hatched fills or dashed outlines drawn solid, a marker's angle or offset left out, a picture marker drawn as a circle, or a description that couldn't be read, so the layer has RustGIS's single symbol.",
         "Check the layer against the service's own map, and set its symbology by hand (Symbology pane) where it matters; the notice lists what was drawn otherwise."
+    ),
+    AssumedArcgisData => (
+        "assumed.arcgis-data",
+        Assumed,
+        "A layer of an ArcGIS file names data that isn't where the file says, as when a project was copied from another computer, and data of the same name in the folders around the file was taken for it: a file of the same name, or the only geodatabase there with a table of that name. The notice names both.",
+        "Check that the layer shows the data meant; if it doesn't, point it at the right data with Repair Data Source."
     ),
     AssumedNullMarker => (
         "assumed.null-marker",

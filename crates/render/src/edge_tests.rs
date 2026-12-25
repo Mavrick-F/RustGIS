@@ -3,7 +3,8 @@ use super::*;
 use rustgis_data::geometry::Geometry;
 use rustgis_data::{Dataset, GeometryType};
 use rustgis_map::fills::{FillLayer, FillPattern};
-use rustgis_map::{Basemap, Camera, Dash, DashEnds, LineCap, LineFit, LineJoin, LineStroke, Map, Marker, Renderer, Symbol};
+use rustgis_map::symbology::Dash;
+use rustgis_map::{Basemap, Camera, DashEnds, LineCap, LineFit, LineJoin, LineStroke, Map, Marker, Renderer, Symbol};
 
 const RED: Rgba = Rgba::rgb(255, 0, 0);
 
@@ -125,7 +126,8 @@ fn a_marker_in_the_middle_is_there() {
 
 #[test]
 fn dashed_hatch_lines_are_dashed() {
-    let stroke = LineStroke { color: Some(RED), width: Some(2.0), dash: Dash::new(&[6.0, 6.0]), ..LineStroke::default() };
+    let stroke =
+        LineStroke { color: Some(RED), width: Some(2.0), cap: LineCap::Butt, dash: Dash::new(&[6.0, 6.0]), ..LineStroke::default() };
     let pm = square(FillPattern::Lines { angle: 0.0, spacing: 10.0, offset: 0.0, stroke });
     let inked = (10..50).filter(|y| (20..80).any(|x| red(&pm, x, *y))).collect::<Vec<_>>();
     assert_eq!(inked.len(), 8, "{inked:?}");

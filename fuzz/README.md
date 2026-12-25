@@ -16,6 +16,8 @@ allocations and hangs that hand-written hostile-input tests don't anticipate.
 | `project` | `Project::from_json` | `.rgis` projects |
 | `dates` | `Date::parse`, `DateTime::parse`, `Value::parse` and where clauses comparing date fields with the input, checking that a parsed value shows as text that reads back the same | date and date-time text in every reader, and the query language |
 | `sheets` | `sheets::sheet_names`, `sheets::columns`, `sheets::read` | Excel and OpenDocument workbooks, calamine, the `.xls` sector-table check |
+| `arcgis` | `cim::read_projects`, or `stylx::items` for a style | ArcGIS Pro documents (`.lyrx`, `.mapx`, `.pagx`, `.aprx`, `.stylx`), web maps and services' layers |
+| `arcade` | `arcade::read`, `rename_fields`, `to_sql`, and the script run over two features, checking that a script renamed still reads | Arcade expressions |
 
 This crate is its own workspace, outside RustGIS's: `cargo build`, `cargo xtask ci`, the wasm
 build and the workspace's `cargo deny` never build it. It needs nightly Rust and

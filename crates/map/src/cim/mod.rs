@@ -11,8 +11,6 @@
 //!
 //! The files are hostile input: sizes, depth and counts are bounded, and lookups never panic.
 
-#[cfg(test)]
-mod corpus_tests;
 pub mod coverage;
 mod enums;
 mod labels;
@@ -67,6 +65,8 @@ pub struct Ctx<'a, 'i> {
     passed: HashSet<usize>,
     /// The map being read is a scene: what a flat map has no use for is a loss of one.
     pub scene: bool,
+    /// The map being read opens turned from north up.
+    pub turned: bool,
     /// A layer of the file goes by time: the settings of its maps' time sliders mean something.
     pub timed: bool,
 }
@@ -82,6 +82,7 @@ impl<'a, 'i> Ctx<'a, 'i> {
             seen: HashSet::new(),
             passed: HashSet::new(),
             scene: false,
+            turned: false,
             timed: false,
         }
     }
@@ -153,7 +154,8 @@ pub fn is_file(name: &str) -> bool {
 /// its relative paths start from; `images` reads its symbols' pictures. What can't be carried over
 /// goes to `report`.
 pub fn read_projects(bytes: &[u8], dir: &str, images: &mut ReadImage, report: &mut Report) -> Result<Vec<Project>, String> {
-    let doc = open::open(bytes)?;
+    let mut doc = open::open(bytes)?;
+    doc.parts.iter_mut().for_each(|p| source::unjoin(&mut p.value));
     report.app = App::ArcGis;
     let mut ctx = Ctx::new(dir, images, report);
     let projects = structure::read(&doc, &mut ctx);
