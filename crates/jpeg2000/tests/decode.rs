@@ -523,3 +523,80 @@ fn jp2_boxes_are_read_and_checked() {
         assert!(image.decode(&data, &whole(&image, 0), &Control::default()).unwrap().notes.is_empty());
     }
 }
+
+/// Each tile-part's place, and its tile, number and count.
+fn tile_parts(data: &[u8]) -> Vec<(Range<usize>, u16, u8, u8)> {
+    let mut at = data.windows(4).position(|w| w == [0xFF, 0x90, 0, 10]).unwrap();
+    let mut out = Vec::new();
+    while data[at..at + 2] == [0xFF, 0x90] {
+        let len = u32::from_be_bytes(data[at + 6..at + 10].try_into().unwrap()) as usize;
+        out.push((at..at + len, u16::from_be_bytes([data[at + 4], data[at + 5]]), data[at + 10], data[at + 11]));
+        at += len;
+    }
+    out
+}
+
+/// Wherever a decode differs from the sound file's, a note says so. Returns whether any did.
+fn noted_or_same(data: &dyn Source, sound: &[Decoded], what: &str) -> bool {
+    let mut differs = false;
+    let image = Image::open(data).unwrap();
+    for (reduce, want) in sound.iter().enumerate() {
+        // From a fresh start and after other windows.
+        for image in [&image, &Image::open(data).unwrap()] {
+            let got = image.decode(data, &whole(image, reduce as u8), &Control::default()).unwrap();
+            let same = got.planes == want.planes;
+            assert!(same || !got.notes.is_empty(), "{what} /{reduce}");
+            differs |= !same;
+        }
+    }
+    differs
+}
+
+fn sound(data: &dyn Source) -> Vec<Decoded> {
+    let image = Image::open(data).unwrap();
+    (0..=image.levels()).map(|r| image.decode(data, &whole(&image, r), &Control::default()).unwrap()).collect()
+}
+
+#[test]
+fn a_missing_tile_part_is_noted() {
+    let names = [
+        "tlm_parts.j2k",
+        "tlm_parts.interleaved.j2k",
+        "tlm_parts.reversed.j2k",
+        "tlm_parts.miscounted.j2k",
+        "layer_parts.j2k",
+        "packed.ppm.j2k",
+        "packed.ppt.j2k",
+        "packed.plm.j2k",
+    ];
+    for name in names {
+        let data = file(name);
+        let sound = sound(&data);
+        for (i, (range, tile, number, _)) in tile_parts(&data).into_iter().enumerate() {
+            let mut cut = data.clone();
+            cut.drain(range.clone());
+            assert!(noted_or_same(&cut, &sound, &format!("{name} without part {number} of tile {tile}")));
+            // The same with every part's count left out, as the standard allows.
+            for (r, ..) in tile_parts(&cut) {
+                cut[r.start + 11] = 0;
+            }
+            assert!(noted_or_same(&cut, &sound, &format!("{name} without part {i}, no counts")));
+        }
+    }
+}
+
+/// A wrong number or count costs nothing while every part is there.
+#[test]
+fn a_damaged_tile_part_number_or_count_costs_nothing() {
+    for name in ["tlm_parts.j2k", "tlm_parts.interleaved.j2k", "layer_parts.j2k", "packed.ppt.j2k"] {
+        let data = file(name);
+        let sound = sound(&data);
+        for (range, ..) in tile_parts(&data) {
+            for (byte, value) in [(10, 0), (10, 2), (10, 9), (10, 255), (11, 0), (11, 1), (11, 3), (11, 200)] {
+                let mut bad = data.clone();
+                bad[range.start + byte] = value;
+                assert!(!noted_or_same(&bad, &sound, ""), "{name} at {range:?}: byte {byte} is {value}");
+            }
+        }
+    }
+}

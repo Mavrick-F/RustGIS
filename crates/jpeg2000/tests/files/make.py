@@ -161,6 +161,8 @@ def main():
     save("tlm_parts.miscounted", join(plain, [[t, n, k - 1, s, b] for t, n, k, s, b in parts]))
     save("tlm_parts.wrong_list", join(main_, sorted(parts, key=lambda p: p[1])))
 
+    c("layer_parts", 60, 44, 1, 8, False, "-t", "40,44", "-n", "3", "-TP", "L", "-p", "LRCP", "-r", "20,8,3,1", "-b", "16,16")
+
     base = c("packed", 90, 60, 3, 8, False, "-t", "50,50", "-n", "3", "-SOP", "-EPH", "-PLT", "-r", "10,1", "-b", "16,16")
     main_, parts = split(base)
     lengths = [b"".join(b[1:] for m, b in p[3] if m == 0xFF58) for p in parts]

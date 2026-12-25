@@ -43,6 +43,7 @@ struct Chain {
 }
 
 const RAN_OUT: &str = "the tile's data ends first";
+const HOLE: &str = "one of its tile-parts is missing";
 
 /// What is known of one tile's packets.
 pub(crate) struct Packets {
@@ -62,6 +63,10 @@ pub(crate) struct Packets {
     chains: HashMap<Key, Chain>,
     pub precincts: HashMap<Key, Precinct>,
     held: usize,
+    /// Tile-parts there are, those after a missing one included.
+    parts: usize,
+    /// Whether the bodies stop before a missing tile-part.
+    hole: bool,
     /// Why no more packets can be found.
     why: Option<&'static str>,
     pub notes: Vec<String>,
@@ -70,6 +75,37 @@ pub(crate) struct Packets {
 /// The tile-part headers don't match what the main header's list says.
 pub(crate) struct Mismatch;
 
+/// Puts a tile's parts in order by their numbers, and cuts them off before a missing one: where
+/// the packets after it belong can't be told. Says whether it did. Numbers that can't be right
+/// while every part is there leave the file's order, with a note.
+fn arrange(parts: &mut Vec<(Part, u64, u8)>, counts: &[u8], notes: &mut Vec<String>) -> bool {
+    parts.sort_by_key(|p| p.0.at);
+    // What most of them say; one may be damaged, and 0 is not said.
+    let times = |n: u8| counts.iter().filter(|&&c| c == n).count();
+    let count = counts.iter().copied().filter(|&c| c > 0).max_by_key(|&c| (times(c), c)).map_or(0, usize::from);
+    let mut numbers: Vec<u8> = parts.iter().map(|p| p.2).collect();
+    numbers.sort_unstable();
+    let sound = numbers.iter().enumerate().all(|(i, &n)| usize::from(n) == i);
+    let unique = numbers.windows(2).all(|w| matches!(w, [a, b] if a != b));
+    if sound {
+        parts.sort_by_key(|p| p.2);
+        return false;
+    }
+    if unique && (count == 0 || parts.len() < count) {
+        parts.sort_by_key(|p| p.2);
+        let whole = parts.iter().enumerate().take_while(|(i, p)| usize::from(p.2) == *i).count();
+        parts.truncate(whole);
+        return true;
+    }
+    // More than 256 parts wrap round, and some writers number them all 0.
+    if unique {
+        notes.push("its tile-parts are numbered with a gap; they were read in the file's order, and one may be missing".into());
+    } else if parts.len() < count {
+        notes.push(format!("it has {} of the {count} tile-parts it says, and its samples may be wrong", parts.len()));
+    }
+    false
+}
+
 impl Packets {
     /// Reads the headers of a tile's parts.
     pub fn open(src: &dyn Source, main: &Main, tile: u32, parts: &[Part], listed: bool) -> Result<std::result::Result<Self, Mismatch>> {
@@ -77,21 +113,29 @@ impl Packets {
         let mut notes = Vec::new();
         let mut bodies = Vec::new();
         let mut packed: Option<Vec<u8>> = None;
+        let hint = |part: &Part| PART_HINT.min(part.end.saturating_sub(part.at));
+        let mut found = Vec::with_capacity(parts.len());
+        let mut counts = Vec::with_capacity(parts.len());
         for part in parts {
-            let hint = PART_HINT.min(part.end.saturating_sub(part.at));
-            let (marker, body, mut at) = match segment(src, part.at, hint) {
+            let (marker, body, next) = match segment(src, part.at, hint(part)) {
                 Err(Error::Format(_) | Error::Truncated { .. }) if listed => return Ok(Err(Mismatch)),
                 other => other?,
             };
-            if listed {
-                let mut c = Cur::new(&body);
-                let same = marker == SOT
-                    && c.u16().is_ok_and(|t| u32::from(t) == tile)
-                    && c.u32().is_ok_and(|len| u64::from(len) == part.end - part.at);
-                if !same {
-                    return Ok(Err(Mismatch));
-                }
+            let mut c = Cur::new(&body);
+            let (own, len, number, count) = (c.u16()?, c.u32()?, c.u8()?, c.u8()?);
+            if listed && (marker != SOT || u32::from(own) != tile || u64::from(len) != part.end - part.at) {
+                return Ok(Err(Mismatch));
             }
+            found.push((*part, next, number));
+            counts.push(count);
+        }
+        let hole = arrange(&mut found, &counts, &mut notes);
+        if hole && listed {
+            // The file may have the part that the list lacks.
+            return Ok(Err(Mismatch));
+        }
+        for (part, mut at, _) in found {
+            let hint = hint(&part);
             let (mut plt, mut ppt) = (Pieces::default(), Pieces::default());
             loop {
                 if at >= part.end {
@@ -151,6 +195,8 @@ impl Packets {
             bodies,
             pending: None,
             packed: packed.map(|p| (p, 0)),
+            parts: parts.len(),
+            hole,
             part: 0,
             in_part: 0,
             over: false,
@@ -198,7 +244,7 @@ impl Packets {
     }
 
     pub fn parts(&self) -> usize {
-        self.bodies.len()
+        self.parts
     }
 
     /// What to say about precincts that lack packets.
@@ -226,7 +272,7 @@ impl Packets {
     fn step_listed(&mut self, key: Key) -> Result<bool> {
         let len = loop {
             let Some(body) = self.bodies.get(self.part) else {
-                self.why = Some(RAN_OUT);
+                self.why = Some(if self.hole { HOLE } else { RAN_OUT });
                 return Ok(false);
             };
             if let Some(&len) = body.lengths.get(self.in_part) {
@@ -258,7 +304,7 @@ impl Packets {
     fn step_walking(&mut self, src: &dyn Source, key: Key, layer: u16, share: u32) -> Result<bool> {
         let (start, end) = loop {
             let Some(body) = self.bodies.get(self.part) else {
-                self.why = Some(RAN_OUT);
+                self.why = Some(if self.hole { HOLE } else { RAN_OUT });
                 return Ok(false);
             };
             if self.at < body.end {

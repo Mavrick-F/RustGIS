@@ -20,7 +20,7 @@ use crate::{Error, Result, Source};
 const HOP: u64 = 512;
 /// What may be scanned: this share of the codestream, or the least below if that is more.
 const SCAN_SHARE: u64 = 80;
-const SCAN_LEAST: u64 = 256 << 10;
+const SCAN_LEAST: u64 = 1024 << 10;
 /// A chain this many tiles from what is wanted is followed without scanning.
 const NEAR: u32 = 6;
 /// Scans at once.
@@ -55,6 +55,8 @@ struct Chain {
     entries: Vec<Entry>,
     next: u64,
     ended: bool,
+    /// Tile-parts left out: their tiles don't exist.
+    skipped: u32,
     /// How many entries [`Index::parts`] has.
     trusted: usize,
     notes: Vec<String>,
@@ -62,7 +64,7 @@ struct Chain {
 
 impl Chain {
     fn new(start: u64) -> Self {
-        Self { start, entries: Vec::new(), next: start, ended: false, trusted: 0, notes: Vec::new() }
+        Self { start, entries: Vec::new(), next: start, ended: false, skipped: 0, trusted: 0, notes: Vec::new() }
     }
 
     fn end(&mut self, why: &str) {
@@ -99,6 +101,8 @@ pub(crate) struct Index {
     budget: u64,
     /// The chains come from a list, not from the tile-parts themselves.
     listed: bool,
+    /// Whether [`Index::check_packed`] is done.
+    checked: bool,
 }
 
 impl Index {
@@ -125,6 +129,7 @@ impl Index {
             miscounted: HashSet::new(),
             budget,
             listed: false,
+            checked: false,
         }
     }
 
@@ -170,19 +175,14 @@ impl Index {
                 && self.counts.get(&tile).is_some_and(|&n| n > 0 && self.parts.get(&tile).map_or(0, Vec::len) >= usize::from(n)))
     }
 
-    /// The parts of a tile, in their order.
+    /// The parts of a tile, in the file's order.
     pub fn tile(&mut self, src: &dyn Source, main: &Main, end: u64, tile: u32) -> Result<Vec<Part>> {
         match self.resolve(src, main, end, &[tile])?.first() {
             Some(r) => Err(Error::Missing { at: r.start, len: r.end - r.start }),
             None => {
+                // `Packets` puts them in order.
                 let mut parts = self.parts.get(&tile).cloned().unwrap_or_default();
-                // By number, unless numbers repeat: more than 256 parts wrap round, and some writers
-                // number them all 0.
                 parts.sort_by_key(|p| p.at);
-                let numbers: HashSet<u8> = parts.iter().map(|p| p.number).collect();
-                if numbers.len() == parts.len() {
-                    parts.sort_by_key(|p| p.number);
-                }
                 Ok(parts)
             }
         }
@@ -199,6 +199,29 @@ impl Index {
             self.miscounted.insert(tile);
         }
         Ok(self.tile(src, main, end, tile)?.len() > known)
+    }
+
+    /// Packed packet headers in the main header go to the tile-parts by place: with another number
+    /// of parts than there are headers for, they can be another part's. Follows the whole
+    /// codestream, and says so in the notes.
+    pub fn check_packed(&mut self, src: &dyn Source, main: &Main, end: u64, tile: u32) -> Result<()> {
+        let Some(ppm) = &main.ppm else { return Ok(()) };
+        if self.checked {
+            return Ok(());
+        }
+        self.miscounted.insert(tile);
+        self.tile(src, main, end, tile)?;
+        self.checked = true;
+        if let Some(c) = self.chains.first_mut()
+            && c.entries.len() + c.skipped as usize != ppm.len()
+        {
+            c.notes.push(format!(
+                "the main header has packet headers for {} tile-parts and the file has {}; samples may be wrong",
+                ppm.len(),
+                c.entries.len() + c.skipped as usize
+            ));
+        }
+        Ok(())
     }
 
     /// Finds the parts of these tiles (in ascending order) as far as the source holds what that
@@ -534,9 +557,10 @@ fn step(chain: &mut Chain, src: &dyn Source, main: &Main, end: u64) -> Result<()
         chain.notes.push(format!("the file ends inside tile {tile}"));
     }
     if tile < main.siz.tiles() {
-        let part = Part { at, end: part_end, ordinal: chain.entries.len() as u32, number, open };
+        let part = Part { at, end: part_end, ordinal: chain.entries.len() as u32 + chain.skipped, number, open };
         chain.entries.push(Entry { tile, part, count });
     } else {
+        chain.skipped += 1;
         chain.notes.push(format!("a tile-part names tile {tile}, which the image doesn't have"));
     }
     chain.next = part_end;
