@@ -97,6 +97,8 @@ fn on_the_globe_the_answer_says_apart() {
 #[test]
 fn release_memory_lets_go_of_a_merge_undo_steps_hold() {
     let mut s = world();
+    // The sample's layers share their merges with every other session's copy of it: these are its own.
+    s.map_mut().layers.iter_mut().for_each(rustgis_map::Layer::clear_cache);
     s.run("layer.mergeFeatures", &json!({"layer": "Countries", "on": true})).unwrap();
     let draw = |s: &mut Session| {
         let mut map = s.map().clone();
