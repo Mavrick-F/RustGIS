@@ -1684,6 +1684,7 @@ fn coord_values(c: &Array, start: u64, end: u64, windowed: bool, chunks: &HashMa
     if out.len() as u64 != end - start {
         return Err(bad(format!("{}: a chunk is cut", c.path)));
     }
+    unpack(c, &mut out);
     Ok(out)
 }
 
@@ -1970,7 +1971,16 @@ fn values_1d(a: &Array, chunks: &HashMap<String, Vec<u8>>) -> Result<Vec<f64>> {
             None => out.extend(std::iter::repeat_n(a.fill.unwrap_or(f64::NAN), take)),
         }
     }
+    unpack(a, &mut out);
     Ok(out)
+}
+
+/// A coordinate's stored values with its scale and offset applied (GOES' angles, some latitudes).
+fn unpack(a: &Array, values: &mut [f64]) {
+    let (scale, offset) = (attr_f64(a, "scale_factor").unwrap_or(1.0), attr_f64(a, "add_offset").unwrap_or(0.0));
+    if scale != 1.0 || offset != 0.0 {
+        values.iter_mut().for_each(|v| *v = *v * scale + offset);
+    }
 }
 
 /// A JSON number exactly: a whole one as one.

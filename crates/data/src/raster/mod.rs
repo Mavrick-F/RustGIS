@@ -3045,7 +3045,7 @@ pub(crate) fn place_by_world_file(
         if !world_file_agrees(&r, &wf) {
             r.lost.push(crate::loss::Note::loss(
                 loss,
-                format!("the world file {name} places it differently from the file's own coordinates, which are used"),
+                format!("the world file {name} places it differently from the file's own tags, which are used"),
             ));
         }
         return Ok(r);

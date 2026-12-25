@@ -283,4 +283,71 @@ mod tests {
         let have = have.with(1_000, vec![0; 10]);
         assert_eq!(requests(&have, vec![(990, 995)]), [(990, 10)]);
     }
+
+    /// 200 × 140 placed pixels of `1000 + 3 x + 7 y` in 12 tiles, each with 60,000 bytes of comment after
+    /// its first header: near one another in the pixels, far apart in the file.
+    fn spread() -> Vec<u8> {
+        let code: &[u8] = include_bytes!("../../../data/testdata/jp2/g16.j2k");
+        // The boxes of a placed file, its size changed to this codestream's.
+        let placed: &[u8] = include_bytes!("../../../data/testdata/jp2/placed.jp2");
+        let find = |kind: &[u8]| placed.windows(4).position(|w| w == kind).unwrap();
+        let mut out = placed[..find(b"jp2c") + 4].to_vec();
+        out[find(b"ihdr") + 4..find(b"ihdr") + 12].copy_from_slice(&[0, 0, 0, 140, 0, 0, 0, 200]);
+        out[find(b"ihdr") + 14] = 15;
+        let length = find(b"jp2c") - 4;
+        out[length..length + 4].copy_from_slice(&[0; 4]);
+        let mut at = code.windows(4).position(|w| w == [0xff, 0x90, 0, 10]).unwrap();
+        out.extend_from_slice(&code[..at]);
+        while code[at..].starts_with(&[0xff, 0x90]) {
+            let len = u32::from_be_bytes(code[at + 6..at + 10].try_into().unwrap()) as usize;
+            let part = &code[at..at + len];
+            let mut head = part[..12].to_vec();
+            head[6..10].copy_from_slice(&(len as u32 + 60_002).to_be_bytes());
+            out.extend(head);
+            out.extend([0xff, 0x64]);
+            out.extend(60_000u16.to_be_bytes());
+            out.extend([0; 59_998]);
+            out.extend_from_slice(&part[12..]);
+            at += len;
+        }
+        out.extend_from_slice(&code[at..]);
+        out
+    }
+
+    /// The blocks of one draw are found and read together: a few requests, in few rounds, whatever
+    /// their number, and none again once the file's index is kept.
+    #[test]
+    fn the_blocks_of_a_draw_take_few_requests() {
+        let _turn = crate::cache::turn();
+        let file = Arc::new(spread());
+        let asked: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
+        let (log, body) = (asked.clone(), file.clone());
+        crate::cache::set_fetcher_with_origin(move |address, ceiling, done, _| {
+            let (a, b) = crate::cache::split_range(&address).1.unwrap();
+            log.lock().unwrap().push((a, b + 1));
+            let end = (b as usize + 1).min(body.len());
+            done(Ok(crate::cache::Fetched {
+                bytes: body[(a as usize).min(end)..end].to_vec(),
+                validators: crate::cache::Validators::from_headers(Some("\"one\""), None)
+                    .with_content_range(Some(&format!("bytes {a}-{}/{}", end - 1, body.len()))),
+                origin: crate::address::Origin::named(&address).narrow_reach(ceiling),
+            }));
+        });
+        let url = "https://pictures.example/a.jp2";
+        let read_all = || {
+            let info = super::super::info_blocking(url).unwrap();
+            let tiles: Vec<u32> = (0..info.layout.levels[0].tiles()).collect();
+            let (tx, rx) = std::sync::mpsc::channel();
+            super::super::fetch_bands(info, url.into(), 0, tiles.clone(), vec![0], None, Box::new(move |r| tx.send(r).unwrap()));
+            assert_eq!(rx.recv().unwrap().unwrap().len(), tiles.len());
+            super::super::forget_file(url);
+            std::mem::take(&mut *asked.lock().unwrap())
+        };
+        let first = read_all();
+        let bytes: u64 = first.iter().map(|(a, b)| b - a).sum();
+        assert!(first.len() <= 40, "{} requests: {first:?}", first.len());
+        assert!(bytes < file.len() as u64 / 2, "{bytes} of {}: {first:?}", file.len());
+        let second = read_all();
+        assert!(second.len() < first.len(), "{} then {}: {second:?}", first.len(), second.len());
+    }
 }

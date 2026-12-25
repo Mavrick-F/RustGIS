@@ -61,3 +61,96 @@ fn a_netcdf_file_at_an_address_is_read_by_range() {
     let series = s.run("zarr.series", &json!({"url": url, "variable": "air", "lon": 45.0, "lat": 30.0})).unwrap();
     assert_eq!(series["values"], json!([31.0, 131.0, 231.0]), "{series}");
 }
+
+/// A server answering byte ranges with their `Content-Range`, and the ranges it was asked for.
+fn serve_logged(body: Vec<u8>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>>) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (log, body) = (asked.clone(), std::sync::Arc::new(body));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let (log, body) = (log.clone(), body.clone());
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                let read = read_request_head(&mut s, &mut buf, |_| {});
+                let req = String::from_utf8_lossy(&buf[..read]).to_ascii_lowercase();
+                let range = req.lines().find_map(|l| l.strip_prefix("range: bytes=")).and_then(|r| r.trim().split_once('-'));
+                let (a, b) = range.map_or((0, body.len() - 1), |(a, b)| (a.parse().unwrap(), b.parse::<usize>().unwrap().min(body.len() - 1)));
+                log.lock().unwrap().push((a, b + 1));
+                let part = &body[a..=b];
+                let head = format!("Content-Range: bytes {a}-{b}/{}\r\nContent-Length: {}", body.len(), part.len());
+                let _ = write!(s, "HTTP/1.1 206 Partial Content\r\n{head}\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(part);
+            });
+        }
+    });
+    (format!("http://{addr}"), asked)
+}
+
+/// A classic NetCDF file (the format's appendix, CDF-1) of `lat(rows)`, `lon(cols)` and
+/// `t(rows, cols)`, each value `row * cols + col`, stored in one piece.
+fn classic(rows: u32, cols: u32) -> Vec<u8> {
+    let mut head = b"CDF\x01\0\0\0\0".to_vec();
+    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_be_bytes());
+    let text = |out: &mut Vec<u8>, t: &str| {
+        word(out, t.len() as u32);
+        out.extend(t.bytes());
+        out.resize(out.len().next_multiple_of(4), 0);
+    };
+    word(&mut head, 10);
+    word(&mut head, 2);
+    for (name, n) in [("lat", rows), ("lon", cols)] {
+        text(&mut head, name);
+        word(&mut head, n);
+    }
+    [0, 0, 11, 3].iter().for_each(|v| word(&mut head, *v));
+    // Each variable's units, and where its values begin once the header's length is known.
+    let mut begins = Vec::new();
+    for (name, dims, units, len) in
+        [("lat", &[0][..], "degrees_north", rows * 4), ("lon", &[1], "degrees_east", cols * 4), ("t", &[0, 1], "K", rows * cols * 4)]
+    {
+        text(&mut head, name);
+        word(&mut head, dims.len() as u32);
+        dims.iter().for_each(|d| word(&mut head, *d));
+        [12, 1].iter().for_each(|v| word(&mut head, *v));
+        text(&mut head, "units");
+        word(&mut head, 2);
+        text(&mut head, units);
+        [5, len].iter().for_each(|v| word(&mut head, *v));
+        begins.push((head.len(), len));
+        word(&mut head, 0);
+    }
+    let mut at = head.len() as u32;
+    for (place, len) in begins {
+        head[place..place + 4].copy_from_slice(&at.to_be_bytes());
+        at += len;
+    }
+    let step = |v: u32, first: f32, by: f32| (first + v as f32 * by).to_be_bytes();
+    (0..rows).for_each(|r| head.extend(step(r, 40.0, -0.0078125)));
+    (0..cols).for_each(|c| head.extend(step(c, 10.0, 0.0078125)));
+    (0..rows * cols).for_each(|v| head.extend((v as f32).to_be_bytes()));
+    head
+}
+
+/// A window of a variable stored in one piece is a run of bytes a row: they are asked for together,
+/// not a request each, and the rest of the file isn't.
+#[test]
+fn a_window_of_a_file_at_an_address_takes_a_few_requests() {
+    let (rows, cols) = (2000, 2000);
+    let file = classic(rows, cols);
+    let len = file.len();
+    let (url, asked) = serve_logged(file);
+    let url = format!("{url}/t.nc");
+    let mut s = Session::new(Project::default());
+    let r = s.run("layer.addZarr", &json!({"url": url, "variable": "t", "cells": [1000, 100, 1100, 300]})).unwrap();
+    let got = values(raster_of(&s, &r), 0);
+    assert_eq!(got.len(), 100 * 200);
+    assert!(got.iter().enumerate().all(|(i, v)| *v == ((100 + i as u32 / 100) * cols + 1000 + i as u32 % 100) as f32));
+    let asked = asked.lock().unwrap();
+    let read: usize = asked.iter().map(|(a, b)| b - a).sum();
+    assert!(asked.len() <= 8, "{} requests: {asked:?}", asked.len());
+    assert!(read < len / 2, "{read} of {len} bytes: {asked:?}");
+}
