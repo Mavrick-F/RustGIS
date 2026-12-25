@@ -161,6 +161,7 @@ pub const LOST: &[Lost] = &[
 
 /// The properties that change nothing on a flat map, by why (between spaces; `CIMType.property` for one
 /// type's).
+#[cfg(test)]
 #[rustfmt::skip]
 pub const QUIET: &[(&str, &str)] = &[
     ("Only a scene shows it, and a scene is noted as a whole.",

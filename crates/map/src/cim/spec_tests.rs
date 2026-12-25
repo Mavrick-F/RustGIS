@@ -189,7 +189,6 @@ fn object(of: &str, with: Value) -> Value {
     Value::Object(out)
 }
 
-#[expect(clippy::field_reassign_with_default, reason = "its other fields are its module's own")]
 /// What came of importing `doc`: each note, as code and text, what was made, and whether the objects
 /// of the type `of` in it were read, passed over, or neither.
 fn import(root: &str, doc: &Value, of: &str) -> (Vec<(String, String)>, String, bool, bool) {
