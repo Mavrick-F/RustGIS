@@ -56,7 +56,7 @@
 ],
 [
 "Opens in RustGIS on desktop, browser and phone",
-"In progress",
-"JPEG 2000 is connected on the app’s branch, and NetCDF and HDF5 come next. This page runs the readers alone."
+"Command line works, not merged",
+"Built from the app’s branch, RustGIS’s command line opened six real files, two of them Sentinel-2 and four climate or weather, and every cell matched the reference programs. Its own test suites and the browser build come next, then the desktop and phone. This page runs the readers alone."
 ]
 ]
