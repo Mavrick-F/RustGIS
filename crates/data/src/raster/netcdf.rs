@@ -84,6 +84,15 @@ impl Opened {
         &self.store
     }
 
+    /// The variables that read as rasters, by the names a layer takes: those on a map first.
+    pub fn layers(&self) -> Vec<String> {
+        let shown = self.store.variables();
+        let readable = shown.iter().filter(|v| v.unsupported().is_none()).map(|v| v.path.clone());
+        let (mut placed, other): (Vec<_>, Vec<_>) = readable.partition(|path| zarr::is_placed(&self.store, path));
+        placed.extend(other);
+        placed
+    }
+
     /// The piece `key` names: its variable, where it starts and how much of it there is.
     fn piece(&self, key: &str) -> Option<(usize, Vec<u64>, Vec<u64>, u64)> {
         let (path, index) = key.rsplit_once('/')?;

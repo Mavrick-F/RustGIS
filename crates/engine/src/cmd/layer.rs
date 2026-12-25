@@ -5943,6 +5943,12 @@ pub(crate) fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
             Err(e) => return Err(e.with_context(path)),
         }
     }
+    // A NetCDF or HDF5 file's variables.
+    #[cfg(not(target_arch = "wasm32"))]
+    if rustgis_data::raster::netcdf::is_file(Path::new(path)) {
+        let layers = rustgis_data::raster::netcdf::open(Path::new(path)).map_err(err)?.layers();
+        return Ok(json!({"count": layers.len(), "layers": layers}));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if rustgis_data::source::gdal::is_gdal_name(path) {
         let layers = rustgis_data::source::gdal::layers(Path::new(path)).map_err(err)?;

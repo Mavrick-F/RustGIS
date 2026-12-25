@@ -19,6 +19,8 @@ fn a_netcdf_file_opens_by_path_with_its_steps_as_bands_and_opens_again() {
     let path = dir.path().join("air.nc");
     std::fs::write(&path, AIR).unwrap();
     let mut s = Session::new(Project::default());
+    let listed = s.run("info.fileLayers", &json!({"path": path.display().to_string()})).unwrap();
+    assert_eq!(listed["layers"][0], "air", "{listed}");
     let mark = s.notice_mark();
     let r = s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
     let rl = raster_of(&s, &r);
