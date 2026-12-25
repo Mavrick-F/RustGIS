@@ -467,3 +467,17 @@ fn attributes_in_the_order_stored_with_them() {
     let names: Vec<_> = file.attributes().iter().map(|a| a.name.as_str()).collect();
     assert_eq!(names, ["zeta", "alpha", "Q", "m", "long", "b2", "units", "x", "c", "A1", "_z"]);
 }
+
+#[test]
+fn reads_integers_of_few_digits_in_many_bytes() {
+    for (packed, size) in [(files::WIDE_LITTLE, 1000), (files::WIDE_BIG, 20)] {
+        let data = bytes(packed);
+        let file = File::open(&data).unwrap();
+        assert_eq!((file.notes.len(), all(&file, &data, "v")), (0, Values::Int(vec![-5, 3])));
+        let file = crate::hdf5::File::open(&data).unwrap();
+        let values =
+            file.object(&data, "/v").unwrap().dataset(&data).unwrap().read(&data, &Selection::all(&[2]), &Control::default()).unwrap();
+        let expected: Vec<u8> = [(251, 255), (3, 0)].iter().flat_map(|&(low, rest)| [vec![low], vec![rest; size - 1]].concat()).collect();
+        assert_eq!(values.to_le_bytes().unwrap(), expected);
+    }
+}

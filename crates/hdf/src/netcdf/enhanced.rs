@@ -669,7 +669,7 @@ impl<'a> Reader<'a> {
         if let Some(simple) = simple(datatype) {
             let odd = match &datatype.class {
                 Class::Float(_) => datatype.size > 8,
-                Class::Fixed { .. } => datatype.size > 8,
+                Class::Fixed { precision, .. } => *precision > 64,
                 _ => false,
             };
             if odd {
@@ -763,7 +763,7 @@ fn holds_same(a: &Datatype, b: &Datatype, depth: usize) -> bool {
 fn simple(datatype: &Datatype) -> Option<Type> {
     let size = datatype.size;
     let bits = match &datatype.class {
-        Class::Fixed { precision, .. } if size <= 16 => usize::from(*precision),
+        Class::Fixed { offset, precision, .. } if size <= 16 || offset.saturating_add(*precision) <= 128 => usize::from(*precision),
         _ => size.checked_mul(8)?,
     };
     Some(match &datatype.class {

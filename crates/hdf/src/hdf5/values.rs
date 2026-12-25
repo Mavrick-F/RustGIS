@@ -218,9 +218,14 @@ impl Values {
             };
         };
         let is_float = matches!(number.0, Class::Float(_));
+        let signed = matches!(number.0, Class::Fixed { signed: true, .. });
         let mut set = |value: &dyn Fn(&[u8]) -> u128| {
             for element in bytes.chunks_exact_mut(size) {
-                let value = value(element).to_le_bytes();
+                let value = value(element);
+                if let Some(rest) = element.get_mut(MAX_NUMBER..) {
+                    rest.fill(if signed && value >> 127 == 1 { 0xff } else { 0 });
+                }
+                let value = value.to_le_bytes();
                 element.iter_mut().zip(value).for_each(|(to, from)| *to = from);
             }
         };
@@ -535,7 +540,13 @@ pub(crate) struct Number<'a>(&'a Class);
 
 pub(crate) fn number(datatype: &Datatype) -> Option<Number<'_>> {
     if datatype.size > MAX_NUMBER {
-        return None;
+        // A wider integer is still read when its digits are in its lowest bytes.
+        return match &datatype.class {
+            class @ Class::Fixed { offset, precision, .. } => {
+                (usize::from(*offset) + usize::from(*precision) <= 8 * MAX_NUMBER).then_some(Number(class))
+            }
+            _ => None,
+        };
     }
     match &datatype.class {
         class @ (Class::Fixed { .. } | Class::Float(_) | Class::Time { .. } | Class::Bitfield { .. }) => Some(Number(class)),
