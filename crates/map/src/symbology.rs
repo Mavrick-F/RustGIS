@@ -596,6 +596,12 @@ pub struct LineFit {
     pub trim: [f32; 2],
 }
 
+/// Whether any of `strokes` is fitted to its line or keeps markers clear of its ends
+/// ([`LineStroke::fit`], [`LineMarkers::ends`]).
+pub fn strokes_are_fitted(strokes: &[LineStroke]) -> bool {
+    strokes.iter().any(|s| s.fit.is_some() || s.markers.is_some_and(|m| m.ends != MarkerEnds::default()))
+}
+
 /// The sharpest mitre limit ([`LineFit::miter`]).
 pub const MAX_MITER: f32 = 100.0;
 
@@ -3234,6 +3240,13 @@ impl Renderer {
                     || class_fills.values().any(|fl| crate::fills::fills_have_pictures(fl, f))
             }
         }
+    }
+
+    /// Whether a class is drawn with what ArcGIS's symbols brought ([`crate::Layer::draws_as_arcgis`]).
+    pub fn draws_as_arcgis(&self) -> bool {
+        self.any_class_strokes(strokes_are_fitted)
+            || self.any_class_fills(|f| f.iter().any(|f| f.pattern.about_edges()))
+            || matches!(self, Renderer::Graduated { rest: Some(_), .. })
     }
 
     /// Whether any class's own stacked fills are ones `f` holds true for.

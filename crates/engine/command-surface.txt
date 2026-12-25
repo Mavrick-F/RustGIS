@@ -299,7 +299,7 @@ layer.select layer? mode?
 layer.selectable layer? on?
 layer.shadow layer? dx? dy? blur? color? opacity? off?
 layer.sizeBy layer? field? min? max? minSize? maxSize? scaling?
-layer.strokeLevels layer? on? outlineLevel?
+layer.strokeLevels layer? classOrder? on? outlineLevel?
 layer.swipe layer? position? off?
 layer.symbolBy layer? size? fill? stroke? strokeWidth? angle?
 layer.symbology layer? type field? expression? classes? maxClasses? method? breaks? ramp? min? max? minSize? maxSize?
@@ -380,7 +380,7 @@ map.search query limit? go?
 map.selectTiles name? index? id?
 map.setBearing bearing by
 map.setPitch pitch by
-map.setScale of? scale?
+map.setScale scale? of?
 map.setTiles name? index? id? visible? opacity? blend? resampling? move? to? rename? bands? range? dequantize? scaled? legend? hiddenLayers? singleImage? tileSize? minZoom? maxZoom? mask?
 map.terrain layer? tiles? encoding? exaggeration? block? water? off?
 map.thumbnail create? image? path? clear?

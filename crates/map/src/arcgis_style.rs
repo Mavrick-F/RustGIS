@@ -697,7 +697,7 @@ fn dash(style: &str, width: f32) -> Option<Option<Dash>> {
 
 /// The dashes and gaps of a simple line style, in line widths: none for a solid line, `None` for
 /// a style RustGIS doesn't know.
-pub(crate) fn dash_steps(style: &str) -> Option<&'static [f32]> {
+fn dash_steps(style: &str) -> Option<&'static [f32]> {
     Some(match style {
         "esriSLSSolid" | "esriSLSInsideFrame" => &[],
         "esriSLSDash" => &[4.0, 3.0],

@@ -6139,7 +6139,7 @@ fn own_parts(ui: &mut Ui, t: &Tokens, own: &Shown, pictured: Option<&str>) {
 }
 
 /// Names and values in two columns, a web address as a link.
-fn popup_rows(ui: &mut Ui, t: &Tokens, id: impl std::hash::Hash, rows: &[(&str, &str)]) {
+fn popup_rows(ui: &mut Ui, t: &Tokens, id: impl std::hash::Hash + std::fmt::Debug, rows: &[(&str, &str)]) {
     // The values take the width the names leave, so the stripes reach the scrollbar.
     let name_w =
         rows.iter().map(|(k, _)| crate::widgets::text_w(ui, k, regular(11.5))).fold(0.0_f32, f32::max).min(ui.available_width() * 0.5);

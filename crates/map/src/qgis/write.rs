@@ -141,6 +141,9 @@ fn left_out(layer: &Layer, said: &mut Said) {
     if !layer.display_filters.is_empty() {
         said.dropped("its display filters, which QGIS has no setting for");
     }
+    if layer.class_order && matches!(layer.renderer, Renderer::Unique { .. }) {
+        said.approximated("its features drawn class by class, which QGIS draws in the data's order");
+    }
     if layer.mask.is_some() || layer.raster_mask.is_some() {
         said.dropped("its mask, which a QGIS style written by RustGIS doesn't hold yet");
     }

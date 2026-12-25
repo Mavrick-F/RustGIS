@@ -103,17 +103,19 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
         format!("EPSG:{wkid}")
     };
     s.run("map.projection", &json!({"type": kind})).map_err(|e| e.to_string())?;
-    // A map in degrees draws in meters along the equator.
-    let unit = if degrees { 6_378_137.0_f64.to_radians() } else { 1.0 };
-    let e: Vec<f64> = case["extent"].as_array().into_iter().flatten().map(|v| num(v) * unit).collect();
+    let e: Vec<f64> = case["extent"].as_array().into_iter().flatten().map(num).collect();
     let [x0, y0, x1, y1] = e[..] else { return Err("no extent".into()) };
+    // A map in degrees draws in meters, as the projection has them.
+    let flat = s.map().flat();
+    let at = |x, y| if degrees { flat.forward(Coord::new(x, y)).ok_or("no extent") } else { Ok(Coord::new(x, y)) };
+    let (low, high) = (at(x0, y0)?, at(x1, y1)?);
     let (w, h) = (num(&case["size"][0]), num(&case["size"][1]));
     s.view_size = (w, h);
     let map = s.map_mut();
     map.basemap = rustgis_map::Basemap::Blank;
     map.paper = Some(rustgis_map::Rgba::rgb(255, 255, 255));
     (map.camera.bearing, map.camera.pitch) = (0.0, 0.0);
-    map.camera.fit_extent(&Extent::from_points(Coord::new(x0, y0), Coord::new(x1, y1)), w, h);
+    map.camera.fit_extent(&Extent::from_points(low, high), w, h);
     for l in &mut map.layers {
         l.visible = true;
     }
