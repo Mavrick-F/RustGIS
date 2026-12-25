@@ -558,8 +558,7 @@ fn damaged_files_end_in_errors_small() {
 }
 
 /// Everything in a file by path, and whether something in it is said to be wrong or left out.
-fn contents(data: &[u8]) -> (BTreeMap<String, String>, bool) {
-    let data = &data.to_vec();
+fn contents(data: &dyn Source) -> (BTreeMap<String, String>, bool) {
     let mut found = BTreeMap::new();
     let Ok(file) = File::open(data) else { return (found, true) };
     let mut told = !file.notes().is_empty();

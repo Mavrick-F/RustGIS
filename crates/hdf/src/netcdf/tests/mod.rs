@@ -423,7 +423,12 @@ fn follows_links_to_other_files() {
     assert_eq!(read(Some(&other)).unwrap().0, Values::Int64(vec![3, 4, 5]));
     assert!(matches!(read(None), Err(Error::Unsupported(message)) if message.contains("part.h5")));
     let alone = File::open(&data).unwrap();
-    assert_eq!(alone.notes, ["links to other files left out: 2, the first is \"gone\""]);
+    assert_eq!(alone.notes, ["links to other files left out: 3, the first is \"chain\""]);
+    // One link leads to the next.
+    let chain = file.variables.iter().find(|v| v.path == "chain").unwrap();
+    assert_eq!((chain.file.as_deref(), &chain.shape), (Some("part.h5"), &vec![2, 3]));
+    // Its name is almost what marks a dimension with no variable.
+    assert!(file.variables.iter().any(|v| v.name == "near"));
     // Of several scales, the last names the dimension.
     let two = file.variables.iter().find(|v| v.name == "two").unwrap();
     assert_eq!(file.dimensions[two.dimensions[0]].name, "b");
@@ -439,4 +444,17 @@ fn values_nobody_wrote_of_the_files_own_types() {
     for (name, value) in [("c", pair), ("e", Value::Enum(255, Some("none".into()))), ("l", Value::List(vec![]))] {
         assert_eq!(all(&file, &data, name), Values::User(vec![value; 3]), "{name}");
     }
+}
+
+#[test]
+fn an_attribute_shorter_than_its_shape_is_left_out_alone() {
+    let mut data = bytes(files::LINKS);
+    let name = data.windows(6).position(|w| w == b"short\0").unwrap();
+    let len = name + data[name..].windows(8).position(|w| w == 3_u64.to_le_bytes()).unwrap();
+    data[len] = 200;
+    let file = File::open(&data).unwrap();
+    let m = file.variables.iter().find(|v| v.name == "m").unwrap();
+    assert_eq!(m.attributes.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["whole"]);
+    let note = "attributes left out because the attribute \"short\" is shorter than its shape: 1, the first is \"m:short\"";
+    assert!(file.notes.iter().any(|n| n == note), "{:?}", file.notes);
 }

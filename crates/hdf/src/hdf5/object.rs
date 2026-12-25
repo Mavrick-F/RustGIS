@@ -341,10 +341,8 @@ impl Object {
         let space = Dataspace::parse(shared, &resolve(space, header::DATASPACE, flags & 2 != 0)?.data)?;
         let size = space.len().and_then(|n| usize::try_from(n).ok()?.checked_mul(parsed.size));
         let data = c.rest();
-        let bytes = size.and_then(|size| data.get(..size));
-        let Some(bytes) = bytes else {
-            return format_error(format!("the attribute \"{name}\" is shorter than its shape"));
-        };
+        // What is short is for `read` to say, so the object's other attributes can be read.
+        let bytes = size.and_then(|size| data.get(..size)).unwrap_or(data);
         let bytes = bytes.to_vec();
         Ok(Attribute { shared: shared.clone(), name, charset, order, datatype: Arc::new(parsed), space, bytes })
     }
@@ -352,6 +350,10 @@ impl Object {
 
 impl Attribute {
     pub fn read(&self, src: &dyn Source) -> Result<Values> {
+        let size = self.space.len().and_then(|n| usize::try_from(n).ok()?.checked_mul(self.datatype.size));
+        if size != Some(self.bytes.len()) {
+            return format_error(format!("the attribute \"{}\" is shorter than its shape", self.name));
+        }
         Values::load(&self.shared, src, self.datatype.clone(), self.space.shape().to_vec(), self.bytes.clone())
     }
 }
