@@ -708,7 +708,7 @@ fn series_style_follows_the_index_feature_in_both_frames() {
         layout.add(&m.name, (5.0 + i as f64 * 70.0, 5.0, 60.0, 65.0), frame)
     });
     let base = render(&layout, &mut maps, 72.0, &PageInfo::default()).unwrap();
-    layout.series = Some(MapSeries { frame, layer: "Tracts".into(), name_field: "name".into(), margin: 0.1, page: 0 });
+    layout.series = Some(MapSeries { frame, layer: "Tracts".into(), name_field: "name".into(), margin: 0.1, page: 0, keep_scale: false });
     let info = PageInfo::default();
     let unchanged = render(&layout, &mut maps, 72.0, &info).unwrap();
     assert_eq!(base.data(), unchanged.data());
