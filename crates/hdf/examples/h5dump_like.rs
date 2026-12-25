@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 
-use rustgis_hdf::hdf5::{Attribute, Class, Datatype, File, Kind, Layout, Object, Order, Selection, Target, Value, Values};
+use rustgis_hdf::hdf5::{Attribute, Class, Datatype, File, Files, Kind, Layout, Object, Order, Selection, Target, Value, Values};
 use rustgis_hdf::{Control, Error, Source};
 use serde_json::{Map, Value as Json, json};
 
@@ -16,8 +16,18 @@ struct Options {
     threads: usize,
 }
 
+/// The files next to the one being read, for what it keeps in others.
+struct Siblings(BTreeMap<String, Vec<u8>>);
+
+impl Files for Siblings {
+    fn open(&self, name: &str) -> Result<Option<&dyn Source>, Error> {
+        Ok(self.0.get(name).map(|bytes| bytes as &dyn Source))
+    }
+}
+
 struct Dump<'a> {
     src: &'a dyn Source,
+    siblings: Siblings,
     file: File,
     options: Options,
     /// The first path that led to each object.
@@ -31,16 +41,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut options = Options { out: None, values: 0, threads: 1 };
     let mut path = None;
+    let mut siblings = Siblings(BTreeMap::new());
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--out" => options.out = args.next().map(PathBuf::from),
             "--values" => options.values = args.next().and_then(|n| n.parse().ok()).unwrap_or(u64::MAX),
             "--threads" => options.threads = args.next().and_then(|n| n.parse().ok()).unwrap_or(1),
+            "--sibling" => {
+                let sibling = PathBuf::from(args.next().unwrap_or_default());
+                let name = sibling.file_name().map(|name| name.to_string_lossy().into_owned());
+                siblings.0.insert(name.unwrap_or_default(), std::fs::read(&sibling)?);
+            }
             _ => path = Some(arg),
         }
     }
     let Some(path) = path else {
-        return Err("usage: h5dump_like FILE [--out DIR] [--values MAX] [--threads N]".into());
+        return Err("usage: h5dump_like FILE [--out DIR] [--values MAX] [--threads N] [--sibling FILE]...".into());
     };
     if let Some(out) = &options.out {
         std::fs::create_dir_all(out)?;
@@ -49,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = File::open(&bytes)?;
     let (superblock, user_block) = (file.superblock_version(), file.user_block());
     let notes = file.notes().to_vec();
-    let mut dump = Dump { src: &bytes, options, seen: BTreeMap::new(), objects: Vec::new(), datasets: 0, errors: 0, file };
+    let mut dump = Dump { src: &bytes, siblings, options, seen: BTreeMap::new(), objects: Vec::new(), datasets: 0, errors: 0, file };
     let root = dump.file.root_address();
     dump.object("/", root);
     let whole = json!({
@@ -178,7 +194,7 @@ impl Dump<'_> {
     }
 
     fn dataset(&mut self, object: &Object, entry: &mut Map<String, Json>) -> Result<(), Error> {
-        let dataset = object.dataset(self.src)?;
+        let dataset = object.dataset_with(self.src, &self.siblings)?;
         let null = *dataset.dataspace() == rustgis_hdf::hdf5::Dataspace::Null;
         entry.insert("shape".into(), shape(dataset.shape(), null));
         entry.insert("max_shape".into(), json!(dataset.max_shape()));
@@ -192,14 +208,17 @@ impl Dump<'_> {
                 Layout::External(files) => {
                     json!({ "external": files.iter().map(|f| json!([f.name, f.offset, f.size])).collect::<Vec<_>>() })
                 }
-                Layout::Virtual => json!("virtual"),
+                Layout::Virtual(mappings) => json!({ "virtual": mappings.iter().map(|m| json!([m.file, m.dataset])).collect::<Vec<_>>() }),
             },
         );
         let filters = dataset.filters().iter().map(|f| json!({ "id": f.id, "name": f.name, "client": f.client }));
         entry.insert("filters".into(), filters.collect());
         entry.insert("fill".into(), json!(dataset.fill().value.as_deref().map(hex)));
         let control = Control { threads: self.options.threads, ..Control::default() };
-        let values = dataset.read(self.src, &Selection::all(dataset.shape()), &control)?;
+        let values = dataset.read_with(self.src, &self.siblings, &Selection::all(dataset.shape()), &control)?;
+        if !values.notes().is_empty() {
+            entry.insert("notes".into(), json!(values.notes()));
+        }
         if let Some(out) = &self.options.out {
             let name = format!("{}.bin", self.datasets);
             let write = |name: &str, bytes: &[u8]| std::fs::write(out.join(name), bytes).map_err(|e| Error::Format(format!("{name}: {e}")));
@@ -251,7 +270,9 @@ fn element(value: &Value) -> Json {
         Value::List(values) => values.iter().map(element).collect(),
         Value::Complex(re, im) => json!({ "complex": [number(*re), number(*im)] }),
         Value::Object(address) => json!({ "object": address }),
-        Value::Region { object, selection } => json!({ "region": object, "selection": hex(selection) }),
+        Value::Region { object, region } => json!({ "region": object, "selection": format!("{region:?}") }),
+        Value::Attribute { object, name } => json!({ "attribute": name, "object": object }),
+        Value::Elsewhere { file, reference } => json!({ "file": file, "reference": element(reference) }),
     }
 }
 

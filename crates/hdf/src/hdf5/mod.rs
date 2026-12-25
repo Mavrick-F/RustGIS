@@ -20,13 +20,17 @@ mod heap;
 mod object;
 #[cfg(not(target_arch = "wasm32"))]
 mod parallel;
+mod region;
 mod space;
 mod values;
+mod virtual_data;
 
 pub use convert::Order;
 pub use dataset::{Chunk, Dataset, ExternalFile, Fill, FillTime, Layout, Selection};
 pub use datatype::{Charset, Class, Datatype, FloatLayout, Member, Normalization, ReferenceKind, StringPad};
 pub use file::File;
 pub use object::{Attribute, Kind, Link, Object, Target};
+pub use region::{Along, Region};
 pub use space::Dataspace;
 pub use values::{Value, Values};
+pub use virtual_data::{Files, Mapping};

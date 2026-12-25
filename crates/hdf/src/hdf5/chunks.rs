@@ -11,7 +11,7 @@ use super::file::Shared;
 use crate::{Error, Result, Source, format_error};
 
 /// The most chunks one request may touch.
-const MAX_CHUNKS: u64 = 1 << 26;
+pub(super) const MAX_CHUNKS: u64 = 1 << 26;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Index {

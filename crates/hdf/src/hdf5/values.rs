@@ -7,6 +7,7 @@ use super::convert::{self, MAX_NUMBER, Order};
 use super::datatype::{Class, Datatype, Normalization, ReferenceKind, StringPad};
 use super::file::Shared;
 use super::heap::GlobalHeap;
+use super::region::Region;
 use crate::{Error, Result, Source};
 
 /// The elements a read returned.
@@ -17,6 +18,7 @@ pub struct Values {
     shape: Vec<u64>,
     bytes: Vec<u8>,
     heap: GlobalHeap,
+    notes: Vec<String>,
 }
 
 /// One element, taken apart.
@@ -34,10 +36,20 @@ pub enum Value {
     Complex(f64, f64),
     /// The object at an address; none for a reference to nothing.
     Object(Option<u64>),
-    /// A part of a dataset, with the selection as the file encodes it.
+    /// A part of the dataset at an address.
     Region {
         object: Option<u64>,
-        selection: Vec<u8>,
+        region: Region,
+    },
+    /// An attribute of the object at an address.
+    Attribute {
+        object: u64,
+        name: String,
+    },
+    /// A reference that leads into another file.
+    Elsewhere {
+        file: String,
+        reference: Box<Value>,
     },
 }
 
@@ -46,7 +58,17 @@ impl Values {
     pub(crate) fn load(shared: &Arc<Shared>, src: &dyn Source, datatype: Arc<Datatype>, shape: Vec<u64>, bytes: Vec<u8>) -> Result<Self> {
         let mut heap = GlobalHeap::default();
         load_heap(shared, src, &datatype, &[&bytes], &mut heap)?;
-        Ok(Self { shared: shared.clone(), datatype, shape, bytes, heap })
+        Ok(Self { shared: shared.clone(), datatype, shape, bytes, heap, notes: Vec::new() })
+    }
+
+    pub(crate) fn with_notes(mut self, notes: Vec<String>) -> Self {
+        self.notes = notes;
+        self
+    }
+
+    /// What was assumed about the values, such as a missing source read as the fill value.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
     }
 
     pub fn datatype(&self) -> &Datatype {
@@ -202,12 +224,50 @@ impl Values {
                 match heap_id(&mut c)? {
                     Some((address, index)) => {
                         let mut c = self.shared.cursor(self.heap.get(address, index)?);
-                        Value::Region { object: c.address()?, selection: c.rest().to_vec() }
+                        Value::Region { object: c.address()?, region: Region::parse(&mut c)? }
                     }
-                    None => Value::Region { object: None, selection: Vec::new() },
+                    None => Value::Region { object: None, region: Region::None },
                 }
             }
-            Class::Reference(_) => Value::Bytes(bytes.to_vec()),
+            Class::Reference(_) => self.revised_reference(bytes)?,
+        })
+    }
+
+    /// A reference as HDF5 1.12 and later write them.
+    fn revised_reference(&self, bytes: &[u8]) -> Result<Value> {
+        let mut c = self.shared.cursor(bytes);
+        let (kind, flags) = (c.u8()?, c.u8()?);
+        let elsewhere = flags & 1 != 0;
+        if kind == 0 {
+            return Ok(Value::Object(None));
+        }
+        if let Some((address, index, len)) = revised_place(&self.shared, bytes)? {
+            let block = self.heap.get(address, index)?;
+            c = self.shared.cursor(block.get(..len).unwrap_or(block));
+        }
+        // The object's token is its address, with zeros after it.
+        let token = usize::from(c.u8()?);
+        let width = token.min(8);
+        let object = c.uint(width)?;
+        c.skip(token - width)?;
+        let name = |c: &mut Cursor<'_>| {
+            let len = c.u16()?;
+            Ok::<_, Error>(text(c.bytes(len.into())?))
+        };
+        let file = if elsewhere { Some(name(&mut c)?) } else { None };
+        let value = match kind {
+            2 => Value::Object(Some(object)),
+            3 => {
+                // The selection's length and rank.
+                c.skip(8)?;
+                Value::Region { object: Some(object), region: Region::parse(&mut c)? }
+            }
+            4 => Value::Attribute { object, name: name(&mut c)? },
+            _ => return Err(Error::Unsupported(format!("a reference of type {kind}"))),
+        };
+        Ok(match file {
+            Some(file) => Value::Elsewhere { file, reference: Box::new(value) },
+            None => value,
         })
     }
 
@@ -233,6 +293,17 @@ fn heap_id(c: &mut Cursor<'_>) -> Result<Option<(u64, u32)>> {
     Ok(address.filter(|&at| at != 0).map(|at| (at, index)))
 }
 
+/// Where the rest of a revised reference is, with its length; none for one that is all in place.
+fn revised_place(shared: &Shared, bytes: &[u8]) -> Result<Option<(u64, u32, usize)>> {
+    let mut c = shared.cursor(bytes);
+    let (kind, flags) = (c.u8()?, c.u8()?);
+    if kind == 0 || kind == 2 && flags & 1 == 0 {
+        return Ok(None);
+    }
+    let len = c.u32()? as usize;
+    Ok(heap_id(&mut c)?.map(|(address, index)| (address, index, len)))
+}
+
 /// Loads what elements point at in the global heap, and what that points at in turn.
 fn load_heap(shared: &Shared, src: &dyn Source, datatype: &Datatype, elements: &[&[u8]], heap: &mut GlobalHeap) -> Result<()> {
     if !points_at_heap(datatype) {
@@ -253,8 +324,13 @@ fn load_heap(shared: &Shared, src: &dyn Source, datatype: &Datatype, elements: &
         Class::Array { base, .. } => load_heap(shared, src, base, elements, heap),
         Class::Sequence(_) | Class::VarText { .. } | Class::Reference(_) => {
             let is_reference = matches!(datatype.class, Class::Reference(_));
+            let is_revised = is_reference && datatype.class != Class::Reference(ReferenceKind::Region);
             let mut places = Vec::new();
             for element in elements.iter().flat_map(|bytes| bytes.chunks_exact(datatype.size)) {
+                if is_revised {
+                    places.extend(revised_place(shared, element)?);
+                    continue;
+                }
                 let mut c = shared.cursor(element);
                 let len = if is_reference { 1 } else { c.u32()? };
                 if let Some((address, index)) = heap_id(&mut c)?.filter(|_| len > 0) {
@@ -281,9 +357,10 @@ fn load_heap(shared: &Shared, src: &dyn Source, datatype: &Datatype, elements: &
     }
 }
 
-fn points_at_heap(datatype: &Datatype) -> bool {
+pub(crate) fn points_at_heap(datatype: &Datatype) -> bool {
     match &datatype.class {
-        Class::Sequence(_) | Class::VarText { .. } | Class::Reference(ReferenceKind::Region) => true,
+        Class::Reference(kind) => *kind != ReferenceKind::Object,
+        Class::Sequence(_) | Class::VarText { .. } => true,
         Class::Array { base, .. } => points_at_heap(base),
         Class::Compound(members) => members.iter().any(|m| points_at_heap(&m.datatype)),
         _ => false,
@@ -376,5 +453,51 @@ impl Number<'_> {
             Class::Float(layout) => convert::float(convert::load(bytes, layout.order), layout),
             _ => self.to_integer(bytes).unwrap_or_default() as f64,
         }
+    }
+}
+
+/// Turns elements of one numeric type into another, as HDF5 does: a number past the new type's
+/// ends becomes the end.
+pub(crate) fn converter<'a>(from: &'a Datatype, to: &'a Datatype) -> Result<Box<dyn Fn(&[u8], &mut [u8]) + 'a>> {
+    let unsupported = || Error::Unsupported("a virtual dataset whose type its sources' can't be turned into".into());
+    if let (Class::Text { pad: a, .. }, Class::Text { pad: b, .. }) = (&from.class, &to.class)
+        && a == b
+    {
+        let blank = if *a == StringPad::SpacePadded { b' ' } else { 0 };
+        return Ok(Box::new(move |from, to| {
+            to.fill(blank);
+            to.iter_mut().zip(from).for_each(|(to, from)| *to = *from);
+        }));
+    }
+    let source = number(from).ok_or_else(unsupported)?;
+    let target = number(to).ok_or_else(unsupported)?;
+    let order = target.order();
+    let put = move |n: u128, to: &mut [u8]| {
+        to.iter_mut().zip(n.to_le_bytes()).for_each(|(to, byte)| *to = byte);
+        match order {
+            Order::Little => {}
+            Order::Big => to.reverse(),
+            Order::Vax => {
+                to.reverse();
+                to.chunks_mut(2).for_each(<[u8]>::reverse);
+            }
+        }
+    };
+    match (target.plain(to.size), to.size) {
+        (Some(Plain::Float), 4) => Ok(Box::new(move |from, to| put((source.to_f64(from) as f32).to_bits().into(), to))),
+        (Some(Plain::Float), _) => Ok(Box::new(move |from, to| put(source.to_f64(from).to_bits().into(), to))),
+        (Some(plain), size) => {
+            let bits = 8 * size as u32;
+            let (low, high) = match plain {
+                Plain::Signed => (i128::MIN >> (128 - bits), i128::MAX >> (128 - bits)),
+                _ if bits > 127 => (0, i128::MAX),
+                _ => (0, (1 << bits) - 1),
+            };
+            Ok(Box::new(move |from, to| {
+                let n = source.to_integer(from).unwrap_or_else(|| source.to_f64(from) as i128);
+                put(n.clamp(low, high) as u128, to);
+            }))
+        }
+        (None, _) => Err(unsupported()),
     }
 }

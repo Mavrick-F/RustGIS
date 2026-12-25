@@ -13,6 +13,7 @@ use super::header::{self, Header};
 use super::heap::LocalHeap;
 use super::space::Dataspace;
 use super::values::Values;
+use super::virtual_data::{Files, Place};
 use crate::{Error, Result, Source, format_error};
 
 /// What an object is.
@@ -93,10 +94,19 @@ impl Object {
     }
 
     pub fn dataset(&self, src: &dyn Source) -> Result<Dataset> {
+        self.dataset_in(Place::new(src, None))
+    }
+
+    /// The dataset, with the size of one made of growing datasets in other files taken from them.
+    pub fn dataset_with(&self, src: &dyn Source, files: &dyn Files) -> Result<Dataset> {
+        self.dataset_in(Place::new(src, Some(files)))
+    }
+
+    pub(crate) fn dataset_in(&self, place: Place<'_>) -> Result<Dataset> {
         if self.kind() != Kind::Dataset {
             return format_error(format!("the object at address {} isn't a dataset", self.address));
         }
-        Dataset::read_header(&self.shared, src, &self.header)
+        Dataset::read_header(&self.shared, place, &self.header)
     }
 
     /// The type a named datatype names, or a dataset's elements have.
