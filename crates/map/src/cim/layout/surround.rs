@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use super::{APPROXIMATED, DROPPED, FRAME, MM_PER_PT, Making, dress, frame_place, turn, turned};
+use super::{APPROXIMATED, DROPPED, FRAME, MM_PER_PT, Making, dress, frame_place, settle, turn, turned};
 use crate::Rgba;
 use crate::cim::labels::text::{self, LAYOUT_TEXT, Says, TextLook, flag, list, num, object, word};
 use crate::cim::{Ctx, PT, kind, symbol};
@@ -58,21 +58,6 @@ pub(super) fn halo(look: &TextLook) -> TextHalo {
         width: width.into(),
         damaged: false,
     })
-}
-
-/// Marks `v` and what it holds as read: the parts of an element RustGIS draws its own way.
-fn settle(v: &Value, ctx: &mut Ctx, depth: usize) {
-    if depth > 12 {
-        return;
-    }
-    match v {
-        Value::Object(o) => {
-            ctx.seen(v);
-            o.values().for_each(|c| settle(c, ctx, depth + 1));
-        }
-        Value::Array(a) => a.iter().take(10_000).for_each(|c| settle(c, ctx, depth + 1)),
-        _ => {}
-    }
 }
 
 fn scale_bar(v: &Value, bar: &str, ctx: &mut Ctx) -> ElementKind {
@@ -153,6 +138,9 @@ fn scale_bar(v: &Value, bar: &str, ctx: &mut Ctx) -> ElementKind {
 
 fn north_arrow(v: &Value, ctx: &mut Ctx) -> ElementKind {
     let drawn = object(v, "pointSymbol").and_then(|s| symbol::read(s, GeometryType::Point, ctx));
+    if let Some(s) = object(v, "pointSymbol") {
+        settle(s, ctx, 0);
+    }
     ctx.approximated(APPROXIMATED, "north arrows of ArcGIS's fonts and symbols, drawn as RustGIS's own".to_string());
     let mut arrow = ElementKind::north_arrow(0);
     if let ElementKind::NorthArrow { fill, outline, .. } = &mut arrow {

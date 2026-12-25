@@ -970,7 +970,7 @@ pub const TYPES: &[Fate] = &[
     t("CIMglTFMarker3D", false, LossCode::DroppedArcgis3d),
     t("LasFilter", false, LossCode::DroppedArcgisSetting),
     t("RasterColormap", false, LossCode::DroppedArcgisSetting),
-    t("StatsHistogram", false, LossCode::DroppedArcgisSetting),
+    t("StatsHistogram", true, LossCode::DroppedArcgisSetting),
     t("TimeExtent", false, LossCode::DroppedArcgisSetting),
     t("TimeInstant", false, LossCode::DroppedArcgisSetting),
     t("TimeReference", false, LossCode::DroppedArcgisSetting),
