@@ -104,6 +104,10 @@ let kelvin = cf::Packing::of(&file.variables[i]).unpack(&stored);   // NaN where
 - `File::notes` says what was left out or assumed. Show it.
 - `File::plan` gives the byte ranges a read needs. When the source doesn't hold them, a call fails
   with `Error::Missing`: fetch, then call again.
+- Virtual datasets, external storage and links lead to other files. `File::open_with` and
+  `File::read_with` take them through the `Files` trait; `read_with` also gives notes about the
+  values read. A variable behind a link names its file in `Variable::file`.
+- Values a classic file ends before read as 0, as in NetCDF's library, and a note counts them.
 - `netcdf::cf` reads what the Climate and Forecast conventions say: packed, missing and unsigned
   values, which variables are coordinates and what they measure, map projections, flags, and dates
   in all six calendars.
@@ -121,4 +125,8 @@ diff ours.cdl theirs.cdl
 ```
 
 It takes `-h`, `-p`, `-v` and `-n`, which mean what they do for `ncdump`; notes go to standard
-error.
+error. Files that the one given leads to are looked up from its folder. Known differences:
+
+- text of a fixed length over 1 inside a compound or a list, which `ncdump` takes for single
+  characters;
+- names that aren't UTF-8, which are shown as Latin-1.
