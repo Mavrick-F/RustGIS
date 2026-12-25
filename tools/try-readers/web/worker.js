@@ -1,5 +1,5 @@
 // Fetches the byte ranges the readers ask for and answers with decoded blocks.
-let reader = null, source = null, gen = 0, queue = [], running = false, stats = null, ready, facts = null;
+let reader = null, source = null, gen = 0, queue = [], running = false, stats = null, ready, facts = null, current = null;
 const send = (m, move) => postMessage({ gen, stats: stats && { ...stats }, ...m }, move || []);
 const GAP = 16384;
 
@@ -7,10 +7,14 @@ async function range(at, len) {
   stats.requests++; stats.bytes += len;
   if (source.file) return new Uint8Array(await source.file.slice(at, at + len).arrayBuffer());
   if (source.parts) {
-    const out = new Uint8Array(len);
-    await Promise.all(Array.from({ length: Math.floor((at + len - 1) / source.block) - Math.floor(at / source.block) + 1 }, async (_, k) => {
-      const i = Math.floor(at / source.block) + k, piece = await part(i), start = i * source.block;
-      const a = Math.max(at, start), b = Math.min(at + len, start + piece.length); out.set(piece.subarray(a - start, b - start), a - at);
+    // A sample file's first bytes may be in the page itself; its pieces follow them.
+    const out = new Uint8Array(len), skip = source.head.length;
+    if (at < skip) out.set(source.head.subarray(at, Math.min(skip, at + len)));
+    if (at + len <= skip) return out;
+    const from = Math.max(at, skip) - skip, to = at + len - skip;
+    await Promise.all(Array.from({ length: Math.floor((to - 1) / source.block) - Math.floor(from / source.block) + 1 }, async (_, k) => {
+      const i = Math.floor(from / source.block) + k, piece = await part(i), start = i * source.block;
+      const a = Math.max(from, start), b = Math.min(to, start + piece.length); out.set(piece.subarray(a - start, b - start), a + skip - at);
     }));
     return out;
   }
@@ -22,7 +26,7 @@ async function range(at, len) {
 const parts = new Map();
 function part(i) {
   const key = source.parts + i; let p = parts.get(key);
-  if (!p) { p = fetch(source.parts + String(i).padStart(3, '0') + '.bin').then(async r => { if (!r.ok) throw new Error(`A piece of the sample file didn't load (${r.status}).`); return new Uint8Array(await r.arrayBuffer()); }); parts.set(key, p); p.catch(() => parts.delete(key)); if (parts.size > 40) parts.delete(parts.keys().next().value); }
+  if (!p) { p = fetch(source.parts + String(i).padStart(3, '0') + '.bin').then(async r => { if (!r.ok) throw new Error(`A piece of the sample file didn't load (${r.status}).`); return new Uint8Array(await r.arrayBuffer()); }); parts.set(key, p); p.catch(() => parts.delete(key)); if (parts.size > 12) parts.delete(parts.keys().next().value); }
   return p;
 }
 async function length() {
@@ -61,12 +65,12 @@ async function slice(m) {
 }
 async function run() {
   if (running) return; running = true;
-  try { while (queue.length) { const m = queue.shift(); try { await ready; if (m.t === 'open') await open(m); else if (m.gen !== gen) continue; else if (m.t === 'slice') await slice(m); else await block(m); } catch (e) { queue = queue.filter(q => q.t === 'open'); send({ t: 'error', text: String(e?.message || e) }); } } } finally { running = false; }
+  try { while (queue.length) { const m = queue.shift(); try { await ready; if (m.t === 'open') await open(m); else if (m.gen !== gen) continue; else if (m.t === 'slice') await slice(m); else { current = m.key; try { await block(m); } finally { current = null; } } } catch (e) { queue = queue.filter(q => q.t === 'open'); send({ t: 'error', text: String(e?.message || e) }); } } } finally { running = false; }
 }
 onmessage = ({ data: m }) => {
   if (m.t === 'init') { ready = wasm_bindgen({ module_or_path: m.wasm }); return; }
   if (m.t === 'open') queue = [m];
-  else if (m.t === 'blocks') queue = queue.filter(q => q.t !== 'block').concat(m.ask.map(a => ({ ...a, t: 'block', gen: m.gen })));
+  else if (m.t === 'blocks') queue = queue.filter(q => q.t !== 'block').concat(m.ask.filter(a => a.key !== current).map(a => ({ ...a, t: 'block', gen: m.gen })));
   else queue.push(m);
   run();
 };

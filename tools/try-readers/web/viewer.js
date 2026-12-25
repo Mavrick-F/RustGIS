@@ -4,7 +4,7 @@ const $ = id => document.getElementById(id);
 const canvas = $('map'), ctx = canvas.getContext('2d');
 const BLOCK = 512, KEEP = 160;
 let info = null, view = { s: 1, x: 0, y: 0 }, blocks = new Map(), wanted = new Set(), gen = 0, refs = null, sheet = null, step = 0;
-let stats = { bytes: 0, requests: 0, same: 0, differ: 0, ms: 0, pixels: 0 }, busy = 0, variable = null, playing = 0;
+let stats = { bytes: 0, requests: 0, same: 0, differ: 0, ms: 0, pixels: 0 }, busy = 0, variable = null, playing = 0, failed = false;
 
 const workerCode = document.getElementById('glue').textContent + '\n' + document.getElementById('worker').textContent;
 const worker = new Worker(URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' })));
@@ -16,7 +16,7 @@ const size = n => n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 1 : 2) + ' MB' : n >= 
 const say = (text, bad) => { $('status').textContent = text; $('status').classList.toggle('bad', !!bad); };
 
 function open(source, label, reference) {
-  gen++; info = null; blocks.clear(); wanted.clear(); refs = reference || null; sheet = null; step = 0; stop();
+  gen++; info = null; failed = false; blocks.clear(); wanted.clear(); refs = reference || null; sheet = null; step = 0; stop();
   stats = { bytes: 0, requests: 0, same: 0, differ: 0, ms: 0, pixels: 0 };
   $('name').textContent = label; $('variables').hidden = true; $('steps').hidden = true; $('hover').textContent = '';
   say('Reading the header…'); count();
@@ -32,14 +32,14 @@ worker.onmessage = ({ data: m }) => {
     const c = new OffscreenCanvas(m.w, m.h); c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(m.rgba), m.w, m.h), 0, 0);
     blocks.set(m.key, { c, used: performance.now() }); compare(refs?.blocks?.[m.key], m.hash);
     if (blocks.size > KEEP) for (const [k] of [...blocks].sort((a, b) => a[1].used - b[1].used).slice(0, 30)) blocks.delete(k);
-    say(''); draw();
+    draw();
   }
   if (m.t === 'slice') {
     busy = 0; stats.ms += m.ms; stats.pixels += m.w * m.h; sheet = m; paint();
     compare(refs?.variable === m.name ? refs.steps?.[m.at] : null, m.hash);
     say(''); draw(); if (m.at !== step) ask(); else if (playing) setTimeout(next, 120);
   }
-  if (m.t === 'error') { busy = 0; wanted.clear(); stop(); say(m.text, true); }
+  if (m.t === 'error') { busy = 0; failed = true; stop(); say(m.text, true); }
   count();
 };
 
@@ -94,7 +94,6 @@ function paint() {
 
 const dims = () => info?.kind === 'jp2' ? [info.width, info.height] : variable ? [variable.shape.at(-1), variable.shape.at(-2)] : [1, 1];
 function fit(w, h) { const W = canvas.clientWidth, H = canvas.clientHeight; view.s = info.kind === 'jp2' ? Math.max(W / w, H / h) : Math.min(W / w, H / h); view.x = w / 2; view.y = h / 2; }
-function level() { let r = 0; while (r < info.levels && view.s * 2 ** (r + 1) <= 1.01) r++; return r; }
 
 let queued = 0;
 function draw() { if (!queued) queued = requestAnimationFrame(render); }
@@ -115,7 +114,7 @@ function render() {
       else if (r === r0) ask.push({ key, r, x: bx * span, y: by * span, w: a - bx * span, h: e - by * span, far: Math.hypot(bx * span + span / 2 - view.x, by * span + span / 2 - view.y) });
     }
   }
-  ask.sort((p, q) => p.far - q.far); wanted = new Set(ask.map(a => a.key)); worker.postMessage({ t: 'blocks', gen, ask }); if (ask.length) say('Decoding…');
+  ask.sort((p, q) => p.far - q.far); wanted = new Set(ask.map(a => a.key)); if (failed) return; worker.postMessage({ t: 'blocks', gen, ask }); say(ask.length ? 'Decoding…' : '');
 }
 
 function zoom(f, px, py) { if (!info) return; const W = canvas.clientWidth, H = canvas.clientHeight, [w, h] = dims(), least = Math.min(W / w, H / h) * .8;
@@ -143,7 +142,7 @@ $('file').onchange = e => { const f = e.target.files[0]; if (f) open({ file: f }
 addEventListener('dragover', e => e.preventDefault()); addEventListener('drop', e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) open({ file: f }, f.name); });
 $('address').addEventListener('submit', e => { e.preventDefault(); const u = $('url').value.trim(); if (!/^https:\/\//.test(u)) return say('Paste a full address that starts with https://', true); open({ url: u }, u.split('/').slice(-3).join('/')); });
 const samples = JSON.parse(document.getElementById('samples').textContent), served = document.body.dataset.mode === 'page';
-for (const s of samples) $(s.button).onclick = async () => { let ref = null; try { ref = s.refs; } catch {} open(served ? { parts: new URL(s.parts, document.baseURI).href, block: s.block, length: s.length } : { url: s.url }, s.label, ref); };
+for (const s of samples) $(s.button).onclick = async () => { let ref = null; try { ref = s.refs; } catch {} open(served ? { parts: new URL(s.parts, document.baseURI).href, block: s.block, length: s.length, head: Uint8Array.from(atob(s.head.split(',')[1] || ''), c => c.charCodeAt(0)) } : { url: s.url }, s.label, ref); };
 new ResizeObserver(draw).observe(canvas);
 $(samples[0].button).click();
 }
