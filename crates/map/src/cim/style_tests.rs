@@ -256,6 +256,17 @@ fn class_breaks_keep_their_bounds_and_draw_the_rest_as_the_file_says() {
     let Renderer::Graduated { breaks, min, rest, field, .. } = r else { panic!() };
     assert_eq!((breaks.as_slice(), *min, field.as_str()), ([10.0, 20.0].as_slice(), 1.0, "POP"));
     assert!(rest.is_some_and(|r| r.fill.a() == 0));
+    // A file leaves out a number that is 0, and one that isn't a number is none.
+    let mut zero = v.clone();
+    zero["breaks"][0].as_object_mut().unwrap().remove("upperBound");
+    zero.as_object_mut().unwrap().remove("minimumBreak");
+    let of = |v: &Value| match style(v, GeometryType::Polygon).0.renderer {
+        Some(Renderer::Graduated { breaks, min, .. }) => (breaks, min),
+        _ => panic!(),
+    };
+    assert_eq!(of(&zero), (vec![0.0, 20.0], 0.0));
+    zero["minimumBreak"] = json!(null);
+    assert!(of(&zero).1 < -1e30);
     v["showInAscendingOrder"] = json!(false);
     v["normalizationType"] = json!("Field");
     v["normalizationField"] = json!("AREA");
@@ -320,6 +331,58 @@ fn raster_classes_hide_what_is_outside_them() {
     let r = r.unwrap();
     assert_eq!((r.mask.min, r.mask.max), (Some(0.0), Some(9.0)));
     assert!(matches!(r.renderer, RasterRenderer::Classify { breaks, .. } if breaks == [5.0, 9.0]));
+}
+
+/// A file leaves out a number that is 0.
+#[test]
+fn a_raster_class_that_ends_at_0_is_kept() {
+    let b = |to: Value, red: u8| json!({"type": "CIMRasterClassBreak", "upperBound": to, "label": "", "color": rgb(red, 2, 3)});
+    let mut zero = b(json!(0), 2);
+    zero.as_object_mut().unwrap().remove("upperBound");
+    let mut v = json!({"type": "CIMRasterClassifyColorizer", "minimumBreak": -4.1, "classBreaks": [b(json!(-2), 1), zero, b(json!(0.1), 3)]});
+    let r = raster(&v).0.unwrap();
+    let RasterRenderer::Classify { breaks, .. } = &r.renderer else { panic!() };
+    assert_eq!(breaks.as_slice(), [-2.0, 0.0, 0.1]);
+    // The cells at the ends show, rounded as they are.
+    assert_eq!([-4.1f32, 0.1, -4.2, 0.2].map(|c| r.mask.hides(c)), [false, false, true, true]);
+    v.as_object_mut().unwrap().remove("minimumBreak");
+    assert_eq!(raster(&v).0.unwrap().mask.min, Some(0.0));
+    v["classBreaks"] = json!([b(json!(-5), 1), b(json!(-2), 2)]);
+    assert_eq!(raster(&v).0.unwrap().mask.min, None);
+}
+
+#[test]
+fn values_excluded_from_raster_classes_are_hidden() {
+    let mut v = json!({"type": "CIMRasterClassifyColorizer", "exclusionValues": [7, 3],
+        "classBreaks": [{"type": "CIMRasterClassBreak", "upperBound": 9, "label": "", "color": rgb(1, 2, 3)}]});
+    let (r, notes) = raster(&v);
+    assert_eq!((r.unwrap().mask.values, notes.len()), (vec![3.0, 7.0], 0));
+    v["exclusionRanges"] = json!([1, 2]);
+    v["useExclusionColor"] = json!(true);
+    v["exclusionColor"] = rgb(1, 1, 1);
+    assert_eq!(raster(&v).1.len(), 2);
+}
+
+/// The numbers Esri's documentation gives each stretch.
+#[test]
+fn a_composites_bands_are_stretched_each_by_its_own_statistics() {
+    let of = |lo: i32, hi: i32| json!({"type": "StatsHistogram", "min": lo, "max": hi, "mean": (lo + hi) / 2, "stddev": 10,
+        "limitMin": lo, "limitMax": hi, "histogram": [5, 45, 45, 5]});
+    let mut v = json!({"type": "CIMRasterRGBColorizer", "stretchType": "StandardDeviations", "standardDeviationsParam": 1.5,
+        "redBandIndex": 3, "greenBandIndex": 2, "blueBandIndex": 1, "stretchStatsRed": of(0, 100), "stretchStatsGreen": of(-40, 0),
+        "stretchStatsBlue": of(100, 120), "saturation": 100, "useAlphaBand": true, "alphaBandIndex": 3});
+    let (r, notes) = raster(&v);
+    assert!(notes.is_empty(), "{notes:?}");
+    let r = r.unwrap();
+    assert_eq!(r.renderer, RasterRenderer::Rgb { red: 3, green: 2, blue: 1 });
+    // No further than the values go.
+    assert_eq!(r.stretch, Stretch::custom_bands([[35.0, 65.0], [-35.0, -5.0], [100.0, 120.0]]));
+    v["stretchType"] = json!("MinimumMaximum");
+    assert_eq!(raster(&v).0.unwrap().stretch, Stretch::custom_bands([[0.0, 100.0], [-40.0, 0.0], [100.0, 120.0]]));
+    v["stretchType"] = json!("DefaultFromSource");
+    v["saturation"] = json!(40);
+    v["alphaBandIndex"] = json!(1);
+    assert_eq!(raster(&v).1.len(), 3);
 }
 
 /// Values of the wrong type everywhere, and objects within each other, are read without a crash.
@@ -470,8 +533,8 @@ fn every_enumerated_value_is_drawn_or_said() {
             &stretched,
             "",
             "stretchType",
-            &["None", "DefaultFromSource", "Custom", "StandardDeviations", "HistogramEqualize", "MinimumMaximum", "PercentMinimumMaximum"],
-            &["HistogramSpecification", "Count", "ESRI", "SquareRoot", "Logarithm"],
+            &["None", "Custom", "StandardDeviations", "HistogramEqualize", "MinimumMaximum", "PercentMinimumMaximum"],
+            &["DefaultFromSource", "HistogramSpecification", "Count", "ESRI", "SquareRoot", "Logarithm"],
         ),
         (
             &stretched,

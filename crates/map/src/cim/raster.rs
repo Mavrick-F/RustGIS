@@ -156,20 +156,20 @@ fn bounds(v: &Value, by: &str, stats: &str, custom: [&str; 2], deviations: f64) 
     };
     let s = get(v, stats);
     let of = |k: &str| s.and_then(|s| num(s, k));
-    // A minimum of 0 may be left out.
-    let range = || Some([of("min").unwrap_or(0.0), of("max")?]).filter(|r| r[1] > r[0]);
+    // (A file leaves out a number that is 0.)
+    let range = || s.map(|_| [of("min").unwrap_or(0.0), of("max").unwrap_or(0.0)]).filter(|r| r[1] > r[0]);
     match by {
         "Custom" => given(),
         "MinimumMaximum" if flag(v, "useCustomStretchMinMax") => given(),
         "MinimumMaximum" => range(),
         "StandardDeviations" => {
-            let ([lo, hi], mean, sd) = (range()?, of("mean")?, of("stddev").filter(|s| *s > 0.0)?);
+            let ([lo, hi], mean, sd) = (range()?, of("mean").unwrap_or(0.0), of("stddev").filter(|s| *s > 0.0)?);
             Some([(mean - deviations * sd).max(lo), (mean + deviations * sd).min(hi)]).filter(|b| b[1] > b[0])
         }
         "PercentMinimumMaximum" => {
             let s = s?;
             let counts = numbers(s, "histogram");
-            let (lo, hi) = (num(s, "limitMin").unwrap_or(0.0), num(s, "limitMax")?);
+            let (lo, hi) = (num(s, "limitMin").unwrap_or(0.0), num(s, "limitMax").unwrap_or(0.0));
             let total: f64 = counts.iter().filter(|c| **c > 0.0).sum();
             if counts.len() < 2 || hi <= lo || total <= 0.0 {
                 return None;
@@ -210,7 +210,11 @@ fn stretch(v: &Value, by: &str, known: Option<Stretch>, deviations: f64, ctx: &m
             high: num_or(v, "maxPercent", 0.0).clamp(0.0, 49.0),
         }),
         "HistogramEqualize" => Stretch::HistogramEqualize,
-        "" | "DefaultFromSource" => Stretch::MinMax,
+        "" => Stretch::MinMax,
+        "DefaultFromSource" => {
+            ctx.approximated(APPROXIMATED, "the stretch a raster's source asks for, drawn minimum to maximum");
+            Stretch::MinMax
+        }
         other => {
             ctx.approximated(APPROXIMATED, format!("a raster stretch of type {other:?}, drawn minimum to maximum"));
             Stretch::MinMax
@@ -240,6 +244,13 @@ fn rgb(v: &Value, gamma: &mut f64, ctx: &mut Ctx) -> (RasterRenderer, Stretch) {
     if ["useRedBand", "useGreenBand", "useBlueBand"].iter().any(|k| get(v, k).and_then(Value::as_bool) == Some(false)) {
         ctx.approximated(APPROXIMATED, "a composite with a color switched off, drawn with all three");
     }
+    if flag(v, "useAlphaBand") && num_or(v, "alphaBandIndex", 0.0) != 3.0 {
+        ctx.approximated(APPROXIMATED, "a composite see-through by another band than the fourth, drawn by the file's own");
+    }
+    // (0 where the file has none, 100 as it is.)
+    if ![0.0, 100.0].contains(&num_or(v, "saturation", 0.0)) {
+        ctx.approximated(APPROXIMATED, "a composite's saturation, not applied");
+    }
     if flag(v, "displayBackgroundValue") {
         ctx.approximated(APPROXIMATED, "the background color of a raster's composite, not hidden");
     }
@@ -267,7 +278,7 @@ fn classify(v: &Value, mask: &mut RasterMask, ctx: &mut Ctx) -> Option<(RasterRe
             ctx.seen(c);
         }
         let shown = get(c, "color").and_then(|c| colour(c, ctx)).unwrap_or(Rgba::TRANSPARENT);
-        if let Some(b) = num(c, "upperBound") {
+        if let Some(b) = super::renderer::number_kept(c, "upperBound") {
             found.push((b, shown, text(c, "label").to_string()));
         }
     }
@@ -278,10 +289,21 @@ fn classify(v: &Value, mask: &mut RasterMask, ctx: &mut Ctx) -> Option<(RasterRe
         ramp(r, "", ctx);
     }
     // ArcGIS draws no value outside the classes.
-    mask.min = num(v, "minimumBreak");
-    mask.max = Some(last);
-    if !list(v, "exclusionRanges").is_empty() || !list(v, "exclusionValues").is_empty() {
-        ctx.approximated(APPROXIMATED, "values excluded from a raster's classes, drawn with them");
+    // (A bound is a cell's value, in more digits than the cell may have. Classes all below 0 whose
+    // file gives no least value have none.)
+    let near = |v: f64| f64::from(v as f32);
+    mask.min = num(v, "minimumBreak").or((last >= 0.0).then_some(0.0)).map(|m| m.min(near(m)));
+    mask.max = Some(last.max(near(last)));
+    let coloured = flag(v, "useExclusionColor") && get(v, "exclusionColor").and_then(|c| colour(c, ctx)).is_some_and(|c| c.a() > 0);
+    let excluded = numbers(v, "exclusionValues");
+    if coloured && !excluded.is_empty() {
+        ctx.approximated(APPROXIMATED, "a color for values excluded from a raster's classes, left clear");
+    }
+    mask.values.extend(excluded.into_iter().filter(|v| v.is_finite()).take(MAX_CLASSES));
+    mask.values.sort_by(f64::total_cmp);
+    mask.values.dedup();
+    if !list(v, "exclusionRanges").is_empty() {
+        ctx.approximated(APPROXIMATED, "ranges of values excluded from a raster's classes, drawn with them");
     }
     if flag(v, "useHillshade") {
         ctx.approximated(APPROXIMATED, "the hillshade under a raster's classes, drawn without");
