@@ -383,6 +383,7 @@ mod tests {
                 |&item, (i, r)| {
                     assert_eq!((i, r), (item, item * 3), "{threads} threads");
                     seen.push(item);
+                    // Results produced so far that had not yet been consumed when this item arrived.
                     most_waiting = most_waiting.max(made.load(std::sync::atomic::Ordering::SeqCst) - seen.len() + 1);
                     Ok(())
                 },
@@ -409,7 +410,7 @@ mod tests {
             |&item, ()| if item == 5 { Err("stop".to_string()) } else { Ok(()) },
         );
         assert_eq!(r, Err("stop".to_string()));
-        assert!(made.load(std::sync::atomic::Ordering::SeqCst) <= 2 * 2 * RUN_PER_THREAD);
+        assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 2 * 2 * RUN_PER_THREAD);
     }
 
     /// The raster row workers inherit the initiating predicate, rather than creating a root

@@ -4511,7 +4511,7 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
             }
             Ok(scratch)
         })?;
-        let rests = crate::parallel::try_map_on(
+        crate::parallel::try_map_runs_on(
             &pairs,
             workers,
             || (),
@@ -4545,13 +4545,14 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                 };
                 Ok::<_, String>(rest)
             },
+            |&(z, _), rest| {
+                if let Some((rest, overlaid)) = rest {
+                    rounded_rest += usize::from(overlaid);
+                    out.push_next(Some(rest), overlay_row(ds, None, ov, zone_attrs(z)));
+                }
+                Ok(())
+            },
         )?;
-        for (z, rest) in zones.iter().zip(rests) {
-            if let Some((rest, overlaid)) = rest {
-                rounded_rest += usize::from(overlaid);
-                out.push_next(Some(rest), overlay_row(ds, None, ov, zone_attrs(z)));
-            }
-        }
     }
     let n = out.features.len();
     let mut r = result(out, format!("{}: {n} features", op.name()))?;
@@ -5209,8 +5210,14 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         crate::control::reached(done);
         let n = records.len() as i64;
         // Its records' polygons in their order, as one list: each record has one ([`has_polygon`]).
-        let parts: Vec<geo::Polygon<f64>> =
-            records.iter().filter_map(|&r| ds.features.geometry(r).and_then(polygon_of)).flat_map(|m| m.0).collect();
+        let mut parts = Vec::with_capacity(records.len());
+        for &r in &records {
+            crate::control::check()?;
+            if let Some(mp) = ds.features.geometry(r).and_then(polygon_of) {
+                parts.extend(mp.0);
+            }
+        }
+        crate::control::check()?;
         // Let go of once read into the overlay, not held beside it.
         let u = rustgis_data::overlay::union_all_owned(parts);
         let mut attrs = if fi.is_some() { vec![key, Value::Int(n)] } else { vec![Value::Int(n)] };

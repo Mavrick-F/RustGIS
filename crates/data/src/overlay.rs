@@ -475,6 +475,8 @@ where
 /// [`union_all`] of polygons made for it alone: the same union, which lets go of them once their
 /// rings are read, before the overlay runs, so they aren't held beside it. For a union of a whole
 /// layer's polygons (Dissolve), what the overlay needs is then held once, not with its input too.
+/// Like [`union_all`], it performs one uninterrupted union with no internal Cancel check; callers
+/// check for cancellation before calling it and between groups.
 pub fn union_all_owned(mut polys: Vec<Polygon<f64>>) -> MultiPolygon<f64> {
     polys.retain(finite);
     // Brought near first, as [`union_all`] brings them, moved where they are rather than copied.
