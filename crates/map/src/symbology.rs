@@ -3595,7 +3595,7 @@ fn jenks(sorted: &[f64], k: usize) -> Vec<f64> {
 }
 
 /// The label sizes `labels.style` accepts, in points (Labeling › Text Symbol).
-pub const LABEL_SIZE: std::ops::RangeInclusive<f64> = 4.0..=72.0;
+pub const LABEL_SIZE: std::ops::RangeInclusive<f64> = 1.0..=72.0;
 
 /// The most label classes a layer keeps besides its Default class.
 pub const MAX_LABEL_CLASSES: usize = 64;
@@ -3726,7 +3726,8 @@ pub struct LabelClass {
     #[serde(default, deserialize_with = "de_label_parts", skip_serializing_if = "Option::is_none")]
     pub in_view: Option<LabelParts>,
     /// A label at a corner of a round marker sits by its edge, as ArcGIS places it, not by the
-    /// corner of the square round it.
+    /// corner of the square round it. With [`Self::other_positions`], one whole in the view goes
+    /// before one past its edge.
     #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
     pub hugs: bool,
     /// A point's label that fits nowhere on one line tries the same places on two ([`stacked`],

@@ -65,6 +65,13 @@ pub struct LegendSpacing {
     pub over: Vec<(String, String)>,
     pub over_text: f64,
     pub over_gap: f64,
+    /// The text over a layer and those after it, such as their group's name, above its own name, by
+    /// the layer's name; sized and spaced as `over`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<(String, String)>,
+    /// The layers in one symbol shown by their patch alone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bare: Vec<String>,
 }
 
 impl Default for LegendSpacing {
@@ -82,22 +89,51 @@ impl Default for LegendSpacing {
             over: Vec::new(),
             over_text: 10.0,
             over_gap: 5.0,
+            groups: Vec::new(),
+            bare: Vec::new(),
         }
     }
 }
 
 impl LegendSpacing {
     pub(super) fn clamp(&mut self) {
-        let LegendSpacing { text_size, title, name, class, item, patch, column, min_text, unnamed, over, over_text, over_gap } = self;
+        let LegendSpacing {
+            text_size,
+            title,
+            name,
+            class,
+            item,
+            patch,
+            column,
+            min_text,
+            unnamed,
+            over,
+            over_text,
+            over_gap,
+            groups,
+            bare,
+        } = self;
         clamp_all([title, name, class, item, patch, column, min_text, over_text, over_gap]);
         *text_size = if text_size.is_finite() { text_size.clamp(1.0, MOST) } else { 10.0 };
         unnamed.truncate(10_000);
         over.truncate(10_000);
+        groups.truncate(10_000);
+        bare.truncate(10_000);
     }
 
     /// The text over the classes of the layer `name`.
     pub fn text_over(&self, name: &str) -> Option<&str> {
         self.over.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, t)| t.as_str())
+    }
+
+    /// The text over the layer `name` and those after it.
+    pub fn group_over(&self, name: &str) -> Option<&str> {
+        self.groups.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, t)| t.as_str())
+    }
+
+    /// Whether the layer `name`, in one symbol, is shown by its patch alone.
+    pub fn is_bare(&self, name: &str) -> bool {
+        self.bare.iter().any(|n| n.eq_ignore_ascii_case(name))
     }
 
     /// Whether the layer `name` is listed without its name.

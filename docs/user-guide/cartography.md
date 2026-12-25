@@ -836,13 +836,13 @@ Label classes are described below.
 Turn labels on per layer (Labeling › Labels › **Label**), then:
 
 - **Label field and text**: the field the labels show
-  (`labels.field={"layer": "Cities", "field": "name"}`), and the text symbol's size (4–72 points),
+  (`labels.field={"layer": "Cities", "field": "name"}`), and the text symbol's size (1–72 points),
   colour, halo, bold and italic (`labels.style={"layer": "Cities", "size": 12, "color": "#5A1E0A", "halo": true}`).
 - **By expression**: a class's **Text**, **Size**, **Color** and **Angle** per feature from an
   [expression](expressions.md) (Labeling pane › Content › **By Expression**). The text replaces
   the field's, as in `"name" || ' (' || round(pop_max / 1e6, 1) || ' M)'`, so a class with a
   text expression needs no field; a feature whose text is null or blank isn't labelled (in the
-  example, one with no name). The size is in points (kept within 4–72), the colour is text as
+  example, one with no name). The size is in points (kept within 1–72), the colour is text as
   for [symbols](#symbols-by-expression) (`'#d7301f'`, `'navy'`, `'r,g,b[,a]'`), and the angle
   turns a point's or polygon's label about its centre, in degrees clockwise, kept upright (one
   past 90° reads from its other end, as labels along lines do; those keep the line's angle). Where an expression gives null, or text that isn't a colour,

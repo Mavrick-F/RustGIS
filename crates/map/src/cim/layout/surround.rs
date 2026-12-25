@@ -99,10 +99,16 @@ fn scale_bar(v: &Value, bar: &str, ctx: &mut Ctx) -> ElementKind {
     let size = |key: &str, usual: f64| num(v, key).unwrap_or(usual).max(0.0);
     let line = look_of(if bar == "CIMScaleLine" { "lineSymbol" } else { "frameSymbol" }, ctx).stroke;
     let shows = |what: &str| word(v, "markFrequency").contains(what);
+    if !matches!(word(v, "markFrequency"), "" | "None" | "Divisions" | "DivisionsAndSubdivisions")
+        || !matches!(word(v, "labelFrequency"), "" | "Divisions" | "DivisionsAndFirstMidpoint")
+    {
+        ctx.approximated(APPROXIMATED, "where a scale bar has its numbers and marks".to_string());
+    }
     let marks = ScaleMarks {
-        division: if bar == "CIMScaleLine" { size("divisionMarkHeight", 7.0) } else { 0.0 },
+        // (A mark is as wide as the bar's line.)
+        division: if bar == "CIMScaleLine" && word(v, "markFrequency") != "None" { size("divisionMarkHeight", 7.0) } else { 0.0 },
         subdivision: if bar == "CIMScaleLine" && shows("Subdivision") { size("subdivisionMarkHeight", 5.0) } else { 0.0 },
-        width: line.map_or(1.0, |(_, w)| w / PT),
+        width: line.map_or(1.0, |(_, w)| w),
         bar: size("barHeight", 10.0),
         double: word(v, "style").starts_with("Double"),
         gap: size("labelGap", 3.0),
@@ -209,8 +215,8 @@ fn legend(v: &Value, made: &mut Making, ctx: &mut Ctx) {
     }
     let mut layers: Vec<ListedLayer> = Vec::new();
     let mut hidden: Vec<String> = Vec::new();
-    let (mut named, mut counted, mut broken, mut other, mut grouped) = (0usize, false, false, 0usize, 0usize);
-    let (mut label, mut layer_name, mut heading, mut patch) = (None, None, None, None);
+    let (mut named, mut counted, mut broken, mut other) = (0usize, false, false, 0usize);
+    let (mut label, mut layer_name, mut heading, mut group, mut patch) = (None, None, None, None, None);
     for item in list(v, "items").iter().take(1000) {
         let k = kind(item);
         if !matches!(k, "CIMHorizontalLegendItem" | "CIMVerticalLegendItem" | "CIMNestedLegendItem" | "CIMHorizontalBarLegendItem") {
@@ -223,6 +229,7 @@ fn legend(v: &Value, made: &mut Making, ctx: &mut Ctx) {
             label = look("labelSymbol", ctx);
             layer_name = look("layerNameSymbol", ctx);
             heading = look("headingSymbol", ctx);
+            group = look("groupLayerNameSymbol", ctx).filter(|_| flag(item, "showGroupLayerName"));
             let side = |key: &str| num(item, key).filter(|s| *s > 0.0);
             patch = Some((side("patchWidth"), side("patchHeight")));
         }
@@ -239,7 +246,6 @@ fn legend(v: &Value, made: &mut Making, ctx: &mut Ctx) {
         named += usize::from(shows);
         broken |= flag(item, "newColumn");
         counted |= flag(item, "showCounts");
-        grouped += usize::from(flag(item, "showGroupLayerName"));
         layers.push(ListedLayer {
             uri: word(item, "layer").to_string(),
             name,
@@ -247,13 +253,12 @@ fn legend(v: &Value, made: &mut Making, ctx: &mut Ctx) {
             unnamed: !shows,
             headed: flag(item, "showHeading"),
             heading: None,
+            grouped: flag(item, "showGroupLayerName"),
+            group: None,
         });
     }
     if other > 0 {
         ctx.approximated(APPROXIMATED, "legend items laid out otherwise than patch then label, drawn patch first".to_string());
-    }
-    if grouped > 0 {
-        ctx.approximated(APPROXIMATED, "legend items that name their layer's group, left without it".to_string());
     }
     if broken {
         ctx.approximated(APPROXIMATED, "legend items that start a column, placed where the columns fill".to_string());
@@ -291,8 +296,11 @@ fn legend(v: &Value, made: &mut Making, ctx: &mut Ctx) {
         min_text: num(v, "minFontSize").unwrap_or(4.0),
         unnamed: Vec::new(),
         over: Vec::new(),
-        over_text: heading.map_or(look.size, |h: text::TextLook| h.size),
-        over_gap: gap("headingGap"),
+        // Of the two kinds of heading, those of the groups, where the first item shows its own.
+        over_text: group.as_ref().or(heading.as_ref()).map_or(look.size, |h: &text::TextLook| h.size),
+        over_gap: gap(if group.is_some() { "groupLayerNameGap" } else { "headingGap" }),
+        groups: Vec::new(),
+        bare: Vec::new(),
     };
     let element = ElementKind::Legend {
         frame: 0,
@@ -478,12 +486,23 @@ mod tests {
     }
 
     #[test]
+    fn a_scale_line_is_as_wide_as_its_symbol() {
+        let stroke =
+            json!({"type": "CIMSolidStroke", "enable": true, "width": 1.5, "color": {"type": "CIMRGBColor", "values": [0, 0, 0, 100]}});
+        let v = json!({"type": "CIMScaleLine", "frame": ring(1.0, 1.0, 5.0, 2.0),
+            "lineSymbol": {"type": "CIMSymbolReference", "symbol": {"type": "CIMLineSymbol", "symbolLayers": [stroke]}}});
+        let (l, _) = layout(json!([frame("A"), v]));
+        let ElementKind::ScaleBar { marks: Some(marks), .. } = &l.layout.elements[1].kind else { panic!("a scale bar") };
+        assert!((marks.width - 1.5).abs() < 1e-6, "{}", marks.width);
+    }
+
+    #[test]
     fn a_north_arrow_keeps_the_turn_it_was_worked_out_to() {
         let v =
             json!({"type": "CIMMarkerNorthArrow", "rotation": 0.4, "rotationCenter": {"x": 1, "y": 1}, "frame": ring(1.0, 1.0, 2.0, 2.0)});
         let (l, notes) = layout(json!([frame("A"), v]));
         let turned = l.layout.elements[1].rotation.rem_euclid(360.0);
-        assert!((turned - 359.6).abs() < 1e-3 && notes == 1, "{turned} {notes}");
+        assert!((turned - 344.6).abs() < 1e-3 && notes == 1, "{turned} {notes}");
     }
 
     #[test]

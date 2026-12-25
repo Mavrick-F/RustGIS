@@ -1279,3 +1279,24 @@ fn a_corner_label_hugs_a_round_marker() {
     assert!(near(place(true, Circle), (far.0 - back, far.1 + back)));
     assert!(near(place(true, Square), far));
 }
+
+#[test]
+fn a_hugging_label_goes_where_it_is_whole_in_view() {
+    let place = |hugs: bool, x: f64| {
+        let mut m = Map::new("Map");
+        let mut d = Dataset::new("towns", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        d.push(Some(Geometry::Point(c(x, 0.0))), vec![Value::Text("Lake".into())]);
+        let id = m.add_dataset(d);
+        let l = &mut m.layer_mut(id).unwrap().labels;
+        l.enabled = true;
+        l.default.placement = LabelPlacement::AboveRight;
+        (l.default.hugs, l.default.other_positions) = (hugs, true);
+        one(&mut m, &view())
+    };
+    let v = view();
+    let (mid, half) = (place(true, 0.0), v.width as f32 / 2.0);
+    let edge = at(&v, (half * 2.0 - 10.0, 300.0)).x;
+    assert!(mid.0 > half, "right of its point");
+    assert!(place(false, edge).0 > half * 2.0 - 10.0, "past the edge");
+    assert!(place(true, edge).0 < half * 2.0 - 10.0, "left of its point");
+}
