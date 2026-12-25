@@ -543,6 +543,7 @@ fn is_foreign_project_file(lower: &str) -> bool {
 
 /// The commands that import another program's project on a copy of the session, on a thread of its
 /// own, as maps of this one.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn imports_project(command: &str) -> bool {
     matches!(command, "project.importQgis" | "project.importArcgis")
 }
