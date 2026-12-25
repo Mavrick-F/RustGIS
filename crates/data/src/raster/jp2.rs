@@ -281,6 +281,16 @@ impl Picture {
         }
     }
 
+    /// Where the file's tiles are, once all were found, to give [`Picture::restore_index`].
+    pub fn save_index(&self) -> Option<Vec<u8>> {
+        self.image.save_index()
+    }
+
+    /// Takes what [`Picture::save_index`] gave for the same file; for another it is left alone.
+    pub fn restore_index(&self, saved: &[u8]) -> bool {
+        self.image.restore_index(saved).is_ok()
+    }
+
     fn request(&self, l: &Level, index: u32) -> Option<Request> {
         if index >= l.tiles() {
             return None;

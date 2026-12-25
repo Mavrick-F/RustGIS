@@ -4024,6 +4024,7 @@ impl RustGisApp {
             return dialogs::open_dxf(self, name, dialogs::DxfSource::Bytes(bytes.to_vec()));
         }
         if rustgis_engine::data::raster::is_raster_name(name)
+            || rustgis_engine::data::raster::netcdf::is_upload(name, bytes)
             || rustgis_engine::data::source::is_source_name(name)
             || rustgis_engine::data::io::is_multi_layer_name(name)
             || rustgis_engine::data::sheets::is_sheet_name(name)
@@ -9366,6 +9367,19 @@ impl RustGisApp {
             // way (#3055), the range marked on the address. A `false` box is no box, as the
             // command reads it.
             let window = p.get("bbox").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+            // A NetCDF or HDF5 file: its variables and their steps to pick from, read by range.
+            // One a command names the variable of, or waits for, is downloaded below.
+            if !window
+                && claim.is_none()
+                && rustgis_engine::data::raster::netcdf::is_address(bound_url)
+                && p.get("layer").and_then(Value::as_str).is_none_or(|l| l.trim().is_empty())
+            {
+                self.dialogs.open("zarr", &self.session)?;
+                self.ui.zarr.address = bound_url.to_string();
+                self.ui.zarr.title = None;
+                zarrui::connect_within(self, public);
+                return Ok(Value::Null);
+            }
             if !window && url.to_ascii_lowercase().split(['?', '#']).next().is_some_and(|u| u.ends_with(".pmtiles")) {
                 let before = self.session.sources.changes();
                 let result = if let Some(id) = claim {

@@ -2396,19 +2396,20 @@ pub(crate) fn read_key(path: &str, page: Option<&str>, scan: bool, scaled: bool,
 
 /// A raster GDAL converts and the conversion it read.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) type GdalRead = Result<(rustgis_data::raster::gdal::Converted, Raster), String>;
+pub(crate) type GdalRead = Result<(Option<String>, Raster), String>;
 
 /// The raster GDAL converts from `path` (`layer` its subdataset, `crs` a coordinate system the
 /// file doesn't say), with the conversion. The system given is counted here: read back from the
 /// converted file, it is that file's.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_gdal(path: &str, layer: Option<&str>, crs: Option<&str>, scaled: bool) -> GdalRead {
-    use rustgis_data::raster::gdal;
     crs.map(super::count_typed_crs).transpose()?;
-    let c = gdal::convert(Path::new(path), layer, crs).map_err(|e| e.with_context(path))?;
-    let mut r = raster::read_converted(Path::new(path), &c).map_err(|e| e.with_context(path))?;
+    let (part, mut r) = raster::netcdf::read_or_convert(Path::new(path), layer, crs).map_err(|e| e.with_context(path))?;
     rustgis_map::raster::physical_units(&mut r, scaled);
-    Ok((c, r))
+    if !scaled && part.as_deref().is_some_and(|v| raster::netcdf::is_scaled(Path::new(path), v)) {
+        r.lost.push(rustgis_data::loss::Note::plain(SCALED_NETCDF));
+    }
+    Ok((part, r))
 }
 
 /// The key [`add_gdal_path`]'s read of `path` is taken by (see [`super::reads`]).
@@ -2417,14 +2418,18 @@ pub(crate) fn gdal_key(path: &str, scaled: bool) -> String {
     if scaled { format!("gdal:{path}") } else { format!("gdal:{path}#stored") }
 }
 
-/// Adds a raster already converted and read by GDAL ([`read_gdal`]), without running GDAL again.
+/// What `"scaled": false` says of a NetCDF or HDF5 variable.
+const SCALED_NETCDF: &str = "scaled was ignored: a NetCDF or HDF5 variable's scale and offset are always applied";
+
+/// Adds a raster already read by [`read_gdal`], without reading it again: `part` is the variable
+/// or subdataset read.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add_gdal_read(
     s: &mut Session,
     p: &Value,
     path: &str,
     scaled: bool,
-    c: rustgis_data::raster::gdal::Converted,
+    part: Option<String>,
     r: Raster,
 ) -> CmdResult {
     let text = |k: &str| ps(p, k).map(str::trim).filter(|v| !v.is_empty());
@@ -2435,13 +2440,13 @@ pub(crate) fn add_gdal_read(
     // converts it again (from the cache, while it is there) when it opens.
     let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
     let mut rl = RasterLayer::from_path(r, full).with_scaled(scaled);
-    rl.subdataset = c.subdataset.clone();
+    rl.subdataset = part;
     rl.crs = text("crs").map(str::to_string);
     add_file_raster(s, &name, rl, None, None)
 }
 
-/// Adds a raster GDAL reads (converted once to a GeoTIFF in the cache): `"layer"` picks a
-/// subdataset (a NetCDF variable) and `"crs"` gives a coordinate system the file doesn't say.
+/// Adds a raster of a type GDAL reads (NetCDF and HDF5 by their own reader, another converted once
+/// to a GeoTIFF in the cache): `"layer"` picks a subdataset (a NetCDF variable) and `"crs"` gives a coordinate system the file doesn't say.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add_gdal_path(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     let text = |k: &str| ps(p, k).map(str::trim).filter(|v| !v.is_empty());
@@ -2881,12 +2886,33 @@ pub(crate) fn add_named_bytes_read(
     let photo = !scan && rustgis_data::photo::is_photo_name(&name);
     let member = super::layer::zip_member_layer(p, &name).is_some();
     let gpkg = raster::is_gpkg_name(&name);
-    if photo || !(raster::is_jpeg2000_name(&name) || raster::is_raster_name(&name) || member || gpkg) {
+    let netcdf = raster::netcdf::is_upload(&name, &bytes);
+    if photo || !(netcdf || raster::is_jpeg2000_name(&name) || raster::is_raster_name(&name) || member || gpkg) {
         super::layer::scaled_ignored(s, p, super::layer::scaled_ignored_because(&name));
     }
     if photo {
         let layer = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(super::layer::PHOTOS).to_string();
         return super::layer::add_photos_to(s, &layer, zoom, |reader| reader.add(&name, &bytes));
+    }
+    if netcdf {
+        if scan {
+            return Err(format!("{name}: \"as\": \"scan\" opens a TIFF, PNG or JPEG"));
+        }
+        let text = |k: &str| ps(p, k).map(str::trim).filter(|v| !v.is_empty());
+        text("crs").map(super::count_typed_crs).transpose()?;
+        let (part, mut r) =
+            raster::netcdf::read_bytes(&name, &bytes, text("layer"), text("crs")).map_err(|e| e.with_context(&name))?;
+        let scaled = super::layer::scaled(p);
+        rustgis_map::raster::physical_units(&mut r, scaled);
+        if !scaled {
+            r.lost.push(rustgis_data::loss::Note::plain(SCALED_NETCDF));
+        }
+        let title = text("name").map_or_else(|| r.name.clone(), str::to_string);
+        let mut rl = RasterLayer::from_shared(r, name, bytes).with_scaled(scaled);
+        // The variable read, for the project to read the same one from its copy again.
+        rl.subdataset = Some(part);
+        rl.crs = text("crs").map(str::to_string);
+        return add_file_raster(s, &title, rl, zoom, None);
     }
     if raster::is_raster_name(&name) {
         let crs = given_crs(p, &name, scan)?;

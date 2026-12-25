@@ -56,6 +56,9 @@ mod esri_packages;
 #[path = "tests/grads_url.rs"]
 mod grads_url;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/netcdf_files.rs"]
+mod netcdf_files;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/shapefile_url_moved.rs"]
 mod shapefile_url_moved;
 #[cfg(not(target_arch = "wasm32"))]
@@ -20956,7 +20959,7 @@ fn jpeg2000_from_a_web_address() {
     check(&s, &r, "uploaded.jp2");
     assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("GDAL")), "{:?}", s.notices_since(mark));
     // The project keeps the file's own bytes and opens again with the same values.
-    let saved = s.project_json().unwrap();
+    let (saved, _) = s.project.saved_text(None).unwrap();
     let again = Project::from_json(&saved).unwrap();
     assert!(again.maps.iter().flat_map(|m| m.layers.iter()).any(|l| l.name == "uploaded" && l.raster.is_some()));
 }

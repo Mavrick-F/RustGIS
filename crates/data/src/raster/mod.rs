@@ -34,6 +34,7 @@ mod lzw;
 mod mask;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mosaic;
+pub mod netcdf;
 pub mod pam;
 #[cfg(feature = "pdf")]
 pub mod pdf;
@@ -2628,8 +2629,9 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
         "ctl" => grads::read_file(path)?,
         #[cfg(not(target_arch = "wasm32"))]
         _ if gdal::is_gdal_raster_name(&path.to_string_lossy()) => {
-            // Converted once to a GeoTIFF in the cache; the layer still names this file.
-            return read_converted(path, &gdal::convert(path, None, None)?);
+            // A NetCDF or HDF5 file is read by its own reader; another is converted once to a
+            // GeoTIFF in the cache, and the layer still names this file.
+            return Ok(netcdf::read_or_convert(path, None, None)?.1);
         }
         other => return Err(DataError::NoReader(format!(".{other}"))),
     };
@@ -3189,7 +3191,7 @@ fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<
     }
     #[cfg(not(target_arch = "wasm32"))]
     if (subdataset.is_some() || crs.is_some()) && gdal::is_gdal_raster_name(&path.to_string_lossy()) {
-        return read_converted(path, &gdal::convert(path, subdataset, crs)?);
+        return Ok(netcdf::read_or_convert(path, subdataset, crs)?.1);
     }
     let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset, crs);
     let mut r = read_path_placing_in(path, world, crs, grids)?;
@@ -3800,6 +3802,9 @@ pub fn read_bytes_page(file_name: &str, bytes: &[u8], page: Option<&str>, place:
             return Err(DataError::Unsupported(GPKG_RASTER_DESKTOP_ONLY.into()));
         }
     }
+    if netcdf::is_upload(file_name, bytes) {
+        return Ok(netcdf::read_bytes(file_name, bytes, page, None)?.1);
+    }
     if !is_pdf_name(file_name) {
         return read_bytes(file_name, bytes);
     }
@@ -3909,6 +3914,9 @@ pub fn read_shared_page_with_crs(
 ) -> Result<Raster> {
     if is_ascii_name(file_name) {
         return read_ascii_bytes(file_name, &bytes, crs);
+    }
+    if netcdf::is_upload(file_name, &bytes) {
+        return Ok(netcdf::read_bytes(file_name, &bytes, page, crs)?.1);
     }
     // A TIFF opened as a scan, or given a system (#4500), as a file on disk is.
     let given = crs.map(str::trim).filter(|c| !c.is_empty() && place);
@@ -4025,6 +4033,7 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
         "hgt" => hgt::read(file_name, bytes),
         e if ELEVATION_EXTENSIONS.contains(&e) => dted::read(file_name, bytes),
         "ctl" => Err(DataError::Format(grads::NEEDS_ITS_DATA.into())),
+        _ if netcdf::is_upload(file_name, bytes) => Ok(netcdf::read_bytes(file_name, bytes, None, None)?.1),
         other => Err(DataError::NoReader(format!(".{other}"))),
     }
 }

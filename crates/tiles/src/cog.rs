@@ -27,6 +27,7 @@ use web_time::{Duration, Instant};
 use crate::cache::{Done, MAX_BYTES, RANGE, caller_callback};
 
 pub mod area;
+mod pictures;
 pub mod raster;
 
 /// The scheme of a map tile drawn from a COG.
@@ -1197,12 +1198,15 @@ fn with_info_from(url: &str, ceiling: crate::address::Reach, source: HeaderSourc
             }
             let mut waiting = waiting.into_iter();
             if let Some(last) = waiting.next_back() {
-                for w in waiting {
-                    w(r.clone());
-                }
-                // A local admission probe may discard an unused header. Transfer the
-                // final reference instead of holding one across the last callback.
-                last(r);
+                // The map tiles that waited for a picture's header ask for its blocks together.
+                pictures::gather(|| {
+                    for w in waiting {
+                        w(r.clone());
+                    }
+                    // A local admission probe may discard an unused header. Transfer the
+                    // final reference instead of holding one across the last callback.
+                    last(r);
+                });
             }
             crate::cache::notify();
         }),
@@ -1688,12 +1692,33 @@ fn read_header(
                         }),
                     );
                 }
+                let picture = rustgis_data::raster::jpeg2000_extension(&b).is_some();
                 let have = Sparse::default().with(0, b);
-                let have = match remote.member.get() {
-                    Some(placed) => have.with_len(placed.size),
-                    None => have,
+                let said = remote.first.get().and_then(|v| v.length);
+                let have = match (remote.member.get(), said) {
+                    (Some(placed), _) => have.with_len(placed.size),
+                    // A picture's tiles are looked for in several parts of the file at once.
+                    (None, Some(length)) if picture => have.with_len(length),
+                    _ => have,
                 };
-                step(u, have, 0, ceiling, remote, None, done);
+                if !picture || have.len_known() {
+                    return step(u, have, 0, ceiling, remote, None, done);
+                }
+                // A page may see no `Content-Range`: the length is asked for by itself. Without it
+                // the tiles are found one after another.
+                let file = u.clone();
+                crate::cache::length_with_ceiling(
+                    &file,
+                    ceiling,
+                    Box::new(move |h| {
+                        let have = match h {
+                            Err(e) if crate::cache::is_past_read_limit(&e) => return done(Err(e)),
+                            Ok(crate::cache::Head { length: Some(n), .. }) => have.with_len(n),
+                            _ => have,
+                        };
+                        step(u, have, 0, ceiling, remote, None, done);
+                    }),
+                );
             }
             Ok(_) => done(Err(not_an_image(&u))),
             Err(e) => done(Err(message_with_address(&u, &e))),
@@ -1778,6 +1803,7 @@ fn stats(
     remote: Arc<RemoteRevision>,
     done: Box<dyn FnOnce(Result<Info, String>) + Send>,
 ) {
+    pictures::restore_index(&url, &layout, &remote);
     let transformer = match layout.crs.transformer() {
         Ok(t) => t,
         Err(e) => {
@@ -2294,7 +2320,9 @@ fn fetch_bands(
     chunks.dedup();
     let want = chunks.clone();
     let nb = bands.len();
-    fetch_all(
+    // A picture's blocks are read together.
+    pictures::gather(|| {
+        fetch_all(
         info,
         file,
         level,
@@ -2315,7 +2343,8 @@ fn fetch_bands(
                     .collect())
             }))
         }),
-    );
+    )
+    });
 }
 
 type Gathered = Box<dyn FnOnce(Result<Vec<Bands>, String>) + Send>;
@@ -2655,133 +2684,10 @@ fn read_chunk(
     done: ChunkDone,
 ) {
     if info.layout.picture.is_some() {
-        let have = info.header.clone();
-        return read_picture(PictureRead { info, url, level, index, ceiling, still: crate::cache::current_still() }, have, done);
+        return pictures::read_block(info, url, level, index, ceiling, done);
     }
     let remote = info.remote.clone();
     read(&url, at, len, ceiling, remote, Box::new(move |r| done(r.and_then(|b| info.decode_chunk(level, index, b)))));
-}
-
-/// The most bytes read for one block of a JPEG 2000 picture.
-const PICTURE_BYTES: u64 = if cfg!(target_arch = "wasm32") { 32 << 20 } else { 96 << 20 };
-/// Pieces this close in the file are read in one request, with the bytes between them.
-const PICTURE_GAP: u64 = 16 << 10;
-/// The least one request reads: a tile's header is a few bytes, and what follows it is needed next.
-const PICTURE_LEAST: u64 = 4 << 10;
-
-/// A block of a JPEG 2000 picture being read.
-#[derive(Clone)]
-struct PictureRead {
-    info: Arc<Info>,
-    url: String,
-    level: usize,
-    index: u32,
-    ceiling: crate::address::Reach,
-    still: Option<crate::cache::Still>,
-}
-
-/// Reads what the block still needs of the file, some rounds of it (the tiles' headers are found one
-/// from another, and say where the rest is), then decodes it. Each round holds more of the file
-/// than the one before, up to [`PICTURE_BYTES`], so it ends.
-fn read_picture(of: PictureRead, have: Sparse, done: ChunkDone) {
-    if let Err(e) = crate::cache::check_still(&of.still).and_then(|()| of.info.remote.check()) {
-        return done(Err(e));
-    }
-    let needs = |have: &Sparse| of.info.layout.needs(have, of.level, of.index).map_err(|e| e.to_string());
-    let ranges = match needs(&have) {
-        Err(e) => return done(Err(e)),
-        Ok(cog::Needs::Ranges(ranges)) => ranges,
-        Ok(cog::Needs::Nothing) => {
-            let tile = if of.info.uses_stored_tiles() {
-                cog::CachedTile::stored(&have, &of.info.layout, of.level, of.index, Vec::new())
-            } else {
-                cog::decode_tile_counted(&have, &of.info.layout, of.level, of.index, Vec::new()).map(cog::CachedTile::from)
-            };
-            match tile {
-                Ok(tile) => return done(Ok(tile)),
-                // The decoder let go of a header it had kept: read again.
-                Err(e) => match needs(&have) {
-                    Ok(cog::Needs::Ranges(ranges)) => ranges,
-                    _ => return done(Err(e.to_string())),
-                },
-            }
-        }
-    };
-    let requests = picture_requests(&have, ranges);
-    let bytes = requests.iter().fold(0u64, |n, r| n.saturating_add(r.1));
-    if requests.is_empty() {
-        return done(Err("the JPEG 2000 file is cut short".into()));
-    }
-    if have.held().saturating_add(bytes) > PICTURE_BYTES {
-        return done(Err(format!("a block of this JPEG 2000 file takes more than the {} MB read for one", PICTURE_BYTES >> 20)));
-    }
-    let gathered = Arc::new(Mutex::new((requests.len(), Some((have, done)), None::<String>)));
-    for (at, len) in requests {
-        let (of, gathered) = (of.clone(), gathered.clone());
-        let (url, ceiling, remote, still) = (of.url.clone(), of.ceiling, of.info.remote.clone(), of.still.clone());
-        let answer = move |r: Result<Vec<u8>, String>| {
-            let ended = {
-                let mut g = gathered.lock().unwrap_or_else(|e| e.into_inner());
-                g.0 = g.0.saturating_sub(1);
-                match r {
-                    Ok(b) => {
-                        if let Some((have, _)) = g.1.as_mut() {
-                            // A short answer: the file ends there.
-                            let end = at.saturating_add(b.len() as u64);
-                            let short = (b.len() as u64) < len && !have.len_known();
-                            let mut held = std::mem::take(have).with(at, b);
-                            if short {
-                                held = held.with_len(end);
-                            }
-                            *have = held;
-                        }
-                    }
-                    Err(e) => g.2 = g.2.take().or(Some(e)),
-                }
-                if g.0 > 0 {
-                    return;
-                }
-                g.1.take().map(|(have, done)| (have, done, g.2.take()))
-            };
-            match ended {
-                Some((_, done, Some(e))) => done(Err(e)),
-                Some((have, done, None)) => read_picture(of, have, done),
-                None => {}
-            }
-        };
-        let ask = || read(&url, at, len, ceiling, remote, Box::new(answer));
-        match still {
-            Some(still) => crate::cache::with_still(still, ask),
-            None => ask(),
-        }
-    }
-}
-
-/// The requests for `ranges` (first byte, end) of a file: near ones together, none longer than a
-/// request may be, none for bytes `have` holds or past the file's known end.
-fn picture_requests(have: &Sparse, mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    ranges.retain(|r| r.0 < r.1);
-    ranges.sort_unstable();
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    for (a, b) in ranges {
-        match runs.last_mut() {
-            Some(last) if a <= last.1.saturating_add(PICTURE_GAP) => last.1 = last.1.max(b),
-            _ => runs.push((a, b)),
-        }
-    }
-    let mut out = Vec::new();
-    for (a, b) in runs {
-        // Up to the next part held, which needn't be read again.
-        let room = have.next_start(a).unwrap_or(u64::MAX);
-        let end = b.max(a.saturating_add(PICTURE_LEAST).min(room)).min(have.length().unwrap_or(MAX_AT));
-        let mut at = a;
-        while at < end {
-            let len = (end - at).min(MAX_BYTES as u64);
-            out.push((at, len));
-            at += len;
-        }
-    }
-    out
 }
 
 /// `cog:z/x/y@address` → its parts.
@@ -6627,7 +6533,7 @@ mod tests {
         crate::cache::restrict_to_public(archive);
         assert_eq!(crate::cache::ceiling_for(&member), crate::address::Reach::Public);
 
-        let with_etag = crate::cache::Validators { etag: Some("\"v1\"".into()), last_modified: None };
+        let with_etag = crate::cache::Validators { etag: Some("\"v1\"".into()), last_modified: None, length: None };
         let empty = crate::cache::Validators::default();
         assert!(!same_file(&with_etag, &empty));
         assert!(same_file(&with_etag, &with_etag));

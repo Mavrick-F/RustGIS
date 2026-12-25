@@ -282,6 +282,18 @@ fn main() -> Result<()> {
         seed(&dir, &mut n, text.as_bytes())?;
     }
 
+    // The small files the readers' own tests use.
+    for (target, folder) in [("jpeg2000", "jpeg2000/tests/files"), ("netcdf", "data/testdata/netcdf")] {
+        let (dir, mut n) = (corpus(target)?, 0);
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates").join(folder);
+        for file in std::fs::read_dir(&from).map_err(|e| format!("{}: {e}", from.display()))? {
+            let file = file.map_err(|e| e.to_string())?.path();
+            if file.extension().is_some_and(|e| e == "txt") {
+                continue;
+            }
+            seed(&dir, &mut n, &std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?)?;
+        }
+    }
     let (dir, mut n) = (corpus("geotiff")?, 0);
     let transform = GeoTransform { origin_x: -90.05, origin_y: 35.2, pixel_width: 0.01, pixel_height: -0.01 };
     for (bands, color) in [(1, ColorHint::Gray), (3, ColorHint::Rgb { alpha: false }), (4, ColorHint::Rgb { alpha: true })] {

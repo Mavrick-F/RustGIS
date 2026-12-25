@@ -140,7 +140,7 @@ Stated plainly, so the tables above are worth trusting:
   DuckDB files are desktop only. GeoPackage export is desktop only.
   The native File Geodatabase reader is 2D and does not read compressed tables,
   raster fields or sparse row layouts; GDAL can fill these gaps on desktop. DWG and rasters
-  such as JPEG 2000, NetCDF and HDF also need GDAL. SQL queries need DuckDB; both are external programs.
+  such as HDF4, ERDAS Imagine and ECW also need GDAL. SQL queries need DuckDB; both are external programs.
 - **Coordinate systems.** A file's vector data keeps the file's own coordinates and is drawn
   in the map's projection on the fly; databases and point clouds are read in longitude/latitude,
   and analysis tools still work there. There is no full PROJ.

@@ -796,6 +796,11 @@ async fn fetch_reached(
                     (None, None) => None,
                 };
                 let init = web_sys::RequestInit::new();
+                // Chromium answers one address's requests one at a time through its HTTP cache:
+                // parts of a file go round it, so several come together. The app keeps them itself.
+                if asked.is_some() {
+                    init.set_cache(web_sys::RequestCache::NoStore);
+                }
                 // A tile, document or picture that stalls is given up (see `STALL_MS`), and so is a
                 // read held to an overall time limit (a data cube summary's) past it.
                 let limited = cache::read_time_limit(&still).is_some();
@@ -957,7 +962,8 @@ async fn fetch_reached(
             let validators = cache::Validators::from_headers(
                 resp.headers().get("etag").ok().flatten().as_deref(),
                 resp.headers().get("last-modified").ok().flatten().as_deref(),
-            );
+            )
+            .with_content_range(content_range.as_deref());
             // A followed redirect's file comes from where it was read (no login rode it there).
             let origin = match &reached {
                 Some(at) => address::Origin::named(at).narrow_reach(ceiling),
@@ -1098,14 +1104,17 @@ async fn post_body(
 /// Asks for an address's headers (`HEAD`): a TIFF header's announced length and the type. The
 /// browser shows a page `X-TIFF-Header-Length` only when the server exposes it
 /// (`Access-Control-Expose-Headers`); without it, the header is read as any other file's.
+/// What the headers of an answer to `url` say, by `method`: `HEAD`, or a `GET` stopped when they
+/// are in, its body unread.
 async fn head(
     url: &str,
     ceiling: rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::address::Reach,
+    method: &'static str,
     capture: Capture,
     still: Option<rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::Still>,
 ) -> Result<rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::Head, String> {
     use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::{cache::RequestDiagnostics, failure::Failure};
-    let mut diagnostics = RequestDiagnostics::with_capture(url, "HEAD", capture);
+    let mut diagnostics = RequestDiagnostics::with_capture(url, method, capture);
     // Whether it failed at its read's overall time limit, as `fetch_reached` records it.
     let past = std::cell::Cell::new(false);
     let answer = async {
@@ -1120,7 +1129,8 @@ async fn head(
                 // (a scope without reserved authority signs with no implicit S3 connection).
                 let prepared = cache::with_optional_still(still.clone(), || s3::prepare(logins::inner(url)))?;
                 // A request signed for S3 is signed for a GET.
-                if prepared.signed {
+                let get = method == "GET";
+                if prepared.signed && !get {
                     return Ok(None);
                 }
                 let destination = check_destination(&prepared.url, ceiling)?;
@@ -1138,7 +1148,7 @@ async fn head(
                     if authenticated { "the browser couldn't process the authenticated request".to_string() } else { format!("{e:?}") }
                 };
                 let init = web_sys::RequestInit::new();
-                init.set_method("HEAD");
+                init.set_method(method);
                 init.set_redirect(redirect_mode(redirects));
                 // A read held to an overall time limit (a data cube summary's, #3883) can be
                 // stopped at it, as `fetch_reached` does; refused when the browser can't.
@@ -1146,6 +1156,8 @@ async fn head(
                     Some(_) => Some(web_sys::AbortController::new().map_err(
                         |_| "the browser couldn't make a request it can stop, so this read, which is held to a time limit, isn't sent",
                     )?),
+                    // A whole file would come: only a request that can be stopped is sent.
+                    None if get => Some(web_sys::AbortController::new().map_err(|_| "the browser couldn't make a request it can stop")?),
                     None => None,
                 };
                 if let Some(a) = &abort {
@@ -1236,7 +1248,13 @@ async fn head(
                 return Err(refused(&resp));
             }
             let header = |k: &str| resp.headers().get(k).ok().flatten();
+            if method == "GET"
+                && let Some(abort) = &abort
+            {
+                abort.abort();
+            }
             Ok(cache::Head {
+                length: cache::whole_length(header("content-length").as_deref(), header("content-encoding").as_deref()),
                 tiff_header_length: header("x-tiff-header-length").as_deref().and_then(cache::tiff_header_length),
                 content_type: header("content-type"),
                 // Seen only where the server exposes it to pages.
@@ -1404,7 +1422,21 @@ fn services(
     // So are HEAD requests (a GeoTIFF made on request saying how long its header is).
     rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::set_header(|url, ceiling, done| {
         wasm_bindgen_futures::spawn_local(crate::request::handoff(
-            move |capture, still| async move { head(&url, ceiling, capture, still).await },
+            move |capture, still| async move { head(&url, ceiling, "HEAD", capture, still).await },
+            done,
+        ));
+    });
+    // A file's length, when its ranges' answers don't show it to a page: `HEAD`, or a GET stopped
+    // once its headers are in, for a server that answers pages' GETs alone (S3's usual CORS rules).
+    rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::set_measurer(|url, ceiling, done| {
+        wasm_bindgen_futures::spawn_local(crate::request::handoff(
+            move |capture, still| async move {
+                match head(&url, ceiling, "HEAD", capture.clone(), still.clone()).await {
+                    Ok(h) if h.length.is_some() => Ok(h),
+                    Err(e) if rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::is_past_read_limit(&e) => Err(e),
+                    _ => head(&url, ceiling, "GET", capture, still).await,
+                }
+            },
             done,
         ));
     });

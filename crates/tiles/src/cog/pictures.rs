@@ -1,0 +1,286 @@
+//! Blocks of a JPEG 2000 picture read in place: the pieces of the file that several blocks asked
+//! for at once need are found together and got in as few requests as they make, then each block is
+//! decoded.
+
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
+
+use rustgis_data::raster::cog::{self, Sparse};
+
+use super::{ChunkDone, Info, MAX_AT, RemoteRevision, read};
+use crate::address::Reach;
+use crate::cache::MAX_BYTES;
+
+/// The most bytes held to read one block, or several together.
+const MOST: u64 = if cfg!(target_arch = "wasm32") { 32 << 20 } else { 96 << 20 };
+/// Pieces this close in the file are read in one request, with the bytes between them.
+const GAP: u64 = 16 << 10;
+/// The least one request reads: a tile's header is a few bytes, and what follows it is needed next.
+const LEAST: u64 = 4 << 10;
+/// The blocks read together at most.
+const TOGETHER: usize = 64;
+
+/// What the blocks of one read share.
+#[derive(Clone)]
+struct Of {
+    info: Arc<Info>,
+    url: String,
+    ceiling: Reach,
+    still: Option<crate::cache::Still>,
+}
+
+impl Of {
+    fn same(&self, other: &Of) -> bool {
+        let still = match (&self.still, &other.still) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        still && Arc::ptr_eq(&self.info, &other.info) && self.url == other.url && self.ceiling == other.ceiling
+    }
+}
+
+/// A block (its level and index) and who waits for it.
+type Block = ((usize, u32), ChunkDone);
+
+thread_local! {
+    /// The blocks asked for inside [`gather`].
+    static ASKED: RefCell<Option<Vec<(Of, Block)>>> = const { RefCell::new(None) };
+}
+
+/// Runs `ask`, then reads the blocks of pictures it asked for together.
+pub(super) fn gather<T>(ask: impl FnOnce() -> T) -> T {
+    let outer = ASKED.with(|a| a.borrow().is_some());
+    if outer {
+        return ask();
+    }
+    /// The list is put away however `ask` ends.
+    struct Open;
+    impl Drop for Open {
+        fn drop(&mut self) {
+            ASKED.with(|a| a.borrow_mut().take());
+        }
+    }
+    ASKED.with(|a| *a.borrow_mut() = Some(Vec::new()));
+    let open = Open;
+    let out = ask();
+    let asked = ASKED.with(|a| a.borrow_mut().take()).unwrap_or_default();
+    drop(open);
+    let mut groups: Vec<(Of, Vec<Block>)> = Vec::new();
+    for (of, block) in asked {
+        match groups.iter_mut().find(|(o, blocks)| o.same(&of) && blocks.len() < TOGETHER) {
+            Some((_, blocks)) => blocks.push(block),
+            None => groups.push((of, vec![block])),
+        }
+    }
+    for (of, blocks) in groups {
+        let have = of.info.header.clone();
+        round(of, have, blocks);
+    }
+    out
+}
+
+/// Reads and decodes a block, together with the others asked for in the same [`gather`].
+pub(super) fn read_block(info: Arc<Info>, url: String, level: usize, index: u32, ceiling: Reach, done: ChunkDone) {
+    let of = Of { info, url, ceiling, still: crate::cache::current_still() };
+    let block = ((level, index), done);
+    let alone = ASKED.with(|a| match a.borrow_mut().as_mut() {
+        Some(asked) => {
+            asked.push((of, block));
+            None
+        }
+        None => Some((of, block)),
+    });
+    if let Some((of, block)) = alone {
+        let have = of.info.header.clone();
+        round(of, have, vec![block]);
+    }
+}
+
+/// Decodes the blocks `have` holds enough for, and gets what the others still need: some rounds of
+/// it (the tiles' headers are found one from another, and say where the rest is). Each round holds
+/// more of the file than the one before, up to [`MOST`], so it ends.
+fn round(of: Of, have: Sparse, blocks: Vec<Block>) {
+    if let Err(e) = crate::cache::check_still(&of.still).and_then(|()| of.info.remote.check()) {
+        return blocks.into_iter().for_each(|(_, done)| done(Err(e.clone())));
+    }
+    let needs = |(level, index): (usize, u32)| match of.info.layout.needs(&have, level, index) {
+        Ok(cog::Needs::Nothing) => Ok(Vec::new()),
+        Ok(cog::Needs::Ranges(ranges)) => Ok(ranges),
+        Err(e) => Err(e.to_string()),
+    };
+    let mut ranges = Vec::new();
+    let mut waiting: Vec<Block> = Vec::new();
+    for (at, done) in blocks {
+        let need = needs(at).and_then(|need| {
+            if !need.is_empty() {
+                return Ok(Err(need));
+            }
+            let tile = if of.info.uses_stored_tiles() {
+                cog::CachedTile::stored(&have, &of.info.layout, at.0, at.1, Vec::new())
+            } else {
+                cog::decode_tile_counted(&have, &of.info.layout, at.0, at.1, Vec::new()).map(cog::CachedTile::from)
+            };
+            match tile {
+                Ok(tile) => Ok(Ok(tile)),
+                // The decoder let go of a header it had kept: read again.
+                Err(e) => match needs(at) {
+                    Ok(need) if !need.is_empty() => Ok(Err(need)),
+                    _ => Err(e.to_string()),
+                },
+            }
+        });
+        match need {
+            Ok(Ok(tile)) => done(Ok(tile)),
+            Ok(Err(need)) => {
+                ranges.extend(need);
+                waiting.push((at, done));
+            }
+            Err(e) => done(Err(e)),
+        }
+    }
+    if waiting.is_empty() {
+        return keep_index(&of.url, &of.info.layout, &of.info.remote);
+    }
+    let requests = requests(&have, ranges);
+    let bytes = requests.iter().fold(0u64, |n, r| n.saturating_add(r.1));
+    if requests.is_empty() {
+        return waiting.into_iter().for_each(|(_, done)| done(Err("the JPEG 2000 file is cut short".into())));
+    }
+    if have.held().saturating_add(bytes) > MOST {
+        if waiting.len() == 1 {
+            let e = format!("a block of this JPEG 2000 file takes more than the {} MB read for one", MOST >> 20);
+            return waiting.into_iter().for_each(|(_, done)| done(Err(e.clone())));
+        }
+        // Too much at once: one half, and the other, each from the start of what it needs.
+        let rest = waiting.split_off(waiting.len() / 2);
+        let header = of.info.header.clone();
+        drop(have);
+        round(of.clone(), header.clone(), waiting);
+        return round(of, header, rest);
+    }
+    /// The requests still out, what they gathered, and the first that failed.
+    struct Out {
+        left: usize,
+        held: Option<(Sparse, Vec<Block>)>,
+        failed: Option<String>,
+    }
+    let out = Arc::new(Mutex::new(Out { left: requests.len(), held: Some((have, waiting)), failed: None }));
+    for (at, len) in requests {
+        let (of, out) = (of.clone(), out.clone());
+        let (url, ceiling, remote, still) = (of.url.clone(), of.ceiling, of.info.remote.clone(), of.still.clone());
+        let answer = move |r: Result<Vec<u8>, String>| {
+            let ended = {
+                let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+                out.left = out.left.saturating_sub(1);
+                match r {
+                    Ok(b) => {
+                        if let Some((have, _)) = out.held.as_mut() {
+                            // A short answer: the file ends there.
+                            let end = at.saturating_add(b.len() as u64);
+                            let short = (b.len() as u64) < len && !have.len_known();
+                            let mut held = std::mem::take(have).with(at, b);
+                            if short {
+                                held = held.with_len(end);
+                            }
+                            *have = held;
+                        }
+                    }
+                    Err(e) => out.failed = out.failed.take().or(Some(e)),
+                }
+                if out.left > 0 {
+                    return;
+                }
+                out.held.take().map(|held| (held, out.failed.take()))
+            };
+            match ended {
+                Some(((_, blocks), Some(e))) => blocks.into_iter().for_each(|(_, done)| done(Err(e.clone()))),
+                Some(((have, blocks), None)) => round(of, have, blocks),
+                None => {}
+            }
+        };
+        let ask = || read(&url, at, len, ceiling, remote, Box::new(answer));
+        match still {
+            Some(still) => crate::cache::with_still(still, ask),
+            None => ask(),
+        }
+    }
+}
+
+/// Where the tiles of pictures read lately are in their files, by address and version: a file
+/// opened again needn't have them found again.
+static INDEXES: Mutex<Vec<(String, String, Vec<u8>)>> = Mutex::new(Vec::new());
+const INDEXES_KEPT: usize = 64;
+
+/// What tells a file's versions apart, when its server says.
+fn version(remote: &RemoteRevision) -> Option<String> {
+    let v = remote.first.get()?;
+    let tag = v.etag.as_deref().or(v.last_modified.as_deref()).unwrap_or("");
+    (!tag.is_empty() || v.length.is_some()).then(|| format!("{tag} {}", v.length.unwrap_or(0)))
+}
+
+fn keep_index(url: &str, layout: &cog::Layout, remote: &RemoteRevision) {
+    let Some((picture, version)) = layout.picture.as_ref().zip(version(remote)) else { return };
+    let mut kept = INDEXES.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.iter().any(|(u, v, _)| u == url && *v == version) {
+        return;
+    }
+    if let Some(index) = picture.save_index() {
+        kept.retain(|(u, ..)| u != url);
+        kept.push((url.to_string(), version, index));
+        let excess = kept.len().saturating_sub(INDEXES_KEPT);
+        kept.drain(..excess);
+    }
+}
+
+/// Gives a picture just opened the places of its tiles found when it was read before. One that
+/// isn't this file's is refused by the decoder, and they are found again.
+pub(super) fn restore_index(url: &str, layout: &cog::Layout, remote: &RemoteRevision) {
+    let Some((picture, version)) = layout.picture.as_ref().zip(version(remote)) else { return };
+    let kept = INDEXES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, index)) = kept.iter().find(|(u, v, _)| u == url && *v == version) {
+        picture.restore_index(index);
+    }
+}
+
+/// The requests for `ranges` (first byte, end) of a file: near ones together, none longer than a
+/// request may be, none for bytes `have` holds or past the file's known end.
+fn requests(have: &Sparse, mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in ranges {
+        match runs.last_mut() {
+            Some(last) if a <= last.1.saturating_add(GAP) => last.1 = last.1.max(b),
+            _ => runs.push((a, b)),
+        }
+    }
+    let mut out = Vec::new();
+    for (a, b) in runs {
+        // Up to the next part held, which needn't be read again.
+        let room = have.next_start(a).unwrap_or(u64::MAX);
+        let end = b.max(a.saturating_add(LEAST).min(room)).min(have.length().unwrap_or(MAX_AT));
+        let mut at = a;
+        while at < end {
+            let len = (end - at).min(MAX_BYTES as u64);
+            out.push((at, len));
+            at += len;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn near_ranges_are_one_request_and_nothing_is_asked_past_the_end() {
+        let have = Sparse::default().with_len(100_000);
+        assert_eq!(requests(&have, vec![(50_000, 50_010), (100, 200), (300, 5_000), (50_020, 50_020)]), [(100, 4_900), (50_000, 4_096)]);
+        assert_eq!(requests(&have, vec![(99_990, 100_500)]), [(99_990, 10)]);
+        // Never into a part held.
+        let have = have.with(1_000, vec![0; 10]);
+        assert_eq!(requests(&have, vec![(990, 995)]), [(990, 10)]);
+    }
+}

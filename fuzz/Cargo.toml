@@ -17,6 +17,7 @@ members = ["."]
 
 [dependencies]
 libfuzzer-sys = "0.4"
+rustgis-jpeg2000 = { path = "../crates/jpeg2000" }
 rustgis-data = { path = "../crates/data" }
 rustgis-engine = { path = "../crates/engine" }
 rustgis-tiles = { path = "../crates/tiles" }
@@ -91,6 +92,20 @@ bench = false
 [[bin]]
 name = "dates"
 path = "fuzz_targets/dates.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jpeg2000"
+path = "fuzz_targets/jpeg2000.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "netcdf"
+path = "fuzz_targets/netcdf.rs"
 test = false
 doc = false
 bench = false

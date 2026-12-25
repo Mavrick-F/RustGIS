@@ -12,6 +12,7 @@ workspace = true
 hayro = { workspace = true, optional = true }
 hayro-font = { workspace = true, optional = true }
 rustgis-geom = { workspace = true }
+rustgis-hdf = { workspace = true }
 rustgis-jpeg2000 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

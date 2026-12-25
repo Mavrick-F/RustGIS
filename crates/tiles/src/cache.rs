@@ -66,9 +66,32 @@ pub struct Fetched {
 pub struct Validators {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// The whole file's length, when a part of it answered says it (`Content-Range`).
+    pub length: Option<u64>,
 }
 
 impl Validators {
+    /// With the whole file's length that a part's `Content-Range` says (`bytes 0-0/1234`).
+    pub fn with_content_range(mut self, header: Option<&str>) -> Self {
+        self.length = header.and_then(content_range_total);
+        self
+    }
+
+    /// Whether both can be of one version of a file: nothing both say differs.
+    pub fn same_file(&self, other: &Self) -> bool {
+        fn agree<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
+            a.as_ref().zip(b.as_ref()).is_none_or(|(a, b)| a == b)
+        }
+        agree(&self.etag, &other.etag) && agree(&self.last_modified, &other.last_modified) && agree(&self.length, &other.length)
+    }
+
+    /// Takes what `other`, of the same file, says that this doesn't.
+    pub fn learn(&mut self, other: Self) {
+        self.etag = self.etag.take().or(other.etag);
+        self.last_modified = self.last_modified.take().or(other.last_modified);
+        self.length = self.length.or(other.length);
+    }
+
     /// Weak ETags cannot establish byte identity. Last-Modified is the fallback, with the
     /// server's timestamp resolution; neither header is invented when it is absent or hidden.
     pub fn from_headers(etag: Option<&str>, last_modified: Option<&str>) -> Self {
@@ -82,6 +105,7 @@ impl Validators {
                 })
                 .map(str::to_string),
             last_modified: last_modified.map(str::trim).filter(|v| !v.is_empty()).map(str::to_string),
+            length: None,
         }
     }
 }
@@ -2930,6 +2954,13 @@ pub fn post_named_blocking(url: &str, body: Body<'_>, timeout: std::time::Durati
     native::post_body_with(&agent, url, body, ceiling)
 }
 
+/// A file's length from a `Content-Range` header (`bytes 0-0/1234`); none when the server
+/// doesn't know it (`*`), the file is empty or the header can't be read.
+fn content_range_total(header: &str) -> Option<u64> {
+    let (_, len) = header.rsplit_once('/')?;
+    len.trim().parse::<u64>().ok().filter(|len| *len > 0)
+}
+
 /// What a `HEAD` request says of a file before any of it is read: the length of its TIFF header
 /// that a server making GeoTIFFs on request announces (`X-TIFF-Header-Length`, Vantor's Transform
 /// API), so a cloud-optimised GeoTIFF's header comes in one range read; its type; and whether
@@ -2939,6 +2970,15 @@ pub struct Head {
     pub tiff_header_length: Option<u64>,
     pub content_type: Option<String>,
     pub accepts_ranges: bool,
+    /// The file's length, when its answer isn't a compressed form of it.
+    pub length: Option<u64>,
+}
+
+/// A file's length from its answer's `Content-Length`, unless the body is compressed
+/// (`Content-Encoding`), whose length that then is.
+pub fn whole_length(length: Option<&str>, encoding: Option<&str>) -> Option<u64> {
+    let plain = encoding.is_none_or(|e| e.trim().is_empty() || e.trim().eq_ignore_ascii_case("identity"));
+    length.filter(|_| plain)?.trim().parse::<u64>().ok().filter(|n| *n > 0)
 }
 
 /// Whether an `Accept-Ranges` value says byte ranges are answered.
@@ -2954,6 +2994,24 @@ pub type Header = Box<dyn Fn(String, crate::address::Reach, HeadDone) + Send + S
 fn header() -> &'static Mutex<Option<Arc<Header>>> {
     static H: OnceLock<Mutex<Option<Arc<Header>>>> = OnceLock::new();
     H.get_or_init(Mutex::default)
+}
+
+fn measurer() -> &'static Mutex<Option<Arc<Header>>> {
+    static M: OnceLock<Mutex<Option<Arc<Header>>>> = OnceLock::new();
+    M.get_or_init(Mutex::default)
+}
+
+/// Replaces how a file's length is asked for ([`length_with_ceiling`]): the browser's `fetch`, where
+/// a server may refuse a `HEAD` from a page but answer a GET, whose length a page always sees.
+pub fn set_measurer(f: impl Fn(String, crate::address::Reach, HeadDone) + Send + Sync + 'static) {
+    *measurer().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Box::new(f)));
+}
+
+/// Asks how long the file at `url` is, for a reader whose ranges didn't say it: [`Head::length`],
+/// `None` when the server doesn't say.
+pub(crate) fn length_with_ceiling(url: &str, ceiling: crate::address::Reach, done: HeadDone) {
+    let m = measurer().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    ask_head(url, ceiling, m, done);
 }
 
 /// Replaces how `HEAD` requests are made (the browser's `fetch`, which sees
@@ -2977,6 +3035,11 @@ pub fn head(url: &str, done: HeadDone) {
 
 /// Keeps a multi-request reader's original ceiling, narrowed by current restrictions.
 pub(crate) fn head_with_ceiling(url: &str, ceiling: crate::address::Reach, done: HeadDone) {
+    ask_head(url, ceiling, None, done);
+}
+
+/// [`head_with_ceiling`], through `with` rather than the installed [`set_header`] when given.
+fn ask_head(url: &str, ceiling: crate::address::Reach, with: Option<Arc<Header>>, done: HeadDone) {
     if let Err(e) = check_current() {
         done(Err(e));
         return;
@@ -2994,7 +3057,7 @@ pub(crate) fn head_with_ceiling(url: &str, ceiling: crate::address::Reach, done:
         done(crate::logins::check(&key).map_err(str::to_string).and(r));
         finished();
     });
-    let h = header().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let h = with.or_else(|| header().lock().unwrap_or_else(|e| e.into_inner()).clone());
     match h {
         Some(h) => h(url.to_string(), ceiling, done),
         None => native::head(url.to_string(), ceiling, done),
@@ -4074,6 +4137,7 @@ mod native {
                     tiff_header_length: header("x-tiff-header-length").and_then(super::tiff_header_length),
                     content_type: header("content-type").map(str::to_string),
                     accepts_ranges: header("accept-ranges").is_some_and(super::accepts_byte_ranges),
+                    length: super::whole_length(header("content-length"), header("content-encoding")),
                 });
             }
             Err("too many redirects".into())
@@ -4854,13 +4918,6 @@ mod native {
         })
     }
 
-    /// A file's length from a `Content-Range` header (`bytes 0-0/1234`); none when the server
-    /// doesn't know it (`*`), the file is empty or the header can't be read.
-    pub(super) fn content_range_total(header: &str) -> Option<u64> {
-        let (_, len) = header.rsplit_once('/')?;
-        len.trim().parse::<u64>().ok().filter(|len| *len > 0)
-    }
-
     /// The sign-ins' tokens a hop to `at` carries, as (header, value, whether a refusal must be
     /// status-only): none for a `bare` request (signed for S3, or read anonymously, as a plugin's
     /// `host.fetch` is), at any hop.
@@ -5137,7 +5194,7 @@ mod native {
                 if let Some(n) = measuring.filter(|_| status < 300) {
                     measuring = None;
                     let header = resp.headers().get("content-range").and_then(|v| v.to_str().ok());
-                    match header.filter(|_| status == 206).and_then(content_range_total) {
+                    match header.filter(|_| status == 206).and_then(super::content_range_total) {
                         Some(len) => {
                             range = Some((len.saturating_sub(n), len - 1));
                             // The probe's byte read, so its connection goes back to the pool for the
@@ -5215,7 +5272,8 @@ mod native {
             // rejects those bytes. This injective mapping preserves equality without decoding.
             let etag = resp.headers().get("etag").map(|v| v.as_bytes().iter().copied().map(char::from).collect::<String>());
             let validators =
-                super::Validators::from_headers(etag.as_deref(), resp.headers().get("last-modified").and_then(|v| v.to_str().ok()));
+                super::Validators::from_headers(etag.as_deref(), resp.headers().get("last-modified").and_then(|v| v.to_str().ok()))
+                    .with_content_range(resp.headers().get("content-range").and_then(|v| v.to_str().ok()));
             if resp.status().as_u16() == 204 {
                 return Ok(Fetched { validators, bytes: Vec::new(), origin });
             }
@@ -8553,10 +8611,10 @@ Connection: close
         ]);
         assert_eq!(native::get_detailed(&agent, &format!("{base}/f.parquet{TAIL}4")).unwrap(), b"abc");
         // The length as a Content-Range gives it, when it does.
-        assert_eq!(native::content_range_total("bytes 0-0/1234"), Some(1234));
-        assert_eq!(native::content_range_total("bytes 0-0/ 10 "), Some(10));
+        assert_eq!(super::content_range_total("bytes 0-0/1234"), Some(1234));
+        assert_eq!(super::content_range_total("bytes 0-0/ 10 "), Some(10));
         for unknown in ["bytes 0-0/*", "bytes 0-0/0", "bytes 0-0", "bytes 0-0/-5", ""] {
-            assert_eq!(native::content_range_total(unknown), None, "{unknown}");
+            assert_eq!(super::content_range_total(unknown), None, "{unknown}");
         }
     }
 

@@ -5404,6 +5404,7 @@ dependencies = [
  "rustfft",
  "rustgis-data",
  "rustgis-geom",
+ "rustgis-hdf",
  "rustgis-jpeg2000",
  "rustix 1.1.6",
  "rustls",

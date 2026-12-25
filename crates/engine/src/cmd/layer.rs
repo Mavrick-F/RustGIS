@@ -9621,6 +9621,7 @@ pub(crate) fn url_names_format(name: &str, ext: &str) -> bool {
     (ext != "json"
         && (rustgis_data::io::READ_EXTENSIONS.contains(&ext)
             || rustgis_data::raster::is_raster_name(name)
+            || rustgis_data::raster::netcdf::is_name(name)
             || rustgis_data::raster::grads::is_descriptor_name(name)
             || matches!(ext, "tsv" | "mbtiles" | "pmtiles")))
         || rustgis_data::cityjson::is_cityjson_name(name)
@@ -10055,6 +10056,24 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         }
         dbf_encoding_ignored(s, encoding.as_deref());
         return super::tiles::add(s, &q);
+    }
+    // A NetCDF or HDF5 file: the variable, and the step of its other dimensions, that "layer"
+    // names (`air[time=3]`), read by range. A plugin's command leaves it to the app (a download).
+    #[cfg(not(target_arch = "wasm32"))]
+    if !s.leave_downloads && rustgis_data::raster::netcdf::is_address(url) && !rustgis_data::time::is_template(url) {
+        if scan {
+            return Err(format!("{url}: \"as\": \"scan\" opens a TIFF, PNG or JPEG"));
+        }
+        dbf_encoding_ignored(s, encoding.as_deref());
+        let sel = rustgis_data::raster::zarr::Selection::parse(ps(p, "layer").unwrap_or(""));
+        let index: serde_json::Map<String, Value> = sel.index.into_iter().map(|(d, i)| (d, json!(i))).collect();
+        let mut q = json!({"url": url, "variable": sel.variable, "index": index});
+        for k in ["name", "crs", "anonymous"] {
+            if let Some(v) = p.get(k) {
+                q[k] = v.clone();
+            }
+        }
+        return super::zarr::add(s, &q);
     }
     // A dated address (one file per date, `{date:YYYY}`) is read in place, following the time
     // slider: a GeoTIFF on the web, before anything fetches the address as it is.

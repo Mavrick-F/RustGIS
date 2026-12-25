@@ -42,9 +42,8 @@ _GeoLibre: docs/data-formats.md, docs/features.md › Adding data, SQL and datab
 - [x] **PMTiles and MBTiles** ([#74](https://github.com/opengeos/RustGIS/issues/74), [#113](https://github.com/opengeos/RustGIS/issues/113)): raster and vector archives, desktop and web.
 - [ ] **Multidimensional rasters**: Zarr/Icechunk, NetCDF-4/HDF5 and kerchunk, with variable and
   dimension pickers, hyperspectral RGB and a 3D image cube. Partial: Zarr 2 and 3 stores with
-  variable and dimension pickers and CF dates ([#147](https://github.com/opengeos/RustGIS/issues/147)), NetCDF/HDF variables through GDAL on the
-  desktop ([#117](https://github.com/opengeos/RustGIS/issues/117)), data cubes on the time slider with trends. Still missing: native
-  NetCDF-4/HDF5 ([#396](https://github.com/opengeos/RustGIS/issues/396), _Exploratory_), kerchunk, Icechunk, sharded Zarr 3, hyperspectral RGB and
+  variable and dimension pickers and CF dates ([#147](https://github.com/opengeos/RustGIS/issues/147)), native NetCDF and HDF5
+  files, local and by range ([#396](https://github.com/opengeos/RustGIS/issues/396)), data cubes on the time slider with trends. Still missing: kerchunk, Icechunk, sharded Zarr 3, hyperspectral RGB and
   the 3D cube.
 - [x] **GDAL raster formats beyond GeoTIFF and ASCII grid** ([#117](https://github.com/opengeos/RustGIS/issues/117), desktop).
 - [ ] **OGC services**: partial. WMS, WMTS, WFS and OGC API Features from their capabilities
