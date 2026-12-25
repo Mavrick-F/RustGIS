@@ -596,6 +596,12 @@ pub struct LineFit {
     pub trim: [f32; 2],
 }
 
+/// Whether any of `strokes` is fitted to its line or keeps markers clear of its ends
+/// ([`LineStroke::fit`], [`LineMarkers::ends`]).
+pub fn strokes_are_fitted(strokes: &[LineStroke]) -> bool {
+    strokes.iter().any(|s| s.fit.is_some() || s.markers.is_some_and(|m| m.ends != MarkerEnds::default()))
+}
+
 /// The sharpest mitre limit ([`LineFit::miter`]).
 pub const MAX_MITER: f32 = 100.0;
 
@@ -3236,6 +3242,13 @@ impl Renderer {
         }
     }
 
+    /// Whether a class is drawn with what ArcGIS's symbols brought ([`crate::Layer::draws_as_arcgis`]).
+    pub fn draws_as_arcgis(&self) -> bool {
+        self.any_class_strokes(strokes_are_fitted)
+            || self.any_class_fills(|f| f.iter().any(|f| f.pattern.about_edges()))
+            || matches!(self, Renderer::Graduated { rest: Some(_), .. })
+    }
+
     /// Whether any class's own stacked fills are ones `f` holds true for.
     pub fn any_class_fills(&self, f: impl Fn(&[crate::fills::FillLayer]) -> bool) -> bool {
         match self {
@@ -3691,6 +3704,12 @@ pub struct LabelClass {
     /// elsewhere, a label may take the place another has today.
     #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
     pub other_positions: bool,
+    /// A polygon's label goes in the middle of what shows of it, moving as the view does, as ArcGIS
+    /// places it: as high as the middle of that part's area, halfway along the widest run across it
+    /// there. Not a class's that tries other places, is curved or follows a guide. None: at the
+    /// polygon's own label point while that shows.
+    #[serde(default, deserialize_with = "de_label_parts", skip_serializing_if = "Option::is_none")]
+    pub in_view: Option<LabelParts>,
     /// A point's label that fits nowhere on one line tries the same places on two ([`stacked`],
     /// #3779). A polygon's goes first where it is whole inside the polygon, on one line or else on
     /// two (#4855). Off by default: placed so, it may take the place another label has today.
@@ -4626,6 +4645,20 @@ fn de_callout_style<'de, D: serde::Deserializer<'de>>(d: D) -> Result<CalloutSty
     Ok(lenient::<D, CalloutStyle>(d)?.unwrap_or_default())
 }
 
+/// Which parts of a polygon are labelled where they show ([`LabelClass::in_view`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LabelParts {
+    /// The one with the most area in view.
+    Largest,
+    /// Each, the largest first.
+    Each,
+}
+
+fn de_label_parts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LabelParts>, D::Error> {
+    lenient::<D, LabelParts>(d)
+}
+
 /// How a label along a line fits the room the line gives ([`LabelClass::fit`], #2265).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -4832,6 +4865,11 @@ impl LabelClass {
         self.placement != LabelPlacement::Curved && self.guide.is_none()
     }
 
+    /// Which parts of its polygons it labels where they show: [`Self::in_view`], where that holds.
+    pub fn parts_in_view(&self) -> Option<LabelParts> {
+        self.in_view.filter(|_| !self.other_positions && self.places_inside_polygons())
+    }
+
     /// The Default class: on the first text field that looks like a name.
     pub fn default_for(ds: &Dataset) -> LabelClass {
         let field = ds
@@ -4857,6 +4895,7 @@ impl LabelClass {
             farthest: None,
             placement: LabelPlacement::Auto,
             other_positions: false,
+            in_view: None,
             stack: false,
             min_size: None,
             italic: false,

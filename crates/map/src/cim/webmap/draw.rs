@@ -3,7 +3,6 @@
 use serde_json::{Value, json};
 
 use super::{Notes, flag, list, num, object, strs, word};
-use crate::arcgis_style::dash_steps;
 use rustgis_data::loss::LossCode;
 
 const APPROXIMATED: LossCode = LossCode::ApproximatedArcgisRenderer;
@@ -482,6 +481,26 @@ fn symbol(s: &Value, notes: &mut Notes) -> Value {
     }
 }
 
+/// The dashes and gaps of a simple line style in line widths, as ArcGIS's own engine draws them (its
+/// web maps draw them a little longer): none for a solid line, `None` for a style not known.
+fn dash_steps(style: &str) -> Option<&'static [f64]> {
+    Some(match style {
+        "esriSLSSolid" | "esriSLSInsideFrame" => &[],
+        "esriSLSDash" => &[3.0, 2.0],
+        "esriSLSDot" => &[1.0, 2.0],
+        "esriSLSDashDot" => &[3.0, 2.0, 1.0, 2.0],
+        "esriSLSDashDotDot" => &[3.0, 2.0, 1.0, 2.0, 1.0, 2.0],
+        "esriSLSLongDash" => &[6.0, 2.0],
+        "esriSLSLongDashDot" => &[6.0, 2.0, 1.0, 2.0],
+        "esriSLSLongDashDotDot" => &[6.0, 2.0, 1.0, 2.0, 1.0, 2.0],
+        "esriSLSShortDash" => &[3.0, 1.0],
+        "esriSLSShortDot" => &[1.0, 1.0],
+        "esriSLSShortDashDot" => &[3.0, 1.0, 1.0, 1.0],
+        "esriSLSShortDashDotDot" => &[3.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        _ => return None,
+    })
+}
+
 /// A line's (or an outline's) stroke; none for one that draws nothing.
 fn stroke(s: Option<&Value>, notes: &mut Notes) -> Vec<Value> {
     let Some(s) = s.filter(|s| s.is_object()) else { return Vec::new() };
@@ -500,8 +519,7 @@ fn stroke(s: Option<&Value>, notes: &mut Notes) -> Vec<Value> {
     match dash_steps(style) {
         Some([]) => {}
         Some(steps) => {
-            // In line widths, at least a pixel wide.
-            let steps: Vec<f64> = steps.iter().map(|d| f64::from(*d) * width.max(0.75)).collect();
+            let steps: Vec<f64> = steps.iter().map(|d| d * width).collect();
             if let Some(o) = out.as_object_mut() {
                 o.insert(
                     "effects".into(),
@@ -528,7 +546,7 @@ fn fill(s: &Value, notes: &mut Notes) -> Vec<Value> {
     }
     notes.rest(s, &["type", "style", "color", "outline"], "its fill symbol's ", NEAR);
     let c = colour(s.get("color"), notes);
-    // Lines 6 points apart, as the web's 8 pixel patterns: `/` turned by 45 degrees.
+    // Lines a point wide and 5.25 apart across them, as ArcGIS draws every direction: `/` turned by 45 degrees.
     let angles: &[f64] = match strs(s, "style").unwrap_or("esriSFSSolid") {
         "esriSFSNull" | "esriSFSHollow" => return Vec::new(),
         "esriSFSBackwardDiagonal" => &[45.0],
@@ -545,12 +563,8 @@ fn fill(s: &Value, notes: &mut Notes) -> Vec<Value> {
         }
     };
     let line = json!({"type": "CIMLineSymbol", "symbolLayers": [
-        {"type": "CIMSolidStroke", "enable": true, "color": c, "width": 0.75, "capStyle": "Butt", "joinStyle": "Miter"}]});
-    let separation = if angles.contains(&45.0) || angles.contains(&-45.0) { 6.0 * std::f64::consts::FRAC_1_SQRT_2 } else { 6.0 };
-    angles
-        .iter()
-        .map(|a| json!({"type": "CIMHatchFill", "enable": true, "rotation": a, "separation": separation, "lineSymbol": line}))
-        .collect()
+        {"type": "CIMSolidStroke", "enable": true, "color": c, "width": 1.0, "capStyle": "Butt", "joinStyle": "Miter"}]});
+    angles.iter().map(|a| json!({"type": "CIMHatchFill", "enable": true, "rotation": a, "separation": 5.25, "lineSymbol": line})).collect()
 }
 
 /// A marker of one shape, `size` points wide and high; `s` turns and moves it.
@@ -560,14 +574,18 @@ fn shape(style: &str, size: f64, fill: Value, outline: Vec<Value>, s: &Value) ->
         layers.push(json!({"type": "CIMSolidFill", "enable": true, "color": fill}));
         (geometry, json!({"type": "CIMPolygonSymbol", "symbolLayers": layers}))
     };
-    let lined = |geometry: Value| (geometry, json!({"type": "CIMLineSymbol", "symbolLayers": outline}));
     let (geometry, look) = match style {
         "esriSMSSquare" => filled(json!({"rings": [[[-1, -1], [-1, 1], [1, 1], [1, -1], [-1, -1]]]})),
         "esriSMSDiamond" => filled(json!({"rings": [[[-1, 0], [0, 1], [1, 0], [0, -1], [-1, 0]]]})),
-        "esriSMSTriangle" => filled(json!({"rings": [[[-1, -1], [0, 1], [1, -1], [-1, -1]]]})),
-        // All outline.
-        "esriSMSCross" => lined(json!({"paths": [[[-1, 0], [1, 0]], [[0, -1], [0, 1]]]})),
-        "esriSMSX" => lined(json!({"paths": [[[-1, -1], [1, 1]], [[-1, 1], [1, -1]]]})),
+        "esriSMSTriangle" => filled(json!({"rings": [[[-1.1547, -1], [0, 1], [1.1547, -1], [-1.1547, -1]]]})),
+        // Shapes with an area, filled and outlined, a fifth and a third of the size thick.
+        "esriSMSCross" => filled(json!({"rings": [[[0.2, 1], [0.2, 0.2], [1, 0.2], [1, -0.2], [0.2, -0.2], [0.2, -1],
+            [-0.2, -1], [-0.2, -0.2], [-1, -0.2], [-1, 0.2], [-0.2, 0.2], [-0.2, 1], [0.2, 1]]]})),
+        "esriSMSX" => {
+            let t = 1.0 / 3.0;
+            filled(json!({"rings": [[[-2.0 * t, 1], [0, t], [2.0 * t, 1], [1, 2.0 * t], [t, 0], [1, -2.0 * t],
+                [2.0 * t, -1], [0, -t], [-2.0 * t, -1], [-1, -2.0 * t], [-t, 0], [-1, 2.0 * t], [-2.0 * t, 1]]]}))
+        }
         _ => filled(json!({"curveRings": [[[0, 1], {"a": [[0, 1], [0, 0], 0, 1]}]]})),
     };
     let marker = json!({"type": "CIMVectorMarker", "enable": true, "size": size, "respectFrame": true, "scaleSymbolsProportionally": false,

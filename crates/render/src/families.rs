@@ -113,8 +113,32 @@ pub fn find(name: &str) -> Option<u16> {
 /// map on its UI thread), `None` until the index is done rather than waiting for it, so a label
 /// draws in the label font for a moment; elsewhere (a script, the command line, which never warm
 /// up) the families are indexed now, so an export draws in the named family.
+///
+/// A family this machine lacks draws in one of like widths where there is one ([`stand_ins`]), so
+/// a text breaks and ends about where it did on the machine it was made on.
 pub fn find_ready(name: &str) -> Option<u16> {
-    find_in(available()?, name)
+    let families = available()?;
+    find_in(families, name).or_else(|| stand_ins(name).iter().find_map(|other| find_in(families, other)))
+}
+
+/// The families whose letters are as wide as `name`'s, or nearly, best first; none for a family
+/// not known here, which draws in the label font. The free families were made to the widths of
+/// those they stand for; Tahoma's and Segoe UI's lines run within a hundredth or two of Arial's.
+fn stand_ins(name: &str) -> &'static [&'static str] {
+    const ARIAL: &[&str] = &["Arial", "Liberation Sans", "Arimo", "Helvetica", "Nimbus Sans", "FreeSans"];
+    const TIMES: &[&str] = &["Times New Roman", "Liberation Serif", "Tinos", "Times", "Nimbus Roman", "FreeSerif"];
+    const COURIER: &[&str] = &["Courier New", "Liberation Mono", "Cousine", "Courier", "Nimbus Mono PS", "FreeMono"];
+    let known: [(&[&str], &'static [&'static str]); 7] = [
+        (&["Arial", "Helvetica", "Tahoma", "Segoe UI", "Microsoft Sans Serif", "MS Sans Serif", "Arial Unicode MS"], ARIAL),
+        (&["Times New Roman", "Times"], TIMES),
+        (&["Courier New", "Courier"], COURIER),
+        (&["Calibri"], &["Carlito"]),
+        (&["Cambria"], &["Caladea"]),
+        (&["Georgia"], &["Gelasio"]),
+        (&["Verdana"], &["DejaVu Sans", "Bitstream Vera Sans"]),
+    ];
+    let name = name.trim();
+    known.into_iter().find(|(names, _)| names.iter().any(|n| n.eq_ignore_ascii_case(name))).map_or(&[], |(_, like)| like)
 }
 
 /// The installed families without waiting for [`warm_up`]'s index: `None` while it runs (the

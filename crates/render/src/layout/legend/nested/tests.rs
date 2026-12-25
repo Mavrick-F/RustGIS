@@ -47,6 +47,7 @@ fn options(sizes: LegendSizes) -> LegendOptions<'static> {
         styles: Default::default(),
         halo: Default::default(),
         wrap: None,
+        spacing: None,
     }
 }
 

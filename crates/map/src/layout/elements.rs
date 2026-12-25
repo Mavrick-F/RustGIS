@@ -153,6 +153,10 @@ pub enum ElementKind {
         /// saved before keep their bytes.
         #[serde(default, deserialize_with = "de_text_halo", skip_serializing_if = "is_default")]
         halo: TextHalo,
+        /// Its marks, bar and gaps at sizes of their own, as an ArcGIS layout gives them; left
+        /// out, RustGIS's own, which follow the box.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        marks: Option<ScaleMarks>,
     },
     Legend {
         frame: u32,
@@ -267,6 +271,10 @@ pub enum ElementKind {
         /// keep their bytes.
         #[serde(default, skip_serializing_if = "LegendPatchShape::is_rectangle")]
         patch_shape: LegendPatchShape,
+        /// The room between its parts at sizes of their own, as an ArcGIS layout gives them; left
+        /// out, RustGIS's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spacing: Option<Box<LegendSpacing>>,
         /// The width in mm its layer names and class labels are broken to (#3854), within
         /// [`LEGEND_WRAP_RANGE`]; left out when none, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -869,6 +877,7 @@ impl ElementKind {
             font: FontFamily::Sans,
             font_name: None,
             halo: TextHalo::default(),
+            marks: None,
         }
     }
 

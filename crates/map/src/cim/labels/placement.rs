@@ -8,8 +8,8 @@ use super::text::{flag, list, num, object, word};
 use crate::cim::{Ctx, kind};
 use crate::layout::TextAlign;
 use crate::symbology::{
-    DEFAULT_LABEL_DUPLICATES, LABEL_CLEARANCE, LABEL_DUPLICATES, LABEL_OFFSET, LABEL_OVERRUN, LABEL_SIZE, LabelClass, LabelPlacement,
-    label_repeat,
+    DEFAULT_LABEL_DUPLICATES, LABEL_CLEARANCE, LABEL_DUPLICATES, LABEL_OFFSET, LABEL_OVERRUN, LABEL_SIZE, LabelClass, LabelParts,
+    LabelPlacement, label_repeat,
 };
 use rustgis_data::GeometryType;
 use rustgis_data::loss::LossCode;
@@ -76,7 +76,7 @@ fn default_placement(geometry: GeometryType, class: &mut LabelClass) {
             class.placement = LabelPlacement::Curved;
             class.line_offset = 1.0;
         }
-        _ => class.placement = LabelPlacement::Auto,
+        _ => (class.placement, class.in_view) = (LabelPlacement::Auto, Some(LabelParts::Largest)),
     }
 }
 
@@ -193,6 +193,7 @@ fn read_maplex(m: &Value, geometry: GeometryType, class: &mut LabelClass, ctx: &
     if let Some(r) = object(m, "rotationProperties").filter(|r| flag(r, "enable")) {
         rotation(r, num(r, "additionalAngle").unwrap_or(0.0), class, ctx);
     }
+    kinds(m, along, geometry == GeometryType::Polygon, ctx);
     let mut left = Vec::new();
     for (on, what) in [
         (flag(m, "canAbbreviateLabel"), "abbreviated"),
@@ -241,6 +242,33 @@ fn maplex_point(m: &Value, class: &mut LabelClass, ctx: &mut Ctx) {
         _ => Some(0.0),
     };
     point_gap(gap.unwrap_or(POINT_GAP), class);
+}
+
+/// Says which of Maplex's rules for a kind of feature are drawn as the general ones.
+fn kinds(m: &Value, along: bool, area: bool, ctx: &mut Ctx) {
+    let is = |key: &str, all: &[&str]| all.contains(&word(m, key));
+    let contour = along && is("lineFeatureType", &["Contour"]);
+    let anchored = area && flag(m, "enablePolygonFixedPosition");
+    for (on, what) in [
+        (contour && is("contourAlignmentType", &["Uphill"]), "contour labels turned uphill, drawn upright on the page"),
+        (contour && is("contourLadderType", &["Straight", "Curved"]), "contour labels in ladders, each placed on its own"),
+        (along && is("lineFeatureType", &["Street", "StreetAddress", "River"]), "street, address and river labels, placed as other lines'"),
+        (
+            area && is("polygonFeatureType", &["LandParcel", "River", "Boundary"]),
+            "land parcel, river and boundary labels, placed as other polygons'",
+        ),
+        (
+            anchored && !is("polygonAnchorPointType", &["", "GeometricCenter"]),
+            "labels anchored to a set point of their polygon, placed by its middle",
+        ),
+        (area && flag(m, "preferHorizontalPlacement"), "labels level where they fit, drawn as the class's placement says"),
+        (flag(m, "backgroundLabel"), "background labels, which others can cover, placed with the others"),
+        (area && is("multiPartOption", &["OneLabelPerSegment"]), "labels for each segment, drawn once a feature"),
+    ] {
+        if on {
+            ctx.approximated(APPROXIMATED, what.to_string());
+        }
+    }
 }
 
 fn maplex_line(m: &Value, class: &mut LabelClass, ctx: &mut Ctx) {
@@ -304,7 +332,14 @@ fn maplex_polygon(m: &Value, class: &mut LabelClass, ctx: &mut Ctx) {
         }
         _ => LabelPlacement::Auto,
     };
-    class.other_positions = flag(m, "canPlaceLabelOutsidePolygon") && !flag(m, "enablePolygonFixedPosition");
+    let fixed = flag(m, "enablePolygonFixedPosition");
+    class.other_positions = flag(m, "canPlaceLabelOutsidePolygon") && !fixed;
+    class.in_view = (!fixed).then(|| parts(word(m, "multiPartOption")));
+}
+
+/// Which parts of a polygon are labelled, as either engine names it.
+fn parts(option: &str) -> LabelParts {
+    if option == "OneLabelPerPart" { LabelParts::Each } else { LabelParts::Largest }
 }
 
 fn read_standard(s: &Value, geometry: GeometryType, class: &mut LabelClass, ctx: &mut Ctx) -> u8 {
@@ -320,6 +355,7 @@ fn read_standard(s: &Value, geometry: GeometryType, class: &mut LabelClass, ctx:
         _ => {
             class.placement = LabelPlacement::Auto;
             class.line_align = TextAlign::Center;
+            class.in_view = Some(parts(word(s, "numLabelsOption")));
             if word(s, "polygonPlacementMethod") == "AlwaysStraight" {
                 ctx.approximated(APPROXIMATED, "labels straight along their polygons, drawn along the polygon's centre line".to_string());
                 class.placement = LabelPlacement::Curved;
@@ -482,6 +518,12 @@ mod tests {
             json!({"polygonPlacementMethod": "HorizontalInPolygon", "featureWeight": 1000, "neverRemoveLabel": true}),
         );
         assert_eq!((l.default.placement, l.default.show_all, l.obstacle_weight, n), (LabelPlacement::Auto, true, 10, 0));
+        assert_eq!(l.default.parts_in_view(), Some(LabelParts::Largest));
+        // Each part; none for one set at a fixed place, or that may go outside.
+        let of = |more| labels(true, GeometryType::Polygon, more).0.default.parts_in_view();
+        assert_eq!(of(json!({"multiPartOption": "OneLabelPerPart"})), Some(LabelParts::Each));
+        assert_eq!(of(json!({"enablePolygonFixedPosition": true})), None);
+        assert_eq!(of(json!({"canPlaceLabelOutsidePolygon": true})), None);
         let (_, n) =
             labels(true, GeometryType::Polygon, json!({"polygonPlacementMethod": "RepeatAlongBoundary", "canTruncateLabel": true}));
         assert_eq!(n, 2);

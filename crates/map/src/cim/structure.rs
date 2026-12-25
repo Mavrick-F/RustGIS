@@ -137,6 +137,15 @@ pub(super) fn read(doc: &Document, ctx: &mut Ctx) -> Vec<Project> {
                 projects.push(Project::default());
             }
             if let Some(p) = projects.first_mut() {
+                // A layer in one symbol is listed by that symbol's own label.
+                for listed in l.legends.iter_mut().flat_map(|l| &mut l.layers) {
+                    let renderer = doc.part(&listed.uri).and_then(|layer| layer.get("renderer"));
+                    let label = renderer.filter(|r| kind(r) == "CIMSimpleRenderer").and_then(|r| r.get("label")).and_then(Value::as_str);
+                    if listed.headed {
+                        listed.heading = over_classes(doc.part(&listed.uri), ctx);
+                    }
+                    listed.label = label.map(str::trim).filter(|l| !l.is_empty()).map(|l| l.chars().take(500).collect());
+                }
                 p.layouts.push(l);
             }
         }
@@ -858,4 +867,18 @@ fn feature_settings(v: &Value, style: &mut Style, reference_scale: f64, ctx: &mu
             }
         }
     }
+}
+
+/// The text a layer's renderer has over its classes in a legend.
+fn over_classes(layer: Option<&Value>, ctx: &mut Ctx) -> Option<String> {
+    let renderer = layer.and_then(|l| l.get("renderer").or(l.get("colorizer")))?;
+    let text = |v: &Value| v.get("heading").and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty()).map(str::to_string);
+    let groups: Vec<String> = renderer.get("groups").and_then(Value::as_array).into_iter().flatten().filter_map(text).collect();
+    if groups.len() > 1 {
+        ctx.approximated(
+            LossCode::ApproximatedArcgisElement,
+            "legends of layers with several groups of classes, under the first's heading",
+        );
+    }
+    groups.into_iter().next().or_else(|| text(renderer)).map(|t| t.chars().take(500).collect())
 }

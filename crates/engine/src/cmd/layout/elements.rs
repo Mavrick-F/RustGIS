@@ -830,6 +830,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     patch_width,
                     patch_height,
                     patch_shape,
+                    spacing: None,
                     wrap_width,
                     font,
                     font_name,

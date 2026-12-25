@@ -14,10 +14,12 @@ pub enum ArrowStyle {
     Triangle,
     /// An eight-point star.
     Star,
+    /// A filled arrowhead notched at its foot, under a serif N.
+    Solid,
 }
 
 impl ArrowStyle {
-    pub const ALL: [ArrowStyle; 4] = [ArrowStyle::Classic, ArrowStyle::Compass, ArrowStyle::Triangle, ArrowStyle::Star];
+    pub const ALL: [ArrowStyle; 5] = [ArrowStyle::Classic, ArrowStyle::Compass, ArrowStyle::Triangle, ArrowStyle::Star, ArrowStyle::Solid];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -25,6 +27,7 @@ impl ArrowStyle {
             ArrowStyle::Compass => "compass",
             ArrowStyle::Triangle => "triangle",
             ArrowStyle::Star => "star",
+            ArrowStyle::Solid => "solid",
         }
     }
 
@@ -34,6 +37,7 @@ impl ArrowStyle {
             ArrowStyle::Compass => "Compass rose",
             ArrowStyle::Triangle => "Triangle",
             ArrowStyle::Star => "Star",
+            ArrowStyle::Solid => "Solid arrow",
         }
     }
 

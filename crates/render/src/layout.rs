@@ -1162,6 +1162,7 @@ fn draw_page(
                 font_name,
                 styles,
                 halo,
+                spacing,
             } => {
                 if let Some(&(_, mi, cam, ..)) = frame(*f)
                     && let Some(map) = maps.get(mi)
@@ -1212,6 +1213,7 @@ fn draw_page(
                         face: legend_face(*font, font_name.as_deref()),
                         styles: *styles,
                         halo: *halo,
+                        spacing: spacing.as_deref(),
                     };
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
@@ -2073,6 +2075,7 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            spacing: None,
             wrap_width: None,
             font: Default::default(),
             font_name: None,

@@ -243,7 +243,7 @@ fn vector(v: &Value, ctx: &mut Ctx, depth: usize) -> Vec<Piece> {
     if let Some(c) = get(v, "clippingPath").filter(|c| kind(c) == "CIMClippingPath") {
         ctx.seen(c);
         // Its own frame, mostly, which cuts nothing.
-        let by = get(c, "path").and_then(|p| shape::path(p)).and_then(|p| bounds(&p).map(|b| (b, rectangle(&p, b))));
+        let by = get(c, "path").and_then(shape::path).and_then(|p| bounds(&p).map(|b| (b, rectangle(&p, b))));
         let within = |b: Bounds, all: Bounds| {
             let near = 0.01 * (b.width() + b.height());
             all.0[0] >= b.0[0] - near && all.0[1] >= b.0[1] - near && all.0[2] <= b.0[2] + near && all.0[3] <= b.0[3] + near

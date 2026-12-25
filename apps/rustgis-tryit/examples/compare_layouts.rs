@@ -12,6 +12,7 @@
 //! The scores say how alike two drawings are, not why they differ: data missing from a public
 //! project fails its case too, so look at the pictures.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -109,7 +110,14 @@ fn main() -> Result<(), Failed> {
     std::fs::create_dir_all(&a.out)?;
     let dir = a.pairs.parent().map(Path::to_path_buf).unwrap_or_default();
     let pairs: Vec<Value> = serde_json::from_slice(&std::fs::read(&a.pairs)?)?;
-    let mut lines = std::fs::File::create(a.out.join("scores.jsonl"))?;
+    // The lines of cases not run again stay.
+    let scores = a.out.join("scores.jsonl");
+    let mut lines: BTreeMap<String, Value> = std::fs::read_to_string(&scores)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|l| Some((l.get("case")?.as_str()?.to_string(), l)))
+        .collect();
     let mut open: Option<(String, Session, Value)> = None;
     for p in &pairs {
         let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or_default();
@@ -152,7 +160,8 @@ fn main() -> Result<(), Failed> {
             score("words", "placed"),
             line.get("error").and_then(Value::as_str).unwrap_or_default()
         );
-        std::io::Write::write_all(&mut lines, format!("{line}\n").as_bytes())?;
+        lines.insert(name, line);
+        std::fs::write(&scores, lines.values().map(|l| format!("{l}\n")).collect::<String>())?;
     }
     Ok(())
 }

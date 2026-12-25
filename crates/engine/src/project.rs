@@ -226,6 +226,7 @@ pub const CAPABILITIES: &[&str] = &[
     CLASSES_OFF,
     FILL_LEVELS,
     LINE_ARROWS,
+    ARCGIS_DRAWING,
     "tile-resampling",
     "tile-mask",
     "layout-page-color",
@@ -337,6 +338,9 @@ pub(crate) const FILL_LEVELS: &str = "fill-levels";
 /// A line drawn with an arrow along it (`LineStroke::arrow`, #882 piece 9b): an older reader
 /// would draw the stroke as a plain line and save the project without the arrow.
 pub(crate) const LINE_ARROWS: &str = "line-arrows";
+/// Drawn with what ArcGIS's symbols brought (`Layer::draws_as_arcgis`): an older reader would
+/// draw it otherwise, or refuse a fill's kind, and save the project without it.
+pub(crate) const ARCGIS_DRAWING: &str = "arcgis-drawing";
 /// A point layer drawn displaced (`Aggregation::displacement`, #882 piece 8c): an older reader
 /// would draw it as bins and save it so.
 pub(crate) const POINT_DISPLACEMENT: &str = "point-displacement";
