@@ -4382,7 +4382,7 @@ Projected, on a map projection	投影坐標，位於地圖投影上
 Projection	投影
 Projections	投影
 Projective	射影轉換
-Projects and JSON data (RustGIS, QGIS, GeoLibre)	專案和 JSON 資料（RustGIS、QGIS、GeoLibre）
+Projects and JSON data (RustGIS, QGIS, ArcGIS, GeoLibre)	專案和 JSON 資料（RustGIS、QGIS、ArcGIS、GeoLibre）
 Projects, ArcGIS packages and JSON data (RustGIS, QGIS, ArcGIS, GeoLibre)	專案、ArcGIS 套件和 JSON 資料（RustGIS、QGIS、ArcGIS、GeoLibre）
 Properties	屬性
 Properties…	屬性…

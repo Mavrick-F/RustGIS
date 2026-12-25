@@ -2650,7 +2650,11 @@ fn permission_policy_assistant_full_access_can_run_an_oversized_plan_step_by_ste
 fn permission_policy_assistant_full_access_refuses_generated_imports() {
     let mut s = world();
     let (full, ask) = full_and_ask(35686);
-    for (id, params) in [("project.importQgis", json!({"text":"<qgis/>"})), ("project.importGeolibre", json!({"text":"{}"}))] {
+    for (id, params) in [
+        ("project.importQgis", json!({"text":"<qgis/>"})),
+        ("project.importArcgis", json!({"text":"{}"})),
+        ("project.importGeolibre", json!({"text":"{}"})),
+    ] {
         let call = Call::command(id, params);
         for scope in [&full, &ask] {
             let Outcome::Refused(why) = s.review(scope, &call) else { panic!("{id} must be imported by the user") };

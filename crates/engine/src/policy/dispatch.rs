@@ -292,12 +292,17 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.import_opened = None;
-            if command == "project.importQgis" && self.policy_user() {
+            let app = match command {
+                "project.importQgis" => Some(rustgis_map::qgis::App::Qgis),
+                "project.importArcgis" => Some(rustgis_map::qgis::App::ArcGis),
+                _ => None,
+            };
+            if let Some(app) = app.filter(|_| self.policy_user()) {
                 // On the file the import will read, beside a saved project (#4045): the read is
                 // authorized on these paths, so the opened import matches it.
                 let given = Value::Object(params.clone());
                 let read = self.command_paths(command, &given);
-                self.import_opened = crate::cmd::qgis::open_import_logins(self, &read);
+                self.import_opened = crate::cmd::qgis::open_import_logins(self, &read, app);
             }
         }
         // The opened import is let go on every way out, refused or prepared: logins it opened end
@@ -340,7 +345,7 @@ impl Session {
         // A project's import makes a map of its own: the user's own lands whichever map is shown by
         // then, as a tool's project-wide output does, with every other check of its owner (#3120).
         // An open replaces every map, so it lands whichever map is shown by then too.
-        let project_wide = matches!(command, "project.importQgis" | "project.open") && owner.native_tool_owner();
+        let project_wide = matches!(command, "project.importQgis" | "project.importArcgis" | "project.open") && owner.native_tool_owner();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.with_deferred_downloads(|s| {
                 s.command_epilogue(command, &params, |s| {
@@ -650,6 +655,7 @@ impl Session {
                     "{}; RustGIS can't show its operations before reading it; import it yourself",
                     match id {
                         "project.importQgis" => "it adds the files and web addresses a QGIS project names",
+                        "project.importArcgis" => "it adds the files and web addresses an ArcGIS project names",
                         "map.import" => "it adds the files and web addresses a map file names",
                         _ => "it adds the files and web addresses a GeoLibre project names",
                     }

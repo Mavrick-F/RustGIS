@@ -64,7 +64,10 @@ fn shapes(geometry: GeometryType) -> Vec<Geometry> {
             for j in 0..DOWN {
                 for i in 0..ACROSS {
                     let c = corner(i, j);
-                    out.push(Geometry::Point(Coord { x: c.x + SIDE * (0.3 + 0.4 * jitter(i, j, 3)), y: c.y + SIDE * (0.3 + 0.4 * jitter(i, j, 4)) }));
+                    out.push(Geometry::Point(Coord {
+                        x: c.x + SIDE * (0.3 + 0.4 * jitter(i, j, 3)),
+                        y: c.y + SIDE * (0.3 + 0.4 * jitter(i, j, 4)),
+                    }));
                 }
             }
         }

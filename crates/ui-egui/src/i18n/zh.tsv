@@ -4387,7 +4387,7 @@ Projected, on a map projection	投影坐标，位于地图投影上
 Projection	投影
 Projections	投影
 Projective	射影变换
-Projects and JSON data (RustGIS, QGIS, GeoLibre)	工程和 JSON 数据（RustGIS、QGIS、GeoLibre）
+Projects and JSON data (RustGIS, QGIS, ArcGIS, GeoLibre)	工程和 JSON 数据（RustGIS、QGIS、ArcGIS、GeoLibre）
 Projects, ArcGIS packages and JSON data (RustGIS, QGIS, ArcGIS, GeoLibre)	工程、ArcGIS 包和 JSON 数据（RustGIS、QGIS、ArcGIS、GeoLibre）
 Properties	属性
 Properties…	属性…

@@ -5,7 +5,7 @@
 
 use rustgis_data::loss::LossCode;
 use rustgis_geom::{Coord, Extent};
-use rustgis_map::qgis::{self, NoteKind, Report, Source, listed};
+use rustgis_map::qgis::{self, App, NoteKind, Report, Source, listed};
 use serde_json::{Value, json};
 
 use super::{need_layer, ps};
@@ -16,7 +16,7 @@ use super::reads::no_read as prepare_import;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_import(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
-    Ok(import_ahead(s, p, ctx.native).into())
+    Ok(import_ahead(s, p, App::Qgis, ctx.native).into())
 }
 
 pub fn commands() -> Vec<C> {
@@ -66,20 +66,48 @@ fn qgis_text(p: &Value) -> Result<String, String> {
 
 /// The folder a project's relative paths start from: `dir` (a blank one is none, so they don't
 /// start from the working directory), else the file's own (`.` for a file named without one).
-fn project_dir(p: &Value) -> Option<String> {
+pub(super) fn project_dir(p: &Value) -> Option<String> {
     ps(p, "dir").filter(|d| !d.trim().is_empty()).map(str::to_string).or_else(|| file_dir(p))
 }
 
-/// A project read and parsed, with what its parse noted (its markers' images read).
-struct Parsed {
-    project: qgis::Project,
-    report: Report,
+/// A project file read and parsed: its maps (a QGIS project is one), with what its parse noted
+/// (its markers' images read). [`Report::app`] says whose file it is.
+pub(super) struct Parsed {
+    pub(super) projects: Vec<qgis::Project>,
+    pub(super) report: Report,
+}
+
+/// The command that imports a project file of `app`'s.
+pub(super) fn import_command(app: App) -> &'static str {
+    match app {
+        App::Qgis => "project.importQgis",
+        App::ArcGis => "project.importArcgis",
+    }
+}
+
+/// [`import_command`]'s name, as a notice or a progress label gives it.
+pub(super) fn import_label(app: App) -> &'static str {
+    match app {
+        App::Qgis => "Import QGIS Project",
+        App::ArcGis => "Import ArcGIS Project",
+    }
+}
+
+/// What an imported map is named for when its file names none.
+fn unnamed_map(app: App) -> &'static str {
+    match app {
+        App::Qgis => "QGIS project",
+        App::ArcGis => "ArcGIS map",
+    }
 }
 
 /// Reads and parses the project `p` names: one read of its file (at most [`MAX_FILE`] bytes, a
 /// `.qgz` unzipped) and one parse of its XML (within [`MAX_XML`]), its markers' images read; only
 /// images embedded in their styles when `embedded_only`, with named files noted as not read.
-fn parse(p: &Value, embedded_only: bool) -> Result<Parsed, String> {
+fn parse(p: &Value, app: App, embedded_only: bool) -> Result<Parsed, String> {
+    if app == App::ArcGis {
+        return super::arcgis_pro::parse(p, embedded_only);
+    }
     let text = qgis_text(p)?;
     let dir = project_dir(p);
     let mut report = Report::default();
@@ -89,7 +117,7 @@ fn parse(p: &Value, embedded_only: bool) -> Result<Parsed, String> {
         &mut marker_images(embedded_only.then_some(qgis::IMAGE_NOT_LISTED)),
         &mut report,
     )?;
-    Ok(Parsed { project, report })
+    Ok(Parsed { projects: vec![project], report })
 }
 
 /// The folder of the file `path` names (`.` for a file named without one), which its relative
@@ -112,7 +140,7 @@ const MARKER_READ_BYTES: usize = if cfg!(test) { 1 << 10 } else { rustgis_map::s
 /// (`import_project` says why; `import_style` reads on a thread of its own in the desktop app,
 /// [`style_ahead`]): each read is one file of at most 1.5 MiB, only a regular file is opened (a
 /// pipe or a device would wait for a writer), and the bound caps them all. Each looks at Cancel.
-fn marker_images(
+pub(super) fn marker_images(
     embedded_only: Option<&'static str>,
 ) -> impl FnMut(&str, Option<&qgis::SvgColours>) -> Result<(String, f32, bool), (&'static str, bool)> {
     let mut read = 0;
@@ -203,13 +231,13 @@ fn marker_image(
 }
 
 /// The most bytes of a QGIS file read (a `.qgz` can carry data files beside its project).
-const MAX_FILE: u64 = 256 << 20;
+pub(super) const MAX_FILE: u64 = 256 << 20;
 /// The most bytes of a project's or style's XML parsed: its tree is several times larger than
 /// the text, and real ones are a few megabytes.
 const MAX_XML: usize = 64 << 20;
 
 /// Reads at most [`MAX_FILE`] bytes of `path` (natively: the web app passes `text` or `data`).
-fn read_file(path: &str) -> Result<Vec<u8>, String> {
+pub(super) fn read_file(path: &str) -> Result<Vec<u8>, String> {
     crate::project::read_file(std::path::Path::new(path), MAX_FILE)
 }
 
@@ -237,34 +265,117 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
 /// between layers and by the reads within one (between a service's documents, a file's rows): one
 /// document's download, one file's open, isn't.
 fn import_project(s: &mut Session, p: &Value) -> CmdResult {
+    import_file(s, p, App::Qgis)
+}
+
+/// [`import_project`] for a project file of either program's.
+pub(super) fn import_file(s: &mut Session, p: &Value, app: App) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(ahead) = super::reads::take::<ImportAhead>(s, IMPORT_AHEAD) {
+    if let Some(ahead) = super::reads::take::<ImportAhead>(s, import_command(app)) {
         return land_import(s, ahead);
     }
     let dir = project_dir(p);
     // Read and parsed already on the copy's way ([`scan`]), or here.
     #[cfg(not(target_arch = "wasm32"))]
-    let parsed = super::reads::take::<Parsed>(s, PARSED);
+    let parsed = super::reads::take::<Parsed>(s, parsed_key(app));
     #[cfg(target_arch = "wasm32")]
     let parsed: Option<Parsed> = None;
     // On the copy, its layouts keep their names: they are numbered where they land.
     let on_copy = parsed.is_some();
     let embedded_only = style_pictures_embedded_only(s);
-    let Parsed { mut project, mut report } = match parsed {
+    let Parsed { projects, mut report } = match parsed {
         Some(parsed) => parsed,
-        None => parse(p, embedded_only)?,
+        None => parse(p, app, embedded_only)?,
     };
     // A script or model runs this under its Cancel: one that came during the images was noted as a
     // skipped image, and no layer is added for a cancelled run.
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    let mut whole = Landing { dir, on_copy, pictures: Pictures::default(), connections: 0 };
+    rustgis_data::progress::begin(
+        projects.iter().map(|p| p.layers.len() + usize::from(p.main_annotations.is_some())).fold(0, usize::saturating_add),
+    );
+    let mut answers = Vec::with_capacity(projects.len());
+    // The first map ends up the one shown, as the file has it first.
+    let mut first = None;
+    for project in projects {
+        answers.push(add_map(s, project, &mut whole, &mut report)?);
+        first.get_or_insert((s.project.active_map, s.active_layer));
+    }
+    if answers.len() > 1
+        && let Some((map, layer)) = first
+    {
+        s.project.active_map = map;
+        s.active_layer = layer;
+        s.table_layer = None;
+    }
+    let total: usize = answers.iter().map(|m| m.of).sum();
+    let mut layers = Vec::new();
+    let mut layouts = Vec::new();
+    let mut maps = Vec::new();
+    for m in answers {
+        layers.extend(m.layers);
+        layouts.extend(m.layouts);
+        maps.push(m.name);
+    }
+    let notes: Vec<Value> = report.notes.iter().map(note_json).collect();
+    if !report.notes.is_empty() {
+        let left = report.notes.iter().filter(|n| n.kind == NoteKind::Skipped).count();
+        s.notify(
+            format!(
+                "Imported {} of {total} {} layers; {} things drawn differently, {left} left out (see Messages)",
+                layers.len(),
+                app.name(),
+                report.notes.len() - left
+            ),
+            false,
+        );
+    }
+    notify_report(s, &report);
+    let mut answer = json!({"map": maps.first(), "layers": layers, "notes": notes});
+    if maps.len() > 1 {
+        answer["maps"] = json!(maps);
+    }
+    if !layouts.is_empty() {
+        answer["layouts"] = json!(layouts);
+    }
+    Ok(answer)
+}
+
+/// What the maps of one import share as they are added.
+struct Landing {
+    /// The folder the project's relative paths start from.
+    dir: Option<String>,
+    /// On a copy, layouts keep their names: they are numbered where they land.
+    on_copy: bool,
+    pictures: Pictures,
+    /// Saved connections made for the project's database layers.
+    connections: usize,
+}
+
+/// One map an import added.
+struct MapMade {
+    name: String,
+    /// The layers added, bottom first, of how many.
+    layers: Vec<String>,
+    of: usize,
+    layouts: Vec<String>,
+}
+
+/// Adds one of a file's maps, with its layers, groups, view, bookmarks and layouts, as a map of
+/// its own, the active one.
+fn add_map(s: &mut Session, mut project: qgis::Project, whole: &mut Landing, report: &mut Report) -> Result<MapMade, String> {
+    let app = report.app;
+    let Landing { dir, on_copy, pictures, connections } = whole;
+    let on_copy = *on_copy;
     // A map of its own, named as the project.
-    s.run_part("map.new", &json!({"name": map_name(&project)}))?;
+    s.run_part("map.new", &json!({"name": map_name(&project, app)}))?;
     // Numbered when a map has the project's name already, as the answer says.
     let name = s.map().name.clone();
     // QGIS draws a project on its canvas alone: no basemap, no graticule.
     let m = s.map_mut();
     m.basemap = rustgis_map::Basemap::Blank;
     m.graticule = false;
+    m.paper = project.background;
     let degrees = project.crs.as_deref().and_then(Geographic::of);
     // The map draws in the project's coordinate system (its saved view reads in it). Without one,
     // the saved view's coordinates are in no known system, so it isn't read.
@@ -305,7 +416,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
                 report.lost("", NoteKind::Approximated, LossCode::ApproximatedMapProjection, detail);
                 // Still said: what has no system of its own (annotations, bookmarks) is placed
                 // from the project's.
-                report_crs_note(&mut report, "", "the project's coordinate system", &project.crs_notes);
+                report_crs_note(report, "", "the project's coordinate system", &project.crs_notes);
             }
             Ok(()) if degrees.is_some_and(|g| !g.wgs84 || !g.greenwich) => {
                 let meridian = if degrees.is_some_and(|g| !g.greenwich) { ", its longitudes taken as from Greenwich" } else { "" };
@@ -316,7 +427,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
                     None => format!("the project's coordinate system {shown}, drawn in Equirectangular on WGS 84{meridian}"),
                 };
                 report.lost("", NoteKind::Approximated, LossCode::ApproximatedMapProjection, detail);
-                report_crs_note(&mut report, "", "the project's coordinate system", &project.crs_notes);
+                report_crs_note(report, "", "the project's coordinate system", &project.crs_notes);
             }
             Ok(()) => {
                 if let Some(err) = project.crs_error.as_deref() {
@@ -327,7 +438,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
                         format!("the project's coordinate system ({err}) didn't read; drawn in {fallback} {shown} instead"),
                     );
                 }
-                report_crs_note(&mut report, "", "the project's coordinate system", &project.crs_notes);
+                report_crs_note(report, "", "the project's coordinate system", &project.crs_notes);
             }
         }
     } else if let Some(err) = &project.crs_error {
@@ -346,9 +457,6 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     // The project layer each of `added` came from (none for the main annotations).
     let mut added_from: Vec<Option<usize>> = Vec::new();
     let crs = project.crs.as_deref();
-    let mut pictures = Pictures::default();
-    // Saved connections made for the project's database layers.
-    let mut connections = 0usize;
     // The coordinates the map draws in, where QGIS fits a picture whose aspect is locked (on its
     // canvas): the map's projection as set above (Web Mercator where none was taken).
     let canvas_def = match &s.map().projection {
@@ -365,8 +473,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     // when the map couldn't take the project's coordinate system, which the view is in).
     let view = if projected { coverage_view(s, &project, degrees) } else { None };
     let tree_layers = project.layers.iter().enumerate().rev().map(|(i, l)| (Some(i), l));
-    // Layers done of the project's: what each layer's add reads counts nothing of its own.
-    rustgis_data::progress::begin(project.layers.len() + usize::from(project.main_annotations.is_some()));
+    // Layers done of the file's: what each layer's add reads counts nothing of its own.
     for (index, layer) in tree_layers.chain(project.main_annotations.iter().map(|l| (None, l))) {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
@@ -375,11 +482,9 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
         let mut landed_on = None;
         let result = rustgis_data::progress::without_counting(|| {
             if layer.kind == "annotation" {
-                add_annotations(s, layer, crs, canvas.as_ref(), dir.as_deref(), &mut pictures, &mut report)
-                    .map(|(name, d)| Some((name, Some(d))))
+                add_annotations(s, layer, crs, canvas.as_ref(), dir.as_deref(), pictures, report).map(|(name, d)| Some((name, Some(d))))
             } else {
-                add_layer(s, layer, dir.is_some(), view, &mut landed_on, &mut connections, &mut report)
-                    .map(|name| name.map(|name| (name, None)))
+                add_layer(s, layer, dir.is_some(), view, &mut landed_on, connections, report).map(|name| name.map(|name| (name, None)))
             }
         });
         // A layer whose read was cancelled ends the import: what it added goes with it.
@@ -427,31 +532,14 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
         }
         rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
     }
-    note_texts_under_layers_above(&drawn, &mut report);
-    add_groups(s, &project, &came_in, &mut report);
-    add_relations(s, &project, &came_in, &mut report);
+    note_texts_under_layers_above(&drawn, report);
+    add_groups(s, &project, &came_in, report);
+    add_relations(s, &project, &came_in, report);
     go_to_view(s, &project, degrees, projected);
-    add_bookmarks(s, &project, &mut report);
-    let layouts = add_layouts(s, &mut project, dir.as_deref(), &came_in, &mut pictures, &mut report, !on_copy)?;
-    let notes: Vec<Value> = report.notes.iter().map(note_json).collect();
-    if !report.notes.is_empty() {
-        let left = report.notes.iter().filter(|n| n.kind == NoteKind::Skipped).count();
-        s.notify(
-            format!(
-                "Imported {} of {} QGIS layers; {} things drawn differently, {left} left out (see Messages)",
-                added.len(),
-                project.layers.len() + usize::from(project.main_annotations.is_some()),
-                report.notes.len() - left
-            ),
-            false,
-        );
-    }
-    notify_report(s, &report);
-    let mut answer = json!({"map": name, "layers": added, "notes": notes});
-    if !layouts.is_empty() {
-        answer["layouts"] = json!(layouts);
-    }
-    Ok(answer)
+    add_bookmarks(s, &project, report);
+    let layouts = add_layouts(s, &mut project, dir.as_deref(), &came_in, pictures, report, !on_copy)?;
+    let of = project.layers.len() + usize::from(project.main_annotations.is_some());
+    Ok(MapMade { name, layers: added, of, layouts })
 }
 
 /// What one of a project's layers came in as.
@@ -556,6 +644,7 @@ struct Drawn {
 /// graphics layers' texts after all layers, so over it. Those already under a shape or picture
 /// of their own layer are noted with it, not again.
 fn note_texts_under_layers_above(drawn: &[(String, bool, Option<Drawn>)], report: &mut Report) {
+    let app = report.app.name();
     let mut above = false;
     for (name, visible, d) in drawn.iter().rev() {
         // The layer noted hidden or not (shown later, it draws so); only one drawn covers it.
@@ -564,9 +653,9 @@ fn note_texts_under_layers_above(drawn: &[(String, bool, Option<Drawn>)], report
             && d.texts_on_top > 0
         {
             let what = if d.texts_on_top == 1 {
-                "an annotation text a layer above draws over in QGIS is drawn over that layer".to_string()
+                format!("an annotation text a layer above draws over in {app} is drawn over that layer")
             } else {
-                format!("{} annotation texts layers above draw over in QGIS are drawn over those layers", d.texts_on_top)
+                format!("{} annotation texts layers above draw over in {app} are drawn over those layers", d.texts_on_top)
             };
             report.approximated(name, format!("{what}: RustGIS draws graphics layers' texts after all layers"));
         }
@@ -591,10 +680,30 @@ fn add_layer(
 ) -> Result<Option<String>, String> {
     let before = s.active_layer;
     let added = add_styled_layer(s, layer, has_dir, view, tile, connections, report);
+    let added = match (&layer.stand_in, added) {
+        (&Some(known), Err(e)) if rustgis_data::progress::check().is_ok() => {
+            s.active_layer = before;
+            Ok(Some(stand_in(s, layer, known, e, true, report)))
+        }
+        // Why it wasn't added is said already.
+        (&Some(known), Ok(None)) => Ok(Some(stand_in(s, layer, known, "its data isn't where the file says".into(), false, report))),
+        (_, added) => added,
+    };
     // A 2.5D renderer's notes on how the layer is raised stand only for a layer that was raised
     // (not a raster, tiles, a layer left out or one lying flat). Tiles leave the active layer as
     // it was, perhaps a layer raised before: only one this added counts.
     let this = matches!(added, Ok(Some(_))) && s.active_layer != before;
+    if this
+        && let Some(id) = s.active_layer
+        && let Some(l) = s.map_mut().layer_mut(id)
+    {
+        l.display_filters.clone_from(&layer.display_filters);
+        for f in &mut l.dataset.fields {
+            if let Some((_, alias)) = layer.aliases.iter().find(|(name, _)| name.eq_ignore_ascii_case(&f.name)) {
+                f.alias = Some(alias.clone());
+            }
+        }
+    }
     if !(this && feature_layer(s, s.active_layer)) {
         layer.style.not_pictured(&layer.name, report);
     }
@@ -630,6 +739,42 @@ fn add_layer(
         }
     }
     added
+}
+
+/// Adds a layer whose data didn't open (`why`, `said` to be here), with its name, style, labels
+/// and definition query: shown as a layer whose source is missing, for Repair Data Source to give
+/// it its data. Its fields aren't known, so what names one isn't checked.
+fn stand_in(s: &mut Session, layer: &qgis::ProjectLayer, known: qgis::StandIn, why: String, say: bool, report: &mut Report) -> String {
+    let name = layer.name.as_str();
+    let (path, table) = match &layer.source {
+        Source::File { path, layer, .. } => (Some(path.clone()), layer.clone()),
+        Source::Csv { path, .. } => (Some(path.clone()), None),
+        Source::ArcGis { url, layer, .. } | Source::Wfs { url, layer, .. } => (Some(url.clone()), Some(layer.clone())),
+        _ => (None, None),
+    };
+    if say {
+        let text = format!("its data ({why}): the layer is kept with its style, for Repair Data Source");
+        report.lost(name, NoteKind::Skipped, LossCode::DroppedUnreadableLayer, text);
+    }
+    let id = if layer.vector {
+        let mut source = rustgis_map::source::SourceLayer::default();
+        source.path = path;
+        source.table = table;
+        source.error = Some(why);
+        s.map_mut().add_streamed(name, source)
+    } else {
+        let raster = rustgis_map::raster::RasterLayer::missing(path, table, why);
+        s.map_mut().add_layer(rustgis_map::Layer::new_raster(0, name, raster))
+    };
+    s.active_layer = Some(id);
+    if let Some(l) = s.map_mut().layer_mut(id) {
+        l.dataset.geometry_type = known.geometry;
+        l.visible = layer.visible;
+        layer.style.apply(l);
+        l.definition_query.clone_from(&layer.definition_query);
+        l.time = layer.style.time.as_ref().map(|f| rustgis_map::time::TimeBinding::new(f.clone()));
+    }
+    name.to_string()
 }
 
 /// Whether `id` is drawn as clusters or displaced (no heat map over them).
@@ -680,7 +825,7 @@ fn add_styled_layer(
                 name,
                 NoteKind::Skipped,
                 LossCode::DroppedFeature,
-                format!("the file {path}, relative to a drive's working directory (give a full path in QGIS)"),
+                format!("the file {path}, relative to a drive's working directory (give a full path in {})", report.app.name()),
             );
             return Ok(None);
         }
@@ -834,6 +979,13 @@ fn add_styled_layer(
             }
             return Ok(Some(name.to_string()));
         }
+        Source::MapStyle { url } => {
+            let before = s.active_layer;
+            let added = s.run_part("map.addTiles", &json!({"url": url, "name": name, "kind": "style", "overlay": true}))?;
+            *tile = landed(s, &added);
+            web_settings(s, &added, before, layer, report);
+            return Ok(Some(name.to_string()));
+        }
         Source::Archive { path, kind, vector, zoom: (zmin, zmax) } => {
             // RustGIS opens an MBTiles file on this computer, and an archive on a network share
             // by no address.
@@ -965,9 +1117,10 @@ fn add_styled_layer(
         Source::Wms { url, layer: wms, wmts, options, .. } => {
             note_web_options(name, options, report);
             if *wmts {
+                let app = report.app.name();
                 report.approximated(
                     name,
-                    "its tile matrix set: RustGIS takes the service's Web Mercator one where the layer has one, else one in its own system, which may not be the one QGIS chose",
+                    format!("its tile matrix set: RustGIS takes the service's Web Mercator one where the layer has one, else one in its own system, which may not be the one {app} chose"),
                 );
             }
             let before = s.active_layer;
@@ -1013,8 +1166,11 @@ fn add_styled_layer(
                 && let Some(i) = options.ignored.iter().position(|o| o == "layer=…")
             {
                 options.ignored.remove(i);
-                report
-                    .approximated(name, "the layers QGIS draws of its map service (several, or by name): the whole map, every layer drawn");
+                let app = report.app.name();
+                report.approximated(
+                    name,
+                    format!("the layers {app} draws of its map service (several, or by name): the whole map, every layer drawn"),
+                );
             }
             note_web_options(name, &options, report);
             let before = s.active_layer;
@@ -1035,7 +1191,8 @@ fn add_styled_layer(
                 (Err(e), _) => return Err(e),
             };
             if *style {
-                report.approximated(name, "the vector tile style QGIS was given: drawn in the service's own style");
+                let app = report.app.name();
+                report.approximated(name, format!("the vector tile style {app} was given: drawn in the service's own style"));
             }
             // A tile layer answers its index: its settings, and for features asked, what tiles
             // can't take. Anything else is a new map layer (features, or an image or a map drawn
@@ -1079,15 +1236,20 @@ fn add_styled_layer(
         Source::Other { provider } => {
             // A layer of no provider (an annotation layer, a group layer) is told by its kind.
             let what = if provider.is_empty() { format!("{} layers", layer.kind) } else { format!("{provider} sources") };
+            let app = report.app.name();
             // An annotation or group layer holds no data; any other layer's data is left out,
             // with or without a provider named.
             if matches!(layer.kind.as_str(), "annotation" | "group") {
-                report.skipped(name, format!("the layer: RustGIS doesn't read QGIS's {what}"));
+                report.skipped(name, format!("the layer: RustGIS doesn't read {app}'s {what}"));
             } else {
-                report.lost(name, NoteKind::Skipped, LossCode::DroppedFeature, format!("the layer: RustGIS doesn't read QGIS's {what}"));
+                report.lost(name, NoteKind::Skipped, LossCode::DroppedFeature, format!("the layer: RustGIS doesn't read {app}'s {what}"));
             }
             return Ok(None);
         }
+    }
+    // A standalone table goes with the project's tables: no layer to style.
+    if layer.kind == "table" {
+        return Ok(Some(name.to_string()));
     }
     let id = s.active_layer.ok_or("the layer wasn't added")?;
     let Some(l) = s.map_mut().layer_mut(id) else { return Err("the layer wasn't added".into()) };
@@ -1173,9 +1335,10 @@ fn note_web_options(name: &str, options: &qgis::WebOptions, report: &mut Report)
         report.approximated(name, format!("{} of its source options (not read, not named)", options.more));
     }
     if options.login {
+        let app = report.app.name();
         report.approximated(
             name,
-            "its login (a user name and password, a token or key, or QGIS's saved authentication): not carried over; the service is asked with the login saved in RustGIS for it, if there is one, else without one (add a web-service connection with the login to use one)",
+            format!("its login (a user name and password, a token or key, or {app}'s saved authentication): not carried over; the service is asked with the login saved in RustGIS for it, if there is one, else without one (add a web-service connection with the login to use one)"),
         );
     }
 }
@@ -1184,7 +1347,7 @@ fn note_web_options(name: &str, options: &qgis::WebOptions, report: &mut Report)
 /// `styled`) isn't read: RustGIS draws its tiles in its own colours. (The style's address isn't
 /// shown: it may carry a key.)
 fn note_vector_tile_style(name: &str, styled: bool, report: &mut Report) {
-    let from = if styled { ", and the MapLibre style QGIS made it from" } else { "" };
+    let from = if styled { ", and the MapLibre style it was made from" } else { "" };
     report.approximated(name, format!("its vector tile style{from}: drawn in RustGIS's colours, one for each of its tile layers"));
 }
 
@@ -1543,7 +1706,7 @@ fn add_annotations(
     if fitted_in_layer > 0 {
         let what = n(fitted_in_layer, "a picture whose aspect is locked keeps it", "pictures whose aspect is locked keep it");
         report
-            .approximated(name, format!("{what} in the layer's coordinates, not on the map as QGIS keeps it (the map's coordinates don't take its box, or it lies across ±180°)"));
+            .approximated(name, format!("{what} in the layer's coordinates, not on the map as {} keeps it (the map's coordinates don't take its box, or it lies across ±180°)", report.app.name()));
     }
     // Texts over shapes or pictures drawn after them (RustGIS draws a layer's texts last), and
     // those over all other graphics, which a layer above may cover: from what is placed.
@@ -1557,8 +1720,8 @@ fn add_annotations(
     if under > 0 {
         let what = n(
             under,
-            "an annotation text QGIS draws under other annotations is drawn over them",
-            "annotation texts QGIS draws under other annotations are drawn over them",
+            "an annotation text drawn under other annotations there is drawn over them",
+            "annotation texts drawn under other annotations there are drawn over them",
         );
         report.approximated(name, format!("{what}: RustGIS draws a layer's texts after its shapes and pictures"));
     }
@@ -1844,10 +2007,7 @@ impl Tables {
         }
         let approximated = [
             (self.sorts, "attribute tables sorted by an expression or a field their layer hasn't, in their layer's order"),
-            (
-                self.widened,
-                "attribute tables widened to hold their columns as RustGIS draws them (QGIS sizes a table's columns to their text)",
-            ),
+            (self.widened, "attribute tables widened to hold their columns as RustGIS draws them (sized to their text there)"),
         ];
         for (n, what) in approximated {
             if n > 0 {
@@ -1994,12 +2154,12 @@ impl Series {
         }
         let approximated = [
             (self.names, "atlases naming their pages by an expression or a field their layer hasn't, named by their numbers"),
-            (self.points, "atlases of points, zoomed to an area around each where QGIS keeps its map's scale"),
+            (self.points, "atlases of points, zoomed to an area around each where their map kept its scale"),
             (self.texts, qgis::ATLAS_TEXTS_LEFT),
             (self.small, "maps following an atlas whose first feature is too small for a frame's largest scale (2:1), shown at 2:1"),
             (
                 self.unplaced,
-                "atlases whose first feature has no geometry, or none the map can place, their map at its extent in QGIS until a page with one",
+                "atlases whose first feature has no geometry, or none the map can place, their map at its own extent until a page with one",
             ),
             (self.paged, "atlases over several pages, a map series on each page stepping through their features on its own"),
         ];
@@ -2500,7 +2660,7 @@ fn note_overlapping_rules(l: &rustgis_map::Layer, name: &str, rules: &[qgis::Rul
     if !together(compiled.iter().map(|c| c.0)) {
         return;
     }
-    let what = "each with the first rule that picks it, where QGIS draws it with every one";
+    let what = "each with the first rule that picks it, where it was drawn with every one";
     // Rules read at no map scale can't be counted for one that reads it (an else rule beside a
     // rule with a scale range does too).
     let scaled = compiled.iter().any(|(r, _)| qgis::reads_scale(&r.condition));
@@ -2812,7 +2972,7 @@ fn add_relations(s: &mut Session, project: &qgis::Project, came_in: &[CameIn], r
         report.approximated(
             "",
             format!(
-                "its relations to a layer that came in as several tables, related to the one table with the field, QGIS's own not being known ({})",
+                "its relations to a layer that came in as several tables, related to the one table with the field, the one it named not being known ({})",
                 listed(&guesses)
             ),
         );
@@ -3151,9 +3311,11 @@ fn notify_report(s: &mut Session, report: &Report) {
         let notes: Vec<_> = pending.iter().filter(|(note, _)| note.kind == kind && note.loss == loss).collect();
         let Some(&(first, first_count)) = notes.first() else { continue };
         if notes.len() == 1 {
-            let template = match kind {
-                NoteKind::Approximated => "QGIS import, {layer}: {detail} (drawn differently; count {count})",
-                NoteKind::Skipped => "QGIS import, {layer}: {detail} (left out; count {count})",
+            let template = match (kind, report.app) {
+                (NoteKind::Approximated, App::Qgis) => "QGIS import, {layer}: {detail} (drawn differently; count {count})",
+                (NoteKind::Skipped, App::Qgis) => "QGIS import, {layer}: {detail} (left out; count {count})",
+                (NoteKind::Approximated, App::ArcGis) => "ArcGIS import, {layer}: {detail} (drawn differently; count {count})",
+                (NoteKind::Skipped, App::ArcGis) => "ArcGIS import, {layer}: {detail} (left out; count {count})",
             };
             say(
                 s,
@@ -3189,9 +3351,11 @@ fn notify_report(s: &mut Session, report: &Report) {
         if notes.len() > 8 {
             samples.push_str(&format!("; {} additional notes not listed here", notes.len() - 8));
         }
-        let template = match kind {
-            NoteKind::Approximated => "QGIS import: {count} approximations; affected layers: {layers}. {samples}",
-            NoteKind::Skipped => "QGIS import: {count} omissions; affected layers: {layers}. {samples}",
+        let template = match (kind, report.app) {
+            (NoteKind::Approximated, App::Qgis) => "QGIS import: {count} approximations; affected layers: {layers}. {samples}",
+            (NoteKind::Skipped, App::Qgis) => "QGIS import: {count} omissions; affected layers: {layers}. {samples}",
+            (NoteKind::Approximated, App::ArcGis) => "ArcGIS import: {count} approximations; affected layers: {layers}. {samples}",
+            (NoteKind::Skipped, App::ArcGis) => "ArcGIS import: {count} omissions; affected layers: {layers}. {samples}",
         };
         say(
             s,
@@ -3416,14 +3580,11 @@ pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &
     json!({"file": file, "notes": report.notes.iter().map(note_json).collect::<Vec<_>>()})
 }
 
-/// What an import read ahead is taken by.
-#[cfg(not(target_arch = "wasm32"))]
-const IMPORT_AHEAD: &str = "project.importQgis";
-
 /// A project imported on a copy of the session ([`import_ahead`]), for `project.importQgis` to
 /// take: what the copy made, or why it stopped, and what it said either way.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ImportAhead {
+    app: App,
     result: Result<Imported, String>,
     notices: Vec<crate::Notice>,
     losses: Vec<crate::LossNotice>,
@@ -3434,13 +3595,12 @@ pub(crate) struct ImportAhead {
     held: std::sync::Arc<()>,
 }
 
-/// What an import on a copy made: its map, its tables, the layer it left active, the saved
+/// What an import on a copy made: its maps, its tables, the layer it left active, the saved
 /// connections it made (kind, address and name) and its answer.
 #[cfg(not(target_arch = "wasm32"))]
 struct Imported {
-    map: rustgis_map::Map,
-    /// What the map is named for: the project's title, or "QGIS project".
-    base: String,
+    /// Each with what it is named for: the project's title, or [`unnamed_map`].
+    maps: Vec<(rustgis_map::Map, String)>,
     /// The standalone tables it added (data without geometry), in the order it added them.
     tables: Vec<rustgis_data::Dataset>,
     active_layer: Option<u32>,
@@ -3458,7 +3618,7 @@ struct Imported {
 pub(crate) struct ImportOpened {
     params: Value,
     parsed: Parsed,
-    base: String,
+    bases: Vec<String>,
     logins: crate::service_logins::SessionLogins,
     held: std::sync::Arc<()>,
     /// The files its scan read, logged as the import's inputs.
@@ -3467,7 +3627,12 @@ pub(crate) struct ImportOpened {
 
 /// The key a project parsed ahead is given to the copy's import under ([`import_project`]).
 #[cfg(not(target_arch = "wasm32"))]
-const PARSED: &str = "project.importQgis/parsed";
+fn parsed_key(app: App) -> &'static str {
+    match app {
+        App::Qgis => "project.importQgis/parsed",
+        App::ArcGis => "project.importArcgis/parsed",
+    }
+}
 
 /// A project read and parsed for its import before the import starts ([`scan`]), on a thread of
 /// its own in the desktop app: with the web addresses its layers name, whose logins are opened
@@ -3483,6 +3648,10 @@ pub struct ImportScan {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ImportScan {
+    pub(crate) fn app(&self) -> App {
+        self.parsed.report.app
+    }
+
     pub(crate) fn with_inputs(mut self, inputs: Vec<rustgis_data::provenance::Fingerprint>) -> Self {
         self.inputs = inputs;
         self
@@ -3496,9 +3665,9 @@ impl ImportScan {
 /// file and one parse, its markers' images read between them looking at Cancel; the import then
 /// reads its layers from the project as parsed here, without parsing it again.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn scan(p: &Value) -> Result<ImportScan, String> {
-    let parsed = parse(p, false)?;
-    let addresses = parsed.project.layers.iter().filter_map(|l| web_address(&l.source)).map(str::to_string).collect();
+pub(crate) fn scan(p: &Value, app: App) -> Result<ImportScan, String> {
+    let parsed = parse(p, app, false)?;
+    let addresses = parsed.projects.iter().flat_map(|p| &p.layers).filter_map(|l| web_address(&l.source)).map(str::to_string).collect();
     Ok(ImportScan { params: p.clone(), parsed, addresses, inputs: Vec::new() })
 }
 
@@ -3512,20 +3681,20 @@ pub(crate) fn scan(p: &Value) -> Result<ImportScan, String> {
 /// way), which leaves it nothing to read. A caller that scanned none (a test) is scanned here,
 /// on the thread that asks.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn open_import_logins(s: &mut Session, p: &Value) -> Option<ImportOpened> {
-    let scanned = s.import_scanned.take().filter(|scan| scan.params == *p);
+pub(crate) fn open_import_logins(s: &mut Session, p: &Value, app: App) -> Option<ImportOpened> {
+    let scanned = s.import_scanned.take().filter(|scan| scan.params == *p && scan.parsed.report.app == app);
     let ImportScan { parsed, addresses, inputs, .. } = match scanned {
         Some(scan) => scan,
-        None => scan(p).ok()?,
+        None => scan(p, app).ok()?,
     };
     let (logins, held) = crate::service_logins::borrow_for(s, addresses.iter().map(String::as_str));
-    let base = map_name(&parsed.project).to_string();
-    Some(ImportOpened { params: p.clone(), parsed, base, logins, held, inputs })
+    let bases = parsed.projects.iter().map(|p| map_name(p, app).to_string()).collect();
+    Some(ImportOpened { params: p.clone(), parsed, bases, logins, held, inputs })
 }
 
-/// What an imported project's map is named for: its title, or "QGIS project".
-fn map_name(project: &qgis::Project) -> &str {
-    if project.title.is_empty() { "QGIS project" } else { project.title.as_str() }
+/// What an imported project's map is named for: its title, or [`unnamed_map`].
+fn map_name(project: &qgis::Project, app: App) -> &str {
+    if project.title.is_empty() { unnamed_map(app) } else { project.title.as_str() }
 }
 
 /// The import `project.importQgis` makes in the desktop app, on a copy of the session on a
@@ -3537,10 +3706,10 @@ fn map_name(project: &qgis::Project) -> &str {
 /// (`native`): anything else runs the import as it always has, and so does a project that
 /// couldn't be read, to say why.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn import_ahead(s: &mut Session, p: &Value, native: bool) -> Option<super::reads::ReadWork> {
+pub(crate) fn import_ahead(s: &mut Session, p: &Value, app: App, native: bool) -> Option<super::reads::ReadWork> {
     // Opened for this very request before its accounts were recorded ([`open_import_logins`]).
-    let opened = s.import_opened.take().filter(|o| native && o.params == *p)?;
-    let ImportOpened { params: q, parsed, logins, base, held, inputs } = opened;
+    let opened = s.import_opened.take().filter(|o| native && o.params == *p && o.parsed.report.app == app)?;
+    let ImportOpened { params: q, parsed, logins, bases, held, inputs } = opened;
     let selections: Vec<(String, String)> =
         s.database_logins.web_selections().into_iter().map(|(origin, id)| (origin.to_string(), id.to_string())).collect();
     let (project, connections, extensions) = (s.project.clone(), s.connections.clone(), s.extensions().clone());
@@ -3553,7 +3722,7 @@ pub(crate) fn import_ahead(s: &mut Session, p: &Value, native: bool) -> Option<s
     let retained = readers.retain(crate::undo_memory::allocations(&project));
     // What it asks of servers and files goes in this session's Diagnostics, as when it runs here.
     let requests = s.diagnostics.capture();
-    Some(super::reads::ahead("Import QGIS Project", IMPORT_AHEAD.into(), move || {
+    Some(super::reads::ahead(import_label(app), import_command(app).into(), move || {
         // Held until the copy, made after it, is gone.
         let _retained = retained;
         let before = connections.connections.clone();
@@ -3578,28 +3747,31 @@ pub(crate) fn import_ahead(s: &mut Session, p: &Value, native: bool) -> Option<s
         // The copy imports the project as parsed already, reading nothing of it again: the files
         // read for it are its inputs too.
         rustgis_data::provenance::record(inputs);
-        let result = super::reads::taking(&mut copy, PARSED, parsed, |copy| copy.run("project.importQgis", &q)).and_then(|answer| {
-            // The map it made, the last: one more than the copy had.
-            if copy.project.maps.len() != maps + 1 {
-                return Err("the import made no map".to_string());
-            }
-            let map = copy.project.maps.pop().ok_or("the import made no map")?;
-            let made = copy
-                .connections
-                .connections
-                .iter()
-                .filter(|c| !before.iter().any(|b| b.id == c.id))
-                .map(|c| (c.kind.clone(), c.address.clone(), c.name.clone()))
-                .collect();
-            let added = copy.project.tables.iter().filter(|t| !tables.contains(&t.id)).map(|t| t.dataset.clone()).collect();
-            let style_view = copy.style_view.take().filter(|(_, _, on)| *on == map.instance_id());
-            let layouts = copy.project.layouts.split_off(layouts.min(copy.project.layouts.len()));
-            Ok(Imported { map, base: base.clone(), tables: added, active_layer: copy.active_layer, style_view, made, layouts, answer })
-        });
+        let result =
+            super::reads::taking(&mut copy, parsed_key(app), parsed, |copy| copy.run(import_command(app), &q)).and_then(|answer| {
+                // The maps it made, the last: one more for each of the file's than the copy had.
+                if copy.project.maps.len() != maps + bases.len() {
+                    return Err("the import made no map".to_string());
+                }
+                let made_maps = copy.project.maps.split_off(maps);
+                let made = copy
+                    .connections
+                    .connections
+                    .iter()
+                    .filter(|c| !before.iter().any(|b| b.id == c.id))
+                    .map(|c| (c.kind.clone(), c.address.clone(), c.name.clone()))
+                    .collect();
+                let added = copy.project.tables.iter().filter(|t| !tables.contains(&t.id)).map(|t| t.dataset.clone()).collect();
+                let style_view = copy.style_view.take().filter(|(_, _, on)| made_maps.iter().any(|m| *on == m.instance_id()));
+                let layouts = copy.project.layouts.split_off(layouts.min(copy.project.layouts.len()));
+                let maps = made_maps.into_iter().zip(bases).collect();
+                Ok(Imported { maps, tables: added, active_layer: copy.active_layer, style_view, made, layouts, answer })
+            });
         let losses = std::mem::take(&mut copy.loss_notices);
         ImportAhead {
+            app,
             result,
-            notices: copy.take_said(crate::notice_text::NoticeText::term("Import QGIS Project")),
+            notices: copy.take_said(crate::notice_text::NoticeText::term(import_label(app))),
             losses,
             connections: before,
             held,
@@ -3635,6 +3807,7 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
             s.relay_notice(notice);
         }
     };
+    let app = ahead.app.name();
     let imported = match ahead.result {
         Ok(imported) => imported,
         Err(e) => {
@@ -3644,11 +3817,11 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
     };
     // (Refused, it says nothing of an import that added nothing.)
     if s.connections.connections != ahead.connections && !imported.made.is_empty() {
-        return Err("the saved connections changed while the QGIS project was read: import it again".into());
+        return Err(format!("the saved connections changed while the {app} project was read: import it again"));
     }
     // Each tried first on a copy of the saved connections, so that none is saved unless all are,
     // with the names the import gave them.
-    let changed = || "the saved connections changed while the QGIS project was read: import it again".to_string();
+    let changed = || format!("the saved connections changed while the {app} project was read: import it again");
     let mut trial = s.connections.clone();
     for (kind, address, name) in &imported.made {
         let c = crate::connections::Connection { kind: kind.clone(), address: address.clone(), ..Default::default() };
@@ -3672,18 +3845,23 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
     for table in imported.tables {
         s.project.add_table(table);
     }
-    let mut map = imported.map;
-    let copied_name = map.name.clone();
-    // Named as `map.new` names one here: for the project, unless a map has that name.
-    let mut name = imported.base.clone();
-    let mut i = 1;
-    while s.project.maps.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
-        i += 1;
-        name = format!("{}{i}", imported.base);
+    let first = s.project.maps.len();
+    // Each map's name on the copy and here.
+    let mut renamed: Vec<(String, String)> = Vec::with_capacity(imported.maps.len());
+    for (mut map, base) in imported.maps {
+        let copied_name = map.name.clone();
+        // Named as `map.new` names one here: for the project, unless a map has that name.
+        let mut name = base.clone();
+        let mut i = 1;
+        while s.project.maps.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
+            i += 1;
+            name = format!("{base}{i}");
+        }
+        map.name.clone_from(&name);
+        s.project.maps.push(map);
+        renamed.push((copied_name, name));
     }
-    map.name.clone_from(&name);
-    s.project.maps.push(map);
-    s.project.active_map = s.project.maps.len() - 1;
+    s.project.active_map = first.min(s.project.maps.len().saturating_sub(1));
     s.active_layer = imported.active_layer;
     s.table_layer = None;
     if imported.style_view.is_some() {
@@ -3692,7 +3870,10 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
     // The logins opened for it are this session's now: they rebind the layers already using them.
     crate::service_logins::release_held(s, &ahead.held);
     let mut answer = imported.answer;
-    answer["map"] = json!(name);
+    answer["map"] = json!(renamed.first().map(|(_, name)| name));
+    if renamed.len() > 1 {
+        answer["maps"] = json!(renamed.iter().map(|(_, name)| name).collect::<Vec<_>>());
+    }
     // Its layouts, named as the QGIS pages (numbered here, against this project's layouts), their
     // frames showing the map by its name here.
     let mut layouts = Vec::new();
@@ -3707,9 +3888,9 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
         cut_names += usize::from(cut);
         for e in &mut layout.elements {
             if let rustgis_map::layout::ElementKind::MapFrame { map: m, .. } = &mut e.kind
-                && m.eq_ignore_ascii_case(&copied_name)
+                && let Some((_, name)) = renamed.iter().find(|(copied, _)| m.eq_ignore_ascii_case(copied))
             {
-                m.clone_from(&name);
+                m.clone_from(name);
             }
         }
         // Counted here, on the layouts that land, its frames now showing the map by its name here.
@@ -3720,11 +3901,11 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
     if past_box > 0 {
         s.notify(
             format!(
-                "{past_box} of the QGIS project's scale bars drawn past their boxes' right edges: their kept divisions need wider boxes"
+                "{past_box} of the {app} project's scale bars drawn past their boxes' right edges: their kept divisions need wider boxes"
             ),
             false,
         );
-        let mut past = Report::default();
+        let mut past = Report::of(ahead.app);
         past.approximated("", bars_past_box_note(past_box));
         if let Some(notes) = answer.get_mut("notes").and_then(Value::as_array_mut) {
             notes.extend(past.notes.iter().map(note_json));
@@ -3732,19 +3913,19 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
     }
     if too_many > 0 {
         let said =
-            format!("{too_many} of the QGIS project's print layouts left out: a project holds at most {}", crate::project::MAX_LAYOUTS);
+            format!("{too_many} of the {app} project's print layouts left out: a project holds at most {}", crate::project::MAX_LAYOUTS);
         // The import is usable: what fitted landed, as its other losses are said.
         s.notify(said, false);
         // In the answer's notes too, as the import's own are.
-        let mut left = Report::default();
+        let mut left = Report::of(ahead.app);
         left.skipped("", format!("its print layouts past the {} a project holds ({too_many})", crate::project::MAX_LAYOUTS));
         if let Some(notes) = answer.get_mut("notes").and_then(Value::as_array_mut) {
             notes.extend(left.notes.iter().map(note_json));
         }
     }
     if cut_names > 0 {
-        s.notify(format!("{cut_names} of the QGIS project's print layout names cut to fit the number telling them apart"), false);
-        let mut cut = Report::default();
+        s.notify(format!("{cut_names} of the {app} project's print layout names cut to fit the number telling them apart"), false);
+        let mut cut = Report::of(ahead.app);
         cut.approximated("", names_cut(cut_names));
         if let Some(notes) = answer.get_mut("notes").and_then(Value::as_array_mut) {
             notes.extend(cut.notes.iter().map(note_json));
@@ -4062,6 +4243,9 @@ mod tests {
                 definition_query: None,
                 style: qgis::Style::default(),
                 annotations: Vec::new(),
+                stand_in: None,
+                aliases: Vec::new(),
+                display_filters: Vec::new(),
             };
             let mut s = Session::new(crate::Project::default());
             let (mut tile, mut connections, mut report) = (None, 0, Report::default());
@@ -4101,6 +4285,9 @@ mod tests {
             definition_query: None,
             style: qgis::Style { heat: Some(rustgis_map::effects::HeatMap::default()), ..Default::default() },
             annotations: Vec::new(),
+            stand_in: None,
+            aliases: Vec::new(),
+            display_filters: Vec::new(),
         };
         let mut s = Session::new(crate::Project::default());
         let (mut tile, mut connections, mut report) = (None, 0, Report::default());
@@ -4292,6 +4479,9 @@ mod tests {
             crs_notes: Vec::new(),
             source: qgis::Source::Other { provider: String::new() },
             style: qgis::Style::default(),
+            stand_in: None,
+            aliases: Vec::new(),
+            display_filters: Vec::new(),
             annotations: vec![
                 qgis::Annotation {
                     graphic: rustgis_map::graphics::Graphic::new("picture", rect.clone()),
