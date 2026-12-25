@@ -27,6 +27,8 @@ pub enum Value {
     Integer(i128),
     Float(f64),
     Text(String),
+    /// Text of any length that nobody set, which isn't the same as empty text.
+    Unset,
     /// Opaque bytes, or numbers this reader has no form for.
     Bytes(Vec<u8>),
     /// A value of an enumeration, and its name when it has one.
@@ -259,6 +261,7 @@ impl Values {
             }
             Class::Array { base, .. } => Value::List(list(base, bytes)?),
             Class::Sequence(base) => Value::List(list(base, self.variable(bytes, base.size)?)?),
+            Class::VarText { .. } if self.is_unset(bytes)? => Value::Unset,
             Class::VarText { pad, .. } => Value::Text(text(unpad(self.variable(bytes, 1)?, *pad))),
             Class::Complex(base) => {
                 let (re, im) = bytes.split_at_checked(base.size).unwrap_or_default();
@@ -321,6 +324,13 @@ impl Values {
             Some(file) => Value::Elsewhere { file, reference: Box::new(value) },
             None => value,
         })
+    }
+
+    /// Whether a variable-length element has no place in the heap.
+    fn is_unset(&self, bytes: &[u8]) -> Result<bool> {
+        let mut c = self.shared.cursor(bytes);
+        c.u32()?;
+        Ok(heap_id(&mut c)?.is_none())
     }
 
     /// The bytes of a variable-length element.
