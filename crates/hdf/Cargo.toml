@@ -10,9 +10,11 @@ workspace = true
 
 [dependencies]
 thiserror = { workspace = true }
-miniz_oxide = { workspace = true }
+# Inflate: 1.5 to 1.9 times as fast as zlib on real chunks, and faster than miniz_oxide.
+fdeflate = "0.3.7"
 lz4_flex = { workspace = true }
 ruzstd = { workspace = true }
+snap = "1.1"
 
 [dev-dependencies]
 serde_json = { workspace = true }
