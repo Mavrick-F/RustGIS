@@ -5,21 +5,69 @@
 /// How many rows of the label's height are looked at either side of its middle.
 const ROWS: i32 = 5;
 
+/// How much of a label's box its letters take.
+const LETTERS: f64 = 0.7;
+
+/// How far from its place, in its heights, the outline is kept to look for others: three rows of
+/// letters and half a box.
+const REACH: f64 = 3.0;
+
+/// The most other places tried: with its own, few enough for a lock to number them in every form
+/// a label takes.
+pub(super) const OTHERS: usize = 12;
+
 type Point = (f64, f64);
+
+/// A side of a ring.
+type Edge = (Point, Point);
 
 /// A part of a polygon where it shows, with the place of its label.
 pub(super) struct Seen {
     pub at: Point,
     area: f64,
-    rings: Vec<Vec<Point>>,
+    /// Its sides near its label ([`REACH`]).
+    near: Vec<Edge>,
 }
 
 impl Seen {
     /// Whether a box of `w` × `h` round its place is whole inside the part.
-    pub(super) fn holds(&self, (w, h): (f64, f64)) -> bool {
-        let (left, right) = (self.at.0 - w / 2.0, self.at.0 + w / 2.0);
-        band(&self.rings, self.at.1, h).iter().any(|r| r.0 <= left && r.1 >= right)
+    pub(super) fn holds(&self, size: (f64, f64)) -> bool {
+        self.holds_at(self.at, size)
     }
+
+    fn holds_at(&self, (x, y): Point, (w, h): (f64, f64)) -> bool {
+        band(&self.near, y, h).iter().any(|r| r.0 <= x - w / 2.0 && r.1 >= x + w / 2.0)
+    }
+
+    /// Other places for its label of `w` × `h` in a view of `view`, where another label has its own:
+    /// over and under it and beside it, those where it is whole inside first, then the nearest.
+    pub(super) fn others(&self, view: (f64, f64), (w, h): (f64, f64)) -> Vec<Point> {
+        let line = h * LETTERS;
+        let mut found: Vec<(bool, f64, Point)> = Vec::new();
+        for row in [0.0, -1.0, 1.0, -2.0, 2.0, -3.0, 3.0] {
+            let y = self.at.1 + row * line;
+            let level = runs(&self.near, y);
+            let Some((from, to)) = widest(&level) else { continue };
+            let beside = [-2.0, -1.0, 0.0, 1.0, 2.0].map(|n| self.at.0 + n * w);
+            for x in beside.into_iter().chain([(from + to) / 2.0]) {
+                let at = inside_view((x, y), view, (w, h));
+                let off = (at.0 - self.at.0).hypot(at.1 - self.at.1);
+                let new = off > line / 2.0 && found.iter().all(|f| (f.2.0 - at.0).abs() + (f.2.1 - at.1).abs() > 1.0);
+                if new && level.iter().any(|r| r.0 < at.0 && at.0 < r.1) {
+                    found.push((!self.holds_at(at, (w, line)), off, at));
+                }
+            }
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        found.into_iter().take(OTHERS).map(|f| f.2).collect()
+    }
+}
+
+/// `at` moved in from the view's edge, a label's letters whole there (its box has room over and
+/// under them).
+fn inside_view(at: Point, view: (f64, f64), (w, h): (f64, f64)) -> Point {
+    let within = |at: f64, half: f64, side: f64| if half * 2.0 < side { at.clamp(half, side - half) } else { at };
+    (within(at.0, w / 2.0, view.0), within(at.1, h * LETTERS / 2.0, view.1))
 }
 
 /// The places of a label `w` × `h` on the parts of a polygon, each part its rings on the screen (the
@@ -43,20 +91,29 @@ fn place(part: &[Vec<Point>], size: (f64, f64), (w, h): (f64, f64)) -> Option<Se
         return None;
     }
     let y = moment / area;
-    let widest = |runs: Vec<Point>| runs.into_iter().max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)));
+    let near: Vec<Edge> = rings
+        .iter()
+        .flat_map(|ring| ring.last().copied().into_iter().chain(ring.iter().copied()).zip(ring.iter().copied()))
+        .filter(|(a, b)| a.1.min(b.1) <= y + h * REACH && a.1.max(b.1) >= y - h * REACH)
+        .collect();
     // Where its whole height has room for it, there; else by its middle alone.
-    let (from, to) = widest(band(&rings, y, h)).filter(|r| r.1 - r.0 >= w).or_else(|| widest(runs(&rings, y)))?;
-    Some(Seen { at: ((from + to) / 2.0, y), area, rings })
+    let (from, to) = widest(&band(&near, y, h)).filter(|r| r.1 - r.0 >= w).or_else(|| widest(&runs(&near, y)))?;
+    Some(Seen { at: inside_view(((from + to) / 2.0, y), size, (w, h)), area, near })
 }
 
-/// The stretches inside `rings` on every row of a band `h` high about `y`.
-fn band(rings: &[Vec<Point>], y: f64, h: f64) -> Vec<Point> {
-    let mut all = runs(rings, y);
+/// The longest of the stretches of a row.
+fn widest(runs: &[Point]) -> Option<Point> {
+    runs.iter().copied().max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
+}
+
+/// The stretches inside the sides `near` on every row of a band `h` high about `y`.
+fn band(near: &[Edge], y: f64, h: f64) -> Vec<Point> {
+    let mut all = runs(near, y);
     for k in (-ROWS..=ROWS).filter(|k| *k != 0) {
         if all.is_empty() {
             break;
         }
-        all = meet(&all, &runs(rings, y + h / 2.0 * f64::from(k) / f64::from(ROWS)));
+        all = meet(&all, &runs(near, y + h / 2.0 * f64::from(k) / f64::from(ROWS)));
     }
     all
 }
@@ -101,18 +158,10 @@ fn measure(ring: &[Point]) -> (f64, f64) {
     (area, moment)
 }
 
-/// The stretches of the row at `y` inside `rings`, from left to right.
-fn runs(rings: &[Vec<Point>], y: f64) -> Vec<Point> {
-    let mut xs = Vec::new();
-    for ring in rings {
-        let Some(mut last) = ring.last().copied() else { continue };
-        for &p in ring {
-            if (last.1 <= y) != (p.1 <= y) {
-                xs.push(last.0 + (p.0 - last.0) * (y - last.1) / (p.1 - last.1));
-            }
-            last = p;
-        }
-    }
+/// The stretches of the row at `y` between the sides `near`, from left to right.
+fn runs(near: &[Edge], y: f64) -> Vec<Point> {
+    let mut xs: Vec<f64> =
+        near.iter().filter(|(a, b)| (a.1 <= y) != (b.1 <= y)).map(|(a, b)| a.0 + (b.0 - a.0) * (y - a.1) / (b.1 - a.1)).collect();
     xs.sort_by(f64::total_cmp);
     xs.chunks_exact(2).filter_map(|c| Some((*c.first()?, *c.get(1)?))).filter(|r| r.1 > r.0).collect()
 }
@@ -178,8 +227,22 @@ mod tests {
         // Larger, but less of it shows.
         let far_part = vec![vec![(98.0, 0.0), (900.0, 0.0), (900.0, 80.0), (98.0, 80.0)]];
         let found = places(vec![far_part, near_part], VIEW, (5.0, 5.0));
-        assert_eq!(found.iter().map(|s| s.at).collect::<Vec<_>>(), [(20.0, 20.0), (99.0, 40.0)]);
+        assert_eq!(found.len(), 2);
+        assert!(near(found.first().map(|s| s.at), (20.0, 20.0)) && near(found.get(1).map(|s| s.at), (97.5, 40.0)));
         assert!(found[0].holds((18.0, 18.0)) && !found[0].holds((22.0, 5.0)) && !found[0].holds((5.0, 22.0)));
+    }
+
+    #[test]
+    fn other_places_are_inside_first_and_in_view() {
+        let square = vec![vec![(0.0, 0.0), (100.0, 0.0), (100.0, 80.0), (0.0, 80.0)]];
+        let found = places(vec![square], VIEW, (10.0, 10.0));
+        let others = found[0].others(VIEW, (10.0, 10.0));
+        assert_eq!((others.len(), others[0]), (OTHERS, (50.0, 33.0)));
+        assert!(others.iter().all(|p| found[0].holds_at(*p, (10.0, 7.0)) && *p != found[0].at));
+        // A strip too low for a second row: beside its own place only.
+        let strip = vec![vec![(0.0, 36.0), (100.0, 36.0), (100.0, 44.0), (0.0, 44.0)]];
+        let found = places(vec![strip], VIEW, (10.0, 10.0));
+        assert!(found[0].others(VIEW, (10.0, 10.0)).iter().all(|p| p.1 == 40.0));
     }
 
     #[test]
