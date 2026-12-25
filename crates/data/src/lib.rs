@@ -66,6 +66,7 @@ pub mod provenance;
 pub mod publish;
 pub mod query;
 pub mod raster;
+pub mod reach;
 mod row_access;
 pub mod rows;
 pub mod s3_address;

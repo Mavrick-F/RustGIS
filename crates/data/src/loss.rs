@@ -647,6 +647,12 @@ loss_codes! {
         "A label report placed names approximately: either the map also shows layers read in place whose features weren't read from their sources (only rows already in memory were drawn, so their names and obstacles may differ from the full layers), or the layout's map frame has a non-rectangular shape and the report counts pre-clip placement inside its bounding box.",
         "Load layers read in place whole first (`layer.loadAll`) or hide them before running `labels.report`; for a shaped map frame, check the rendered page to see which labels the frame's shape clips.",
     ),
+    ApproximatedTravelTime => (
+        "approximated.travel-time",
+        Approximated,
+        "A travel time was worked out with something assumed: streets with no usable speed limit were given their class's usual speed, or a timetable's clock changes aren't known for its time zone.",
+        "Add the missing speeds to the streets, or check journeys on the days the clocks change against the operator's timetable.",
+    ),
     ApproximatedDatum => (
         "approximated.datum",
         Approximated,

@@ -1,0 +1,208 @@
+use super::super::tests as pbf;
+use super::*;
+
+/// A `.osm.pbf` of these nodes (id, longitude, latitude) and tagged ways, `per_block` of each to a
+/// block.
+pub(crate) fn file(nodes: &[(i64, f64, f64)], ways: &[(i64, &[i64], &[(&str, &str)])], per_block: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut header = Vec::new();
+    pbf::field_bytes(4, b"OsmSchema-V0.6", &mut header);
+    pbf::field_bytes(4, b"DenseNodes", &mut header);
+    pbf::blob("OSMHeader", &header, false, &mut out);
+    let mut write = |strings: &[String], group: &[u8]| {
+        let mut table = Vec::new();
+        pbf::field_bytes(1, b"", &mut table);
+        for s in strings {
+            pbf::field_bytes(1, s.as_bytes(), &mut table);
+        }
+        let mut block = Vec::new();
+        pbf::field_bytes(1, &table, &mut block);
+        pbf::field_bytes(2, group, &mut block);
+        pbf::blob("OSMData", &block, true, &mut out);
+    };
+    for part in nodes.chunks(per_block) {
+        let fixed = |v: f64| (v * 1e7).round() as i64;
+        let mut dense = Vec::new();
+        pbf::field_bytes(1, &pbf::delta(&part.iter().map(|n| n.0).collect::<Vec<_>>()), &mut dense);
+        pbf::field_bytes(8, &pbf::delta(&part.iter().map(|n| fixed(n.2)).collect::<Vec<_>>()), &mut dense);
+        pbf::field_bytes(9, &pbf::delta(&part.iter().map(|n| fixed(n.1)).collect::<Vec<_>>()), &mut dense);
+        let mut group = Vec::new();
+        pbf::field_bytes(2, &dense, &mut group);
+        write(&[], &group);
+    }
+    for part in ways.chunks(per_block) {
+        let mut strings: Vec<String> = Vec::new();
+        let mut group = Vec::new();
+        for (id, refs, tags) in part {
+            let mut index = |s: &str| match strings.iter().position(|t| t == s) {
+                Some(i) => i as u64 + 1,
+                None => {
+                    strings.push(s.to_string());
+                    strings.len() as u64
+                }
+            };
+            let (keys, vals): (Vec<u64>, Vec<u64>) = tags.iter().map(|(k, v)| (index(k), index(v))).unzip();
+            let mut way = Vec::new();
+            pbf::field_varint(1, *id as u64, &mut way);
+            pbf::field_bytes(2, &pbf::packed_of(&keys), &mut way);
+            pbf::field_bytes(3, &pbf::packed_of(&vals), &mut way);
+            pbf::field_bytes(8, &pbf::delta(refs), &mut way);
+            pbf::field_bytes(3, &way, &mut group);
+        }
+        write(&strings, &group);
+    }
+    out
+}
+
+const NODES: &[(i64, f64, f64)] = &[
+    (1, -90.0, 35.0),
+    (2, -89.99, 35.0),
+    (3, -89.98, 35.0),
+    (5, -89.99, 35.01),
+    (6, -89.99, 35.02),
+    (900, -88.0, 35.0),
+    (901, -88.0, 35.1),
+];
+
+fn read(bytes: &[u8], modes: u8, within: Option<Extent>) -> Result<Streets> {
+    read_streets(&mut std::io::Cursor::new(bytes), modes, within)
+}
+
+fn one(tags: &[(&str, &str)]) -> Option<(u8, u8)> {
+    let r = rules(|key| tags.iter().find(|(k, _)| *k == key).map(|(_, v)| *v))?;
+    Some((r.forward & !r.private, r.backward & !r.private))
+}
+
+#[test]
+fn reads_only_the_streets_and_where_they_meet() {
+    let ways: &[(i64, &[i64], &[(&str, &str)])] = &[
+        (10, &[1, 2, 3], &[("highway", "residential"), ("name", "Union"), ("oneway", "yes"), ("maxspeed", "30 mph")]),
+        (11, &[2, 5, 6], &[("highway", "footway")]),
+        (12, &[1, 3], &[("building", "yes")]),
+        (13, &[1, 6], &[("highway", "motorway")]),
+        (14, &[1, 6], &[("highway", "proposed")]),
+    ];
+    for per_block in [1, 2, 100] {
+        let bytes = file(NODES, ways, per_block);
+        let s = read(&bytes, WALK, None).unwrap();
+        assert_eq!(s.ways.iter().map(|w| w.id).collect::<Vec<_>>(), [10, 11]);
+        let [union, path] = s.ways.as_slice() else { panic!("two ways") };
+        assert_eq!((s.class(union), s.name(union)), ("residential", Some("Union")));
+        assert_eq!((union.forward, union.backward), (WALK, WALK), "one-way is for vehicles");
+        assert_eq!(s.name(path), None);
+        assert_eq!(s.skipped.closed_ways, 2);
+        assert_eq!(s.nodes.len(), 5, "only the vertices of kept ways are held");
+        let junctions: Vec<bool> = s.refs(union).iter().map(|&n| s.is_junction(n)).collect();
+        assert_eq!(junctions, [true, true, true]);
+        let junctions: Vec<bool> = s.refs(path).iter().map(|&n| s.is_junction(n)).collect();
+        assert_eq!(junctions, [true, false, true]);
+        assert_eq!(s.place(s.refs(path)[1]).unwrap(), Coord::new(-899_900_000.0 * 1e-7, 350_100_000.0 * 1e-7));
+
+        let s = read(&bytes, DRIVE, None).unwrap();
+        assert_eq!(s.ways.iter().map(|w| (w.id, w.forward, w.backward)).collect::<Vec<_>>(), [(10, DRIVE, 0), (13, DRIVE, 0)]);
+        assert!((s.ways[0].drive_kmh - 48.28).abs() < 0.01 && s.ways[0].speed_tagged);
+    }
+}
+
+#[test]
+fn nodes_and_ways_at_hand_read_as_a_files() {
+    let ways: &[(i64, &[i64], &[(&str, &str)])] = &[(10, &[1, 2, 3], &[("highway", "path")]), (11, &[2, 5, 77], &[("highway", "steps")])];
+    let nodes: Vec<(i64, Coord)> = NODES.iter().map(|n| (n.0, Coord::new(n.1, n.2))).collect();
+    let a = streets_of(&nodes, ways, WALK).unwrap();
+    let b = read(&file(NODES, ways, 3), WALK, None).unwrap();
+    assert_eq!((&a.nodes, &a.refs, &a.ways, a.skipped), (&b.nodes, &b.refs, &b.ways, b.skipped));
+    assert_eq!(a.skipped.missing_nodes, 1);
+}
+
+#[test]
+fn ways_cut_at_the_extracts_edge_are_counted() {
+    let ways: &[(i64, &[i64], &[(&str, &str)])] = &[(10, &[1, 2, 77], &[("highway", "path")]), (11, &[3, 78], &[("highway", "path")])];
+    let s = read(&file(NODES, ways, 10), WALK, None).unwrap();
+    assert_eq!(s.ways.len(), 1);
+    assert_eq!((s.skipped.missing_nodes, s.skipped.short_ways), (2, 1));
+    let clean = read(&file(NODES, &[(10, &[1, 2], &[("highway", "path")])], 10), WALK, None).unwrap();
+    assert_eq!(clean.skipped, StreetsSkipped::default());
+}
+
+#[test]
+fn a_box_keeps_the_ways_that_enter_it_whole() {
+    let ways: &[(i64, &[i64], &[(&str, &str)])] = &[(10, &[1, 2, 3], &[("highway", "path")]), (11, &[900, 901], &[("highway", "path")])];
+    let bytes = file(NODES, ways, 2);
+    let s = read(&bytes, WALK, Some(Extent::new(-90.01, 34.99, -89.995, 35.005))).unwrap();
+    assert_eq!(s.ways.len(), 1);
+    assert_eq!(s.refs(&s.ways[0]).len(), 3);
+    assert!(read(&bytes, WALK, Some(Extent::new(1.0, 1.0, 0.0, 0.0))).is_err());
+}
+
+#[test]
+fn access_tags_open_and_close_ways() {
+    let all = WALK | BIKE | DRIVE;
+    assert_eq!(one(&[("highway", "residential")]), Some((all, all)));
+    assert_eq!(one(&[("highway", "residential"), ("foot", "no")]), Some((BIKE | DRIVE, BIKE | DRIVE)));
+    assert_eq!(one(&[("highway", "service"), ("access", "private")]), Some((0, 0)));
+    assert_eq!(one(&[("highway", "service"), ("access", "private"), ("foot", "yes")]), Some((WALK, WALK)));
+    assert_eq!(one(&[("highway", "motorway")]), Some((DRIVE, 0)));
+    assert_eq!(one(&[("highway", "footway"), ("access", "yes")]), Some((WALK, WALK)));
+    assert_eq!(one(&[("highway", "footway"), ("bicycle", "designated")]), Some((WALK | BIKE, WALK | BIKE)));
+    assert_eq!(one(&[("highway", "construction"), ("foot", "yes")]), Some((0, 0)));
+    assert_eq!(one(&[("highway", "tertiary"), ("oneway", "-1")]), Some((WALK, all)));
+    assert_eq!(one(&[("highway", "tertiary"), ("junction", "roundabout")]), Some((all, WALK)));
+    assert_eq!(one(&[("highway", "residential"), ("oneway", "yes"), ("cycleway", "opposite_lane")]), Some((all, WALK | BIKE)));
+    assert_eq!(one(&[("highway", "footway"), ("oneway:foot", "yes")]), Some((WALK, 0)));
+    assert_eq!(one(&[("railway", "platform")]), Some((WALK, WALK)));
+    assert_eq!(one(&[("building", "yes")]), None);
+    let drive = |tags: &'static [(&str, &str)]| {
+        let r = rules(|key| tags.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)).unwrap();
+        (r.forward, r.private)
+    };
+    assert_eq!(drive(&[("highway", "service"), ("access", "private")]), (all, all), "open to those who start or end there");
+    assert_eq!(drive(&[("highway", "service"), ("access", "no")]), (0, 0));
+}
+
+#[test]
+fn speeds_are_read_with_their_units() {
+    assert_eq!(read_speed("50"), Some(50.0));
+    assert!((read_speed("35 mph").unwrap() - 56.327).abs() < 0.001);
+    assert_eq!(read_speed("signals"), None);
+    assert_eq!(read_speed(""), None);
+    assert_eq!(read_speed("-5"), None);
+    let ways: &[(i64, &[i64], &[(&str, &str)])] = &[(10, &[1, 2], &[("highway", "primary"), ("maxspeed", "signals")])];
+    let s = read(&file(NODES, ways, 10), DRIVE, None).unwrap();
+    assert_eq!((s.skipped.unread_speeds, s.ways[0].speed_tagged), (1, false));
+}
+
+#[test]
+fn crossings_with_signals_are_known() {
+    // The sample file's dense node 1 has tags; here a block whose second node is a signalled crossing.
+    let mut table = Vec::new();
+    for t in ["", "highway", "crossing", "traffic_signals"] {
+        pbf::field_bytes(1, t.as_bytes(), &mut table);
+    }
+    let mut dense = Vec::new();
+    pbf::field_bytes(1, &pbf::delta(&[1, 2, 3]), &mut dense);
+    pbf::field_bytes(8, &pbf::delta(&[0, 0, 0]), &mut dense);
+    pbf::field_bytes(9, &pbf::delta(&[0, 1, 2]), &mut dense);
+    pbf::field_bytes(10, &pbf::packed_of(&[1, 3, 0, 1, 2, 2, 3, 0, 0]), &mut dense);
+    let (mut group, mut block) = (Vec::new(), Vec::new());
+    pbf::field_bytes(2, &dense, &mut group);
+    pbf::field_bytes(1, &table, &mut block);
+    pbf::field_bytes(2, &group, &mut block);
+    assert_eq!(signals_in(&block).unwrap(), [2]);
+}
+
+#[test]
+fn damaged_files_are_refused() {
+    let bytes = file(NODES, &[(10, &[1, 2, 3], &[("highway", "path")])], 2);
+    // Cut or changed anywhere, it reads or fails; it never panics.
+    for cut in 0..bytes.len() {
+        let _ = read(&bytes[..cut], WALK, None);
+        let mut changed = bytes.clone();
+        changed[cut] ^= 0x55;
+        let _ = read(&changed, WALK, None);
+    }
+    assert!(read(b"", WALK, None).is_err());
+    assert!(read(b"not a pbf file at all", WALK, None).is_err());
+    let mut huge = bytes.clone();
+    huge.extend_from_slice(&[0, 0, 0, 12, 10, 7, b'O', b'S', b'M', b'D', b'a', b't', b'a', 24, 0xff, 0x7f]);
+    assert!(read(&huge, WALK, None).is_err());
+}
