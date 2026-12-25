@@ -43,6 +43,10 @@ impl Packing {
             wrap,
             unwrap,
         };
+        // HDF4 writes this along with a scale that it means the other way: scale * (n - offset).
+        if variable.attribute("calibrated_nt").is_some() {
+            packing.offset *= -packing.scale;
+        }
         // An attribute may be of a wider type than the values it is compared with.
         let stored = |n: f64| if datatype == Type::Float { f64::from(n as f32) } else { n };
         let fill = match variable.attribute("_FillValue").and_then(Values::to_f64) {
