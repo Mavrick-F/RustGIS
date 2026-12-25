@@ -1393,10 +1393,12 @@ fn command_draws_as_arcgis(id: &str, params: &Value) -> bool {
     let any = |key: &str, f: &dyn Fn(&Value) -> bool| params.get(key).and_then(Value::as_array).is_some_and(|l| l.iter().any(f));
     let given = |v: &Value, key: &str| v.get(key).is_some_and(|v| !v.is_null());
     match id {
+        "layer.referenceScale" => given(params, "labels"),
         "layer.strokeLevels" => given(params, "classOrder") || given(params, "domainPatterns"),
         "layer.lineStrokes" => any("strokes", &|s| given(s, "fit") || s.get("markers").is_some_and(|m| given(m, "ends"))),
         "layer.fillLayers" => any("fills", &|f| {
             f.get("pattern").and_then(Value::as_str).is_some_and(|p| matches!(p, "outline" | "grown" | "lines" | "center"))
+                || given(f, "scatter")
         }),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_draws_as_arcgis)),
         _ => false,
@@ -6592,6 +6594,7 @@ mod tests {
             (&["layout-multi-grid"], "layout.addElement", json!({"kind": "grid", "index": 1})),
             // An arrow on a line stroke (#882 piece 9b); a null one draws the line as before.
             (&[crate::project::ARCGIS_DRAWING], "layer.strokeLevels", json!({"layer": "Lakes", "classOrder": true})),
+            (&[crate::project::ARCGIS_DRAWING], "layer.referenceScale", json!({"layer": "Lakes", "scale": 5000, "labels": false})),
             (&[crate::project::ARCGIS_DRAWING], "layer.strokeLevels", json!({"layer": "Lakes", "domainPatterns": true})),
             (&[crate::project::ARCGIS_DRAWING], "layer.lineStrokes", json!({"strokes": [{"width": 1, "fit": {"dashOffset": 2}}]})),
             (

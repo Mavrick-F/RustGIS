@@ -61,9 +61,8 @@ pub(super) fn read(colorizer: &Value, style: &mut Style, ctx: &mut Ctx) {
                 symbol::off(c, ctx, 0);
             }
             let shades = get(v, "colorRamp").and_then(|r| ramp(r, text(v, "colorScheme"), ctx)).unwrap_or_else(|| gray(ctx));
-            if flag(v, "useGammaStretch") {
-                gamma = num_or(v, "gammaValue", 1.0);
-            }
+            // (Applied to the stretched value, before the ramp colors it: the ramp bends with it.)
+            let shades = if flag(v, "useGammaStretch") { bent(shades, num_or(v, "gammaValue", 1.0), flag(v, "invert")) } else { shades };
             let by = word(v, "stretchType", STRETCHES, APPROXIMATED, ctx);
             let bounds = bounds(v, by, "stretchStats", ["customStretchMin", "customStretchMax"], num_or(v, "standardDeviationParam", 2.0));
             if flag(v, "displayBackgroundValue") && get(v, "backgroundColor").and_then(|c| colour(c, ctx)).is_none_or(|c| c.a() == 0) {
@@ -145,6 +144,27 @@ fn gray(ctx: &mut Ctx) -> Ramp {
     ctx.approximated(APPROXIMATED, "a stretch without a color ramp RustGIS reads, drawn black to white");
     let stops = vec![(None, Rgba::rgb(0, 0, 0)), (None, Rgba::rgb(255, 255, 255))];
     CustomRamp::new("Black to White", RampKind::Sequential, stops).map_or_else(|_| Ramp::default(), |r| Ramp::Custom(Box::new(r)))
+}
+
+/// `ramp` as a stretch of this `gamma` runs through it: what a value `t` of the way along the
+/// stretch takes from it is `ramp` at t^(1/gamma), counted from its other end when `inverted`.
+fn bent(ramp: Ramp, gamma: f64, inverted: bool) -> Ramp {
+    let steps = matches!(&ramp, Ramp::Custom(r) if r.kind() == RampKind::Qualitative);
+    if steps || !(0.01..=100.0).contains(&gamma) || (gamma - 1.0).abs() < 1e-6 {
+        return ramp;
+    }
+    const PARTS: u32 = 64;
+    let mut stops: Vec<(Option<f64>, Rgba)> = (0..=PARTS)
+        .map(|i| {
+            let s = f64::from(i) / f64::from(PARTS);
+            let t = s.powf(gamma);
+            if inverted { (Some(1.0 - t), ramp.at(1.0 - s)) } else { (Some(t), ramp.at(s)) }
+        })
+        .collect();
+    if inverted {
+        stops.reverse();
+    }
+    CustomRamp::new("ArcGIS", RampKind::Sequential, stops).map_or(ramp, |r| Ramp::Custom(Box::new(r)))
 }
 
 /// The values a stretch of `v` draws in its ramp's two ends, by the statistics it holds under
@@ -324,6 +344,13 @@ fn classify(v: &Value, mask: &mut RasterMask, ctx: &mut Ctx) -> Option<(RasterRe
 fn unique(v: &Value, ctx: &mut Ctx) -> Option<(RasterRenderer, Stretch)> {
     let mut found: Vec<(f64, Rgba, String)> = Vec::new();
     let mut by_name = false;
+    // Classes by a field of the raster's attribute table: each takes the cells of its rows there.
+    let field = text(v, "fieldName").trim();
+    let other = !(field.is_empty() || field.trim_matches(['<', '>']).eq_ignore_ascii_case("value"));
+    let cells = match (&ctx.raster, ctx.look.as_mut()) {
+        (Some(source), Some(look)) if other => look.cells(source, field),
+        _ => None,
+    };
     for g in list(v, "groups") {
         if kind(g) == "CIMRasterUniqueValueGroup" {
             ctx.seen(g);
@@ -335,10 +362,24 @@ fn unique(v: &Value, ctx: &mut Ctx) -> Option<(RasterRenderer, Stretch)> {
             let shown = get(c, "color").and_then(|c| colour(c, ctx)).unwrap_or(Rgba::TRANSPARENT);
             let shown = if get(c, "visible").and_then(Value::as_bool) == Some(false) { Rgba::TRANSPARENT } else { shown };
             for value in list(c, "values") {
-                match symbol::number(value) {
-                    Some(n) if found.len() < MAX_CLASSES => found.push((n, shown, text(c, "label").to_string())),
-                    Some(_) => ctx.dropped(DROPPED, "raster values past the 65,536th"),
-                    None => by_name = true,
+                let of = match (&cells, symbol::number(value)) {
+                    (Some(cells), _) => {
+                        let written = value.as_str().map_or_else(|| value.to_string(), str::to_string);
+                        // (A value of no row is no cell's.)
+                        cells.get(&crate::cim::table_value(&written)).cloned().unwrap_or_default()
+                    }
+                    (None, Some(n)) => vec![n],
+                    (None, None) => {
+                        by_name = true;
+                        Vec::new()
+                    }
+                };
+                for n in of {
+                    if found.len() < MAX_CLASSES {
+                        found.push((n, shown, text(c, "label").to_string()));
+                    } else {
+                        ctx.dropped(DROPPED, "raster values past the 65,536th");
+                    }
                 }
             }
         }
@@ -350,9 +391,9 @@ fn unique(v: &Value, ctx: &mut Ctx) -> Option<(RasterRenderer, Stretch)> {
     if rest && flag(v, "isDefaultColorVisible") {
         ctx.approximated(APPROXIMATED, "a color for a raster's other values, left clear");
     }
-    let field = text(v, "fieldName");
-    if by_name || !(field.is_empty() || field.trim_matches(['<', '>']).eq_ignore_ascii_case("value")) {
-        ctx.dropped(DROPPED, "raster classes by a field of its attribute table, not by the cells' values");
+    if cells.is_none() && (by_name || other) {
+        let field: String = field.chars().take(40).collect();
+        ctx.dropped(DROPPED, format!("raster classes by the field {field:?} of its attribute table, which isn't found here"));
         if by_name {
             return None;
         }

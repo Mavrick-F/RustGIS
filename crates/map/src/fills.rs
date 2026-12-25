@@ -114,6 +114,44 @@ impl FillPattern {
     }
 }
 
+/// Markers strewn about a grid's places (ArcGIS's random fill markers): each is moved by up to half
+/// `amount` steps each way, by numbers drawn from `seed`, so a pattern is the same every time and
+/// everywhere it is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Scatter {
+    /// 0 (on the grid) to 1 (anywhere in the grid's cell).
+    pub amount: f32,
+    #[serde(default)]
+    pub seed: u32,
+}
+
+impl Scatter {
+    /// How many cells across and down the numbers go before they repeat: an even number, fewer of
+    /// a coarse grid, whose tile of all of them is drawn at once.
+    pub fn cells(spacing: [f32; 2]) -> i64 {
+        let step = spacing[0].max(spacing[1]).max(1.0);
+        2 * ((160.0 / step) as i64).clamp(2, 8)
+    }
+
+    /// How far the marker of the grid's cell `col`, `row` is moved, right and down, in points.
+    pub fn shift(self, col: i64, row: i64, spacing: [f32; 2]) -> [f32; 2] {
+        let n = Self::cells(spacing);
+        let cell = (row.rem_euclid(n) * n + col.rem_euclid(n)) as u64;
+        // SplitMix64's mixing (Steele, Lea and Flood, 2014), a number for each way.
+        let number = |way: u64| {
+            let mut z = ((u64::from(self.seed) << 32) | (cell << 1) | way).wrapping_add(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        [number(0) * self.amount * spacing[0], number(1) * self.amount * spacing[1]]
+    }
+
+    fn clamped(self) -> Scatter {
+        Scatter { amount: within(self.amount, 0.0, 1.0, 1.0), ..self }
+    }
+}
+
 /// What a fill draws inside its polygon.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -151,6 +189,9 @@ pub enum FillPattern {
         displacement: [f32; 2],
         #[serde(default)]
         offset: [f32; 2],
+        /// Each marker strewn from its place on the grid; `None` leaves the grid.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scatter: Option<Scatter>,
     },
     /// From the fill's colour at `from` to `color2` at `to` (through `stops`), straight across
     /// (linear), outwards from `from` as far as `to` (radial), or round `from` anticlockwise from
@@ -428,8 +469,15 @@ fn within(v: f32, lo: f32, hi: f32, none: f32) -> f32 {
 impl FillPattern {
     /// Whether it is a fill along or about a polygon's edge or middle, or dashed lines: the
     /// kinds ArcGIS's symbols brought.
-    pub fn about_edges(&self) -> bool {
-        matches!(self, FillPattern::Outline { .. } | FillPattern::Grown { .. } | FillPattern::Lines { .. } | FillPattern::Center { .. })
+    pub fn of_arcgis(&self) -> bool {
+        matches!(
+            self,
+            FillPattern::Dots { scatter: Some(_), .. }
+                | FillPattern::Outline { .. }
+                | FillPattern::Grown { .. }
+                | FillPattern::Lines { .. }
+                | FillPattern::Center { .. }
+        )
     }
 }
 
@@ -456,7 +504,7 @@ impl FillLayer {
                 width: within(width, 0.0, MAX_HATCH_WIDTH, hatch_width()),
                 offset: within(offset, -MAX_PATTERN_OFFSET, MAX_PATTERN_OFFSET, 0.0),
             },
-            FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset } => {
+            FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset, scatter } => {
                 let spacing = spacing.map(|s| within(s, *PATTERN_SPACING.start(), *PATTERN_SPACING.end(), dot_spacing()[0]));
                 FillPattern::Dots {
                     marker,
@@ -469,6 +517,7 @@ impl FillLayer {
                     }),
                     offset: offset.map(|o| within(o, -MAX_PATTERN_OFFSET, MAX_PATTERN_OFFSET, 0.0)),
                     spacing,
+                    scatter: scatter.map(Scatter::clamped),
                 }
             }
             FillPattern::Gradient { shape, color2, stops, discrete, from, to, spread, angle, in_view } => FillPattern::Gradient {
@@ -602,6 +651,7 @@ mod tests {
                 spacing: [6.0, 6.0],
                 displacement: [3.0, 0.0],
                 offset: [1.0, -1.0],
+                scatter: None,
             },
         };
         let v = serde_json::to_value([FillLayer::default(), hatch, dots]).unwrap();
@@ -720,5 +770,24 @@ mod tests {
             },
         };
         assert!(burst(blue).draws(clear) && !burst(clear).draws(clear));
+    }
+
+    #[test]
+    fn strewn_markers_stay_in_their_cells_and_repeat() {
+        let s = Scatter { amount: 1.0, seed: 13 };
+        let spacing = [4.0, 8.0];
+        let n = Scatter::cells(spacing);
+        let all: Vec<[f32; 2]> = (0..n * n).map(|i| s.shift(i % n, i / n, spacing)).collect();
+        assert!(all.iter().all(|[x, y]| x.abs() <= 2.0 && y.abs() <= 4.0));
+        assert!(all.iter().any(|[x, _]| *x < -1.0) && all.iter().any(|[x, _]| *x > 1.0), "{all:?}");
+        let mean = all.iter().map(|m| m[0]).sum::<f32>() / all.len() as f32;
+        assert!(mean.abs() < 0.3, "no lean: {mean}");
+        assert_eq!(s.shift(3, 5, spacing), s.shift(3 + n, 5 - 2 * n, spacing));
+        assert_ne!(s.shift(3, 5, spacing), Scatter { seed: 14, ..s }.shift(3, 5, spacing));
+        assert_eq!(Scatter { amount: 0.0, ..s }.shift(3, 5, spacing), [0.0, 0.0]);
+        for step in [0.0, 1.0, 30.0, 1e9, f32::NAN] {
+            assert!((4..=16).contains(&Scatter::cells([step, step])));
+        }
+        assert_eq!(Scatter { amount: f32::NAN, seed: 1 }.clamped().amount, 1.0);
     }
 }

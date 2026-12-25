@@ -1248,7 +1248,10 @@ fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) 
                 ];
                 ("LinePatternFill", props, Some(symbol_xml("line", &[line], 8)))
             }
-            FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset } => {
+            FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset, scatter } => {
+                if scatter.is_some_and(|s| s.amount > 0.0) {
+                    said.approximated("fill markers strewn at random, written on their grid");
+                }
                 // RustGIS draws a dot no smaller than a point (one of no size not at all).
                 if size > 0.0 && size < MIN_MARKER_SIZE && (c.a() > 0 || outline.is_some_and(|o| o.a() > 0 && outline_width > 0.0)) {
                     said.approximated(SMALLEST);

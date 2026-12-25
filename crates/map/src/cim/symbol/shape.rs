@@ -12,7 +12,7 @@ use super::value::{get, list, num, number};
 pub(super) const MAX_SEGMENTS: usize = 20_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Seg {
+pub enum Seg {
     Move([f64; 2]),
     Line([f64; 2]),
     Cubic([f64; 2], [f64; 2], [f64; 2]),

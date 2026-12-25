@@ -763,6 +763,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
                             spacing,
                             displacement,
                             offset: moved,
+                            scatter: None,
                         },
                     }
                     .clamped(),

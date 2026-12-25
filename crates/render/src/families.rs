@@ -291,7 +291,7 @@ fn font_dirs() -> Vec<PathBuf> {
 }
 
 /// The families of the font files under `dirs`, sorted by name.
-fn index(dirs: &[PathBuf]) -> Vec<Family> {
+pub(crate) fn index(dirs: &[PathBuf]) -> Vec<Family> {
     let mut files = Vec::new();
     let mut seen = HashSet::new();
     for d in dirs {
