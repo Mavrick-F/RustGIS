@@ -8,6 +8,8 @@ pub mod hdf5;
 pub mod netcdf;
 mod source;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use source::LocalFile;
 pub use source::Source;
 
 /// What can go wrong reading a file.
@@ -28,6 +30,9 @@ pub enum Error {
     /// Reading it would pass a size limit.
     #[error("{0}")]
     TooLarge(String),
+    /// The system couldn't read the file.
+    #[error("{0}")]
+    Read(String),
     /// The caller stopped the work.
     #[error("cancelled")]
     Cancelled,
@@ -43,14 +48,14 @@ pub struct Control<'a> {
     pub threads: usize,
     /// Set to true to stop the read with [`Error::Cancelled`].
     pub cancel: Option<&'a AtomicBool>,
-    /// The most bytes one read may produce, and the largest chunk it may decode.
+    /// The most bytes one read may produce, and the largest chunk it may decode: 1 GiB unless set.
+    /// Larger datasets are read in parts, such as those of [`hdf5::Dataset::pieces`].
     pub max_bytes: u64,
 }
 
 impl Default for Control<'_> {
     fn default() -> Self {
-        let max_bytes = if usize::BITS < 64 { 1 << 30 } else { 1 << 34 };
-        Self { threads: 1, cancel: None, max_bytes }
+        Self { threads: 1, cancel: None, max_bytes: 1 << 30 }
     }
 }
 
@@ -69,8 +74,18 @@ pub(crate) fn format_error<T>(text: impl Into<String>) -> Result<T> {
 
 /// `len` zero bytes, or an error when the memory isn't there.
 pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>> {
+    // `vec!` gets memory the system already zeroed, but aborts when there is none.
+    let mut probe = Vec::<u8>::new();
+    probe.try_reserve_exact(len).map_err(|_| Error::TooLarge(format!("no memory for {len} bytes")))?;
+    drop(probe);
+    Ok(vec![0; len])
+}
+
+/// The items in a `Vec`, or an error when the memory isn't there.
+pub(crate) fn collect<T>(items: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>> {
     let mut out = Vec::new();
-    out.try_reserve_exact(len).map_err(|_| Error::TooLarge(format!("no memory for {len} bytes")))?;
-    out.resize(len, 0);
+    let len = items.len();
+    out.try_reserve_exact(len).map_err(|_| Error::TooLarge(format!("no memory for {len} values")))?;
+    out.extend(items);
     Ok(out)
 }

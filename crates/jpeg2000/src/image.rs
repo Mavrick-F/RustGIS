@@ -255,6 +255,16 @@ impl Image {
         let mut main = header::main(src, container.start)?;
         let mut notes = container.notes;
         notes.append(&mut main.notes);
+        if let Some((h, w, n)) = container.size {
+            let siz = &main.siz;
+            let coded = (siz.image.height() as u32, siz.image.width() as u32, siz.components.len() as u16);
+            if (h, w, n) != coded {
+                notes.push(format!(
+                    "the JP2 header says {w} x {h} with {n} components; the codestream has {} x {} with {}, which was used",
+                    coded.1, coded.0, coded.2
+                ));
+            }
+        }
         let end = match (container.end, src.len()) {
             (Some(a), Some(b)) => {
                 if a > b {

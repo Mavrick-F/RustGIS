@@ -1,0 +1,23 @@
+[package]
+name = "try-readers"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The try-it page of the native JPEG 2000, HDF5 and NetCDF readers"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rustgis-jpeg2000 = { path = "../../crates/jpeg2000" }
+rustgis-hdf = { path = "../../crates/hdf" }
+wasm-bindgen = "=0.2.129"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

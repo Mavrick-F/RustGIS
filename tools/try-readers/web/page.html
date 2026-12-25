@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>RustGIS native readers</title>
+<meta name="claude:search" content="Try-it page for RustGIS's own pure-Rust readers of JPEG 2000, NetCDF and HDF5. Draws a real Sentinel-2 image and a real climate file in a pan and zoom map viewer, opens your own file, and shows how many bytes were read and whether the pixels match OpenJPEG and ncdump. Also a progress board with test scores.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#14110f);--ink:light-dark(#1b1512,#f3ece6);--soft:light-dark(#6a5c53,#b9a99d);--clay:light-dark(#a63f1c,#f08a5d);--field:light-dark(#f4e6dc,#2a201a);--line:light-dark(#dcc9bc,#4a3a30);--sky:light-dark(#17395c,#9cc4ea)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Literata,Georgia,serif;overflow-x:clip}
+header,section,.bar{padding-inline:max(16px,calc((100vw - 1240px)/2))}
+header{padding-block:22px 14px}h1{font-size:clamp(30px,4.6vw,46px);line-height:1.05;margin:0 0 8px;font-weight:600;text-wrap:balance}h2{font-size:clamp(23px,3vw,30px);line-height:1.15;margin:0 0 14px;font-weight:600;text-wrap:balance}
+p{margin:0 0 12px;max-width:68ch}header p{margin:0}
+button,input,select,.pick{font:inherit;color:inherit;min-height:44px;border:1px solid var(--line);background:var(--bg);border-radius:6px;padding:8px 14px}
+button,.pick{cursor:pointer}button:hover,.pick:hover{border-color:var(--clay)}:focus-visible{outline:3px solid var(--clay);outline-offset:2px}
+.bar{display:flex;flex-wrap:wrap;gap:10px;padding-block:0 14px}.bar form{display:flex;flex:1 1 320px;gap:10px}.bar input[type=text]{flex:1}
+.pick{display:inline-flex;align-items:center}.pick input{position:absolute;opacity:0;width:1px;height:1px;min-height:0;padding:0}.pick:focus-within{outline:3px solid var(--clay);outline-offset:2px}
+.go{background:var(--clay);border-color:var(--clay);color:light-dark(#fff,#1b1512)}
+#stage{position:relative;height:min(62vh,640px);min-height:360px;background:#17181c;color:#fff}
+#map{width:100%;height:100%;display:block;touch-action:none;cursor:grab}#map:active{cursor:grabbing}
+.over{position:absolute;background:#17181ce0;color:#fff;border-radius:6px;padding:8px 12px;font-size:14px;line-height:1.4}
+#label{left:14px;top:14px;max-width:min(70%,520px)}#name{font-weight:600;overflow-wrap:anywhere}#status:empty,#hover:empty{display:none}#status{left:14px;bottom:14px;max-width:80%}#status.bad{background:#8d1f12}#hover{right:14px;bottom:14px;font-variant-numeric:tabular-nums}
+#keys{right:14px;top:14px;display:grid;gap:6px;position:absolute}#keys button{width:44px;padding:0;background:#17181ce0;color:#fff;border-color:#ffffff50}
+#numbers{display:grid;grid-template-columns:1.5fr repeat(3,1fr);background:var(--field);padding-block:18px;gap:24px}
+#numbers b{display:block;font-size:clamp(22px,3vw,34px);line-height:1.15;font-weight:600;font-variant-numeric:tabular-nums}#numbers small,.note{font-size:14px;color:var(--soft)}#match.bad{color:var(--clay)}
+.track{height:8px;background:var(--line);border-radius:4px;margin-top:8px;overflow:hidden}.track i{display:block;height:100%;background:var(--clay);width:0}
+#variables,#steps{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding-block:12px}#variables[hidden],#steps[hidden]{display:none}#step{flex:1 1 200px;padding:0;accent-color:var(--clay)}#when{min-width:9em;font-variant-numeric:tabular-nums}
+.ramp{display:inline-block;width:120px;height:12px;border-radius:3px;background:linear-gradient(90deg,#24346e,#346ea8,#78b2c8,#d6e2d4,#f6d68c,#e28c48,#ac362c,#601028);margin-inline:8px;vertical-align:middle}
+section{padding-block:38px}.rows{border-top:1px solid var(--line)}.row{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) minmax(0,1.6fr);gap:20px;padding-block:14px;border-bottom:1px solid var(--line)}.row b{font-weight:600}.row strong{font-size:20px;line-height:1.2;color:var(--sky)}.row .done{color:var(--clay)}
+#need{background:var(--field)}#need li{margin-bottom:12px;max-width:70ch}#need ol{padding-inline-start:1.3em;margin:0}a{color:var(--sky)}
+@media(max-width:760px){#numbers{grid-template-columns:1fr 1fr;gap:16px}.row{grid-template-columns:1fr;gap:4px}}
+</style></head><body data-mode="%MODE%">
+<header><h1>Satellite and climate files, read with nothing installed</h1>
+<p>This is RustGIS’s own Rust code running in your browser. Drag to pan, scroll or pinch to zoom.</p></header>
+<div class="bar"><button id="s1" class="go">Sentinel-2, Turin and the Alps</button><button id="s2" class="go">CMIP6 air temperature</button><label class="pick">Open a file<input id="file" type="file" accept=".jp2,.j2k,.j2c,.jpx,.nc,.nc4,.cdf,.h5,.hdf5,.he5"></label>
+<form id="address"><input id="url" type="text" aria-label="Address of a file" placeholder="https://… .jp2, .nc or .h5"><button>Open address</button></form></div>
+<div id="stage"><canvas id="map" tabindex="0" aria-label="Map view. Arrow keys pan, plus and minus zoom."></canvas><div id="label" class="over"><div id="name"></div><div id="facts"></div></div><div id="keys"><button id="in" aria-label="Zoom in">+</button><button id="out" aria-label="Zoom out">−</button><button id="whole" aria-label="Show all">⤢</button></div><div id="status" class="over" role="status"></div><div id="hover" class="over"></div></div>
+<div class="bar" id="variables" hidden><label>Variable <select id="variable"></select></label><span><span id="lo"></span><i class="ramp"></i><span id="hi"></span></span></div>
+<div class="bar" id="steps" hidden><button id="play">Play</button><input id="step" type="range" min="0" value="0" aria-label="Time step"><output id="when"></output></div>
+<div class="bar" id="numbers"><div><b id="read">–</b><small id="of"></small><div class="track"><i id="bar"></i></div></div><div><b id="match">–</b><small id="matchnote"></small></div><div><b id="requests">–</b><small>range reads</small></div><div><b id="speed">–</b><small>decoding, one thread, in this browser</small></div></div>
+%BODY%
+<script type="text/plain" id="wasm">%WASM%</script>
+<script type="text/plain" id="glue">%GLUE%</script>
+<script type="text/plain" id="worker">%WORKER%</script>
+<script type="application/json" id="samples">%SAMPLES%</script>
+<script>%VIEWER%</script>
+</body></html>

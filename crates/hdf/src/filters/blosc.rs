@@ -6,7 +6,7 @@
 
 use super::bitshuffle::unbitshuffle;
 use super::lz::{copy_back, literals, lz4_block, snappy};
-use super::{bad, buffer, inflate, u32_le, unshuffle_into, zstd};
+use super::{bad, buffer, inflate, u32_le, unshuffle_into, zstd::Decoder};
 use crate::{Error, Result};
 
 const HEADER: usize = 16;
@@ -42,6 +42,7 @@ pub(super) fn decode(input: &[u8], limit: usize) -> Result<Vec<u8>> {
     }
     let codec = flags >> 5;
     let mut unpacked = Vec::new();
+    let mut zstd = None;
     for (i, dest) in out.chunks_mut(block).enumerate() {
         let mut at = u32_le(input, HEADER + 4 * i).ok_or_else(early)? as usize;
         let split = flags & NOT_SPLIT == 0 && size <= MAX_SPLITS && block / size >= MIN_STREAM && dest.len() == block;
@@ -60,7 +61,7 @@ pub(super) fn decode(input: &[u8], limit: usize) -> Result<Vec<u8>> {
             if packed == part.len() {
                 part.copy_from_slice(source);
             } else {
-                unpack(codec, source, part)?;
+                unpack(codec, source, part, &mut zstd)?;
             }
         }
         if flags & BYTE_SHUFFLE != 0 && size > 1 {
@@ -75,13 +76,13 @@ pub(super) fn decode(input: &[u8], limit: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn unpack(codec: u8, input: &[u8], out: &mut [u8]) -> Result<()> {
+fn unpack(codec: u8, input: &[u8], out: &mut [u8], zstd: &mut Option<Decoder>) -> Result<()> {
     let whole = match codec {
         0 => return blosclz(input, out).ok_or_else(|| bad("a BloscLZ block is not valid")),
         1 => return lz4_block(input, out),
         2 => snappy(input, out.len())?,
         3 => inflate(input, out.len(), out.len())?,
-        4 => zstd(input, out.len(), out.len())?,
+        4 => return zstd.get_or_insert_with(Decoder::new).decode_into(input, out),
         _ => {
             return Err(Error::Unsupported(format!("Blosc chunks packed with the codec {codec}")));
         }

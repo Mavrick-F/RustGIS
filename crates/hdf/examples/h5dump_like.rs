@@ -2,11 +2,11 @@
 //! compare with `h5dump`. The crate's README says how to use it.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
-use rustgis_hdf::hdf5::{Attribute, Class, Datatype, File, Files, Kind, Layout, Object, Order, Selection, Target, Value, Values};
-use rustgis_hdf::{Control, Error, Source};
+use rustgis_hdf::hdf5::{Attribute, Class, Datatype, File, Files, Kind, Layout, Object, Order, Target, Value, Values};
+use rustgis_hdf::{Control, Error, LocalFile, Source};
 use serde_json::{Map, Value as Json, json};
 
 struct Options {
@@ -61,7 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(out) = &options.out {
         std::fs::create_dir_all(out)?;
     }
-    let bytes = std::fs::read(&path)?;
+    let bytes = LocalFile::open(std::path::Path::new(&path))?;
     let file = File::open(&bytes)?;
     let (superblock, user_block) = (file.superblock_version(), file.user_block());
     let notes = file.notes().to_vec();
@@ -215,27 +215,55 @@ impl Dump<'_> {
         entry.insert("filters".into(), filters.collect());
         entry.insert("fill".into(), json!(dataset.fill().value.as_deref().map(hex)));
         let control = Control { threads: self.options.threads, ..Control::default() };
-        let values = dataset.read_with(self.src, &self.siblings, &Selection::all(dataset.shape()), &control)?;
-        if !values.notes().is_empty() {
-            entry.insert("notes".into(), json!(values.notes()));
+        // In pieces, so that a dataset needs no memory for all of it.
+        let count = dataset.shape().iter().product::<u64>();
+        let print = count <= self.options.values;
+        let names = [format!("{}.bin", self.datasets), format!("{}.le.bin", self.datasets)];
+        let failed = |e: std::io::Error| Error::Format(format!("the output can't be written: {e}"));
+        let mut files = Vec::new();
+        for name in self.options.out.iter().flat_map(|out| names.iter().map(|name| out.join(name))) {
+            files.push(BufWriter::new(std::fs::File::create(name).map_err(failed)?));
+        }
+        let (mut differs, mut little_endian) = (false, true);
+        let mut printed = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        for piece in dataset.pieces(64 << 20) {
+            let values = dataset.read_with(self.src, &self.siblings, &piece, &control)?;
+            notes.extend(values.notes().iter().filter(|note| !notes.contains(note)).cloned().collect::<Vec<_>>());
+            if let [stored, little] = files.as_mut_slice() {
+                stored.write_all(values.bytes()).map_err(failed)?;
+                match values.to_le_bytes() {
+                    Ok(bytes) => {
+                        differs |= bytes != values.bytes();
+                        little.write_all(&bytes).map_err(failed)?;
+                    }
+                    Err(_) => little_endian = false,
+                }
+            }
+            if print {
+                match values.values().map(|v| v.map(|v| element(&v))).collect::<Result<Vec<Json>, Error>>() {
+                    Ok(values) => printed.extend(values),
+                    Err(error) => printed.push(json!({ "error": self.failed(&error) })),
+                }
+            }
+        }
+        for file in &mut files {
+            file.flush().map_err(failed)?;
+        }
+        if !notes.is_empty() {
+            entry.insert("notes".into(), json!(notes));
         }
         if let Some(out) = &self.options.out {
-            let name = format!("{}.bin", self.datasets);
-            let write = |name: &str, bytes: &[u8]| std::fs::write(out.join(name), bytes).map_err(|e| Error::Format(format!("{name}: {e}")));
-            write(&name, values.bytes())?;
-            entry.insert("data".into(), json!(name));
-            if let Ok(little) = values.to_le_bytes()
-                && little != values.bytes()
-            {
-                let name = format!("{}.le.bin", self.datasets);
-                write(&name, &little)?;
-                entry.insert("data_le".into(), json!(name));
+            entry.insert("data".into(), json!(names[0]));
+            if differs && little_endian {
+                entry.insert("data_le".into(), json!(names[1]));
+            } else {
+                std::fs::remove_file(out.join(&names[1])).map_err(failed)?;
             }
         }
         self.datasets += 1;
-        if values.len() as u64 <= self.options.values {
-            let printed = self.values(&values);
-            entry.insert("values".into(), printed);
+        if print {
+            entry.insert("values".into(), json!(printed));
         }
         Ok(())
     }
@@ -264,6 +292,7 @@ fn element(value: &Value) -> Json {
         Value::Integer(n) => json!(i64::try_from(*n).map_or_else(|_| json!(n.to_string()), |n| json!(n))),
         Value::Float(x) => number(*x),
         Value::Text(text) => json!(text),
+        Value::Unset => Json::Null,
         Value::Bytes(bytes) => json!({ "bytes": hex(bytes) }),
         Value::Enum(n, name) => json!({ "enum": n.to_string(), "name": name }),
         Value::Compound(members) => Json::Array(members.iter().map(|(name, value)| json!([name, element(value)])).collect()),

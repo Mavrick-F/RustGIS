@@ -1,10 +1,11 @@
 //! Groups, datasets and named datatypes, with their links and attributes.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 use super::btree1::Walk;
 use super::btree2::Tree;
-use super::bytes::{Cursor, lookup3, text, uint_le};
+use super::bytes::{Cursor, is_latin1, latin1_bytes, lookup3, text, uint_le};
 use super::dataset::Dataset;
 use super::datatype::{Charset, Datatype};
 use super::file::Shared;
@@ -94,12 +95,12 @@ impl Object {
     }
 
     pub fn dataset(&self, src: &dyn Source) -> Result<Dataset> {
-        self.dataset_in(Place::new(src, None))
+        self.dataset_in(Place::new(src, None, &AtomicU32::new(0)))
     }
 
     /// The dataset, with the size of one made of growing datasets in other files taken from them.
     pub fn dataset_with(&self, src: &dyn Source, files: &dyn Files) -> Result<Dataset> {
-        self.dataset_in(Place::new(src, Some(files)))
+        self.dataset_in(Place::new(src, Some(files), &AtomicU32::new(0)))
     }
 
     pub(crate) fn dataset_in(&self, place: Place<'_>) -> Result<Dataset> {
@@ -141,11 +142,15 @@ impl Object {
     }
 
     pub fn link(&self, src: &dyn Source, name: &str) -> Result<Option<Link>> {
-        Ok(self.find_links(src, Some(name))?.into_iter().find(|link| link.name == name))
+        let find = |bytes: &[u8]| Ok(self.find_links(src, Some(bytes))?.into_iter().find(|link| link.name == name));
+        match (find(name.as_bytes())?, latin1_bytes(name)) {
+            (None, Some(bytes)) => find(&bytes),
+            (found, _) => Ok(found),
+        }
     }
 
     /// All links, or those that may have a name.
-    fn find_links(&self, src: &dyn Source, name: Option<&str>) -> Result<Vec<Link>> {
+    fn find_links(&self, src: &dyn Source, name: Option<&[u8]>) -> Result<Vec<Link>> {
         let mut links = Vec::new();
         for message in &self.header.messages {
             let mut c = self.shared.cursor(&message.data);
@@ -172,14 +177,14 @@ impl Object {
         Ok(links)
     }
 
-    fn dense_links(&self, src: &dyn Source, heap: u64, tree: u64, name: Option<&str>, links: &mut Vec<Link>) -> Result<()> {
+    fn dense_links(&self, src: &dyn Source, heap: u64, tree: u64, name: Option<&[u8]>, links: &mut Vec<Link>) -> Result<()> {
         let mut heap = FractalHeap::open(&self.shared, src, heap)?;
         let tree = Tree::open(&self.shared, src, tree)?;
         if tree.kind != 5 {
             return format_error("a group's index of names isn't one");
         }
         // The records are in the order of the names' hashes.
-        let wanted = name.map(|name| u64::from(lookup3(name.as_bytes())));
+        let wanted = name.map(|name| u64::from(lookup3(name)));
         let hash = |record: &[u8]| uint_le(record.get(..4).unwrap_or_default());
         tree.walk(
             &mut |before, after| {
@@ -195,7 +200,7 @@ impl Object {
         )
     }
 
-    fn symbols(&self, src: &dyn Source, tree: u64, heap: u64, name: Option<&str>, links: &mut Vec<Link>) -> Result<()> {
+    fn symbols(&self, src: &dyn Source, tree: u64, heap: u64, name: Option<&[u8]>, links: &mut Vec<Link>) -> Result<()> {
         let heap = LocalHeap::read(&self.shared, src, heap)?;
         let widths = self.shared.widths;
         let mut nodes = Vec::new();
@@ -203,7 +208,7 @@ impl Object {
             tree,
             &mut |left, right| {
                 // The names of a child are after the left key and up to the right one.
-                let Some(name) = name.map(str::as_bytes) else { return Ok(true) };
+                let Some(name) = name else { return Ok(true) };
                 Ok(heap.text(uint_le(left))? < name && name <= heap.text(uint_le(right))?)
             },
             &mut |_, address| {
@@ -224,7 +229,8 @@ impl Object {
             let mut c = self.shared.cursor(&node);
             c.skip(8)?;
             for _ in 0..count {
-                let name = text(heap.text(c.length()?)?);
+                let bytes = heap.text(c.length()?)?;
+                let name = text(bytes);
                 let object = c.address()?;
                 let cache = c.u32()?;
                 c.skip(4)?;
@@ -234,7 +240,8 @@ impl Object {
                     (_, Some(address)) => Target::Object(address),
                     (_, None) => return format_error(format!("the link \"{name}\" leads nowhere")),
                 };
-                links.push(Link { name, charset: Charset::Ascii, order: None, target });
+                let charset = if is_latin1(bytes) { Charset::Latin1 } else { Charset::Ascii };
+                links.push(Link { name, charset, order: None, target });
             }
         }
         Ok(())
@@ -287,8 +294,11 @@ impl Object {
             };
             found.push((order, self.parse_attribute(src, &data, tracked.then_some(order))?));
         }
-        // The tree is in the order of hashes. Names are the same every time without an order.
-        found.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.name.cmp(&y.name)));
+        // Without an order they stay as the tree has them, by the names' hashes, which is how
+        // libhdf5 lists them.
+        if tracked {
+            found.sort_by_key(|(order, _)| *order);
+        }
         attributes.extend(found.into_iter().map(|(_, attribute)| attribute));
         Ok(())
     }
@@ -315,7 +325,9 @@ impl Object {
             Ok(bytes)
         };
         let [name, datatype, space] = [part(sizes[0])?, part(sizes[1])?, part(sizes[2])?];
-        let name = text(name.split(|&b| b == 0).next().unwrap_or_default());
+        let name = name.split(|&b| b == 0).next().unwrap_or_default();
+        let charset = if is_latin1(name) { Charset::Latin1 } else { charset };
+        let name = text(name);
         let resolve = |bytes: &[u8], kind, is_shared: bool| -> Result<header::Resolved> {
             if is_shared && version > 1 {
                 header::follow(shared, src, kind, &mut shared.cursor(bytes), 0)
@@ -352,7 +364,9 @@ fn parse_link(c: &mut Cursor<'_>) -> Result<Link> {
     let charset = if flags & 16 != 0 && c.u8()? == 1 { Charset::Utf8 } else { Charset::Ascii };
     let len = c.uint(1 << (flags & 3))?;
     let len = usize::try_from(len).map_err(|_| Error::Format("a link's name is too long".into()))?;
-    let name = text(c.bytes(len)?);
+    let bytes = c.bytes(len)?;
+    let charset = if is_latin1(bytes) { Charset::Latin1 } else { charset };
+    let name = text(bytes);
     let target = if kind == 0 {
         match c.address()? {
             Some(address) => Target::Object(address),

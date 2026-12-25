@@ -25,7 +25,7 @@ impl Remote {
     }
 
     /// One round trip.
-    fn fetch(&mut self, ranges: Vec<Range<u64>>) {
+    fn fetch(&mut self, ranges: impl IntoIterator<Item = Range<u64>>) {
         let before: u64 = self.held.iter().map(|r| r.end - r.start).sum();
         let end = self.file.len() as u64;
         self.held.extend(ranges.into_iter().map(|r| r.start..r.end.min(end)));
@@ -69,7 +69,7 @@ impl Source for Remote {
 fn open(remote: &mut Remote) -> Result<Image, Failure> {
     loop {
         match Image::open(remote) {
-            Err(Error::Missing { at, len }) => remote.fetch(vec![at..at + len]),
+            Err(Error::Missing { at, len }) => remote.fetch(Some(at..at + len)),
             other => return Ok(other?),
         }
     }

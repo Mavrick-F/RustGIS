@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use super::bytes::{Cursor, text};
+use super::bytes::{Cursor, is_latin1, text};
 use super::convert::{self, MAX_NUMBER, Order};
 use super::datatype::{Class, Datatype, Normalization, ReferenceKind, StringPad};
 use super::file::Shared;
 use super::heap::GlobalHeap;
 use super::region::Region;
-use crate::{Error, Result, Source};
+use crate::{Error, Result, Source, collect, zeroed};
 
 /// The elements a read returned.
 #[derive(Debug, Clone)]
@@ -27,6 +27,8 @@ pub enum Value {
     Integer(i128),
     Float(f64),
     Text(String),
+    /// Text of any length that nobody set, which isn't the same as empty text.
+    Unset,
     /// Opaque bytes, or numbers this reader has no form for.
     Bytes(Vec<u8>),
     /// A value of an enumeration, and its name when it has one.
@@ -58,15 +60,52 @@ impl Values {
     pub(crate) fn load(shared: &Arc<Shared>, src: &dyn Source, datatype: Arc<Datatype>, shape: Vec<u64>, bytes: Vec<u8>) -> Result<Self> {
         let mut heap = GlobalHeap::default();
         load_heap(shared, src, &datatype, &[&bytes], &mut heap)?;
-        Ok(Self { shared: shared.clone(), datatype, shape, bytes, heap, notes: Vec::new() })
+        let mut values = Self { shared: shared.clone(), datatype, shape, bytes, heap, notes: Vec::new() };
+        if values.datatype.latin1_names {
+            values.notes.push("names of the type's members aren't UTF-8: they are read as Latin-1".into());
+        }
+        if holds_text(&values.datatype) {
+            let mut count = 0;
+            values.count_latin1(&values.datatype, &values.bytes, &mut count);
+            if count > 0 {
+                values.notes.push(format!("{count} texts aren't UTF-8: they are read as Latin-1"));
+            }
+        }
+        Ok(values)
     }
 
-    pub(crate) fn with_notes(mut self, notes: Vec<String>) -> Self {
+    /// Counts the texts in elements that aren't UTF-8.
+    fn count_latin1(&self, datatype: &Datatype, elements: &[u8], count: &mut usize) {
+        for element in elements.chunks_exact(datatype.size.max(1)) {
+            match &datatype.class {
+                Class::Text { pad, .. } => *count += usize::from(is_latin1(unpad(element, *pad))),
+                Class::VarText { pad, .. } => {
+                    *count += usize::from(self.variable(element, 1).is_ok_and(|bytes| is_latin1(unpad(bytes, *pad))));
+                }
+                Class::Sequence(base) if holds_text(base) => {
+                    if let Ok(elements) = self.variable(element, base.size) {
+                        self.count_latin1(base, elements, count);
+                    }
+                }
+                Class::Array { base, .. } if holds_text(base) => self.count_latin1(base, element, count),
+                Class::Compound(members) => {
+                    for member in members.iter().filter(|m| holds_text(&m.datatype)) {
+                        let part = element.get(member.offset..member.offset + member.datatype.size);
+                        self.count_latin1(&member.datatype, part.unwrap_or_default(), count);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn with_notes(mut self, mut notes: Vec<String>) -> Self {
+        notes.append(&mut self.notes);
         self.notes = notes;
         self
     }
 
-    /// What was assumed about the values, such as a missing source read as the fill value.
+    /// What was assumed about the values, such as text that isn't UTF-8, or a missing source read as the fill value.
     pub fn notes(&self) -> &[String] {
         &self.notes
     }
@@ -106,7 +145,8 @@ impl Values {
     /// of other sizes keep their layout. Text and opaque elements are as they are; types
     /// made of others are an error.
     pub fn to_le_bytes(&self) -> Result<Vec<u8>> {
-        let mut bytes = self.bytes.clone();
+        let mut bytes = zeroed(self.bytes.len())?;
+        bytes.copy_from_slice(&self.bytes);
         let size = self.datatype.size;
         let Some(number) = number(&self.datatype) else {
             return match self.datatype.class {
@@ -142,7 +182,7 @@ impl Values {
         let number = number(&self.datatype).ok_or_else(|| not_numbers(&self.datatype))?;
         macro_rules! fast {
             ($type:ty, $read:ident) => {
-                self.bytes.as_chunks().0.iter().map(|b| <$type>::$read(*b) as f64).collect()
+                collect(self.bytes.as_chunks().0.iter().map(|b| <$type>::$read(*b) as f64))?
             };
         }
         Ok(match (number.plain(self.datatype.size), number.order(), self.datatype.size) {
@@ -154,18 +194,17 @@ impl Values {
             (Some(Plain::Signed), Order::Big, 2) => fast!(i16, from_be_bytes),
             (Some(Plain::Float), Order::Big, 4) => fast!(f32, from_be_bytes),
             (Some(Plain::Float), Order::Big, 8) => fast!(f64, from_be_bytes),
-            _ => self.elements().map(|element| number.to_f64(element)).collect(),
+            _ => collect(self.elements().map(|element| number.to_f64(element)))?,
         })
     }
 
     /// The elements as integers, exactly. An error for floating-point numbers.
     pub fn to_i128(&self) -> Result<Vec<i128>> {
         let number = number(&self.datatype).ok_or_else(|| not_numbers(&self.datatype))?;
-        self.elements()
-            .map(|element| {
-                number.to_integer(element).ok_or_else(|| Error::Unsupported("the values are floating-point numbers, not integers".into()))
-            })
-            .collect()
+        if matches!(number.0, Class::Float(_)) {
+            return Err(Error::Unsupported("the values are floating-point numbers, not integers".into()));
+        }
+        collect(self.elements().map(|element| number.to_integer(element).unwrap_or_default()))
     }
 
     /// The elements as text. An error for a type that isn't text.
@@ -204,7 +243,7 @@ impl Values {
                 },
                 None => Value::Bytes(bytes.to_vec()),
             },
-            Class::Text { pad, .. } => Value::Text(unpad(bytes, *pad)),
+            Class::Text { pad, .. } => Value::Text(text(unpad(bytes, *pad))),
             Class::Opaque { .. } => Value::Bytes(bytes.to_vec()),
             Class::Compound(members) => Value::Compound(
                 members
@@ -222,7 +261,8 @@ impl Values {
             }
             Class::Array { base, .. } => Value::List(list(base, bytes)?),
             Class::Sequence(base) => Value::List(list(base, self.variable(bytes, base.size)?)?),
-            Class::VarText { pad, .. } => Value::Text(unpad(self.variable(bytes, 1)?, *pad)),
+            Class::VarText { .. } if self.is_unset(bytes)? => Value::Unset,
+            Class::VarText { pad, .. } => Value::Text(text(unpad(self.variable(bytes, 1)?, *pad))),
             Class::Complex(base) => {
                 let (re, im) = bytes.split_at_checked(base.size).unwrap_or_default();
                 match number(base) {
@@ -284,6 +324,13 @@ impl Values {
             Some(file) => Value::Elsewhere { file, reference: Box::new(value) },
             None => value,
         })
+    }
+
+    /// Whether a variable-length element has no place in the heap.
+    fn is_unset(&self, bytes: &[u8]) -> Result<bool> {
+        let mut c = self.shared.cursor(bytes);
+        c.u32()?;
+        Ok(heap_id(&mut c)?.is_none())
     }
 
     /// The bytes of a variable-length element.
@@ -382,12 +429,21 @@ pub(crate) fn points_at_heap(datatype: &Datatype) -> bool {
     }
 }
 
-fn unpad(bytes: &[u8], pad: StringPad) -> String {
+fn holds_text(datatype: &Datatype) -> bool {
+    match &datatype.class {
+        Class::Text { .. } | Class::VarText { .. } => true,
+        Class::Sequence(base) | Class::Array { base, .. } => holds_text(base),
+        Class::Compound(members) => members.iter().any(|m| holds_text(&m.datatype)),
+        _ => false,
+    }
+}
+
+fn unpad(bytes: &[u8], pad: StringPad) -> &[u8] {
     let end = match pad {
         StringPad::NullTerminated | StringPad::NullPadded => bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()),
         StringPad::SpacePadded => bytes.iter().rposition(|&b| b != b' ').map_or(0, |at| at + 1),
     };
-    text(bytes.get(..end).unwrap_or(bytes))
+    bytes.get(..end).unwrap_or(bytes)
 }
 
 fn not_numbers(datatype: &Datatype) -> Error {

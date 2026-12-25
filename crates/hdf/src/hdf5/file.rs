@@ -1,6 +1,7 @@
 //! The superblock: where the root group is and how wide the file's addresses are.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -26,6 +27,8 @@ pub(crate) struct Shared {
     pub root: u64,
     /// The fractal heaps of shared messages, with the message types each holds.
     pub shared_messages: Vec<SharedIndex>,
+    /// Metadata the writer left together at the end, by address. It replaces what is there.
+    pub image: BTreeMap<u64, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -52,11 +55,25 @@ impl Shared {
 
     /// Metadata at a file address.
     pub fn metadata<'s>(&self, src: &'s dyn Source, address: u64, len: u64) -> Result<Cow<'s, [u8]>> {
+        if let Some(block) = self.imaged(address)
+            && let Some(bytes) = usize::try_from(len).ok().and_then(|len| block.get(..len))
+        {
+            return Ok(Cow::Owned(bytes.to_vec()));
+        }
         read_metadata(src, self.position(address)?, len)
+    }
+
+    /// What the metadata image has from an address on.
+    fn imaged(&self, address: u64) -> Option<&[u8]> {
+        let (start, block) = self.image.range(..=address).next_back()?;
+        block.get(usize::try_from(address - start).ok()?..).filter(|rest| !rest.is_empty())
     }
 
     /// As much as there is of the `len` bytes of metadata at a file address.
     pub fn metadata_up_to<'s>(&self, src: &'s dyn Source, address: u64, len: u64) -> Result<Cow<'s, [u8]>> {
+        if let Some(block) = self.imaged(address) {
+            return Ok(Cow::Owned(block.get(..len.min(block.len() as u64) as usize).unwrap_or(block).to_vec()));
+        }
         let at = self.position(address)?;
         let len = match src.len() {
             Some(end) => len.min(end.saturating_sub(at)),
@@ -69,6 +86,9 @@ impl Shared {
     pub fn prepare(&self, src: &dyn Source, blocks: impl IntoIterator<Item = (u64, u64)>) -> Result<()> {
         let mut ranges: Vec<Range<u64>> = Vec::new();
         for (address, len) in blocks {
+            if self.imaged(address).is_some() {
+                continue;
+            }
             let range = widen(self.range(address, len)?, src.len());
             match ranges.last_mut() {
                 Some(last) if range.start <= last.end && range.start >= last.start => {
@@ -182,9 +202,13 @@ impl File {
         {
             notes.push(format!("the file is {len} bytes long but says it needs {whole}: some of it is missing"));
         }
-        let mut shared = Shared { base, widths, root, shared_messages: Vec::new() };
+        let mut shared = Shared { base, widths, root, shared_messages: Vec::new(), image: BTreeMap::new() };
         if let Some(at) = extension {
             let header = Header::read(&shared, src, at)?;
+            // Before the rest, whose metadata may only be there.
+            if let Some(message) = header.messages.iter().find(|m| m.kind == header::METADATA_IMAGE) {
+                shared.image = metadata_image(&shared, src, &message.data)?;
+            }
             for message in &header.messages {
                 if message.kind == header::SHARED_TABLE {
                     shared.shared_messages = shared_table(&shared, src, &message.data)?;
@@ -317,4 +341,39 @@ fn shared_table(shared: &Shared, src: &dyn Source, message: &[u8]) -> Result<Vec
             Ok(SharedIndex { types, heap: c.address()? })
         })
         .collect()
+}
+
+/// Reads the image of the metadata cache a writer may leave when it closes a file. The
+/// specification's text lacks it: this layout is that of files libhdf5 1.10.10 wrote.
+fn metadata_image(shared: &Shared, src: &dyn Source, message: &[u8]) -> Result<BTreeMap<u64, Vec<u8>>> {
+    let mut c = shared.cursor(message);
+    c.version("metadata image", 0)?;
+    let (Some(address), size) = (c.address()?, c.length()?) else {
+        return Ok(BTreeMap::new());
+    };
+    let block = shared.metadata(src, address, size)?;
+    let mut c = shared.cursor(checked(&block, "the metadata image")?);
+    c.expect(b"MDCI")?;
+    c.version("metadata image", 0)?;
+    // Flags, and the image's size again.
+    c.skip(1)?;
+    c.length()?;
+    let count = c.u32()?;
+    let mut image = BTreeMap::new();
+    for _ in 0..count {
+        // Its type, flags, ring and age; then how many blocks are to be written before it, and
+        // how many of them changed.
+        c.skip(4 + 2 + 2)?;
+        let parents = c.u16()?;
+        // Its place among those last used.
+        c.skip(4)?;
+        let address = c.address()?;
+        let size = usize::try_from(c.length()?).map_err(|_| Error::Truncated { at: 0 })?;
+        c.skip(usize::from(parents) * usize::from(shared.widths.offset))?;
+        let bytes = c.bytes(size)?;
+        if let Some(address) = address {
+            image.insert(address, bytes.to_vec());
+        }
+    }
+    Ok(image)
 }

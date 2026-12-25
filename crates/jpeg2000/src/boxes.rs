@@ -18,6 +18,8 @@ pub(crate) struct Container {
     pub end: Option<u64>,
     pub boxes: Boxes,
     pub notes: Vec<String>,
+    /// Height, width and components as the `ihdr` box has them.
+    pub size: Option<(u32, u32, u16)>,
 }
 
 struct Head {
@@ -59,6 +61,7 @@ pub(crate) fn read(src: &dyn Source) -> Result<Container> {
     }
     let mut out = Container::default();
     let mut found = false;
+    let (mut kind_box, mut header_box) = (false, false);
     let mut at = 0u64;
     for _ in 0..BOX_COUNT {
         if src.len().is_some_and(|len| at >= len) {
@@ -75,6 +78,8 @@ pub(crate) fn read(src: &dyn Source) -> Result<Container> {
             Err(_) if found => break,
             Err(e) => return Err(e),
         };
+        kind_box |= &head.kind == b"ftyp";
+        header_box |= &head.kind == b"jp2h";
         if &head.kind == b"jp2c" {
             if !found {
                 found = true;
@@ -103,6 +108,17 @@ pub(crate) fn read(src: &dyn Source) -> Result<Container> {
     }
     if !found {
         return Err(Error::Format("the JP2 file holds no codestream".into()));
+    }
+    // The codestream is enough to decode; without these boxes the file isn't a proper JP2.
+    if !kind_box {
+        out.notes.push("the JP2 file has no file type (ftyp) box".into());
+    }
+    if !header_box {
+        out.notes.push("the JP2 file has no header (jp2h) box, so its colours are not described".into());
+    } else if out.size.is_none() {
+        out.notes.push("the JP2 header has no usable image header (ihdr) box".into());
+    } else if out.boxes.colourspace.is_none() && !out.notes.iter().any(|n| n.contains("colour specification")) {
+        out.notes.push("the JP2 header doesn't name a colour space".into());
     }
     Ok(out)
 }
@@ -248,7 +264,10 @@ fn header(kind: &[u8; 4], body: &[u8], out: &mut Container, colr_unknown: &mut b
                 boxes.channels.push(Channel { index, kind, association: c.u16()? });
             }
         }
-        // `ihdr` and `bpcc` repeat what the codestream's SIZ marker says, which is what decodes.
+        b"ihdr" => {
+            out.size = Some((c.u32()?, c.u32()?, c.u16()?));
+        }
+        // `bpcc` repeats what the codestream's SIZ marker says, which is what decodes.
         _ => {}
     }
     Ok(())

@@ -217,7 +217,9 @@ fn coding(c: &mut Cur<'_>, precincts: bool) -> Result<Coding> {
         return Err(Error::Format("a code-block is larger than 4,096 samples".into()));
     }
     if style & 0x40 != 0 {
-        return Err(Error::Unsupported("High-Throughput JPEG 2000 (Part 15) code-blocks are not read".into()));
+        return Err(Error::Unsupported(
+            "this is a High-Throughput JPEG 2000 file (HTJ2K, Part 15), which this reader does not support".into(),
+        ));
     }
     if transform > 1 {
         return Err(Error::Unsupported("Part 2 wavelet transforms are not read".into()));
@@ -364,7 +366,9 @@ pub(crate) fn main(src: &dyn Source, start: u64) -> Result<Main> {
                 // CAP: bit 14 (from the left, 15) of Pcap says Part 15 is needed.
                 let pcap = Cur::new(&body).u32()?;
                 if pcap & (1 << 17) != 0 {
-                    return Err(Error::Unsupported("High-Throughput JPEG 2000 (Part 15) is not read".into()));
+                    return Err(Error::Unsupported(
+                        "this is a High-Throughput JPEG 2000 file (HTJ2K, Part 15), which this reader does not support".into(),
+                    ));
                 }
             }
             0xff55 => tlm.push(&body)?,

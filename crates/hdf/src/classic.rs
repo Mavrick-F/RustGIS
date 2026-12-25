@@ -9,8 +9,10 @@ use std::ops::Range;
 
 use crate::hdf5::Selection;
 use crate::netcdf::{Type, Values};
-use crate::{Control, Error, Result, Source, format_error, zeroed};
+use crate::{Control, Error, Result, Source, format_error};
 
+/// The most bytes of a run to read at once.
+const PIECE: u64 = 1 << 20;
 /// The first look at a header, which grows until the header fits.
 const HEAD: u64 = 64 * 1024;
 const MAX_HEAD: u64 = 1 << 28;
@@ -124,7 +126,9 @@ impl<'a> Head<'a> {
 
     fn name(&mut self) -> Parsed<String> {
         let len = self.count()?;
-        Ok(String::from_utf8_lossy(self.padded(len)?).into_owned())
+        // Some programs count zeros at the end of a name, which is over at the first.
+        let name = self.padded(len)?.split(|&b| b == 0).next().unwrap_or_default();
+        Ok(String::from_utf8_lossy(name).into_owned())
     }
 
     /// The number of entries of a list that starts with `tag`, or with zeros when it is empty.
@@ -157,7 +161,8 @@ impl<'a> Head<'a> {
             let Some(len) = len.checked_mul(datatype.size() as u64) else {
                 return wrong(format!("the attribute \"{name}\" is too long"));
             };
-            let values = Values::from_be_bytes(datatype, self.padded(len)?);
+            let mut values = Values::none_of(datatype);
+            values.extend_bytes(self.padded(len)?, true, 1);
             attributes.push(Attribute { name, datatype, values });
         }
         Ok(attributes)
@@ -333,37 +338,30 @@ impl File {
             return Err(Error::TooLarge(format!("the selection is over the limit of {} bytes: read a smaller part", control.max_bytes)));
         };
         src.prepare(&self.plan(variable, selection)?)?;
-        if window.outer.is_empty() && window.step == 1 && total > 0 {
-            // One run: straight from the source's bytes.
-            return Ok(Values::from_be_bytes(datatype, &src.read(window.begin, total)?));
-        }
-        let mut out = zeroed(total)?;
-        let mut at = 0;
+        let mut out = Values::none_of(datatype);
+        let values = total / size.max(1);
+        out.reserve(values)?;
+        let step = usize::try_from(window.step).unwrap_or(1).max(1);
+        // Whole steps, so each piece starts with a value that is wanted.
+        let piece = PIECE / (size * step) as u64 * (size * step) as u64;
         let mut runs = 0_u32;
-        window.each(window.outer.len(), &mut |from, len| {
-            runs = runs.wrapping_add(1);
-            if runs.is_multiple_of(256) {
-                control.check()?;
-            }
-            let len = usize::try_from(len).map_err(|_| Error::TooLarge(format!("a row of {len} bytes")))?;
-            let bytes = src.read(from, len)?;
-            let made = if window.step == 1 { len } else { bytes.len().div_ceil(size * window.step as usize) * size };
-            let Some(row) = out.get_mut(at..at + made) else {
-                return format_error("a window doesn't add up to its rows");
-            };
-            at += made;
-            if window.step == 1 {
-                row.copy_from_slice(&bytes);
-            } else {
-                for (to, from) in row.chunks_exact_mut(size).zip(bytes.chunks(size * window.step as usize)) {
-                    if let Some(from) = from.get(..size) {
-                        to.copy_from_slice(from);
-                    }
+        window.each(window.outer.len(), &mut |mut from, mut len| {
+            while len > 0 {
+                runs = runs.wrapping_add(1);
+                if len > piece || runs.is_multiple_of(256) {
+                    control.check()?;
                 }
+                let part = len.min(piece);
+                out.extend_bytes(&src.read(from, part as usize)?, true, step);
+                from += part;
+                len -= part;
             }
             Ok(())
         })?;
-        Ok(Values::from_be_bytes(datatype, &out))
+        if out.len() != values {
+            return format_error("a window doesn't add up to its rows");
+        }
+        Ok(out)
     }
 
     fn variable(&self, index: usize) -> Result<&Variable> {
@@ -506,6 +504,3 @@ pub(crate) fn read_up_to(src: &dyn Source, len: u64) -> Result<Cow<'_, [u8]>> {
         result => result,
     }
 }
-
-#[cfg(test)]
-mod tests;

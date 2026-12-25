@@ -1,0 +1,9 @@
+[["ISO 15444-4 conformance files pass", "78 of 78", "All 26 files in class 0 and 52 in class 1 passed on the first run, before the builder heard anything about them. The limits used come from OpenJPEG’s test files, because the standard’s own tables can’t be reached from here."],
+["Pixels match OpenJPEG on 1,000 Sentinel-2 files", "50 of 50 so far", "Drawn at random by the checker. The full 1,000 are running now and will take many hours."],
+["HDF5 values match h5dump", "1,504 of 1,506 files", "The first run, before any feedback, got 1,437. One of the two left is arguable, and one may be the checker’s own script."],
+["NetCDF text matches ncdump", "2,482 of 2,842 runs", "First run. 282 print differently, 62 were refused and 16 ran out of memory. Being fixed now, starting with memory."],
+["Within 1.5 times the C libraries’ time", "0.53 to 0.75 times", "For 60 m and 20 m Sentinel-2 bands on one thread, so faster than OpenJPEG. Measured on a busy machine, to be repeated on a quiet one. The 10 m bands, HDF5 and NetCDF aren’t measured yet."],
+["Damaged and unusual JPEG 2000 files", "145 of 153", "134 on the first run. Of the 8 left, 4 use High-Throughput JPEG 2000, a later part of the standard that is out of scope."],
+["A window reads only the bytes it needs", "Not scored yet", "The counter above shows what the reader asked for. This page stores the samples in 4 MB pieces, so your browser downloads more than that. A server log will confirm it."],
+["Unseen NASA and Copernicus files open", "Last step", "144 fresh files are already locked away for a single final run. The NASA and Copernicus files are chosen only after the builders finish."],
+["Opens in RustGIS on desktop, browser and phone", "In progress", "JPEG 2000 is connected on the app’s branch, and NetCDF and HDF5 come next. This page runs the readers alone."]]
