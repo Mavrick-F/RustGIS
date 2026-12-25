@@ -245,6 +245,15 @@ fn read_disk(path: &Path, options: ReadOptions<'_>, mode: Mode) -> Result<Vec<La
         let bytes = read_bounded(path, &file_name, max_bytes())?;
         read_memory(&file_name, Cow::Owned(bytes), options, mode)?
     } else {
+        // A geodatabase that isn't there is said to be missing, not of a kind RustGIS can't read.
+        if crate::source::is_gdb_name(&file_name) {
+            crate::open_guard::check(path)?;
+            if let Err(e) = std::fs::metadata(path)
+                && e.kind() == std::io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+        }
         return Err(unsupported(&ext));
     };
     finish(layers, &file_name, mode == Mode::First)
@@ -720,6 +729,17 @@ mod tests {
         let err = super::super::with_max_bytes(2 * BYTES_FLOOR, || read(ReadInput::path(&path))).err().unwrap();
         assert_eq!(err.to_string(), file_size_error(path.to_str().unwrap(), BYTES_FLOOR));
         assert!(capture.inputs().is_empty());
+    }
+
+    #[test]
+    fn a_geodatabase_that_isnt_there_is_said_to_be_missing() {
+        let missing = std::env::temp_dir().join(format!("rustgis-no-such-{}.gdb", std::process::id()));
+        let read = first(ReadInput::path(&missing));
+        assert!(matches!(&read, Err(DataError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound), "{:?}", read.err());
+        std::fs::create_dir_all(&missing).unwrap();
+        let read = first(ReadInput::path(&missing));
+        std::fs::remove_dir(&missing).unwrap();
+        assert!(matches!(read, Err(DataError::NoReader(_))));
     }
 
     #[test]

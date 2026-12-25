@@ -208,6 +208,8 @@ impl ArchiveBatch {
                                 | "layer.pasteSymbology"
                                 | "edit.calculateGeometry"
                                 | "info.fileLayers"
+                                | "layer.symbology"
+                                | "identify.popup"
                         )
                     )
                 {
@@ -236,6 +238,12 @@ impl ArchiveBatch {
                 if args.get("command").and_then(Value::as_str).map(str::trim) == Some("raster.scaled")
                     && !rustgis_engine::cmd::raster::reads_units(s, &params)
                 {
+                    return None;
+                }
+                // A symbology or a pop-up waits only for the scripts it runs.
+                if args.get("command").and_then(Value::as_str).map(str::trim).is_some_and(|c| {
+                    matches!(c, "layer.symbology" | "identify.popup") && !rustgis_engine::cmd::reads::runs_scripts_ahead(s, c, &params)
+                }) {
                     return None;
                 }
                 // Only an ArcGIS package is listed on a read thread (#4650), as the Assistant lists it.

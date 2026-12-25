@@ -1,5 +1,7 @@
 //! Consolidated integration tests (one binary per crate to cut link time in CI).
 
+#[cfg(not(target_arch = "wasm32"))]
+mod arcgis_files;
 mod autosave;
 mod capture_layout;
 mod coordinate_readout;

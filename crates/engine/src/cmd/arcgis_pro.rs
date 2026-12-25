@@ -41,7 +41,7 @@ pub fn commands() -> Vec<C> {
             .when(need_layer)
             .read_ahead("Import ArcGIS Style", false, prepare_style)
             .params(
-                r#"{"layer"?, "path"?: "*.lyrx|*.mapx|*.aprx|*.stylx", "text"?: "a .lyrx or .mapx file's text, or a web map's or service layer's JSON", "url"?: "instead of a file, on the desktop: as project.importArcgis takes", "data"?: "any of them, base64", "from"?: "the name of the file's layer to take the look of, or its place from 1 (default: the one that fits, or the one of the layer's name); of a .stylx, the symbol's name"} → notes on what wasn't carried over; for Assistant, MCP and plugin calls, only pictures embedded in the file are read"#,
+                r#"{"layer"?, "path"?: "*.lyrx|*.mapx|*.aprx|*.stylx", "text"?: "a .lyrx or .mapx file's text, or a web map's or service layer's JSON", "url"?: "instead of a file, on the desktop: as project.importArcgis takes", "data"?: "any of them, base64", "dir"?: "the folder its relative paths start from (default: the file's)", "from"?: "the name of the file's layer to take the look of, or its place from 1 (default: the one that fits, or the one of the layer's name); of a .stylx, the symbol's name"} → notes on what wasn't carried over; for Assistant, MCP and plugin calls, only pictures embedded in the file are read"#,
             ),
         C::new("style.addArcgis", "Add ArcGIS Style", "Style › Styles", add_library)
             .roles(&[])

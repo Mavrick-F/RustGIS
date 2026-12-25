@@ -357,14 +357,6 @@ pub struct Layer {
     /// instead of cutting across them where lines meet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stroke_levels: bool,
-    /// Whether a layer of classes draws class by class, and which class ends up on top
-    /// ([`ClassOrder`]). A layer read in place orders each batch it reads.
-    #[serde(default, skip_serializing_if = "ClassOrder::is_features")]
-    pub class_order: ClassOrder,
-    /// Lays its fills' hatches and markers from where ArcGIS does in the map's coordinate system
-    /// ([`projection::pattern_origin`]), not from the system's origin.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub domain_patterns: bool,
     /// When a polygon layer draws in levels, the level its outlines draw at: every feature's
     /// outline goes down with that level's fills, over them (QGIS's outline layer at a pass of its
     /// own, so outlines lie over every neighbour's fill). `None` draws each outline with its
@@ -400,9 +392,6 @@ pub struct Layer {
     /// Domains, subtypes, attribute rules, contingent values, archive and templates.
     #[serde(default, skip_serializing_if = "design::Design::is_empty")]
     pub design: design::Design,
-    /// What a click on a feature shows; none: all its fields.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub popup: Option<popup::Popup>,
     /// Set for raster layers (whose `dataset` is empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raster: Option<RasterLayer>,
@@ -559,6 +548,17 @@ pub struct Layer {
     /// Repairs of this layer's saved strokes, kept until its reader reports them.
     #[serde(skip)]
     pub stroke_reads: StrokeReads,
+    /// Whether a layer of classes draws class by class, and which class ends up on top
+    /// ([`ClassOrder`]). A layer read in place orders each batch it reads.
+    #[serde(default, skip_serializing_if = "ClassOrder::is_features")]
+    pub class_order: ClassOrder,
+    /// Lays its fills' hatches and markers from where ArcGIS does in the map's coordinate system
+    /// ([`projection::pattern_origin`]), not from the system's origin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub domain_patterns: bool,
+    /// What a click on a feature shows; none: all its fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup: Option<popup::Popup>,
     /// Its labels keep their size on screen while its symbols go by the reference scale (ArcGIS's
     /// symbols sized in metres on the ground, beside labels sized in points).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

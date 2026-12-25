@@ -54,6 +54,10 @@ explored. To do the same locally, add `-fork=1 -ignore_crashes=1 -ignore_ooms=1 
 (the ignore flags work only in fork mode). Failing inputs fail the target, are uploaded,
 and at night open a "Fuzzing found a crash" issue.
 
+`arcgis` and `arcade` were run before they were merged only without coverage guidance: built on
+stable Rust, over seeds changed at random (171,200 files and 344,800 scripts, no failure). That
+finds shallow faults only. Their first guided run is the nightly one.
+
 ## A failure
 
 libFuzzer writes the input to `artifacts/<target>/` (`crash-…`, `oom-…` or `timeout-…`).

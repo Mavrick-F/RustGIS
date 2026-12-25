@@ -8898,7 +8898,6 @@ fn zip_shapefile_passes<R: std::io::Read + std::io::Seek>(
             Err(e) => return fault(dbf).map_or_else(|| Ok(Err(dbf_error(e))), Err),
         }
     }
-    drop(feed);
     drop(piece);
     dbf.finish()?;
     if too_many {

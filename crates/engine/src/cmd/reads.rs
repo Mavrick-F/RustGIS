@@ -476,6 +476,16 @@ pub fn read_ahead_scanned(s: &mut Session, p: &Value, scan: super::qgis::ImportS
     read
 }
 
+/// Whether `command` runs Arcade scripts over a layer's features, or a pop-up's, before it lands: a
+/// desktop front end makes it a background read, and runs it at once otherwise.
+pub fn runs_scripts_ahead(s: &Session, command: &str, p: &Value) -> bool {
+    match command {
+        "layer.symbology" => super::layer::classes_read_ahead(s, p),
+        "identify.popup" => super::select::popup_reads_ahead(s, p),
+        _ => false,
+    }
+}
+
 fn background(command: &str) -> Option<(OffTheWindow, &'static str)> {
     let mode = super::spec(command)?.off_the_window;
     let name = mode.read().map(|read| read.name).or(matches!(mode, OffTheWindow::TableEdit { .. }).then_some("Edit Table"))?;

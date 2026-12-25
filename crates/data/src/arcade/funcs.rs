@@ -1,7 +1,7 @@
 //! The functions of Arcade's library, but the dates' ([`super::dates`]).
 
 use super::catalog::F;
-use super::eval::{Interp, Items, Res, find, put, stop, text_number, wrong};
+use super::eval::{Interp, Items, Res, find, look, put, stop, text_number, wrong};
 use super::shape::{self, Shape};
 use super::value::{Set, Val, Value};
 use super::{ErrorKind, direction, format};
@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 /// Most items of an array `Array` and `Resize` make.
 const MAX_ARRAY: f64 = 100_000.0;
+/// How many rows of a table a clause is worked out for between two looks at Cancel.
+const ROWS_A_LOOK: usize = 1024;
 
 /// The first `n` characters of `s` from character `from`.
 fn chars(s: &str, from: usize, n: usize) -> &str {
@@ -1315,7 +1317,14 @@ impl<'a> Interp<'a> {
 
     fn clause(&mut self, s: &Set, text: &str) -> Res<crate::query::Expr> {
         let text = self.sql(text)?;
-        crate::query::parse_fields(&text, &s.ds).or_else(|e| wrong(format!("the clause '{text}' can't be read: {e}")))
+        let e = crate::query::parse_fields(&text, &s.ds).or_else(|e| wrong(format!("the clause '{text}' can't be read: {e}")))?;
+        // A script run for each row would take its own steps over again.
+        if crate::query::runs_script(&e) {
+            return wrong(format!("the clause '{text}' runs a script"));
+        }
+        // A long clause takes longer on each row.
+        self.spend(s.rows.len().saturating_mul(text.len() / 64))?;
+        Ok(e)
     }
 
     /// What a field, or an expression of fields, is on each row of a table.
@@ -1328,13 +1337,22 @@ impl<'a> Interp<'a> {
         self.spend(s.rows.len())?;
         self.hold(s.rows.len() * 32)?;
         let env = crate::query::Env::default();
-        Ok(s.rows.iter().map(|r| crate::query::value(&e, &s.ds, *r, &env)).collect())
+        let mut out = Vec::with_capacity(s.rows.len());
+        for some in s.rows.chunks(ROWS_A_LOOK) {
+            look()?;
+            out.extend(some.iter().map(|r| crate::query::value(&e, &s.ds, *r, &env)));
+        }
+        Ok(out)
     }
 
     fn where_rows(&mut self, s: &Set, sql: &str) -> Res<Val> {
         let e = self.clause(s, sql)?;
         self.spend(s.rows.len())?;
-        let rows = s.rows.iter().copied().filter(|r| crate::query::eval(&e, &s.ds, *r)).collect();
+        let mut rows = Vec::new();
+        for some in s.rows.chunks(ROWS_A_LOOK) {
+            look()?;
+            rows.extend(some.iter().copied().filter(|r| crate::query::eval(&e, &s.ds, *r)));
+        }
         Ok(Val::Set(Rc::new(Set { ds: s.ds.clone(), rows: Rc::new(rows) })))
     }
 
@@ -1798,7 +1816,9 @@ impl<'a> Interp<'a> {
             });
         };
         let size = s.geom.coord_count();
-        self.spend(size / 4)?;
+        // Along geodesics, a corner takes as long as some ten steps; two leave room for a coastline.
+        let geodetic = matches!(f, F::AreaGeodetic | F::LengthGeodetic);
+        self.spend(if geodetic { size.saturating_mul(2) } else { size / 4 })?;
         // Functions of one shape.
         match f {
             F::Geometry => return Ok(Val::Shape(s)),

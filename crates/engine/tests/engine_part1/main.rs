@@ -4719,6 +4719,9 @@ fn project_extension_is_rgis_and_legacy_rgisx_opens() {
     assert_eq!(rustgis_engine::project::open_command("dir/a.geojson"), "layer.addData");
     // A curves file dropped or opened on the desktop is the raster's tone curve, as the browser reads it.
     assert_eq!(rustgis_engine::project::open_command("dir/Warm.ACV"), "raster.curve");
+    for (name, command) in [("a.APRX", "project.importArcgis"), ("a.lyrx", "project.importArcgis"), ("My.STYLX", "style.addArcgis")] {
+        assert_eq!(rustgis_engine::project::open_command(name), command);
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 
