@@ -116,6 +116,18 @@ impl Region {
         Ok(picked)
     }
 
+    /// How many elements `resolve` lists one by one, counting those in several blocks each time.
+    pub(crate) fn listed(&self) -> u64 {
+        match self {
+            Self::Blocks(blocks) => blocks.iter().fold(0, |all, (first, last)| {
+                let sizes = first.iter().zip(last).map(|(a, b)| b.saturating_sub(*a).saturating_add(1));
+                sizes.fold(1_u64, u64::saturating_mul).saturating_add(all)
+            }),
+            Self::Points(points) => points.len() as u64,
+            Self::None | Self::All | Self::Regular(_) => 0,
+        }
+    }
+
     fn pick(&self, shape: &[u64]) -> Result<Picked> {
         let outside = || Error::Format("a selection is outside its dataset".into());
         match self {
@@ -134,24 +146,49 @@ impl Region {
                 along.iter().zip(shape).map(|(along, &size)| along.clip(size)).collect::<Result<_>>().map(Picked::Grid)
             }
             Self::Blocks(blocks) => {
-                let mut places: Vec<Vec<u64>> = Vec::new();
+                // One number for each place, in the order of the places, in an array that holds all.
+                let end = |d: usize| blocks.iter().filter_map(|(_, last)| last.get(d)).max().copied().unwrap_or(0).checked_add(1);
+                let ends = (0..shape.len()).map(end).collect::<Option<Vec<u64>>>().ok_or_else(outside)?;
+                if ends.iter().try_fold(1_u64, |n, &d| n.checked_mul(d)).is_none() {
+                    return Err(outside());
+                }
+                let mut places: Vec<u64> = Vec::new();
                 for (first, last) in blocks {
                     let sizes = first.iter().zip(last).map(|(a, b)| b.checked_sub(*a)?.checked_add(1));
                     let sizes = sizes.collect::<Option<Vec<u64>>>().filter(|s| s.len() == shape.len());
                     let sizes = sizes.ok_or_else(outside)?;
                     let total = sizes.iter().try_fold(1_u64, |n, &d| n.checked_mul(d));
-                    if total.is_none_or(|n| n + places.len() as u64 > MAX_LISTED) {
+                    // Three numbers or fewer say where most elements are.
+                    let most = MAX_LISTED.min(3 * MAX_LISTED / shape.len().max(1) as u64);
+                    if total.is_none_or(|n| n.saturating_add(places.len() as u64) > most) {
                         return Err(Error::Unsupported("an irregular selection of too many elements".into()));
                     }
+                    let row = sizes.last().copied().unwrap_or(1);
                     let mut turn = vec![0; sizes.len()];
-                    for _ in 0..total.unwrap_or(0) {
-                        places.push(turn.iter().zip(first).map(|(n, at)| n + at).collect());
-                        super::dataset::advance(&mut turn, |d| sizes.get(d).copied().unwrap_or(1));
+                    for _ in 0..total.unwrap_or(0) / row.max(1) {
+                        let at = turn.iter().zip(first).zip(&ends).fold(0, |at, ((n, start), end)| at * end + start + n);
+                        places.extend(at..at + row);
+                        // The next row.
+                        for (n, &size) in turn.iter_mut().zip(&sizes).rev().skip(1) {
+                            *n += 1;
+                            if *n < size {
+                                break;
+                            }
+                            *n = 0;
+                        }
                     }
                 }
                 places.sort_unstable();
                 places.dedup();
-                Ok(Picked::List { rank: shape.len(), places: places.concat() })
+                let mut all = vec![0; places.len() * ends.len()];
+                for (place, &at) in all.chunks_exact_mut(ends.len().max(1)).zip(&places) {
+                    let mut rest = at;
+                    for (n, &end) in place.iter_mut().zip(&ends).rev() {
+                        *n = rest % end.max(1);
+                        rest /= end.max(1);
+                    }
+                }
+                Ok(Picked::List { rank: shape.len(), places: all })
             }
         }
     }
@@ -250,6 +287,36 @@ impl Picked {
                 let start = usize::try_from(n).ok()?.checked_mul(*rank)?;
                 Some((places.get(start..start + rank)?.to_vec(), 1))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_that_overlap_are_listed_once_in_order() {
+        let blocks = [([1, 0, 2], [2, 1, 3]), ([0, 1, 1], [1, 1, 2]), ([2, 1, 3], [2, 1, 4])];
+        let region = Region::Blocks(blocks.iter().map(|(a, b)| (a.to_vec(), b.to_vec())).collect());
+        let mut expected = Vec::new();
+        for z in 0..3 {
+            for y in 0..2 {
+                for x in 0..5 {
+                    let place = [z, y, x];
+                    if blocks.iter().any(|(a, b)| (0..3).all(|d| (a[d]..=b[d]).contains(&place[d]))) {
+                        expected.extend(place);
+                    }
+                }
+            }
+        }
+        let Picked::List { rank: 3, places } = region.resolve(&[3, 2, 5]).unwrap() else { panic!("not a list") };
+        assert_eq!((places, region.listed()), (expected, 14));
+        let vast = |last: Vec<u64>| Region::Blocks(vec![(vec![0; last.len()], last)]);
+        assert_eq!(vast(vec![u64::MAX, 9]).listed(), u64::MAX);
+        for last in [vec![u64::MAX], vec![u64::MAX, 1], vec![1 << 40, 1 << 40], vec![1 << 25], vec![1; 24]] {
+            let shape = vec![2; last.len()];
+            assert!(vast(last).resolve(&shape).is_err());
         }
     }
 }

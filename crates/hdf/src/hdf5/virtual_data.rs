@@ -40,6 +40,15 @@ impl<'a> Place<'a> {
     pub fn new(src: &'a dyn Source, files: Option<&'a dyn Files>, looked_up: &'a AtomicU32) -> Self {
         Self { src, files, depth: 0, looked_up }
     }
+
+    /// Counts the elements a selection lists one by one, 64 of them as one source.
+    fn list(&self, region: &Region) -> Result<()> {
+        let work = u32::try_from(region.listed() / 64).unwrap_or(u32::MAX).min(MAX_SOURCES + 1);
+        if self.looked_up.fetch_add(work, Ordering::Relaxed).saturating_add(work) > MAX_SOURCES {
+            return Err(Error::TooLarge("a virtual dataset of too many scattered elements: read a smaller part".into()));
+        }
+        Ok(())
+    }
 }
 
 /// One of the pieces a virtual dataset is made of.
@@ -313,6 +322,7 @@ pub(crate) fn parts<'a>(
     // How many sources aren't there, and the first of them.
     let mut missing: Option<(usize, String)> = None;
     let mut add = |mapping: &Mapping| -> Result<()> {
+        place.list(&mapping.target)?;
         let target = mapping.target.resolve(shape)?;
         // Whether the window has any of it, before looking for the source.
         let mut any = false;
@@ -333,6 +343,7 @@ pub(crate) fn parts<'a>(
         if sizes.is_empty() {
             sizes.push(1);
         }
+        place.list(&mapping.source)?;
         let source = mapping.source.resolve(&sizes)?;
         let mut bounds: Option<Vec<(u64, u64)>> = None;
         pieces(window, &target, &source, &mut |piece| {
@@ -452,4 +463,22 @@ pub(crate) fn read_external(place: Place<'_>, files: &[ExternalFile], at: u64, o
         }
     }
     format_error(format!("the files with the dataset's values are too small: {}", names()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Many parts, each a list of millions of elements, took a fuzzer's small file 17 seconds.
+    #[test]
+    fn the_parts_together_list_only_so_much() {
+        let (count, src) = (AtomicU32::new(0), Vec::new());
+        let place = Place::new(&src, None, &count);
+        let region = Region::Blocks(vec![(vec![0, 0], vec![1999, 1999])]);
+        assert_eq!((0..100).take_while(|_| place.list(&region).is_ok()).count(), 4);
+        let count = AtomicU32::new(0);
+        let place = Place { looked_up: &count, ..place };
+        assert!((0..10_000).all(|_| place.list(&Region::Blocks(vec![(vec![5, 0], vec![5, 60])])).is_ok()));
+        assert!(place.list(&Region::Blocks(vec![(vec![0], vec![u64::MAX])])).is_err());
+    }
 }

@@ -76,9 +76,13 @@ impl Header {
         while let Some((at, size)) = blocks.next()? {
             let block = shared.metadata(src, at, size)?;
             let mut c = shared.cursor(&block);
-            while c.remaining() >= 8 && blocks.messages.len() < count {
+            // A damaged count hides none of the messages: the block's size says where they end.
+            while c.remaining() >= 8 {
                 let kind = c.u16()?;
                 let len = usize::from(c.u16()?);
+                if blocks.messages.len() >= count && c.remaining() < len.saturating_add(4) {
+                    break;
+                }
                 let flags = c.u8()?;
                 c.skip(3)?;
                 blocks.add(shared, kind, flags, None, c.bytes(len)?)?;
@@ -251,6 +255,31 @@ mod tests {
         for place in [[&head[..], &entry].concat(), [&head[..], &entry[8..16]].concat()] {
             let found = follow(&shared, &file, DATATYPE, &mut shared.cursor(&place), 0).unwrap();
             assert_eq!((found.data, found.committed), (vec![1, 2, 3, 4, 5, 6, 7, 8], Some(64)));
+        }
+    }
+    /// A header that said it has fewer messages than its bytes hold lost the rest in silence.
+    #[test]
+    fn a_header_with_a_wrong_count_of_messages() {
+        let shared = Shared {
+            base: 0,
+            widths: Widths { offset: 8, length: 8 },
+            root: 0,
+            shared_messages: Vec::new(),
+            image: std::collections::BTreeMap::new(),
+        };
+        for count in [0, 1, 2, 3, 9] {
+            let mut file = vec![0; 64];
+            file.extend([1, 0, count, 0, 1, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0]);
+            file.extend([3, 0, 8, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+            file.extend([12, 0, 8, 0, 0, 0, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1]);
+            // What is left over isn't a message.
+            file.extend([0, 0, 200, 0, 0, 0, 0, 0]);
+            let read = Header::read(&shared, &file, 64);
+            if count > 2 {
+                assert!(read.is_err());
+            } else {
+                assert_eq!(read.unwrap().messages.iter().map(|m| m.kind).collect::<Vec<_>>(), [3, 12]);
+            }
         }
     }
 }
