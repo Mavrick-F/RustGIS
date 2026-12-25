@@ -101,22 +101,37 @@ impl Values {
         self.bytes.chunks_exact(self.datatype.size.max(1))
     }
 
-    /// The elements of numbers with their bytes in little-endian order. Text and opaque elements
-    /// are as they are; types made of others are an error.
+    /// The elements of numbers as little-endian machines hold them. Integers in a part of their
+    /// bytes take all of them, and floating-point numbers of 4 and 8 bytes become IEEE ones; those
+    /// of other sizes keep their layout. Text and opaque elements are as they are; types
+    /// made of others are an error.
     pub fn to_le_bytes(&self) -> Result<Vec<u8>> {
         let mut bytes = self.bytes.clone();
         let size = self.datatype.size;
-        match number(&self.datatype).map(|n| n.order()) {
-            Some(Order::Big) => bytes.chunks_exact_mut(size).for_each(<[u8]>::reverse),
-            Some(Order::Vax) => {
-                for element in bytes.chunks_exact_mut(size) {
-                    element.reverse();
-                    element.as_chunks_mut::<2>().0.iter_mut().for_each(|pair| pair.reverse());
-                }
+        let Some(number) = number(&self.datatype) else {
+            return match self.datatype.class {
+                Class::Text { .. } | Class::Opaque { .. } => Ok(bytes),
+                _ => Err(not_numbers(&self.datatype)),
+            };
+        };
+        let mut set = |value: &dyn Fn(&[u8]) -> u128| {
+            for element in bytes.chunks_exact_mut(size) {
+                let value = value(element).to_le_bytes();
+                element.iter_mut().zip(value).for_each(|(to, from)| *to = from);
             }
-            Some(Order::Little) => {}
-            None if matches!(self.datatype.class, Class::Text { .. } | Class::Opaque { .. }) => {}
-            None => return Err(not_numbers(&self.datatype)),
+        };
+        let is_float = matches!(number.0, Class::Float(_));
+        match (number.plain(size), number.order(), size) {
+            (Some(_), Order::Little, _) => {}
+            (Some(_), Order::Big, _) => bytes.chunks_exact_mut(size).for_each(<[u8]>::reverse),
+            (None, _, 4) if is_float => set(&|element| (number.to_f64(element) as f32).to_bits().into()),
+            (None, _, 8) if is_float => set(&|element| number.to_f64(element).to_bits().into()),
+            _ if !is_float => {
+                set(&|element| number.to_integer(element).unwrap_or_default() as u128);
+            }
+            (_, Order::Big, _) => bytes.chunks_exact_mut(size).for_each(<[u8]>::reverse),
+            (_, Order::Little, _) => {}
+            (_, Order::Vax, _) => return Err(Error::Unsupported(format!("a VAX number of {size} bytes"))),
         }
         Ok(bytes)
     }
