@@ -3,6 +3,10 @@
 //! or a map or feature service. Asked without a login: what is public. Desktop and command line;
 //! in the browser the caller gives the JSON itself (`text`).
 
+use std::collections::HashMap;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 use super::MAX_FILE;
@@ -87,6 +91,58 @@ fn get_json(url: &str) -> Result<Value, String> {
         }
         None => Ok(v),
     }
+}
+
+/// The most pictures fetched for one document, and the most bytes of one.
+const MAX_PICTURES: usize = 200;
+const MAX_PICTURE: usize = 1 << 20;
+
+/// A web map or service's layer whose picture symbols name their images by address alone, with
+/// those images in it, as ArcGIS's own viewers fetch them: `None` where it has none. One that
+/// can't be fetched is left as it is, which the reader says.
+pub(super) fn with_pictures(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    with_pictures_from(bytes, &mut |url| get(url, MAX_PICTURE))
+}
+
+fn with_pictures_from(bytes: &[u8], fetch: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Option<Vec<u8>>, String> {
+    let holds = |what: &[u8]| bytes.windows(what.len()).any(|w| w == what);
+    if !(holds(b"esriPMS") || holds(b"esriPFS")) {
+        return Ok(None);
+    }
+    let Ok(mut doc) = serde_json::from_slice::<Value>(bytes) else { return Ok(None) };
+    let mut known: HashMap<String, Option<String>> = HashMap::new();
+    let mut found = false;
+    let mut waiting = vec![&mut doc];
+    while let Some(v) = waiting.pop() {
+        let o = match v {
+            Value::Array(a) => {
+                waiting.extend(a);
+                continue;
+            }
+            Value::Object(o) => o,
+            _ => continue,
+        };
+        let of = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or_default();
+        let web = ["http://", "https://"].iter().any(|p| of("url").starts_with(p));
+        if matches!(of("type"), "esriPMS" | "esriPFS") && of("imageData").is_empty() && web {
+            let url = of("url").to_string();
+            if !known.contains_key(&url) && known.len() < MAX_PICTURES {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                let image = fetch(&url).ok().filter(|b| !b.is_empty());
+                known.insert(url.clone(), image.map(|b| STANDARD.encode(b)));
+            }
+            if let Some(Some(data)) = known.get(&url) {
+                o.insert("imageData".into(), Value::String(data.clone()));
+                found = true;
+            }
+        }
+        waiting.extend(o.values_mut());
+    }
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    if !found {
+        return Ok(None);
+    }
+    serde_json::to_vec(&doc).map(Some).map_err(|e| e.to_string())
 }
 
 /// Fetches the document `text` names.
@@ -217,6 +273,24 @@ pub(super) fn group(portal: &str, id: &str) -> Result<(Vec<Value>, usize), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_named_by_address_are_brought_in() {
+        let doc = serde_json::json!({"a": [
+            {"type": "esriPMS", "url": "https://example.com/pin.png"}, {"type": "esriPMS", "url": "https://example.com/pin.png"},
+            {"type": "esriPMS", "url": "https://example.com/gone.png"}, {"type": "esriPMS", "url": "0a1b", "imageData": "x"}]});
+        let mut asked = Vec::new();
+        let mut fetch = |url: &str| {
+            asked.push(url.to_string());
+            if url.contains("pin") { Ok(vec![1, 2, 3]) } else { Err("gone".to_string()) }
+        };
+        let out = with_pictures_from(&serde_json::to_vec(&doc).unwrap(), &mut fetch).unwrap().unwrap();
+        let out: Value = serde_json::from_slice(&out).unwrap();
+        let data: Vec<_> = (0..4).map(|i| out["a"][i]["imageData"].as_str()).collect();
+        assert_eq!(data, [Some("AQID"), Some("AQID"), None, Some("x")]);
+        assert_eq!(asked.len(), 2);
+        assert_eq!(with_pictures_from(b"{}", &mut |_| Err(String::new())), Ok(None));
+    }
 
     #[test]
     fn addresses_are_told_apart() {

@@ -438,6 +438,7 @@ fn add_map(s: &mut Session, mut project: qgis::Project, whole: &mut Landing, rep
     m.basemap = rustgis_map::Basemap::Blank;
     m.graticule = false;
     m.paper = project.background;
+    m.view.plane_scale = app == App::ArcGis;
     let degrees = project.crs.as_deref().and_then(Geographic::of);
     // The map draws in the project's coordinate system (its saved view reads in it). Without one,
     // the saved view's coordinates are in no known system, so it isn't read.

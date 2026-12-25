@@ -229,7 +229,7 @@ fn tilted() -> View {
 fn tilted_places_match(m: &mut Map, size: f64) {
     let v = tilted();
     m.camera = v.camera;
-    let scale = m.ground_res_at(&v.camera) / rustgis_geom::PIXEL_M;
+    let scale = m.scale_at(&v.camera);
     let own = m.layers[0].symbol(0);
     let layout = displaced_layout(2, size, 0.0, 40.0, Placement::Ring);
     let r = render(m, &v).unwrap();
@@ -333,7 +333,7 @@ fn a_flat_view_with_a_reference_scale_draws_the_places_where_a_click_finds_them(
     let mut m = points(&[-1.0, 1.0], d);
     let v = view(10.0);
     m.camera = v.camera;
-    let scale = m.ground_res_at(&v.camera) / rustgis_geom::PIXEL_M;
+    let scale = m.scale_at(&v.camera);
     // Symbols half again as large as at the reference scale, at the view's scale.
     m.layers[0].reference_scale = Some(scale * 1.5);
     let factor = f64::from(m.layers[0].size_factor(scale));
@@ -450,7 +450,7 @@ fn a_tilted_view_with_a_reference_scale_draws_the_places_where_a_click_finds_the
     let mut m = points(&[-1.0, 1.0], d);
     let v = View { camera: Camera { pitch: 60.0, ..view(10.0).camera }, ..view(10.0) };
     m.camera = v.camera;
-    let scale = m.ground_res_at(&v.camera) / rustgis_geom::PIXEL_M;
+    let scale = m.scale_at(&v.camera);
     // Symbols half again as large as at the reference scale, at the view's scale.
     m.layers[0].reference_scale = Some(scale * 1.5);
     let factor = f64::from(m.layers[0].size_factor(scale));

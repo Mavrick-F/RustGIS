@@ -988,6 +988,14 @@ impl Flat {
         }
     }
 
+    /// Metres in a map unit, whatever the projection stretches.
+    pub fn metres_per_unit(&self) -> f64 {
+        match self {
+            Flat::Mercator => 1.0,
+            Flat::Custom(p) => p.to_meter,
+        }
+    }
+
     /// The map-coordinate box around a longitude/latitude extent (from points along its edges and
     /// inside it, so curved projections are covered).
     pub fn extent(&self, e: &Extent) -> Extent {

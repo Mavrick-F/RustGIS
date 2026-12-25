@@ -74,7 +74,12 @@ fn file_bytes(p: &Value) -> Result<Vec<u8>, String> {
 /// Reads and parses the file `p` names, its symbols' pictures read (only those embedded in it when
 /// `embedded_only`), keeping the one map `p` asks for when it asks for one.
 pub(super) fn parse(p: &Value, embedded_only: bool) -> Result<Parsed, String> {
-    let given = given(p)?;
+    #[cfg_attr(target_arch = "wasm32", expect(unused_mut, reason = "the pictures it names are fetched natively"))]
+    let mut given = given(p)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if !embedded_only && let Some(bytes) = portal::with_pictures(&given.bytes)? {
+        given.bytes = bytes;
+    }
     let mut images = qgis::marker_images(embedded_only.then_some(IMAGE_NOT_LISTED));
     #[cfg(target_arch = "wasm32")]
     return parse_given(&given, &mut images, None);

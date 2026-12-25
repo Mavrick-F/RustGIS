@@ -473,6 +473,11 @@ pub struct ViewSettings {
     /// draped over (as MapLibre's terrain).
     #[serde(default)]
     pub terrain: Option<Terrain>,
+    /// The map's scale is of its own units, as ArcGIS's is: Web Mercator's not corrected for
+    /// latitude, a map in degrees at the equator's. Off, it is of the ground at the view's centre.
+    /// The scales its layers, groups and labels are limited to are compared with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plane_scale: bool,
     /// Speed over quality: no antialiasing.
     #[serde(skip)]
     pub fast: bool,

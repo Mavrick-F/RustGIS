@@ -1,0 +1,146 @@
+//! Draws comparison cases (an ArcGIS layer file, service or web map with its data, and the view
+//! ArcGIS drew) for a scorer to compare with ArcGIS's own drawing of the same view:
+//! `cargo run -p rustgis-tryit --example draw_cases -- <cases> <out> [<part of an id>]`.
+//!
+//! `<cases>/manifest.json` lists the cases. Each folder has a `case.json`: `input`, `data` (the file
+//! of each layer's features), `extent` in EPSG `wkid`, and `size` in pixels at 96 dpi. Writes
+//! `<out>/<id>.png` at four times the size without labels, `<out>/<id>.pdf` with them where the case
+//! has any, and `<out>/<id>.notes.json`, what the import said it lost.
+
+use std::path::Path;
+
+use rustgis_engine::{Project, Session};
+use rustgis_geom::{Coord, Extent};
+use serde_json::{Value, json};
+
+type Res<T> = Result<T, String>;
+
+fn read(path: &Path) -> Res<Value> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// A service's or web map's layers with their features, as one feature collection, bottom first.
+fn collection(dir: &Path, case: &Value) -> Res<Value> {
+    let service = case["tier"] == "service";
+    let root = if service { read(&dir.join("service.json"))? } else { Value::Null };
+    let mut layers = Vec::new();
+    for (i, d) in case["data"].as_array().into_iter().flatten().enumerate() {
+        let mut set = read(&dir.join(d["file"].as_str().unwrap_or_default()))?;
+        let (place, mut def) = if service {
+            let all = root["layers"].as_array().cloned().unwrap_or_default();
+            let at = all.iter().position(|l| l["id"] == d["layer"]).ok_or("no such layer")?;
+            (all.len() - at, all[at].clone())
+        } else {
+            (i, read(&dir.join(format!("layer{i}.definition.json")))?)
+        };
+        for k in ["definitionExpression", "parentLayer", "subLayers"] {
+            def.as_object_mut().map(|o| o.remove(k));
+        }
+        if set["spatialReference"].is_null() {
+            set["spatialReference"] = json!({"wkid": case["wkid"]});
+        }
+        if set["fields"].as_array().is_none_or(Vec::is_empty) {
+            set["fields"] = def["fields"].clone();
+        }
+        def["defaultVisibility"] = json!(true);
+        layers.push((place, json!({"layerDefinition": def, "featureSet": set})));
+    }
+    layers.sort_by_key(|l| l.0);
+    Ok(json!({"layers": layers.into_iter().map(|l| l.1).collect::<Vec<_>>()}))
+}
+
+fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
+    let case = read(&dir.join("case.json"))?;
+    let mut s = Session::new(Project::default());
+    let answer = if case["input"] == "layer.lyrx" {
+        let text = std::fs::read_to_string(dir.join("layer.lyrx")).map_err(|e| e.to_string())?;
+        let answer = s.run("project.importArcgis", &json!({"text": text, "name": "layer.lyrx"})).map_err(|e| e.to_string())?;
+        let data = std::fs::read_to_string(dir.join("data.geojson")).map_err(|e| e.to_string())?;
+        s.run("layer.addDataText", &json!({"fileName": "data.geojson", "text": data})).map_err(|e| e.to_string())?;
+        let added = s.active_layer.ok_or("no data layer")?;
+        let map = s.map_mut();
+        let at = map.layers.iter().position(|l| l.id == added).ok_or("no data layer")?;
+        let from = map.layers.remove(at);
+        let to = map.layers.iter_mut().find(|l| l.raster.is_none()).ok_or("the file gave no layer")?;
+        to.dataset = from.dataset;
+        to.source = None;
+        // The case is drawn whatever the layer's scales are.
+        (to.min_scale, to.max_scale) = (None, None);
+        answer
+    } else {
+        let text = collection(dir, &case)?.to_string();
+        s.run("project.importArcgis", &json!({"text": text, "name": "case"})).map_err(|e| e.to_string())?
+    };
+    let num = |v: &Value| v.as_f64().unwrap_or_default();
+    let wkid = case["wkid"].as_i64().unwrap_or(3857);
+    let degrees = matches!(wkid, 4326 | 4269);
+    let kind = if degrees {
+        "equirectangular".into()
+    } else if wkid == 3857 {
+        "mercator".into()
+    } else if wkid >= 100_000 {
+        format!("ESRI:{wkid}")
+    } else {
+        format!("EPSG:{wkid}")
+    };
+    s.run("map.projection", &json!({"type": kind})).map_err(|e| e.to_string())?;
+    // A map in degrees draws in meters along the equator.
+    let unit = if degrees { 6_378_137.0_f64.to_radians() } else { 1.0 };
+    let e: Vec<f64> = case["extent"].as_array().into_iter().flatten().map(|v| num(v) * unit).collect();
+    let [x0, y0, x1, y1] = e[..] else { return Err("no extent".into()) };
+    let (w, h) = (num(&case["size"][0]), num(&case["size"][1]));
+    s.view_size = (w, h);
+    let map = s.map_mut();
+    map.basemap = rustgis_map::Basemap::None;
+    map.paper = Some(rustgis_map::Rgba::rgb(255, 255, 255));
+    let mut box_ = Extent::EMPTY;
+    box_.add(Coord::new(x0, y0));
+    box_.add(Coord::new(x1, y1));
+    (map.camera.bearing, map.camera.pitch) = (0.0, 0.0);
+    map.camera.fit_extent(&box_, w, h);
+    for l in &mut map.layers {
+        l.visible = true;
+    }
+    for g in &mut map.groups {
+        g.visible = true;
+    }
+    let to = |ext: &str| out.join(format!("{id}.{ext}"));
+    if let Some(parent) = to("png").parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if case["label_words"].is_string() {
+        let pdf = rustgis_engine::cmd::share::map_pdf(&mut s, 96.0)?;
+        std::fs::write(to("pdf"), pdf).map_err(|e| e.to_string())?;
+    }
+    for l in &mut s.map_mut().layers {
+        l.labels.enabled = false;
+    }
+    let png = rustgis_engine::cmd::share::map_png(&mut s, Some(w), Some(h), Some(384.0))?;
+    std::fs::write(to("png"), png).map_err(|e| e.to_string())?;
+    std::fs::write(to("notes.json"), answer["notes"].to_string()).map_err(|e| e.to_string())
+}
+
+fn main() -> Res<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [cases, out, rest @ ..] = &args[..] else { return Err("draw_cases <cases> <out> [<part of an id>]".into()) };
+    let (cases, out) = (Path::new(cases), Path::new(out));
+    let list = read(&cases.join("manifest.json"))?;
+    let (mut done, mut failed) = (0, 0);
+    for c in list.as_array().into_iter().flatten() {
+        let id = c["id"].as_str().unwrap_or_default();
+        if rest.first().is_some_and(|part| !id.contains(part.as_str())) {
+            continue;
+        }
+        let got = std::panic::catch_unwind(|| draw(&cases.join(id), out, id)).unwrap_or_else(|_| Err("panicked".into()));
+        match got {
+            Ok(()) => done += 1,
+            Err(e) => {
+                failed += 1;
+                println!("{id}: {e}");
+            }
+        }
+    }
+    println!("{done} drawn, {failed} not");
+    Ok(())
+}
