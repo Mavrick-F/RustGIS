@@ -8,7 +8,7 @@ use super::datatype::{Class, Datatype, Normalization, ReferenceKind, StringPad};
 use super::file::Shared;
 use super::heap::GlobalHeap;
 use super::region::Region;
-use crate::{Error, Result, Source};
+use crate::{Error, Result, Source, collect, zeroed};
 
 /// The elements a read returned.
 #[derive(Debug, Clone)]
@@ -145,7 +145,8 @@ impl Values {
     /// of other sizes keep their layout. Text and opaque elements are as they are; types
     /// made of others are an error.
     pub fn to_le_bytes(&self) -> Result<Vec<u8>> {
-        let mut bytes = self.bytes.clone();
+        let mut bytes = zeroed(self.bytes.len())?;
+        bytes.copy_from_slice(&self.bytes);
         let size = self.datatype.size;
         let Some(number) = number(&self.datatype) else {
             return match self.datatype.class {
@@ -181,7 +182,7 @@ impl Values {
         let number = number(&self.datatype).ok_or_else(|| not_numbers(&self.datatype))?;
         macro_rules! fast {
             ($type:ty, $read:ident) => {
-                self.bytes.as_chunks().0.iter().map(|b| <$type>::$read(*b) as f64).collect()
+                collect(self.bytes.as_chunks().0.iter().map(|b| <$type>::$read(*b) as f64))?
             };
         }
         Ok(match (number.plain(self.datatype.size), number.order(), self.datatype.size) {
@@ -193,18 +194,17 @@ impl Values {
             (Some(Plain::Signed), Order::Big, 2) => fast!(i16, from_be_bytes),
             (Some(Plain::Float), Order::Big, 4) => fast!(f32, from_be_bytes),
             (Some(Plain::Float), Order::Big, 8) => fast!(f64, from_be_bytes),
-            _ => self.elements().map(|element| number.to_f64(element)).collect(),
+            _ => collect(self.elements().map(|element| number.to_f64(element)))?,
         })
     }
 
     /// The elements as integers, exactly. An error for floating-point numbers.
     pub fn to_i128(&self) -> Result<Vec<i128>> {
         let number = number(&self.datatype).ok_or_else(|| not_numbers(&self.datatype))?;
-        self.elements()
-            .map(|element| {
-                number.to_integer(element).ok_or_else(|| Error::Unsupported("the values are floating-point numbers, not integers".into()))
-            })
-            .collect()
+        if matches!(number.0, Class::Float(_)) {
+            return Err(Error::Unsupported("the values are floating-point numbers, not integers".into()));
+        }
+        collect(self.elements().map(|element| number.to_integer(element).unwrap_or_default()))
     }
 
     /// The elements as text. An error for a type that isn't text.

@@ -239,6 +239,48 @@ impl Dataset {
         }
     }
 
+    /// Selections that cover the dataset one after the other, in the order of its elements, each
+    /// of at most `most` bytes (or one element). They end where chunks do when that many bytes
+    /// hold whole rows of chunks; with fewer, neighbouring pieces decode the same chunks again.
+    pub fn pieces(&self, most: u64) -> impl Iterator<Item = Selection> + use<> {
+        let shape = self.shape().to_vec();
+        let mut done = self.space == Dataspace::Null || shape.contains(&0);
+        // The dimension the pieces go along: all that is past it fits in one.
+        let mut inner = self.datatype.size as u64;
+        let mut along = shape.len().saturating_sub(1);
+        while along > 0
+            && let Some(more) = shape.get(along).and_then(|n| n.checked_mul(inner)).filter(|&n| n <= most)
+        {
+            inner = more;
+            along -= 1;
+        }
+        let chunk = self.chunk.get(along).copied().unwrap_or(1).max(1);
+        let fits = (most / inner.max(1)).max(1);
+        let step = if fits >= chunk { fits - fits % chunk } else { fits };
+        let mut start = vec![0; shape.len()];
+        std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let count = shape.iter().zip(&start).enumerate().map(|(d, (&size, &at))| match d.cmp(&along) {
+                std::cmp::Ordering::Less => 1,
+                std::cmp::Ordering::Equal => step.min(size - at),
+                std::cmp::Ordering::Greater => size,
+            });
+            let piece = Selection::new(start.clone(), count.collect());
+            done = true;
+            for (d, (at, &size)) in start.iter_mut().zip(&shape).enumerate().take(along + 1).rev() {
+                *at = at.saturating_add(if d == along { step } else { 1 });
+                if *at < size {
+                    done = false;
+                    break;
+                }
+                *at = 0;
+            }
+            Some(piece)
+        })
+    }
+
     /// The chunk that starts at `place` times the chunk shape, or none when nobody wrote it.
     pub fn chunk_at(&self, src: &dyn Source, place: &[u64]) -> Result<Option<Chunk>> {
         if place.len() != self.shape().len() || self.chunk_shape().is_none() {
@@ -321,6 +363,16 @@ impl Dataset {
         }
         let size = usize::try_from(size).map_err(|_| Error::TooLarge(format!("a chunk of {size} bytes")))?;
         let unfiltered = matches!(self.storage, Storage::Chunked { whole_edges: true, .. }) && self.is_edge(origin);
+        // Deflate takes at least a byte for 1032 of them: with too few there is no use in memory
+        // for the chunk that a damaged file declares.
+        let times = self.filters.iter().enumerate().fold(1_usize, |times, (n, f)| {
+            let applied = f.id == filters::DEFLATE && !unfiltered && (n >= 32 || mask & 1 << n == 0);
+            if applied { times.saturating_mul(1032) } else { times }
+        });
+        let plain = self.filters.iter().all(|f| matches!(f.id, filters::DEFLATE | filters::SHUFFLE | filters::FLETCHER32));
+        if plain && raw.len().saturating_mul(times) < size {
+            return format_error(format!("{} bytes are too few for a chunk of {size}", raw.len()));
+        }
         let bytes = if self.filters.is_empty() || unfiltered { raw } else { filters::decode(&self.filters, mask, raw, size, size)? };
         if bytes.len() == size { Ok(bytes) } else { format_error(format!("a chunk holds {} bytes instead of {size}", bytes.len())) }
     }
@@ -371,6 +423,7 @@ impl Dataset {
             Storage::Chunked { index, .. } => {
                 let chunks = self.chunks(src, index, window)?;
                 let ranges: Vec<Range<u64>> = chunks.iter().map(|c| c.range.clone()).collect();
+                check_ends(src, &ranges)?;
                 src.prepare(&ranges)?;
                 let mut out = if chunks.len() as u64 == window.chunks_touched(&self.chunk) { zeroed(total)? } else { self.filled(total)? };
                 self.read_chunks(src, &chunks, window, &mut out, control)?;
@@ -429,6 +482,7 @@ impl Dataset {
         control: &Control<'_>,
     ) -> Result<Vec<u8>> {
         let ranges: Vec<Range<u64>> = self.runs(address, size, window)?.into_iter().map(|c| c.range).collect();
+        check_ends(src, &ranges)?;
         src.prepare(&ranges)?;
         let element = self.datatype.size;
         // One run for each row, however many, so the output is in order.
@@ -481,6 +535,14 @@ impl Dataset {
             window.copy(&decode(chunk)?, &chunk.origin, &self.chunk, element, out);
         }
         Ok(())
+    }
+}
+
+/// Refuses bytes past the file's end, before memory is asked for the values.
+fn check_ends(src: &dyn Source, ranges: &[Range<u64>]) -> Result<()> {
+    match src.len().and_then(|len| ranges.iter().find(|range| range.end > len)) {
+        Some(range) => Err(Error::Truncated { at: range.start }),
+        None => Ok(()),
     }
 }
 
