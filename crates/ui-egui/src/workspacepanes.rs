@@ -1453,10 +1453,10 @@ pub fn catalog_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 mod tests {
     use super::*;
 
-    /// A profile from the Profile pane over a raster read in place reads the file on a thread of its
-    /// own, then shows it as it lands (#4740): a wall only the file has tops it, and no overview is
-    /// said. A newer profile answered at once isn't replaced by the older one landing late, and one
-    /// whose read can't start is refused, said in the pane.
+    /// A profile over a raster read in place (invoked by command ID or from the Profile pane)
+    /// reads the file on a thread of its own, then shows it as it lands (#4740): a wall only the
+    /// file has tops it, and no overview is said. A newer profile answered at once isn't replaced
+    /// by the older one landing late, and one whose read can't start is refused, said in the pane.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_profile_by_id_and_from_the_pane_reads_the_file_first() {
@@ -1514,6 +1514,13 @@ mod tests {
         assert!(flat_top(&app), "the older profile replaced it: {:?}", top(&app));
         // A read whose thread can't start isn't made on the frame instead: refused, said in the pane.
         app.reads.fail_spawn = true;
+        let err = app.run("profile.create", params.clone()).unwrap_err();
+        let said = app.ws.message.clone().map(|(m, _)| m).unwrap_or_default();
+        assert!(
+            err.contains("worker could not start") && said.contains("worker could not start") && app.ws.profile.is_none(),
+            "{err:?} {said:?} {:?}",
+            app.ws.profile
+        );
         run_profile(&mut app, "profile.create", params);
         let said = app.ws.message.clone().map(|(m, _)| m).unwrap_or_default();
         assert!(said.contains("worker could not start") && app.ws.profile.is_none(), "{said:?} {:?}", app.ws.profile);
