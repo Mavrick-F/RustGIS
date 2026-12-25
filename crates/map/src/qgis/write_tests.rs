@@ -2411,9 +2411,9 @@ fn sizes_of_stacked_marks_read_back_as_written() {
     assert!(matches!(round_trip(&l).0.renderer, Renderer::Proportional { max, .. } if max == 9.0));
     // Marks RustGIS holds at their largest, which QGIS doesn't: said.
     if let Renderer::Proportional { max_size, .. } = &mut l.renderer {
-        *max_size = 101.0;
+        *max_size = 201.0;
     }
-    assert!(codes(&write_style(&l).unwrap()).iter().any(|(_, t)| t.contains("than 100 points")));
+    assert!(codes(&write_style(&l).unwrap()).iter().any(|(_, t)| t.contains("than RustGIS goes")));
     // Along-line offsets scaled past RustGIS's 10000-point limit: said.
     let mut far = layer(GeometryType::Point);
     far.renderer = Renderer::Proportional { field: "v".into(), base: s(10.0), min_size: 5.0, max_size: 20.0, min: 0.0, max: 9.0 };

@@ -27,7 +27,7 @@ pub(super) fn shape(font: &str, code: u32) -> (Vec<Part>, bool) {
     };
     match known {
         Some(parts) => (parts, true),
-        None => (vec![Part::Fill(disc(0.5))], false),
+        None => (vec![Part::Fill(disc(0.4))], false),
     }
 }
 

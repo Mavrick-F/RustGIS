@@ -110,7 +110,8 @@ fn a_grown_fill_reaches_past_the_edge_and_a_shrunk_one_stops_short() {
 fn a_marker_in_the_middle_is_there() {
     let p = FillPattern::Center {
         marker: Marker::Square,
-        size: 10.0,
+        // Nine tenths of it: a square's width.
+        size: 10.0 / 0.9,
         outline: None,
         outline_width: 0.0,
         offset: [0.0; 2],

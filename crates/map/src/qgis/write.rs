@@ -692,7 +692,7 @@ fn scaled_layers(size: Setting, s: &Symbol, marks: &[LineStroke], layers: &mut [
             say_range(&by, true, least.map(|l| l / s.size), said);
             if marks.iter().any(|(st, m)| mark_size(m) * most > MAX_LINE_MARKER_SIZE || st.offset.abs() * most > MAX_STROKE_OFFSET) {
                 said.approximated(
-                    "stacked marks a field's range of values makes larger, or puts farther off, than 100 points, where RustGIS holds them and QGIS doesn't",
+                    "stacked marks a field's range of values makes larger, or puts farther off, than RustGIS goes, where it holds them and QGIS doesn't",
                 );
             }
             if marks.iter().any(|(_, m)| m.offset_along.abs() * most > MAX_MARKER_INTERVAL) {

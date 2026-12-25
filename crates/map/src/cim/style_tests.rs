@@ -153,7 +153,9 @@ fn a_square_marker_of_one_fill_is_plain() {
     let point = json!({"type": "CIMPointSymbol", "symbolLayers": [dot(9.0)], "haloSize": 1, "angleAlignment": "Map"});
     let (d, notes) = drawn(&point, GeometryType::Point);
     assert!(notes.is_empty(), "{notes:?}");
-    assert_eq!((d.symbol.marker, d.symbol.size, d.symbol.fill), (Marker::Square, 12.0 / 0.9, Rgba::rgb(10, 20, 30)), "{d:?}");
+    assert_eq!((d.symbol.marker, d.symbol.fill), (Marker::Square, Rgba::rgb(10, 20, 30)), "{d:?}");
+    // RustGIS draws a square nine tenths as wide as its size.
+    assert!((d.symbol.size - 12.0 / 0.9).abs() < 1e-4);
     assert!(d.strokes.is_empty());
 }
 
@@ -187,7 +189,8 @@ fn markers_in_a_polygon_are_its_dots() {
     let (d, notes) = drawn(&poly(json!([m.clone()])), GeometryType::Polygon);
     assert!(notes.is_empty(), "{notes:?}");
     let Some(FillPattern::Dots { size, spacing, displacement, .. }) = d.fills.first().map(|f| f.pattern) else { panic!("{d:?}") };
-    assert_eq!((size, spacing, displacement), (4.0 / 0.9, [12.0, 8.0], [6.0, 0.0]));
+    assert_eq!((spacing, displacement), ([12.0, 8.0], [6.0, 0.0]));
+    assert!((size - 4.0 / 0.9).abs() < 1e-4);
     m["markerPlacement"]["gridType"] = json!("Random");
     assert_eq!(drawn(&poly(json!([m])), GeometryType::Polygon).1.len(), 1);
 }
