@@ -1129,6 +1129,8 @@ struct Ctx<'a> {
     /// ([`shadow::Pad`]), so that features just past the map cast their shadows onto it. Paths
     /// are clipped that much further out ([`Ctx::clip_box`]).
     past: f64,
+    /// Where, in map coordinates, the layer's fill patterns are laid from.
+    laid_from: Coord,
     /// Set when drawing the globe; coordinates are then longitude/latitude, not Web Mercator.
     globe: Option<Globe>,
     /// Point marker sprites drawn so far, by symbol and quarter-pixel offset.
@@ -5507,6 +5509,7 @@ fn standing(
             wireframe: false,
             cull: cull_extent(&v, CULL_MARGIN),
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -6251,6 +6254,7 @@ fn render_frame_attempt(
         wireframe: map.view.wireframe,
         cull: cull_extent(view, CULL_MARGIN),
         past: 0.0,
+        laid_from: Coord::new(0.0, 0.0),
         globe,
         sprites: Default::default(),
         bursts: Default::default(),
@@ -7660,7 +7664,7 @@ fn render_frame_attempt(
         // One with a drop shadow draws its features as far past the map as their shadows reach.
         let scaled_ctx;
         let _sprites_untracked;
-        let ctx = if size_factor == 1.0 && shadow_reach == 0.0 {
+        let ctx = if size_factor == 1.0 && shadow_reach == 0.0 && !layer.domain_patterns {
             &ctx
         } else {
             // Its own sprite cache: the sprites are drawn at the scaled size.
@@ -7670,6 +7674,7 @@ fn render_frame_attempt(
                 ppp: ctx.ppp * size_factor,
                 cull,
                 past: shadow_px,
+                laid_from: if layer.domain_patterns { rustgis_map::projection::pattern_origin(&key) } else { ctx.laid_from },
                 sprites: Default::default(),
                 bursts: std::rc::Rc::clone(&ctx.bursts),
                 ..ctx
@@ -19590,6 +19595,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -19636,6 +19642,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -19694,6 +19701,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22621,6 +22629,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22650,6 +22659,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22796,6 +22806,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22807,6 +22818,7 @@ mod tests {
             wireframe: true,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22819,6 +22831,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22831,6 +22844,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22849,6 +22863,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22885,6 +22900,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -23032,6 +23048,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -23068,6 +23085,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -24685,6 +24703,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -24757,6 +24776,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),

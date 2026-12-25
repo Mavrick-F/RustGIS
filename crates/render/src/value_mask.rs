@@ -149,6 +149,7 @@ mod tests {
             wireframe: false,
             cull: rustgis_geom::Extent::EMPTY,
             past: 0.0,
+            laid_from: rustgis_geom::Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),

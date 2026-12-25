@@ -120,6 +120,7 @@ fn read_with(v: &Value, geometry: GeometryType, levels: Option<&Levels>, style: 
     // ArcGIS Pro draws unique values class by class, the last on top (and classes of numbers in
     // the data's order), but its older engine didn't ([`DATA_ORDER`]).
     r.style.class_order = Some(matches!(r.style.renderer, Some(Renderer::Unique { .. })) && !flag(v, DATA_ORDER));
+    r.style.domain_patterns = Some(geometry == GeometryType::Polygon);
     r.style.marker_rotation.get_or_insert(None);
 }
 

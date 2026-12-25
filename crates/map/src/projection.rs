@@ -828,6 +828,21 @@ pub enum Flat {
     Custom(std::sync::Arc<Projector>),
 }
 
+/// Where ArcGIS lays a fill's hatches and marker grids from, in the coordinates of the system
+/// `code` names (as [`crate::Map`]'s projection does; metres). Measured from what it draws: on the
+/// diagonal from the lower left corner of the system's default domain, where that crosses y = 0;
+/// known for Web Mercator and the northern UTM zones, else the system's origin.
+pub fn pattern_origin(code: &str) -> Coord {
+    let code = if code.trim() == "mercator" { "3857" } else { code };
+    let number = code.trim().rsplit(':').next().and_then(|n| n.parse::<u32>().ok());
+    let x = match number {
+        Some(3857 | 102100 | 900913) => 30_241_100.0 - 20_037_700.0,
+        Some(32601..=32660 | 25828..=25838 | 26901..=26923 | 26701..=26722) => 9_998_100.0 - 5_120_900.0,
+        _ => 0.0,
+    };
+    Coord::new(x, 0.0)
+}
+
 impl Flat {
     /// Longitude/latitude to map coordinates.
     pub fn forward(&self, c: Coord) -> Option<Coord> {

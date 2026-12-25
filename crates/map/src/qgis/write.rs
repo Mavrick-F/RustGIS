@@ -144,6 +144,12 @@ fn left_out(layer: &Layer, said: &mut Said) {
     if layer.class_order && matches!(layer.renderer, Renderer::Unique { .. }) {
         said.approximated("its features drawn class by class, which QGIS draws in the data's order");
     }
+    let patterned = |fills: &[FillLayer]| {
+        fills.iter().any(|f| matches!(f.pattern, FillPattern::Hatch { .. } | FillPattern::Dots { .. } | FillPattern::Lines { .. }))
+    };
+    if layer.domain_patterns && (patterned(&layer.fill_layers) || layer.renderer.any_class_fills(patterned)) {
+        said.approximated("where its patterns start, which QGIS sets itself");
+    }
     if layer.mask.is_some() || layer.raster_mask.is_some() {
         said.dropped("its mask, which a QGIS style written by RustGIS doesn't hold yet");
     }

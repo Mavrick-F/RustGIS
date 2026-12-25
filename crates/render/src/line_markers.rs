@@ -65,7 +65,7 @@ impl Run {
     }
 
     /// The segment `d` along the line falls on (the first or the last past its ends).
-    fn segment(&self, d: f64) -> usize {
+    pub(crate) fn segment(&self, d: f64) -> usize {
         let i = self.at.partition_point(|a| *a <= d);
         i.saturating_sub(1).min(self.pts.len().saturating_sub(2))
     }

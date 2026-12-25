@@ -490,6 +490,8 @@ pub struct Style {
     pub stroke_levels: Option<bool>,
     /// Whether its features draw class by class ([`crate::Layer::class_order`]).
     pub class_order: Option<bool>,
+    /// Whether its patterns lie where ArcGIS lays them ([`crate::Layer::domain_patterns`]).
+    pub domain_patterns: Option<bool>,
     /// A polygon layer's outline level, drawn in levels (`Some(None)`: each outline with its
     /// feature's top fill).
     pub fill_outline_level: Option<Option<u8>>,
@@ -868,6 +870,9 @@ impl Style {
         }
         if let Some(on) = self.class_order {
             layer.class_order = on;
+        }
+        if let Some(on) = self.domain_patterns {
+            layer.domain_patterns = on;
         }
         // (Only a polygon layer's outlines.)
         if let Some(l) = self.fill_outline_level.filter(|_| layer.geometry_type() == rustgis_data::GeometryType::Polygon) {
