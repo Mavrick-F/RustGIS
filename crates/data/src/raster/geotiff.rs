@@ -601,6 +601,41 @@ pub(crate) fn cog_geo<R: Read + Seek>(
     Ok(Ok(CogGeo { crs, transform: geo.transform, nodata: geo.nodata_exact, assumed, pam_override }))
 }
 
+/// The georeference a degenerate GeoTIFF gives another file: a JPEG 2000 file keeps one in a UUID
+/// box (GeoJP2), a one-pixel TIFF whose tags are the picture's.
+pub(super) struct BoxGeo {
+    /// Pixel corners to coordinates, in GDAL's order (x, x per column, x per row, y, y per column,
+    /// y per row); `None` when the tags place nothing.
+    pub affine: Option<[f64; 6]>,
+    pub crs: Option<Crs>,
+    /// The keys say longitude/latitude, whether or not they name a datum RustGIS reads.
+    pub geographic: bool,
+    /// Why the keys give no usable system, when they give none.
+    pub unplaced: String,
+    /// The keys describe a system that can't be read, so degrees are never assumed from the numbers.
+    pub refused: bool,
+    pub nodata: Option<Exact>,
+}
+
+/// Reads a GeoJP2 box's GeoTIFF ([`BoxGeo`]).
+pub(super) fn box_geo(bytes: &[u8]) -> Result<BoxGeo> {
+    let mut dec = Decoder::new(std::io::Cursor::new(bytes)).map_err(err)?.with_limits(limits());
+    let mut geo = geo_tags(&mut dec, None)?;
+    if geo.engineering() {
+        geo.crs = Some(Crs::Engineering);
+    }
+    let t = geo.transform;
+    let affine = geo.affine.unwrap_or([t.origin_x, t.pixel_width, 0.0, t.origin_y, 0.0, t.pixel_height]);
+    Ok(BoxGeo {
+        affine: (geo.referenced && geo.placeable()).then_some(affine),
+        crs: geo.crs,
+        geographic: geo.geographic_model,
+        unplaced: geo.why_unplaced(),
+        refused: geo.local_cs || geo.custom_error.is_some() || geo.unknown_epsg.is_some(),
+        nodata: geo.nodata_exact,
+    })
+}
+
 /// Why a GeoTIFF in a local engineering system isn't read in place (#1971).
 pub(crate) const ENGINEERING_WHOLE: &str = "a local engineering drawing, with no place on the globe, is read whole";
 
@@ -2994,7 +3029,7 @@ fn read_image(
 /// resampled, nearest pixel, onto square ones of the same area, coarser when the grid would pass the
 /// sample limit. `affine` is the file's own, at full resolution, `(w, h)` the grid's size and `grid`
 /// its placement.
-fn turned_note(affine: [f64; 6], (w, h): (u32, u32), grid: &GeoTransform) -> String {
+pub(super) fn turned_note(affine: [f64; 6], (w, h): (u32, u32), grid: &GeoTransform) -> String {
     let [_, xc, xr, _, yc, yr] = affine;
     let own = (xc * yr - xr * yc).abs().sqrt();
     // Four significant digits.
