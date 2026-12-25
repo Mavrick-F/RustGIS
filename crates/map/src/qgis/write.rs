@@ -20,8 +20,8 @@ use crate::effects::Blend;
 use crate::fills::{FillLayer, FillPattern, GradientPoint, GradientShape, Spread, Stops};
 use crate::symbol_by::{SizeBy, SizeScaling};
 use crate::symbology::{
-    ArrowHalf, ArrowHeads, LineArrow, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL,
-    MAX_STROKE_OFFSET, MIN_MARKER_SIZE, Marker, OTHER_VALUES, Placements, range_label,
+    ArrowHalf, ArrowHeads, DashEnds, LineArrow, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_LINE_MARKER_SIZE,
+    MAX_MARKER_INTERVAL, MAX_STROKE_OFFSET, MIN_MARKER_SIZE, Marker, OTHER_VALUES, Placements, range_label,
 };
 use crate::{Layer, Renderer, Rgba, Symbol};
 
@@ -946,6 +946,7 @@ fn line_layers(levels: bool, s: &Symbol, strokes: &[LineStroke], said: &mut Said
     let mut out = Vec::new();
     for (i, st) in strokes.iter().enumerate() {
         let pass = if levels { st.level.unwrap_or_else(|| u8::try_from(i).unwrap_or(u8::MAX)) } else { 0 };
+        said_fit(st, said);
         if st.markers.is_none() && st.arrow.is_none() {
             out.push(SymbolLayer { class: "SimpleLine", pass, props: simple_line(st, s), inner: None, by: Vec::new(), turns: true });
             continue;
@@ -1128,7 +1129,29 @@ fn simple_line(st: &LineStroke, s: &Symbol) -> Vec<(&'static str, String)> {
         }
         None => props.push(("use_custom_dash", "0".into())),
     }
+    if let Some(f) = st.fit {
+        props.push(("trim_distance_start", mm(f.trim[0])));
+        props.push(("trim_distance_start_unit", "MM".into()));
+        props.push(("trim_distance_end", mm(f.trim[1])));
+        props.push(("trim_distance_end_unit", "MM".into()));
+        props.push(("dash_pattern_offset", mm(f.dash_offset)));
+        props.push(("dash_pattern_offset_unit", "MM".into()));
+        props.push(("align_dash_pattern", if f.ends.is_free() { "0" } else { "1" }.into()));
+    }
     props
+}
+
+/// How a stroke's pattern or marks meet its line's ends, where QGIS has no such setting.
+const LINE_ENDS: &str = "how a line's dashes or markers meet its ends";
+
+/// Says what QGIS can't keep of how `st` runs along its line: it lines a dash pattern up only with
+/// half a dash at each end, and markers not at all.
+fn said_fit(st: &LineStroke, said: &mut Said) {
+    let dashes =
+        st.dash.is_some() && st.markers.is_none() && st.fit.is_some_and(|f| !matches!(f.ends, DashEnds::Free | DashEnds::HalfDash));
+    if dashes || st.markers.is_some_and(|m| !m.ends.is_free() && m.at.has(Placements::INTERVAL)) {
+        said.approximated(LINE_ENDS);
+    }
 }
 
 /// A polygon's fills, bottom first, and its outline over them.
@@ -1157,9 +1180,43 @@ fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) 
         let pass = if levels { f.level_at(i) } else { 0 };
         top = top.max(pass);
         let c = f.color.unwrap_or(s.fill);
+        if matches!(f.pattern, FillPattern::Grown { .. }) {
+            said.approximated("fills grown past their polygon's edge or shrunk within it, written up to the edge");
+        }
+        if let FillPattern::Outline { mut stroke } = f.pattern {
+            stroke.color = stroke.color.or(f.color);
+            out.extend(line_layers(false, s, &[stroke], said).into_iter().map(|l| SymbolLayer { pass, ..l }));
+            continue;
+        }
         let plain = |c: Rgba| vec![("color", color(c)), ("style", "solid".to_string()), ("outline_style", "no".to_string())];
         let (class, props, inner) = match f.pattern {
-            FillPattern::Solid => ("SimpleFill", plain(c), None),
+            FillPattern::Solid | FillPattern::Outline { .. } | FillPattern::Grown { .. } => ("SimpleFill", plain(c), None),
+            FillPattern::Lines { angle, spacing, offset, mut stroke } => {
+                stroke.color = stroke.color.or(Some(c));
+                let props = vec![
+                    ("angle", num(f64::from(angle))),
+                    ("distance", mm(spacing)),
+                    ("distance_unit", "MM".into()),
+                    ("offset", mm(offset)),
+                    ("offset_unit", "MM".into()),
+                    ("color", color(c)),
+                ];
+                ("LinePatternFill", props, Some(symbol_xml("line", &line_layers(false, s, &[stroke], said), 8)))
+            }
+            FillPattern::Center { marker, size, outline, outline_width, offset, angle, clip } => {
+                let dot = Symbol { fill: c, stroke: outline.unwrap_or(Rgba::TRANSPARENT), stroke_width: outline_width, size, marker };
+                let mut layer = marker_layer(&dot, said);
+                layer.props.retain(|(k, _)| !matches!(*k, "offset" | "offset_unit" | "angle"));
+                layer.props.push(("offset", format!("{},{}", mm(offset[0]), mm(offset[1]))));
+                layer.props.push(("offset_unit", "MM".into()));
+                layer.props.push(("angle", num(f64::from(angle))));
+                let props = vec![
+                    ("point_on_surface", "1".to_string()),
+                    ("point_on_all_parts", "1".to_string()),
+                    ("clip_points", if clip { "1" } else { "0" }.to_string()),
+                ];
+                ("CentroidFill", props, Some(symbol_xml("marker", &[layer], 8)))
+            }
             FillPattern::Hatch { angle, spacing, width, offset } => {
                 let line = SymbolLayer {
                     class: "SimpleLine",

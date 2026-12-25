@@ -452,7 +452,7 @@ pub const MAX_STROKES: usize = 16;
 pub const MAX_STROKE_WIDTH: f32 = 50.0;
 pub const MAX_STROKE_OFFSET: f32 = 100.0;
 /// The most steps a dash pattern has, and the longest step, in points.
-pub const MAX_DASH_STEPS: usize = 8;
+pub const MAX_DASH_STEPS: usize = 16;
 pub const MAX_DASH_STEP: f32 = 500.0;
 
 /// A stroke's dash pattern: lengths in points, dash and gap in turn, starting with a dash (as
@@ -568,6 +568,79 @@ pub struct LineStroke {
     /// layer, which draws marks only, it is kept but not drawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrow: Option<LineArrow>,
+    /// How its joins and pattern run along the line, where that isn't the usual way; `None` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<LineFit>,
+}
+
+/// How a stroke runs along its line: how sharp its mitred joins may be, where its dash pattern
+/// starts and how it meets the line's ends, and how much of each end is left undrawn. Lengths are
+/// in points. An arrow or markers read none of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineFit {
+    /// The longest a mitred join reaches, in stroke widths, before it is cut to a bevel (1 to
+    /// [`MAX_MITER`]); `None` is 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miter: Option<f32>,
+    /// How far into its pattern a dashed stroke starts (negative: how far along the line the
+    /// pattern starts).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dash_offset: f32,
+    /// How the pattern meets the line's ends: other than free, it is stretched or shrunk by less
+    /// than half a round to come out even.
+    #[serde(default, skip_serializing_if = "DashEnds::is_free")]
+    pub ends: DashEnds,
+    /// How much of the line's start and end isn't drawn (each 0 or more).
+    #[serde(default, skip_serializing_if = "is_no_trim")]
+    pub trim: [f32; 2],
+}
+
+/// The sharpest mitre limit ([`LineFit::miter`]).
+pub const MAX_MITER: f32 = 100.0;
+
+fn is_no_trim(v: &[f32; 2]) -> bool {
+    *v == [0.0; 2]
+}
+
+/// How a dash pattern meets the ends of its line (each part's, and a ring's where it closes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DashEnds {
+    /// Laid from the start, cut wherever the line ends.
+    #[default]
+    Free,
+    /// Half a dash at each end.
+    HalfDash,
+    /// A whole dash at each end.
+    FullDash,
+    /// Half a gap at each end.
+    HalfGap,
+    /// A whole gap at each end.
+    FullGap,
+}
+
+impl DashEnds {
+    pub fn is_free(&self) -> bool {
+        *self == DashEnds::Free
+    }
+}
+
+impl LineFit {
+    /// Brought into range, or `None` where that leaves the usual way.
+    pub fn clamped(mut self) -> Option<LineFit> {
+        self.miter = self.miter.filter(|m| m.is_finite()).map(|m| m.clamp(1.0, MAX_MITER));
+        self.dash_offset =
+            if self.dash_offset.is_finite() { self.dash_offset.clamp(-MAX_MARKER_INTERVAL, MAX_MARKER_INTERVAL) } else { 0.0 };
+        self.trim = self.trim.map(|t| if t.is_finite() { t.clamp(0.0, MAX_MARKER_INTERVAL) } else { 0.0 });
+        (self != LineFit::default()).then_some(self)
+    }
+
+    /// Whether the line's own length is needed to draw it: a pattern moved or fitted, or its ends
+    /// left out.
+    pub fn needs_length(&self, dashed: bool) -> bool {
+        self.trim != [0.0; 2] || (dashed && (self.dash_offset != 0.0 || !self.ends.is_free()))
+    }
 }
 
 /// Whether a stack of fills (a polygon's) or strokes (a line's or a point's) hides the colors a
@@ -606,6 +679,7 @@ impl Default for LineStroke {
             dash: None,
             markers: None,
             arrow: None,
+            fit: None,
         }
     }
 }
@@ -781,6 +855,31 @@ pub struct LineMarkers {
     /// A marker's outline colour; `None` draws none. Its width is the stroke's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline: Option<Rgba>,
+    /// How markers placed at every interval meet the line's ends.
+    #[serde(default, skip_serializing_if = "MarkerEnds::is_free")]
+    pub ends: MarkerEnds,
+}
+
+/// How markers at every interval ([`Placements::INTERVAL`]) meet the ends of their line. Other than
+/// free, the interval (and `offset_along`, in proportion) is stretched or shrunk to come out even.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MarkerEnds {
+    /// From the start, as far as the line goes.
+    #[default]
+    Free,
+    /// One at each end.
+    AtEnds,
+    /// Half an interval from each end.
+    HalfGap,
+    /// A whole interval from each end.
+    FullGap,
+}
+
+impl MarkerEnds {
+    pub fn is_free(&self) -> bool {
+        *self == MarkerEnds::Free
+    }
 }
 
 impl Default for LineMarkers {
@@ -795,6 +894,7 @@ impl Default for LineMarkers {
             average_angle: 0.0,
             angle: 0.0,
             outline: None,
+            ends: MarkerEnds::Free,
         }
     }
 }
@@ -1001,6 +1101,7 @@ impl LineStroke {
         self.width = self.width.map(|w| if w.is_finite() { w.clamp(0.0, MAX_STROKE_WIDTH) } else { 1.0 });
         self.offset = if self.offset.is_finite() { self.offset.clamp(-MAX_STROKE_OFFSET, MAX_STROKE_OFFSET) } else { 0.0 };
         self.markers = self.markers.map(LineMarkers::clamped);
+        self.fit = self.fit.and_then(LineFit::clamped);
         self
     }
 }
@@ -1054,6 +1155,7 @@ impl LineStroke {
     pub fn clamped_counted(self) -> (Self, usize) {
         let kept = self.clamped();
         let mut n = usize::from(self.width != kept.width) + usize::from(self.offset != kept.offset);
+        n += usize::from(self.fit.filter(|f| *f != LineFit::default()) != kept.fit);
         if let (Some(a), Some(b)) = (self.markers, kept.markers) {
             n += usize::from(a.size != b.size)
                 + usize::from(a.interval != b.interval)

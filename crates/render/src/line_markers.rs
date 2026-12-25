@@ -4,7 +4,7 @@
 //! shows; only the marks near the image are drawn.
 
 use crate::Canvas;
-use rustgis_map::{LineMark, LineMarkers, LineStroke, Marker, Picture, Placements, Rgba};
+use rustgis_map::{LineMark, LineMarkers, LineStroke, Marker, MarkerEnds, Picture, Placements, Rgba};
 use tiny_skia::{FillRule, LineCap, Path, PathBuilder, Stroke, Transform};
 
 use crate::{marker_path, marker_reach, paint};
@@ -43,6 +43,16 @@ impl Run {
             }
         }
         (out.len() >= 2).then_some(Run { pts: out, at })
+    }
+
+    /// How long it is.
+    pub(crate) fn length(&self) -> f64 {
+        self.len()
+    }
+
+    /// How far along it its segment `i` starts and ends.
+    pub(crate) fn span(&self, i: usize) -> Option<(f64, f64)> {
+        Some((*self.at.get(i)?, *self.at.get(i + 1)?))
     }
 
     fn len(&self) -> f64 {
@@ -179,7 +189,21 @@ fn places_but(
     };
     let last = run.pts.len().saturating_sub(1);
     if m.at.has(Placements::INTERVAL) {
-        let step = f64::from(m.interval).max(f64::from(rustgis_map::symbology::MIN_MARKER_INTERVAL)) * ppp;
+        let mut step = f64::from(m.interval).max(f64::from(rustgis_map::symbology::MIN_MARKER_INTERVAL)) * ppp;
+        let (mut along, mut fewest, mut most) = (along, 0.0f64, f64::INFINITY);
+        // A hair past the end, by rounding, is the end.
+        let mut slack = 0.0;
+        if !m.ends.is_free() {
+            // Stretched to come out even, and what is placed between two marks with it.
+            let rounds = (len / step).round().max(if m.ends == MarkerEnds::FullGap { 2.0 } else { 1.0 });
+            let k = len / rounds / step;
+            step *= k;
+            along = along * k + if m.ends == MarkerEnds::HalfGap { step / 2.0 } else { 0.0 };
+            if m.ends == MarkerEnds::FullGap {
+                (fewest, most) = (1.0, rounds - 1.0);
+            }
+            slack = 1e-6 * step;
+        }
         let stretch = f64::from(m.average_angle) * ppp;
         // Segment by segment, skipping those off the image without visiting their marks.
         for i in 0..last {
@@ -189,9 +213,10 @@ fn places_but(
             // Only the stretch of it near the image.
             let Some((t0, t1)) = near.meets(*a, *b) else { continue };
             let (from, to) = (d0 + (d1 - d0) * t0, d0 + (d1 - d0) * t1);
-            let mut k = ((from - along) / step).ceil().max(0.0);
+            let mut k = ((from - along) / step).ceil().max(fewest);
             // Each mark on one segment: past its end it's the next one's (the last keeps its end).
-            let past = |d: f64| d > to || (d == *d1 && i + 1 < last);
+            let to = if i + 1 == last && t1 >= 1.0 { to + slack } else { to };
+            let past = |d: f64| d > to || (d == *d1 && i + 1 < last) || d > along + most * step + slack;
             while out.len() < room {
                 let d = along + k * step;
                 if past(d) {

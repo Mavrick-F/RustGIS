@@ -888,12 +888,12 @@ fn band_leaves_off(fill: Rgba, fills: &[FillLayer]) -> bool {
 /// stacked `fills` in its place, looks: a gradient or shapeburst that shows over its topmost
 /// opaque solid fill (over everything, without one), which [`unit_paint`] leaves off.
 fn left_off(fill: Rgba, fills: &[FillLayer]) -> bool {
-    // Only an opaque solid hides what is under it on the map.
+    // Only an opaque solid hides what is under it on the map (a line round its edge shows too).
     let top = fills.iter().rposition(|f| matches!(f.pattern, FillPattern::Solid) && f.color.unwrap_or(fill).a() == 255);
     fills
         .iter()
         .skip(top.map_or(0, |i| i + 1))
-        .any(|f| matches!(f.pattern, FillPattern::Gradient { .. } | FillPattern::Shapeburst { .. }) && f.draws(fill))
+        .any(|f| !matches!(f.pattern, FillPattern::Solid | FillPattern::Hatch { .. } | FillPattern::Dots { .. }) && f.draws(fill))
 }
 
 /// How a wall looks under a polygon whose symbol fills with `fill`, or with the stacked `fills`
@@ -929,6 +929,10 @@ fn grown(pattern: FillPattern, k: f32) -> FillPattern {
             displacement: displacement.map(|v| v * k),
             offset: offset.map(|v| v * k),
         },
+        FillPattern::Lines { angle, spacing, offset, mut stroke } => {
+            stroke.width = stroke.width.map(|w| w * k);
+            FillPattern::Lines { angle, spacing: spacing * k, offset: offset * k, stroke }
+        }
         other => other,
     }
 }
