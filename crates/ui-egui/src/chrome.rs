@@ -2891,7 +2891,8 @@ fn toast_brief(ui: &mut Ui, toast: &Toast, fix: Option<&crate::diagnosticlog::Fi
                 toast_label(ui, "toast_text", &toast.text, egui::FontId::proportional(12.0), |ui, fitted| {
                     ui.add(egui::Label::new(egui::RichText::new(fitted).size(12.0)).wrap().selectable(true))
                 });
-                let fix = fix.is_some_and(|fix| crate::diagnosticlog::fix_button(ui, fix, None));
+                // Only the notice that date-times were taken as UTC has a button without details.
+                let fix = fix.filter(|_| toast.unzoned.is_some()).is_some_and(|fix| crate::diagnosticlog::fix_button(ui, fix, None));
                 return ToastClicks { show: toast.error && show_in_messages(ui, toast), fix };
             };
             let tooltip_font = egui::TextStyle::Body.resolve(ui.style());

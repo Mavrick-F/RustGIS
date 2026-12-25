@@ -1626,6 +1626,32 @@ fn layer_list(names: &[&str]) -> String {
     format!("{} layers ({shown}{more})", names.len())
 }
 
+/// What writing `layers` to `target` leaves out of the time zones set on their date-time fields
+/// ([`Field::zone`]): one notice naming the fields and their zones, or `None` when none has one.
+/// It counts fields and not values, as a layer read in place holds only some of its rows. A
+/// PostGIS table takes the moments themselves and says none of this.
+pub fn zones_left_out_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target: &str) -> Option<loss::Note> {
+    let mut named: Vec<String> = Vec::new();
+    let mut n = 0usize;
+    for ds in layers {
+        for (field, zone) in ds.fields.iter().filter_map(|f| f.zone.map(|zone| (f, zone))) {
+            n = n.saturating_add(1);
+            if named.len() < 5 {
+                named.push(format!("'{}' of {} ({})", field.name, ds.name, zone.name()));
+            }
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let more = if n > named.len() { format!(" and {} more", n - named.len()) } else { String::new() };
+    let text = format!(
+        "{target}: the time zone of {n} field(s) is left out: {}{more}. Date-times without a zone are written as they read, so another program may take them as UTC",
+        named.join(", ")
+    );
+    Some(loss::Note::loss(loss::LossCode::DroppedTimeZone, text))
+}
+
 /// What `what` (an export to a file, a copy, a package: "{target}") says of the `n` features of
 /// `layer` it took without their geometry, as a place of each can't be given in
 /// longitude/latitude ([`Dataset::in_lonlat_leaving_out`]). `None` for none.
@@ -1644,6 +1670,7 @@ pub fn unplaced_note(target: &str, layer: &str, n: usize) -> Option<loss::Note> 
 /// ([`export_notes_holding`] for one that holds more). The notices:
 /// - Z or M values dropped on import ([`zm_export_note`]), and those left out now
 ///   ([`zm_left_out_note`]); and heights written for some of a feature's vertices only.
+/// - The time zones set on date-time fields ([`zones_left_out_note`]).
 /// - Positions only approximate, because their system had no shift to WGS 84
 ///   ([`raster::Crs::lacks_datum_shift`]). Nothing is said when they are written back in it.
 /// - Another body's longitude/latitude written as the Earth's, or its system written without the
@@ -1671,6 +1698,7 @@ pub fn export_notes_holding<'a>(
     let layers: Vec<_> = layers.into_iter().collect();
     let mut notes: loss::Notes = zm_export_note(layers.iter().map(|(ds, _)| *ds), target).into_iter().collect();
     notes.extend(zm_left_out_note(layers.iter().map(|(ds, _)| *ds), target, held));
+    notes.extend(zones_left_out_note(layers.iter().map(|(ds, _)| *ds), target));
     notes.extend(layers.iter().filter_map(|(ds, _)| heights_in_part_of(&ds.name, held.heights_in_part(ds.features.rows()), target)));
     let approximate: Vec<&Dataset> =
         layers.iter().map(|(ds, _)| *ds).filter(|ds| ds.crs.is_some_and(|c| c != crs && c.lacks_datum_shift())).collect();

@@ -254,8 +254,15 @@ pub fn group_rows(ds: &Dataset, rows: &[usize], keys: &[usize]) -> Vec<Group> {
             g.rows.push(r);
         }
     }
-    groups.sort_by(|a, b| cmp_keys(&a.key, &b.key, &zones));
-    groups
+    if zones.iter().all(Option::is_none) {
+        groups.sort_by(|a, b| cmp_keys(&a.key, &b.key, &[], &[]));
+        return groups;
+    }
+    // Each key's moments are found once, not at every comparison: a zone's offset takes a lookup.
+    let moments = |g: &Group| g.key.iter().zip(&zones).map(|(v, zone)| zone.and_then(|z| v.view().moment_key(Some(z)))).collect();
+    let mut keyed: Vec<(Vec<Option<i64>>, Group)> = groups.into_iter().map(|g| (moments(&g), g)).collect();
+    keyed.sort_by(|(am, a), (bm, b)| cmp_keys(&a.key, &b.key, am, bm));
+    keyed.into_iter().map(|(_, g)| g).collect()
 }
 
 /// Orders group keys value by value ([`cmp_values`]): nulls, then numbers (true and false as 1 and 0) by value,
@@ -264,13 +271,14 @@ pub fn group_rows(ds: &Dataset, rows: &[usize], keys: &[usize]) -> Vec<Group> {
 /// kind (1 before 1.0). This is a total order, whatever mix of kinds a field holds (text that reads
 /// as a number is still text), so the order never depends on the records'.
 ///
-/// A field with one of `zones` orders its dates by moment there.
-fn cmp_keys(a: &[Value], b: &[Value], zones: &[Option<Zone>]) -> Ordering {
-    let one = |((x, y), zone): ((&Value, &Value), &Option<Zone>)| {
-        let moments = zone.and_then(|z| x.view().moment_key(Some(z)).zip(y.view().moment_key(Some(z))));
+/// `a_moments` and `b_moments` give each value's moment, where its field orders dates by moment.
+fn cmp_keys(a: &[Value], b: &[Value], a_moments: &[Option<i64>], b_moments: &[Option<i64>]) -> Ordering {
+    let one = |(i, (x, y)): (usize, (&Value, &Value))| {
+        let moment = |of: &[Option<i64>]| of.get(i).copied().flatten();
+        let moments = moment(a_moments).zip(moment(b_moments));
         moments.map_or(Ordering::Equal, |(x, y)| x.cmp(&y)).then_with(|| cmp_values(x, y))
     };
-    a.iter().zip(b).zip(zones).map(one).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+    a.iter().zip(b).enumerate().map(one).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
 }
 
 /// One field's values within a group, without its nulls, in record order.

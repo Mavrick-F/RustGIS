@@ -217,3 +217,39 @@ fn the_count_lands_only_on_the_rows_it_counted() {
         assert_eq!(fields(&s, target)[0].zone, None);
     }
 }
+
+/// Every way out but PostGIS writes the clock times and says that the zone isn't in it; nothing is
+/// said of a layer without one, and a PostGIS table's moments are the zone's.
+#[test]
+fn a_file_or_copy_without_the_zone_says_so() {
+    let (mut s, [layer, _]) = sightings();
+    let dir = std::env::temp_dir().join(format!("rustgis-zone-exports-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let said = |s: &mut Session, id: &str, p: &serde_json::Value| -> Vec<String> {
+        let mark = s.notice_mark();
+        s.run(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedTimeZone)).map(|n| n.text.clone()).collect()
+    };
+    let exports: Vec<_> = ["geojson", "gpkg", "shp", "csv", "parquet", "fgb"]
+        .iter()
+        .map(|ext| json!({"layer": layer["layer"], "path": dir.join(format!("out.{ext}")).to_string_lossy()}))
+        .collect();
+    for p in &exports {
+        assert!(said(&mut s, "share.exportLayer", p).is_empty(), "no zone is set: {p}");
+    }
+    // A GeoPackage isn't replaced.
+    std::fs::remove_file(dir.join("out.gpkg")).unwrap();
+    set(&mut s, &layer, json!("America/Chicago")).unwrap();
+    for p in &exports {
+        let path = p["path"].as_str().unwrap();
+        assert_eq!(
+            said(&mut s, "share.exportLayer", p),
+            [format!(
+                "{path}: the time zone of 1 field(s) is left out: 'seen' of Sightings (America/Chicago). Date-times without a zone are written as they read, so another program may take them as UTC"
+            )]
+        );
+    }
+    s.run("select.all", &layer).unwrap();
+    assert_eq!(said(&mut s, "edit.copy", &json!({"layer": layer["layer"]})).len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

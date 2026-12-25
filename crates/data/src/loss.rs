@@ -845,6 +845,12 @@ loss_codes! {
         "An element of an XML file that this reader doesn't keep was left out, such as the extensions, links and satellite counts of GPX points.",
         "Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them."
     ),
+    DroppedTimeZone => (
+        "dropped.time-zone",
+        Dropped,
+        "The time zone set on a date-time field was left out of a file, copy or shared item, which holds the clock times as written: a program that reads them as UTC takes them for other moments.",
+        "Tell whoever uses the file which time zone its times are in, or share a project, which keeps the setting. An export to PostGIS writes the moments themselves."
+    ),
     ApproximatedPdfFont => (
         "approximated.pdf-font",
         Approximated,
