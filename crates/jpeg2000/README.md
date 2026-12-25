@@ -76,4 +76,6 @@ So read large images by window or at a lower resolution.
 - `cargo run --release -p rustgis-jpeg2000 --example against_openjpeg -- --reduce all --windows 20
   FILE...` compares files with `opj_decompress`; `--time 5` times both.
 - `--example cost -- FILE [X Y WIDTH HEIGHT REDUCE [THREADS]]` measures one decode.
+- `crates/jpeg2000/examples/speed.sh FILE...` takes the wall times on 1, 2 and 4 threads next to
+  OpenJPEG's; run it on an idle machine.
 - `--example round_trips -- FILE...` counts the round trips and bytes a remote file would take.
