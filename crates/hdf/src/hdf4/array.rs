@@ -23,6 +23,18 @@ pub(super) struct Array {
     pub size: usize,
     /// The value that ones nobody wrote have.
     pub fill: Vec<u8>,
+    /// For an image whose points aren't simply in rows; the body here is then empty.
+    pub points: Option<Box<Points>>,
+}
+
+/// An image in chunks. HDF4 counts its points along the rows, and then takes that count apart as if
+/// the image were as many rows high as it is wide.
+#[derive(Debug, Clone)]
+pub(super) struct Points {
+    pub width: u64,
+    pub height: u64,
+    /// The points, all colours of one together, in that array of `width` rows.
+    pub array: Array,
 }
 
 /// The values wanted along one dimension: at least one.
@@ -121,10 +133,30 @@ impl Copy<'_> {
     }
 }
 
+impl Points {
+    /// The part of the array that holds some rows and columns of the image, and the count of its
+    /// first point and of points from one of its rows to the next.
+    fn part(&self, along: &[Along]) -> Result<(Selection, u64, u64)> {
+        let [rows, columns, ..] = along else { return format_error("an image has no rows and columns") };
+        if self.width == self.height {
+            let len = columns.last() - columns.start + 1;
+            let part = Selection::new(vec![rows.start, columns.start], vec![rows.last() - rows.start + 1, len]);
+            return Ok((part, rows.start * self.width + columns.start, len));
+        }
+        // As a count of points a few whole rows of one are a few whole rows of the other.
+        let first = rows.start.saturating_mul(self.width).saturating_add(columns.start) / self.height;
+        let last = rows.last().saturating_mul(self.width).saturating_add(columns.last()) / self.height;
+        Ok((Selection::new(vec![first, 0], vec![last - first + 1, self.height]), first * self.height, self.width))
+    }
+}
+
 impl Array {
     /// The bytes of the file that a selection needs.
     pub fn plan(&self, directory: &Directory, src: &dyn Source, selection: &Selection) -> Result<Vec<Range<u64>>> {
         let Some(along) = along(selection) else { return Ok(Vec::new()) };
+        if let Some(points) = &self.points {
+            return points.array.plan(directory, src, &points.part(&along)?.0);
+        }
         match &self.body {
             Body::Chunked(chunked) => self.chunk_ranges(directory, src, &self.pieces(directory, src, chunked, &along)?),
             body => {
@@ -155,6 +187,22 @@ impl Array {
         let to_strides = strides(counts.iter().copied(), self.size);
         let steps = |strides: &[u64]| -> Vec<u64> { strides.iter().zip(&along).map(|(s, a)| s.saturating_mul(a.step)).collect() };
         let from_strides = steps(&self.strides);
+        if let Some(points) = &self.points {
+            let (part, first, row) = points.part(&along)?;
+            let bytes = points.array.read(directory, src, &part, control)?;
+            let mut out = zeroed(total)?;
+            let point = points.array.size as u64;
+            let of = |rows: u64, columns: u64, colours: u64| -> Vec<u64> {
+                let steps = [rows.saturating_mul(row), columns, colours];
+                steps.into_iter().zip([point, point, self.size as u64]).take(along.len()).map(|(n, size)| n.saturating_mul(size)).collect()
+            };
+            let step = |d: usize| along.get(d).map_or(1, |a| a.step);
+            let start = |d: usize| along.get(d).map_or(0, |a| a.start);
+            let at = (start(0) * points.width + start(1) - first) * point + start(2) * self.size as u64;
+            let from_strides = of(step(0), step(1), step(2));
+            Copy { counts: &counts, from_strides: &from_strides, to_strides: &to_strides, size: self.size }.run(&bytes, at, &mut out, 0);
+            return Ok(out);
+        }
         match &self.body {
             Body::Chunked(chunked) => {
                 let pieces = self.pieces(directory, src, chunked, &along)?;
@@ -167,7 +215,7 @@ impl Array {
                 let inner_steps = steps(&inner);
                 let decode = |(id, _): &(Id, Vec<Part>)| {
                     control.check()?;
-                    directory.resolve(&Meta::exact(src), *id)?.load(src, len, control).map(std::borrow::Cow::Owned)
+                    directory.resolve(&Meta::exact(src), *id)?.in_this_file()?.load(src, len, control).map(std::borrow::Cow::Owned)
                 };
                 let mut place = |n: usize, bytes: &[u8]| {
                     let Some((_, parts)) = pieces.get(n) else { return };

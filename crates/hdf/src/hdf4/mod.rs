@@ -12,7 +12,7 @@ mod coders;
 mod element;
 mod table;
 
-use array::{Array, strides};
+use array::{Array, Points, strides};
 use coders::Coder;
 use element::{Body, Directory, Id, Meta, Record, VDATA, VDATA_BYTES, text};
 use table::{Vdata, Vgroup, is_little, number};
@@ -47,6 +47,8 @@ const VGROUP: u16 = 1965;
 const CHUNK: u16 = 61;
 
 const ATTRIBUTE: &str = "Attr0.0";
+/// The group of all images.
+const ALL_IMAGES: &str = "RIG0.0";
 const MAX_RANK: u16 = 32;
 /// Groups inside groups.
 const MAX_DEPTH: usize = 64;
@@ -133,11 +135,15 @@ struct Builder<'a> {
     unnamed: usize,
 }
 
+fn characters(name: &str, value: &[u8]) -> Attribute {
+    Attribute { name: name.into(), datatype: Type::Char, values: Values::Char(value.to_vec()) }
+}
+
 /// Whether a class is one that HDF4's interfaces keep their own records in.
 fn is_internal(class: &str) -> bool {
     matches!(
         class,
-        ATTRIBUTE | "DimVal0.0" | "DimVal0.1" | "CoordVar" | "SDSVar" | "CDF0.0" | "Var0.0" | "Dim0.0" | "UDim0.0" | "RIG0.0" | "RI0.0"
+        ATTRIBUTE | "DimVal0.0" | "DimVal0.1" | "CoordVar" | "SDSVar" | "CDF0.0" | "Var0.0" | "Dim0.0" | "UDim0.0" | ALL_IMAGES | "RI0.0"
     ) || class.starts_with("RIATTR0.0")
         || class.starts_with("_HDF_CHK_TBL_")
 }
@@ -172,7 +178,11 @@ impl<'a> Builder<'a> {
     fn build(&mut self) -> Result<()> {
         for reference in self.directory.of(VGROUP) {
             let vgroup = self.directory.bytes(self.meta, (VGROUP, reference)).and_then(|b| Vgroup::parse(&b, reference));
-            if let Some(vgroup) = self.kept(vgroup, &format!("the group {reference}"))? {
+            if let Some(mut vgroup) = self.kept(vgroup, &format!("the group {reference}"))? {
+                // Older releases gave the group of all images only its name.
+                if vgroup.class.is_empty() && vgroup.name == ALL_IMAGES {
+                    vgroup.class = ALL_IMAGES.into();
+                }
                 self.vgroups.insert(reference, vgroup);
             }
         }
@@ -307,6 +317,8 @@ impl<'a> Builder<'a> {
             return Err(Error::Unsupported(format!("its numbers have {bits} bits")));
         }
         match class {
+            // Images have none, and are big-endian.
+            0 => Ok((datatype, true)),
             _ if size == 1 => Ok((datatype, true)),
             1 => Ok((datatype, true)),
             4 => Ok((datatype, false)),
@@ -360,6 +372,7 @@ impl<'a> Builder<'a> {
             Some(Coder::Huffman(size)) => filter(0, "skipping Huffman", vec![*size as u32]),
             Some(Coder::NBit(nbit)) => filter(filters::NBIT, "n-bit", vec![nbit.start, nbit.count]),
             Some(Coder::Szip(szip)) => filter(filters::SZIP, "szip", vec![szip.mask, szip.block.into()]),
+            Some(Coder::Imcomp(_)) => filter(0, "IMCOMP", Vec::new()),
             Some(Coder::Other(name)) => filter(0, name, Vec::new()),
         };
         let chunk_shape = if let Body::Chunked(chunked) = &body { Some(chunked.chunk.clone()) } else { None };
@@ -376,10 +389,11 @@ impl<'a> Builder<'a> {
         let fill = fill.map(|v| v.first_bytes(big)).unwrap_or_default();
         let (base, strides) = layout;
         let index = self.model.variables.len();
-        self.model.store.arrays.push((Array { body, base, strides, size: datatype.size(), fill }, big));
+        let file = body.file().map(str::to_owned);
+        self.model.store.arrays.push((Array { body, base, strides, size: datatype.size(), fill, points: None }, big));
         let path = self.path(group, &name);
         self.model.variables.push(Variable {
-            file: None,
+            file,
             name,
             path,
             group,
@@ -508,22 +522,17 @@ impl<'a> Builder<'a> {
         let Some(&number) = types.first() else { return format_error("its type is missing") };
         let (datatype, big) = self.number(number)?;
         let body = member(DATA).map_or(Ok(Body::Empty), |id| self.directory.resolve(self.meta, id))?;
-        let characters = |name: &str, value: &str| Attribute {
-            name: name.into(),
-            datatype: Type::Char,
-            values: Values::Char(value.as_bytes().to_vec()),
-        };
         // Texts for the values, and then for each dimension.
         let mut texts = vec![Vec::new(); shape.len() + 1];
         for (tag, name) in [(LABELS, "long_name"), (UNITS, "units"), (FORMATS, "format")] {
             let list = bytes(tag)?.unwrap_or_default();
             for (part, to) in list.split(|&b| b == 0).zip(&mut texts).filter(|(part, _)| !part.is_empty()) {
-                to.push(characters(name, &text(part)));
+                to.push(characters(name, text(part).as_bytes()));
             }
         }
         let mut attributes = std::mem::take(texts.first_mut().unwrap_or(&mut Vec::new()));
         if let Some(system) = bytes(COORDINATES)? {
-            attributes.push(characters("coordsys", &text(&system)));
+            attributes.push(characters("coordsys", text(&system).as_bytes()));
         }
         let numbers = |name: &str, bytes: &[u8], datatype: Type, big: bool| {
             let mut values = Values::none_of(datatype);
@@ -600,6 +609,12 @@ impl<'a> Builder<'a> {
             let result = self.image(&vgroup.name, group, &members, attributes);
             self.kept(result, &format!("the image \"{}\"", vgroup.name))?;
         }
+        // What is said of all images is about the file.
+        let groups = self.directory.of(VGROUP).filter_map(|r| self.vgroups.get(&r)).filter(|v| v.class == ALL_IMAGES);
+        let all: Vec<Id> = groups.flat_map(|v| v.members.iter().chain(&v.attributes)).copied().collect();
+        for (_, reference) in all.into_iter().filter(|m| m.0 == VDATA) {
+            self.group_attribute(0, reference)?;
+        }
         for reference in self.directory.of(IMAGE_GROUP) {
             let members = self.members((IMAGE_GROUP, reference));
             // The library numbers those it has a name for too.
@@ -632,7 +647,7 @@ impl<'a> Builder<'a> {
             let coder = match compression {
                 0 | 1 => None,
                 11 => Some(Coder::RasterRle),
-                12 => Some(Coder::Other("IMCOMP".into())),
+                12 => Some(Coder::Imcomp(width)),
                 13..=16 => Some(Coder::Other("JPEG".into())),
                 n => Some(Coder::Other(format!("the unknown coder {n}"))),
             };
@@ -656,8 +671,35 @@ impl<'a> Builder<'a> {
         }
         let names = ["rows", "columns", "colours"];
         let dimensions = names.iter().zip(&shape).map(|(kind, &len)| self.dimension(format!("{name}_{kind}"), len, false, group)).collect();
+        let point = usize::try_from(size.saturating_mul(bands)).unwrap_or(usize::MAX);
+        // Points nobody wrote are what this attribute says, or else zero.
+        let fill =
+            attributes.iter().find(|a| a.name == "FillValue" && a.datatype == datatype).map(|a| a.values.bytes_of(bands as usize, big));
+        let fill = fill.filter(|f| f.len() == point).unwrap_or_default();
+        let mut points = None;
+        if matches!(body, Body::Empty | Body::Chunked(_)) {
+            if let Body::Chunked(chunked) = &mut body {
+                if chunked.shape != [width, height] {
+                    return format_error("its chunks are of another size");
+                }
+                // The library goes by what the chunks say here, mostly one byte for all.
+                if let &[byte] = chunked.fill.as_slice() {
+                    chunked.fill = vec![byte; point.min(chunked.size)];
+                }
+            }
+            let strides = strides([width, height].into_iter(), point);
+            let array = Array { body: body.clone(), base: 0, strides, size: point, fill, points: None };
+            points = Some(Box::new(Points { width, height, array }));
+        }
         let described = Described { name: name.into(), group, datatype, big, attributes };
-        self.add(described, dimensions, shape, body, (0, steps));
+        let index = self.add(described, dimensions, shape, body, (0, steps));
+        if points.is_some()
+            && let (Some((array, _)), Some(variable)) = (self.model.store.arrays.get_mut(index), self.model.variables.get_mut(index))
+        {
+            (array.points, array.body) = (points, Body::Empty);
+            // Theirs is of the points as the file counts them, which isn't a shape in the image.
+            variable.chunk_shape = None;
+        }
         Ok(())
     }
 
@@ -718,28 +760,37 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Labels and descriptions, as attributes with the names and the order of HDF4's own `SD`
+    /// interface.
     fn annotations(&mut self) -> Result<()> {
         let mut left = 0;
-        for &id in &self.directory.order {
-            let (name, skip) = match id.0 {
-                FILE_LABEL => ("file_label", 0),
-                FILE_DESCRIPTION => ("file_description", 0),
-                OBJECT_LABEL => ("label", 4),
-                OBJECT_DESCRIPTION => ("description", 4),
-                _ => continue,
-            };
-            let bytes = self.directory.bytes(self.meta, id);
-            let Some(bytes) = self.kept(bytes, "an annotation")? else { continue };
-            let (about, words) = bytes.split_at_checked(skip).unwrap_or((&bytes, &[]));
-            let attribute = Attribute { name: name.into(), datatype: Type::Char, values: Values::Char(words.to_vec()) };
-            let about = Record(about).id().ok().map(|(tag, r)| (if tag == OLD_DATA_GROUP { DATA_GROUP } else { tag }, r));
-            let to = match about {
-                None => self.model.groups.first_mut().map(|g| &mut g.attributes),
-                Some(id) => self.made.get(&id).and_then(|&n| self.model.variables.get_mut(n)).map(|v| &mut v.attributes),
-            };
-            match to {
-                Some(attributes) => attributes.push(attribute),
-                None => left += 1,
+        let mut counts: HashMap<(&str, Id), u32> = HashMap::new();
+        for (tag, name) in [(OBJECT_DESCRIPTION, "remarks"), (OBJECT_LABEL, "anno_label")] {
+            let order: Vec<Id> = self.directory.order.iter().rev().filter(|id| id.0 == tag).copied().collect();
+            for id in order {
+                let bytes = self.directory.bytes(self.meta, id);
+                let Some(bytes) = self.kept(bytes, "an annotation")? else { continue };
+                let mut words = Record(&bytes);
+                let (tag, reference) = words.id().unwrap_or_default();
+                let old = tag == OLD_DATA_GROUP && self.directory.get((DATA_GROUP, reference)).is_none();
+                let about = (if old { DATA_GROUP } else { tag }, reference);
+                match self.made.get(&about).and_then(|&n| self.model.variables.get_mut(n)) {
+                    Some(variable) => {
+                        let count = counts.entry((name, about)).or_default();
+                        *count += 1;
+                        variable.attributes.push(characters(&format!("{name}-{count}"), words.0));
+                    }
+                    None => left += 1,
+                }
+            }
+        }
+        for (tag, name) in [(FILE_LABEL, "file_label"), (FILE_DESCRIPTION, "file_description")] {
+            let order: Vec<Id> = self.directory.order.iter().filter(|id| id.0 == tag).copied().collect();
+            for id in order {
+                let bytes = self.directory.bytes(self.meta, id);
+                if let (Some(bytes), Some(root)) = (self.kept(bytes, "an annotation")?, self.model.groups.first_mut()) {
+                    root.attributes.push(characters(name, &bytes));
+                }
             }
         }
         if left > 0 {
@@ -761,11 +812,6 @@ impl<'a> Builder<'a> {
         let same: usize = seen.values().filter(|&&n| n > 1).sum();
         if same > 0 {
             model.notes.push(format!("{same} variables share a name with another"));
-        }
-        for ((array, _), variable) in model.store.arrays.iter().zip(&model.variables) {
-            if let Body::External { name, .. } = &array.body {
-                model.notes.push(format!("the values of \"{}\" are in another file, \"{name}\", which isn't opened", variable.path));
-            }
         }
         let palettes = self.directory.of(301).count();
         if palettes > 0 {
