@@ -481,6 +481,12 @@ fn data(v: &Value, ctx: &mut Ctx) -> (Source, Option<String>) {
     };
     source::note_login(connection, ctx);
     let read = source::read(connection, ctx);
+    if let Some(e) = table.get("displayExpressionInfo") {
+        ctx.pass(e);
+        if strs(e, "expression").is_some_and(|e| !e.trim().is_empty()) {
+            ctx.dropped(LossCode::DroppedArcgisSetting, "the expression its features go by in lists and popups: a field names them");
+        }
+    }
     // The definition queries it can switch between: the one on is the layer's own.
     let own = strs(table, "definitionExpression").map(str::to_string);
     for choice in list(table, "definitionFilterChoices") {
@@ -620,6 +626,8 @@ fn layer(v: &Value, uri: &str, place: Place, reference_scale: f64, ctx: &mut Ctx
             if let Some(c) = v.get("colorizer") {
                 raster::read(c, &mut style, ctx);
             }
+            // How ArcGIS shows its attribute table; the values are the raster's own.
+            pass(v, "attributeTable", ctx);
             let source = match v.get("dataConnection").or_else(|| v.get("serviceConnection")) {
                 Some(c) => source::read(c, ctx).source,
                 None => Source::Other { provider: String::new() },
@@ -632,6 +640,9 @@ fn layer(v: &Value, uri: &str, place: Place, reference_scale: f64, ctx: &mut Ctx
                 None => Source::Other { provider: String::new() },
             };
             sublayers(v, &mut source, ctx);
+            // Written for every service, with nothing that says either is used.
+            pass(v, "backgroundColor", ctx);
+            pass(v, "transparentColor", ctx);
             bare(v, uri, "raster", source, None)
         }
         "CIMVectorTileLayer" => {
