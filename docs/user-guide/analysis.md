@@ -2749,8 +2749,9 @@ their name.
 - When you rename a layer, a saved input node follows the new name if the layer is
   unambiguous. If only the capitalization changes, the input keeps its spelling
   and still finds the layer. A layer name entered directly in a tool parameter stays as written.
-  If a notice says a saved model still uses the old name, check the parameter before
-  running the model again.
+  Check any parameters that still use the old name before running the model again.
+  If a tool is unavailable, RustGIS warns when a parameter matches the old name
+  but cannot tell whether the tool uses it as a layer.
 - Select a node to set its parameters there; **Keep this result** adds an output for it.
 - Drag the background to pan, Ctrl+wheel (or pinch) to zoom; **Arrange** lays the nodes out
   along the flow and **Fit** shows the whole model. Delete removes the selected node or wire,

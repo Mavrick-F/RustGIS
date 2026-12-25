@@ -14179,11 +14179,11 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
     }
     let mut saved_inputs = 0;
     // A graph can run on another map where the same input selects a table by name or id.
-    let table_fallback =
-        s.project.maps.len() > 1 && [old, new].iter().any(|name| crate::project::find_table(&s.project.tables, name).is_some());
+    let table_fallback = s.project.maps.len() > 1 && crate::model::rename_conflicts_with_table(&s.project, old, new);
+    let mut unchecked = 0usize;
     let mut table_inputs = 0usize;
     for model in &mut s.project.models {
-        saved_inputs += crate::model::follow_layer_rename(model, old, &mut |name| {
+        saved_inputs += crate::model::follow_layer_rename(model, old, &mut unchecked, &mut |name| {
             if table_fallback && name.eq_ignore_ascii_case(old) {
                 table_inputs += 1;
             } else {
@@ -14207,11 +14207,19 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
             [("count", table_inputs.to_string().into()), ("old", old.to_string().into())],
         ), false);
     }
+    if unchecked > 0 {
+        let key = if unchecked == 1 {
+            "{count} saved tool parameter may refer to '{old}'. The tool is unavailable."
+        } else {
+            "{count} saved tool parameters may refer to '{old}'. Their tools are unavailable."
+        };
+        s.notify_text(NoticeText::format(key, [("count", unchecked.to_string().into()), ("old", old.to_string().into())]), false);
+    }
     if saved_inputs > 0 {
         let key = if saved_inputs == 1 {
-            "{count} saved model input still names '{old}'. Check the saved tool parameters."
+            "{count} layer input in saved tool parameters still names '{old}'. Check before running."
         } else {
-            "{count} saved model inputs still name '{old}'. Check the saved tool parameters."
+            "{count} layer inputs in saved tool parameters still name '{old}'. Check before running."
         };
         s.notify_text(NoticeText::format(key, [("count", saved_inputs.to_string().into()), ("old", old.to_string().into())]), false);
     }

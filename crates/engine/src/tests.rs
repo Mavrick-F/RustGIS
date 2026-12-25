@@ -34047,6 +34047,36 @@ fn layer_rename_preserves_ambiguous_model_input_spelling() {
 }
 
 #[test]
+fn layer_rename_warns_when_a_saved_tool_cannot_be_checked() {
+    let mut s = world();
+    s.run(
+        "model.new",
+        &json!({"name":"Offline","graph":{
+            "nodes":[
+                {"id":"i","kind":"input","x":0,"y":0,"layer":"Countries"},
+                {"id":"t","kind":"tool","x":200,"y":0,"tool":"unavailable_tool","params":{"source":" Cities ","wired":"Rivers"}}
+            ],
+            "edges":[{"from":"i","fromPort":"out","to":"t","toPort":"wired"}]
+        }}),
+    )
+    .unwrap();
+    // Steps can outlive a provider that was present when the model was made.
+    s.project.models.push(crate::project::Model {
+        name: "Offline steps".into(),
+        graph: None,
+        steps: vec![crate::project::ModelStep { tool: "unavailable_tool".into(), params: json!({"layers":["Cities","Lakes"]}) }],
+    });
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Rivers","name":"Streams"})).unwrap();
+    assert!(s.notices_since(mark).is_empty());
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].text.contains("2 saved tool parameters"));
+    assert!(notices[0].text.contains("unavailable"));
+}
+
+#[test]
 fn layer_rename_reports_saved_tool_inputs_without_rewriting_them() {
     let mut s = world();
     s.run(
@@ -34071,10 +34101,10 @@ fn layer_rename_reports_saved_tool_inputs_without_rewriting_them() {
     s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
     let notices = s.notices_since(mark);
     assert_eq!(notices.len(), 1);
-    assert!(notices[0].text.contains("2 saved model inputs still name 'Cities'"));
+    assert!(notices[0].text.contains("2 layer inputs in saved tool parameters still name 'Cities'"));
     let mark = s.notice_mark();
     s.run("layer.rename", &json!({"layer":"Countries","name":"Nations"})).unwrap();
-    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("1 saved model input still names 'Countries'")));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("1 layer input in saved tool parameters still names 'Countries'")));
     assert_eq!(serde_json::to_value(&s.project.models).unwrap(), models);
 }
 
