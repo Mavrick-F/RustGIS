@@ -156,9 +156,14 @@ plans, limits and errors. Datasets are variables, Vgroups are groups, and the fi
 variables along its records. Raster images are variables of rows, columns and colours.
 
 - Read: datasets of the SD interface and of the one before it, plain, chunked, in linked blocks, and
-  packed with deflate, RLE, skipping Huffman or n-bit; dimensions and their scales; attributes;
-  tables; images, plain or RLE; labels and descriptions.
-- An error that says so: SZIP, JPEG and IMCOMP coding, and elements kept in another file.
+  packed with deflate, SZIP, RLE, skipping Huffman or n-bit; dimensions and their scales;
+  attributes; tables; images of any type of number, whole or in chunks, and IMCOMP ones; labels and
+  descriptions. Values kept in another file are read through `File::read_with`, as in HDF5.
+- An error that says so: JPEG images, SZIP by releases before its second revision, which weren't
+  tried, and chunks in another file.
+- A chunked image that isn't square takes whole rows of chunks for any window: HDF4 numbers the
+  points of such an image across its chunks in a way that has no rectangles.
+- Unlimited datasets that share a dimension all get its longest length, as in NetCDF.
 - Palettes are counted in `File::notes`, not read.
 - `cf::Packing` follows HDF4's own rule, `scale * (n - offset)`, where a dataset has the attributes
   that `SDsetcal` writes (`calibrated_nt` is the sign). Some products, such as MODIS vegetation
@@ -166,7 +171,8 @@ variables along its records. Raster images are variables of rows, columns and co
 - A packed element that isn't chunked has to be read and unpacked from its start.
 
 `tests/data/make_hdf4.c` makes the test files with libhdf4 and writes down what it reads in them.
-`tests/hdf4.rs` compares every dataset and image with that, and any window with the whole.
+`tests/hdf4.rs` compares every dataset and image with that, and any window with the whole. `hdf4_szip.hdf` came from a libhdf4 built with SZIP, which
+the packaged ones aren't.
 
 ## HDF-EOS
 

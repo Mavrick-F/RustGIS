@@ -1,6 +1,6 @@
 //! HDF4's own ways to compress an element: run lengths, skipping Huffman and n-bit.
 
-use crate::{Result, format_error, zeroed};
+use crate::{Error, Result, filters, format_error, zeroed};
 
 /// How a compressed element's bytes were made.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +15,8 @@ pub(super) enum Coder {
     Huffman(usize),
     Deflate(u32),
     Szip(Szip),
+    /// Two colours for each block of 4 by 4 points, of an image as wide as this.
+    Imcomp(u64),
     /// One this reader doesn't undo.
     Other(String),
 }
@@ -49,6 +51,54 @@ pub(super) fn check_ratio(raw: usize, times: usize, len: usize) -> Result<()> {
         return format_error(format!("{raw} compressed bytes are too few for {len}"));
     }
     Ok(())
+}
+
+/// The first `len` of the `whole` bytes that szip packed. In front are a byte that is 1 for values
+/// left as they are, and the length of the rest.
+pub(super) fn szip(raw: &[u8], len: usize, whole: u64, coder: &Szip, most: u64) -> Result<Vec<u8>> {
+    /// Set by the releases whose files were tried.
+    const SECOND_REVISION: u32 = 0x1_0000;
+    let Some((&[plain, a, b, c, d], rest)) = raw.split_first_chunk() else { return early() };
+    let Some(rest) = rest.get(..u32::from_be_bytes([a, b, c, d]) as usize) else { return early() };
+    if plain != 0 {
+        return rest.get(..len).map_or_else(early, |bytes| Ok(bytes.to_vec()));
+    }
+    if coder.mask & SECOND_REVISION == 0 {
+        return Err(Error::Unsupported("values that an early release of HDF4 compressed with szip can't be read".into()));
+    }
+    let limit = usize::try_from(whole.min(most)).unwrap_or(usize::MAX);
+    let Ok(size) = u32::try_from(limit) else { return format_error("compressed data is over 4 GiB") };
+    let client = [coder.mask & 0xff, coder.block.into(), coder.bits.into(), coder.scanline];
+    let input = [size.to_le_bytes().as_slice(), rest].concat();
+    let mut out = filters::apply(filters::SZIP, &client, input.into(), limit, limit)?.into_owned();
+    if out.len() < len {
+        return early();
+    }
+    out.truncate(len);
+    Ok(out)
+}
+
+/// An image from its blocks, in rows: a bit for each point that is set for the first of the two
+/// colours after them.
+pub(super) fn imcomp(raw: &[u8], len: usize, width: u64) -> Result<Vec<u8>> {
+    check_ratio(raw.len(), 4, len)?;
+    let width = usize::try_from(width).unwrap_or(usize::MAX);
+    if width == 0 || !width.is_multiple_of(4) || !len.is_multiple_of(width.saturating_mul(4)) {
+        return format_error("an image's size isn't a multiple of its blocks'");
+    }
+    let mut out = zeroed(len)?;
+    let blocks = raw.as_chunks::<4>().0.chunks(width / 4);
+    for (rows, blocks) in out.chunks_exact_mut(4 * width).zip(blocks) {
+        for (y, row) in rows.chunks_exact_mut(width).enumerate() {
+            for (points, &[high, low, first, second]) in row.as_chunks_mut::<4>().0.iter_mut().zip(blocks) {
+                let bits = u16::from_be_bytes([high, low]) << (4 * y);
+                for (x, point) in points.iter_mut().enumerate() {
+                    *point = if bits << x & 0x8000 != 0 { first } else { second };
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The first `len` bytes of a run-length stream. A first byte of 128 and up stands for that many
@@ -176,4 +226,29 @@ pub(super) fn huffman(raw: &[u8], len: usize, trees: usize) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_of_two_colours() {
+        // As HDF4 4.2.16 stores the first of an image's blocks, twice.
+        let raw = [0x13, 0xdf, 0, 1, 0x13, 0xdf, 0, 1];
+        let rows = [[1, 1, 1, 0], [1, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 0]];
+        assert_eq!(imcomp(&raw, 32, 8).unwrap(), rows.map(|r| [r, r]).as_flattened().as_flattened());
+        assert_eq!(imcomp(&raw, 32, 4).unwrap(), [rows, rows].as_flattened().as_flattened());
+        assert!(imcomp(&raw, 32, 5).is_err() && imcomp(&raw, 48, 4).is_err() && imcomp(&raw, 32, 0).is_err());
+    }
+
+    #[test]
+    fn szip_that_is_cut_short_or_of_an_early_release() {
+        let coder = Szip { mask: 0x1_0020, scanline: 8, bits: 8, block: 8 };
+        assert_eq!(szip(&[1, 0, 0, 0, 3, 7, 8, 9], 3, 3, &coder, 100).unwrap(), [7, 8, 9]);
+        assert!(matches!(szip(&[1, 0, 0, 0, 4, 7, 8, 9], 3, 3, &coder, 100), Err(Error::Format(_))));
+        assert!(matches!(szip(&[1, 0, 0], 3, 3, &coder, 100), Err(Error::Format(_))));
+        let early = Szip { mask: 0x20, ..coder };
+        assert!(matches!(szip(&[0, 0, 0, 0, 1, 0], 3, 3, &early, 100), Err(Error::Unsupported(_))));
+    }
 }
