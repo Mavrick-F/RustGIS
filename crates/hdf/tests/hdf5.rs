@@ -2,6 +2,7 @@
 //! and damaged copies of them.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Mutex;
@@ -9,10 +10,11 @@ use std::sync::Mutex;
 use rustgis_hdf::hdf5::{Charset, Dataset, Datatype, File, Files, Kind, Layout, Object, Region, Selection, Target, Value, Values};
 use rustgis_hdf::{Control, Error, LocalFile, Result, Source};
 
-const FILES: [&str; 13] = [
+const FILES: [&str; 14] = [
     "old",
     "new",
     "user_block",
+    "checked",
     "edges",
     "small_nodes",
     "types",
@@ -553,4 +555,66 @@ fn damaged_files_end_in_errors_new() {
 #[test]
 fn damaged_files_end_in_errors_small() {
     damage(&["types", "shared_list", "shared_tree", "packed_names", "virtual", "outside", "image", "references"], 5, rounds(200));
+}
+
+/// Everything in a file by path, and whether something in it is said to be wrong or left out.
+fn contents(data: &[u8]) -> (BTreeMap<String, String>, bool) {
+    let data = &data.to_vec();
+    let mut found = BTreeMap::new();
+    let Ok(file) = File::open(data) else { return (found, true) };
+    let mut told = !file.notes().is_empty();
+    let mut todo = vec![(String::new(), file.root(data))];
+    while let Some((path, object)) = todo.pop() {
+        let Ok(object) = object else {
+            told = true;
+            continue;
+        };
+        let attributes = object.attributes(data);
+        told |= attributes.is_err();
+        for a in attributes.unwrap_or_default() {
+            match a.read(data) {
+                Ok(v) => drop(found.insert(format!("{path}@{}", a.name), format!("{:?} {v:?}", a.space))),
+                Err(_) => told = true,
+            }
+        }
+        match object.kind() {
+            Kind::Group => match object.links(data) {
+                Ok(links) => todo.extend(links.into_iter().map(|link| {
+                    let Target::Object(at) = link.target else { panic!("the file has no such link") };
+                    (format!("{path}/{}", link.name), file.object_at(data, at))
+                })),
+                Err(_) => told = true,
+            },
+            Kind::Dataset => match object.dataset(data).and_then(|d| {
+                let values = d.read(data, &Selection::all(d.shape()), &Control { max_bytes: 1 << 20, ..Control::default() })?;
+                told |= !d.notes().is_empty() || !values.notes().is_empty();
+                Ok(format!("{:?} {:?} {values:?}", d.shape(), d.max_shape()))
+            }) {
+                Ok(values) => drop(found.insert(path, values)),
+                Err(_) => told = true,
+            },
+            _ => told = true,
+        }
+    }
+    (found, told)
+}
+
+/// Where HDF5 keeps checksums, damage never passes for values.
+#[test]
+fn checksums_catch_every_changed_byte() {
+    let mut data = load("checked");
+    let (whole, told) = contents(&data);
+    assert!(!told && whole.len() == 15, "{} things", whole.len());
+    let mut caught = 0;
+    let step = if rounds(1) > 1 { 1 } else { 5 };
+    for at in (0..data.len()).step_by(step) {
+        for change in [1, 0xff] {
+            data[at] ^= change;
+            let (found, told) = contents(&data);
+            assert!(told || found == whole, "byte {at} changed by {change:#x} in silence");
+            caught += usize::from(told);
+            data[at] ^= change;
+        }
+    }
+    assert!(caught * 3 > data.len() * 2 / step, "only {caught} of {} were caught", data.len() * 2 / step);
 }

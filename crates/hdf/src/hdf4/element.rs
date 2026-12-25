@@ -15,6 +15,8 @@ use crate::{Control, Error, Result, Source, filters, format_error, zeroed};
 const BLOCK: u64 = 1 << 16;
 /// The largest piece of metadata.
 const MAX_META: u64 = 1 << 26;
+/// The most bytes of one value in a chunk: all the colours of a point are one there.
+const MAX_VALUE: usize = 1 << 16;
 /// Elements inside elements.
 const MAX_DEPTH: u32 = 4;
 
@@ -126,7 +128,7 @@ impl<'a> Meta<'a> {
             wanted.extend((range.start / BLOCK..range.end.div_ceil(BLOCK)).filter(|n| !blocks.borrow().contains_key(n)));
         }
         let wanted: Vec<_> = wanted.into_iter().map(|n| n * BLOCK..((n + 1) * BLOCK).min(file)).collect();
-        self.src.prepare(&crate::coalesce(&wanted, 0, u64::MAX))
+        self.src.prepare(&crate::coalesce(&wanted, 0, u64::MAX, 0))
     }
 }
 
@@ -217,7 +219,7 @@ impl Directory {
         if !place.special {
             return meta.bytes(place.at, place.len);
         }
-        let body = self.resolve(meta, id)?;
+        let body = self.resolve(meta, id)?.in_this_file()?;
         if body.len() > MAX_META {
             return Err(Error::TooLarge(format!("a record of {} bytes in the file's directory", body.len())));
         }
@@ -242,9 +244,9 @@ impl Directory {
             1 => self.linked(meta, &mut head),
             2 => {
                 let len = u64::from(head.u32()?);
-                head.u32()?;
+                let at = u64::from(head.u32()?);
                 let size = head.u32()?;
-                Ok(Body::External { name: text(head.take(size as usize)?), len })
+                Ok(Body::External { name: text(head.take(size as usize)?), range: at..at.saturating_add(len) })
             }
             3 => {
                 head.u16()?;
@@ -333,7 +335,7 @@ impl Directory {
                 // Reading follows the header itself, so a wrong guess here costs a request.
                 Some(more) => add(ranges, end..end.saturating_add(*more)),
                 None => {
-                    let body = self.resolve(meta, id)?;
+                    let body = self.resolve(meta, id)?.in_this_file()?;
                     body.ranges(0..body.len(), ranges);
                 }
             }
@@ -399,7 +401,7 @@ fn chunked(head: &mut Record<'_>) -> Result<Chunked> {
     let table = head.id()?;
     head.id()?;
     let rank = head.u32()?;
-    if rank == 0 || rank > 32 || !(1..=8).contains(&size) || table.0 != VDATA {
+    if rank == 0 || rank > 32 || !(1..=MAX_VALUE).contains(&size) || table.0 != VDATA {
         return format_error("an array's chunks are described wrongly");
     }
     let (mut shape, mut chunk) = (Vec::new(), Vec::new());
@@ -434,10 +436,10 @@ pub(super) enum Body {
         len: u64,
         blocks: Vec<(u64, Option<Range<u64>>)>,
     },
-    /// In another file.
+    /// In another file: the source that the values are read from is then that one.
     External {
         name: String,
-        len: u64,
+        range: Range<u64>,
     },
     Compressed {
         len: u64,
@@ -448,11 +450,28 @@ pub(super) enum Body {
 }
 
 impl Body {
+    /// The other file that the bytes are in.
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            Self::External { name, .. } => Some(name),
+            Self::Compressed { stored, .. } => stored.file(),
+            _ => None,
+        }
+    }
+
+    /// Refuses an element that is in another file where one can't be.
+    pub fn in_this_file(self) -> Result<Self> {
+        match self.file() {
+            Some(name) => Err(Error::Unsupported(format!("a part of the file's own records is in another file, \"{name}\""))),
+            None => Ok(self),
+        }
+    }
+
     pub fn len(&self) -> u64 {
         match self {
             Self::Empty => 0,
-            Self::Plain(range) => range.end - range.start,
-            Self::Linked { len, .. } | Self::External { len, .. } | Self::Compressed { len, .. } => *len,
+            Self::Plain(range) | Self::External { range, .. } => range.end - range.start,
+            Self::Linked { len, .. } | Self::Compressed { len, .. } => *len,
             Self::Chunked(chunked) => chunked.count.saturating_mul(chunked.size as u64),
         }
     }
@@ -461,7 +480,7 @@ impl Body {
     /// none where a block is missing. For an element stored as it is.
     fn parts(&self, part: Range<u64>, mut each: impl FnMut(u64, u64, Option<u64>)) {
         match self {
-            Self::Plain(range) => {
+            Self::Plain(range) | Self::External { range, .. } => {
                 let end = part.end.min(range.end - range.start);
                 if part.start < end {
                     each(part.start, end - part.start, Some(range.start + part.start));
@@ -502,9 +521,6 @@ impl Body {
     /// Fills `out` from byte `at` of an element that isn't compressed. Bytes past its end are left
     /// as they are, and missing blocks are zeros.
     pub fn read_into(&self, src: &dyn Source, at: u64, out: &mut [u8]) -> Result<()> {
-        if let Self::External { name, .. } = self {
-            return Err(Error::Unsupported(format!("the values are in another file, \"{name}\", which isn't opened")));
-        }
         let mut result = Ok(());
         self.parts(at..at.saturating_add(out.len() as u64), |place, len, from| {
             let start = (place - at) as usize;
@@ -554,7 +570,8 @@ impl Body {
                 out.truncate(len);
                 Ok(out)
             }
-            Coder::Szip(_) => Err(Error::Unsupported("values compressed with szip in an HDF4 file can't be read".into())),
+            Coder::Imcomp(width) => coders::imcomp(&raw, len, *width),
+            Coder::Szip(coder) => coders::szip(&raw, len, *whole, coder, control.max_bytes),
             Coder::Other(name) => Err(Error::Unsupported(format!("values compressed with {name} can't be read"))),
         }
     }

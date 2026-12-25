@@ -6,10 +6,10 @@ use std::ops::Range;
 use std::sync::Mutex;
 
 use rustgis_hdf::eos::{Corner, Eos};
-use rustgis_hdf::netcdf::{File, Format, Selection, Type, Values, cf};
+use rustgis_hdf::netcdf::{File, Files, Format, Selection, Type, Values, cf};
 use rustgis_hdf::{Control, Error, Result, Source};
 
-const FILES: [&str; 5] = ["hdf4_data", "hdf4_old", "hdf4_tables", "hdf4_colours", "eos"];
+const FILES: [&str; 7] = ["hdf4_data", "hdf4_old", "hdf4_tables", "hdf4_colours", "hdf4_images", "hdf4_szip", "eos"];
 
 fn load(name: &str) -> Vec<u8> {
     std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name)).unwrap()
@@ -86,7 +86,7 @@ fn values_are_those_the_library_reads() {
             count += 1;
         }
     }
-    assert_eq!(count, 41);
+    assert_eq!(count, 53);
 }
 
 /// A source that holds only some ranges, as one that fetches them does.
@@ -179,7 +179,7 @@ fn scales_attributes_and_calibration() {
     assert!((packing.unpack_number(105.0) - 2.0).abs() < 1e-12 && packing.unpack_number(-28672.0).is_nan());
     let grows = &file.variables[find(&file, "grows_a")];
     assert!(file.dimensions[grows.dimensions[0]].unlimited);
-    let label = file.variables.iter().find_map(|v| v.attribute("label")).unwrap();
+    let label = file.variables.iter().find_map(|v| v.attribute("anno_label-1")).unwrap();
     assert_eq!(label.text().unwrap(), "a label");
 
     let data = hdf("hdf4_old");
@@ -189,6 +189,42 @@ fn scales_attributes_and_calibration() {
     assert_eq!(texts, ["Old label", "K", "F7.2", "polar"]);
     let columns = cf::coordinate_variable(&file, old.dimensions[1]).unwrap();
     assert_eq!(file.variables[columns].attribute("units").unwrap().text().unwrap(), "m");
+}
+
+#[test]
+fn attributes_and_missing_values_of_images() {
+    let data = hdf("hdf4_images");
+    let file = File::open(&data).unwrap();
+    assert_eq!(file.groups[0].attribute("campaign").unwrap().text().unwrap(), "summer");
+    let empty = find(&file, "empty");
+    // One value for each colour.
+    assert_eq!(file.variables[empty].attribute("FillValue"), Some(&Values::Short(vec![-1, 300, 7])));
+    let window = Selection::new(vec![1, 2, 1], vec![1, 2, 2]);
+    assert_eq!(file.read(&data, empty, &window, &Control::default()).unwrap(), Values::Short(vec![300, 7, 300, 7]));
+}
+
+struct Beside(Vec<u8>);
+
+impl Files for Beside {
+    fn open(&self, name: &str) -> Result<Option<&dyn Source>> {
+        Ok((name == "hdf4_outside.dat").then_some(&self.0 as &dyn Source))
+    }
+}
+
+#[test]
+fn values_in_another_file() {
+    let data = hdf("hdf4_outside");
+    let file = File::open(&data).unwrap();
+    let outside = find(&file, "outside");
+    assert_eq!(file.variables[outside].file.as_deref(), Some("hdf4_outside.dat"));
+    let all = Selection::all(&[3, 4]);
+    let read = |bytes: Vec<u8>| file.read_with(&data, Some(&Beside(bytes)), outside, &all, &Control::default()).map(|(values, _)| values);
+    let beside = load("hdf4_outside.dat");
+    assert_eq!(file.plan(&beside, outside, &all).unwrap(), vec![10..58; 1]);
+    assert_eq!(read(beside.clone()).unwrap(), Values::Int((0..12).map(|n| n * 100_000 - 5).collect()));
+    assert!(matches!(read(beside[..50].to_vec()), Err(Error::Truncated { .. })));
+    let alone = file.read(&data, outside, &all, &Control::default());
+    assert!(matches!(alone, Err(Error::Unsupported(why)) if why.contains("hdf4_outside.dat")));
 }
 
 #[test]

@@ -7,6 +7,8 @@
    hdf4_data.hdf: every coder, chunked and not, chunks nobody wrote, both byte orders, records that
    grow, scales, a calibration and old-style data. hdf4_tables.hdf: tables, groups and
    images. hdf4_colours.hdf: old images with their colours in each order.
+   hdf4_images.hdf: images in chunks and of all kinds of numbers. hdf4_outside.hdf: values in
+   hdf4_outside.dat. hdf4_szip.hdf isn't made here: it takes a libhdf4 built with szip.
    eos.hdf: a grid and a swath. */
 #include <hdf.h>
 #include <mfhdf.h>
@@ -165,6 +167,44 @@ static void tables(void) {
     DFR8addimage("hdf4_tables.hdf", image, COLUMNS, ROWS, COMP_RLE);
 }
 
+/* Images of every size of number, whole and in chunks, and values in a file beside this one. */
+static void images(void) {
+    int32 file = Hopen("hdf4_images.hdf", DFACC_CREATE, 0), images = GRstart(file), start[2] = {0, 0};
+    GRsetattr(images, "campaign", DFNT_CHAR8, 6, "summer");
+    const struct { const char *name; int32 type, bands, size[2]; comp_coder_t coder; int chunked, written; } all[] = {
+        {"wide", DFNT_INT16, 3, {13, 9}, COMP_CODE_DEFLATE, 1, 1},  {"high", DFNT_UINT8, 1, {6, 14}, COMP_CODE_NONE, 1, 1},
+        {"square", DFNT_FLOAT64, 2, {8, 8}, COMP_CODE_RLE, 1, 1},   {"whole", DFNT_FLOAT64, 1, {13, 9}, COMP_CODE_DEFLATE, 0, 1},
+        {"empty", DFNT_INT16, 3, {5, 4}, COMP_CODE_NONE, 0, 0},
+    };
+    for (int i = 0; i < 5; i++) {
+        int32 size[2] = {all[i].size[0], all[i].size[1]};
+        int32 image = GRcreate(images, all[i].name, all[i].bands, all[i].type, MFGR_INTERLACE_PIXEL, size);
+        int16 missing[3] = {-1, 300, 7};
+        if (!all[i].written) GRsetattr(image, "FillValue", DFNT_INT16, 3, missing);
+        HDF_CHUNK_DEF chunk;
+        memset(&chunk, 0, sizeof chunk);
+        chunk.comp.chunk_lengths[0] = 5;
+        chunk.comp.chunk_lengths[1] = 3;
+        chunk.comp.comp_type = all[i].coder;
+        chunk.comp.cinfo.deflate.level = 6;
+        if (all[i].chunked) GRsetchunk(image, chunk, all[i].coder ? HDF_CHUNK | HDF_COMP : HDF_CHUNK);
+        else if (all[i].coder) GRsetcompress(image, all[i].coder, &chunk.comp.cinfo);
+        float64 values[ALL * 3];
+        fill(values, all[i].type, size[0] * size[1] * all[i].bands);
+        if (all[i].written) GRwriteimage(image, start, NULL, size, values);
+        GRendaccess(image);
+    }
+    GRend(images);
+    Hclose(file);
+    int32 shape[2] = {3, 4}, sd = SDstart("hdf4_outside.hdf", DFACC_CREATE), set = SDcreate(sd, "outside", DFNT_INT32, 2, shape);
+    int32 numbers[12];
+    for (int i = 0; i < 12; i++) numbers[i] = i * 100000 - 5;
+    SDsetexternalfile(set, "hdf4_outside.dat", 10);
+    SDwritedata(set, start, NULL, shape, numbers);
+    SDendaccess(set);
+    SDend(sd);
+}
+
 static void eos(void) {
     int32 file = GDopen("eos.hdf", DFACC_CREATE), tiles[2] = {5, 5};
     float64 upper[2] = {-8895604.157333, 4447802.078667}, lower[2] = {-7783653.637667, 3335851.559}, radius[13] = {6371007.181};
@@ -234,7 +274,7 @@ static void expect(const char *name) {
             GRendaccess(image);
             continue;
         }
-        size_t len = (size_t)size[0] * size[1] * bands;
+        size_t len = (size_t)DFKNTsize(type | DFNT_NATIVE) * size[0] * size[1] * bands;
         uint8 *bytes = calloc(len, 1);
         GRreqimageil(image, MFGR_INTERLACE_PIXEL);
         if (GRreadimage(image, start, NULL, size, bytes) == 0) line(to, label, bands == 1 ? 2 : 3, shape, bytes, len);
@@ -261,11 +301,13 @@ static void expect(const char *name) {
 int main(void) {
     data();
     tables();
+    images();
     eos();
     expect("hdf4_data");
     expect("hdf4_old");
     expect("hdf4_tables");
     expect("hdf4_colours");
+    expect("hdf4_images");
     expect("eos");
     return 0;
 }

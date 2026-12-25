@@ -181,6 +181,15 @@ fn find<'a>(attributes: &'a [Attribute], name: &str) -> Option<&'a Values> {
     attributes.iter().find(|a| a.name == name).map(|a| &a.values)
 }
 
+impl Variable {
+    /// Where its values are: in the file itself, or in the one that [`file`](Self::file) names.
+    fn source<'a>(&self, src: &'a dyn Source, files: Option<&'a dyn Files>) -> Result<&'a dyn Source> {
+        let Some(name) = &self.file else { return Ok(src) };
+        let found = files.map(|files| files.open(name)).transpose()?.flatten();
+        found.ok_or_else(|| Error::Unsupported(format!("the variable's values are in \"{name}\", which isn't there")))
+    }
+}
+
 impl File {
     /// Whether a file starting with `bytes` may be one this reads. An HDF5 file can have its
     /// signature further on.
@@ -333,6 +342,7 @@ impl File {
             Store::Hdf4(store) => {
                 let description = self.variable(variable)?;
                 check_selection(selection, &description.shape)?;
+                let src = description.source(src, files)?;
                 Ok((store.read(src, variable, description.datatype, selection, control)?, Vec::new()))
             }
             Store::Hdf5(datasets) => {
@@ -341,14 +351,7 @@ impl File {
                 let Some(dataset) = datasets.get(variable) else {
                     return format_error(format!("the file has no variable {variable}"));
                 };
-                let src = match &description.file {
-                    None => src,
-                    Some(name) => files
-                        .map(|files| files.open(name))
-                        .transpose()?
-                        .flatten()
-                        .ok_or_else(|| Error::Unsupported(format!("the variable's values are in \"{name}\", which isn't there")))?,
-                };
+                let src = description.source(src, files)?;
                 enhanced::read((src, files), description, dataset, selection, control)
             }
         }
