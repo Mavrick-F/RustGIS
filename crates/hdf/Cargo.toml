@@ -13,3 +13,6 @@ thiserror = { workspace = true }
 miniz_oxide = { workspace = true }
 lz4_flex = { workspace = true }
 ruzstd = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

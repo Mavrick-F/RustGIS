@@ -5505,6 +5505,7 @@ dependencies = [
  "lz4_flex",
  "miniz_oxide 0.9.1",
  "ruzstd",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
