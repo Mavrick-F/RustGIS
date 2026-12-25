@@ -75,8 +75,8 @@ fn a_dash_pattern_meets_the_lines_ends_as_its_fit_says() {
 
 #[test]
 fn corners_hold_a_dash_pattern() {
-    // 40 points across, 30 down, 40 back and open: three sides, a pattern of 16.
-    let line = Geometry::Line(vec![vec![at(20.0, 10.0), at(60.0, 10.0), at(60.0, 40.0), at(20.0, 40.0)]]);
+    // 40 points across, 30 down, 34 back and open: three sides, a pattern of 16.
+    let line = Geometry::Line(vec![vec![at(20.0, 10.0), at(60.0, 10.0), at(60.0, 40.0), at(26.0, 40.0)]]);
     let of = |fit: LineFit, line: &Geometry, ty: GeometryType| {
         let s = LineStroke {
             color: Some(RED),
