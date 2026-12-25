@@ -117,25 +117,61 @@ pub fn find(name: &str) -> Option<u16> {
 /// A family this machine lacks draws in one of like widths where there is one ([`stand_ins`]), so
 /// a text breaks and ends about where it did on the machine it was made on.
 pub fn find_ready(name: &str) -> Option<u16> {
-    let families = available()?;
+    like_in(available()?, name)
+}
+
+/// [`find_ready`], waiting for the families to be indexed: for a drawing that is kept.
+pub fn find_like(name: &str) -> Option<u16> {
+    like_in(installed(), name)
+}
+
+fn like_in(families: &[Family], name: &str) -> Option<u16> {
     find_in(families, name).or_else(|| stand_ins(name).iter().find_map(|other| find_in(families, other)))
 }
 
 /// The families whose letters are as wide as `name`'s, or nearly, best first; none for a family
 /// not known here, which draws in the label font. The free families were made to the widths of
-/// those they stand for; Tahoma's and Segoe UI's lines run within a hundredth or two of Arial's.
+/// those they stand for; Tahoma's and Segoe UI's lines run within a hundredth or two of Arial's,
+/// which ArcGIS itself sets a font it lacks in. The rest are of like shape, not width.
 fn stand_ins(name: &str) -> &'static [&'static str] {
     const ARIAL: &[&str] = &["Arial", "Liberation Sans", "Arimo", "Helvetica", "Nimbus Sans", "FreeSans"];
+    const GOTHIC: &[&str] = &["URW Gothic", "TeX Gyre Adventor", "Arial", "Liberation Sans", "Arimo", "Helvetica", "Nimbus Sans"];
+    const CALIBRI: &[&str] = &["Carlito", "Arial", "Liberation Sans", "Arimo", "Helvetica", "Nimbus Sans"];
+    const VERDANA: &[&str] = &["DejaVu Sans", "Bitstream Vera Sans"];
+    const CAMBRIA: &[&str] = &["Caladea", "Times New Roman", "Liberation Serif", "Tinos", "Times", "Nimbus Roman"];
+    const GEORGIA: &[&str] = &["Gelasio", "Times New Roman", "Liberation Serif", "Tinos", "Times", "Nimbus Roman"];
     const TIMES: &[&str] = &["Times New Roman", "Liberation Serif", "Tinos", "Times", "Nimbus Roman", "FreeSerif"];
     const COURIER: &[&str] = &["Courier New", "Liberation Mono", "Cousine", "Courier", "Nimbus Mono PS", "FreeMono"];
-    let known: [(&[&str], &'static [&'static str]); 7] = [
-        (&["Arial", "Helvetica", "Tahoma", "Segoe UI", "Microsoft Sans Serif", "MS Sans Serif", "Arial Unicode MS"], ARIAL),
-        (&["Times New Roman", "Times"], TIMES),
-        (&["Courier New", "Courier"], COURIER),
-        (&["Calibri"], &["Carlito"]),
-        (&["Cambria"], &["Caladea"]),
-        (&["Georgia"], &["Gelasio"]),
-        (&["Verdana"], &["DejaVu Sans", "Bitstream Vera Sans"]),
+    let known: [(&[&str], &'static [&'static str]); 8] = [
+        (
+            &[
+                "Arial",
+                "Helvetica",
+                "Tahoma",
+                "Segoe UI",
+                "Microsoft Sans Serif",
+                "MS Sans Serif",
+                "Arial Unicode MS",
+                "Trebuchet MS",
+                "Franklin Gothic Medium",
+                "Franklin Gothic Book",
+                "Gill Sans MT",
+                "Corbel",
+                "Candara",
+                "Lucida Sans Unicode",
+                "Aptos",
+                "Avenir Next",
+                "Avenir Next World",
+            ],
+            ARIAL,
+        ),
+        (&["Times New Roman", "Times", "Garamond", "Book Antiqua", "Palatino Linotype", "Constantia", "Century"], TIMES),
+        (&["Courier New", "Courier", "Consolas", "Lucida Console"], COURIER),
+        (&["Century Gothic"], GOTHIC),
+        (&["Calibri"], CALIBRI),
+        (&["Cambria"], CAMBRIA),
+        (&["Georgia"], GEORGIA),
+        (&["Verdana"], VERDANA),
     ];
     let name = name.trim();
     known.into_iter().find(|(names, _)| names.iter().any(|n| n.eq_ignore_ascii_case(name))).map_or(&[], |(_, like)| like)
@@ -455,7 +491,12 @@ mod tests {
         if let Some(f) = all.iter().find(|f| f.listed) {
             assert_eq!(find_ready(&f.name), find(&f.name));
         }
-        assert!(find_ready("No Such Family").is_none());
+        assert!(find_ready("No Such Family").is_none() && find_like("No Such Family").is_none());
+        // A drawing that waits for the index and one that doesn't take the same family.
+        for name in ["Tahoma", "Segoe UI", "Century Gothic", "Calibri", "Georgia"] {
+            assert_eq!(find_like(name), find_ready(name));
+            assert!(find_like(name).is_some() || find("Liberation Sans").is_none());
+        }
     }
 
     #[test]

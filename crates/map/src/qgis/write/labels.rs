@@ -372,6 +372,9 @@ fn say_class(c: &LabelClass, g: GeometryType, said: &mut Said) {
     if !c.fit.is_off() || !c.abbreviations.is_empty() || c.stretch.is_some() {
         none.push("names fitted to their lines (abbreviated, set or spread)");
     }
+    if g == GeometryType::Point && c.hugs {
+        none.push("labels by the edge of round markers");
+    }
     if g == GeometryType::Polygon && c.parts_in_view().is_some() {
         none.push("labels in the middle of what shows of a polygon");
     }
