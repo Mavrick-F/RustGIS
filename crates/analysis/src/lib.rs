@@ -1079,7 +1079,7 @@ impl<'a> LoopsRead<'a> {
                 None => reads.push((key, ds, these)),
             }
         };
-        for param in spec.params.iter().filter(|param| contributes_geometry(spec, param.name)) {
+        for param in spec.params.iter().filter(|param| contributes_geometry(spec, param.name, p)) {
             let Some(val) = p.get(param.name) else { continue };
             let all_rows = reads_all_rows(spec.id, param.name);
             match param.kind {
@@ -1264,24 +1264,30 @@ fn reads_all_rows(tool: &str, param: &str) -> bool {
 }
 
 /// Whether the features of `param` give their geometry to `spec`'s output, rather than serving
-/// only as a mask, query, join or lookup layer whose heights aren't expected in the result.
-fn contributes_geometry(spec: &ToolSpec, param: &str) -> bool {
-    spec.reads_geometry_of(param)
-        && !matches!(
-            (spec.id, param),
-            ("clip", "clip")
-                | ("erase", "erase")
-                | ("split", "split")
-                | ("intersect", "overlay")
-                | ("identity", "overlay")
-                | ("spatialJoin", "join")
-                | ("near", "near")
-                | ("countPoints", "points")
-                | ("contour", "mask")
-                | ("flowpathCharacteristics", "basins")
-                | ("traceNetwork", "starts" | "barriers")
-                | ("serviceArea", "facilities")
-        )
+/// only as a mask, query, join or lookup layer whose heights aren't expected in the result, or an
+/// optional layer that the chosen mode doesn't read.
+fn contributes_geometry(spec: &ToolSpec, param: &str, p: &Value) -> bool {
+    if !spec.reads_geometry_of(param) {
+        return false;
+    }
+    if (spec.id, param) == ("a5Grid", "input") {
+        return p.get("area").and_then(Value::as_str) == Some("Input Layer");
+    }
+    !matches!(
+        (spec.id, param),
+        ("clip", "clip")
+            | ("erase", "erase")
+            | ("split", "split")
+            | ("intersect", "overlay")
+            | ("identity", "overlay")
+            | ("spatialJoin", "join")
+            | ("near", "near")
+            | ("countPoints", "points")
+            | ("contour", "mask")
+            | ("flowpathCharacteristics", "basins")
+            | ("traceNetwork", "starts" | "barriers")
+            | ("serviceArea", "facilities")
+    )
 }
 
 /// What a tool's vector inputs hold that it can't read as areas: rings that loop around a pole

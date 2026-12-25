@@ -14016,6 +14016,16 @@ mod tests {
         let said = zm_losses(&clipped_pieced);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].starts_with("Clip: 2 feature(s) it read had Z or M values"), "{said:?}");
+
+        // Generate Tessellation (a5Grid): input is only read in "Input Layer" mode, not "World".
+        let grid_world =
+            crate::run("a5Grid", &layer(&[0, 2]), &serde_json::json!({"area": "World", "resolution": 1, "input": "pts"})).unwrap();
+        assert!(zm_losses(&grid_world).is_empty(), "{:?}", grid_world.losses);
+        let grid_input =
+            crate::run("a5Grid", &layer(&[0, 2]), &serde_json::json!({"area": "Input Layer", "resolution": 1, "input": "pts"})).unwrap();
+        let said = zm_losses(&grid_input);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Generate Tessellation: 2 feature(s) it read had Z or M values"), "{said:?}");
     }
 
     struct RasterMap<'a> {
