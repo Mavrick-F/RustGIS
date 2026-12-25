@@ -401,14 +401,14 @@ fn grib2_other_packings_are_left_out_and_said() {
     assert!(r.lost.says("1 field left out: GRIB2 PNG (template 5.41), not read yet"), "{:?}", r.lost);
     // A file with nothing readable is an error naming why.
     let mut c = F2::new(2, 1, vec![1, 2]);
-    c.template5 = 40;
+    c.template5 = 4;
     // The surface's value is scaled: 25 at scale factor 1 is 2.5.
     let mut d = F2::new(2, 1, vec![1, 2]);
     (d.surface_scale, d.surface_value) = (1, 25);
     let r = read_bytes(&grib2_message(&[d]), "t").unwrap();
     assert!(r.bands[0].name.contains(":surface=103:value=2.5:"), "{}", r.bands[0].name);
     let e = read_bytes(&grib2_message(&[c]), "t").unwrap_err().to_string();
-    assert!(e.contains("JPEG 2000 (template 5.40)"), "{e}");
+    assert!(e.contains("IEEE floating point (template 5.4)"), "{e}");
 }
 
 #[test]
@@ -2644,4 +2644,243 @@ fn field_values_stop_filling_when_the_source_fails() {
     });
     assert!(matches!(out, Err(Skip::Cancelled)), "expected Skip::Cancelled");
     assert_eq!(asked, 3, "the fill went on after the source failed");
+}
+
+/// The packed values of [`J2K_SIDES`] and [`J2K_ROW`].
+const J2K_X: [u32; 12] = [0, 1, 4095, 2048, 7, 1000, 3, 2, 512, 77, 4000, 9];
+
+/// [`J2K_X`] as 4 × 3 samples of 12 bits: written by `opj_compress -F 4,3,1,12,u -n 2` (OpenJPEG
+/// 2.5, run only to write it), its comment left out.
+const J2K_SIDES: &str = "\
+    ff4fff5100290000000000040000000300000000000000000000000400000003000000000000000000010b0101ff52000c00\
+    000001000104040001ff5c00074060686870ff90000a0000000000340001ff93dfe024078b99ae46e96cff7fcff0113fc02c\
+    7f8040107cdb97caa7c03f0bc299827f01704699ffd9";
+
+/// [`J2K_X`] as one row of 12 (`-F 12,1,1,12,u -n 1`).
+const J2K_ROW: &str = "\
+    ff4fff51002900000000000c0000000100000000000000000000000c00000001000000000000000000010b0101ff52000c00\
+    000001000004040001ff5c00044060ff90000a0000000000240001ff93dfe04c06ef0e5e0cf09f18f9aa309ad054c0254060\
+    7fffd9";
+
+const J2K_DEEP_X: [u32; 12] = [0, 1, 1048575, 524288, 7, 100000, 65536, 65535, 512, 77, 999999, 9];
+
+/// [`J2K_DEEP_X`] as 4 × 3 samples of 20 bits: section 7 as ecCodes 2.34 writes it
+/// (`grib_set -r -s packingType=grid_jpeg`), its comment left out.
+const J2K_DEEP: &str = "\
+    ff4fff510029000000000004000000030000000000000000000000040000000300000000000000000001130101ff52000c00\
+    000001000104040001ff5c000740a0a8a8b0ff90000a0000000000420001ff93dff95060094b3a1b0d6849b85c0b177fcffc\
+    a8327fe540d1ff4a81801077d4fc8edee2445505131f0bbc62b164bb029735927d77ffd9";
+
+/// 4 × 300 samples of 9 bits, each its row's number (`-F 4,300,1,9,u -n 2`).
+const J2K_TALL: &str = "\
+    ff4fff5100290000000000040000012c0000000000000000000000040000012c00000000000000000001080101ff52000c00\
+    000001000104040001ff5c00074048505058ff90000a0000000000e70001ff93f7f9b0df827e3f50d0128b8fa99c83fa3f24\
+    d5fe0161211b96be458cc43da8809fa1aec43da88062c86cc8ecc8ecc8ecc8ecc8ecc8ecc9da439808836220d88836220d88\
+    836220de33b2aaaaaaaaaaaaaaaaaaaaaaaaaa9caa80000000000000000000000000002a007f128b8fa99c7dafe84f00eb18\
+    ec4420330f94bc6dc8ecc8ecb341cb22290adcda1cc0441b1106c441b110673670955f56caaaaaaaaaaaaaaaaaaaaaa79566\
+    34000000000000000000000000002e209f3bb904aded045808e036291538f4a4fd50c2c09500000287ff7fac00e2004a7fff\
+    d9";
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+/// `f` (its grid, bitmap, R, E, D and bits) packed in template `template`, `count` values in
+/// `payload`.
+fn j2k_message(f: &F2, count: usize, template: u16, payload: &[u8]) -> Vec<u8> {
+    let plain = grib2_message(std::slice::from_ref(f));
+    let (five, six, seven) = (section_at(&plain, 5), section_at(&plain, 6), section_at(&plain, 7));
+    let mut s5 = u(23, 4);
+    s5.push(5);
+    s5.extend(u(count as u64, 4));
+    s5.extend(u(u64::from(template), 2));
+    s5.extend(&plain[five + 11..five + 20]);
+    s5.extend([0, 0, 255]);
+    let mut s7 = u(5 + payload.len() as u64, 4);
+    s7.push(7);
+    s7.extend(payload);
+    message_of(&[&plain[16 + 21..five], &s5, &plain[six..seven], &s7].concat())
+}
+
+/// The first band's values as bits, the file's only notice the sphere's.
+fn clean_bits(message: &[u8]) -> Vec<u32> {
+    let r = read_bytes(message, "t").unwrap();
+    assert!(r.lost.iter().all(|l| l.contains("sphere")), "{:?}", r.lost);
+    r.bands[0].data.iter().map(|v| v.to_bits()).collect()
+}
+
+#[test]
+fn jpeg2000_reads_the_values_simple_packing_does() {
+    // Every scanning order but the staggered, scale factors and a reference, in both template
+    // numbers, the image with the grid's sides or as one row.
+    for scan in [0x00, 0x40, 0x80, 0xc0, 0x20, 0x60, 0x10] {
+        let mut f = F2::new(4, 3, J2K_X.to_vec());
+        (f.scan, f.r, f.e, f.d) = (scan, -273.15, -3, 1);
+        if scan & 0x40 == 0 {
+            f.lat2 = f.lat1 - 1_000_000;
+        }
+        if scan & 0x80 != 0 {
+            (f.lon1, f.lon2) = (f.lon2, f.lon1);
+        }
+        let want = clean_bits(&grib2_message(std::slice::from_ref(&f)));
+        for template in [40, 40000] {
+            for payload in [J2K_SIDES, J2K_ROW] {
+                assert_eq!(clean_bits(&j2k_message(&f, 12, template, &unhex(payload))), want, "{scan:#x}, 5.{template}");
+            }
+        }
+    }
+    // Worked out by hand: (R + X × 2^E) / 10^D.
+    let mut f = F2::new(4, 3, J2K_X.to_vec());
+    (f.r, f.e, f.d) = (5.0, 2, 1);
+    let r = read_bytes(&j2k_message(&f, 12, 40, &unhex(J2K_SIDES)), "t").unwrap();
+    // South to north: the last row laid out is the first scanned.
+    assert!(approx(r.bands[0].data[8], 0.5) && approx(r.bands[0].data[10], 1638.5), "{:?}", r.bands[0].data);
+}
+
+#[test]
+fn jpeg2000_reads_more_than_16_bits() {
+    let mut f = F2::new(4, 3, J2K_DEEP_X.to_vec());
+    f.bits = 20;
+    assert_eq!(clean_bits(&j2k_message(&f, 12, 40, &unhex(J2K_DEEP))), clean_bits(&grib2_message(&[f])));
+}
+
+#[test]
+fn jpeg2000_with_a_bitmap_has_no_value_where_it_masks() {
+    // 12 values on a grid of 5 × 4: the image has no side of the grid's.
+    let keep: Vec<bool> = (0..20).map(|k| k % 5 != 2 && k % 5 != 4).collect();
+    let mut f = F2::new(5, 4, J2K_X.to_vec());
+    f.keep = Some(keep);
+    let want = clean_bits(&grib2_message(std::slice::from_ref(&f)));
+    for payload in [J2K_SIDES, J2K_ROW] {
+        assert_eq!(clean_bits(&j2k_message(&f, 12, 40, &unhex(payload))), want);
+    }
+    assert_eq!(want.iter().filter(|v| f32::from_bits(**v).is_nan()).count(), 8);
+    // A bitmap that masks every point, without a codestream.
+    f.keep = Some(vec![false; 20]);
+    let r = read_bytes(&j2k_message(&f, 0, 40, &[]), "t").unwrap();
+    assert!(r.bands[0].data.iter().all(|v| v.is_nan()));
+}
+
+#[test]
+fn a_jpeg2000_field_of_no_bits_is_constant() {
+    let mut f = F2::new(4, 3, vec![]);
+    (f.bits, f.r, f.d) = (0, 273.5, 1);
+    assert!(clean_bits(&j2k_message(&f, 12, 40, &[])).iter().all(|v| f32::from_bits(*v) == 27.35));
+}
+
+#[test]
+fn jpeg2000_strips_give_the_whole_image() {
+    let data = unhex(J2K_TALL);
+    let want: Vec<u32> = (0..300).flat_map(|y| [y; 4]).collect();
+    // Strips of 128, 256 and all the rows.
+    for (strip, rows) in [(1, 128), (600, 256), (usize::MAX, 384)] {
+        let mut values = jpeg2000::Values::in_strips(&data, 1200, 9, strip).ok().unwrap();
+        assert_eq!(values.rows(), rows);
+        let got: Vec<u32> = (0..1200).map(|_| values.next().ok().unwrap()).collect();
+        assert_eq!(got, want);
+        assert!(values.next().is_err());
+    }
+}
+
+#[test]
+fn damaged_jpeg2000_is_said_as_damaged_and_gives_no_values() {
+    let f = F2::new(4, 3, J2K_X.to_vec());
+    let good = unhex(J2K_SIDES);
+    let said = |f: &F2, count: usize, payload: &[u8], why: &str| {
+        let bad = j2k_message(f, count, 40, payload);
+        refused(&bad, "1 field left out: damaged (");
+        refused(&bad, why);
+        // Beside a field that is read, it is a loss with its code.
+        let mut both = j2k_message(f, 12, 40, &good);
+        if read_bytes(&both, "t").is_ok() {
+            both.extend(&bad);
+            let r = read_bytes(&both, "t").unwrap();
+            assert_eq!(r.bands.len(), 1);
+            let lost: Vec<_> = r.lost.iter().filter(|l| !l.contains("sphere")).collect();
+            assert!(matches!(lost[..], [l] if l.contains(why) && l.loss == Some(crate::loss::LossCode::DroppedFeature)), "{lost:?}");
+        }
+    };
+    said(&f, 12, &[], "a data section that isn't a JPEG 2000 codestream");
+    said(&f, 12, &[0; 100], "a data section that isn't a JPEG 2000 codestream");
+    said(&f, 12, &unhex(J2K_TALL), "a JPEG 2000 codestream of another number of bits than its field says");
+    let mut other = F2::new(4, 3, J2K_X.to_vec());
+    other.bits = 11;
+    said(&other, 12, &good, "a JPEG 2000 codestream of another number of bits than its field says");
+    said(&F2::new(4, 4, vec![0; 16]), 16, &good, "a JPEG 2000 codestream of another number of values than its field says");
+    // Cut off anywhere before its end marker, it is never read as values.
+    for n in 2..good.len() - 2 {
+        said(&f, 12, &good[..n], "JPEG 2000 data: ");
+    }
+    // Packets that hold nothing where the header promises them: noticed by the decoder.
+    let mut holes = good.clone();
+    let from = good.len() - 40;
+    holes[from..].fill(0xff);
+    said(&f, 12, &holes, "JPEG 2000 data: ");
+}
+
+#[test]
+fn jpeg2000_this_reader_doesnt_read_is_said() {
+    let f = F2::new(4, 3, J2K_X.to_vec());
+    // SIZ's component: its precision and sign, its steps.
+    let mut signed = unhex(J2K_SIDES);
+    signed[42] |= 0x80;
+    refused(&j2k_message(&f, 12, 40, &signed), "GRIB2 JPEG 2000 packing (template 5.40) with signed values, not read yet");
+    let mut steps = unhex(J2K_SIDES);
+    steps[43] = 2;
+    refused(&j2k_message(&f, 12, 40, &steps), "GRIB2 JPEG 2000 packing (template 5.40) with subsampled values, not read yet");
+    let mut wide = F2::new(4, 3, J2K_X.to_vec());
+    wide.bits = 33;
+    refused(&j2k_message(&wide, 12, 40, &unhex(J2K_SIDES)), "values of 33 bits");
+}
+
+#[test]
+fn a_jpeg2000_image_larger_than_its_grid_is_refused_before_it_is_decoded() {
+    // The codestream says 2^31 × 2 samples; nothing is allocated for them.
+    let mut huge = unhex(J2K_SIDES);
+    for at in [8, 24] {
+        huge[at..at + 4].copy_from_slice(&0x7fff_ffffu32.to_be_bytes());
+    }
+    refused(&j2k_message(&F2::new(4, 3, J2K_X.to_vec()), 12, 40, &huge), "1 field left out");
+}
+
+#[test]
+fn a_jpeg2000_record_is_read_whole_and_cut_to_the_box() {
+    let f = F2::new(4, 3, J2K_X.to_vec());
+    let bbox = [-59.6, -9.6, -58.9, -9.1];
+    let file = j2k_message(&f, 12, 40, &unhex(J2K_SIDES));
+    assert!(matches!(planned(&file, bbox).0, Plan::Whole(why) if why == "JPEG 2000 packing (template 5.40) can't be read row by row"));
+    let want = cut(read_bytes(&grib2_message(&[f]), "t").unwrap(), bbox).unwrap();
+    let got = cut(read_bytes(&file, "t").unwrap(), bbox).unwrap();
+    assert!(got.width > 1 && got.width < 4, "{}", got.width);
+    assert_eq!((got.width, got.height, got.transform), (want.width, want.height, want.transform));
+    assert_eq!(got.bands[0].data, want.bands[0].data);
+}
+
+#[test]
+fn hostile_jpeg2000_never_panics() {
+    let f = F2::new(4, 3, J2K_X.to_vec());
+    for payload in [J2K_SIDES, J2K_ROW] {
+        let file = j2k_message(&f, 12, 40, &unhex(payload));
+        for n in 0..file.len() {
+            let _ = read_bytes(&file[..n], "t");
+        }
+        for i in 0..file.len() {
+            for x in [0x00, 0x01, 0x7f, 0x80, 0xff] {
+                let mut bad = file.clone();
+                bad[i] = x;
+                let _ = read_bytes(&bad, "t");
+            }
+        }
+    }
+}
+
+#[test]
+fn jpeg2000_decoding_looks_at_cancel() {
+    let f = F2::new(4, 3, J2K_X.to_vec());
+    let msg = j2k_message(&f, 12, 40, &unhex(J2K_SIDES));
+    let probe = crate::progress::tests::Counted::default();
+    probe.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _guard = crate::progress::install(Some(std::sync::Arc::new(probe)));
+    let decoded = grib2(&msg, usize::MAX, None, Uncounted::default());
+    assert!(matches!(decoded.first(), Some(Err(Skip::Cancelled))));
 }
