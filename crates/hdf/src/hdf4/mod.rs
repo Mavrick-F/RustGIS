@@ -47,6 +47,8 @@ const VGROUP: u16 = 1965;
 const CHUNK: u16 = 61;
 
 const ATTRIBUTE: &str = "Attr0.0";
+/// The group of all images.
+const ALL_IMAGES: &str = "RIG0.0";
 const MAX_RANK: u16 = 32;
 /// Groups inside groups.
 const MAX_DEPTH: usize = 64;
@@ -141,7 +143,7 @@ fn characters(name: &str, value: &[u8]) -> Attribute {
 fn is_internal(class: &str) -> bool {
     matches!(
         class,
-        ATTRIBUTE | "DimVal0.0" | "DimVal0.1" | "CoordVar" | "SDSVar" | "CDF0.0" | "Var0.0" | "Dim0.0" | "UDim0.0" | "RIG0.0" | "RI0.0"
+        ATTRIBUTE | "DimVal0.0" | "DimVal0.1" | "CoordVar" | "SDSVar" | "CDF0.0" | "Var0.0" | "Dim0.0" | "UDim0.0" | ALL_IMAGES | "RI0.0"
     ) || class.starts_with("RIATTR0.0")
         || class.starts_with("_HDF_CHK_TBL_")
 }
@@ -176,7 +178,11 @@ impl<'a> Builder<'a> {
     fn build(&mut self) -> Result<()> {
         for reference in self.directory.of(VGROUP) {
             let vgroup = self.directory.bytes(self.meta, (VGROUP, reference)).and_then(|b| Vgroup::parse(&b, reference));
-            if let Some(vgroup) = self.kept(vgroup, &format!("the group {reference}"))? {
+            if let Some(mut vgroup) = self.kept(vgroup, &format!("the group {reference}"))? {
+                // Older releases gave the group of all images only its name.
+                if vgroup.class.is_empty() && vgroup.name == ALL_IMAGES {
+                    vgroup.class = ALL_IMAGES.into();
+                }
                 self.vgroups.insert(reference, vgroup);
             }
         }
@@ -604,7 +610,7 @@ impl<'a> Builder<'a> {
             self.kept(result, &format!("the image \"{}\"", vgroup.name))?;
         }
         // What is said of all images is about the file.
-        let groups = self.directory.of(VGROUP).filter_map(|r| self.vgroups.get(&r)).filter(|v| v.class == "RIG0.0");
+        let groups = self.directory.of(VGROUP).filter_map(|r| self.vgroups.get(&r)).filter(|v| v.class == ALL_IMAGES);
         let all: Vec<Id> = groups.flat_map(|v| v.members.iter().chain(&v.attributes)).copied().collect();
         for (_, reference) in all.into_iter().filter(|m| m.0 == VDATA) {
             self.group_attribute(0, reference)?;

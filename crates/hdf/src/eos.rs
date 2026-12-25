@@ -248,9 +248,16 @@ impl Grid {
             other => return Err(format!("its origin is \"{other}\"")),
         };
         if origin != Corner::UpperLeft {
-            // Parts of NASA's library start at the upper left all the same.
-            notes
-                .push(format!("the grid \"{name}\" is taken to start at the corner it names, which isn't the upper left: check its place"));
+            // Of NASA's library, the functions that find a region go by this corner, and those that
+            // find a cell start at the upper left all the same.
+            let corner = match origin {
+                Corner::UpperLeft | Corner::UpperRight => "upper right",
+                Corner::LowerLeft => "lower left",
+                Corner::LowerRight => "lower right",
+            };
+            notes.push(format!(
+                "the grid \"{name}\" may be mirrored: its first value is taken to be at the {corner}, as the file says, but some programs write it at the upper left all the same"
+            ));
         }
         // The middle is what the library assumes when a file doesn't say.
         let at_center = !node.value("PixelRegistration").is_some_and(|v| v.ends_with("CORNER"));
@@ -625,7 +632,8 @@ mod tests {
         }
         let low = grid(&format!("{good}\nGridOrigin=HDFE_GD_LL"));
         assert_eq!(low.grids[0].geo_transform(), [-180.0, 90.0, 0.0, -90.0, 0.0, 90.0]);
-        assert_eq!(low.notes.len(), 2);
+        assert!(low.notes.len() == 2 && low.notes[1].contains("may be mirrored: its first value is taken to be at the lower left"));
+        assert_eq!(grid(&format!("{good}\nGridOrigin=HDFE_GD_UL")).notes, eos.notes);
         let whole = grid("XDim=4\nYDim=2\nProjection=GCTP_GEO\nUpperLeftPointMtrs=DEFAULT\nLowerRightMtrs=DEFAULT");
         assert_eq!((whole.grids[0].geo_transform()[0], whole.notes.len()), (-180.0, 0));
     }
