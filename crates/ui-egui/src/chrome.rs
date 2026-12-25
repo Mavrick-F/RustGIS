@@ -2007,6 +2007,8 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "style.add" => OpenItem("styles"),
         "style.import" => OpenItem("importStyles"),
         "style.importQgis" => OpenItem("qgisStyle"),
+        "style.importArcgis" => OpenItem("arcgisStyle"),
+        "style.addArcgis" => OpenItem("arcgisStyles"),
         "project.importGeolibre" => OpenItem("geolibreProject"),
         "project.importQgis" => OpenItem("qgisProject"),
         "project.importArcgis" => OpenItem("arcgisProject"),

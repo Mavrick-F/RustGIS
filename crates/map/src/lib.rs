@@ -7817,6 +7817,7 @@ mod tests {
         use symbology::{LineMark, LineMarkers, MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL, MIN_MARKER_INTERVAL, Placements};
         let mut l = Layer::new(1, Dataset::new("lines", GeometryType::Polyline, vec![]));
         let m = LineMarkers {
+            ends: Default::default(),
             mark: LineMark::Marker(Marker::Triangle),
             size: 6.0,
             at: Placements::FIRST.with(Placements::LAST),
@@ -7993,6 +7994,7 @@ mod tests {
         let Renderer::Unique { class_strokes, other_strokes, .. } = &back.renderer else { panic!("unique renderer expected") };
         assert!(tame(&class_strokes["a"]) && !class_strokes.contains_key("b") && tame(other_strokes));
         l.renderer = Renderer::Graduated {
+            rest: None,
             field: "k".into(),
             breaks: vec![1.0],
             symbols: vec![s],

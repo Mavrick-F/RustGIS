@@ -250,6 +250,7 @@ impl Session {
                 | "analysis.route"
                 | "style.apply"
                 | "style.importQgis"
+                | "style.importArcgis"
                 | "edit.calculateGeometry"
         ) && !keeps_approved_selector;
         let pins_surface_target = crate::cmd::surface::reads_in_place(self, command, original_params)

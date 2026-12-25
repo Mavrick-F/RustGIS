@@ -640,9 +640,7 @@ fn layer(v: &Value, uri: &str, place: Place, reference_scale: f64, ctx: &mut Ctx
         }
         _ if v.get("featureTable").is_some() && v.get("renderer").is_some() => {
             let geometry = geometry(v);
-            if let Some(r) = v.get("renderer") {
-                renderer::read(r, geometry, &mut style, ctx);
-            }
+            renderer::read_layer(v, geometry, &mut style, ctx);
             style.labels = labels::read(v, geometry, ctx);
             feature_settings(v, &mut style, reference_scale, ctx);
             let (source, query) = data(v, ctx);
@@ -724,16 +722,6 @@ fn feature_settings(v: &Value, style: &mut Style, reference_scale: f64, ctx: &mu
     }
     // The colour of a selection is each program's own.
     pass(v, "selectionSymbol", ctx);
-    if let Some(d) = v.get("symbolLayerDrawing") {
-        ctx.pass(d);
-        if on(d, "useSymbolLayerDrawing") && list(d, "symbolLayers").len() > 1 {
-            style.stroke_levels = Some(true);
-            ctx.approximated(
-                LossCode::ApproximatedArcgisRenderer,
-                "its symbol layer drawing: strokes are drawn in levels, each symbol's lowest first, whatever order the file gives them",
-            );
-        }
-    }
     let table = v.get("featureTable");
     let time = table.and_then(|t| t.get("timeFields"));
     let used = table.and_then(|t| t.get("timeDefinition")).or_else(|| v.get("timeDefinition")).is_some_and(|t| on(t, "useTime"));

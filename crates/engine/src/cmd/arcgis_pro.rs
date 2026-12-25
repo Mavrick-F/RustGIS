@@ -3,17 +3,23 @@
 //! styles, their coordinate system and view. It lands as a QGIS project does ([`super::qgis`]):
 //! what couldn't be carried over is said, each with its loss code.
 
-use rustgis_map::cim;
-use rustgis_map::qgis::{App, IMAGE_NOT_LISTED, Report};
-use serde_json::Value;
+use rustgis_data::GeometryType;
+use rustgis_data::loss::LossCode;
+use rustgis_map::cim::stylx::{self, ItemKind};
+use rustgis_map::cim::{self, Ctx, ProjectLayer, Style};
+use rustgis_map::color::CustomRamp;
+use rustgis_map::qgis::{App, IMAGE_NOT_LISTED, NoteKind, Report};
+use rustgis_map::{Labeling, Ramp};
+use serde_json::{Value, json};
 
-use super::ps;
 use super::qgis::{self, MAX_FILE, Parsed};
+use super::{need_layer, ps};
 use crate::policy::{Effect, Effects};
+use crate::project::StyleItem;
 use crate::{CmdResult, CommandSpec as C, Session};
 
 #[cfg(target_arch = "wasm32")]
-use super::reads::no_read as prepare_import;
+use super::reads::{no_read as prepare_import, no_read as prepare_style, no_read as prepare_library};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_import(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
@@ -27,7 +33,22 @@ pub fn commands() -> Vec<C> {
             .effects(Effects::NONE.with(Effect::Reserved).with(Effect::Files).with(Effect::Network))
             .read_ahead("Import ArcGIS Project", true, prepare_import)
             .params(
-                r#"{"path"?: "*.aprx|*.mapx|*.lyrx|*.pagx (ArcGIS Pro)", "text"?: "a .mapx, .lyrx or .pagx file's text", "data"?: "any of them, base64", "name"?: "with text or data, the file's name, which names a map the file doesn't", "dir"?: "the folder its relative paths start from (default: the file's)", "map"?: "of a project of several maps, the one to import, by its name (default: all)"} → the map, or with several maps the first and `maps`; the layers added; the print layouts added (`layouts`, when any); and notes on what wasn't carried over, each with its loss code. A layer whose data isn't found is kept with its style, for Repair Data Source. Passwords a file holds are never read; for Assistant, MCP and plugin calls, pictures named by file aren't read"#,
+                r#"{"path"?: "*.aprx|*.mapx|*.lyrx|*.pagx (ArcGIS Pro), or on the desktop a package of one (*.ppkx|*.mpkx|*.lpkx), unpacked", "text"?: "a .mapx, .lyrx or .pagx file's text", "data"?: "any of them, base64", "name"?: "with text or data, the file's name, which names a map the file doesn't", "dir"?: "the folder its relative paths start from (default: the file's)", "map"?: "of a project of several maps, the one to import, by its name (default: all)"} → the map, or with several maps the first and `maps`; the layers added; the print layouts added (`layouts`, when any); and notes on what wasn't carried over, each with its loss code. A layer whose data isn't found is kept with its style, for Repair Data Source. Passwords a file holds are never read; for Assistant, MCP and plugin calls, pictures named by file aren't read"#,
+            ),
+        C::new("style.importArcgis", "Import ArcGIS Style", "Style › Styles", import_style)
+            .roles(&[])
+            .effects(Effects::NONE.with(Effect::Files))
+            .when(need_layer)
+            .read_ahead("Import ArcGIS Style", false, prepare_style)
+            .params(
+                r#"{"layer"?, "path"?: "*.lyrx|*.mapx|*.aprx|*.stylx", "text"?: "a .lyrx or .mapx file's text", "data"?: "any of them, base64", "from"?: "the name of the file's layer to take the look of, or its place from 1 (default: the one that fits, or the one of the layer's name); of a .stylx, the symbol's name"} → notes on what wasn't carried over; for Assistant, MCP and plugin calls, only pictures embedded in the file are read"#,
+            ),
+        C::new("style.addArcgis", "Add ArcGIS Style", "Style › Styles", add_library)
+            .roles(&[])
+            .effects(Effects::NONE.with(Effect::Files))
+            .read_ahead("Add ArcGIS Style", true, prepare_library)
+            .params(
+                r#"{"path"?: "*.stylx", "data"?: "a .stylx file, base64"} → how many of its symbols were added to the project's styles, its colour schemes added to the project's ramps, and notes on what wasn't"#,
             ),
     ]
 }
@@ -52,12 +73,28 @@ fn file_bytes(p: &Value) -> Result<Vec<u8>, String> {
 /// Reads and parses the file `p` names, its symbols' pictures read (only those embedded in it when
 /// `embedded_only`), keeping the one map `p` asks for when it asks for one.
 pub(super) fn parse(p: &Value, embedded_only: bool) -> Result<Parsed, String> {
-    let bytes = file_bytes(p)?;
-    rustgis_data::progress::check().map_err(|e| e.to_string())?;
-    let dir = qgis::project_dir(p).unwrap_or_default();
+    let bytes = if ps(p, "path").is_some_and(is_package) { Vec::new() } else { file_bytes(p)? };
+    parse_bytes(p, bytes, &mut qgis::marker_images(embedded_only.then_some(IMAGE_NOT_LISTED)))
+}
+
+/// [`parse`], of the file as read (`bytes`; empty for a package, which is unpacked).
+fn parse_bytes(p: &Value, bytes: Vec<u8>, images: &mut cim::ReadImage) -> Result<Parsed, String> {
     let mut report = Report::of(App::ArcGis);
-    let mut images = qgis::marker_images(embedded_only.then_some(IMAGE_NOT_LISTED));
-    let mut projects = cim::read_projects(&bytes, &dir, &mut images, &mut report)?;
+    let mut dir = qgis::project_dir(p).unwrap_or_default();
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = match ps(p, "path").filter(|path| is_package(path)) {
+        Some(path) => {
+            let (file, others) = package_document(path)?;
+            if others > 0 {
+                report.lost("", NoteKind::Skipped, LossCode::DroppedPackageDocument, format!("{others} more files like it in the package"));
+            }
+            dir = file.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+            qgis::read_file(&file.to_string_lossy())?
+        }
+        None => bytes,
+    };
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    let mut projects = cim::read_projects(&bytes, &dir, images, &mut report)?;
     if let Some(name) = ps(p, "map").map(str::trim).filter(|n| !n.is_empty()) {
         let Some(at) = projects.iter().position(|m| m.title.eq_ignore_ascii_case(name)) else {
             let names: Vec<_> = projects.iter().map(|m| m.title.as_str()).take(20).collect();
@@ -83,6 +120,317 @@ pub(super) fn parse(p: &Value, embedded_only: bool) -> Result<Parsed, String> {
 /// reader's limits; the layers' data as a QGIS project's.
 fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     qgis::import_file(s, p, App::ArcGis)
+}
+
+// ---- Styles ----------------------------------------------------------------------------------
+
+/// What a style is picked for: the layer that takes it.
+#[derive(Clone)]
+struct Target {
+    name: String,
+    /// `None` for a raster.
+    geometry: Option<GeometryType>,
+}
+
+impl Target {
+    fn of(s: &Session, id: u32) -> Result<Target, String> {
+        let l = s.map().layer(id).ok_or("no such layer")?;
+        Ok(Target { name: l.name.clone(), geometry: l.raster.is_none().then(|| l.geometry_type()) })
+    }
+}
+
+/// A style file read for a layer.
+type StyleRead = Result<(Style, Report), String>;
+
+/// A style read ahead, for the layer it was read for, as it was called then.
+struct StyleAhead {
+    layer: String,
+    read: StyleRead,
+}
+
+fn ahead_key(id: u32) -> String {
+    format!("style.importArcgis:{id}")
+}
+
+/// The most names an error lists.
+const MAX_LISTED: usize = 20;
+
+fn listed<'n>(names: impl Iterator<Item = &'n str>) -> String {
+    let names: Vec<&str> = names.collect();
+    let shown = names.iter().take(MAX_LISTED).copied().collect::<Vec<_>>().join(", ");
+    if names.len() > MAX_LISTED { format!("{shown} and {} more", names.len() - MAX_LISTED) } else { shown }
+}
+
+/// Reads the look `p` asks for: a layer of a layer file, map or project, or a symbol of a style.
+fn read_style(p: &Value, target: &Target, embedded_only: bool) -> StyleRead {
+    let from = ps(p, "from").map(str::trim).filter(|f| !f.is_empty());
+    let bytes = if ps(p, "path").is_some_and(is_package) { Vec::new() } else { file_bytes(p)? };
+    let mut report = Report::of(App::ArcGis);
+    let mut images = qgis::marker_images(embedded_only.then_some(IMAGE_NOT_LISTED));
+    if stylx::is_style(&bytes) {
+        let geometry = target.geometry.ok_or("a style's symbols go on a feature layer; this one is a raster")?;
+        let (items, _) = stylx::items(&bytes, |k| k == ItemKind::Symbol(geometry))?;
+        let fitting = || items.iter().filter(|i| i.kind == ItemKind::Symbol(geometry));
+        let names = || listed(fitting().map(|i| i.name.as_str()));
+        let Some(from) = from else {
+            return Err(format!("the style holds several items: name one as \"from\" ({})", names()));
+        };
+        let item = fitting()
+            .find(|i| i.name.eq_ignore_ascii_case(from))
+            .ok_or_else(|| format!("no {} symbol '{from}' in the style; it has: {}", geometry.label(), names()))?;
+        let mut ctx = Ctx::new("", &mut images, &mut report);
+        let style = item.style(&mut ctx).ok_or_else(|| format!("the symbol '{from}' draws nothing RustGIS reads"))?;
+        report.rename_layer(&item.name, &target.name);
+        return Ok((style, report));
+    }
+    let parsed = parse_bytes(p, bytes, &mut images)?;
+    // The layers with a look that goes on this one: features of its kind, or a raster.
+    let all: Vec<&ProjectLayer> = parsed.projects.iter().flat_map(|m| &m.layers).filter(|l| l.kind != "table").collect();
+    let fits = |l: &ProjectLayer| match target.geometry {
+        None => l.kind == "raster",
+        Some(g) => l.vector && l.stand_in.is_none_or(|k| k.geometry == g || k.geometry == GeometryType::None),
+    };
+    let names = || listed(all.iter().filter(|l| fits(l)).map(|l| l.name.as_str()));
+    let picked = match from {
+        Some(from) => {
+            let named = all.iter().find(|l| l.name.eq_ignore_ascii_case(from) && fits(l));
+            // By its place in the file, from 1, when none is called so.
+            let placed = || from.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|n| all.get(n));
+            match named.or_else(placed) {
+                Some(l) if fits(l) => l,
+                Some(l) => return Err(format!("{} doesn't draw what {} holds", l.name, target.name)),
+                None => return Err(format!("no layer '{from}' in the file that fits {}; it has: {}", target.name, names())),
+            }
+        }
+        None => {
+            let fitting: Vec<_> = all.iter().filter(|l| fits(l)).collect();
+            match fitting.as_slice() {
+                [] => return Err(format!("the file has no layer whose look fits {}", target.name)),
+                [one] => *one,
+                many => many
+                    .iter()
+                    .find(|l| l.name.eq_ignore_ascii_case(&target.name))
+                    .ok_or_else(|| format!("the file has several layers that fit {}: name one as \"from\" ({})", target.name, names()))?,
+            }
+        }
+    };
+    // Of what the file loses, only what is of this layer's look.
+    for n in parsed.report.notes.iter().filter(|n| n.layer == picked.name) {
+        let Some(code) = n.loss.filter(|c| of_a_look(*c)) else { continue };
+        for _ in 0..n.count.min(10_000) {
+            report.lost(&target.name, n.kind, code, n.text.clone());
+        }
+    }
+    Ok((picked.style.clone(), report))
+}
+
+/// Whether a loss is of how a layer looks, not of its data or the project around it.
+fn of_a_look(code: LossCode) -> bool {
+    let id = code.spec().id;
+    ![
+        "arcgis-layer",
+        "arcgis-type",
+        "arcgis-popup",
+        "arcgis-element",
+        "arcgis-chart",
+        "arcgis-editing",
+        "arcgis-animation",
+        "arcgis-analysis",
+        "arcgis-setting",
+        "unreadable-layer",
+    ]
+    .iter()
+    .any(|other| id.ends_with(other))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_style(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    let work = s.layer_id(p).ok().and_then(|id| Some((id, Target::of(s, id).ok()?))).map(|(id, target)| {
+        let p = p.clone();
+        let embedded_only = qgis::style_pictures_embedded_only(s);
+        super::reads::ahead("Import ArcGIS Style", ahead_key(id), move || StyleAhead {
+            read: read_style(&p, &target, embedded_only),
+            layer: target.name,
+        })
+    });
+    Ok(work.into())
+}
+
+/// Gives a layer the look of a layer of an ArcGIS file, or a style's symbol. Its reads are made
+/// before it runs where the app can ([`super::reads`]: the desktop app, with Cancel); run anywhere
+/// else it reads here. Its work is bounded by the file: one read of at most [`MAX_FILE`] bytes and
+/// one parse within the reader's limits.
+fn import_style(s: &mut Session, p: &Value) -> CmdResult {
+    let id = s.layer_id(p)?;
+    let target = Target::of(s, id)?;
+    let (style, mut report) = match super::reads::take::<StyleAhead>(s, &ahead_key(id)) {
+        Some(a) if a.layer == target.name => a.read?,
+        Some(_) => return Err("the layer was renamed while its style was read: import it again".into()),
+        None => read_style(p, &target, qgis::style_pictures_embedded_only(s))?,
+    };
+    qgis::apply_style(s, id, &target.name, &style, &mut report)?;
+    qgis::notify_report(s, &report);
+    Ok(json!({"notes": report.notes.iter().map(qgis::note_json).collect::<Vec<_>>()}))
+}
+
+/// What a style (`.stylx`) gives a project.
+struct Library {
+    styles: Vec<StyleItem>,
+    ramps: Vec<CustomRamp>,
+    report: Report,
+}
+
+const LIBRARY_KEY: &str = "style.addArcgis";
+
+fn read_library(p: &Value, embedded_only: bool) -> Result<Library, String> {
+    let bytes = file_bytes(p)?;
+    if !stylx::is_style(&bytes) {
+        return Err("not an ArcGIS Pro style (.stylx): import a layer file, map or project with project.importArcgis".into());
+    }
+    let (items, past) = stylx::items(&bytes, |k| matches!(k, ItemKind::Symbol(_) | ItemKind::ColourScheme))?;
+    let mut report = Report::of(App::ArcGis);
+    let mut images = qgis::marker_images(embedded_only.then_some(IMAGE_NOT_LISTED));
+    let mut ctx = Ctx::new("", &mut images, &mut report);
+    let (mut styles, mut ramps) = (Vec::new(), Vec::new());
+    let symbols = items.iter().filter(|i| matches!(i.kind, ItemKind::Symbol(_))).count();
+    for item in &items {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        ctx.layer.clear();
+        match item.kind {
+            // More than a file adds: counted once below.
+            ItemKind::Symbol(_) if styles.len() >= crate::project::MAX_ITEMS => {}
+            ItemKind::Symbol(geometry) => {
+                let Some(style) = item.style(&mut ctx) else { continue };
+                if style.line_strokes.is_some() || style.fill_layers.is_some() {
+                    ctx.approximated(
+                        LossCode::ApproximatedArcgisSymbol,
+                        "its layers past the main one, which a project's styles don't keep (style.importArcgis gives a layer all of them)",
+                    );
+                }
+                let transparency = style.transparency.unwrap_or(0.0);
+                let Some(renderer) = style.renderer else { continue };
+                styles.push(StyleItem {
+                    name: item.name.clone(),
+                    geometry,
+                    renderer,
+                    labels: Labeling::default_for(&rustgis_data::Dataset::new("", geometry, Vec::new())),
+                    transparency,
+                    levels_unread: 0,
+                    stroke_repairs: Default::default(),
+                });
+            }
+            ItemKind::ColourScheme if ramps.len() >= crate::project::MAX_ITEMS => {
+                ctx.dropped(LossCode::DroppedArcgisSymbol, "the style's colour schemes past those a project holds");
+            }
+            ItemKind::ColourScheme => {
+                if let Some(Ramp::Custom(r)) = item.ramp(&mut ctx) {
+                    ramps.push(*r);
+                }
+            }
+            ItemKind::Colour => ctx.dropped(LossCode::DroppedArcgisSymbol, "the style's single colours"),
+            ItemKind::TextSymbol => ctx.dropped(LossCode::DroppedArcgisLabel, "the style's text symbols"),
+            ItemKind::LabelPlacement => ctx.dropped(LossCode::DroppedArcgisLabel, "the style's label placements"),
+            ItemKind::LayoutItem => ctx.dropped(LossCode::DroppedArcgisElement, "the style's north arrows, scale bars, legends and grids"),
+            ItemKind::Other => ctx.dropped(LossCode::DroppedArcgisSymbol, "the style's items of kinds RustGIS doesn't know"),
+        }
+    }
+    ctx.layer.clear();
+    if symbols > crate::project::MAX_ITEMS {
+        ctx.dropped(
+            LossCode::DroppedArcgisSymbol,
+            format!(
+                "{} of the style's {symbols} symbols: a project holds {} styles",
+                symbols - crate::project::MAX_ITEMS,
+                crate::project::MAX_ITEMS
+            ),
+        );
+    }
+    if past > 0 {
+        ctx.dropped(LossCode::DroppedArcgisSymbol, format!("{past} of the style's items, past those read of one file"));
+    }
+    Ok(Library { styles, ramps, report })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_library(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    let p = p.clone();
+    let embedded_only = qgis::style_pictures_embedded_only(s);
+    Ok(Some(super::reads::ahead("Add ArcGIS Style", LIBRARY_KEY.into(), move || read_library(&p, embedded_only))).into())
+}
+
+/// Adds an ArcGIS Pro style's symbols and colour schemes to the project's: read ahead as
+/// [`import_style`]'s file is, else here, one item after another.
+fn add_library(s: &mut Session, p: &Value) -> CmdResult {
+    let Library { styles, ramps, report } = match super::reads::take::<Result<Library, String>>(s, LIBRARY_KEY) {
+        Some(read) => read?,
+        None => read_library(p, qgis::style_pictures_embedded_only(s))?,
+    };
+    let names: Vec<String> = ramps.iter().map(|r| r.name().to_string()).collect();
+    let new = names.iter().filter(|n| !s.project.ramps.iter().any(|r| r.name().eq_ignore_ascii_case(n))).count();
+    if s.project.ramps.len() + new > crate::project::MAX_ITEMS {
+        return Err(format!("a project holds at most {} colour ramps; delete some first", crate::project::MAX_ITEMS));
+    }
+    let added = super::items::add_file_styles(s, "Add ArcGIS Style", styles);
+    for r in ramps {
+        s.project.ramps.retain(|t| !t.name().eq_ignore_ascii_case(r.name()));
+        s.project.ramps.push(r);
+    }
+    qgis::notify_report(s, &report);
+    Ok(json!({"added": added, "ramps": names, "notes": report.notes.iter().map(qgis::note_json).collect::<Vec<_>>()}))
+}
+
+// ---- Packages --------------------------------------------------------------------------------
+
+/// Whether `path` is named like an ArcGIS package.
+fn is_package(path: &str) -> bool {
+    cfg!(not(target_arch = "wasm32"))
+        && std::path::Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| rustgis_data::formats::esri_package(&e.to_ascii_lowercase()).is_some())
+}
+
+/// The project, map, layer or layout file of the package at `path`, which is unpacked to the
+/// packages folder (or found there already), and how many others of its kind lie beside it: the
+/// newest version folder's, a project before a map before a layer file.
+#[cfg(not(target_arch = "wasm32"))]
+fn package_document(path: &str) -> Result<(std::path::PathBuf, usize), String> {
+    /// The most files looked at in a folder.
+    const MAX_LOOKED: usize = 20_000;
+    let unpacked = rustgis_data::package::unpack(std::path::Path::new(path)).map_err(|e| e.to_string())?;
+    let files = |dir: &std::path::Path| -> Vec<(std::path::PathBuf, bool)> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .take(MAX_LOOKED)
+            .flatten()
+            .filter_map(|e| Some((e.path(), e.file_type().ok()?.is_dir())))
+            .collect()
+    };
+    let mut folders = vec![(u64::MAX, unpacked.folder.clone())];
+    for (dir, is_dir) in files(&unpacked.folder) {
+        // `p30` before `p20`; ArcMap's `v10` hold other files.
+        let version = dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(['p', 'P'])).and_then(|n| n.parse().ok());
+        if let Some(version) = version.filter(|_| is_dir) {
+            folders.push((version, dir));
+        }
+    }
+    folders.sort_by(|a, b| b.cmp(a));
+    for (_, folder) in folders {
+        for ext in cim::EXTENSIONS {
+            let mut found: Vec<_> = files(&folder)
+                .into_iter()
+                .filter(|(f, dir)| !dir && f.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)))
+                .map(|(f, _)| f)
+                .collect();
+            found.sort();
+            if let Some(first) = found.first() {
+                return Ok((first.clone(), found.len() - 1));
+            }
+        }
+    }
+    let shown = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+    Err(format!("{shown} holds no ArcGIS Pro project, map, layer file or layout: add its data with Add Data"))
 }
 
 #[cfg(test)]

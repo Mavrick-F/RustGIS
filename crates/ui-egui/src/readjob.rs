@@ -373,6 +373,7 @@ fn run_presented(
                 | "analysis.route"
                 | "style.apply"
                 | "style.importQgis"
+                | "style.importArcgis"
                 | "raster.georeference"
                 | "edit.calculateGeometry"
         )
@@ -629,6 +630,8 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "style.apply") => tl_raw!("Apply Style"),
         (true, "layer.pasteSymbology") => tl_raw!("Paste Symbology"),
         (true, "style.importQgis") => tl_raw!("Import QGIS Style"),
+        (true, "style.importArcgis") => tl_raw!("Import ArcGIS Style"),
+        (true, "style.addArcgis") => tl_raw!("Add ArcGIS Style"),
         (true, "project.importQgis") => tl_raw!("Import QGIS Project"),
         (true, "project.importArcgis") => tl_raw!("Import ArcGIS Project"),
         (true, "service.add") => tl_raw!("Add Service Layer"),

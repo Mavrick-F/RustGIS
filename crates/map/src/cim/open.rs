@@ -98,7 +98,7 @@ pub fn open(bytes: &[u8]) -> Result<Document, String> {
         return archive(bytes);
     }
     if bytes.starts_with(b"SQLite format 3\0") {
-        return Err("an ArcGIS style (.stylx) holds symbols, not a map: import it as a style".into());
+        return Err("an ArcGIS style (.stylx) holds symbols, not a map: add it with style.addArcgis".into());
     }
     if bytes.starts_with(b"7z\xBC\xAF") {
         return Err("an ArcGIS package compressed with 7-Zip: open it by its path, which unpacks it".into());
@@ -107,7 +107,7 @@ pub fn open(bytes: &[u8]) -> Result<Document, String> {
 }
 
 /// A part's text as JSON: JSON as it is, ArcGIS Pro 2's XML brought to the same shape.
-fn part(bytes: &[u8]) -> Result<Value, String> {
+pub(super) fn part(bytes: &[u8]) -> Result<Value, String> {
     if bytes.len() > MAX_PART {
         return Err(format!("larger than the {} MiB an ArcGIS file is read at", MAX_PART >> 20));
     }

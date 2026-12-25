@@ -173,6 +173,7 @@ fn graduated_polygons_with_stacked_fills_read_back_as_written() {
         },
     ];
     l.renderer = Renderer::Graduated {
+        rest: None,
         field: "pop".into(),
         breaks: vec![10.0, 100.0, 1000.0],
         symbols: vec![sym(Rgba::rgb(255, 240, 220)), sym(Rgba::rgb(250, 170, 120)), sym(Rgba::rgb(200, 60, 40))],
@@ -296,6 +297,7 @@ fn every_setting_left_out_or_approximated_is_said() {
     // A field whose name holds a character XML can't hold.
     let mut f = layer(GeometryType::Point);
     f.renderer = Renderer::Graduated {
+        rest: None,
         field: "v\u{2}".into(),
         breaks: vec![1.0],
         symbols: vec![Symbol::default_for(GeometryType::Point, 0)],
@@ -648,6 +650,7 @@ fn a_graduated_range_of_invisible_marks_stays_switched_off() {
         ..LineStroke::default()
     }];
     l.renderer = Renderer::Graduated {
+        rest: None,
         field: "v".into(),
         breaks: vec![10.0],
         symbols: vec![clear],
@@ -1507,6 +1510,7 @@ fn an_extrusion_reads_back_as_written() {
     }
     // With classes: written flat, said.
     l.renderer = Renderer::Graduated {
+        rest: None,
         field: "v".into(),
         breaks: vec![1.0],
         symbols: vec![roof],
@@ -1809,6 +1813,7 @@ fn marker_hash_and_arrow_lines_read_back_as_written() {
     let base = Symbol { stroke: Rgba::rgb(10, 20, 30), stroke_width: 1.5, ..Symbol::default_for(GeometryType::Polyline, 0) };
     l.renderer = Renderer::Single(base);
     let markers = LineMarkers {
+        ends: Default::default(),
         mark: LineMark::Marker(Marker::Triangle),
         size: 6.0,
         at: Placements::FIRST.with(Placements::LAST).with(Placements::MIDDLE),

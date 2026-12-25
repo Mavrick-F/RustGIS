@@ -832,7 +832,7 @@ fn add_style(s: &mut Session, mut item: StyleItem) -> (String, bool) {
 /// A file's styles, as many as one file adds. A file isn't refused for what it holds: what it
 /// loses is said, one notice a kind with its count (#1972). The number of styles the
 /// project gains or has replaced, one a name.
-fn add_file_styles(s: &mut Session, what: &str, items: Vec<StyleItem>) -> usize {
+pub(super) fn add_file_styles(s: &mut Session, what: &str, items: Vec<StyleItem>) -> usize {
     let total = items.len();
     let mut names = std::collections::HashSet::new();
     let (mut cut, mut replaced) = (0usize, 0usize);
