@@ -3719,17 +3719,6 @@ pub struct LabelClass {
     /// elsewhere, a label may take the place another has today.
     #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
     pub other_positions: bool,
-    /// A polygon's label goes in the middle of what shows of it, moving as the view does, as ArcGIS
-    /// places it: as high as the middle of that part's area, halfway along the widest run across it
-    /// there; with [`Self::other_positions`], near that where another label has it. Not a class's that
-    /// is curved or follows a guide. None: at the polygon's own label point while that shows.
-    #[serde(default, deserialize_with = "de_label_parts", skip_serializing_if = "Option::is_none")]
-    pub in_view: Option<LabelParts>,
-    /// A label at a corner of a round marker, or of a picture, sits by its edge, as ArcGIS places it, not by the
-    /// corner of the square round it. With [`Self::other_positions`], one whole in the view goes
-    /// before one past its edge.
-    #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
-    pub hugs: bool,
     /// A point's label that fits nowhere on one line tries the same places on two ([`stacked`],
     /// #3779). A polygon's goes first where it is whole inside the polygon, on one line or else on
     /// two (#4855). Off by default: placed so, it may take the place another label has today.
@@ -3880,6 +3869,17 @@ pub struct LabelClass {
     /// (#4825).
     #[serde(default, deserialize_with = "de_callout_style", skip_serializing_if = "CalloutStyle::is_simple")]
     pub line_style: CalloutStyle,
+    /// A polygon's label goes in the middle of what shows of it, moving as the view does, as ArcGIS
+    /// places it: as high as the middle of that part's area, halfway along the widest run across it
+    /// there; with [`Self::other_positions`], near that where another label has it. Not a class's that
+    /// is curved or follows a guide. None: at the polygon's own label point while that shows.
+    #[serde(default, deserialize_with = "de_label_parts", skip_serializing_if = "Option::is_none")]
+    pub in_view: Option<LabelParts>,
+    /// A label at a corner of a round marker, or of a picture, sits by its edge, as ArcGIS places it, not by the
+    /// corner of the square round it. With [`Self::other_positions`], one whole in the view goes
+    /// before one past its edge.
+    #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
+    pub hugs: bool,
 }
 
 /// A label moved by hand: its feature's id, and where its text is centred, in the layer's

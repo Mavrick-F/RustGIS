@@ -64,6 +64,8 @@ preferences outlive the release that wrote them, and people run an older and a n
 same files. New and changed code follows these rules; not every existing reader does yet.
 
 - A reader checks the version it is given.
+- A new field of a saved type goes after the ones there, with a serde default: files may hold a type
+  as a list of its fields in order. `cargo xtask saved-fields` checks the order.
 - An older RustGIS refuses a file or setting newer than it understands, or keeps it unchanged. It
   doesn't save it again without what it couldn't read.
 - A format's version goes up only when a file uses something an older reader would lose or
