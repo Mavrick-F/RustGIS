@@ -32,7 +32,7 @@ pub fn open(name: &str, bytes: &[u8]) -> Result<Opened, String> {
         }
     }
     if !made_up.is_empty() {
-        session.run("map.fullExtent", &Value::Null).map_err(|e| e.to_string())?;
+        session.run("map.zoomFull", &Value::Null).map_err(|e| e.to_string())?;
     }
     let mut answer = answer;
     if let Value::Object(o) = &mut answer {
