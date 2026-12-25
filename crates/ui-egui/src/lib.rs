@@ -517,6 +517,10 @@ pub const ITEM_EXTS: &[&str] = &[
     "rgis",
     "rgisx",
     "qml",
+    "lyrx",
+    "mapx",
+    "aprx",
+    "stylx",
     "rgisreport",
     "rgisrpttemplate",
     "rgispres",
@@ -560,6 +564,8 @@ const OPEN_ITEMS: &[(&str, &str, &[&str], &str, &str)] = &[
         "arcgisProject",
     ),
     ("qgisStyle", "style.importQgis", &["qml"], "QGIS layer style", "item"),
+    ("arcgisStyle", "style.importArcgis", &["lyrx", "mapx", "aprx", "stylx"], "ArcGIS Pro layer file, map, project or style", "item"),
+    ("arcgisStyles", "style.addArcgis", &["stylx"], "ArcGIS Pro style", "item"),
     ("template", "project.fromTemplate", &["rgistemplate"], "RustGIS project template", "item"),
     ("task", "task.import", &["rgistask"], "RustGIS task", "item"),
     ("bookmarks", "bookmark.import", &["rgisbookmarks"], "RustGIS bookmarks", "item"),
@@ -3948,6 +3954,7 @@ impl RustGisApp {
             (".mapx", "project.importArcgis"),
             (".lyrx", "project.importArcgis"),
             (".pagx", "project.importArcgis"),
+            (".stylx", "style.addArcgis"),
             (".rgismap", "map.import"),
             (".rgismpk", "map.import"),
             (".rgislyr", "layer.addLayerFile"),
@@ -5610,6 +5617,12 @@ impl RustGisApp {
             // Reading a style's file and its images' files: on a thread of its own, with Cancel.
             if id == "style.importQgis" {
                 return readjob::run(self, "style.importQgis", params);
+            }
+            if id == "style.importArcgis" {
+                return readjob::run(self, "style.importArcgis", params);
+            }
+            if id == "style.addArcgis" {
+                return readjob::run(self, "style.addArcgis", params);
             }
             // Importing a project reads its files and asks its services for their layers: on a copy
             // of the session on a thread of its own, with progress and Cancel (#2476).

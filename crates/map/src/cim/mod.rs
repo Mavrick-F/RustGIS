@@ -21,6 +21,7 @@ mod source;
 mod structure;
 #[cfg(test)]
 mod style_tests;
+pub mod stylx;
 mod symbol;
 pub mod types;
 mod webmap;
@@ -94,6 +95,13 @@ impl<'a, 'i> Ctx<'a, 'i> {
 
     pub fn was_passed(&self, v: &Value) -> bool {
         self.passed.contains(&std::ptr::from_ref(v).addr())
+    }
+
+    /// Forgets which objects were read: before a document of its own is, whose objects may stand
+    /// where the last one's did.
+    fn forget(&mut self) {
+        self.seen.clear();
+        self.passed.clear();
     }
 
     /// Notes a loss about the layer being read.

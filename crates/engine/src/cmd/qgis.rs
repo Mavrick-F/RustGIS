@@ -3262,7 +3262,7 @@ fn greenwich_pm(def: &str) -> bool {
         .all(|pm| pm.eq_ignore_ascii_case("greenwich") || pm.parse::<f64>().is_ok_and(|d| d == 0.0))
 }
 
-fn note_json(n: &qgis::Note) -> Value {
+pub(super) fn note_json(n: &qgis::Note) -> Value {
     let mut note = json!({"layer": n.layer, "kind": n.kind, "text": n.text, "count": n.count});
     if let (Some(code), Some(note)) = (n.loss, note.as_object_mut()) {
         note.insert("loss".into(), json!(code.spec().id));
@@ -3273,7 +3273,7 @@ fn note_json(n: &qgis::Note) -> Value {
 /// The returned report serves CLI and Python callers; the app also needs every coalesced
 /// approximation and omission in its Messages pane. Report bounds and groups these notes,
 /// excluding counts already notified to the session by a layer reader.
-fn notify_report(s: &mut Session, report: &Report) {
+pub(super) fn notify_report(s: &mut Session, report: &Report) {
     let bounded = |text: &str, limit| {
         let mut chars = text.chars();
         let mut text: String = chars.by_ref().take(limit).collect();
@@ -3428,9 +3428,10 @@ pub(crate) fn style_path(path: &std::path::Path) -> std::path::PathBuf {
 /// Whether a file of `path`'s kind takes a style beside it ([`style_beside`]): not an archive, a
 /// style or a project, whose layers keep their own.
 pub(crate) fn takes_style_beside(path: &std::path::Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| !["zip", "kmz", "qml", "qgs", "qgz", "rgislyr"].contains(&ext.to_ascii_lowercase().as_str()))
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        !["zip", "kmz", "qml", "qgs", "qgz", "rgislyr", "aprx", "mapx", "lyrx", "pagx", "stylx"]
+            .contains(&ext.to_ascii_lowercase().as_str())
+    })
 }
 
 /// Why a picture a style given with a file's contents names by its file isn't read: that style
@@ -4020,7 +4021,7 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
 /// Applies a QGIS style read for the layer `id` (called `name`), noting in `report` what it
 /// couldn't carry over to that layer: a raster's colouring onto a raster, symbols, labels and
 /// the rest onto a feature layer, each layer's opacity and scale range onto either.
-fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report: &mut Report) -> Result<bool, String> {
+pub(super) fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report: &mut Report) -> Result<bool, String> {
     let applied = apply_style_to(s, id, name, style, report);
     // Marker-picture losses are provisional until the destination is known. A raster never takes
     // feature symbols, a graphics layer keeps each graphic's own and a failed apply takes nothing,

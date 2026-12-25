@@ -1,6 +1,4 @@
 use super::*;
-use rustgis_data::loss::LossCode;
-use serde_json::json;
 
 /// A small layer file: a layer of a GeoJSON-less folder's shapefile `name`, below a group.
 fn layer_file(name: &str) -> String {
@@ -58,4 +56,89 @@ fn a_file_given_as_data_is_named_by_its_name() {
     let data = base64::engine::general_purpose::STANDARD.encode(doc);
     let out = s.run("project.importArcgis", &json!({"data": data, "name": "Town plan.mapx"})).unwrap();
     assert_eq!(out["map"], "Town plan");
+}
+
+/// A round marker of one colour, as Pro writes its simplest point symbol.
+fn dot(red: u8) -> Value {
+    json!({"type": "CIMPointSymbol", "symbolLayers": [{"type": "CIMVectorMarker", "enable": true, "size": 6,
+        "frame": {"xmin": -2, "ymin": -2, "xmax": 2, "ymax": 2}, "markerGraphics": [{"type": "CIMMarkerGraphic",
+            "geometry": {"curveRings": [[[0, 2], {"a": [[0, 2], [0, 0], 0, 1]}]]},
+            "symbol": {"type": "CIMPolygonSymbol", "symbolLayers": [
+                {"type": "CIMSolidFill", "enable": true, "color": {"type": "CIMRGBColor", "values": [red, 0, 0, 100]}}]}}]}]})
+}
+
+fn styled(name: &str, red: u8) -> String {
+    let mut file: Value = serde_json::from_str(&layer_file(name)).unwrap();
+    file["layerDefinitions"][1]["renderer"]["symbol"]["symbol"] = dot(red);
+    file.to_string()
+}
+
+fn drawn(s: &Session, layer: &str) -> String {
+    let l = s.map().layer_by_name(layer).unwrap();
+    serde_json::to_string(&l.renderer).unwrap().to_lowercase()
+}
+
+#[test]
+fn a_layers_symbol_comes_with_it() {
+    let mut s = Session::sample();
+    s.run("project.importArcgis", &json!({"text": styled("gone", 200), "dir": "/nowhere"})).unwrap();
+    assert!(drawn(&s, "Towns").contains("c80000"), "{}", drawn(&s, "Towns"));
+}
+
+#[test]
+fn a_layer_takes_the_look_of_a_files_layer() {
+    let mut s = Session::sample();
+    s.run("style.importArcgis", &json!({"layer": "Cities", "text": styled("gone", 201), "from": "Towns"})).unwrap();
+    assert!(drawn(&s, "Cities").contains("c90000"));
+    // The one layer that fits, its place, and refusals.
+    s.run("style.importArcgis", &json!({"layer": "Cities", "text": styled("gone", 202)})).unwrap();
+    assert!(drawn(&s, "Cities").contains("ca0000"));
+    let e = s.run("style.importArcgis", &json!({"layer": "Cities", "text": styled("gone", 203), "from": "Roads"})).unwrap_err();
+    assert!(e.contains("Towns"), "{e}");
+    assert!(s.run("style.importArcgis", &json!({"layer": "Countries", "text": styled("gone", 203)})).is_err());
+    assert!(drawn(&s, "Cities").contains("ca0000"));
+}
+
+/// A small style: a point symbol, one stored with the NUL Pro ends some with, a colour and a text symbol.
+fn style_file(dir: &std::path::Path) -> String {
+    let path = dir.join("small.stylx");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE ITEMS (ID INTEGER PRIMARY KEY, CLASS INTEGER, CATEGORY TEXT, NAME TEXT, TAGS TEXT, CONTENT TEXT, KEY TEXT UNIQUE)",
+    )
+    .unwrap();
+    let rows = [
+        (3, "Red dot", dot(210).to_string()),
+        (3, "Dark dot", format!("{}\0", dot(100))),
+        (1, "Sky", json!({"type": "CIMRGBColor", "values": [1, 2, 3, 100]}).to_string()),
+        (6, "Title", json!({"type": "CIMTextSymbol"}).to_string()),
+    ];
+    for (class, name, content) in rows {
+        db.execute(
+            "INSERT INTO ITEMS (CLASS, CATEGORY, NAME, TAGS, CONTENT, KEY) VALUES (?1, 'Mine', ?2, '', ?3, ?2)",
+            (class, name, content),
+        )
+        .unwrap();
+    }
+    path.display().to_string()
+}
+
+#[test]
+fn a_styles_symbols_are_added_or_put_on_a_layer() {
+    let dir = std::env::temp_dir().join(format!("rustgis-stylx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = style_file(&dir);
+    let mut s = Session::sample();
+    let before = s.project.styles.len();
+    let out = s.run("style.addArcgis", &json!({"path": path})).unwrap();
+    assert_eq!((out["added"].as_u64(), s.project.styles.len()), (Some(2), before + 2));
+    let notes = out["notes"].to_string();
+    assert!(notes.contains("single colours") && notes.contains(LossCode::DroppedArcgisLabel.spec().id), "{notes}");
+    s.run("style.importArcgis", &json!({"layer": "Cities", "path": path, "from": "dark dot"})).unwrap();
+    assert!(drawn(&s, "Cities").contains("640000"));
+    let e = s.run("style.importArcgis", &json!({"layer": "Cities", "path": path})).unwrap_err();
+    assert!(e.contains("Red dot"), "{e}");
+    assert!(s.run("style.addArcgis", &json!({"text": "{}"})).is_err());
+    let _ = std::fs::remove_dir_all(dir);
 }
