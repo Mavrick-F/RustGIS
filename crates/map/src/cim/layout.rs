@@ -141,9 +141,7 @@ pub(super) fn read(layout: &Value, ctx: &mut Ctx) -> Option<ProjectLayout> {
 
 /// A linear unit's length in millimetres, by its code.
 fn unit_mm(units: Option<&Value>) -> Option<f64> {
-    let units = units?;
-    let code = num(units, "uwkid").or(num(units, "wkid")).or(units.as_f64())?;
-    Some(match code as i64 {
+    Some(match unit_code(units?)? {
         9001 => 1000.0,
         9002 => 304.8,
         9003 => 1200.0 / 3937.0 * 1000.0,
@@ -154,6 +152,15 @@ fn unit_mm(units: Option<&Value>) -> Option<f64> {
         109_016 => MM_PER_PT,
         _ => return None,
     })
+}
+
+/// A unit's code: a number, or an object naming it as JSON (`uwkid`) or XML (`WKID`) does.
+fn unit_code(units: &Value) -> Option<i64> {
+    let named = |o: &serde_json::Map<String, Value>| {
+        let key = |k: &str| k.eq_ignore_ascii_case("uwkid") || k.eq_ignore_ascii_case("wkid");
+        o.iter().find(|(k, _)| key(k)).and_then(|(_, v)| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()))
+    };
+    units.as_f64().or_else(|| named(units.as_object()?)).map(|code| code as i64)
 }
 
 /// Marks `v` and what it holds as read: the parts of an element RustGIS draws its own way.
@@ -346,7 +353,13 @@ fn map_frame(v: &Value, made: &mut Making, ctx: &mut Ctx) {
         }
     }
     let scale = camera.and_then(|c| num(c, "scale")).filter(|s| *s > 0.0);
-    let center = camera.and_then(point).filter(|_| scale.is_some());
+    // A side the file leaves out is at 0; with neither, the camera was never set.
+    let side = |key: &str| camera.and_then(|c| num(c, key));
+    let center = match (side("x"), side("y")) {
+        (None, None) => None,
+        (x, y) => Some([x.unwrap_or(0.0), y.unwrap_or(0.0)]),
+    };
+    let center = center.filter(|_| scale.is_some());
     let uri = [word(v, "uRI"), word(v, "URI"), view.map(|m| word(m, "viewableObjectPath")).unwrap_or_default()];
     let map = uri.into_iter().find(|u| !u.is_empty()).unwrap_or_default().to_string();
     let mut grids = grid::read(v, scale.unwrap_or(0.0), at.2, made.units, ctx).into_iter();
@@ -379,6 +392,12 @@ fn map_frame(v: &Value, made: &mut Making, ctx: &mut Ctx) {
     let shown = |i: &&Value| kind(i) == "CIMExtentIndicator" && flag(i, "isVisible");
     for i in list(v, "extentIndicators").iter().filter(shown).take(20) {
         ctx.seen(i);
+        if !matches!(word(i, "extentIndicatorType"), "" | "Frame") {
+            ctx.approximated(APPROXIMATED, "extent indicators in a shape of their own, drawn as the frame's outline".to_string());
+        }
+        if !matches!(word(i, "leaderType"), "" | "None") {
+            ctx.dropped(DROPPED, "leader lines of extent indicators".to_string());
+        }
         let p = object(i, "symbol").map(|s| text::plain(s, FRAME, ctx)).unwrap_or_default();
         made.links.push((id, word(i, "sourceMapFrame").to_string()));
         if let Some(ElementKind::MapFrame { extent_color, extent_width, extent_fill, .. }) =
@@ -398,6 +417,16 @@ fn map_frame(v: &Value, made: &mut Making, ctx: &mut Ctx) {
 /// Points each surround at the map frame it names, or the layout's first.
 fn link(made: &mut Making, ctx: &mut Ctx) {
     let first = made.out.layout.first_frame();
+    let turns: Vec<(u32, f64)> = made
+        .out
+        .layout
+        .elements
+        .iter()
+        .filter_map(|e| match e.kind {
+            ElementKind::MapFrame { bearing, .. } => Some((e.id, bearing)),
+            _ => None,
+        })
+        .collect();
     for (id, name) in std::mem::take(&mut made.links) {
         let named = made.frames.iter().find(|(n, _)| *n == name).map(|(_, f)| *f);
         let Some(e) = made.out.layout.element_mut(id) else { continue };
@@ -415,6 +444,10 @@ fn link(made: &mut Making, ctx: &mut Ctx) {
         };
         if let Some(f) = named.or(first) {
             *of = f;
+            // An arrow is turned with its frame, which the turn the file gives counts already.
+            if let (ElementKind::NorthArrow { .. }, Some((_, bearing))) = (&e.kind, turns.iter().find(|(id, _)| *id == f)) {
+                e.set_rotation(crate::layout::rotation(e.rotation + bearing));
+            }
         } else {
             made.out.layout.remove(id);
             made.out.legends.retain(|l| l.element != id);

@@ -20,8 +20,12 @@ pub(super) fn north_arrow(
     let white = Rgba::rgb(0xFF, 0xFF, 0xFF);
     let sw = 0.8 * ppp as f32;
     let (cx, top) = (r.x() + r.width() / 2.0, r.y());
-    let label_h = (r.height() * 0.25).min(14.0 * ppp as f32);
-    let (tip, base) = (top + label_h + 2.0, r.y() + r.height());
+    // A solid arrow fills its box as a letter does: its parts keep their shares of it.
+    let solid = style == ArrowStyle::Solid;
+    let label_h = if solid { r.height() * SOLID_N } else { (r.height() * 0.25).min(14.0 * ppp as f32) };
+    let gap = if solid { r.height() * SOLID_GAP } else { 2.0 };
+    let (tip, base) = (top + label_h + gap, r.y() + r.height());
+    let face = if solid { text::Face { serif: true, family: crate::families::find_ready("Times New Roman"), ..face } } else { face };
     // North lies `bearing` anticlockwise of the page's up.
     let (sin, cos) = if bearing.is_finite() { (-bearing.to_radians()).sin_cos() } else { (0.0, 1.0) };
     let (sin, cos) = (sin as f32, cos as f32);
@@ -36,7 +40,7 @@ pub(super) fn north_arrow(
     };
     // The N, upright over the turned tip.
     let (nx, ny) = turn((cx, top + label_h / 2.0));
-    let px = label_h * 1.1;
+    let px = if solid { label_h / CAP_HEIGHT } else { label_h * 1.1 };
     let left = nx - text::measure_in("N", px / 1.33, face) / 2.0;
     // Its halo first, under the arrow, so a wide one covers none of it.
     if let Some(halo) = halo.drawn(outline) {
@@ -52,6 +56,11 @@ pub(super) fn north_arrow(
         ArrowStyle::Triangle => {
             let s = (r.width() * 0.4).min(r.height() * 0.25);
             shape(pm, &[(cx, tip), (cx + s, base), (cx - s, base)], fill, outline, sw);
+        }
+        ArrowStyle::Solid => {
+            let s = (r.width() * 0.5).min((base - tip) * SOLID_HALF);
+            let mid = tip + (base - tip) * SOLID_NOTCH;
+            shape(pm, &[(cx, tip), (cx + s, base), (cx, mid), (cx - s, base)], fill, fill, 0.0);
         }
         ArrowStyle::Compass | ArrowStyle::Star => {
             let cy = (tip + base) / 2.0;
@@ -77,6 +86,15 @@ pub(super) fn north_arrow(
     }
     text::styled_at(pm, "N", left, ny, px, outline, face, 0.0);
 }
+
+/// The shares of a solid arrow's box its N and the room under it take, and of the arrowhead's
+/// height, its half width and how far down its notch is.
+const SOLID_N: f32 = 0.18;
+const SOLID_GAP: f32 = 0.13;
+const SOLID_HALF: f32 = 0.335;
+const SOLID_NOTCH: f32 = 0.79;
+/// How tall a serif's capitals are, in text sizes.
+const CAP_HEIGHT: f32 = 0.66;
 
 /// Whether a north arrow in the box `(x, y, w, h)` can leave ink on a page of `(width, height)`
 /// (all in millimetres), however it is turned about the middle of its box: by its own rotation or

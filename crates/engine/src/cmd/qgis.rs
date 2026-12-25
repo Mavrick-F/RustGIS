@@ -2477,22 +2477,33 @@ fn land_legend(s: &Session, layout: &mut rustgis_map::layout::Layout, read: &qgi
     let Some(at) = s.project.maps.iter().position(|m| m.name.eq_ignore_ascii_case(map)) else { return };
     let (Some(map), Some(home)) = (s.project.maps.get(at), homes.iter().find(|h| h.map == at)) else { return };
     let mut order: Vec<String> = Vec::new();
-    for (uri, name) in &read.layers {
-        let index = home.layer(uri).or_else(|| home.layers.iter().position(|(_, n)| n == name));
+    let mut said: Vec<(String, String)> = Vec::new();
+    let mut unnamed: Vec<String> = Vec::new();
+    let mut over: Vec<(String, String)> = Vec::new();
+    for listed in &read.layers {
+        let index = home.layer(&listed.uri).or_else(|| home.layers.iter().position(|(_, n)| *n == listed.name));
         let Some(came) = index.and_then(|i| home.came_in.iter().find(|c| c.index == i)) else { continue };
         for l in came.ids.iter().filter_map(|id| map.layer(*id)) {
             if !order.contains(&l.name) {
                 order.push(l.name.clone());
+                said.extend(listed.label.clone().map(|label| (l.name.clone(), label)));
+                unnamed.extend(listed.unnamed.then(|| l.name.clone()));
+                over.extend(listed.heading.clone().map(|text| (l.name.clone(), text)));
             }
         }
     }
     let others: Vec<String> = map.layers.iter().map(|l| l.name.clone()).filter(|n| !order.contains(n)).collect();
-    if let Some(ElementKind::Legend { exclude, layer_order, .. }) = layout.element_mut(read.element).map(|e| &mut e.kind) {
+    if let Some(ElementKind::Legend { exclude, layer_order, labels, spacing, .. }) = layout.element_mut(read.element).map(|e| &mut e.kind) {
         exclude.extend(others);
         exclude.retain(|n| !order.contains(n));
         exclude.sort_unstable();
         exclude.dedup();
         *layer_order = order;
+        labels.extend(said);
+        if let Some(s) = spacing {
+            s.unnamed = unnamed;
+            s.over = over;
+        }
     }
 }
 

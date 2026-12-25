@@ -27,6 +27,7 @@ mod picture;
 mod profile;
 mod scale_bar;
 mod section;
+mod spacing;
 mod stats;
 mod text;
 
@@ -43,6 +44,7 @@ pub use picture::*;
 pub use profile::*;
 pub use scale_bar::*;
 pub use section::*;
+pub use spacing::*;
 pub use stats::*;
 pub use text::*;
 
@@ -1085,8 +1087,12 @@ impl Layout {
                     patch_shape,
                     wrap_width,
                     styles,
+                    spacing,
                     ..
                 } => {
+                    if let Some(s) = spacing {
+                        s.clamp();
+                    }
                     styles_unread = styles_unread.saturating_add(usize::from(std::mem::take(&mut styles.damaged)));
                     styles.clamp_sizes();
                     *patch_width = finite_or(*patch_width, LEGEND_PATCH_WIDTH_PT)
@@ -1226,8 +1232,12 @@ impl Layout {
                     decimals,
                     unit_label,
                     division_value,
+                    marks,
                     ..
                 } => {
+                    if let Some(m) = marks {
+                        m.clamp();
+                    }
                     *divisions = (*divisions).clamp(1, MAX_SCALE_DIVISIONS);
                     // A division of no length (0 or below, only a hand-edited file has one) gives
                     // the fit back; a longer one than any bar draws is held to the most.
