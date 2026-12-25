@@ -3028,7 +3028,7 @@ fn finish_collection<'a, I: Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>>(
     members: FeatureMembers,
     mut scan: CollectionScan,
     budget: GeoJsonBudget,
-    second_pass: impl FnOnce(Vec<(usize, usize)>, std::rc::Rc<std::cell::Cell<usize>>) -> I,
+    second_pass: impl FnOnce(Vec<(usize, usize)>, std::rc::Rc<std::cell::Cell<(usize, usize)>>) -> I,
 ) -> Result<(Dataset, ReadReport, bool)> {
     if let Some(error) = scan.refused.take() {
         return Err(error);
@@ -3065,8 +3065,8 @@ fn finish_collection<'a, I: Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>>(
     }
     let staging = crate::memory::allocation_block(scan.ranges.capacity().saturating_mul(size_of::<(usize, usize)>()));
     let skipped_collection = scan.summary.skipped_collection;
-    // What the columns leave of the budget, set before each feature is read again.
-    let room = std::rc::Rc::new(std::cell::Cell::new(budget.limit()));
+    // What the columns leave of the budget and what they hold, set before each feature is read again.
+    let room = std::rc::Rc::new(std::cell::Cell::new((budget.limit(), 0)));
     let rows = second_pass(scan.ranges, room.clone());
     let (ds, report) = finish_geojson(name, rest, scan.summary, budget, staging, 0, Some(&room), rows)?;
     Ok((ds, said(report), skipped_collection))
@@ -4391,10 +4391,12 @@ struct CollectionScan {
     /// A later features member can replace a collection that exceeds its workspace.
     refused: Option<DataError>,
     /// The features of this `"features"` member seen, those after a refusal too, and how
-    /// many were completed before it: how far the read got, for what the refusal says reading
-    /// the whole file needs.
+    /// many were completed before it (with the feature-dependent and root bytes held then):
+    /// how far the read got, for what the refusal says reading the whole file needs.
     seen: usize,
     refused_after: usize,
+    refused_held: usize,
+    refused_root: usize,
     /// A feature names a LAS or LAZ file among its assets ([`crate::vpc::NAMES_POINT_CLOUDS`]).
     names_point_clouds: bool,
     /// Where in the file the feature being read starts, when its text was read from a file
@@ -4582,11 +4584,11 @@ impl CollectionScan {
     }
 
     fn defer_refusal(&mut self, error: DataError, after: usize) {
-        let seen = self.seen;
+        let (seen, held, root) = (self.seen, self.held().saturating_sub(self.root_bytes), self.root_bytes);
         self.restart();
         self.direct = DirectGeoJson::Off;
         self.refused = Some(error);
-        (self.seen, self.refused_after) = (seen, after);
+        (self.seen, self.refused_after, self.refused_held, self.refused_root) = (seen, after, held, root);
     }
 
     /// [`FeatureSink::feature`] for a feature's text read from a file, starting `offset` bytes in:
@@ -4742,7 +4744,7 @@ fn finish_geojson<'a>(
     budget: GeoJsonBudget,
     staging: usize,
     initial_rows: usize,
-    room: Option<&std::cell::Cell<usize>>,
+    room: Option<&std::cell::Cell<(usize, usize)>>,
     rows: impl Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>,
 ) -> Result<(Dataset, ReadReport)> {
     let CollectionSummary { schema, kept, mut skipped, members, collections, skipped_collection: _ } = summary;
@@ -4807,14 +4809,15 @@ fn finish_geojson<'a>(
     let mut zm_by_kind = [false; 3];
     // Refused partway, a file's read says what all its features need, judged from what those taken held.
     let (taken, kept_bytes) = (std::cell::Cell::new(0u64), std::cell::Cell::new(builder.held_bytes()));
+    let fixed_overhead = limit.saturating_sub(left) as u64;
     let refuse = || match budget.paste {
         Some(_) => too_large(),
         None => {
             let (read, of, held) = (taken.get(), kept as u64, kept_bytes.get() as u64);
-            let scaled = (read > 0 && read < of && held > 0)
-                .then(|| u64::try_from(u128::from(held) * u128::from(of) / u128::from(read)).unwrap_or(u64::MAX));
-            match scaled {
-                Some(all) if all > limit as u64 => crate::source::needing(too_large(), crate::source::Need::Judged { held, read, of }),
+            match crate::source::judged_total(held, fixed_overhead, read, of) {
+                Some(all) if all > limit as u64 => {
+                    crate::source::needing(too_large(), crate::source::Need::Judged { held, fixed: fixed_overhead, read, of })
+                }
                 _ => too_large(),
             }
         }
@@ -4824,7 +4827,8 @@ fn finish_geojson<'a>(
         // A reader that reads each feature's text as it is asked for it reads within what the
         // columns built so far leave.
         if let Some(room) = room {
-            room.set(left.saturating_sub(builder.held_bytes()));
+            let held = builder.held_bytes();
+            room.set((left.saturating_sub(held), held));
         }
         let Some(row) = rows.next() else { break };
         crate::progress::check()?;

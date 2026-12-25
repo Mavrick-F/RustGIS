@@ -100,7 +100,12 @@ fn read_within(
             (_, Some(error)) if city_json && is_budget_refusal(&error) => return Err(city()),
             (_, Some(error)) => {
                 if is_budget_refusal(&error) {
-                    needed.set(Some(crate::source::Need::Judged { held: limit as u64, read: cursor.read.get(), of: len }));
+                    let fixed = scan.root_bytes as u64;
+                    let held = scan.held().saturating_sub(scan.root_bytes) as u64;
+                    let read = cursor.read.get();
+                    if crate::source::judged_total(held, fixed, read, len).is_some_and(|all| all > limit as u64) {
+                        needed.set(Some(crate::source::Need::Judged { held, fixed, read, of: len }));
+                    }
                 }
                 return Err(error);
             }
@@ -130,10 +135,12 @@ fn read_within(
         None => return Err(DataError::Format("GeoJSON: missing \"type\"".into())),
     }
     // Refused for the budget partway through the features: what all of them need, judged from
-    // how many it kept before.
+    // what the scan held before it was refused.
     if scan.refused.is_some() {
-        let (read, of) = (scan.refused_after as u64, scan.seen as u64);
-        needed.set(Some(crate::source::Need::Judged { held: limit as u64, read, of }));
+        let (held, fixed, read, of) = (scan.refused_held as u64, scan.refused_root as u64, scan.refused_after as u64, scan.seen as u64);
+        if crate::source::judged_total(held, fixed, read, of).is_some_and(|all| all > limit as u64) {
+            needed.set(Some(crate::source::Need::Judged { held, fixed, read, of }));
+        }
     }
     version.check(&file, "GeoJSON")?;
     super::finish_collection(name, &rest, members, scan, budget, |ranges, room| {
@@ -489,8 +496,8 @@ struct SecondPass {
     /// Where the file is read to, when known.
     at: Option<u64>,
     ranges: std::vec::IntoIter<(usize, usize)>,
-    /// What the columns built so far leave of the budget, set by the reader before each feature.
-    room: Rc<Cell<usize>>,
+    /// What the columns built so far leave of the budget and what they hold, set before each feature.
+    room: Rc<Cell<(usize, usize)>>,
     /// The budget, and the features read again in all: for what a refusal says all of them need.
     limit: usize,
     features: usize,
@@ -500,18 +507,19 @@ impl SecondPass {
     fn next_row(&mut self, start: usize, end: usize) -> Result<(GeoJsonRow<'static>, usize)> {
         let len = end.saturating_sub(start);
         // Its text, within what the columns leave, refused before it is read, saying what all the
-        // features need, judged from those read before it (#4678 B7).
-        if allocation_block(len) > self.room.get() {
+        // features need, judged from what the columns read before it held (#4678 B7).
+        let (room, builder_held) = self.room.get();
+        if allocation_block(len) > room {
             let read = self.features.saturating_sub(self.ranges.len()).saturating_sub(1) as u64;
             let of = self.features as u64;
-            let held = self.limit.saturating_sub(self.room.get()) as u64;
-            let asked = held.saturating_add(allocation_block(len) as u64);
-            let scaled = (read > 0 && read < of && held > 0)
-                .then(|| u64::try_from(u128::from(held) * u128::from(of) / u128::from(read)).unwrap_or(u64::MAX));
+            let total_held = self.limit.saturating_sub(room) as u64;
+            let held = builder_held as u64;
+            let fixed = total_held.saturating_sub(held);
+            let asked = total_held.saturating_add(allocation_block(len) as u64);
             let err = one_too_large("GeoJSON");
-            return Err(match scaled {
+            return Err(match crate::source::judged_total(held, fixed, read, of) {
                 Some(all) if all > self.limit as u64 && all >= asked => {
-                    crate::source::needing(err, crate::source::Need::Judged { held, read, of })
+                    crate::source::needing(err, crate::source::Need::Judged { held, fixed, read, of })
                 }
                 _ if asked > self.limit as u64 => crate::source::needing(err, crate::source::Need::AtLeast(asked)),
                 _ => err,

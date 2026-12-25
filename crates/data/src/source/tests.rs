@@ -1019,14 +1019,16 @@ fn a_refused_whole_read_says_what_it_needs() {
     // Nothing more is said where nothing of it was read, or all of it.
     let refused = || DataError::Format("refused".into());
     for need in [
-        Need::Judged { held: 1 << 20, read: 0, of: 10 },
-        Need::Judged { held: 1 << 20, read: 10, of: 10 },
-        Need::Judged { held: 0, read: 1, of: 10 },
+        Need::Judged { held: 1 << 20, fixed: 0, read: 0, of: 10 },
+        Need::Judged { held: 1 << 20, fixed: 0, read: 10, of: 10 },
+        Need::Judged { held: 0, fixed: 2 << 20, read: 1, of: 10 },
     ] {
         assert_eq!(needing(refused(), need).to_string(), refused().to_string(), "{need:?}");
     }
-    let said = needing(refused(), Need::Judged { held: 3 << 20, read: 1, of: 4 }).to_string();
+    let said = needing(refused(), Need::Judged { held: 3 << 20, fixed: 0, read: 1, of: 4 }).to_string();
     assert!(said.ends_with("refused Read whole, it needs about 12 MiB, judged from the first 25% read."), "{said}");
+    let with_fixed = needing(refused(), Need::Judged { held: 3 << 20, fixed: 2 << 20, read: 1, of: 4 }).to_string();
+    assert!(with_fixed.ends_with("refused Read whole, it needs about 14 MiB, judged from the first 25% read."), "{with_fixed}");
 }
 
 /// A workspace refusal partway through a read scales only what the rows held (never the budget),

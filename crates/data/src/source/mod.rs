@@ -2153,7 +2153,7 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
         let estimate = kept.saturating_add(widened).saturating_add(rows).saturating_add(decoded);
         if estimate > budget {
             let read = (features.len() as u64).saturating_add(chunk.len() as u64);
-            refused.set(Some(Need::Judged { held: estimate, read, of: info.count.unwrap_or(0) }));
+            refused.set(Some(Need::Judged { held: estimate, fixed: 0, read, of: info.count.unwrap_or(0) }));
             return Err(too_large());
         }
         // Typing a part's numbers needs their buffers while its values are still held.
@@ -2177,8 +2177,16 @@ pub(crate) enum Need {
     /// Its rows alone, by the count it gives: at least these bytes.
     AtLeast(u64),
     /// Judged from the part read when it was refused: `read` of its `of` rows (or bytes) held
-    /// `held` bytes. Said only when part of it was read.
-    Judged { held: u64, read: u64, of: u64 },
+    /// `held` feature-dependent bytes, beside `fixed` bytes that do not scale with rows. Said
+    /// only when part of it was read.
+    Judged { held: u64, fixed: u64, read: u64, of: u64 },
+}
+
+/// The bytes a partial read projects for the whole layer: `held` scaled from `read` to `of`,
+/// plus `fixed` counted once. `None` when nothing feature-dependent or all of it was read.
+pub(crate) fn judged_total(held: u64, fixed: u64, read: u64, of: u64) -> Option<u64> {
+    (held > 0 && read > 0 && read < of)
+        .then(|| u64::try_from(u128::from(held) * u128::from(of) / u128::from(read)).unwrap_or(u64::MAX).saturating_add(fixed))
 }
 
 /// The refusal `e` of a whole read past its budget, saying what reading it whole needs, so the
@@ -2189,12 +2197,13 @@ pub(crate) fn needing(e: DataError, need: Need) -> DataError {
     let mib = |bytes: u64| bytes.div_ceil(1 << 20);
     let said = match need {
         Need::AtLeast(bytes) => format!("{NEED_SAID}at least {} MiB.", mib(bytes)),
-        Need::Judged { held, read, of } if held > 0 && read > 0 && read < of => {
-            let all = u64::try_from(u128::from(held) * u128::from(of) / u128::from(read)).unwrap_or(u64::MAX);
-            let part = (read.saturating_mul(100) / of).max(1);
-            format!("{NEED_SAID}about {} MiB, judged from the first {part}% read.", mib(all))
-        }
-        Need::Judged { .. } => String::new(),
+        Need::Judged { held, fixed, read, of } => match judged_total(held, fixed, read, of) {
+            Some(all) => {
+                let part = (read.saturating_mul(100) / of).max(1);
+                format!("{NEED_SAID}about {} MiB, judged from the first {part}% read.", mib(all))
+            }
+            None => String::new(),
+        },
     };
     DataError::Format(format!("{text}{said}"))
 }
@@ -2300,13 +2309,9 @@ fn read_whole_rows(
         let read = builder.len() as u64;
         let kept = held.get() as u64;
         let asked = asked.get() as u64;
-        let scaled = src
-            .info()
-            .count
-            .filter(|&of| read > 0 && read < of && kept > 0)
-            .map(|of| (u64::try_from(u128::from(kept) * u128::from(of) / u128::from(read)).unwrap_or(u64::MAX), of));
+        let scaled = src.info().count.and_then(|of| judged_total(kept, 0, read, of).map(|all| (all, of)));
         match scaled {
-            Some((all, of)) if all > budget as u64 && all >= asked => needing(e, Need::Judged { held: kept, read, of }),
+            Some((all, of)) if all > budget as u64 && all >= asked => needing(e, Need::Judged { held: kept, fixed: 0, read, of }),
             _ if asked > budget as u64 => needing(e, Need::AtLeast(asked)),
             _ => e,
         }
