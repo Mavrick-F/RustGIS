@@ -208,6 +208,12 @@ impl Cache {
         Some(c.packets.clone())
     }
 
+    fn remove(&mut self, tile: u32) {
+        if let Some(old) = self.tiles.remove(&tile) {
+            self.bytes -= old.bytes;
+        }
+    }
+
     /// Adds a tile or updates its size, and drops others while that passes the limit.
     fn put(&mut self, tile: u32, packets: &Arc<Mutex<Packets>>, bytes: usize) {
         self.clock += 1;
@@ -507,16 +513,26 @@ impl Image {
 
     /// Finds a tile's packets for a window; `None` when the file doesn't have the tile.
     fn find(&self, src: &dyn Source, window: &Window, tile: u32) -> Result<Option<Found>> {
-        let Some(packets) = self.packets(src, tile)? else { return Ok(None) };
-        let (info, wants, keys);
-        {
+        loop {
+            let Some(packets) = self.packets(src, tile)? else { return Ok(None) };
             let mut p = lock(&packets);
-            info = p.tile.clone();
-            wants = self.wants(&info, window);
-            keys = precincts(&info, &wants)?;
-            p.locate(src, &keys, window.layers, window.reduce.into())?;
+            let info = p.tile.clone();
+            let wants = self.wants(&info, window);
+            let keys = precincts(&info, &wants)?;
+            let missing = p.locate(src, &keys, window.layers, window.reduce.into())?;
+            if missing > 0 && p.ran_out() {
+                let parts = p.parts();
+                drop(p);
+                if lock(&self.inner.index).more(src, &self.inner.main, self.inner.end, tile, parts)? {
+                    lock(&self.inner.cache).remove(tile);
+                    continue;
+                }
+                p = lock(&packets);
+            }
+            let note = (missing > 0).then(|| p.missing(missing));
+            drop(p);
+            return Ok(Some(Found { packets, info, wants, keys, note }));
         }
-        Ok(Some(Found { packets, info, wants, keys }))
     }
 
     fn prepare(&self, src: &dyn Source, window: &Window, tile: u32) -> Result<Option<Prepared>> {
@@ -535,7 +551,7 @@ impl Image {
             p.load(src, *key, window.layers)?;
         }
         let work = Work::new(&p, found.wants, &found.keys, window.layers);
-        let notes = p.notes.clone();
+        let notes = p.notes.iter().cloned().chain(found.note).collect();
         p.shed(CACHE / 2);
         let bytes = p.bytes();
         drop(p);
@@ -583,6 +599,7 @@ struct Found {
     info: Arc<Tile>,
     wants: Vec<Want>,
     keys: Vec<Key>,
+    note: Option<String>,
 }
 
 /// Sorts ranges and joins those that touch or nearly do.

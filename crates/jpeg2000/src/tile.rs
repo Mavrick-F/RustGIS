@@ -79,6 +79,19 @@ impl Index {
         }
     }
 
+    /// The tile's packets go on past its last part: some writers declare one part too few. Looks
+    /// through the whole codestream for more, and says whether there are any.
+    pub fn more(&mut self, src: &dyn Source, main: &Main, end: u64, tile: u32, known: usize) -> Result<bool> {
+        if self.parts.get(&tile).map_or(0, Vec::len) > known {
+            return Ok(true);
+        }
+        while !self.done {
+            self.counts.remove(&tile);
+            self.step(src, main, end)?;
+        }
+        Ok(self.parts.get(&tile).map_or(0, Vec::len) > known)
+    }
+
     /// The tile-part list was wrong: walk instead.
     pub fn distrust_list(&mut self, main: &Main) {
         *self = Self {
@@ -183,6 +196,8 @@ struct Chain {
     layers: u16,
 }
 
+const RAN_OUT: &str = "the tile's data ends first";
+
 /// What is known of one tile's packets.
 pub(crate) struct Packets {
     pub tile: Arc<Tile>,
@@ -201,6 +216,8 @@ pub(crate) struct Packets {
     chains: HashMap<Key, Chain>,
     pub precincts: HashMap<Key, Precinct>,
     held: usize,
+    /// Why no more packets can be found.
+    why: Option<&'static str>,
     pub notes: Vec<String>,
 }
 
@@ -292,6 +309,7 @@ impl Packets {
             chains: HashMap::new(),
             precincts: HashMap::new(),
             held: 0,
+            why: None,
             notes,
         }))
     }
@@ -311,8 +329,9 @@ impl Packets {
     }
 
     /// Finds the first `layers` packets of each of these precincts, as far as the file has them.
-    /// `share` is the log2 of how small a part of the tile they are likely to take.
-    pub fn locate(&mut self, src: &dyn Source, keys: &[Key], layers: u16, share: u32) -> Result<()> {
+    /// `share` is the log2 of how small a part of the tile they are likely to take. Returns how
+    /// many of the precincts lack packets.
+    pub fn locate(&mut self, src: &dyn Source, keys: &[Key], layers: u16, share: u32) -> Result<usize> {
         let layers = layers.min(self.tile.layers);
         let mut left: std::collections::HashSet<Key> = keys.iter().filter(|k| self.layers_of(k) < layers).copied().collect();
         while !left.is_empty() && !self.over {
@@ -321,7 +340,22 @@ impl Packets {
                 left.remove(&key);
             }
         }
-        Ok(())
+        Ok(left.len())
+    }
+
+    /// Whether the packets ended because the tile-parts found did.
+    pub fn ran_out(&self) -> bool {
+        self.why == Some(RAN_OUT)
+    }
+
+    pub fn parts(&self) -> usize {
+        self.bodies.len()
+    }
+
+    /// What to say about precincts that lack packets.
+    pub fn missing(&self, precincts: usize) -> String {
+        let why = self.why.unwrap_or("its progression doesn't reach them");
+        format!("the packets of {precincts} of the precincts needed are missing or incomplete ({why})")
     }
 
     fn step(&mut self, src: &dyn Source, share: u32) -> Result<Option<(Key, u16)>> {
@@ -343,7 +377,7 @@ impl Packets {
     fn step_listed(&mut self, key: Key) -> Result<bool> {
         let len = loop {
             let Some(body) = self.bodies.get(self.part) else {
-                self.notes.push("some of its packets are missing".into());
+                self.why = Some(RAN_OUT);
                 return Ok(false);
             };
             if let Some(&len) = body.lengths.get(self.in_part) {
@@ -375,7 +409,7 @@ impl Packets {
     fn step_walking(&mut self, src: &dyn Source, key: Key, layer: u16, share: u32) -> Result<bool> {
         let (start, end) = loop {
             let Some(body) = self.bodies.get(self.part) else {
-                self.notes.push("some of its packets are missing".into());
+                self.why = Some(RAN_OUT);
                 return Ok(false);
             };
             if self.at < body.end {
@@ -395,7 +429,7 @@ impl Packets {
         let first = match need(src, at, 2.min((end - at) as usize), hint) {
             Ok(b) => b.into_owned(),
             Err(Error::Truncated { .. }) => {
-                self.notes.push("the file ends inside it".into());
+                self.why = Some("the file ends first");
                 return Ok(false);
             }
             Err(e) => return Err(e),
@@ -435,14 +469,14 @@ impl Packets {
             Ok(next) => {
                 self.at = next;
                 if next > end {
-                    self.notes.push("a packet runs past its tile-part; the rest was skipped".into());
+                    self.why = Some("a packet runs past its tile-part");
                     self.over = true;
                 }
                 Ok(true)
             }
             Err(()) => {
                 let open = self.bodies.get(self.part).is_some_and(|b| b.open);
-                self.notes.push(if open { "its packets end early" } else { "a packet header is damaged; the rest was skipped" }.into());
+                self.why = Some(if open { RAN_OUT } else { "a packet header before them is damaged" });
                 Ok(false)
             }
         }

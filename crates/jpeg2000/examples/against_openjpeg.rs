@@ -111,8 +111,11 @@ fn differ(ours: &Decoded, theirs: &[Pgx]) -> Result<(usize, u32), String> {
         if (a.width as usize, a.height as usize) != (b.width, b.height) {
             return Err(format!("{}x{}, theirs {}x{}", a.width, a.height, b.width, b.height));
         }
-        for (x, y) in a.data.iter().zip(&b.data) {
+        for (i, (x, y)) in a.data.iter().zip(&b.data).enumerate() {
             if x != y {
+                if std::env::var("WHERE").is_ok() {
+                    println!("  at {}, {}: {x}, theirs {y}", i % b.width, i / b.width.max(1));
+                }
                 count += 1;
                 most = most.max(x.abs_diff(*y));
             }

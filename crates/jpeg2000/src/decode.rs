@@ -433,20 +433,6 @@ fn block(
             Some((1.0 + f32::from(m) / 2048.0) * ((range - e) as f32).exp2() * 0.5)
         }
     };
-    let grid = |r: u8, b: u8| (usize::from(r), usize::from(b));
-    let (r, b) = grid(job.res, job.band);
-    let roi = comp.roi;
-    if planes <= u32::PLANES {
-        if !narrow.decode(size, orient, style, planes, data, segments, ends_early) {
-            damaged.fetch_add(1, Ordering::Relaxed);
-        }
-        store(narrow, job.rect, out, (r, b), roi, real);
-    } else {
-        if !wide.decode(size, orient, style, planes, data, segments, ends_early) {
-            damaged.fetch_add(1, Ordering::Relaxed);
-        }
-        store(wide, job.rect, out, (r, b), roi, real);
-    }
     Ok(())
 }
 
