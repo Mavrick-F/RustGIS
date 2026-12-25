@@ -689,7 +689,7 @@ impl Default for LineStroke {
 pub const MIN_MARKER_SIZE: f32 = 1.0;
 pub const MAX_MARKER_SIZE: f32 = 80.0;
 /// The largest marker or hash mark along a line, in points.
-pub const MAX_LINE_MARKER_SIZE: f32 = 100.0;
+pub const MAX_LINE_MARKER_SIZE: f32 = 200.0;
 /// The shortest and longest interval between markers along a line, in points.
 pub const MIN_MARKER_INTERVAL: f32 = 0.5;
 pub const MAX_MARKER_INTERVAL: f32 = 10_000.0;
@@ -1390,6 +1390,12 @@ pub enum Renderer {
         /// The classes switched off, by index, as Unique Values' `off` (QGIS's unticked ranges).
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         off: BTreeSet<usize>,
+        /// The symbol of a feature in no class: one with no number, below `min` or past the last
+        /// bound (ArcGIS's default symbol; one that draws nothing leaves them out). `None` draws a
+        /// feature with no number gray, one below `min` in the first class and one past the last
+        /// bound in the last.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rest: Option<Symbol>,
     },
     /// Marker size grows with the value.
     Proportional {
@@ -2022,6 +2028,7 @@ impl Renderer {
         let n = breaks.len();
         let symbols = (0..n).map(|i| base.with_ramp_fill(ramp.pick(i, n), ds.geometry_type)).collect();
         Renderer::Graduated {
+            rest: None,
             field: ds.fields.get(fi).map(|f| f.name.clone()).unwrap_or_default(),
             breaks,
             symbols,
@@ -2133,8 +2140,11 @@ impl Renderer {
                 };
                 Some(classes.iter().position(|(k, _)| k == v).map_or(Slot::Other, Slot::Class))
             }
-            Renderer::Graduated { field, breaks, .. } => {
+            Renderer::Graduated { field, breaks, min, rest, .. } => {
                 let v = ds.field_index(field).and_then(|fi| ds.value(row, fi).as_f64())?;
+                if rest.is_some() && (v < *min || breaks.last().is_none_or(|b| v > *b) || v.is_nan()) {
+                    return None;
+                }
                 Some(Slot::Class(breaks.iter().position(|b| v <= *b).unwrap_or(breaks.len().saturating_sub(1))))
             }
             Renderer::Single(_) | Renderer::Proportional { .. } => None,
@@ -2387,6 +2397,7 @@ impl Renderer {
                 Some(Slot::Class(i)) => classes.get(i).map_or(*other, |c| c.1),
                 _ => *other,
             },
+            Renderer::Graduated { rest: Some(rest), .. } if slot.is_none() => *rest,
             Renderer::Graduated { symbols, .. } => {
                 let fallback = symbols.first().copied().unwrap_or(Symbol::default_for(ds.geometry_type, 0));
                 let Some(Slot::Class(i)) = slot else {
@@ -5196,6 +5207,7 @@ mod tests {
         assert_eq!(unique(0.5).widest_stroke(GeometryType::Polyline), 3.0);
         assert_eq!(unique(6.0).widest_stroke(GeometryType::Polyline), 6.0, "the stroke of no class");
         let graduated = |symbols: Vec<Symbol>| Renderer::Graduated {
+            rest: None,
             field: "n".into(),
             breaks: vec![1.0, 2.0],
             symbols,
@@ -6077,6 +6089,7 @@ mod tests {
             }
         }
         let g = Renderer::Graduated {
+            rest: None,
             field: "v".into(),
             breaks: vec![1.0, 2.0],
             symbols: vec![s(0), s(1)],
@@ -7151,6 +7164,7 @@ mod tests {
 
     fn graduated(breaks: &[f64], symbols: &[Symbol], ramp: Ramp) -> Renderer {
         Renderer::Graduated {
+            rest: None,
             field: "v".into(),
             breaks: breaks.to_vec(),
             symbols: symbols.to_vec(),

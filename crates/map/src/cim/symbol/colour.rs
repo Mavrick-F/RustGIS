@@ -52,9 +52,7 @@ fn tone(v: &Value, ctx: &mut Ctx, depth: usize) -> Option<Tone> {
     let of = |rgb: [f64; 3], a: f64| Some(Tone { rgb, alpha: a, hsv: None });
     let read = match kind(v) {
         "CIMRGBColor" => of([at(0), at(1), at(2)], alpha(3)),
-        "CIMHSVColor" => {
-            Some(Tone { rgb: from_hsv([at(0), at(1), at(2)]), alpha: alpha(3), hsv: Some([at(0), at(1), at(2)]) })
-        }
+        "CIMHSVColor" => Some(Tone { rgb: from_hsv([at(0), at(1), at(2)]), alpha: alpha(3), hsv: Some([at(0), at(1), at(2)]) }),
         "CIMHSLColor" => of(from_hsl([at(0), at(1), at(2)]), alpha(3)),
         "CIMGrayColor" => of([at(0); 3], alpha(1)),
         "CIMCMYKColor" => {
@@ -148,11 +146,8 @@ fn from_xyz(xyz: [f64; 3]) -> [f64; 3] {
 const WHITE: [f64; 3] = [0.950_47, 1.0, 1.088_83];
 const TO_XYZ: [[f64; 3]; 3] =
     [[0.449_728_8, 0.316_248_6, 0.184_492_6], [0.244_652_5, 0.672_028_3, 0.083_319_2], [0.025_184_8, 0.141_182_4, 0.922_462_8]];
-const FROM_XYZ: [[f64; 3]; 3] = [
-    [2.951_537_3, -1.289_411_6, -0.473_844_5],
-    [-1.085_109_3, 1.990_856_6, 0.037_202_6],
-    [0.085_493_4, -0.269_496_4, 1.091_297_5],
-];
+const FROM_XYZ: [[f64; 3]; 3] =
+    [[2.951_537_3, -1.289_411_6, -0.473_844_5], [-1.085_109_3, 1.990_856_6, 0.037_202_6], [0.085_493_4, -0.269_496_4, 1.091_297_5]];
 const GAMMA: f64 = 1.8;
 
 fn times(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
@@ -205,7 +200,13 @@ fn between(a: Tone, b: Tone, t: f64, path: Path, turn: &str) -> Tone {
             let (p, q) = (to_lab(a.rgb), to_lab(b.rgb));
             let lab = [mix(p[0], q[0]), mix(p[1], q[1]), mix(p[2], q[2])];
             // Its ends as they are: a colour out of the RGB's range isn't taken round.
-            let rgb = if t <= 0.0 { a.rgb } else if t >= 1.0 { b.rgb } else { from_lab(lab) };
+            let rgb = if t <= 0.0 {
+                a.rgb
+            } else if t >= 1.0 {
+                b.rgb
+            } else {
+                from_lab(lab)
+            };
             return Tone { rgb, alpha, hsv: None };
         }
         Path::Hsv => (hsv(a), hsv(b)),
@@ -370,11 +371,6 @@ fn collect(v: &Value, from: f64, to: f64, out: &mut Vec<Part>, ctx: &mut Ctx, de
         }
         _ => {}
     }
-}
-
-/// Whether a ramp is, or holds, one of random colours, which RustGIS picks its own of.
-pub(in crate::cim) fn is_random(v: &Value) -> bool {
-    kind(v) == "CIMRandomHSVColorRamp" || list(v, "colorRamps").iter().any(|p| kind(p) == "CIMRandomHSVColorRamp")
 }
 
 /// The colour a ramp shows as overall, for what RustGIS draws in one colour.

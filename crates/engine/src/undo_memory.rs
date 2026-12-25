@@ -1247,6 +1247,7 @@ mod tests {
                     let symbol = Symbol::default_for(GeometryType::Point, 0);
                     let renderer = if family == "graduated" {
                         Renderer::Graduated {
+                            rest: None,
                             field: text(),
                             breaks: vec![1.0],
                             symbols: vec![symbol],

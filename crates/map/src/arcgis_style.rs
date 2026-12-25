@@ -371,6 +371,7 @@ fn class_breaks(layer: &mut Layer, r: &Value, g: GeometryType, pictures: &mut Pi
         symbols.push(symbol);
     }
     layer.renderer = Renderer::Graduated {
+        rest: None,
         field,
         breaks: infos.iter().map(|i| i.0).collect(),
         symbols,
