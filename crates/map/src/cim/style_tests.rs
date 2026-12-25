@@ -534,3 +534,74 @@ fn every_enumerated_value_is_drawn_or_said() {
         }
     }
 }
+
+#[test]
+fn point_symbols_draw_in_levels() {
+    let layer = |name: &str, size: f64| {
+        let mut l = dot(size);
+        l["name"] = json!(name);
+        l
+    };
+    let symbol = json!({"type": "CIMPointSymbol", "symbolLayers": [layer("Core", 4.0), layer("Ring", 8.0)]});
+    let of = |on: bool| {
+        json!({"type": "CIMFeatureLayer", "renderer": {"type": "CIMSimpleRenderer", "symbol": {"type": "CIMSymbolReference", "symbol": symbol}},
+            "symbolLayerDrawing": {"type": "CIMSymbolLayerDrawing", "useSymbolLayerDrawing": on, "symbolLayers": [
+                {"type": "CIMSymbolLayerIdentifier", "symbolLayerName": "Core"},
+                {"type": "CIMSymbolLayerIdentifier", "symbolLayerName": "Ring"}]}})
+    };
+    let read = |on: bool| {
+        with(&of(on), |v, ctx| {
+            let mut style = Style::default();
+            renderer::read_layer(v, GeometryType::Point, &mut style, ctx);
+            style
+        })
+    };
+    let (levels, notes) = read(true);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(levels.stroke_levels, Some(true));
+    let at: Vec<_> = levels.line_strokes.unwrap().iter().map(|s| s.level).collect();
+    assert_eq!(at, [Some(0), Some(1)]);
+    let (plain, _) = read(false);
+    assert_eq!(plain.stroke_levels, Some(false));
+    assert!(plain.line_strokes.unwrap().iter().all(|s| s.level.is_none()));
+}
+
+#[test]
+fn a_value_sizes_points_beside_classes() {
+    let point = |size: f64| json!({"type": "CIMPointSymbol", "symbolLayers": [dot(size)]});
+    let two = |sizes: Value| {
+        json!({"type": "CIMUniqueValueRenderer", "fields": ["KIND"], "visualVariables": [sizes], "groups": [{"type": "CIMUniqueValueGroup",
+            "classes": [class("a", "", "A", rgb(1, 2, 3))]}]})
+    };
+    let mut ranged =
+        two(json!({"type": "CIMSizeVisualVariable", "variableType": "Graduated", "field": "POP", "minValue": 1, "maxValue": 9,
+        "minSize": 2, "maxSize": 20}));
+    ranged["groups"][0]["classes"][0]["symbol"] = json!({"type": "CIMSymbolReference", "symbol": point(6.0)});
+    let (s, notes) = style(&ranged, GeometryType::Point);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(s.symbol_by.unwrap().size.unwrap(), format!("(scale_linear(\"POP\", 1, 9, 2, 20)) * {PT:.6}"));
+    let step = |to: f64, size: f64| json!({"type": "CIMClassBreak", "upperBound": to, "symbol": {"type": "CIMSymbolReference", "symbol": point(size)}});
+    let mut classed = two(json!({"type": "CIMSizeClassBreaksVisualVariable", "variableType": "Graduated", "field": "POP",
+        "breaks": [step(5.0, 4.0), step(9.0, 12.0)]}));
+    classed["groups"][0]["classes"][0]["symbol"] = json!({"type": "CIMSymbolReference", "symbol": point(6.0)});
+    let (s, notes) = style(&classed, GeometryType::Point);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert!(s.symbol_by.unwrap().size.unwrap().starts_with("(CASE WHEN \"POP\" <= 5 THEN 4 WHEN \"POP\" <= 9 THEN 12 END)"));
+    // Without a size to go by, said.
+    classed["visualVariables"][0]["breaks"] = json!([]);
+    assert_eq!(style(&classed, GeometryType::Point).1.len(), 1);
+}
+
+#[test]
+fn a_pattern_held_at_corners_is_said_only_when_it_is_fitted() {
+    let with_ends = |at_corners: &str| {
+        path(json!([line(
+            1.0,
+            rgb(0, 0, 0),
+            json!([{"type": "CIMGeometricEffectAddControlPoints", "angleTolerance": 120},
+                {"type": "CIMGeometricEffectDashes", "dashTemplate": [4, 2], "controlPointEnding": at_corners}])
+        )]))
+    };
+    assert!(drawn(&with_ends("NoConstraint"), GeometryType::Polyline).1.is_empty());
+    assert_eq!(drawn(&with_ends("HalfPattern"), GeometryType::Polyline).1.len(), 1);
+}

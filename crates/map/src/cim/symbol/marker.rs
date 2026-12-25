@@ -98,6 +98,11 @@ pub(super) struct Mark {
 /// What a point symbol draws, bottom first; its layers that sit where a placement puts them are
 /// read as at the point.
 pub(super) fn symbol(v: &Value, ctx: &mut Ctx, depth: usize) -> Vec<Piece> {
+    by_layer(v, ctx, depth).into_iter().flat_map(|(_, p)| p).collect()
+}
+
+/// [`symbol`]'s pieces layer by layer, each with the layer's name.
+pub(super) fn by_layer(v: &Value, ctx: &mut Ctx, depth: usize) -> Vec<(String, Vec<Piece>)> {
     if depth > MAX_DEPTH {
         ctx.dropped(LossCode::DroppedArcgisSymbol, "markers nested deeper than RustGIS reads");
         return Vec::new();
@@ -105,17 +110,22 @@ pub(super) fn symbol(v: &Value, ctx: &mut Ctx, depth: usize) -> Vec<Piece> {
     ctx.seen(v);
     let mut out = Vec::new();
     for l in layers(v, ctx) {
-        out.extend(layer(l, ctx, depth));
+        out.push((text(l, "name").to_string(), layer(l, ctx, depth)));
     }
     let angle = num_or(v, "angle", 0.0);
     if angle != 0.0 {
-        out = out.into_iter().map(|p| p.moved(Affine::turn(angle), 1.0)).collect();
+        let turned = |p: Vec<Piece>| p.into_iter().map(|p| p.moved(Affine::turn(angle), 1.0)).collect();
+        out = out.into_iter().map(|(name, p)| (name, turned(p))).collect();
     }
     if let Some(halo) = get(v, "haloSymbol") {
         let width = num_or(v, "haloSize", 1.0);
         let fill = area_colour(halo, ctx);
         if let Some(c) = fill.filter(|c| c.a() > 0 && width > 0.0) {
-            out = haloed(out, c, width);
+            // Under the whole symbol, with its lowest layer.
+            let under = out.iter().flat_map(|(_, p)| halo_of(p, c, width)).collect::<Vec<_>>();
+            if let Some((_, first)) = out.first_mut() {
+                first.splice(0..0, under);
+            }
         }
     }
     if get(v, "callout").is_some_and(|c| !kind(c).is_empty()) {
@@ -124,10 +134,10 @@ pub(super) fn symbol(v: &Value, ctx: &mut Ctx, depth: usize) -> Vec<Piece> {
     out
 }
 
-/// `pieces` over their own shapes grown by `width` in `c`.
-fn haloed(pieces: Vec<Piece>, c: Rgba, width: f64) -> Vec<Piece> {
+/// The shapes of `pieces` grown by `width` in `c`.
+fn halo_of(pieces: &[Piece], c: Rgba, width: f64) -> Vec<Piece> {
     let round = |w: f64| Pen { colour: c, width: w, cap: LineCap::Round, join: LineJoin::Round, miter: 4.0, dash: Vec::new() };
-    let under = pieces.iter().filter_map(|p| match p {
+    let grown = pieces.iter().filter_map(|p| match p {
         Piece::Ink { path, fill, pen } => Some(Piece::Ink {
             path: path.clone(),
             fill: fill.map(|_| c),
@@ -138,15 +148,22 @@ fn haloed(pieces: Vec<Piece>, c: Rgba, width: f64) -> Vec<Piece> {
         }
         Piece::Image { .. } => None,
     });
-    let mut out: Vec<Piece> = under.collect();
-    out.extend(pieces);
-    out
+    grown.collect()
 }
 
 /// A polygon symbol's colour, for what is drawn in one: its topmost fill's.
-pub(super) fn area_colour(v: &Value, ctx: &mut Ctx) -> Option<Rgba> {
+fn area_colour(v: &Value, ctx: &mut Ctx) -> Option<Rgba> {
+    let (found, outline) = area_look(v, ctx);
+    if outline.is_some() {
+        ctx.approximated(SYMBOL, "outlines of halos, not drawn");
+    }
+    found
+}
+
+/// A polygon symbol's colour and outline, each its topmost that shows, for what has one of each.
+fn area_look(v: &Value, ctx: &mut Ctx) -> (Option<Rgba>, Option<Pen>) {
     ctx.seen(v);
-    let mut found = None;
+    let (mut found, mut outline) = (None, None);
     for l in layers(v, ctx) {
         match kind(l) {
             "CIMSolidFill" => {
@@ -154,17 +171,14 @@ pub(super) fn area_colour(v: &Value, ctx: &mut Ctx) -> Option<Rgba> {
                 found = get(l, "color").and_then(|c| colour(c, ctx)).or(found);
             }
             "CIMSolidStroke" => {
-                ctx.seen(l);
-                // (Its colour marked as read.)
-                get(l, "color").and_then(|c| colour(c, ctx));
-                if num_or(l, "width", 0.0) > 0.0 {
-                    ctx.approximated(LossCode::ApproximatedArcgisSymbol, "outlines of characters and halos, not drawn");
-                }
+                let fx = Effects::read(v, l, ctx);
+                outline = pen(l, &fx, ctx).or(outline);
             }
+            "CIMGradientFill" | "CIMHatchFill" | "CIMPictureFill" => found = flat(l, ctx).or(found),
             _ => {}
         }
     }
-    found
+    (found, outline)
 }
 
 /// What a marker symbol layer draws about its point, its placement aside, bottom first.
@@ -303,7 +317,9 @@ fn graphic(geometry: &Value, v: &Value, words: &str, pen: f64, k: f64, ctx: &mut
             };
             ctx.seen(v);
             let size = num_or(v, "height", 10.0) * pen / k;
-            let fill = get(v, "symbol").and_then(|s| area_colour(s, ctx)).unwrap_or(Rgba::rgb(0, 0, 0));
+            let (fill, outline) = get(v, "symbol").map_or((None, None), |s| area_look(s, ctx));
+            let fill = fill.unwrap_or(if outline.is_some() { Rgba::TRANSPARENT } else { Rgba::rgb(0, 0, 0) });
+            let outline = outline.map(|p| (p.colour, p.width));
             // Placed by its middle: about a third of its size above its baseline.
             let up = match word(v, "verticalAlignment", &["Top", "Center", "Baseline", "Bottom"], SYMBOL, ctx) {
                 "Top" => -0.5,
@@ -322,7 +338,7 @@ fn graphic(geometry: &Value, v: &Value, words: &str, pen: f64, k: f64, ctx: &mut
             };
             let glyph = Glyph::new(ch, text(v, "fontFamilyName"));
             let at = [x + across * size, y + up * size];
-            vec![Piece::Glyph { glyph, size, at, angle: num_or(v, "angle", 0.0), colour: fill, outline: None }]
+            vec![Piece::Glyph { glyph, size, at, angle: num_or(v, "angle", 0.0), colour: fill, outline }]
         }
         _ => Vec::new(),
     }
@@ -435,14 +451,19 @@ fn character(v: &Value, ctx: &mut Ctx) -> Vec<Piece> {
     let size = num_or(v, "size", 10.0).max(0.0);
     let code = num_or(v, "characterIndex", 0.0).clamp(0.0, 1_114_111.0) as u32;
     let font = text(v, "fontFamilyName");
-    let c = get(v, "symbol").and_then(|s| area_colour(s, ctx));
-    let Some(c) = c.filter(|c| c.a() > 0) else { return Vec::new() };
+    let (fill, outline) = get(v, "symbol").map_or((None, None), |s| area_look(s, ctx));
+    let fill = fill.filter(|c| c.a() > 0);
+    if fill.is_none() && outline.is_none() {
+        return Vec::new();
+    }
+    let c = fill.unwrap_or(Rgba::TRANSPARENT);
     let to = Affine::scale(num_or(v, "scaleX", 1.0), 1.0).then(anchor(v, size, size, ctx));
     if !glyph::is_symbol_font(font, code) {
         let Some(ch) = char::from_u32(code) else { return Vec::new() };
         let glyph = Glyph::new(ch, font);
         return vec![
-            Piece::Glyph { glyph, size, at: [0.0, 0.0], angle: 0.0, colour: c, outline: None }.moved(anchor(v, size, size, ctx), 1.0),
+            Piece::Glyph { glyph, size, at: [0.0, 0.0], angle: 0.0, colour: c, outline: outline.map(|p| (p.colour, p.width)) }
+                .moved(anchor(v, size, size, ctx), 1.0),
         ];
     }
     let (parts, known) = glyph::shape(font, code);
@@ -457,13 +478,20 @@ fn character(v: &Value, ctx: &mut Ctx) -> Vec<Piece> {
     let scaled = Affine::scale(size, size).then(to);
     parts
         .into_iter()
-        .map(|p| match p {
-            glyph::Part::Fill(p) => Piece::Ink { path: moved(&p, scaled), fill: Some(c), pen: None },
-            glyph::Part::Line(p, w) => Piece::Ink {
-                path: moved(&p, scaled),
-                fill: None,
-                pen: Some(Pen { colour: c, width: w * size, cap: LineCap::Butt, join: LineJoin::Miter, miter: 4.0, dash: Vec::new() }),
-            },
+        .flat_map(|p| match p {
+            glyph::Part::Fill(p) => vec![Piece::Ink { path: moved(&p, scaled), fill, pen: outline.clone() }],
+            glyph::Part::Line(p, w) => {
+                let path = moved(&p, scaled);
+                let line = |colour: Rgba, width: f64| Piece::Ink {
+                    path: path.clone(),
+                    fill: None,
+                    pen: Some(Pen { colour, width, cap: LineCap::Butt, join: LineJoin::Miter, miter: 4.0, dash: Vec::new() }),
+                };
+                // Its outline reaches out from both its edges.
+                let under = outline.as_ref().map(|o| line(o.colour, w * size + o.width));
+                let own = w * size - outline.as_ref().map_or(0.0, |o| o.width);
+                under.into_iter().chain(fill.filter(|_| own > 0.0).map(|c| line(c, own))).collect()
+            }
         })
         .collect()
 }

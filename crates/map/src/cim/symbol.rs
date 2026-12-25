@@ -79,6 +79,14 @@ pub(super) fn read_at(v: &Value, geometry: GeometryType, levels: Option<&Levels>
     match kind(v) {
         "CIMPointSymbol" => {
             ctx.seen(v);
+            if levels.is_some() && !matches!(geometry, GeometryType::Polyline | GeometryType::Polygon) {
+                let mut marks: Vec<(Mark, Option<u8>)> = Vec::new();
+                for (name, pieces) in marker::by_layer(v, ctx, 0) {
+                    let level = level_of(&name, levels);
+                    marks.extend(marker::marks(&pieces, ctx).into_iter().map(|m| (m, level)));
+                }
+                return Some(at_points(&marks, ctx));
+            }
             let pieces = marker::symbol(v, ctx, 0);
             let marks = marker::marks(&pieces, ctx);
             Some(match geometry {
@@ -88,7 +96,7 @@ pub(super) fn read_at(v: &Value, geometry: GeometryType, levels: Option<&Levels>
                     lines(marks.iter().map(|m| at.stroke(m, None)).collect(), false)
                 }
                 GeometryType::Polygon => areas(marks.iter().map(|m| centred(m, [0.0; 2], false)).collect(), false),
-                _ => at_points(&marks),
+                _ => at_points(&marks.into_iter().map(|m| (m, None)).collect::<Vec<_>>(), ctx),
             })
         }
         "CIMLineSymbol" => {
@@ -183,6 +191,10 @@ struct Effects {
     /// Only the ring this wide inside a polygon's edge.
     ring: Option<f64>,
     moved: [f64; 2],
+    /// The line's corners hold its patterns in place.
+    corners_hold: bool,
+    /// How a dash pattern meets such a corner is given.
+    held: bool,
 }
 
 impl Effects {
@@ -191,7 +203,14 @@ impl Effects {
         for e in list(layer, "effects").iter().chain(list(symbol, "effects")).take(64) {
             fx.add(e, ctx);
         }
+        if fx.corners_hold && fx.held {
+            fx.say_held(ctx);
+        }
         fx
+    }
+
+    fn say_held(&self, ctx: &mut Ctx) {
+        ctx.approximated(LossCode::ApproximatedArcgisSymbol, "patterns fitted to a line's corners, run past them");
     }
 
     fn add(&mut self, e: &Value, ctx: &mut Ctx) {
@@ -202,6 +221,8 @@ impl Effects {
                 // No pattern, or one without gaps, is a solid line.
                 let gaps: f64 = steps.iter().skip(1).step_by(2).sum();
                 if gaps > 0.0 {
+                    let at_corners = word(e, "controlPointEnding", &ENDINGS, SYMBOL, ctx);
+                    self.held |= !matches!(at_corners, "" | "NoConstraint");
                     let ending = word(e, "lineDashEnding", &ENDINGS, SYMBOL, ctx);
                     if ending == "Custom" {
                         ctx.approximated(SYMBOL, "dash patterns ending at a place of their own, run past it");
@@ -243,9 +264,7 @@ impl Effects {
                 }
             }
             // A dash's phase at a line's corners.
-            "CIMGeometricEffectAddControlPoints" => {
-                ctx.approximated(LossCode::ApproximatedArcgisSymbol, "patterns fitted to a line's corners, run past them");
-            }
+            "CIMGeometricEffectAddControlPoints" => self.corners_hold = true,
             other => {
                 // Reported by its type as it is found unread.
                 if !other.starts_with("CIMGeometricEffect") {
@@ -326,8 +345,12 @@ fn stroke(l: &Value, fx: &Effects, ctx: &mut Ctx) -> Option<LineStroke> {
 }
 
 fn level(l: &Value, levels: Option<&Levels>) -> Option<u8> {
+    level_of(text(l, "name"), levels)
+}
+
+fn level_of(name: &str, levels: Option<&Levels>) -> Option<u8> {
     // One the list doesn't name draws below those it does.
-    levels.map(|known| known.get(text(l, "name")).copied().unwrap_or(0))
+    levels.map(|known| known.get(name).copied().unwrap_or(0))
 }
 
 /// A symbol's layers as strokes on a line, bottom first.
@@ -341,6 +364,11 @@ fn strokes(v: &Value, levels: Option<&Levels>, ctx: &mut Ctx) -> Vec<LineStroke>
                 let pieces = marker::layer(l, ctx, 0);
                 let marks = marker::marks(&pieces, ctx);
                 let places = Along::read(l, ctx);
+                if fx.corners_hold
+                    && !matches!(get(l, "markerPlacement").map_or("", |p| text(p, "controlPointPlacement")), "" | "NoConstraint")
+                {
+                    fx.say_held(ctx);
+                }
                 places.iter().flat_map(|p| marks.iter().map(|m| p.stroke(m, Some(&fx)))).collect()
             }
             "CIMSolidFill" | "CIMHatchFill" | "CIMGradientFill" | "CIMPictureFill" => {
@@ -375,20 +403,28 @@ fn lines(strokes: Vec<LineStroke>, levels: bool) -> Drawn {
     out
 }
 
-/// Marks about a point: one in its middle the symbol's own marker.
-fn at_points(marks: &[Mark]) -> Drawn {
+/// Marks about a point, each at its level if any: one in its middle the symbol's own marker.
+fn at_points(marks: &[(Mark, Option<u8>)], ctx: &mut Ctx) -> Drawn {
     let mut out = Drawn::hidden();
-    let Some(first) = marks.iter().max_by(|a, b| a.size.total_cmp(&b.size)) else { return out };
+    let Some(first) = marks.iter().map(|m| &m.0).max_by(|a, b| a.size.total_cmp(&b.size)) else { return out };
     let (stroke, stroke_width) = first.outline.unwrap_or((Rgba::TRANSPARENT, 0.0));
     let size = first.size.clamp(1.0, MAX_MARKER_SIZE);
     out.symbol = Symbol { fill: first.fill, stroke, stroke_width, size, marker: first.marker };
-    let alone = marks.len() == 1 && first.offset == [0.0; 2] && first.angle == 0.0 && first.size <= MAX_MARKER_SIZE;
+    let alone = marks.len() == 1
+        && first.offset == [0.0; 2]
+        && first.angle == 0.0
+        && first.size <= MAX_MARKER_SIZE
+        && marks.iter().all(|m| m.1.is_none());
     if !alone {
-        let place = |m: &Mark| LineStroke {
+        let place = |(m, level): &(Mark, Option<u8>)| LineStroke {
+            level: *level,
             offset: m.offset[1],
             markers: Some(LineMarkers { offset_along: m.offset[0], ..on_mark(m) }),
             ..mark_stroke(m)
         };
+        if marks.len() > crate::symbology::MAX_STROKES {
+            ctx.dropped(LossCode::DroppedArcgisSymbol, "marks past the 16 a point stacks");
+        }
         out.strokes = marks.iter().rev().take(crate::symbology::MAX_STROKES).rev().map(|m| place(m).clamped()).collect();
     }
     out
