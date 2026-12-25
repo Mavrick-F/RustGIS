@@ -5641,6 +5641,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustgis-tryit"
+version = "0.12.0"
+dependencies = [
+ "base64 0.23.1",
+ "rustgis-data",
+ "rustgis-engine",
+ "rustgis-geom",
+ "rustgis-map",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "rustgis-ui-egui"
 version = "0.12.0"
 dependencies = [
