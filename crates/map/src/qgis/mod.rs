@@ -1355,6 +1355,8 @@ pub enum CrsFallback {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Project {
     pub title: String,
+    /// An ArcGIS map's address in its file, which layouts name it by.
+    pub uri: String,
     /// The project's coordinate system (`EPSG:2056`, `ESRI:…`, WKT, or a PROJ string), the map's
     /// projection.
     pub crs: Option<String>,
@@ -1517,6 +1519,7 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
         None => (None, None, None, Vec::new()),
     };
     let mut project = Project {
+        uri: String::new(),
         title: child(root, "title").and_then(|t| t.text()).map(str::trim).unwrap_or_default().to_string(),
         crs,
         crs_authid,
