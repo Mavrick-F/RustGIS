@@ -18,6 +18,35 @@ const APPROXIMATED: LossCode = LossCode::ApproximatedArcgisRenderer;
 const DROPPED: LossCode = LossCode::DroppedArcgisRenderer;
 /// The most classes read of one renderer.
 const MAX_CLASSES: usize = 10_000;
+/// The shapes a legend draws a class's symbol on (`LegendItemPatch`).
+const PATCHES: &[&str] = &[
+    "Default",
+    "Point",
+    "LineHorizontal",
+    "LineZigZag",
+    "LineAngles",
+    "LineArc",
+    "LineCurve",
+    "LineTrail",
+    "LineHydro",
+    "LineVertical3D",
+    "LineZigZag3D",
+    "LineCorkscrew3D",
+    "AreaRectangle",
+    "AreaRoundedRectangle",
+    "AreaPolygon",
+    "AreaCircle",
+    "AreaEllipse",
+    "AreaFootprint",
+    "AreaBoundary",
+    "AreaHydroPoly",
+    "AreaNaturalPoly",
+    "AreaSquare",
+    "AreaHexagonFlat",
+    "AreaHexagonPointy",
+    "AreaTrapezium",
+    "Custom",
+];
 /// The classes colours blended along a ramp are drawn in.
 const UNCLASSED: usize = 64;
 
@@ -35,15 +64,11 @@ pub(super) fn read_layer(layer: &Value, geometry: GeometryType, style: &mut Styl
             }
         }
         if flag(d, "useSymbolLayerDrawing") && !named.is_empty() {
-            if matches!(geometry, GeometryType::Polyline | GeometryType::Polygon) {
-                // Listed top first.
-                let n = named.len();
-                let known: Levels =
-                    named.iter().enumerate().map(|(i, l)| (text(l, "symbolLayerName").to_string(), (n - 1 - i).min(255) as u8)).collect();
-                levels = Some(known);
-            } else {
-                ctx.approximated(APPROXIMATED, "the drawing order of point symbols' layers, drawn symbol by symbol");
-            }
+            // Listed top first.
+            let n = named.len();
+            let known: Levels =
+                named.iter().enumerate().map(|(i, l)| (text(l, "symbolLayerName").to_string(), (n - 1 - i).min(255) as u8)).collect();
+            levels = Some(known);
         }
     }
     read_with(v, geometry, levels.as_ref(), style, ctx);
@@ -55,6 +80,9 @@ pub(super) fn read(v: &Value, geometry: GeometryType, style: &mut Style, ctx: &m
 
 fn read_with(v: &Value, geometry: GeometryType, levels: Option<&Levels>, style: &mut Style, ctx: &mut Ctx) {
     let mut r = Reader { geometry, levels, style, ctx };
+    for k in ["patch", "defaultSymbolPatch"] {
+        r.patch(v, k);
+    }
     match kind(v) {
         "CIMSimpleRenderer" => {
             r.ctx.seen(v);
@@ -110,6 +138,13 @@ impl Reader<'_, '_, '_, '_> {
         self.style.renderer = Some(Renderer::Single(d.symbol));
         self.style.line_strokes = Some(d.strokes);
         self.style.fill_layers = Some(d.fills);
+    }
+
+    /// Notes a legend patch of another shape than the usual.
+    fn patch(&mut self, v: &Value, k: &str) {
+        if !matches!(word(v, k, PATCHES, LossCode::ApproximatedArcgisElement, self.ctx), "" | "Default") {
+            self.ctx.approximated(LossCode::ApproximatedArcgisElement, "legend patches of other shapes, drawn as the usual one");
+        }
     }
 
     /// The symbol of what is in no class: none where the renderer doesn't draw it.
@@ -201,6 +236,7 @@ impl Reader<'_, '_, '_, '_> {
                     continue;
                 }
                 self.ctx.seen(c);
+                self.patch(c, "patch");
                 let drawn = self.symbol(get(c, "symbol"));
                 let shown = get(c, "visible").and_then(Value::as_bool) != Some(false);
                 for value in list(c, "values") {
@@ -253,6 +289,7 @@ impl Reader<'_, '_, '_, '_> {
                 continue;
             }
             self.ctx.seen(b);
+            self.patch(b, "patch");
             let mut d = self.symbol(get(b, "symbol"));
             if let Some(under) = under.as_ref().filter(|_| self.geometry == GeometryType::Polygon) {
                 d = over(d, under);
@@ -271,7 +308,8 @@ impl Reader<'_, '_, '_, '_> {
             self.single(rest.unwrap_or_else(Drawn::hidden));
             return;
         }
-        let kind_of = word(v, "classBreakType", &["GraduatedColor", "GraduatedSymbol", "UnclassedColor", "Unknown"]);
+        let kind_of =
+            word(v, "classBreakType", &["GraduatedColor", "GraduatedSymbol", "UnclassedColor", "Unknown"], APPROXIMATED, self.ctx);
         if kind_of == "UnclassedColor"
             && let Some(vv) = list(v, "visualVariables").iter().find(|vv| kind(vv) == "CIMColorVisualVariable")
             && self.unclassed(vv, v, &found, rest.as_ref())
@@ -363,13 +401,15 @@ impl Reader<'_, '_, '_, '_> {
         let Some((_, base, _)) = found.first() else { return false };
         self.ctx.seen(vv);
         self.ctx.approximated(APPROXIMATED, format!("unclassed colors, drawn in {UNCLASSED} classes"));
+        let mut target = |v: &Value| word(v, "polygonSymbolColorTarget", &["Fill", "Outline", "FillOutline"], APPROXIMATED, self.ctx);
+        let target = Some(target(vv)).filter(|t| !t.is_empty()).unwrap_or_else(|| target(v));
         let class = |i: usize| {
             let t = i as f64 / (UNCLASSED - 1) as f64;
             let bound = lo + (hi - lo) * (i + 1) as f64 / UNCLASSED as f64;
             // Past either end, the end's colour.
             (
                 if i + 1 == UNCLASSED { crate::symbology::OPEN_ABOVE } else { bound },
-                coloured(base, self.geometry, shades.at(t)),
+                coloured(base, self.geometry, target, shades.at(t)),
                 String::new(),
             )
         };
@@ -419,11 +459,19 @@ impl Reader<'_, '_, '_, '_> {
     /// Sizes the layer's markers, or its lines' widths, by an expression: a factor of their own
     /// size or, `from` to `to` points, a size.
     fn sized(&mut self, by: &str, range: Option<(f64, f64)>) {
-        let Some(Renderer::Single(s)) = self.style.renderer else {
-            self.ctx.approximated(APPROXIMATED, "sizes by a value beside classes, drawn at each class's size");
-            return;
+        // Beside classes a size of its own fits each; a factor needs the one symbol it's of.
+        let s = match (&self.style.renderer, range) {
+            (Some(Renderer::Single(s)), _) => *s,
+            (Some(Renderer::Unique { .. } | Renderer::Graduated { .. }), Some(_)) => {
+                crate::symbology::Symbol::default_for(self.geometry, 0)
+            }
+            _ => {
+                self.ctx.approximated(APPROXIMATED, "sizes by a value beside classes, drawn at each class's size");
+                return;
+            }
         };
-        let stacked = self.style.line_strokes.as_ref().is_some_and(|s| !s.is_empty());
+        let stacked = self.style.line_strokes.as_ref().is_some_and(|s| !s.is_empty())
+            || self.style.renderer.as_ref().is_some_and(|r| r.any_class_strokes(|s| !s.is_empty()));
         let (own, line) = match self.geometry {
             GeometryType::Polygon | GeometryType::None => {
                 self.ctx.approximated(APPROXIMATED, "sizes by a value on polygons, drawn at one size");
@@ -432,8 +480,9 @@ impl Reader<'_, '_, '_, '_> {
             GeometryType::Polyline => (f64::from(s.stroke_width), true),
             GeometryType::Point => (f64::from(s.size), false),
         };
-        if stacked {
-            self.ctx.approximated(APPROXIMATED, "sizes by a value of symbols of several layers, drawn at one size");
+        // A point's marks grow with it.
+        if stacked && line {
+            self.ctx.approximated(APPROXIMATED, "widths by a value of symbols of several layers, drawn at one size");
             return;
         }
         let sized = match range {
@@ -460,6 +509,40 @@ impl Reader<'_, '_, '_, '_> {
     }
 
     /// A visual variable of the renderer `r`.
+    /// Sizes by classes of a second value, each its break's symbol's size. False when it has none
+    /// that can be read.
+    fn size_classes(&mut self, v: &Value, r: &Value) -> bool {
+        let own = word(v, "variableType", &["None", "Expression", "Random", "Proportional", "Graduated"], APPROXIMATED, self.ctx);
+        let breaks: Vec<(f64, f64)> = list(v, "breaks")
+            .iter()
+            .take(65)
+            .filter_map(|b| {
+                let s = get(b, "symbol").map(|s| get(s, "symbol").unwrap_or(s))?;
+                let size = list(s, "symbolLayers").iter().filter_map(|l| num(l, "size")).fold(0.0, f64::max);
+                Some((num(b, "upperBound")?, size)).filter(|b| b.0.is_finite() && b.1 > 0.0)
+            })
+            .collect();
+        if own != "Expression" && (breaks.is_empty() || breaks.len() > 64) {
+            return false;
+        }
+        let Some(by) = value_of(v, Some(r), self.ctx) else { return false };
+        self.ctx.seen(v);
+        // What it holds of the breaks beyond their sizes is their legend's.
+        for k in ["breaks", "templateSymbol", "numberFormat", "defaultSymbol"] {
+            if let Some(held) = get(v, k) {
+                symbol::off(held, self.ctx, 0);
+            }
+        }
+        let by = if own == "Expression" {
+            by
+        } else {
+            let whens: String = breaks.iter().map(|(to, size)| format!(" WHEN {by} <= {to} THEN {size}")).collect();
+            format!("CASE{whens} END")
+        };
+        self.sized(&by, Some((0.0, 0.0)));
+        true
+    }
+
     fn variable(&mut self, v: &Value, r: &Value) {
         if self.ctx.was_seen(v) {
             return;
@@ -471,6 +554,18 @@ impl Reader<'_, '_, '_, '_> {
             "CIMSizeVisualVariable" => {
                 self.ctx.seen(v);
                 let Some(by) = value_of(v, Some(r), self.ctx) else { return };
+                let how = word(v, "variableType", &["None", "Expression", "Random", "Proportional", "Graduated"], APPROXIMATED, self.ctx);
+                match how {
+                    "None" => return,
+                    // The value is the size.
+                    "Expression" => return self.sized(&by, Some((0.0, 0.0))),
+                    "Random" => {
+                        self.ctx.approximated(APPROXIMATED, "random sizes, drawn at one size");
+                        return;
+                    }
+                    "Proportional" => self.ctx.approximated(APPROXIMATED, "sizes in proportion to a value, drawn between two sizes"),
+                    _ => {}
+                }
                 let (a, b) = (num_or(v, "minSize", 0.0), num_or(v, "maxSize", 0.0));
                 let (lo, hi) = (num_or(v, "minValue", 0.0), num_or(v, "maxValue", 0.0));
                 if !(hi > lo && b > 0.0) {
@@ -505,7 +600,7 @@ impl Reader<'_, '_, '_, '_> {
                     return;
                 }
                 // Clockwise from north, or anticlockwise from east.
-                let arithmetic = word(v, "rotationTypeZ", &["Geographic", "Arithmetic"]) == "Arithmetic";
+                let arithmetic = word(v, "rotationTypeZ", &["Geographic", "Arithmetic"], APPROXIMATED, self.ctx) == "Arithmetic";
                 match plain_field(&by).filter(|_| !arithmetic) {
                     Some(field) => self.style.marker_rotation = Some(Some(MarkerRotation { field, counterclockwise: false })),
                     None => {
@@ -536,6 +631,7 @@ impl Reader<'_, '_, '_, '_> {
                 self.ctx.seen(v);
                 self.ctx.approximated(APPROXIMATED, "transparency by a value, drawn as the symbols have it");
             }
+            "CIMSizeClassBreaksVisualVariable" if self.geometry == GeometryType::Point && self.size_classes(v, r) => {}
             "CIMSizeClassBreaksVisualVariable" | "CIMMultilevelColorVisualVariable" | "CIMColorClassBreaksVisualVariable" => {
                 self.ctx.seen(v);
                 self.ctx.approximated(APPROXIMATED, "classes of sizes or colors by a second value, not drawn");
@@ -574,9 +670,20 @@ fn over(top: Drawn, under: &Drawn) -> Drawn {
     out
 }
 
-/// `d` in the colour `c`: its area's, a line's or a marker's.
-fn coloured(d: &Drawn, geometry: GeometryType, c: Rgba) -> Drawn {
+/// `d` in the colour `c`: its area's (or, by `target`, its edge's, or both), a line's or a marker's.
+fn coloured(d: &Drawn, geometry: GeometryType, target: &str, c: Rgba) -> Drawn {
     let mut d = d.clone();
+    if geometry == GeometryType::Polygon && target.contains("Outline") {
+        d.symbol.stroke = c;
+        for f in &mut d.fills {
+            if let FillPattern::Outline { stroke } = &mut f.pattern {
+                (f.color, stroke.color) = (Some(c), Some(c));
+            }
+        }
+        if target == "Outline" {
+            return d;
+        }
+    }
     if geometry == GeometryType::Polyline {
         d.symbol.stroke = c;
         if let Some(top) = d.strokes.last_mut() {
@@ -626,7 +733,7 @@ fn plain_field(by: &str) -> Option<String> {
 fn value_of(v: &Value, outer: Option<&Value>, ctx: &mut Ctx) -> Option<String> {
     let by = source(v, ctx).or_else(|| outer.and_then(|o| source(o, ctx)))?;
     let of = if get(v, "normalizationType").is_some() { v } else { outer.unwrap_or(v) };
-    Some(match word(of, "normalizationType", &["Field", "Log", "PercentOfTotal", "Nothing"]) {
+    Some(match word(of, "normalizationType", &["Field", "Log", "PercentOfTotal", "Nothing"], APPROXIMATED, ctx) {
         "Field" => match Some(text(of, "normalizationField")).filter(|f| !f.is_empty()) {
             Some(n) => format!("{by} / nullif({}, 0)", quoted(n)),
             None => by,

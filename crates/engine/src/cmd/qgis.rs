@@ -291,7 +291,7 @@ pub(super) fn import_file(s: &mut Session, p: &Value, app: App) -> CmdResult {
     // A script or model runs this under its Cancel: one that came during the images was noted as a
     // skipped image, and no layer is added for a cancelled run.
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
-    let mut whole = Landing { dir, on_copy, pictures: Pictures::default(), connections: 0 };
+    let mut whole = Landing { dir, on_copy, pictures: Pictures::default(), connections: 0, layouts: Vec::new(), landed: Vec::new() };
     rustgis_data::progress::begin(
         projects.iter().map(|p| p.layers.len() + usize::from(p.main_annotations.is_some())).fold(0, usize::saturating_add),
     );
@@ -302,6 +302,12 @@ pub(super) fn import_file(s: &mut Session, p: &Value, app: App) -> CmdResult {
         answers.push(add_map(s, project, &mut whole, &mut report)?);
         first.get_or_insert((s.project.active_map, s.active_layer));
     }
+    // An ArcGIS file's layouts show any of its maps: they land once every map has.
+    let of_all = {
+        let Landing { dir, on_copy, pictures, layouts, landed, .. } = &mut whole;
+        let homes: Vec<Home> = landed.iter().map(LandedMap::home).collect();
+        land_layouts(s, std::mem::take(layouts), &homes, dir.as_deref(), pictures, &mut report, !*on_copy)?
+    };
     if answers.len() > 1
         && let Some((map, layer)) = first
     {
@@ -318,6 +324,7 @@ pub(super) fn import_file(s: &mut Session, p: &Value, app: App) -> CmdResult {
         layouts.extend(m.layouts);
         maps.push(m.name);
     }
+    layouts.extend(of_all);
     let notes: Vec<Value> = report.notes.iter().map(note_json).collect();
     if !report.notes.is_empty() {
         let left = report.notes.iter().filter(|n| n.kind == NoteKind::Skipped).count();
@@ -351,6 +358,60 @@ struct Landing {
     pictures: Pictures,
     /// Saved connections made for the project's database layers.
     connections: usize,
+    /// An ArcGIS file's layouts, and its maps they can show, as those landed.
+    layouts: Vec<qgis::ProjectLayout>,
+    landed: Vec<LandedMap>,
+}
+
+/// One of a file's maps on this project, for the layouts that show it.
+struct LandedMap {
+    uri: String,
+    map: usize,
+    crs: Option<String>,
+    /// Each layer's address and name in the file.
+    layers: Vec<(String, String)>,
+    came_in: Vec<CameIn>,
+}
+
+impl LandedMap {
+    fn home(&self) -> Home<'_> {
+        Home {
+            uri: &self.uri,
+            map: self.map,
+            crs: self.crs.as_deref(),
+            layers: self.layers.iter().map(|(id, name)| (id.as_str(), name.as_str())).collect(),
+            came_in: &self.came_in,
+        }
+    }
+}
+
+/// A map a layout's frames, tables and legends are found on.
+struct Home<'a> {
+    /// Its address in an ArcGIS file.
+    uri: &'a str,
+    /// Its place among this project's maps.
+    map: usize,
+    crs: Option<&'a str>,
+    /// Each of the file's layers of it: its address and its name.
+    layers: Vec<(&'a str, &'a str)>,
+    came_in: &'a [CameIn],
+}
+
+impl Home<'_> {
+    /// The index of the layer at `uri`.
+    fn layer(&self, uri: &str) -> Option<usize> {
+        self.layers.iter().position(|(id, _)| same_address(id, uri))
+    }
+}
+
+/// Whether two addresses in an ArcGIS file name one part: Pro writes one in more than one case,
+/// with either slash.
+fn same_address(a: &str, b: &str) -> bool {
+    let bare = |s: &str| {
+        let s = s.trim().replace('\\', "/").to_lowercase();
+        s.strip_prefix("cimpath=").unwrap_or(&s).trim_start_matches('/').to_string()
+    };
+    !a.is_empty() && bare(a) == bare(b)
 }
 
 /// One map an import added.
@@ -366,7 +427,7 @@ struct MapMade {
 /// its own, the active one.
 fn add_map(s: &mut Session, mut project: qgis::Project, whole: &mut Landing, report: &mut Report) -> Result<MapMade, String> {
     let app = report.app;
-    let Landing { dir, on_copy, pictures, connections } = whole;
+    let Landing { dir, on_copy, pictures, connections, layouts: waiting, landed } = whole;
     let on_copy = *on_copy;
     // A map of its own, named as the project.
     s.run_part("map.new", &json!({"name": map_name(&project, app)}))?;
@@ -538,7 +599,20 @@ fn add_map(s: &mut Session, mut project: qgis::Project, whole: &mut Landing, rep
     add_relations(s, &project, &came_in, report);
     go_to_view(s, &project, degrees, projected);
     add_bookmarks(s, &project, report);
-    let layouts = add_layouts(s, &mut project, dir.as_deref(), &came_in, pictures, report, !on_copy)?;
+    let layouts = match app {
+        App::Qgis => add_layouts(s, &mut project, dir.as_deref(), &came_in, pictures, report, !on_copy)?,
+        App::ArcGis => {
+            waiting.append(&mut project.layouts);
+            landed.push(LandedMap {
+                uri: std::mem::take(&mut project.uri),
+                map: s.project.active_map,
+                crs: project.crs.clone(),
+                layers: project.layers.iter().map(|l| (l.id.clone(), l.name.clone())).collect(),
+                came_in,
+            });
+            Vec::new()
+        }
+    };
     let of = project.layers.len() + usize::from(project.main_annotations.is_some());
     Ok(MapMade { name, layers: added, of, layouts })
 }
@@ -699,6 +773,29 @@ fn add_layer(
         && let Some(l) = s.map_mut().layer_mut(id)
     {
         l.display_filters.clone_from(&layer.display_filters);
+        l.popup.clone_from(&layer.popup);
+        for t in &layer.templates {
+            let mut own = t.clone();
+            // As its fields hold them; a layer whose data isn't found has none to ask.
+            if !l.dataset.fields.is_empty() {
+                own.defaults.clear();
+                for (name, v) in &t.defaults {
+                    let field = l.dataset.fields.iter().find(|f| f.name.eq_ignore_ascii_case(name));
+                    match field.and_then(|f| Some((f.name.clone(), super::edit::held_default(name, v, f.ty).ok()?))) {
+                        Some(value) => own.defaults.push(value),
+                        None => report.lost(
+                            &layer.name,
+                            NoteKind::Skipped,
+                            LossCode::DroppedArcgisEditing,
+                            "values of its feature templates its fields can't hold",
+                        ),
+                    }
+                }
+            }
+            if !own.defaults.is_empty() {
+                l.design.templates.push(own);
+            }
+        }
         for f in &mut l.dataset.fields {
             if let Some((_, alias)) = layer.aliases.iter().find(|(name, _)| name.eq_ignore_ascii_case(&f.name)) {
                 f.alias = Some(alias.clone());
@@ -1840,12 +1937,30 @@ fn add_layouts(
     report: &mut Report,
     number: bool,
 ) -> Result<Vec<String>, String> {
+    let layouts = std::mem::take(&mut project.layouts);
+    let home = Home {
+        uri: "",
+        map: s.project.active_map,
+        crs: project.crs.as_deref(),
+        layers: project.layers.iter().map(|l| (l.id.as_str(), l.name.as_str())).collect(),
+        came_in,
+    };
+    land_layouts(s, layouts, &[home], dir, pictures, report, number)
+}
+
+/// [`add_layouts`] for layouts whose frames show any of `homes`: the one a frame names by its
+/// address, else the first.
+fn land_layouts(
+    s: &mut Session,
+    read_layouts: Vec<qgis::ProjectLayout>,
+    homes: &[Home],
+    dir: Option<&str>,
+    pictures: &mut Pictures,
+    report: &mut Report,
+    number: bool,
+) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
-    let read_layouts = std::mem::take(&mut project.layouts);
-    if read_layouts.is_empty() {
-        return Ok(names);
-    }
-    let map = s.map().name.clone();
+    let Some(first_home) = homes.first().filter(|_| !read_layouts.is_empty()) else { return Ok(names) };
     let (mut unplaced, mut over, mut too_many, mut unread, mut past_failed) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut repairs = rustgis_map::layout::LayoutRepairs::default();
     let (mut scaled, mut cut_names, mut past_box) = (0usize, 0usize, 0usize);
@@ -1859,7 +1974,7 @@ fn add_layouts(
     let mut transformers: std::collections::HashMap<String, Option<rustgis_data::raster::crs::Transformer>> =
         std::collections::HashMap::new();
     let (w, _) = s.view_size;
-    let view = (s.map().center_lonlat(), s.map().ground_res() * w);
+    let mut missing_maps = 0usize;
     for read in read_layouts {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         // At most what a project holds: counted against this project's layouts, or, on a copy
@@ -1872,7 +1987,11 @@ fn add_layouts(
         }
         let mut layout = read.layout;
         for f in &read.frames {
-            let crs = f.crs.as_deref().or(project.crs.as_deref());
+            let named = f.view.as_ref().filter(|v| !v.map.is_empty()).map(|v| homes.iter().find(|h| same_address(h.uri, &v.map)));
+            missing_maps += usize::from(matches!(named, Some(None)));
+            let home = named.flatten().unwrap_or(first_home);
+            let Some(shown) = s.project.maps.get(home.map) else { continue };
+            let crs = f.crs.as_deref().or(home.crs);
             let t = crs.and_then(|crs| {
                 if !transformers.contains_key(crs) && transformers.len() >= MAX_BOOKMARK_CRS {
                     return None;
@@ -1883,19 +2002,22 @@ fn add_layouts(
                     .clone()
             });
             let Some(e) = layout.element_mut(f.element) else { continue };
-            let placed = t.as_ref().and_then(|t| frame_place(s.map(), t, f.extent, e.w));
+            // An ArcGIS camera's scale is of the map's own units, degrees taken as at the equator.
+            let extent = match (&f.view, crs) {
+                (Some(v), Some(crs)) => v.extent(unit_metres(crs), (e.w, e.h)),
+                (Some(_), None) => None,
+                (None, _) => Some(f.extent),
+            };
+            let placed = t.as_ref().zip(extent).and_then(|(t, extent)| frame_place(shown, t, extent, e.w));
             if placed.is_none() {
                 unplaced += 1;
             }
-            let (c, scale) = placed.unwrap_or_else(|| {
-                let (c, ground_w) = view;
-                (c, ground_w / (e.w.max(1.0) / 1000.0))
-            });
+            let (c, scale) = placed.unwrap_or_else(|| (shown.center_lonlat(), shown.ground_res() * w / (e.w.max(1.0) / 1000.0)));
             let kept = scale.clamp(rustgis_map::layout::MIN_FRAME_SCALE, rustgis_map::layout::MAX_FRAME_SCALE);
             // A placed frame whose scale a frame can't take shows less or more than QGIS's item.
             scaled += usize::from(placed.is_some() && kept != scale);
             if let rustgis_map::layout::ElementKind::MapFrame { map: m, center, scale: sc, .. } = &mut e.kind {
-                m.clone_from(&map);
+                m.clone_from(&shown.name);
                 *center = c;
                 *sc = kept;
             }
@@ -1931,10 +2053,42 @@ fn add_layouts(
                 }
             }
         }
-        land_tables(s.map(), &mut layout, &read.tables, came_in, &mut tables)?;
+        // Each table and the series on the map holding the layer its address names.
+        let holding = |uri: Option<&str>, layer: usize| match uri {
+            Some(uri) => homes.iter().find_map(|h| Some((h, h.layer(uri)?))).unwrap_or((first_home, usize::MAX)),
+            None => (first_home, layer),
+        };
+        let asked = layout.elements.iter().filter(|e| matches!(e.kind, rustgis_map::layout::ElementKind::Table { .. })).count();
+        if asked > 0 {
+            let of: Vec<(&Home, qgis::LayoutTable)> = read
+                .tables
+                .iter()
+                .map(|t| {
+                    let (home, layer) = holding(t.uri.as_deref(), t.layer);
+                    (home, qgis::LayoutTable { layer, ..t.clone() })
+                })
+                .collect();
+            for (i, home) in homes.iter().enumerate() {
+                let here: Vec<qgis::LayoutTable> = of.iter().filter(|(h, _)| std::ptr::eq(*h, home)).map(|(_, t)| t.clone()).collect();
+                let elsewhere: Vec<u32> = of.iter().filter(|(h, _)| !std::ptr::eq(*h, home)).map(|(_, t)| t.element).collect();
+                if here.is_empty() && i > 0 {
+                    continue;
+                }
+                let Some(map) = s.project.maps.get(home.map) else { continue };
+                land_tables(map, &mut layout, (&here, &elsewhere), home.came_in, &mut tables)?;
+            }
+        }
+        for legend in &read.legends {
+            land_legend(s, &mut layout, legend, homes);
+        }
         if let Some(r) = &read.series {
-            let name = project.layers.get(r.layer).map_or("", |l| l.name.as_str());
-            let landed = land_series(s.map(), &mut layout, (r, name), came_in, &mut series);
+            let (home, layer) = holding(r.uri.as_deref(), r.layer);
+            let r = &qgis::LayoutSeries { layer, ..r.clone() };
+            let name = home.layers.get(r.layer).map_or("", |(_, name)| *name);
+            let landed = match s.project.maps.get(home.map) {
+                Some(map) => land_series(map, &mut layout, (r, name), home.came_in, &mut series),
+                None => false,
+            };
             // An atlas's pages land one after another, its first first: a second page's series
             // landing after it steps on its own.
             if r.first {
@@ -1973,6 +2127,9 @@ fn add_layouts(
             "",
             format!("its print layouts' map items whose extent can't be placed on the map, showing the map's view ({unplaced})"),
         );
+    }
+    if missing_maps > 0 {
+        report.approximated("", format!("its print layouts' map items of maps the file doesn't hold, showing its first ({missing_maps})"));
     }
     if let Some(e) = first_error {
         report.skipped("", format!("its print layouts' pictures that don't read ({unread}; the first: {e})"));
@@ -2080,7 +2237,7 @@ impl Tables {
 fn land_tables(
     map: &rustgis_map::Map,
     layout: &mut rustgis_map::layout::Layout,
-    read: &[qgis::LayoutTable],
+    (read, elsewhere): (&[qgis::LayoutTable], &[u32]),
     came_in: &[CameIn],
     tables: &mut Tables,
 ) -> Result<(), String> {
@@ -2088,6 +2245,10 @@ fn land_tables(
     let ids: Vec<u32> = layout.elements.iter().filter(|e| matches!(e.kind, ElementKind::Table { .. })).map(|e| e.id).collect();
     let page = (layout.width, layout.height);
     for id in ids {
+        // A table of a layer on another map lands with that map.
+        if elsewhere.contains(&id) {
+            continue;
+        }
         // The feature layer its QGIS layer came in as: of those added for it, the one of its name,
         // else the topmost (a file of several layers adds them all). None when it didn't come in,
         // even with another layer of its name on the map.
@@ -2283,7 +2444,18 @@ fn land_series(
     // Its first page's feature with the margin, as `layout.seriesPage` frames it (one without
     // geometry leaves the frame where it is). A series whose frame is gone is removed by the
     // layout's clamp, said there.
-    if let Some(e) = layout.element_mut(read.frame) {
+    let mut page = 0;
+    if read.uri.is_some() {
+        // An ArcGIS frame has the view of the page it was left on: that of the feature nearest
+        // its middle.
+        if let Some(ElementKind::MapFrame { center, .. }) = layout.element(read.frame).map(|e| &e.kind) {
+            let far = |i: usize| {
+                let e = shown.rows_extent([i]);
+                if e.is_empty() { f64::INFINITY } else { (e.center().x - center.x).hypot(e.center().y - center.y) }
+            };
+            page = (0..ds.features.len()).map(|i| (far(i), i)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(0, |(_, i)| i);
+        }
+    } else if let Some(e) = layout.element_mut(read.frame) {
         let extent = shown.rows_extent([0]);
         let padded = rustgis_map::layout::series_extent(&extent, read.margin);
         let fit = (!extent.is_empty()).then(|| rustgis_map::layout::fit_scale(map, &padded, e.w, e.h)).flatten();
@@ -2302,7 +2474,7 @@ fn land_series(
         layer: shown.name.clone(),
         name_field,
         margin: read.margin,
-        page: 0,
+        page,
         keep_scale: read.keep_scale,
     });
     true
@@ -2359,6 +2531,46 @@ fn frame_place(m: &rustgis_map::Map, t: &rustgis_data::raster::crs::Transformer,
     let per = m.ground_per_unit(e.center()).max(1e-9);
     let scale = e.width() * per / (w_mm / 1000.0);
     scale.is_finite().then_some((center, scale))
+}
+
+/// The length in metres of a unit of the coordinate system `crs`, a degree's as ArcGIS has it: at
+/// the equator.
+fn unit_metres(crs: &str) -> f64 {
+    if Geographic::of(crs).is_some() {
+        return std::f64::consts::PI * rustgis_geom::body::EARTH.a / 180.0;
+    }
+    rustgis_data::raster::crs::Crs::parse(crs).map_or(1.0, |c| c.metres_per_unit())
+}
+
+/// Gives a legend the layers its items name, in their order, by the names they came in under, and
+/// leaves the map's others out of it.
+fn land_legend(s: &Session, layout: &mut rustgis_map::layout::Layout, read: &qgis::LayoutLegend, homes: &[Home]) {
+    use rustgis_map::layout::ElementKind;
+    let frame = match layout.element(read.element).map(|e| &e.kind) {
+        Some(ElementKind::Legend { frame, .. }) => *frame,
+        _ => return,
+    };
+    let Some(ElementKind::MapFrame { map, .. }) = layout.element(frame).map(|e| &e.kind) else { return };
+    let Some(at) = s.project.maps.iter().position(|m| m.name.eq_ignore_ascii_case(map)) else { return };
+    let (Some(map), Some(home)) = (s.project.maps.get(at), homes.iter().find(|h| h.map == at)) else { return };
+    let mut order: Vec<String> = Vec::new();
+    for (uri, name) in &read.layers {
+        let index = home.layer(uri).or_else(|| home.layers.iter().position(|(_, n)| n == name));
+        let Some(came) = index.and_then(|i| home.came_in.iter().find(|c| c.index == i)) else { continue };
+        for l in came.ids.iter().filter_map(|id| map.layer(*id)) {
+            if !order.contains(&l.name) {
+                order.push(l.name.clone());
+            }
+        }
+    }
+    let others: Vec<String> = map.layers.iter().map(|l| l.name.clone()).filter(|n| !order.contains(n)).collect();
+    if let Some(ElementKind::Legend { exclude, layer_order, .. }) = layout.element_mut(read.element).map(|e| &mut e.kind) {
+        exclude.extend(others);
+        exclude.retain(|n| !order.contains(n));
+        exclude.sort_unstable();
+        exclude.dedup();
+        *layer_order = order;
+    }
 }
 
 /// A layout picture's image (base64), read for each use within the import's picture budget (a
@@ -4302,6 +4514,8 @@ mod tests {
                 stand_in: None,
                 aliases: Vec::new(),
                 display_filters: Vec::new(),
+                popup: None,
+                templates: Vec::new(),
             };
             let mut s = Session::new(crate::Project::default());
             let (mut tile, mut connections, mut report) = (None, 0, Report::default());
@@ -4344,6 +4558,8 @@ mod tests {
             stand_in: None,
             aliases: Vec::new(),
             display_filters: Vec::new(),
+            popup: None,
+            templates: Vec::new(),
         };
         let mut s = Session::new(crate::Project::default());
         let (mut tile, mut connections, mut report) = (None, 0, Report::default());
@@ -4538,6 +4754,8 @@ mod tests {
             stand_in: None,
             aliases: Vec::new(),
             display_filters: Vec::new(),
+            popup: None,
+            templates: Vec::new(),
             annotations: vec![
                 qgis::Annotation {
                     graphic: rustgis_map::graphics::Graphic::new("picture", rect.clone()),

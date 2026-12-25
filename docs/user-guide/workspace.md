@@ -856,9 +856,10 @@ saved without a password, to log in to. A password saved in a file is never read
 Every object of the file that RustGIS doesn't use is named in the import's notes with a
 [loss code](loss-codes.md), such as
 [`dropped.arcgis-setting`](loss-codes.md#dropped.arcgis-setting) for a project's toolboxes and
-folder connections. A scene opens as a flat map; charts, pop-ups, editing templates and animations
-aren't carried over. Of a layer joined to a table, the join is noted and the layer's own fields are
-read, by their own names.
+folder connections. A scene opens as a flat map; charts and animations aren't carried over. Layers
+keep their [pop-ups](editing.md#clipboard-and-pop-ups), except for the attachments, charts and
+related records in them. Of a layer joined to a table, the join is noted and the layer's own fields
+are read, by their own names.
 
 A web map or web scene of ArcGIS Online or a portal, a feature collection, and a map or feature
 service's own layers open the same way: their JSON saved as a file and given as `"text"` or `"data"`,

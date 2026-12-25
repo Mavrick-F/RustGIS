@@ -147,7 +147,7 @@ fn statements_run_as_written() {
         ("var s = ''; for (var k in {x: 1, y: 2}) { s += k } return s", "'xy'"),
         ("var n = 0; while (n < 7) { n += 2 } return n", "8"),
         ("function f(n) { if (n < 2) { return 1 } return n * f(n - 1) } f(5)", "120"),
-        ("function f() { 5 } f()", "null"),
+        ("function f() { 5 } f()", "5"),
         ("var f = 2; function g(a, b) { var f = a - b; return f } g(5, 1) + f", "6"),
         ("var a = [1, 2]; a[2] = 3; a[0] += 5; a[-1]", "3"),
         ("var a = [1, 2]; a[0] = 9; a", "[9,2]"),
@@ -198,7 +198,7 @@ fn text_functions() {
         ("ToHex(255)", "'ff'"),
         ("StandardizeGuid('{A0B1C2D3-0000-1111-2222-333344445555}', 'digits')", "'a0b1c2d3000011112222333344445555'"),
         ("StandardizeGuid('a0b1c2d3000011112222333344445555', 'digits-hyphen-braces')", "'{a0b1c2d3-0000-1111-2222-333344445555}'"),
-        ("StandardizeFilename('a/b:c')", "'a_b_c'"),
+        ("StandardizeFilename('a/b:c|d<e')", "'a-b, c-d_e'"),
         ("'a' + TextFormatting.NewLine + 'b'", "'a\nb'"),
         ("TextFormatting.DoubleQuote", "'\"'"),
     ]);
@@ -224,6 +224,7 @@ fn numbers_are_written_by_a_pattern() {
         ("Text(1.015, '0.0')", "'1.0'"),
         ("Text(2.5, '0')", "'3'"),
         ("Text(null, '0.0')", "''"),
+        ("Text(7.5, '$#,##0.00')", "'$7.50'"),
         ("Text(1500)", "'1500'"),
         ("Text('abc', '0')", "'abc'"),
         ("Number('1,234.5', '#,###.##')", "1234.5"),
@@ -690,6 +691,128 @@ fn fields_can_be_renamed() {
     assert_eq!(rename_fields("$feature.old", |_| None).unwrap(), "$feature.old");
 }
 
+/// What Esri's function reference added since, and arguments few scripts give.
+#[test]
+fn later_functions_and_arguments() {
+    all(&[
+        ("GetKeys({b: 1, a: 2, C: 3})", r#"["C","a","b"]"#),
+        ("GetValues({b: 1, a: 2})", "[2,1]"),
+        ("Product(2, 3, 4)", "24"),
+        ("Product([])", "1"),
+        ("Product()", "1"),
+        ("Product([[2]])", "NaN"),
+        ("Sign(-7)", "-1"),
+        ("1 / Sign(-0.0)", "-Infinity"),
+        ("Sign('x')", "NaN"),
+        ("Log(1000, 10)", "3"),
+        ("Log(5, 1)", "NaN"),
+        ("Log(-5, 2)", "NaN"),
+        ("Mean()", "0"),
+        ("IsEmpty([])", "false"),
+        ("IsEmpty([], true)", "true"),
+        ("IsEmpty({}, true)", "true"),
+        ("IsEmpty({a: null}, true)", "false"),
+        ("IsEmpty(Filter($layer, 'Pop < 0'), true)", "true"),
+        ("var d = {a: {b: 1}}; var e = Dictionary(d, true); e.a.b = 2; d.a.b", "1"),
+        ("var d = {a: {b: 1}}; var e = Dictionary(d, false); e.a.b = 2; d.a.b", "2"),
+        (
+            "FeatureInFilter($feature, 'Pop > 1000 AND Kind IS NULL')",
+            "Arcade, line 1: the clause 'Pop > 1000 AND Kind IS NULL' can't be read: no field named 'Kind'",
+        ),
+        ("FeatureInFilter($feature, 'Pop > 1000')", "true"),
+        ("FeatureInFilter($feature, 'Pop > 5000')", "false"),
+        ("FeatureInFilter($feature, '')", "true"),
+        ("FeatureInFilter(null, '')", "false"),
+        ("FeatureInFilter(Feature(null, 'n', 5), 'n = 5')", "true"),
+        ("Count(Distinct($layer, {name: 'Big', expression: 'Pop > 1000'}))", "2"),
+        ("Centroid([[0, 0], [2, 0], [4, 6]]).x", "2"),
+        ("Centroid($feature, 'nearest')", "Arcade, line 1: Centroid has no algorithm 'nearest'"),
+        ("Contains($feature, Centroid($feature, 'labelPoint'))", "true"),
+        ("LengthGeodetic($feature, 'meters', 'Geodesic') == LengthGeodetic($feature, 'meters')", "true"),
+    ]);
+    assert_eq!(fails("LengthGeodetic($feature, 'meters', 'Loxodrome')").kind, ErrorKind::Unsupported);
+}
+
+#[test]
+fn zones_and_their_letters() {
+    all(&[
+        ("Text(ChangeTimeZone(Now(), '-03:30'), 'Z ZZ ZZZ')", "'-3:30 -03:30 -0330'"),
+        ("Text(ChangeTimeZone(Now(), '+11:00'), 'Z ZZZZ')", "'+11 UTC+11:00'"),
+        ("Text(Now(), 'ZZZZ')", "'UTC'"),
+        ("Text(Date(2024, 2, 3), 'd')", "'7'"),
+        ("Text(Date(2024, 2, 4), 'd')", "'1'"),
+        ("TimeZone(ChangeTimeZone(Now(), '+02:00'))", "'+02:00'"),
+        // A date of no zone keeps its clock when it is given one.
+        ("Hour(ChangeTimeZone(Date(2024, 2, 4, 8), '+02:00'))", "8"),
+        ("TimeZone(ChangeTimeZone(Now(), 'unknown'))", "'Unknown'"),
+        // And is in the zone of the other, or the one named.
+        ("DateDiff(Date(2024, 2, 4, 8), Date(2024, 2, 4, 5, 0, 0, 0, '-05:00'), 'hours')", "3"),
+        ("DateDiff(Date(2024, 2, 4, 8), Date(2024, 2, 4, 5, 0, 0, 0, '-05:00'), 'hours', '-08:00')", "6"),
+    ]);
+}
+
+#[test]
+fn directions() {
+    let from = |v: &str, a: &str, d: &str| format!("ConvertDirection({v}, {{angleType: '{a}', directionType: '{d}'}}, ");
+    let value = |a: &str, d: &str| format!("{{outputType: 'value', angleType: '{a}', directionType: '{d}'}})");
+    let text = |d: &str, f: &str| format!("{{outputType: 'text', directionType: '{d}', format: '{f}'}})");
+    let cases = [
+        (from("210", "degrees", "north") + &value("degrees", "quadrant"), r#"["S",30,"W"]"#),
+        (from("210", "degrees", "north") + &value("degrees", "south"), "30"),
+        (from("210", "degrees", "north") + &value("gons", "polar"), "266.66666666667"),
+        (from("['S', 10, 30, 0, 'E']", "dms", "quadrant") + &value("degrees", "north"), "169.5"),
+        (from("'N 10-30-00 W'", "DMS", "Quadrant") + &value("DMS", "North"), "[349,30,0]"),
+        (from("45.5125", "degrees", "north") + &text("north", "dd-mm-ss.s"), "'45-30-45.0'"),
+        (from("45.999999", "degrees", "north") + &text("quadrant", "p d° mm [m] b"), "'N 46° 00 m E'"),
+        (from("359.9999", "degrees", "north") + &text("north", "DDD.D"), "'000.0'"),
+        (from("300", "degrees", "north") + &text("quadrant", "P DD B"), "'North 60 West'"),
+    ];
+    all(&cases.iter().map(|(a, b)| (a.as_str(), *b)).collect::<Vec<_>>());
+    assert_eq!(fails(&(from("['N', 5]", "degrees", "north") + &value("degrees", "north"))).kind, ErrorKind::Value);
+}
+
+#[test]
+fn domains_of_subtypes_and_ranges() {
+    let codes = Codes {
+        domains: vec![
+            Domain { field: "Pop".into(), name: "Sizes".into(), codes: vec![(crate::Value::Int(1234), "Any".into())], ..Domain::default() },
+            Domain { field: "Pop".into(), subtype: Some(2), codes: vec![(crate::Value::Int(1234), "Two".into())], ..Domain::default() },
+            Domain { field: "Area_km".into(), range: Some((0.0, 50.0)), ..Domain::default() },
+        ],
+        subtype_field: Some("Pop".into()),
+        subtypes: vec![(1234, "First".into()), (2, "Second".into())],
+    };
+    assert_eq!(Codes::from_json(&codes.to_json()).unwrap(), codes);
+    let text = |src: &str| run_with(src, Context { codes: Some(&codes), ..Context::default() }).unwrap().to_text();
+    assert_eq!(text("DomainName($feature, 'Pop')"), "Any");
+    assert_eq!(text("DomainName($feature, 'Pop', 1234, 'Second')"), "Two");
+    assert_eq!(text("DomainName($feature, 'Pop', 1234, 2)"), "Two");
+    assert_eq!(text("SubtypeName($feature)"), "First");
+    let d = "var d = Domain($feature, 'Area_km'); ";
+    assert_eq!(text(&format!("{d} d.type + d.min + d.max + d.dataType")), "range050esriFieldTypeDouble");
+    assert_eq!(text("Domain($feature, 'Pop').name"), "Sizes");
+    assert_eq!(text("Count(FilterBySubtypeCode($layer, 50))"), "1");
+    let none = Codes::default();
+    let v = run_with("Subtypes($feature)", Context { codes: Some(&none), ..Context::default() }).unwrap();
+    assert_eq!(v, Value::Null);
+}
+
+/// Runs the examples of the file `RUSTGIS_ARCADE_EXAMPLES` names (a JSON list of name and script)
+/// and prints what each gives, to be read beside what its comments say.
+#[test]
+#[ignore = "needs a file of scripts"]
+fn examples_from_a_file_run() {
+    let path = std::env::var("RUSTGIS_ARCADE_EXAMPLES").unwrap();
+    let list: Vec<(String, String)> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for (name, src) in &list {
+        let got = match compile(src) {
+            Ok(_) => run_with(src, Context { scale: Some(5000.0), ..Context::default() }).map_or_else(|e| e.to_string(), |v| v.to_text()),
+            Err(e) => format!("doesn't compile: {e}"),
+        };
+        println!("#### {name}\n{src}\n>>>> {got}");
+    }
+}
+
 /// Compiles the scripts of the file `RUSTGIS_ARCADE_SCRIPTS` names, a JSON list of texts, and says
 /// which don't compile and why.
 #[test]
@@ -789,4 +912,47 @@ fn scripts_made_at_random_never_panic() {
         let run = std::panic::AssertUnwindSafe(|| p.eval(&ctx).map(|v| (v.to_text(), v.to_cell())));
         assert!(std::panic::catch_unwind(run).is_ok(), "{src}");
     }
+}
+
+#[test]
+fn copies_and_dictionaries_that_change() {
+    all(&[
+        ("var a = [[1], 2]; var b = Array(a); Push(b, 3); Push(b[0], 9); [Count(a), a[0]]", "[2,[1,9]]"),
+        ("var a = [[1], 2]; var b = Array(a, true); Push(b[0], 9); a[0]", "[1]"),
+        ("var d = {a: 1, b: 2}; Erase(d, 'A'); Insert(d, 'c', 3); Insert(d, 'b', 4); d", r#"{"b":4,"c":3}"#),
+        ("function most(x, y) { IIf(x > y, x, y) } Reduce([3, 7, 5], most)", "7"),
+        ("function none(x) { var y = x } IsEmpty(none(1))", "true"),
+        ("Boolean('hello')", "false"),
+        ("[IsEmpty(0), IsEmpty([]), IsEmpty([], true)]", "[false,false,true]"),
+    ]);
+}
+
+#[test]
+fn dates_and_times_are_read_by_a_pattern() {
+    all(&[
+        ("DateOnly('3 Mar 2021', 'D MMM Y')", "2021-03-03"),
+        ("DateOnly('Monday, March 01, 21', 'dddd, MMMM DD, YY')", "2021-03-01"),
+        ("DateOnly('2021 060', 'Y DDD')", "2021-03-01"),
+        ("IsEmpty(DateOnly('3 Foo 2021', 'D MMM Y'))", "true"),
+        ("IsEmpty(DateOnly(2021, 12, 1))", "true"),
+        ("DateOnly(86400000)", "1970-01-02"),
+        ("Time('2:05 pm')", "14:05:00"),
+        ("Time('12:05:09 AM')", "00:05:09"),
+        ("Time('7-08', 'H-mm')", "07:08:00"),
+        ("Time(3723000)", "01:02:03"),
+        ("[IsEmpty(Time(90000000)), IsEmpty(Time(25, 0)), IsEmpty(Time('é9', 'hh A'))]", "[true,true,true]"),
+        ("Date(DateOnly(2021, 2, 1), Time(6, 30))", "2021-03-01T06:30:00"),
+        ("Date(DateOnly(2021, 2, 1), Time(6, 30), 'UTC')", "2021-03-01T06:30:00+00:00"),
+        ("Date(2021, 2, 1, 6, 0, 0, 0, 'unknown')", "2021-03-01T06:00:00"),
+        ("[IsNaN(Number('1.5', '0.00')), IsNaN(Number('1.555', '0.0#')), Number('1.5', '0.0#')]", "[true,true,1.5]"),
+    ]);
+}
+
+#[test]
+fn a_ring_outside_the_others_is_a_part() {
+    all(&[
+        ("Count(Polygon({rings: [[[0,0],[0,9],[9,9],[9,0],[0,0]],[[20,0],[29,0],[29,9],[20,0]]]}).rings)", "2"),
+        ("Area(Polygon({rings: [[[0,0],[0,9],[9,9],[9,0],[0,0]],[[1,1],[2,1],[2,2],[1,2],[1,1]]], spatialReference: {wkid: 3857}}))", "80"),
+        ("Schema(Feature(Point({x: 1, y: 2}), 'n', 5)).geometryType", "'esriGeometryPoint'"),
+    ]);
 }

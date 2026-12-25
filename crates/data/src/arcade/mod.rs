@@ -16,6 +16,7 @@
 
 mod catalog;
 mod dates;
+mod direction;
 mod eval;
 mod format;
 mod funcs;
@@ -155,13 +156,17 @@ pub(crate) fn in_source_crs(ds: &Dataset, g: &Geometry) -> Option<(Geometry, Opt
     Some((g.clone(), Some(held)))
 }
 
-/// A field's coded values, for one subtype or for all.
-#[derive(Clone, Debug, PartialEq)]
+/// What a field may hold, for one subtype or for all: coded values, or numbers in a range.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Domain {
     pub field: String,
     pub subtype: Option<i64>,
+    /// The domain's own name; empty when it isn't known.
+    pub name: String,
     /// Each code and its description.
     pub codes: Vec<(crate::Value, String)>,
+    /// The least and the most, of a range.
+    pub range: Option<(f64, f64)>,
 }
 
 /// The coded values and subtypes of a layer's table, which `DomainName`, `DomainCode`, `Domain`,
@@ -177,7 +182,8 @@ pub struct Codes {
 impl Codes {
     /// Reads the text [`Codes::to_json`] writes:
     /// `{"domains": [{"field": "TYPE", "codes": [[1, "Road"]]}], "subtypeField": "SUB",
-    /// "subtypes": [[1, "Main"]]}`, a domain with a `"subtype"` when it is for one alone.
+    /// "subtypes": [[1, "Main"]]}`, a domain with a `"subtype"` when it is for one alone, a `"name"`
+    /// when it has one, and a `"range": [0, 130]` in place of codes when it is one.
     pub fn from_json(text: &str) -> Result<Codes, String> {
         let bad = |what: &str| format!("the coded values aren't written correctly: {what}");
         let json: serde_json::Value = serde_json::from_str(text).map_err(|e| bad(&e.to_string()))?;
@@ -197,7 +203,14 @@ impl Codes {
                 .map(|c| pair(c).map(|(c, n)| (crate::Value::from_json(&c), n)))
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| bad("a code must be [code, name]"))?;
-            out.domains.push(Domain { field: field.into(), subtype: d.get("subtype").and_then(serde_json::Value::as_i64), codes });
+            let end = |i: usize| d.get("range").and_then(|r| r.get(i)).and_then(serde_json::Value::as_f64);
+            out.domains.push(Domain {
+                field: field.into(),
+                subtype: d.get("subtype").and_then(serde_json::Value::as_i64),
+                name: d.get("name").and_then(|n| n.as_str()).unwrap_or_default().into(),
+                codes,
+                range: end(0).zip(end(1)),
+            });
         }
         for s in list(json.get("subtypes"), "subtypes")? {
             let (code, name) = pair(&s).ok_or_else(|| bad("a subtype must be [code, name]"))?;
@@ -213,10 +226,19 @@ impl Codes {
             .iter()
             .map(|d| {
                 let codes: Vec<serde_json::Value> = d.codes.iter().map(|(c, n)| serde_json::json!([c.to_json(), n])).collect();
-                match d.subtype {
-                    Some(s) => serde_json::json!({"field": d.field, "subtype": s, "codes": codes}),
-                    None => serde_json::json!({"field": d.field, "codes": codes}),
+                let mut out = serde_json::json!({"field": d.field, "codes": codes});
+                if let Some(o) = out.as_object_mut() {
+                    if let Some(s) = d.subtype {
+                        o.insert("subtype".into(), s.into());
+                    }
+                    if !d.name.is_empty() {
+                        o.insert("name".into(), d.name.as_str().into());
+                    }
+                    if let Some((lo, hi)) = d.range {
+                        o.insert("range".into(), serde_json::json!([lo, hi]));
+                    }
                 }
+                out
             })
             .collect();
         let mut out = serde_json::json!({"domains": domains});
@@ -244,6 +266,11 @@ pub struct Context<'a> {
     /// The time `Now` gives; the clock's without one.
     pub now: Option<DateTime>,
     pub limits: Limits,
+}
+
+/// A number by a pattern as `Text` takes it (`#,##0.00`, `0.0%`); an error for one with no digits.
+pub fn number_text(n: f64, pattern: &str) -> Result<String, String> {
+    format::number_by(n, pattern)
 }
 
 /// A script ready to run.

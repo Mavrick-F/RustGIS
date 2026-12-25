@@ -19,6 +19,34 @@ use rustgis_data::loss::LossCode;
 
 const APPROXIMATED: LossCode = LossCode::ApproximatedArcgisRenderer;
 const DROPPED: LossCode = LossCode::DroppedArcgisRenderer;
+const RESAMPLING: &[&str] = &[
+    "NearestNeighbor",
+    "BilinearInterpolation",
+    "CubicConvolution",
+    "Majority",
+    "BilinearInterpolationPlus",
+    "BilinearGaussianBlur",
+    "BilinearGaussianBlurPlus",
+    "Average",
+    "Minimum",
+    "Maximum",
+    "VectorAverage",
+];
+const STRETCHES: &[&str] = &[
+    "None",
+    "DefaultFromSource",
+    "Custom",
+    "StandardDeviations",
+    "HistogramEqualize",
+    "MinimumMaximum",
+    "HistogramSpecification",
+    "PercentMinimumMaximum",
+    "Count",
+    "ESRI",
+    "SquareRoot",
+    "Logarithm",
+];
+const STATISTICS: &[&str] = &["AreaOfView", "Dataset", "GlobalStats"];
 /// The most classes read, and the highest band.
 const MAX_CLASSES: usize = 65_536;
 const MAX_BAND: f64 = 4096.0;
@@ -36,11 +64,12 @@ pub(super) fn read(colorizer: &Value, style: &mut Style, ctx: &mut Ctx) {
             if flag(v, "useGammaStretch") {
                 gamma = num_or(v, "gammaValue", 1.0);
             }
-            let bounds = bounds(v, "stretchStats", ["customStretchMin", "customStretchMax"], num_or(v, "standardDeviationParam", 2.0));
+            let by = word(v, "stretchType", STRETCHES, APPROXIMATED, ctx);
+            let bounds = bounds(v, by, "stretchStats", ["customStretchMin", "customStretchMax"], num_or(v, "standardDeviationParam", 2.0));
             if flag(v, "displayBackgroundValue") && get(v, "backgroundColor").and_then(|c| colour(c, ctx)).is_none_or(|c| c.a() == 0) {
                 mask.values = vec![num_or(v, "backgroundValue", 0.0)];
             }
-            let stretch = stretch(v, bounds.map(|b| Stretch::custom(b[0], b[1])), num_or(v, "standardDeviationParam", 2.0), ctx);
+            let stretch = stretch(v, by, bounds.map(|b| Stretch::custom(b[0], b[1])), num_or(v, "standardDeviationParam", 2.0), ctx);
             Some((RasterRenderer::Stretch { band: band(v, "bandIndex"), ramp: shades, invert: flag(v, "invert") }, stretch))
         }
         "CIMRasterRGBColorizer" => Some(rgb(v, &mut gamma, ctx)),
@@ -77,18 +106,26 @@ pub(super) fn read(colorizer: &Value, style: &mut Style, ctx: &mut Ctx) {
     if num_or(v, "sharpening", 0.0) != 0.0 {
         ctx.approximated(APPROXIMATED, "a raster's sharpening, not applied");
     }
-    let resampling = match word(v, "resamplingType", &["NearestNeighbor", "BilinearInterpolation", "CubicConvolution", "Majority"]) {
+    let resampling = match word(v, "resamplingType", RESAMPLING, APPROXIMATED, ctx) {
         "BilinearInterpolation" | "BilinearInterpolationPlus" => Resampling::Bilinear,
         "CubicConvolution" => {
             ctx.approximated(APPROXIMATED, "cubic resampling, drawn bilinear");
             Resampling::Bilinear
         }
-        _ => Resampling::Nearest,
+        "" | "NearestNeighbor" => Resampling::Nearest,
+        "Majority" => {
+            ctx.approximated(APPROXIMATED, "resampling by majority, drawn by the nearest cell");
+            Resampling::Nearest
+        }
+        _ => {
+            ctx.approximated(APPROXIMATED, "resampling that averages or blurs cells, drawn bilinear");
+            Resampling::Bilinear
+        }
     };
     style.raster = Some(RasterStyle {
         renderer,
         stretch,
-        dra: word(v, "statsType", &["AreaOfView", "Dataset", "GlobalStats"]) == "AreaOfView" || text(v, "stretchStatsType") == "AreaOfView",
+        dra: in_view(v, ctx),
         resampling,
         brightness: num_or(v, "brightness", 0.0).clamp(-100.0, 100.0),
         contrast: num_or(v, "contrast", 0.0).clamp(-100.0, 100.0),
@@ -112,7 +149,7 @@ fn gray(ctx: &mut Ctx) -> Ramp {
 
 /// The values a stretch of `v` draws in its ramp's two ends, by the statistics it holds under
 /// `stats`; `None` without them, or for a stretch that isn't between two values.
-fn bounds(v: &Value, stats: &str, custom: [&str; 2], deviations: f64) -> Option<[f64; 2]> {
+fn bounds(v: &Value, by: &str, stats: &str, custom: [&str; 2], deviations: f64) -> Option<[f64; 2]> {
     let given = || {
         let b = [num_or(v, custom[0], 0.0), num_or(v, custom[1], 0.0)];
         (b[1] > b[0]).then_some(b)
@@ -121,7 +158,7 @@ fn bounds(v: &Value, stats: &str, custom: [&str; 2], deviations: f64) -> Option<
     let of = |k: &str| s.and_then(|s| num(s, k));
     // A minimum of 0 may be left out.
     let range = || Some([of("min").unwrap_or(0.0), of("max")?]).filter(|r| r[1] > r[0]);
-    match text(v, "stretchType") {
+    match by {
         "Custom" => given(),
         "MinimumMaximum" if flag(v, "useCustomStretchMinMax") => given(),
         "MinimumMaximum" => range(),
@@ -155,12 +192,16 @@ fn bounds(v: &Value, stats: &str, custom: [&str; 2], deviations: f64) -> Option<
     }
 }
 
-/// The stretch `v` names: `known` bounds where its statistics give them, else worked out from the
+/// Whether the statistics are of what the view shows.
+fn in_view(v: &Value, ctx: &mut Ctx) -> bool {
+    ["statsType", "stretchStatsType"].iter().any(|k| word(v, k, STATISTICS, APPROXIMATED, ctx) == "AreaOfView")
+}
+
+/// The stretch `v` names, `by` its type: `known` bounds where its statistics give them, else worked out from the
 /// raster.
-fn stretch(v: &Value, known: Option<Stretch>, deviations: f64, ctx: &mut Ctx) -> Stretch {
-    let whole = !(text(v, "statsType") == "AreaOfView" || text(v, "stretchStatsType") == "AreaOfView");
-    let known = known.filter(|_| whole);
-    match text(v, "stretchType") {
+fn stretch(v: &Value, by: &str, known: Option<Stretch>, deviations: f64, ctx: &mut Ctx) -> Stretch {
+    let known = known.filter(|_| !in_view(v, ctx));
+    match by {
         "None" => Stretch::None,
         "Custom" | "MinimumMaximum" => known.unwrap_or(Stretch::MinMax),
         "StandardDeviations" => known.unwrap_or(Stretch::StandardDeviation { n: deviations.clamp(0.1, 10.0) }),
@@ -171,8 +212,7 @@ fn stretch(v: &Value, known: Option<Stretch>, deviations: f64, ctx: &mut Ctx) ->
         "HistogramEqualize" => Stretch::HistogramEqualize,
         "" | "DefaultFromSource" => Stretch::MinMax,
         other => {
-            let name: String = other.chars().take(40).collect();
-            ctx.approximated(APPROXIMATED, format!("a raster stretch of type {name:?}, drawn minimum to maximum"));
+            ctx.approximated(APPROXIMATED, format!("a raster stretch of type {other:?}, drawn minimum to maximum"));
             Stretch::MinMax
         }
     }
@@ -180,7 +220,8 @@ fn stretch(v: &Value, known: Option<Stretch>, deviations: f64, ctx: &mut Ctx) ->
 
 fn rgb(v: &Value, gamma: &mut f64, ctx: &mut Ctx) -> (RasterRenderer, Stretch) {
     let deviations = num_or(v, "standardDeviationsParam", 2.0);
-    let of = |stats: &str, lo: &str, hi: &str| bounds(v, stats, [lo, hi], deviations);
+    let by = word(v, "stretchType", STRETCHES, APPROXIMATED, ctx);
+    let of = |stats: &str, lo: &str, hi: &str| bounds(v, by, stats, [lo, hi], deviations);
     let known = match (
         of("stretchStatsRed", "customStretchMinRed", "customStretchMaxRed"),
         of("stretchStatsGreen", "customStretchMinGreen", "customStretchMaxGreen"),
@@ -206,7 +247,7 @@ fn rgb(v: &Value, gamma: &mut f64, ctx: &mut Ctx) -> (RasterRenderer, Stretch) {
         ctx.approximated(APPROXIMATED, "an inverted composite, drawn as it is");
     }
     let renderer = RasterRenderer::Rgb { red: band(v, "redBandIndex"), green: band(v, "greenBandIndex"), blue: band(v, "blueBandIndex") };
-    (renderer, stretch(v, known, deviations, ctx))
+    (renderer, stretch(v, by, known, deviations, ctx))
 }
 
 /// Classes' colours as a ramp that hands each of them out as it is, where it has room for them,
@@ -245,7 +286,7 @@ fn classify(v: &Value, mask: &mut RasterMask, ctx: &mut Ctx) -> Option<(RasterRe
     if flag(v, "useHillshade") {
         ctx.approximated(APPROXIMATED, "the hillshade under a raster's classes, drawn without");
     }
-    if !matches!(text(v, "normalizationType"), "" | "Nothing") {
+    if !matches!(word(v, "normalizationType", &["Field", "Log", "PercentOfTotal", "Nothing"], APPROXIMATED, ctx), "" | "Nothing") {
         ctx.approximated(APPROXIMATED, "a raster's classes of normalized values, drawn by the values themselves");
     }
     let colours: Vec<Rgba> = found.iter().map(|f| f.1).collect();
@@ -336,7 +377,7 @@ fn table(v: &Value, ctx: &mut Ctx) -> RasterRenderer {
 }
 
 fn relief(v: &Value, ctx: &mut Ctx) -> RasterRenderer {
-    if !matches!(text(v, "hillShadeType"), "" | "Traditional") {
+    if !matches!(word(v, "hillShadeType", &["Traditional", "Multidirectional"], APPROXIMATED, ctx), "" | "Traditional") {
         ctx.approximated(APPROXIMATED, "a hillshade lit from several directions, drawn lit from one");
     }
     if flag(v, "useMapIlluminationProperties") {
@@ -363,7 +404,7 @@ fn relief(v: &Value, ctx: &mut Ctx) -> RasterRenderer {
         sun_color: None,
         shadow_color: None,
         adapt: 0.0,
-        z_adjust: (word(v, "scalingType", &["None", "Adjusted"]) == "Adjusted")
+        z_adjust: (word(v, "scalingType", &["None", "Adjusted"], APPROXIMATED, ctx) == "Adjusted")
             .then(|| crate::raster::ZAdjust { factor: num_or(v, "pixelSizeFactor", 0.024), power: num_or(v, "pixelSizePower", 0.664) }),
         tones: None,
     }

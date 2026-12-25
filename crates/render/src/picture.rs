@@ -786,7 +786,7 @@ fn halved(img: &Arc<Pixmap>, width: f32) -> Option<Arc<Pixmap>> {
     let at = Arc::as_ptr(img).addr();
     HALVINGS.with(|kept| {
         let mut kept = kept.borrow_mut();
-        let mut have = |n: u32| {
+        let have = |n: u32| {
             let (of, half) = kept.get(&(at, n))?;
             of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, img)).then(|| half.clone())
         };

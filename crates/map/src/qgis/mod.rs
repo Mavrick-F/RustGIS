@@ -1355,6 +1355,8 @@ pub enum CrsFallback {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Project {
     pub title: String,
+    /// An ArcGIS map's address in its file, which layouts name it by.
+    pub uri: String,
     /// The project's coordinate system (`EPSG:2056`, `ESRI:…`, WKT, or a PROJ string), the map's
     /// projection.
     pub crs: Option<String>,
@@ -1454,6 +1456,10 @@ pub struct ProjectLayer {
     pub aliases: Vec<(String, String)>,
     /// Its filters between scales.
     pub display_filters: Vec<crate::effects::DisplayFilter>,
+    /// Its own pop-up.
+    pub popup: Option<crate::popup::Popup>,
+    /// Its feature templates, their values as the file has them.
+    pub templates: Vec<crate::design::FeatureTemplate>,
 }
 
 /// A layer whose data isn't found, as its file describes it.
@@ -1517,6 +1523,7 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
         None => (None, None, None, Vec::new()),
     };
     let mut project = Project {
+        uri: String::new(),
         title: child(root, "title").and_then(|t| t.text()).map(str::trim).unwrap_or_default().to_string(),
         crs,
         crs_authid,
@@ -1660,6 +1667,8 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
                 stand_in: None,
                 aliases: Vec::new(),
                 display_filters: Vec::new(),
+                popup: None,
+                templates: Vec::new(),
             },
         ));
     }
@@ -2122,6 +2131,8 @@ fn main_annotations(node: Node, dir: &str, report: &mut Report) -> Option<Projec
         stand_in: None,
         aliases: Vec::new(),
         display_filters: Vec::new(),
+        popup: None,
+        templates: Vec::new(),
     })
 }
 
