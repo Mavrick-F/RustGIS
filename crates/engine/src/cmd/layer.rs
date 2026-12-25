@@ -186,6 +186,7 @@ pub fn commands() -> Vec<C> {
         .read_ahead("Zoom To Layer", true, |s, p, _| Ok(super::shown::ahead(s, "layer.zoomTo", p).into()))
         .when(need_layer),
         C::new("layer.symbology", "Symbology", "Style › Drawing", symbology).roles(&[]).effects(crate::policy::Effects::NONE)
+            .read_ahead("Class by Expression", true, |s, p, _| Ok(classes_ahead(s, p).into()))
             .when(need_feature_layer)
             .params(r#"{"layer"?, "type": "single"|"unique"|"graduated"|"proportional", "field"?, "expression"?: expression|null (unique: class by this expression's values instead of a field; blank or null: by a field; with neither key, Unique Values keep the layer's expression), "classes"?: 1..12 (graduated automatic methods, or manual with no bounds to keep: a whole number; outside, refused; default 5; manual bounds set their own count), "maxClasses"?: 1..1000 (unique: how many values become classes, the rest drawn as <all other values>; default 64, or when applied again by the layer's own expression as many as its classes, from 64 to 1000), "method"?: "naturalBreaks"|"equalInterval"|"quantile"|"geometricInterval"|"standardDeviation"|"arithmeticProgression"|"headTailBreaks"|"manual", "breaks"?: [numbers] (manual: the classes' upper bounds, closed by the field's largest value; on a layer read in place, closed by the whole file's smallest and largest values when it states them (GeoParquet column statistics; a definition query doesn't narrow them), else the first class takes every value up to its bound and one more class every value past the last; other methods and unique values on a layer read in place class the features of the view read so far, and say so), "ramp"?: string, "min"?: number (proportional: the value drawn smallest; default the layer's on the same field, else the field's smallest), "max"?: number (proportional: the value drawn largest, above min; default the layer's on the same field, else the field's largest), "minSize"?: points (1/96 inch; proportional: the smallest marker; default the layer's on the same field, else 4), "maxSize"?: points (1/96 inch; proportional: the largest marker, above minSize; default the layer's on the same field, else 28; at most 400)} (proportional: a marker's area grows with its value; values past min or max take the end's size; layer.sizeBy changes them later)"#),
         C::new("layer.ramp", "Color Scheme", "Style › Drawing", |s, p| {
@@ -14722,11 +14723,65 @@ fn automatic_graduated_class_count(p: &Value) -> Result<usize, String> {
     }
 }
 
+/// The values an expression gave a layer's features ([`Renderer::unique_by_values`]), found before
+/// `layer.symbology` runs, and what they were found from.
+struct ClassesAhead {
+    dataset: rustgis_data::Dataset,
+    rows: Vec<bool>,
+    expression: String,
+    keep: usize,
+    found: Result<(Vec<String>, rustgis_data::value::PastClasses), String>,
+    _retained: crate::undo_memory::ReadRows,
+}
+
+/// The expression and number of classes of a `layer.symbology` that classes a layer by a script.
+fn classes_by_script<'a>(l: &'a rustgis_map::Layer, p: &'a Value) -> Option<(&'a str, usize)> {
+    if !matches!(ps(p, "type")?.to_ascii_lowercase().as_str(), "unique" | "uniquevalues") || p.get("field").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    let own = l.renderer.expression();
+    let expression = match p.get("expression") {
+        None if p.get("field").is_none() => own?,
+        Some(Value::String(t)) => t.trim(),
+        _ => return None,
+    };
+    let keep = match (max_classes(p).ok()?, p.get("expression"), &l.renderer) {
+        (Some(n), ..) => n,
+        (None, None, Renderer::Unique { classes, .. }) => {
+            rustgis_map::symbology::MAX_UNIQUE.max(classes.len()).min(rustgis_map::symbology::MAX_UNIQUE_CLASSES)
+        }
+        _ => rustgis_map::symbology::MAX_UNIQUE,
+    };
+    let e = rustgis_data::query::parse_fields(expression, &l.dataset).ok()?;
+    rustgis_data::query::runs_script(&e).then_some((expression, keep))
+}
+
+/// Whether `layer.symbology` runs a script on every feature of the layer first, which the desktop
+/// does on a thread of its own. Any other symbology reads its field where the command runs.
+pub fn classes_read_ahead(s: &Session, p: &Value) -> bool {
+    s.layer_id(p).ok().and_then(|id| s.map().layer(id)).is_some_and(|l| classes_by_script(l, p).is_some())
+}
+
+fn classes_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
+    let id = s.layer_id(p).ok()?;
+    let l = s.map().layer(id)?;
+    let (expression, keep) = classes_by_script(l, p)?;
+    let (dataset, rows, expression) = (l.dataset.clone(), l.visible_rows(), expression.to_string());
+    let retained = s.undo_memory.readers().retain(dataset.features.pieces().collect());
+    Some(super::reads::ahead("Class by Expression", format!("layer.symbology:{id}"), move || {
+        let found = Renderer::unique_by_values(&dataset, &rows, &expression, keep);
+        ClassesAhead { dataset, rows, expression, keep, found, _retained: retained }
+    }))
+}
+
 /// `layer.symbology`. It runs on the UI thread: it reads the features already in memory once (the
 /// classes' values, or a graduated field's) and replaces the renderer, with no file read or
 /// download, so it has no background path yet (#1562). That one pass grows with the layer.
+/// Classes by an expression that runs a script are the exception: their values are found on a thread
+/// of their own first ([`classes_ahead`]).
 fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
+    let ahead = super::reads::take::<ClassesAhead>(s, &format!("layer.symbology:{id}"));
     // Checked before anything else, whichever symbology reads it.
     let given_field = field_param(p, "field")?;
     let kind = ps(p, "type").unwrap_or("single").to_ascii_lowercase();
@@ -14837,7 +14892,22 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
             from_view = Some("values not among them are drawn as <all other values>");
             match &expression {
                 Some(e) => {
-                    let (mut r, n) = Renderer::unique_by_up_to(&l.dataset, &rows()?, e, ramp.unwrap_or(Ramp::Harbour), base, keep)?;
+                    let rows = rows()?;
+                    let found = match ahead {
+                        Some(a) if a.expression != *e || a.keep != keep => {
+                            return Err("the layer's symbology changed while its features were classed: apply it again".into());
+                        }
+                        Some(a)
+                            if a.rows != rows
+                                || a.dataset.fields != l.dataset.fields
+                                || !a.dataset.features.shares(&l.dataset.features) =>
+                        {
+                            return Err("the layer changed while its features were classed: apply the symbology again".into());
+                        }
+                        Some(a) => a.found?,
+                        None => Renderer::unique_by_values(&l.dataset, &rows, e, keep)?,
+                    };
+                    let (mut r, n) = Renderer::unique_of(&l.dataset, e, ramp.unwrap_or(Ramp::Harbour), base, found);
                     rest = n;
                     // (Clearing the expression goes back to the field it had.)
                     if let (Renderer::Unique { field, .. }, Some(last)) = (&mut r, last_field) {

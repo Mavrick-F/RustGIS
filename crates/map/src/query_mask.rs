@@ -126,6 +126,10 @@ impl Cache {
             self.clear();
             return None;
         };
+        // A cancelled run's scripts gave nothing: not the rows to keep.
+        if rustgis_data::arcade::stopped() {
+            return Some(keeps);
+        }
         let found = Found {
             rows: rows.clone(),
             query: query.to_owned(),

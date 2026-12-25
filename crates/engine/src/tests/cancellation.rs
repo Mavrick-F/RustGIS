@@ -717,6 +717,13 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     // Automatic size bounds scan the numeric field on that queue too.
     s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
     read(&s, "layer.sizeBy", &json!({"layer": "Cities", "field": "pop_max"}));
+    read(&s, "layer.symbology", &json!({"layer": "Cities", "type": "unique", "expression": "arcade('Floor($feature.pop_max / 1e6)')"}));
+    {
+        let mut filled = Session::new(s.project.clone());
+        let popup = json!({"title": "{expression/n}", "scripts": [{"name": "n", "arcade": "Count($layer)"}]});
+        filled.run("layer.popup", &json!({"layer": "Cities", "popup": popup})).unwrap();
+        read(&filled, "identify.popup", &json!({"layer": "Cities", "row": 0}));
+    }
     // Selecting by radius measures the drawn features of every selectable layer on that queue too.
     read(&s, "select.byRadius", &json!({"lon": 10.0, "lat": 45.0, "radius": 100_000}));
     // A QGIS style's raster image marker: the image is read on that queue, Cancel looked at before it

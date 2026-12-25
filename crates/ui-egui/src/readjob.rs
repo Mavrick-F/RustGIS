@@ -364,6 +364,8 @@ fn run_presented(
                 | "raster.scaled"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
+                | "layer.symbology"
+                | "identify.popup"
                 | "analysis.lineOfSight"
                 | "profile.create"
                 | "profile.autoComplete"
@@ -516,9 +518,12 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
     };
     let params = params.clone();
     let archive = matches!(command, "map.reloadTiles" | "map.repairTiles").then(|| reads::archive_target(&app.session, &params)).flatten();
-    let layer = matches!(command, "table.statistics" | "info.chart" | "data.similar" | "layer.sizeBy" | "analysis.route")
-        .then(|| app.session.layer_id(&params).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
-        .flatten();
+    let layer = matches!(
+        command,
+        "table.statistics" | "info.chart" | "data.similar" | "layer.sizeBy" | "layer.symbology" | "identify.popup" | "analysis.route"
+    )
+    .then(|| app.session.layer_id(&params).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
+    .flatten();
     let what =
         layer.as_ref().map(|(_, name)| name.clone()).or_else(|| archive.as_ref().map(|(_, tile)| tile.name.clone())).unwrap_or_default();
     let asked = Asked {
@@ -623,6 +628,8 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "analysis.route") => tl_raw!("Network Analysis"),
         (true, "labels.report") => tl_raw!("Label Report"),
         (true, "layer.sizeBy") => tl_raw!("Size by Field"),
+        (true, "layer.symbology") => tl_raw!("Class by Expression"),
+        (true, "identify.popup") => tl_raw!("Fill In Pop-up"),
         (true, "layer.zoomTo") => tl_raw!("Zoom To Layer"),
         (true, "map.zoomFull") => tl_raw!("Full Extent"),
         (true, "layout.frameZoom") => tl_raw!("Zoom Frame"),

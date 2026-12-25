@@ -84,6 +84,7 @@ const THE_REST: &[(&str, &str)] = &[
     ("marginType UnitType", "MapUnits PageUnits"),
     ("maximumLabelOverrunUnit MaplexUnit", "MM Inch Percentage"),
     ("method GeometricEffectDonutMethod", "TrueBuffer"),
+    ("multiPartOption MaplexMultiPartOption", "OneLabelPerFeature"),
     ("numLabelsOption StandardNumLabelsOption", "NoLabelRestrictions OneLabelPerShape OneLabelPerPart"),
     ("placementMethod MaplexOffsetAlongLineMethod", "BeforeStartOfLine AlongLineFromStart AlongLineFromEnd AfterEndOfLine"),
     ("polygonAnchorPointType MaplexAnchorPointType", "ErodedCenter Perimeter UnclippedGeometricCenter"),

@@ -1409,6 +1409,9 @@ impl Agent {
             cfg!(not(target_arch = "wasm32")) && command == Some("raster.scaled") && rustgis_engine::cmd::raster::reads_units(s, params);
         let area_read = cfg!(not(target_arch = "wasm32"))
             && command.is_some_and(|c| rustgis_engine::cmd::design::measures_ambiguous_areas(s, c, params));
+        // Scripts over a layer's features, or a pop-up's.
+        let script_read =
+            cfg!(not(target_arch = "wasm32")) && command.is_some_and(|c| rustgis_engine::cmd::reads::runs_scripts_ahead(s, c, params));
         // An ArcGIS package is unpacked and its datasets listed on a read thread (#4650); other
         // files are listed as the command runs.
         let package_read = command == Some("info.fileLayers") && rustgis_engine::cmd::layer::lists_package_ahead(params);
@@ -1416,7 +1419,9 @@ impl Agent {
         // on a later turn: the call waits for it as for a read (#3890).
         let geolibre = command.is_some_and(|c| rustgis_engine::cmd::plugins::geolibre_runs::runs_in_app(s, c, params));
         if allow
-            && (geolibre || (call.name == "run_command" && (raster_read || background_read || units_read || area_read || package_read)))
+            && (geolibre
+                || (call.name == "run_command"
+                    && (raster_read || background_read || units_read || area_read || package_read || script_read)))
         {
             self.turn_touched_files = self.turn_touched_files || tools::may_touch_files(s, &call);
             let mut completion = tools::CommandCompletion::capture(s);

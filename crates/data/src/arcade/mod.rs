@@ -27,12 +27,14 @@ mod hostile_tests;
 mod lex;
 mod parse;
 mod shape;
+mod stop;
 #[cfg(test)]
 mod tests;
 mod value;
 mod zones;
 
 pub use catalog::{supported_functions, unsupported_functions};
+pub use stop::{Stopping, stop_when, stopped};
 pub use value::Value;
 
 use crate::date::DateTime;
@@ -67,6 +69,8 @@ pub enum ErrorKind {
     Limit,
     /// Something RustGIS doesn't have, found only as it ran.
     Unsupported,
+    /// The run or map frame it was part of was stopped ([`stopped`]).
+    Cancelled,
 }
 
 /// What stopped a script on one feature.
@@ -90,8 +94,11 @@ pub struct Limits {
 }
 
 impl Default for Limits {
-    /// Room for any script written to label or draw a feature, and an end within some tens of
-    /// milliseconds for one that isn't.
+    /// Room for any script written to label or draw a feature, and an end for one that isn't: after
+    /// 10 ms of adding numbers, 80 ms of writing them out and 200 ms of measuring shapes, the
+    /// slowest (the `how_long_scripts_take` test, at the dev profile's `opt-level = 1`). A common label or class
+    /// takes 1 to 2 µs. So one script may run where it is asked for; many, as over a layer or in a
+    /// pop-up, run where Cancel reaches them.
     fn default() -> Self {
         Limits { steps: 1 << 19, memory: 16 << 20, text: crate::query::MAX_TEXT }
     }
@@ -359,10 +366,17 @@ impl Program {
         out
     }
 
-    /// Runs the script.
+    /// Runs the script. It looks at whether its run was [`stopped`] before it starts and every few
+    /// thousand steps, so that the rest of a stopped loop over many features takes no time.
     pub fn eval(&self, ctx: &Context<'_>) -> Result<Value, EvalError> {
         eval::run(&self.parsed, ctx).map_err(|e| *e)
     }
+}
+
+/// The steps scripts have taken on this thread so far: what a walk over many features takes
+/// between two looks, for one that stops at the same feature on every machine.
+pub fn steps_taken() -> u64 {
+    eval::TAKEN.with(std::cell::Cell::get)
 }
 
 /// The expression of RustGIS's own language that is the same as a script which only gives a field, a
