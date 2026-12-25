@@ -845,7 +845,7 @@ pub struct ToolRun {
 /// What a [`ToolRun`] made, for [`tool_complete`].
 pub struct ToolDone {
     inputs: Vec<rustgis_data::provenance::Fingerprint>,
-    result: Result<rustgis_analysis::ToolResult, String>,
+    pub(crate) result: Result<rustgis_analysis::ToolResult, String>,
     full_ids: FullIds,
     /// The coordinate systems its thread converted through ([`crate::PendingRun::crs_converted`]).
     crs_converted: Vec<(String, String)>,

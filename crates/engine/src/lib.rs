@@ -57,6 +57,8 @@ pub mod sources;
 pub mod surface;
 #[cfg(test)]
 mod tests;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod transit_tools;
 mod undo_memory;
 
 pub use project::Project;
@@ -2100,6 +2102,8 @@ impl Session {
         // Trusted native startup publishes tool schemas before restricted metadata consumers run.
         #[cfg(feature = "geolibre")]
         rustgis_geolibre::register();
+        #[cfg(not(target_arch = "wasm32"))]
+        transit_tools::register();
         rustgis_plugins::tools::register();
         let _ = rustgis_analysis::external_tools();
         // FlatGeobuf and GeoParquet by their web address are read through the tile fetchers, and

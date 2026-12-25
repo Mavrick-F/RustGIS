@@ -70,6 +70,9 @@ proptest = { workspace = true }
 getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Transit travel times, behind the adapter in `transit_tools`. Its tools read files by path, which
+# the browser doesn't have.
+rustgis-transit = { workspace = true }
 getrandom = "0.4"
 # Time slider animations as GIFs (exported by the desktop app only).
 image = { workspace = true, features = ["gif"] }

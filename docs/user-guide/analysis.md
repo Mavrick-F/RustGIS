@@ -581,6 +581,10 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Service Area | `serviceArea` | Analysis › Network |
 | Trace Network | `traceNetwork` | Analysis › Network |
 | OD Cost Matrix | `odCostMatrix` | Analysis › Network |
+| Streets From OpenStreetMap | `streetsFromOsm` | Analysis › Network |
+| Transit Isochrones | `transitIsochrone` | Analysis › Network |
+| Transit Travel Times | `transitTravelTimes` | Analysis › Network |
+| Transit Access | `transitAccess` | Analysis › Network |
 | Clip | `clip` | Analysis › Extract |
 | Split | `split` | Analysis › Extract |
 | Erase | `erase` | Analysis › Overlay |
@@ -1791,7 +1795,7 @@ network, as the Network Analysis workflow's route does: lines join [where their 
 line's length is measured on the WGS 84 ellipsoid, and a **Cost Field** multiplies it (a line with
 no number there costs its length, and one costing 0 or less is closed; each is counted in a
 notice). If multiplying by a positive cost overflows, the tool closes the line and reports
-`dropped.feature`. Every line can be travelled both ways. The network's selection is honoured, and the graph
+`dropped.feature`. Every line can be travelled both ways unless a [One-Way Field](#travel-times-and-one-way-lines) says otherwise. The network's selection is honoured, and the graph
 is reused while the lines don't change, shared with routes: a network held in a projected system
 is converted to longitude/latitude only to build it, not on every run.
 
@@ -1804,12 +1808,65 @@ within the largest. Each line is cut where it passes a break and where another f
 nearer, so each part keeps the line's attributes and adds `facility_fid` (the nearest facility),
 `from_break` and `to_break`. With several facilities, each part belongs to the nearest one only.
 
+With **Output** (`outputType`) set to `Polygons`, Service Area draws areas instead: one polygon for
+each break, covering everything within **Trim Distance** metres (`trimDistance`, 100 by default) of a
+line reached at that cost or less from any facility. The largest comes first, so the smaller ones draw
+over it. The edges follow a grid whose spacing the message gives. **Point** (`point`), a longitude and
+latitude, measures from a place on the map instead of a facilities layer.
+
 OD Cost Matrix makes a table with a row for each origin and destination the network connects:
 `origin_fid`, `destination_fid`, `rank` (1 for the cheapest from that origin), `cost` and
 `length` in **Units** (they differ only with a cost field). **Cutoff** leaves out destinations
 costing more, and **Destinations to Find** keeps only the cheapest few from each origin. Pairs the
 network doesn't connect have no row, and a notice counts them. The origins are searched on several
 threads on the desktop; a matrix may hold up to 10 million rows.
+
+#### Travel times and one-way lines
+
+Set **Units** to `Minutes` to count travel time. **Speed Field** (`speedField`) holds each line's speed
+in km/h, and **Speed** (`speed`) is that of lines that give none: 5 km/h, a walk, unless you change it.
+Lines that had to be given that speed are counted in an `approximated.travel-time` notice; a speed of 0
+or less closes a line. A Cost Field still multiplies the time. OD Cost Matrix then gives `cost` in
+minutes and `length` in kilometres.
+
+**One-Way Field** (`onewayField`) says which way each line may be travelled: 1 or `yes` as it is drawn,
+−1 against that, 0, `no` or empty both ways. The codes `FT`, `TF`, `B` and `N` (closed) are read too.
+Another value leaves the line open both ways, with a notice.
+
+**Streets From OpenStreetMap** (`streetsFromOsm`, on the desktop and the command line) makes such a
+layer from an `.osm.pbf` extract: the ways open to walking, cycling or driving, with `oneway` and
+`speed_kmh` ready for the two fields. Private drives are left out. **Area** reads only the ways that
+enter a layer's extent.
+
+```text
+gp.run={"tool":"streetsFromOsm","params":{"streets":"tennessee.osm.pbf","mode":"Driving","output":"streets"}}
+gp.run={"tool":"serviceArea","params":{"network":"streets","point":"-90.05, 35.14","breaks":"5, 10, 15","units":"Minutes","speedField":"speed_kmh","onewayField":"oneway","outputType":"Polygons"}}
+```
+
+#### Walking and transit
+
+Three tools measure door-to-door travel by walking and transit, from an OpenStreetMap extract and a
+GTFS timetable. They read files by path, so they run on the desktop, the command line and Python, not in
+the browser.
+
+- **Transit Isochrones** (`transitIsochrone`) draws the areas reached from a point within given times.
+- **Transit Travel Times** (`transitTravelTimes`) makes a table of minutes between origins and
+  destinations.
+- **Transit Access** (`transitAccess`) counts what each origin can reach within a time: the features of a
+  layer, the sum of one of its fields, or jobs from the Census Bureau's LODES files.
+
+A journey leaves at **Date** and **Leave At**, in the timetable's time zone, and waiting at the first stop
+counts. The timetable's calendar and its exceptions decide which trips run, trips past midnight
+included. **Departures Over** takes the median of leaving every minute for that long, which depends less
+on just missing a bus. People walk along the streets at **Walking Speed**, wait 15 seconds at crossings
+with signals, lose a little time at turns, and may start or end on a private drive but not cut through
+one. They walk at most 45 minutes to or from a stop and 30 minutes between stops, and need **Time to
+Change** between vehicles. Squares are walked around, not across. Fares, and vehicles running late, are
+not considered.
+
+```text
+gp.run={"tool":"transitIsochrone","params":{"streets":"tennessee.osm.pbf","timetable":"mata.zip","point":"-90.05, 35.14","date":"2025-02-18","time":"08:00","minutes":"15, 30, 45"}}
+```
 
 #### Where lines join
 
