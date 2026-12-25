@@ -889,6 +889,9 @@ fn pictured(l: &Value, ctx: &mut Ctx) -> Vec<FillLayer> {
     if let Some((picture, aspect)) = image::read(l, ctx) {
         let height = num_or(l, "height", 48.0).max(0.1);
         let width = height / aspect * num_or(l, "scaleX", 1.0).abs().max(0.01);
+        // A tile smaller than a pixel, there for its colour, is drawn a few at once.
+        let few = (1.0 / (height.min(width) * PT)).ceil().clamp(1.0, 100.0);
+        let (height, width) = (height * few, width * few);
         if num_or(l, "rotation", 0.0) != 0.0 {
             ctx.approximated(LossCode::ApproximatedArcgisSymbol, "turned picture fills, drawn upright");
         }

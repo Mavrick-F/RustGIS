@@ -85,11 +85,11 @@ pub(super) fn read(layer: &Value, ctx: &mut Ctx) -> Option<(Picture, f64)> {
     if format.contains("emf") || format.contains("wmf") {
         return lost(ctx, "that are Windows metafiles (EMF)");
     }
-    let mut data = data.trim().to_string();
+    // (Some files break it into lines.)
+    let mut data: String = data.chars().filter(|c| !c.is_whitespace()).collect();
     if data.starts_with("Qk") {
         // "BM", a bitmap whatever its address says.
-        let compact: String = data.chars().filter(|c| !c.is_whitespace()).collect();
-        let Some(png) = STANDARD.decode(compact).ok().and_then(|b| bitmap(&b, &changes)) else {
+        let Some(png) = STANDARD.decode(&data).ok().and_then(|b| bitmap(&b, &changes)) else {
             return lost(ctx, "that are bitmaps RustGIS can't read");
         };
         data = STANDARD.encode(png);
@@ -233,6 +233,20 @@ mod tests {
         let at = png.windows(4).position(|w| w == b"IDAT").unwrap() + 4 + 2 + 5;
         assert_eq!(&png[at..at + 9], &[0, 200, 0, 0, 255, 0, 0, 0, 0]);
         assert_eq!(&png[at + 9..at + 18], &[0; 9]);
+    }
+
+    #[test]
+    fn an_image_in_lines_is_read_whole() {
+        let mut report = crate::cim::Report::default();
+        let mut given = Vec::new();
+        let mut images = |s: &str, _: Option<&crate::qgis::SvgColours>| {
+            given.push(s.to_string());
+            Ok::<_, (&'static str, bool)>((s.trim_start_matches("base64:").to_string(), 1.0f32, false))
+        };
+        let v = serde_json::json!({"type": "CIMPictureFill", "url": "data:image/jpeg;base64,/9j/\r\n4AAQ\nSkZJ"});
+        let mut ctx = Ctx::new("", &mut images, &mut report);
+        assert!(read(&v, &mut ctx).is_some());
+        assert_eq!(given, ["base64:/9j/4AAQSkZJ"]);
     }
 
     #[test]
