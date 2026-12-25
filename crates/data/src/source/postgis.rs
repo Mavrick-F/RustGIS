@@ -2461,6 +2461,15 @@ fn text_in_zone(v: crate::ValueRef<'_>, field: &Field, column: &str) -> Option<S
     Some(format!("{wall}{sign}{:02}:{:02}:{:02}", off / 3600, off / 60 % 60, off % 60))
 }
 
+/// The moment, in UTC, that a date-time without a zone of `field` is stored as in a column of
+/// moments (`column`, its type), where the field has a zone set: what reading the row again gives.
+fn stored_moment(v: &Value, field: &Field, column: &str) -> Option<crate::date::DateTime> {
+    let zone = field.zone.filter(|_| holds_moments(column))?;
+    matches!(v, Value::DateTime(t) if t.offset().is_none())
+        .then(|| v.view().moment_key(Some(zone)))?
+        .and_then(|us| crate::date::DateTime::with_offset(us, 0))
+}
+
 /// Whether a column of this type (as `format_type` names it) holds moments: `timestamp with time
 /// zone`, or `timestamptz` as an export names it.
 fn holds_moments(column: &str) -> bool {
@@ -2501,7 +2510,8 @@ fn text_value(v: crate::ValueRef<'_>) -> Option<String> {
 /// doesn't keep what it says: a `timestamptz` holds the instant in UTC, so an offset isn't kept
 /// ([`Saved::utc_dates`]) and a time without a zone is taken in `zone`, its field's
 /// ([`Saved::in_zone`]), or as UTC when none is set ([`Saved::assumed_utc`]); a
-/// `timestamp` keeps the clock time, without the offset ([`Saved::zoneless_dates`]). Text in the
+/// `timestamp` keeps the clock time, without the offset ([`Saved::zoneless_dates`]) or the zone
+/// set on the field ([`Saved::zone_left_out`]). Text in the
 /// field counts when it reads as such a date-time.
 fn count_offset(saved: &mut Saved, field: usize, zone: Option<crate::Zone>, column: &str, v: crate::ValueRef<'_>) {
     if !column.starts_with("timestamp") {
@@ -2522,6 +2532,7 @@ fn count_offset(saved: &mut Saved, field: usize, zone: Option<crate::Zone>, colu
             &mut saved.in_zone
         }
         (true, None, None) => &mut saved.assumed_utc,
+        (false, None, Some(_)) => &mut saved.zone_left_out,
         _ => return,
     };
     if counts.len() <= field {
@@ -2573,6 +2584,17 @@ pub fn saved_dates_notes(fields: &[Field], saved: &Saved, table: &str) -> Vec<cr
 /// weren't one moment there.
 fn in_zones(fields: &[Field], saved: &Saved, table: &str) -> Vec<crate::loss::Note> {
     let mut notes = Vec::new();
+    for (field, &n) in fields.iter().zip(&saved.zone_left_out).filter(|(_, n)| **n > 0) {
+        let Some(zone) = field.zone else { continue };
+        let what = if n == 1 { "1 date-time was".into() } else { format!("{n} date-times were") };
+        notes.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedTimeZone,
+            format!(
+                "{table}: {what} saved at the clock time shown, without {zone}, the time zone set on '{}' (a timestamp column has no time zone)",
+                crate::io::dbf_notice_name(&field.name)
+            ),
+        ));
+    }
     for (i, field) in fields.iter().enumerate() {
         let (Some(zone), Some(&n)) = (field.zone, saved.in_zone.get(i).filter(|n| **n > 0)) else { continue };
         let what = if n == 1 { "1 date-time without a time zone was".into() } else { format!("{n} date-times without a time zone were") };
@@ -2827,6 +2849,7 @@ impl PostgisSource {
                         continue;
                     }
                     count_offset(&mut saved, tg.field, tg.zoned.zone, &tg.ty, value.view());
+                    saved.moments.extend(stored_moment(value, tg.zoned, &tg.ty).map(|t| (f.id, tg.field, t)));
                     params.push(Box::new(text_in_zone(value.view(), tg.zoned, &tg.ty)));
                     sets.push(format!("{} = CAST(${}::text AS {})", ident(&tg.name), params.len(), tg.ty));
                 }
@@ -2873,6 +2896,7 @@ impl PostgisSource {
                         continue;
                     }
                     count_offset(&mut saved, tg.field, tg.zoned.zone, &tg.ty, value.view());
+                    saved.moments.extend(stored_moment(value, tg.zoned, &tg.ty).map(|t| (f.id, tg.field, t)));
                     params.push(Box::new(text_in_zone(value.view(), tg.zoned, &tg.ty)));
                     names.push(ident(&tg.name));
                     values.push(format!("CAST(${}::text AS {})", params.len(), tg.ty));
@@ -4263,6 +4287,10 @@ mod tests {
             saved_dates_notes(&[field], &saved, "wells").iter().map(|n| (n.text.as_str(), n.loss)).collect::<Vec<_>>(),
             [
                 (
+                    "wells: 1 date-time was saved at the clock time shown, without America/Chicago, the time zone set on 'seen' (a timestamp column has no time zone)",
+                    Some(crate::loss::LossCode::DroppedTimeZone)
+                ),
+                (
                     "wells: 5 date-times without a time zone were saved as America/Chicago time, set on 'seen' (a timestamptz column holds a moment)",
                     None
                 ),
@@ -4276,6 +4304,21 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// What a save leaves in the layer for a clock time stored in its field's zone: the moment the
+    /// column now holds. Nothing changes for a value or column the zone says nothing of.
+    #[test]
+    fn a_clock_time_saved_in_its_fields_zone_becomes_the_moment_stored() {
+        let field = |zone: Option<&str>| Field { zone: zone.and_then(crate::Zone::find), ..Field::new("seen", FieldType::DateTime) };
+        let at = |s: &str| Value::parse(s, FieldType::DateTime);
+        let chicago = field(Some("America/Chicago"));
+        let stored = |v: &str, f: &Field, column: &str| stored_moment(&at(v), f, column).map(|t| t.to_string());
+        assert_eq!(stored("2026-01-05T14:30:00", &chicago, "timestamp with time zone").as_deref(), Some("2026-01-05T20:30:00Z"));
+        assert_eq!(stored("2026-01-05T14:30:00Z", &chicago, "timestamptz"), None);
+        assert_eq!(stored("2026-01-05T14:30:00", &chicago, "timestamp without time zone"), None);
+        assert_eq!(stored("2026-01-05T14:30:00", &field(None), "timestamptz"), None);
+        assert_eq!(stored_moment(&Value::Null, &chicago, "timestamptz"), None);
     }
 
     /// Once a client of a connection is encrypted, the connection is: later reconnects require

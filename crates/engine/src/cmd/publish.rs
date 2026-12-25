@@ -153,7 +153,8 @@ pub(crate) fn publish_work(s: &Session, p: &Value) -> Result<super::exports::Wor
             } else {
                 rustgis_data::publish::geojson_known
             };
-            let published = publish(&known, std::path::Path::new(&path), &synced).map_err(|e| e.to_string())?;
+            let mut published = publish(&known, std::path::Path::new(&path), &synced).map_err(|e| e.to_string())?;
+            published.notes.extend(rustgis_data::zones_left_out_note([&dataset], &path));
             // Already hashed before the files were placed: Cancel must not leave a successful
             // write without its sync record. Feature ids do not contribute to the digest.
             let new = rustgis_data::sync::Synced { files: published.files, rows: published.rows, native: published.native };

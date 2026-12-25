@@ -4597,6 +4597,7 @@ fn scoped_background_read_declarations_have_the_reviewed_ids() {
             "edit.addFeature",
             "edit.addPoint",
             "edit.calculateGeometry",
+            "edit.fieldTimeZone",
             "edit.paste",
             "edit.previewShapeConversion",
             "edit.traverse",

@@ -77,4 +77,11 @@ pub struct Saved {
     /// the field's own ([`crate::Field::zone`]), and those of them that aren't one moment there.
     pub in_zone: Vec<usize>,
     pub unclear: Vec<crate::zone::Unclear>,
+    /// For each of the layer's fields, the date-times without a zone of a field that has one set,
+    /// written to a column without a time zone: the clock time is kept, the field's zone isn't.
+    pub zone_left_out: Vec<usize>,
+    /// The moments those of [`in_zone`](Self::in_zone) in date-time fields were stored as, in UTC:
+    /// feature id, field and moment. The layer holds them from then on, so that another zone set
+    /// later doesn't move what is saved.
+    pub moments: Vec<(u64, usize, crate::date::DateTime)>,
 }

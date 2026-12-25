@@ -57,6 +57,7 @@ pub fn commands() -> Vec<C> {
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "alias"?: string|null (the column's display name, at most 255 characters; the field keeps its name; empty, null or left out shows the name again)}"#),
         C::new("edit.fieldTimeZone", "Set Time Zone", "Attribute Table", field_time_zone).inputs(target_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Set Time Zone", true, |s, p, _| Ok(time_zone_ahead(s, p).into()))
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (a date-time field; the exact name first; a name matching several fields only ignoring case is refused), "zone"?: string|null (the IANA time zone its date-times without one are in, such as "America/Chicago": read where they are compared with date-times that have one, on the time slider and when saved to PostGIS; the values stay as written; null, empty or left out takes them as UTC again)} → {field, zone, skipped (values clocks there skip, taken as the later moment), repeated (values they show twice, taken as the earlier one)}"#),
@@ -237,7 +238,7 @@ pub(super) fn point_geometry(s: &Session, p: &Json) -> Result<(Option<u32>, rust
 
 /// What an edit command changes: a layer, or a standalone table (by its position among the
 /// project's tables).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Layer(u32),
     Table(usize),
@@ -1901,9 +1902,12 @@ pub fn system_time_zone() -> Option<Zone> {
 /// The clock times of a field counted for [`field_time_zone`] on a worker, and what they were
 /// counted from.
 struct ZoneCount {
+    /// The project ([`Session::opened`]) and the layer or table it was asked for: with none named,
+    /// another may be the active one by the time it lands.
+    of: (u64, Target),
     rows: rustgis_data::Features,
     column: usize,
-    zone: Zone,
+    zone: Option<Zone>,
     unclear: Result<Unclear, String>,
 }
 
@@ -1942,17 +1946,17 @@ fn count_unclear(rows: &rustgis_data::Features, fi: usize, zone: Zone) -> Result
     Ok(unclear)
 }
 
-/// Counts them on a worker. The rows are shared with the layer or table, not copied. A request
-/// that is wrong gives nothing: the command says why.
+/// Counts them on a worker, which has none to count when the zone is cleared. The rows are shared
+/// with the layer or table, not copied. A request that is wrong gives nothing: the command says why.
 fn time_zone_ahead(s: &Session, p: &Json) -> Option<super::reads::ReadWork> {
     let (t, column, zone) = time_zone_target(s, p).ok()?;
-    let zone = zone?;
+    let of = (s.opened, t);
     let rows = data(s, t).ok()?.features.clone();
     let retained = s.undo_memory.readers().retain(rows.pieces().collect());
     Some(super::reads::ahead("Set Time Zone", ZONE_COUNT.into(), move || {
         let _retained = retained;
-        let unclear = count_unclear(&rows, column, zone);
-        ZoneCount { rows, column, zone, unclear }
+        let unclear = zone.map_or(Ok(Unclear::default()), |zone| count_unclear(&rows, column, zone));
+        ZoneCount { of, rows, column, zone, unclear }
     }))
 }
 
@@ -1965,17 +1969,15 @@ fn field_time_zone(s: &mut Session, p: &Json) -> CmdResult {
     let ds = data(s, t)?;
     let what = format!("{}: '{}'", rustgis_data::io::dbf_notice_name(&ds.name), ds.fields.get(fi).map_or("", |f| f.name.as_str()));
     let in_view = ds.windowed.then_some(ds.features.len());
-    let mut unclear = Unclear::default();
-    if let Some(zone) = zone {
-        let ahead = super::reads::take::<ZoneCount>(s, ZONE_COUNT);
-        let rows = &data(s, t)?.features;
-        unclear = match ahead {
-            Some(a) if a.column == fi && a.zone == zone && a.rows.shares(rows) => a.unclear?,
-            // Counting again here would hold the window.
-            Some(_) => return Err(format!("{what}: the data changed while its date-times were checked: set the time zone again")),
-            None => count_unclear(rows, fi, zone)?,
-        };
-    }
+    let ahead = super::reads::take::<ZoneCount>(s, ZONE_COUNT);
+    let rows = &data(s, t)?.features;
+    let unclear = match (ahead, zone) {
+        (Some(a), _) if a.of == (s.opened, t) && a.column == fi && a.zone == zone && a.rows.shares(rows) => a.unclear?,
+        // Counting again here would hold the window.
+        (Some(_), _) => return Err(format!("{what}: the data changed while its date-times were checked: set the time zone again")),
+        (None, Some(zone)) => count_unclear(rows, fi, zone)?,
+        (None, None) => Unclear::default(),
+    };
     let field = data_mut(s, t)?.fields.get_mut(fi).ok_or("no such field")?;
     field.zone = zone;
     let name = field.name.clone();

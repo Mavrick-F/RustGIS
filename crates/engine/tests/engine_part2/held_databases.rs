@@ -98,6 +98,24 @@ fn postgis_time_zone_live() {
     let wall = format!("SELECT to_char(wall, 'YYYY-MM-DD HH24:MI') FROM public.{table} ORDER BY id");
     assert_eq!(held(&wall), ["2026-01-05 14:31", "2026-07-05 14:31", "2026-01-05 14:31", "2026-11-01 01:30"]);
 
+    // The layer holds the moments saved, so another zone set, or none, moves none of them when an
+    // edit elsewhere in the row is saved, and nothing is said of them again.
+    let row = s.map().layer(id).unwrap().dataset.features.iter().position(|f| f.id == 1).unwrap();
+    let seen = s.map().layer(id).unwrap().dataset.fields.iter().position(|f| f.name == "seen").unwrap();
+    assert_eq!(s.map().layer(id).unwrap().dataset.value(row, seen).to_string(), "2026-01-05T20:31:00Z");
+    for (zone, wall) in [
+        (json!("Asia/Tokyo"), "2026-01-06T00:00:00"),
+        (json!(null), "2026-01-07T00:00:00"),
+        (json!("America/Chicago"), "2026-01-05T14:31:00"),
+    ] {
+        s.run("edit.fieldTimeZone", &json!({"layer": "T", "field": "seen", "zone": zone})).unwrap();
+        s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": "wall", "value": wall})).unwrap();
+        let mark = s.notice_mark();
+        s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+        assert_eq!(held(&as_utc(&table, "seen")), want, "{zone}");
+        assert!(!texts(&s, mark).iter().any(|t| t.contains("'seen'")), "{:?}", texts(&s, mark));
+    }
+
     // Discarded edits keep the zone, and the name a column is shown by.
     s.run("edit.fieldAlias", &json!({"layer": "T", "field": "seen", "alias": "First seen"})).unwrap();
     s.run("pg.discardEdits", &json!({"layer": "T"})).unwrap();

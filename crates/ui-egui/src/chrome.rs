@@ -3102,6 +3102,10 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
     // Done with once its fix runs; a failure of the fix is said as any command's is.
     if let Some((id, fix)) = fixed {
         app.map.toasts.retain(|toast| toast.id != id);
+        // The Project page would cover the pane.
+        if fix.command == "ui.pane.layerProperties" {
+            app.ui.backstage = false;
+        }
         let _ = app.run(fix.command, fix.params);
     }
 }
@@ -3631,8 +3635,10 @@ mod tests {
             h.run_steps(2);
         };
         say(&mut h);
+        h.state_mut().ui.backstage = true;
         h.get_by_label("Set Time Zone…").click();
         h.run_steps(2);
+        assert!(!h.state().ui.backstage, "the Project page doesn't cover it");
         assert_eq!(h.state().ui.right, Some(crate::RightPane::LayerProperties));
         assert_eq!(h.state().session.active_layer, Some(layer));
 

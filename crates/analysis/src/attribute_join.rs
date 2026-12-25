@@ -42,6 +42,10 @@ pub enum JoinKey {
     FloatBits(u64),
     /// A date-time's instant, in microseconds since 1970 UTC, under [`KeyComparison::Instant`].
     Instant(i64),
+    /// A clock time that clocks in its field's zone skip, and the moment it is taken as (which tells
+    /// two zones apart), in microseconds since 1970. It equals only the same clock time in that
+    /// zone, never the hour after it.
+    Skipped(i64, i64),
 }
 
 impl JoinKey {
@@ -75,12 +79,20 @@ impl JoinKey {
 
     /// Extracts a [`JoinKey`] for the given comparison: under [`KeyComparison::NumberAsText`] a
     /// whole number is written out in full (`47157000100`, `-5`), so it equals the same digits as text.
-    /// Under [`KeyComparison::Instant`], a date-time without a zone is in `zone`, its field's.
+    /// Under [`KeyComparison::Instant`], a date-time without a zone is in `zone`, its field's; one
+    /// that clocks skip there is [`JoinKey::Skipped`].
     pub(crate) fn from_value_compared<'a>(v: impl Into<ValueRef<'a>>, comparison: KeyComparison, zone: Option<Zone>) -> Option<Self> {
         let v = v.into();
         match (comparison, Self::from_value(v)?) {
             (KeyComparison::NumberAsText, JoinKey::Int(i)) => Some(JoinKey::Text(i.to_string())),
-            (KeyComparison::Instant, _) => v.moment_key(zone).map(JoinKey::Instant),
+            (KeyComparison::Instant, _) => {
+                let wall = v.temporal_key()?;
+                let clock = matches!(v, ValueRef::DateTime(t) if t.offset().is_none());
+                match zone.filter(|_| clock).map(|z| z.offset(wall).1) {
+                    Some(rustgis_data::zone::Shown::Skipped) => v.moment_key(zone).map(|us| JoinKey::Skipped(wall, us)),
+                    _ => v.moment_key(zone).map(JoinKey::Instant),
+                }
+            }
             (_, key) => Some(key),
         }
     }
@@ -93,6 +105,7 @@ impl JoinKey {
             JoinKey::Bool(b) => b.to_string(),
             JoinKey::FloatBits(bits) => f64::from_bits(*bits).to_string(),
             JoinKey::Instant(us) => rustgis_data::DateTime::with_offset(*us, 0).map_or_else(|| us.to_string(), |t| t.to_string()),
+            JoinKey::Skipped(us, _) => rustgis_data::DateTime::local(*us).map_or_else(|| us.to_string(), |t| t.to_string()),
         }
     }
 }
@@ -563,15 +576,7 @@ pub(crate) fn join_field_prepared(
         crate::control::begin(keys.work(target.features.len(), source.features.len()));
     }
     crate::control::check()?;
-    // Clock times in one zone on both sides, none with an offset, match as they read: by moment, a
-    // time clocks skip would match the hour after it.
-    let has_offsets = |ds: &Dataset, field: usize| {
-        (0..ds.features.len()).any(|r| matches!(ds.value(r, field), ValueRef::DateTime(t) if t.offset().is_some()))
-    };
-    let (mut target_zone, mut source_zone) = (target.zone_of(target_key_idx), source.zone_of(source_key_idx));
-    if target_zone.is_some() && target_zone == source_zone && !has_offsets(target, target_key_idx) && !has_offsets(source, source_key_idx) {
-        (target_zone, source_zone) = (None, None);
-    }
+    let (target_zone, source_zone) = (target.zone_of(target_key_idx), source.zone_of(source_key_idx));
     let mut source_index: HashMap<JoinKey, usize> = HashMap::with_capacity(source.features.len());
     let mut duplicate_count = 0usize;
 
@@ -1315,6 +1320,24 @@ mod tests {
         // Both in one zone, they match as they read: a skipped time isn't the hour after it.
         assert!(matched(("2026-03-08T02:30:00", chicago), ("2026-03-08T02:30:00", chicago)));
         assert!(!matched(("2026-03-08T02:30:00", chicago), ("2026-03-08T03:30:00", chicago)));
+        // Another name of the zone is the zone; another zone that skips the same time isn't.
+        assert!(matched(("2026-03-08T02:30:00", chicago), ("2026-03-08T02:30:00", Some("US/Central"))));
+        assert!(!matched(("2026-03-08T02:30:00", chicago), ("2026-03-08T02:30:00", Some("America/New_York"))));
+    }
+
+    /// A record with an offset doesn't change which of the others match: 02:00, which clocks skip
+    /// that day, isn't 03:00.
+    #[test]
+    fn a_time_with_an_offset_does_not_change_how_the_others_match() {
+        let t = |s: &str| Value::parse(s, FieldType::DateTime);
+        let mut target = make_table("target", vec![("GEOID", FieldType::DateTime)], vec![vec![t("2026-03-08T02:00:00")]]);
+        let rows = vec![vec![t("2026-03-08T03:00:00"), Value::Int(1)], vec![t("2026-03-09T00:00:00Z"), Value::Int(2)]];
+        let mut source = make_table("source", vec![("GEOID", FieldType::DateTime), ("n", FieldType::Integer)], rows);
+        for ds in [&mut target, &mut source] {
+            ds.fields[0].zone = Zone::find("America/Chicago");
+        }
+        let (_, report) = join_field(&target, &source, &key_opts(DuplicateStrategy::First)).unwrap();
+        assert_eq!(report.matched_records, 0);
     }
 
     #[test]

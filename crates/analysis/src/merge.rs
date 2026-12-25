@@ -50,6 +50,7 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
                 // One output field can't say two zones: it says none, and the notice below which.
                 if let Some(out_field) = out.fields.get_mut(index)
                     && out_field.zone != field.zone
+                    && !out_field.zone.zip(field.zone).is_some_and(|(a, b)| a.same_clock(b))
                 {
                     out_field.zone = None;
                     if !zones_differ.contains(&index) {

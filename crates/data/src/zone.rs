@@ -83,6 +83,31 @@ fn entries() -> &'static [Entry] {
     ENTRIES.get_or_init(|| jiff_tzdb::available().map(|name| Entry { name, rules: OnceLock::new() }).collect())
 }
 
+/// Whether `values` hold date-times both with a zone of their own and without (a date, too). It
+/// stops at the first of each kind.
+pub fn mixed<'a>(values: impl IntoIterator<Item = crate::ValueRef<'a>>) -> bool {
+    let (mut with, mut without) = (false, false);
+    values.into_iter().any(|v| {
+        match v {
+            crate::ValueRef::DateTime(t) if t.offset().is_some() => with = true,
+            crate::ValueRef::DateTime(_) | crate::ValueRef::Date(_) => without = true,
+            _ => {}
+        }
+        with && without
+    })
+}
+
+/// For each zone of [`entries`], the first with the same rules: `US/Central` is another name of
+/// `America/Chicago`.
+fn same_rules() -> &'static [usize] {
+    static SAME: OnceLock<Vec<usize>> = OnceLock::new();
+    SAME.get_or_init(|| {
+        let mut first = std::collections::HashMap::new();
+        let data = |e: &Entry| jiff_tzdb::get(e.name).map(|(_, data)| data);
+        entries().iter().enumerate().map(|(i, e)| *first.entry(data(e)).or_insert(i)).collect()
+    })
+}
+
 /// The version of the time-zone database built in (`2026e`).
 pub fn version() -> &'static str {
     jiff_tzdb::VERSION
@@ -106,6 +131,13 @@ impl Zone {
             let shown: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
             format!("'{shown}' isn't a time zone RustGIS knows (IANA database {}): give one by name, such as America/Chicago", version())
         })
+    }
+
+    /// Whether clocks show the same times here as in `other`: it is the same zone, or another name
+    /// of it.
+    pub fn same_clock(self, other: Zone) -> bool {
+        let rules = |z: Zone| same_rules().get(usize::from(z.0.get()) - 1);
+        self == other || rules(self).is_some_and(|mine| rules(other) == Some(mine))
     }
 
     /// Its name in the database (`America/Chicago`).
@@ -270,6 +302,23 @@ mod tests {
                 let _ = z.instant(wall);
             }
         }
+    }
+
+    /// Two names of one zone show the same clock: their times compare as they read, as one name's do.
+    #[test]
+    fn another_name_of_a_zone_is_the_same_clock() {
+        let [chicago, central, tokyo] = ["America/Chicago", "US/Central", "Asia/Tokyo"].map(|z| Zone::find(z).unwrap());
+        assert!(chicago.same_clock(chicago) && chicago.same_clock(central) && central.same_clock(chicago));
+        assert!(!chicago.same_clock(tokyo));
+        assert_ne!(chicago, central);
+        // Clocks skip 02:30 that day: by moment it would be 03:30.
+        let [a, b] = ["2026-03-08T02:30:00", "2026-03-08T03:30:00"].map(|t| crate::DateTime::parse(t).unwrap());
+        let cmp = |zone: Zone| {
+            let own = |z: Zone| crate::value::Clock::Field(Some(z));
+            crate::ValueRef::DateTime(a).cmp_moments(own(chicago), crate::ValueRef::DateTime(b), own(zone))
+        };
+        assert_eq!(cmp(central), Some(std::cmp::Ordering::Less));
+        assert_eq!(cmp(central), cmp(chicago));
     }
 
     #[test]

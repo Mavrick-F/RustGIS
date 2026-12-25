@@ -171,6 +171,19 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         let key_field = fields.iter().position(|f| f.name == edit.key);
         let versions: std::collections::HashMap<u64, i64> = saved.versions.iter().copied().collect();
         if let Some(l) = s.map_mut().layer_mut(id) {
+            if !saved.moments.is_empty() {
+                let mut moments: std::collections::HashMap<u64, Vec<_>> = std::collections::HashMap::new();
+                for (feature, field, moment) in &saved.moments {
+                    moments.entry(*feature).or_default().push((*field, *moment));
+                }
+                let changed: Vec<_> =
+                    l.dataset.features.rows().enumerate().filter_map(|(row, f)| Some((row, moments.remove(&f.id())?))).collect();
+                for (row, values) in changed {
+                    for (field, moment) in values {
+                        l.dataset.features.set_value(row, field, rustgis_data::Value::DateTime(moment));
+                    }
+                }
+            }
             for (row, (_, key)) in rows.iter().zip(&saved.inserted) {
                 if l.dataset.features.set_id(*row, *key).is_some()
                     && let Some(i) = key_field

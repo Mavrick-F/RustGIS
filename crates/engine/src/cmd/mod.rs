@@ -281,6 +281,24 @@ pub(crate) fn unsaved_zm(changes: &rustgis_map::source::RowChanges) -> usize {
     rustgis_data::ZmHeld::Neither.left_out(written.map(|f| f.as_row()))
 }
 
+/// The date-time fields of `layer` with a time zone set that `changes` write a value without one
+/// to, as a table without rows: a GeoPackage holds the clock time and not the zone
+/// ([`rustgis_data::zones_left_out_note`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn unsaved_zones(
+    layer: &str,
+    fields: &[rustgis_data::Field],
+    changes: &rustgis_map::source::RowChanges,
+) -> rustgis_data::Dataset {
+    use rustgis_data::ValueRef;
+    let written = |i: usize| {
+        let mut rows = changes.updates.iter().map(|(f, _)| f).chain(&changes.inserts);
+        rows.any(|f| matches!(f.as_row().value(i), ValueRef::DateTime(t) if t.offset().is_none()))
+    };
+    let kept = fields.iter().enumerate().filter(|(i, f)| f.zone.is_some() && written(*i)).map(|(_, f)| f.clone()).collect();
+    rustgis_data::Dataset::new(layer, rustgis_data::GeometryType::None, kept)
+}
+
 /// What a save to `target`'s table says of the `n` features whose heights and measures it left out.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn saved_zm_note(n: usize, target: &str) -> Option<rustgis_data::loss::Note> {

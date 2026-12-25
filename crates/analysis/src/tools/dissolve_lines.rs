@@ -77,7 +77,7 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
     let input_rows = each_once(rows(inp, p, "input", ds));
     crate::control::begin(input_rows.len());
     let mut pace = crate::control::Pace::default();
-    let zone = fi.and_then(|fi| ds.mixed_zone(fi, input_rows.iter().copied()));
+    let mut lines = Vec::new();
     for (done, r) in input_rows.into_iter().enumerate() {
         crate::control::check()?;
         crate::control::reached(done);
@@ -89,6 +89,12 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
             not_lines += 1;
             continue;
         }
+        lines.push(r);
+    }
+    // Of the lines alone: a feature left out doesn't change how their values compare.
+    let zone = fi.and_then(|fi| ds.mixed_zone(fi, lines.iter().copied()));
+    for r in lines {
+        crate::control::check()?;
         let value = fi.map_or(rustgis_data::ValueRef::Null, |fi| ds.value(r, fi));
         // A NaN equals no value, so each one stays a group of its own; −0 is 0, as it compares.
         let part = crate::stats::equal_key(value, zone);

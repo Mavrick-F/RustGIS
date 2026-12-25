@@ -329,7 +329,11 @@ impl<'a> ValueRef<'a> {
         let zone = |own: Clock, others: Option<Zone>| if own == Clock::Unsaid { others } else { own.zone() };
         let (a_zone, b_zone) = (zone(clock, theirs), zone(others, mine));
         let (a, b) = (read(self)?, read(other)?);
-        if a_zone == b_zone && a.offset().is_none() && b.offset().is_none() {
+        let one_clock = match (a_zone, b_zone) {
+            (Some(a), Some(b)) => a.same_clock(b),
+            (a, b) => a == b,
+        };
+        if one_clock && a.offset().is_none() && b.offset().is_none() {
             return Some(a.sort_key().cmp(&b.sort_key()));
         }
         Some(ValueRef::DateTime(a).moment_key(a_zone).cmp(&ValueRef::DateTime(b).moment_key(b_zone)))

@@ -1293,7 +1293,6 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
             };
             let env = rustgis_data::query::Env::default();
             let (mut no_value, mut no_polygon, mut hidden) = (0, 0, 0usize);
-            let zone = field.and_then(|(i, _)| ds.mixed_zone(i, rows.iter().copied()));
             let mut burns: Vec<(Vec<Vec<Vec<Coord>>>, rustgis_data::Value)> = Vec::new();
             for (k, row) in rows.into_iter().enumerate() {
                 // Each checked and copied: Cancel is looked at every few thousand.
@@ -1322,6 +1321,8 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
             if hidden > 0 && burns.is_empty() && no_polygon == 0 {
                 return Err(format!("{ln}: its definition query hides every feature the tool would read"));
             }
+            // Of the values burned alone: a feature left out doesn't change how they compare.
+            let zone = field.and_then(|(i, _)| ds.zone_of(i)).filter(|_| rustgis_data::zone::mixed(burns.iter().map(|(_, v)| v.view())));
             // A text or date field's values become codes 1 to n, in sorted order: text by its text, dates
             // and date-times by instant (one moment at two offsets is one class, labelled as first seen).
             let text = field.is_some_and(|(_, ty)| ty == FieldType::Text || ty.is_temporal());

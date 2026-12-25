@@ -216,6 +216,39 @@ fn the_count_lands_only_on_the_rows_it_counted() {
         assert!(reads::read_land(&mut s, read).unwrap_err().contains("changed"));
         assert_eq!(fields(&s, target)[0].zone, None);
     }
+
+    // Asked of the active layer, a zone cleared or set never lands on another that shares its rows.
+    let first = s.map().layers.last().unwrap().id;
+    let copy = s.map().layer(first).unwrap().dataset.clone();
+    let second = s.map_mut().add_dataset(copy);
+    for (before, asked) in [(Zone::find("Asia/Tokyo"), json!(null)), (None, json!("Asia/Tokyo"))] {
+        for id in [first, second] {
+            s.map_mut().layer_mut(id).unwrap().dataset.fields[0].zone = before;
+        }
+        s.active_layer = Some(first);
+        let p = json!({"field": "seen", "zone": asked});
+        let read = reads::read_ahead(&mut s, "edit.fieldTimeZone", &p).unwrap().run(&control).unwrap();
+        s.active_layer = Some(second);
+        let _ = reads::read_land(&mut s, read);
+        assert_eq!(s.map().layer(second).unwrap().dataset.fields[0].zone, before, "{p}");
+    }
+}
+
+/// A row the definition query hides doesn't change how the ones shown compare: its offset would
+/// put 02:30, which clocks skip that day, after 03:00.
+#[test]
+fn a_hidden_row_does_not_change_how_the_others_compare() {
+    let mut s = Session::new(Project::default());
+    let field = Field { zone: Zone::find("America/Chicago"), ..Field::new("seen", FieldType::DateTime) };
+    let mut ds = Dataset::new("T", GeometryType::Point, vec![field, Field::new("n", FieldType::Integer)]);
+    for (n, t) in (0..).zip(["2026-03-08T02:30:00", "2026-03-08T03:00:00", "2026-03-09T00:00:00Z"]) {
+        ds.push(None, vec![Value::parse(t, FieldType::DateTime), Value::Int(n)]);
+    }
+    let id = s.map_mut().add_dataset(ds);
+    let first = |s: &mut Session| s.run("table.statistics", &json!({"layer": id, "field": "seen"})).unwrap()["min"].clone();
+    assert_eq!(first(&mut s), "2026-03-08T03:00:00", "all three, by moment");
+    s.map_mut().layer_mut(id).unwrap().definition_query = Some("n < 2".into());
+    assert_eq!(first(&mut s), "2026-03-08T02:30:00");
 }
 
 /// Every way out but PostGIS writes the clock times and says that the zone isn't in it; nothing is
@@ -252,4 +285,65 @@ fn a_file_or_copy_without_the_zone_says_so() {
     s.run("select.all", &layer).unwrap();
     assert_eq!(said(&mut s, "edit.copy", &json!({"layer": layer["layer"]})).len(), 1);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Publish to Source and Save to GeoPackage write the clock times, and say so of a field with a
+/// zone only when they write one of its values.
+#[test]
+fn a_publish_or_save_without_the_zone_says_so() {
+    let dir = std::env::temp_dir().join(format!("rustgis-zone-saves-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ds = Dataset::new("t", GeometryType::Point, vec![Field::new("seen", FieldType::DateTime), Field::new("n", FieldType::Text)]);
+    for t in ["2026-03-05T14:30:00", "2026-03-06T14:30:00"] {
+        let at = Geometry::Point(rustgis_data::Coord::new(1.0, 2.0));
+        ds.push(Some(at), vec![Value::parse(t, FieldType::DateTime), Value::Text("a".into())]);
+    }
+    let run = |s: &mut Session, id: &str, p: serde_json::Value| -> (serde_json::Value, Vec<String>) {
+        let mark = s.notice_mark();
+        let answer = s.run(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        let said = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedTimeZone)).map(|n| n.text.clone());
+        (answer, said.collect())
+    };
+    for (file, add, write) in [("t.parquet", "layer.addData", "source.publish"), ("t.gpkg", "gpkg.addLayer", "gpkg.saveEdits")] {
+        let path = dir.join(file);
+        rustgis_data::io::write_path(&ds, &path).unwrap();
+        let mut s = Session::new(Project::default());
+        s.run(add, &json!({"path": path, "table": "t", "name": "T"})).unwrap();
+        s.map_mut().editing.settings.enabled = true;
+        assert_eq!(s.map().layer_by_name("T").unwrap().dataset.fields.iter().find(|f| f.name == "seen").unwrap().ty, FieldType::DateTime);
+        let edit = |s: &mut Session, value: &str| {
+            s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "n", "value": value})).unwrap();
+        };
+        edit(&mut s, "b");
+        assert!(run(&mut s, write, json!({"layer": "T"})).1.is_empty(), "{file}: no zone is set");
+        s.run("edit.fieldTimeZone", &json!({"layer": "T", "field": "seen", "zone": "America/Chicago"})).unwrap();
+        edit(&mut s, "c");
+        let (_, said) = run(&mut s, write, json!({"layer": "T"}));
+        assert!(said.len() == 1 && said[0].contains("'seen' of T (America/Chicago)"), "{file}: {said:?}");
+        // A save of a row whose zoned field has a zone of its own leaves none out.
+        if write == "gpkg.saveEdits" {
+            s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "seen", "value": "2026-03-05T14:30:00Z"})).unwrap();
+            assert_eq!(run(&mut s, write, json!({"layer": "T"})).1, [""; 0]);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Polygons to Raster gives the two values it burns a class each, though a polygon the definition
+/// query hides has a value with an offset.
+#[test]
+fn a_hidden_polygon_does_not_merge_the_classes_of_the_others() {
+    let mut s = Session::new(Project::default());
+    let field = Field { zone: Zone::find("America/Chicago"), ..Field::new("seen", FieldType::DateTime) };
+    let mut ds = Dataset::new("T", GeometryType::Polygon, vec![field, Field::new("n", FieldType::Integer)]);
+    for (n, t) in (0i32..).zip(["2026-03-08T02:00:00", "2026-03-08T03:00:00", "2026-03-09T00:00:00Z"]) {
+        let x = f64::from(n) * 3.0;
+        let ring = [(x, 0.0), (x + 2.0, 0.0), (x + 2.0, 2.0), (x, 2.0), (x, 0.0)].map(|(x, y)| rustgis_data::Coord::new(x, y)).to_vec();
+        ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::parse(t, FieldType::DateTime), Value::Int(i64::from(n))]);
+    }
+    let id = s.map_mut().add_dataset(ds);
+    s.map_mut().layer_mut(id).unwrap().definition_query = Some("n < 2".into());
+    let made = s.run("raster.rasterize", &json!({"layer": id, "field": "seen", "cellSize": 1})).unwrap();
+    assert_eq!(made["classes"].as_array().map(Vec::len), Some(2), "{made}");
 }

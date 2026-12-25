@@ -512,6 +512,8 @@ struct ColumnStats {
     /// The layer's definition query it counted under: the count leaves out the rows it hides, so
     /// another query stops it matching.
     query: Option<String>,
+    /// The column's time zone, which orders date-times with and without one of their own.
+    zone: Option<rustgis_engine::data::Zone>,
     answer: Value,
     /// Just asked for: its window comes to the front, even if it was open already.
     forward: bool,
@@ -530,6 +532,7 @@ impl ColumnStats {
                     && l.dataset.features.allocation_key().ptr_eq(&self.rows)
                     && self.selection.as_ref().is_none_or(|s| *s == l.selection)
                     && self.query == l.definition_query
+                    && self.zone == answered_zone(l, &self.answer)
             })
     }
 }
@@ -540,6 +543,12 @@ impl RustGisApp {
     pub(crate) fn table_stats_kept(&self) -> Option<&Value> {
         self.table.stats.as_ref().map(|s| &s.answer)
     }
+}
+
+/// The time zone now set on the column of `l` that `answer` is about.
+fn answered_zone(l: &rustgis_engine::map::Layer, answer: &Value) -> Option<rustgis_engine::data::Zone> {
+    let column = answer.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok())?;
+    l.dataset.zone_of(column)
 }
 
 /// Keeps what `table.statistics` answered for the window, once it has counted (on a thread of its
@@ -559,6 +568,7 @@ pub(crate) fn statistics_landed(app: &mut RustGisApp, landed: crate::Landed) {
         rows: l.dataset.features.allocation_key(),
         selection: (answer.get("selected").and_then(Value::as_bool) == Some(true)).then(|| l.selection.clone()),
         query: l.definition_query.clone(),
+        zone: answered_zone(l, &answer),
         answer,
         forward: true,
     });
@@ -5649,6 +5659,7 @@ mod tests {
             rows: st.rows.clone(),
             selection: st.selection.clone(),
             query: st.query.clone(),
+            zone: None,
             answer: Value::Null,
             forward: false,
         };
@@ -5663,6 +5674,22 @@ mod tests {
         app.session.opened += 1;
         prune_views(&mut app);
         assert!(app.table.stats.is_none());
+    }
+
+    /// A time zone set on the column can change which of its date-times is first: what was counted
+    /// before isn't shown, however the zone was set.
+    #[test]
+    fn statistics_of_a_column_whose_time_zone_changed_are_not_kept() {
+        use rustgis_engine::data::{Field, FieldType, GeometryType, Zone};
+        let mut app = RustGisApp::with_sample();
+        let ds = Dataset::new("log", GeometryType::Point, vec![Field::new("seen", FieldType::DateTime)]);
+        rustgis_engine::cmd::layer::add_dataset(&mut app.session, ds);
+        let id = app.session.map().layer_by_name("log").map(|l| l.id).unwrap();
+        let answer = app.run("table.statistics", json!({"layer": id, "field": "seen"})).unwrap();
+        statistics_landed(&mut app, crate::Landed::Ran(Ok(answer)));
+        assert!(app.table.stats.as_ref().unwrap().of(&app, Some(id)));
+        app.session.map_mut().layer_mut(id).unwrap().dataset.fields[0].zone = Zone::find("Asia/Tokyo");
+        assert!(!app.table.stats.as_ref().unwrap().of(&app, Some(id)));
     }
 
     /// Of two columns of one name, Statistics… counts the one chosen, by its place.

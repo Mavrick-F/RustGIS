@@ -1629,7 +1629,7 @@ fn layer_list(names: &[&str]) -> String {
 /// What writing `layers` to `target` leaves out of the time zones set on their date-time fields
 /// ([`Field::zone`]): one notice naming the fields and their zones, or `None` when none has one.
 /// It counts fields and not values, as a layer read in place holds only some of its rows. A
-/// PostGIS table takes the moments themselves and says none of this.
+/// PostGIS table's `timestamptz` takes the moments themselves and says none of this.
 pub fn zones_left_out_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target: &str) -> Option<loss::Note> {
     let mut named: Vec<String> = Vec::new();
     let mut n = 0usize;
@@ -2293,20 +2293,10 @@ impl Dataset {
     /// without: only then are statistics by moment ([`ValueRef::moment_key`]) and not by the clock
     /// times as written. Reads no row of a field without a zone, and otherwise stops at the first
     /// of each kind: one flat look at a column, so it doesn't check Cancel.
+    /// `rows` are those the statistics take: another's zone mustn't change how theirs compare.
     pub fn mixed_zone(&self, field: usize, rows: impl IntoIterator<Item = usize>) -> Option<Zone> {
         let zone = self.zone_of(field)?;
-        let (mut with, mut without) = (false, false);
-        for r in rows {
-            match self.value(r, field) {
-                ValueRef::DateTime(t) if t.offset().is_some() => with = true,
-                ValueRef::DateTime(_) | ValueRef::Date(_) => without = true,
-                _ => {}
-            }
-            if with && without {
-                return Some(zone);
-            }
-        }
-        None
+        zone::mixed(rows.into_iter().map(|r| self.value(r, field))).then_some(zone)
     }
 
     /// The box around its features' geometry, in its own coordinates ([`Dataset::coord_crs`]), as
