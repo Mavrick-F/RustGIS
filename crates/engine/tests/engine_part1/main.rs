@@ -11483,6 +11483,25 @@ fn a_coded_domain_refuses_codes_it_would_leave_out() {
     }
 }
 
+/// #5851: a domain is coded values or a range, so neither is left out without a word.
+#[test]
+fn a_domain_refuses_coded_values_beside_a_range() {
+    let mut s = world();
+    s.run("layer.template", &json!({"template": "routes", "name": "Roads"})).unwrap();
+    let domains = |s: &Session| s.map().layer_by_name("Roads").unwrap().design.domains.clone();
+    let coded = json!([["paved", "Paved"]]);
+    for (min, max) in [(json!(0), json!(null)), (json!(null), json!(5)), (json!(0), json!(5))] {
+        let p = json!({"layer": "Roads", "field": "surface", "coded": coded, "min": min, "max": max});
+        assert_eq!(s.run("data.domain", &p).unwrap_err(), "give coded values, or min and max, not both", "{p}");
+    }
+    let p = json!({"layer": "Roads", "field": "surface", "coded": "paved=Paved", "min": 0, "max": 5});
+    assert_eq!(s.run("data.domain", &p).unwrap_err(), "coded is a list of [code, description] pairs");
+    assert!(domains(&s).is_empty(), "a refused domain isn't set");
+    // A null is a parameter not given.
+    s.run("data.domain", &json!({"layer": "Roads", "field": "surface", "coded": coded, "min": null, "max": null})).unwrap();
+    assert_eq!(domains(&s).len(), 1);
+}
+
 #[test]
 fn contingent_values_refuse_more_combinations_than_they_hold() {
     let mut s = world();

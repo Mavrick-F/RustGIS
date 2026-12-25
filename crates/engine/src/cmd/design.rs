@@ -815,7 +815,7 @@ pub fn commands() -> Vec<C> {
     vec![
         // Data design.
         C::new("data.domain", "Domains", "Data › Data Design", domain).roles(&[]).effects(crate::policy::Effects::NONE).when(need_feature_layer).params(
-            r#"{"layer"?, "field": string, "coded"?: [[code, description], …], "min"?: number, "max"?: number, "clear"?: bool, "force"?: bool (set it even though existing values fall outside)}"#,
+            r#"{"layer"?, "field": string, "coded"?: [[code, description], …] (or min and max, not both), "min"?: number, "max"?: number, "clear"?: bool, "force"?: bool (set it even though existing values fall outside)}"#,
         ),
         C::new("data.subtypes", "Subtypes", "Data › Data Design", subtypes).roles(&[]).effects(crate::policy::Effects::NONE).when(need_feature_layer).params(
             r#"{"layer"?, "field": integer field, "subtypes": [{"code": n, "name": string, "defaults"?: {field: value}}], "symbolize"?: bool, "clear"?: bool}"#,
@@ -2769,6 +2769,14 @@ fn domain(s: &mut Session, p: &Json) -> CmdResult {
     }
     let fi = design_field(&l.dataset, field, "a domain")?;
     let (fname, ty) = l.dataset.fields.get(fi).map(|f| (f.name.clone(), f.ty)).ok_or("no field")?;
+    // A domain is one or the other: a range beside coded values would be left out (#5851).
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    if given("coded") && !p.get("coded").is_some_and(Json::is_array) {
+        return Err("coded is a list of [code, description] pairs".into());
+    }
+    if given("coded") && (given("min") || given("max")) {
+        return Err("give coded values, or min and max, not both".into());
+    }
     let kind = if let Some(codes) = p.get("coded").and_then(Json::as_array) {
         // A code its field can't hold as given is refused, not cut to another or left out.
         // Nor is a list too long, an entry that isn't a pair, or a code that asks for null.
