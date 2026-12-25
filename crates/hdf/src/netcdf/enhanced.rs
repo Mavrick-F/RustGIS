@@ -15,9 +15,12 @@ const MAX_OBJECTS: usize = 1 << 20;
 /// About what an object's header takes, for asking for many at once.
 const HEADER_LEN: u64 = 512;
 /// The name of a dimension that has no variable starts with this in the scale's `NAME`.
-const ONLY_DIMENSION: &str = "This is a netCDF dimension but not a netCDF variable";
+const ONLY_DIMENSION: &str = "This is a netCDF dimension but not a netCDF variable.";
 /// In front of the name of a variable that has a dimension's name but isn't its coordinate.
 const NOT_COORDINATE: &str = "_nc4_non_coord_";
+
+/// The most links on the way to one object.
+const MAX_LINKS: usize = 64;
 
 /// The most other files links may lead to.
 const MAX_FILES: usize = 1 << 10;
@@ -54,7 +57,16 @@ struct Origin<'a> {
     number: usize,
 }
 
-/// Another file that links lead to, and the group there that they show.
+/// Where a path leads.
+enum Followed<'a> {
+    /// The object, the file it is in and its path there.
+    Object(Origin<'a>, Object, String),
+    Nothing,
+    /// To a file that isn't to be had.
+    NoFile,
+}
+
+/// A file that is read: the first, or one that links lead to.
 struct Outside<'a> {
     name: String,
     src: &'a dyn Source,
@@ -142,31 +154,69 @@ fn in_one_part(error: &Error) -> bool {
 }
 
 impl<'a> Reader<'a> {
-    fn file(&self) -> Result<hdf5::File> {
-        match self.all.get(self.from.number) {
+    fn file(&self, from: Origin<'_>) -> Result<hdf5::File> {
+        match self.all.get(from.number) {
             Some(outside) => Ok(outside.file.clone()),
             None => format_error("a link leads to a file that isn't open"),
         }
     }
 
-    /// The object a link to another file leads to, with that file; none when it isn't there.
-    fn outside(&mut self, name: &str, path: &str) -> Result<Option<(Origin<'a>, Object)>> {
-        let number = match self.all.iter().position(|o| o.name == name) {
-            Some(number) => number,
-            None if self.all.len() > MAX_FILES => return Err(Error::TooLarge(format!("links lead to over {MAX_FILES} other files"))),
-            None => {
-                let Some(src) = self.files.map(|files| files.open(name)).transpose()?.flatten() else { return Ok(None) };
-                let file = hdf5::File::open(src)?;
-                for note in file.notes() {
-                    self.notes.count(note, name);
-                }
-                self.all.push(Outside { name: name.to_owned(), src, file });
-                self.all.len() - 1
-            }
+    /// Another file, opened the first time a link leads there; none when it isn't to be had.
+    fn outside(&mut self, name: &str) -> Result<Option<Origin<'a>>> {
+        if let Some(number) = self.all.iter().position(|o| o.name == name) {
+            return Ok(self.all.get(number).map(|o| Origin { src: o.src, number }));
+        }
+        if self.all.len() > MAX_FILES {
+            return Err(Error::TooLarge(format!("links lead to over {MAX_FILES} other files")));
+        }
+        let Some(src) = self.files.map(|files| files.open(name)).transpose()?.flatten() else { return Ok(None) };
+        let file = hdf5::File::open(src)?;
+        for note in file.notes() {
+            self.notes.count(note, name);
+        }
+        self.all.push(Outside { name: name.to_owned(), src, file });
+        Ok(Some(Origin { src, number: self.all.len() - 1 }))
+    }
+
+    /// The object at a path, through links to this file and others. Also gives its path in the
+    /// file it is in.
+    fn follow(&mut self, mut from: Origin<'a>, path: &str) -> Result<Followed<'a>> {
+        let parts = |path: &str| -> Vec<String> {
+            path.split('/').rev().filter(|part| !part.is_empty() && *part != ".").map(str::to_owned).collect()
         };
-        let Some(outside) = self.all.get(number) else { return Ok(None) };
-        let from = Origin { src: outside.src, number };
-        Ok(Some((from, outside.file.object(outside.src, path)?)))
+        let mut todo = parts(path);
+        let mut file = self.file(from)?;
+        let mut at = file.root(from.src)?;
+        let mut there = String::new();
+        let mut links = 0;
+        while let Some(name) = todo.pop() {
+            let Some(link) = at.link(from.src, &name)? else { return Ok(Followed::Nothing) };
+            let (target, other) = match link.target {
+                Target::Object(address) => {
+                    at = file.object_at(from.src, address)?;
+                    there = format!("{there}/{name}");
+                    continue;
+                }
+                Target::Soft(target) => (target, None),
+                Target::External { file, path } => (format!("/{path}"), Some(file)),
+                Target::Other { .. } => return Ok(Followed::Nothing),
+            };
+            links += 1;
+            if links > MAX_LINKS {
+                return Ok(Followed::Nothing);
+            }
+            if let Some(name) = other {
+                let Some(next) = self.outside(&name)? else { return Ok(Followed::NoFile) };
+                from = next;
+                file = self.file(from)?;
+            }
+            if target.starts_with('/') {
+                at = file.root(from.src)?;
+                there.clear();
+            }
+            todo.extend(parts(&target));
+        }
+        Ok(Followed::Object(from, at, there))
     }
 
     /// The path of a group in the file looked at.
@@ -190,7 +240,7 @@ impl<'a> Reader<'a> {
         if let Some(parent) = parent.and_then(|p| self.groups.get_mut(p)) {
             parent.groups.push(index);
         }
-        let file = self.file()?;
+        let file = self.file(self.from)?;
         let mut links = object.links(self.from.src)?;
         if links.iter().all(|link| link.order.is_some()) {
             links.sort_by_key(|link| link.order);
@@ -212,43 +262,38 @@ impl<'a> Reader<'a> {
                 self.notes.count(LATIN1, &link.name);
             }
             let path = if path == "/" { link.name.clone() } else { format!("{path}/{}", link.name) };
-            let mut from = self.from;
-            let child = match &link.target {
-                Target::Object(address) => file.object_at(from.src, *address),
-                Target::Soft(target) => {
-                    let from_root = target.starts_with('/');
-                    let whole = if from_root { target.clone() } else { format!("{}/{target}", self.path_there(index)) };
-                    match file.object(from.src, &whole) {
-                        Err(error) if in_one_part(&error) => {
-                            self.notes.count("links left out because they lead nowhere", &path);
-                            continue;
-                        }
-                        result => result,
-                    }
+            let to = match &link.target {
+                Target::Object(address) => {
+                    file.object_at(self.from.src, *address).map(|object| Followed::Object(self.from, object, String::new()))
                 }
-                Target::External { file, path: there } => match self.outside(file, there) {
-                    Ok(Some((other, object))) => {
-                        from = other;
-                        Ok(object)
-                    }
-                    Ok(None) => {
-                        self.notes.count("links to other files left out", &path);
-                        continue;
-                    }
-                    Err(error) if in_one_part(&error) => {
-                        self.notes.count(&format!("links to other files left out because {error}"), &path);
-                        continue;
-                    }
+                Target::Soft(target) if target.starts_with('/') => self.follow(self.from, target),
+                Target::Soft(target) => self.follow(self.from, &format!("{}/{target}", self.path_there(index))),
+                Target::External { file, path } => match self.outside(file) {
+                    Ok(Some(other)) => self.follow(other, path),
+                    Ok(None) => Ok(Followed::NoFile),
                     Err(error) => Err(error),
                 },
                 Target::Other { .. } => {
                     self.notes.count("links of an unknown kind left out", &path);
                     continue;
                 }
-            }?;
-            let there = match &link.target {
-                Target::External { path, .. } => Some(path.trim_end_matches('/').to_owned()),
-                _ => None,
+            };
+            let direct = matches!(link.target, Target::Object(_));
+            let (from, child, there) = match to {
+                Ok(Followed::Object(from, child, there)) => (from, child, (!direct).then_some(there)),
+                Ok(Followed::Nothing) => {
+                    self.notes.count("links left out because they lead nowhere", &path);
+                    continue;
+                }
+                Ok(Followed::NoFile) => {
+                    self.notes.count("links to other files left out", &path);
+                    continue;
+                }
+                Err(error) if in_one_part(&error) => {
+                    self.notes.count(&format!("objects left out because {error}"), &path);
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
             let before = std::mem::replace(&mut self.from, from);
             let result = match child.kind() {
@@ -301,7 +346,7 @@ impl<'a> Reader<'a> {
     /// Asks for headers all at once. An address outside the file is for the read to report.
     fn prepare(&self, headers: Vec<(u64, u64)>) -> Result<()> {
         let end = self.from.src.len().unwrap_or(u64::MAX);
-        let file = self.file()?;
+        let file = self.file(self.from)?;
         let shared = &file.shared;
         let headers = headers
             .into_iter()
