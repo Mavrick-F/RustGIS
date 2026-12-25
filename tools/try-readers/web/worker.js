@@ -31,6 +31,7 @@ function part(i) {
   return p;
 }
 async function length() {
+  if (source.file?.size === 0) throw new Error('That file is empty.');
   if (source.file) return source.file.size;
   if (source.length) return source.length;
   // Many buckets don't let pages read Content-Range or ask with HEAD, but every page may read a
@@ -51,7 +52,7 @@ async function until(call) {
 }
 async function open(m) {
   gen = m.gen; source = m.source; queue = []; stats = { bytes: 0, requests: 0 };
-  let n; try { n = await length(); } catch { n = 0; }
+  let n; try { n = await length(); } catch (e) { if (source.file) throw e; n = 0; }
   reader?.free(); reader = new wasm_bindgen.Reader(n);
   try { const info = facts = await until(() => reader.open()); if (m.gen === gen) { info.length = source.length || n; send({ t: 'opened', info }); } }
   catch (e) { throw source.url && e instanceof TypeError ? new Error('The browser blocked that address. On claude.ai pages can\'t fetch other sites: use the downloaded copy of this page. In the copy, the server must allow web pages (CORS).') : e; }
@@ -69,13 +70,13 @@ async function blocks() {
 }
 function decode(a) {
   const t = performance.now(), b = reader.jp2_block(a.x, a.y, a.w, a.h, a.r), ms = performance.now() - t, rgba = b.rgba();
-  send({ t: 'block', key: a.key, w: b.width, h: b.height, rgba: rgba.buffer, hash: b.hash, ms }, [rgba.buffer]); b.free();
+  send({ t: 'block', key: a.key, w: b.width, h: b.height, rgba: rgba.buffer, hash: b.hash, notes: b.notes, ms }, [rgba.buffer]); b.free();
 }
 async function slice(m) {
   await until(() => reader.nc_need(m.name, m.at));
   const t = performance.now(), s = reader.nc_slice(m.name, m.at), ms = performance.now() - t, values = s.values();
   const lat = s.lat(), lon = s.lon();
-  send({ t: 'slice', name: m.name, at: m.at, w: s.width, h: s.height, values, lat: lat.length ? lat : null, lon: lon.length ? lon : null, lo: s.lo, hi: s.hi, flip: s.flip, label: s.label, hash: s.hash, ms }, [values.buffer]); s.free();
+  send({ t: 'slice', name: m.name, at: m.at, w: s.width, h: s.height, values, lat: lat.length ? lat : null, lon: lon.length ? lon : null, lo: s.lo, hi: s.hi, flip: s.flip, label: s.label, hash: s.hash, notes: s.notes, ms }, [values.buffer]); s.free();
 }
 function failed(e) { queue = queue.filter(q => q.t === 'open'); send({ t: 'error', text: String(e?.message || e) }); }
 async function run() {

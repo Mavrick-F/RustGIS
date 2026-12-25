@@ -6,23 +6,28 @@
 ],
 [
 "Pixels match OpenJPEG on 1,000 Sentinel-2 files",
-"116 of 116 so far",
-"Drawn at random by the checker, and none from a scene the builders have used. The rest are running and will take many hours."
+"328 of 328 so far",
+"Drawn at random by the checker, and none from a scene the builders have used. The rest are still running."
 ],
 [
 "HDF5 values match h5dump",
 "1,504 of 1,506 files",
-"The first run, before any feedback, got 1,437. One of the two left is arguable, and one may be the checker’s own script."
+"The first run, before any feedback, got 1,437. One of the two left is arguable, and one may be the checker’s own script. The answers come from the checker’s own program on the official HDF5 library; comparing that program with h5dump itself is running now."
 ],
 [
 "NetCDF values match NetCDF’s own library",
-"30,477 of 30,480",
-"On NetCDF’s own test files, 773 of 775 are right throughout, and no number is wrong. HDF5 files opened as NetCDF do less well, 687 of 736, mostly because their values sit in other files."
+"30,478 of 30,480",
+"On NetCDF’s own test files, 774 of 775 are right throughout, and no number is wrong. HDF5 files opened as NetCDF do less well, 723 of 736, mostly because their values sit in other files."
 ],
 [
 "NetCDF text matches ncdump",
-"2,482 of 2,842 runs",
-"First run. Many fixes since; being scored again now."
+"2,770 of 2,824 runs",
+"The first run got 2,482 of 2,842. Of the 54 left, 16 runs in 8 files are real differences. In the others ncdump disagrees with itself or gives an undefined answer, the file needs a private plug-in, or it is damaged and refused."
+],
+[
+"HDF4 values match its own library",
+"4,698 of 4,758",
+"284 small test files. The first run got 4,261, with two wrong images and no warning; both are fixed. What is left is mostly two old image compressions, refused with a clear message. No real NASA HDF4 file has been read yet."
 ],
 [
 "Within 1.5 times the C libraries’ time",
@@ -32,12 +37,12 @@
 [
 "Damaged and unusual JPEG 2000 files",
 "145 of 153",
-"134 on the first run. Of the 8 left, 4 use High-Throughput JPEG 2000, a later part of the standard that is out of scope."
+"134 on the first run. Of the 8 left, 4 use High-Throughput JPEG 2000, a later part of the standard that is out of scope. Files with whole pieces cut out now always give a warning: 72 of 72."
 ],
 [
 "A window reads only the bytes it needs",
 "31 of 31 windows right",
-"Measured by a server’s log. At most 0.5 MB was read beyond the need, from files up to 304 MB. It still makes too many separate requests, which the app must join up. (This page stores its samples in 4 MB pieces, so your browser downloads more than the counter shows.)"
+"Measured by a server’s log. At most 0.5 MB was read beyond the need, from files up to 304 MB. A Sentinel-2 file’s first picture takes 18 to 43 round trips, down from 82 to 105, and 2 when the file lists its tiles. (This page stores its samples in 4 MB pieces, so your browser downloads more than the counter shows.)"
 ],
 [
 "Unseen NASA and Copernicus files open",

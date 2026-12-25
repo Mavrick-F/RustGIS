@@ -18,7 +18,7 @@ const say = (text, bad) => { $('status').textContent = text; $('status').classLi
 function open(source, label, reference) {
   gen++; info = null; failed = false; blocks.clear(); wanted.clear(); refs = reference || null; sheet = null; step = 0; stop();
   stats = { bytes: 0, requests: 0, same: 0, differ: 0, ms: 0, pixels: 0 };
-  $('name').textContent = label; $('variables').hidden = true; $('steps').hidden = true; $('hover').textContent = '';
+  $('name').textContent = label; $('variables').hidden = true; $('steps').hidden = true; $('hover').textContent = ''; heard.clear(); warn([]);
   say('Reading the header…'); count();
   worker.postMessage({ t: 'open', gen, source });
 }
@@ -28,6 +28,7 @@ worker.onmessage = ({ data: m }) => {
   if (m.stats) { stats.bytes = m.stats.bytes; stats.requests = m.stats.requests; }
   if (m.t === 'progress' && !stats.pixels) say(`Finding the image’s tiles… ${stats.requests} reads`);
   if (m.t === 'opened') { info = m.info; opened(); }
+  if (m.notes) warn(m.notes.split('\n'));
   if (m.t === 'block') {
     wanted.delete(m.key); stats.ms += m.ms; stats.pixels += m.w * m.h;
     const c = new OffscreenCanvas(m.w, m.h); c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(m.rgba), m.w, m.h), 0, 0);
@@ -57,8 +58,11 @@ function count() {
   $('match').classList.toggle('bad', stats.differ > 0);
 }
 
+const heard = new Set();
+function warn(list) { for (const n of list) if (n) heard.add(n); const all = [...heard]; $('notes').textContent = all.length ? 'The reader warns: ' + all.slice(0, 4).join('. ') + (all.length > 4 ? `. And ${all.length - 4} more.` : '') : ''; }
+
 function opened() {
-  say('');
+  say(''); warn(info.notes || []);
   if (info.kind === 'jp2') {
     $('facts').textContent = `${info.width} × ${info.height} px, ${info.components} band${info.components > 1 ? 's' : ''}, ${info.precision}-bit, ${info.levels + 1} resolutions`;
     fit(info.width, info.height); draw(); return;
