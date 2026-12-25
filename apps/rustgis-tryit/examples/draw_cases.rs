@@ -107,7 +107,14 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
     let [x0, y0, x1, y1] = e[..] else { return Err("no extent".into()) };
     // A map in degrees draws in meters, as the projection has them.
     let flat = s.map().flat();
-    let at = |x, y| if degrees { flat.forward(Coord::new(x, y)).ok_or("no extent") } else { Ok(Coord::new(x, y)) };
+    let at = |x: f64, y: f64| {
+        if !degrees {
+            return Ok(Coord::new(x, y));
+        }
+        // (An extent may reach past the world's edge, as far again as the degrees say.)
+        let (u, v) = ((x.abs() / 170.0).max(1.0), (y.abs() / 85.0).max(1.0));
+        flat.forward(Coord::new(x / u, y / v)).map(|c| Coord::new(c.x * u, c.y * v)).ok_or("no extent")
+    };
     let (low, high) = (at(x0, y0)?, at(x1, y1)?);
     let (w, h) = (num(&case["size"][0]), num(&case["size"][1]));
     s.view_size = (w, h);

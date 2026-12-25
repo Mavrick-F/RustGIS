@@ -306,8 +306,7 @@ impl Effects {
         LineFit {
             // RustGIS's own limit is 4; how sharp a hairline's corners are doesn't show.
             miter: (join == LineJoin::Miter && (miter - 4.0).abs() > 0.01 && width > 1.0).then_some(miter as f32),
-            // Into the pattern; the CIM's is along the line.
-            dash_offset: if dashed { points(-self.dash_offset) } else { 0.0 },
+            dash_offset: if dashed { points(self.dash_offset) } else { 0.0 },
             ends: if dashed { self.dash_ends } else { DashEnds::Free },
             corner: self.corners_hold.filter(|_| dashed).map(|angle| (180.0 - angle) as f32),
             corner_ends: self.held,
@@ -542,12 +541,18 @@ impl Along {
                     "WithHalfGap" => MarkerEnds::HalfGap,
                     _ => MarkerEnds::Free,
                 };
-                let start = if ends.is_free() { num_or(p, "offsetAlongLine", 0.0) } else { 0.0 };
+                // How far into the pattern the line starts: half its first step between half gaps
+                // (from the middle of an interval, where RustGIS has them).
+                let start = match ends {
+                    MarkerEnds::Free => num_or(p, "offsetAlongLine", 0.0),
+                    MarkerEnds::HalfGap => (steps.first().copied().unwrap_or(whole) + whole) / 2.0,
+                    _ => 0.0,
+                };
                 let mut at = 0.0;
                 let mut out = Vec::new();
                 for s in &steps {
                     // Between the ends, a pattern's later markers keep their place in it.
-                    let along = (start + at).rem_euclid(whole);
+                    let along = (at - start).rem_euclid(whole);
                     out.push(Along { interval: points(whole), along: points(along), ends, ..one(Placements::INTERVAL, 0.0) });
                     at += s;
                 }
@@ -910,7 +915,8 @@ fn pictured(l: &Value, ctx: &mut Ctx) -> Vec<FillLayer> {
             offset: [0.0; 2],
             angle: 0.0,
         };
-        let offset = [num_or(l, "offsetX", 0.0), num_or(l, "offsetY", 0.0)];
+        // (By its lower left corner, not its middle.)
+        let offset = [num_or(l, "offsetX", 0.0) + width / 2.0, num_or(l, "offsetY", 0.0) + height / 2.0];
         out.extend(dotted(&[m], [width, height], false, offset, ctx));
     }
     out

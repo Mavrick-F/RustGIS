@@ -42,7 +42,7 @@ impl Marker {
 }
 
 /// A character marker's character, and the installed family it is drawn from (empty: the label
-/// font). A family the machine lacks draws in the label font, as a label's does.
+/// font; `Tahoma Bold` is a family's bold style). A family the machine lacks draws in the label font, as a label's does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Glyph {
     pub ch: char,

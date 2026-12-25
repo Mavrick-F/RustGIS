@@ -605,7 +605,7 @@ fn a_dash_pattern_is_held_at_corners() {
             GeometryType::Polyline,
         );
         assert!(notes.is_empty(), "{notes:?}");
-        made.unwrap().strokes[0].fit.map(|f| (f.corner, f.corner_ends))
+        made.strokes[0].fit.map(|f| (f.corner, f.corner_ends))
     };
     use crate::DashEnds;
     assert_eq!(with_ends(120.0, "NoConstraint"), None);
