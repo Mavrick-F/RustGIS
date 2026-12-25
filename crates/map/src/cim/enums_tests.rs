@@ -54,7 +54,6 @@ const THE_REST: &[(&str, &str)] = &[
     ("arrangement LegendItemArrangement", "LabelPatchDescription LabelDescriptionPatch DescriptionPatchLabel DescriptionLabelPatch"),
     ("balloonStyle BalloonCalloutStyle", "Rectangle"),
     ("blendingMode BlendingMode", "Color Hue Luminosity Saturation LinearLight PinLight"),
-    ("clipping PlacementClip", "RemoveIfCenterOutsideBoundary DoNotTouchBoundary DoNotClip"),
     ("clippingMode ClippingMode", "MapExtent CustomShape MapSeries"),
     ("constrainOffset MaplexConstrainOffset", "AboveLine"),
     ("datasetType esriDatasetType", "esriDTAny esriDTContainer esriDTGeo esriDTFeatureDataset esriDTFeatureClass esriDTPlanarGraph esriDTGeometricNetwork esriDTText esriDTRelationshipClass esriDTRasterDataset esriDTRasterBand esriDTTin esriDTCadDrawing esriDTRasterCatalog esriDTTopology esriDTToolbox esriDTTool esriDTNetworkDataset esriDTTerrain esriDTRepresentationClass esriDTCadastralFabric esriDTSchematicDataset esriDTLocator esriDTMap esriDTLayer esriDTStyle esriDTMosaicDataset esriDTLasDataset esriDTLayout esriDTStandaloneTable esriDTUtilityNetwork esriDTDiagramDataset esriDTDiagramFolder esriDTNetworkDiagram esriDTParcelDataset esriDTStandaloneVideo esriDTReport esriDTBIMFile esriDTTraceNetwork esriDTKnowledgeGraph esriDTInvestigation"),

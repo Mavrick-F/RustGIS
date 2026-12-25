@@ -634,7 +634,14 @@ fn features_part(l: &Value, def: &Value, connection: Option<Value>, notes: &mut 
     let labels = labels::classes(list(drawing, "labelingInfo"), geometry, notes);
     if let Some(o) = more.as_object_mut() {
         if let Some(r) = object(drawing, "renderer") {
-            o.insert("renderer".into(), draw::renderer(r, geometry, notes));
+            let mut made = draw::renderer(r, geometry, notes);
+            // A map service published from ArcMap, whose engine draws all in the data's order: a
+            // service from ArcGIS Pro gives its CIM version.
+            let old = num(def, "currentVersion").is_some_and(|v| v < 11.0) && def.get("canModifyLayer").is_some();
+            if let Some(m) = made.as_object_mut().filter(|_| old && word(def, "cimVersion").is_none()) {
+                m.insert(super::renderer::DATA_ORDER.into(), json!(true));
+            }
+            o.insert("renderer".into(), made);
         }
         if !labels.is_empty() {
             o.insert("labelVisibility".into(), json!(labelled));
@@ -673,6 +680,7 @@ fn service_word(k: &str) -> bool {
         "parentLayer",
         "subLayers",
         "canModifyLayer",
+        "cimVersion",
         "canScaleSymbols",
         "sourceSpatialReference",
         "dateFieldsTimeReference",

@@ -157,8 +157,11 @@ fn to_convert() -> (portal::Scratch, String, std::path::PathBuf) {
     let from = dir.0.join("from");
     std::fs::create_dir_all(from.join("deeper/x.gdb")).unwrap();
     std::fs::write(from.join("a.lyrx"), styled("gone", 200)).unwrap();
-    std::fs::write(from.join("deeper/b.mapx"), json!({"type": "CIMMapDocument", "mapDefinition": {"type": "CIMMap", "name": "B"}}).to_string())
-        .unwrap();
+    std::fs::write(
+        from.join("deeper/b.mapx"),
+        json!({"type": "CIMMapDocument", "mapDefinition": {"type": "CIMMap", "name": "B"}}).to_string(),
+    )
+    .unwrap();
     std::fs::write(from.join("bad.lyrx"), "{}").unwrap();
     std::fs::write(from.join("notes.txt"), "no map").unwrap();
     // Nothing of a geodatabase is a document.
@@ -248,7 +251,8 @@ fn corpus() {
             if path.is_dir() {
                 todo.push(path);
             } else if cim::is_file(&path.to_string_lossy())
-                || path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "stylx" | "mpkx" | "ppkx" | "lpkx" | "aptx")) {
+                || path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "stylx" | "mpkx" | "ppkx" | "lpkx" | "aptx"))
+            {
                 files.push(path);
             }
         }

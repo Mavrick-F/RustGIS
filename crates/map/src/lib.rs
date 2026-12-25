@@ -327,6 +327,11 @@ pub struct Layer {
     /// instead of cutting across them where lines meet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stroke_levels: bool,
+    /// Draws a Unique Values layer class by class, as ArcGIS does: the other values' features at
+    /// the bottom, then the first class's, the last's on top, each in the data's order. Off, and
+    /// under any other renderer, all draw in the data's order. Features drawn in batches (a layer read from its source) are so within each batch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub class_order: bool,
     /// When a polygon layer draws in levels, the level its outlines draw at: every feature's
     /// outline goes down with that level's fills, over them (QGIS's outline layer at a pass of its
     /// own, so outlines lie over every neighbour's fill). `None` draws each outline with its
@@ -638,6 +643,7 @@ impl Layer {
             no_fill: _,
             hidden_fills: _,
             stroke_levels: _,
+            class_order: _,
             fill_outline_level: _,
             marker_rotation: _,
             diagram: _,
@@ -953,6 +959,7 @@ impl Layer {
             no_fill: None,
             hidden_fills: None,
             stroke_levels: false,
+            class_order: false,
             fill_outline_level: None,
             marker_rotation: None,
             diagram: None,
@@ -2037,6 +2044,25 @@ impl Layer {
         (symbol, strokes.unwrap_or(&self.line_strokes), fills.unwrap_or(&self.fill_layers))
     }
 
+    /// The rows `drawn` holds true for in the order they draw, while it draws them class by class
+    /// ([`Layer::class_order`]) and has classes; `None` in the data's order. Holds 8 bytes a row.
+    pub fn rows_by_class(&self, rows: usize, drawn: impl Fn(usize) -> bool) -> Option<Vec<usize>> {
+        if !self.class_order || self.graphics || !matches!(self.renderer, Renderer::Unique { .. }) {
+            return None;
+        }
+        let classer = self.renderer.classer(&self.dataset, None);
+        let key = |row: usize| {
+            // The other values (`usize::MAX`) at the bottom, with what has no class at all.
+            match self.renderer.class_key(&self.dataset, row, &classer) {
+                None | Some(usize::MAX) => 0,
+                Some(c) => u32::try_from(c).unwrap_or(u32::MAX).saturating_add(1),
+            }
+        };
+        let mut order: Vec<(u32, u32)> = (0..rows).filter(|r| drawn(*r)).filter_map(|r| Some((key(r), u32::try_from(r).ok()?))).collect();
+        order.sort_unstable();
+        Some(order.into_iter().map(|(_, r)| r as usize).collect())
+    }
+
     /// Whether its polygons draw in levels: symbol levels on, with stacked fills (each at its level)
     /// or an outline level; a polygon of one fill and its outline is otherwise drawn whole at level 0.
     pub fn draws_fill_levels(&self) -> bool {
@@ -2072,6 +2098,20 @@ impl Layer {
     /// ([`symbology::LineStroke::arrow`]).
     pub fn draws_arrows(&self) -> bool {
         symbology::strokes_have_arrows(&self.line_strokes) || self.renderer.any_class_strokes(symbology::strokes_have_arrows)
+    }
+
+    /// Whether it is drawn with what ArcGIS's symbols brought: features class by class
+    /// ([`Layer::class_order`]), strokes fitted to their lines, markers at a line's ends, fills
+    /// along or about an edge, or a symbol for the values of no class.
+    pub fn draws_as_arcgis(&self) -> bool {
+        self.class_order
+            || symbology::strokes_are_fitted(&self.line_strokes)
+            || self.fill_layers.iter().any(|f| f.pattern.about_edges())
+            || self.renderer.draws_as_arcgis()
+            || self
+                .hidden_fills
+                .as_ref()
+                .is_some_and(|h| h.fills.iter().chain(h.class_fills.iter().flat_map(|(_, f)| f)).any(|f| f.pattern.about_edges()))
     }
 
     /// Whether any marker the layer keeps is an image ([`Marker::Picture`]): its renderer's, its
@@ -6657,6 +6697,7 @@ impl Layer {
             no_fill: _,
             hidden_fills: _,
             stroke_levels: _,
+            class_order: _,
             fill_outline_level: _,
             marker_rotation: _,
             symbol_by: _,

@@ -605,6 +605,13 @@ point layer, which draws marks only, an arrow is kept but not drawn, and the com
 project with an arrow requires the `line-arrows` capability: an older RustGIS refuses to open it
 rather than drawing a plain line and saving it without the arrow.
 
+**Features drawn class by class.** RustGIS draws a layer's features in the data's order. A layer
+of Unique Values opened from an ArcGIS project draws the other values' features first, then its
+first class's, and its last class's on top, as ArcGIS does;
+`layer.strokeLevels={"layer":"Roads","classOrder":true}` does the same for any such layer, and
+`false` turns it off. Such a project, and one with a
+symbol kind only ArcGIS's symbols use, requires the `arcgis-drawing` capability.
+
 ### Fills
 
 A polygon layer fills with one colour by default. The **Fills** section of the Symbology pane

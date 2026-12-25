@@ -529,7 +529,7 @@ pub const PROPERTIES: &[Property] = &[
     p("anchor3D", "Simple3DLineAnchor", Use::Scene, "CIMGradientStroke CIMPictureStroke CIMSolidStroke"),
     p("anchorPointUnits", "SymbolUnits", Use::Read, "CIMCharacterMarker CIMPictureMarker CIMVectorMarker"),
     p("anchorPointUnits", "SymbolUnits", Use::Whole, "CIMBarChartMarker CIMObjectMarker3D CIMPieChartMarker CIMStackedBarChartMarker CIMglTFMarker3D"),
-    p("angleAlignment", "AngleAlignment", Use::Near, "CIMPointSymbol CIMPolygonSymbol"),
+    p("angleAlignment", "AngleAlignment", Use::Read, "CIMPointSymbol CIMPolygonSymbol"),
     p("antialiasing", "esriBGLAntialiasingMode", Use::Whole, "CIMDocumentInfo"),
     p("areaSymbolizationType", "S52AreaSymbolizationType", Use::Whole, "CIMS52MarinerSettings"),
     p("arrangement", "FixedColorRampArrangementType", Use::Read, "CIMFixedColorRamp"),

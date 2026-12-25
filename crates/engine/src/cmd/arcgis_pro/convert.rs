@@ -203,8 +203,7 @@ mod desktop {
 
     /// `title` as a file's name: letters, digits, spaces and `-_.`, each other character a `_`.
     fn plain(title: &str) -> String {
-        let name: String =
-            title.chars().take(MAX_NAME).map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' }).collect();
+        let name: String = title.chars().take(MAX_NAME).map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' }).collect();
         name.trim_matches([' ', '.']).to_string()
     }
 
@@ -250,7 +249,10 @@ mod desktop {
         write(&summary, &serde_json::to_string_pretty(&whole).map_err(|e| e.to_string())?)?;
         write(&folder.join("summary.csv"), &csv(&done))?;
         if failed > 0 {
-            notes.push(Note::loss(LossCode::DroppedArcgisFile, format!("{failed} of {} couldn't be converted: summary.json says why", done.len())));
+            notes.push(Note::loss(
+                LossCode::DroppedArcgisFile,
+                format!("{failed} of {} couldn't be converted: summary.json says why", done.len()),
+            ));
         }
         for (id, (n, files)) in &losses {
             if let Some(code) = LossCode::ALL.iter().find(|c| c.spec().id == *id) {
