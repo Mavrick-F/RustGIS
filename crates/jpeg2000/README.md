@@ -46,10 +46,34 @@ The standard allows small differences in lossy files. This decoder aims at OpenJ
 only at the tolerances: 1/K of the 9/7 wavelet is 13318/16384 rather than 0.8128931, which is what
 OpenJPEG's output fits. Lossless files leave no choice.
 
+## Speed and memory
+
+One thread, processor time (the machine was busy, so the wall clock says little), median of three;
+OpenJPEG's is `opj_decompress` 2.5.0, user time, which includes writing its output:
+
+| | This crate | OpenJPEG | Ratio |
+|---|---|---|---|
+| 20 m B05, whole | 6.2 s | 8.6 s | 0.72 |
+| 10 m B04, whole | 23.2 s | 26.6 s | 0.87 |
+
+Peak memory of the process, the file on disk (samples are returned as `i32`, 4 bytes each):
+
+| | Samples | Peak | Processor time |
+|---|---|---|---|
+| 10 m B04, whole | 460 MB | 475 MB | 23.2 s |
+| the same, 4 threads | 460 MB | 495 MB | |
+| 10 m true colour, whole | 1,380 MB | 1,418 MB | 14.7 s |
+| 10 m B04, 2048 x 2048 | 16 MB | 28 MB | 0.93 s |
+| 10 m B04, 512 x 512 | 1 MB | 5.4 MB | 0.09 s |
+| 10 m B04, whole at 1/16 | 1.8 MB | 5.2 MB | 0.08 s |
+
+So read large images by window or at a lower resolution.
+
 ## Checking and timing
 
 - `cargo test -p rustgis-jpeg2000` runs on the small files of `tests/files`, whose `make.py` made
   them with `opj_compress`; `expected.txt` holds hashes of OpenJPEG's samples.
 - `cargo run --release -p rustgis-jpeg2000 --example against_openjpeg -- --reduce all --windows 20
   FILE...` compares files with `opj_decompress`; `--time 5` times both.
+- `--example cost -- FILE [X Y WIDTH HEIGHT REDUCE [THREADS]]` measures one decode.
 - `--example round_trips -- FILE...` counts the round trips and bytes a remote file would take.
