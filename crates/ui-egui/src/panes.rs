@@ -12132,6 +12132,7 @@ pub(crate) mod tests {
                 spacing: [9.0, 9.0],
                 displacement: [0.0, 0.0],
                 offset: [0.0, 0.0],
+                scatter: None,
             },
         };
         let fills = |app: &RustGisApp| app.session.map().layer_by_name("Countries").unwrap().fill_layers.clone();

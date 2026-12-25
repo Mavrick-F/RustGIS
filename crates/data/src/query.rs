@@ -1831,6 +1831,11 @@ pub fn reads_field(e: &Expr, field: usize) -> bool {
     })
 }
 
+/// Whether `e` runs an Arcade script: some hundred times the work of a comparison on each row.
+pub fn runs_script(e: &Expr) -> bool {
+    any_in(e, &|e| matches!(e, Expr::Arcade(_)))
+}
+
 /// The conditions of `e` joined by AND that don't read `@row_number`: what every row it keeps must
 /// match, wherever the row is in the layer. `None` when all of them read it.
 pub fn without_row_number(e: &Expr) -> Option<Expr> {

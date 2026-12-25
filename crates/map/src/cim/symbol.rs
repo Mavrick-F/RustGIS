@@ -18,11 +18,12 @@ use serde_json::Value;
 
 use super::{Ctx, PT, kind};
 use crate::Rgba;
-use crate::fills::{FillLayer, FillPattern, GradientPoint, GradientShape, Spread, Stop, Stops};
+use crate::fills::{FillLayer, FillPattern, GradientPoint, GradientShape, Scatter, Spread, Stop, Stops};
 use crate::symbology::{
     Dash, DashEnds, LineCap, LineFit, LineJoin, LineMark, LineMarkers, LineStroke, MAX_MARKER_SIZE, MAX_STROKE_WIDTH, Marker, MarkerEnds,
     Placements, Symbol,
 };
+pub use glyph::{FindGlyph, FontGlyph, Seg};
 use marker::{Mark, points};
 use rustgis_data::GeometryType;
 use rustgis_data::loss::LossCode;
@@ -73,8 +74,8 @@ pub(super) fn read_at(v: &Value, geometry: GeometryType, levels: Option<&Levels>
         varied(v, ctx);
         return read_at(get(v, "symbol").filter(|s| kind(s) != "CIMSymbolReference")?, geometry, levels, ctx);
     }
-    if get(v, "useRealWorldSymbolSizes").and_then(Value::as_bool) == Some(true) {
-        ctx.approximated(LossCode::ApproximatedArcgisSymbol, "symbol sizes in the map's units, drawn in points");
+    if get(v, "useRealWorldSymbolSizes").and_then(Value::as_bool) == Some(true) && !ctx.ground_sizes {
+        ctx.approximated(LossCode::ApproximatedArcgisSymbol, "symbol sizes in meters on the ground, drawn in points");
     }
     match kind(v) {
         "CIMPointSymbol" => {
@@ -309,7 +310,9 @@ impl Effects {
             dash_offset: if dashed { points(self.dash_offset) } else { 0.0 },
             ends: if dashed { self.dash_ends } else { DashEnds::Free },
             corner: self.corners_hold.filter(|_| dashed).map(|angle| (180.0 - angle) as f32),
-            corner_ends: self.held,
+            // (Where the line's own ends are fitted, a corner left free is met by half a dash: the
+            // dashes of a line of 121.3 points that ends full are 48.5, two fifths, not a third.)
+            corner_ends: if self.held.is_free() && !self.dash_ends.is_free() { DashEnds::HalfDash } else { self.held },
             trim: self.cut.map(points),
         }
         .clamped()
@@ -640,7 +643,7 @@ fn centred(m: &Mark, offset: [f64; 2], clip: bool) -> FillLayer {
 }
 
 /// Marks on a grid inside a polygon.
-fn dotted(marks: &[Mark], step: [f64; 2], shift: bool, offset: [f64; 2], ctx: &mut Ctx) -> Vec<FillLayer> {
+fn dotted(marks: &[Mark], step: [f64; 2], shift: bool, offset: [f64; 2], scatter: Option<Scatter>, ctx: &mut Ctx) -> Vec<FillLayer> {
     let mut out = Vec::new();
     for m in marks {
         if m.angle != 0.0 {
@@ -662,6 +665,7 @@ fn dotted(marks: &[Mark], step: [f64; 2], shift: bool, offset: [f64; 2], ctx: &m
                     x + points((offset[0] - step[0] / 2.0) % (2.0 * step[0])),
                     y - points((offset[1] + step[1] / 2.0) % (2.0 * step[1])),
                 ],
+                scatter,
             },
             level: None,
         });
@@ -740,9 +744,15 @@ fn placed(l: &Value, marks: &[Mark], fx: &Effects, ctx: &mut Ctx) -> Vec<FillLay
             if !step.iter().all(|s| *s > 0.0) {
                 return Vec::new();
             }
-            if word(p, "gridType", &["Fixed", "Random", "RandomFixedQuantity"], SYMBOL, ctx).starts_with("Random") {
-                ctx.approximated(LossCode::ApproximatedArcgisSymbol, "randomly placed fill markers, drawn on a regular grid");
-            }
+            let random = word(p, "gridType", &["Fixed", "Random", "RandomFixedQuantity"], SYMBOL, ctx).starts_with("Random");
+            let scatter = random.then(|| {
+                ctx.approximated(SYMBOL, "randomly placed fill markers, strewn as thickly but not each in ArcGIS's place");
+                // In percent of a third of a step each way, two thirds of the cell: as measured of 4,272
+                // markers 3 apart that ArcGIS drew at 85, spread evenly to 0.85 each way. (The seed is any
+                // whole number.)
+                let amount = (num_or(p, "randomness", 100.0) / 150.0).clamp(0.0, 2.0 / 3.0) as f32;
+                Scatter { amount, seed: num_or(p, "seed", 0.0) as i64 as u32 }
+            });
             if num_or(p, "gridAngle", 0.0) != 0.0 {
                 ctx.approximated(LossCode::ApproximatedArcgisSymbol, "grids of fill markers turned at an angle, drawn upright");
             }
@@ -752,7 +762,7 @@ fn placed(l: &Value, marks: &[Mark], fx: &Effects, ctx: &mut Ctx) -> Vec<FillLay
             ) {
                 ctx.approximated(LossCode::ApproximatedArcgisSymbol, "fill markers kept whole at a polygon's edge, cut at it");
             }
-            dotted(marks, step, flag(p, "shiftOddRows"), shift, ctx)
+            dotted(marks, step, flag(p, "shiftOddRows"), shift, scatter, ctx)
         }
         "CIMMarkerPlacementPolygonCenter" => {
             ctx.seen(p);
@@ -823,7 +833,7 @@ fn hatched_marks(l: &Value, angle: f64, gap: f64, ctx: &mut Ctx) -> Vec<FillLaye
     };
     let along = f64::from(place.interval) / PT;
     let level = ((angle / 90.0).round() as i64).rem_euclid(2) == 0;
-    dotted(&marks, if level { [along, gap] } else { [gap, along] }, false, [0.0; 2], ctx)
+    dotted(&marks, if level { [along, gap] } else { [gap, along] }, false, [0.0; 2], None, ctx)
 }
 
 /// A gradient fill: across, out from the middle, or in from the edge.
@@ -917,7 +927,7 @@ fn pictured(l: &Value, ctx: &mut Ctx) -> Vec<FillLayer> {
         };
         // (By its lower left corner, not its middle.)
         let offset = [num_or(l, "offsetX", 0.0) + width / 2.0, num_or(l, "offsetY", 0.0) + height / 2.0];
-        out.extend(dotted(&[m], [width, height], false, offset, ctx));
+        out.extend(dotted(&[m], [width, height], false, offset, None, ctx));
     }
     out
 }

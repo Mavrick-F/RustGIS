@@ -920,7 +920,7 @@ fn grown(pattern: FillPattern, k: f32) -> FillPattern {
         FillPattern::Hatch { angle, spacing, width, offset } => {
             FillPattern::Hatch { angle, spacing: spacing * k, width: width * k, offset: offset * k }
         }
-        FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset } => FillPattern::Dots {
+        FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset, scatter } => FillPattern::Dots {
             marker,
             size: size * k,
             outline,
@@ -928,6 +928,7 @@ fn grown(pattern: FillPattern, k: f32) -> FillPattern {
             spacing: spacing.map(|v| v * k),
             displacement: displacement.map(|v| v * k),
             offset: offset.map(|v| v * k),
+            scatter,
         },
         FillPattern::Lines { angle, spacing, offset, mut stroke } => {
             stroke.width = stroke.width.map(|w| w * k);
@@ -1439,6 +1440,7 @@ fn closing(pattern: FillPattern, around: f64) -> f64 {
             if s < 1e-6 { 0.0 } else { f64::from(spacing) / s }
         }
         // Odd columns are shifted down, so the grid repeats every two columns.
+        FillPattern::Dots { spacing, scatter: Some(_), .. } => f64::from(spacing[0]) * rustgis_map::fills::Scatter::cells(spacing) as f64,
         FillPattern::Dots { spacing, displacement, .. } => f64::from(spacing[0]) * if displacement[1] == 0.0 { 1.0 } else { 2.0 },
         _ => 0.0,
     };
@@ -1565,7 +1567,7 @@ fn draw_patterns(
                     pm.stroke_path(&path, &paint(c, 1.0), &stroke, squashed, Some(mask));
                 }
             }
-            FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset } => {
+            FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset, scatter } => {
                 let [dx, dy] = spacing.map(f64::from);
                 let [sx, sy] = displacement.map(f64::from);
                 if dx <= 0.0 || dy <= 0.0 || !dx.is_finite() || !dy.is_finite() {
@@ -1573,7 +1575,8 @@ fn draw_patterns(
                 }
                 // The grid as the map lays it (rows down, odd rows shifted across, odd columns
                 // down), down being down the wall; markers reaching in from just outside too.
-                let reach = f64::from(size.max(1.0)) + sx.abs().max(sy.abs());
+                let strewn = if scatter.is_some() { dx.max(dy) } else { 0.0 };
+                let reach = f64::from(size.max(1.0)) + sx.abs().max(sy.abs()) + strewn;
                 let (down0, down1) = (-up.1 - reach, -up.0 + reach);
                 let (i0, i1) =
                     (((across.0 - reach - f64::from(offset[0])) / dx).floor(), ((across.1 + reach - f64::from(offset[0])) / dx).ceil());
@@ -1590,8 +1593,9 @@ fn draw_patterns(
                     let mut j = j0;
                     while j <= j1 {
                         let (odd_i, odd_j) = ((i as i64).rem_euclid(2) == 1, (j as i64).rem_euclid(2) == 1);
-                        let x = (i + 0.5) * dx + if odd_j { sx } else { 0.0 } + f64::from(offset[0]);
-                        let y = (j + 0.5) * dy + if odd_i { sy } else { 0.0 } + f64::from(offset[1]);
+                        let [mx, my] = scatter.map_or([0.0; 2], |s| s.shift(i as i64, j as i64, spacing)).map(f64::from);
+                        let x = (i + 0.5) * dx + if odd_j { sx } else { 0.0 } + f64::from(offset[0]) + mx;
+                        let y = (j + 0.5) * dy + if odd_i { sy } else { 0.0 } + f64::from(offset[1]) + my;
                         j += 1.0;
                         let Some((px, py)) = at(x, -y) else { continue };
                         if let Some(path) = crate::marker_path(px as f32, py as f32, r, marker) {
@@ -3147,6 +3151,7 @@ mod tests {
             spacing: [1.0, 1.0],
             displacement: [0.0, 0.0],
             offset: [0.0, 0.0],
+            scatter: None,
         };
         let fogged = |c: Rgba| Rgba::rgb(128, 128, 128).with_alpha(c.a());
         draw_patterns(&mut pm, &mask, &[(hollow, Rgba::new(0, 0, 0, 0))], ((0.0, 1e6), (0.0, 1e6)), (1.0, 1.0), fogged, at);
@@ -3156,7 +3161,7 @@ mod tests {
         let fine = |marker| {
             let mut pm = Pixmap::new(20, 20).unwrap();
             let FillPattern::Dots { size, spacing, displacement, offset, .. } = hollow else { panic!("dots") };
-            let dots = FillPattern::Dots { marker, size, outline: None, outline_width: 0.0, spacing, displacement, offset };
+            let dots = FillPattern::Dots { marker, size, outline: None, outline_width: 0.0, spacing, displacement, offset, scatter: None };
             draw_patterns(&mut pm, &mask, &[(dots, blue)], ((0.0, 1e6), (0.0, 1e6)), (1.0, 1.0), |c| c, at);
             pm.pixel(10, 10).unwrap()
         };
@@ -3206,6 +3211,7 @@ mod tests {
                 spacing: [6.0, 6.0],
                 displacement: [3.0, 0.0],
                 offset: [0.0, 0.0],
+                scatter: None,
             },
         };
         let gradient = FillLayer { level: None, color: Some(red), pattern: serde_json::from_str(r#"{"kind": "gradient"}"#).unwrap() };
@@ -3297,6 +3303,7 @@ mod tests {
             spacing: [7.0, 7.0],
             displacement: [0.0, dy],
             offset: [0.0, 0.0],
+            scatter: None,
         };
         assert!((1000.0 * closing(dots(0.0), 1000.0) / 7.0 - 143.0).abs() < 1e-9);
         assert!((1000.0 * closing(dots(3.0), 1000.0) / 14.0 - 71.0).abs() < 1e-9);

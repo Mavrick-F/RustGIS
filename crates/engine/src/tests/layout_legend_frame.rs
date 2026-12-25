@@ -66,7 +66,7 @@ fn a_series_that_keeps_its_scale_only_moves_its_frame() {
     let mut s = atlas(&dir);
     let view = |s: &Session| match &s.project.layouts[0].elements[0].kind {
         rustgis_map::layout::ElementKind::MapFrame { center, scale, .. } => (center.x, *scale),
-        _ => unreachable!("a map frame"),
+        _ => panic!("not a map frame"),
     };
     for keep in [true, false] {
         s.run("layout.seriesPage", &json!({"layout": "L", "page": 0})).unwrap();

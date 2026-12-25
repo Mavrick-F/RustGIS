@@ -114,7 +114,9 @@ pub fn commands() -> Vec<C> {
             .params(
             r#"{"lon", "lat", "tolerancePx"?, "defer"?: bool (default false: wait for level-zero values of all bands of in-place rasters; pixelState is value, no-data or failed, and rounded counts bands rounded to f32; if the overview is still loading, pixelState is pending and overviewPending is true, with no pixel read; true returns candidates without numbers or file reads, for an admitted asynchronous identify read), "mode"?: "topmost"|"visible"|"selectable"|"selectedInContents"|"none" (the map's pop-up mode when omitted; the mode picks the layers, and every feature under the point in them, up to 100, is in "results"; topmost and visible take each raster's pixel there too (with "raster": true), ranked with the features by the drawing order, so a raster drawn over a polygon answers for it (a pixel found alone answers without "results"), while selectable and selectedInContents give the topmost raster's pixel only when no feature is found; topmost and visible take vector tile layers' features too, with "tileLayer" and "sourceLayer", from the tiles drawn there: one not loaded yet is asked for, and its features come on a later identify; and they list in "featureInfo" the WMS layers drawn there to ask, each {tileLayer, url} (its GetFeatureInfo request) or {tileLayer, capabilities} (its service's, when the layer doesn't know its request): identify.featureInfo reads what they answer; selectedInContents does both for the tile layer picked in the Layers pane (map.selectTiles) alone, whichever it is, a basemap or MapLibre style too)}"#,
         ),
-        C::new("identify.popup", "Fill In Pop-up", "Home › Inspect", filled_popup).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
+        C::new("identify.popup", "Fill In Pop-up", "Home › Inspect", filled_popup).roles(&[]).effects(crate::policy::Effects::NONE).view()
+            .read_ahead("Fill In Pop-up", true, |s, p, _| Ok(popup_ahead(s, p).into()))
+            .params(
             r#"{"layer"?, "row": index, "fid"?: feature id, in place of the row} (what the layer's own pop-up shows for a feature: {"title", "parts": [{"text": [{text, bold?, link?}]} | {"fields": {title, rows: [[label, value]]}} | {"image": {title, url, link}}], "problems"?}; null when the layer has none)"#,
         ),
         C::new("layer.popup", "Pop-up", "Home › Navigate", layer_popup).roles(&[]).effects(crate::policy::Effects::NONE).when(need_feature_layer).params(
@@ -1106,8 +1108,10 @@ fn tile_failure_notice(layer: &str, errors: &[rustgis_render::rustgis_tiles::dra
     }
 }
 
-/// The layer's own pop-up filled in for a feature.
-fn filled_popup(s: &mut Session, p: &Value) -> CmdResult {
+const POPUP: &str = "identify.popup";
+
+/// What the pop-up asked for needs, `None` when the layer has none of its own.
+fn popup_asked(s: &Session, p: &Value) -> Result<Option<rustgis_map::popup::Question>, String> {
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
     let row = match p.get("fid").and_then(Value::as_u64) {
@@ -1115,7 +1119,28 @@ fn filled_popup(s: &mut Session, p: &Value) -> CmdResult {
         None => p.get("row").and_then(Value::as_u64).and_then(|r| usize::try_from(r).ok()).filter(|r| *r < l.dataset.features.len()),
     };
     let row = row.ok_or("row or fid must name a feature of the layer")?;
-    serde_json::to_value(rustgis_map::popup::show(s.map(), l, row, s.scale())).map_err(|e| e.to_string())
+    Ok(rustgis_map::popup::Question::new(s.map(), l, row, s.scale()))
+}
+
+/// Whether the layer of an `identify.popup` has one that runs scripts, which the desktop does on a
+/// thread of its own.
+pub fn popup_reads_ahead(s: &Session, p: &Value) -> bool {
+    popup_asked(s, p).is_ok_and(|q| q.is_some_and(|q| q.runs_scripts()))
+}
+
+fn popup_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
+    let asked = popup_asked(s, p).ok()??;
+    // The answer is for the feature as it was asked for, whatever changed since.
+    asked.runs_scripts().then(|| super::reads::ahead("Fill In Pop-up", POPUP.into(), move || asked.answer().map_err(|e| e.to_string())))
+}
+
+/// The layer's own pop-up filled in for a feature.
+fn filled_popup(s: &mut Session, p: &Value) -> CmdResult {
+    let shown = match super::reads::take::<Result<rustgis_map::popup::Shown, String>>(s, POPUP) {
+        Some(shown) => Some(shown?),
+        None => popup_asked(s, p)?.map(|q| q.answer().map_err(|e| e.to_string())).transpose()?,
+    };
+    serde_json::to_value(shown).map_err(|e| e.to_string())
 }
 
 fn layer_popup(s: &mut Session, p: &Value) -> CmdResult {

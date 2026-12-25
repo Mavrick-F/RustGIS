@@ -727,6 +727,9 @@ twice as large; zoomed out to twice it, half as large (within 1/100 and 32 times
 layer.referenceScale={"layer":"Roads","scale":25000}
 ```
 
+With `"labels":false` the symbols alone go by it, and labels keep their size on screen: so are
+ArcGIS symbols sized in metres on the ground imported.
+
 Scales in RustGIS take a screen pixel to be 0.28 mm (the OGC standard pixel). Programs that take
 96 pixels to the inch (0.2646 mm) call the same view a larger scale; to match their sizes,
 multiply their reference scale by 0.2646 / 0.28 (about 0.945).

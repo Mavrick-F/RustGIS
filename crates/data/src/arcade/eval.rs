@@ -72,7 +72,20 @@ pub(super) struct Interp<'a> {
     pub random: u64,
 }
 
+/// How many steps go between two looks at Cancel: well under a millisecond of most scripts.
+const LOOK: u32 = 1 << 12;
+
+thread_local! {
+    /// See [`super::steps_taken`].
+    pub(super) static TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn look() -> Res<()> {
+    if super::stopped() { stop(ErrorKind::Cancelled, "cancelled") } else { Ok(()) }
+}
+
 pub(super) fn run(prog: &Parsed, ctx: &Context<'_>) -> Res<Value> {
+    look()?;
     let mut i = Interp {
         prog,
         ctx,
@@ -90,16 +103,21 @@ pub(super) fn run(prog: &Parsed, ctx: &Context<'_>) -> Res<Value> {
         shape: None,
         random: ctx.feature.map_or(0, |f| f.seed()),
     };
-    let out = match i.block(&prog.body)? {
-        Flow::On(v) | Flow::Return(v) => v,
-        Flow::Break | Flow::Continue => Val::Null,
-    };
-    i.export(&out, 0).map_err(|mut e| {
-        if e.line == 0 {
-            e.line = prog.body.last().map_or(1, |s| s.line);
-        }
-        e
-    })
+    let given = i.block(&prog.body).and_then(|flow| {
+        let out = match flow {
+            Flow::On(v) | Flow::Return(v) => v,
+            Flow::Break | Flow::Continue => Val::Null,
+        };
+        i.export(&out, 0).map_err(|mut e| {
+            if e.line == 0 {
+                e.line = prog.body.last().map_or(1, |s| s.line);
+            }
+            e
+        })
+    });
+    let taken = u64::from(ctx.limits.steps.saturating_sub(i.steps)) + 1;
+    TAKEN.with(|t| t.set(t.get().saturating_add(taken)));
+    given
 }
 
 impl<'a> Interp<'a> {
@@ -107,8 +125,9 @@ impl<'a> Interp<'a> {
     pub fn spend(&mut self, n: usize) -> Res<()> {
         match u32::try_from(n).ok().and_then(|n| self.steps.checked_sub(n)) {
             Some(left) => {
+                let due = left / LOOK != self.steps / LOOK;
                 self.steps = left;
-                Ok(())
+                if due { look() } else { Ok(()) }
             }
             None => stop(ErrorKind::Limit, "the script runs too long"),
         }

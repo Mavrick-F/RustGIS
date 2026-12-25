@@ -31,7 +31,6 @@ const fn of(types: &'static str, names: &'static str, usual: &'static str, code:
     Lost { names, of: types, usual, code, text }
 }
 
-const RULES: &str = "finer rules of label placement, left to RustGIS's own";
 const LEGEND: &str = "a legend's own spacing, columns and choice of parts, laid out as RustGIS does";
 const BAR: &str = "finer settings of a scale bar";
 const GRID: &str = "finer settings of a map grid's labels and ticks";
@@ -53,28 +52,49 @@ const SCALES: &str = "symbols or layout elements shown only between scales, alwa
 #[rustfmt::skip]
 pub const LOST: &[Lost] = &[
     // Labels.
-    l("labelPriority", "-1 0", ApproximatedArcgisLabel, RULES),
-    l("polygonBoundaryWeight", "0 200", ApproximatedArcgisLabel, RULES),
-    l("contourMaximumAngle", "0 90", ApproximatedArcgisLabel, RULES),
-    l("maximumNumberOfLines minimumNumberOfCharsPerLine", "0 3", ApproximatedArcgisLabel, RULES),
-    l("labelLargestPolygon enableConnection removeExtraWhiteSpace avoidPolygonHoles canRemoveOverlappingLabel \
-       measureFromClippedFeatureGeometry useLineDirection trimStackingSeparators splitAfter", "true", ApproximatedArcgisLabel, RULES),
+    l("labelPriority", "-1 0", ApproximatedArcgisLabel, "which labels are placed first"),
+    l("polygonBoundaryWeight", "0 200", ApproximatedArcgisLabel, "how strongly labels keep off a polygon's boundary"),
+    l("contourMaximumAngle", "0 90", ApproximatedArcgisLabel, "the steepest a contour's label goes"),
+    l("maximumNumberOfLines minimumNumberOfCharsPerLine", "0 3", ApproximatedArcgisLabel, "how many lines a stacked label takes and how short they are"),
+    l("labelLargestPolygon", "true", ApproximatedArcgisLabel, "labels on every polygon of a feature, not its largest alone"),
+    l("enableConnection", "true", ApproximatedArcgisLabel, "lines that meet, each labeled on its own"),
+    l("removeExtraWhiteSpace", "true", ApproximatedArcgisLabel, "extra spaces kept in labels"),
+    l("removeExtraLineBreaks", "false", ApproximatedArcgisLabel, "extra line breaks taken out of labels"),
+    l("avoidPolygonHoles", "true", ApproximatedArcgisLabel, "labels that may lie over the holes of polygons"),
+    l("canRemoveOverlappingLabel", "true", ApproximatedArcgisLabel, "labels kept though they overlap"),
+    l("measureFromClippedFeatureGeometry", "true", ApproximatedArcgisLabel, "label offsets measured from a whole feature, not its part in view"),
+    l("useLineDirection", "true", ApproximatedArcgisLabel, "places along a line counted whichever way it goes"),
+    l("trimStackingSeparators", "true", ApproximatedArcgisLabel, "separators kept at the ends of a stacked label's lines"),
+    l("splitAfter", "true", ApproximatedArcgisLabel, "labels split before a separator, not after it"),
+    l("splitForced", "false", ApproximatedArcgisLabel, "labels split at every separator"),
+    of("CIMMaplexStackingSeparator", "separator", ",", ApproximatedArcgisLabel, "the characters a label may be split at"),
     l("aboveStart aboveAlong aboveEnd belowStart belowAlong belowEnd centerStart centerAlong centerEnd \
-       aboveBefore aboveAfter belowBefore belowAfter centerBefore centerAfter", "0 3", ApproximatedArcgisLabel, RULES),
-    l("stacking", "0 1", ApproximatedArcgisLabel, RULES),
-    l("overrun", "0 2", ApproximatedArcgisLabel, RULES),
-    l("fontCompression", "0 3", ApproximatedArcgisLabel, RULES),
-    l("fontReduction", "0 4", ApproximatedArcgisLabel, RULES),
-    l("abbreviation", "0 5", ApproximatedArcgisLabel, RULES),
-    l("isMinimumSizeBasedOnArea boundaryLabelingAllowHoles boundaryLabelingAllowSingleSided boundaryLabelingSingleSidedOnLine \
-       isOffsetFromFeatureGeometry allowAsymmetricOverrun isLabelBufferHardConstraint preferLabelNearMapBorder preferLabelNearJunction \
-       avoidOverlappingLabeledPolygonsAsIfHoles alignLabelToLineDirection allowStraddleStacking canFlipStackedStreetLabel \
-       canPlaceLabelOnTopOfFeature canReduceLeading enableSecondaryOffset useExactSymbolOutline removeExtraLineBreaks splitForced \
-       placeOnlyInsidePolygon onTop alignLabelToAngle", "false", ApproximatedArcgisLabel, RULES),
-    l("maximumCharacterSpacing maximumWordSpacing", "0 100 150 200", ApproximatedArcgisLabel, RULES),
-    l("minimumEndOfStreetClearance preferredEndOfStreetClearance polygonAnchorPointPerimeterInset maxDistanceFromTarget", "0", ApproximatedArcgisLabel, RULES),
-    of("CIMMaplexOffsetAlongLineProperties", "distance tolerance", "0", ApproximatedArcgisLabel, RULES),
-    l("separator", ",", ApproximatedArcgisLabel, RULES),
+       aboveBefore aboveAfter belowBefore belowAfter centerBefore centerAfter", "0 3", ApproximatedArcgisLabel, "which places beside a line labels try first"),
+    l("onTop", "false", ApproximatedArcgisLabel, "labels set on their line"),
+    l("stacking", "0 1", ApproximatedArcgisLabel, "the order labels are stacked, shrunk, shortened or run over to fit"),
+    l("overrun", "0 2", ApproximatedArcgisLabel, "the order labels are stacked, shrunk, shortened or run over to fit"),
+    l("fontCompression", "0 3", ApproximatedArcgisLabel, "the order labels are stacked, shrunk, shortened or run over to fit"),
+    l("fontReduction", "0 4", ApproximatedArcgisLabel, "the order labels are stacked, shrunk, shortened or run over to fit"),
+    of("CIMMaplexStrategyPriorities", "abbreviation", "0 5", ApproximatedArcgisLabel, "the order labels are stacked, shrunk, shortened or run over to fit"),
+    l("isMinimumSizeBasedOnArea", "false", ApproximatedArcgisLabel, "features left unlabeled by their area, not their length"),
+    l("boundaryLabelingAllowHoles boundaryLabelingAllowSingleSided boundaryLabelingSingleSidedOnLine", "false", ApproximatedArcgisLabel, "labels along polygons' boundaries on one side or in holes"),
+    l("isOffsetFromFeatureGeometry useExactSymbolOutline", "false", ApproximatedArcgisLabel, "label offsets measured from a feature's exact shape or symbol"),
+    l("allowAsymmetricOverrun", "false", ApproximatedArcgisLabel, "labels that run over one side of their feature"),
+    l("isLabelBufferHardConstraint", "false", ApproximatedArcgisLabel, "the space around labels always kept"),
+    l("preferLabelNearMapBorder", "false", ApproximatedArcgisLabel, "line labels near the map's border"),
+    l("preferLabelNearJunction", "false", ApproximatedArcgisLabel, "line labels near junctions"),
+    l("avoidOverlappingLabeledPolygonsAsIfHoles", "false", ApproximatedArcgisLabel, "labels that keep off other labeled polygons"),
+    l("alignLabelToLineDirection", "false", ApproximatedArcgisLabel, "labels that follow their line's direction, upside down where it turns back"),
+    l("alignLabelToAngle", "false", ApproximatedArcgisLabel, "places of labels turned with their field's angle"),
+    l("allowStraddleStacking", "false", ApproximatedArcgisLabel, "stacked labels with their line between them"),
+    l("canFlipStackedStreetLabel canPlaceLabelOnTopOfFeature canReduceLeading", "false", ApproximatedArcgisLabel, "the ways a street's label is fitted"),
+    l("enableSecondaryOffset", "false", ApproximatedArcgisLabel, "a second distance labels try from their feature"),
+    l("placeOnlyInsidePolygon", "false", ApproximatedArcgisLabel, "polygons too small for their label, labeled anyway"),
+    l("maximumCharacterSpacing maximumWordSpacing", "0 100 150 200", ApproximatedArcgisLabel, "labels spread out along their feature by a limit of its own"),
+    l("minimumEndOfStreetClearance preferredEndOfStreetClearance", "0", ApproximatedArcgisLabel, "the space between a street's label and its end"),
+    l("polygonAnchorPointPerimeterInset", "0", ApproximatedArcgisLabel, "how far inside a polygon its label's leader line ends"),
+    l("maxDistanceFromTarget", "0", ApproximatedArcgisLabel, "the farthest a label goes from its feature"),
+    of("CIMMaplexOffsetAlongLineProperties", "distance tolerance", "0", ApproximatedArcgisLabel, "how far along a line its label is"),
     // Text.
     l("wordSpacing", "0 100", DroppedArcgisSymbol, "the space between words of text"),
     l("indentBefore indentAfter indentFirstLine", "0", DroppedArcgisSymbol, INDENT),
@@ -258,17 +278,21 @@ const FOR: &[(&str, &str)] = &[
     ),
     (
         "Line",
-        "enableConnection contourMaximumAngle minimumEndOfStreetClearance preferredEndOfStreetClearance preferLabelNearJunction \
+        "enableConnection connectionType contourMaximumAngle minimumEndOfStreetClearance preferredEndOfStreetClearance preferLabelNearJunction \
          alignLabelToLineDirection canFlipStackedStreetLabel canPlaceLabelOnTopOfFeature allowStraddleStacking",
     ),
 ];
 
+/// Whether the property `name` of the label rules `v` is one for other features than theirs.
+pub fn for_others(name: &str, v: &Value) -> bool {
+    let labels = v.get("featureType").and_then(Value::as_str);
+    FOR.iter().any(|(kind, names)| labels.is_some_and(|l| l != *kind) && names.split_whitespace().any(|n| n == name))
+}
+
 /// What is lost of the value the property `name` of the read object `v`, of the type `of`, has.
 pub fn odd(of: &str, name: &str, value: &Value, v: &Value) -> Option<(LossCode, &'static str)> {
     let row = lost(of, name)?;
-    let labels = v.get("featureType").and_then(Value::as_str);
-    let others = |(kind, names): &(&str, &str)| labels.is_some_and(|l| l != *kind) && names.split_whitespace().any(|n| n == name);
-    if FOR.iter().any(others) {
+    if for_others(name, v) {
         return None;
     }
     let value = said(value)?;
@@ -318,6 +342,11 @@ mod tests {
 
     #[test]
     fn the_rows_speak_plainly_and_name_a_property_once() {
+        for p in crate::cim::enums::PROPERTIES {
+            if let crate::cim::enums::Use::Quiet(why) = p.used {
+                assert!(why.len() > 20 && why.ends_with('.') && !why.contains("CIM"), "{}: {why}", p.name);
+            }
+        }
         for row in LOST {
             assert!(!row.text.contains("CIM") && row.text.len() > 8, "{}", row.text);
             for n in row.names.split_whitespace() {

@@ -100,13 +100,14 @@ map/effects::ToneMask: layer inside feather
 map/effects::ValueMask: raster min max inside feather
 map/fills::FillLayer: color pattern level
 map/fills::FillPattern::Center: marker size outline outline_width offset angle clip
-map/fills::FillPattern::Dots: marker size outline outline_width spacing displacement offset
+map/fills::FillPattern::Dots: marker size outline outline_width spacing displacement offset scatter
 map/fills::FillPattern::Gradient: shape color2 stops discrete from to spread angle in_view
 map/fills::FillPattern::Grown: distance
 map/fills::FillPattern::Hatch: angle spacing width offset
 map/fills::FillPattern::Lines: angle spacing offset stroke
 map/fills::FillPattern::Outline: stroke
 map/fills::FillPattern::Shapeburst: color2 stops discrete distance blur ignore_rings
+map/fills::Scatter: amount seed
 map/fills::Stop: at color
 map/fills::Stops: len list
 map/label_by::LabelBy: text size color angle
@@ -143,7 +144,7 @@ map/layout::Shadow: dx dy blur color opacity
 map/lib::Bookmark: name camera description
 map/lib::HiddenFills: alphas fills class_fills partial
 map/lib::LabelDisplay: paused locked show_unplaced
-map/lib::Layer: id name visible dataset renderer labels transparency min_scale max_scale definition_query time selection expanded selectable graphics blend mask raster_mask shadow glow tone display_filters aggregation extrusion merged inverted line_strokes fill_layers no_fill hidden_fills stroke_levels fill_outline_level marker_rotation diagram symbol_by size_by reference_scale priority design raster source postgis gpkg synced connection anonymous credit exclusions geometry_rev class_order domain_patterns popup
+map/lib::Layer: id name visible dataset renderer labels transparency min_scale max_scale definition_query time selection expanded selectable graphics blend mask raster_mask shadow glow tone display_filters aggregation extrusion merged inverted line_strokes fill_layers no_fill hidden_fills stroke_levels fill_outline_level marker_rotation diagram symbol_by size_by reference_scale priority design raster source postgis gpkg synced connection anonymous credit exclusions geometry_rev class_order domain_patterns popup fixed_labels
 map/lib::LayerGroup: id name visible expanded transparency min_scale max_scale children parent before
 map/lib::Map: name offline_area_id layers service_groups groups basemap paper tiles camera bookmarks graticule graticule_type graticule_crs graticule_on_top graticule_color projection popup_mode label_display editing swipe view thumbnail animation time body next_layer_id
 map/lib::ServiceChild: layer collection source_url

@@ -179,6 +179,10 @@ impl Cache {
         // Walked without the lock: a copy drawing on another thread (a layout's legend) never
         // waits for this one, nor this one for it.
         let used = renderer.used_classes(ds, kept, env.clone());
+        // A cancelled run walked part of the rows: not the classes to keep.
+        if rustgis_data::arcade::stopped() {
+            return used;
+        }
         let found = Found {
             rows: rows.clone(),
             field: field.clone(),

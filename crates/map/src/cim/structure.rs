@@ -487,7 +487,7 @@ fn layers(doc: &Document, top: &[String], tables: &[String], reference_scale: f6
         }
         if let Some(l) = read.as_mut().filter(|l| l.vector) {
             let own = doc.beside.get(&uri).and_then(|b| b.codes.clone());
-            let codes = own.or_else(|| ctx.codes.as_mut().and_then(|find| find(&l.source)));
+            let codes = own.or_else(|| ctx.look.as_mut().and_then(|look| look.codes(&l.source)));
             let classes: Vec<&Value> = list(v, "labelClasses").iter().filter(|c| kind(c) == "CIMLabelClass").collect();
             if super::codes::give(&mut l.style, codes.as_ref(), &classes) {
                 ctx.dropped(
@@ -808,15 +808,17 @@ fn layer(v: &Value, uri: &str, place: Place, reference_scale: f64, ctx: &mut Ctx
     let what = kind(v).to_string();
     let mut read = match what.as_str() {
         "CIMRasterLayer" | "CIMMosaicLayer" | "CIMImageServiceLayer" | "CIMImageMosaicSubLayer" => {
-            if let Some(c) = v.get("colorizer") {
-                raster::read(c, &mut style, ctx);
-            }
-            // How ArcGIS shows its attribute table; the values are the raster's own.
-            pass(v, "attributeTable", ctx);
             let source = match v.get("dataConnection").or_else(|| v.get("serviceConnection")) {
                 Some(c) => source::read(c, ctx).source,
                 None => Source::Other { provider: String::new() },
             };
+            if let Some(c) = v.get("colorizer") {
+                ctx.raster = Some(source.clone());
+                raster::read(c, &mut style, ctx);
+                ctx.raster = None;
+            }
+            // How ArcGIS shows its attribute table; the values are the raster's own.
+            pass(v, "attributeTable", ctx);
             bare(v, uri, "raster", source, Some(StandIn { geometry: GeometryType::None }))
         }
         "CIMTiledServiceLayer" | "CIMDynamicServiceLayer" | "CIMMapImageLayer" | "CIMWMSLayer" | "CIMWMTSLayer" | "CIMWCSLayer" => {
@@ -837,7 +839,9 @@ fn layer(v: &Value, uri: &str, place: Place, reference_scale: f64, ctx: &mut Ctx
         // (One without a renderer, in a web map, draws as its service says.)
         _ if v.get("featureTable").is_some() && (v.get("renderer").is_some() || what == "CIMFeatureLayer") => {
             let geometry = geometry(v);
+            ctx.ground_sizes = on(v, "useRealWorldSymbolSizes");
             renderer::read_layer(v, geometry, &mut style, ctx);
+            ctx.ground_sizes = false;
             style.labels = labels::read(v, geometry, ctx);
             feature_settings(v, &mut style, reference_scale, ctx);
             let (source, query) = data(v, ctx);
@@ -915,6 +919,12 @@ fn sublayers(v: &Value, source: &mut Source, ctx: &mut Ctx) {
 fn feature_settings(v: &Value, style: &mut Style, reference_scale: f64, ctx: &mut Ctx) {
     if reference_scale > 0.0 && on(v, "scaleSymbols") {
         style.reference_scale = Some(reference_scale * ARCGIS_SCALE);
+    }
+    // Symbols sized in meters grow with the map whatever its reference scale: a point is a meter
+    // at 1:2,835 (72 points to 0.0254 m). Labels are always in points.
+    if on(v, "useRealWorldSymbolSizes") {
+        style.reference_scale = Some(72.0 / 0.0254 * ARCGIS_SCALE);
+        style.fixed_labels = true;
     }
     if strs(v, "featureBlendingMode").is_some_and(|m| m != "Alpha") {
         ctx.dropped(LossCode::ApproximatedArcgisRenderer, "its features' blending with each other");

@@ -12,25 +12,30 @@ use crate::line_markers::{Pass, Run};
 use crate::{Canvas, Ctx, DashStarts, paint};
 
 /// Where a pattern of `steps` (dash, gap, …; even) starts and how much it is stretched to meet the
-/// ends of a line `len` long as `ends` asks: how far into the stretched pattern, and the factor.
-fn pattern_fit(ends: DashEnds, steps: &[f32], offset: f64, len: f64, closed: bool) -> (f64, f64) {
+/// two ends of a line `len` long as `ends` asks of each: how far into the stretched pattern, and
+/// the factor.
+pub(crate) fn pattern_fit(ends: [DashEnds; 2], steps: &[f32], offset: f64, len: f64, closed: bool) -> (f64, f64) {
     let period: f64 = steps.iter().map(|v| f64::from(*v)).sum();
     let first = f64::from(steps.first().copied().unwrap_or(0.0));
     let last = f64::from(steps.last().copied().unwrap_or(0.0));
-    // What the ends take besides whole rounds, and where in the pattern the line starts. Where a
-    // ring closes, its two ends are one.
-    let (extra, start) = match ends {
-        DashEnds::Free => return (offset, 1.0),
-        DashEnds::HalfDash => (0.0, first / 2.0),
-        DashEnds::FullDash if !closed => (first, 0.0),
-        DashEnds::FullGap if !closed => (last, period - last),
-        DashEnds::HalfGap => (0.0, period - last / 2.0),
-        DashEnds::FullDash | DashEnds::FullGap => (0.0, 0.0),
+    // Where in the pattern the line starts and where it ends. Where a ring closes, its two ends are
+    // one.
+    let place = |end: DashEnds, starts: bool| match end {
+        DashEnds::Free => None,
+        DashEnds::HalfDash => Some(first / 2.0),
+        DashEnds::HalfGap => Some(period - last / 2.0),
+        DashEnds::FullDash => Some(if starts || closed { 0.0 } else { first }),
+        DashEnds::FullGap => Some(if starts && !closed { period - last } else { period }),
     };
+    let (Some(start), Some(end)) = (place(ends[0], true), place(ends[1], false)) else { return (offset, 1.0) };
     if !(period > 0.0 && len > 0.0) {
         return (0.0, 1.0);
     }
-    let fewest = if ends == DashEnds::FullDash && extra > 0.0 { 0.0 } else { 1.0 };
+    // What the ends take besides whole rounds. A line too short for a round is one dash where both
+    // its ends are ink.
+    let extra = (end - start).rem_euclid(period);
+    let ink = |e: DashEnds| matches!(e, DashEnds::FullDash | DashEnds::HalfDash);
+    let fewest = if extra > 0.0 && ends.into_iter().all(ink) { 0.0 } else { 1.0 };
     let rounds = ((len - extra) / period).round().max(fewest);
     let k = len / (rounds * period + extra);
     (start * k, k)
@@ -60,7 +65,7 @@ fn pieces(
         }
         let whole = closed && cut0 == 0.0 && cut1 == 0.0;
         let laid = steps.map(|steps| {
-            let (start, k) = pattern_fit(fit.ends, steps, f64::from(fit.dash_offset * ppp), to - from, whole);
+            let (start, k) = pattern_fit([fit.ends; 2], steps, f64::from(fit.dash_offset * ppp), to - from, whole);
             (start, steps.iter().map(|v| (f64::from(*v) * k) as f32).collect::<Vec<f32>>())
         });
         let mut push = |piece: &[(f64, f64)], at: f64, len: f64, close: bool| -> bool {
@@ -162,25 +167,24 @@ fn cornered(runs: &[Run], fit: &LineFit, steps: &[f32], ppp: f32, size: (f64, f6
         }
         let end = |corner: bool| if corner { fit.corner_ends } else { fit.ends };
         // Its corners, between its two ends.
-        let mut stops = vec![(from, end(turned.is_some()), turned.is_some())];
+        let mut stops = vec![(from, end(turned.is_some()))];
         for (i, w) in pts.windows(3).enumerate() {
             if let ([a, b, c], Some((_, d))) = (w, run.span(i))
                 && d > from
                 && d < to
                 && held(a, b, c)
             {
-                stops.push((d, fit.corner_ends, true));
+                stops.push((d, fit.corner_ends));
             }
         }
-        stops.push((to, end(turned.is_some()), turned.is_some()));
+        stops.push((to, end(turned.is_some())));
         // Where there is ink, along the line.
         let mut on: Vec<(f64, f64)> = Vec::new();
         for w in stops.windows(2) {
-            let [(a, starts, _), (b, ends, corner)] = w else { continue };
+            let [(a, starts), (b, ends)] = w else { continue };
             let len = b - a;
-            let ends = if *corner { *ends } else { *starts };
             let whole = closed && turned.is_none();
-            let (start, k) = pattern_fit(ends, steps, f64::from(fit.dash_offset * ppp), len, whole);
+            let (start, k) = pattern_fit([*starts, *ends], steps, f64::from(fit.dash_offset * ppp), len, whole);
             let round = period * k;
             dashes += len / round * (steps.len() / 2) as f64;
             if !(round.is_finite() && dashes <= f64::from(crate::MAX_DASHES)) {

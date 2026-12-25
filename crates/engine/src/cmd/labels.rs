@@ -400,8 +400,9 @@ struct Drawn {
     /// Its name: the annotation's default name is made from the converted layer's, and a guide
     /// layer is found by its name.
     name: String,
-    /// The scale its symbols and labels are drawn at their size, which their offsets follow.
-    reference_scale: Option<f64>,
+    /// The scale its symbols and labels are drawn at their size, which their offsets follow, and
+    /// whether its labels don't.
+    reference_scale: (Option<f64>, bool),
     /// Its transparency: a wholly transparent layer's features are no obstacles to labels.
     transparency: f32,
     /// Its binding to the time slider, as text (the binding has no comparison of its own).
@@ -449,7 +450,7 @@ impl Stamp {
                     id: l.id,
                     instance: l.instance_id(),
                     name: l.name.clone(),
-                    reference_scale: l.reference_scale,
+                    reference_scale: (l.reference_scale, l.fixed_labels),
                     transparency: l.transparency,
                     time: l.time.as_ref().and_then(|t| serde_json::to_string(t).ok()),
                     visible: l.visible,
@@ -1979,7 +1980,7 @@ fn placed_sites(
     };
     // Each class's size, to tell a label drawn smaller: its own, or its expression's.
     let scale = map.scale();
-    let factor = l.size_factor(scale);
+    let factor = l.label_factor(scale);
     let sizes: Vec<(f32, Option<rustgis_map::label_by::LabelExprs>)> =
         l.labels.in_order().map(|c| (c.size, rustgis_map::label_by::LabelExprs::new(&c.by, &l.dataset, Some(scale)))).collect();
     // A label's angle is the screen's; the map's turns with it. The globe's is drawn as it is.

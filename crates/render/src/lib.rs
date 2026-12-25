@@ -52,6 +52,7 @@ mod single_image;
 mod square_labels;
 mod stroke_paths;
 pub mod svg;
+pub mod symbol_fonts;
 pub mod terrain;
 /// Test rasters, for this crate's tests and, with the `testing` feature, those over it.
 #[cfg(any(test, feature = "testing"))]
@@ -9178,7 +9179,7 @@ fn render_frame_attempt(
                 return Ok(());
             }
             if label_fields.iter().any(Option::is_some) {
-                let label_factor = layer.size_factor(label_scale);
+                let label_factor = layer.label_factor(label_scale);
                 // Each class's font, where it is installed. An export (`full_res_rasters`: see
                 // `render_frame`'s contract) waits for the font index; a frame on screen doesn't.
                 let find = if full_res_rasters { families::find_like } else { families::find_ready };
@@ -23365,6 +23366,7 @@ mod tests {
                 spacing: [20.0, 20.0],
                 displacement: [0.0, 0.0],
                 offset: [0.0, 0.0],
+                scatter: None,
             },
         };
         let inked = |m: &mut Map, marker| {
@@ -23435,6 +23437,7 @@ mod tests {
             spacing: [10.0, 10.0],
             displacement: [5.0, 0.0],
             offset: [0.0, 0.0],
+            scatter: None,
         };
         m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { level: None, color: Some(blue), pattern: dots }];
         let r = render(&mut m, &view).unwrap();
@@ -23743,6 +23746,7 @@ mod tests {
             spacing: [8.0, 8.0],
             displacement: [0.0, 0.0],
             offset: [0.0, 0.0],
+            scatter: None,
         };
         l.fill_layers = vec![
             FillLayer { level: Some(0), color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid },
@@ -24662,6 +24666,7 @@ mod tests {
                     spacing: [4.0, 4.0],
                     displacement: [0.0, 0.0],
                     offset: [0.0, 0.0],
+                    scatter: None,
                 },
             }];
             let r = render(&mut m, &view).unwrap();

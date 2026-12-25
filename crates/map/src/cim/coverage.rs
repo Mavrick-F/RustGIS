@@ -42,7 +42,9 @@ pub fn report_unread(doc: &Value, ctx: &mut Ctx) {
         }
         for (key, value) in v.as_object().into_iter().flatten() {
             let own = || unlooked::odd(name, key, value, v).map(|(code, text)| (code, text.to_string()));
-            if let Some((code, text)) = odd(name, key, value).or_else(own) {
+            if let Some((code, text)) =
+                odd(name, key, value).filter(|(c, _)| *c == LossCode::DroppedArcgisType || !unlooked::for_others(key, v)).or_else(own)
+            {
                 count(if code == LossCode::DroppedArcgisType { NoteKind::Skipped } else { NoteKind::Approximated }, code, text);
             }
         }
@@ -172,6 +174,28 @@ mod tests {
         assert_eq!(notes(&json!({"type": "CIMTextSymbol", "wordSpacing": 100, "kerning": false})), []);
         let said = notes(&json!({"type": "CIMTextSymbol", "wordSpacing": 150}));
         assert_eq!(said, [(Some(LossCode::DroppedArcgisSymbol), "the space between words of text".into())]);
+    }
+
+    /// Each rule of label placement no reader looks at says which it is, once.
+    #[test]
+    fn a_label_rule_not_followed_is_named() {
+        let rules = |of: &str, with: Value| {
+            let mut v = json!({"type": "CIMMaplexLabelPlacementProperties", "featureType": of});
+            v.as_object_mut().unwrap().extend(with.as_object().unwrap().clone());
+            notes(&v).into_iter().map(|(code, text)| (code == Some(LossCode::ApproximatedArcgisLabel), text)).collect::<Vec<_>>()
+        };
+        let usual =
+            json!({"labelPriority": -1, "removeExtraWhiteSpace": true, "connectionType": "Unambiguous", "labelLargestPolygon": true});
+        assert_eq!(rules("Line", usual), []);
+        let asks =
+            json!({"labelPriority": 3, "removeExtraWhiteSpace": false, "connectionType": "MinimizeLabels", "labelLargestPolygon": false});
+        let mut said = rules("Line", asks.clone());
+        said.sort();
+        let of = |texts: &[&str]| texts.iter().map(|t| (true, t.to_string())).collect::<Vec<_>>();
+        let lines = "lines that meet labeled as one, to have fewer labels";
+        assert_eq!(said, of(&["extra spaces kept in labels", lines, "which labels are placed first"]));
+        // A rule for lines isn't one for points.
+        assert_eq!(rules("Point", asks).len(), 2);
     }
 
     #[test]

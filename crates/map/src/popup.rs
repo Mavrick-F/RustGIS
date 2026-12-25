@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rustgis_data::arcade::{self, Codes, Context, Domain, Row};
-use rustgis_data::{Dataset, ValueRef};
+use rustgis_data::{Dataset, ValueRef, progress};
 use serde::{Deserialize, Serialize};
 
 use crate::design::{Design, DomainKind};
@@ -37,6 +37,14 @@ pub struct Popup {
     /// From the top down.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<Part>,
+}
+
+impl Popup {
+    /// Its scripts, the parts' own among them.
+    fn sources(&self) -> impl Iterator<Item = &str> {
+        let own = self.parts.iter().filter_map(|p| if let Part::Arcade { script, .. } = p { Some(script.as_str()) } else { None });
+        self.scripts.iter().map(|s| s.arcade.as_str()).chain(own)
+    }
 }
 
 /// An Arcade script whose result a template or a table names as `expression/name`.
@@ -380,38 +388,77 @@ pub fn codes(design: &Design) -> Codes {
     }
 }
 
-/// Fills in the pop-up of `layer` for a row; `None` when it has none of its own.
+/// The pop-up of `layer` filled in for a row; `None` when it has none of its own, and when the run
+/// it is part of is cancelled. Its scripts run here, each to its step limit at most
+/// ([`arcade::Limits`]); a window fills it in on a thread of its own ([`Question`]).
 pub fn show(map: &Map, layer: &Layer, row: usize, scale: f64) -> Option<Shown> {
-    let popup = layer.popup.as_ref()?;
-    layer.dataset.features.row(row)?;
-    let fill = Fill {
-        map,
-        layer,
-        popup,
-        row,
-        scale,
-        codes: codes(&layer.design),
-        tables: RefCell::default(),
-        problems: RefCell::default(),
-        known: RefCell::default(),
-    };
-    let title = fill.template(&popup.title);
-    let mut parts = Vec::new();
-    for part in popup.parts.iter().take(MAX_PARTS) {
-        fill.part(part, &mut parts);
+    Question::new(map, layer, row, scale)?.answer().ok()
+}
+
+/// All that filling in a layer's own pop-up for one feature reads, taken from the map so that it
+/// can be done on another thread. The rows are shared with the layers, not copied.
+pub struct Question {
+    popup: Popup,
+    dataset: Dataset,
+    design: Design,
+    row: usize,
+    scale: f64,
+    /// The map's layers as scripts read them; none when no script does.
+    tables: Vec<(String, Arc<Dataset>)>,
+}
+
+impl Question {
+    /// `None` when the layer has no pop-up of its own, or not that row.
+    pub fn new(map: &Map, layer: &Layer, row: usize, scale: f64) -> Option<Question> {
+        let popup = layer.popup.clone()?;
+        layer.dataset.features.row(row)?;
+        let mut tables = Vec::new();
+        let reads = |s: &str| {
+            let s = s.to_ascii_lowercase();
+            ["featureset", "$layer", "$map"].iter().any(|w| s.contains(w))
+        };
+        if popup.sources().any(reads) {
+            // A layer read a view at a time would answer for the rows in view alone, so it isn't
+            // among them.
+            let whole = |l: &&Layer| !l.dataset.windowed && !l.is_raster();
+            let own = std::iter::once(layer).filter(whole).map(|l| ("$layer".to_string(), Arc::new(l.dataset.clone())));
+            tables.extend(own.chain(map.layers.iter().filter(whole).map(|l| (l.name.clone(), Arc::new(l.dataset.clone())))));
+        }
+        Some(Question { popup, dataset: layer.dataset.clone(), design: layer.design.clone(), row, scale, tables })
     }
-    Some(Shown { title: title.trim().to_string(), parts, problems: fill.problems.into_inner() })
+
+    /// Whether scripts run to answer it: without any, filling it in only writes out a row.
+    pub fn runs_scripts(&self) -> bool {
+        self.popup.sources().next().is_some()
+    }
+
+    /// The pop-up filled in. It counts its parts for the progress and looks at Cancel between them
+    /// and within each script.
+    pub fn answer(&self) -> rustgis_data::Result<Shown> {
+        let fill = Fill {
+            layers: self.tables.iter().map(|(n, d)| (n.as_str(), d.clone())).collect(),
+            asked: self,
+            codes: codes(&self.design),
+            problems: RefCell::default(),
+            known: RefCell::default(),
+        };
+        let parts = || self.popup.parts.iter().take(MAX_PARTS);
+        progress::begin(parts().count() + 1);
+        let title = fill.template(&self.popup.title);
+        progress::step(1)?;
+        let mut shown = Vec::new();
+        for part in parts() {
+            fill.part(part, &mut shown);
+            progress::step(1)?;
+        }
+        Ok(Shown { title: title.trim().to_string(), parts: shown, problems: fill.problems.into_inner() })
+    }
 }
 
 struct Fill<'a> {
-    map: &'a Map,
-    layer: &'a Layer,
-    popup: &'a Popup,
-    row: usize,
-    scale: f64,
+    asked: &'a Question,
+    layers: Vec<(&'a str, Arc<Dataset>)>,
     codes: Codes,
-    /// The map's layers as scripts read them, made when one does.
-    tables: RefCell<Option<Vec<(&'a str, Arc<Dataset>)>>>,
     problems: RefCell<Vec<String>>,
     /// The scripts' results so far.
     known: RefCell<HashMap<String, String>>,
@@ -446,7 +493,7 @@ impl Fill<'_> {
         if let Some(tag) = script_name(name) {
             return self.script(tag);
         }
-        let (ds, design) = (&self.layer.dataset, &self.layer.design);
+        let (ds, design) = (&self.asked.dataset, &self.asked.design);
         let Some(i) = ds.field_index(name) else {
             // A database's own numbering isn't kept, so nobody misses it.
             if !["objectid", "fid", "oid"].iter().any(|own| name.eq_ignore_ascii_case(own)) {
@@ -454,7 +501,7 @@ impl Fill<'_> {
             }
             return None;
         };
-        let value = ds.value(self.row, i);
+        let value = ds.value(self.asked.row, i);
         if let Some(said) = design.domain(name).and_then(|d| d.describe(value)) {
             return Some(said.to_string());
         }
@@ -471,7 +518,7 @@ impl Fill<'_> {
         if let Some(t) = self.known.borrow().get(tag) {
             return Some(t.clone());
         }
-        let Some(script) = self.popup.scripts.iter().take(MAX_SCRIPTS).find(|s| s.name.eq_ignore_ascii_case(tag)) else {
+        let Some(script) = self.asked.popup.scripts.iter().take(MAX_SCRIPTS).find(|s| s.name.eq_ignore_ascii_case(tag)) else {
             self.problem(format!("no expression named {tag}"));
             return None;
         };
@@ -484,18 +531,14 @@ impl Fill<'_> {
     fn run(&self, source: &str, what: &str) -> Option<arcade::Value> {
         let what = if what.is_empty() { "an expression" } else { what };
         let result = arcade::read(source).map_err(|e| e.to_string()).and_then(|program| {
-            let row = Row { ds: &self.layer.dataset, row: self.row };
-            let mut tables = self.tables.borrow_mut();
-            if tables.is_none() && (source.contains("FeatureSet") || program.globals().any(|g| g == "layer" || g == "map")) {
-                // Their rows are shared, not copied. A layer read a view at a time would answer for
-                // the rows in view alone, so it isn't among them.
-                let whole = |l: &&Layer| !l.dataset.windowed && !l.is_raster();
-                let own = std::iter::once(self.layer).filter(whole).map(|l| ("$layer", Arc::new(l.dataset.clone())));
-                let all = self.map.layers.iter().filter(whole).map(|l| (l.name.as_str(), Arc::new(l.dataset.clone())));
-                *tables = Some(own.chain(all).collect());
-            }
-            let layers = tables.as_deref().unwrap_or_default();
-            let ctx = Context { feature: Some(&row), scale: Some(self.scale), codes: Some(&self.codes), layers, ..Context::default() };
+            let row = Row { ds: &self.asked.dataset, row: self.asked.row };
+            let ctx = Context {
+                feature: Some(&row),
+                scale: Some(self.asked.scale),
+                codes: Some(&self.codes),
+                layers: &self.layers,
+                ..Context::default()
+            };
             program.eval(&ctx).map_err(|e| e.to_string())
         });
         result.map_err(|e| self.problem(format!("{what}: {e}"))).ok()
@@ -512,7 +555,7 @@ impl Fill<'_> {
             }
             Part::Fields { title, rows } => {
                 let rows = if rows.is_empty() {
-                    let all = self.layer.dataset.fields.iter().take(MAX_ROWS);
+                    let all = self.asked.dataset.fields.iter().take(MAX_ROWS);
                     all.filter_map(|f| Some((f.display().to_string(), self.named(&f.name, "")?))).collect()
                 } else {
                     rows.iter().take(MAX_ROWS).filter_map(|r| Some((self.label(r), self.named(&r.field, &r.format)?))).collect()
@@ -538,10 +581,10 @@ impl Fill<'_> {
             return row.label.clone();
         }
         if let Some(tag) = script_name(&row.field) {
-            let script = self.popup.scripts.iter().find(|s| s.name.eq_ignore_ascii_case(tag) && !s.title.is_empty());
+            let script = self.asked.popup.scripts.iter().find(|s| s.name.eq_ignore_ascii_case(tag) && !s.title.is_empty());
             return script.map_or(tag, |s| &s.title).to_string();
         }
-        let ds = &self.layer.dataset;
+        let ds = &self.asked.dataset;
         ds.field_index(&row.field).and_then(|i| ds.fields.get(i)).map_or(row.field.as_str(), |f| f.display()).to_string()
     }
 
