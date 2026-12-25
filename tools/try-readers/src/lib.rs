@@ -334,9 +334,18 @@ impl Reader {
         let (file, g, v) = self.grid(name)?;
         let shape = &v.shape;
         let select = selection(shape, at);
-        let (stored, notes) = file.read_with(&self.held, None, g.index, &select, &Default::default())?;
+        let (stored, mut notes) = file.read_with(&self.held, None, g.index, &select, &Default::default())?;
         let hash = hash(stored.to_f64().unwrap_or_default().iter().map(|x| (*x as f32).to_bits()));
-        let values: Vec<f32> = cf::Packing::of(v).unpack(&stored).unwrap_or_default().iter().map(|x| *x as f32).collect();
+        let mut packing = cf::Packing::of(v);
+        // MODIS vegetation indices give 10000 to divide by; every other file's scale multiplies.
+        let land = |a: &rustgis_hdf::netcdf::Attribute| {
+            a.name.starts_with("StructMetadata") && a.values.text().is_some_and(|t| t.contains("MODIS_"))
+        };
+        if v.datatype.is_number() && packing.scale > 1.0 && file.attributes().iter().any(land) {
+            notes.push(format!("values are divided by the scale factor the file gives, {}, as MODIS land products mean it", packing.scale));
+            packing.scale = 1.0 / packing.scale;
+        }
+        let values: Vec<f32> = packing.unpack(&stored).unwrap_or_default().iter().map(|x| *x as f32).collect();
         let mut sorted: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).step_by((values.len() / 50_000).max(1)).collect();
         sorted.sort_unstable_by(f32::total_cmp);
         let pick = |f: f64| sorted.get(((sorted.len().saturating_sub(1)) as f64 * f) as usize).copied().unwrap_or(0.0);

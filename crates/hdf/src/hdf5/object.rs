@@ -294,11 +294,10 @@ impl Object {
             };
             found.push((order, self.parse_attribute(src, &data, tracked.then_some(order))?));
         }
-        // Without an order they stay as the tree has them, by the names' hashes, which is how
-        // libhdf5 lists them.
-        if tracked {
-            found.sort_by_key(|(order, _)| *order);
-        }
+        // The tree goes by the names' hashes. An order may be stored though the object says it
+        // keeps none: 0 for the attributes from before the tree was made, and more for later ones.
+        // libhdf5 lists them by it.
+        found.sort_by_key(|(order, _)| *order);
         attributes.extend(found.into_iter().map(|(_, attribute)| attribute));
         Ok(())
     }

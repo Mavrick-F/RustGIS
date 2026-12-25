@@ -279,7 +279,7 @@ impl Dump<'_> {
         }
         let name = escape_name(&a.name);
         write!(self.out, "{pad}\t\t")?;
-        if a.datatype == Type::String || matches!(a.datatype, Type::User(_)) && !a.values.is_empty() {
+        if a.datatype == Type::String || matches!(a.datatype, Type::User(_)) {
             write!(self.out, "{} ", self.type_name(a.datatype, group))?;
         }
         // A word that starts a section would be taken for one next to a colon.
@@ -392,7 +392,7 @@ impl Dump<'_> {
         let rank = v.shape.len();
         write!(self.out, "\n{pad} {name} =")?;
         let mut text = Vec::new();
-        let mut lines = Lines { out: &mut text, at: pad.len() + name.len() + 4, pad: pad.len() };
+        let mut lines = Lines { out: &mut text, at: pad.len() + v.name.len() + 4, pad: pad.len() };
         if rank <= 1 {
             lines.raw(" ");
         }
