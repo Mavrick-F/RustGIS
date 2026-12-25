@@ -104,8 +104,7 @@ fn simple_symbols_are_as_long_wide_and_far_apart_as_arcgis_draws_them() {
     assert_eq!(graphic["symbol"]["symbolLayers"][0]["type"], "CIMSolidFill");
 }
 
-/// ArcGIS Pro draws unique values class by class, its map services with the first on top; a service
-/// published from ArcMap doesn't.
+/// ArcGIS draws unique values class by class; a layer published from ArcMap doesn't.
 #[test]
 fn unique_values_draw_class_by_class() {
     let of = |more: Value| {
@@ -116,11 +115,11 @@ fn unique_values_draw_class_by_class() {
         assert!(report.notes.is_empty(), "{:?}", report.notes);
         maps[0].layers[1].style.class_order
     };
-    use crate::ClassOrder::{Features, FirstOnTop, LastOnTop};
+    use crate::ClassOrder::{Features, LastOnTop};
     assert_eq!(of(json!({})), Some(LastOnTop));
-    assert_eq!(of(json!({"currentVersion": 11.5, "canModifyLayer": true})), Some(FirstOnTop));
+    assert_eq!(of(json!({"currentVersion": 11.5, "canModifyLayer": true})), Some(LastOnTop));
     assert_eq!(of(json!({"currentVersion": 10.61, "canModifyLayer": true})), Some(Features));
-    assert_eq!(of(json!({"currentVersion": 10.61, "canModifyLayer": true, "cimVersion": "2.2.0"})), Some(FirstOnTop));
+    assert_eq!(of(json!({"currentVersion": 10.61, "canModifyLayer": true, "cimVersion": "2.2.0"})), Some(LastOnTop));
 }
 
 #[test]
