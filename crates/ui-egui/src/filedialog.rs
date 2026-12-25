@@ -162,7 +162,11 @@ mod desktop {
             "geolibre" => (with_filter(dialog, crate::tl!("GeoLibre project"), crate::GEOLIBRE_EXTS), false),
             "qgisProject" => (with_filter(dialog, crate::tl!("QGIS project"), QGIS_PROJECT), false),
             "arcgisProject" => (
-                with_filter(dialog, crate::tl!("ArcGIS Pro project, map, layer file or layout"), &rustgis_engine::map::cim::EXTENSIONS),
+                with_filter(
+                    dialog,
+                    crate::tl!("ArcGIS Pro project, map, layer file or layout"),
+                    &rustgis_engine::map::cim::DESKTOP_EXTENSIONS,
+                ),
                 false,
             ),
             "layout" => (with_filter(dialog, crate::tl!("RustGIS layout"), LAYOUT), false),

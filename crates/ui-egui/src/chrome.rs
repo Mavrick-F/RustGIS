@@ -2012,6 +2012,7 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "project.importGeolibre" => OpenItem("geolibreProject"),
         "project.importQgis" => OpenItem("qgisProject"),
         "project.importArcgis" => OpenItem("arcgisProject"),
+        "project.convertArcgis" => Command("ui.convertArcgis"),
         "style.save" => SaveItem("styles"),
         "style.exportQgis" => SaveItem("qgisStyle"),
         "raster.curve" => Pane(RightPane::Symbology),

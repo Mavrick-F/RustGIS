@@ -145,6 +145,11 @@ fn start(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let _ = app.run("ui.openItem", json!({"kind": "arcgisProject"}));
             app.ui.backstage = false;
         }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        if card(ui, t, "Convert ArcGIS Files…", "Every ArcGIS file of a folder, as projects", "project_layers") {
+            let _ = app.run("ui.convertArcgis", Value::Null);
+            app.ui.backstage = false;
+        }
     });
     if app.opens_files() {
         ui.add_space(28.0);

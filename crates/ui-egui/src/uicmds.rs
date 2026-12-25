@@ -98,6 +98,7 @@ pub(crate) const UI_COMMANDS: &[UiCommand] = &[
     UiCommand { shortcut: Shortcut::Portable, ..UiCommand::new("ui.about") },
     UiCommand::new("ui.addFile"),
     UiCommand::new("ui.addFolder"),
+    UiCommand::new("ui.convertArcgis"),
     UiCommand::new("ui.addPicture"),
     UiCommand::new("ui.animationPlay"),
     UiCommand::new("ui.annotationAssignClass"),

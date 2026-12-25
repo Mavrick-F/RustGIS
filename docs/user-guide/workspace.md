@@ -824,12 +824,15 @@ layer's style isn't written.
 
 ### ArcGIS Pro projects, layer files and styles
 
+[Coming from ArcGIS Pro](from-arcgis.md) walks through a move; this section has the details.
+
 An ArcGIS Pro project (`.aprx`), map (`.mapx`), layer file (`.lyrx`) or layout (`.pagx`) opens as
 new maps of the current project: **Open** on the desktop or in the browser, a drop on the window, or
 **Project › New › ArcGIS Project…**
 (`project.importArcgis={"path": "…/towns.aprx"}`). The files of ArcGIS Pro 1 to 3 are read, in the
 XML of the older versions too. A project of several maps brings them all, the first one shown;
-`"map"` picks one by its name. On the desktop, a package (`.ppkx`, `.mpkx`, `.lpkx`) given to
+`"map"` picks one by its name. `"sources"` gives layers whose data has moved the files to read
+instead, each by the layer's name: `"sources": {"Roads": "…/roads.gpkg"}`. On the desktop, a package (`.ppkx`, `.mpkx`, `.lpkx`) given to
 `project.importArcgis` is unpacked as [Add Data](data.md) unpacks it, and its project, map or layer
 file opened with the data beside it. The import is one undo step; on the desktop it runs in the
 background, with progress and Cancel.
@@ -874,7 +877,7 @@ or on the desktop their address
 viewer's link, an item's id, or a service's address (`…/MapServer`, `…/FeatureServer/0`). What is
 public is read: RustGIS sends no login here.
 
-**Convert ArcGIS Projects**
+**Project › New › Convert ArcGIS Files…**
 (`project.convertArcgis={"path": "…/maps", "folder": "…/converted"}`, on the desktop, the command line
 and in Python) converts every ArcGIS Pro file and package of a folder and those below it to `.rgis`
 projects, in the same folders, or with `"url"` every public item of a portal's group. Beside each

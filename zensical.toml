@@ -32,6 +32,7 @@ nav = [
     "user-guide/layouts.md",
     "user-guide/sharing.md",
     "user-guide/workspace.md",
+    "user-guide/from-arcgis.md",
     "user-guide/field-work.md",
     "user-guide/assistant.md",
   ] },
