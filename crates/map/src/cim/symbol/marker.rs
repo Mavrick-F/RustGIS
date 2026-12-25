@@ -3,6 +3,8 @@
 //! ([`marks`]): a plain circle or square where that is all there is, else an SVG picture of all
 //! the areas and lines, with characters and images as marks of their own.
 
+use std::collections::HashSet;
+
 use base64::Engine;
 use serde_json::Value;
 
@@ -510,6 +512,9 @@ fn styled(v: &Value) -> String {
     }
 }
 
+/// The most characters of absent fonts notes name each by its number.
+const NAMED_CHARACTERS: usize = 8;
+
 fn character(v: &Value, ctx: &mut Ctx) -> Vec<Piece> {
     let size = num_or(v, "size", 10.0).max(0.0);
     let code = num_or(v, "characterIndex", 0.0).clamp(0.0, 1_114_111.0) as u32;
@@ -540,10 +545,18 @@ fn character(v: &Value, ctx: &mut Ctx) -> Vec<Piece> {
     };
     let (parts, known) = glyph::shape(font, code);
     // (One whose shape isn't known is named by its number, to be looked up in the font's table.)
-    let which = if known { "characters".to_string() } else { format!("character {code}") };
-    let how = if known { "plain shapes like them" } else { "a circle" };
+    let how = if known { "plain shapes like them" } else { "circles" };
     let font: String = font.chars().take(40).collect();
-    ctx.approximated(LossCode::ApproximatedArcgisSymbol, format!("{which} of the font {font:?}, {why}, drawn as {how}"));
+    let of = |which: &str| format!("{which} of the font {font:?}, {why}, drawn as {how}");
+    let named = of(&format!("character {code}"));
+    let text = if known {
+        of("characters")
+    } else {
+        // A document that goes through a whole font names the first few.
+        let others: HashSet<&str> = ctx.report.notes.iter().map(|n| n.text.as_str()).filter(|t| t.starts_with("character ")).collect();
+        if others.len() < NAMED_CHARACTERS || others.contains(named.as_str()) { named } else { of("other characters") }
+    };
+    ctx.approximated(LossCode::ApproximatedArcgisSymbol, text);
     parts
         .into_iter()
         .flat_map(|p| match p {

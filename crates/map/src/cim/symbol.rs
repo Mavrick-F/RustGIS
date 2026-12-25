@@ -747,8 +747,10 @@ fn placed(l: &Value, marks: &[Mark], fx: &Effects, ctx: &mut Ctx) -> Vec<FillLay
             let random = word(p, "gridType", &["Fixed", "Random", "RandomFixedQuantity"], SYMBOL, ctx).starts_with("Random");
             let scatter = random.then(|| {
                 ctx.approximated(SYMBOL, "randomly placed fill markers, strewn as thickly but not each in ArcGIS's place");
-                // (In percent; the seed is any whole number.)
-                let amount = (num_or(p, "randomness", 100.0) / 100.0).clamp(0.0, 1.0) as f32;
+                // In percent of a third of a step each way, two thirds of the cell: as measured of 4,272
+                // markers 3 apart that ArcGIS drew at 85, spread evenly to 0.85 each way. (The seed is any
+                // whole number.)
+                let amount = (num_or(p, "randomness", 100.0) / 150.0).clamp(0.0, 2.0 / 3.0) as f32;
                 Scatter { amount, seed: num_or(p, "seed", 0.0) as i64 as u32 }
             });
             if num_or(p, "gridAngle", 0.0) != 0.0 {

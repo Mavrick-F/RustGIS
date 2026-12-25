@@ -198,7 +198,8 @@ fn markers_in_a_polygon_are_its_dots() {
     let (d, notes) = drawn(&poly(json!([m])), GeometryType::Polygon);
     assert!(notes.len() == 1 && notes[0].contains("randomly placed"), "{notes:?}");
     let Some(FillPattern::Dots { scatter: Some(s), .. }) = d.fills.first().map(|f| f.pattern) else { panic!("{d:?}") };
-    assert_eq!((s.amount, s.seed), (0.85, 13));
+    // 0.85 of a third of a step each way.
+    assert!((1.5 * s.amount - 0.85).abs() < 1e-6 && s.seed == 13, "{s:?}");
 }
 
 #[test]
@@ -754,6 +755,10 @@ fn an_installed_symbol_font_draws_its_own_characters() {
         assert!(d.is_some() && notes.len() == 1 && notes[0].contains(font) && notes[0].contains(what), "{notes:?}");
     };
     said("Made Up Signs", 66, Some(here), "character 66 ");
+    // One of no known shape says which it is, the first eight of a document.
+    let many = json!((60..70).map(|c| sign("Made Up Signs", c)).collect::<Vec<_>>());
+    let (_, notes) = with(&many, |v, ctx| v.as_array().unwrap().iter().filter_map(|v| symbol::read(v, GeometryType::Point, ctx)).count());
+    assert!(notes.len() == 9 && notes[0].starts_with("character 60 ") && notes[8].starts_with("other characters "), "{notes:?}");
     said("Wingdings", 108, Some(here), "isn't installed here");
     said("Wingdings", 108, None, "plain shapes");
     said("Wingdings", 108, Some(|_, _, _| FontGlyph::OutOfReach), "browser");

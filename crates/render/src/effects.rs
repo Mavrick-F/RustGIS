@@ -1570,7 +1570,6 @@ pub(crate) fn extrude_tilted(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod spool_tests {
     use super::*;
-    use rustgis_geom::Coord;
     #[test]
     fn spool_payload_preserves_all_float_bits_and_large_finite_centres() {
         let symbol = Symbol { stroke_width: f32::NAN, size: f32::INFINITY, ..Symbol::default_for(rustgis_data::GeometryType::Polygon, 1) };
