@@ -157,6 +157,9 @@ fn strs<'v>(v: &'v Value, key: &str) -> Option<&'v str> {
 /// The kinds of file read here, by their extensions.
 pub const EXTENSIONS: [&str; 4] = ["aprx", "mapx", "lyrx", "pagx"];
 
+/// The kinds of file `project.importArcgis` opens on the desktop: those, and the packages of them.
+pub const DESKTOP_EXTENSIONS: [&str; 7] = ["aprx", "mapx", "lyrx", "pagx", "ppkx", "mpkx", "lpkx"];
+
 /// Whether a file name or path is one of theirs, ignoring case.
 pub fn is_file(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, e)| EXTENSIONS.iter().any(|x| e.trim_end().eq_ignore_ascii_case(x)))

@@ -606,7 +606,7 @@ pub fn commands() -> Vec<C> {
                     // A new character keeps the family of the one before; a family alone changes a character's.
                     match (ch, was, font) {
                         (Some(c), _, _) => sym.marker = Marker::Char(Glyph::new(c, font.unwrap_or(was.map_or("", |g| g.font.as_str())))),
-                        (None, Some(g), Some(fam)) => sym.marker = Marker::Char(Glyph::new(g.ch, fam)),
+                        (None, Some(g), Some(fam)) => sym.marker = Marker::Char(Glyph { ink_middle: g.ink_middle, ..Glyph::new(g.ch, fam) }),
                         _ => {}
                     }
                     if let Some(sz) = size {
@@ -2234,7 +2234,7 @@ fn keep_pictures<'a>(slots: impl Iterator<Item = &'a mut Picture>, new: Vec<&str
 /// the call can't be refused any more, so a refused one keeps no font name.
 fn keep_font(m: &mut Marker, v: &Value) {
     if let Marker::Char(g) = m {
-        *g = Glyph::new(g.ch, v.get("font").and_then(Value::as_str).unwrap_or_default());
+        *g = Glyph { ink_middle: g.ink_middle, ..Glyph::new(g.ch, v.get("font").and_then(Value::as_str).unwrap_or_default()) };
     }
 }
 

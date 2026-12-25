@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::open::Document;
+use super::open::{self, Document};
 use super::{
     ARCGIS_SCALE, Ctx, Project, ProjectGroup, ProjectLayer, Source, Style, coverage, kind, labels, layout, popup, raster, renderer, source,
     strs, symbol,
@@ -124,6 +124,15 @@ pub(super) fn read(doc: &Document, ctx: &mut Ctx) -> Vec<Project> {
         layers(doc, &doc.layers, &doc.tables, 0.0, &mut project, ctx);
         projects.push(project);
     }
+    // The name of the group each layer is in, by the layer's address.
+    let mut groups: HashMap<String, &str> = HashMap::new();
+    if !doc.layouts.is_empty() {
+        for group in doc.parts.iter().map(|p| &p.value).filter(|v| is_group(v)) {
+            for held in list(group, "layers").iter().filter_map(Value::as_str) {
+                groups.entry(open::address(held)).or_insert(strs(group, "name").unwrap_or_default());
+            }
+        }
+    }
     for &at in &doc.layouts {
         let Some(part) = doc.parts.get(at) else { continue };
         ctx.layer = strs(&part.value, "name").unwrap_or_default().to_string();
@@ -138,13 +147,23 @@ pub(super) fn read(doc: &Document, ctx: &mut Ctx) -> Vec<Project> {
             }
             if let Some(p) = projects.first_mut() {
                 // A layer in one symbol is listed by that symbol's own label.
+                for legend in &mut l.legends {
+                    let mut named = "";
+                    for listed in legend.layers.iter_mut().filter(|l| l.grouped) {
+                        let group = groups.get(&open::address(&listed.uri)).copied().unwrap_or_default();
+                        // Once, over the first of those in a row.
+                        listed.group = (!group.is_empty() && group != named).then(|| group.chars().take(500).collect());
+                        named = group;
+                    }
+                }
                 for listed in l.legends.iter_mut().flat_map(|l| &mut l.layers) {
                     let renderer = doc.part(&listed.uri).and_then(|layer| layer.get("renderer"));
                     let label = renderer.filter(|r| kind(r) == "CIMSimpleRenderer").and_then(|r| r.get("label")).and_then(Value::as_str);
                     if listed.headed {
                         listed.heading = over_classes(doc.part(&listed.uri), ctx);
                     }
-                    listed.label = label.map(str::trim).filter(|l| !l.is_empty()).map(|l| l.chars().take(500).collect());
+                    // A blank one leaves its patch alone; with none, its name is there.
+                    listed.label = label.filter(|l| !l.is_empty()).map(|l| l.trim().chars().take(500).collect());
                 }
                 p.layouts.push(l);
             }
@@ -459,9 +478,8 @@ fn layers(doc: &Document, top: &[String], tables: &[String], reference_scale: f6
                 l.source = source.clone();
             }
             l.style.cluster.clone_from(&beside.cluster);
-            use crate::symbology::Renderer::{Graduated, Unique};
-            if beside.served && matches!(l.style.renderer, Some(Unique { .. } | Graduated { .. })) {
-                l.style.class_order = Some(crate::ClassOrder::FirstOnTop);
+            if beside.served {
+                l.style.class_order = l.style.renderer.as_ref().map(served_order);
             }
             if let Some(s) = beside.reference_scale {
                 l.style.reference_scale = Some(s * ARCGIS_SCALE);
@@ -759,6 +777,20 @@ fn geometry(v: &Value) -> GeometryType {
         Some("Line") => GeometryType::Polyline,
         Some("Polygon") => GeometryType::Polygon,
         _ => GeometryType::None,
+    }
+}
+
+/// The order a map service of ArcGIS Pro draws `r`'s classes in (measured from services' own
+/// pictures): unique values by their value, the last on top, however its legend lists them; class
+/// breaks from the highest down.
+fn served_order(r: &crate::Renderer) -> crate::ClassOrder {
+    match r {
+        crate::Renderer::Unique { classes, .. } if classes.len() > 1 && classes.windows(2).all(|w| matches!(w, [a, b] if a.0 > b.0)) => {
+            crate::ClassOrder::FirstOnTop
+        }
+        crate::Renderer::Unique { .. } => crate::ClassOrder::LastOnTop,
+        crate::Renderer::Graduated { .. } => crate::ClassOrder::FirstOnTop,
+        _ => crate::ClassOrder::Features,
     }
 }
 

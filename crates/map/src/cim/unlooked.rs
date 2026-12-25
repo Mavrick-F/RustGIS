@@ -58,7 +58,7 @@ pub const LOST: &[Lost] = &[
     l("contourMaximumAngle", "0 90", ApproximatedArcgisLabel, RULES),
     l("maximumNumberOfLines minimumNumberOfCharsPerLine", "0 3", ApproximatedArcgisLabel, RULES),
     l("labelLargestPolygon enableConnection removeExtraWhiteSpace avoidPolygonHoles canRemoveOverlappingLabel \
-       measureFromClippedFeatureGeometry useLineDirection trimStackingSeparators splitAfter parallel", "true", ApproximatedArcgisLabel, RULES),
+       measureFromClippedFeatureGeometry useLineDirection trimStackingSeparators splitAfter", "true", ApproximatedArcgisLabel, RULES),
     l("aboveStart aboveAlong aboveEnd belowStart belowAlong belowEnd centerStart centerAlong centerEnd \
        aboveBefore aboveAfter belowBefore belowAfter centerBefore centerAfter", "0 3", ApproximatedArcgisLabel, RULES),
     l("stacking", "0 1", ApproximatedArcgisLabel, RULES),
@@ -74,8 +74,7 @@ pub const LOST: &[Lost] = &[
     l("maximumCharacterSpacing maximumWordSpacing", "0 100 150 200", ApproximatedArcgisLabel, RULES),
     l("minimumEndOfStreetClearance preferredEndOfStreetClearance polygonAnchorPointPerimeterInset maxDistanceFromTarget", "0", ApproximatedArcgisLabel, RULES),
     of("CIMMaplexOffsetAlongLineProperties", "distance tolerance", "0", ApproximatedArcgisLabel, RULES),
-    l("drawUnplacedLabels", "false", DroppedArcgisLabel, "labels without room, drawn in a color of their own"),
-    l("rotateLabelWithDisplay", "false", DroppedArcgisLabel, "labels turned with the map"),
+    l("separator", ",", ApproximatedArcgisLabel, RULES),
     // Text.
     l("wordSpacing", "0 100", DroppedArcgisSymbol, "the space between words of text"),
     l("indentBefore indentAfter indentFirstLine", "0", DroppedArcgisSymbol, INDENT),
@@ -100,13 +99,11 @@ pub const LOST: &[Lost] = &[
     l("minLabel maxLabel", "", DroppedArcgisRenderer, "a heat map's labels in the legend"),
     of("CIMSizeVisualVariable", "axis", "HeightAxis", ApproximatedArcgisRenderer, "sizes of one side of a symbol"),
     // Rasters.
-    l("useAlphaBand", "false", DroppedArcgisRenderer, "a raster's band of transparency"),
-    l("saturation", "0 100", DroppedArcgisRenderer, "a raster's saturation"),
     of("CIMRasterColorMapColorizer", "bandID", "-1 0", DroppedArcgisRenderer, "a color map of a band but the first"),
     l("hillshadeZFactor", "0 1", ApproximatedArcgisRenderer, HILLSHADE),
     l("ZOffset constantZ", "0", ApproximatedArcgisRenderer, HILLSHADE),
     l("geoid", "false", ApproximatedArcgisRenderer, HILLSHADE),
-    l("useExclusionColor useDefaultColor", "false", DroppedArcgisRenderer, "the color of a raster's values in no class"),
+    l("useDefaultColor", "false", DroppedArcgisRenderer, "the color of a raster's values in no class"),
     l("activeCustomColorizer", "", DroppedArcgisRenderer, "an image service's colorizer of its own"),
     l("activeRangeName activeVariables", "", DroppedArcgisRenderer, MOSAIC),
     l("drawFootprints", "false", DroppedArcgisRenderer, MOSAIC),
@@ -124,8 +121,8 @@ pub const LOST: &[Lost] = &[
     l("clipToFullExtent", "false", DroppedArcgisSetting, "a clip to the map's full extent"),
     l("mapParameters capabilitiesParameters", "", DroppedArcgisSetting, "what a web service is asked for besides"),
     // Layouts.
-    l("groupGap textGap groupLayerNameGap horizontalPatchGap verticalPatchGap verticalItemGap", "0 5", ApproximatedArcgisElement, LEGEND),
-    l("showDescription showLabels makeColumnsSameWidth", "true", ApproximatedArcgisElement, LEGEND),
+    l("groupGap textGap horizontalPatchGap verticalPatchGap verticalItemGap", "0 5", ApproximatedArcgisElement, LEGEND),
+    l("showDescription makeColumnsSameWidth", "true", ApproximatedArcgisElement, LEGEND),
     l("classIndent headingIndent layerNameIndent", "0", ApproximatedArcgisElement, LEGEND),
     l("scaleToPatch keepTogether useMapSeriesShape", "false", ApproximatedArcgisElement, LEGEND),
     l("groupFilter", "", ApproximatedArcgisElement, LEGEND),
@@ -176,12 +173,12 @@ pub const QUIET: &[(&str, &str)] = &[
      "secondaryOffset secondaryOffsetMinimum secondaryOffsetMaximum fontHeightReductionStep fontWidthReductionLimit fontWidthReductionStep \
       truncationMinimumLength truncationPreferredCharacters truncationExcludedCharacters truncationMarkerCharacter keyNumberGroupName \
       preferLabelNearJunctionClearance preferLabelNearMapBorderClearance invertedLabelTolerance alignmentWidth fixedDartWidth dartWidth \
-      exclusionLabel exclusionDescription previousObservationsCount alphaBandIndex backgroundValueRed backgroundValueGreen \
+      exclusionLabel exclusionDescription previousObservationsCount backgroundValueRed backgroundValueGreen \
       backgroundValueBlue ESRIStretchContrast ESRIStretchContrastR ESRIStretchContrastG ESRIStretchContrastB ESRIStretchMean \
       ESRIStretchMeanR ESRIStretchMeanG ESRIStretchMeanB useCustomMinMax randomMin randomMax dataValues transparencyValues useClassBreaks \
       customClippingShapeURI intersectLayerPath mapFrameLinkName foreignKey primaryKey joinForward oneToFirst propertyName midpointMarkHeight \
       descriptionWidth labelWidth countPrefix countSuffix featureCountPrefix featureCountSuffix manualColumn useCameraEffect useVisualEffect \
-      marginUnits valueUnits zeroPoint CIMTableFrame.balanceColumns"),
+      marginUnits valueUnits zeroPoint CIMParagraphTextGraphic.columnGap CIMTableFrame.balanceColumns"),
     ("The type is noted whole.",
      "dotSize dotValue randomSeed maintainDensity maskingLayer excludeDotsFromMaskedArea fixedPlacement symbolLabel CIMDotDensityRenderer.useMasking \
       dictionaryName fieldNames fieldLabels fieldTotals showSizeLegend sizeLegendHeading preventChartOverlap drawChartSymbolsAboveAllLayers \
@@ -283,6 +280,16 @@ mod tests {
             assert_eq!(odd("CIMFeatureLayer", "layerMasks", &v), None);
         }
         assert!(odd("CIMFeatureLayer", "layerMasks", &json!(["CIMPATH=a.json"])).is_some());
+    }
+
+    /// A row a reader has made needless would note what is drawn.
+    #[test]
+    fn what_a_reader_names_has_no_row_for_every_type() {
+        let own: Vec<_> = LOST.iter().filter(|r| r.of.is_empty()).map(|r| r.names).chain(QUIET.iter().map(|(_, n)| *n)).collect();
+        for n in own.iter().flat_map(|n| n.split_whitespace()) {
+            let read = crate::cim::types::READERS.iter().any(|r| r.contains(&format!("\"{n}\"")));
+            assert!(!read, "a reader names {n}: give the types it isn't read of, or take its row out");
+        }
     }
 
     #[test]

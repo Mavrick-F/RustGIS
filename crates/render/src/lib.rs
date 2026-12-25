@@ -10,6 +10,7 @@ mod approximations;
 mod area_labels;
 mod bands;
 mod block;
+mod bmp;
 pub mod cancel;
 mod canvas;
 mod diagrams;
@@ -738,6 +739,7 @@ pub fn forget_decoded_pictures() {
     picture::forget_decoded();
 }
 
+pub use bmp::png_of_bmp;
 pub use picture::{
     MARKER_PIXELS, MARKER_PIXELS_SIDE, MarkerRefusal, NORTH_SVG_BYTES, NorthSvgParams, RUN_MARKER_BYTES, RUN_MARKER_PIXELS, SVG_DEPTH,
     SVG_XML_NODES, north_svg, north_svg_takes_colours,
@@ -2832,8 +2834,14 @@ fn render_pass(
                 && !source.is_open()
                 && is_local_shapefile(source)
             {
+                // The map view draws the rest of a map past a source known to be missing (as an
+                // imported layer's, which waits for Repair Data Source); an export says it.
+                let known = source.error.is_some() && raster::on_screen();
                 if let Err(e) = source.open() {
                     source.error = Some(e);
+                    if known {
+                        continue;
+                    }
                     *failed_source = Some(layer.instance_id());
                     return None;
                 }
@@ -3270,6 +3278,9 @@ struct Candidate {
     /// Its feature is a point: it goes over an obstacle where that point is, whichever layer
     /// holds it (#3526: an annotation on its source's point).
     marks_point: bool,
+    /// It takes a free place that is whole in the view before one that isn't
+    /// ([`rustgis_map::LabelClass::hugs`]).
+    keeps_in: bool,
     /// Its class moves its crowded labels apart together (#4528): a point's or a polygon's label
     /// set by its feature, upright, on its own place.
     repel: Option<rustgis_map::LabelRepel>,
@@ -3527,6 +3538,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             row: usize::MAX,
             remove_duplicates: None,
             marks_point: false,
+            keeps_in: false,
             repel: None,
             ground: None,
         }
@@ -10448,6 +10460,7 @@ fn render_frame_attempt(
                                 row,
                                 remove_duplicates: class.remove_duplicates,
                                 marks_point: is_point,
+                                keeps_in: is_point && class.hugs && class.other_positions,
                                 repel,
                                 ground,
                             });
@@ -12894,6 +12907,7 @@ fn place_labels_with_previews(
             line,
             remove_duplicates,
             marks_point,
+            keeps_in,
             repel,
             ground,
             ..
@@ -12914,6 +12928,7 @@ fn place_labels_with_previews(
             // Its own place, else the first alternative where all of it shows (the text moves there;
             // an icon stays).
             let mut at = None;
+            let mut crossing = None;
             let count = curves.as_ref().map_or(1 + alternatives.len(), |curves| curves.positions.len());
             // What `l` had as built, once it holds another form (#3779, #3898).
             let mut reshaped: Option<Reshaped> = None;
@@ -13033,9 +13048,14 @@ fn place_labels_with_previews(
                     at = Some((i, LabelPlace::take(&mut l), text, icon, show_text, show_icon));
                 }
                 if whole {
-                    break;
+                    let past = |b: &[f32; 4]| b[0] < 0.0 || b[1] < 0.0 || b[2] > w || b[3] > h;
+                    let Some(taken) = at.take_if(|t| keeps_in && t.2.iter().any(past)) else { break };
+                    // Free, but past the view's edge: only where no place in the view is.
+                    crossing.get_or_insert(taken);
                 }
             }
+            let free = at.as_ref().is_some_and(|t| t.4 == has_text && t.5 == has_icon);
+            let at = if free { at } else { crossing.or(at) };
             let Some((i, mut place, mut text, icon, mut show_text, show_icon)) = at else { continue };
             place.swap(&mut l);
             // Each place shows the label in its own form.
@@ -16079,6 +16099,7 @@ mod tests {
             row: 0,
             remove_duplicates: None,
             marks_point: false,
+            keeps_in: false,
             repel: None,
             ground: None,
         };
@@ -16137,6 +16158,7 @@ mod tests {
             row: 0,
             remove_duplicates: None,
             marks_point: false,
+            keeps_in: false,
             repel: None,
             ground: None,
             alternatives: vec![other.clone()],
@@ -16191,6 +16213,7 @@ mod tests {
             row: 0,
             remove_duplicates: None,
             marks_point: false,
+            keeps_in: false,
             repel: None,
             ground: None,
             alternatives: vec![alternative.clone()],
@@ -16231,6 +16254,7 @@ mod tests {
             row: 0,
             remove_duplicates: None,
             marks_point: false,
+            keeps_in: false,
             repel: None,
             ground: None,
         };
@@ -16300,6 +16324,7 @@ mod tests {
                         row: usize::MAX,
                         remove_duplicates: None,
                         marks_point: false,
+                        keeps_in: false,
                         repel: None,
                         ground: None,
                     }
@@ -24752,6 +24777,9 @@ mod tests {
         m.layer_mut(id).unwrap().class_order = rustgis_map::ClassOrder::LastOnTop;
         assert_eq!(top(&mut m), red, "the last class");
         assert_eq!(m.layers[0].rows_by_class(3, |_| true), Some(vec![2, 1, 0]));
+        m.layer_mut(id).unwrap().class_order = rustgis_map::ClassOrder::FirstOnTop;
+        assert_eq!(top(&mut m), green, "the first class");
+        m.layer_mut(id).unwrap().class_order = rustgis_map::ClassOrder::LastOnTop;
         assert_eq!(m.layers[0].rows_by_class(3, |r| r != 1), Some(vec![2, 0]), "those drawn alone");
     }
 
@@ -25917,8 +25945,6 @@ mod layer_tone_tests;
 #[cfg(test)]
 mod transparent_tests;
 
-#[cfg(test)]
-mod class_order_tests;
 #[cfg(test)]
 mod cluster_tests;
 #[cfg(test)]
