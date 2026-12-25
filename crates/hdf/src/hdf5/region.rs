@@ -107,6 +107,16 @@ impl Region {
 
     /// The selected elements of an array of `shape`, in order.
     pub(crate) fn resolve(&self, shape: &[u64]) -> Result<Picked> {
+        let picked = self.pick(shape)?;
+        if let Picked::Grid(steps) = &picked
+            && steps.iter().try_fold(1_u64, |n, s| n.checked_mul(s.total)).is_none()
+        {
+            return Err(Error::TooLarge("a selection of more elements than 64 bits count".into()));
+        }
+        Ok(picked)
+    }
+
+    fn pick(&self, shape: &[u64]) -> Result<Picked> {
         let outside = || Error::Format("a selection is outside its dataset".into());
         match self {
             Self::None => Ok(Picked::List { rank: shape.len().max(1), places: Vec::new() }),

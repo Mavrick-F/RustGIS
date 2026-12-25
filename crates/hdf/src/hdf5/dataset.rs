@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 use super::bytes::Cursor;
 use super::chunks::{Found, Grid, Index, Request, Span};
@@ -214,7 +215,7 @@ impl Dataset {
     /// For a virtual dataset these are the bytes of its sources in this file, each with its place
     /// in its own dataset.
     pub fn plan(&self, src: &dyn Source, selection: &Selection) -> Result<Vec<Chunk>> {
-        self.plan_window(Place::new(src, None), &Window::new(self, selection)?)
+        self.plan_window(Place::new(src, None, &AtomicU32::new(0)), &Window::new(self, selection)?)
     }
 
     fn plan_window(&self, place: Place<'_>, window: &Window) -> Result<Vec<Chunk>> {
@@ -326,13 +327,13 @@ impl Dataset {
 
     /// Reads a window. Elements nobody wrote are the fill value.
     pub fn read(&self, src: &dyn Source, selection: &Selection, control: &Control<'_>) -> Result<Values> {
-        self.read_in(Place::new(src, None), selection, control)
+        self.read_in(Place::new(src, None, &AtomicU32::new(0)), selection, control)
     }
 
     /// Reads a window, with the values that virtual datasets and external storage keep in other
     /// files taken from `files`.
     pub fn read_with(&self, src: &dyn Source, files: &dyn Files, selection: &Selection, control: &Control<'_>) -> Result<Values> {
-        self.read_in(Place::new(src, Some(files)), selection, control)
+        self.read_in(Place::new(src, Some(files), &AtomicU32::new(0)), selection, control)
     }
 
     fn read_in(&self, place: Place<'_>, selection: &Selection, control: &Control<'_>) -> Result<Values> {
@@ -430,27 +431,30 @@ impl Dataset {
         let ranges: Vec<Range<u64>> = self.runs(address, size, window)?.into_iter().map(|c| c.range).collect();
         src.prepare(&ranges)?;
         let element = self.datatype.size;
-        let mut out = Vec::new();
-        out.try_reserve_exact(total).map_err(|_| Error::TooLarge(format!("no memory for {total} bytes")))?;
         // One run for each row, however many, so the output is in order.
         let (runs, len) = window.runs(element as u64, &self.chunk, u64::MAX)?;
         let len = usize::try_from(len).map_err(|_| Error::TooLarge(format!("a row of {len} bytes")))?;
         let step = window.axes.last().map_or(1, |axis| axis.step as usize);
-        for (n, (at, _)) in runs.into_iter().enumerate() {
+        let row = len.div_ceil(element.saturating_mul(step)).saturating_mul(element);
+        if row.checked_mul(runs.len()) != Some(total) {
+            return format_error("a dataset's storage doesn't hold its elements");
+        }
+        let mut out = zeroed(total)?;
+        for (n, ((at, _), out)) in runs.into_iter().zip(out.chunks_mut(row.max(1))).enumerate() {
             if n % 256 == 0 {
                 control.check()?;
             }
-            let bytes = src.read(self.shared.position(address.saturating_add(at))?, len)?;
+            let at = self.shared.position(address.saturating_add(at))?;
             if step == 1 {
-                out.extend_from_slice(&bytes);
+                src.read_into(at, out)?;
             } else {
-                bytes.chunks(element.saturating_mul(step)).for_each(|part| {
-                    out.extend_from_slice(part.get(..element).unwrap_or(part));
-                });
+                let bytes = src.read(at, len)?;
+                for (from, to) in bytes.chunks(element.saturating_mul(step)).zip(out.chunks_exact_mut(element)) {
+                    if let Some(from) = from.get(..element) {
+                        to.copy_from_slice(from);
+                    }
+                }
             }
-        }
-        if out.len() != total {
-            return format_error("a dataset's storage doesn't hold its elements");
         }
         Ok(out)
     }
@@ -577,7 +581,7 @@ impl Window {
             len = add(len, a.count.saturating_sub(1).saturating_mul(a.step)).ok_or_else(too_large)?;
         }
         let total = count(along)
-            .filter(|&n| n <= 1 << 32)
+            .filter(|&n| n <= 1 << 24)
             .ok_or_else(|| Error::TooLarge("the selection is in too many pieces: read a smaller part".into()))?;
         let mut runs = Vec::new();
         runs.try_reserve(total as usize).map_err(|_| Error::TooLarge(format!("no memory for {total} pieces")))?;

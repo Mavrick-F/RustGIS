@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::bytes::{Cursor, text};
+use super::bytes::{Cursor, is_latin1, text};
 use super::convert::{self, MAX_NUMBER, Order};
 use super::datatype::{Class, Datatype, Normalization, ReferenceKind, StringPad};
 use super::file::Shared;
@@ -58,15 +58,52 @@ impl Values {
     pub(crate) fn load(shared: &Arc<Shared>, src: &dyn Source, datatype: Arc<Datatype>, shape: Vec<u64>, bytes: Vec<u8>) -> Result<Self> {
         let mut heap = GlobalHeap::default();
         load_heap(shared, src, &datatype, &[&bytes], &mut heap)?;
-        Ok(Self { shared: shared.clone(), datatype, shape, bytes, heap, notes: Vec::new() })
+        let mut values = Self { shared: shared.clone(), datatype, shape, bytes, heap, notes: Vec::new() };
+        if values.datatype.latin1_names {
+            values.notes.push("names of the type's members aren't UTF-8: they are read as Latin-1".into());
+        }
+        if holds_text(&values.datatype) {
+            let mut count = 0;
+            values.count_latin1(&values.datatype, &values.bytes, &mut count);
+            if count > 0 {
+                values.notes.push(format!("{count} texts aren't UTF-8: they are read as Latin-1"));
+            }
+        }
+        Ok(values)
     }
 
-    pub(crate) fn with_notes(mut self, notes: Vec<String>) -> Self {
+    /// Counts the texts in elements that aren't UTF-8.
+    fn count_latin1(&self, datatype: &Datatype, elements: &[u8], count: &mut usize) {
+        for element in elements.chunks_exact(datatype.size.max(1)) {
+            match &datatype.class {
+                Class::Text { pad, .. } => *count += usize::from(is_latin1(unpad(element, *pad))),
+                Class::VarText { pad, .. } => {
+                    *count += usize::from(self.variable(element, 1).is_ok_and(|bytes| is_latin1(unpad(bytes, *pad))));
+                }
+                Class::Sequence(base) if holds_text(base) => {
+                    if let Ok(elements) = self.variable(element, base.size) {
+                        self.count_latin1(base, elements, count);
+                    }
+                }
+                Class::Array { base, .. } if holds_text(base) => self.count_latin1(base, element, count),
+                Class::Compound(members) => {
+                    for member in members.iter().filter(|m| holds_text(&m.datatype)) {
+                        let part = element.get(member.offset..member.offset + member.datatype.size);
+                        self.count_latin1(&member.datatype, part.unwrap_or_default(), count);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn with_notes(mut self, mut notes: Vec<String>) -> Self {
+        notes.append(&mut self.notes);
         self.notes = notes;
         self
     }
 
-    /// What was assumed about the values, such as a missing source read as the fill value.
+    /// What was assumed about the values, such as text that isn't UTF-8, or a missing source read as the fill value.
     pub fn notes(&self) -> &[String] {
         &self.notes
     }
@@ -204,7 +241,7 @@ impl Values {
                 },
                 None => Value::Bytes(bytes.to_vec()),
             },
-            Class::Text { pad, .. } => Value::Text(unpad(bytes, *pad)),
+            Class::Text { pad, .. } => Value::Text(text(unpad(bytes, *pad))),
             Class::Opaque { .. } => Value::Bytes(bytes.to_vec()),
             Class::Compound(members) => Value::Compound(
                 members
@@ -222,7 +259,7 @@ impl Values {
             }
             Class::Array { base, .. } => Value::List(list(base, bytes)?),
             Class::Sequence(base) => Value::List(list(base, self.variable(bytes, base.size)?)?),
-            Class::VarText { pad, .. } => Value::Text(unpad(self.variable(bytes, 1)?, *pad)),
+            Class::VarText { pad, .. } => Value::Text(text(unpad(self.variable(bytes, 1)?, *pad))),
             Class::Complex(base) => {
                 let (re, im) = bytes.split_at_checked(base.size).unwrap_or_default();
                 match number(base) {
@@ -382,12 +419,21 @@ pub(crate) fn points_at_heap(datatype: &Datatype) -> bool {
     }
 }
 
-fn unpad(bytes: &[u8], pad: StringPad) -> String {
+fn holds_text(datatype: &Datatype) -> bool {
+    match &datatype.class {
+        Class::Text { .. } | Class::VarText { .. } => true,
+        Class::Sequence(base) | Class::Array { base, .. } => holds_text(base),
+        Class::Compound(members) => members.iter().any(|m| holds_text(&m.datatype)),
+        _ => false,
+    }
+}
+
+fn unpad(bytes: &[u8], pad: StringPad) -> &[u8] {
     let end = match pad {
         StringPad::NullTerminated | StringPad::NullPadded => bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()),
         StringPad::SpacePadded => bytes.iter().rposition(|&b| b != b' ').map_or(0, |at| at + 1),
     };
-    text(bytes.get(..end).unwrap_or(bytes))
+    bytes.get(..end).unwrap_or(bytes)
 }
 
 fn not_numbers(datatype: &Datatype) -> Error {
