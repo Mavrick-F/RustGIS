@@ -121,4 +121,4 @@ diff ours.cdl theirs.cdl
 ```
 
 It takes `-h`, `-p`, `-v` and `-n`, which mean what they do for `ncdump`; notes go to standard
-error. A text that was never set inside a compound value prints as `""` where `ncdump` has `NIL`.
+error.

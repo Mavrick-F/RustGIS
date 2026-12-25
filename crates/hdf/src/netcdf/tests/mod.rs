@@ -71,15 +71,24 @@ fn counts_the_records_of_an_unfinished_file() {
     }
 }
 
-/// What a file that ends early lost reads as an error, and the file says so when it is opened.
+/// Values a file ends before are 0, as NetCDF's library reads them: a file may end early because
+/// they were never written. The file says so when it is opened, and so does each read.
 #[test]
 fn says_when_a_classic_file_ends_early() {
     let mut data = bytes(files::MANY);
     data.truncate(data.len() - 40);
     let file = File::open(&data).unwrap();
     assert_eq!(file.notes.len(), 1, "{:?}", file.notes);
-    assert!(part(&file, &data, "v", &[3, 0, 0], &[1, 3, 5], &[]).is_err());
-    assert!(part(&file, &data, "v", &[0, 0, 0], &[1, 3, 5], &[]).is_ok());
+    let v = file.variables.iter().position(|v| v.name == "v").unwrap();
+    let read = |start: Vec<u64>, count: Vec<u64>| {
+        let window = Selection::new(start, count);
+        assert!(file.plan(&data, v, &window).unwrap().iter().all(|r| r.end <= data.len() as u64));
+        file.read_with(&data, None, v, &window, &Control::default()).unwrap()
+    };
+    let (Values::Float(values), notes) = read(vec![0, 0, 0], vec![4, 3, 5]) else { panic!("not floats") };
+    assert_eq!(values.iter().rev().take_while(|&&v| v == 0.0).count(), 10);
+    assert!(notes.len() == 1 && notes[0].starts_with("10 values are 0"), "{notes:?}");
+    assert_eq!(read(vec![0, 0, 0], vec![1, 3, 5]).1, Vec::<String>::new());
     let mut newer = bytes(files::MANY);
     newer[3] = 9;
     assert!(File::open(&newer).is_err());
@@ -355,4 +364,45 @@ fn dates_in_every_calendar() {
     let far = Date { year: i64::MAX, month: 1, day: 1, hour: 0, minute: 0, second: 0, nanosecond: 0 };
     assert_eq!(Time::parse("days since 2000-01-01", None).unwrap().value(&far), None);
     assert_eq!(Calendar::Standard.days_in_month(1900, 2), 28);
+}
+
+/// What NetCDF's library makes of types that aren't its own, as `ncdump` shows.
+#[test]
+fn types_of_plain_hdf5() {
+    let bytes = bytes(files::ODD);
+    let file = File::open(&bytes).unwrap();
+    let by_name = |name: &str| file.variables.iter().position(|v| v.name == name).unwrap();
+    let eight = by_name("a_eight");
+    assert_eq!(file.variables[eight].datatype, Type::Byte);
+    assert_eq!(file.read(&bytes, eight, &Selection::all(&[2]), &Control::default()), Ok(Values::Byte(vec![-3, 100])));
+    // Its type is named after it, too late for NetCDF's library.
+    assert!(file.variables[by_name("b_early")].foreign);
+    assert!(matches!(file.variables[by_name("z_late")].datatype, Type::User(_)));
+    // Mostly chunks that were never written.
+    let fill = by_name("fill");
+    let window = Selection::new(vec![69_998], vec![4]);
+    assert_eq!(file.read(&bytes, fill, &window, &Control::default()), Ok(Values::Int(vec![7, 7, 1, 7])));
+    let little = Control { max_bytes: 1 << 20, ..Control::default() };
+    assert!(matches!(file.read(&bytes, fill, &Selection::all(&[1 << 20]), &little), Err(Error::TooLarge(_))));
+}
+
+#[test]
+fn a_virtual_dataset_and_its_other_file() {
+    struct One(Vec<u8>);
+    impl Files for One {
+        fn open(&self, name: &str) -> Result<Option<&dyn Source>> {
+            Ok((name == "part.h5").then_some(&self.0 as &dyn Source))
+        }
+    }
+    let (bytes, other) = (bytes(files::WHOLE), One(bytes(files::PART)));
+    let file = File::open_with(&bytes, Some(&other)).unwrap();
+    assert_eq!(file.variables[0].shape, [2, 3]);
+    let all = Selection::all(&[2, 3]);
+    let (values, notes) = file.read_with(&bytes, Some(&other), 0, &all, &Control::default()).unwrap();
+    assert_eq!((values, notes), (Values::Int64((0..6).collect()), vec![]));
+    // Without the other file nothing passes for its values in silence.
+    let alone = File::open(&bytes).unwrap();
+    let shape = alone.variables[0].shape.clone();
+    let read = alone.read_with(&bytes, None, 0, &Selection::all(&shape), &Control::default());
+    assert!(!alone.notes.is_empty() || read.is_err() || read.is_ok_and(|(_, notes)| !notes.is_empty()));
 }
