@@ -1,5 +1,5 @@
-//! Draws comparison cases (an ArcGIS layer file, service or web map with its data, and the view
-//! ArcGIS drew) for a scorer to compare with ArcGIS's own drawing of the same view:
+//! Draws comparison cases (an ArcGIS layer file, project's map, service or web map with its data, and
+//! the view ArcGIS drew, or a layout as a PDF) for a scorer to compare with ArcGIS's own drawing of the same view:
 //! `cargo run -p rustgis-tryit --example draw_cases -- <cases> <out> [<part of an id>]`.
 //!
 //! `<cases>/manifest.json` lists the cases. Each folder has a `case.json`: `input`, `data` (the file
@@ -63,6 +63,65 @@ fn collection(dir: &Path, case: &Value) -> Res<Value> {
     Ok(json!({"operationalLayers": layers, "baseMap": {"baseMapLayers": []}, "spatialReference": {"wkid": case["wkid"]}}))
 }
 
+/// The files of a project's layers, by the layers' addresses in it: a feature layer's written as a
+/// GeoPackage of `to`, a raster's its own.
+fn sources(dir: &Path, case: &Value, to: &Path) -> Res<Value> {
+    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    let mut all = serde_json::Map::new();
+    for (i, d) in case["data"].as_array().into_iter().flatten().enumerate() {
+        let (layer, file) = (d["layer"].as_str().unwrap_or_default(), dir.join(d["file"].as_str().unwrap_or_default()));
+        let path = if d["kind"] == "raster" {
+            file
+        } else {
+            let mut set = read(&file)?;
+            if set["spatialReference"].is_null() {
+                set["spatialReference"] = json!({"wkid": if d["wkid"].is_null() { &case["wkid"] } else { &d["wkid"] }});
+            }
+            let def = json!({"name": "data", "type": "Feature Layer", "geometryType": set["geometryType"], "fields": set["fields"],
+                "objectIdField": set["objectIdFieldName"]});
+            let text = json!({"operationalLayers": [{"title": "data", "visibility": true,
+                "featureCollection": {"layers": [{"layerDefinition": def, "featureSet": set}]}}], "baseMap": {"baseMapLayers": []}});
+            let mut s = Session::new(Project::default());
+            s.run("project.importArcgis", &json!({"text": text.to_string(), "name": "data"})).map_err(|e| e.to_string())?;
+            let path = to.join(format!("layer{i}.gpkg"));
+            s.run("share.exportLayer", &json!({"layer": "data", "path": path.to_string_lossy()})).map_err(|e| e.to_string())?;
+            path
+        };
+        all.insert(layer.to_string(), json!(path.to_string_lossy()));
+    }
+    Ok(Value::Object(all))
+}
+
+/// Opens a case's project with its data where the case has it.
+fn open(dir: &Path, case: &Value, kept: &Path) -> Res<(Session, Value)> {
+    let mut p =
+        json!({"path": dir.join(case["input"].as_str().unwrap_or_default()).to_string_lossy(), "sources": sources(dir, case, kept)?});
+    if case["map"].is_string() {
+        p["map"] = case["map"].clone();
+    }
+    let mut s = Session::new(Project::default());
+    let answer = s.run("project.importArcgis", &p).map_err(|e| e.to_string())?;
+    // Basemaps and services have no data in a case.
+    for m in &mut s.project.maps {
+        m.basemap = rustgis_map::Basemap::Blank;
+        m.tiles.iter_mut().for_each(|t| t.visible = false);
+    }
+    Ok((s, answer))
+}
+
+/// A layout as a PDF of one page.
+fn page(dir: &Path, case: &Value, pdf: &Path, kept: &Path) -> Res<Value> {
+    let (mut s, answer) = open(dir, case, kept)?;
+    let layout = case["layout"].as_str().unwrap_or_default();
+    let out: Vec<_> = case["left_out_elements"].as_array().into_iter().flatten().filter_map(|e| e["element"].as_str()).collect();
+    for l in s.project.layouts.iter_mut().filter(|l| l.name == layout) {
+        l.elements.retain(|e| !out.contains(&e.name.as_str()));
+    }
+    s.run("layout.export", &json!({"layout": layout, "path": pdf.to_string_lossy(), "dpi": 384, "allPages": false}))
+        .map_err(|e| e.to_string())?;
+    Ok(answer)
+}
+
 /// The web map's layer of an id, in its groups too.
 fn layer_of<'v>(layers: &'v Value, id: &str) -> Option<&'v Value> {
     layers.as_array()?.iter().find_map(|l| if l["id"] == id { Some(l) } else { layer_of(&l["layers"], id) })
@@ -70,8 +129,25 @@ fn layer_of<'v>(layers: &'v Value, id: &str) -> Option<&'v Value> {
 
 fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
     let case = read(&dir.join("case.json"))?;
+    let to = |ext: &str| out.join(format!("{id}.{ext}"));
+    if let Some(parent) = to("png").parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let kept = to("data");
+    if case["tier"] == "layouts" {
+        let answer = page(dir, &case, &to("pdf"), &kept);
+        let _ = std::fs::remove_dir_all(&kept);
+        return std::fs::write(to("notes.json"), answer?["notes"].to_string()).map_err(|e| e.to_string());
+    }
+    let whole = case["tier"] == "maps";
     let mut s = Session::new(Project::default());
-    let answer = if case["input"] == "layer.lyrx" {
+    let answer = if whole {
+        let opened = open(dir, &case, &kept);
+        let _ = std::fs::remove_dir_all(&kept);
+        let (opened, answer) = opened?;
+        s = opened;
+        answer
+    } else if case["input"] == "layer.lyrx" {
         let text = std::fs::read_to_string(dir.join("layer.lyrx")).map_err(|e| e.to_string())?;
         let answer = s.run("project.importArcgis", &json!({"text": text, "name": "layer.lyrx"})).map_err(|e| e.to_string())?;
         let data = std::fs::read_to_string(dir.join("data.geojson")).map_err(|e| e.to_string())?;
@@ -117,15 +193,10 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
     map.paper = Some(rustgis_map::Rgba::rgb(255, 255, 255));
     (map.camera.bearing, map.camera.pitch) = (0.0, 0.0);
     map.camera.fit_extent(&Extent::from_points(low, high), w, h);
-    for l in &mut map.layers {
-        l.visible = true;
-    }
-    for g in &mut map.groups {
-        g.visible = true;
-    }
-    let to = |ext: &str| out.join(format!("{id}.{ext}"));
-    if let Some(parent) = to("png").parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // A project's own say which of its layers show.
+    if !whole {
+        map.layers.iter_mut().for_each(|l| l.visible = true);
+        map.groups.iter_mut().for_each(|g| g.visible = true);
     }
     if case["label_words"].is_string() {
         // Without the scale bar and credits of an exported map, whose words ArcGIS's drawing hasn't.

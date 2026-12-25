@@ -382,3 +382,17 @@ fn pop_ups_and_templates_come_with_the_layer_and_what_its_fields_cant_hold_is_sa
     assert!(notes.contains(LossCode::DroppedArcgisPopup.spec().id) && notes.contains(LossCode::DroppedArcgisEditing.spec().id), "{notes}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_layers_moved_data_is_read_where_the_import_is_told() {
+    let mut s = sample();
+    let dir = portal::Scratch::new().unwrap();
+    let path = dir.0.join("elsewhere.gpkg");
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": path})).unwrap();
+    let file = layer_file("towns");
+    s.run("project.importArcgis", &json!({"text": file, "sources": {"TOWNS": path}})).unwrap();
+    assert!(!s.map().layer_by_name("Towns").unwrap().dataset.features.is_empty());
+    let e = s.run("project.importArcgis", &json!({"text": file, "sources": {"Rivers": path}})).unwrap_err();
+    assert!(e.to_string().contains("no layer Rivers"), "{e}");
+    assert!(s.run("project.importArcgis", &json!({"text": file, "sources": {"Towns": 5}})).is_err());
+}

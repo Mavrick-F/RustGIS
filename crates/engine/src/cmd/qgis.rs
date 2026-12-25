@@ -407,7 +407,7 @@ impl Home<'_> {
 
 /// Whether two addresses in an ArcGIS file name one part: Pro writes one in more than one case,
 /// with either slash.
-fn same_address(a: &str, b: &str) -> bool {
+pub(super) fn same_address(a: &str, b: &str) -> bool {
     let bare = |s: &str| {
         let s = s.trim().replace('\\', "/").to_lowercase();
         s.strip_prefix("cimpath=").unwrap_or(&s).trim_start_matches('/').to_string()
