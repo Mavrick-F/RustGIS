@@ -84,8 +84,22 @@ impl Coverage<'_> {
     }
     fn rest(&mut self, item: Item<'_>, used: &[&str]) {
         for (k, v) in item.children() {
-            if k != "type" && !used.iter().any(|s| s.eq_ignore_ascii_case(k)) {
-                self.omitted(k, v);
+            if k == "type" || used.iter().any(|s| s.eq_ignore_ascii_case(k)) {
+                continue;
+            }
+            // CIM v2/v3 layer and symbol properties. Ignore only explicit
+            // settings equivalent to the imported layer's own defaults.
+            match item.kind() {
+                "CIMFeatureLayer" if k.eq_ignore_ascii_case("selectable") && v.is_true() => continue,
+                "CIMFeatureLayer" | "CIMGroupLayer" if k.eq_ignore_ascii_case("refreshRate") && matches!(v.num(), Some(-1. | 0.)) => {
+                    continue;
+                }
+                "CIMSymbolReference" if k.eq_ignore_ascii_case("minScale") || k.eq_ignore_ascii_case("maxScale") => {
+                    if v.num() != Some(0.) && v.present() {
+                        self.lost(LossCode::DroppedArcgisSymbol, k);
+                    }
+                }
+                _ => self.omitted(k, v),
             }
         }
     }

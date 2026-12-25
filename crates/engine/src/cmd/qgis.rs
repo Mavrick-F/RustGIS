@@ -397,7 +397,7 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
         if arcgis && !matches!(result, Ok(Some(_))) && s.map().layers.len() == before.len() {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             if result.is_err() {
-                report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisLayer, "dataConnection");
+                report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisLayer, super::arcgis_pro::source_failure(layer));
             }
             result = super::arcgis_pro::placeholder(s, layer).map(|name| Some((name, None)));
         }

@@ -11,6 +11,17 @@ fn clear() -> Symbol {
     Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, stroke_width: 0., size: 7., marker: Marker::Circle }
 }
 
+// Class switches affect clustering and displacement only. Ordinary layers
+// draw the symbol itself, so a hidden class must also have transparent ink.
+fn visible_symbol(s: Symbol, visible: bool, c: &mut Coverage<'_>) -> Symbol {
+    if visible || (s.fill.a() == 0 && s.stroke.a() == 0) {
+        return s;
+    }
+    c.lost(APPROX, "visible");
+    let hidden = |ink: Rgba| Rgba::new(ink.r(), ink.g(), ink.b(), 0);
+    Symbol { fill: hidden(s.fill), stroke: hidden(s.stroke), ..s }
+}
+
 fn colour(v: Item<'_>, c: &mut Coverage<'_>) -> Rgba {
     let values = v.list("values");
     let channel = |i: usize| values.get(i).and_then(|n| n.num());
@@ -202,7 +213,7 @@ pub(super) fn read(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>
 }
 
 fn unique(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String> {
-    c.rest(v, &["fields", "groups", "valueExpressionInfo", "defaultSymbol", "defaultLabel", "useDefaultSymbol"]);
+    c.rest(v, &["fields", "groups", "valueExpressionInfo", "defaultSymbol", "defaultLabel", "useDefaultSymbol", "isDefaultSymbolVisible"]);
     let info = v.get("valueExpressionInfo");
     let fields = v.list("fields");
     let (field, expression) = if info.present() {
@@ -236,6 +247,8 @@ fn unique(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String>
             if label.len() > 512 {
                 return Err(TOO_LARGE.into());
             }
+            let visible = class.get("visible").enabled();
+            let s = visible_symbol(s, visible, c);
             for value in class.list("values") {
                 check()?;
                 c.rest(value, &["fieldValues"]);
@@ -252,7 +265,7 @@ fn unique(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String>
                 if !label.is_empty() {
                     class_labels.insert(key.clone(), label.into());
                 }
-                if !class.get("visible").enabled() {
+                if !visible {
                     off.insert(key.clone());
                 }
                 classes.push((key, s));
@@ -260,6 +273,7 @@ fn unique(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String>
         }
     }
     let fallback = v.get("defaultSymbol");
+    let show_other = fallback.present() && v.get("useDefaultSymbol").enabled() && v.get("isDefaultSymbolVisible").enabled();
     let other = if fallback.present() { symbol(fallback, c)?.unwrap_or_else(clear) } else { clear() };
     let label = v.get("defaultLabel").text();
     if classes.is_empty() {
@@ -270,7 +284,7 @@ fn unique(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String>
         field,
         expression,
         classes,
-        other,
+        other: visible_symbol(other, show_other, c),
         ramp: Ramp::default(),
         class_labels,
         other_label: (!label.is_empty()).then(|| label.into()),
@@ -280,7 +294,7 @@ fn unique(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String>
         other_fills: vec![],
         keep_order: true,
         off,
-        other_off: !v.get("useDefaultSymbol").enabled() || !fallback.present(),
+        other_off: !show_other,
     }))
 }
 
@@ -298,7 +312,11 @@ fn graduated(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, Stri
     } else {
         v.get("field").text().into()
     };
-    let min = v.get("minimumBreak").num().unwrap_or(OPEN_BELOW);
+    let lower = v.get("minimumBreak");
+    let mut min = lower.num().unwrap_or(OPEN_BELOW);
+    if !matches!(lower, Item::Missing) && lower.num().is_none() {
+        c.lost(DROP, "minimumBreak");
+    }
     let mut breaks = Vec::new();
     let mut symbols = Vec::new();
     let mut class_labels = BTreeMap::new();
@@ -306,7 +324,13 @@ fn graduated(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, Stri
     for b in v.list("breaks") {
         check()?;
         c.rest(b, &["symbol", "label", "upperBound", "visible"]);
-        let Some(upper) = b.get("upperBound").num() else {
+        // CIM may omit numeric zero. Null and malformed values are explicit,
+        // and must never introduce a new class at zero.
+        let bound = match b.get("upperBound") {
+            Item::Missing => Some(0.),
+            n => n.num(),
+        };
+        let Some(upper) = bound else {
             c.lost(DROP, "upperBound");
             continue;
         };
@@ -319,15 +343,20 @@ fn graduated(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, Stri
         if !label.is_empty() {
             class_labels.insert(breaks.len(), label.into());
         }
-        if !b.get("visible").enabled() {
+        let visible = b.get("visible").enabled();
+        if !visible {
             off.insert(breaks.len());
         }
         breaks.push(upper);
-        symbols.push(s);
+        symbols.push(visible_symbol(s, visible, c));
     }
     if field.is_empty() || breaks.is_empty() {
         c.lost(DROP, v.kind());
         return Ok(None);
+    }
+    // For a negative first break, zero would exclude the first class.
+    if matches!(lower, Item::Missing) && breaks.first().is_some_and(|b| *b >= 0.) {
+        min = 0.;
     }
     Ok(Some(Renderer::Graduated {
         field,

@@ -251,3 +251,139 @@ fn arcgis_unsupported_marker_and_clipped_size_are_counted() {
         assert!(out["notes"].as_array().unwrap().iter().any(|n| n["layer"] == "Towns" && n["loss"] == code && n["count"] == 1));
     }
 }
+
+#[test]
+fn arcgis_review_omitted_zero_is_a_break_but_invalid_bounds_are_not() {
+    let f = Folder::new("bounds");
+    let mut s = Session::new(Project::default());
+    let mut towns = layer();
+    towns["renderer"] = json!({"type":"CIMClassBreaksRenderer","field":"n","minimumBreak":-10,
+        "breaks":[{"type":"CIMClassBreak","label":"Nonpositive","symbol":symbol()},
+                  {"type":"CIMClassBreak","upperBound":10,"symbol":symbol()}]});
+    let out = s.run(ID, &f.params(towns.clone())).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    assert!(matches!(&s.map().layer_by_name("Towns").unwrap().renderer,
+        Renderer::Graduated{breaks,class_labels,..} if breaks == &[0.,10.] && class_labels[&0]=="Nonpositive"));
+    for bad in [Value::Null, json!("unknown")] {
+        towns["renderer"]["breaks"][0]["upperBound"] = bad;
+        let out = s.run(ID, &f.params(towns.clone())).unwrap();
+        assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-symbol");
+        assert_eq!(out["notes"][0]["count"], 1);
+        assert!(matches!(&s.map().layer_by_name("Towns").unwrap().renderer,
+            Renderer::Graduated{breaks,..} if breaks == &[10.]));
+    }
+}
+
+#[test]
+fn arcgis_review_omitted_minimum_defaults_to_zero() {
+    let f = Folder::new("min");
+    let mut s = Session::new(Project::default());
+    let mut towns = layer();
+    towns["renderer"] = json!({"type":"CIMClassBreaksRenderer","field":"n","breaks":[{"upperBound":10,"symbol":symbol()}]});
+    let out = s.run(ID, &f.params(towns)).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    assert!(matches!(&s.map().layer_by_name("Towns").unwrap().renderer,Renderer::Graduated{min,..} if *min==0.));
+}
+
+fn check_visibility_notes(out: &Value, visible: bool) {
+    let notes = out["notes"].as_array().unwrap();
+    if visible {
+        assert!(notes.is_empty(), "{notes:?}");
+    } else {
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["layer"], "Towns");
+        assert_eq!(notes[0]["count"], 1);
+        assert_eq!(notes[0]["loss"], "approximated.arcgis-symbol");
+    }
+}
+
+#[test]
+fn arcgis_review_hidden_default_stays_hidden() {
+    let f = Folder::new("fallback");
+    let mut s = Session::new(Project::default());
+    for (use_it, visible) in [(true, false), (false, true), (true, true)] {
+        let mut towns = layer();
+        towns["renderer"] = json!({"type":"CIMUniqueValueRenderer","fields":["name"],"groups":[{"classes":[
+            {"values":[{"fieldValues":["Oslo"]}],"symbol":symbol()}]}],"defaultSymbol":symbol(),
+            "useDefaultSymbol":use_it,"isDefaultSymbolVisible":visible});
+        let out = s.run(ID, &f.params(towns)).unwrap();
+        let layer = s.map().layer_by_name("Towns").unwrap();
+        let paint = layer.renderer.symbol_for(&layer.dataset, 0);
+        assert_eq!(paint.fill.a() > 0, use_it && visible);
+        assert_eq!(paint.stroke.a() > 0, use_it && visible);
+        check_visibility_notes(&out, use_it && visible);
+    }
+}
+
+#[test]
+fn arcgis_review_hidden_value_and_break_draw_no_ink() {
+    let f = Folder::new("hidden");
+    let mut s = Session::new(Project::default());
+    for visible in [false, true] {
+        for renderer in [
+            json!({"type":"CIMUniqueValueRenderer","fields":["name"],"groups":[{"classes":[
+                {"visible":visible,"values":[{"fieldValues":["Lima"]}],"symbol":symbol()}]}]}),
+            json!({"type":"CIMClassBreaksRenderer","field":"n","minimumBreak":0,
+                "breaks":[{"upperBound":10,"visible":visible,"symbol":symbol()}]}),
+        ] {
+            let mut towns = layer();
+            towns["renderer"] = renderer;
+            let out = s.run(ID, &f.params(towns)).unwrap();
+            check_visibility_notes(&out, visible);
+            let layer = s.map().layer_by_name("Towns").unwrap();
+            let paint = layer.renderer.symbol_for(&layer.dataset, 0);
+            assert_eq!(paint.fill.a() > 0, visible);
+            assert_eq!(paint.stroke.a() > 0, visible);
+        }
+    }
+}
+
+#[test]
+fn arcgis_review_neutral_properties_and_active_settings() {
+    let f = Folder::new("neutral");
+    let mut s = Session::new(Project::default());
+    let mut towns = layer();
+    towns["selectable"] = json!(true);
+    towns["refreshRate"] = json!(0);
+    towns["renderer"] = json!({"type":"CIMSimpleRenderer","symbol":symbol()});
+    towns["renderer"]["symbol"]["minScale"] = json!(0);
+    let out = s.run(ID, &f.params(towns.clone())).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    towns["selectable"] = json!(false);
+    towns["refreshRate"] = json!(30);
+    towns["renderer"]["symbol"]["minScale"] = json!(20);
+    towns["vendorExtension"] = json!(false);
+    let out = s.run(ID, &f.params(towns)).unwrap();
+    let notes = out["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 4);
+    for (property, code) in [
+        ("selectable", "dropped.arcgis-setting"),
+        ("refreshRate", "dropped.arcgis-setting"),
+        ("vendorExtension", "dropped.arcgis-setting"),
+        ("minScale", "dropped.arcgis-symbol"),
+    ] {
+        assert!(notes.iter().any(|n| n["text"] == property && n["count"] == 1 && n["layer"] == "Towns" && n["loss"] == code), "{notes:?}");
+    }
+}
+
+#[test]
+fn arcgis_review_missing_file_geodatabase_has_a_specific_reason() {
+    let f = Folder::new("missinggdb");
+    let mut s = Session::new(Project::default());
+    let mut towns = layer();
+    towns["featureTable"]["dataConnection"] = json!({"type":"CIMStandardDataConnection","workspaceFactory":"FileGDB",
+        "workspaceConnectionString":"DATABASE=missing.gdb","dataset":"towns"});
+    for missing in [true, false] {
+        if !missing {
+            std::fs::create_dir(f.0.join("missing.gdb")).unwrap();
+        }
+        let out = s.run(ID, &f.params(towns.clone())).unwrap();
+        let notes = out["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0]["layer"], "Towns");
+        assert_eq!(notes[0]["count"], 1);
+        assert_eq!(notes[0]["loss"], "dropped.arcgis-layer");
+        assert_eq!(notes[0]["text"].as_str().unwrap().contains("error.file-not-found"), missing, "{notes:?}");
+        assert!(s.map().layer_by_name("Towns").is_some());
+    }
+}

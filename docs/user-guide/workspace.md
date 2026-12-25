@@ -328,11 +328,15 @@ The desktop reads local feature data referenced by the document, including shape
 GeoJSON and named layers in GeoPackages and file geodatabases. Only open documents
 you trust. The Assistant and MCP cannot approve hidden file reads.
 The browser receives the document through the file picker. It cannot read neighbouring
-files. Unavailable data leaves an empty layer and a notice.
+files. Unavailable data leaves an empty layer and a notice. On desktop a missing
+file geodatabase is identified by `error.file-not-found` in that layer’s note.
 
 The importer reads feature layers, groups, visibility, transparency, simple symbols,
 unique values and manual breaks. It uses solid RGB fills and strokes and round point
-markers. A layer with no renderer takes the default symbol. A unique value can come
+markers. A layer with no renderer takes the default symbol. Hidden classes and
+the hidden default category use transparent symbols. A notice counts
+each symbol whose original opacity is lost. A class break with an omitted upper bound ends at zero.
+An explicit invalid bound drops that class with a notice. A unique value can come
 from a field or a simple concatenation such as `$feature.city + ", " + $feature.state`.
 Other expressions, marker artwork, labels, pop-ups, tables and raster layers are among
 the details reported in Messages. The returned `notes` give the layer, loss code and count.
