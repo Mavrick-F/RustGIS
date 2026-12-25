@@ -7,6 +7,10 @@ few variants opj_compress can't write by moving their marker segments around.
 expected.txt then comes from
     cargo run --release -p rustgis-jpeg2000 --example against_openjpeg -- --reduce all --hash *.j2k
 whose hashes are of opj_decompress's samples; a variant has its original's.
+
+original.txt, written here, has the same hashes of the pictures themselves for lossless files that
+opj_decompress 2.5.0 reads wrongly: a region of interest with arithmetic coding bypass. With the
+bypass or the region left out, or by this crate, the same pictures come back exactly.
 """
 import math
 import os
@@ -46,6 +50,16 @@ def compress(name, w, h, comps, bits, signed, *options):
             data = f.read()
     save(name, data)
     return data
+
+
+def hashed(comps, w, h, bits):
+    """FNV-1a of an unsigned picture's samples as 32-bit little-endian integers."""
+    raw, v = picture(w, h, comps, bits, False), 0xCBF29CE484222325
+    size = 2 if bits > 8 else 1
+    for i in range(0, len(raw), size):
+        for b in int.from_bytes(raw[i:i + size], "big").to_bytes(4, "little"):
+            v = ((v ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"{v:016x}"
 
 
 def save(name, data):
@@ -121,6 +135,14 @@ def main():
         c(f"style_{name}", 50, 43, 1, 12, False, "-M", str(style), "-n", "3", "-b", "32,32", "-r", "3,1")
     c("roi", 40, 40, 1, 8, False, "-ROI", "c=0,U=11", "-n", "3", "-b", "16,16")
     c("roi_wide", 40, 40, 1, 16, False, "-ROI", "c=0,U=20", "-n", "3", "-b", "16,16")
+    lines = []
+    for name, bits, options in [("roi_bypass", 8, ["-M", "1", "-ROI", "c=1,U=11"]),
+                                ("roi_bypass_small_shift", 8, ["-M", "1", "-ROI", "c=1,U=2"]),
+                                ("roi_bypass_termall_layers", 12, ["-M", "5", "-ROI", "c=0,U=14", "-r", "8,3,1"])]:
+        c(name, 40, 36, 2, bits, False, "-n", "3", "-b", "16,16", *options)
+        lines.append(f"{name}.j2k 0 {hashed(2, 40, 36, bits)}\n")
+    with open(os.path.join(HERE, "original.txt"), "w") as f:
+        f.writelines(lines)
     c("poc", 60, 50, 1, 8, False, "-n", "4", "-r", "8,1", "-c", "[32,32]", "-b", "16,16",
       "-POC", "T1=0,0,2,2,1,LRCP/T1=2,0,2,4,1,PCRL")
     c("one_pixel_wide", 1, 37, 1, 8, False, "-n", "3", "-d", "3,2")

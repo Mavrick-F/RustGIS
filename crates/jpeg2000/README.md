@@ -46,6 +46,9 @@ The standard allows small differences in lossy files. This decoder aims at OpenJ
 only at the tolerances: 1/K of the 9/7 wavelet is 13318/16384 rather than 0.8128931, which is what
 OpenJPEG's output fits. Lossless files leave no choice.
 
+One known exception: OpenJPEG 2.5.0 misreads files that combine a region of interest (RGN) with
+arithmetic coding bypass, even its own lossless ones. This crate returns their original pictures.
+
 ## Speed and memory
 
 One thread, processor time (the machine was busy, so the wall clock says little), median of three;
