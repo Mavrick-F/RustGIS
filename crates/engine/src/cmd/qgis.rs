@@ -299,6 +299,9 @@ pub(super) fn import_file(s: &mut Session, p: &Value, app: App) -> CmdResult {
     let mut answers = Vec::with_capacity(projects.len());
     // The first map ends up the one shown, as the file has it first.
     let mut first = None;
+    if app == App::ArcGis {
+        note_fonts(&projects, &mut report);
+    }
     for project in projects {
         answers.push(add_map(s, project, &mut whole, &mut report)?);
         first.get_or_insert((s.project.active_map, s.active_layer));
@@ -405,9 +408,31 @@ impl Home<'_> {
     }
 }
 
+/// Says which fonts of the maps' labels and layouts' texts this computer hasn't, and what stands in.
+fn note_fonts(projects: &[qgis::Project], report: &mut Report) {
+    use rustgis_render::families;
+    let labels = projects
+        .iter()
+        .flat_map(|p| &p.layers)
+        .filter_map(|l| l.style.labels.as_ref())
+        .flat_map(|l| l.in_order())
+        .filter_map(|c| c.font.as_deref());
+    let texts = projects.iter().flat_map(|p| &p.layouts).flat_map(|l| &l.layout.elements).filter_map(|e| e.kind.named_font());
+    let mut used: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for name in labels.chain(texts).filter(|n| families::find(n).is_none()) {
+        *used.entry(name).or_default() += 1;
+    }
+    for (name, count) in used {
+        let like = families::find_like(name).and_then(|i| families::installed().get(usize::from(i))).map(|f| f.name.as_str());
+        let like = like.unwrap_or("RustGIS's own");
+        let text = format!("labels and texts in the font {name}, which isn't on this computer, drawn in {like} ({count})");
+        report.lost("", NoteKind::Approximated, LossCode::ApproximatedArcgisLabel, text);
+    }
+}
+
 /// Whether two addresses in an ArcGIS file name one part: Pro writes one in more than one case,
 /// with either slash.
-fn same_address(a: &str, b: &str) -> bool {
+pub(super) fn same_address(a: &str, b: &str) -> bool {
     let bare = |s: &str| {
         let s = s.trim().replace('\\', "/").to_lowercase();
         s.strip_prefix("cimpath=").unwrap_or(&s).trim_start_matches('/').to_string()
@@ -454,7 +479,7 @@ fn add_map(s: &mut Session, mut project: qgis::Project, whole: &mut Landing, rep
         let code = match crs.as_str() {
             "EPSG:3857" | "EPSG:900913" => Some("mercator".to_string()),
             // QGIS draws a project in degrees as plate carrée: longitude and latitude as x and y.
-            _ if degrees.is_some() => Some("equirectangular".to_string()),
+            _ if degrees.is_some() => Some(if app == App::ArcGis { "degrees" } else { "equirectangular" }.to_string()),
             other if definition => map_code_of_definition(other),
             other => Some(other.to_string()),
         };

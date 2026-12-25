@@ -469,6 +469,7 @@ fn locked_multipart_lines_do_not_follow_a_distant_parts_extension() {
         wireframe: false,
         cull: Extent::EMPTY,
         past: 0.0,
+        laid_from: rustgis_geom::Coord::new(0.0, 0.0),
         globe: None,
         sprites: Default::default(),
         bursts: Default::default(),

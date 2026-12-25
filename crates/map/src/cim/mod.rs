@@ -64,6 +64,8 @@ pub struct Ctx<'a, 'i> {
     /// The map being read labels with the Maplex engine, ArcGIS Pro's default, rather than the
     /// standard one (its `generalPlacementProperties`).
     pub maplex: bool,
+    /// The priorities of the file's label classes that have one, each once, most important first.
+    pub ranks: Vec<i64>,
     /// The addresses of the objects read so far (each a node of the document, which doesn't move
     /// while it is read).
     seen: HashSet<usize>,
@@ -86,6 +88,7 @@ impl<'a, 'i> Ctx<'a, 'i> {
             codes: None,
             dir: dir.to_string(),
             maplex: true,
+            ranks: Vec::new(),
             seen: HashSet::new(),
             passed: HashSet::new(),
             scene: false,

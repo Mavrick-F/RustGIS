@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use super::{Notes, list, num, object, strs, word};
+use super::{Notes, flag, list, num, object, strs, word};
 use crate::cim::structure::reference;
 use rustgis_data::date::DateTime;
 use rustgis_data::loss::LossCode;
@@ -140,6 +140,11 @@ fn fields(def: &Value, set: &Value, features: &[Value]) -> Vec<Field> {
 /// the renderer's one symbol or default. Gives each feature's.
 fn own_symbols(features: &[Value], def: &mut Value, fields: &mut Vec<Field>, notes: &mut Notes) -> Option<Vec<usize>> {
     if !features.iter().any(|f| object(f, "symbol").is_some()) {
+        return None;
+    }
+    // (With `fixedSymbols` the web map specification has the renderer draw them.)
+    let drawing = object(def, "drawingInfo");
+    if drawing.is_some_and(|d| flag(d, "fixedSymbols") == Some(true) && object(d, "renderer").is_some()) {
         return None;
     }
     let before = def.get("drawingInfo").and_then(|d| object(d, "renderer"));

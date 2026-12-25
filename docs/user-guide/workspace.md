@@ -842,6 +842,12 @@ What comes with a map:
 - its coordinate system, the view it was saved with, its rotation, background colour, reference
   scale and bookmarks, its standalone tables and its layouts.
 
+An ArcGIS map's scale is of its own units, not corrected for what its projection stretches: at 45°
+north, 1:100,000 on a Web Mercator map is 1:70,700 on the ground. An imported map keeps that, so its
+layers' scale ranges and its reference scale mean what they did; `map.setScale={"of": "ground"}` makes
+it the ground's again, and `"map"` the map's, on any map. A map in degrees opens in the Degrees
+projection, and a layer of unique values draws class by class, as ArcGIS draws them.
+
 Data is read where the file says it is: shapefiles, file geodatabases, GeoPackages, text and Excel
 files and rasters by their path, relative ones from the file's folder (`"dir"` names another), and
 map, feature, image, tile, WMS, WMTS, WFS and OGC API services by their address. **A layer whose

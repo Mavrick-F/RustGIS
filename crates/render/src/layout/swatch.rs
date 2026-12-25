@@ -566,6 +566,7 @@ pub(super) fn stacked_swatch(
         // still keeps the swatch, where an empty extent would drop it.)
         cull: crate::cull_extent(&view, crate::CULL_MARGIN),
         past: 0.0,
+        laid_from: rustgis_geom::Coord::new(0.0, 0.0),
         globe: None,
         sprites: Default::default(),
         bursts: Default::default(),

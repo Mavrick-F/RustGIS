@@ -74,6 +74,7 @@ fn bare(layer: &Layer) -> Layer {
         hidden_fills,
         stroke_levels,
         class_order,
+        domain_patterns,
         fill_outline_level,
         marker_rotation,
         diagram,
@@ -169,6 +170,7 @@ fn bare(layer: &Layer) -> Layer {
         hidden_fills: hidden_fills.clone(),
         stroke_levels: *stroke_levels,
         class_order: *class_order,
+        domain_patterns: *domain_patterns,
         fill_outline_level: *fill_outline_level,
         marker_rotation: marker_rotation.clone(),
         diagram: diagram.clone(),
@@ -296,6 +298,7 @@ impl LayerLook {
             hidden_fills,
             stroke_levels,
             class_order,
+            domain_patterns,
             fill_outline_level,
             marker_rotation,
             diagram,
@@ -384,6 +387,7 @@ impl LayerLook {
             && *hidden_fills == layer.hidden_fills
             && *stroke_levels == layer.stroke_levels
             && *class_order == layer.class_order
+            && *domain_patterns == layer.domain_patterns
             && *fill_outline_level == layer.fill_outline_level
             && *marker_rotation == layer.marker_rotation
             && *diagram == layer.diagram

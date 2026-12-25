@@ -42,7 +42,7 @@ impl Marker {
 }
 
 /// A character marker's character, and the installed family it is drawn from (empty: the label
-/// font). A family the machine lacks draws in the label font, as a label's does.
+/// font; `Tahoma Bold` is a family's bold style). A family the machine lacks draws in the label font, as a label's does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Glyph {
     pub ch: char,
@@ -591,6 +591,13 @@ pub struct LineFit {
     /// than half a round to come out even.
     #[serde(default, skip_serializing_if = "DashEnds::is_free")]
     pub ends: DashEnds,
+    /// The least turn of the line, in degrees, that holds a dash pattern: it is fitted anew
+    /// between such corners, meeting them as `corner_ends` says; `None` is no corner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner: Option<f32>,
+    /// How the pattern meets a corner that holds it.
+    #[serde(default, skip_serializing_if = "DashEnds::is_free")]
+    pub corner_ends: DashEnds,
     /// How much of the line's start and end isn't drawn (each 0 or more).
     #[serde(default, skip_serializing_if = "is_no_trim")]
     pub trim: [f32; 2],
@@ -638,6 +645,10 @@ impl LineFit {
         self.miter = self.miter.filter(|m| m.is_finite()).map(|m| m.clamp(1.0, MAX_MITER));
         self.dash_offset =
             if self.dash_offset.is_finite() { self.dash_offset.clamp(-MAX_MARKER_INTERVAL, MAX_MARKER_INTERVAL) } else { 0.0 };
+        self.corner = self.corner.filter(|c| c.is_finite() && !self.corner_ends.is_free()).map(|c| c.clamp(1.0, 180.0));
+        if self.corner.is_none() {
+            self.corner_ends = DashEnds::Free;
+        }
         self.trim = self.trim.map(|t| if t.is_finite() { t.clamp(0.0, MAX_MARKER_INTERVAL) } else { 0.0 });
         (self != LineFit::default()).then_some(self)
     }
@@ -645,7 +656,7 @@ impl LineFit {
     /// Whether the line's own length is needed to draw it: a pattern moved or fitted, or its ends
     /// left out.
     pub fn needs_length(&self, dashed: bool) -> bool {
-        self.trim != [0.0; 2] || (dashed && (self.dash_offset != 0.0 || !self.ends.is_free()))
+        self.trim != [0.0; 2] || (dashed && (self.dash_offset != 0.0 || !self.ends.is_free() || self.corner.is_some()))
     }
 }
 
@@ -3706,10 +3717,14 @@ pub struct LabelClass {
     pub other_positions: bool,
     /// A polygon's label goes in the middle of what shows of it, moving as the view does, as ArcGIS
     /// places it: as high as the middle of that part's area, halfway along the widest run across it
-    /// there. Not a class's that tries other places, is curved or follows a guide. None: at the
-    /// polygon's own label point while that shows.
+    /// there; with [`Self::other_positions`], near that where another label has it. Not a class's that
+    /// is curved or follows a guide. None: at the polygon's own label point while that shows.
     #[serde(default, deserialize_with = "de_label_parts", skip_serializing_if = "Option::is_none")]
     pub in_view: Option<LabelParts>,
+    /// A label at a corner of a round marker sits by its edge, as ArcGIS places it, not by the
+    /// corner of the square round it.
+    #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
+    pub hugs: bool,
     /// A point's label that fits nowhere on one line tries the same places on two ([`stacked`],
     /// #3779). A polygon's goes first where it is whole inside the polygon, on one line or else on
     /// two (#4855). Off by default: placed so, it may take the place another label has today.
@@ -4839,6 +4854,19 @@ impl LabelPlacement {
         }
     }
 
+    /// How far a label beside a round marker of size `marker` moves back to its edge
+    /// ([`LabelClass::hugs`]).
+    pub fn hug(self, marker: f32) -> (f32, f32) {
+        let back = marker / 2.0 * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+        match self {
+            LabelPlacement::AboveRight => (-back, back),
+            LabelPlacement::AboveLeft => (back, back),
+            LabelPlacement::BelowRight => (-back, -back),
+            LabelPlacement::BelowLeft => (back, -back),
+            _ => (0.0, 0.0),
+        }
+    }
+
     /// The places round a point a label tries after this one, when [`LabelClass::other_positions`]
     /// is on: in QGIS's cartographic order (its `DEFAULT_PLACEMENT_ORDER`), corners first, this
     /// one left out. Line alternatives are generated along their geometry by the renderer.
@@ -4867,7 +4895,7 @@ impl LabelClass {
 
     /// Which parts of its polygons it labels where they show: [`Self::in_view`], where that holds.
     pub fn parts_in_view(&self) -> Option<LabelParts> {
-        self.in_view.filter(|_| !self.other_positions && self.places_inside_polygons())
+        self.in_view.filter(|_| self.places_inside_polygons())
     }
 
     /// The Default class: on the first text field that looks like a name.
@@ -4896,6 +4924,7 @@ impl LabelClass {
             placement: LabelPlacement::Auto,
             other_positions: false,
             in_view: None,
+            hugs: false,
             stack: false,
             min_size: None,
             italic: false,

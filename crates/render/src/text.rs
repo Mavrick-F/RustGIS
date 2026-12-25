@@ -132,8 +132,19 @@ pub(crate) fn marker_font(name: &str) -> (Option<&'static FontRef<'static>>, boo
         return (None, true);
     }
     let Some(families) = crate::families::available() else { return (None, false) };
-    let named = crate::families::find_ready(name).and_then(|i| families.get(usize::from(i)));
-    (named.and_then(|fam| family_font(fam, Face::default())).map(|(f, _)| f), true)
+    let find = |name: &str| crate::families::find_ready(name).and_then(|i| families.get(usize::from(i)));
+    // (A family's bold style, unless a family has the whole name.)
+    let (named, bold) = match find(name) {
+        Some(fam) => (Some(fam), false),
+        None => bold_name(name).map_or((None, false), |family| (find(family), true)),
+    };
+    (named.and_then(|fam| family_font(fam, Face { bold, ..Face::default() })).map(|(f, _)| f), true)
+}
+
+/// The family of a character marker's font named with its bold style, as `Tahoma Bold`.
+pub(crate) fn bold_name(name: &str) -> Option<&str> {
+    let (family, style) = name.trim().rsplit_once(' ')?;
+    style.eq_ignore_ascii_case("bold").then(|| family.trim_end())
 }
 
 /// The label font of `face`'s weight, for the characters `f` lacks: `None` when `f` is it.
@@ -250,8 +261,8 @@ fn bundled_fallback() -> Option<&'static FontRef<'static>> {
 }
 
 /// The shared label fallback used by character markers as well as text and exported glyph runs.
-pub(crate) fn marker_fallback(c: char) -> Option<(&'static FontRef<'static>, GlyphId)> {
-    let face = font(false)?;
+pub(crate) fn marker_fallback(c: char, bold: bool) -> Option<(&'static FontRef<'static>, GlyphId)> {
+    let face = font(bold)?;
     let found = glyph(c, face, None);
     if found.is_none() && !invisible(c) {
         crate::fonts::note_missing_script(c);

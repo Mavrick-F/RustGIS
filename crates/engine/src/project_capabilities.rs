@@ -1393,7 +1393,7 @@ fn command_draws_as_arcgis(id: &str, params: &Value) -> bool {
     let any = |key: &str, f: &dyn Fn(&Value) -> bool| params.get(key).and_then(Value::as_array).is_some_and(|l| l.iter().any(f));
     let given = |v: &Value, key: &str| v.get(key).is_some_and(|v| !v.is_null());
     match id {
-        "layer.strokeLevels" => given(params, "classOrder"),
+        "layer.strokeLevels" => given(params, "classOrder") || given(params, "domainPatterns"),
         "layer.lineStrokes" => any("strokes", &|s| given(s, "fit") || s.get("markers").is_some_and(|m| given(m, "ends"))),
         "layer.fillLayers" => any("fills", &|f| {
             f.get("pattern").and_then(Value::as_str).is_some_and(|p| matches!(p, "outline" | "grown" | "lines" | "center"))
@@ -4278,6 +4278,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut clustered = false;
     let mut merged = false;
     let mut inverted = false;
+    let (mut units_scale, mut degrees) = (false, false);
     let mut displacing = false;
     let mut texture = false;
     let mut raster_class_style = false;
@@ -4365,6 +4366,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         clustered |= map.layers.iter().any(clusters);
         merged |= map.layers.iter().any(|l| l.merged);
         inverted |= map.layers.iter().any(|l| l.inverted);
+        units_scale |= map.view.plane_scale;
+        degrees |= rustgis_map::projection::parse_preset(&map.projection.code()).is_ok_and(|p| p.is_some_and(|(id, _)| id == "degrees"));
         displacing |= map.layers.iter().any(displaced);
         centre_outline |= map.layers.iter().any(outlines_centre);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
@@ -4425,6 +4428,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (clustered, super::POINT_CLUSTERS),
         (merged, super::FEATURES_MERGED),
         (inverted, super::POLYGONS_INVERTED),
+        (units_scale, super::MAP_UNITS_SCALE),
+        (degrees, super::DEGREES_MAP),
         (displacing, super::POINT_DISPLACEMENT),
         (centre_outline, super::DISPLACEMENT_CENTRE_OUTLINE),
         (pictures, "picture-markers"),
@@ -6587,6 +6592,7 @@ mod tests {
             (&["layout-multi-grid"], "layout.addElement", json!({"kind": "grid", "index": 1})),
             // An arrow on a line stroke (#882 piece 9b); a null one draws the line as before.
             (&[crate::project::ARCGIS_DRAWING], "layer.strokeLevels", json!({"layer": "Lakes", "classOrder": true})),
+            (&[crate::project::ARCGIS_DRAWING], "layer.strokeLevels", json!({"layer": "Lakes", "domainPatterns": true})),
             (&[crate::project::ARCGIS_DRAWING], "layer.lineStrokes", json!({"strokes": [{"width": 1, "fit": {"dashOffset": 2}}]})),
             (
                 &[crate::project::ARCGIS_DRAWING],

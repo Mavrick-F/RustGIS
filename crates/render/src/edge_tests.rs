@@ -74,6 +74,48 @@ fn a_dash_pattern_meets_the_lines_ends_as_its_fit_says() {
 }
 
 #[test]
+fn corners_hold_a_dash_pattern() {
+    // 40 points across, 30 down, 40 back and open: three sides, a pattern of 16.
+    let line = Geometry::Line(vec![vec![at(20.0, 10.0), at(60.0, 10.0), at(60.0, 40.0), at(20.0, 40.0)]]);
+    let of = |fit: LineFit, line: &Geometry, ty: GeometryType| {
+        let s = LineStroke {
+            color: Some(RED),
+            width: Some(4.0),
+            cap: LineCap::Butt,
+            join: LineJoin::Miter,
+            dash: Dash::new(&[10.0, 6.0]),
+            fit: Some(fit),
+            ..LineStroke::default()
+        };
+        frame(line.clone(), ty, |l| match ty {
+            GeometryType::Polygon => {
+                l.fill_layers = vec![FillLayer { color: None, pattern: FillPattern::Outline { stroke: s }, level: None }];
+            }
+            _ => l.line_strokes = vec![s],
+        })
+    };
+    let held = LineFit { ends: DashEnds::HalfDash, corner: Some(60.0), corner_ends: DashEnds::HalfDash, ..LineFit::default() };
+    let pm = of(held, &line, GeometryType::Polyline);
+    // Three rounds (40 / 16, rounded) on the first side, half a dash at each end, its corner whole.
+    let top: Vec<bool> = (20..62).map(|x| red(&pm, x, 10)).collect();
+    assert_eq!(runs(&top).len(), 4, "{top:?}");
+    assert!(red(&pm, 61, 8), "the corner's outer point");
+    // Two rounds on the second: the same from either end.
+    let side: Vec<bool> = (12..38).map(|y| red(&pm, 60, y)).collect();
+    assert!(side.iter().eq(side.iter().rev()), "{side:?}");
+    // Not held by a turn past it.
+    let free = of(LineFit { corner: Some(100.0), ..held }, &line, GeometryType::Polyline);
+    let side: Vec<bool> = (12..38).map(|y| red(&free, 60, y)).collect();
+    assert!(!side.iter().eq(side.iter().rev()), "{side:?}");
+    // A ring has all its corners whole, the one it starts at too.
+    let ring = vec![at(20.0, 10.0), at(60.0, 10.0), at(60.0, 40.0), at(20.0, 40.0), at(20.0, 10.0)];
+    let pm = of(held, &Geometry::Polygon(vec![vec![ring]]), GeometryType::Polygon);
+    for (x, y) in [(18, 8), (61, 8), (61, 41), (18, 41)] {
+        assert!(red(&pm, x, y), "{x} {y}");
+    }
+}
+
+#[test]
 fn a_lines_ends_are_left_undrawn() {
     let r = row(None, Some(LineFit { trim: [8.0, 20.0], ..LineFit::default() }));
     assert_eq!(runs(&r), [52]);

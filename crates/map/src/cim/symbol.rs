@@ -206,10 +206,10 @@ struct Effects {
     /// Only the ring this wide inside a polygon's edge.
     ring: Option<f64>,
     moved: [f64; 2],
-    /// The line's corners hold its patterns in place.
-    corners_hold: bool,
-    /// How a dash pattern meets such a corner is given.
-    held: bool,
+    /// The line's corners hold its patterns in place: those of an angle under this, in degrees.
+    corners_hold: Option<f64>,
+    /// How a dash pattern meets such a corner.
+    held: DashEnds,
 }
 
 impl Effects {
@@ -217,9 +217,6 @@ impl Effects {
         let mut fx = Effects::default();
         for e in list(layer, "effects").iter().chain(list(symbol, "effects")).take(64) {
             fx.add(e, ctx);
-        }
-        if fx.corners_hold && fx.held {
-            fx.say_held(ctx);
         }
         fx
     }
@@ -229,6 +226,13 @@ impl Effects {
     }
 
     fn add(&mut self, e: &Value, ctx: &mut Ctx) {
+        let ends = |v: &str| match v {
+            "HalfPattern" => DashEnds::HalfDash,
+            "HalfGap" => DashEnds::HalfGap,
+            "FullPattern" => DashEnds::FullDash,
+            "FullGap" => DashEnds::FullGap,
+            _ => DashEnds::Free,
+        };
         const ENDINGS: [&str; 6] = ["NoConstraint", "HalfPattern", "HalfGap", "FullPattern", "FullGap", "Custom"];
         match kind(e) {
             "CIMGeometricEffectDashes" => {
@@ -237,18 +241,12 @@ impl Effects {
                 let gaps: f64 = steps.iter().skip(1).step_by(2).sum();
                 if gaps > 0.0 {
                     let at_corners = word(e, "controlPointEnding", &ENDINGS, SYMBOL, ctx);
-                    self.held |= !matches!(at_corners, "" | "NoConstraint");
+                    self.held = ends(at_corners);
                     let ending = word(e, "lineDashEnding", &ENDINGS, SYMBOL, ctx);
                     if ending == "Custom" {
                         ctx.approximated(SYMBOL, "dash patterns ending at a place of their own, run past it");
                     }
-                    self.dash_ends = match ending {
-                        "HalfPattern" => DashEnds::HalfDash,
-                        "HalfGap" => DashEnds::HalfGap,
-                        "FullPattern" => DashEnds::FullDash,
-                        "FullGap" => DashEnds::FullGap,
-                        _ => DashEnds::Free,
-                    };
+                    self.dash_ends = ends(ending);
                     self.dash_offset = if self.dash_ends.is_free() { num_or(e, "offsetAlongLine", 0.0) } else { 0.0 };
                     self.dash = steps;
                 }
@@ -279,7 +277,9 @@ impl Effects {
                 }
             }
             // A dash's phase at a line's corners.
-            "CIMGeometricEffectAddControlPoints" => self.corners_hold = true,
+            "CIMGeometricEffectAddControlPoints" => {
+                self.corners_hold = Some(num_or(e, "angleTolerance", 120.0).rem_euclid(180.0)).filter(|a| *a > 0.0);
+            }
             other => {
                 // Reported by its type as it is found unread.
                 if !other.starts_with("CIMGeometricEffect") {
@@ -306,9 +306,10 @@ impl Effects {
         LineFit {
             // RustGIS's own limit is 4; how sharp a hairline's corners are doesn't show.
             miter: (join == LineJoin::Miter && (miter - 4.0).abs() > 0.01 && width > 1.0).then_some(miter as f32),
-            // Into the pattern; the CIM's is along the line.
-            dash_offset: if dashed { points(-self.dash_offset) } else { 0.0 },
+            dash_offset: if dashed { points(self.dash_offset) } else { 0.0 },
             ends: if dashed { self.dash_ends } else { DashEnds::Free },
+            corner: self.corners_hold.filter(|_| dashed).map(|angle| (180.0 - angle) as f32),
+            corner_ends: self.held,
             trim: self.cut.map(points),
         }
         .clamped()
@@ -379,7 +380,7 @@ fn strokes(v: &Value, levels: Option<&Levels>, ctx: &mut Ctx) -> Vec<LineStroke>
                 let pieces = marker::layer(l, ctx, 0);
                 let marks = marker::marks(&pieces, ctx);
                 let places = Along::read(l, ctx);
-                if fx.corners_hold
+                if fx.corners_hold.is_some()
                     && !matches!(get(l, "markerPlacement").map_or("", |p| text(p, "controlPointPlacement")), "" | "NoConstraint")
                 {
                     fx.say_held(ctx);
@@ -540,12 +541,18 @@ impl Along {
                     "WithHalfGap" => MarkerEnds::HalfGap,
                     _ => MarkerEnds::Free,
                 };
-                let start = if ends.is_free() { num_or(p, "offsetAlongLine", 0.0) } else { 0.0 };
+                // How far into the pattern the line starts: half its first step between half gaps
+                // (from the middle of an interval, where RustGIS has them).
+                let start = match ends {
+                    MarkerEnds::Free => num_or(p, "offsetAlongLine", 0.0),
+                    MarkerEnds::HalfGap => (steps.first().copied().unwrap_or(whole) + whole) / 2.0,
+                    _ => 0.0,
+                };
                 let mut at = 0.0;
                 let mut out = Vec::new();
                 for s in &steps {
                     // Between the ends, a pattern's later markers keep their place in it.
-                    let along = (start + at).rem_euclid(whole);
+                    let along = (at - start).rem_euclid(whole);
                     out.push(Along { interval: points(whole), along: points(along), ends, ..one(Placements::INTERVAL, 0.0) });
                     at += s;
                 }
@@ -649,7 +656,12 @@ fn dotted(marks: &[Mark], step: [f64; 2], shift: bool, offset: [f64; 2], ctx: &m
                 outline_width: m.outline.map_or(0.0, |o| o.1),
                 spacing: step.map(|s| points(s).max(1.0)),
                 displacement: [if shift { points(step[0]) / 2.0 } else { 0.0 }, 0.0],
-                offset: [x + points(offset[0]), y - points(offset[1])],
+                // ArcGIS sets a marker on the grid's own point, RustGIS half a step from it.
+                // (Whole rounds of the grid left out.)
+                offset: [
+                    x + points((offset[0] - step[0] / 2.0) % (2.0 * step[0])),
+                    y - points((offset[1] + step[1] / 2.0) % (2.0 * step[1])),
+                ],
             },
             level: None,
         });
@@ -903,7 +915,8 @@ fn pictured(l: &Value, ctx: &mut Ctx) -> Vec<FillLayer> {
             offset: [0.0; 2],
             angle: 0.0,
         };
-        let offset = [num_or(l, "offsetX", 0.0), num_or(l, "offsetY", 0.0)];
+        // (By its lower left corner, not its middle.)
+        let offset = [num_or(l, "offsetX", 0.0) + width / 2.0, num_or(l, "offsetY", 0.0) + height / 2.0];
         out.extend(dotted(&[m], [width, height], false, offset, ctx));
     }
     out

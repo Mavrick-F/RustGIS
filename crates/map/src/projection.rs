@@ -13,6 +13,9 @@ use rustgis_data::vn2000_towgs84;
 /// A named projection: (id, label, PROJ definition).
 pub const PRESETS: &[(&str, &str, &str)] = &[
     ("equirectangular", "Equirectangular (Plate Carrée)", "+proj=eqc +lat_ts=0 +lon_0=0 +datum=WGS84 +units=m +no_defs"),
+    // Degrees as they are, in metres along the equator: what ArcGIS draws a map in a geographic
+    // system as. (`equirectangular` measures latitudes on the ellipsoid, 23 km less at 40°.)
+    ("degrees", "Degrees (longitude and latitude as x and y)", "+proj=eqc +lat_ts=0 +lon_0=0 +a=6378137 +b=6378137 +units=m +no_defs"),
     // ESRI:54003 as PROJ 9.8.1 transforms it (on WGS 84's authalic sphere, `ellps=WGS84`): with
     // `+datum=WGS84` beside `+R_A`, a PROJ string goes to the sphere through geocentric
     // coordinates, 27 km north at 50°N, and its inverse doesn't come back.
@@ -177,6 +180,7 @@ const LAT_2: PresetParam = PresetParam { key: "lat_2", min: -89.0, max: 89.0 };
 pub fn preset_params(id: &str) -> &'static [PresetParam] {
     match id {
         "equirectangular"
+        | "degrees"
         | "miller"
         | "mollweide"
         | "cylindricalEqualArea"
@@ -828,6 +832,21 @@ pub enum Flat {
     Custom(std::sync::Arc<Projector>),
 }
 
+/// Where ArcGIS lays a fill's hatches and marker grids from, in the coordinates of the system
+/// `code` names (as [`crate::Map`]'s projection does; metres). Measured from what it draws: on the
+/// diagonal from the lower left corner of the system's default domain, where that crosses y = 0;
+/// known for Web Mercator and the northern UTM zones, else the system's origin.
+pub fn pattern_origin(code: &str) -> Coord {
+    let code = if code.trim() == "mercator" { "3857" } else { code };
+    let number = code.trim().rsplit(':').next().and_then(|n| n.parse::<u32>().ok());
+    let x = match number {
+        Some(3857 | 102100 | 900913) => 30_241_100.0 - 20_037_700.0,
+        Some(32601..=32660 | 25828..=25838 | 26901..=26923 | 26701..=26722) => 9_998_100.0 - 5_120_900.0,
+        _ => 0.0,
+    };
+    Coord::new(x, 0.0)
+}
+
 impl Flat {
     /// Longitude/latitude to map coordinates.
     pub fn forward(&self, c: Coord) -> Option<Coord> {
@@ -1085,6 +1104,16 @@ impl Flat {
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn degrees_are_as_far_apart_up_as_across() {
+        let p = super::Projector::new("degrees").unwrap();
+        let m = p.forward(rustgis_geom::Coord::new(-40.0, 40.0)).unwrap();
+        let there = 40f64.to_radians() * 6_378_137.0;
+        assert!((m.x + there).abs() < 1e-3 && (m.y - there).abs() < 1e-3, "{m:?}");
+        let back = p.inverse(m).unwrap();
+        assert!((back.x + 40.0).abs() < 1e-9 && (back.y - 40.0).abs() < 1e-9, "{back:?}");
+    }
+
     use super::*;
 
     /// A map in an EPSG system puts a place where data in that system has it, by the datum
@@ -1216,6 +1245,7 @@ mod tests {
         // Centred on 150°E: that meridian runs down the middle, and the edge along 30°W.
         for id in [
             "equirectangular",
+            "degrees",
             "miller",
             "mollweide",
             "cylindricalEqualArea",
