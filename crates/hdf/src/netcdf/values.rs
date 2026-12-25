@@ -106,6 +106,10 @@ impl Type {
     }
 }
 
+fn no_memory(count: usize) -> Error {
+    Error::TooLarge(format!("not enough memory for {count} values"))
+}
+
 /// 15 times 2 to the power of 119, exactly.
 const FILL_FLOAT: f64 = 9.969_209_968_386_869e36;
 
@@ -223,7 +227,7 @@ impl Values {
     /// Makes room for `count` more values, or fails when there is no memory for them.
     pub(crate) fn reserve(&mut self, count: usize) -> Result<()> {
         let result = each!(self, v => v.try_reserve_exact(count));
-        result.map_err(|_| Error::TooLarge(format!("not enough memory for {count} values")))
+        result.map_err(|_| no_memory(count))
     }
 
     /// Integers in a type at least as wide as they are.
@@ -309,11 +313,18 @@ impl Values {
     }
 
     /// `count` copies of the first value.
-    pub(crate) fn repeated(&self, count: usize) -> Self {
+    pub(crate) fn repeated(&self, count: usize) -> Result<Self> {
         macro_rules! repeat {
             ($($variant:ident)*) => {
                 match self {
-                    $(Self::$variant(v) => Self::$variant(v.first().map_or_else(Vec::new, |first| vec![first.clone(); count])),)*
+                    $(Self::$variant(v) => {
+                        let mut all = Vec::new();
+                        if let Some(first) = v.first() {
+                            all.try_reserve_exact(count).map_err(|_| no_memory(count))?;
+                            all.resize(count, first.clone());
+                        }
+                        Ok(Self::$variant(all))
+                    })*
                 }
             };
         }

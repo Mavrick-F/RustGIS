@@ -743,7 +743,7 @@ pub(super) fn read(
         None => dataset_fill(dataset, variable.datatype).or_else(|| variable.datatype.default_fill()).unwrap_or(Values::User(Vec::new())),
     };
     let fill = if fill.is_empty() { Values::User(vec![Value::Bytes(Vec::new())]) } else { fill };
-    let mut all = fill.repeated(len);
+    let mut all = fill.repeated(len)?;
     all.overlay(&selection.count, values, &part.count);
     Ok((all, notes))
 }
