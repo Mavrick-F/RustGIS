@@ -8,7 +8,7 @@ use rustgis_geom::{Coord, Extent};
 use rustgis_map::PopupMode;
 use serde_json::{Value, json};
 
-use super::{f, need_any_selection, need_layer, need_layers_or_tables, need_selection, ps};
+use super::{f, need_any_selection, need_feature_layer, need_layer, need_layers_or_tables, need_selection, ps};
 use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
@@ -113,6 +113,12 @@ pub fn commands() -> Vec<C> {
             .read_ahead("Read Full-resolution Pixels", true, prepare_identify)
             .params(
             r#"{"lon", "lat", "tolerancePx"?, "defer"?: bool (default false: wait for level-zero values of all bands of in-place rasters; pixelState is value, no-data or failed, and rounded counts bands rounded to f32; if the overview is still loading, pixelState is pending and overviewPending is true, with no pixel read; true returns candidates without numbers or file reads, for an admitted asynchronous identify read), "mode"?: "topmost"|"visible"|"selectable"|"selectedInContents"|"none" (the map's pop-up mode when omitted; the mode picks the layers, and every feature under the point in them, up to 100, is in "results"; topmost and visible take each raster's pixel there too (with "raster": true), ranked with the features by the drawing order, so a raster drawn over a polygon answers for it (a pixel found alone answers without "results"), while selectable and selectedInContents give the topmost raster's pixel only when no feature is found; topmost and visible take vector tile layers' features too, with "tileLayer" and "sourceLayer", from the tiles drawn there: one not loaded yet is asked for, and its features come on a later identify; and they list in "featureInfo" the WMS layers drawn there to ask, each {tileLayer, url} (its GetFeatureInfo request) or {tileLayer, capabilities} (its service's, when the layer doesn't know its request): identify.featureInfo reads what they answer; selectedInContents does both for the tile layer picked in the Layers pane (map.selectTiles) alone, whichever it is, a basemap or MapLibre style too)}"#,
+        ),
+        C::new("identify.popup", "Fill In Pop-up", "Home › Inspect", filled_popup).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
+            r#"{"layer"?, "row": index, "fid"?: feature id, in place of the row} (what the layer's own pop-up shows for a feature: {"title", "parts": [{"text": [{text, bold?, link?}]} | {"fields": {title, rows: [[label, value]]}} | {"image": {title, url, link}}], "problems"?}; null when the layer has none)"#,
+        ),
+        C::new("layer.popup", "Pop-up", "Home › Navigate", layer_popup).roles(&[]).effects(crate::policy::Effects::NONE).when(need_feature_layer).params(
+            r##"{"layer"?, "popup": null (every field, as without one)|{"off"?: bool (a click passes the layer over), "title"?: a text with {FIELD} and {expression/name} in it, "scripts"?: [{"name", "title"?, "arcade": an Arcade script}], "parts"?: [{"text": [{"text", "bold"?, "link"?}]} | {"fields": {"title"?, "rows"?: [{"field": a name or "expression/name", "label"?, "format"?: "#,##0.00"}] (every field when left out)}} | {"image": {"title"?, "url", "link"?}} | {"arcade": {"title"?, "script"}}]}}"##,
         ),
         C::new("map.popupMode", "Pop-up Mode", "Home › Navigate", popup_mode).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"mode": "topmost"|"visible"|"selectable"|"selectedInContents"|"none"}"#),
@@ -878,7 +884,8 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     let keep = |l: &rustgis_map::Layer| match mode {
         PopupMode::Selectable => l.selectable,
         PopupMode::SelectedInContents => Some(l.id) == active,
-        _ => true,
+        // One whose pop-up is off is passed over, unless it was picked out.
+        _ => !l.popup.as_ref().is_some_and(|p| p.off),
     };
     // Every feature under the click in the layers the mode takes; topmost stops at the first layer.
     let first_layer = mode == PopupMode::Topmost;
@@ -1097,6 +1104,43 @@ fn tile_failure_notice(layer: &str, errors: &[rustgis_render::rustgis_tiles::dra
             [("layer", layer.to_string().into()), ("count", count.to_string().into()), ("reason", reason.into())],
         ),
     }
+}
+
+/// The layer's own pop-up filled in for a feature.
+fn filled_popup(s: &mut Session, p: &Value) -> CmdResult {
+    let id = s.layer_id(p)?;
+    let l = s.map().layer(id).ok_or("no such layer")?;
+    let row = match p.get("fid").and_then(Value::as_u64) {
+        Some(fid) => l.dataset.features.rows().position(|f| f.id() == fid),
+        None => p.get("row").and_then(Value::as_u64).and_then(|r| usize::try_from(r).ok()).filter(|r| *r < l.dataset.features.len()),
+    };
+    let row = row.ok_or("row or fid must name a feature of the layer")?;
+    serde_json::to_value(rustgis_map::popup::show(s.map(), l, row, s.scale())).map_err(|e| e.to_string())
+}
+
+fn layer_popup(s: &mut Session, p: &Value) -> CmdResult {
+    use rustgis_map::popup::{MAX_PARTS, MAX_ROWS, MAX_SCRIPTS, Part, Popup};
+    let id = s.layer_id(p)?;
+    let popup: Option<Popup> = match p.get("popup") {
+        None => return Err("popup is required (null for none of its own)".into()),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("the pop-up can't be read: {e}"))?,
+    };
+    if let Some(popup) = &popup {
+        super::at_most("scripts", "a pop-up", &popup.scripts, MAX_SCRIPTS)?;
+        super::at_most("parts", "a pop-up", &popup.parts, MAX_PARTS)?;
+        for part in &popup.parts {
+            if let Part::Fields { rows, .. } = part {
+                super::at_most("rows", "a table of a pop-up", rows, MAX_ROWS)?;
+            }
+        }
+        let own = popup.parts.iter().filter_map(|part| if let Part::Arcade { script, .. } = part { Some(script) } else { None });
+        for script in popup.scripts.iter().map(|s| &s.arcade).chain(own) {
+            rustgis_data::arcade::compile(script).map_err(|e| e.to_string())?;
+        }
+    }
+    let own = popup.is_some();
+    s.map_mut().layer_mut(id).ok_or("no such layer")?.popup = popup;
+    Ok(json!({"popup": own}))
 }
 
 fn popup_mode(s: &mut Session, p: &Value) -> CmdResult {

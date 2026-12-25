@@ -86,6 +86,7 @@ pub(super) fn import_command(app: App) -> &'static str {
 }
 
 /// [`import_command`]'s name, as a notice or a progress label gives it.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn import_label(app: App) -> &'static str {
     match app {
         App::Qgis => "Import QGIS Project",
@@ -772,6 +773,29 @@ fn add_layer(
         && let Some(l) = s.map_mut().layer_mut(id)
     {
         l.display_filters.clone_from(&layer.display_filters);
+        l.popup.clone_from(&layer.popup);
+        for t in &layer.templates {
+            let mut own = t.clone();
+            // As its fields hold them; a layer whose data isn't found has none to ask.
+            if !l.dataset.fields.is_empty() {
+                own.defaults.clear();
+                for (name, v) in &t.defaults {
+                    let field = l.dataset.fields.iter().find(|f| f.name.eq_ignore_ascii_case(name));
+                    match field.and_then(|f| Some((f.name.clone(), super::edit::held_default(name, v, f.ty).ok()?))) {
+                        Some(value) => own.defaults.push(value),
+                        None => report.lost(
+                            &layer.name,
+                            NoteKind::Skipped,
+                            LossCode::DroppedArcgisEditing,
+                            "values of its feature templates its fields can't hold",
+                        ),
+                    }
+                }
+            }
+            if !own.defaults.is_empty() {
+                l.design.templates.push(own);
+            }
+        }
         for f in &mut l.dataset.fields {
             if let Some((_, alias)) = layer.aliases.iter().find(|(name, _)| name.eq_ignore_ascii_case(&f.name)) {
                 f.alias = Some(alias.clone());
@@ -1173,6 +1197,21 @@ fn add_styled_layer(
             if *cut > 0 {
                 report.skipped(name, format!("its fields past the first {} ({cut})", qgis::MAX_MEMORY_FIELDS));
             }
+        }
+        // (Said where they were read: what of them RustGIS doesn't keep.)
+        Source::Features(ds) => {
+            super::layer::add_dataset(s, ds.as_ref().clone());
+        }
+        Source::Web { url, x, y } => {
+            let before = s.active_layer;
+            let mut q = json!({"url": url, "name": name, "zoom": false});
+            for (k, v) in [("x", x), ("y", y)] {
+                if let Some(v) = v {
+                    q[k] = json!(v);
+                }
+            }
+            s.run_part("layer.addUrl", &q)?;
+            added_one(s, before)?;
         }
         Source::Virtual { query, from, .. } => {
             let shown: String = query.chars().take(200).collect();
@@ -3988,6 +4027,7 @@ fn web_address(source: &Source) -> Option<&str> {
         | Source::Wfs { url, .. }
         | Source::ArcGis { url, .. }
         | Source::Wcs { url, .. }
+        | Source::Web { url, .. }
         | Source::Xyz { url, .. } => Some(url),
         Source::Archive { path, .. } | Source::File { path, .. } | Source::Csv { path, .. } => Some(path).filter(|p| p.contains("://")),
         _ => None,
@@ -4447,6 +4487,8 @@ mod tests {
                 stand_in: None,
                 aliases: Vec::new(),
                 display_filters: Vec::new(),
+                popup: None,
+                templates: Vec::new(),
             };
             let mut s = Session::new(crate::Project::default());
             let (mut tile, mut connections, mut report) = (None, 0, Report::default());
@@ -4489,6 +4531,8 @@ mod tests {
             stand_in: None,
             aliases: Vec::new(),
             display_filters: Vec::new(),
+            popup: None,
+            templates: Vec::new(),
         };
         let mut s = Session::new(crate::Project::default());
         let (mut tile, mut connections, mut report) = (None, 0, Report::default());
@@ -4683,6 +4727,8 @@ mod tests {
             stand_in: None,
             aliases: Vec::new(),
             display_filters: Vec::new(),
+            popup: None,
+            templates: Vec::new(),
             annotations: vec![
                 qgis::Annotation {
                     graphic: rustgis_map::graphics::Graphic::new("picture", rect.clone()),

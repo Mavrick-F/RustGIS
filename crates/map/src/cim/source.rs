@@ -9,6 +9,8 @@ use rustgis_data::loss::LossCode;
 
 /// The deepest a join's tables nest before the rest is left out.
 const MAX_JOINS: usize = 8;
+/// The deepest a layer's parts nest where its fields' names are looked for (a file nests less).
+const MAX_NESTED: usize = 64;
 
 /// Where a layer's data is, and what its connection sets besides.
 #[derive(Clone, Debug, PartialEq)]
@@ -115,6 +117,92 @@ pub(super) fn read(connection: &Value, ctx: &mut Ctx) -> Connection {
         "" => Connection::other("unnamed"),
         k => Connection::other(k.strip_prefix("CIM").unwrap_or(k).trim_end_matches("DataConnection").to_string()),
     }
+}
+
+/// The tables whose rows a layer or table is made of, each its data's source: a join's first.
+fn first_table(connection: &Value) -> Option<&str> {
+    let mut v = connection;
+    for _ in 0..MAX_JOINS {
+        if kind(v) != "CIMRelQueryTableDataConnection" {
+            break;
+        }
+        v = v.get("sourceTable")?;
+    }
+    strs(v, "dataset")
+}
+
+/// Names the fields of a joined layer's own table as that table does: a join calls each
+/// `table.field` in the layer's symbols, labels, queries and expressions, and the layer here has
+/// its own fields only.
+pub(super) fn unjoin(part: &mut Value) {
+    let table = part.get("featureTable").unwrap_or(part);
+    let Some(connection) = table.get("dataConnection").filter(|c| kind(c) == "CIMRelQueryTableDataConnection") else { return };
+    let Some(name) = first_table(connection).filter(|n| !n.trim().is_empty()) else { return };
+    // `database.owner.roads` is also `roads`; a file's ending isn't part of its fields' names.
+    let ends = [".shp", ".dbf", ".csv", ".txt"];
+    let name = ends.iter().find_map(|e| ending(name, e)).unwrap_or(name);
+    let mut prefixes = vec![format!("{name}.")];
+    if let Some((_, last)) = name.rsplit_once('.') {
+        prefixes.push(format!("{last}."));
+    }
+    if let Some(o) = part.as_object_mut() {
+        o.iter_mut().filter(|(k, _)| !matches!(k.as_str(), "dataConnection" | "name" | "uRI" | "description")).for_each(|(_, v)| {
+            strip_names(v, &prefixes, 0);
+        });
+    }
+}
+
+/// `name` without `end`, in any case, when it ends so.
+fn ending<'n>(name: &'n str, end: &str) -> Option<&'n str> {
+    let at = name.len().checked_sub(end.len())?;
+    name.get(at..).filter(|e| e.eq_ignore_ascii_case(end)).and(name.get(..at))
+}
+
+/// Takes `prefixes` off the names in every text of `v`, outside its connections.
+fn strip_names(v: &mut Value, prefixes: &[String], depth: usize) {
+    if depth > MAX_NESTED {
+        return;
+    }
+    match v {
+        Value::String(t) => {
+            for p in prefixes {
+                if let Some(new) = without_prefix(t, p) {
+                    *t = new;
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|v| strip_names(v, prefixes, depth + 1)),
+        Value::Object(o) => o
+            .iter_mut()
+            .filter(|(k, _)| !matches!(k.as_str(), "dataConnection" | "type" | "url" | "text" | "label" | "alias"))
+            .for_each(|(_, v)| strip_names(v, prefixes, depth + 1)),
+        _ => {}
+    }
+}
+
+/// `text` without `prefix` (any case) where it starts a name; `None` when it is nowhere.
+fn without_prefix(text: &str, prefix: &str) -> Option<String> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let (mut rest, mut before) = (text, None::<char>);
+    let mut found = false;
+    while let Some(c) = rest.chars().next() {
+        let starts = before.is_none_or(|b| !word(b) && b != '.' && b != '$');
+        if starts
+            && let Some(after) = rest.get(..prefix.len()).filter(|p| p.eq_ignore_ascii_case(prefix)).and(rest.get(prefix.len()..))
+            && after.starts_with(word)
+        {
+            found = true;
+            rest = after;
+            before = Some('.');
+            // (The name itself follows: it isn't a prefix again.)
+            continue;
+        }
+        out.push(c);
+        before = Some(c);
+        rest = rest.get(c.len_utf8()..).unwrap_or_default();
+    }
+    found.then_some(out)
 }
 
 /// The table an XY event layer's points are read from.
@@ -472,6 +560,30 @@ mod tests {
         assert!(report.notes.is_empty());
         let (c, report) = q("select a from t join u on t.a = u.a");
         assert_eq!((c.filter, report.notes.len()), (None, 1));
+    }
+
+    #[test]
+    fn a_joined_layers_names_are_its_own_tables() {
+        let join = json!({"type": "CIMRelQueryTableDataConnection",
+            "sourceTable": {"type": "CIMStandardDataConnection", "dataset": "db.own.Roads"},
+            "destinationTable": {"type": "CIMStandardDataConnection", "dataset": "Counts"}});
+        let mut v = json!({"type": "CIMFeatureLayer", "name": "Roads.x",
+            "featureTable": {"dataConnection": join, "definitionExpression": "Roads.CLASS = 'Roads.CLASS' AND db.own.Roads.N > 1"},
+            "renderer": {"fields": ["ROADS.CLASS", "Counts.N", "OldRoads.N"]},
+            "labelClasses": [{"expression": "$feature['Roads.NAME'] + [Roads.N]"}]});
+        unjoin(&mut v);
+        assert_eq!(v["name"], "Roads.x");
+        // (A value written like a name goes with them.)
+        assert_eq!(v["featureTable"]["definitionExpression"], "CLASS = 'CLASS' AND N > 1");
+        assert_eq!(v["renderer"]["fields"], json!(["CLASS", "Counts.N", "OldRoads.N"]));
+        assert_eq!(v["labelClasses"][0]["expression"], "$feature['NAME'] + [N]");
+        assert_eq!(v["featureTable"]["dataConnection"]["sourceTable"]["dataset"], "db.own.Roads");
+        // A layer of one table is left as it is.
+        let mut plain = json!({"type": "CIMFeatureLayer", "featureTable": {"dataConnection":
+            {"type": "CIMStandardDataConnection", "dataset": "Roads"}, "definitionExpression": "Roads.N > 1"}});
+        let was = plain.clone();
+        unjoin(&mut plain);
+        assert_eq!(plain, was);
     }
 
     #[test]

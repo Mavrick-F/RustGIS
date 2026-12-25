@@ -39,6 +39,10 @@ pub struct Document {
     pub(super) tables: Vec<String>,
     /// A project archive's pictures, by address.
     pictures: HashMap<String, Vec<u8>>,
+    /// What a web map's layers have beside their parts, by address, and what was lost of it as its
+    /// parts were made.
+    pub(super) beside: HashMap<String, super::webmap::Beside>,
+    pub(super) said: Vec<super::webmap::Said>,
     /// Members of an archive that didn't read, with why.
     pub(super) unread: Vec<(String, String)>,
 }
@@ -76,8 +80,14 @@ impl Document {
         Some(data.rsplit_once(";base64,").map_or(data, |(_, d)| d).to_string())
     }
 
+    /// The part at `uri`, to change.
+    pub(super) fn part_mut(&mut self, uri: &str) -> Option<&mut Value> {
+        let at = self.place(uri)?;
+        self.parts.get_mut(at).map(|p| &mut p.value)
+    }
+
     /// Adds a part.
-    fn push(&mut self, uri: &str, value: Value) {
+    pub(super) fn push(&mut self, uri: &str, value: Value) {
         let at = self.parts.len();
         // One without an address, or with one another part has, is kept: it is still reported.
         let key = if uri.trim().is_empty() { format!("\0{at}") } else { address(uri) };
@@ -87,7 +97,7 @@ impl Document {
 
     /// Notes the maps and layouts among the parts, in the order `order` gives their addresses
     /// (those it doesn't name after, in the file's order).
-    fn list_views(&mut self, order: &[String]) {
+    pub(super) fn list_views(&mut self, order: &[String]) {
         let place: HashMap<String, usize> = order.iter().enumerate().rev().map(|(i, u)| (address(u), i)).collect();
         let of = |name: &str| {
             let mut v: Vec<(usize, usize)> = self
@@ -163,6 +173,7 @@ fn document(mut root: Value) -> Result<Document, String> {
             doc.push(&uri, root);
             return Ok(doc);
         }
+        "" if super::webmap::is(&root) => return super::webmap::document(root),
         "" => return Err("not an ArcGIS Pro file: it has no type".into()),
         n => {
             let n: String = n.chars().take(80).collect();

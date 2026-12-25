@@ -2733,6 +2733,7 @@ dependencies = [
  "libfuzzer-sys",
  "rustgis-data",
  "rustgis-engine",
+ "rustgis-map",
  "rustgis-tiles",
  "serde_json",
 ]

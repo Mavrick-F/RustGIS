@@ -3,6 +3,9 @@
 
 use serde_json::Value;
 
+use crate::cim::Ctx;
+use rustgis_data::loss::LossCode;
+
 /// The property `k` of `v`, by its name or, failing that, in another case (`URL` for `url`,
 /// `XScaleFactor` for `xScaleFactor`); a null is none.
 pub(in crate::cim) fn get<'v>(v: &'v Value, k: &str) -> Option<&'v Value> {
@@ -43,12 +46,19 @@ pub(in crate::cim) fn numbers(v: &Value, k: &str) -> Vec<f64> {
     list(v, k).iter().filter_map(number).collect()
 }
 
-/// An enumerated value by its name: Pro writes the name, older files its number, which `names` are
-/// in the order of.
-pub(in crate::cim) fn word<'v>(v: &'v Value, k: &str, names: &[&'static str]) -> &'v str {
-    match get(v, k) {
-        Some(Value::String(s)) => s,
-        Some(n) => n.as_u64().and_then(|n| names.get(usize::try_from(n).ok()?)).copied().unwrap_or_default(),
-        None => "",
-    }
+/// An enumerated value by its name, one of `names` (the specification's, all of them): Pro writes
+/// the name, older files its number, which they are in the order of. Empty where it isn't given;
+/// one that is none of them reads so too, and is said with `code`.
+pub(in crate::cim) fn word(v: &Value, k: &str, names: &[&'static str], code: LossCode, ctx: &mut Ctx) -> &'static str {
+    let Some(given) = get(v, k) else { return "" };
+    let found = match given {
+        Value::String(s) if s.is_empty() => return "",
+        Value::String(s) => names.iter().find(|n| n.eq_ignore_ascii_case(s)),
+        n => n.as_u64().and_then(|n| names.get(usize::try_from(n).ok()?)),
+    };
+    found.copied().unwrap_or_else(|| {
+        let shown: String = given.as_str().map_or_else(|| given.to_string(), str::to_string).chars().take(40).collect();
+        ctx.approximated(code, format!("the unknown value {shown:?} of {k}, read as if not given"));
+        ""
+    })
 }

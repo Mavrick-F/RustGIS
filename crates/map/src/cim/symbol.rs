@@ -57,6 +57,7 @@ impl Drawn {
 /// order (`symbolLayerDrawing`), 0 the lowest.
 pub(super) type Levels = BTreeMap<String, u8>;
 
+const SYMBOL: LossCode = LossCode::ApproximatedArcgisSymbol;
 /// The most symbol layers read of one symbol.
 const MAX_LAYERS: usize = 256;
 
@@ -78,8 +79,20 @@ pub(super) fn read_at(v: &Value, geometry: GeometryType, levels: Option<&Levels>
     match kind(v) {
         "CIMPointSymbol" => {
             ctx.seen(v);
+            if levels.is_some() && !matches!(geometry, GeometryType::Polyline | GeometryType::Polygon) {
+                let mut marks: Vec<(Mark, Option<u8>)> = Vec::new();
+                for (name, pieces) in marker::by_layer(v, ctx, 0) {
+                    let level = level_of(&name, levels);
+                    marks.extend(marker::marks(&pieces, ctx).into_iter().map(|m| (m, level)));
+                }
+                upright(v, ctx);
+                return Some(at_points(&marks, ctx));
+            }
             let pieces = marker::symbol(v, ctx, 0);
             let marks = marker::marks(&pieces, ctx);
+            if !marks.iter().all(|m| m.marker == Marker::Circle && m.offset == [0.0; 2]) {
+                upright(v, ctx);
+            }
             Some(match geometry {
                 GeometryType::Polyline => {
                     // A point symbol on a line: at its middle.
@@ -87,7 +100,7 @@ pub(super) fn read_at(v: &Value, geometry: GeometryType, levels: Option<&Levels>
                     lines(marks.iter().map(|m| at.stroke(m, None)).collect(), false)
                 }
                 GeometryType::Polygon => areas(marks.iter().map(|m| centred(m, [0.0; 2], false)).collect(), false),
-                _ => at_points(&marks),
+                _ => at_points(&marks.into_iter().map(|m| (m, None)).collect::<Vec<_>>(), ctx),
             })
         }
         "CIMLineSymbol" => {
@@ -103,10 +116,21 @@ pub(super) fn read_at(v: &Value, geometry: GeometryType, levels: Option<&Levels>
             if geometry == GeometryType::Polyline {
                 return Some(lines(strokes(v, levels, ctx), levels.is_some()));
             }
-            Some(areas(fills(v, levels, ctx), levels.is_some()))
+            let fills = fills(v, levels, ctx);
+            if fills.iter().any(|f| !matches!(f.pattern, FillPattern::Solid | FillPattern::Outline { .. })) {
+                upright(v, ctx);
+            }
+            Some(areas(fills, levels.is_some()))
         }
         // Mesh and other 3D symbols: reported as they are found unread.
         _ => None,
+    }
+}
+
+/// Notes that a symbol ArcGIS turns with its map stays upright, where the map is turned.
+fn upright(v: &Value, ctx: &mut Ctx) {
+    if ctx.turned && word(v, "angleAlignment", &["Display", "Map"], SYMBOL, ctx) == "Map" {
+        ctx.approximated(SYMBOL, "symbols that turn with the map, drawn upright");
     }
 }
 
@@ -182,6 +206,10 @@ struct Effects {
     /// Only the ring this wide inside a polygon's edge.
     ring: Option<f64>,
     moved: [f64; 2],
+    /// The line's corners hold its patterns in place.
+    corners_hold: bool,
+    /// How a dash pattern meets such a corner is given.
+    held: bool,
 }
 
 impl Effects {
@@ -190,7 +218,14 @@ impl Effects {
         for e in list(layer, "effects").iter().chain(list(symbol, "effects")).take(64) {
             fx.add(e, ctx);
         }
+        if fx.corners_hold && fx.held {
+            fx.say_held(ctx);
+        }
         fx
+    }
+
+    fn say_held(&self, ctx: &mut Ctx) {
+        ctx.approximated(LossCode::ApproximatedArcgisSymbol, "patterns fitted to a line's corners, run past them");
     }
 
     fn add(&mut self, e: &Value, ctx: &mut Ctx) {
@@ -201,7 +236,12 @@ impl Effects {
                 // No pattern, or one without gaps, is a solid line.
                 let gaps: f64 = steps.iter().skip(1).step_by(2).sum();
                 if gaps > 0.0 {
-                    let ending = word(e, "lineDashEnding", &ENDINGS);
+                    let at_corners = word(e, "controlPointEnding", &ENDINGS, SYMBOL, ctx);
+                    self.held |= !matches!(at_corners, "" | "NoConstraint");
+                    let ending = word(e, "lineDashEnding", &ENDINGS, SYMBOL, ctx);
+                    if ending == "Custom" {
+                        ctx.approximated(SYMBOL, "dash patterns ending at a place of their own, run past it");
+                    }
                     self.dash_ends = match ending {
                         "HalfPattern" => DashEnds::HalfDash,
                         "HalfGap" => DashEnds::HalfGap,
@@ -215,7 +255,7 @@ impl Effects {
             }
             "CIMGeometricEffectOffset" => {
                 self.offset += num_or(e, "offset", 0.0);
-                self.corners = Some(match word(e, "method", &["Mitered", "Bevelled", "Rounded", "Square"]) {
+                self.corners = Some(match word(e, "method", &["Mitered", "Bevelled", "Rounded", "Square"], SYMBOL, ctx) {
                     "Mitered" | "Square" => LineJoin::Miter,
                     "Bevelled" => LineJoin::Bevel,
                     _ => LineJoin::Round,
@@ -239,9 +279,7 @@ impl Effects {
                 }
             }
             // A dash's phase at a line's corners.
-            "CIMGeometricEffectAddControlPoints" => {
-                ctx.approximated(LossCode::ApproximatedArcgisSymbol, "patterns fitted to a line's corners, run past them");
-            }
+            "CIMGeometricEffectAddControlPoints" => self.corners_hold = true,
             other => {
                 // Reported by its type as it is found unread.
                 if !other.starts_with("CIMGeometricEffect") {
@@ -295,7 +333,7 @@ fn stroke(l: &Value, fx: &Effects, ctx: &mut Ctx) -> Option<LineStroke> {
     ctx.seen(l);
     let width = num_or(l, "width", 0.0);
     let c = shown.filter(|c| c.a() > 0 && width > 0.0)?;
-    let (cap, join) = marker::ends(l);
+    let (cap, join) = marker::ends(l, ctx);
     let dash: Vec<f32> = fx.dash.iter().map(|d| points(*d)).collect();
     let dash = if dash.is_empty() {
         None
@@ -322,8 +360,12 @@ fn stroke(l: &Value, fx: &Effects, ctx: &mut Ctx) -> Option<LineStroke> {
 }
 
 fn level(l: &Value, levels: Option<&Levels>) -> Option<u8> {
+    level_of(text(l, "name"), levels)
+}
+
+fn level_of(name: &str, levels: Option<&Levels>) -> Option<u8> {
     // One the list doesn't name draws below those it does.
-    levels.map(|known| known.get(text(l, "name")).copied().unwrap_or(0))
+    levels.map(|known| known.get(name).copied().unwrap_or(0))
 }
 
 /// A symbol's layers as strokes on a line, bottom first.
@@ -337,6 +379,11 @@ fn strokes(v: &Value, levels: Option<&Levels>, ctx: &mut Ctx) -> Vec<LineStroke>
                 let pieces = marker::layer(l, ctx, 0);
                 let marks = marker::marks(&pieces, ctx);
                 let places = Along::read(l, ctx);
+                if fx.corners_hold
+                    && !matches!(get(l, "markerPlacement").map_or("", |p| text(p, "controlPointPlacement")), "" | "NoConstraint")
+                {
+                    fx.say_held(ctx);
+                }
                 places.iter().flat_map(|p| marks.iter().map(|m| p.stroke(m, Some(&fx)))).collect()
             }
             "CIMSolidFill" | "CIMHatchFill" | "CIMGradientFill" | "CIMPictureFill" => {
@@ -371,20 +418,28 @@ fn lines(strokes: Vec<LineStroke>, levels: bool) -> Drawn {
     out
 }
 
-/// Marks about a point: one in its middle the symbol's own marker.
-fn at_points(marks: &[Mark]) -> Drawn {
+/// Marks about a point, each at its level if any: one in its middle the symbol's own marker.
+fn at_points(marks: &[(Mark, Option<u8>)], ctx: &mut Ctx) -> Drawn {
     let mut out = Drawn::hidden();
-    let Some(first) = marks.iter().max_by(|a, b| a.size.total_cmp(&b.size)) else { return out };
+    let Some(first) = marks.iter().map(|m| &m.0).max_by(|a, b| a.size.total_cmp(&b.size)) else { return out };
     let (stroke, stroke_width) = first.outline.unwrap_or((Rgba::TRANSPARENT, 0.0));
     let size = first.size.clamp(1.0, MAX_MARKER_SIZE);
     out.symbol = Symbol { fill: first.fill, stroke, stroke_width, size, marker: first.marker };
-    let alone = marks.len() == 1 && first.offset == [0.0; 2] && first.angle == 0.0 && first.size <= MAX_MARKER_SIZE;
+    let alone = marks.len() == 1
+        && first.offset == [0.0; 2]
+        && first.angle == 0.0
+        && first.size <= MAX_MARKER_SIZE
+        && marks.iter().all(|m| m.1.is_none());
     if !alone {
-        let place = |m: &Mark| LineStroke {
+        let place = |(m, level): &(Mark, Option<u8>)| LineStroke {
+            level: *level,
             offset: m.offset[1],
             markers: Some(LineMarkers { offset_along: m.offset[0], ..on_mark(m) }),
             ..mark_stroke(m)
         };
+        if marks.len() > crate::symbology::MAX_STROKES {
+            ctx.dropped(LossCode::DroppedArcgisSymbol, "marks past the 16 a point stacks");
+        }
         out.strokes = marks.iter().rev().take(crate::symbology::MAX_STROKES).rev().map(|m| place(m).clamped()).collect();
     }
     out
@@ -475,7 +530,10 @@ impl Along {
                     ctx.seen(p);
                     return Vec::new();
                 }
-                let ending = word(p, "endings", &ENDINGS);
+                let ending = word(p, "endings", &ENDINGS, SYMBOL, ctx);
+                if ending == "Custom" {
+                    ctx.approximated(SYMBOL, "markers along lines ending at a place of their own, run past it");
+                }
                 let ends = match ending {
                     "WithMarkers" => MarkerEnds::AtEnds,
                     "WithFullGap" => MarkerEnds::FullGap,
@@ -495,7 +553,7 @@ impl Along {
             }
             "CIMMarkerPlacementOnLine" => {
                 let from = num_or(p, "startPointOffset", 0.0);
-                match word(p, "relativeTo", &["LineMiddle", "LineBeginning", "LineEnd", "SegmentMidpoint"]) {
+                match word(p, "relativeTo", &["LineMiddle", "LineBeginning", "LineEnd", "SegmentMidpoint"], SYMBOL, ctx) {
                     "LineBeginning" => vec![one(Placements::FIRST, from)],
                     "LineEnd" => vec![one(Placements::LAST, from)],
                     "SegmentMidpoint" => vec![one(Placements::SEGMENT_MIDDLES, from)],
@@ -507,7 +565,7 @@ impl Along {
                 // Facing out at both ends.
                 let begin = Along { flipped: turns, ..one(Placements::FIRST, from) };
                 let end = one(Placements::LAST, from);
-                match word(p, "extremityPlacement", &["Both", "JustBegin", "JustEnd", "None"]) {
+                match word(p, "extremityPlacement", &["Both", "JustBegin", "JustEnd", "None"], SYMBOL, ctx) {
                     "JustBegin" => vec![begin],
                     "JustEnd" => vec![end],
                     "None" => Vec::new(),
@@ -670,19 +728,26 @@ fn placed(l: &Value, marks: &[Mark], fx: &Effects, ctx: &mut Ctx) -> Vec<FillLay
             if !step.iter().all(|s| *s > 0.0) {
                 return Vec::new();
             }
-            if word(p, "gridType", &["Fixed", "Random", "RandomFixedQuantity"]).starts_with("Random") {
+            if word(p, "gridType", &["Fixed", "Random", "RandomFixedQuantity"], SYMBOL, ctx).starts_with("Random") {
                 ctx.approximated(LossCode::ApproximatedArcgisSymbol, "randomly placed fill markers, drawn on a regular grid");
             }
             if num_or(p, "gridAngle", 0.0) != 0.0 {
                 ctx.approximated(LossCode::ApproximatedArcgisSymbol, "grids of fill markers turned at an angle, drawn upright");
             }
-            if !matches!(word(p, "clipping", &["ClipAtBoundary", "Other"]), "" | "ClipAtBoundary") {
+            if !matches!(
+                word(p, "clipping", &["ClipAtBoundary", "RemoveIfCenterOutsideBoundary", "DoNotTouchBoundary", "DoNotClip"], SYMBOL, ctx),
+                "" | "ClipAtBoundary"
+            ) {
                 ctx.approximated(LossCode::ApproximatedArcgisSymbol, "fill markers kept whole at a polygon's edge, cut at it");
             }
             dotted(marks, step, flag(p, "shiftOddRows"), shift, ctx)
         }
         "CIMMarkerPlacementPolygonCenter" => {
             ctx.seen(p);
+            let method = word(p, "method", &["OnPolygon", "CenterOfMass", "BoundingBoxCenter"], SYMBOL, ctx);
+            if !matches!(method, "" | "OnPolygon") {
+                ctx.approximated(SYMBOL, "markers at a polygon's center of mass or its box's center, drawn at a center inside it");
+            }
             let clip = flag(p, "clipAtBoundary");
             marks.iter().map(|m| centred(m, shift, clip)).collect()
         }
@@ -755,12 +820,12 @@ fn gradient(l: &Value, ctx: &mut Ctx) -> Option<FillLayer> {
     let shades = get(l, "colorRamp").and_then(|r| ramp(r, "", ctx))?;
     ctx.approximated(LossCode::ApproximatedArcgisSymbol, "gradient fills, their extent only near ArcGIS's");
     // How much of the way the ramp takes; the rest is its last colour.
-    let part = if word(l, "gradientSizeUnits", &["Relative", "Absolute"]) == "Absolute" {
+    let part = if word(l, "gradientSizeUnits", &["Relative", "Absolute"], SYMBOL, ctx) == "Absolute" {
         1.0
     } else {
         (num_or(l, "gradientSize", 100.0) / 100.0).clamp(0.01, 1.0) as f32
     };
-    let discrete = word(l, "gradientType", &["Discrete", "Continuous"]) == "Discrete";
+    let discrete = word(l, "gradientType", &["Discrete", "Continuous"], SYMBOL, ctx) == "Discrete";
     let classes = num_or(l, "interval", 5.0).clamp(2.0, 14.0) as usize;
     let n = if discrete { classes } else { 12 };
     let stops = |outward: bool| {
@@ -777,7 +842,7 @@ fn gradient(l: &Value, ctx: &mut Ctx) -> Option<FillLayer> {
         Stops::new(all)
     };
     let (first, last) = (shades.at(0.0), shades.at(1.0));
-    let method = word(l, "gradientMethod", &["Linear", "Rectangular", "Circular", "Buffered"]);
+    let method = word(l, "gradientMethod", &["Linear", "Rectangular", "Circular", "Buffered"], SYMBOL, ctx);
     let (color, pattern) = match method {
         "Buffered" | "Rectangular" => {
             (first, FillPattern::Shapeburst { color2: last, stops: stops(false), discrete, distance: None, blur: 0, ignore_rings: false })

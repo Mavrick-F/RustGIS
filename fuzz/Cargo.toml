@@ -19,6 +19,7 @@ members = ["."]
 libfuzzer-sys = "0.4"
 rustgis-data = { path = "../crates/data" }
 rustgis-engine = { path = "../crates/engine" }
+rustgis-map = { path = "../crates/map" }
 rustgis-tiles = { path = "../crates/tiles" }
 serde_json = "1"
 
@@ -91,6 +92,20 @@ bench = false
 [[bin]]
 name = "dates"
 path = "fuzz_targets/dates.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arcgis"
+path = "fuzz_targets/arcgis.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arcade"
+path = "fuzz_targets/arcade.rs"
 test = false
 doc = false
 bench = false

@@ -687,8 +687,19 @@ fn line(s: Option<&Value>, width: f32, notes: &mut Notes) -> (Rgba, f32, Option<
 /// ArcGIS Maps SDK for JavaScript draws them) of the converted `width`, at least a point wide; `Some(None)` for a solid line, and
 /// `None` for a style RustGIS doesn't know.
 fn dash(style: &str, width: f32) -> Option<Option<Dash>> {
-    let steps: &[f32] = match style {
-        "esriSLSSolid" | "esriSLSInsideFrame" => return Some(None),
+    let steps = dash_steps(style)?;
+    if steps.is_empty() {
+        return Some(None);
+    }
+    let unit = width.max(1.0);
+    Some(Dash::new(&steps.iter().map(|s| s * unit).collect::<Vec<_>>()))
+}
+
+/// The dashes and gaps of a simple line style, in line widths: none for a solid line, `None` for
+/// a style RustGIS doesn't know.
+pub(crate) fn dash_steps(style: &str) -> Option<&'static [f32]> {
+    Some(match style {
+        "esriSLSSolid" | "esriSLSInsideFrame" => &[],
         "esriSLSDash" => &[4.0, 3.0],
         "esriSLSDot" => &[1.0, 3.0],
         "esriSLSDashDot" => &[4.0, 3.0, 1.0, 3.0],
@@ -700,9 +711,7 @@ fn dash(style: &str, width: f32) -> Option<Option<Dash>> {
         "esriSLSShortDashDot" => &[4.0, 1.0, 1.0, 1.0],
         "esriSLSShortDashDotDot" => &[4.0, 1.0, 1.0, 1.0, 1.0, 1.0],
         _ => return None,
-    };
-    let unit = width.max(1.0);
-    Some(Dash::new(&steps.iter().map(|s| s * unit).collect::<Vec<_>>()))
+    })
 }
 
 /// An ArcGIS colour, `[r, g, b, a]` from 0 to 255 (`[r, g, b]` opaque); none or `null` is no

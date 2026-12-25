@@ -358,6 +358,11 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
             add(block(layer.name.capacity()));
             add(vec_bytes(&layer.selection));
             add(vec_bytes(&layer.display_filters));
+            if let Some(popup) = &layer.popup {
+                add(vec_bytes(&popup.scripts));
+                add(vec_bytes(&popup.parts));
+                popup.scripts.iter().for_each(|s| add(block(s.arcade.capacity())));
+            }
             add(vec_bytes(&layer.line_strokes));
             add(vec_bytes(&layer.fill_layers));
             add(renderer_buffers(&layer.renderer));
