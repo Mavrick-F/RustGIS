@@ -286,6 +286,12 @@ fn a_services_layer_comes_with_its_look() {
 #[ignore = "needs a folder of ArcGIS Pro files"]
 fn corpus() {
     let Ok(root) = std::env::var("RUSTGIS_ARCGIS_FILES") else { return };
+    // Or converts them all into the folder `RUSTGIS_ARCGIS_TO` names.
+    if let Ok(to) = std::env::var("RUSTGIS_ARCGIS_TO") {
+        let out = Session::new(crate::Project::default()).run("project.convertArcgis", &json!({"path": root, "folder": to}));
+        println!("{}", serde_json::to_string(&out.unwrap()).unwrap().chars().take(3000).collect::<String>());
+        return;
+    }
     let (mut todo, mut files) = (vec![std::path::PathBuf::from(root)], Vec::new());
     while let Some(dir) = todo.pop() {
         for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -311,6 +317,7 @@ fn corpus() {
                 done += 1;
                 layers += out["layers"].as_array().map_or(0, Vec::len);
             }
+            Err(e) if e.contains("no map") => println!("no map: {}", path.display()),
             Err(e) => *errors.entry(e.chars().take(120).collect()).or_default() += 1,
         }
         let took = at.elapsed().as_secs_f64();

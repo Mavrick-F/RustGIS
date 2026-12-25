@@ -4278,6 +4278,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut clustered = false;
     let mut merged = false;
     let mut inverted = false;
+    let (mut units_scale, mut degrees) = (false, false);
     let mut displacing = false;
     let mut texture = false;
     let mut raster_class_style = false;
@@ -4365,6 +4366,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         clustered |= map.layers.iter().any(clusters);
         merged |= map.layers.iter().any(|l| l.merged);
         inverted |= map.layers.iter().any(|l| l.inverted);
+        units_scale |= map.view.plane_scale;
+        degrees |= rustgis_map::projection::parse_preset(&map.projection.code()).is_ok_and(|p| p.is_some_and(|(id, _)| id == "degrees"));
         displacing |= map.layers.iter().any(displaced);
         centre_outline |= map.layers.iter().any(outlines_centre);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
@@ -4425,6 +4428,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (clustered, super::POINT_CLUSTERS),
         (merged, super::FEATURES_MERGED),
         (inverted, super::POLYGONS_INVERTED),
+        (units_scale, super::MAP_UNITS_SCALE),
+        (degrees, super::DEGREES_MAP),
         (displacing, super::POINT_DISPLACEMENT),
         (centre_outline, super::DISPLACEMENT_CENTRE_OUTLINE),
         (pictures, "picture-markers"),

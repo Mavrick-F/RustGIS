@@ -444,6 +444,10 @@ fn layers(doc: &Document, top: &[String], tables: &[String], reference_scale: f6
                 l.source = source.clone();
             }
             l.style.cluster.clone_from(&beside.cluster);
+            use crate::symbology::Renderer::{Graduated, Unique};
+            if beside.served && matches!(l.style.renderer, Some(Unique { .. } | Graduated { .. })) {
+                l.style.class_order = Some(crate::ClassOrder::FirstOnTop);
+            }
             if let Some(s) = beside.reference_scale {
                 l.style.reference_scale = Some(s * ARCGIS_SCALE);
             }

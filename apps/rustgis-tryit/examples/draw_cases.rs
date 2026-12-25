@@ -170,7 +170,7 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
     let wkid = case["wkid"].as_i64().unwrap_or(3857);
     let degrees = matches!(wkid, 4326 | 4269);
     let kind = if degrees {
-        "equirectangular".into()
+        "degrees".into()
     } else if wkid == 3857 {
         "mercator".into()
     } else if wkid >= 100_000 {
@@ -182,9 +182,10 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
     let e: Vec<f64> = case["extent"].as_array().into_iter().flatten().map(num).collect();
     let [x0, y0, x1, y1] = e[..] else { return Err("no extent".into()) };
     // A map in degrees draws in meters, as the projection has them.
-    let flat = s.map().flat();
-    let at = |x, y| if degrees { flat.forward(Coord::new(x, y)).ok_or("no extent") } else { Ok(Coord::new(x, y)) };
-    let (low, high) = (at(x0, y0)?, at(x1, y1)?);
+    // (An extent may lie past the poles or the 180th meridian, where a projector refuses or wraps.)
+    let to_plane = if degrees { 1f64.to_radians() * 6_378_137.0 } else { 1.0 };
+    let at = |x: f64, y: f64| Coord::new(x * to_plane, y * to_plane);
+    let (low, high) = (at(x0, y0), at(x1, y1));
     let (w, h) = (num(&case["size"][0]), num(&case["size"][1]));
     s.view_size = (w, h);
     let map = s.map_mut();

@@ -489,7 +489,7 @@ pub struct Style {
     pub fill_layers: Option<Vec<crate::fills::FillLayer>>,
     pub stroke_levels: Option<bool>,
     /// Whether its features draw class by class ([`crate::Layer::class_order`]).
-    pub class_order: Option<bool>,
+    pub class_order: Option<crate::ClassOrder>,
     /// A polygon layer's outline level, drawn in levels (`Some(None)`: each outline with its
     /// feature's top fill).
     pub fill_outline_level: Option<Option<u8>>,
