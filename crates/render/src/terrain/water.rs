@@ -20,6 +20,9 @@ use super::{Ground, Heights};
 /// would take millions, and makes a pond beside it read at that step too).
 const MAX_SHORE_SAMPLES: usize = 1 << 22;
 
+/// The fewest rows of a water layer a thread of [`polygons`] converts.
+const ROWS_PER_THREAD: usize = 64;
+
 /// The most cells along each side of the grid that finds the lakes near a point.
 const MAX_GRID: usize = 256;
 /// The most lake references held by both grids. An input with more
@@ -518,27 +521,61 @@ fn still_good(water: &Water, read_at: web_time::Instant) -> bool {
 /// without it).
 fn polygons(layer: &rustgis_map::Layer, level: Option<&str>, drawn: Option<&[bool]>) -> Vec<(Vec<Vec<Coord>>, Option<f64>)> {
     let field = level.and_then(|f| layer.dataset.field_index(f));
-    let mut polygons = Vec::new();
     // Its conversion to longitude/latitude, made once for its polygons (none: a system that can't
     // be converted, of which the map draws nothing either).
     let to = layer.dataset.shown_conversion().ok();
-    for (row, ft) in layer.dataset.features.rows().enumerate() {
-        if drawn.is_some_and(|d| !d.get(row).copied().unwrap_or(false)) {
-            continue;
+    let features = &layer.dataset.features;
+    // The polygons of rows `rows`, in order.
+    let of = |rows: std::ops::Range<usize>| {
+        let mut polygons = Vec::new();
+        for row in rows {
+            if drawn.is_some_and(|d| !d.get(row).copied().unwrap_or(false)) {
+                continue;
+            }
+            let Some(ft) = features.row(row) else { continue };
+            // In longitude/latitude, whatever system the layer holds its coordinates in; a polygon
+            // that can't be given there holds no water, as the map draws none of it.
+            let Some(lonlat) = ft.geometry().zip(to.as_ref()).and_then(|(g, to)| rustgis_data::Dataset::converted_to_lonlat(to, g)) else {
+                continue;
+            };
+            let Geometry::Polygon(parts) = &*lonlat else { continue };
+            let given = field.and_then(|i| ft.value(i).as_f64()).filter(|v| v.is_finite());
+            for rings in parts {
+                let rings: Vec<Vec<Coord>> = rings.iter().map(|r| r.iter().map(|c| lonlat_to_merc(*c)).collect()).collect();
+                polygons.push((rings, given));
+            }
         }
-        // In longitude/latitude, whatever system the layer holds its coordinates in; a polygon
-        // that can't be given there holds no water, as the map draws none of it.
-        let Some(lonlat) = ft.geometry().zip(to.as_ref()).and_then(|(g, to)| rustgis_data::Dataset::converted_to_lonlat(to, g)) else {
-            continue;
-        };
-        let Geometry::Polygon(parts) = &*lonlat else { continue };
-        let given = field.and_then(|i| ft.value(i).as_f64()).filter(|v| v.is_finite());
-        for rings in parts {
-            let rings: Vec<Vec<Coord>> = rings.iter().map(|r| r.iter().map(|c| lonlat_to_merc(*c)).collect()).collect();
-            polygons.push((rings, given));
-        }
+        polygons
+    };
+    // Converted on several threads, a run of rows each, and put together in row order: the same
+    // polygons as one thread. A thread the system refuses leaves its rows to this one.
+    let n = features.len();
+    let threads = if cfg!(target_arch = "wasm32") { 1 } else { rustgis_data::threads::for_items(n / ROWS_PER_THREAD) };
+    if threads <= 1 {
+        return of(0..n);
     }
-    polygons
+    let run = n.div_ceil(threads);
+    std::thread::scope(|scope| {
+        let started: Vec<_> = (0..threads)
+            .map(|t| {
+                let rows = (t * run).min(n)..((t + 1) * run).min(n);
+                let job = std::thread::Builder::new().name("rustgis-water".into()).spawn_scoped(scope, {
+                    let rows = rows.clone();
+                    let of = &of;
+                    move || of(rows)
+                });
+                (rows, job.ok())
+            })
+            .collect();
+        let mut polygons = Vec::new();
+        for (rows, job) in started {
+            match job.map(|j| j.join()) {
+                Some(Ok(part)) => polygons.extend(part),
+                _ => polygons.extend(of(rows)),
+            }
+        }
+        polygons
+    })
 }
 
 /// The water layer named by `map`'s terrain, when it is a polygon layer there holding all its
