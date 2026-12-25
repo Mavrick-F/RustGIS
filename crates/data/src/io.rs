@@ -11777,6 +11777,27 @@ fn is_outer<P>(r: &shapefile::PolygonRing<P>) -> bool {
     matches!(r, shapefile::PolygonRing::Outer(_))
 }
 
+/// Rings grouped into polygons by their orientation, as Esri writes them: each clockwise ring
+/// starts a polygon, and each counterclockwise one is a hole in the polygon before it. Rings
+/// without area are left out, and counted.
+pub fn esri_polygon(rings: Vec<Vec<Coord>>) -> (Option<Geometry>, usize) {
+    let mut flat = 0;
+    let rings: Vec<(Vec<Coord>, bool)> = rings
+        .into_iter()
+        .filter(|r| !r.is_empty())
+        .filter_map(|r| {
+            let area = crate::filegdb::signed_area(&r);
+            if area != 0.0 && area.is_finite() {
+                Some((r, area < 0.0))
+            } else {
+                flat += 1;
+                None
+            }
+        })
+        .collect();
+    ((!rings.is_empty()).then(|| group_rings(rings)), flat)
+}
+
 /// Groups a flat list of rings (outer flag) into polygons: each hole joins the preceding outer ring.
 pub(crate) fn group_rings(rings: Vec<(Vec<Coord>, bool)>) -> Geometry {
     let mut polys: Vec<Vec<Vec<Coord>>> = Vec::new();

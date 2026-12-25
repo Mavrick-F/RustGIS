@@ -87,6 +87,9 @@ pub(super) fn reference(v: &Value) -> Reference {
 /// order. The layouts go with the first; what no reader used is noted.
 pub(super) fn read(doc: &Document, ctx: &mut Ctx) -> Vec<Project> {
     let mut projects = Vec::new();
+    for said in &doc.said {
+        said.say(ctx);
+    }
     let headings = catalog(doc, ctx);
     for &at in doc.maps.iter().take(MAX_MAPS) {
         let Some(part) = doc.parts.get(at) else { continue };
@@ -352,7 +355,13 @@ fn layers(doc: &Document, top: &[String], tables: &[String], reference_scale: f6
             todo.extend(held.into_iter().rev());
             continue;
         }
-        let read = layer(v, &uri, place, reference_scale, ctx);
+        let mut read = layer(v, &uri, place, reference_scale, ctx);
+        if let (Some(l), Some(beside)) = (read.as_mut(), doc.beside.get(&uri)) {
+            if let Some(source) = &beside.source {
+                l.source = source.clone();
+            }
+            l.style.cluster.clone_from(&beside.cluster);
+        }
         project.layers.extend(read);
     }
     for uri in tables.iter().take(MAX_LAYERS) {
@@ -638,7 +647,8 @@ fn layer(v: &Value, uri: &str, place: Place, reference_scale: f64, ctx: &mut Ctx
             let source = v.get("dataConnection").map_or(Source::Other { provider: String::new() }, |c| source::read(c, ctx).source);
             bare(v, uri, "vector-tile", source, None)
         }
-        _ if v.get("featureTable").is_some() && v.get("renderer").is_some() => {
+        // (One without a renderer, in a web map, draws as its service says.)
+        _ if v.get("featureTable").is_some() && (v.get("renderer").is_some() || what == "CIMFeatureLayer") => {
             let geometry = geometry(v);
             renderer::read_layer(v, geometry, &mut style, ctx);
             style.labels = labels::read(v, geometry, ctx);

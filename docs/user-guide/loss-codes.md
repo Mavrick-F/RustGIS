@@ -379,6 +379,14 @@ An ArcGIS file held a kind of object RustGIS does not know, which Esri's publish
 
 **What to do:** Open the file in ArcGIS Pro to see what the object does, and report its name to the RustGIS project so it can be read.
 
+### `dropped.arcgis-file` { #dropped.arcgis-file }
+
+Converting a folder of ArcGIS files or a portal's group left out files or items that couldn't be converted: of a kind that holds no map, unreadable, not public, or past the number one run converts. The others were converted.
+
+**Where you see it:** Convert ArcGIS Projects (`project.convertArcgis`).
+
+**What to do:** Look up each one's reason in the summary.json written with the converted projects, and convert it by itself with `project.importArcgis`.
+
 ### `dropped.arcgis-layer` { #dropped.arcgis-layer }
 
 A layer of an ArcGIS map was left out, because it is of a kind RustGIS does not draw or its data is in a source RustGIS does not read. The notice names it.
@@ -1345,6 +1353,14 @@ A label report placed names approximately: either the map also shows layers read
 ## Assumed
 
 Assumed means RustGIS had to guess something the data did not say, so the result may be wrong if the guess is.
+
+### `assumed.arcgis-data` { #assumed.arcgis-data }
+
+A layer of an ArcGIS file names data that isn't where the file says, as when a project was copied from another computer, and data of the same name in the folders around the file was taken for it: a file of the same name, or the only geodatabase there with a table of that name. The notice names both.
+
+**Where you see it:** opening an ArcGIS Pro project, map, layer file or layout on the desktop, the command line or in Python.
+
+**What to do:** Check that the layer shows the data meant; if it doesn't, point it at the right data with Repair Data Source.
 
 ### `assumed.null-marker` { #assumed.null-marker }
 

@@ -146,7 +146,8 @@ pub fn is_file(name: &str) -> bool {
 /// its relative paths start from; `images` reads its symbols' pictures. What can't be carried over
 /// goes to `report`.
 pub fn read_projects(bytes: &[u8], dir: &str, images: &mut ReadImage, report: &mut Report) -> Result<Vec<Project>, String> {
-    let doc = open::open(bytes)?;
+    let mut doc = open::open(bytes)?;
+    doc.parts.iter_mut().for_each(|p| source::unjoin(&mut p.value));
     report.app = App::ArcGis;
     let mut ctx = Ctx::new(dir, images, report);
     let projects = structure::read(&doc, &mut ctx);

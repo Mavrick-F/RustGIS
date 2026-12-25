@@ -1166,24 +1166,11 @@ fn read_geometry(bytes: &[u8], shape: &Shape, tally: &mut Tally) -> Result<Optio
     })
 }
 
-/// Rings grouped into polygons by their orientation, as Esri writes them: each clockwise ring
-/// starts a polygon, and each counterclockwise one is a hole in the polygon before it. Rings
-/// without area are counted and left out.
+/// Rings grouped into polygons ([`crate::io::esri_polygon`]), those without area counted.
 fn polygon(rings: Vec<Vec<Coord>>, tally: &mut Tally) -> Option<Geometry> {
-    let rings: Vec<(Vec<Coord>, bool)> = rings
-        .into_iter()
-        .filter(|r| !r.is_empty())
-        .filter_map(|r| {
-            let area = crate::filegdb::signed_area(&r);
-            if area != 0.0 && area.is_finite() {
-                Some((r, area < 0.0))
-            } else {
-                tally.flat_rings += 1;
-                None
-            }
-        })
-        .collect();
-    (!rings.is_empty()).then(|| crate::io::group_rings(rings))
+    let (made, flat) = crate::io::esri_polygon(rings);
+    tally.flat_rings += flat;
+    made
 }
 
 fn put_varint(out: &mut Vec<u8>, mut v: u64) {

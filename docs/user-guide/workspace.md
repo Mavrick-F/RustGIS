@@ -846,7 +846,10 @@ Data is read where the file says it is: shapefiles, file geodatabases, GeoPackag
 files and rasters by their path, relative ones from the file's folder (`"dir"` names another), and
 map, feature, image, tile, WMS, WMTS, WFS and OGC API services by their address. **A layer whose
 data isn't found is kept with its look**, to be given its data with **Repair Data Source**, and
-noted ([`dropped.unreadable-layer`](loss-codes.md#dropped.unreadable-layer)). An enterprise
+noted ([`dropped.unreadable-layer`](loss-codes.md#dropped.unreadable-layer)). On the desktop, data
+that isn't where the file says is looked for in the folders around the file first: a file of the same
+name, or the only geodatabase there with a table of that name, taken and noted
+([`assumed.arcgis-data`](loss-codes.md#assumed.arcgis-data)). An enterprise
 geodatabase isn't connected to on import: on the desktop a connection to its host and database is
 saved without a password, to log in to. A password saved in a file is never read.
 
@@ -855,7 +858,22 @@ Every object of the file that RustGIS doesn't use is named in the import's notes
 [`dropped.arcgis-setting`](loss-codes.md#dropped.arcgis-setting) for a project's toolboxes and
 folder connections. A scene opens as a flat map; charts, pop-ups, editing templates and animations
 aren't carried over. Of a layer joined to a table, the join is noted and the layer's own fields are
-read.
+read, by their own names.
+
+A web map or web scene of ArcGIS Online or a portal, a feature collection, and a map or feature
+service's own layers open the same way: their JSON saved as a file and given as `"text"` or `"data"`,
+or on the desktop their address
+(`project.importArcgis={"url": "https://…/home/item.html?id=…"}`), which takes an item's page, a map
+viewer's link, an item's id, or a service's address (`…/MapServer`, `…/FeatureServer/0`). What is
+public is read: RustGIS sends no login here.
+
+**Convert ArcGIS Projects**
+(`project.convertArcgis={"path": "…/maps", "folder": "…/converted"}`, on the desktop, the command line
+and in Python) converts every ArcGIS Pro file and package of a folder and those below it to `.rgis`
+projects, in the same folders, or with `"url"` every public item of a portal's group. Beside each
+project, `<name>.losses.json` lists what it lost, with each [loss code](loss-codes.md); `summary.json`
+and `summary.csv` list every file with its counts, and why a file couldn't be converted. Run again, it
+keeps what it converted before and goes on with the rest, unless `"overwrite": true`.
 
 **Import ArcGIS Style** (`style.importArcgis={"layer": "Roads", "path": "…/roads.lyrx"}`) gives a
 layer the look of a layer of such a file: the one that fits, the one of the same name when several

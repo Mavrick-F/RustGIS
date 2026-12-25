@@ -344,7 +344,7 @@ fn an_import_let_go_before_it_starts_holds_no_login() {
     let mut s = Session::new(Project::default());
     let (id, before) = saved_login_with_a_tile(&mut s, &server.base);
     let c = s.connections.connections.iter().find(|c| c.id == id).unwrap().clone();
-    s.import_opened = crate::cmd::qgis::open_import_logins(&mut s, &p);
+    s.import_opened = crate::cmd::qgis::open_import_logins(&mut s, &p, rustgis_map::qgis::App::Qgis);
     assert!(s.import_opened.is_some() && crate::service_logins::logged_in(&s, &c));
     // As `capture_read` lets it go on every way out.
     s.import_opened = None;
