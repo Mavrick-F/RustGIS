@@ -2265,11 +2265,16 @@ fn coded_values_and_subtypes_are_read_from_the_item_definitions() {
         "<DETableInfo><SubtypeFieldName>S</SubtypeFieldName><GPFieldInfoExs>{}{}{}</GPFieldInfoExs><Subtypes><Subtype><SubtypeName>Town</SubtypeName><SubtypeCode>3</SubtypeCode><FieldInfos><SubtypeFieldInfo><FieldName>N</FieldName><DomainName>T</DomainName></SubtypeFieldInfo></FieldInfos></Subtype></Subtypes></DETableInfo>",
         field("KIND", "K"),
         field("PLAIN", ""),
-        field("LOST", "gone")
+        field("LOST", "gone") + &field("SPEED", "R")
     );
     let items: Vec<Vec<V>> = [
         ("K", domain("K", "SmallInteger", &[("1", "Road &amp; path"), ("2", "Rail")])),
         ("T", domain("T", "String", &[("007", "Seven")])),
+        (
+            "R",
+            "<GPRangeDomain2><DomainName>R</DomainName><FieldType>esriFieldTypeDouble</FieldType><MaxValue>130</MaxValue><MinValue>0</MinValue></GPRangeDomain2>"
+                .to_string(),
+        ),
         ("Roads", table_def),
     ]
     .into_iter()
@@ -2281,12 +2286,13 @@ fn coded_values_and_subtypes_are_read_from_the_item_definitions() {
     }
     let codes = codes(dir.path(), "roads").unwrap();
     assert_eq!((codes.subtype_field.as_deref(), &codes.subtypes[..]), (Some("S"), &[(3, "Town".to_string())][..]));
-    let got: Vec<_> = codes.domains.iter().map(|d| (d.field.as_str(), d.subtype, d.codes.clone())).collect();
+    let got: Vec<_> = codes.domains.iter().map(|d| (d.field.as_str(), d.subtype, d.name.as_str(), d.range, d.codes.clone())).collect();
     assert_eq!(
         got,
         [
-            ("KIND", None, vec![(Value::Int(1), "Road & path".to_string()), (Value::Int(2), "Rail".to_string())]),
-            ("N", Some(3), vec![(Value::Text("007".into()), "Seven".to_string())]),
+            ("KIND", None, "K", None, vec![(Value::Int(1), "Road & path".to_string()), (Value::Int(2), "Rail".to_string())]),
+            ("SPEED", None, "R", Some((0.0, 130.0)), vec![]),
+            ("N", Some(3), "T", None, vec![(Value::Text("007".into()), "Seven".to_string())]),
         ]
     );
     assert!(super::codes(dir.path(), "other").is_none());

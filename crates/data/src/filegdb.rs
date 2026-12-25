@@ -181,7 +181,7 @@ fn codes_from(
         };
         match root_name(def) {
             "DEFeatureClassInfo" | "DETableInfo" if name.eq_ignore_ascii_case(layer) => of_table = Some(def.to_string()),
-            "GPCodedValueDomain2" | "GPCodedValueDomain" => {
+            "GPCodedValueDomain2" | "GPCodedValueDomain" | "GPRangeDomain2" | "GPRangeDomain" => {
                 domains.insert(name.to_string(), def.to_string());
             }
             _ => {}
@@ -196,8 +196,8 @@ fn codes_of(table: &str, domains: &std::collections::HashMap<String, String>) ->
     use roxmltree::Node;
     let child = |n: Node, tag: &str| n.children().find(|c| c.tag_name().name() == tag).and_then(|c| c.text()).map(|t| t.trim().to_string());
     let mut left = MAX_CODES;
-    let mut read = |name: &str| -> Option<Vec<(Value, String)>> {
-        let doc = crate::xml::parse(domains.get(name)?, roxmltree::ParsingOptions::default()).ok()?;
+    let mut read = |field: String, subtype: Option<i64>, name: String| -> Option<Domain> {
+        let doc = crate::xml::parse(domains.get(&name)?, roxmltree::ParsingOptions::default()).ok()?;
         let whole = child(doc.root_element(), "FieldType").is_some_and(|t| t.contains("Integer"));
         let codes: Vec<_> = doc
             .descendants()
@@ -216,14 +216,16 @@ fn codes_of(table: &str, domains: &std::collections::HashMap<String, String>) ->
             })
             .collect();
         left -= codes.len().min(left);
-        Some(codes)
+        let number = |tag: &str| child(doc.root_element(), tag).and_then(|t| t.parse::<f64>().ok());
+        let range = number("MinValue").zip(number("MaxValue"));
+        Some(Domain { field, subtype, name, codes, range })
     };
     let doc = crate::xml::parse(table, roxmltree::ParsingOptions::default()).ok()?;
     let mut out = Codes::default();
     for f in doc.descendants().filter(|n| n.tag_name().name() == "GPFieldInfoEx") {
         let named = child(f, "Name").zip(child(f, "DomainName").filter(|d| !d.is_empty()));
-        if let Some((field, codes)) = named.and_then(|(field, domain)| Some((field, read(&domain)?))) {
-            out.domains.push(Domain { field, subtype: None, codes });
+        if let Some(domain) = named.and_then(|(field, domain)| read(field, None, domain)) {
+            out.domains.push(domain);
         }
     }
     out.subtype_field = child(doc.root_element(), "SubtypeFieldName").filter(|f| !f.is_empty());
@@ -233,8 +235,8 @@ fn codes_of(table: &str, domains: &std::collections::HashMap<String, String>) ->
             out.subtypes.push((code, child(s, "SubtypeName").unwrap_or_default()));
             for f in s.descendants().filter(|n| n.tag_name().name() == "SubtypeFieldInfo") {
                 let named = child(f, "FieldName").zip(child(f, "DomainName").filter(|d| !d.is_empty()));
-                if let Some((field, codes)) = named.and_then(|(field, domain)| Some((field, read(&domain)?))) {
-                    out.domains.push(Domain { field, subtype: Some(code), codes });
+                if let Some(domain) = named.and_then(|(field, domain)| read(field, Some(code), domain)) {
+                    out.domains.push(domain);
                 }
             }
         }

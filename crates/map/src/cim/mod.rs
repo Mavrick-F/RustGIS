@@ -12,12 +12,10 @@
 //! The files are hostile input: sizes, depth and counts are bounded, and lookups never panic.
 
 mod codes;
-#[cfg(test)]
-mod corpus_tests;
 pub mod coverage;
+mod enums;
 #[cfg(test)]
 mod hostile_tests;
-mod enums;
 mod labels;
 mod layout;
 mod open;

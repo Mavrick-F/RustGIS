@@ -14,17 +14,26 @@ const MAX_CODES: usize = 2000;
 
 /// The coded values a service's layer describes: its fields' domains, and its subtypes' own.
 pub(super) fn of_service(layer: &Value) -> Option<Codes> {
-    let read = |d: &Value| -> Vec<(rustgis_data::Value, String)> {
-        list(d, "codedValues")
+    let read = |field: &str, subtype: Option<i64>, d: &Value| -> Option<Domain> {
+        let coded = strs(d, "type") == Some("codedValue");
+        let ends = list(d, "range");
+        let range = ends.first().and_then(Value::as_f64).zip(ends.get(1).and_then(Value::as_f64)).filter(|_| !coded);
+        let codes: Vec<_> = list(d, "codedValues")
             .iter()
-            .take(MAX_CODES)
+            .take(if coded { MAX_CODES } else { 0 })
             .filter_map(|c| Some((rustgis_data::Value::from_json(c.get("code")?), strs(c, "name")?.to_string())))
-            .collect()
+            .collect();
+        (coded || range.is_some()).then(|| Domain {
+            field: field.to_string(),
+            subtype,
+            name: strs(d, "name").unwrap_or_default().to_string(),
+            codes,
+            range,
+        })
     };
     let mut out = Codes::default();
     for f in list(layer, "fields") {
-        let (Some(name), Some(d)) = (strs(f, "name"), f.get("domain").filter(|d| strs(d, "type") == Some("codedValue"))) else { continue };
-        out.domains.push(Domain { field: name.to_string(), subtype: None, codes: read(d) });
+        out.domains.extend(strs(f, "name").zip(f.get("domain")).and_then(|(name, d)| read(name, None, d)));
     }
     let by = strs(layer, "typeIdField").or_else(|| strs(layer, "subtypeField")).filter(|f| !f.is_empty());
     if let Some(by) = by {
@@ -34,9 +43,7 @@ pub(super) fn of_service(layer: &Value) -> Option<Codes> {
             let code = code as i64;
             out.subtypes.push((code, strs(t, "name").unwrap_or_default().to_string()));
             for (field, d) in t.get("domains").and_then(Value::as_object).into_iter().flatten() {
-                if strs(d, "type") == Some("codedValue") {
-                    out.domains.push(Domain { field: field.clone(), subtype: Some(code), codes: read(d) });
-                }
+                out.domains.extend(read(field, Some(code), d));
             }
         }
     }
@@ -150,7 +157,8 @@ fn describe(c: &mut LabelClass, codes: Option<&Codes>) {
         return;
     }
     let Some(codes) = codes else { return };
-    let domains: Vec<Domain> = codes.domains.iter().filter(|d| d.field.eq_ignore_ascii_case(&c.field)).cloned().collect();
+    let domains: Vec<Domain> =
+        codes.domains.iter().filter(|d| d.field.eq_ignore_ascii_case(&c.field) && !d.codes.is_empty()).cloned().collect();
     let by_subtype = codes.subtype_field.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(&c.field));
     if domains.is_empty() && !by_subtype {
         return;
