@@ -9374,7 +9374,7 @@ fn render_frame_attempt(
                     let mut screen_line: Option<Option<std::sync::Arc<line_labels::Line>>> = None;
                     let (marker, round) = if is_point {
                         let s = styler.symbol(row);
-                        (s.size, s.marker == rustgis_map::Marker::Circle)
+                        (s.size, matches!(s.marker, rustgis_map::Marker::Circle | rustgis_map::Marker::Picture(_)))
                     } else {
                         (0.0, false)
                     };

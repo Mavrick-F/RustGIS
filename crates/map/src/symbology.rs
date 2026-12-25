@@ -3721,7 +3721,7 @@ pub struct LabelClass {
     /// is curved or follows a guide. None: at the polygon's own label point while that shows.
     #[serde(default, deserialize_with = "de_label_parts", skip_serializing_if = "Option::is_none")]
     pub in_view: Option<LabelParts>,
-    /// A label at a corner of a round marker sits by its edge, as ArcGIS places it, not by the
+    /// A label at a corner of a round marker, or of a picture, sits by its edge, as ArcGIS places it, not by the
     /// corner of the square round it. With [`Self::other_positions`], one whole in the view goes
     /// before one past its edge.
     #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
@@ -4855,7 +4855,7 @@ impl LabelPlacement {
         }
     }
 
-    /// How far a label beside a round marker of size `marker` moves back to its edge
+    /// How far a label beside a round or picture marker of size `marker` moves back to its edge
     /// ([`LabelClass::hugs`]).
     pub fn hug(self, marker: f32) -> (f32, f32) {
         let back = marker / 2.0 * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
