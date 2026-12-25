@@ -904,10 +904,7 @@ fn collected(mut one: Value, l: &Value, b: &mut Build) -> Option<String> {
     }
     let (part, cluster) = features_part(&over, &def, None, &mut b.notes);
     let source = Some(Source::Features(std::sync::Arc::new(dataset)));
-    b.part(
-        part,
-        Beside { source, cluster, codes: super::codes::of_service(&def), reference_scale: reference_scale(&def), served: served(&def) },
-    )
+    b.part(part, Beside { source, cluster, codes: super::codes::of_service(&def), reference_scale: reference_scale(&def), served: false })
 }
 
 // ---- Services ----------------------------------------------------------------------------------

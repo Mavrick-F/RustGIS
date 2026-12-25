@@ -398,6 +398,12 @@ struct Place {
 /// Reads the layers at `top` (top first) and all they hold, then the standalone tables, into
 /// `project`.
 fn layers(doc: &Document, top: &[String], tables: &[String], reference_scale: f64, project: &mut Project, ctx: &mut Ctx) {
+    if ctx.ranks.is_empty() {
+        let classes = doc.parts.iter().flat_map(|p| list(&p.value, "labelClasses"));
+        ctx.ranks = classes.filter_map(|c| c.get("priority").and_then(Value::as_f64)).filter(|p| *p >= 0.0).map(|p| p as i64).collect();
+        ctx.ranks.sort_unstable();
+        ctx.ranks.dedup();
+    }
     // Popped from its end: the first of them is read first, a group's before what follows it.
     let mut todo: Vec<(String, Place)> =
         top.iter().rev().map(|u| (u.clone(), Place { group: None, shown: true, checked: true, depth: 0 })).collect();

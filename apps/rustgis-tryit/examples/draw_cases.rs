@@ -181,13 +181,14 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
     s.run("map.projection", &json!({"type": kind})).map_err(|e| e.to_string())?;
     let e: Vec<f64> = case["extent"].as_array().into_iter().flatten().map(num).collect();
     let [x0, y0, x1, y1] = e[..] else { return Err("no extent".into()) };
-    // A map in degrees draws in meters, as the projection has them.
+    // A map in degrees draws in meters, as the projection has them (along the ellipsoid).
     let flat = s.map().flat();
     let at = |x: f64, y: f64| {
         if !degrees {
             return Ok(Coord::new(x, y));
         }
-        // (An extent may reach past the world's edge, as far again as the degrees say.)
+        // An extent may lie past the poles or the 180th meridian, where a projector refuses or
+        // wraps: as far again as the degrees say.
         let (u, v) = ((x.abs() / 170.0).max(1.0), (y.abs() / 85.0).max(1.0));
         flat.forward(Coord::new(x / u, y / v)).map(|c| Coord::new(c.x * u, c.y * v)).ok_or("no extent")
     };

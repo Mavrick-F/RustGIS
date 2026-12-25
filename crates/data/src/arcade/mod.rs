@@ -28,6 +28,7 @@ mod shape;
 #[cfg(test)]
 mod tests;
 mod value;
+mod zones;
 
 pub use catalog::{supported_functions, unsupported_functions};
 pub use value::Value;

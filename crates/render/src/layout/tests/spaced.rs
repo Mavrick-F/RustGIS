@@ -28,9 +28,9 @@ fn drawn(map: &Map, spacing: &LegendSpacing, names: bool) -> Pixmap {
 fn two_layers() -> Map {
     let red = Rgba::rgb(255, 0, 0);
     let fill = rustgis_map::Symbol { fill: red, stroke_width: 0.0, ..rustgis_map::Symbol::default_for(GeometryType::Polygon, 0) };
-    let mut map = Map::default();
+    let mut map = Map::new("Map");
     for name in ["Parks", "Lakes"] {
-        let id = map.add_dataset(Dataset::new(name, GeometryType::Polygon, Vec::new()));
+        let id = map.add_dataset(rustgis_data::Dataset::new(name, GeometryType::Polygon, Vec::new()));
         map.layer_mut(id).unwrap().renderer = rustgis_map::Renderer::Single(fill);
     }
     map
@@ -39,8 +39,9 @@ fn two_layers() -> Map {
 #[test]
 fn a_legends_layers_stand_apart_as_given() {
     let map = two_layers();
-    let near = runs(&drawn(&map, &LegendSpacing::default(), true), 0..12);
-    let far = runs(&drawn(&map, &LegendSpacing { item: 23.0, ..Default::default() }, true), 0..12);
+    let own = LegendSpacing { text_size: rustgis_map::layout::LEGEND_TEXT_PT, ..Default::default() };
+    let near = runs(&drawn(&map, &own, true), 0..12);
+    let far = runs(&drawn(&map, &LegendSpacing { item: 23.0, ..own }, true), 0..12);
     assert_eq!((near.len(), far.len()), (2, 2));
     // 18 points of 1/72 inch are 24 pixels.
     assert!((far[1].0 - near[1].0).abs_diff(24) <= 1, "{near:?} {far:?}");

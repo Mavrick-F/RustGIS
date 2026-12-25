@@ -333,8 +333,10 @@ fn maplex_polygon(m: &Value, class: &mut LabelClass, ctx: &mut Ctx) {
         _ => LabelPlacement::Auto,
     };
     let fixed = flag(m, "enablePolygonFixedPosition");
-    class.other_positions = flag(m, "canPlaceLabelOutsidePolygon") && !fixed;
-    class.in_view = (!fixed).then(|| parts(word(m, "multiPartOption")));
+    class.other_positions = !fixed;
+    // One that may go outside its polygon goes round it, not near its place inside.
+    let outside = flag(m, "canPlaceLabelOutsidePolygon");
+    class.in_view = (!fixed && !outside).then(|| parts(word(m, "multiPartOption")));
 }
 
 /// Which parts of a polygon are labelled, as either engine names it.
@@ -356,6 +358,7 @@ fn read_standard(s: &Value, geometry: GeometryType, class: &mut LabelClass, ctx:
             class.placement = LabelPlacement::Auto;
             class.line_align = TextAlign::Center;
             class.in_view = Some(parts(word(s, "numLabelsOption")));
+            class.other_positions = true;
             if word(s, "polygonPlacementMethod") == "AlwaysStraight" {
                 ctx.approximated(APPROXIMATED, "labels straight along their polygons, drawn along the polygon's centre line".to_string());
                 class.placement = LabelPlacement::Curved;
@@ -478,6 +481,7 @@ mod tests {
         let (l, n) =
             labels(true, GeometryType::Point, json!({"pointPlacementMethod": "AroundPoint", "canStackLabel": true, "labelBuffer": 15}));
         assert_eq!((l.default.placement, l.default.other_positions, l.default.stack, n), (LabelPlacement::AboveRight, true, true, 0));
+        assert!(l.default.hugs);
         assert_eq!((l.default.clearance, l.default.line_align), (1.5, TextAlign::Left));
         let zones = json!({"type": "CIMMaplexExternalZonePriorities", "aboveLeft": 1, "aboveRight": 5});
         let (l, _) =

@@ -3717,10 +3717,14 @@ pub struct LabelClass {
     pub other_positions: bool,
     /// A polygon's label goes in the middle of what shows of it, moving as the view does, as ArcGIS
     /// places it: as high as the middle of that part's area, halfway along the widest run across it
-    /// there. Not a class's that tries other places, is curved or follows a guide. None: at the
-    /// polygon's own label point while that shows.
+    /// there; with [`Self::other_positions`], near that where another label has it. Not a class's that
+    /// is curved or follows a guide. None: at the polygon's own label point while that shows.
     #[serde(default, deserialize_with = "de_label_parts", skip_serializing_if = "Option::is_none")]
     pub in_view: Option<LabelParts>,
+    /// A label at a corner of a round marker sits by its edge, as ArcGIS places it, not by the
+    /// corner of the square round it.
+    #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
+    pub hugs: bool,
     /// A point's label that fits nowhere on one line tries the same places on two ([`stacked`],
     /// #3779). A polygon's goes first where it is whole inside the polygon, on one line or else on
     /// two (#4855). Off by default: placed so, it may take the place another label has today.
@@ -4850,6 +4854,19 @@ impl LabelPlacement {
         }
     }
 
+    /// How far a label beside a round marker of size `marker` moves back to its edge
+    /// ([`LabelClass::hugs`]).
+    pub fn hug(self, marker: f32) -> (f32, f32) {
+        let back = marker / 2.0 * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+        match self {
+            LabelPlacement::AboveRight => (-back, back),
+            LabelPlacement::AboveLeft => (back, back),
+            LabelPlacement::BelowRight => (-back, -back),
+            LabelPlacement::BelowLeft => (back, -back),
+            _ => (0.0, 0.0),
+        }
+    }
+
     /// The places round a point a label tries after this one, when [`LabelClass::other_positions`]
     /// is on: in QGIS's cartographic order (its `DEFAULT_PLACEMENT_ORDER`), corners first, this
     /// one left out. Line alternatives are generated along their geometry by the renderer.
@@ -4878,7 +4895,7 @@ impl LabelClass {
 
     /// Which parts of its polygons it labels where they show: [`Self::in_view`], where that holds.
     pub fn parts_in_view(&self) -> Option<LabelParts> {
-        self.in_view.filter(|_| !self.other_positions && self.places_inside_polygons())
+        self.in_view.filter(|_| self.places_inside_polygons())
     }
 
     /// The Default class: on the first text field that looks like a name.
@@ -4907,6 +4924,7 @@ impl LabelClass {
             placement: LabelPlacement::Auto,
             other_positions: false,
             in_view: None,
+            hugs: false,
             stack: false,
             min_size: None,
             italic: false,
