@@ -33,7 +33,7 @@ pub fn commands() -> Vec<C> {
             .effects(Effects::NONE.with(Effect::Reserved).with(Effect::Files).with(Effect::Network))
             .read_ahead("Import ArcGIS Project", true, prepare_import)
             .params(
-                r#"{"path"?: "*.aprx|*.mapx|*.lyrx|*.pagx (ArcGIS Pro), or on the desktop a package of one (*.ppkx|*.mpkx|*.lpkx), unpacked", "text"?: "a .mapx, .lyrx or .pagx file's text, or the JSON of a web map or of a service's layers", "data"?: "any of them, base64", "name"?: "with text or data, the file's name, which names a map the file doesn't", "url"?: "instead of a file, on the desktop: the address of a public web map, layer or other item of an ArcGIS portal, or the item's id, or of a map or feature service or one of its layers", "dir"?: "the folder its relative paths start from (default: the file's)", "map"?: "of a project of several maps, the one to import, by its name (default: all)"} → the map, or with several maps the first and `maps`; the layers added; the print layouts added (`layouts`, when any); and notes on what wasn't carried over, each with its loss code. A layer whose data isn't found is kept with its style, for Repair Data Source. Passwords a file holds are never read; for Assistant, MCP and plugin calls, pictures named by file aren't read"#,
+                r#"{"path"?: "*.aprx|*.mapx|*.lyrx|*.pagx (ArcGIS Pro), or on the desktop a package of one (*.ppkx|*.mpkx|*.lpkx), unpacked", "text"?: "a .mapx, .lyrx or .pagx file's text, or the JSON of a web map or of a service's layers", "data"?: "any of them, base64", "name"?: "with text or data, the file's name, which names a map the file doesn't", "url"?: "instead of a file, on the desktop: the address of a public web map, layer or other item of an ArcGIS portal, or the item's id, or of a map or feature service or one of its layers", "dir"?: "the folder its relative paths start from (default: the file's)", "map"?: "of a project of several maps, the one to import, by its name or its address in the file (default: all)", "sources"?: {"<a layer's name, or its address in the file (map/roads.json)>": "the file to read it from instead, for data that has moved"}} → the map, or with several maps the first and `maps`; the layers added; the print layouts added (`layouts`, when any); and notes on what wasn't carried over, each with its loss code. A layer whose data isn't found is kept with its style, for Repair Data Source. Passwords a file holds are never read; for Assistant, MCP and plugin calls, pictures named by file aren't read"#,
             ),
         C::new("style.importArcgis", "Import ArcGIS Style", "Style › Styles", import_style)
             .roles(&[])
@@ -170,11 +170,14 @@ fn parse_given<'a, 'i>(
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
     let mut projects = cim::read_projects_with(bytes, dir, images, codes, &mut report)?;
     if let Some(name) = ps(p, "map").map(str::trim).filter(|n| !n.is_empty()) {
-        let Some(at) = projects.iter().position(|m| m.title.eq_ignore_ascii_case(name)) else {
+        let Some(at) = projects.iter().position(|m| m.title.eq_ignore_ascii_case(name) || qgis::same_address(&m.uri, name)) else {
             let names: Vec<_> = projects.iter().map(|m| m.title.as_str()).take(20).collect();
             return Err(format!("no map '{name}' in the file; it has: {}", names.join(", ")));
         };
         projects = vec![projects.swap_remove(at)];
+    }
+    if let Some(sources) = p.get("sources") {
+        moved(&mut projects, sources)?;
     }
     // A file named for nothing gives its map the file's name.
     if let [only] = projects.as_mut_slice()
@@ -187,6 +190,27 @@ fn parse_given<'a, 'i>(
         only.title = stem;
     }
     Ok(Parsed { projects, report })
+}
+
+/// Reads the layers `sources` names (by name, or by address in the file) from the files it gives.
+/// A name several layers have moves them all.
+fn moved(projects: &mut [rustgis_map::qgis::Project], sources: &Value) -> Result<(), String> {
+    let sources = sources.as_object().ok_or("sources: expected an object of layers and the files to read them from")?;
+    let mut unknown = Vec::new();
+    for (layer, path) in sources {
+        let path = path.as_str().filter(|p| !p.is_empty()).ok_or_else(|| format!("sources: '{layer}' names no file"))?;
+        let mut found = false;
+        for l in projects.iter_mut().flat_map(|m| &mut m.layers) {
+            if l.name.eq_ignore_ascii_case(layer) || qgis::same_address(&l.id, layer) {
+                l.source = Source::File { path: path.to_string(), layer: None, subset: None, ignored: Vec::new() };
+                found = true;
+            }
+        }
+        if !found {
+            unknown.push(layer.as_str());
+        }
+    }
+    if unknown.is_empty() { Ok(()) } else { Err(format!("sources: no layer {} in the file", listed(unknown.into_iter()))) }
 }
 
 /// Opens an ArcGIS Pro file as maps of this project, as [`qgis::import_file`] lands them. Its own

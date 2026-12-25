@@ -97,7 +97,7 @@ fn damaged_documents_never_panic() {
                 match r.below(3) {
                     0 => b[at] = r.below(256) as u8,
                     1 => b.truncate(at.max(1)),
-                    _ => b.insert(at, b"{}[]\",:0-"[r.below(10)]),
+                    _ => b.insert(at, b"{}[]\",:0-"[r.below(9)]),
                 }
             }
             read(&b);

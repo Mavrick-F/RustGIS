@@ -237,6 +237,9 @@ fn placement(l: &Value, place: &str, geometry: &str, notes: &mut Notes) -> Value
             put("featureType", json!("Polygon"));
             put("polygonPlacementMethod", json!("HorizontalInPolygon"));
             put("canPlaceLabelOutsidePolygon", json!(false));
+            if strs(l, "multiPart") == Some("labelPerPart") {
+                put("multiPartOption", json!("OneLabelPerPart"));
+            }
         }
         _ => {
             let method = match place.strip_prefix("PointLabelPlacement").unwrap_or_default() {

@@ -173,7 +173,8 @@ fn document(mut root: Value) -> Result<Document, String> {
             doc.push(&uri, root);
             return Ok(doc);
         }
-        "" if super::webmap::is(&root) => return super::webmap::document(root),
+        // A service calls its layers "Feature Layer".
+        n if !n.starts_with("CIM") && super::webmap::is(&root) => return super::webmap::document(root),
         "" => return Err("not an ArcGIS Pro file: it has no type".into()),
         n => {
             let n: String = n.chars().take(80).collect();

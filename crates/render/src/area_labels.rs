@@ -332,7 +332,7 @@ pub(super) fn screen_rings(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> O
 }
 
 /// [`screen_rings`], by part: each its outer ring, then its holes.
-fn screen_parts(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> Option<Vec<Vec<Vec<(f32, f32)>>>> {
+pub(super) fn screen_parts(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> Option<Vec<Vec<Vec<(f32, f32)>>>> {
     let near = |ring: &Vec<Coord>| {
         let mut e = Extent::EMPTY;
         ring.iter().for_each(|c| e.expand(*c));

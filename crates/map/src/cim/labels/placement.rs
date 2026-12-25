@@ -8,8 +8,8 @@ use super::text::{flag, list, num, object, word};
 use crate::cim::{Ctx, kind};
 use crate::layout::TextAlign;
 use crate::symbology::{
-    DEFAULT_LABEL_DUPLICATES, LABEL_CLEARANCE, LABEL_DUPLICATES, LABEL_OFFSET, LABEL_OVERRUN, LABEL_SIZE, LabelClass, LabelPlacement,
-    label_repeat,
+    DEFAULT_LABEL_DUPLICATES, LABEL_CLEARANCE, LABEL_DUPLICATES, LABEL_OFFSET, LABEL_OVERRUN, LABEL_SIZE, LabelClass, LabelParts,
+    LabelPlacement, label_repeat,
 };
 use rustgis_data::GeometryType;
 use rustgis_data::loss::LossCode;
@@ -76,7 +76,7 @@ fn default_placement(geometry: GeometryType, class: &mut LabelClass) {
             class.placement = LabelPlacement::Curved;
             class.line_offset = 1.0;
         }
-        _ => class.placement = LabelPlacement::Auto,
+        _ => (class.placement, class.in_view) = (LabelPlacement::Auto, Some(LabelParts::Largest)),
     }
 }
 
@@ -332,7 +332,14 @@ fn maplex_polygon(m: &Value, class: &mut LabelClass, ctx: &mut Ctx) {
         }
         _ => LabelPlacement::Auto,
     };
-    class.other_positions = flag(m, "canPlaceLabelOutsidePolygon") && !flag(m, "enablePolygonFixedPosition");
+    let fixed = flag(m, "enablePolygonFixedPosition");
+    class.other_positions = flag(m, "canPlaceLabelOutsidePolygon") && !fixed;
+    class.in_view = (!fixed).then(|| parts(word(m, "multiPartOption")));
+}
+
+/// Which parts of a polygon are labelled, as either engine names it.
+fn parts(option: &str) -> LabelParts {
+    if option == "OneLabelPerPart" { LabelParts::Each } else { LabelParts::Largest }
 }
 
 fn read_standard(s: &Value, geometry: GeometryType, class: &mut LabelClass, ctx: &mut Ctx) -> u8 {
@@ -348,6 +355,7 @@ fn read_standard(s: &Value, geometry: GeometryType, class: &mut LabelClass, ctx:
         _ => {
             class.placement = LabelPlacement::Auto;
             class.line_align = TextAlign::Center;
+            class.in_view = Some(parts(word(s, "numLabelsOption")));
             if word(s, "polygonPlacementMethod") == "AlwaysStraight" {
                 ctx.approximated(APPROXIMATED, "labels straight along their polygons, drawn along the polygon's centre line".to_string());
                 class.placement = LabelPlacement::Curved;
@@ -510,6 +518,12 @@ mod tests {
             json!({"polygonPlacementMethod": "HorizontalInPolygon", "featureWeight": 1000, "neverRemoveLabel": true}),
         );
         assert_eq!((l.default.placement, l.default.show_all, l.obstacle_weight, n), (LabelPlacement::Auto, true, 10, 0));
+        assert_eq!(l.default.parts_in_view(), Some(LabelParts::Largest));
+        // Each part; none for one set at a fixed place, or that may go outside.
+        let of = |more| labels(true, GeometryType::Polygon, more).0.default.parts_in_view();
+        assert_eq!(of(json!({"multiPartOption": "OneLabelPerPart"})), Some(LabelParts::Each));
+        assert_eq!(of(json!({"enablePolygonFixedPosition": true})), None);
+        assert_eq!(of(json!({"canPlaceLabelOutsidePolygon": true})), None);
         let (_, n) =
             labels(true, GeometryType::Polygon, json!({"polygonPlacementMethod": "RepeatAlongBoundary", "canTruncateLabel": true}));
         assert_eq!(n, 2);

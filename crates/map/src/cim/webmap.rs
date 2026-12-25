@@ -155,7 +155,7 @@ impl Build {
         if let Some(o) = v.as_object_mut() {
             o.insert("uRI".into(), json!(uri));
         }
-        if beside.source.is_some() || beside.cluster.is_some() {
+        if beside.source.is_some() || beside.cluster.is_some() || beside.codes.is_some() || beside.reference_scale.is_some() {
             self.doc.beside.insert(uri.clone(), beside);
         }
         self.doc.push(&uri, v);
