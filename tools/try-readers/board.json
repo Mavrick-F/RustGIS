@@ -6,8 +6,8 @@
 ],
 [
 "Pixels match OpenJPEG on 1,000 Sentinel-2 files",
-"116 of 116 so far",
-"Drawn at random by the checker, and none from a scene the builders have used. The rest are running and will take many hours."
+"265 of 265 so far",
+"Drawn at random by the checker, and none from a scene the builders have used. The rest are still running."
 ],
 [
 "HDF5 values match h5dump",
@@ -16,13 +16,18 @@
 ],
 [
 "NetCDF values match NetCDF’s own library",
-"30,477 of 30,480",
-"On NetCDF’s own test files, 773 of 775 are right throughout, and no number is wrong. HDF5 files opened as NetCDF do less well, 687 of 736, mostly because their values sit in other files."
+"30,478 of 30,480",
+"On NetCDF’s own test files, 774 of 775 are right throughout, and no number is wrong. HDF5 files opened as NetCDF do less well, 723 of 736, mostly because their values sit in other files."
 ],
 [
 "NetCDF text matches ncdump",
-"2,482 of 2,842 runs",
-"First run. Many fixes since; being scored again now."
+"2,742 of 2,824 runs",
+"The first run got 2,482 of 2,842. Of the 82 left, 30 can’t be matched fairly: ncdump disagrees with itself, needs a private plug-in, or gives an undefined answer. The newest version is being scored now."
+],
+[
+"HDF4 values match its own library",
+"Not scored yet",
+"The reader now opens HDF4 and HDF-EOS files, and its builder’s own tests pass. The checker’s 76 test files come next."
 ],
 [
 "Within 1.5 times the C libraries’ time",
@@ -32,12 +37,12 @@
 [
 "Damaged and unusual JPEG 2000 files",
 "145 of 153",
-"134 on the first run. Of the 8 left, 4 use High-Throughput JPEG 2000, a later part of the standard that is out of scope."
+"134 on the first run. Of the 8 left, 4 use High-Throughput JPEG 2000, a later part of the standard that is out of scope. One known fault: with a whole piece missing from the middle of a tile, the picture can be wrong without a warning. It is being fixed."
 ],
 [
 "A window reads only the bytes it needs",
 "31 of 31 windows right",
-"Measured by a server’s log. At most 0.5 MB was read beyond the need, from files up to 304 MB. It still makes too many separate requests, which the app must join up. (This page stores its samples in 4 MB pieces, so your browser downloads more than the counter shows.)"
+"Measured by a server’s log. At most 0.5 MB was read beyond the need, from files up to 304 MB. Some Sentinel-2 files need 80 to 100 small reads before their first picture, 4 to 5 seconds on a typical connection. (This page stores its samples in 4 MB pieces, so your browser downloads more than the counter shows.)"
 ],
 [
 "Unseen NASA and Copernicus files open",

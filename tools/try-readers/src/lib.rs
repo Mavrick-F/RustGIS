@@ -207,7 +207,7 @@ impl Reader {
                 o[b] = (i64::from(v - lo) * 255 / i64::from(hi - lo)).clamp(0, 255) as u8;
             }
         }
-        Ok(Block { width: d.width, height: d.height, rgba, hash })
+        Ok(Block { width: d.width, height: d.height, rgba, hash, notes: d.notes.join("\n") })
     }
 
     pub fn nc_need(&mut self, name: &str, at: u32) -> Result<String, String> {
@@ -249,7 +249,7 @@ impl Reader {
             return Ok(info);
         }
         if !File::is_netcdf(&head) {
-            return Err(Stop::Say("Not opened: this page reads JPEG 2000, NetCDF and HDF5 files.".into()));
+            return Err(Stop::Say("Not opened: this page reads JPEG 2000, NetCDF, HDF5 and HDF4 files.".into()));
         }
         drop(head);
         let file = File::open(&self.held)?;
@@ -334,7 +334,7 @@ impl Reader {
         let (file, g, v) = self.grid(name)?;
         let shape = &v.shape;
         let select = selection(shape, at);
-        let stored = file.read(&self.held, g.index, &select, &Default::default())?;
+        let (stored, notes) = file.read_with(&self.held, None, g.index, &select, &Default::default())?;
         let hash = hash(stored.to_f64().unwrap_or_default().iter().map(|x| (*x as f32).to_bits()));
         let values: Vec<f32> = cf::Packing::of(v).unpack(&stored).unwrap_or_default().iter().map(|x| *x as f32).collect();
         let mut sorted: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).step_by((values.len() / 50_000).max(1)).collect();
@@ -355,6 +355,7 @@ impl Reader {
             flip,
             label,
             hash,
+            notes: notes.join("\n"),
         })
     }
 }
@@ -383,9 +384,15 @@ pub struct Block {
     pub height: u32,
     rgba: Vec<u8>,
     hash: String,
+    notes: String,
 }
 #[wasm_bindgen]
 impl Block {
+    /// What the reader couldn't read or had to assume, a line each.
+    #[wasm_bindgen(getter)]
+    pub fn notes(&self) -> String {
+        self.notes.clone()
+    }
     pub fn rgba(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.rgba)
     }
@@ -412,9 +419,15 @@ pub struct Slice {
     lon: Vec<f64>,
     label: String,
     hash: String,
+    notes: String,
 }
 #[wasm_bindgen]
 impl Slice {
+    /// What the reader couldn't read or had to assume, a line each.
+    #[wasm_bindgen(getter)]
+    pub fn notes(&self) -> String {
+        self.notes.clone()
+    }
     pub fn values(&mut self) -> Vec<f32> {
         std::mem::take(&mut self.values)
     }

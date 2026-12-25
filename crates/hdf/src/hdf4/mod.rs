@@ -389,7 +389,6 @@ impl<'a> Builder<'a> {
             attributes,
             chunk_shape,
             filters,
-            file: None,
             foreign: false,
         });
         if let Some(group) = self.model.groups.get_mut(group) {
