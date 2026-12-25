@@ -14026,6 +14026,51 @@ mod tests {
         let said = zm_losses(&grid_input);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].starts_with("Generate Tessellation: 2 feature(s) it read had Z or M values"), "{said:?}");
+
+        // Check Geometry with selectedOnly: false reads query_rows rather than selection.
+        struct QueryMap {
+            datasets: HashMap<String, Dataset>,
+            selections: HashMap<String, Vec<usize>>,
+            query_rows: HashMap<String, Vec<usize>>,
+        }
+        impl Inputs for QueryMap {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                self.datasets.get(layer)
+            }
+            fn selection(&self, layer: &str) -> &[usize] {
+                self.selections.get(layer).map_or(&[], Vec::as_slice)
+            }
+            fn query_rows(&self, layer: &str) -> &[usize] {
+                self.query_rows.get(layer).map_or(&[], Vec::as_slice)
+            }
+        }
+        let mut bowties = Dataset::new("bad", GeometryType::Polygon, vec![Field::new("id", FieldType::Integer)]);
+        for i in 0..2 {
+            let x = i as f64 * 2.0;
+            let ring = vec![Coord::new(x, 0.0), Coord::new(x + 1.0, 1.0), Coord::new(x + 1.0, 0.0), Coord::new(x, 1.0), Coord::new(x, 0.0)];
+            bowties.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Int(i)]);
+        }
+        let geom1 = bowties.features.geometry(1).unwrap().clone();
+        let zm1 = Zm::new(Some(vec![50.0; 5]), None).unwrap();
+        bowties.features.set_shape(1, Some(Shape::with_zm(geom1, zm1).unwrap()), &mut ZmDrops::default());
+        let qmap_all = QueryMap {
+            datasets: HashMap::from([("bad".to_string(), bowties.clone())]),
+            selections: HashMap::from([("bad".to_string(), vec![0])]),
+            query_rows: HashMap::new(),
+        };
+        let cg_all = crate::run("checkGeometry", &qmap_all, &serde_json::json!({"input": "bad", "selectedOnly": false})).unwrap();
+        let said = zm_losses(&cg_all);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Check Geometry: 1 feature(s) it read had Z or M values"), "{said:?}");
+        let cg_sel = crate::run("checkGeometry", &qmap_all, &serde_json::json!({"input": "bad", "selectedOnly": true})).unwrap();
+        assert!(zm_losses(&cg_sel).is_empty(), "{:?}", cg_sel.losses);
+        let qmap_filtered = QueryMap {
+            datasets: HashMap::from([("bad".to_string(), bowties)]),
+            selections: HashMap::from([("bad".to_string(), vec![0])]),
+            query_rows: HashMap::from([("bad".to_string(), vec![0])]),
+        };
+        let cg_filtered = crate::run("checkGeometry", &qmap_filtered, &serde_json::json!({"input": "bad", "selectedOnly": false})).unwrap();
+        assert!(zm_losses(&cg_filtered).is_empty(), "{:?}", cg_filtered.losses);
     }
 
     struct RasterMap<'a> {

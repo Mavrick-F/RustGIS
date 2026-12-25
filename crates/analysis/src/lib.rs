@@ -1058,17 +1058,19 @@ impl<'a> LoopsRead<'a> {
 
     /// How many of the features the run of `spec` with `p` read have heights or measures: of each
     /// layer whose geometry reaches the output ([`contributes_geometry`]), the rows it reads
-    /// ([`Inputs::selection`], or every row when that is empty or [`reads_all_rows`]), as the
-    /// inputs hold them, and those of the pieces of a layer read a piece at a time.
+    /// ([`Inputs::selection`], [`Inputs::query_rows`] when Check Geometry ignores the selection,
+    /// or every row when that is empty or [`reads_all_rows`]), as the inputs hold them, and those
+    /// of the pieces of a layer read a piece at a time.
     fn zm_rows(&self, spec: &ToolSpec, p: &Value) -> u64 {
         // Each contributing layer once, merging row scopes when one layer is named by two
         // parameters (`None` for all rows).
         let mut reads: Vec<(String, Option<&Dataset>, Option<Vec<usize>>)> = Vec::new();
         let pieced = self.pieced_zm.borrow();
+        let ignored_selection = spec.id == "checkGeometry" && p.get("selectedOnly").and_then(Value::as_bool) == Some(false);
         let mut add_layer = |name: &str, all_rows: bool| {
             let key = name.to_ascii_lowercase();
             let ds = self.inner.dataset(name);
-            let selected = self.inner.selection(name);
+            let selected = if ignored_selection { self.inner.query_rows(name) } else { self.inner.selection(name) };
             let these = if selected.is_empty() || all_rows { None } else { Some(selected.to_vec()) };
             match reads.iter_mut().find(|(k, ..)| *k == key) {
                 Some((_, _, rows)) => match (rows.as_mut(), these) {
