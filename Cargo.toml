@@ -179,6 +179,13 @@ opt-level = 0
 [profile.dev.package.rustgis-geom]
 opt-level = 1
 
+# Decoders: their tests decode whole pictures and grids.
+[profile.dev.package.rustgis-jpeg2000]
+opt-level = 2
+
+[profile.dev.package.rustgis-hdf]
+opt-level = 2
+
 [profile.dev.package.rustgis-data]
 opt-level = 1
 

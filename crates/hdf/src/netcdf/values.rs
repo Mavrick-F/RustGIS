@@ -327,12 +327,17 @@ impl Values {
 
     /// The bytes of the first number or character.
     pub(crate) fn first_bytes(&self, big_endian: bool) -> Vec<u8> {
+        self.bytes_of(1, big_endian)
+    }
+
+    /// The bytes of the first `count` numbers or characters.
+    pub(crate) fn bytes_of(&self, count: usize, big_endian: bool) -> Vec<u8> {
         macro_rules! bytes {
             ($v:expr) => {
-                $v.first().map(|n| if big_endian { n.to_be_bytes().to_vec() } else { n.to_le_bytes().to_vec() })
+                $v.iter().take(count).flat_map(|n| if big_endian { n.to_be_bytes() } else { n.to_le_bytes() }).collect()
             };
         }
-        let bytes = match self {
+        match self {
             Self::Byte(v) => bytes!(v),
             Self::Char(v) | Self::UByte(v) => bytes!(v),
             Self::Short(v) => bytes!(v),
@@ -343,9 +348,8 @@ impl Values {
             Self::UInt(v) => bytes!(v),
             Self::Int64(v) => bytes!(v),
             Self::UInt64(v) => bytes!(v),
-            Self::String(_) | Self::User(_) => None,
-        };
-        bytes.unwrap_or_default()
+            Self::String(_) | Self::User(_) => Vec::new(),
+        }
     }
 
     /// `count` copies of the first value.
