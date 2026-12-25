@@ -709,3 +709,84 @@ fn scripts_from_a_file_compile() {
     println!("{ok} of {} compile", list.len());
     why.iter().for_each(|(w, n)| println!("{n:4} {w}"));
 }
+
+/// Scripts put together at random from Arcade's words and awkward values never panic, whether they
+/// compile or not. `RUSTGIS_ARCADE_RUNS` sets how many.
+#[test]
+fn scripts_made_at_random_never_panic() {
+    let values = [
+        "null",
+        "true",
+        "0",
+        "-1",
+        "2.5",
+        "1e308",
+        "1/0",
+        "0/0",
+        "-1e300",
+        "''",
+        "'a,é😀'",
+        "'2020-01-31'",
+        "'#,##0.0#;(0)%'",
+        "'months'",
+        "'square-miles'",
+        "[]",
+        "[3, 'b', null, [1]]",
+        "({a: 1, 'geometry': null})",
+        "$feature",
+        "$feature.Pop",
+        "$feature.Seen",
+        "$feature['Empty']",
+        "$layer",
+        "Geometry($feature)",
+        "Extent($feature)",
+        "Date(2020, 0, 31)",
+        "DateOnly(2020, 0, 1)",
+        "Time(1, 2)",
+        "Upper",
+        "f",
+        "Polyline({paths: [[[0,0],[3,4]],[]]})",
+        "Polygon({rings: [[]]})",
+        "Point({x: 0/0, y: 1})",
+        "'Pop > 1'",
+        "'{\"a\":[1]}'",
+        "Polyline({paths: [[[1e308,-1e308],[-1e308,1e308]]]})",
+        "4326",
+        "9007199254740993",
+        "-0.5",
+        "'M/D/YYYY [x] h:mm:ss A Z'",
+    ];
+    let binary = ["+", "-", "*", "/", "%", "==", "!=", "<", ">=", "&&", "||", "&", "|", "^", "<<", ">>", ">>>", "?1:", ",", "", ")", "["];
+    let functions: Vec<&str> = supported_functions().collect();
+    let ds = places();
+    let layers = [("$layer", Arc::new(ds.clone())), ("$map", Arc::new(ds.clone()))];
+    let runs = std::env::var("RUSTGIS_ARCADE_RUNS").ok().and_then(|n| n.parse().ok()).unwrap_or(20_000);
+    let mut seed = 7u64;
+    let mut pick = move |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n
+    };
+    for _ in 0..runs {
+        let mut call = |inner: &str| {
+            let mut args: Vec<&str> = (0..pick(5)).map(|_| values[pick(values.len())]).collect();
+            if !args.is_empty() && !inner.is_empty() {
+                let i = pick(args.len());
+                args[i] = inner;
+            }
+            format!("{}({})", functions[pick(functions.len())], args.join(", "))
+        };
+        let (a, b) = (call(""), call(""));
+        let c = call(&a);
+        let mut src = format!("function f(a, b) {{ return a }} var r = {c}; r {} {b}", binary[pick(binary.len())]);
+        if pick(4) == 0 {
+            let at = src.char_indices().map(|c| c.0).nth(pick(src.chars().count())).unwrap_or(0);
+            src.truncate(at);
+        }
+        let Ok(p) = compile(&src) else { continue };
+        let row = Row { ds: &ds, row: pick(3) };
+        let ctx =
+            Context { feature: Some(&row), layers: &layers, limits: Limits { steps: 20_000, ..Limits::default() }, ..Context::default() };
+        let run = std::panic::AssertUnwindSafe(|| p.eval(&ctx).map(|v| (v.to_text(), v.to_cell())));
+        assert!(std::panic::catch_unwind(run).is_ok(), "{src}");
+    }
+}
