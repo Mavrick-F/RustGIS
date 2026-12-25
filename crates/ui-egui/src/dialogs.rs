@@ -884,8 +884,13 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                         (tl!("Easting (X)"), tl!("Northing (Y)"), "2600000", "1200000")
                     };
                     let input_label = ui.label(x);
-                    ui.add_enabled(!by_grid, egui::TextEdit::singleline(&mut app.dialogs.a).hint_text(x_hint).desired_width(300.0))
+                    let edit = ui
+                        .add_enabled(!by_grid, egui::TextEdit::singleline(&mut app.dialogs.a).hint_text(x_hint).desired_width(300.0))
                         .labelled_by(input_label.id);
+                    // Grayed out it can't take the focus: the position below does.
+                    if !by_grid {
+                        focus_dialog_text(app, ui, edit.id, app.dialogs.a.chars().count());
+                    }
                     ui.end_row();
                     let input_label = ui.label(y);
                     ui.add_enabled(!by_grid, egui::TextEdit::singleline(&mut app.dialogs.b).hint_text(y_hint).desired_width(300.0))
@@ -893,12 +898,16 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                     ui.end_row();
                     if earth {
                         let input_label = ui.label(tl!("Or position"));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.dialogs.text)
-                                .hint_text("18TWL8395907350 · 2600000 mE 1200000 mN EPSG:2056")
-                                .desired_width(300.0),
-                        )
-                        .labelled_by(input_label.id);
+                        let edit = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut app.dialogs.text)
+                                    .hint_text("18TWL8395907350 · 2600000 mE 1200000 mN EPSG:2056")
+                                    .desired_width(300.0),
+                            )
+                            .labelled_by(input_label.id);
+                        if by_grid {
+                            focus_dialog_box(app, ui, edit.id);
+                        }
                         ui.end_row();
                     }
                     let input_label = ui.label(tl!("Scale 1:"));
@@ -1107,18 +1116,23 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             "exportLayer" => close = export_data(app, ui, false),
             "exportTable" => close = export_data(app, ui, true),
             "camera" => {
+                let mut first = None;
                 egui::Grid::new("cam").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
                     for (label, v) in
                         [("Longitude", &mut app.dialogs.a), ("Latitude", &mut app.dialogs.b), ("Scale 1:", &mut app.dialogs.c)]
                     {
                         let input_label = ui.label(tl!(label));
-                        ui.add(egui::TextEdit::singleline(v).desired_width(160.0)).labelled_by(input_label.id);
+                        let edit = ui.add(egui::TextEdit::singleline(v).desired_width(160.0)).labelled_by(input_label.id);
+                        first.get_or_insert(edit.id);
                         ui.end_row();
                     }
                     ui.label(tl!("Projection"));
                     ui.label(app.session.map().projection.label());
                     ui.end_row();
                 });
+                if let Some(longitude) = first {
+                    focus_dialog_text(app, ui, longitude, app.dialogs.a.chars().count());
+                }
                 close = buttons(app, ui, "Apply", |app| {
                     // Empty keeps the current value; anything else must be a number.
                     let n = parse_number_field;
@@ -1166,8 +1180,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 }) && picked;
             }
             "bookmark" => {
-                let input_label = ui.label(tl!("Name"));
-                ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY)).labelled_by(input_label.id);
+                name_box(app, ui, tl!("Name"));
                 // What the place is (#351); Enter creates the bookmark, Shift+Enter starts a line.
                 ui.label(tl!("Description"));
                 let hint = tl!("Optional. Shift+Enter starts a new line.");
@@ -1440,14 +1453,19 @@ fn field_target_label(app: &RustGisApp, ui: &mut egui::Ui) {
 /// focus with its text selected, so typing replaces the name (#5374).
 fn name_box(app: &mut RustGisApp, ui: &mut egui::Ui, label: &str) {
     let label = ui.label(label);
-    let mut edit = egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY).show(ui);
-    // A refused name keeps its cursor, to be corrected.
-    if focus_dialog_box(app, ui, edit.response.id) && app.dialogs.error.is_none() {
-        let end = app.dialogs.text.chars().count();
-        edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
-        edit.state.store(ui.ctx(), edit.response.id);
+    let edit = ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY)).labelled_by(label.id);
+    focus_dialog_text(app, ui, edit.id, app.dialogs.text.chars().count());
+}
+
+/// [`focus_dialog_box`] for a one-line box that opens filled in: its `length` characters are
+/// selected as the dialog opens, so typing replaces them.
+fn focus_dialog_text(app: &mut RustGisApp, ui: &egui::Ui, id: egui::Id, length: usize) {
+    // A refused text keeps its cursor, to be corrected.
+    if focus_dialog_box(app, ui, id) && app.dialogs.error.is_none() {
+        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(length))));
+        state.store(ui.ctx(), id);
     }
-    edit.response.response.labelled_by(label.id);
 }
 
 /// Gives the dialog's box `id` the focus as the dialog opens, and again once what it holds is
@@ -2961,8 +2979,10 @@ fn add_url(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     let vector = rustgis_engine::data::source::is_remote_name(app.dialogs.text.trim());
     egui::Grid::new("url").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         let input_label = ui.label(tl!("Address"));
-        ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).hint_text("https://…/data.geojson").desired_width(400.0))
+        let edit = ui
+            .add(egui::TextEdit::singleline(&mut app.dialogs.text).hint_text("https://…/data.geojson").desired_width(400.0))
             .labelled_by(input_label.id);
+        focus_dialog_box(app, ui, edit.id);
         ui.end_row();
         let input_label = ui.label(tl!("Name"));
         ui.add(egui::TextEdit::singleline(&mut app.dialogs.a).hint_text(tl!("from the address")).desired_width(400.0))
@@ -3538,11 +3558,12 @@ fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     egui::Grid::new("tiles").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         ui.label(tl!("Address"));
         ui.horizontal(|ui| {
-            ui.add(
+            let edit = ui.add(
                 egui::TextEdit::singleline(&mut app.dialogs.text)
                     .hint_text("https://tile.openstreetmap.org/{z}/{x}/{y}.png")
                     .desired_width(if cfg!(target_arch = "wasm32") { 400.0 } else { 320.0 }),
             );
+            focus_dialog_box(app, ui, edit.id);
             // A PMTiles or MBTiles file on this computer (the web app reads PMTiles archives from
             // web addresses, and MBTiles files through Add Data).
             #[cfg(not(target_arch = "wasm32"))]
@@ -5369,6 +5390,68 @@ mod tests {
             assert_eq!(h.state().dialogs.open, None, "{which}: Enter renames");
             assert_eq!(renamed_for_tests(h.state(), which), "Township", "{which}");
         }
+    }
+
+    /// New Bookmark, By Coordinates, Camera, From URL and Add Tile Layer open with the cursor in their
+    /// first box, what it holds selected: typing and Delete act on it, and the feature selected on the
+    /// map stays (#5838).
+    #[test]
+    fn the_dialogs_with_a_text_box_take_what_is_typed_and_delete_from_the_map() {
+        for which in ["bookmark", "goToXY", "camera", "addUrl", "addTiles"] {
+            let mut app = RustGisApp::with_sample();
+            let cities = app.session.layer_id(&json!({"layer": "Cities"})).unwrap();
+            app.run("select.rows", json!({"layer": cities, "rows": [0]})).unwrap();
+            // The whole window, whose map takes the Delete no box has.
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(vec2(1400.0, 1000.0))
+                .with_max_steps(8)
+                .with_context_setup(|ctx| crate::theme::install_fonts(ctx, &[], None))
+                .build_ui_state(
+                    |ui, app: &mut RustGisApp| {
+                        let ctx = ui.ctx().clone();
+                        app.logic(&ctx);
+                        app.ui(ui);
+                    },
+                    app,
+                );
+            let left = |h: &egui_kittest::Harness<RustGisApp>| h.state().session.map().layer(cities).unwrap().dataset.features.len();
+            let typed = |h: &egui_kittest::Harness<RustGisApp>| {
+                let d = &h.state().dialogs;
+                if matches!(which, "goToXY" | "camera") { d.a.clone() } else { d.text.clone() }
+            };
+            h.run_steps(2);
+            let all = left(&h);
+            h.state_mut().run("ui.dialog", json!({"name": which})).unwrap();
+            h.run_steps(3);
+            h.key_press(egui::Key::Delete);
+            h.run_steps(2);
+            assert_eq!((typed(&h).as_str(), left(&h)), ("", all), "{which}: Delete takes the text the box opened with");
+            h.event(egui::Event::Text("12".into()));
+            h.run_steps(2);
+            h.event(egui::Event::Text("3".into()));
+            h.run_steps(2);
+            assert_eq!(typed(&h), "123", "{which}: what is typed");
+        }
+    }
+
+    /// By Coordinates refuses a position it can't read and gives that box the focus back, as the
+    /// boxes above it are grayed out (#5838).
+    #[test]
+    fn a_refused_position_gives_its_box_the_focus_back() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.dialog", json!({"name": "goToXY"})).unwrap();
+        app.dialogs.text = "nowher".into();
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        h.event(egui::Event::Text("e".into()));
+        h.run_steps(2);
+        assert_eq!(h.state().dialogs.text, "nowhere", "typing goes on in the position");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(h.state().dialogs.error.is_some(), "refused");
+        h.key_press(egui::Key::Backspace);
+        h.run_steps(2);
+        assert_eq!(h.state().dialogs.text, "nowher", "Backspace acts on the position");
     }
 
     /// A name refused, by Enter or by the button, gives the name box the focus back with the text and

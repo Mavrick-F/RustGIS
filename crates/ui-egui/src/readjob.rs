@@ -2397,8 +2397,9 @@ mod tests {
         let path = dir.path().join("streamed.geojson");
         std::fs::write(&path, r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[8,47]}}]}"#)
             .unwrap();
-        let id = app.run("layer.addData", json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"].as_u64().unwrap()
-            as u32;
+        let id = app.session.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"]
+            .as_u64()
+            .unwrap() as u32;
         std::fs::remove_file(&path).unwrap();
         let mark = app.session.notice_mark();
         run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap();
@@ -2424,7 +2425,7 @@ mod tests {
         app.run("layer.remove", json!({"layer": id})).unwrap();
         let other = dir.path().join("other.geojson");
         std::fs::write(&other, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
-        app.run("layer.addData", json!({"path": other.display().to_string(), "stream": true})).unwrap();
+        app.session.run("layer.addData", &json!({"path": other.display().to_string(), "stream": true})).unwrap();
         shows(&mut app);
         assert_eq!(crate::diagnosticlog::failure_heading(&app.session, "layer.loadAll", &failed, ""), "Couldn't run Load All Features.");
         assert_eq!(crate::diagnosticlog::fix(&app.session, code, &failed), None);
@@ -2514,6 +2515,61 @@ mod tests {
     }
 
     #[test]
+    fn add_data_by_id_lands_on_the_requested_map_as_one_undo_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("places.geojson");
+        publish_point(&path, 8.0);
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        app.run("map.new", json!({"name": "Imported sites"})).unwrap();
+        let depth = app.session.undo_depth();
+
+        app.run("layer.addData", json!({"path": path, "stream": false})).unwrap();
+        assert!(app.session.map().layer_by_name("places").is_none(), "the layer was installed before the read landed");
+        assert_eq!(app.session.undo_depth(), depth);
+        landed(&mut app, 60);
+
+        assert_eq!(app.session.map().name, "Imported sites");
+        let layer = app.session.map().layer_by_name("places").unwrap();
+        assert_eq!(layer.dataset.features.len(), 1);
+        assert!(app.session.project.maps[0].layer_by_name("places").is_none());
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        app.run("edit.undo", Value::Null).unwrap();
+        assert!(app.session.map().layer_by_name("places").is_none());
+    }
+
+    #[test]
+    fn georeference_by_id_lands_the_fit_and_raster_placement() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let grid = "bmNvbHMgMgpucm93cyAyCnhsbGNvcm5lciAwCnlsbGNvcm5lciAwCmNlbGxzaXplIDEKTk9EQVRBX3ZhbHVlIC05OTk5CjEgMgozIDQK";
+        let added = app.session.run("layer.addDataBytes", &json!({"fileName": "grid.asc", "data": grid})).unwrap();
+        let id = added["layer"].as_u64().unwrap() as u32;
+        let extent = |app: &RustGisApp| app.session.map().layer(id).unwrap().extent();
+        let original = extent(&app);
+        let depth = app.session.undo_depth();
+        app.reads_off_frame = true;
+
+        let points = json!([[0, 0, 10, 20], [2, 0, 12, 20], [0, 2, 10, 22]]);
+        app.run("raster.gcpFit", json!({"points": points, "leaveOneOut": false})).unwrap();
+        let reply = crate::Slot::default();
+        app.reads.job.as_mut().expect("the fit should land through the read queue").asked.then = Some(Completion::Arrived(reply.clone()));
+        landed(&mut app, 60);
+        let Some(crate::Landed::Ran(Ok(fit))) = reply.lock().unwrap().take() else { panic!("the fit did not land successfully") };
+        assert_eq!(fit["transform"], "affine");
+        assert!(fit["rmse"]["map"].as_f64().unwrap() < 1e-9, "{fit}");
+        assert_eq!(app.session.undo_depth(), depth);
+
+        app.run("raster.georeference", json!({"layer": id, "extent": [10, 20, 12, 22]})).unwrap();
+        assert_eq!(extent(&app), original);
+        landed(&mut app, 60);
+        let placed = extent(&app);
+        assert_eq!([placed.min_x, placed.min_y, placed.max_x, placed.max_y], [10.0, 20.0, 12.0, 22.0]);
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        app.run("edit.undo", Value::Null).unwrap();
+        assert_eq!(extent(&app), original);
+    }
+
+    #[test]
     fn desktop_background_load_all_reads_on_a_thread() {
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.reads_off_frame = true;
@@ -2522,8 +2578,9 @@ mod tests {
         let path = dir.join("streamed.geojson");
         std::fs::write(&path, r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[8,47]}}]}"#)
             .unwrap();
-        let id = app.run("layer.addData", json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"].as_u64().unwrap()
-            as u32;
+        let id = app.session.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"]
+            .as_u64()
+            .unwrap() as u32;
         app.session.active_layer = Some(id);
         assert_eq!(app.run_by_user("layer.loadAll", Value::Null).unwrap()["started"], "Load All Features");
         assert!(app.session.map().layer(id).unwrap().is_streamed());
@@ -2532,8 +2589,9 @@ mod tests {
         assert!(!l.is_streamed() && l.dataset.features.len() == 1);
 
         // Asked twice, it reads once; another map open when it lands leaves it, and says so.
-        let id = app.run("layer.addData", json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"].as_u64().unwrap()
-            as u32;
+        let id = app.session.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"]
+            .as_u64()
+            .unwrap() as u32;
         run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap();
         assert!(run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap().get("reading").is_some());
         assert_eq!(app.reads.waiting.len(), 0);
@@ -2859,8 +2917,9 @@ mod tests {
         std::fs::write(&path, json!({"type": "FeatureCollection", "features": [point("A", 8.0), point("B", 9.0)]}).to_string()).unwrap();
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.reads_off_frame = true;
-        let id =
-            app.run("layer.addData", json!({"path": path, "stream": true, "name": "places"})).unwrap()["layer"].as_u64().unwrap() as u32;
+        let id = app.session.run("layer.addData", &json!({"path": path, "stream": true, "name": "places"})).unwrap()["layer"]
+            .as_u64()
+            .unwrap() as u32;
         assert!(app.session.map().layer(id).unwrap().dataset.features.is_empty(), "nothing read for a view yet");
         app.session.active_layer = Some(id);
         assert_eq!(app.run_by_user("labels.convert", Value::Null).unwrap()["started"], "Convert To Annotation");
@@ -2934,11 +2993,7 @@ mod tests {
         // (#5705), even if a pane or dialog has a worker for the same command.
         const EXCEPTIONS: &[(&str, &str)] = &[
             ("ee.signIn", "Sign-in flow owns its worker. Direct calls can run inline (#5705)"),
-            ("layer.addData", "Picker queues reads. Direct reads can run inline (#5705)"),
-            ("layer.reloadData", "Layer controls and watcher queue reloads. Inline by ID (#5705)"),
             ("model.run", "Model pane prepares a copy. Inline by ID (#5705)"),
-            ("raster.gcpFit", "Georeference pane queues the fit. Inline by ID (#5705)"),
-            ("raster.georeference", "Georeference pane queues the warp. Inline by ID (#5705)"),
             ("script.run", "Script pane prepares a copy. Inline by ID (#5705)"),
             ("share.analyzeGeoLens", "Runs inline by ID (#5705)"),
             ("share.publishGeoLens", "Runs inline by ID (#5705)"),
@@ -4427,8 +4482,8 @@ mod tests {
         let path = dir.path().join("streamed.geojson");
         publish_point(&path, 1.0);
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
-        app.reads_off_frame = true;
         let id = app.run("layer.addData", json!({"path": path, "stream": true})).unwrap()["layer"].as_u64().unwrap() as u32;
+        app.reads_off_frame = true;
         (dir, app, id, path)
     }
 
@@ -4967,7 +5022,9 @@ mod tests {
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.reads_off_frame = true;
         let add = |app: &mut RustGisApp| {
-            app.run("layer.addData", json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"].as_u64().unwrap() as u32
+            app.run("layer.addData", json!({"path": path.display().to_string(), "stream": true})).unwrap();
+            landed(app, 60);
+            app.session.active_layer.unwrap()
         };
         let id = add(&mut app);
         assert!(run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap().get("started").is_some());

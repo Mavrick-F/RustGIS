@@ -1070,6 +1070,9 @@ struct CellEdit {
     text: String,
     /// The text it opened with: left as it was, nothing is written (a null stays null).
     was: String,
+    /// Typed in since it opened: what it holds is then compared with what is stored, which a
+    /// save may have changed meanwhile, not with `was`.
+    touched: bool,
     /// Just opened: the editor takes the keyboard focus this frame. Taken every frame, Enter
     /// couldn't let it go and nothing was ever kept (#1182).
     focus: bool,
@@ -1279,6 +1282,11 @@ fn drop_editing(app: &mut RustGisApp) {
 }
 
 impl CellEdit {
+    /// The text it opened with, unless it was typed in since.
+    fn opened_with(&self) -> Option<String> {
+        (!self.touched).then(|| self.was.clone())
+    }
+
     /// An edit of column `col` in its opening schema, starting from `text` and taking focus.
     /// A schema change or table replacement discards it instead of redirecting the draft.
     fn new(view: ViewKey, fid: u64, col: usize, text: String, fields: &[Field], table_instance: Option<u64>) -> CellEdit {
@@ -1290,6 +1298,7 @@ impl CellEdit {
             table_instance,
             schema,
             was: text.clone(),
+            touched: false,
             text,
             focus: true,
             early: None,
@@ -1891,7 +1900,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
     // The place and field of the cell clicked.
     let mut pressed: Option<(usize, Option<usize>)> = None;
     let mut clicked: Option<(Vec<usize>, &'static str, Option<Anchor>)> = None;
-    let mut commits: Vec<(u64, usize, String, String)> = Vec::new();
+    let mut commits: Vec<cursor::Commit> = Vec::new();
     // Whether the cell being typed in was laid out (its row scrolled into view).
     let mut drawn = false;
     let mut cancel: Option<(u64, usize)> = None;
@@ -2170,6 +2179,23 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                     }
                                     // Tab is taken here, before the box and egui's own focus moving.
                                     let tab = ui.memory(|m| m.has_focus(id)).then(|| ui.input_mut(|i| take_tab(&mut i.events))).flatten();
+                                    let before = (!e.touched).then(|| e.text.clone());
+                                    // The same text typed over itself leaves it as it was.
+                                    let typing = ui.input(|i| {
+                                        i.events.iter().any(|ev| {
+                                            use egui::accesskit::Action::{ReplaceSelectedText, SetValue};
+                                            match ev {
+                                                egui::Event::Text(_)
+                                                | egui::Event::Paste(_)
+                                                | egui::Event::Ime(egui::ImeEvent::Commit(_)) => true,
+                                                // Text set by a screen reader or another assistive tool.
+                                                egui::Event::AccessKitActionRequest(r) => {
+                                                    matches!(r.action, SetValue | ReplaceSelectedText)
+                                                }
+                                                _ => false,
+                                            }
+                                        })
+                                    });
                                     let te = ui.add(
                                         egui::TextEdit::singleline(&mut e.text)
                                             .id(id)
@@ -2178,6 +2204,9 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                             .text_color(t.text)
                                             .desired_width(f32::INFINITY),
                                     );
+                                    // `changed` alone won't do: a Delete or Backspace with nothing
+                                    // to remove reports it too.
+                                    e.touched |= before.is_some_and(|before| before != e.text || (typing && te.changed()));
                                     if std::mem::take(&mut e.focus) {
                                         te.request_focus();
                                     }
@@ -2194,13 +2223,13 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                         te.surrender_focus();
                                     }
                                     if let Some((back, typed)) = tab {
-                                        commits.push((oid, c, e.text.clone(), e.was.clone()));
+                                        commits.push((oid, c, e.text.clone(), e.opened_with()));
                                         tabbed = Some((at, Tab { view: key, table_instance, fid: oid, col: c, back, typed }));
                                     } else if te.lost_focus() || left_at_once {
                                         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                                             cancel = Some((oid, c));
                                         } else {
-                                            commits.push((oid, c, e.text.clone(), e.was.clone()));
+                                            commits.push((oid, c, e.text.clone(), e.opened_with()));
                                         }
                                     }
                                 }
@@ -2313,7 +2342,8 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
         && let Some(e) = app.table.editing.take_if(|e| !e.focus)
         && !(had_focus(&app.table, pass) && ui.input(|i| i.key_pressed(egui::Key::Escape)))
     {
-        commits.push((e.fid, e.col, e.text, e.was));
+        let was = e.opened_with();
+        commits.push((e.fid, e.col, e.text, was));
     }
     if left.is_some() {
         app.table.current = left;
@@ -2341,7 +2371,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
         ui.ctx().request_repaint();
         (tab, ds.fields.clone())
     });
-    let mut refused: Option<(u64, usize, String, String)> = None;
+    let mut refused: Option<cursor::Commit> = None;
     notify_unwritten(app, &stranded, Unwritten::NoNextCell);
     notify_unwritten(app, &replaced, Unwritten::Replaced);
     if let Some((i, name)) = statistics
@@ -2436,7 +2466,17 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
         };
         let live = rows.and_then(|rows| rows.rows().position(|f| f.id() == fid));
         let (Some(fd), Some(r)) = (field, live) else { continue };
-        if text == was {
+        // Left as it was opened, nothing is written. Typed in, it is compared with the value
+        // stored now; while an edit of the table is still to land, that one may change yet, so
+        // it goes on to be refused below, and said.
+        let unchanged = match &was {
+            Some(was) => text == *was,
+            None => {
+                let stored = rows.and_then(|rows| rows.row(r)).map(|row| cursor::edit_text(row.value(c)));
+                stored.as_deref() == Some(text.as_str()) && !matches!(key, ViewKey::Table(id) if rows_moving(app, id).is_some())
+            }
+        };
+        if unchanged {
             continue;
         }
         // Text that isn't a value of the field (a number mistyped) is refused, not
@@ -2475,7 +2515,10 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
             // It stays on the cell with what was typed; Escape leaves it.
             Some((fid, col, text, was)) => {
                 let mut again = CellEdit::new(key, fid, col, text, &schema, table_instance);
-                again.was = was;
+                match was {
+                    Some(was) => again.was = was,
+                    None => again.touched = true,
+                }
                 // What was typed after the Tab is this box's, the caret where it was.
                 let id = egui::Id::unique(("table_cell", key, fid, col));
                 let selected = egui::text_edit::TextEditState::load(ui.ctx(), id).and_then(|state| state.cursor.char_range());
@@ -5085,6 +5128,63 @@ mod tests {
         prune_views(&mut app);
         assert!(app.table.views.is_empty());
         assert!(app.table.editing.is_none(), "a pending draft must not reach the new project's same-id table");
+    }
+
+    /// A cell reopened before its last value landed shows that older one. Retyped after the save,
+    /// it is written; left untouched, the saved value stays (#5681).
+    #[test]
+    fn a_retyped_value_is_written_over_one_saved_meanwhile() {
+        // Typed, set by assistive technology, or left untouched.
+        for by in ["keys", "assistive", "none"] {
+            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            let added = app.run("layer.addDataText", json!({"fileName": "stale.csv", "text": "name,n\nold,1\n"})).unwrap();
+            app.run("edit.enable", json!({"on": true})).unwrap();
+            let id = added["id"].as_u64().unwrap() as u32;
+            app.session.table_standalone = Some(id);
+            let fields = app.session.project.tables[0].dataset.fields.clone();
+            let fid = app.session.project.tables[0].dataset.features[0].id;
+            let table_instance = Some(app.session.project.tables[0].instance_id());
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run_steps(4);
+            h.state_mut().table.editing = Some(CellEdit::new(ViewKey::Table(id), fid, 0, "old".into(), &fields, table_instance));
+            h.run_steps(2);
+            // The earlier edit of the cell lands while its box is open.
+            h.state_mut().session.run("edit.setValue", &json!({"table": id, "row": 0, "field": "name", "value": "saved"})).unwrap();
+            h.run_steps(2);
+            if by == "keys" {
+                h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+                h.run_steps(2);
+                h.event(egui::Event::Text("old".into()));
+                h.run_steps(2);
+            }
+            if by == "assistive" {
+                h.event(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::SetValue,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: egui::Id::unique(("table_cell", ViewKey::Table(id), fid, 0usize)).accesskit_id(),
+                    data: Some(egui::accesskit::ActionData::Value("old".into())),
+                }));
+                h.run_steps(2);
+            }
+            if by == "none" {
+                // Keys that remove nothing type nothing.
+                for key in [egui::Key::End, egui::Key::Delete, egui::Key::Home, egui::Key::Backspace] {
+                    h.key_press(key);
+                    h.run_steps(2);
+                }
+            }
+            h.key_press(egui::Key::Enter);
+            h.run_steps(4);
+            let data = &h.state().session.project.tables[0].dataset;
+            assert_eq!(data.value(0, 0).to_string(), if by == "none" { "saved" } else { "old" }, "by={by}");
+        }
     }
 
     /// Schema changes and tool replacements discard a focused draft, but ordinary edits keep it.

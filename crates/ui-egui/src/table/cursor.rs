@@ -122,7 +122,7 @@ impl Shown<'_> {
         &self,
         (row, fid, field): (usize, u64, usize),
         editing: &mut Option<CellEdit>,
-        commits: &mut Vec<(u64, usize, String, String)>,
+        commits: &mut Vec<Commit>,
         cancel: Option<(u64, usize)>,
         replaced: &mut String,
     ) -> bool {
@@ -133,7 +133,8 @@ impl Shown<'_> {
         if let Some(e) = editing.take() {
             replaced.push_str(&stranded_text(&e.typed));
             if !commits.iter().any(|q| q.0 == e.fid && q.1 == e.col) && cancel != Some((e.fid, e.col)) {
-                commits.push((e.fid, e.col, e.text, e.was));
+                let was = e.opened_with();
+                commits.push((e.fid, e.col, e.text, was));
             }
         }
         let text = edit_text(self.ds.value(row, field));
@@ -144,13 +145,17 @@ impl Shown<'_> {
 
 /// Text shown in the cell editor when opening a cell: empty for null, and full precision for
 /// floats instead of the table's six-decimal display rounding (matching Copy Value).
-fn edit_text(value: ValueRef<'_>) -> String {
+pub(super) fn edit_text(value: ValueRef<'_>) -> String {
     match value {
         ValueRef::Null => String::new(),
         ValueRef::Float(number) => number.to_string(),
         shown => shown.to_string(),
     }
 }
+
+/// A cell's value to write: its feature's id, its column, the text, and the text its editor opened
+/// with (none once typed in: see [`CellEdit::opened_with`]).
+pub(super) type Commit = (u64, usize, String, Option<String>);
 
 /// The current cell. Its feature is kept by id and its field by [`tag`], so sorting, filtering,
 /// hiding or moving columns and edits to other rows and fields leave it where it is.

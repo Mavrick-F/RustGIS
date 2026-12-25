@@ -18715,6 +18715,44 @@ fn select_all_and_switch_on_a_streamed_layer_say_how_much_they_covered() {
             "{command}: {notices:?}"
         );
     }
+    // A filter hiding all resident rows distinguishes drawn from read features.
+    s.run("layer.displayFilters", &json!({"layer": layer, "filters": [{"where": "1 = 0"}]})).unwrap();
+    for (command, verb) in [("select.all", "selected"), ("select.switch", "switched")] {
+        let mark = s.notice_mark();
+        s.run(command, &json!({"layer": layer})).unwrap();
+        assert!(s.map().layer(layer).unwrap().selection.is_empty(), "{command} with 1 = 0");
+        let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(notices.len(), 1, "{command} filtered: {notices:?}");
+        assert!(
+            notices[0].contains("selectall")
+                && notices[0].contains(&format!("0 of the {read} features read for the view (of 2500 total) were {verb}"))
+                && notices[0].contains("layer.loadAll"),
+            "{command} filtered: {notices:?}"
+        );
+    }
+    s.run("layer.displayFilters", &json!({"layer": layer, "filters": []})).unwrap();
+    // Unknown-total streamed layer with a filter hiding resident rows.
+    let unknown_id = s.map().layers.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+    let mut unknown = rustgis_map::Layer::new_streamed(unknown_id, rustgis_map::source::SourceLayer::default());
+    unknown.name = "mystery".into();
+    unknown.dataset.fields.push(rustgis_data::Field::new("x", rustgis_data::FieldType::Integer));
+    unknown.dataset.push(None, vec![rustgis_data::Value::Int(1)]);
+    unknown.dataset.push(None, vec![rustgis_data::Value::Int(2)]);
+    s.map_mut().layers.push(unknown);
+    s.run("layer.displayFilters", &json!({"layer": unknown_id, "filters": [{"where": "x = 1"}]})).unwrap();
+    for (command, verb) in [("select.all", "selected"), ("select.switch", "switched")] {
+        let mark = s.notice_mark();
+        s.run(command, &json!({"layer": unknown_id})).unwrap();
+        let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(notices.len(), 1, "{command} unknown filtered: {notices:?}");
+        assert!(
+            notices[0].contains("mystery")
+                && notices[0].contains(&format!("1 of the 2 features read for the view were {verb}; its total isn't known"))
+                && notices[0].contains("layer.loadAll"),
+            "{command} unknown filtered: {notices:?}"
+        );
+    }
+    s.map_mut().layers.retain(|l| l.id != unknown_id);
     // All of it read for the view: nothing to say.
     let v = view_of(&mut s, rustgis_geom::Extent::new(-180.0, -80.0, 180.0, 80.0));
     crate::render::render_png(s.map_mut(), &v).unwrap();
@@ -18733,6 +18771,75 @@ fn select_all_and_switch_on_a_streamed_layer_say_how_much_they_covered() {
         let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(notices.is_empty(), "{command} on a loaded layer: {notices:?}");
     }
+}
+
+/// Select All and Switch Selection take only the features drawn, as Select By Attributes does: the
+/// ones a definition query, display filter or time window hides stay out, and Delete leaves them (#5836).
+#[test]
+fn select_all_and_switch_leave_out_hidden_features() {
+    let mut s = Session::new(sample::world_project());
+    let countries = json!({"layer": "Countries"});
+    let selection = |s: &Session| s.map().layer_by_name("Countries").unwrap().selection.clone();
+    let count = |s: &Session| s.map().layer_by_name("Countries").unwrap().dataset.features.len();
+    let whole = count(&s);
+    for hide in [
+        ("layer.definitionQuery", json!({"layer": "Countries", "where": "continent = 'Europe'"})),
+        ("layer.displayFilters", json!({"layer": "Countries", "filters": [{"where": "continent = 'Europe'"}]})),
+    ] {
+        s.run("select.all", &countries).unwrap();
+        assert_eq!(selection(&s).len(), whole, "nothing is hidden");
+        s.run(hide.0, &hide.1).unwrap();
+        // Switch drops features that were selected before the filter hid them, and leaves drawn ones unselected.
+        s.run("select.switch", &countries).unwrap();
+        assert!(selection(&s).is_empty(), "{}: Switch drops hidden selected features", hide.0);
+
+        s.run("select.byAttributes", &json!({"layer": "Countries", "where": "1 = 1"})).unwrap();
+        let drawn = selection(&s);
+        assert!(!drawn.is_empty() && drawn.len() < whole, "{}", hide.0);
+        let hidden_row = (0..whole).find(|r| !drawn.contains(r)).unwrap();
+
+        s.run("select.all", &countries).unwrap();
+        assert_eq!(selection(&s), drawn, "{}: Select All", hide.0);
+        s.run("select.switch", &countries).unwrap();
+        assert!(selection(&s).is_empty(), "{}: Switch, all of the drawn selected", hide.0);
+        s.run("select.rows", &json!({"layer": "Countries", "rows": [drawn[0], hidden_row]})).unwrap();
+        s.run("select.switch", &countries).unwrap();
+        assert_eq!(selection(&s), drawn[1..], "{}: Switch, one drawn and one hidden selected", hide.0);
+
+        s.run("select.all", &countries).unwrap();
+        s.run("edit.delete", &json!({})).unwrap();
+        assert_eq!(count(&s), whole - drawn.len(), "{}: Delete", hide.0);
+        s.run("edit.undo", &json!({})).unwrap();
+        s.run("layer.definitionQuery", &json!({"layer": "Countries", "where": ""})).unwrap();
+        s.run("layer.displayFilters", &json!({"layer": "Countries", "filters": []})).unwrap();
+        assert_eq!(count(&s), whole);
+    }
+
+    // Time window: same behaviour for Select All, Switch Selection and Delete.
+    let mut t = timed_events();
+    let events = json!({"layer": "Events"});
+    let t_sel = |s: &Session| s.map().layer_by_name("Events").unwrap().selection.clone();
+    let t_count = |s: &Session| s.map().layer_by_name("Events").unwrap().dataset.features.len();
+    let total_events = t_count(&t);
+    t.run("select.all", &events).unwrap();
+    assert_eq!(t_sel(&t).len(), total_events);
+    t.run("time.bind", &json!({"layer": "Events", "field": "when"})).unwrap();
+    t.run("time.goTo", &json!({"date": "2015-03-15"})).unwrap();
+    t.run("select.switch", &events).unwrap();
+    assert!(t_sel(&t).is_empty(), "time window: Switch drops hidden selected features");
+    t.run("select.byAttributes", &json!({"layer": "Events", "where": "1 = 1"})).unwrap();
+    let drawn = t_sel(&t);
+    assert!(!drawn.is_empty() && drawn.len() < total_events);
+    t.run("select.all", &events).unwrap();
+    assert_eq!(t_sel(&t), drawn, "time window: Select All");
+    t.run("select.rows", &json!({"layer": "Events", "rows": [drawn[0]]})).unwrap();
+    t.run("select.switch", &events).unwrap();
+    assert_eq!(t_sel(&t), drawn[1..], "time window: Switch, one selected");
+    t.run("select.all", &events).unwrap();
+    t.run("edit.delete", &json!({})).unwrap();
+    assert_eq!(t_count(&t), total_events - drawn.len(), "time window: Delete");
+    t.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(t_count(&t), total_events);
 }
 
 /// Removes the file when dropped.

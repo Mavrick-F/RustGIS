@@ -1179,6 +1179,69 @@ fn a_sync_keeps_no_shape_the_map_left_alone() {
     assert!(!kept[0].shape && kept[0].lost_shape().unwrap().is_none());
 }
 
+/// Sync, and a package that goes back as a whole map, write only the values the area changed: those the
+/// map changed meanwhile stay (#5819), and one changed in both places is a conflict that keeps the
+/// map's.
+#[test]
+fn a_sync_leaves_the_values_only_the_map_changed() {
+    for whole_map in [false, true] {
+        let temp = Temp::new(if whole_map { "values-whole-map" } else { "values-sync" });
+        let mut home = home(&temp);
+        let source = home.map().name.clone();
+        let hc = layer(&home, "Cities");
+        let name = text_field(&home, hc);
+        home.run("edit.addField", &json!({"layer": hc, "name": "note", "type": "text"})).unwrap();
+        let set = |s: &mut Session, id: u64, field: &str, value: &str| {
+            let row = s.map().layer(hc).unwrap().dataset.features.iter().position(|f| f.id == id).unwrap();
+            s.run("edit.setValue", &json!({"layer": hc, "row": row, "field": field, "value": value})).unwrap();
+        };
+        let mut phone = None;
+        if whole_map {
+            let (_, out) = package(&mut home, &json!({"name": "Day", "extent": AREA})).unwrap();
+            let dir = temp.0.join("phone");
+            let (text, _) = unpack_into(&out, &dir).unwrap();
+            // Its rows aren't kept, so it has no list of changes to send.
+            phone = Some(Session::new(project_in(&text, &dir).unwrap()));
+        } else {
+            home.run("offline.download", &json!({"name": "Day", "extent": AREA})).unwrap();
+            home.run("offline.open", &json!({"name": "Day"})).unwrap();
+        }
+        let ids: Vec<u64> =
+            home.project.offline_areas[0].data.layers.iter().find(|l| l.id == hc).unwrap().dataset.features.iter().map(|f| f.id).collect();
+        let (moved, raised, noted, both) = (ids[0], ids[1], ids[2], ids[3]);
+        let area = phone.as_mut().unwrap_or(&mut home);
+        move_point(area, hc, moved, [1.0, 2.0]);
+        raise(area, hc, raised, 7.0, None);
+        set(area, noted, "note", "Crew");
+        set(area, both, &name, "Crew");
+        set(area, both, "note", "Crew");
+        if !whole_map {
+            home.run("map.activate", &json!({"name": source})).unwrap();
+        }
+        for id in [moved, raised, noted, both] {
+            set(&mut home, id, &name, "Office");
+        }
+
+        let done = match &mut phone {
+            Some(phone) => bring_back(&temp, phone, &mut home, "phone").0,
+            None => home.run("offline.sync", &json!({"name": "Day"})).unwrap(),
+        };
+        assert_eq!((done["updated"].as_u64(), done["conflicts"].as_u64()), (Some(4), Some(1)), "{done}");
+        for id in [moved, raised, noted] {
+            assert_eq!(value_of(&home, hc, id, &name).as_deref(), Some("Office"), "whole map: {whole_map}");
+        }
+        assert_eq!(value_of(&home, hc, both, &name).as_deref(), Some("Crew"));
+        assert_eq!(height(&home, raised), (Some(7.0), None));
+        for id in [noted, both] {
+            assert_eq!(value_of(&home, hc, id, "note").as_deref(), Some("Crew"));
+        }
+        let kept = &home.project.offline_areas[0].conflicts;
+        assert_eq!(kept.iter().map(|c| c.feature).collect::<Vec<_>>(), [both]);
+        // The note, which only the area changed, isn't among what the map lost.
+        assert_eq!(kept[0].values.len(), 1, "{:?}", kept[0].values);
+    }
+}
+
 /// A sync that fails on a later layer, run where nothing undoes it (by a plugin), keeps the versions
 /// that lost in the layers it wrote before, once however often it is tried. And one that finds the map's values already the area's
 /// leaves the place the map gave the feature, and counts no update.

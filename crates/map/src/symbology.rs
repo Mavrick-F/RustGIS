@@ -2611,7 +2611,8 @@ impl Renderer {
                     vec![row(*min), row(min + (max - min) / 2.0), row(*max)]
                 } else if low < high {
                     // Ends an imported style has the wrong way round, or too far apart: the size is all of theirs.
-                    vec![LegendEntry { label: range_label(low, high), ..row(low) }]
+                    // Both are values: not `range_label`, which reads the largest numbers as open ends (#5827).
+                    vec![LegendEntry { label: format!("{} – {}", fmt_num(low), fmt_num(high)), ..row(low) }]
                 } else {
                     vec![row(*min)]
                 }
@@ -5091,6 +5092,11 @@ mod tests {
         };
         assert_eq!(label(5.0, 5.0), Some("5".into()));
         assert_eq!(label(100.0, 0.0), Some(range_label(0.0, 100.0)));
+        // An end at the edge of what a number holds is a value, not an open Graduated class (#5827).
+        for (min, max) in [(f64::MIN, f64::MAX), (f64::MAX, f64::MIN), (-1e308, f64::MAX), (f64::MIN, 1e308), (f64::MAX, 1.0)] {
+            let (low, high) = if max < min { (max, min) } else { (min, max) };
+            assert_eq!(label(min, max), Some(format!("{} – {}", fmt_num(low), fmt_num(high))), "{min} to {max}");
+        }
     }
 
     /// The redactor reads `<Null>` as a body's start and cuts the notice there (#4220), so the

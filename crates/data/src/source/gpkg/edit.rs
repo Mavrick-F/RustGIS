@@ -53,6 +53,9 @@ pub struct SavedRows {
     pub features: Vec<Feature>,
     /// Affected known resident keys absent after triggers, in unsigned key order.
     pub removed: Vec<u64>,
+    /// Known resident keys replaced by a trigger (via INSERT, DELETE+INSERT, INSERT OR REPLACE,
+    /// or a key-changing UPDATE) and still present after triggers, in unsigned key order.
+    pub replaced: Vec<u64>,
     /// Supplied field positions that have no stored column.
     pub unstored_fields: Vec<usize>,
     pub revision: String,
@@ -277,11 +280,11 @@ impl EditTable {
         }
         let columns: Vec<String> = table_columns(&tx, self.table())?.into_iter().map(|c| c.name).collect();
         let (key, geom) = self.positions(&columns)?;
-        let residents: HashMap<i64, bool> = reserved
+        let residents: HashMap<i64, ResidentWrite> = reserved
             .map(u64::cast_signed)
             .chain(edits.updates.iter().map(|(f, _)| f.id.cast_signed()))
             .chain(edits.deletes.iter().map(|(k, _)| k.cast_signed()))
-            .map(|k| (k, false))
+            .map(|k| (k, ResidentWrite::default()))
             .collect();
         let reserved_high_water = if edits.inserts.is_empty() { 0 } else { residents.keys().copied().max().unwrap_or(0).max(0) };
         // Residents already gone (deleted elsewhere since loading) aren't evicted by this save.
@@ -474,6 +477,10 @@ impl EditTable {
         let mut removed: Vec<u64> = affected.iter().filter(|k| !rows.contains_key(*k)).chain(&evicted).map(|k| k.cast_unsigned()).collect();
         removed.sort_unstable();
         removed.dedup();
+        let mut replaced: Vec<u64> =
+            feature_writes.replaced()?.into_iter().filter(|k| rows.contains_key(k)).map(|k| k.cast_unsigned()).collect();
+        replaced.sort_unstable();
+        replaced.dedup();
         saved.deleted = edits.deletes.iter().filter(|(k, _)| !rows.contains_key(&k.cast_signed())).count();
         let mut features = Vec::with_capacity(keys.len());
         let mut part_kept = 0usize;
@@ -576,6 +583,7 @@ impl EditTable {
             rows_removed,
             features,
             removed,
+            replaced,
             unstored_fields,
             revision,
             utc_dates,
@@ -782,18 +790,32 @@ impl EditTable {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct ResidentWrite {
+    changed: bool,
+    replaced: bool,
+}
+
 struct FeatureWrites {
     count: AtomicU64,
     added: AtomicU64,
     deleted: AtomicU64,
     allowed: AtomicBool,
-    residents: Mutex<HashMap<i64, bool>>,
+    residents: Mutex<HashMap<i64, ResidentWrite>>,
 }
 
 impl FeatureWrites {
     fn affected(&self) -> Result<Vec<i64>> {
         let residents = self.residents.lock().map_err(|_| DataError::Format("GeoPackage write observer poisoned".into()))?;
-        let mut keys: Vec<i64> = residents.iter().filter_map(|(&k, &changed)| changed.then_some(k)).collect();
+        let mut keys: Vec<i64> = residents.iter().filter_map(|(&k, w)| w.changed.then_some(k)).collect();
+        keys.sort_unstable();
+        Ok(keys)
+    }
+
+    /// Residents replaced by an INSERT or key-changing UPDATE trigger.
+    fn replaced(&self) -> Result<Vec<i64>> {
+        let residents = self.residents.lock().map_err(|_| DataError::Format("GeoPackage write observer poisoned".into()))?;
+        let mut keys: Vec<i64> = residents.iter().filter_map(|(&k, w)| w.replaced.then_some(k)).collect();
         keys.sort_unstable();
         Ok(keys)
     }
@@ -801,7 +823,7 @@ impl FeatureWrites {
     /// Residents no write was observed on.
     fn unmarked(&self) -> Result<Vec<i64>> {
         let residents = self.residents.lock().map_err(|_| DataError::Format("GeoPackage write observer poisoned".into()))?;
-        Ok(residents.iter().filter_map(|(&k, &changed)| (!changed).then_some(k)).collect())
+        Ok(residents.iter().filter_map(|(&k, w)| (!w.changed).then_some(k)).collect())
     }
 }
 
@@ -823,7 +845,7 @@ fn count_utc(counts: &mut [usize], fine: &mut [usize], i: usize, attr: &Value, t
     }
 }
 
-fn watch_feature_writes(conn: &Connection, table: &str, key: &str, residents: HashMap<i64, bool>) -> Result<Arc<FeatureWrites>> {
+fn watch_feature_writes(conn: &Connection, table: &str, key: &str, residents: HashMap<i64, ResidentWrite>) -> Result<Arc<FeatureWrites>> {
     let state = Arc::new(FeatureWrites {
         count: AtomicU64::new(0),
         added: AtomicU64::new(0),
@@ -851,9 +873,15 @@ fn watch_feature_writes(conn: &Connection, table: &str, key: &str, residents: Ha
             .lock()
             .map_err(|_| rusqlite::Error::UserFunctionError(Box::new(std::io::Error::other("GeoPackage write observer poisoned"))))?;
         for key in old.into_iter().chain(new) {
-            if let Some(changed) = residents.get_mut(&key) {
-                *changed = true;
+            if let Some(write) = residents.get_mut(&key) {
+                write.changed = true;
             }
+        }
+        if let Some(key) = new
+            && old != Some(key)
+            && let Some(write) = residents.get_mut(&key)
+        {
+            write.replaced = true;
         }
         Ok(0_i64)
     })

@@ -3540,6 +3540,19 @@ impl SourceLayer {
         }
     }
 
+    /// Takes the count and the saved count of `live`, which reads the same opening
+    /// ([`SourceLayer::same_opening`]): Undo doesn't take back what [`SourceLayer::count_written`]
+    /// counted, as the rows stay in the table.
+    pub(crate) fn take_counts(&mut self, live: &SourceLayer) {
+        self.saved_count = live.saved_count;
+        self.saved_count_checked = live.saved_count_checked;
+        let count = live.info().and_then(|i| i.count);
+        if let Some(mut info) = self.info().filter(|i| i.count != count).cloned() {
+            info.count = count;
+            self.conversion_info = Some(info);
+        }
+    }
+
     /// Leaves a read under way to the layer this one was copied from, which takes it when it
     /// lands: a copy drawn elsewhere (an export on a thread of its own) reads what it needs for
     /// itself. The two would otherwise share the read, and the one that didn't take it would wait

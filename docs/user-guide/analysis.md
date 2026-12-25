@@ -30,8 +30,11 @@ functions and variables); layers that share a name are numbered under **Input Ro
 top of the drawing order, as in *Roads (1 of 2)*;
 **Select By Location** picks features that touch another layer's features or lie
 within a search distance of them (or, inverted, those that don't). Selected features draw in
-cyan and are highlighted in the attribute table, and the selection is synced both ways. Switch,
-clear or zoom to the selection, or make a new layer from it (**Make Layer From Selected
+cyan and are highlighted in the attribute table, and the selection is synced both ways. **All** and
+**Switch** on the Data tab also leave out features hidden by a definition query, time window or
+display filter, so **Delete** after them removes none of those (they still act on the active layer
+when the layer itself is hidden or not selectable). Clear or zoom to the selection, or make a new
+layer from it (**Make Layer From Selected
 Features**, `select.layerFromSelection`).
 
 **Standalone tables.** `select.byAttributes` and `layer.definitionQuery` also take a standalone

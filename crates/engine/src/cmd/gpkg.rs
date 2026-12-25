@@ -332,6 +332,8 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         let mut stored: std::collections::HashMap<_, _> = saved_rows.features.into_iter().map(|f| (f.as_row().id(), f)).collect();
         let versions = saved.versions.iter().copied().collect();
         let mut moved_zm = 0usize;
+        let mut removed_zm = 0usize;
+        let mut replaced_zm = 0usize;
         if let Some(l) = s.map_mut().layer_mut(id) {
             for (row, (_, key)) in rows.iter().zip(&saved.inserted) {
                 l.dataset.features.set_id(*row, *key);
@@ -339,10 +341,16 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
             let mut geometry_changed = false;
             let submitted: std::collections::HashSet<u64> =
                 edits.updates.iter().map(|(f, _)| f.as_row().id()).chain(saved.inserted.iter().map(|(_, key)| *key)).collect();
+            let deleted: std::collections::HashSet<u64> = edits.deletes.iter().map(|(k, _)| *k).collect();
             if !saved_rows.removed.is_empty() {
                 let selected: std::collections::HashSet<_> =
                     l.selection.iter().filter_map(|&row| l.dataset.features.row(row).map(|f| f.id())).collect();
                 let before = l.dataset.features.len();
+                // A row a trigger removed leaves the layer with it, its heights and measures too:
+                // said here, unlike the rows the save itself deletes, which were asked for.
+                removed_zm = rustgis_data::ZmHeld::Neither.left_out(
+                    l.dataset.features.rows().filter(|r| saved_rows.removed.binary_search(&r.id()).is_ok() && !deleted.contains(&r.id())),
+                );
                 l.dataset.features.retain_rows(|f| saved_rows.removed.binary_search(&f.id()).is_err());
                 if l.dataset.features.len() != before {
                     geometry_changed = true;
@@ -355,8 +363,15 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 let Some(mut row) = stored.remove(&local.id()) else { continue };
                 geometry_changed |= row.as_row().geometry() != local.geometry();
                 // Heights and measures the table doesn't hold stay in the layer, as values it has
-                // no column for do. A row whose vertices the table's trigger moved loses them.
-                if row.take_missing_zm(local) {
+                // no column for do. A row a trigger replaced under the same key, or whose vertices
+                // a trigger moved, loses them.
+                if saved_rows.replaced.binary_search(&local.id()).is_ok() {
+                    let had_zm = rustgis_data::ZmHeld::Neither.left_out(std::iter::once(local));
+                    if had_zm > 0 {
+                        replaced_zm += had_zm;
+                        without_zm = without_zm.saturating_sub(usize::from(submitted.contains(&local.id())));
+                    }
+                } else if row.take_missing_zm(local) {
                     moved_zm += 1;
                     without_zm = without_zm.saturating_sub(usize::from(submitted.contains(&local.id())));
                 }
@@ -413,6 +428,24 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 rustgis_data::loss::LossCode::DroppedZm,
                 format!(
                     "{}: {moved_zm} feature(s) lost the Z or M values (heights or measures) they had in the project's layer: the table changed their vertices as it was saved (a trigger)",
+                    super::saved_target(&name, table)
+                ),
+            ));
+        }
+        if removed_zm > 0 {
+            s.say(rustgis_data::loss::Note::loss(
+                rustgis_data::loss::LossCode::DroppedZm,
+                format!(
+                    "{}: {removed_zm} feature(s) lost the Z or M values (heights or measures) they had in the project's layer: a trigger removed them from the table as it was saved",
+                    super::saved_target(&name, table)
+                ),
+            ));
+        }
+        if replaced_zm > 0 {
+            s.say(rustgis_data::loss::Note::loss(
+                rustgis_data::loss::LossCode::DroppedZm,
+                format!(
+                    "{}: {replaced_zm} feature(s) lost the Z or M values (heights or measures) they had in the project's layer: a trigger replaced them with a new row as it was saved",
                     super::saved_target(&name, table)
                 ),
             ));
