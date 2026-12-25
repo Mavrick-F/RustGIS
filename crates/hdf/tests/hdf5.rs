@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use rustgis_hdf::hdf5::{Charset, Dataset, Datatype, File, Files, Kind, Layout, Object, Region, Selection, Target, Value, Values};
 use rustgis_hdf::{Control, Error, LocalFile, Result, Source};
 
-const FILES: [&str; 13] = [
+const FILES: [&str; 14] = [
     "old",
     "new",
     "user_block",
