@@ -975,8 +975,16 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
             .collect(),
         Output::Selection { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
     };
-    let shaped = made.iter().any(|ds| ds.features.rows().any(|row| row.geometry().is_some()));
-    if !shaped || made.iter().any(|ds| ds.features.rows().any(|row| row.zm().is_some())) {
+    let mut shaped = false;
+    for ds in &made {
+        for row in ds.features.rows() {
+            if row.zm().is_some() {
+                return Ok(r);
+            }
+            shaped |= row.geometry().is_some();
+        }
+    }
+    if !shaped {
         return Ok(r);
     }
     let n = inputs.zm_rows(spec, p);
@@ -1009,9 +1017,9 @@ struct LoopsRead<'a> {
     /// features ([`Inputs::pieces_pole_loops`]): those with no side to read. By layer name, in
     /// ASCII lowercase.
     pieced_loops: std::cell::RefCell<Vec<(String, (usize, usize))>>,
-    /// The features with heights or measures in the pieces of the layers read a piece at a time
-    /// ([`with_zm_note`]).
-    pieced_zm: std::cell::Cell<u64>,
+    /// The features with heights or measures in the pieces of each layer read a piece at a time
+    /// ([`with_zm_note`]). By layer name, in ASCII lowercase.
+    pieced_zm: std::cell::RefCell<Vec<(String, u64)>>,
 }
 
 impl<'a> LoopsRead<'a> {
@@ -1039,33 +1047,74 @@ impl<'a> LoopsRead<'a> {
                 }
             }
         }
-        Ok(LoopsRead { inner, active, read, pieced_loops: std::cell::RefCell::new(Vec::new()), pieced_zm: std::cell::Cell::new(0) })
+        Ok(LoopsRead {
+            inner,
+            active,
+            read,
+            pieced_loops: std::cell::RefCell::new(Vec::new()),
+            pieced_zm: std::cell::RefCell::new(Vec::new()),
+        })
     }
 
     /// How many of the features the run of `spec` with `p` read have heights or measures: of each
-    /// layer it names, the rows it reads ([`Inputs::selection`], every row when that is empty), as
-    /// the inputs hold them, and those of the pieces of a layer read a piece at a time.
+    /// layer whose geometry reaches the output ([`contributes_geometry`]), the rows it reads
+    /// ([`Inputs::selection`], or every row when that is empty or [`reads_all_rows`]), as the
+    /// inputs hold them, and those of the pieces of a layer read a piece at a time.
     fn zm_rows(&self, spec: &ToolSpec, p: &Value) -> u64 {
-        let mut seen: Vec<String> = Vec::new();
-        let mut n = self.pieced_zm.get();
-        let layers = spec.params.iter().filter(|param| {
-            matches!(
-                param.kind,
-                ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::LineLayer | ParamKind::VectorLayer
-            )
-        });
-        for name in layers.filter_map(|param| p.get(param.name).and_then(Value::as_str)) {
+        // Each contributing layer once, merging row scopes when one layer is named by two
+        // parameters (`None` for all rows).
+        let mut reads: Vec<(String, Option<&Dataset>, Option<Vec<usize>>)> = Vec::new();
+        let pieced = self.pieced_zm.borrow();
+        let mut add_layer = |name: &str, all_rows: bool| {
             let key = name.to_ascii_lowercase();
-            if seen.contains(&key) {
-                continue;
+            let ds = self.inner.dataset(name);
+            let selected = self.inner.selection(name);
+            let these = if selected.is_empty() || all_rows { None } else { Some(selected.to_vec()) };
+            match reads.iter_mut().find(|(k, ..)| *k == key) {
+                Some((_, _, rows)) => match (rows.as_mut(), these) {
+                    (Some(rows), Some(these)) => rows.extend(these),
+                    (Some(_), None) => *rows = None,
+                    (None, _) => {}
+                },
+                None => reads.push((key, ds, these)),
             }
-            seen.push(key);
-            let Some(ds) = self.inner.dataset(name) else { continue };
-            let with = match self.inner.selection(name) {
-                [] => ds.features.rows().filter(|row| row.zm().is_some()).count(),
-                rows => rows.iter().filter(|&&row| ds.features.zm(row).is_some()).count(),
+        };
+        for param in spec.params.iter().filter(|param| contributes_geometry(spec, param.name)) {
+            let Some(val) = p.get(param.name) else { continue };
+            let all_rows = reads_all_rows(spec.id, param.name);
+            match param.kind {
+                ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::LineLayer | ParamKind::VectorLayer => {
+                    if let Some(name) = val.as_str() {
+                        add_layer(name, all_rows);
+                    }
+                }
+                ParamKind::VectorLayers => {
+                    if let Ok(names) = layer_list(val) {
+                        for name in names {
+                            add_layer(name, all_rows);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut n = 0u64;
+        for (key, ds, rows) in reads {
+            let with = if let Some((_, count)) = pieced.iter().find(|(k, _)| *k == key) {
+                *count
+            } else if let Some(ds) = ds {
+                match rows {
+                    None => ds.features.rows().filter(|row| row.zm().is_some()).count() as u64,
+                    Some(mut rows) => {
+                        rows.sort_unstable();
+                        rows.dedup();
+                        rows.into_iter().filter(|&row| ds.features.zm(row).is_some()).count() as u64
+                    }
+                }
+            } else {
+                0
             };
-            n = n.saturating_add(with as u64);
+            n = n.saturating_add(with);
         }
         n
     }
@@ -1098,20 +1147,27 @@ impl Inputs for LoopsRead<'_> {
         self.inner.query_rows(layer)
     }
     fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
-        let count = |piece: &Dataset| {
-            let with = piece.features.rows().filter(|row| row.zm().is_some()).count() as u64;
-            self.pieced_zm.set(self.pieced_zm.get().saturating_add(with));
+        let mut zm = 0u64;
+        let record_zm = |zm: u64| {
+            let key = layer.to_ascii_lowercase();
+            let mut counts = self.pieced_zm.borrow_mut();
+            counts.retain(|(k, _)| *k != key);
+            counts.push((key, zm));
         };
         // A tool whose loops aren't read: the pieces as they are.
         if !self.active {
-            return self.inner.pieces(layer, &mut |piece| {
-                count(piece);
+            let done = self.inner.pieces(layer, &mut |piece| {
+                zm = zm.saturating_add(piece.features.rows().filter(|row| row.zm().is_some()).count() as u64);
                 visit(piece)
             });
+            if done.is_some() {
+                record_zm(zm);
+            }
+            return done;
         }
         let (mut rings, mut features) = (0, 0);
         let done = self.inner.pieces(layer, &mut |piece| {
-            count(piece);
+            zm = zm.saturating_add(piece.features.rows().filter(|row| row.zm().is_some()).count() as u64);
             let read = if piece.geometry_type == rustgis_data::GeometryType::Polygon { pole_loops::read_layer(piece)? } else { None };
             let piece = read.as_ref().unwrap_or(piece);
             let (r, f) = rustgis_data::pole_loop_count((0..piece.features.len()).filter_map(|i| piece.features.geometry(i)));
@@ -1119,6 +1175,7 @@ impl Inputs for LoopsRead<'_> {
             visit(piece)
         });
         if done.is_some() {
+            record_zm(zm);
             let key = layer.to_ascii_lowercase();
             let mut counts = self.pieced_loops.borrow_mut();
             counts.retain(|(k, _)| *k != key);
@@ -1204,6 +1261,27 @@ const READ_AREAS_IN_THE_PLANE: &[&str] = &[
 /// Whether a tool reads every row of an input whatever is selected in it.
 fn reads_all_rows(tool: &str, param: &str) -> bool {
     matches!((tool, param), ("selectByLocation", "input") | ("countPoints", "polygons"))
+}
+
+/// Whether the features of `param` give their geometry to `spec`'s output, rather than serving
+/// only as a mask, query, join or lookup layer whose heights aren't expected in the result.
+fn contributes_geometry(spec: &ToolSpec, param: &str) -> bool {
+    spec.reads_geometry_of(param)
+        && !matches!(
+            (spec.id, param),
+            ("clip", "clip")
+                | ("erase", "erase")
+                | ("split", "split")
+                | ("intersect", "overlay")
+                | ("identity", "overlay")
+                | ("spatialJoin", "join")
+                | ("near", "near")
+                | ("countPoints", "points")
+                | ("contour", "mask")
+                | ("flowpathCharacteristics", "basins")
+                | ("traceNetwork", "starts" | "barriers")
+                | ("serviceArea", "facilities")
+        )
 }
 
 /// What a tool's vector inputs hold that it can't read as areas: rings that loop around a pole

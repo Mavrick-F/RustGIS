@@ -13873,6 +13873,149 @@ mod tests {
         // No features made: statistics read values only.
         let stats = crate::run("summaryStatistics", &layer(&[0, 2]), &serde_json::json!({"input": "pts", "field": "v"})).unwrap();
         assert!(zm_losses(&stats).is_empty(), "{:?}", stats.losses);
+
+        // Selection: only selected rows count for tools that honor selections.
+        struct SelectedMap {
+            datasets: HashMap<String, Dataset>,
+            selections: HashMap<String, Vec<usize>>,
+        }
+        impl Inputs for SelectedMap {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                self.datasets.get(layer)
+            }
+            fn selection(&self, layer: &str) -> &[usize] {
+                self.selections.get(layer).map_or(&[], Vec::as_slice)
+            }
+        }
+        let sel_map = SelectedMap { datasets: layer(&[0, 2]).0, selections: HashMap::from([("pts".to_string(), vec![0, 1])]) };
+        let sel_buf = crate::run("buffer", &sel_map, &serde_json::json!({"input": "pts", "distance": 50})).unwrap();
+        let said = zm_losses(&sel_buf);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Buffer: 1 feature(s) it read had Z or M values"), "{said:?}");
+
+        // Multi-layer VectorLayers input (Merge): array, semicolon-separated string, and dedup.
+        let pts_a = layer(&[0, 2]).0.remove("pts").unwrap();
+        let mut pts_b = layer(&[1]).0.remove("pts").unwrap();
+        pts_b.name = "pts_b".into();
+        let merge_map = Map(HashMap::from([("pts".to_string(), pts_a), ("pts_b".to_string(), pts_b)]));
+        for inputs_val in [serde_json::json!(["pts", "pts_b"]), serde_json::json!("pts;pts_b")] {
+            let merged = crate::run("merge", &merge_map, &serde_json::json!({"inputs": inputs_val})).unwrap();
+            let said = zm_losses(&merged);
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].starts_with("Merge: 3 feature(s) it read had Z or M values"), "{said:?}");
+        }
+        let merge_dup = crate::run("merge", &merge_map, &serde_json::json!({"inputs": ["pts", "pts"]})).unwrap();
+        let said = zm_losses(&merge_dup);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Merge: 2 feature(s) it read had Z or M values"), "{said:?}");
+
+        // Join Field: XY target with XYZ joinTable does not read joinTable's geometry.
+        let flat_target = layer(&[]).0.remove("pts").unwrap();
+        let mut tall_join = layer(&[0, 2]).0.remove("pts").unwrap();
+        tall_join.name = "tbl".into();
+        let join_map = Map(HashMap::from([("pts".to_string(), flat_target), ("tbl".to_string(), tall_join)]));
+        let joined = crate::run(
+            "joinField",
+            &join_map,
+            &serde_json::json!({"target": "pts", "joinTable": "tbl", "targetField": "v", "joinField": "v"}),
+        )
+        .unwrap();
+        assert!(zm_losses(&joined).is_empty(), "{:?}", joined.losses);
+
+        // Helper for square polygons with optional Z on specified rows.
+        let poly_layer = |name: &str, boxes: &[(f64, f64, f64, f64)], tall: &[usize]| {
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![Field::new("id", FieldType::Integer)]);
+            for (i, &(x0, y0, x1, y1)) in boxes.iter().enumerate() {
+                let ring = vec![Coord::new(x0, y0), Coord::new(x1, y0), Coord::new(x1, y1), Coord::new(x0, y1), Coord::new(x0, y0)];
+                ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Int(i as i64)]);
+            }
+            for &row in tall {
+                let geometry = ds.features.geometry(row).unwrap().clone();
+                let zm = Zm::new(Some(vec![200.0; 5]), None).unwrap();
+                ds.features.set_shape(row, Some(Shape::with_zm(geometry, zm).unwrap()), &mut ZmDrops::default());
+            }
+            ds
+        };
+
+        // Overlay/auxiliary inputs: XY input with XYZ clip or join layer gives no false loss;
+        // XYZ input clipped by XY clip layer does report the drop.
+        let flat_pts = layer(&[]).0.remove("pts").unwrap();
+        let tall_pts = layer(&[0, 2]).0.remove("pts").unwrap();
+        let tall_mask = poly_layer("mask", &[(9.9, 44.9, 10.1, 45.1)], &[0]);
+        let flat_mask = poly_layer("mask", &[(9.9, 44.9, 10.1, 45.1)], &[]);
+        let clip_no_loss = Map(HashMap::from([("pts".to_string(), flat_pts.clone()), ("mask".to_string(), tall_mask.clone())]));
+        let clipped = crate::run("clip", &clip_no_loss, &serde_json::json!({"input": "pts", "clip": "mask"})).unwrap();
+        assert!(zm_losses(&clipped).is_empty(), "{:?}", clipped.losses);
+        let sjoin = crate::run("spatialJoin", &clip_no_loss, &serde_json::json!({"target": "pts", "join": "mask"})).unwrap();
+        assert!(zm_losses(&sjoin).is_empty(), "{:?}", sjoin.losses);
+
+        let clip_loss = Map(HashMap::from([("pts".to_string(), tall_pts.clone()), ("mask".to_string(), flat_mask)]));
+        let clipped_loss = crate::run("clip", &clip_loss, &serde_json::json!({"input": "pts", "clip": "mask"})).unwrap();
+        let said = zm_losses(&clipped_loss);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Clip: 2 feature(s) it read had Z or M values"), "{said:?}");
+
+        // Summarize Within (countPoints): polygons always read all rows despite selection, and
+        // XYZ points inside XY polygons do not trigger a false drop.
+        let two_tall_polys = poly_layer("polys", &[(9.99, 44.99, 10.005, 45.01), (10.005, 44.99, 10.03, 45.01)], &[0, 1]);
+        let cp_map = SelectedMap {
+            datasets: HashMap::from([("polys".to_string(), two_tall_polys), ("pts".to_string(), flat_pts)]),
+            selections: HashMap::from([("polys".to_string(), vec![0])]),
+        };
+        let cp = crate::run("countPoints", &cp_map, &serde_json::json!({"polygons": "polys", "points": "pts", "keepAll": false})).unwrap();
+        let said = zm_losses(&cp);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Summarize Within: 2 feature(s) it read had Z or M values"), "{said:?}");
+
+        let flat_polys = poly_layer("polys", &[(9.9, 44.9, 10.1, 45.1)], &[]);
+        let cp_clean = Map(HashMap::from([("polys".to_string(), flat_polys), ("pts".to_string(), tall_pts)]));
+        let cp_ok = crate::run("countPoints", &cp_clean, &serde_json::json!({"polygons": "polys", "points": "pts"})).unwrap();
+        assert!(zm_losses(&cp_ok).is_empty(), "{:?}", cp_ok.losses);
+
+        // Same layer named by two contributing parameters (Union) is counted once.
+        let union_map = Map(HashMap::from([("mask".to_string(), tall_mask.clone())]));
+        let unioned = crate::run("union", &union_map, &serde_json::json!({"input": "mask", "overlay": "mask"})).unwrap();
+        let said = zm_losses(&unioned);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Union: 1 feature(s) it read had Z or M values"), "{said:?}");
+
+        // Pieced input (Clip): Z/M rows in pieces are counted per layer without double-counting.
+        struct PiecedMap {
+            schema: Dataset,
+            pieces: Vec<Dataset>,
+            mask: Dataset,
+        }
+        impl Inputs for PiecedMap {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                match layer {
+                    "pts" => Some(&self.schema),
+                    "mask" => Some(&self.mask),
+                    _ => None,
+                }
+            }
+            fn selection(&self, _: &str) -> &[usize] {
+                &[]
+            }
+            fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+                if layer != "pts" {
+                    return None;
+                }
+                for piece in &self.pieces {
+                    if let Err(e) = visit(piece) {
+                        return Some(Err(e));
+                    }
+                }
+                Some(Ok(()))
+            }
+        }
+        let piece_a = layer(&[0]).0.remove("pts").unwrap();
+        let piece_b = layer(&[2]).0.remove("pts").unwrap();
+        let schema = Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Integer)]);
+        let pieced_map = PiecedMap { schema, pieces: vec![piece_a, piece_b], mask: tall_mask };
+        let clipped_pieced = crate::run("clip", &pieced_map, &serde_json::json!({"input": "pts", "clip": "mask"})).unwrap();
+        let said = zm_losses(&clipped_pieced);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Clip: 2 feature(s) it read had Z or M values"), "{said:?}");
     }
 
     struct RasterMap<'a> {
