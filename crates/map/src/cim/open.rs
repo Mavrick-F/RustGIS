@@ -37,6 +37,12 @@ pub struct Document {
     /// A layer file's top layers and its tables, by address.
     pub(super) layers: Vec<String>,
     pub(super) tables: Vec<String>,
+    /// A project archive's pictures, by address.
+    pictures: HashMap<String, Vec<u8>>,
+    /// What a web map's layers have beside their parts, by address, and what was lost of it as its
+    /// parts were made.
+    pub(super) beside: HashMap<String, super::webmap::Beside>,
+    pub(super) said: Vec<super::webmap::Said>,
     /// Members of an archive that didn't read, with why.
     pub(super) unread: Vec<(String, String)>,
 }
@@ -63,8 +69,25 @@ impl Document {
         self.index.get(&address(uri)).copied()
     }
 
+    /// The picture at `uri`, in base64: a file of the archive, or one the document holds.
+    pub(super) fn picture(&self, uri: &str) -> Option<String> {
+        use base64::Engine;
+        if let Some(bytes) = self.pictures.get(&address(uri)) {
+            return Some(base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+        let held = self.part(uri).filter(|p| kind(p) == "CIMBinaryReference")?;
+        let data = held.get("data").and_then(Value::as_str)?.trim();
+        Some(data.rsplit_once(";base64,").map_or(data, |(_, d)| d).to_string())
+    }
+
+    /// The part at `uri`, to change.
+    pub(super) fn part_mut(&mut self, uri: &str) -> Option<&mut Value> {
+        let at = self.place(uri)?;
+        self.parts.get_mut(at).map(|p| &mut p.value)
+    }
+
     /// Adds a part.
-    fn push(&mut self, uri: &str, value: Value) {
+    pub(super) fn push(&mut self, uri: &str, value: Value) {
         let at = self.parts.len();
         // One without an address, or with one another part has, is kept: it is still reported.
         let key = if uri.trim().is_empty() { format!("\0{at}") } else { address(uri) };
@@ -74,7 +97,7 @@ impl Document {
 
     /// Notes the maps and layouts among the parts, in the order `order` gives their addresses
     /// (those it doesn't name after, in the file's order).
-    fn list_views(&mut self, order: &[String]) {
+    pub(super) fn list_views(&mut self, order: &[String]) {
         let place: HashMap<String, usize> = order.iter().enumerate().rev().map(|(i, u)| (address(u), i)).collect();
         let of = |name: &str| {
             let mut v: Vec<(usize, usize)> = self
@@ -150,6 +173,7 @@ fn document(mut root: Value) -> Result<Document, String> {
             doc.push(&uri, root);
             return Ok(doc);
         }
+        "" if super::webmap::is(&root) => return super::webmap::document(root),
         "" => return Err("not an ArcGIS Pro file: it has no type".into()),
         n => {
             let n: String = n.chars().take(80).collect();
@@ -202,6 +226,9 @@ fn document(mut root: Value) -> Result<Document, String> {
 fn archive(bytes: &[u8]) -> Result<Document, String> {
     let wanted = |name: &str| {
         let lower = name.replace('\\', "/").to_ascii_lowercase();
+        if lower.starts_with("pictures/") {
+            return true;
+        }
         (lower.ends_with(".json") || lower.ends_with(".xml"))
             && !lower.starts_with("metadata/")
             && !matches!(lower.as_str(), "index.json" | "index.xml" | "documentinfo.xml")
@@ -209,6 +236,10 @@ fn archive(bytes: &[u8]) -> Result<Document, String> {
     let entries = rustgis_data::zip::read_matching_each_within(bytes, wanted, MAX_PARTS, MAX_PART)?;
     let mut doc = Document::default();
     for (name, bytes) in entries {
+        if address(&name).starts_with("pictures/") {
+            doc.pictures.insert(address(&name), bytes);
+            continue;
+        }
         match part(&bytes) {
             Ok(v) if kind(&v) == "CIMGISProject" => doc.root = v,
             Ok(v) if !kind(&v).is_empty() => doc.push(&name, v),

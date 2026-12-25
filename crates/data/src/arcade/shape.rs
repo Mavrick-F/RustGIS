@@ -634,6 +634,12 @@ pub(super) fn esri_rings(parts: &[Vec<Vec<Coord>>]) -> Vec<Vec<Coord>> {
     out
 }
 
+/// Whether a point lies in a ring or on it.
+fn within(p: (f64, f64), ring: &[(f64, f64)]) -> bool {
+    use geo::Intersects;
+    Polygon::new(LineString::from(ring.to_vec()), Vec::new()).intersects(&geo::Point::from(p))
+}
+
 /// Polygons of a flat list of rings: clockwise ones are outer, or all when none is.
 pub(super) fn polygon_of(rings: Vec<Vec<Coord>>) -> Geometry {
     let mut open: Vec<Vec<(f64, f64)>> = Vec::new();
@@ -645,6 +651,15 @@ pub(super) fn polygon_of(rings: Vec<Vec<Coord>>) -> Geometry {
         // The grouping takes outer rings counterclockwise.
         r.reverse();
         open.push(r);
+    }
+    // A ring running the other way that lies in none of the outer ones is no hole: it is kept.
+    let outer: Vec<Vec<(f64, f64)>> = open.iter().filter(|r| signed(r) > 0.0).cloned().collect();
+    if !outer.is_empty() {
+        for r in open.iter_mut().filter(|r| signed(r) <= 0.0) {
+            if !r.first().is_some_and(|p| outer.iter().any(|o| within(*p, o))) {
+                r.reverse();
+            }
+        }
     }
     if !open.iter().any(|r| signed(r) > 0.0) {
         for r in &mut open {

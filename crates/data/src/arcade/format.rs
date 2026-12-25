@@ -179,6 +179,12 @@ pub(super) fn parse_by(text: &str, pattern: &str) -> Option<f64> {
         negative = true;
         t = rest;
     }
+    // As many decimals as the pattern has, and no fewer than its zeros.
+    let (most, least) = digits.split_once('.').map_or((0, 0), |(_, d)| (d.len(), d.matches('0').count()));
+    let places = t.split_once('.').map_or(0, |(_, d)| d.len());
+    if places < least || places > most {
+        return None;
+    }
     let plain = if digits.contains(',') { t.replace(',', "") } else { t.to_string() };
     if plain.is_empty() || !plain.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return None;
@@ -232,7 +238,7 @@ const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday",
 const LETTERS: &[&str] = &[
     "YYYY", "YY", "Y", "Qo", "Q", "MMMM", "MMM", "MM", "Mo", "M", "DDDD", "DDD", "DD", "Do", "D", "dddd", "ddd", "dd", "do", "d", "E", "e",
     "WW", "Wo", "W", "ww", "wo", "w", "GGGG", "GG", "gggg", "gg", "HH", "H", "hh", "h", "kk", "k", "mm", "m", "ss", "s", "SSS", "SS", "S",
-    "A", "a", "ZZ", "Z", "X", "x", "LTS", "LT", "LLLL", "LLL", "LL", "L", "llll", "lll", "ll", "l",
+    "A", "a", "ZZZZZ", "ZZZZ", "ZZZ", "ZZ", "Z", "X", "x", "LTS", "LT", "LLLL", "LLL", "LL", "L", "llll", "lll", "ll", "l",
 ];
 
 fn ordinal(n: i64) -> String {
@@ -251,6 +257,90 @@ fn offset(minutes: i64, colon: bool) -> String {
     let sign = if minutes < 0 { '-' } else { '+' };
     let (h, m) = (minutes.abs() / 60, minutes.abs() % 60);
     if colon { format!("{sign}{h:02}:{m:02}") } else { format!("{sign}{h:02}{m:02}") }
+}
+
+/// The parts of a date or time read by a pattern; none when the text isn't as it says.
+#[derive(Default)]
+pub(super) struct Parts {
+    pub year: Option<i64>,
+    pub month: Option<i64>,
+    pub day: Option<i64>,
+    pub day_of_year: Option<i64>,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+}
+
+/// Reads a text by a pattern of the letters `DateOnly` takes, or `Time` when `clock` (there `M` is
+/// a minute too, as Esri's example of it has).
+pub(super) fn parts_by(text: &str, pattern: &str, clock: bool) -> Option<Parts> {
+    let mut out = Parts::default();
+    let (mut t, mut rest) = (text.trim(), pattern.trim());
+    let mut afternoon = None;
+    while let Some(c) = rest.chars().next() {
+        let same = rest.len() - rest.trim_start_matches(c).len();
+        let word = |names: &[&str], n: usize| {
+            names.iter().zip(1i64..).find_map(|(name, i)| {
+                let name = name.get(..n.min(name.len()))?;
+                let head = t.get(..name.len())?;
+                head.eq_ignore_ascii_case(name).then(|| (i, t.get(name.len()..).unwrap_or("")))
+            })
+        };
+        let known = c.is_ascii_alphabetic();
+        if !known {
+            t = t.strip_prefix(c)?;
+            rest = rest.get(c.len_utf8()..)?;
+            continue;
+        }
+        match (c, same) {
+            ('M', 3 | 4) if !clock => {
+                let (i, left) = word(&MONTHS, if same == 3 { 3 } else { 20 })?;
+                (out.month, t) = (Some(i), left);
+            }
+            ('d', 3 | 4) if !clock => t = word(&DAYS, if same == 3 { 3 } else { 20 })?.1,
+            ('A' | 'a', 1) if clock => {
+                let head = t.get(..2)?;
+                afternoon = Some(if head.eq_ignore_ascii_case("pm") {
+                    true
+                } else if head.eq_ignore_ascii_case("am") {
+                    false
+                } else {
+                    return None;
+                });
+                t = t.get(2..)?;
+            }
+            _ => {
+                let most = match (c, same) {
+                    ('Y', 1 | 4) => 4,
+                    ('D', 3) => 3,
+                    _ => 2,
+                };
+                let n = t.bytes().take(most).take_while(u8::is_ascii_digit).count();
+                let v: i64 = t.get(..n)?.parse().ok()?;
+                match (c, same) {
+                    ('Y', 1 | 4) if !clock => out.year = Some(v),
+                    ('Y', 2) if !clock => out.year = Some(if v < 69 { 2000 + v } else { 1900 + v }),
+                    ('M', 1 | 2) if !clock => out.month = Some(v),
+                    ('D', 1 | 2) if !clock => out.day = Some(v),
+                    ('D', 3) if !clock => out.day_of_year = Some(v),
+                    ('d', 1) if !clock => {}
+                    ('h' | 'H', 1 | 2) if clock => out.hour = v,
+                    ('m' | 'M', 1 | 2) if clock => out.minute = v,
+                    ('s', 1 | 2) if clock => out.second = v,
+                    _ => return None,
+                }
+                t = t.get(n..)?;
+            }
+        }
+        rest = rest.get(same..)?;
+    }
+    match afternoon {
+        Some(_) if !(1..=12).contains(&out.hour) => return None,
+        Some(true) => out.hour = out.hour % 12 + 12,
+        Some(false) => out.hour %= 12,
+        None => {}
+    }
+    t.trim().is_empty().then_some(out)
 }
 
 /// A date by a pattern. Letters that aren't in [`LETTERS`] and other characters stay as they are.
@@ -324,7 +414,9 @@ fn part(d: &Moment, letters: &str) -> String {
         "ddd" => name(&DAYS, wd, 3),
         "dd" => name(&DAYS, wd, 2),
         "do" => ordinal(wd),
-        "d" | "e" => wd.to_string(),
+        // From 1 to 7, Sunday last.
+        "d" => if wd == 0 { 7 } else { wd }.to_string(),
+        "e" => wd.to_string(),
         "E" => d.iso_weekday().to_string(),
         "WW" => format!("{:02}", d.iso_week().1),
         "Wo" => ordinal(d.iso_week().1),
@@ -351,8 +443,15 @@ fn part(d: &Moment, letters: &str) -> String {
         "S" => (ms / 100).to_string(),
         "A" => if h < 12 { "AM" } else { "PM" }.into(),
         "a" => if h < 12 { "am" } else { "pm" }.into(),
-        "Z" => offset(d.offset(), true),
-        "ZZ" => offset(d.offset(), false),
+        "Z" => {
+            let (sign, n) = (if d.offset() < 0 { '-' } else { '+' }, d.offset().abs());
+            if n % 60 == 0 { format!("{sign}{}", n / 60) } else { format!("{sign}{}:{:02}", n / 60, n % 60) }
+        }
+        "ZZ" => offset(d.offset(), true),
+        "ZZZ" => offset(d.offset(), false),
+        // Only UTC has a name here.
+        "ZZZZ" | "ZZZZZ" if d.offset() == 0 => "UTC".into(),
+        "ZZZZ" | "ZZZZZ" => format!("UTC{}", offset(d.offset(), true)),
         "X" => d.epoch_ms().div_euclid(1000).to_string(),
         "x" => d.epoch_ms().to_string(),
         _ => String::new(),

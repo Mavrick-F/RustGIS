@@ -1,5 +1,11 @@
 use super::*;
 
+fn sample() -> Session {
+    let mut s = Session::new(crate::Project::default());
+    s.run("project.sample", &Value::Null).unwrap();
+    s
+}
+
 /// A small layer file: a layer of a GeoJSON-less folder's shapefile `name`, below a group.
 fn layer_file(name: &str) -> String {
     json!({"type": "CIMLayerDocument", "version": "3.3.0", "layers": ["CIMPATH=map/g.json"], "layerDefinitions": [
@@ -14,7 +20,7 @@ fn layer_file(name: &str) -> String {
 
 #[test]
 fn a_layer_whose_data_is_missing_is_kept_with_its_style() {
-    let mut s = Session::sample();
+    let mut s = sample();
     let maps = s.project.maps.len();
     let out = s.run("project.importArcgis", &json!({"text": layer_file("gone"), "dir": "/nowhere"})).unwrap();
     assert_eq!(s.project.maps.len(), maps + 1);
@@ -38,7 +44,7 @@ fn a_layer_whose_data_is_missing_is_kept_with_its_style() {
 
 #[test]
 fn a_file_that_is_no_arcgis_file_is_refused() {
-    let mut s = Session::sample();
+    let mut s = sample();
     let maps = s.project.maps.len();
     for text in ["", "{}", "<qgis/>", "{\"type\": \"CIMChart\"}"] {
         assert!(s.run("project.importArcgis", &json!({"text": text})).is_err(), "{text}");
@@ -51,7 +57,7 @@ fn a_file_that_is_no_arcgis_file_is_refused() {
 #[test]
 fn a_file_given_as_data_is_named_by_its_name() {
     use base64::Engine;
-    let mut s = Session::sample();
+    let mut s = sample();
     let doc = json!({"type": "CIMMapDocument", "mapDefinition": {"type": "CIMMap", "layers": []}}).to_string();
     let data = base64::engine::general_purpose::STANDARD.encode(doc);
     let out = s.run("project.importArcgis", &json!({"data": data, "name": "Town plan.mapx"})).unwrap();
@@ -80,14 +86,14 @@ fn drawn(s: &Session, layer: &str) -> String {
 
 #[test]
 fn a_layers_symbol_comes_with_it() {
-    let mut s = Session::sample();
+    let mut s = sample();
     s.run("project.importArcgis", &json!({"text": styled("gone", 200), "dir": "/nowhere"})).unwrap();
     assert!(drawn(&s, "Towns").contains("c80000"), "{}", drawn(&s, "Towns"));
 }
 
 #[test]
 fn a_layer_takes_the_look_of_a_files_layer() {
-    let mut s = Session::sample();
+    let mut s = sample();
     s.run("style.importArcgis", &json!({"layer": "Cities", "text": styled("gone", 201), "from": "Towns"})).unwrap();
     assert!(drawn(&s, "Cities").contains("c90000"));
     // The one layer that fits, its place, and refusals.
@@ -129,7 +135,7 @@ fn a_styles_symbols_are_added_or_put_on_a_layer() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = style_file(&dir);
-    let mut s = Session::sample();
+    let mut s = sample();
     let before = s.project.styles.len();
     let out = s.run("style.addArcgis", &json!({"path": path})).unwrap();
     assert_eq!((out["added"].as_u64(), s.project.styles.len()), (Some(2), before + 2));
@@ -145,6 +151,92 @@ fn a_styles_symbols_are_added_or_put_on_a_layer() {
 
 /// Imports every file of the folder `RUSTGIS_ARCGIS_FILES` names, for a person looking at what real
 /// files lose: none may panic or take long.
+/// A folder of files to convert, and one to convert them to.
+fn to_convert() -> (portal::Scratch, String, std::path::PathBuf) {
+    let dir = portal::Scratch::new().unwrap();
+    let from = dir.0.join("from");
+    std::fs::create_dir_all(from.join("deeper/x.gdb")).unwrap();
+    std::fs::write(from.join("a.lyrx"), styled("gone", 200)).unwrap();
+    std::fs::write(from.join("deeper/b.mapx"), json!({"type": "CIMMapDocument", "mapDefinition": {"type": "CIMMap", "name": "B"}}).to_string())
+        .unwrap();
+    std::fs::write(from.join("bad.lyrx"), "{}").unwrap();
+    std::fs::write(from.join("notes.txt"), "no map").unwrap();
+    // Nothing of a geodatabase is a document.
+    std::fs::write(from.join("deeper/x.gdb/c.lyrx"), "{}").unwrap();
+    style_file(&from);
+    let from = from.to_string_lossy().into_owned();
+    let to = dir.0.join("to");
+    (dir, from, to)
+}
+
+#[test]
+fn a_folder_is_converted_with_a_report_of_each_files_losses() {
+    let (_dir, from, to) = to_convert();
+    let mut s = sample();
+    let maps = s.project.maps.len();
+    let p = json!({"path": from, "folder": to});
+    let out = s.run("project.convertArcgis", &p).unwrap();
+    let unreadable = LossCode::DroppedUnreadableLayer.spec().id;
+    assert_eq!((&out["converted"], &out["kept"], &out["failed"]), (&json!(3), &json!(0), &json!(1)), "{out}");
+    assert_eq!(out["losses"][unreadable], 1, "{out}");
+    let read = |f: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(to.join(f)).unwrap()).unwrap() };
+    let report = read("a.lyrx.losses.json");
+    assert_eq!((&report["losses"][unreadable], &report["layers"]), (&json!(1), &json!(1)), "{report}");
+    let summary = read("summary.json");
+    let items = summary["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert!(items.iter().any(|i| i["from"].as_str().unwrap().ends_with("bad.lyrx") && i["error"].is_string()), "{summary}");
+    let csv = std::fs::read_to_string(to.join("summary.csv")).unwrap();
+    assert!(csv.contains(&format!(",{unreadable},1")), "{csv}");
+    // The open project is left as it is, and one converted opens with only the file's map.
+    assert_eq!(s.project.maps.len(), maps);
+    s.run("project.open", &json!({"path": to.join("a.lyrx.rgis")})).unwrap();
+    assert_eq!(s.project.maps.iter().map(|m| m.layers.len()).collect::<Vec<_>>(), [1]);
+    s.run("project.open", &json!({"path": to.join("deeper/b.mapx.rgis")})).unwrap();
+    assert_eq!(s.project.maps.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["B"]);
+    // Run again, it keeps what it made and tries what failed.
+    let mut s = sample();
+    let out = s.run("project.convertArcgis", &p).unwrap();
+    assert_eq!((&out["converted"], &out["kept"], &out["failed"]), (&json!(0), &json!(3), &json!(1)), "{out}");
+}
+
+#[test]
+fn what_cant_be_converted_is_refused() {
+    let dir = portal::Scratch::new().unwrap();
+    let mut s = sample();
+    let folder = dir.0.join("to");
+    for p in [
+        json!({"folder": folder}),
+        json!({"path": dir.0}),
+        json!({"path": dir.0, "url": "https://example.com", "folder": folder}),
+        json!({"path": dir.0.join("gone"), "folder": folder}),
+        json!({"path": dir.0, "folder": folder}),
+        json!({"url": "file:///etc/passwd", "folder": folder}),
+    ] {
+        assert!(s.run("project.convertArcgis", &p).is_err(), "{p}");
+    }
+    assert!(!folder.exists());
+}
+
+#[test]
+fn a_services_layer_comes_with_its_look() {
+    let layer = json!({"id": 3, "name": "Wells", "type": "Feature Layer", "geometryType": "esriGeometryPoint",
+        "url": "http://127.0.0.1:9/arcgis/rest/services/W/MapServer/3",
+        "drawingInfo": {"renderer": {"type": "simple", "symbol": {"type": "esriSMS", "style": "esriSMSCircle", "color": [200, 10, 20, 255], "size": 8}}}});
+    let mut s = sample();
+    let out = s.run("project.importArcgis", &json!({"text": layer.to_string(), "name": "Wells.json"})).unwrap();
+    assert_eq!((&out["map"], &out["layers"]), (&json!("Wells"), &json!(["Wells"])), "{out}");
+    let notes = json!({"layers": [{"featureSet": {"geometryType": "esriGeometryPoint", "features": [
+        {"geometry": {"x": 7.5, "y": 46.9, "spatialReference": {"wkid": 4326}}, "attributes": {"NAME": "Bern"}}]},
+        "layerDefinition": {"name": "Notes", "geometryType": "esriGeometryPoint", "fields": [{"name": "NAME", "type": "esriFieldTypeString"}],
+            "drawingInfo": {"renderer": {"type": "simple", "symbol": {"type": "esriSMS", "color": [200, 10, 20, 255], "size": 8}}}}}]});
+    let out = s.run("project.importArcgis", &json!({"text": notes.to_string()})).unwrap();
+    assert_eq!(out["layers"], json!(["Notes"]), "{out}");
+    let l = s.map().layer_by_name("Notes").unwrap();
+    assert_eq!((l.dataset.features.len(), l.geometry_type()), (1, GeometryType::Point));
+    assert!(drawn(&s, "Notes").contains("c80a14"), "{}", drawn(&s, "Notes"));
+}
+
 #[test]
 #[ignore = "needs a folder of ArcGIS Pro files"]
 fn corpus() {
@@ -155,7 +247,8 @@ fn corpus() {
             let path = e.path();
             if path.is_dir() {
                 todo.push(path);
-            } else if cim::is_file(&path.to_string_lossy()) || path.extension().is_some_and(|e| e == "stylx") {
+            } else if cim::is_file(&path.to_string_lossy())
+                || path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "stylx" | "mpkx" | "ppkx" | "lpkx" | "aptx")) {
                 files.push(path);
             }
         }
@@ -181,4 +274,45 @@ fn corpus() {
     }
     println!("{done} files, {layers} layers; {errors:#?}; slow: {slow:#?}");
     assert!(!errors.keys().any(|e| e.contains("panic") || e.contains("internal")), "{errors:?}");
+}
+
+/// Draws each case of `RUSTGIS_SERVICE_CASES` (a service's layers with what they hold, and the
+/// view its server drew) to `<case>.png` in `RUSTGIS_SERVICE_OUT`, to compare with that drawing.
+#[test]
+#[ignore = "needs a folder of services"]
+fn service_corpus() {
+    let (Ok(root), Ok(to)) = (std::env::var("RUSTGIS_SERVICE_CASES"), std::env::var("RUSTGIS_SERVICE_OUT")) else { return };
+    let mut dirs: Vec<_> = std::fs::read_dir(root).unwrap().flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    for dir in dirs {
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        let (Some(case), Some(service)) = (read("case.json"), read("service.json")) else { continue };
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let mut layers = Vec::new();
+        for d in case["data"].as_array().unwrap() {
+            let layer = service["layers"].as_array().unwrap().iter().find(|l| l["id"] == d["layer"]);
+            let (Some(layer), Some(rows)) = (layer, read(d["file"].as_str().unwrap())) else { continue };
+            layers.push(json!({"title": layer["name"], "visibility": true,
+                "featureCollection": {"layers": [{"layerDefinition": layer, "featureSet": rows}]}}));
+        }
+        // A web map lists what is drawn first, first.
+        layers.reverse();
+        let e = case["extent"].as_array().unwrap();
+        let reference = json!({"wkid": case["wkid"]});
+        let map = json!({"operationalLayers": layers, "baseMap": {"baseMapLayers": []}, "spatialReference": reference,
+            "initialState": {"viewpoint": {"targetGeometry":
+                {"xmin": e[0], "ymin": e[1], "xmax": e[2], "ymax": e[3], "spatialReference": reference}}}});
+        let mut s = Session::new(crate::Project::default());
+        s.view_size = (800.0, 600.0);
+        let out = match s.run("project.importArcgis", &json!({"text": map.to_string(), "name": "x.json"})) {
+            Ok(out) => out,
+            Err(e) => {
+                println!("{name}: {e}");
+                continue;
+            }
+        };
+        println!("{name}: {} of {}; {}", out["layers"].as_array().map_or(0, Vec::len), layers.len(), out["notes"]);
+        let png = crate::cmd::share::map_png(&mut s, Some(800.0), Some(600.0), Some(96.0)).unwrap();
+        std::fs::write(std::path::Path::new(&to).join(format!("{name}.png")), png).unwrap();
+    }
 }

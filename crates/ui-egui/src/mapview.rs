@@ -12,6 +12,7 @@ use rustgis_engine::geom::{
     Coord, Extent, geodesic_length_m, geodesic_ring_area_m2, geodesic_ring_perimeter_m, wgs84_length_m, wgs84_ring_perimeter_area_m2,
 };
 use rustgis_engine::map::layout::TextAlign;
+use rustgis_engine::map::popup::{Shown, ShownPart};
 use rustgis_engine::map::projection::Flat;
 use rustgis_engine::map::{Camera, Globe, Projection};
 use rustgis_engine::render::rustgis_tiles::Unfinished;
@@ -105,6 +106,9 @@ fn drag_shape(tool: Tool) -> Option<&'static str> {
 fn vertex_shape(tool: Tool) -> bool {
     matches!(tool, Tool::Graphic("line" | "curve" | "polygon"))
 }
+
+/// The project opened, its revision, the layer's instance and replacement, and the feature.
+type OwnPopupKey = (u64, u64, u64, u64, u64);
 
 pub struct Popup {
     pub info: Value,
@@ -553,6 +557,8 @@ pub struct MapView {
     pub popup: Option<Popup>,
     /// The session revision the popup was last checked against the map at ([`follow_popup`]).
     popup_rev: u64,
+    /// The layer's own pop-up last filled in, and what for ([`own_popup`]).
+    own_popup: Option<(OwnPopupKey, Option<std::sync::Arc<Shown>>)>,
     /// A map or layout waiting for the user to confirm its deletion.
     pub deleting: Option<Deletion>,
     pub pointer_lonlat: Option<Coord>,
@@ -716,6 +722,7 @@ impl Default for MapView {
             magnifier: false,
             popup: None,
             popup_rev: 0,
+            own_popup: None,
             deleting: None,
             pointer_lonlat: None,
             kept_lonlat: None,
@@ -5794,6 +5801,11 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
         }
         _ => {}
     }
+    // The layer's own pop-up shows in place of the list of all its fields.
+    let own = shown.and_then(|(id, fid)| own_popup(app, id, fid));
+    if own.is_some() {
+        attrs.clear();
+    }
     if info["rounded"].as_u64().unwrap_or(0) > 0 {
         attrs.insert(tl!("Precision").into(), json!(tl!("Values rounded to f32")));
     }
@@ -5804,7 +5816,10 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     // Without one, a picture from a web address in the values (`image_url`, a `.jpg` address…):
     // fetched as the pop-up opens only from RustGIS's own asset server, from anywhere else only
     // once the user asks; kept for the session. Its address stays in the rows as a link.
-    let web_picture = if picture.is_none() {
+    let web_picture = if let Some(own) = &own {
+        let first = own.parts.iter().find_map(|p| if let ShownPart::Image { url, .. } = p { Some(url.trim()) } else { None });
+        crate::popupmedia::picture_link(first.map(|url| ("image", url)).into_iter()).map(str::to_string)
+    } else if picture.is_none() {
         crate::popupmedia::picture_link(attrs.iter().filter_map(|(k, v)| Some((k.as_str(), v.as_str()?)))).map(str::to_string)
     } else {
         None
@@ -5816,15 +5831,18 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
         (None, None) => None,
     };
     let mut load_picture = false;
+    let all = info["attributes"].as_object().unwrap_or(&attrs);
     let title = if waiting {
         tl!("Asking the map service…").to_string()
     } else if info["raster"].as_bool() == Some(true) {
         tl!("Pixel").to_string()
+    } else if let Some(title) = own.as_ref().map(|o| &o.title).filter(|t| !t.is_empty()) {
+        title.clone()
     } else {
         {
             // A field called "name" first, then any name-like one (adm0name, NAME_EN…).
             let named = |exact: bool| {
-                attrs.iter().find(|(k, _)| if exact { k.eq_ignore_ascii_case("name") } else { k.to_lowercase().contains("name") })
+                all.iter().find(|(k, _)| if exact { k.eq_ignore_ascii_case("name") } else { k.to_lowercase().contains("name") })
             };
             named(true).or_else(|| named(false)).and_then(|(_, v)| v.as_str()).unwrap_or(tl!("Feature")).to_string()
         }
@@ -5847,7 +5865,7 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     let mut new_limit = None;
     // Keyed by the feature: egui remembers an area's (and a scroll area's and grid's) size, and
     // the next popup mustn't start from the last one's.
-    let key = (&layer, &title, attrs.len());
+    let key = (&layer, &title, own.as_ref().map_or(attrs.len(), |o| o.parts.len()));
     let mut drawn = None;
     egui::Area::new(egui::Id::unique(("identify_popup", key))).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         let frame = egui::Frame::NONE
@@ -5990,42 +6008,12 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .show(ui, |ui| {
                         egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 14, top: 6, bottom: 12 }).show(ui, |ui| {
-                            // The values take the width the names leave, so the stripes reach the scrollbar.
-                            let name_w = attrs
-                                .keys()
-                                .map(|k| crate::widgets::text_w(ui, k, regular(11.5)))
-                                .fold(0.0_f32, f32::max)
-                                .min(ui.available_width() * 0.5);
-                            let value_w = (ui.available_width() - name_w - 12.0).max(80.0);
-                            egui::Grid::new(("popup_grid", key)).num_columns(2).striped(true).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
-                                for (k, v) in &attrs {
-                                    ui.label(egui::RichText::new(k).size(11.5).color(t.text_dim));
-                                    ui.scope(|ui| {
-                                        // A fixed column: long values wrap, and the stripes span it.
-                                        ui.set_min_width(value_w);
-                                        ui.set_max_width(value_w);
-                                        let text = v.as_str().unwrap_or("");
-                                        // A web address is a link that opens in the browser (a new
-                                        // tab on the web, so the map stays open).
-                                        if let Some(url) = crate::popupmedia::web_link(text) {
-                                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                                            ui.add(
-                                                egui::Hyperlink::from_label_and_url(egui::RichText::new(url).size(11.5), url)
-                                                    .open_in_new_tab(true),
-                                            )
-                                            .context_menu(|ui| {
-                                                if ui.button(tl!("Copy Link")).clicked() {
-                                                    ui.ctx().copy_text(url.to_string());
-                                                    ui.close();
-                                                }
-                                            });
-                                        } else {
-                                            ui.add(egui::Label::new(egui::RichText::new(text).size(11.5)).wrap());
-                                        }
-                                    });
-                                    ui.end_row();
-                                }
-                            });
+                            if let Some(own) = &own {
+                                own_parts(ui, &t, own, web_picture.as_deref());
+                            } else {
+                                let rows: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (k.as_str(), v.as_str().unwrap_or(""))).collect();
+                                popup_rows(ui, &t, ("popup_grid", key), &rows);
+                            }
                         });
                     });
             });
@@ -6079,6 +6067,108 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
         pp.index = i;
         select_shown(app);
     }
+}
+
+/// The layer's own pop-up filled in for the feature `fid`, worked out once for as long as the
+/// project stays as it is: its scripts may read whole layers.
+fn own_popup(app: &mut RustGisApp, id: u32, fid: u64) -> Option<std::sync::Arc<Shown>> {
+    let map = app.session.map();
+    let layer = map.layer(id)?;
+    layer.popup.as_ref()?;
+    let key = (app.session.opened, app.session.revision, layer.instance_id(), layer.replacement_revision(), fid);
+    if let Some((k, shown)) = &app.map.own_popup
+        && *k == key
+    {
+        return shown.clone();
+    }
+    let row = layer.dataset.features.rows().position(|f| f.id() == fid);
+    let shown = row.and_then(|row| rustgis_engine::map::popup::show(map, layer, row, app.session.scale())).map(std::sync::Arc::new);
+    app.map.own_popup = Some((key, shown.clone()));
+    shown
+}
+
+/// The parts of a layer's own pop-up, one below another; `pictured` is the address of the picture
+/// already shown above them.
+fn own_parts(ui: &mut Ui, t: &Tokens, own: &Shown, pictured: Option<&str>) {
+    let small = |text: &str| egui::RichText::new(text).size(11.5);
+    for (i, part) in own.parts.iter().enumerate() {
+        if i > 0 {
+            ui.add_space(6.0);
+        }
+        match part {
+            ShownPart::Text(runs) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for run in runs {
+                        let text = if run.bold { small(&run.text).font(semibold(11.5)) } else { small(&run.text) };
+                        match crate::popupmedia::web_link(&run.link) {
+                            Some(url) => {
+                                drop(ui.add(egui::Hyperlink::from_label_and_url(text, url).open_in_new_tab(true)).on_hover_text(url))
+                            }
+                            None => drop(ui.label(text)),
+                        }
+                    }
+                });
+            }
+            ShownPart::Fields { title, rows } => {
+                if !title.is_empty() {
+                    ui.add(egui::Label::new(small(title).font(semibold(11.5))).wrap());
+                }
+                let rows: Vec<(&str, &str)> = rows.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                popup_rows(ui, t, ("own_popup_grid", i, rows.len()), &rows);
+            }
+            ShownPart::Image { title, url, link } => {
+                if !title.is_empty() {
+                    ui.add(egui::Label::new(small(title)).wrap());
+                }
+                // The first is above; a further one, and one that isn't fetched, is its address.
+                for address in [Some(url.trim()).filter(|u| pictured != Some(*u)), Some(link.trim())].into_iter().flatten() {
+                    if let Some(url) = crate::popupmedia::web_link(address) {
+                        ui.add(egui::Hyperlink::from_label_and_url(small(url), url).open_in_new_tab(true));
+                    } else if !address.is_empty() {
+                        ui.add(egui::Label::new(small(address)).wrap());
+                    }
+                }
+            }
+        }
+    }
+    for problem in &own.problems {
+        let text = crate::i18n::fmt("Not shown: {problem}", &[("problem", problem)]);
+        ui.add(egui::Label::new(egui::RichText::new(text).size(11.0).color(t.text_dim)).wrap());
+    }
+}
+
+/// Names and values in two columns, a web address as a link.
+fn popup_rows(ui: &mut Ui, t: &Tokens, id: impl std::hash::Hash, rows: &[(&str, &str)]) {
+    // The values take the width the names leave, so the stripes reach the scrollbar.
+    let name_w =
+        rows.iter().map(|(k, _)| crate::widgets::text_w(ui, k, regular(11.5))).fold(0.0_f32, f32::max).min(ui.available_width() * 0.5);
+    let value_w = (ui.available_width() - name_w - 12.0).max(80.0);
+    egui::Grid::new(id).num_columns(2).striped(true).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
+        for (k, text) in rows {
+            ui.label(egui::RichText::new(*k).size(11.5).color(t.text_dim));
+            ui.scope(|ui| {
+                // A fixed column: long values wrap, and the stripes span it.
+                ui.set_min_width(value_w);
+                ui.set_max_width(value_w);
+                // A web address is a link that opens in the browser (a new tab on the web, so the
+                // map stays open).
+                if let Some(url) = crate::popupmedia::web_link(text) {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    ui.add(egui::Hyperlink::from_label_and_url(egui::RichText::new(url).size(11.5), url).open_in_new_tab(true))
+                        .context_menu(|ui| {
+                            if ui.button(tl!("Copy Link")).clicked() {
+                                ui.ctx().copy_text(url.to_string());
+                                ui.close();
+                            }
+                        });
+                } else {
+                    ui.add(egui::Label::new(egui::RichText::new(*text).size(11.5)).wrap());
+                }
+            });
+            ui.end_row();
+        }
+    });
 }
 
 /// Selects the feature a click's identify shows first. One that isn't a map layer's row (a

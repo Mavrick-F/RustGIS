@@ -466,10 +466,11 @@ profile.crossSection layer samples? points at? width?
 project.addFolder path
 project.clearLog
 project.connections
+project.convertArcgis path? url? folder overwrite?
 project.coordinateSystem crs? fromFirstLayer?
 project.exportLog path format?
 project.fromTemplate path? text? data? name?
-project.importArcgis path? text? data? name? dir? map?
+project.importArcgis path? text? data? name? url? dir? map?
 project.importGeolibre path? url? text? data? dir?
 project.importQgis path? text? data? dir?
 project.log since? until? command? failed? limit?
@@ -620,7 +621,7 @@ style.addArcgis path? data?
 style.apply layer? name
 style.exportQgis layer? path
 style.import path? text? data?
-style.importArcgis layer? path? text? data? from?
+style.importArcgis layer? path? text? url? data? from?
 style.importQgis layer? path? text? data?
 style.new layer? name?
 style.remove name

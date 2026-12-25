@@ -31,6 +31,7 @@ pub mod merge;
 pub mod palette;
 pub mod paths;
 pub mod planets;
+pub mod popup;
 pub mod presentation;
 pub mod projection;
 pub mod qgis;
@@ -361,6 +362,9 @@ pub struct Layer {
     /// Domains, subtypes, attribute rules, contingent values, archive and templates.
     #[serde(default, skip_serializing_if = "design::Design::is_empty")]
     pub design: design::Design,
+    /// What a click on a feature shows; none: all its fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup: Option<popup::Popup>,
     /// Set for raster layers (whose `dataset` is empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raster: Option<RasterLayer>,
@@ -642,6 +646,7 @@ impl Layer {
             reference_scale: _,
             priority: _,
             design: _,
+            popup: _,
             raster: _,
             source,
             postgis: _,
@@ -956,6 +961,7 @@ impl Layer {
             reference_scale: None,
             priority: 0,
             design: design::Design::default(),
+            popup: None,
             raster: None,
             source: None,
             postgis: None,
@@ -6658,6 +6664,7 @@ impl Layer {
             reference_scale: _,
             priority: _,
             design: _,
+            popup: _,
             raster,
             source,
             postgis,

@@ -12,9 +12,13 @@
 //! The files are hostile input: sizes, depth and counts are bounded, and lookups never panic.
 
 pub mod coverage;
+mod enums;
 mod labels;
 mod layout;
 mod open;
+mod popup;
+#[cfg(test)]
+mod popup_tests;
 mod raster;
 mod renderer;
 mod source;
@@ -63,6 +67,8 @@ pub struct Ctx<'a, 'i> {
     pub scene: bool,
     /// The map being read opens turned from north up.
     pub turned: bool,
+    /// A layer of the file goes by time: the settings of its maps' time sliders mean something.
+    pub timed: bool,
 }
 
 impl<'a, 'i> Ctx<'a, 'i> {
@@ -77,6 +83,7 @@ impl<'a, 'i> Ctx<'a, 'i> {
             passed: HashSet::new(),
             scene: false,
             turned: false,
+            timed: false,
         }
     }
 
@@ -147,7 +154,8 @@ pub fn is_file(name: &str) -> bool {
 /// its relative paths start from; `images` reads its symbols' pictures. What can't be carried over
 /// goes to `report`.
 pub fn read_projects(bytes: &[u8], dir: &str, images: &mut ReadImage, report: &mut Report) -> Result<Vec<Project>, String> {
-    let doc = open::open(bytes)?;
+    let mut doc = open::open(bytes)?;
+    doc.parts.iter_mut().for_each(|p| source::unjoin(&mut p.value));
     report.app = App::ArcGis;
     let mut ctx = Ctx::new(dir, images, report);
     let projects = structure::read(&doc, &mut ctx);
