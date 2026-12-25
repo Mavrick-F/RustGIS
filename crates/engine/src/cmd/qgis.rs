@@ -86,6 +86,7 @@ pub(super) fn import_command(app: App) -> &'static str {
 }
 
 /// [`import_command`]'s name, as a notice or a progress label gives it.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn import_label(app: App) -> &'static str {
     match app {
         App::Qgis => "Import QGIS Project",
@@ -1196,6 +1197,19 @@ fn add_styled_layer(
             if *cut > 0 {
                 report.skipped(name, format!("its fields past the first {} ({cut})", qgis::MAX_MEMORY_FIELDS));
             }
+        }
+        // (Said where they were read: what of them RustGIS doesn't keep.)
+        Source::Features(ds) => super::layer::add_dataset(s, ds.as_ref().clone()),
+        Source::Web { url, x, y } => {
+            let before = s.active_layer;
+            let mut q = json!({"url": url, "name": name, "zoom": false});
+            for (k, v) in [("x", x), ("y", y)] {
+                if let Some(v) = v {
+                    q[k] = json!(v);
+                }
+            }
+            s.run_part("layer.addUrl", &q)?;
+            added_one(s, before)?;
         }
         Source::Virtual { query, from, .. } => {
             let shown: String = query.chars().take(200).collect();
@@ -4000,6 +4014,7 @@ fn web_address(source: &Source) -> Option<&str> {
         | Source::Wfs { url, .. }
         | Source::ArcGis { url, .. }
         | Source::Wcs { url, .. }
+        | Source::Web { url, .. }
         | Source::Xyz { url, .. } => Some(url),
         Source::Archive { path, .. } | Source::File { path, .. } | Source::Csv { path, .. } => Some(path).filter(|p| p.contains("://")),
         _ => None,

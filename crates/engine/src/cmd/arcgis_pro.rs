@@ -33,7 +33,7 @@ pub fn commands() -> Vec<C> {
             .effects(Effects::NONE.with(Effect::Reserved).with(Effect::Files).with(Effect::Network))
             .read_ahead("Import ArcGIS Project", true, prepare_import)
             .params(
-                r#"{"path"?: "*.aprx|*.mapx|*.lyrx|*.pagx (ArcGIS Pro), or on the desktop a package of one (*.ppkx|*.mpkx|*.lpkx), unpacked", "text"?: "a .mapx, .lyrx or .pagx file's text", "data"?: "any of them, base64", "name"?: "with text or data, the file's name, which names a map the file doesn't", "dir"?: "the folder its relative paths start from (default: the file's)", "map"?: "of a project of several maps, the one to import, by its name (default: all)"} → the map, or with several maps the first and `maps`; the layers added; the print layouts added (`layouts`, when any); and notes on what wasn't carried over, each with its loss code. A layer whose data isn't found is kept with its style, for Repair Data Source. Passwords a file holds are never read; for Assistant, MCP and plugin calls, pictures named by file aren't read"#,
+                r#"{"path"?: "*.aprx|*.mapx|*.lyrx|*.pagx (ArcGIS Pro), or on the desktop a package of one (*.ppkx|*.mpkx|*.lpkx), unpacked", "text"?: "a .mapx, .lyrx or .pagx file's text, or the JSON of a web map or of a service's layers", "data"?: "any of them, base64", "name"?: "with text or data, the file's name, which names a map the file doesn't", "url"?: "instead of a file, on the desktop: the address of a public web map, layer or other item of an ArcGIS portal, or the item's id, or of a map or feature service or one of its layers", "dir"?: "the folder its relative paths start from (default: the file's)", "map"?: "of a project of several maps, the one to import, by its name (default: all)"} → the map, or with several maps the first and `maps`; the layers added; the print layouts added (`layouts`, when any); and notes on what wasn't carried over, each with its loss code. A layer whose data isn't found is kept with its style, for Repair Data Source. Passwords a file holds are never read; for Assistant, MCP and plugin calls, pictures named by file aren't read"#,
             ),
         C::new("style.importArcgis", "Import ArcGIS Style", "Style › Styles", import_style)
             .roles(&[])
@@ -41,7 +41,7 @@ pub fn commands() -> Vec<C> {
             .when(need_layer)
             .read_ahead("Import ArcGIS Style", false, prepare_style)
             .params(
-                r#"{"layer"?, "path"?: "*.lyrx|*.mapx|*.aprx|*.stylx", "text"?: "a .lyrx or .mapx file's text", "data"?: "any of them, base64", "from"?: "the name of the file's layer to take the look of, or its place from 1 (default: the one that fits, or the one of the layer's name); of a .stylx, the symbol's name"} → notes on what wasn't carried over; for Assistant, MCP and plugin calls, only pictures embedded in the file are read"#,
+                r#"{"layer"?, "path"?: "*.lyrx|*.mapx|*.aprx|*.stylx", "text"?: "a .lyrx or .mapx file's text, or a web map's or service layer's JSON", "url"?: "instead of a file, on the desktop: as project.importArcgis takes", "data"?: "any of them, base64", "from"?: "the name of the file's layer to take the look of, or its place from 1 (default: the one that fits, or the one of the layer's name); of a .stylx, the symbol's name"} → notes on what wasn't carried over; for Assistant, MCP and plugin calls, only pictures embedded in the file are read"#,
             ),
         C::new("style.addArcgis", "Add ArcGIS Style", "Style › Styles", add_library)
             .roles(&[])
@@ -50,6 +50,7 @@ pub fn commands() -> Vec<C> {
             .params(
                 r#"{"path"?: "*.stylx", "data"?: "a .stylx file, base64"} → how many of its symbols were added to the project's styles, its colour schemes added to the project's ramps, and notes on what wasn't"#,
             ),
+        convert::command(),
     ]
 }
 
@@ -73,28 +74,90 @@ fn file_bytes(p: &Value) -> Result<Vec<u8>, String> {
 /// Reads and parses the file `p` names, its symbols' pictures read (only those embedded in it when
 /// `embedded_only`), keeping the one map `p` asks for when it asks for one.
 pub(super) fn parse(p: &Value, embedded_only: bool) -> Result<Parsed, String> {
-    let bytes = if ps(p, "path").is_some_and(is_package) { Vec::new() } else { file_bytes(p)? };
-    parse_bytes(p, bytes, &mut qgis::marker_images(embedded_only.then_some(IMAGE_NOT_LISTED)))
+    let given = given(p)?;
+    let parsed = parse_given(&given, &mut qgis::marker_images(embedded_only.then_some(IMAGE_NOT_LISTED)))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let parsed = {
+        let mut parsed = parsed;
+        beside::find(&mut parsed.projects, &given.dir, &mut parsed.report)?;
+        parsed
+    };
+    Ok(parsed)
 }
 
-/// [`parse`], of the file as read (`bytes`; empty for a package, which is unpacked).
-fn parse_bytes(p: &Value, bytes: Vec<u8>, images: &mut cim::ReadImage) -> Result<Parsed, String> {
-    let mut report = Report::of(App::ArcGis);
-    let mut dir = qgis::project_dir(p).unwrap_or_default();
-    #[cfg(not(target_arch = "wasm32"))]
-    let bytes = match ps(p, "path").filter(|path| is_package(path)) {
-        Some(path) => {
-            let (file, others) = package_document(path)?;
-            if others > 0 {
-                report.lost("", NoteKind::Skipped, LossCode::DroppedPackageDocument, format!("{others} more files like it in the package"));
-            }
-            dir = file.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-            qgis::read_file(&file.to_string_lossy())?
+/// The file a call names, read whole.
+struct Given<'p> {
+    p: std::borrow::Cow<'p, Value>,
+    bytes: Vec<u8>,
+    /// The folder its relative paths start from.
+    dir: String,
+    /// The files like it that its package holds beside it.
+    others: usize,
+}
+
+/// Reads the file `p` names: of a package, which is unpacked, the one it is made around; of an
+/// address (`url`), what it gives, with the name it has there.
+fn given(p: &Value) -> Result<Given<'_>, String> {
+    use std::borrow::Cow;
+    let dir = qgis::project_dir(p).unwrap_or_default();
+    if let Some(url) = ps(p, "url").map(str::trim).filter(|u| !u.is_empty()) {
+        if ["path", "text", "data"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err("give one of url, path, text and data".into());
         }
-        None => bytes,
-    };
+        return fetched(p, url, dir);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = ps(p, "path").filter(|path| is_package(path)) {
+        return packed(Cow::Borrowed(p), path);
+    }
+    Ok(Given { p: Cow::Borrowed(p), bytes: file_bytes(p)?, dir, others: 0 })
+}
+
+/// The document of the package at `path`.
+#[cfg(not(target_arch = "wasm32"))]
+fn packed<'p>(p: std::borrow::Cow<'p, Value>, path: &str) -> Result<Given<'p>, String> {
+    let (file, others) = package_document(path)?;
+    let dir = file.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(Given { p, bytes: qgis::read_file(&file.to_string_lossy())?, dir, others })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn fetched<'p>(_: &'p Value, _: &str, _: String) -> Result<Given<'p>, String> {
+    Err("the web app reads no address here: save the item's JSON as a file and import that".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fetched<'p>(p: &'p Value, url: &str, dir: String) -> Result<Given<'p>, String> {
+    let portal::Fetched { bytes, name } = portal::fetch(url)?;
+    let mut p = p.clone();
+    if let Some(o) = p.as_object_mut()
+        && o.get("name").and_then(Value::as_str).is_none()
+    {
+        // (A title is no file's name: what follows its last dot is no ending.)
+        o.insert("name".into(), json!(if cim::is_file(&name) || is_package(&name) { name.clone() } else { format!("{name}.json") }));
+    }
+    let p = std::borrow::Cow::Owned(p);
+    // A package (a 7z archive) is unpacked from a file: written beside the temporary ones and
+    // removed again, what it holds staying in the packages folder.
+    if is_package(&name) || bytes.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        let stem: String = name.chars().map(|c| if c.is_alphanumeric() || "-_".contains(c) { c } else { '_' }).take(80).collect();
+        let folder = portal::Scratch::new()?;
+        let file = folder.0.join(format!("{stem}.ppkx"));
+        std::fs::write(&file, &bytes).map_err(|e| crate::cmd::exports::io_error(&e, file.display()))?;
+        return packed(p, &file.to_string_lossy());
+    }
+    Ok(Given { p, bytes, dir, others: 0 })
+}
+
+/// [`parse`], of the file as read.
+fn parse_given(given: &Given, images: &mut cim::ReadImage) -> Result<Parsed, String> {
+    let Given { p, bytes, dir, others } = given;
+    let mut report = Report::of(App::ArcGis);
+    if *others > 0 {
+        report.lost("", NoteKind::Skipped, LossCode::DroppedPackageDocument, format!("{others} more files like it in the package"));
+    }
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
-    let mut projects = cim::read_projects(&bytes, &dir, images, &mut report)?;
+    let mut projects = cim::read_projects(bytes, dir, images, &mut report)?;
     if let Some(name) = ps(p, "map").map(str::trim).filter(|n| !n.is_empty()) {
         let Some(at) = projects.iter().position(|m| m.title.eq_ignore_ascii_case(name)) else {
             let names: Vec<_> = projects.iter().map(|m| m.title.as_str()).take(20).collect();
@@ -164,12 +227,13 @@ fn listed<'n>(names: impl Iterator<Item = &'n str>) -> String {
 /// Reads the look `p` asks for: a layer of a layer file, map or project, or a symbol of a style.
 fn read_style(p: &Value, target: &Target, embedded_only: bool) -> StyleRead {
     let from = ps(p, "from").map(str::trim).filter(|f| !f.is_empty());
-    let bytes = if ps(p, "path").is_some_and(is_package) { Vec::new() } else { file_bytes(p)? };
+    let given = given(p)?;
+    let bytes = &given.bytes;
     let mut report = Report::of(App::ArcGis);
     let mut images = qgis::marker_images(embedded_only.then_some(IMAGE_NOT_LISTED));
-    if stylx::is_style(&bytes) {
+    if stylx::is_style(bytes) {
         let geometry = target.geometry.ok_or("a style's symbols go on a feature layer; this one is a raster")?;
-        let (items, _) = stylx::items(&bytes, |k| k == ItemKind::Symbol(geometry))?;
+        let (items, _) = stylx::items(bytes, |k| k == ItemKind::Symbol(geometry))?;
         let fitting = || items.iter().filter(|i| i.kind == ItemKind::Symbol(geometry));
         let names = || listed(fitting().map(|i| i.name.as_str()));
         let Some(from) = from else {
@@ -183,7 +247,7 @@ fn read_style(p: &Value, target: &Target, embedded_only: bool) -> StyleRead {
         report.rename_layer(&item.name, &target.name);
         return Ok((style, report));
     }
-    let parsed = parse_bytes(p, bytes, &mut images)?;
+    let parsed = parse_given(&given, &mut images)?;
     // The layers with a look that goes on this one: features of its kind, or a raster.
     let all: Vec<&ProjectLayer> = parsed.projects.iter().flat_map(|m| &m.layers).filter(|l| l.kind != "table").collect();
     let fits = |l: &ProjectLayer| match target.geometry {
@@ -433,5 +497,10 @@ fn package_document(path: &str) -> Result<(std::path::PathBuf, usize), String> {
     Err(format!("{shown} holds no ArcGIS Pro project, map, layer file or layout: add its data with Add Data"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod beside;
+mod convert;
+#[cfg(not(target_arch = "wasm32"))]
+mod portal;
 #[cfg(test)]
 mod tests;

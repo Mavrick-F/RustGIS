@@ -87,6 +87,11 @@ pub enum Source {
     Postgres { connection: String, table: String, dropped: Vec<String> },
     /// A SQL Server table (`mssql`), as a PostGIS one.
     SqlServer { connection: String, table: String, dropped: Vec<String> },
+    /// Features the document holds itself (an ArcGIS web map's), as they were read.
+    Features(std::sync::Arc<rustgis_data::Dataset>),
+    /// A file at a web address (an ArcGIS web map's CSV, GeoJSON, KML or GeoRSS layer), and the
+    /// fields a table's points are in.
+    Web { url: String, x: Option<String>, y: Option<String> },
     /// One RustGIS doesn't read.
     Other { provider: String },
 }
