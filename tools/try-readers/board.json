@@ -37,7 +37,7 @@
 [
 "Damaged and unusual JPEG 2000 files",
 "145 of 153",
-"134 on the first run. Of the 8 left, 4 use High-Throughput JPEG 2000, a later part of the standard that is out of scope. One known fault: with a whole piece missing from the middle of a tile, the picture can be wrong without a warning. It is being fixed."
+"134 on the first run. Of the 8 left, 4 use High-Throughput JPEG 2000, a later part of the standard that is out of scope. A fault the checker found, a wrong picture without a warning when a whole piece of a tile is missing, has been fixed by the builder and is waiting for the checker’s rerun."
 ],
 [
 "A window reads only the bytes it needs",
