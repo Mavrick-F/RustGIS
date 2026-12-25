@@ -5493,6 +5493,14 @@ impl RustGisApp {
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
             }
+            // Add and reload use the same queue as their pickers. Georeferencing to a file
+            // still writes here because its read-ahead only prepares in-memory placement (#4735).
+            if let Some(command) =
+                ["layer.addData", "layer.reloadData", "raster.gcpFit", "raster.georeference"].into_iter().find(|command| *command == id)
+                && (command != "raster.georeference" || params.get("path").is_none_or(Value::is_null))
+            {
+                return readjob::run(self, command, params);
+            }
             // Loading a whole layer and keeping field-package rows both grow with the data.
             if let Some(command) = ["layer.loadAll", "offline.keepRows"].into_iter().find(|command| *command == id) {
                 let params = if params.is_null() { json!({}) } else { params };
