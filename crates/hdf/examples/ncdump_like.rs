@@ -1,12 +1,16 @@
 //! Prints a NetCDF file as `ncdump` does (NetCDF 4.9), to compare the two byte for byte:
 //! `ncdump_like [-h] [-p FLOAT_DIGITS[,DOUBLE_DIGITS]] [-v NAME,...] [-n NAME] FILE`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
+use rustgis_hdf::hdf5::Files;
 use rustgis_hdf::netcdf::{Attribute, Dimension, File, Format, Selection, Type, UserKind, Value, Values, Variable};
-use rustgis_hdf::{Control, Source};
+use rustgis_hdf::{Control, Error, Source};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -16,6 +20,25 @@ const SECTIONS: [&str; 5] = ["types", "dimensions", "variables", "data", "group"
 const LINE: usize = 78;
 /// About how many bytes of a variable are held at once.
 const PIECE: u64 = 32 << 20;
+
+/// The files next to the one being read, each read when something leads there.
+struct Siblings(BTreeMap<String, (PathBuf, OnceLock<Option<Vec<u8>>>)>);
+
+impl Siblings {
+    fn of(path: &Path) -> Self {
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+        Self(entries.map(|e| (e.file_name().to_string_lossy().into_owned(), (e.path(), OnceLock::new()))).collect())
+    }
+}
+
+impl Files for Siblings {
+    fn open(&self, name: &str) -> Result<Option<&dyn Source>, Error> {
+        let name = name.rsplit('/').next().unwrap_or(name);
+        let Some((path, bytes)) = self.0.get(name) else { return Ok(None) };
+        Ok(bytes.get_or_init(|| fs::read(path).ok()).as_ref().map(|bytes| bytes as &dyn Source))
+    }
+}
 
 struct Options {
     header_only: bool,
@@ -57,14 +80,15 @@ fn run() -> Result<(), Failure> {
         }
     }
     let path = path.ok_or(USAGE)?;
-    let stem = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let stem = stem.rsplit_once('.').map_or(stem.as_str(), |(stem, _)| stem).to_owned();
     let bytes = fs::read(&path)?;
-    let file = File::open(&bytes)?;
+    let siblings = Siblings::of(Path::new(&path));
+    let file = File::open_with(&bytes, Some(&siblings))?;
     for note in &file.notes {
         eprintln!("note: {note}");
     }
-    let mut dump = Dump { file: &file, src: &bytes, options, out: BufWriter::new(io::stdout().lock()), column: 0 };
+    let mut dump = Dump { file: &file, src: &bytes, files: &siblings, options, out: BufWriter::new(io::stdout().lock()), column: 0 };
     writeln!(dump.out, "netcdf {} {{", escape_name(&name.unwrap_or(stem)))?;
     dump.group(0, 0)?;
     writeln!(dump.out, "}}")?;
@@ -75,6 +99,7 @@ fn run() -> Result<(), Failure> {
 struct Dump<'a> {
     file: &'a File,
     src: &'a dyn Source,
+    files: &'a dyn Files,
     options: Options,
     out: BufWriter<io::StdoutLock<'a>>,
     /// Where `ncdump` takes the line to be: it goes on counting from one attribute to the next.
@@ -365,7 +390,7 @@ impl Dump<'_> {
             simple => simple.size(),
         };
         for selection in pieces(v, element) {
-            let (values, notes) = self.file.read_with_notes(self.src, index, &selection, &Control::default())?;
+            let (values, notes) = self.file.read_with(self.src, Some(self.files), index, &selection, &Control::default())?;
             for note in notes {
                 eprintln!("note: {}: {note}", v.path);
             }

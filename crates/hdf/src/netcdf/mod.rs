@@ -12,7 +12,7 @@ pub mod cf;
 mod enhanced;
 mod values;
 
-pub use crate::hdf5::{Selection, Value};
+pub use crate::hdf5::{Files, Selection, Value};
 pub use values::{Type, Values};
 
 use crate::classic::{self, check_selection};
@@ -182,6 +182,12 @@ impl File {
     }
 
     pub fn open(src: &dyn Source) -> Result<Self> {
+        Self::open_with(src, None)
+    }
+
+    /// Opens a file that may have parts in others: a virtual dataset can be as long as they make
+    /// it. Links to other files are left out, with a note.
+    pub fn open_with(src: &dyn Source, files: Option<&dyn Files>) -> Result<Self> {
         let head = classic::read_up_to(src, 4)?;
         if classic::File::is_classic(&head) {
             return Ok(Self::from_classic(classic::File::open(src)?));
@@ -190,7 +196,7 @@ impl File {
             return Err(Error::Unsupported("this is an HDF4 file, an older format than HDF5: it needs converting first".into()));
         }
         drop(head);
-        enhanced::open(src)
+        enhanced::open(src, files)
     }
 
     fn from_classic(file: classic::File) -> Self {
@@ -285,14 +291,16 @@ impl File {
 
     /// Reads a window of a variable. Values nobody wrote are the variable's fill value.
     pub fn read(&self, src: &dyn Source, variable: usize, selection: &Selection, control: &Control<'_>) -> Result<Values> {
-        self.read_with_notes(src, variable, selection, control).map(|(values, _)| values)
+        self.read_with(src, None, variable, selection, control).map(|(values, _)| values)
     }
 
-    /// [`read`](Self::read), and what was assumed about the values to show with them: parts of a
-    /// virtual dataset whose file is missing, or text that isn't UTF-8. Mostly nothing.
-    pub fn read_with_notes(
+    /// [`read`](Self::read), with the values that virtual datasets keep in other files taken from
+    /// `files`. Also gives what was assumed about the values, to show with them: parts whose file
+    /// is missing, or text that isn't UTF-8. Mostly nothing.
+    pub fn read_with(
         &self,
         src: &dyn Source,
+        files: Option<&dyn Files>,
         variable: usize,
         selection: &Selection,
         control: &Control<'_>,
@@ -305,7 +313,7 @@ impl File {
                 let Some(dataset) = datasets.get(variable) else {
                     return format_error(format!("the file has no variable {variable}"));
                 };
-                enhanced::read(src, description, dataset, selection, control)
+                enhanced::read((src, files), description, dataset, selection, control)
             }
         }
     }

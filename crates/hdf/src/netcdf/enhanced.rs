@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use super::{Attribute, Dimension, File, Format, Group, Member, Store, Type, UserKind, UserType, Values, Variable};
-use crate::hdf5::{self, Class, Dataset, Datatype, Kind, Object, Order, Selection, Target, Value};
+use crate::hdf5::{self, Class, Dataset, Datatype, Files, Kind, Object, Order, Selection, Target, Value};
 use crate::{Control, Error, Result, Source, format_error};
 
 const MAX_DEPTH: usize = 64;
@@ -49,6 +49,7 @@ struct Numbered {
 
 struct Reader<'a> {
     src: &'a dyn Source,
+    files: Option<&'a dyn Files>,
     file: hdf5::File,
     groups: Vec<Group>,
     types: Vec<(UserType, Datatype)>,
@@ -81,12 +82,13 @@ impl Notes {
     }
 }
 
-pub(super) fn open(src: &dyn Source) -> Result<File> {
+pub(super) fn open(src: &dyn Source, files: Option<&dyn Files>) -> Result<File> {
     let file = hdf5::File::open(src)?;
     let root = file.root(src)?;
     let notes = Notes { all: file.notes().to_vec(), ..Notes::default() };
     let mut reader = Reader {
         src,
+        files,
         file,
         groups: Vec::new(),
         types: Vec::new(),
@@ -202,7 +204,10 @@ impl Reader<'_> {
     }
 
     fn dataset(&mut self, group: usize, name: String, object: &Object) -> Result<()> {
-        let dataset = object.dataset(self.src)?;
+        let dataset = match self.files {
+            Some(files) => object.dataset_with(self.src, files),
+            None => object.dataset(self.src),
+        }?;
         for note in dataset.notes() {
             self.notes.count(note, &name);
         }
@@ -714,14 +719,14 @@ pub(super) fn written(dataset: &Dataset, selection: &Selection) -> Selection {
 }
 
 pub(super) fn read(
-    src: &dyn Source,
+    (src, files): (&dyn Source, Option<&dyn Files>),
     variable: &Variable,
     dataset: &Dataset,
     selection: &Selection,
     control: &Control<'_>,
 ) -> Result<(Values, Vec<String>)> {
     let part = written(dataset, selection);
-    let (values, notes) = read_written(src, variable, dataset, &part, control)?;
+    let (values, notes) = read_written((src, files), variable, dataset, &part, control)?;
     if part.count == selection.count {
         return Ok((values, notes));
     }
@@ -751,12 +756,16 @@ pub(super) fn read(
 /// Reads a selection the dataset has all of. A large one goes in pieces, so the bytes and the
 /// numbers made of them aren't all held at once.
 fn read_written(
-    src: &dyn Source,
+    (src, files): (&dyn Source, Option<&dyn Files>),
     variable: &Variable,
     dataset: &Dataset,
     selection: &Selection,
     control: &Control<'_>,
 ) -> Result<(Values, Vec<String>)> {
+    let read_bytes = |selection: &Selection| match files {
+        Some(files) => dataset.read_with(src, files, selection, control),
+        None => dataset.read(src, selection, control),
+    };
     let datatype = variable.datatype;
     let mut out = Values::none_of(datatype);
     let count = selection.count.iter().try_fold(1_u64, |n, &c| n.checked_mul(c)).unwrap_or(u64::MAX);
@@ -765,7 +774,7 @@ fn read_written(
     let total = count.saturating_mul(size);
     let mut notes: Vec<String> = Vec::new();
     let Some(axis) = axis.filter(|_| total > PIECE) else {
-        let values = dataset.read(src, selection, control)?;
+        let values = read_bytes(selection)?;
         notes.extend_from_slice(values.notes());
         out.reserve(values.len())?;
         extend(&mut out, values, datatype)?;
@@ -792,7 +801,7 @@ fn read_written(
         if let (Some(s), Some(c)) = (piece.start.get_mut(axis), piece.count.get_mut(axis)) {
             (*s, *c) = (from, count);
         }
-        let values = dataset.read(src, &piece, control)?;
+        let values = read_bytes(&piece)?;
         for note in values.notes() {
             if !notes.contains(note) {
                 notes.push(note.clone());
