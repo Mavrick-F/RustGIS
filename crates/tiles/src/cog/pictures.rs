@@ -16,7 +16,9 @@ const MOST: u64 = if cfg!(target_arch = "wasm32") { 32 << 20 } else { 96 << 20 }
 /// Pieces this close in the file are read in one request, with the bytes between them.
 const GAP: u64 = 16 << 10;
 /// The least one request reads: a tile's header is a few bytes, and what follows it is needed next.
-const LEAST: u64 = 4 << 10;
+/// This much holds the header and the coarsest resolution of most tiles of a Sentinel-2 band, so
+/// that an overview takes one request a tile, not two, for about the same bytes.
+const LEAST: u64 = 12 << 10;
 /// The blocks read together at most.
 const TOGETHER: usize = 64;
 
@@ -111,6 +113,21 @@ fn round(of: Of, have: Sparse, blocks: Vec<Block>) {
     };
     let mut ranges = Vec::new();
     let mut waiting: Vec<Block> = Vec::new();
+    // What all of them need together, first. A failure there is left to each block to tell.
+    let mut blocks = blocks;
+    let level = blocks.first().map_or(0, |((l, _), _)| *l);
+    if blocks.len() > 1
+        && blocks.iter().all(|((l, _), _)| *l == level)
+        && let (Some(picture), Some(l)) = (&of.info.layout.picture, of.info.layout.levels.get(level))
+    {
+        let at: Vec<u32> = blocks.iter().map(|((_, i), _)| *i).collect();
+        if let Some(Ok(need)) = picture.blocks_need(&have, l, &at)
+            && !need.is_empty()
+        {
+            ranges.extend(need.into_iter().map(|r| (r.start, r.end)));
+            waiting.append(&mut blocks);
+        }
+    }
     for (at, done) in blocks {
         let need = needs(at).and_then(|need| {
             if !need.is_empty() {
@@ -268,7 +285,7 @@ mod tests {
     #[test]
     fn near_ranges_are_one_request_and_nothing_is_asked_past_the_end() {
         let have = Sparse::default().with_len(100_000);
-        assert_eq!(requests(&have, vec![(50_000, 50_010), (100, 200), (300, 5_000), (50_020, 50_020)]), [(100, 4_900), (50_000, 4_096)]);
+        assert_eq!(requests(&have, vec![(50_000, 50_010), (100, 200), (300, 5_000), (50_020, 50_020)]), [(100, 12_288), (50_000, 12_288)]);
         assert_eq!(requests(&have, vec![(99_990, 100_500)]), [(99_990, 10)]);
         // Never into a part held.
         let have = have.with(1_000, vec![0; 10]);

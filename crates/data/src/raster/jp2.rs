@@ -17,7 +17,7 @@ use std::sync::Arc;
 use rustgis_jpeg2000::{ChannelKind, Colourspace, Control, Decoded, Error, Image, Need, Request, Source};
 use tiff::decoder::DecodingResult;
 
-use super::cog::{Layout, Level, Parse, Sparse};
+use super::cog::{Gap, Layout, Level, Parse, Sparse};
 use super::{ColorHint, Crs, Exact, GeoTransform, Part, PartRead, Raster, Uncounted, geotiff, pam};
 use crate::loss::{LossCode, Note, Notes};
 use crate::{DataError, Result};
@@ -272,13 +272,41 @@ impl Picture {
     /// decoded. Get them all, add them, and ask again.
     pub fn block_needs(&self, have: &Sparse, l: &Level, index: u32) -> Result<Vec<Range<u64>>> {
         let Some(request) = self.request(l, index) else { return Err(err("no such block")) };
-        match self.image.probe(have, &request) {
-            Ok(Need { ranges, .. }) => {
-                Ok(ranges.into_iter().filter(|r| r.start < r.end && have.span(r.start, (r.end - r.start) as usize).is_err()).collect())
-            }
+        self.needs(have, &request)
+    }
+
+    fn needs(&self, have: &Sparse, request: &Request) -> Result<Vec<Range<u64>>> {
+        match self.image.probe(have, request) {
+            // From the first byte not held: a range often starts with a header already read.
+            Ok(Need { ranges, .. }) => Ok(ranges
+                .into_iter()
+                .filter(|r| r.start < r.end)
+                .filter_map(|r| match have.span(r.start, (r.end - r.start) as usize) {
+                    Ok(_) => None,
+                    Err(Gap::Missing(from, _)) => Some(from.clamp(r.start, r.end - 1)..r.end),
+                    Err(Gap::PastEnd) => Some(r),
+                })
+                .collect()),
             Err(Error::Missing { at, len }) => Ok(std::iter::once(at..at.saturating_add(len)).collect()),
             Err(e) => Err(fail(e)),
         }
+    }
+
+    /// The bytes the blocks `at` of level `l` need together, as [`Picture::block_needs`] gives one's:
+    /// the file's tiles are found in fewer round trips when all those wanted are known. `None` when
+    /// the blocks don't make a whole rectangle.
+    pub fn blocks_need(&self, have: &Sparse, l: &Level, at: &[u32]) -> Option<Result<Vec<Range<u64>>>> {
+        let reduce = u8::try_from(l.ifd).ok()?;
+        let place = |i: &u32| (i % l.across().max(1), i / l.across().max(1));
+        let (x0, x1) = (at.iter().map(|i| place(i).0).min()?, at.iter().map(|i| place(i).0).max()?);
+        let (y0, y1) = (at.iter().map(|i| place(i).1).min()?, at.iter().map(|i| place(i).1).max()?);
+        let (across, down) = (x1 - x0 + 1, y1 - y0 + 1);
+        if u64::from(across) * u64::from(down) > at.len() as u64 {
+            return None;
+        }
+        let (x, y) = (x0.checked_mul(l.tile_width)?, y0.checked_mul(l.tile_height)?);
+        let (w, h) = (across.checked_mul(l.tile_width)?, down.checked_mul(l.tile_height)?);
+        Some(self.needs(have, &self.window(reduce, x, y, w, h)?))
     }
 
     /// Where the file's tiles are, once all were found, to give [`Picture::restore_index`].
