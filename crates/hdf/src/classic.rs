@@ -126,7 +126,9 @@ impl<'a> Head<'a> {
 
     fn name(&mut self) -> Parsed<String> {
         let len = self.count()?;
-        Ok(String::from_utf8_lossy(self.padded(len)?).into_owned())
+        // Some programs count zeros at the end of a name, which is over at the first.
+        let name = self.padded(len)?.split(|&b| b == 0).next().unwrap_or_default();
+        Ok(String::from_utf8_lossy(name).into_owned())
     }
 
     /// The number of entries of a list that starts with `tag`, or with zeros when it is empty.
@@ -159,7 +161,8 @@ impl<'a> Head<'a> {
             let Some(len) = len.checked_mul(datatype.size() as u64) else {
                 return wrong(format!("the attribute \"{name}\" is too long"));
             };
-            let values = Values::from_be_bytes(datatype, self.padded(len)?);
+            let mut values = Values::none_of(datatype);
+            values.extend_bytes(self.padded(len)?, true, 1);
             attributes.push(Attribute { name, datatype, values });
         }
         Ok(attributes)
@@ -335,9 +338,9 @@ impl File {
             return Err(Error::TooLarge(format!("the selection is over the limit of {} bytes: read a smaller part", control.max_bytes)));
         };
         src.prepare(&self.plan(variable, selection)?)?;
-        let mut out = Values::from_be_bytes(datatype, &[]);
+        let mut out = Values::none_of(datatype);
         let values = total / size.max(1);
-        out.reserve(values).map_err(|_| Error::TooLarge(format!("not enough memory for {total} bytes")))?;
+        out.reserve(values)?;
         let step = usize::try_from(window.step).unwrap_or(1).max(1);
         // Whole steps, so each piece starts with a value that is wanted.
         let piece = PIECE / (size * step) as u64 * (size * step) as u64;
@@ -349,7 +352,7 @@ impl File {
                     control.check()?;
                 }
                 let part = len.min(piece);
-                out.extend_be(&src.read(from, part as usize)?, step);
+                out.extend_bytes(&src.read(from, part as usize)?, true, step);
                 from += part;
                 len -= part;
             }
