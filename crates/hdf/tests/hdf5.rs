@@ -273,6 +273,10 @@ fn numbers_of_every_layout() {
     let odd = read(&bytes, "/bits_37");
     assert_eq!(odd.to_i128().unwrap(), [-5, 4, 3, -2, 1, 0]);
     assert_eq!(odd.to_le_bytes().unwrap()[..8], (-5_i64).to_le_bytes());
+    for (path, ..) in expected("types") {
+        let values = read(&bytes, &path);
+        assert_eq!(values.to_le_bytes(), values.clone().into_le_bytes(), "{path}");
+    }
     assert_eq!(read(&bytes, "/vax_f").to_le_bytes().unwrap()[8..12], (-2.5_f32).to_le_bytes());
 
     for name in ["old", "new"] {

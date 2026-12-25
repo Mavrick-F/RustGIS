@@ -10,6 +10,46 @@ use super::heap::GlobalHeap;
 use super::region::Region;
 use crate::{Error, Result, Source, collect, zeroed};
 
+/// Runs `$body` with `$n` as a size the compiler knows, which lets it swap many bytes at once.
+macro_rules! sized {
+    ($size:expr, $n:ident => $body:expr, $other:expr) => {
+        match $size {
+            2 => {
+                const $n: usize = 2;
+                $body
+            }
+            4 => {
+                const $n: usize = 4;
+                $body
+            }
+            8 => {
+                const $n: usize = 8;
+                $body
+            }
+            _ => $other,
+        }
+    };
+}
+
+/// Turns round the bytes of every element.
+fn swap(size: usize, bytes: &mut [u8]) {
+    sized!(size, N => bytes.as_chunks_mut::<N>().0.iter_mut().for_each(|b| b.reverse()),
+        bytes.chunks_exact_mut(size.max(1)).for_each(<[u8]>::reverse));
+}
+
+/// Copies elements with their bytes turned round.
+fn swap_into(size: usize, from: &[u8], to: &mut [u8]) {
+    sized!(size, N => {
+        for (to, from) in to.as_chunks_mut::<N>().0.iter_mut().zip(from.as_chunks::<N>().0) {
+            *to = *from;
+            to.reverse();
+        }
+    }, {
+        to.copy_from_slice(from);
+        swap(size, to);
+    });
+}
+
 /// The elements a read returned.
 #[derive(Debug, Clone)]
 pub struct Values {
@@ -146,34 +186,57 @@ impl Values {
     /// made of others are an error.
     pub fn to_le_bytes(&self) -> Result<Vec<u8>> {
         let mut bytes = zeroed(self.bytes.len())?;
-        bytes.copy_from_slice(&self.bytes);
+        // Swapped on the way: a second pass over the copy took as long again.
+        if self.is_swapped() {
+            swap_into(self.datatype.size, &self.bytes, &mut bytes);
+        } else {
+            bytes.copy_from_slice(&self.bytes);
+            self.make_little(&mut bytes)?;
+        }
+        Ok(bytes)
+    }
+
+    /// [`to_le_bytes`](Self::to_le_bytes) in the memory these values have, so without a copy.
+    pub fn into_le_bytes(mut self) -> Result<Vec<u8>> {
+        let mut bytes = std::mem::take(&mut self.bytes);
+        self.make_little(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Whether the elements are numbers that differ from a little-endian machine's just in the
+    /// order of their bytes.
+    fn is_swapped(&self) -> bool {
+        number(&self.datatype).is_some_and(|n| n.plain(self.datatype.size).is_some() && n.order() == Order::Big)
+    }
+
+    fn make_little(&self, bytes: &mut [u8]) -> Result<()> {
         let size = self.datatype.size;
         let Some(number) = number(&self.datatype) else {
             return match self.datatype.class {
-                Class::Text { .. } | Class::Opaque { .. } => Ok(bytes),
+                Class::Text { .. } | Class::Opaque { .. } => Ok(()),
                 _ => Err(not_numbers(&self.datatype)),
             };
         };
+        let is_float = matches!(number.0, Class::Float(_));
         let mut set = |value: &dyn Fn(&[u8]) -> u128| {
             for element in bytes.chunks_exact_mut(size) {
                 let value = value(element).to_le_bytes();
                 element.iter_mut().zip(value).for_each(|(to, from)| *to = from);
             }
         };
-        let is_float = matches!(number.0, Class::Float(_));
         match (number.plain(size), number.order(), size) {
             (Some(_), Order::Little, _) => {}
-            (Some(_), Order::Big, _) => bytes.chunks_exact_mut(size).for_each(<[u8]>::reverse),
+            (Some(_), Order::Big, _) => swap(size, bytes),
             (None, _, 4) if is_float => set(&|element| (number.to_f64(element) as f32).to_bits().into()),
             (None, _, 8) if is_float => set(&|element| number.to_f64(element).to_bits().into()),
             _ if !is_float => {
                 set(&|element| number.to_integer(element).unwrap_or_default() as u128);
             }
-            (_, Order::Big, _) => bytes.chunks_exact_mut(size).for_each(<[u8]>::reverse),
+            (_, Order::Big, _) => swap(size, bytes),
             (_, Order::Little, _) => {}
             (_, Order::Vax, _) => return Err(Error::Unsupported(format!("a VAX number of {size} bytes"))),
         }
-        Ok(bytes)
+        Ok(())
     }
 
     /// The elements as 64-bit floating-point numbers: the nearest one where a number has more

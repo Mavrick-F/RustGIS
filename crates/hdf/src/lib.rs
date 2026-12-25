@@ -10,7 +10,7 @@ mod source;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use source::LocalFile;
-pub use source::Source;
+pub use source::{Source, coalesce};
 
 /// What can go wrong reading a file.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]

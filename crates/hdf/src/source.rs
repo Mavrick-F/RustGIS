@@ -27,7 +27,8 @@ pub trait Source: Sync {
 
     /// Told before a step reads all of `ranges`. A source that fetches can note every range it
     /// doesn't hold, fail with [`Error::Missing`] for the first, and get them all at once; one
-    /// that holds everything needs nothing here.
+    /// that holds everything needs nothing here. A window can be hundreds of rows with little
+    /// between them: [`coalesce`] joins those.
     fn prepare(&self, ranges: &[Range<u64>]) -> Result<()> {
         let _ = ranges;
         Ok(())
@@ -37,6 +38,28 @@ pub trait Source: Sync {
     fn is_empty(&self) -> bool {
         self.len() == Some(0)
     }
+}
+
+/// Joins ranges to fetch, so that there are fewer: those at most `gap` bytes apart become one, as
+/// long as it stays within `most` bytes. They come back in the order of the file, without empty
+/// ones or overlaps. Nothing a range asks for is left out, so one over `most` bytes stays whole.
+///
+/// ```
+/// # use rustgis_hdf::coalesce;
+/// assert_eq!(coalesce(&[500..600, 0..100, 110..200], 50, 1 << 20), [0..200, 500..600]);
+/// ```
+pub fn coalesce(ranges: &[Range<u64>], gap: u64, most: u64) -> Vec<Range<u64>> {
+    let mut sorted: Vec<Range<u64>> = ranges.iter().filter(|r| r.start < r.end).cloned().collect();
+    sorted.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut out: Vec<Range<u64>> = Vec::new();
+    for range in sorted {
+        match out.last_mut() {
+            Some(last) if range.start < last.end => last.end = last.end.max(range.end),
+            Some(last) if range.start - last.end <= gap && range.end - last.start <= most => last.end = range.end,
+            _ => out.push(range),
+        }
+    }
+    out
 }
 
 impl Source for [u8] {
@@ -125,5 +148,40 @@ impl Source for LocalFile {
             std::io::ErrorKind::UnexpectedEof => Error::Truncated { at },
             _ => Error::Read(format!("the file can't be read: {error}")),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn near_ranges_are_joined() {
+        let rows: Vec<Range<u64>> = (0..300).map(|n| n * 1000..n * 1000 + 300).collect();
+        assert_eq!(coalesce(&rows, 700, u64::MAX), vec![0..299_300]);
+        assert_eq!(coalesce(&rows, 699, u64::MAX), rows);
+        // Ten rows to a request, and none past the limit.
+        let joined = coalesce(&rows, 700, 10_000);
+        assert_eq!((joined.len(), &joined[0]), (30, &(0..9300)));
+        assert!(joined.iter().all(|r| r.end - r.start <= 10_000));
+    }
+
+    #[test]
+    fn every_byte_asked_for_is_covered_once() {
+        let ranges = [50..60, 0..10, 5..20, 30..30, 55..58, 100..500, 90..95, u64::MAX - 5..u64::MAX];
+        for gap in [0, 10, 40, u64::MAX] {
+            for most in [0, 25, 1000, u64::MAX] {
+                let joined = coalesce(&ranges, gap, most);
+                assert!(joined.windows(2).all(|w| w[0].end <= w[1].start), "{joined:?}");
+                for range in ranges.iter().filter(|r| !r.is_empty()) {
+                    assert_eq!(
+                        joined.iter().filter(|j| j.start <= range.start && j.end >= range.end).count(),
+                        1,
+                        "{range:?} in {joined:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(coalesce(&[], 1, 1), []);
     }
 }
