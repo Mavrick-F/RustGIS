@@ -17,6 +17,8 @@ use crate::symbology::{Glyph, LineCap, LineJoin, MAX_LINE_MARKER_SIZE, Marker, P
 use crate::{Rgba, cim::NoteKind};
 use rustgis_data::loss::LossCode;
 
+const SYMBOL: LossCode = LossCode::ApproximatedArcgisSymbol;
+
 /// How deep markers may hold markers.
 const MAX_DEPTH: usize = 4;
 /// The most pieces one marker is made of.
@@ -182,10 +184,10 @@ pub(super) fn layer(v: &Value, ctx: &mut Ctx, depth: usize) -> Vec<Piece> {
 }
 
 /// How far a marker `w` by `h` points moves for its anchor point to be at the point.
-fn anchor(v: &Value, w: f64, h: f64) -> Affine {
+fn anchor(v: &Value, w: f64, h: f64, ctx: &mut Ctx) -> Affine {
     let Some(a) = get(v, "anchorPoint") else { return Affine::ONE };
     let (x, y) = (num_or(a, "x", 0.0), num_or(a, "y", 0.0));
-    let (w, h) = if word(v, "anchorPointUnits", &["Relative", "Absolute"]) == "Absolute" { (1.0, 1.0) } else { (w, h) };
+    let (w, h) = if word(v, "anchorPointUnits", &["Relative", "Absolute"], SYMBOL, ctx) == "Absolute" { (1.0, 1.0) } else { (w, h) };
     Affine::shift(-x * w, -y * h)
 }
 
@@ -207,7 +209,7 @@ fn vector(v: &Value, ctx: &mut Ctx, depth: usize) -> Vec<Piece> {
     }
     let k = size / height;
     let [cx, cy] = frame.middle();
-    let to = Affine::shift(-cx, -cy).then(Affine::scale(k, k)).then(anchor(v, frame.width() * k, frame.height() * k));
+    let to = Affine::shift(-cx, -cy).then(Affine::scale(k, k)).then(anchor(v, frame.width() * k, frame.height() * k, ctx));
     let pen = if flag(v, "scaleSymbolsProportionally") { k } else { 1.0 };
     let mut out = Vec::new();
     // Unlike symbol layers, graphics are listed bottom first.
@@ -232,7 +234,8 @@ fn vector(v: &Value, ctx: &mut Ctx, depth: usize) -> Vec<Piece> {
             let near = 0.01 * (b.width() + b.height());
             all.0[0] >= b.0[0] - near && all.0[1] >= b.0[1] - near && all.0[2] <= b.0[2] + near && all.0[3] <= b.0[3] + near
         };
-        let whole = by.is_some_and(|(b, upright)| upright && ink().is_none_or(|all| within(b, all)));
+        let kept = word(c, "clippingType", &["Intersect", "Subtract"], SYMBOL, ctx) != "Subtract";
+        let whole = kept && by.is_some_and(|(b, upright)| upright && ink().is_none_or(|all| within(b, all)));
         if !whole {
             ctx.approximated(LossCode::ApproximatedArcgisSymbol, "markers clipped to a shape, drawn whole");
         }
@@ -302,15 +305,20 @@ fn graphic(geometry: &Value, v: &Value, words: &str, pen: f64, k: f64, ctx: &mut
             let size = num_or(v, "height", 10.0) * pen / k;
             let fill = get(v, "symbol").and_then(|s| area_colour(s, ctx)).unwrap_or(Rgba::rgb(0, 0, 0));
             // Placed by its middle: about a third of its size above its baseline.
-            let up = match word(v, "verticalAlignment", &["Top", "Center", "Baseline", "Bottom"]) {
+            let up = match word(v, "verticalAlignment", &["Top", "Center", "Baseline", "Bottom"], SYMBOL, ctx) {
                 "Top" => -0.5,
                 "Center" => 0.0,
                 _ => 0.35,
             };
-            let across = match word(v, "horizontalAlignment", &["Left", "Center", "Right", "Justify"]) {
+            let across = match word(v, "horizontalAlignment", &["Left", "Center", "Right", "Justify"], SYMBOL, ctx) {
                 "Left" => 0.3,
                 "Right" => -0.3,
                 _ => 0.0,
+            };
+            let ch = match word(v, "textCase", &["Normal", "LowerCase", "Allcaps"], SYMBOL, ctx) {
+                "LowerCase" => ch.to_lowercase().next().unwrap_or(ch),
+                "Allcaps" => ch.to_uppercase().next().unwrap_or(ch),
+                _ => ch,
             };
             let glyph = Glyph::new(ch, text(v, "fontFamilyName"));
             let at = [x + across * size, y + up * size];
@@ -405,17 +413,17 @@ pub(super) fn pen(l: &Value, fx: &Effects, ctx: &mut Ctx) -> Option<Pen> {
     if c.a() == 0 || width <= 0.0 {
         return None;
     }
-    let (cap, join) = ends(l);
+    let (cap, join) = ends(l, ctx);
     Some(Pen { colour: c, width, cap, join, miter: num_or(l, "miterLimit", 10.0).max(1.0), dash: fx.dash.clone() })
 }
 
-pub(super) fn ends(l: &Value) -> (LineCap, LineJoin) {
-    let cap = match word(l, "capStyle", &["Butt", "Round", "Square"]) {
+pub(super) fn ends(l: &Value, ctx: &mut Ctx) -> (LineCap, LineJoin) {
+    let cap = match word(l, "capStyle", &["Butt", "Round", "Square"], SYMBOL, ctx) {
         "Butt" => LineCap::Butt,
         "Square" => LineCap::Square,
         _ => LineCap::Round,
     };
-    let join = match word(l, "joinStyle", &["Bevel", "Round", "Miter"]) {
+    let join = match word(l, "joinStyle", &["Bevel", "Round", "Miter"], SYMBOL, ctx) {
         "Bevel" => LineJoin::Bevel,
         "Miter" => LineJoin::Miter,
         _ => LineJoin::Round,
@@ -429,11 +437,13 @@ fn character(v: &Value, ctx: &mut Ctx) -> Vec<Piece> {
     let font = text(v, "fontFamilyName");
     let c = get(v, "symbol").and_then(|s| area_colour(s, ctx));
     let Some(c) = c.filter(|c| c.a() > 0) else { return Vec::new() };
-    let to = Affine::scale(num_or(v, "scaleX", 1.0), 1.0).then(anchor(v, size, size));
+    let to = Affine::scale(num_or(v, "scaleX", 1.0), 1.0).then(anchor(v, size, size, ctx));
     if !glyph::is_symbol_font(font, code) {
         let Some(ch) = char::from_u32(code) else { return Vec::new() };
         let glyph = Glyph::new(ch, font);
-        return vec![Piece::Glyph { glyph, size, at: [0.0, 0.0], angle: 0.0, colour: c, outline: None }.moved(anchor(v, size, size), 1.0)];
+        return vec![
+            Piece::Glyph { glyph, size, at: [0.0, 0.0], angle: 0.0, colour: c, outline: None }.moved(anchor(v, size, size, ctx), 1.0),
+        ];
     }
     let (parts, known) = glyph::shape(font, code);
     if known {
@@ -466,7 +476,7 @@ fn picture(v: &Value, ctx: &mut Ctx) -> Vec<Piece> {
     if (stretched - 1.0).abs() > 0.01 {
         ctx.approximated(LossCode::ApproximatedArcgisSymbol, "stretched marker pictures, drawn in proportion");
     }
-    vec![Piece::Image { picture, width, aspect, at: [0.0, 0.0], angle: 0.0 }.moved(anchor(v, width, height), 1.0)]
+    vec![Piece::Image { picture, width, aspect, at: [0.0, 0.0], angle: 0.0 }.moved(anchor(v, width, height, ctx), 1.0)]
 }
 
 /// `pieces` as few marks as draw them, bottom first. Areas and lines are one mark, about the

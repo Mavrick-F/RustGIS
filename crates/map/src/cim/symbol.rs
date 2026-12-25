@@ -57,6 +57,7 @@ impl Drawn {
 /// order (`symbolLayerDrawing`), 0 the lowest.
 pub(super) type Levels = BTreeMap<String, u8>;
 
+const SYMBOL: LossCode = LossCode::ApproximatedArcgisSymbol;
 /// The most symbol layers read of one symbol.
 const MAX_LAYERS: usize = 256;
 
@@ -201,7 +202,10 @@ impl Effects {
                 // No pattern, or one without gaps, is a solid line.
                 let gaps: f64 = steps.iter().skip(1).step_by(2).sum();
                 if gaps > 0.0 {
-                    let ending = word(e, "lineDashEnding", &ENDINGS);
+                    let ending = word(e, "lineDashEnding", &ENDINGS, SYMBOL, ctx);
+                    if ending == "Custom" {
+                        ctx.approximated(SYMBOL, "dash patterns ending at a place of their own, run past it");
+                    }
                     self.dash_ends = match ending {
                         "HalfPattern" => DashEnds::HalfDash,
                         "HalfGap" => DashEnds::HalfGap,
@@ -215,7 +219,7 @@ impl Effects {
             }
             "CIMGeometricEffectOffset" => {
                 self.offset += num_or(e, "offset", 0.0);
-                self.corners = Some(match word(e, "method", &["Mitered", "Bevelled", "Rounded", "Square"]) {
+                self.corners = Some(match word(e, "method", &["Mitered", "Bevelled", "Rounded", "Square"], SYMBOL, ctx) {
                     "Mitered" | "Square" => LineJoin::Miter,
                     "Bevelled" => LineJoin::Bevel,
                     _ => LineJoin::Round,
@@ -295,7 +299,7 @@ fn stroke(l: &Value, fx: &Effects, ctx: &mut Ctx) -> Option<LineStroke> {
     ctx.seen(l);
     let width = num_or(l, "width", 0.0);
     let c = shown.filter(|c| c.a() > 0 && width > 0.0)?;
-    let (cap, join) = marker::ends(l);
+    let (cap, join) = marker::ends(l, ctx);
     let dash: Vec<f32> = fx.dash.iter().map(|d| points(*d)).collect();
     let dash = if dash.is_empty() {
         None
@@ -475,7 +479,10 @@ impl Along {
                     ctx.seen(p);
                     return Vec::new();
                 }
-                let ending = word(p, "endings", &ENDINGS);
+                let ending = word(p, "endings", &ENDINGS, SYMBOL, ctx);
+                if ending == "Custom" {
+                    ctx.approximated(SYMBOL, "markers along lines ending at a place of their own, run past it");
+                }
                 let ends = match ending {
                     "WithMarkers" => MarkerEnds::AtEnds,
                     "WithFullGap" => MarkerEnds::FullGap,
@@ -495,7 +502,7 @@ impl Along {
             }
             "CIMMarkerPlacementOnLine" => {
                 let from = num_or(p, "startPointOffset", 0.0);
-                match word(p, "relativeTo", &["LineMiddle", "LineBeginning", "LineEnd", "SegmentMidpoint"]) {
+                match word(p, "relativeTo", &["LineMiddle", "LineBeginning", "LineEnd", "SegmentMidpoint"], SYMBOL, ctx) {
                     "LineBeginning" => vec![one(Placements::FIRST, from)],
                     "LineEnd" => vec![one(Placements::LAST, from)],
                     "SegmentMidpoint" => vec![one(Placements::SEGMENT_MIDDLES, from)],
@@ -507,7 +514,7 @@ impl Along {
                 // Facing out at both ends.
                 let begin = Along { flipped: turns, ..one(Placements::FIRST, from) };
                 let end = one(Placements::LAST, from);
-                match word(p, "extremityPlacement", &["Both", "JustBegin", "JustEnd", "None"]) {
+                match word(p, "extremityPlacement", &["Both", "JustBegin", "JustEnd", "None"], SYMBOL, ctx) {
                     "JustBegin" => vec![begin],
                     "JustEnd" => vec![end],
                     "None" => Vec::new(),
@@ -670,19 +677,26 @@ fn placed(l: &Value, marks: &[Mark], fx: &Effects, ctx: &mut Ctx) -> Vec<FillLay
             if !step.iter().all(|s| *s > 0.0) {
                 return Vec::new();
             }
-            if word(p, "gridType", &["Fixed", "Random", "RandomFixedQuantity"]).starts_with("Random") {
+            if word(p, "gridType", &["Fixed", "Random", "RandomFixedQuantity"], SYMBOL, ctx).starts_with("Random") {
                 ctx.approximated(LossCode::ApproximatedArcgisSymbol, "randomly placed fill markers, drawn on a regular grid");
             }
             if num_or(p, "gridAngle", 0.0) != 0.0 {
                 ctx.approximated(LossCode::ApproximatedArcgisSymbol, "grids of fill markers turned at an angle, drawn upright");
             }
-            if !matches!(word(p, "clipping", &["ClipAtBoundary", "Other"]), "" | "ClipAtBoundary") {
+            if !matches!(
+                word(p, "clipping", &["ClipAtBoundary", "RemoveIfCenterOutsideBoundary", "DoNotTouchBoundary", "DoNotClip"], SYMBOL, ctx),
+                "" | "ClipAtBoundary"
+            ) {
                 ctx.approximated(LossCode::ApproximatedArcgisSymbol, "fill markers kept whole at a polygon's edge, cut at it");
             }
             dotted(marks, step, flag(p, "shiftOddRows"), shift, ctx)
         }
         "CIMMarkerPlacementPolygonCenter" => {
             ctx.seen(p);
+            let method = word(p, "method", &["OnPolygon", "CenterOfMass", "BoundingBoxCenter"], SYMBOL, ctx);
+            if !matches!(method, "" | "OnPolygon") {
+                ctx.approximated(SYMBOL, "markers at a polygon's center of mass or its box's center, drawn at a center inside it");
+            }
             let clip = flag(p, "clipAtBoundary");
             marks.iter().map(|m| centred(m, shift, clip)).collect()
         }
@@ -755,12 +769,12 @@ fn gradient(l: &Value, ctx: &mut Ctx) -> Option<FillLayer> {
     let shades = get(l, "colorRamp").and_then(|r| ramp(r, "", ctx))?;
     ctx.approximated(LossCode::ApproximatedArcgisSymbol, "gradient fills, their extent only near ArcGIS's");
     // How much of the way the ramp takes; the rest is its last colour.
-    let part = if word(l, "gradientSizeUnits", &["Relative", "Absolute"]) == "Absolute" {
+    let part = if word(l, "gradientSizeUnits", &["Relative", "Absolute"], SYMBOL, ctx) == "Absolute" {
         1.0
     } else {
         (num_or(l, "gradientSize", 100.0) / 100.0).clamp(0.01, 1.0) as f32
     };
-    let discrete = word(l, "gradientType", &["Discrete", "Continuous"]) == "Discrete";
+    let discrete = word(l, "gradientType", &["Discrete", "Continuous"], SYMBOL, ctx) == "Discrete";
     let classes = num_or(l, "interval", 5.0).clamp(2.0, 14.0) as usize;
     let n = if discrete { classes } else { 12 };
     let stops = |outward: bool| {
@@ -777,7 +791,7 @@ fn gradient(l: &Value, ctx: &mut Ctx) -> Option<FillLayer> {
         Stops::new(all)
     };
     let (first, last) = (shades.at(0.0), shades.at(1.0));
-    let method = word(l, "gradientMethod", &["Linear", "Rectangular", "Circular", "Buffered"]);
+    let method = word(l, "gradientMethod", &["Linear", "Rectangular", "Circular", "Buffered"], SYMBOL, ctx);
     let (color, pattern) = match method {
         "Buffered" | "Rectangular" => {
             (first, FillPattern::Shapeburst { color2: last, stops: stops(false), discrete, distance: None, blur: 0, ignore_rings: false })

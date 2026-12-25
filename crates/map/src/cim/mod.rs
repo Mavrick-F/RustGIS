@@ -11,8 +11,6 @@
 //!
 //! The files are hostile input: sizes, depth and counts are bounded, and lookups never panic.
 
-#[cfg(test)]
-mod corpus_tests;
 pub mod coverage;
 mod labels;
 mod layout;

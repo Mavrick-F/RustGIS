@@ -331,13 +331,23 @@ fn collect(v: &Value, from: f64, to: f64, out: &mut Vec<Part>, ctx: &mut Ctx, de
             let path = if kind(v) == "CIMLinearContinuousColorRamp" {
                 Path::Lab
             } else {
-                match word(v, "interpolationSpace", &["", "RGB", "CMYK", "Gray", "HSV", "HLS", "", "XYZ", "LAB"]) {
-                    "HLS" | "HSL" => Path::Hsl,
+                match word(
+                    v,
+                    "interpolationSpace",
+                    &["RGB", "CMYK", "Gray", "HSV", "HLS", "XYZ", "LAB", "Spot"],
+                    LossCode::ApproximatedArcgisRenderer,
+                    ctx,
+                ) {
+                    "HLS" => Path::Hsl,
                     "LAB" => Path::Lch,
-                    _ => Path::Hsv,
+                    "" | "HSV" => Path::Hsv,
+                    _ => {
+                        ctx.approximated(LossCode::ApproximatedArcgisRenderer, "color ramps blended round a space without hues, by HSV");
+                        Path::Hsv
+                    }
                 }
             };
-            let turn = word(v, "polarDirection", &["Auto", "Clockwise", "Counterclockwise"]);
+            let turn = word(v, "polarDirection", &["Auto", "Clockwise", "Counterclockwise"], LossCode::ApproximatedArcgisRenderer, ctx);
             out.push(Part { from, to, how: How::Blend(a, b, path, turn.to_string()) });
             ctx.seen(v);
         }
