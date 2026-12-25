@@ -1130,6 +1130,8 @@ struct Ctx<'a> {
     /// ([`shadow::Pad`]), so that features just past the map cast their shadows onto it. Paths
     /// are clipped that much further out ([`Ctx::clip_box`]).
     past: f64,
+    /// Where, in map coordinates, the layer's fill patterns are laid from.
+    laid_from: Coord,
     /// Set when drawing the globe; coordinates are then longitude/latitude, not Web Mercator.
     globe: Option<Globe>,
     /// Point marker sprites drawn so far, by symbol and quarter-pixel offset.
@@ -5514,6 +5516,7 @@ fn standing(
             wireframe: false,
             cull: cull_extent(&v, CULL_MARGIN),
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -6258,6 +6261,7 @@ fn render_frame_attempt(
         wireframe: map.view.wireframe,
         cull: cull_extent(view, CULL_MARGIN),
         past: 0.0,
+        laid_from: Coord::new(0.0, 0.0),
         globe,
         sprites: Default::default(),
         bursts: Default::default(),
@@ -7667,7 +7671,7 @@ fn render_frame_attempt(
         // One with a drop shadow draws its features as far past the map as their shadows reach.
         let scaled_ctx;
         let _sprites_untracked;
-        let ctx = if size_factor == 1.0 && shadow_reach == 0.0 {
+        let ctx = if size_factor == 1.0 && shadow_reach == 0.0 && !layer.domain_patterns {
             &ctx
         } else {
             // Its own sprite cache: the sprites are drawn at the scaled size.
@@ -7677,6 +7681,7 @@ fn render_frame_attempt(
                 ppp: ctx.ppp * size_factor,
                 cull,
                 past: shadow_px,
+                laid_from: if layer.domain_patterns { rustgis_map::projection::pattern_origin(&key) } else { ctx.laid_from },
                 sprites: Default::default(),
                 bursts: std::rc::Rc::clone(&ctx.bursts),
                 ..ctx
@@ -9170,7 +9175,7 @@ fn render_frame_attempt(
                 let label_factor = layer.size_factor(label_scale);
                 // Each class's font, where it is installed. An export (`full_res_rasters`: see
                 // `render_frame`'s contract) waits for the font index; a frame on screen doesn't.
-                let find = if full_res_rasters { families::find } else { families::find_ready };
+                let find = if full_res_rasters { families::find_like } else { families::find_ready };
                 let class_fonts: Vec<Option<u16>> = labels.in_order().map(|c| c.font.as_deref().and_then(find)).collect();
                 let classes = rustgis_map::LabelMatcher::with_env(labels, ds_ptr, chunk_label_env);
                 // Whether a class labels lines along them: those take the stretch of a line in
@@ -9214,10 +9219,12 @@ fn render_frame_attempt(
                 // Whether a class's polygon labels go to a place inside (#3268): in view too
                 // when their label point isn't (#3276).
                 let goes_inside = |class: &rustgis_map::LabelClass, g: &Geometry| {
-                    class.other_positions && class.places_inside_polygons() && matches!(g, Geometry::Polygon(_))
+                    class.other_positions && class.in_view.is_none() && class.places_inside_polygons() && matches!(g, Geometry::Polygon(_))
                 };
-                let any_inside =
-                    labels.in_order().zip(&label_fields).any(|(c, f)| f.is_some() && c.other_positions && c.places_inside_polygons());
+                let any_inside = labels
+                    .in_order()
+                    .zip(&label_fields)
+                    .any(|(c, f)| f.is_some() && c.other_positions && c.in_view.is_none() && c.places_inside_polygons());
                 let any_part = labels.in_order().zip(&label_fields).any(|(c, f)| f.is_some() && c.parts_in_view().is_some());
                 // Labels moved by hand (the Move Label tool): any class's, its feature known by
                 // its id. Where one was put is in view or not whatever its feature's place.
@@ -9365,7 +9372,12 @@ fn render_frame_attempt(
                     // A line's longest part on the screen, for the classes placed along it: worked
                     // out once (its path each way too), for the first that asks.
                     let mut screen_line: Option<Option<std::sync::Arc<line_labels::Line>>> = None;
-                    let marker = if is_point { styler.symbol(row).size } else { 0.0 };
+                    let (marker, round) = if is_point {
+                        let s = styler.symbol(row);
+                        (s.size, s.marker == rustgis_map::Marker::Circle)
+                    } else {
+                        (0.0, false)
+                    };
                     // Bigger polygons get priority.
                     let area = match g {
                         Geometry::Polygon(_) => {
@@ -9481,6 +9493,8 @@ fn render_frame_attempt(
                         // says (points, as the text's size), unless along a line.
                         let nudged = |(x, y): (f32, f32), p: LabelPlacement| {
                             let (dx, dy) = p.offset(bw, bh, marker, is_point);
+                            let (bx, by) = if class.hugs && round { p.hug(marker) } else { (0.0, 0.0) };
+                            let (dx, dy) = (dx + bx, dy + by);
                             let (dx, dy) = ((dx + class.offset[0] * 1.33) * label_factor, (dy + class.offset[1] * 1.33) * label_factor);
                             (x + dx, y + dy)
                         };
@@ -9924,16 +9938,41 @@ fn render_frame_attempt(
                                     |(w, h): (f32, f32)| u8::from(first.holds((f64::from(w * label_factor), f64::from(h * label_factor))));
                                 inside = (holds((bw, bh)) * AS_BUILT) | (holds(two) * ON_TWO);
                             }
+                            // One label with its place taken tries others near it in that part; locked, all
+                            // stand for the one it took.
+                            let mut others: Vec<(f32, f32)> = Vec::new();
+                            if class.other_positions
+                                && at.len() == 1
+                                && let Some(first) = found.first()
+                            {
+                                others = match at.first().filter(|_| held.is_some()) {
+                                    Some(held) => vec![*held; seen_labels::OTHERS],
+                                    None => first
+                                        .others((shown_w, shown_h), size)
+                                        .into_iter()
+                                        .filter_map(|(x, y)| from_shown((x as f32, y as f32)))
+                                        .collect(),
+                                };
+                            }
                             if display.locked && lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
                                 let on_map = |(x, y): (f32, f32)| match &globe {
                                     Some(globe) => globe.inverse(f64::from(x), f64::from(y)),
                                     None => flat.inverse(view.camera.to_map(f64::from(x), f64::from(y), view.width, view.height)),
                                 };
-                                line_places = Some(LinePlaces {
-                                    anchors: at.first().map(|p| on_map(*p)).into_iter().collect(),
-                                    ..Default::default()
-                                });
+                                // Kept at a set number of places, as a lock counts its forms by them.
+                                if class.other_positions {
+                                    others.resize(seen_labels::OTHERS, (f32::NAN, f32::NAN));
+                                }
+                                let built: Vec<_> = at.first().into_iter().chain(&others).map(|p| on_map(*p)).collect();
+                                let anchors = built.iter().copied().cycle().take(built.len() * numbered.count()).collect();
+                                line_places = Some(LinePlaces { anchors, ..Default::default() });
                             }
+                            line_alternatives.extend(others.into_iter().map(|at| LabelPlace {
+                                way: Some(class.placement),
+                                angle: turned,
+                                fits: EVERY_FORM,
+                                ..LabelPlace::from(place_at(at, class.placement))
+                            }));
                             for (i, at) in at.into_iter().enumerate() {
                                 let (x, y) = place_at(at, class.placement);
                                 places.push((i, x, y, turned, Vec::new()));
@@ -19686,6 +19725,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -19732,6 +19772,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -19790,6 +19831,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22717,6 +22759,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22746,6 +22789,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22892,6 +22936,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22903,6 +22948,7 @@ mod tests {
             wireframe: true,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22915,6 +22961,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22927,6 +22974,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22945,6 +22993,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22981,6 +23030,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -23128,6 +23178,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -23164,6 +23215,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -24784,6 +24836,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -24856,6 +24909,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),

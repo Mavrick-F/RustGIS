@@ -425,10 +425,12 @@ mod tests {
     }
 
     #[test]
-    fn a_double_scale_bar_is_said() {
+    fn a_double_scale_bar_has_two_rows() {
         let bar = |style: &str| json!({"type": "CIMDoubleFillScaleBar", "frame": ring(1.0, 1.0, 3.0, 1.5), "units": {"uwkid": 9001}, "style": style, "division": 5});
         assert_eq!(layout(json!([frame("A"), bar("Alternating")])).1, 0);
-        assert_eq!(layout(json!([frame("A"), bar("DoubleAlternating")])).1, 1);
+        let (l, notes) = layout(json!([frame("A"), bar("DoubleAlternating")]));
+        assert!(matches!(&l.layout.elements[1].kind, ElementKind::ScaleBar { marks: Some(m), .. } if m.double) && notes == 0);
+        assert_eq!(layout(json!([frame("A"), bar("Hollow")])).1, 1);
         // With no map frame to measure, it is left out.
         let (l, notes) = layout(json!([bar("Alternating")]));
         assert_eq!((l.layout.elements.len(), notes), (0, 1));
@@ -454,7 +456,8 @@ mod tests {
         assert_eq!((*columns, *show_layer_names), (2, LayerNames::Hidden));
         // A class's label comes out at its 12 points.
         assert!((text_size * LEGEND_LABEL_PT / LEGEND_TEXT_PT - 12.0).abs() < 1e-9);
-        assert_eq!((styles.title.size, styles.title.bold), (None, Some(false)));
+        // 16 points, beside labels of 12.
+        assert_eq!((styles.title.size, styles.title.bold), (Some(0.944), Some(false)));
         // 24 points, as the legend scales them with its text.
         assert!((patch_width * text_size / LEGEND_TEXT_PT - 32.0).abs() < 1e-9);
         assert!(l.legends[0].layers[0].headed && !l.legends[0].layers[1].headed && l.legends[0].layers[1].unnamed);
@@ -479,7 +482,8 @@ mod tests {
         let v =
             json!({"type": "CIMMarkerNorthArrow", "rotation": 0.4, "rotationCenter": {"x": 1, "y": 1}, "frame": ring(1.0, 1.0, 2.0, 2.0)});
         let (l, notes) = layout(json!([frame("A"), v]));
-        assert!((l.layout.elements[1].rotation + 0.4).abs() < 1e-9 && notes == 1);
+        let turned = l.layout.elements[1].rotation.rem_euclid(360.0);
+        assert!((turned - 359.6).abs() < 1e-3 && notes == 1, "{turned} {notes}");
     }
 
     #[test]

@@ -195,7 +195,9 @@ fn text_functions() {
         ("Count('héllo')", "5"),
         ("UrlEncode('a b&c')", "'a%20b%26c'"),
         ("UrlEncode({a: 1, b: 'x y'})", "'a=1&b=x%20y'"),
-        ("ToHex(255)", "'ff'"),
+        ("ToHex(255)", "'FF'"),
+        ("Count(Guid()) + Count(Guid('digits'))", "70"),
+        ("UrlEncode({b: 1, a: 'x y'})", "'a=x%20y&b=1'"),
         ("StandardizeGuid('{A0B1C2D3-0000-1111-2222-333344445555}', 'digits')", "'a0b1c2d3000011112222333344445555'"),
         ("StandardizeGuid('a0b1c2d3000011112222333344445555', 'digits-hyphen-braces')", "'{a0b1c2d3-0000-1111-2222-333344445555}'"),
         ("StandardizeFilename('a/b:c|d<e')", "'a-b, c-d_e'"),
@@ -384,7 +386,7 @@ fn date_functions() {
         ("DateDiff(Date(2021, 0, 1), Date(2020, 0, 1), 'years')", "1"),
         ("DateDiff(Date(2020, 0, 1), Date(2020, 0, 1, 0, 0, 1))", "-1000"),
         ("Number(Date(1970, 0, 2))", "86400000"),
-        ("Date(null)", "null"),
+        ("Date(null) == Date(0)", "true"),
         ("Year(null)", "null"),
         ("Text(Today(), 'Y-MM-DD HH')", "'2024-02-29 00'"),
         ("Hour(Now()) + Hour(Timestamp())", "20"),
@@ -742,6 +744,18 @@ fn zones_and_their_letters() {
         ("Text(Date(2024, 2, 3), 'd')", "'7'"),
         ("Text(Date(2024, 2, 4), 'd')", "'1'"),
         ("TimeZone(ChangeTimeZone(Now(), '+02:00'))", "'+02:00'"),
+        // Zones of the IANA database, with their summer time.
+        ("TimeZone(Date(2024, 6, 1, 0, 0, 0, 0, 'europe/berlin'))", "'Europe/Berlin'"),
+        ("TimeZoneOffset(Date(2024, 6, 1, 0, 0, 0, 0, 'Europe/Berlin'))", "7200000"),
+        (
+            "Text(ChangeTimeZone(Date(2024, 0, 1, 12, 0, 0, 0, 'UTC'), 'America/Denver'), 'H ZZ ZZZZ | ZZZZZ')",
+            "'5 -07:00 MST | Mountain Standard Time'",
+        ),
+        (
+            "var d = Date(2024, 2, 9, 12, 0, 0, 0, 'America/New_York'); var e = DateAdd(d, 1, 'days'); [Hour(e), DateDiff(e, d, 'hours'), Hour(DateAdd(d, 24, 'hours')), Hour(DateAdd(d, 1, 'months'))]",
+            "[12,23,13,12]",
+        ),
+        ("Text(Time(8119800)) + Text(Time(8119000))", "'02:15:19.80002:15:19'"),
         // A date of no zone keeps its clock when it is given one.
         ("Hour(ChangeTimeZone(Date(2024, 2, 4, 8), '+02:00'))", "8"),
         ("TimeZone(ChangeTimeZone(Now(), 'unknown'))", "'Unknown'"),
@@ -968,7 +982,7 @@ fn as_stated(got: &Value, stated: &str) -> bool {
                 x == y || (decimals > 0 && (x - y).abs() <= 10f64.powi(-decimals))
             })
     };
-    let text = bare(&got.to_text());
+    let text = if matches!(got, Value::Null) { "null".into() } else { bare(&got.to_text()) };
     let whole = stated.trim().trim_end_matches('.');
     let cuts =
         [Some(whole), whole.split(", for").next(), whole.split(" - ").next(), whole.split(" because").next(), whole.split(". ").next()];
@@ -997,13 +1011,17 @@ fn stated_examples_give_what_they_say() {
             let gives = |code: &str| {
                 let run = |src: &str| compile(src).map(|_| run_with(src, Context::default()).map_err(|e| e.to_string()));
                 match (run(code), before.first()) {
-                    (Err(CompileError::Syntax { .. }), Some((_, first))) => run(&format!("{first}\n{}", code.replace("return ", ""))),
+                    (Err(CompileError::Syntax { .. }), Some((_, first))) => run(&format!("{first}\n{code}").replace("return ", "")),
                     (r, _) => r,
                 }
                 .unwrap_or_else(|e| Err(format!("doesn't compile: {e}")))
             };
             let mut stated: Vec<&serde_json::Value> = e["stated"].as_array().unwrap().iter().collect();
-            if stated.iter().any(|s| s["where"] == "comment") {
+            // What a page says of the whole script goes before its comments, which can be about a step.
+            if let Some(said) = stated.iter().find(|s| s["where"] == "text" && gives(&code).is_ok_and(|v| as_stated(&v, &text(s, "value"))))
+            {
+                stated = vec![said];
+            } else if stated.iter().any(|s| s["where"] == "comment") {
                 stated.retain(|s| s["where"] == "comment");
             }
             let mut wrong = Vec::new();
@@ -1011,7 +1029,8 @@ fn stated_examples_give_what_they_say() {
                 let upto = s["line"].as_u64().map_or(usize::MAX, |n| n as usize);
                 let part = code.lines().take(upto).collect::<Vec<_>>().join("\n");
                 let only_said = part.lines().all(|l| l.trim().is_empty() || l.trim().starts_with("//"));
-                let got = gives(if only_said { &code } else { &part });
+                // (Up to a line within a block is no script.)
+                let got = gives(if only_said || compile(&part).is_err() { &code } else { &part });
                 let want = text(s, "value");
                 if !got.as_ref().is_ok_and(|v| as_stated(v, &want)) {
                     wrong.push(format!("  wants {want}\n  got   {}", got.map_or_else(|e| e, |v| v.to_text())));

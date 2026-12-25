@@ -121,6 +121,7 @@ fn read_with(v: &Value, geometry: GeometryType, levels: Option<&Levels>, style: 
     // the data's order), but its older engine didn't ([`DATA_ORDER`]).
     let by_class = matches!(r.style.renderer, Some(Renderer::Unique { .. })) && !flag(v, DATA_ORDER);
     r.style.class_order = Some(if by_class { crate::ClassOrder::LastOnTop } else { crate::ClassOrder::Features });
+    r.style.domain_patterns = Some(geometry == GeometryType::Polygon);
     r.style.marker_rotation.get_or_insert(None);
 }
 

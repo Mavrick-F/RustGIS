@@ -65,7 +65,7 @@ impl Run {
     }
 
     /// The segment `d` along the line falls on (the first or the last past its ends).
-    fn segment(&self, d: f64) -> usize {
+    pub(crate) fn segment(&self, d: f64) -> usize {
         let i = self.at.partition_point(|a| *a <= d);
         i.saturating_sub(1).min(self.pts.len().saturating_sub(2))
     }
@@ -195,7 +195,9 @@ fn places_but(
         let mut slack = 0.0;
         if !m.ends.is_free() {
             // Stretched to come out even, and what is placed between two marks with it.
-            let rounds = (len / step).round().max(if m.ends == MarkerEnds::FullGap { 2.0 } else { 1.0 });
+            // (Between whole gaps the count goes up from a third of an interval more, as ArcGIS's does.)
+            let rounds =
+                if m.ends == MarkerEnds::FullGap { (len / step - 1.0 / 3.0).ceil().max(2.0) } else { (len / step).round().max(1.0) };
             let k = len / rounds / step;
             step *= k;
             along = along * k + if m.ends == MarkerEnds::HalfGap { step / 2.0 } else { 0.0 };

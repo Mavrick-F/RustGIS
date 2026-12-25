@@ -122,6 +122,7 @@ fn read_class(c: &Value, geometry: GeometryType, ctx: &mut Ctx) -> (LabelClass, 
         placement: LabelPlacement::Auto,
         other_positions: false,
         in_view: None,
+        hugs: geometry == GeometryType::Point,
         stack: false,
         min_size: None,
         italic: look.italic || said.italic,
@@ -142,7 +143,7 @@ fn read_class(c: &Value, geometry: GeometryType, ctx: &mut Ctx) -> (LabelClass, 
         line_offset: 0.0,
         overrun: None,
         show_all: false,
-        weight: class_weight(num(c, "priority")),
+        weight: class_weight(num(c, "priority"), &ctx.ranks),
         priority: None,
         priority_reversed: false,
         clearance: DEFAULT_LABEL_CLEARANCE,
@@ -164,8 +165,15 @@ fn read_class(c: &Value, geometry: GeometryType, ctx: &mut Ctx) -> (LabelClass, 
     (class, weight)
 }
 
-/// ArcGIS ranks a map's label classes from 0, the most important; -1 is unranked.
-fn class_weight(priority: Option<f64>) -> u8 {
+/// ArcGIS ranks a map's label classes from 0, the most important; -1 is unranked, after those that
+/// have one of `ranks`. Up to nine ranks keep their order apart; more share weights.
+fn class_weight(priority: Option<f64>, ranks: &[i64]) -> u8 {
+    let priority = priority.filter(|p| *p >= 0.0);
+    if !ranks.is_empty() {
+        let Some(at) = priority.and_then(|p| ranks.binary_search(&(p as i64)).ok()) else { return 1 };
+        let down = if ranks.len() <= 9 { at } else { at * 8 / (ranks.len() - 1) };
+        return 10 - down.min(8) as u8;
+    }
     match priority {
         Some(p) if p >= 0.0 => (10.0 - (p.min(20.0) / 2.0).floor()) as u8,
         _ => DEFAULT_LABEL_WEIGHT,
@@ -225,9 +233,18 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn classes_weigh_by_their_rank_in_the_file() {
+        let of = |p: f64, ranks: &[i64]| class_weight(Some(p), ranks);
+        assert_eq!((of(4.0, &[4, 5]), of(5.0, &[4, 5]), of(-1.0, &[4, 5])), (10, 9, 1));
+        let many: Vec<i64> = (0..100).collect();
+        assert_eq!((of(0.0, &many), of(99.0, &many)), (10, 2));
+        assert_eq!(class_weight(None, &[]), DEFAULT_LABEL_WEIGHT);
+    }
+
+    #[test]
     fn a_script_that_isnt_read_is_said() {
         let more = json!({"expressionEngine": "Python"});
-        let layer = json!({"labelClasses": [class("def FindLabel ( [A] ):\n  x = 1\n  return x", more)]});
+        let layer = json!({"labelClasses": [class("def FindLabel ( [A] ):\n  for x in [A]:\n    pass\n  return x", more)]});
         let (l, notes) = with_ctx(|ctx| read(&layer, GeometryType::Point, ctx).unwrap());
         assert_eq!((l.default.field.as_str(), l.default.visible, notes), ("A", true, 1));
     }

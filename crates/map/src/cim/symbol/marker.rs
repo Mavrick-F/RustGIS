@@ -307,15 +307,17 @@ fn graphic(geometry: &Value, v: &Value, words: &str, pen: f64, k: f64, ctx: &mut
                 .collect()
         }
         "CIMTextSymbol" => {
-            let mut chars = words.trim().chars();
-            let (Some(ch), None, Some([x, y])) = (chars.next(), chars.next(), shape::points(geometry).first().copied()) else {
-                if !words.trim().is_empty() {
-                    ctx.seen(v);
-                    ctx.dropped(LossCode::DroppedArcgisSymbol, "text longer than a character in markers");
-                }
-                return Vec::new();
+            let words = match word(v, "textCase", &["Normal", "LowerCase", "Allcaps"], SYMBOL, ctx) {
+                "LowerCase" => words.trim().to_lowercase(),
+                "Allcaps" => words.trim().to_uppercase(),
+                _ => words.trim().to_owned(),
             };
+            let Some([x, y]) = shape::points(geometry).first().copied().filter(|_| !words.is_empty()) else { return Vec::new() };
             ctx.seen(v);
+            if words.chars().count() > MAX_WORDS || words.contains('\n') {
+                ctx.dropped(LossCode::DroppedArcgisSymbol, "text of several lines or past 24 characters in markers");
+                return Vec::new();
+            }
             let size = num_or(v, "height", 10.0) * pen / k;
             let (fill, outline) = get(v, "symbol").map_or((None, None), |s| area_look(s, ctx));
             let fill = fill.unwrap_or(if outline.is_some() { Rgba::TRANSPARENT } else { Rgba::rgb(0, 0, 0) });
@@ -327,20 +329,48 @@ fn graphic(geometry: &Value, v: &Value, words: &str, pen: f64, k: f64, ctx: &mut
                 _ => 0.35,
             };
             let across = match word(v, "horizontalAlignment", &["Left", "Center", "Right", "Justify"], SYMBOL, ctx) {
-                "Left" => 0.3,
-                "Right" => -0.3,
+                "Left" => 0.5,
+                "Right" => -0.5,
                 _ => 0.0,
             };
-            let ch = match word(v, "textCase", &["Normal", "LowerCase", "Allcaps"], SYMBOL, ctx) {
-                "LowerCase" => ch.to_lowercase().next().unwrap_or(ch),
-                "Allcaps" => ch.to_uppercase().next().unwrap_or(ch),
-                _ => ch,
-            };
-            let glyph = Glyph::new(ch, text(v, "fontFamilyName"));
-            let at = [x + across * size, y + up * size];
-            vec![Piece::Glyph { glyph, size, at, angle: num_or(v, "angle", 0.0), colour: fill, outline }]
+            let font = styled(v);
+            let whole: f64 = words.chars().map(advance).sum();
+            if words.chars().nth(1).is_some() {
+                ctx.approximated(LossCode::ApproximatedArcgisSymbol, "words in markers, their letters set at usual widths");
+            }
+            let angle = num_or(v, "angle", 0.0);
+            let (sin, cos) = angle.to_radians().sin_cos();
+            // Each letter by its middle, along the words' direction.
+            let mut from = (across - 0.5) * whole;
+            let letters = words.chars().map(|ch| {
+                let wide = advance(ch);
+                let (along, above) = ((from + wide / 2.0) * size, up * size);
+                from += wide;
+                let at = [x + along * cos - above * sin, y + along * sin + above * cos];
+                (ch, at)
+            });
+            letters
+                .filter(|(ch, _)| !ch.is_whitespace())
+                .map(|(ch, at)| Piece::Glyph { glyph: Glyph::new(ch, &font), size, at, angle, colour: fill, outline })
+                .collect()
         }
         _ => Vec::new(),
+    }
+}
+
+/// The longest text a marker draws, in characters.
+const MAX_WORDS: usize = 24;
+
+/// About how wide a letter of a sans face is, in ems.
+fn advance(ch: char) -> f64 {
+    match ch {
+        'i' | 'j' | 'l' | 'I' | '\'' | '|' | '.' | ',' | ':' | ';' | '!' | ' ' => 0.28,
+        'f' | 't' | 'r' | '(' | ')' | '-' | '/' => 0.34,
+        'm' | 'M' | 'W' | '%' | '@' => 0.86,
+        'w' | 'C' | 'D' | 'G' | 'H' | 'N' | 'O' | 'Q' | 'R' | 'U' => 0.73,
+        'A'..='Z' => 0.65,
+        '\0'..='\u{24F}' => 0.55,
+        _ => 0.6 + 0.4 * f64::from(u8::from(u32::from(ch) >= 0x2E80)),
     }
 }
 
@@ -447,6 +477,16 @@ pub(super) fn ends(l: &Value, ctx: &mut Ctx) -> (LineCap, LineJoin) {
     (cap, join)
 }
 
+/// The font `v` names, with its bold style.
+fn styled(v: &Value) -> String {
+    let (family, style) = (text(v, "fontFamilyName").trim(), text(v, "fontStyleName").to_lowercase());
+    if !family.is_empty() && ["bold", "black", "heavy"].iter().any(|b| style.contains(b)) {
+        format!("{family} Bold")
+    } else {
+        family.into()
+    }
+}
+
 fn character(v: &Value, ctx: &mut Ctx) -> Vec<Piece> {
     let size = num_or(v, "size", 10.0).max(0.0);
     let code = num_or(v, "characterIndex", 0.0).clamp(0.0, 1_114_111.0) as u32;
@@ -460,7 +500,7 @@ fn character(v: &Value, ctx: &mut Ctx) -> Vec<Piece> {
     let to = Affine::scale(num_or(v, "scaleX", 1.0), 1.0).then(anchor(v, size, size, ctx));
     if !glyph::is_symbol_font(font, code) {
         let Some(ch) = char::from_u32(code) else { return Vec::new() };
-        let glyph = Glyph::new(ch, font);
+        let glyph = Glyph::new(ch, &styled(v));
         return vec![
             Piece::Glyph { glyph, size, at: [0.0, 0.0], angle: 0.0, colour: c, outline: outline.map(|p| (p.colour, p.width)) }
                 .moved(anchor(v, size, size, ctx), 1.0),

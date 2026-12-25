@@ -316,6 +316,7 @@ fn class(
         placement,
         other_positions: false,
         in_view: None,
+        hugs: false,
         stack: false,
         min_size: None,
         italic,

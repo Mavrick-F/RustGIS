@@ -1254,3 +1254,28 @@ fn a_locked_label_in_the_part_in_view_stays_on_the_map() {
     let after = at(&moved, one(&mut m, &moved));
     assert!((before.x - after.x).abs() < 1e-3, "{before:?} {after:?}");
 }
+
+#[test]
+fn a_corner_label_hugs_a_round_marker() {
+    let place = |hugs: bool, marker: rustgis_map::Marker| {
+        let mut m = Map::new("Map");
+        let mut d = Dataset::new("towns", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        d.push(Some(Geometry::Point(c(0.0, 0.0))), vec![Value::Text("Lake".into())]);
+        let id = m.add_dataset(d);
+        let l = m.layer_mut(id).unwrap();
+        l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol {
+            size: 40.0,
+            marker,
+            ..rustgis_map::Symbol::default_for(GeometryType::Point, 0)
+        });
+        l.labels.enabled = true;
+        l.labels.default.placement = LabelPlacement::AboveRight;
+        l.labels.default.hugs = hugs;
+        one(&mut m, &view())
+    };
+    use rustgis_map::Marker::{Circle, Square};
+    let far = place(false, Circle);
+    let back = 20.0 * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+    assert!(near(place(true, Circle), (far.0 - back, far.1 + back)));
+    assert!(near(place(true, Square), far));
+}

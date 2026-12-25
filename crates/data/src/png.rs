@@ -46,6 +46,27 @@ pub fn write_rgba<W: Write + ?Sized>(out: &mut W, width: u32, height: u32, mut r
     chunk(out, b"IEND", &[])
 }
 
+/// The PNG or JPEG picture `bytes` with every pixel's red, green, blue and alpha through `change`,
+/// as a PNG; `None` for one that doesn't read or has more than `most` pixels.
+pub fn recoloured(bytes: &[u8], most: u32, change: impl Fn([u8; 4]) -> [u8; 4]) -> Option<Vec<u8>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(most);
+    limits.max_image_height = Some(most);
+    limits.max_alloc = Some(u64::from(most) * 16);
+    reader.limits(limits);
+    let picture = reader.decode().ok().filter(|p| u64::from(p.width()) * u64::from(p.height()) <= u64::from(most))?.into_rgba8();
+    let mut rows = picture.rows();
+    let mut out = Vec::new();
+    write_rgba(&mut out, picture.width(), picture.height(), |line| {
+        for (to, from) in line.chunks_exact_mut(PIXEL).zip(rows.next().into_iter().flatten()) {
+            to.copy_from_slice(&change(from.0));
+        }
+    })
+    .ok()?;
+    Some(out)
+}
+
 /// A chunk: its length, its four-letter kind, `data`, and the CRC-32 of the kind and the data.
 fn chunk<W: Write + ?Sized>(out: &mut W, kind: &[u8; 4], data: &[u8]) -> std::io::Result<()> {
     let length = u32::try_from(data.len()).map_err(|_| Error::from(ErrorKind::InvalidInput))?;
