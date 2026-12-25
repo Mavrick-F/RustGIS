@@ -605,3 +605,21 @@ fn a_pattern_held_at_corners_is_said_only_when_it_is_fitted() {
     assert!(drawn(&with_ends("NoConstraint"), GeometryType::Polyline).1.is_empty());
     assert_eq!(drawn(&with_ends("HalfPattern"), GeometryType::Polyline).1.len(), 1);
 }
+
+#[test]
+fn a_symbol_that_turns_with_a_turned_map_is_said() {
+    let mut poly = poly(json!([{"type": "CIMHatchFill", "enable": true, "rotation": 45, "separation": 5,
+        "lineSymbol": path(json!([line(1.0, rgb(0, 0, 0), json!([]))]))["symbol"]}]));
+    poly["symbol"]["angleAlignment"] = json!("Map");
+    let of = |v: &Value, turned: bool| {
+        with(v, |v, ctx| {
+            ctx.turned = turned;
+            symbol::read(v, GeometryType::Polygon, ctx)
+        })
+        .1
+    };
+    assert!(of(&poly, false).is_empty());
+    assert_eq!(of(&poly, true).len(), 1);
+    poly["symbol"]["angleAlignment"] = json!("Display");
+    assert!(of(&poly, true).is_empty());
+}

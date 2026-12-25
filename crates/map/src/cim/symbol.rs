@@ -85,10 +85,14 @@ pub(super) fn read_at(v: &Value, geometry: GeometryType, levels: Option<&Levels>
                     let level = level_of(&name, levels);
                     marks.extend(marker::marks(&pieces, ctx).into_iter().map(|m| (m, level)));
                 }
+                upright(v, ctx);
                 return Some(at_points(&marks, ctx));
             }
             let pieces = marker::symbol(v, ctx, 0);
             let marks = marker::marks(&pieces, ctx);
+            if !marks.iter().all(|m| m.marker == Marker::Circle && m.offset == [0.0; 2]) {
+                upright(v, ctx);
+            }
             Some(match geometry {
                 GeometryType::Polyline => {
                     // A point symbol on a line: at its middle.
@@ -112,10 +116,21 @@ pub(super) fn read_at(v: &Value, geometry: GeometryType, levels: Option<&Levels>
             if geometry == GeometryType::Polyline {
                 return Some(lines(strokes(v, levels, ctx), levels.is_some()));
             }
-            Some(areas(fills(v, levels, ctx), levels.is_some()))
+            let fills = fills(v, levels, ctx);
+            if fills.iter().any(|f| !matches!(f.pattern, FillPattern::Solid | FillPattern::Outline { .. })) {
+                upright(v, ctx);
+            }
+            Some(areas(fills, levels.is_some()))
         }
         // Mesh and other 3D symbols: reported as they are found unread.
         _ => None,
+    }
+}
+
+/// Notes that a symbol ArcGIS turns with its map stays upright, where the map is turned.
+fn upright(v: &Value, ctx: &mut Ctx) {
+    if ctx.turned && word(v, "angleAlignment", &["Display", "Map"], SYMBOL, ctx) == "Map" {
+        ctx.approximated(SYMBOL, "symbols that turn with the map, drawn upright");
     }
 }
 

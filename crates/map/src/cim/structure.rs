@@ -90,6 +90,8 @@ pub(super) fn read(doc: &Document, ctx: &mut Ctx) -> Vec<Project> {
     let headings = catalog(doc, ctx);
     for &at in doc.maps.iter().take(MAX_MAPS) {
         let Some(part) = doc.parts.get(at) else { continue };
+        let turn = headings.get(&at).copied().or_else(|| num(&part.value, "defaultRotation"));
+        ctx.turned = turn.is_some_and(|t| t % 360.0 != 0.0);
         let mut project = map(doc, &part.value, ctx);
         // Turned as its open view was.
         if let Some(turn) = headings.get(&at) {

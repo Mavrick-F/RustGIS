@@ -61,6 +61,8 @@ pub struct Ctx<'a, 'i> {
     passed: HashSet<usize>,
     /// The map being read is a scene: what a flat map has no use for is a loss of one.
     pub scene: bool,
+    /// The map being read opens turned from north up.
+    pub turned: bool,
 }
 
 impl<'a, 'i> Ctx<'a, 'i> {
@@ -74,6 +76,7 @@ impl<'a, 'i> Ctx<'a, 'i> {
             seen: HashSet::new(),
             passed: HashSet::new(),
             scene: false,
+            turned: false,
         }
     }
 
