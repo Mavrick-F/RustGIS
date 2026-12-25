@@ -1,0 +1,7 @@
+[["NetCDF and HDF5 values match ncdump and h5dump", "Being scored", "On 9 public NOAA, ECMWF and CMIP6 files the builder used, 224 of 224 datasets match. That is a builder’s own test, not the score."],
+["ISO 15444-4 conformance files pass", "Not scored yet", ""],
+["Pixels match OpenJPEG on 1,000 Sentinel-2 files", "Not scored yet", ""],
+["Within 1.5 times the C libraries’ time", "Not measured yet", ""],
+["A window reads only the bytes it needs", "Not scored yet", "The counter above shows it live. A separate server log will confirm it."],
+["Unseen NASA and Copernicus files open", "Last step", "Chosen only after the builders finish."],
+["Opens in RustGIS on desktop, browser and phone", "In progress", "This page runs the readers alone. The app itself is being connected now."]]
