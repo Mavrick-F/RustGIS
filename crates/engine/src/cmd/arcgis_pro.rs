@@ -74,15 +74,22 @@ fn file_bytes(p: &Value) -> Result<Vec<u8>, String> {
 /// Reads and parses the file `p` names, its symbols' pictures read (only those embedded in it when
 /// `embedded_only`), keeping the one map `p` asks for when it asks for one.
 pub(super) fn parse(p: &Value, embedded_only: bool) -> Result<Parsed, String> {
-    let given = given(p)?;
-    let parsed = parse_given(&given, &mut qgis::marker_images(embedded_only.then_some(IMAGE_NOT_LISTED)))?;
+    #[cfg_attr(target_arch = "wasm32", expect(unused_mut, reason = "the pictures it names are fetched natively"))]
+    let mut given = given(p)?;
     #[cfg(not(target_arch = "wasm32"))]
-    let parsed = {
-        let mut parsed = parsed;
-        beside::find(&mut parsed.projects, &given.dir, &mut parsed.report)?;
-        parsed
-    };
-    Ok(parsed)
+    if !embedded_only && let Some(bytes) = portal::with_pictures(&given.bytes)? {
+        given.bytes = bytes;
+    }
+    let mut images = qgis::marker_images(embedded_only.then_some(IMAGE_NOT_LISTED));
+    #[cfg(target_arch = "wasm32")]
+    return parse_given(&given, &mut images, None);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut finder = beside::Finder::new(&given.dir);
+        let mut parsed = parse_given(&given, &mut images, Some(&mut |source: &cim::Source| finder.codes(source)))?;
+        finder.find(&mut parsed.projects, &mut parsed.report)?;
+        Ok(parsed)
+    }
 }
 
 /// The file a call names, read whole.
@@ -150,14 +157,18 @@ fn fetched<'p>(p: &'p Value, url: &str, dir: String) -> Result<Given<'p>, String
 }
 
 /// [`parse`], of the file as read.
-fn parse_given(given: &Given, images: &mut cim::ReadImage) -> Result<Parsed, String> {
+fn parse_given<'a, 'i>(
+    given: &Given,
+    images: &'a mut cim::ReadImage<'i>,
+    codes: Option<&'a mut cim::FindCodes<'i>>,
+) -> Result<Parsed, String> {
     let Given { p, bytes, dir, others } = given;
     let mut report = Report::of(App::ArcGis);
     if *others > 0 {
         report.lost("", NoteKind::Skipped, LossCode::DroppedPackageDocument, format!("{others} more files like it in the package"));
     }
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
-    let mut projects = cim::read_projects(bytes, dir, images, &mut report)?;
+    let mut projects = cim::read_projects_with(bytes, dir, images, codes, &mut report)?;
     if let Some(name) = ps(p, "map").map(str::trim).filter(|n| !n.is_empty()) {
         let Some(at) = projects.iter().position(|m| m.title.eq_ignore_ascii_case(name)) else {
             let names: Vec<_> = projects.iter().map(|m| m.title.as_str()).take(20).collect();
@@ -247,7 +258,7 @@ fn read_style(p: &Value, target: &Target, embedded_only: bool) -> StyleRead {
         report.rename_layer(&item.name, &target.name);
         return Ok((style, report));
     }
-    let parsed = parse_given(&given, &mut images)?;
+    let parsed = parse_given(&given, &mut images, None)?;
     // The layers with a look that goes on this one: features of its kind, or a raster.
     let all: Vec<&ProjectLayer> = parsed.projects.iter().flat_map(|m| &m.layers).filter(|l| l.kind != "table").collect();
     let fits = |l: &ProjectLayer| match target.geometry {
@@ -446,6 +457,7 @@ fn add_library(s: &mut Session, p: &Value) -> CmdResult {
 // ---- Packages --------------------------------------------------------------------------------
 
 /// Whether `path` is named like an ArcGIS package.
+#[cfg(not(target_arch = "wasm32"))]
 fn is_package(path: &str) -> bool {
     cfg!(not(target_arch = "wasm32"))
         && std::path::Path::new(path)

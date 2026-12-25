@@ -63,7 +63,7 @@ fn settle(map: &mut Map, view: &View) {
         let pending = if view.camera.pitch > 0.0 {
             sync_tilted_view(map, view)
         } else {
-            let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
+            let scale = map.scale_at(&view.camera);
             map.sync_sources(&view_lonlat(map, view), scale, false)
         };
         if !pending {
@@ -1381,7 +1381,7 @@ fn masks_skip_undrawn_targets_and_reuse_one_complete_source_with_distinct_swipes
         bursts: Default::default(),
     };
     let flat = base.flat();
-    let scale = base.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
+    let scale = base.scale_at(&view.camera);
     let expected = layer_masks(&mut base.clone(), &ctx, 120, 90, &flat, "test", scale, 0.0, false, &mut None, None).unwrap();
     let info = streamed(base.layer(mask).unwrap(), 1).source.unwrap().info().unwrap().clone();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -3190,7 +3190,7 @@ fn shadow_reach_matches_renderer_pad_visibility_and_memory() {
     let flat = map.flat();
     let base_view =
         View { width: 800.0, height: 450.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 10.0), sky: false };
-    let scale = map.ground_res_at(&base_view.camera) / rustgis_geom::PIXEL_M;
+    let scale = map.scale_at(&base_view.camera);
     let base_own = view_own(&map, &base_view).unwrap();
 
     // Transparent shadow and transparent glow (positive opacity, zero color alpha) have zero reach.
@@ -3430,7 +3430,7 @@ fn a_streamed_layer_wholly_transparent_is_not_read() {
     let tilted = View { camera: Camera { pitch: 60.0, ..map.camera }, ..view };
     // Shown, its points would stand up tilted, from a read of all its rows (`needs_tilted_snapshot`).
     let complete = std::iter::once(map.layers[0].id).collect();
-    let tilted_scale = map.ground_res_at(&tilted.camera) / rustgis_geom::PIXEL_M;
+    let tilted_scale = map.scale_at(&tilted.camera);
     map.layers[0].transparency = 50.0;
     assert!(needs_tilted_snapshot(&map, &map.layers[0], &complete, tilted_scale));
     map.layers[0].transparency = 100.0;

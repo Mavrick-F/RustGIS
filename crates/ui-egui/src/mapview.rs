@@ -6914,7 +6914,7 @@ fn say_locked_tile_labels_for(app: &mut RustGisApp, map_index: usize, frame: Loc
 /// bring later. Judged on the copy as it was drawn, not the live map, which may have moved on.
 /// (A label class's own range isn't judged: at worst the notice names a layer that lost none.)
 fn labels_still_loading(drawn: &rustgis_engine::map::Map, camera: &Camera) -> Vec<String> {
-    let scale = drawn.ground_res_at(camera) / rustgis_engine::geom::PIXEL_M;
+    let scale = drawn.scale_at(camera);
     drawn
         .layers
         .iter()
@@ -11246,7 +11246,7 @@ mod tests {
         // names the layer, which isn't drawn there.
         let (mut app, state, mut stepper, mark) = locked_while_reading(true, |app| {
             let map = app.session.map_mut();
-            let scale = map.ground_res_at(&map.camera) / rustgis_engine::geom::PIXEL_M;
+            let scale = map.scale_at(&map.camera);
             let id = map.layer_by_name("Sites").expect("Sites").id;
             map.layer_mut(id).expect("Sites").min_scale = Some(scale * 2.5);
         });
@@ -11312,7 +11312,7 @@ mod tests {
         let drawn = map.camera;
         let mut zoomed_out = drawn;
         zoomed_out.res *= 5.0;
-        let scale = map.ground_res_at(&drawn) / rustgis_engine::geom::PIXEL_M;
+        let scale = map.scale_at(&drawn);
         let id = map.layer_by_name("Sites").expect("Sites").id;
         let layer = map.layer_mut(id).expect("Sites");
         layer.min_scale = Some(scale * 2.5);

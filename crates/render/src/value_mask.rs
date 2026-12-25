@@ -153,7 +153,7 @@ mod tests {
             sprites: Default::default(),
             bursts: Default::default(),
         };
-        let (flat, scale) = (map.flat(), map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M);
+        let (flat, scale) = (map.flat(), map.scale_at(&view.camera));
         crate::layer_masks(map, &ctx, w, 4, &flat, "test", scale, 0.0, false, &mut None, None)
     }
 

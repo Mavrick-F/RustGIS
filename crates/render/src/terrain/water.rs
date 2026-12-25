@@ -567,7 +567,7 @@ fn drawn_rows(map: &Map, layer: &rustgis_map::Layer, camera: &Camera) -> Option<
     if query.is_none() && time.is_none() && layer.display_filters.is_empty() && map.view.clip_distance.is_none() {
         return None;
     }
-    let scale = map.ground_res_at(camera) / rustgis_geom::PIXEL_M;
+    let scale = map.scale_at(camera);
     let key = KeptKey {
         rows: layer.dataset.features.allocation_key(),
         fields: layer.dataset.fields.clone(),
@@ -712,7 +712,7 @@ impl Glint {
         let water = ground.water.clone()?;
         // A Shaded Relief layer drawn at the view's centre (shown, its groups too, within their
         // scale ranges, and not wholly transparent), as `relief_water` takes it.
-        let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
+        let scale = map.scale_at(&view.camera);
         let (azimuth, altitude) = map
             .layers
             .iter()
@@ -1626,7 +1626,7 @@ mod tests {
         };
         let camera = rustgis_map::Camera { center: lonlat_to_merc(Coord::new(0.35, -0.05)), res: 300.0, bearing: 0.0, pitch: 0.0 };
         let view = crate::View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
-        let scale = m.ground_res_at(&camera) / rustgis_geom::PIXEL_M;
+        let scale = m.scale_at(&camera);
         let (_, pending) = crate::relief_water(&m, &view, &crate::Labels::Own, scale).expect("water over the DEM");
         assert!(!pending, "a DEM layer waits for nothing");
         m.view.terrain.as_mut().unwrap().source = rustgis_map::view::TerrainSource::Tiles {

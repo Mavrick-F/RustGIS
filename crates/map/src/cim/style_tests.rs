@@ -197,7 +197,7 @@ fn markers_in_a_polygon_are_its_dots() {
 
 #[test]
 fn colours_of_every_model_are_near_their_rgb() {
-    let of = |v: Value| with(&v, |v, ctx| symbol::colour(v, ctx));
+    let of = |v: Value| with(&v, symbol::colour);
     let near = |v: Value, to: [u8; 3]| {
         let (c, notes) = of(v.clone());
         let c = c.unwrap();

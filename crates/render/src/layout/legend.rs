@@ -948,7 +948,7 @@ pub fn legends_pending(layout: &Layout, maps: &[Map]) -> bool {
         };
         let Some(m) = maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)) else { return false };
         let cam = frame_camera(m, *center, *scale, *bearing, *pitch);
-        tile_legends_pending(m, m.ground_res_at(&cam) / rustgis_geom::PIXEL_M, exclude)
+        tile_legends_pending(m, m.scale_at(&cam), exclude)
     })
 }
 

@@ -2785,9 +2785,9 @@ pub fn drawn_scales(map: &Map, view: &View) -> Vec<f64> {
     let mut camera = view.camera;
     camera.bearing = rustgis_map::camera::normalize_bearing(camera.bearing);
     camera.pitch = rustgis_map::camera::normalize_pitch(camera.pitch);
-    let mut scales = vec![map.ground_res_at(&camera) / rustgis_geom::PIXEL_M];
+    let mut scales = vec![map.scale_at(&camera)];
     if camera.pitch != 0.0 && !map.projection.is_globe() {
-        scales.extend(camera.tilt_bands(view.width, view.height).iter().map(|b| map.ground_res_at(&b.camera) / rustgis_geom::PIXEL_M));
+        scales.extend(camera.tilt_bands(view.width, view.height).iter().map(|b| map.scale_at(&b.camera)));
     }
     scales
 }
@@ -2843,7 +2843,7 @@ fn render_pass(
             }
         }
     }
-    let depth_scale = map.ground_res_at(&camera) / rustgis_geom::PIXEL_M;
+    let depth_scale = map.scale_at(&camera);
     // Perspective markers and extrusions have a global depth pass. Preserve that complete
     // upstream path using an isolated full-source snapshot until it has a chunk-aware sorter.
     // The owning interaction window, selection and editing provider are never replaced.
@@ -3729,7 +3729,7 @@ fn render_tilted(
         let Some(RenderOutput::Cpu(r)) =
             render_frame(map, &v, full_res_rasters, Backend::Cpu, Labels::Tilted(view, &mut gathered), false, failed_source, env)
         else {
-            let scale = map.ground_res_at(&v.camera) / rustgis_geom::PIXEL_M;
+            let scale = map.scale_at(&v.camera);
             // One tone's mask that can't be held or read fails the frame, as in a flat view (#5200).
             let complete = sources_ready
                 || !drawn_tone_masks(map, scale).is_empty()
@@ -3812,7 +3812,7 @@ fn render_tilted(
     }
     // Upright markers and extrusions draw at the view's centre scale, not a band's: the credits of
     // the layers drawn at that scale too.
-    add_layer_credits(&mut attribution, map, Some(&[map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M]), |_| true);
+    add_layer_credits(&mut attribution, map, Some(&[map.scale_at(&view.camera)]), |_| true);
     let label_layers = LabelLayers::of(&placed, full_res_rasters);
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
     let absent = absences.finish();
@@ -4017,7 +4017,7 @@ fn drape_terrain(
     // Walls once the base is settled: over elevation tiles still on their way it would move with
     // each tile (the frame is drawn again when they arrive, `Ground::pending`).
     let walls = block.as_ref().filter(|b| b.walls_stand(ground));
-    let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
+    let scale = map.scale_at(&view.camera);
     // The water the walls cut through (#2317).
     let water = walls.map(|b| block::water_runs(map, b, ground, cam.res, scale, env)).unwrap_or_default();
     let mut edges = Vec::new();
@@ -4437,7 +4437,7 @@ fn gpu_turned(
     }
     // Upright markers and extrusions draw at the view's centre scale, not a band's: the credits of
     // the layers drawn at that scale too.
-    add_layer_credits(&mut attribution, map, Some(&[map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M]), |_| true);
+    add_layer_credits(&mut attribution, map, Some(&[map.scale_at(&view.camera)]), |_| true);
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
     Some(GpuScene {
         clear,
@@ -4532,7 +4532,7 @@ pub fn gpu_may_turn(map: &Map, view: &View) -> bool {
     {
         return false;
     }
-    let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
+    let scale = map.scale_at(&view.camera);
     let held = map.held_by_group(scale);
     // Layers in a see-through group (none, mostly: then nothing is collected).
     let faded = map.group_opacities();
@@ -4702,7 +4702,7 @@ pub fn extruded_shapes_on_drape(map: &mut Map, view: &View, margin: f64, max_sid
 /// none of them when it has no answer for the layer.
 fn extruded_shapes_with(map: &mut Map, view: &View, standing: &Standing, env: &Env) -> Vec<ExtrudedShape> {
     let masked: std::collections::HashSet<u32> = map.layers.iter().filter(|l| masked_extrusion(map, l)).map(|l| l.id).collect();
-    let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
+    let scale = map.scale_at(&view.camera);
     // Layers a hidden or out-of-scale group holds aren't drawn, as in `render_frame`.
     let held = map.held_by_group(scale);
     let group_opacity = map.group_opacities();
@@ -5067,7 +5067,7 @@ fn upright_markers_with(map: &mut Map, view: &View, margin: f64, env: &Env) -> V
     if map.projection.is_globe() {
         return Vec::new();
     }
-    let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
+    let scale = map.scale_at(&view.camera);
     let (flat, key) = (map.flat(), map.projection.code());
     let cull = view.camera.extent(view.width, view.height).padded(margin.clamp(CULL_MARGIN, 4.0), 0.0);
     // The view's centre in longitude/latitude from the map's own coordinates (Web Mercator or
@@ -5432,7 +5432,7 @@ fn standing(
     if map.projection.is_globe() {
         return Some(out);
     }
-    let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
+    let scale = map.scale_at(&view.camera);
     let ids: Vec<u32> = map
         .layers
         .iter()
@@ -5501,7 +5501,7 @@ fn standing(
         let ppp = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
         let v = View { width: bw, height: bh, camera, pixels_per_point: ppp, sky: false };
         let (w, h) = v.pixel_size();
-        let band_scale = map.ground_res_at(&v.camera) / rustgis_geom::PIXEL_M;
+        let band_scale = map.scale_at(&v.camera);
         let ctx = Ctx {
             view: &v,
             ppp: ppp as f32,
@@ -5580,7 +5580,7 @@ fn extrusions_tilted(
     // Read on the frame's own bands, as the GPU frame's are, grown past the view as the drape's are,
     // with the swipe divider where the frame draws it; a middle past those stands up.
     let standing = standing(map, view, TILT_DRAPE_MARGIN, None, true, full_res, failed_source)?;
-    let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
+    let scale = map.scale_at(&view.camera);
     // Layers a hidden or out-of-scale group holds aren't drawn, as in `render_frame`.
     let held = map.held_by_group(scale);
     let group_opacity = map.group_opacities();
@@ -5678,7 +5678,7 @@ pub fn sync_view(map: &mut Map, view: &View) -> bool {
             view = turned_north(&view);
         }
     }
-    let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
+    let scale = map.scale_at(&view.camera);
     sync_view_sources(map, &view, scale, false, &Env::default())
 }
 
@@ -5696,8 +5696,7 @@ fn sync_tilted(map: &mut Map, view: &View, bands: &[rustgis_map::camera::Band], 
     let lonlat = view_lonlat(map, view);
     let own = view_own(map, view);
     let flat = map.flat();
-    let band_views: Vec<(View, f64)> =
-        bands.iter().map(|b| (band_view(view, b), map.ground_res_at(&b.camera) / rustgis_geom::PIXEL_M)).collect();
+    let band_views: Vec<(View, f64)> = bands.iter().map(|b| (band_view(view, b), map.scale_at(&b.camera))).collect();
     let fades: Vec<(u32, f64)> = band_views.iter().flat_map(|(_, scale)| tone_fades(map, *scale, view.camera.res)).collect();
     let mut pending = false;
     for (bv, scale) in &band_views {
@@ -6230,11 +6229,11 @@ fn render_frame_attempt(
     // Streamed layers read the view: in the background for the screen, in place for an export
     // (the full-resolution render), which waits for them; only the layers drawn at the view's
     // scale read. A tilted view's bands share its read.
-    let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
+    let scale = map.scale_at(&view.camera);
     // The labels a tilted view's bands hand back stand in that view, beside its upright markers:
     // sized, for a reference scale, at its scale rather than the band's.
     let label_scale = match &labels_to {
-        Labels::Tilted(to, _) => map.ground_res_at(&to.camera) / rustgis_geom::PIXEL_M,
+        Labels::Tilted(to, _) => map.scale_at(&to.camera),
         _ => scale,
     };
     let style_env = env.at_scale(Some(scale));
@@ -21263,7 +21262,7 @@ mod tests {
         assert!(up.first().is_some_and(|u| u.selected) && up.get(1).is_some_and(|u| !u.selected));
         // With a reference scale twice the view's, they stand twice the size.
         let size = up.first().map(|u| u.symbol.size).unwrap_or_default();
-        let scale = m.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
+        let scale = m.scale_at(&view.camera);
         m.layer_mut(id).unwrap().reference_scale = Some(scale * 2.0);
         let up = upright_markers(&mut m, &view, 0.3);
         assert!(up.iter().all(|u| (u.symbol.size - size * 2.0).abs() < 1e-3), "{size}");
@@ -22582,7 +22581,7 @@ mod tests {
         let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
         let max_side = 64;
         // Its scale range between the frame's bands and the coarse drape's.
-        let scale = |cam: &Camera| m.ground_res_at(cam) / rustgis_geom::PIXEL_M;
+        let scale = |cam: &Camera| m.scale_at(cam);
         let bands = view.camera.tilt_bands(view.width, view.height);
         let fine = bands.iter().map(|b| scale(&b.camera)).fold(scale(&view.camera), f64::max);
         let coarse = bands.iter().map(|b| scale(&drape_band(b, TILT_DRAPE_MARGIN, drape_ppp(&view), max_side).0)).fold(f64::MAX, f64::min);
@@ -23685,7 +23684,7 @@ mod tests {
         let id = m.add_dataset(d);
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
         let view = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
-        let scale = m.ground_res_at(&camera) / rustgis_geom::PIXEL_M;
+        let scale = m.scale_at(&camera);
         let red = Rgba::rgb(255, 0, 0);
         let l = m.layer_mut(id).unwrap();
         l.reference_scale = Some(scale * 2.0);
@@ -23783,7 +23782,7 @@ mod tests {
         assert!(is_red(&r, 10, 100), "a mark shifted into the view");
         // At twice its reference scale's size: the point 60 px left, its mark 60 px right of it.
         let far = View { camera: Camera { center: Coord::new(camera.center.x + 160.0 * camera.res, camera.center.y), ..camera }, ..view };
-        let scale = m.ground_res_at(&far.camera) / rustgis_geom::PIXEL_M;
+        let scale = m.scale_at(&far.camera);
         m.layer_mut(id).unwrap().reference_scale = Some(2.0 * scale);
         let r = render(&mut m, &far).unwrap();
         assert!(is_red(&r, 4, 100), "an enlarged mark shifted into the view");
@@ -23820,7 +23819,7 @@ mod tests {
         let is_green = |r: &Rendered, x: u32, y: u32| r.pixmap.pixel(x, y).is_some_and(|p| (p.red(), p.green(), p.blue()) == (0, 255, 0));
         let r = render(&mut m, &view).unwrap();
         assert!(!is_green(&r, 115, 100), "a 7 pt marker");
-        let scale = m.ground_res_at(&camera) / rustgis_geom::PIXEL_M;
+        let scale = m.scale_at(&camera);
         m.layer_mut(id).unwrap().symbol_by = SymbolBy {
             size: Some("a".into()),
             fill: Some(format!("CASE WHEN @map_scale BETWEEN {} AND {} THEN '#00ff00' END", scale * 0.9, scale * 1.1)),

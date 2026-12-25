@@ -170,9 +170,9 @@ mod tests {
             [(Some(LossCode::DroppedArcgisType), "a setting this RustGIS doesn't know (capStyle Pointed of CIMSolidStroke)".into())]
         );
         // One no reader looks at.
-        assert_eq!(notes(&json!({"type": "CIMSimpleRenderer", "patch": "Default"})), []);
-        let said = notes(&json!({"type": "CIMSimpleRenderer", "patch": "LineCurve"}));
-        assert_eq!(said, [(Some(LossCode::ApproximatedArcgisElement), "the shapes of a legend's patches".into())]);
+        assert_eq!(notes(&json!({"type": "CIMTextSymbol", "blockProgression": "TTB"})), []);
+        let said = notes(&json!({"type": "CIMTextSymbol", "blockProgression": "RTL"}));
+        assert_eq!(said, [(Some(LossCode::DroppedArcgisLabel), "text whose lines run sideways".into())]);
     }
 
     #[test]

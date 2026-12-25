@@ -444,6 +444,20 @@ fn layers(doc: &Document, top: &[String], tables: &[String], reference_scale: f6
                 l.source = source.clone();
             }
             l.style.cluster.clone_from(&beside.cluster);
+            if let Some(s) = beside.reference_scale {
+                l.style.reference_scale = Some(s * ARCGIS_SCALE);
+            }
+        }
+        if let Some(l) = read.as_mut().filter(|l| l.vector) {
+            let own = doc.beside.get(&uri).and_then(|b| b.codes.clone());
+            let codes = own.or_else(|| ctx.codes.as_mut().and_then(|find| find(&l.source)));
+            let classes: Vec<&Value> = list(v, "labelClasses").iter().filter(|c| kind(c) == "CIMLabelClass").collect();
+            if super::codes::give(&mut l.style, codes.as_ref(), &classes) {
+                ctx.dropped(
+                    LossCode::DroppedArcgisExpression,
+                    "expressions that read its fields' coded values, which its data doesn't give here (or gives too many of to keep)",
+                );
+            }
         }
         project.layers.extend(read);
     }

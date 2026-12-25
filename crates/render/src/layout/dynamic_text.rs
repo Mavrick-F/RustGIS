@@ -18,7 +18,7 @@ pub fn scale_ratio_text(scale: f64, comma: bool) -> String {
 /// Expands layout text tokens: the page ones here, the map ones from the first frame.
 pub fn expand(t: &str, layout: &Layout, info: &PageInfo, frame: Option<(&Map, rustgis_map::Camera)>) -> String {
     // The frame's scale, worked out once for both its forms below.
-    let scale = frame.map(|(m, cam)| m.ground_res_at(&cam) / rustgis_map::layout::PAPER_M_PER_PT);
+    let scale = frame.map(|(m, cam)| m.scale_at(&cam) * rustgis_geom::PIXEL_M / rustgis_map::layout::PAPER_M_PER_PT);
     // The layer statistics first, read from the text as written: a page or layout name put in
     // below isn't read as one.
     let t = statistics(t, layout.decimal_comma, frame.map(|(m, _)| m));

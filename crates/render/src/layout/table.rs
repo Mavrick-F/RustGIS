@@ -167,7 +167,7 @@ pub(super) fn rows_in_frame(
     shape: &FrameShape,
     env: &Env,
 ) -> Vec<bool> {
-    let rows = layer.drawn_rows_with(map.ground_res_at(camera) / rustgis_geom::PIXEL_M, env);
+    let rows = layer.drawn_rows_with(map.scale_at(camera), env);
     let ds = &layer.dataset;
     let flat = map.flat();
     let globe = map.projection.is_globe().then(|| rustgis_map::globe::Globe::new(camera, w, h));

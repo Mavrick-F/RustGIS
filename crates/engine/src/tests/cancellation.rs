@@ -222,6 +222,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     ];
     // Background exports that aren't run here, and why.
     let exempt = [
+        (
+            "project.convertArcgis",
+            "stopped, it keeps the projects it finished, for the next run to go on from: a_stopped_conversion_keeps_what_it_finished",
+        ),
         ("share.analyzeGeoLens", "swept at every check against a GeoLens stand-in in geolens_publish: it needs a logged-in connection"),
         (
             "share.publishGeoLens",

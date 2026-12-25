@@ -325,7 +325,9 @@ mod desktop {
         }
         let to = folder.join(&item.to);
         let project = with_ending(&to, &format!(".{EXTENSION}"));
-        if !overwrite && project.is_file() {
+        // (Its report is written last: a run stopped between them converts it again.)
+        let report_at = with_ending(&to, ".losses.json");
+        if !overwrite && project.is_file() && report_at.is_file() {
             (o.kept, o.project) = (true, Some(project.to_string_lossy().into_owned()));
             return Ok(o);
         }
@@ -391,7 +393,7 @@ mod desktop {
             "reading": reading,
             "notes": notes,
         });
-        write(&with_ending(&to, ".losses.json"), &serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)?;
+        write(&report_at, &serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)?;
         o.project = Some(project.to_string_lossy().into_owned());
         Ok(o)
     }

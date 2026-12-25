@@ -149,6 +149,101 @@ pub fn list(dir: &Path) -> Result<Listing> {
     Ok(Listing { entries, past_limit, items, items_past_limit, internal })
 }
 
+/// The most coded values read of one table's domains and subtypes.
+const MAX_CODES: usize = 50_000;
+
+/// The coded values and subtypes of the feature class or table `layer` names, as its geodatabase's
+/// item definitions give them: `None` when it has none, or they can't be read (reading the table
+/// says why).
+pub fn codes(dir: &Path, layer: &str) -> Option<crate::arcade::Codes> {
+    codes_from(&read_catalog(dir).ok()?, &|file: &str| read_file(dir, file), layer)
+}
+
+/// [`codes`] of the geodatabase whose catalog is `listed`, its files given by `open`.
+fn codes_from(
+    listed: &[(u64, String, Option<f64>, usize)],
+    open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>,
+    layer: &str,
+) -> Option<crate::arcade::Codes> {
+    let (row, ..) = listed.iter().find(|(_, n, _, _)| n == "GDB_Items")?;
+    let t = open(&format!("a{row:08x}.gdbtable")).ok()??;
+    let x = open(&format!("a{row:08x}.gdbtablx")).ok()??;
+    let table = Table::parse(&t).ok()?;
+    let (name_at, def_at) = (table.field("Name")?, table.field("Definition")?);
+    // The table's definition, and every domain's, by its name.
+    let (mut of_table, mut domains) = (None, std::collections::HashMap::new());
+    for (_, offset) in row_offsets(&x).ok()? {
+        let Some(values) = table.row(&t, offset) else { continue };
+        let (Some(Value::Text(name)), Some(Value::Text(def))) =
+            (values.get(name_at).map(|v| &v.value), values.get(def_at).map(|v| &v.value))
+        else {
+            continue;
+        };
+        match root_name(def) {
+            "DEFeatureClassInfo" | "DETableInfo" if name.eq_ignore_ascii_case(layer) => of_table = Some(def.to_string()),
+            "GPCodedValueDomain2" | "GPCodedValueDomain" | "GPRangeDomain2" | "GPRangeDomain" => {
+                domains.insert(name.to_string(), def.to_string());
+            }
+            _ => {}
+        }
+    }
+    codes_of(&of_table?, &domains)
+}
+
+/// The codes a table's definition gives its fields, whose `domains` are named in it.
+fn codes_of(table: &str, domains: &std::collections::HashMap<String, String>) -> Option<crate::arcade::Codes> {
+    use crate::arcade::{Codes, Domain};
+    use roxmltree::Node;
+    let child = |n: Node, tag: &str| n.children().find(|c| c.tag_name().name() == tag).and_then(|c| c.text()).map(|t| t.trim().to_string());
+    let mut left = MAX_CODES;
+    let mut read = |field: String, subtype: Option<i64>, name: String| -> Option<Domain> {
+        let doc = crate::xml::parse(domains.get(&name)?, roxmltree::ParsingOptions::default()).ok()?;
+        let whole = child(doc.root_element(), "FieldType").is_some_and(|t| t.contains("Integer"));
+        let codes: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "CodedValue")
+            .take(left)
+            .filter_map(|n| {
+                let code = child(n, "Code")?;
+                let code = match (whole, code.parse::<i64>(), code.parse::<f64>()) {
+                    (true, Ok(i), _) => Value::Int(i),
+                    // (A text domain's `007` is no number: its field is text.)
+                    _ if child(doc.root_element(), "FieldType").is_some_and(|t| t.contains("String")) => Value::Text(code.into()),
+                    (_, _, Ok(f)) => float(f),
+                    _ => Value::Text(code.into()),
+                };
+                Some((code, child(n, "Name").unwrap_or_default()))
+            })
+            .collect();
+        left -= codes.len().min(left);
+        let number = |tag: &str| child(doc.root_element(), tag).and_then(|t| t.parse::<f64>().ok());
+        let range = number("MinValue").zip(number("MaxValue"));
+        Some(Domain { field, subtype, name, codes, range })
+    };
+    let doc = crate::xml::parse(table, roxmltree::ParsingOptions::default()).ok()?;
+    let mut out = Codes::default();
+    for f in doc.descendants().filter(|n| n.tag_name().name() == "GPFieldInfoEx") {
+        let named = child(f, "Name").zip(child(f, "DomainName").filter(|d| !d.is_empty()));
+        if let Some(domain) = named.and_then(|(field, domain)| read(field, None, domain)) {
+            out.domains.push(domain);
+        }
+    }
+    out.subtype_field = child(doc.root_element(), "SubtypeFieldName").filter(|f| !f.is_empty());
+    if out.subtype_field.is_some() {
+        for s in doc.descendants().filter(|n| n.tag_name().name() == "Subtype").take(MAX_CODES) {
+            let Some(code) = child(s, "SubtypeCode").and_then(|c| c.parse::<i64>().ok()) else { continue };
+            out.subtypes.push((code, child(s, "SubtypeName").unwrap_or_default()));
+            for f in s.descendants().filter(|n| n.tag_name().name() == "SubtypeFieldInfo") {
+                let named = child(f, "FieldName").zip(child(f, "DomainName").filter(|d| !d.is_empty()));
+                if let Some(domain) = named.and_then(|(field, domain)| read(field, Some(code), domain)) {
+                    out.domains.push(domain);
+                }
+            }
+        }
+    }
+    (!out.domains.is_empty() || !out.subtypes.is_empty()).then_some(out)
+}
+
 /// What [`read`] says of the table `layer` names when it is one a network dataset keeps for
 /// itself, for a caller that reads it another way (GDAL).
 pub fn internal_table_note(dir: &Path, layer: &str) -> Option<crate::loss::Note> {
