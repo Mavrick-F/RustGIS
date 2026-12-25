@@ -11,6 +11,7 @@ use rustgis_hdf::{Control, Source};
 type Failure = Box<dyn std::error::Error>;
 
 const USAGE: &str = "usage: ncdump_like [-h] [-p FLOAT_DIGITS[,DOUBLE_DIGITS]] [-v NAME,...] [-n NAME] FILE";
+const SECTIONS: [&str; 5] = ["types", "dimensions", "variables", "data", "group"];
 /// A line is broken before a value that would take it past this.
 const LINE: usize = 78;
 /// About how many bytes of a variable are held at once.
@@ -116,21 +117,21 @@ impl Dump<'_> {
         for &v in &variables {
             let v = &file.variables[v];
             let name = escape_name(&v.name);
-            write!(self.out, "{pad}\t{} {name}", self.type_name(v.datatype))?;
+            write!(self.out, "{pad}\t{} {name}", self.type_name(v.datatype, index))?;
             if !v.dimensions.is_empty() {
                 let names: Vec<String> = v.dimensions.iter().map(|&d| self.dimension_name(index, d)).collect();
                 write!(self.out, "({})", names.join(", "))?;
             }
             writeln!(self.out, " ;")?;
             for a in &v.attributes {
-                self.attribute(&pad, &name, a)?;
+                self.attribute(&pad, &name, index, a)?;
             }
         }
         if group.attributes.iter().any(|a| self.is_shown(a)) {
             let what = if depth == 0 { "global" } else { "group" };
             writeln!(self.out, "\n{pad}// {what} attributes:")?;
             for a in &group.attributes {
-                self.attribute(&pad, "", a)?;
+                self.attribute(&pad, "", index, a)?;
             }
         }
         if !self.options.header_only {
@@ -156,9 +157,20 @@ impl Dump<'_> {
         Ok(())
     }
 
-    fn type_name(&self, datatype: Type) -> String {
+    /// A type's name, with its path when the group it is used in isn't inside the type's.
+    fn type_name(&self, datatype: Type, group: usize) -> String {
         match datatype {
-            Type::User(t) => escape_name(&self.file.types[t].name),
+            Type::User(t) => {
+                let t = &self.file.types[t];
+                let named =
+                    |g: &usize| self.file.groups[*g].types.iter().any(|&n| self.file.types[n].named && self.file.types[n].name == t.name);
+                let nearest = std::iter::successors(Some(group), |&g| self.file.groups[g].parent).find(named);
+                if nearest == Some(t.group) {
+                    return escape_name(&t.name);
+                }
+                let path = &self.file.groups[t.group].path;
+                format!("{}/{}", if path == "/" { "" } else { path }, escape_name(&t.name))
+            }
             simple => simple.name().to_owned(),
         }
     }
@@ -172,15 +184,21 @@ impl Dump<'_> {
                 for m in members {
                     let shape: Vec<String> = m.shape.iter().map(u32::to_string).collect();
                     let shape = if shape.is_empty() { String::new() } else { format!("({})", shape.join(", ")) };
-                    text += &format!("{pad}    {} {}{shape} ;\n", self.type_name(m.datatype), escape_name(&m.name));
+                    text += &format!("{pad}    {} {}{shape} ;\n", self.type_name(m.datatype, t.group), escape_name(&m.name));
                 }
                 text + &format!("{pad}  }}; // {name}")
             }
             UserKind::Enum { base, members } => {
                 let members: Vec<String> = members.iter().map(|(name, value)| format!("{} = {value}", escape_name(name))).collect();
-                format!("{pad}  {} enum {name} {{{}}} ;", base.name(), members.join(", "))
+                let start = format!("{pad}  {} enum {name} {{", base.name());
+                let mut text = Vec::new();
+                let mut lines = Lines { out: &mut text, at: start.len(), pad: pad.len() + 2 };
+                for (i, member) in members.iter().enumerate() {
+                    lines.value(member, i + 1 == members.len());
+                }
+                format!("{start}{}}} ;", String::from_utf8_lossy(&text))
             }
-            UserKind::Vlen(base) => format!("{pad}  {}(*) {name} ;", self.type_name(*base)),
+            UserKind::Vlen(base) => format!("{pad}  {}(*) {name} ;", self.type_name(*base, t.group)),
             UserKind::Opaque(size) => format!("{pad}  opaque({size}) {name} ;"),
         }
     }
@@ -207,27 +225,32 @@ impl Dump<'_> {
         !matches!(a.datatype, Type::User(t) if !self.file.types[t].named)
     }
 
-    fn attribute(&mut self, pad: &str, owner: &str, a: &Attribute) -> Result<(), Failure> {
+    fn attribute(&mut self, pad: &str, owner: &str, group: usize, a: &Attribute) -> Result<(), Failure> {
         if !self.is_shown(a) {
             return Ok(());
         }
         let name = escape_name(&a.name);
         write!(self.out, "{pad}\t\t")?;
-        if matches!(a.datatype, Type::String | Type::User(_)) && !a.values.is_empty() {
-            write!(self.out, "{} ", self.type_name(a.datatype))?;
+        if a.datatype == Type::String || matches!(a.datatype, Type::User(_)) && !a.values.is_empty() {
+            write!(self.out, "{} ", self.type_name(a.datatype, group))?;
         }
-        write!(self.out, "{owner}:{name} = ")?;
+        // A word that starts a section would be taken for one next to a colon.
+        let gap = if SECTIONS.contains(&owner) { " " } else { "" };
+        write!(self.out, "{owner}{gap}:{name} = ")?;
         if let Values::Char(text) = &a.values {
             // Classic files' text is shown a line at a time.
             let split = !matches!(self.file.format, Format::NetCdf4);
-            self.out.write_all(&quote(text, split.then_some("\n\t\t\t")))?;
+            self.out.write_all(&quote(text, split.then_some("\n\t\t\t"), false))?;
         } else if a.values.is_empty() {
             write!(self.out, "\"\"")?;
         } else {
-            for i in 0..a.values.len() {
-                if i > 0 {
-                    write!(self.out, ", ")?;
-                }
+            let count = a.values.len();
+            let kind = if let Type::User(t) = a.datatype { Some(&self.file.types[t].kind) } else { None };
+            let wraps = matches!(kind, Some(UserKind::Compound(_) | UserKind::Vlen(_)));
+            let mut text_out = Vec::new();
+            let at = pad.len() + 2 + self.type_name(a.datatype, group).len() + 1 + owner.len() + 1 + name.len() + 3;
+            let mut lines = Lines { out: &mut text_out, at, pad: pad.len() };
+            for i in 0..count {
                 let text = match &a.values {
                     Values::Byte(v) => format!("{}b", v[i]),
                     Values::Short(v) => format!("{}s", v[i]),
@@ -243,8 +266,14 @@ impl Dump<'_> {
                     Values::User(v) => self.value(&v[i], a.datatype),
                     Values::Char(_) => String::new(),
                 };
-                write!(self.out, "{text}")?;
+                if wraps {
+                    lines.value(&text, i + 1 == count);
+                } else {
+                    lines.raw(&text);
+                    lines.raw(if i + 1 < count { ", " } else { "" });
+                }
             }
+            self.out.write_all(&text_out)?;
         }
         writeln!(self.out, " ;")?;
         Ok(())
@@ -264,14 +293,14 @@ impl Dump<'_> {
                             // Rows of text.
                             let bytes: Vec<u8> = list
                                 .iter()
-                                .flat_map(|c| match c {
-                                    Value::Text(c) if !c.is_empty() => c.as_bytes().to_vec(),
-                                    _ => vec![0],
+                                .map(|c| match c {
+                                    Value::Text(c) => char_byte(c),
+                                    _ => 0,
                                 })
                                 .collect();
                             let row = member.shape.last().map_or(1, |&n| n.max(1) as usize);
                             let rows: Vec<String> =
-                                bytes.chunks(row).map(|r| String::from_utf8_lossy(&quote(r, None)).into_owned()).collect();
+                                bytes.chunks(row).map(|r| String::from_utf8_lossy(&quote(r, None, true)).into_owned()).collect();
                             return format!("{{{}}}", rows.join(", "));
                         }
                         let list: Vec<String> = list.iter().map(|v| self.value(v, member.datatype)).collect();
@@ -282,12 +311,21 @@ impl Dump<'_> {
                 format!("{{{}}}", parts.collect::<Vec<_>>().join(", "))
             }
             (Value::List(list), Some(UserKind::Vlen(base))) => {
-                let list: Vec<String> = list.iter().map(|v| self.value(v, *base)).collect();
+                let list = list.iter().map(|v| match v {
+                    // Characters in a list have no quotes.
+                    Value::Text(c) if *base == Type::Char => {
+                        let text = String::from_utf8_lossy(&escape(&[char_byte(c)], true)).into_owned();
+                        text.trim_start_matches('"').trim_end_matches('"').to_owned()
+                    }
+                    v => self.value(v, *base),
+                });
+                let list: Vec<String> = list.collect();
                 format!("{{{}}}", list.join(", "))
             }
-            (Value::Enum(number, name), _) => name.clone().unwrap_or_else(|| number.to_string()),
+            (Value::Enum(_, name), _) => name.clone().map_or_else(|| "_UNDEFINED".into(), |name| escape_name(&name)),
             (Value::Bytes(bytes), _) => format!("0X{}", bytes.iter().map(|b| format!("{b:02X}")).collect::<String>()),
             (Value::Text(text), _) => string_text(Some(text)),
+            (Value::Unset, _) => string_text(None),
             (Value::Integer(n), _) => n.to_string(),
             (Value::Float(n), _) if datatype == Type::Float => float_data(*n, self.options.float_digits),
             (Value::Float(n), _) => general(*n, self.options.double_digits),
@@ -311,52 +349,47 @@ impl Dump<'_> {
         }
         let formats = Formats::new(v, &self.options);
         let row = v.shape.last().copied().unwrap_or(1);
-        let is_text = v.datatype == Type::Char;
         let unlimited: Vec<bool> = v.dimensions.iter().map(|&d| self.file.dimensions[d].unlimited).collect();
-        // Rows in pieces of whole slices of the first dimension.
-        let slice: u64 = v.shape.iter().skip(1).product::<u64>().max(1);
-        let size = v.datatype.size().max(16) as u64;
-        let first = if rank > 1 { v.shape[0] } else { 1 };
-        let mut step = (PIECE / (slice * size).max(1)).max(1);
-        if let Some(chunk) = v.chunk_shape.as_ref().filter(|_| rank > 1).map(|c| c[0].max(1)) {
-            step = (step / chunk).max(1) * chunk;
-        }
         let rows = v.shape.iter().rev().skip(1).product::<u64>();
+        let mut row_text = Vec::new();
         let mut done = 0_u64;
-        let mut from = 0;
-        while from < first {
-            let mut selection = Selection::all(&v.shape);
-            if rank > 1 {
-                selection.start[0] = from;
-                selection.count[0] = step.min(first - from);
+        // Where in its row the next value is.
+        let mut at = 0_u64;
+        for selection in pieces(v) {
+            let (values, notes) = self.file.read_with_notes(self.src, index, &selection, &Control::default())?;
+            for note in notes {
+                eprintln!("note: {}: {note}", v.path);
             }
-            from += step;
-            let values = self.file.read(self.src, index, &selection, &Control::default())?;
-            let width = row as usize;
-            for r in 0..values.len() / width {
-                if rank > 1 {
-                    lines.new_row();
-                }
-                let braces = edges(&v.shape, &unlimited, done, false);
-                lines.raw(&"{".repeat(braces));
-                lines.at += braces;
-                if let (true, Values::Char(bytes)) = (is_text, &values) {
-                    let end = "\n    ";
-                    lines.out.extend(quote(&bytes[r * width..(r + 1) * width], Some(end)));
-                    lines.raw(&"}".repeat(edges(&v.shape, &unlimited, done, true)));
-                } else {
-                    let ends = "}".repeat(edges(&v.shape, &unlimited, done, true));
-                    for i in 0..width {
-                        let mut text = formats.text(self, &values, r * width + i, v.datatype);
-                        if i + 1 == width {
-                            text += &ends;
-                        }
-                        lines.value(&text, i + 1 == width);
+            for i in 0..values.len() {
+                if at == 0 {
+                    if rank > 1 {
+                        lines.new_row();
                     }
+                    let braces = edges(&v.shape, &unlimited, done, false);
+                    lines.raw(&"{".repeat(braces));
+                    lines.at += braces;
                 }
-                done += 1;
-                if done < rows {
-                    lines.raw(",");
+                at += 1;
+                let last = at == row;
+                let ends = if last { edges(&v.shape, &unlimited, done, true) } else { 0 };
+                if let Values::Char(bytes) = &values {
+                    row_text.push(bytes[i]);
+                    if last {
+                        lines.out.extend(quote(&row_text, Some("\n    "), true));
+                        lines.raw(&"}".repeat(ends));
+                        row_text.clear();
+                    }
+                } else {
+                    let mut text = formats.text(self, &values, i, v.datatype);
+                    text += &"}".repeat(ends);
+                    lines.value(&text, last);
+                }
+                if last {
+                    at = 0;
+                    done += 1;
+                    if done < rows {
+                        lines.raw(",");
+                    }
                 }
                 if lines.out.len() > 1 << 16 {
                     self.out.write_all(lines.out)?;
@@ -368,6 +401,38 @@ impl Dump<'_> {
         writeln!(self.out, " ;")?;
         Ok(())
     }
+}
+
+/// A variable in pieces that follow each other in its order, each of a limited size and of whole
+/// chunks where that fits.
+fn pieces(v: &Variable) -> Vec<Selection> {
+    let size = v.datatype.size().max(16) as u64;
+    let rank = v.shape.len();
+    // The outermost dimension to cut: an index of the one before it is too much for a piece.
+    let inner = |axis: usize| v.shape.iter().skip(axis + 1).fold(size, |n, &len| n.saturating_mul(len));
+    let axis = (0..rank).find(|&axis| inner(axis) <= PIECE).unwrap_or(rank);
+    let Some(&len) = v.shape.get(axis) else { return vec![Selection::all(&v.shape)] };
+    let mut step = (PIECE / inner(axis)).max(1);
+    if let Some(chunk) = v.chunk_shape.as_ref().map(|c| c[axis].max(1)) {
+        step = (step / chunk).max(1) * chunk;
+    }
+    let outer: u64 = v.shape.iter().take(axis).product();
+    let mut pieces = Vec::new();
+    for index in 0..outer {
+        let mut selection = Selection::all(&v.shape);
+        let mut rest = index;
+        for i in (0..axis).rev() {
+            selection.start[i] = rest % v.shape[i];
+            selection.count[i] = 1;
+            rest /= v.shape[i];
+        }
+        for from in (0..len).step_by(step as usize) {
+            selection.start[axis] = from;
+            selection.count[axis] = step.min(len - from);
+            pieces.push(selection.clone());
+        }
+    }
+    pieces
 }
 
 /// How many unlimited dimensions after the first start, or end, at a row: each is in braces.
@@ -480,6 +545,11 @@ impl Formats {
     }
 }
 
+/// The byte of one character, 0 when it is empty.
+fn char_byte(text: &str) -> u8 {
+    text.chars().next().and_then(|c| u8::try_from(u32::from(c)).ok()).unwrap_or(0)
+}
+
 fn float_data(n: f64, digits: usize) -> String {
     let text = general(n, digits);
     if n.is_finite() { text } else { text + "f" }
@@ -520,17 +590,17 @@ fn with_point(text: String) -> String {
 
 fn string_text(text: Option<&str>) -> String {
     match text {
-        Some(text) => String::from_utf8_lossy(&escape(text.as_bytes())).into_owned(),
+        Some(text) => String::from_utf8_lossy(&escape(text.as_bytes(), false)).into_owned(),
         None => "NIL".into(),
     }
 }
 
 /// Text in quotes, without the zeros that pad it; broken after each line's end when there is
 /// something to put there.
-fn quote(text: &[u8], line_end: Option<&str>) -> Vec<u8> {
+fn quote(text: &[u8], line_end: Option<&str>, ascii: bool) -> Vec<u8> {
     let end = text.iter().rposition(|&b| b != 0).map_or(0, |at| at + 1);
     let text = &text[..end];
-    let Some(line_end) = line_end else { return escape(text) };
+    let Some(line_end) = line_end else { return escape(text, ascii) };
     let mut out = Vec::new();
     for (i, line) in text.split(|&b| b == b'\n').enumerate() {
         if i > 0 {
@@ -538,12 +608,12 @@ fn quote(text: &[u8], line_end: Option<&str>) -> Vec<u8> {
             out.extend(b"\\n\",");
             out.extend(line_end.as_bytes());
         }
-        out.extend(escape(line));
+        out.extend(escape(line, ascii));
     }
     out
 }
 
-fn escape(text: &[u8]) -> Vec<u8> {
+fn escape(text: &[u8], ascii: bool) -> Vec<u8> {
     let mut out = vec![b'"'];
     for &b in text {
         match b {
@@ -555,6 +625,7 @@ fn escape(text: &[u8]) -> Vec<u8> {
             0x0b => out.extend(b"\\v"),
             b'\\' | b'"' | b'\'' => out.extend([b'\\', b]),
             0..0x20 | 0x7f => out.extend(format!("\\{b:03o}").as_bytes()),
+            0x80.. if ascii => out.extend(format!("\\{b:03o}").as_bytes()),
             _ => out.push(b),
         }
     }
@@ -566,7 +637,11 @@ fn escape(text: &[u8]) -> Vec<u8> {
 fn escape_name(name: &str) -> String {
     let mut out = String::new();
     for (i, c) in name.chars().enumerate() {
-        let special = " !\"#$%&'()*,:;<=>?[]\\^`{|}~".contains(c);
+        if c.is_ascii_control() {
+            out += &format!("\\%{:02x}", u32::from(c));
+            continue;
+        }
+        let special = " !\"#$&'()*,:;<=>?[]\\^`{|}~".contains(c);
         if special || (i == 0 && c.is_ascii_digit()) {
             out.push('\\');
         }

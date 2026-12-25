@@ -285,8 +285,20 @@ impl File {
 
     /// Reads a window of a variable. Values nobody wrote are the variable's fill value.
     pub fn read(&self, src: &dyn Source, variable: usize, selection: &Selection, control: &Control<'_>) -> Result<Values> {
+        self.read_with_notes(src, variable, selection, control).map(|(values, _)| values)
+    }
+
+    /// [`read`](Self::read), and what was assumed about the values to show with them: parts of a
+    /// virtual dataset whose file is missing, or text that isn't UTF-8. Mostly nothing.
+    pub fn read_with_notes(
+        &self,
+        src: &dyn Source,
+        variable: usize,
+        selection: &Selection,
+        control: &Control<'_>,
+    ) -> Result<(Values, Vec<String>)> {
         match &self.store {
-            Store::Classic(file) => file.read(src, variable, selection, control),
+            Store::Classic(file) => Ok((file.read(src, variable, selection, control)?, Vec::new())),
             Store::Hdf5(datasets) => {
                 let description = self.variable(variable)?;
                 check_selection(selection, &description.shape)?;
