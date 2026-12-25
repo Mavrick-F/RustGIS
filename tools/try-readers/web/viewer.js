@@ -53,7 +53,7 @@ function count() {
   $('requests').textContent = stats.requests; $('speed').textContent = stats.ms ? Math.round(stats.pixels / stats.ms / 1000 * 10) / 10 + ' Mpx/s' : '–';
   const n = stats.same + stats.differ, by = info?.kind === 'nc' ? 'ncdump' : 'OpenJPEG', what = info?.kind === 'nc' ? 'time steps' : 'blocks';
   $('match').textContent = !info ? '–' : refs ? (stats.differ ? `${stats.differ} of ${n} ${what} differ` : n ? `${n} of ${n}` : '–') : 'no answer key';
-  $('matchnote').textContent = !info ? '' : refs ? `${what} identical to ${by}, checked here as they are drawn` : `Only the two sample files carry ${by}'s answers`;
+  $('matchnote').textContent = !info ? '' : refs ? `${what} identical to ${by}, checked here as they are drawn` : `Only the two sample files carry answers to compare with`;
   $('match').classList.toggle('bad', stats.differ > 0);
 }
 

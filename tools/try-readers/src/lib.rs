@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Mutex;
 
-use rustgis_hdf::hdf5::{Dataset, File, Selection};
+use rustgis_hdf::hdf5::Selection;
+use rustgis_hdf::netcdf::{File, Values, cf};
 use rustgis_jpeg2000::{Image, Request};
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -63,10 +64,8 @@ impl Held {
     fn need(&self, extra: Option<(u64, u64)>) -> Value {
         let mut list = self.missing.lock().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default();
         list.extend(extra);
-        let need: Vec<Value> = list
-            .into_iter()
-            .map(|(at, len)| json!([at, self.len.map_or(len, |l| len.min(l.saturating_sub(at)))]))
-            .collect();
+        let need: Vec<Value> =
+            list.into_iter().map(|(at, len)| json!([at, self.len.map_or(len, |l| len.min(l.saturating_sub(at)))])).collect();
         json!({ "need": need })
     }
 }
@@ -114,21 +113,17 @@ pub fn hash(values: impl Iterator<Item = u32>) -> String {
     format!("{h:016x}")
 }
 
-struct Variable {
-    dataset: Dataset,
-    fill: Option<f64>,
-    scale: f64,
-    offset: f64,
-    range: Option<(f64, f64)>,
+struct Grid {
+    index: usize,
     lat: Option<Vec<f64>>,
     lon: Option<Vec<f64>>,
-    time: Option<Vec<f64>>,
-    time_units: Option<String>,
+    /// What each step of the leading dimensions is, one list a dimension.
+    leading: Vec<Vec<String>>,
 }
 
 enum Kind {
     Jp2(Image),
-    Grid(BTreeMap<String, Variable>),
+    Grid(File, BTreeMap<String, Grid>),
 }
 
 #[wasm_bindgen]
@@ -253,136 +248,108 @@ impl Reader {
             self.kind = Some(Kind::Jp2(i));
             return Ok(info);
         }
-        if !File::is_hdf5(&head) {
-            let why = if head.starts_with(b"CDF") { "classic NetCDF files come in the next version of this page" } else { "this page reads JPEG 2000, NetCDF-4 and HDF5 files" };
-            return Err(Stop::Say(format!("Not opened: {why}.")));
+        if !File::is_netcdf(&head) {
+            return Err(Stop::Say("Not opened: this page reads JPEG 2000, NetCDF and HDF5 files.".into()));
         }
         drop(head);
-        let (variables, info) = self.grids()?;
-        self.kind = Some(Kind::Grid(variables));
-        Ok(json!({ "kind": "nc", "variables": info }))
+        let file = File::open(&self.held)?;
+        let (grids, info) = self.grids(&file)?;
+        let notes = file.notes.clone();
+        self.kind = Some(Kind::Grid(file, grids));
+        Ok(json!({ "kind": "nc", "variables": info, "notes": notes }))
     }
 
-    /// The gridded variables of an HDF5 file's groups, with their coordinates where named.
-    fn grids(&self) -> Read<(BTreeMap<String, Variable>, Vec<Value>)> {
-        let src = &self.held;
-        let file = File::open(src)?;
-        let mut queue = vec![(String::new(), file.root(src)?)];
-        let mut found: Vec<(String, Dataset, BTreeMap<String, Text>)> = Vec::new();
-        while let Some((path, group)) = queue.pop() {
-            for link in group.links(src)? {
-                let rustgis_hdf::hdf5::Target::Object(address) = link.target else { continue };
-                let name = format!("{path}/{}", link.name);
-                let object = file.object_at(src, address)?;
-                match object.kind() {
-                    rustgis_hdf::hdf5::Kind::Group if name.matches('/').count() < 8 => queue.push((name, object)),
-                    rustgis_hdf::hdf5::Kind::Dataset if found.len() < 400 => {
-                        let mut a = BTreeMap::new();
-                        for key in ["units", "long_name", "scale_factor", "add_offset", "_FillValue", "missing_value", "valid_range"] {
-                            let Some(at) = object.attribute(src, key)? else { continue };
-                            let Ok(v) = at.read(src) else { continue };
-                            let text = v.strings().ok().and_then(|s| s.into_iter().next());
-                            a.insert(key.to_string(), Text { text, numbers: v.to_f64().unwrap_or_default() });
-                        }
-                        found.push((name, object.dataset(src)?, a));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let axis = |starts: &str, n: u64| -> Read<Option<(Vec<f64>, String)>> {
-            for (_, d, a) in &found {
-                let units = a.get("units").and_then(|u| u.text.clone()).unwrap_or_default();
-                if d.shape() == [n] && units.starts_with(starts) {
-                    return Ok(Some((d.read(src, &Selection::all(d.shape()), &Default::default())?.to_f64()?, units)));
-                }
-                if starts == "time" && d.shape() == [n] && units.contains(" since ") {
-                    return Ok(Some((d.read(src, &Selection::all(d.shape()), &Default::default())?.to_f64()?, units)));
-                }
-            }
-            Ok(None)
-        };
+    /// The gridded variables, with the places and times of their cells where the file gives them.
+    fn grids(&self, file: &File) -> Read<(BTreeMap<String, Grid>, Vec<Value>)> {
         let (mut out, mut info) = (BTreeMap::new(), Vec::new());
-        for (name, d, a) in &found {
-            let s = d.shape();
-            let [lead @ .., rows, cols] = s else { continue };
-            if *rows < 8 || *cols < 8 || rows * cols > 60_000_000 || lead.iter().product::<u64>() == 0 {
+        for (index, v) in file.variables.iter().enumerate().take(4000) {
+            let [lead @ .., rows, cols] = v.shape.as_slice() else { continue };
+            let steps = lead.iter().try_fold(1_u64, |a, b| a.checked_mul(*b)).unwrap_or(u64::MAX);
+            let cells = rows.saturating_mul(*cols);
+            if !v.datatype.is_number() || *rows < 8 || *cols < 8 || cells > 60_000_000 || steps == 0 || steps > 10_000_000 {
                 continue;
             }
-            let class = format!("{:?}", d.datatype().class).to_lowercase();
-            if !(class.starts_with("integer") || class.starts_with("fixed") || class.starts_with("float")) {
-                continue;
-            }
-            let number = |k: &str| a.get(k).and_then(|t| t.numbers.first().copied());
-            let text = |k: &str| a.get(k).and_then(|t| t.text.clone());
-            let steps = lead.iter().product();
-            let time = axis("time", steps)?;
-            let v = Variable {
-                fill: number("_FillValue").or(number("missing_value")),
-                scale: number("scale_factor").unwrap_or(1.0),
-                offset: number("add_offset").unwrap_or(0.0),
-                range: a.get("valid_range").and_then(|t| Some((*t.numbers.first()?, *t.numbers.get(1)?))),
-                lat: axis("degrees_north", *rows)?.map(|a| a.0),
-                lon: axis("degrees_east", *cols)?.map(|a| a.0),
-                time_units: time.as_ref().map(|t| t.1.clone()),
-                time: time.map(|t| t.0),
-                dataset: d.clone(),
+            let places = cf::coordinates(file, index);
+            let read = |at: Option<usize>| -> Read<Option<Vec<f64>>> {
+                let Some((i, c)) = at.and_then(|i| Some((i, file.variables.get(i)?))) else { return Ok(None) };
+                if c.shape.iter().product::<u64>() > 1_000_000 {
+                    return Ok(None);
+                }
+                Ok(file.read(&self.held, i, &Selection::all(&c.shape), &Default::default())?.to_f64())
             };
-            let kind = if class.starts_with("float") { "decimal" } else { "integer" };
-            let short = name.trim_start_matches('/').to_string();
-            info.push(json!({ "name": short, "shape": s, "type": format!("{}-bit {kind}", d.datatype().size * 8), "units": text("units"), "long_name": text("long_name") }));
-            out.insert(short, v);
+            let n = v.shape.len();
+            let mut leading = Vec::new();
+            for (d, len) in lead.iter().enumerate() {
+                let own = places.dimensions.get(d).and_then(|p| p.0);
+                let values = read(own)?.unwrap_or_default();
+                let c = own.and_then(|i| file.variables.get(i));
+                let clock = c.and_then(cf::Time::of);
+                let units = c.and_then(|c| c.attribute("units")).and_then(Values::text).unwrap_or_default();
+                let name = v.dimensions.get(d).and_then(|d| file.dimensions.get(*d)).map_or("step", |d| d.name.as_str());
+                leading.push(
+                    (0..*len as usize)
+                        .map(|i| match (values.get(i), &clock) {
+                            (Some(t), Some(clock)) => clock.date(*t).map_or_else(
+                                || format!("{t} {units}"),
+                                |d| {
+                                    let d = d.to_string();
+                                    d.strip_suffix("T00:00:00").unwrap_or(&d).replace('T', " ")
+                                },
+                            ),
+                            (Some(x), None) => format!("{name} {x} {units}"),
+                            _ => format!("{name} {}", i + 1),
+                        })
+                        .collect(),
+                );
+            }
+            let along = |d: usize| places.dimensions.get(d).and_then(|p| p.0);
+            let text = |k: &str| v.attribute(k).and_then(Values::text).map(|t| t.into_owned());
+            info.push(json!({ "name": v.path, "shape": v.shape, "type": v.datatype.name(), "units": text("units"), "long_name": text("long_name") }));
+            out.insert(v.path.clone(), Grid { index, lat: read(along(n - 2))?, lon: read(along(n - 1))?, leading });
         }
         Ok((out, info))
     }
 
     fn jp2_ranges(&self, r: &Request) -> Read<Value> {
         let Some(Kind::Jp2(image)) = &self.kind else { return Err(Stop::Say("not a JPEG 2000 image".into())) };
-        let gaps: Vec<_> = image.plan(&self.held, r)?.into_iter().filter(|r| !self.held.holds(r)).map(|r| json!([r.start, r.end - r.start])).collect();
+        let need = image.probe(&self.held, r)?;
+        let gaps: Vec<_> = need.ranges.into_iter().filter(|r| !self.held.holds(r)).map(|r| json!([r.start, r.end - r.start])).collect();
         Ok(if gaps.is_empty() { json!({}) } else { json!({ "need": gaps }) })
     }
 
-    fn variable(&self, name: &str) -> Read<&Variable> {
-        match &self.kind {
-            Some(Kind::Grid(v)) => v.get(name).ok_or_else(|| Stop::Say(format!("no variable {name}"))),
-            _ => Err(Stop::Say("not a gridded file".into())),
-        }
+    fn grid(&self, name: &str) -> Read<(&File, &Grid, &rustgis_hdf::netcdf::Variable)> {
+        let Some(Kind::Grid(file, grids)) = &self.kind else { return Err(Stop::Say("not a gridded file".into())) };
+        let found = grids.get(name).and_then(|g| Some((file, g, file.variables.get(g.index)?)));
+        found.ok_or_else(|| Stop::Say(format!("no variable {name}")))
     }
 
     fn nc_ranges(&self, name: &str, at: u32) -> Read<Value> {
-        let v = self.variable(name)?;
-        let plan = v.dataset.plan(&self.held, &selection(v.dataset.shape(), at))?;
-        let gaps: Vec<_> = plan.iter().filter(|c| !self.held.holds(&c.range)).map(|c| json!([c.range.start, c.range.end - c.range.start])).collect();
+        let (file, g, v) = self.grid(name)?;
+        let plan = file.plan(&self.held, g.index, &selection(&v.shape, at))?;
+        let gaps: Vec<_> = plan.iter().filter(|r| !self.held.holds(r)).map(|r| json!([r.start, r.end - r.start])).collect();
         Ok(if gaps.is_empty() { json!({}) } else { json!({ "need": gaps }) })
     }
 
     fn slice(&self, name: &str, at: u32) -> Read<Slice> {
-        let v = self.variable(name)?;
-        let shape = v.dataset.shape();
-        let raw = v.dataset.read(&self.held, &selection(shape, at), &Default::default())?.to_f64()?;
-        let hash = hash(raw.iter().map(|x| (*x as f32).to_bits()));
-        let values: Vec<f32> = raw
-            .iter()
-            .map(|x| {
-                let out = v.fill == Some(*x) || v.range.is_some_and(|(a, b)| *x < a || *x > b);
-                if out { f32::NAN } else { (x * v.scale + v.offset) as f32 }
-            })
-            .collect();
+        let (file, g, v) = self.grid(name)?;
+        let shape = &v.shape;
+        let select = selection(shape, at);
+        let stored = file.read(&self.held, g.index, &select, &Default::default())?;
+        let hash = hash(stored.to_f64().unwrap_or_default().iter().map(|x| (*x as f32).to_bits()));
+        let values: Vec<f32> = cf::Packing::of(v).unpack(&stored).unwrap_or_default().iter().map(|x| *x as f32).collect();
         let mut sorted: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).step_by((values.len() / 50_000).max(1)).collect();
         sorted.sort_unstable_by(f32::total_cmp);
         let pick = |f: f64| sorted.get(((sorted.len().saturating_sub(1)) as f64 * f) as usize).copied().unwrap_or(0.0);
-        let flip = v.lat.as_ref().is_some_and(|l| l.first() < l.last());
-        let label = match (&v.time, &v.time_units) {
-            (Some(t), Some(u)) => t.get(at as usize).map(|t| when(*t, u)).unwrap_or_default(),
-            _ => format!("Step {}", at + 1),
-        };
-        let [.., rows, cols] = shape else { return Err(Stop::Say("not a grid".into())) };
+        let flip = g.lat.as_ref().is_some_and(|l| l.first() < l.last());
+        let label: Vec<&str> = g.leading.iter().zip(&select.start).filter_map(|(l, i)| Some(l.get(*i as usize)?.as_str())).collect();
+        let label = label.join(", ");
+        let [.., rows, cols] = shape.as_slice() else { return Err(Stop::Say("not a grid".into())) };
         Ok(Slice {
             width: *cols as u32,
             height: *rows as u32,
             values,
-            lat: v.lat.clone().unwrap_or_default(),
-            lon: v.lon.clone().unwrap_or_default(),
+            lat: g.lat.clone().unwrap_or_default(),
+            lon: g.lon.clone().unwrap_or_default(),
             lo: pick(0.01),
             hi: pick(0.99),
             flip,
@@ -390,11 +357,6 @@ impl Reader {
             hash,
         })
     }
-}
-
-struct Text {
-    text: Option<String>,
-    numbers: Vec<f64>,
 }
 
 /// One two-dimensional slice: step `at` of the leading dimensions taken in order.
@@ -411,12 +373,6 @@ fn selection(shape: &[u64], at: u32) -> Selection {
         }
     }
     Selection::new(start, count)
-}
-
-/// A time as CF writes it, left in the file's own units: the page doesn't guess at calendars.
-fn when(t: f64, units: &str) -> String {
-    let short: String = units.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
-    format!("{t} {short}")
 }
 
 #[wasm_bindgen]

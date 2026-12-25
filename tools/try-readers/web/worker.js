@@ -18,7 +18,8 @@ async function range(at, len) {
     }));
     return out;
   }
-  const r = await fetch(source.url, { headers: { Range: `bytes=${at}-${at + len - 1}` } });
+  // Without no-store the browser cache makes reads of one address wait for each other.
+  const r = await fetch(source.url, { cache: 'no-store', headers: { Range: `bytes=${at}-${at + len - 1}` } });
   if (r.status !== 206) throw new Error(r.ok ? 'That server ignores range requests, so the file can\'t be read in place.' : `The server answered ${r.status} for that address.`);
   if (!source.length) { const total = r.headers.get('Content-Range')?.split('/')[1]; if (total > 0) source.length = +total; }
   return new Uint8Array(await r.arrayBuffer());
@@ -32,9 +33,12 @@ function part(i) {
 async function length() {
   if (source.file) return source.file.size;
   if (source.length) return source.length;
-  // Content-Range isn't readable on every bucket, so ask with HEAD too.
-  let r; try { r = await fetch(source.url, { method: 'HEAD' }); } catch { r = null; }
-  const n = r?.ok ? +r.headers.get('Content-Length') : 0; return n || 0;
+  // Many buckets don't let pages read Content-Range or ask with HEAD, but every page may read a
+  // plain answer's Content-Length: start one, look, and stop it before its body arrives.
+  const stop = new AbortController();
+  try { const r = await fetch(source.url, { signal: stop.signal }); if (r.ok && !r.headers.get('Content-Encoding')) source.length = +r.headers.get('Content-Length') || 0; }
+  catch { source.length = 0; } finally { stop.abort(); }
+  return source.length;
 }
 async function get(need) {
   need = need.map(([a, n]) => [a, a + n]).sort((p, q) => p[0] - q[0]);
@@ -52,8 +56,18 @@ async function open(m) {
   try { const info = facts = await until(() => reader.open()); if (m.gen === gen) { info.length = source.length || n; send({ t: 'opened', info }); } }
   catch (e) { throw source.url && e instanceof TypeError ? new Error('The browser blocked that address. On claude.ai pages can\'t fetch other sites: use the downloaded copy of this page. In the copy, the server must allow web pages (CORS).') : e; }
 }
-async function block(a) {
-  await until(() => reader.jp2_need(a.x, a.y, a.w, a.h, a.r));
+// One step on the blocks in view: decode one whose bytes are here, or fetch what they all need next,
+// together. The queue may have changed after either, so the caller looks at it again.
+async function blocks() {
+  const need = [];
+  for (const a of queue.filter(q => q.t === 'block' && q.gen === gen)) {
+    const r = JSON.parse(reader.jp2_need(a.x, a.y, a.w, a.h, a.r));
+    if (!r.need) { queue.splice(queue.indexOf(a), 1); current = a.key; decode(a); current = null; await new Promise(f => setTimeout(f)); return; }
+    need.push(...r.need);
+  }
+  if (need.length) { await get(need); send({ t: 'progress' }); }
+}
+function decode(a) {
   const t = performance.now(), b = reader.jp2_block(a.x, a.y, a.w, a.h, a.r), ms = performance.now() - t, rgba = b.rgba();
   send({ t: 'block', key: a.key, w: b.width, h: b.height, rgba: rgba.buffer, hash: b.hash, ms }, [rgba.buffer]); b.free();
 }
@@ -63,9 +77,10 @@ async function slice(m) {
   const lat = s.lat(), lon = s.lon();
   send({ t: 'slice', name: m.name, at: m.at, w: s.width, h: s.height, values, lat: lat.length ? lat : null, lon: lon.length ? lon : null, lo: s.lo, hi: s.hi, flip: s.flip, label: s.label, hash: s.hash, ms }, [values.buffer]); s.free();
 }
+function failed(e) { queue = queue.filter(q => q.t === 'open'); send({ t: 'error', text: String(e?.message || e) }); }
 async function run() {
   if (running) return; running = true;
-  try { while (queue.length) { const m = queue.shift(); try { await ready; if (m.t === 'open') await open(m); else if (m.gen !== gen) continue; else if (m.t === 'slice') await slice(m); else { current = m.key; try { await block(m); } finally { current = null; } } } catch (e) { queue = queue.filter(q => q.t === 'open'); send({ t: 'error', text: String(e?.message || e) }); } } } finally { running = false; }
+  try { while (queue.length) { const m = queue[0]; if (m.t === 'block' && m.gen === gen) { try { await blocks(); } catch (e) { failed(e); } continue; } queue.shift(); try { await ready; if (m.t === 'open') await open(m); else if (m.gen !== gen) continue; else if (m.t === 'slice') await slice(m); } catch (e) { failed(e); } } } finally { running = false; }
 }
 onmessage = ({ data: m }) => {
   if (m.t === 'init') { ready = wasm_bindgen({ module_or_path: m.wasm }); return; }
