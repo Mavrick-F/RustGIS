@@ -386,45 +386,71 @@ fn port_parts(value: &str, many: bool) -> impl Iterator<Item = &str> {
     value.split(move |c| many && c == ';').map(str::trim).filter(move |part| !many || !part.is_empty())
 }
 
-/// Each input node and each literal layer on an unwired tool port is a separate
-/// reference. A connection replaces the whole saved parameter when the graph runs.
-fn count_graph_layer_inputs(graph: &ModelGraph, mut matches: impl FnMut(&str) -> bool) -> usize {
+/// Only input nodes can follow a rename. Return the number of literal tool
+/// inputs left unchanged so the caller can tell the user which name to check.
+pub(crate) fn follow_layer_rename(model: &mut crate::project::Model, old: &str, rename: &mut impl FnMut(&mut String)) -> usize {
+    if let Some(graph) = &mut model.graph {
+        for node in &mut graph.nodes {
+            if node.kind != ModelNodeKind::Input {
+                continue;
+            }
+            let Some(layer) = &mut node.layer else { continue };
+            // Match validation, but preserve the exact spelling on ambiguous inputs.
+            if layer.trim().len() == layer.len() {
+                rename(layer);
+            } else {
+                let mut name = layer.trim().to_owned();
+                rename(&mut name);
+                if name != layer.trim() {
+                    *layer = name;
+                }
+            }
+        }
+    }
+    count_parameter_inputs(model, |name| name.eq_ignore_ascii_case(old))
+}
+
+/// Removal counts both explicit inputs and layer names stored in tool parameters.
+pub(crate) fn count_layer_inputs(model: &crate::project::Model, mut matches: impl FnMut(&str) -> bool) -> usize {
+    let explicit = model
+        .graph
+        .iter()
+        .flat_map(|graph| &graph.nodes)
+        .filter(|node| node.kind == ModelNodeKind::Input)
+        .filter_map(|node| node.layer.as_deref())
+        .filter(|name| matches(name.trim()))
+        .count();
+    explicit + count_parameter_inputs(model, matches)
+}
+
+/// A connection replaces the whole saved parameter when the graph runs.
+fn count_graph_parameter_inputs(graph: &ModelGraph, mut matches: impl FnMut(&str) -> bool) -> usize {
     let wired = wired_port_pairs(graph);
     let mut count = 0;
-    for node in &graph.nodes {
-        match node.kind {
-            ModelNodeKind::Input => {
-                if let Some(name) = node.layer.as_deref() {
-                    count += usize::from(matches(name.trim()));
-                }
+    for node in graph.nodes.iter().filter(|node| node.kind == ModelNodeKind::Tool) {
+        for port in input_ports(node) {
+            if wired.contains(&(node.id.as_str(), port.id)) {
+                continue;
             }
-            ModelNodeKind::Tool => {
-                for port in input_ports(node) {
-                    if wired.contains(&(node.id.as_str(), port.id)) {
-                        continue;
-                    }
-                    let Some(value) = node.params.get(port.id) else { continue };
-                    // Graph parameters go straight to the tool, without step substitution.
-                    if port.many {
-                        if let Ok(names) = rustgis_analysis::layer_list(value) {
-                            count += names.into_iter().filter(|name| matches(name)).count();
-                        }
-                    } else if let Some(name) = value.as_str() {
-                        count += usize::from(matches(name.trim()));
-                    }
+            let Some(value) = node.params.get(port.id) else { continue };
+            // Graph parameters go straight to the tool, without step substitution.
+            if port.many {
+                if let Ok(names) = rustgis_analysis::layer_list(value) {
+                    count += names.into_iter().filter(|name| matches(name)).count();
                 }
+            } else if let Some(name) = value.as_str() {
+                count += usize::from(matches(name.trim()));
             }
-            ModelNodeKind::Output => {}
         }
     }
     count
 }
 
-/// Steps share one input per distinct layer name. Read them directly: they can
-/// run even when too large to convert, and graph conversion skips array inputs.
-pub(crate) fn count_layer_inputs(model: &crate::project::Model, mut matches: impl FnMut(&str) -> bool) -> usize {
+/// Rename leaves tool parameters intact. Count the literal inputs that need attention.
+/// Steps share one input per distinct name and can run without graph conversion.
+pub(crate) fn count_parameter_inputs(model: &crate::project::Model, mut matches: impl FnMut(&str) -> bool) -> usize {
     if let Some(graph) = &model.graph {
-        return count_graph_layer_inputs(graph, matches);
+        return count_graph_parameter_inputs(graph, matches);
     }
     let mut inputs = HashSet::new();
     for step in &model.steps {

@@ -14176,19 +14176,27 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
     for report in &mut s.project.reports {
         project_reference(&mut report.layer);
     }
+    let mut saved_inputs = 0;
     for model in &mut s.project.models {
-        if let Some(graph) = &mut model.graph {
-            for node in &mut graph.nodes {
-                if let Some(layer) = &mut node.layer {
-                    project_reference(layer);
-                }
-            }
-        }
+        saved_inputs += crate::model::follow_layer_rename(model, old, &mut project_reference);
     }
     for workspace in &mut s.project.workspaces {
         for image in &mut workspace.images {
             project_reference(image);
         }
+    }
+    if collision || shared_new {
+        for model in &s.project.models {
+            project_destination_refs += crate::model::count_parameter_inputs(model, |name| name.eq_ignore_ascii_case(new));
+        }
+    }
+    if saved_inputs > 0 {
+        let key = if saved_inputs == 1 {
+            "{count} saved model input still names '{old}'. Check the saved tool parameters."
+        } else {
+            "{count} saved model inputs still name '{old}'. Check the saved tool parameters."
+        };
+        s.notify_text(NoticeText::format(key, [("count", saved_inputs.to_string().into()), ("old", old.to_string().into())]), false);
     }
     for (count, what) in [(texts_with_braces, "layout text(s)"), (titles_with_braces, "presentation title(s)")] {
         if count > 0 {

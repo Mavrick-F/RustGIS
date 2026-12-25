@@ -2746,6 +2746,10 @@ their name.
 - Drag from a node's right port to another node's left port to connect them. A tool's left
   ports are its layer parameters; a parameter that isn't connected can name a layer of the map
   instead, in the settings on the right.
+- When you rename a layer, a saved input node follows the new name if the layer is
+  unambiguous. A layer name entered directly in a tool parameter stays as written.
+  If a notice says a saved model still uses the old name, check the parameter before
+  running the model again.
 - Select a node to set its parameters there; **Keep this result** adds an output for it.
 - Drag the background to pan, Ctrl+wheel (or pinch) to zoom; **Arrange** lays the nodes out
   along the flow and **Fit** shows the whole model. Delete removes the selected node or wire,
