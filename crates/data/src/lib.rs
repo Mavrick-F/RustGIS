@@ -1530,8 +1530,10 @@ pub enum ZmHeld {
     #[default]
     Neither,
     /// GeoJSON's: a position's third number is a height, and nothing in it is a measure
-    /// (RFC 7946 §3.1.1).
+    /// (RFC 7946 §3.1.1). A vertex without a height has two numbers.
     Heights,
+    /// Heights alone, NaN at a vertex without one: GeoParquet 1.1's.
+    HeightsOrNan,
     /// Both, so nothing is left out; or what is left out is counted elsewhere.
     Both,
 }
@@ -1540,6 +1542,8 @@ impl ZmHeld {
     /// What a file of the extension or text format `format` holds as RustGIS writes it.
     pub fn of(format: &str) -> ZmHeld {
         match format.to_ascii_lowercase().as_str() {
+            // A GeoParquet as written by default, 1.1 ([`source::parquet::ParquetLayout::zm_held`]).
+            "parquet" | "geoparquet" => ZmHeld::HeightsOrNan,
             "geojson" | "json" => ZmHeld::Heights,
             "gpkg" | "fgb" => ZmHeld::Both,
             _ => ZmHeld::Neither,
@@ -1557,7 +1561,7 @@ impl ZmHeld {
         let any = |values: Option<&[f64]>| values.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
         match self {
             ZmHeld::Neither => any(zm.z()) || any(zm.m()),
-            ZmHeld::Heights => any(zm.m()),
+            ZmHeld::Heights | ZmHeld::HeightsOrNan => any(zm.m()),
             ZmHeld::Both => false,
         }
     }
@@ -1611,7 +1615,7 @@ pub fn zm_left_out_of(whose: &str, n: usize, target: &str, held: ZmHeld) -> Opti
         return None;
     }
     let (what, holds) = match held {
-        ZmHeld::Heights => ("M values (measures)", "x, y and heights only"),
+        ZmHeld::Heights | ZmHeld::HeightsOrNan => ("M values (measures)", "x, y and heights only"),
         ZmHeld::Neither | ZmHeld::Both => ("Z or M values (heights or measures)", "x and y only"),
     };
     let text = format!("{target}: {n} feature(s) of {whose} have {what}, which are left out: it holds {holds}");

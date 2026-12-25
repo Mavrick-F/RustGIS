@@ -281,17 +281,6 @@ impl Column {
         self.native_types(md).all(|t| t.is_some_and(|t| t.iter().all(|t| matches!(t % 1000, 1 | 4))))
     }
 
-    /// Whether the statistics of any row group list a type with Z or M values.
-    pub(super) fn native_zm(&self, md: &ParquetMetaData) -> bool {
-        self.native_types(md).flatten().flatten().any(|t| matches!(t / 1000, 1..=3))
-    }
-
-    /// Whether the statistics of every row group list its geometries' types, which say whether
-    /// any has Z or M values ([`Column::native_zm`]).
-    pub(super) fn native_typed(&self, md: &ParquetMetaData) -> bool {
-        md.num_row_groups() > 0 && self.native_types(md).all(|t| t.is_some())
-    }
-
     /// The ISO WKB codes (thousands for Z and M) of the types in each row group, by its statistics;
     /// `None` for one whose statistics don't say.
     fn native_types<'a>(&'a self, md: &'a ParquetMetaData) -> impl Iterator<Item = Option<&'a Vec<i32>>> {
@@ -1334,7 +1323,6 @@ mod tests {
             let md = ParquetMetaData::new(md.file_metadata().clone(), vec![group]);
             let column = Column::find(&md).unwrap();
             assert_eq!(column.notes.iter().count(), said, "{types:?}");
-            assert_eq!(column.native_zm(&md), types.is_some_and(|t| t.iter().any(|t| *t > 1000)));
         }
     }
 

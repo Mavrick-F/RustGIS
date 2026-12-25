@@ -39,7 +39,7 @@ fn an_export_keeps_heights_in_geojson_and_counts_what_a_format_leaves_out() {
     for ext in ["geojson", "json", "gpkg", "shp", "fgb", "parquet", "kml", "gpx"] {
         let path = dir.join(format!("out.{ext}")).to_string_lossy().into_owned();
         let (_, said) = run(&mut s, "share.exportLayer", &json!({"path": path}));
-        let expected = if matches!(ext, "geojson" | "json") { HEIGHTS } else { NEITHER };
+        let expected = if matches!(ext, "geojson" | "json" | "parquet") { HEIGHTS } else { NEITHER };
         if matches!(ext, "gpkg" | "fgb") {
             assert!(said.is_empty(), "{said:?}");
             continue;
@@ -63,10 +63,20 @@ fn an_export_keeps_heights_in_geojson_and_counts_what_a_format_leaves_out() {
         let (_, said) = run(&mut s, "share.exportLayer", &json!({"path": path}));
         let expected = match ext {
             "gpkg" | "fgb" => Vec::new(),
-            "geojson" => vec![format!("{path}: {HEIGHTS}")],
+            "geojson" | "parquet" => vec![format!("{path}: {HEIGHTS}")],
             _ => vec![format!("{path}: {neither}")],
         };
         assert_eq!(said, expected, "{ext} with a query");
+    }
+    // GeoParquet 2.0 has a place for measures too, with the query and without it.
+    for query in [Some("name <> 'none'".to_string()), None] {
+        s.map_mut().layers[0].definition_query = query;
+        let path = dir.join("out2.parquet").to_string_lossy().into_owned();
+        let (_, said) = run(&mut s, "share.exportLayer", &json!({"path": path, "geoparquet": "2.0"}));
+        assert!(said.is_empty(), "{said:?}");
+        let (read, _) = rustgis_data::io::read_path(std::path::Path::new(&path)).unwrap();
+        let both = read.features.rows().filter_map(|row| row.zm()).filter(|zm| zm.z().is_some() && zm.m().is_some()).count();
+        assert_eq!(both, 1);
     }
     for name in ["out.geojson", "out.json", "converted.geojson", "queried.geojson"] {
         let written: Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();

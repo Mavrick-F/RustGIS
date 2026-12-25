@@ -421,7 +421,7 @@ fn write_chunks_as(
     let mut beyond_web_mercator = 0usize;
     let mut unplaced = 0usize;
     let mut null_numbers = 0usize;
-    let zm_held = crate::ZmHeld::of(ext);
+    let zm_held = if matches!(ext, "parquet" | "geoparquet") { layout.zm_held() } else { crate::ZmHeld::of(ext) };
     // Features whose heights or measures the format leaves out, and those with heights at some of
     // their vertices only.
     let (mut zm_left_out, mut in_part) = (0usize, 0usize);

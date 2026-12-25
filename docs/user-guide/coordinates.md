@@ -200,8 +200,8 @@ tool's rule.
 These are known limits. Where RustGIS can tell one applies, it says so:
 
 - **Heights and measures.** Z and M values of vector coordinates are dropped on import
-  ([`dropped.zm`](loss-codes.md#dropped.zm)), except those of a GeoPackage, FlatGeobuf or an ArcGIS layer and the
-  heights of GeoJSON and TopoJSON; city models keep heights as fields. There are no
+  ([`dropped.zm`](loss-codes.md#dropped.zm)), except those of a GeoPackage, FlatGeobuf or
+  GeoParquet or an ArcGIS layer and the heights of GeoJSON and TopoJSON; city models keep heights as fields. There are no
   vertical or compound coordinate systems yet (a compound system is read by its horizontal part),
   so heights that are kept carry no vertical datum. A Shapefile or raster `.prj`, a GDAL
   `.aux.xml`, a GeoPackage, FlatGeobuf, File Geodatabase, PDF, LAS or LAZ WKT record, or Zarr

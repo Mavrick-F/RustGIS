@@ -109,7 +109,7 @@ fn an_export_counts_the_heights_and_measures_it_leaves_out() {
     let notes = |layers: &[&Dataset], format: &str| {
         crate::export_notes_holding(layers.iter().map(|ds| (*ds, ds.extent())), "out", Crs::LonLat, ZmHeld::of(format))
     };
-    for format in ["shp", "parquet", "csv", "kml", "gpx", "wkt"] {
+    for format in ["shp", "csv", "kml", "gpx", "wkt"] {
         let said = notes(&[&mixed], format);
         assert_eq!(said.len(), 1, "{format}: {said:?}");
         assert_eq!(said[0].loss, Some(LossCode::DroppedZm));
@@ -129,8 +129,9 @@ fn an_export_counts_the_heights_and_measures_it_leaves_out() {
     for format in ["gpkg", "fgb"] {
         assert!(notes(&[&mixed, &heights], format).is_empty(), "{format}");
     }
-    // GeoJSON holds the heights, under either extension: only measures are left out.
-    for format in ["geojson", "json", "JSON"] {
+    // GeoJSON holds the heights, under either extension, and so does GeoParquet 1.1: only measures
+    // are left out.
+    for format in ["geojson", "json", "JSON", "parquet"] {
         let said = notes(&[&mixed, &heights], format);
         assert_eq!(said.len(), 1, "{format}: {said:?}");
         assert_eq!(said[0].text, "out: 1 feature(s) of wells have M values (measures), which are left out: it holds x, y and heights only");
@@ -171,4 +172,5 @@ fn a_missing_value_is_no_loss_and_heights_in_part_are_said() {
     let expected = "1 feature(s) of t have heights at some of their vertices only: the others are written without one, which some programs, such as GDAL, read as 0";
     assert_eq!(said, [(None, format!("out: {expected}"))]);
     assert_eq!(texts(&part, ZmHeld::Neither).len(), 1);
+    assert!(texts(&part, ZmHeld::HeightsOrNan).is_empty(), "NaN is read as no height");
 }

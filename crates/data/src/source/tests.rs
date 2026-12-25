@@ -4555,15 +4555,10 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
     assert!(vectors_url_blocking(mercator, far, "embedding".into(), (100, 10_000)).unwrap().points.is_empty());
     let refused = query_url_blocking(mercator, vec![], Request { extent: Some(near), limit: 10, own: None }).unwrap_err().to_string();
     assert!(refused.contains("not WGS 84 longitude/latitude"), "{refused}");
-    for (name, more, why) in [
-        ("nad27", r#"{"id":{"authority":"OGC","code":"CRS27"}}"#, "not WGS 84"),
-        ("zm", r#"{"id":{"authority":"EPSG","code":4326}},"bbox":[0,0,0,1,1,1]"#, "Z"),
-    ] {
-        let url = format!("https://test.example/{name}.parquet");
-        remote::testing::serve(&url, write_index_and_vectors(&geo(more), None));
-        let refused = query_url_blocking(&url, vec![], Request { extent: Some(far), limit: 10, own: None }).unwrap_err().to_string();
-        assert!(refused.contains(why), "{refused}");
-    }
+    let nad27 = "https://test.example/nad27.parquet";
+    remote::testing::serve(nad27, write_index_and_vectors(&geo(r#"{"id":{"authority":"OGC","code":"CRS27"}}"#), None));
+    let refused = query_url_blocking(nad27, vec![], Request { extent: Some(far), limit: 10, own: None }).unwrap_err().to_string();
+    assert!(refused.contains("not WGS 84"), "{refused}");
     let dated = "https://test.example/dated.parquet";
     remote::testing::serve(dated, write_index_and_vectors(&geo(r#"{"id":{"authority":"EPSG","code":4326}},"epoch":2021.5"#), None));
     let refused = query_url_blocking(dated, vec![], Request { extent: Some(far), limit: 10, own: None }).unwrap_err().to_string();
@@ -4581,7 +4576,8 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
         write_index_and_vectors("{}", Some(::parquet::basic::LogicalType::geometry(Some("EPSG:3857".into())))),
     );
     assert_eq!(vectors_url_blocking(native_mercator, near, "embedding".into(), (100, 10_000)).unwrap().points.len(), points().len());
-    // A point with a height, and one with no place, are refused rather than lost without a word.
+    // A point with a height is read with it, but not among the vectors, which have no place for it
+    // and refuse it; one with no place is refused.
     let wgs84 = geo(r#"{"id":{"authority":"EPSG","code":4326}}"#);
     let height = "https://test.example/height.parquet";
     let with_z = |b: &mut Vec<u8>| {
@@ -4592,8 +4588,8 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
     remote::testing::serve(height, write_index_and_vectors_with(&wgs84, None, with_z));
     let refused = vectors_url_blocking(height, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
     assert!(refused.contains("1 of its points have Z or M values"), "{refused}");
-    let refused = query_url_blocking(height, vec![], Request { extent: None, limit: 1000, own: None }).unwrap_err().to_string();
-    assert!(refused.contains("Z or M"), "{refused}");
+    let (_, rows) = query_url_blocking(height, vec![], Request { extent: None, limit: 1000, own: None }).unwrap();
+    assert_eq!(rows.features[0].as_row().zm().and_then(|zm| zm.z()), Some(&[5.0][..]));
     // Points of a geography have no edges to say anything of; a line has.
     assert_eq!(
         query_url_blocking(geography, vec![], Request { extent: Some(far), limit: 1000, own: None }).unwrap().1.features.len(),
@@ -4946,13 +4942,11 @@ fn geopackage_flatgeobuf_and_geoparquet_visit_what_a_whole_read_gives() {
     assert_eq!((rows, summary.skipped), (whole.features, 1));
 }
 
-/// GeoParquet tables that declare Z or M for every geometry say they lose them, counting the features;
-/// the same tables declaring 2D say nothing, and nor does a GeoPackage, which keeps them (desktop and
-/// web readers).
+/// GeoPackage (desktop and web readers) and GeoParquet tables that declare Z or M say nothing of
+/// them, as they are kept.
 #[test]
-fn declared_z_and_m_are_said_and_counted() {
+fn declared_z_and_m_arent_said_to_be_lost() {
     let d = tempfile::tempdir().unwrap();
-    let says = |info: &SourceInfo| info.zm_dropped && info.notes.says(&crate::zm_note(Some(600)));
     let quiet = |info: &SourceInfo| !info.zm_dropped && !info.notes.iter().any(|n| n.contains("Z or M"));
 
     let gpkg = d.path().join("grid.gpkg");
@@ -4965,22 +4959,16 @@ fn declared_z_and_m_are_said_and_counted() {
     assert!(quiet(mem(&gpkg).info()));
 
     let parquet = d.path().join("grid.parquet");
-    write_parquet_typed(&parquet, false, r#"["Point"]"#);
-    assert!(quiet(open_path(&parquet, None).unwrap().info()));
-    write_parquet_typed(&parquet, false, r#"["Point Z"]"#);
-    let info = open_path(&parquet, None).unwrap().info().clone();
-    assert!(says(&info), "{:?}", info.notes);
-    // Some types with Z, some without: said, without a count.
-    write_parquet_typed(&parquet, false, r#"["Point", "Point Z"]"#);
-    let info = open_path(&parquet, None).unwrap().info().clone();
-    assert!(info.zm_dropped && info.notes.says(&crate::zm_note(None)), "{:?}", info.notes);
+    for types in [r#"["Point"]"#, r#"["Point Z"]"#, r#"["Point", "Point Z"]"#] {
+        write_parquet_typed(&parquet, false, types);
+        assert!(quiet(open_path(&parquet, None).unwrap().info()), "{types}");
+    }
 }
 
 /// A GeoParquet whose types declare no Z over rows that have it (GeoLibre's runner writes "Point"
-/// for a Point Z, #4504) says it is lost, without a count; by its address nothing is fetched to look,
-/// and one without Z says nothing.
+/// for a Point Z, #4504) keeps the heights those rows have.
 #[test]
-fn undeclared_z_in_a_local_geoparquet_is_said() {
+fn undeclared_z_in_a_geoparquet_is_kept() {
     let geo = r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"]}}}"#;
     let with_z = |b: &mut Vec<u8>| {
         b[1..5].copy_from_slice(&1001u32.to_le_bytes());
@@ -4988,10 +4976,13 @@ fn undeclared_z_in_a_local_geoparquet_is_said() {
     };
     let high = write_index_and_vectors_with(geo, None, with_z);
     let flat = write_index_and_vectors_with(geo, None, |_| {});
-    let info = open_bytes("z.parquet", high, None).unwrap().info().clone();
-    assert!(info.zm_dropped && info.notes.says(&crate::zm_note(None)), "{:?}", info.notes);
-    let info = open_bytes("flat.parquet", flat, None).unwrap().info().clone();
-    assert!(!info.zm_dropped && !info.notes.iter().any(|n| n.contains("Z or M")), "{:?}", info.notes);
+    for (file, heights) in [(high, Some(&[5.0][..])), (flat, None)] {
+        let src = open_bytes("z.parquet", file, None).unwrap();
+        assert!(!src.info().zm_dropped && !src.info().notes.iter().any(|n| n.contains("Z or M")), "{:?}", src.info().notes);
+        let batch = src.read(&Request::all()).unwrap();
+        assert_eq!(batch.features[0].as_row().zm().and_then(|zm| zm.z()), heights);
+        assert!(batch.features[1].as_row().zm().is_none());
+    }
 }
 
 /// A collection of a point and a polygon in one feature keeps its point alone, which a read of a

@@ -92,7 +92,7 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("FileGDB", "date-times past the microsecond", Loses(ChangedRounded), Unchecked(INVALID)),
     ("FileGDB", "a vertical coordinate system", Loses(DroppedVerticalCrs), Gdal(&["FileGDB: a vertical coordinate system"])),
     ("FileGDB", "features with no place in longitude/latitude", Loses(DroppedGeometry), Gdal(&["FileGDB: a feature with no place in longitude/latitude"])),
-    ("GeoParquet", "heights or measures", Loses(DroppedZm), Cases(&["GeoParquet: a height"])),
+    ("GeoParquet", "heights or measures", Keeps, Cases(&["GeoParquet: a height"])),
     ("GeoParquet", "edges that follow the Earth's curve", Loses(ApproximatedCurve), Unchecked(PARQUET)),
     ("GeoParquet", "a coordinate epoch", Loses(DroppedEpoch), Unchecked(PARQUET)),
     ("GeoParquet", "a coordinate system RustGIS can't read, or none known", Loses(AssumedCrs), Unchecked(PARQUET)),

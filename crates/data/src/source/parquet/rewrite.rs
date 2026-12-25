@@ -548,7 +548,8 @@ impl Form {
                         return Err(DataError::Cancelled);
                     }
                     let (bytes, mut closed) = encoded?;
-                    let stats = super::geo_statistics(rows.clone().filter_map(|r| ds.features.geometry(r)).map(|g| (g, self.type_code(g))));
+                    let stats =
+                        super::geo_statistics(rows.clone().filter_map(|r| ds.features.geometry(r)).map(|g| (g, None, self.type_code(g))));
                     closed.metadata = closed.metadata.into_builder().set_geo_statistics(Box::new(stats)).build().map_err(err)?;
                     rg.append_column(&bytes, closed).map_err(err)?;
                     after()?;

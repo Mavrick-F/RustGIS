@@ -951,7 +951,7 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             "a.parquet",
             include_bytes!("../../testdata/reading-losses/xy.parquet"),
             include_bytes!("../../testdata/reading-losses/xyz.parquet"),
-            Imported("Z or M"),
+            Expect::Kept,
         ),
         case(
             "FileGDB: a height",
