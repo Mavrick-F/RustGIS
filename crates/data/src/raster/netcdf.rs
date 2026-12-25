@@ -1,4 +1,4 @@
-//! NetCDF and HDF5 files (`.nc`, `.h5`, …), read by RustGIS's own decoder ([`rustgis_hdf`]) as the
+//! NetCDF, HDF5 and HDF4 files (`.nc`, `.h5`, `.hdf`, …), read by RustGIS's own decoder ([`rustgis_hdf`]) as the
 //! stores of arrays a [`zarr::Store`] is: its variables are the store's arrays and pieces of them
 //! its chunks, so slices, windows, time series and CF georeferencing are the Zarr reader's.
 //!
@@ -10,14 +10,15 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use rustgis_hdf::netcdf::{Attribute, File, Files, Selection, Type, Values, Variable};
+use rustgis_hdf::netcdf::{Attribute, File, Files, Format, Selection, Type, Values, Variable};
+use rustgis_hdf::eos::Eos;
 use rustgis_hdf::{Control, Error, Source};
 use serde_json::{Map, Number, Value};
 
-use super::cog::{Gap, Sparse};
+use super::cog::{self, Gap, Sparse};
 use super::zarr::{self, Codec, DType, Kind, Store};
 use super::{Crs, Raster};
-use crate::loss::{LossCode, Note};
+use crate::loss::Note;
 use crate::{DataError, Result};
 
 /// The names these files have. A `.grd` or `.hdf` is also another program's file, so its first bytes
@@ -67,6 +68,10 @@ fn bad(m: impl Into<String>) -> DataError {
     DataError::Format(m.into())
 }
 
+/// The other files a read may take values from, and which of those it asked for were refused.
+type Others<'a> = (Option<&'a dyn Files>, &'a dyn Fn() -> Vec<String>);
+const ALONE: Others = (None, &Vec::new);
+
 /// An opened file: its model, and as a store.
 pub struct Opened {
     file: File,
@@ -78,16 +83,11 @@ pub struct Opened {
 /// Whether a classic file is shorter than the values its variables have. (An HDF5 file cut short
 /// doesn't open, or the part missing doesn't read.)
 fn is_cut(file: &File, src: &dyn Source) -> bool {
-    let Some(len) = src.len().filter(|_| is_classic(file)) else { return false };
-    file.variables.iter().enumerate().any(|(i, v)| {
-        let Some(last) = v.shape.iter().map(|n| n.checked_sub(1)).collect::<Option<Vec<u64>>>() else { return false };
-        let one = vec![1; last.len()];
-        file.plan(src, i, &Selection::new(last, one)).is_ok_and(|ranges| ranges.iter().any(|r| r.end > len))
-    })
+    is_classic(file) && src.len().is_some() && file.notes.iter().any(|n| n.contains("the values after its end read as 0"))
 }
 
 fn is_classic(file: &File) -> bool {
-    file.dataset(0).is_none() && !file.variables.is_empty()
+    matches!(file.format, Format::Classic | Format::Offset64 | Format::Data64)
 }
 
 /// Whether `bytes` are a NetCDF file that ends before its values do.
@@ -102,7 +102,13 @@ pub const CUT_SHORT: &str = "the file is cut short: it ends before the values it
 impl Opened {
     fn open(src: &dyn Source, files: Option<&dyn Files>) -> std::result::Result<Opened, Error> {
         let file = File::open_with(src, files)?;
-        let (store, cut) = (store_of(&file), is_cut(&file, src));
+        let (mut store, cut) = (store_of(&file), is_cut(&file, src));
+        match Eos::read(src, &file) {
+            Ok(Some(eos)) => place_grids(&mut store, &file, &eos),
+            Ok(None) => {}
+            Err(e @ (Error::Missing { .. } | Error::Cancelled)) => return Err(e),
+            Err(e) => store.notes.push(format!("where its HDF-EOS grids lie can't be read: {e}")),
+        }
         Ok(Opened { file, store, cut })
     }
 
@@ -138,15 +144,17 @@ impl Opened {
 
     /// The bytes of the piece `key`, filled out to a whole one at the variable's edge; `None` for
     /// one there isn't. What the decoder says of them is kept with the store ([`zarr::losses_of`]).
-    fn read(&self, src: &dyn Source, files: Option<&dyn Files>, key: &str) -> std::result::Result<Option<Vec<u8>>, Error> {
+    fn read(&self, src: &dyn Source, (files, refused): Others, key: &str) -> std::result::Result<Option<Vec<u8>>, Error> {
         let Some((variable, start, count, whole)) = self.piece(key) else { return Ok(None) };
         let Some(array) = key.rsplit_once('/').and_then(|(path, _)| self.store.array(path)) else { return Ok(None) };
         let size = array.dtype.size as u64;
         let bytes = whole.checked_mul(size).filter(|n| *n <= zarr::MAX_CHUNK_FILE);
         let bytes = bytes.ok_or_else(|| Error::TooLarge(format!("{}: a chunk of {whole} values is too large to read", array.path)))?;
         let control = Control { threads: crate::threads::max(), ..Control::default() };
-        let (values, notes) = self.file.read_with(src, files, variable, &Selection::new(start, count.clone()), &control)?;
-        self.store.said.add(key, notes);
+        let selection = Selection::new(start, count.clone());
+        let (values, mut notes) = self.file.read_with(src, files, variable, &selection, &control)?;
+        notes.extend(refused());
+        self.store.said.set(key, notes);
         let read = little_endian(&values).ok_or_else(|| Error::Unsupported(format!("{}: its values aren't numbers", array.path)))?;
         if count == array.chunks || count.is_empty() {
             return Ok(Some(read));
@@ -364,6 +372,35 @@ fn name_coordinates(arrays: &mut Vec<zarr::Array>) {
     arrays.append(&mut found);
 }
 
+/// Places the fields of an HDF-EOS file's grids: their transform and system as a store's
+/// `spatial:` and `proj4` attributes give them.
+fn place_grids(store: &mut Store, file: &File, eos: &Eos) {
+    store.notes.extend(eos.notes.iter().cloned());
+    for (i, v) in file.variables.iter().enumerate() {
+        let Some(placed) = eos.grid_of(file, i) else { continue };
+        let Some(array) = store.arrays.iter_mut().find(|a| a.path == v.path) else { continue };
+        let size = array.shape.get(placed.x).zip(array.shape.get(placed.y));
+        if size != Some((&placed.grid.size.0, &placed.grid.size.1)) {
+            store.notes.push(format!("{} isn't placed: its size isn't its HDF-EOS grid's", v.path));
+            continue;
+        }
+        let [x0, dx, _, y0, _, dy] = placed.grid.geo_transform();
+        let names = array.dim_names();
+        let (Some(y), Some(x)) = (names.get(placed.y).cloned(), names.get(placed.x).cloned()) else { continue };
+        array.attrs.insert("spatial:dimensions".into(), Value::from(vec![y, x]));
+        array.attrs.insert("spatial:transform".into(), Value::from(vec![dx, 0.0, x0, 0.0, dy, y0]));
+        match placed.grid.projection.proj() {
+            Some(proj) => drop(array.attrs.insert("proj4".into(), Value::from(proj))),
+            None => store.notes.push(format!(
+                "the coordinate system of the HDF-EOS grid \"{}\" isn't read (projection {} {}): give \"crs\"",
+                placed.grid.name,
+                placed.grid.projection.code,
+                placed.grid.projection.name()
+            )),
+        }
+    }
+}
+
 // --- Bytes read so far ---------------------------------------------------------------------------
 
 /// The bytes held of a file, noting those asked for that aren't.
@@ -425,19 +462,10 @@ pub struct Reader {
 }
 
 /// Ranges near one another joined into one request each, none longer than `most` bytes.
-fn requests(mut ranges: Vec<(u64, u64)>, end: Option<u64>, most: u64) -> Vec<(u64, u64)> {
-    ranges.sort_unstable();
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    for (a, b) in ranges {
-        let b = b.min(end.unwrap_or(u64::MAX));
-        match runs.last_mut() {
-            Some(last) if a <= last.1.saturating_add(GAP) => last.1 = last.1.max(b),
-            _ if a < b => runs.push((a, b)),
-            _ => {}
-        }
-    }
+fn requests(ranges: Vec<(u64, u64)>, end: Option<u64>, most: u64) -> Vec<(u64, u64)> {
+    let end = end.unwrap_or(u64::MAX);
     let mut out = Vec::new();
-    for (a, b) in runs {
+    for (a, b) in cog::joined(ranges.into_iter().map(|(a, b)| (a, b.min(end))).collect(), GAP) {
         let mut at = a;
         while at < b {
             let to = b.min(at.saturating_add(most.max(1)));
@@ -449,7 +477,8 @@ fn requests(mut ranges: Vec<(u64, u64)>, end: Option<u64>, most: u64) -> Vec<(u6
 }
 
 /// The least a request reads while a file is opened, doubled each round to 16 times it: what a
-/// file holds is said in many small parts, one naming the next, mostly near one another.
+/// file holds is said in many small parts, one naming the next, mostly near one another. Parts
+/// asked for together share it.
 const LEAST: u64 = 64 << 10;
 
 /// Ranges this near are read in one request.
@@ -479,7 +508,7 @@ impl Reader {
                 let mut wanted = asking.wanted.into_inner().unwrap_or_else(|e| e.into_inner());
                 wanted.push((at, at.saturating_add(len.max(1))));
                 if self.opened.is_none() {
-                    let least = LEAST << self.rounds.min(4);
+                    let least = ((LEAST << self.rounds.min(4)) / wanted.len().max(1) as u64).max(4 << 10);
                     wanted.iter_mut().for_each(|r| r.1 = r.1.max(r.0.saturating_add(least)));
                 }
                 let asked = requests(wanted, self.values.length(), MOST);
@@ -529,7 +558,7 @@ impl Reader {
                 continue;
             }
             crate::progress::check()?;
-            match self.step(|src| opened.read(src, None, key))? {
+            match self.step(|src| opened.read(src, ALONE, key))? {
                 Step::Ready(_) if is_classic(&opened.file) && opened.store.said.has(key) => return Err(bad(CUT_SHORT)),
                 Step::Ready(Some(bytes)) => drop(self.done.insert(key.clone(), bytes)),
                 Step::Ready(None) => {}
@@ -649,9 +678,7 @@ impl Local {
     /// The piece `key` names, `None` for one there isn't.
     pub fn piece(&self, key: &str) -> Result<Option<Vec<u8>>> {
         crate::progress::check()?;
-        let read = self.opened.read(&self.file, Some(&self.beside), key).map_err(|e| self.beside.refused_or(e))?;
-        self.opened.store.said.add(key, self.beside.take_refusals());
-        Ok(read)
+        self.opened.read(&self.file, (Some(&self.beside), &|| self.beside.take_refusals()), key).map_err(|e| self.beside.refused_or(e))
     }
 }
 
@@ -676,7 +703,7 @@ pub fn read_bytes(name: &str, bytes: &[u8], layer: Option<&str>, crs: Option<&st
     let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
     let mut piece = |key: &str| {
         crate::progress::check()?;
-        opened.read(&src, None, key).map_err(fail)
+        opened.read(&src, ALONE, key).map_err(fail)
     };
     read(&opened, &mut piece, stem, layer, crs)
 }

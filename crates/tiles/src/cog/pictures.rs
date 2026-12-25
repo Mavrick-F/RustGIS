@@ -245,18 +245,9 @@ pub(super) fn restore_index(url: &str, layout: &cog::Layout, remote: &RemoteRevi
 
 /// The requests for `ranges` (first byte, end) of a file: near ones together, none longer than a
 /// request may be, none for bytes `have` holds or past the file's known end.
-fn requests(have: &Sparse, mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    ranges.retain(|r| r.0 < r.1);
-    ranges.sort_unstable();
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    for (a, b) in ranges {
-        match runs.last_mut() {
-            Some(last) if a <= last.1.saturating_add(GAP) => last.1 = last.1.max(b),
-            _ => runs.push((a, b)),
-        }
-    }
+fn requests(have: &Sparse, ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
-    for (a, b) in runs {
+    for (a, b) in cog::joined(ranges, GAP) {
         // Up to the next part held, which needn't be read again.
         let room = have.next_start(a).unwrap_or(u64::MAX);
         let end = b.max(a.saturating_add(LEAST).min(room)).min(have.length().unwrap_or(MAX_AT));

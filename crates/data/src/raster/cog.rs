@@ -70,6 +70,45 @@ const CONTAINER_MAGIC: &[u8; 16] = b"RustGIS parts 1\n";
 /// The most parts a container may hold.
 const MAX_PARTS: u64 = 1 << 20;
 
+/// The ranges (first byte, end) to ask a server for to have `ranges` of a file: those at most `gap`
+/// bytes apart as one, the nearest first, while the bytes between them that nothing needs come to
+/// no more than those needed, or than 64 KB. In the file's order, none empty.
+pub fn joined(mut ranges: Vec<(u64, u64)>, gap: u64) -> Vec<(u64, u64)> {
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in ranges {
+        match runs.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => runs.push((a, b)),
+        }
+    }
+    let needed = runs.iter().fold(0u64, |n, (a, b)| n.saturating_add(b - a));
+    let mut spare = needed.max(64 << 10);
+    // The gap before each run but the first.
+    let mut gaps: Vec<(u64, usize)> =
+        runs.iter().zip(runs.iter().skip(1)).enumerate().map(|(i, (l, r))| (r.0 - l.1, i + 1)).filter(|g| g.0 <= gap).collect();
+    gaps.sort_unstable();
+    let mut join = vec![false; runs.len()];
+    for (size, at) in gaps {
+        if size > spare {
+            break;
+        }
+        spare -= size;
+        if let Some(j) = join.get_mut(at) {
+            *j = true;
+        }
+    }
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for ((a, b), join) in runs.into_iter().zip(join) {
+        match out.last_mut() {
+            Some(last) if join => last.1 = b,
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
 impl Sparse {
     /// The bytes read so far, starting at `at`.
     pub fn with(mut self, at: u64, bytes: Vec<u8>) -> Sparse {

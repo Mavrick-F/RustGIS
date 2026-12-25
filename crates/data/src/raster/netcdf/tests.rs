@@ -3,6 +3,7 @@
 //! raster readers' losses are in their own tests: `reading_loss_table.rs` compares feature layers.
 
 use super::*;
+use crate::loss::LossCode;
 use crate::raster;
 
 /// NetCDF-4, chunks of 1 × 3 × 3 deflated: `air(time=3, lat=5, lon=8)` packed (`× 0.5 + 50`) with
@@ -288,4 +289,38 @@ fn a_classic_file_cut_short_says_so_and_a_download_is_refused() {
     reader.give(0, cut.to_vec(), cut.len() as u64, Some(cut.len() as u64));
     let e = reader.store().err().unwrap().to_string();
     assert!(e.contains("cut short"), "{e}");
+}
+
+/// Near ranges are one request, but bytes nobody needs are never most of what is read.
+#[test]
+fn ranges_are_joined_only_while_little_is_wasted() {
+    assert_eq!(requests(vec![(5_000, 6_000), (0, 100), (90, 200), (7, 7)], None, MOST), [(0, 6_000)]);
+    assert_eq!(requests(vec![(0, 100), (100_000, 100_100)], None, MOST), [(0, 100), (100_000, 100_100)]);
+    assert_eq!(requests(vec![(0, 100), (300, 900)], Some(500), 250), [(0, 250), (250, 500)]);
+    // A thousand pieces of 1 KB, 20 KB apart: joined they would be 20 times what is needed.
+    let pieces: Vec<(u64, u64)> = (0..1000).map(|i| (i * 21_000, i * 21_000 + 1_000)).collect();
+    let read: u64 = requests(pieces.clone(), None, MOST).iter().map(|(a, b)| b - a).sum();
+    assert!((1_000_000..=2_000_000).contains(&read), "{read}");
+    // 2 KB apart all are one, a third of it not needed.
+    let near: Vec<(u64, u64)> = (0..1000).map(|i| (i * 6_000, i * 6_000 + 4_000)).collect();
+    assert_eq!(requests(near, None, MOST), [(0, 5_998_000)]);
+}
+
+/// An HDF-EOS grid in HDF4, as MODIS tiles are: placed by its structural metadata.
+#[test]
+fn an_hdf_eos_grid_is_placed_by_its_metadata() {
+    let eos: &[u8] = include_bytes!("../../../../hdf/tests/data/eos.hdf");
+    assert!(is_upload("tile.hdf", eos));
+    let (part, r) = read_bytes("tile.hdf", eos, None, None).unwrap();
+    assert!(part.ends_with("NDVI"), "{part}");
+    assert_eq!((r.width, r.height), (20, 10));
+    let proj = Crs::parse("+proj=sinu +lon_0=0 +R=6371007.181 +units=m +no_defs").unwrap();
+    assert_eq!(r.crs, proj, "{}", r.crs.code());
+    let file = File::open(&Held(eos)).unwrap();
+    let eos = Eos::read(&Held(eos), &file).unwrap().unwrap();
+    let grid = &eos.grids[0];
+    assert_eq!((r.transform.origin_x, r.transform.origin_y), grid.upper_left);
+    assert_eq!(r.transform.origin_x + 20.0 * r.transform.pixel_width, grid.lower_right.0);
+    // Its sphere isn't WGS 84's ellipsoid, which is said of any such system.
+    assert!(r.lost.iter().all(|n| n.loss.is_none_or(|l| l == LossCode::ApproximatedDatum)), "{:?}", r.lost);
 }

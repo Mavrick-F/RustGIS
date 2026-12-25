@@ -491,18 +491,13 @@ impl Said {
     /// The most pieces whose notes are kept apart; those of more are said of every read.
     const APART: usize = 100_000;
 
-    pub(super) fn add(&self, key: &str, notes: Vec<String>) {
-        if notes.is_empty() {
-            return;
-        }
+    /// What the last read of a piece said: a part in another file may be there the next time.
+    pub(super) fn set(&self, key: &str, notes: Vec<String>) {
         let mut said = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if said.len() < Self::APART || said.contains_key(key) {
-            let held = said.entry(key.to_string()).or_default();
-            for note in notes {
-                if !held.contains(&note) {
-                    held.push(note);
-                }
-            }
+        if notes.is_empty() {
+            said.remove(key);
+        } else if said.len() < Self::APART || said.contains_key(key) {
+            said.insert(key.to_string(), notes);
         } else {
             said.entry(String::new()).or_insert(notes);
         }
