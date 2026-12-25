@@ -1,5 +1,6 @@
 //! HDF5, NetCDF-4 and classic NetCDF files, read in place from the byte ranges the caller holds.
 
+pub mod filters;
 mod source;
 
 pub use source::Source;
