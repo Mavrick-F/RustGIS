@@ -191,13 +191,6 @@ opt-level = 2
 [profile.dev.package.rustgis-data]
 opt-level = 1
 
-# Decoders: a test reads real files with them.
-[profile.dev.package.rustgis-hdf]
-opt-level = 1
-
-[profile.dev.package.rustgis-jpeg2000]
-opt-level = 1
-
 [profile.dev.package.rustgis-analysis]
 opt-level = 1
 
