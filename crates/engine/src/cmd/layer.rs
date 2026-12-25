@@ -13978,7 +13978,8 @@ fn frames_showing(layout: &rustgis_map::layout::Layout, map: &str) -> Vec<u32> {
 /// Carries typed references to a renamed layer along with it. Map-local references and layout
 /// frames stay in their map. A name still present there keeps its references, as legends do;
 /// project-wide references without a map stay unchanged when another map still has that name.
-/// Script text, tool parameters and history are not rewritten.
+/// Saved graph inputs follow unambiguous renames unless either name can select a table
+/// on another map. Script text, tool parameters and command history are not rewritten.
 fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
     use rustgis_map::design::{Elevation, TopologyRule};
     use rustgis_map::layout::ElementKind;
@@ -14178,7 +14179,8 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
     }
     let mut saved_inputs = 0;
     // A graph can run on another map where the same input selects a table by name or id.
-    let table_fallback = s.project.maps.len() > 1 && crate::project::find_table(&s.project.tables, old).is_some();
+    let table_fallback =
+        s.project.maps.len() > 1 && [old, new].iter().any(|name| crate::project::find_table(&s.project.tables, name).is_some());
     let mut table_inputs = 0usize;
     for model in &mut s.project.models {
         saved_inputs += crate::model::follow_layer_rename(model, old, &mut |name| {
@@ -14201,7 +14203,7 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
     }
     if table_inputs > 0 {
         s.notify_text(NoticeText::format(
-            "{count} saved model input(s) still name '{old}' because that name can select a standalone table on another map. Check the intended input.",
+            "{count} saved model input(s) still name '{old}' because the old or new name can select a standalone table on another map. Check the intended input.",
             [("count", table_inputs.to_string().into()), ("old", old.to_string().into())],
         ), false);
     }

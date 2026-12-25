@@ -396,7 +396,7 @@ pub(crate) fn follow_layer_rename(model: &mut crate::project::Model, old: &str, 
             }
             let Some(layer) = &mut node.layer else { continue };
             // Match validation, but preserve the exact spelling on ambiguous inputs.
-            if layer.trim().len() == layer.len() {
+            if layer.trim() == layer.as_str() {
                 rename(layer);
             } else {
                 let mut name = layer.trim().to_owned();
