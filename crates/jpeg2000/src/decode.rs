@@ -279,6 +279,9 @@ struct Scratch {
 /// How many code-blocks were damaged, and one of them in words, with what it is chosen by.
 type Damaged = (usize, Option<((Reverse<u8>, u32, u8, i64, i64), String)>);
 
+/// Rows of a resolution one thread puts together at a time.
+const STRIP: usize = 256;
+
 /// The bands of a component, by resolution then band.
 type Bands<T> = Vec<Vec<Mutex<Grid<T>>>>;
 
@@ -541,9 +544,41 @@ fn reconstruct<K: Kernel>(want: &Want, bands: Bands<K::Sample>, run: &Run<'_>) -
         run.check()?;
         let mut high = high.into_iter();
         let (hl, lh, hh) = (take(high.next()), take(high.next()), take(high.next()));
-        low = synthesize::<K>(support, [&low, &hl, &lh, &hh])?;
+        low = in_strips::<K>(support, [&low, &hl, &lh, &hh], run)?;
     }
     Ok(low)
+}
+
+/// [`synthesize`], a large resolution cut into strips for the threads. Each strip is a window of
+/// the resolution, so it comes out the same.
+fn in_strips<K: Kernel>(whole: &Support, bands: [&Grid<K::Sample>; 4], run: &Run<'_>) -> Result<Grid<K::Sample>> {
+    let rect = whole.wide;
+    let (width, height) = (rect.width(), rect.height());
+    if run.threads < 2 || width == 0 || height < 2 * STRIP || width.saturating_mul(height) < STRIP * STRIP * 4 {
+        return synthesize::<K>(whole, bands);
+    }
+    let mut out = Grid::<K::Sample>::new(rect)?;
+    let strips: Vec<Mutex<&mut [K::Sample]>> = out.data.chunks_mut(width * STRIP).map(Mutex::new).collect();
+    run.each(
+        strips.len(),
+        || (),
+        |(), i| {
+            let Some(strip) = strips.get(i) else { return Ok(()) };
+            let mut strip = lock(strip);
+            let y0 = rect.y0 + (i * STRIP) as i64;
+            let inside = Rect::new(rect.x0, y0, rect.x1, (y0 + STRIP as i64).min(rect.y1));
+            let part = synthesize::<K>(&support(inside, rect, K::MARGIN), bands)?;
+            for (row, y) in strip.chunks_exact_mut(width).zip(inside.y0..) {
+                let from = part.row(y, rect.x0, rect.x1);
+                if from.len() == row.len() {
+                    row.copy_from_slice(from);
+                }
+            }
+            Ok(())
+        },
+    )?;
+    drop(strips);
+    Ok(out)
 }
 
 /// Undoes the multiple component transform (Annex G) of the first three components.

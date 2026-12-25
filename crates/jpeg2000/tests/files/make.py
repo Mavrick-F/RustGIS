@@ -125,6 +125,9 @@ def main():
       "-POC", "T1=0,0,2,2,1,LRCP/T1=2,0,2,4,1,PCRL")
     c("one_pixel_wide", 1, 37, 1, 8, False, "-n", "3", "-d", "3,2")
     c("one_bit", 40, 30, 1, 1, False, "-n", "3")
+    # Large enough for several threads to share the wavelet.
+    c("large_53", 500, 1100, 1, 8, False, "-r", "80", "-d", "3,5")
+    c("large_97", 500, 1100, 1, 8, False, "-r", "80", "-d", "2,7", "-I")
     c("no_levels", 40, 30, 1, 8, False, "-n", "1", "-b", "4,4")
 
     base = c("tlm_parts", 90, 60, 1, 12, False, "-t", "50,50", "-n", "4", "-TP", "R", "-TLM", "-p", "RLCP", "-b", "16,16")
