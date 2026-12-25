@@ -392,7 +392,7 @@ impl Dump<'_> {
         let rank = v.shape.len();
         write!(self.out, "\n{pad} {name} =")?;
         let mut text = Vec::new();
-        let mut lines = Lines { out: &mut text, at: pad.len() + name.len() + 4, pad: pad.len() };
+        let mut lines = Lines { out: &mut text, at: pad.len() + v.name.len() + 4, pad: pad.len() };
         if rank <= 1 {
             lines.raw(" ");
         }

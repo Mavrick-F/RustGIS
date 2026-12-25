@@ -458,3 +458,12 @@ fn an_attribute_shorter_than_its_shape_is_left_out_alone() {
     let note = "attributes left out because the attribute \"short\" is shorter than its shape: 1, the first is \"m:short\"";
     assert!(file.notes.iter().any(|n| n == note), "{:?}", file.notes);
 }
+
+/// Eight attributes, then three more once the file was opened again. The order is `ncdump`'s.
+#[test]
+fn attributes_in_the_order_stored_with_them() {
+    let data = bytes(files::ORDER);
+    let file = File::open(&data).unwrap();
+    let names: Vec<_> = file.attributes().iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["zeta", "alpha", "Q", "m", "long", "b2", "units", "x", "c", "A1", "_z"]);
+}
