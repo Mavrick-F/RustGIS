@@ -71,6 +71,15 @@ fn statistic(f: F, n: &[f64]) -> f64 {
 }
 
 impl<'a> Interp<'a> {
+    /// SplitMix64, from the feature's own number, so a redraw gives the same.
+    fn next_random(&mut self) -> u64 {
+        self.random = self.random.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.random;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
     pub fn built_in(&mut self, f: F, args: Vec<Val>) -> Res<Val> {
         self.spend(2)?;
         let null = Val::Null;
@@ -198,6 +207,17 @@ impl<'a> Interp<'a> {
                 }
                 self.new_text(out)
             }
+            F::Guid => {
+                let form = if args.is_empty() { "digits-hyphen-braces".into() } else { self.text(a)? };
+                // Version 4: random but for its version and variant (RFC 9562).
+                let high = self.next_random() & !0xF000 | 0x4000;
+                let low = self.next_random() & !(0xC000 << 48) | 0x8000 << 48;
+                match guid(&format!("{high:016x}{low:016x}"), &form) {
+                    Some(Ok(t)) => self.new_text(t),
+                    Some(Err(e)) => wrong(e),
+                    None => Ok(Val::Null),
+                }
+            }
             F::StandardizeGuid => {
                 let (text, form) = (self.text(a)?, self.text(b)?);
                 match guid(&text, &form) {
@@ -218,7 +238,7 @@ impl<'a> Interp<'a> {
                 if !n.is_finite() || n.abs() > 9e15 {
                     return wrong("ToHex needs a whole number");
                 }
-                let digits = format!("{:x}", n.abs().trunc() as u64);
+                let digits = format!("{:X}", n.abs().trunc() as u64);
                 self.new_text(if n < 0.0 { format!("-{digits}") } else { digits })
             }
             F::UrlEncode => {
@@ -230,8 +250,11 @@ impl<'a> Interp<'a> {
                     let t = self.text(a)?;
                     return self.new_text(url_text(&t));
                 };
+                // In the order of their names, as `GetKeys` gives them.
+                let mut items: Vec<_> = items.iter().collect();
+                items.sort_by(|a, b| a.0.cmp(&b.0));
                 let mut out = Vec::new();
-                for (k, v) in &items {
+                for (k, v) in items {
                     out.push(format!("{}={}", url_text(k), url_text(&self.text(v)?)));
                 }
                 self.new_text(out.join("&"))
@@ -290,14 +313,7 @@ impl<'a> Interp<'a> {
                 }))
             }
             F::Number => self.parse_number(a, args.get(1)),
-            F::Random => {
-                // SplitMix64, from the feature's own number, so a redraw gives the same.
-                self.random = self.random.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = self.random;
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                Ok(Val::Num(((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64))
-            }
+            F::Random => Ok(Val::Num((self.next_random() >> 11) as f64 / (1u64 << 53) as f64)),
             F::Average | F::Mean | F::Sum | F::Stdev | F::Variance | F::Min | F::Max => self.statistics(f, &args),
             // Logical.
             F::Boolean => match a {
@@ -479,7 +495,7 @@ impl<'a> Interp<'a> {
             Val::Date(d) => format::date_by(d, by),
             Val::DateOnly(_) => self.moment(v).map(|d| format::date_by(&d, by)).unwrap_or_default(),
             Val::Time(t) => {
-                let day = crate::Date::from_days(0).map(crate::DateTime::from_date).map(super::value::Moment);
+                let day = crate::Date::from_days(0).map(crate::DateTime::from_date).map(super::value::Moment::of);
                 day.and_then(|d| d.plus(t * 1000)).map(|d| format::date_by(&d, by)).unwrap_or_default()
             }
             // Nothing else takes a format.

@@ -1132,6 +1132,8 @@ struct Ctx<'a> {
     /// ([`shadow::Pad`]), so that features just past the map cast their shadows onto it. Paths
     /// are clipped that much further out ([`Ctx::clip_box`]).
     past: f64,
+    /// Where, in map coordinates, the layer's fill patterns are laid from.
+    laid_from: Coord,
     /// Set when drawing the globe; coordinates are then longitude/latitude, not Web Mercator.
     globe: Option<Globe>,
     /// Point marker sprites drawn so far, by symbol and quarter-pixel offset.
@@ -5514,6 +5516,7 @@ fn standing(
             wireframe: false,
             cull: cull_extent(&v, CULL_MARGIN),
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -6258,6 +6261,7 @@ fn render_frame_attempt(
         wireframe: map.view.wireframe,
         cull: cull_extent(view, CULL_MARGIN),
         past: 0.0,
+        laid_from: Coord::new(0.0, 0.0),
         globe,
         sprites: Default::default(),
         bursts: Default::default(),
@@ -7667,7 +7671,7 @@ fn render_frame_attempt(
         // One with a drop shadow draws its features as far past the map as their shadows reach.
         let scaled_ctx;
         let _sprites_untracked;
-        let ctx = if size_factor == 1.0 && shadow_reach == 0.0 {
+        let ctx = if size_factor == 1.0 && shadow_reach == 0.0 && !layer.domain_patterns {
             &ctx
         } else {
             // Its own sprite cache: the sprites are drawn at the scaled size.
@@ -7677,6 +7681,7 @@ fn render_frame_attempt(
                 ppp: ctx.ppp * size_factor,
                 cull,
                 past: shadow_px,
+                laid_from: if layer.domain_patterns { rustgis_map::projection::pattern_origin(&key) } else { ctx.laid_from },
                 sprites: Default::default(),
                 bursts: std::rc::Rc::clone(&ctx.bursts),
                 ..ctx
@@ -10530,7 +10535,12 @@ fn render_frame_attempt(
             // layer with a drop shadow reads it as far past the map as its shadows reach, at least.
             // These paths make drawing decisions per chunk. Pruning changes row sizes and
             // thus chunk boundaries, which can change layering, tessellation or thinning.
-            let fields = if gpu || chunk.stroke_levels || chunk.diagram.is_some() || !selected_order.is_empty() {
+            let fields = if gpu
+                || chunk.stroke_levels
+                || !chunk.class_order.is_features()
+                || chunk.diagram.is_some()
+                || !selected_order.is_empty()
+            {
                 None
             } else {
                 draw_fields(&chunk)
@@ -19728,6 +19738,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -19774,6 +19785,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -19832,6 +19844,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22759,6 +22772,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22788,6 +22802,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22934,6 +22949,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22945,6 +22961,7 @@ mod tests {
             wireframe: true,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22957,6 +22974,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22969,6 +22987,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -22987,6 +23006,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -23023,6 +23043,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -23170,6 +23191,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -23206,6 +23228,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -24745,7 +24768,7 @@ mod tests {
         };
         assert_eq!(top(&mut m), blue, "the data's last feature");
         assert!(m.layers[0].rows_by_class(3, |_| true).is_none());
-        m.layer_mut(id).unwrap().class_order = true;
+        m.layer_mut(id).unwrap().class_order = rustgis_map::ClassOrder::LastOnTop;
         assert_eq!(top(&mut m), red, "the last class");
         assert_eq!(m.layers[0].rows_by_class(3, |_| true), Some(vec![2, 1, 0]));
         assert_eq!(m.layers[0].rows_by_class(3, |r| r != 1), Some(vec![2, 0]), "those drawn alone");
@@ -24823,6 +24846,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -24895,6 +24919,7 @@ mod tests {
             wireframe: false,
             cull: Extent::EMPTY,
             past: 0.0,
+            laid_from: Coord::new(0.0, 0.0),
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -25911,6 +25936,8 @@ mod layer_tone_tests;
 #[cfg(test)]
 mod transparent_tests;
 
+#[cfg(test)]
+mod class_order_tests;
 #[cfg(test)]
 mod cluster_tests;
 #[cfg(test)]

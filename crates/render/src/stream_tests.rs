@@ -1376,6 +1376,7 @@ fn masks_skip_undrawn_targets_and_reuse_one_complete_source_with_distinct_swipes
         wireframe: false,
         cull: Extent::EMPTY,
         past: 0.0,
+        laid_from: rustgis_geom::Coord::new(0.0, 0.0),
         globe: None,
         sprites: Default::default(),
         bursts: Default::default(),

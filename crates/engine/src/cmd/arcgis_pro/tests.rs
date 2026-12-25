@@ -286,6 +286,12 @@ fn a_services_layer_comes_with_its_look() {
 #[ignore = "needs a folder of ArcGIS Pro files"]
 fn corpus() {
     let Ok(root) = std::env::var("RUSTGIS_ARCGIS_FILES") else { return };
+    // Or converts them all into the folder `RUSTGIS_ARCGIS_TO` names.
+    if let Ok(to) = std::env::var("RUSTGIS_ARCGIS_TO") {
+        let out = Session::new(crate::Project::default()).run("project.convertArcgis", &json!({"path": root, "folder": to}));
+        println!("{}", serde_json::to_string(&out.unwrap()).unwrap().chars().take(3000).collect::<String>());
+        return;
+    }
     let (mut todo, mut files) = (vec![std::path::PathBuf::from(root)], Vec::new());
     while let Some(dir) = todo.pop() {
         for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -311,6 +317,7 @@ fn corpus() {
                 done += 1;
                 layers += out["layers"].as_array().map_or(0, Vec::len);
             }
+            Err(e) if e.contains("no map") => println!("no map: {}", path.display()),
             Err(e) => *errors.entry(e.chars().take(120).collect()).or_default() += 1,
         }
         let took = at.elapsed().as_secs_f64();
@@ -374,4 +381,18 @@ fn pop_ups_and_templates_come_with_the_layer_and_what_its_fields_cant_hold_is_sa
     let notes = out["notes"].to_string();
     assert!(notes.contains(LossCode::DroppedArcgisPopup.spec().id) && notes.contains(LossCode::DroppedArcgisEditing.spec().id), "{notes}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_layers_moved_data_is_read_where_the_import_is_told() {
+    let mut s = sample();
+    let dir = portal::Scratch::new().unwrap();
+    let path = dir.0.join("elsewhere.gpkg");
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": path})).unwrap();
+    let file = layer_file("towns");
+    s.run("project.importArcgis", &json!({"text": file, "sources": {"TOWNS": path}})).unwrap();
+    assert!(!s.map().layer_by_name("Towns").unwrap().dataset.features.is_empty());
+    let e = s.run("project.importArcgis", &json!({"text": file, "sources": {"Rivers": path}})).unwrap_err();
+    assert!(e.to_string().contains("no layer Rivers"), "{e}");
+    assert!(s.run("project.importArcgis", &json!({"text": file, "sources": {"Towns": 5}})).is_err());
 }

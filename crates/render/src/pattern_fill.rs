@@ -51,11 +51,11 @@ impl Ctx<'_> {
     /// takes the symbol's), then the symbol's outline over them.
     pub(crate) fn filled(&self, pm: &mut Canvas, polys: &[Vec<Vec<Coord>>], s: &Symbol, fills: &[FillLayer]) {
         let Some(path) = self.polygon_path(polys) else { return };
-        // The map's origin in device pixels, in f64: the patterns' lattice point.
+        // The layer's own (the map's origin, mostly) in device pixels, in f64: the patterns' lattice point.
         let origin = match self.globe {
             Some(_) => (0.0, 0.0),
             None => {
-                let (x, y) = self.view.to_screen(Coord::new(0.0, 0.0));
+                let (x, y) = self.view.to_screen(self.laid_from);
                 // (Placed as the polygons are: by the view's pixels a point, not the layer's
                 // reference-scaled one, so a pattern keeps its place on the map as it pans.)
                 let ppp = self.view.pixels_per_point;

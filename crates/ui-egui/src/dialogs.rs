@@ -4055,6 +4055,7 @@ pub(crate) fn crs_details(ui: &mut egui::Ui, chosen: &str, current: &str, t: &To
         "mercator" => (tl!("World, conformal: the usual web map; areas grow towards the poles."), Some("3857".into())),
         "globe" => (tl!("A 3D globe seen from space."), None),
         "equirectangular" => (tl!("World, cylindrical: equal steps of longitude and latitude."), Some("4087".into())),
+        "degrees" => (tl!("World, cylindrical: longitude and latitude in degrees as x and y."), None),
         "miller" => (tl!("World, cylindrical: a compromise between Mercator and equal steps."), Some("54003".into())),
         "mollweide" => (tl!("World, equal-area: true sizes, shapes bend towards the edges."), Some("54009".into())),
         "cylindricalEqualArea" => (tl!("World, equal-area, cylindrical: true sizes, flattened near the poles."), Some("54034".into())),

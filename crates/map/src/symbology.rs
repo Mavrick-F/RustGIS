@@ -42,7 +42,7 @@ impl Marker {
 }
 
 /// A character marker's character, and the installed family it is drawn from (empty: the label
-/// font). A family the machine lacks draws in the label font, as a label's does.
+/// font; `Tahoma Bold` is a family's bold style). A family the machine lacks draws in the label font, as a label's does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Glyph {
     pub ch: char,
@@ -591,6 +591,13 @@ pub struct LineFit {
     /// than half a round to come out even.
     #[serde(default, skip_serializing_if = "DashEnds::is_free")]
     pub ends: DashEnds,
+    /// The least turn of the line, in degrees, that holds a dash pattern: it is fitted anew
+    /// between such corners, meeting them as `corner_ends` says; `None` is no corner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner: Option<f32>,
+    /// How the pattern meets a corner that holds it.
+    #[serde(default, skip_serializing_if = "DashEnds::is_free")]
+    pub corner_ends: DashEnds,
     /// How much of the line's start and end isn't drawn (each 0 or more).
     #[serde(default, skip_serializing_if = "is_no_trim")]
     pub trim: [f32; 2],
@@ -638,6 +645,10 @@ impl LineFit {
         self.miter = self.miter.filter(|m| m.is_finite()).map(|m| m.clamp(1.0, MAX_MITER));
         self.dash_offset =
             if self.dash_offset.is_finite() { self.dash_offset.clamp(-MAX_MARKER_INTERVAL, MAX_MARKER_INTERVAL) } else { 0.0 };
+        self.corner = self.corner.filter(|c| c.is_finite() && !self.corner_ends.is_free()).map(|c| c.clamp(1.0, 180.0));
+        if self.corner.is_none() {
+            self.corner_ends = DashEnds::Free;
+        }
         self.trim = self.trim.map(|t| if t.is_finite() { t.clamp(0.0, MAX_MARKER_INTERVAL) } else { 0.0 });
         (self != LineFit::default()).then_some(self)
     }
@@ -645,7 +656,7 @@ impl LineFit {
     /// Whether the line's own length is needed to draw it: a pattern moved or fitted, or its ends
     /// left out.
     pub fn needs_length(&self, dashed: bool) -> bool {
-        self.trim != [0.0; 2] || (dashed && (self.dash_offset != 0.0 || !self.ends.is_free()))
+        self.trim != [0.0; 2] || (dashed && (self.dash_offset != 0.0 || !self.ends.is_free() || self.corner.is_some()))
     }
 }
 
