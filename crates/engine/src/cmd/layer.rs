@@ -1449,11 +1449,17 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
                 Some(arrow)
             }
         };
+        let fit = match o.get("fit") {
+            None | Some(Value::Null) => None,
+            Some(f) => Some(serde_json::from_value::<rustgis_map::LineFit>(f.clone()).map_err(|e| {
+                format!("stroke {}: fit is an object of miter, dashOffset, ends (\"free\", \"halfDash\", \"fullDash\", \"halfGap\" or \"fullGap\") and trim ([start, end]): {e}", i + 1)
+            })?),
+        };
         let (width, offset) = (num("width")?, num("offset")?.unwrap_or(0.0));
         let was = before.get(i).copied().unwrap_or_default();
         let drawn_as_marks = arrow.is_some() || marks.last().is_some_and(Option::is_some);
         undrawn_line_keys += usize::from(drawn_as_marks && (cap != was.cap || join != was.join || dash != was.dash));
-        strokes.push(LineStroke { color, width, offset, cap, join, level, dash, markers: None, arrow });
+        strokes.push(LineStroke { color, width, offset, cap, join, level, dash, markers: None, arrow, fit });
     }
     // Every stroke's markers read without their images first, then those checked: a call refused
     // for a later stroke's markers checks no new image either (one kept already and refused is
@@ -2049,7 +2055,20 @@ fn fill_layers(s: &mut Session, p: &Value) -> CmdResult {
                     }
                 }
             }
-            Some(_) => return Err(format!("fill {n}: pattern is \"solid\", \"hatch\", \"dots\", \"gradient\" or \"shapeburst\"")),
+            // A stroke of its own (a project's, or an imported style's), as the project writes it.
+            Some(Some(kind @ ("outline" | "grown" | "lines" | "center"))) => {
+                let mut own = o.clone();
+                own.remove("color");
+                own.remove("level");
+                own.remove("pattern");
+                own.insert("kind".into(), kind.into());
+                serde_json::from_value(Value::Object(own)).map_err(|e| format!("fill {n}: {e}"))?
+            }
+            Some(_) => {
+                return Err(format!(
+                    "fill {n}: pattern is \"solid\", \"hatch\", \"dots\", \"gradient\", \"shapeburst\", \"outline\", \"grown\", \"lines\" or \"center\""
+                ));
+            }
         };
         let level = match o.get("level") {
             None | Some(Value::Null) => None,
@@ -2328,7 +2347,12 @@ fn line_markers<'a>(v: &'a Value, new: Option<&mut Vec<&'a str>>) -> Result<Line
         Some(Value::String(c)) => Some(Rgba::from_hex(c).ok_or("outline must be #RRGGBB or #RRGGBBAA")?),
         Some(_) => return Err("outline must be #RRGGBB or #RRGGBBAA".into()),
     };
+    let ends = match o.get("ends") {
+        None | Some(Value::Null) => d.ends,
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| "ends is \"free\", \"atEnds\", \"halfGap\" or \"fullGap\"")?,
+    };
     Ok(LineMarkers {
+        ends,
         mark,
         size: num("size")?.unwrap_or(d.size),
         at,

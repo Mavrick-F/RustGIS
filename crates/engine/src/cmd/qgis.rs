@@ -2236,13 +2236,21 @@ fn land_series(
         series.unplaced += once * usize::from(fit.is_none());
         if let (ElementKind::MapFrame { center, scale, .. }, Some((c, sc))) = (&mut e.kind, fit) {
             *center = c;
-            *scale = sc;
+            if !read.keep_scale {
+                *scale = sc;
+            }
             // Brought up to a frame's largest scale (one fitting it exactly is said alike).
-            series.small += usize::from(sc <= rustgis_map::layout::MIN_FRAME_SCALE);
+            series.small += usize::from(!read.keep_scale && sc <= rustgis_map::layout::MIN_FRAME_SCALE);
         }
     }
-    layout.series =
-        Some(rustgis_map::layout::MapSeries { frame: read.frame, layer: shown.name.clone(), name_field, margin: read.margin, page: 0 });
+    layout.series = Some(rustgis_map::layout::MapSeries {
+        frame: read.frame,
+        layer: shown.name.clone(),
+        name_field,
+        margin: read.margin,
+        page: 0,
+        keep_scale: read.keep_scale,
+    });
     true
 }
 
@@ -4338,7 +4346,14 @@ mod tests {
                 layout.add(format!("Picture {i}"), (1.0, 1.0, 5.0, 5.0), rustgis_map::layout::ElementKind::picture(String::new(), None));
             list.push(qgis::LayoutPicture { element, source: path.display().to_string(), notes: Vec::new() });
         }
-        project.layouts.push(qgis::ProjectLayout { layout, frames: Vec::new(), pictures: list, tables: Vec::new(), series: None });
+        project.layouts.push(qgis::ProjectLayout {
+            layout,
+            frames: Vec::new(),
+            pictures: list,
+            tables: Vec::new(),
+            series: None,
+            legends: Vec::new(),
+        });
         let mut s = Session::new(crate::Project::default());
         let mut report = Report::default();
         add_layouts(&mut s, &mut project, None, &[], &mut pictures, &mut report, true).unwrap();
@@ -4384,6 +4399,7 @@ mod tests {
                 pictures: vec![qgis::LayoutPicture { element, source, notes: vec![turned] }],
                 tables: Vec::new(),
                 series: None,
+                legends: Vec::new(),
             });
             let mut s = Session::new(crate::Project::default());
             let mut report = Report::default();
@@ -4412,6 +4428,7 @@ mod tests {
                 pictures: Vec::new(),
                 tables: Vec::new(),
                 series: None,
+                legends: Vec::new(),
             });
         }
         let mut report = Report::default();
@@ -4428,6 +4445,7 @@ mod tests {
             pictures: Vec::new(),
             tables: Vec::new(),
             series: None,
+            legends: Vec::new(),
         });
         let mut s = Session::new(crate::Project::default());
         s.project.layouts =
@@ -4461,10 +4479,10 @@ mod tests {
             crs_notes: Vec::new(),
             source: qgis::Source::Other { provider: String::new() },
             style: qgis::Style::default(),
-            annotations: vec![
             stand_in: None,
             aliases: Vec::new(),
             display_filters: Vec::new(),
+            annotations: vec![
                 qgis::Annotation {
                     graphic: rustgis_map::graphics::Graphic::new("picture", rect.clone()),
                     picture: Some(r"\\server\share\a.png".into()),

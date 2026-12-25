@@ -222,6 +222,7 @@ fn map(doc: &Document, v: &Value, ctx: &mut Ctx) -> Project {
     }
     // Maplex or standard: read with each label class.
     pass(v, "generalPlacementProperties", ctx);
+    ctx.maplex = v.get("generalPlacementProperties").is_none_or(|p| kind(p) != "CIMStandardGeneralPlacementProperties");
     if let Some(t) = v.get("timeDisplay").filter(|t| t.get("timeValue").is_none_or(plain) && t.get("fullTimeExtent").is_none_or(plain)) {
         ctx.pass(t);
     }

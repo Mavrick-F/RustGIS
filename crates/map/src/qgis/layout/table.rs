@@ -290,6 +290,6 @@ pub(super) fn table_item(
     if let Some(e) = target.layout.element_mut(element) {
         e.background = backdrop(item, true, place.dpi, &fade);
     }
-    target.tables.push(LayoutTable { element, layer: i });
+    target.tables.push(LayoutTable { element, layer: i, uri: None });
     tally.linked.push(Linked { page: place.page, element, map: String::new(), link: Link::FirstFrame, counts });
 }

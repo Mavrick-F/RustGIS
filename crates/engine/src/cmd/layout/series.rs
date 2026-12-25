@@ -37,7 +37,7 @@ pub(in crate::cmd::layout) fn series(s: &mut Session, p: &Value) -> CmdResult {
     let layer = crate::cmd::own_name(m, layer)?.to_string();
     let margin = f(p, "margin").unwrap_or(0.1).clamp(0.0, 5.0);
     if let Some(l) = s.project.layouts.get_mut(li) {
-        l.series = Some(MapSeries { frame, layer, name_field, margin, page: 0 });
+        l.series = Some(MapSeries { frame, layer, name_field, margin, page: 0, keep_scale: false });
     }
     series_page(s, &json!({"layout": li, "page": 0}))
 }
@@ -89,7 +89,12 @@ pub(in crate::cmd::layout) fn series_page(s: &mut Session, p: &Value) -> CmdResu
     let e = layer.rows_extent([page]);
     let name = if page < n { rustgis_map::layout::series_page_name(layer, field, page) } else { String::new() };
     if !e.is_empty() {
+        let kept = l.element(sr.frame).and_then(|f| if let ElementKind::MapFrame { scale, .. } = f.kind { Some(scale) } else { None });
         set_frame(s, li, sr.frame, &rustgis_map::layout::series_extent(&e, sr.margin))?;
+        let frame = s.project.layouts.get_mut(li).and_then(|l| l.element_mut(sr.frame)).map(|f| &mut f.kind);
+        if let (true, Some(kept), Some(ElementKind::MapFrame { scale, .. })) = (sr.keep_scale, kept, frame) {
+            *scale = kept;
+        }
     }
     if let Some(sr) = s.project.layouts.get_mut(li).and_then(|l| l.series.as_mut()) {
         sr.page = page;

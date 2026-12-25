@@ -560,6 +560,10 @@ pub struct MapSeries {
     /// The page shown (0-based row of the index layer).
     #[serde(default)]
     pub page: usize,
+    /// The frame keeps its scale from page to page and is only centred on each feature: `margin`
+    /// isn't used. Left out when off, so layouts saved before keep their bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_scale: bool,
 }
 
 /// What a map series' frame shows of a page's feature extent `e` (longitude/latitude): it with

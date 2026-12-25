@@ -12,25 +12,28 @@ use rustgis_data::loss::LossCode;
 /// counted once: what it holds goes with it. Walks with a list of its own, not by recursion, as
 /// depth is the file's.
 pub fn report_unread(doc: &Value, ctx: &mut Ctx) {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut todo = vec![doc];
-    while let Some(v) = todo.pop() {
+    let mut counts: BTreeMap<(String, &str), (LossCode, usize)> = BTreeMap::new();
+    // Each with the code of the object that holds it: a helper of ArcGIS's own (a `PropertySet`, a
+    // network analyst's solver) is a part of its owner.
+    let mut todo = vec![(doc, LossCode::DroppedArcgisType)];
+    while let Some((v, owner)) = todo.pop() {
         if ctx.was_passed(v) {
             continue;
         }
         let name = kind(v);
         if !name.is_empty() && !ctx.was_seen(v) {
-            *counts.entry(name.chars().take(80).collect()).or_default() += 1;
+            let code = types::fate(name).map_or(if name.starts_with("CIM") { LossCode::DroppedArcgisType } else { owner }, |f| f.code);
+            counts.entry((name.chars().take(80).collect(), code.spec().id)).or_insert((code, 0)).1 += 1;
             continue;
         }
+        let owner = types::fate(name).map_or(owner, |f| f.code);
         match v {
-            Value::Array(a) => todo.extend(a),
-            Value::Object(o) => todo.extend(o.values()),
+            Value::Array(a) => todo.extend(a.iter().map(|v| (v, owner))),
+            Value::Object(o) => todo.extend(o.values().map(|v| (v, owner))),
             _ => {}
         }
     }
-    for (name, n) in counts {
-        let code = types::fate(&name).map_or(LossCode::DroppedArcgisType, |f| f.code);
+    for ((name, _), (code, n)) in counts {
         for _ in 0..n.min(10_000) {
             ctx.dropped(code, format!("{name}, not read"));
         }
