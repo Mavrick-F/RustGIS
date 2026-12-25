@@ -150,6 +150,10 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
         let _ = std::fs::remove_dir_all(&kept);
         let (opened, answer) = opened?;
         s = opened;
+        // A layer whose data the case hasn't is in neither drawing.
+        for l in &mut s.map_mut().layers {
+            l.visible &= l.source.as_ref().is_none_or(|from| from.error.is_none());
+        }
         answer
     } else if case["input"] == "layer.lyrx" {
         let text = std::fs::read_to_string(dir.join("layer.lyrx")).map_err(|e| e.to_string())?;
@@ -230,9 +234,11 @@ fn main() -> Res<()> {
     let (cases, out) = (Path::new(cases), Path::new(out));
     let list = read(&cases.join("manifest.json"))?;
     let (mut done, mut failed) = (0, 0);
+    // A whole id is that case alone, not `webmaps/000` for `maps/000` too.
+    let whole = rest.first().is_some_and(|part| list.as_array().into_iter().flatten().any(|c| c["id"] == part.as_str()));
     for c in list.as_array().into_iter().flatten() {
         let id = c["id"].as_str().unwrap_or_default();
-        if rest.first().is_some_and(|part| !id.contains(part.as_str())) {
+        if rest.first().is_some_and(|part| if whole { id != part } else { !id.contains(part.as_str()) }) {
             continue;
         }
         let got = std::panic::catch_unwind(|| draw(&cases.join(id), out, id)).unwrap_or_else(|_| Err("panicked".into()));
