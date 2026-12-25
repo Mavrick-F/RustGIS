@@ -158,7 +158,8 @@ pub(crate) fn checked<'a>(block: &'a [u8], what: &str) -> Result<&'a [u8]> {
     let Some((body, sum)) = block.split_last_chunk::<4>() else {
         return Err(Error::Format(format!("{what} is too short")));
     };
-    if lookup3(body) == u32::from_le_bytes(*sum) {
+    // A fuzzer can't make a right one, and what is behind it needs fuzzing too.
+    if lookup3(body) == u32::from_le_bytes(*sum) || cfg!(fuzzing) {
         Ok(body)
     } else {
         Err(Error::Format(format!("the checksum of {what} is wrong: the file is damaged")))

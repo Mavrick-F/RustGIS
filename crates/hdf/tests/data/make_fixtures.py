@@ -100,6 +100,19 @@ def revised_references(name):
             library.H5Dclose(dataset)
 
 
+def checked(name):
+    """Every byte that says something is under a checksum: no list or text of any length."""
+    values = np.arange(48, dtype="i4").reshape(8, 6) * 7 - 100
+    with h5py.File(name, "w", libver=("v110", "v110")) as f:
+        for kind, limit in (("fixed", (8, 6)), ("extensible", (None, 6)), ("tree", (None, None))):
+            f.create_dataset(kind, data=values, chunks=(4, 3), maxshape=limit, fletcher32=True, compression="gzip")
+        f.create_dataset("single", data=values, chunks=(8, 6), fletcher32=True)
+        part = f.create_dataset("group/part", (20,), chunks=(5,), dtype="f8", fillvalue=-1, fletcher32=True)
+        part[7] = 3.5
+        for i in range(10):
+            part.attrs[f"a{i}"] = i * 1.5
+
+
 def names(f, version):
     f.attrs["title"] = "small"
     f.attrs["numbers"] = np.arange(3, dtype=">f4")
@@ -167,6 +180,7 @@ with h5py.File("user_block.h5", "w", userblock_size=512, libver="earliest") as f
     f["values"] = GRID
     f.create_dataset("chunks", data=GRID, chunks=(8, 8))
 revised_references("references.h5")
+checked("checked.h5")
 for path in sorted(glob.glob("*.h5")):
     # h5py's HDF5 2.0 can't read image.h5; its values are those of edges.h5.
     if path not in ("outside.h5", "image.h5"):

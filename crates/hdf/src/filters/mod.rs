@@ -362,7 +362,8 @@ fn check_fletcher32(input: Cow<'_, [u8]>) -> Result<Cow<'_, [u8]>> {
         let half = |v: u32| if v == 0xffff { 0 } else { v };
         half(a & 0xffff) == half(b & 0xffff) && half(a >> 16) == half(b >> 16)
     };
-    if !same(stored, sum) && !same(stored, swapped) {
+    // A fuzzer can't make a right one.
+    if !same(stored, sum) && !same(stored, swapped) && !cfg!(fuzzing) {
         return Err(bad("its Fletcher-32 checksum doesn't match its bytes"));
     }
     Ok(match input {

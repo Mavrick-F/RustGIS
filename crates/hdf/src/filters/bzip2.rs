@@ -222,7 +222,7 @@ fn block(bits: &mut Bits, most: usize, crcs: &[u32; 256], out: &mut Vec<u8>, lim
         last = byte;
         add(byte, 1)?;
     }
-    if !sum != crc {
+    if !sum != crc && !cfg!(fuzzing) {
         return Err(bad("its bzip2 checksum doesn't match its bytes"));
     }
     Ok(())
