@@ -33,6 +33,23 @@ pub(super) struct Beside {
     pub codes: Option<rustgis_data::arcade::Codes>,
     /// The scale its symbols are drawn at their own size at, growing and shrinking with the map's.
     pub reference_scale: Option<f64>,
+    /// Whether a map service draws it: unique values lie by their value and the
+    /// lowest class break on top, where ArcGIS's own maps draw the last value listed there and
+    /// class breaks in the features' order.
+    pub served: bool,
+}
+
+/// Whether a map service draws the layer with ArcGIS Pro's engine (a feature service has no
+/// `canModifyLayer`).
+fn served(def: &Value) -> bool {
+    def.get("canModifyLayer").is_some() && !old_engine(def)
+}
+
+/// Whether a map service published from ArcMap draws the layer, whose engine draws all in the
+/// data's order: a service from ArcGIS Pro gives its CIM version.
+fn old_engine(def: &Value) -> bool {
+    let old = num(def, "currentVersion").is_some_and(|v| v < 11.0) && def.get("canModifyLayer").is_some();
+    old && word(def, "cimVersion").is_none()
 }
 
 /// The reference scale of a layer as its service describes it.
@@ -155,9 +172,7 @@ impl Build {
         if let Some(o) = v.as_object_mut() {
             o.insert("uRI".into(), json!(uri));
         }
-        if beside.source.is_some() || beside.cluster.is_some() || beside.codes.is_some() || beside.reference_scale.is_some() {
-            self.doc.beside.insert(uri.clone(), beside);
-        }
+        self.doc.beside.insert(uri.clone(), beside);
         self.doc.push(&uri, v);
         Some(uri)
     }
@@ -638,10 +653,7 @@ fn features_part(l: &Value, def: &Value, connection: Option<Value>, notes: &mut 
     if let Some(o) = more.as_object_mut() {
         if let Some(r) = object(drawing, "renderer") {
             let mut made = draw::renderer(r, geometry, notes);
-            // A map service published from ArcMap, whose engine draws all in the data's order: a
-            // service from ArcGIS Pro gives its CIM version.
-            let old = num(def, "currentVersion").is_some_and(|v| v < 11.0) && def.get("canModifyLayer").is_some();
-            if let Some(m) = made.as_object_mut().filter(|_| old && word(def, "cimVersion").is_none()) {
+            if let Some(m) = made.as_object_mut().filter(|_| old_engine(def)) {
                 m.insert(super::renderer::DATA_ORDER.into(), json!(true));
             }
             o.insert("renderer".into(), made);
@@ -892,7 +904,10 @@ fn collected(mut one: Value, l: &Value, b: &mut Build) -> Option<String> {
     }
     let (part, cluster) = features_part(&over, &def, None, &mut b.notes);
     let source = Some(Source::Features(std::sync::Arc::new(dataset)));
-    b.part(part, Beside { source, cluster, codes: super::codes::of_service(&def), reference_scale: reference_scale(&def) })
+    b.part(
+        part,
+        Beside { source, cluster, codes: super::codes::of_service(&def), reference_scale: reference_scale(&def), served: served(&def) },
+    )
 }
 
 // ---- Services ----------------------------------------------------------------------------------
@@ -957,7 +972,10 @@ fn described(l: &Value, url: Option<&str>, b: &mut Build) -> Option<String> {
         return b.part(part, Beside::default());
     }
     let (part, cluster) = features_part(l, l, at.as_deref().map(feature_connection), &mut b.notes);
-    b.part(part, Beside { source: None, cluster, codes: super::codes::of_service(l), reference_scale: reference_scale(l) })
+    b.part(
+        part,
+        Beside { source: None, cluster, codes: super::codes::of_service(l), reference_scale: reference_scale(l), served: served(l) },
+    )
 }
 
 #[cfg(test)]

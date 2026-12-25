@@ -104,21 +104,26 @@ fn simple_symbols_are_as_long_wide_and_far_apart_as_arcgis_draws_them() {
     assert_eq!(graphic["symbol"]["symbolLayers"][0]["type"], "CIMSolidFill");
 }
 
-/// ArcGIS Pro draws unique values class by class; a service published from ArcMap doesn't.
+/// ArcGIS Pro draws unique values class by class, its map services by their value, the last on top;
+/// a service published from ArcMap doesn't.
 #[test]
 fn unique_values_draw_class_by_class() {
-    let of = |more: Value| {
+    let of = |first: &str, more: Value| {
         let mut def = json!({"drawingInfo": {"renderer": {"type": "uniqueValue", "field1": "KIND",
-            "uniqueValueInfos": [{"value": "a", "symbol": dot(10)}]}}});
+            "uniqueValueInfos": [{"value": first, "symbol": dot(10)}, {"value": "b", "symbol": dot(10)}]}}});
         def.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         let (maps, report) = read(&web_map(json!([towns(json!({"layerDefinition": def}))])));
         assert!(report.notes.is_empty(), "{:?}", report.notes);
         maps[0].layers[1].style.class_order
     };
-    assert_eq!(of(json!({})), Some(true));
-    assert_eq!(of(json!({"currentVersion": 11.5, "canModifyLayer": true})), Some(true));
-    assert_eq!(of(json!({"currentVersion": 10.61, "canModifyLayer": true})), Some(false));
-    assert_eq!(of(json!({"currentVersion": 10.61, "canModifyLayer": true, "cimVersion": "2.2.0"})), Some(true));
+    use crate::ClassOrder::{Features, FirstOnTop, LastOnTop};
+    assert_eq!((of("a", json!({})), of("c", json!({}))), (Some(LastOnTop), Some(LastOnTop)));
+    for new in [json!({"currentVersion": 11.5}), json!({"currentVersion": 10.61, "cimVersion": "2.2.0"})] {
+        let mut service = new;
+        service["canModifyLayer"] = json!(true);
+        assert_eq!((of("a", service.clone()), of("c", service)), (Some(LastOnTop), Some(FirstOnTop)));
+    }
+    assert_eq!(of("c", json!({"currentVersion": 10.61, "canModifyLayer": true})), Some(Features));
 }
 
 #[test]
@@ -338,10 +343,22 @@ fn a_services_reference_scale_is_its_symbols() {
         let v = json!({"id": 0, "name": "Wells", "type": "Feature Layer", "geometryType": "esriGeometryPoint", "referenceScale": scale,
             "url": "https://e.org/arcgis/rest/services/W/MapServer/0",
             "drawingInfo": {"renderer": {"type": "simple", "symbol": dot(1)}, "scaleSymbols": scaled}});
-        let (maps, report) = read(&v);
+        let (maps, report) = read(&json!({"url": "https://e.org/arcgis/rest/services/W/MapServer", "layers": [v]}));
         assert!(report.notes.is_empty(), "{:?}", report.notes);
         maps[0].layers[0].style.reference_scale
     };
     assert_eq!(layer(true, 50_000.0), Some(50_000.0 * crate::cim::ARCGIS_SCALE));
     assert_eq!((layer(true, 0.0), layer(false, 50_000.0)), (None, None));
+}
+
+#[test]
+fn a_map_services_first_class_is_on_top() {
+    let order = |renderer: Value| {
+        let v = json!({"id": 0, "name": "Wells", "type": "Feature Layer", "geometryType": "esriGeometryPoint", "canModifyLayer": false,
+            "drawingInfo": {"renderer": renderer}});
+        read(&json!({"url": "https://e.org/arcgis/rest/services/W/MapServer", "layers": [v]})).0[0].layers[0].style.class_order
+    };
+    let breaks = json!({"type": "classBreaks", "field": "N", "classBreakInfos": [{"classMaxValue": 5, "symbol": dot(1)}]});
+    assert_eq!(order(breaks), Some(crate::ClassOrder::FirstOnTop));
+    assert_eq!(order(json!({"type": "simple", "symbol": dot(1)})), Some(crate::ClassOrder::Features));
 }

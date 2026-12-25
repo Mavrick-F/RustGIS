@@ -472,7 +472,15 @@ pub fn commands() -> Vec<C> {
                 Some(Value::Null) => Some(None),
                 Some(v) => Some(Some(v.as_u64().and_then(|l| u8::try_from(l).ok()).ok_or("outlineLevel is a whole number from 0 to 255, or null")?)),
             };
-            let class_order = b(p, "classOrder");
+            let class_order = match p.get("classOrder") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(on)) => {
+                    Some(if *on { rustgis_map::ClassOrder::LastOnTop } else { rustgis_map::ClassOrder::Features })
+                }
+                Some(Value::String(v)) if v == "last" => Some(rustgis_map::ClassOrder::LastOnTop),
+                Some(Value::String(v)) if v == "first" => Some(rustgis_map::ClassOrder::FirstOnTop),
+                Some(_) => return Err("classOrder is true or \"last\" (the last class on top), \"first\" or false".into()),
+            };
             let patterns = b(p, "domainPatterns");
             if on.is_none() && outline.is_none() && class_order.is_none() && patterns.is_none() {
                 return Err("give on (true or false), outlineLevel, classOrder or domainPatterns".into());
@@ -511,7 +519,7 @@ pub fn commands() -> Vec<C> {
             Ok(answer)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
-        .params(r#"{"layer"?, "on"?: bool (draw every feature's stacked strokes (a point layer's marks, a polygon layer's fills) of one level before the next, so casings join under the cores; a point with no marks draws its marker at level 0, a polygon with no stacked fills its fill; a layer read in place from its file draws its levels a batch of features at a time, and displaced points their marks a point at a time, both said), "outlineLevel"?: 0..255|null (for a layer with polygons: the level its outlines draw at, over that level's fills, so they lie over every neighbour's fill; null: each with its own top fill), "classOrder"?: bool (a layer of Unique Values draws its other values' features first, then its first class's and its last class's on top, each class in the data's order, as ArcGIS does; false: all in the data's order; a layer read in place from its file does so a batch of features at a time), "domainPatterns"?: bool (lays the hatches and marker patterns of its fills from where ArcGIS does in the map's coordinate system; false: from the system's origin)} (one of on, outlineLevel, classOrder and domainPatterns at least; the answer gives them all)"#),
+        .params(r#"{"layer"?, "on"?: bool (draw every feature's stacked strokes (a point layer's marks, a polygon layer's fills) of one level before the next, so casings join under the cores; a point with no marks draws its marker at level 0, a polygon with no stacked fills its fill; a layer read in place from its file draws its levels a batch of features at a time, and displaced points their marks a point at a time, both said), "outlineLevel"?: 0..255|null (for a layer with polygons: the level its outlines draw at, over that level's fills, so they lie over every neighbour's fill; null: each with its own top fill), "classOrder"?: bool|"last"|"first" (true or last: a layer of Unique Values draws its other values' features first, then its first class's and its last class's on top, each class in the data's order, as ArcGIS does; first: the first class on top, as its map services do; false: all in the data's order; a layer read in place from its file does so a batch of features at a time), "domainPatterns"?: bool (lays the hatches and marker patterns of its fills from where ArcGIS does in the map's coordinate system; false: from the system's origin)} (one of on, outlineLevel, classOrder and domainPatterns at least; the answer gives them all)"#),
         C::new("layer.invertPolygons", "Fill Outside Polygons", "Style › Drawing", |s, p| {
             let on = b(p, "on").ok_or("give on (true or false)")?;
             let id = s.layer_id(p)?;

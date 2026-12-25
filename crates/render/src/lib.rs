@@ -10494,7 +10494,12 @@ fn render_frame_attempt(
             // layer with a drop shadow reads it as far past the map as its shadows reach, at least.
             // These paths make drawing decisions per chunk. Pruning changes row sizes and
             // thus chunk boundaries, which can change layering, tessellation or thinning.
-            let fields = if gpu || chunk.stroke_levels || chunk.diagram.is_some() || !selected_order.is_empty() {
+            let fields = if gpu
+                || chunk.stroke_levels
+                || !chunk.class_order.is_features()
+                || chunk.diagram.is_some()
+                || !selected_order.is_empty()
+            {
                 None
             } else {
                 draw_fields(&chunk)
@@ -24710,7 +24715,7 @@ mod tests {
         };
         assert_eq!(top(&mut m), blue, "the data's last feature");
         assert!(m.layers[0].rows_by_class(3, |_| true).is_none());
-        m.layer_mut(id).unwrap().class_order = true;
+        m.layer_mut(id).unwrap().class_order = rustgis_map::ClassOrder::LastOnTop;
         assert_eq!(top(&mut m), red, "the last class");
         assert_eq!(m.layers[0].rows_by_class(3, |_| true), Some(vec![2, 1, 0]));
         assert_eq!(m.layers[0].rows_by_class(3, |r| r != 1), Some(vec![2, 0]), "those drawn alone");
@@ -25878,6 +25883,8 @@ mod layer_tone_tests;
 #[cfg(test)]
 mod transparent_tests;
 
+#[cfg(test)]
+mod class_order_tests;
 #[cfg(test)]
 mod cluster_tests;
 #[cfg(test)]

@@ -444,6 +444,9 @@ fn layers(doc: &Document, top: &[String], tables: &[String], reference_scale: f6
                 l.source = source.clone();
             }
             l.style.cluster.clone_from(&beside.cluster);
+            if beside.served {
+                l.style.class_order = l.style.renderer.as_ref().map(served_order);
+            }
             if let Some(s) = beside.reference_scale {
                 l.style.reference_scale = Some(s * ARCGIS_SCALE);
             }
@@ -716,6 +719,20 @@ fn geometry(v: &Value) -> GeometryType {
         Some("Line") => GeometryType::Polyline,
         Some("Polygon") => GeometryType::Polygon,
         _ => GeometryType::None,
+    }
+}
+
+/// The order a map service of ArcGIS Pro draws `r`'s classes in (measured from services' own
+/// pictures): unique values by their value, the last on top, however its legend lists them; class
+/// breaks from the highest down.
+fn served_order(r: &crate::Renderer) -> crate::ClassOrder {
+    match r {
+        crate::Renderer::Unique { classes, .. } if classes.len() > 1 && classes.windows(2).all(|w| matches!(w, [a, b] if a.0 > b.0)) => {
+            crate::ClassOrder::FirstOnTop
+        }
+        crate::Renderer::Unique { .. } => crate::ClassOrder::LastOnTop,
+        crate::Renderer::Graduated { .. } => crate::ClassOrder::FirstOnTop,
+        _ => crate::ClassOrder::Features,
     }
 }
 

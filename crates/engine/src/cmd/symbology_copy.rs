@@ -58,7 +58,7 @@ struct FeatureLook {
     no_fill: Option<NoFill>,
     hidden_fills: Option<HiddenFills>,
     stroke_levels: bool,
-    class_order: bool,
+    class_order: rustgis_map::ClassOrder,
     domain_patterns: bool,
     fill_outline_level: Option<u8>,
     /// Its features of one class merged before they're drawn ([`Layer::merged`]).

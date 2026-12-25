@@ -227,6 +227,36 @@ impl LegendCount {
     }
 }
 
+/// The order a layer of classes draws its features in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassOrder {
+    /// The features' own, whatever their class.
+    #[default]
+    Features,
+    /// Every feature of one class before any of the next, the last class on top; those of no
+    /// class (`<all other values>`) go down first.
+    LastOnTop,
+    /// The same with the first class on top.
+    FirstOnTop,
+}
+
+impl ClassOrder {
+    pub fn is_features(&self) -> bool {
+        *self == ClassOrder::Features
+    }
+
+    /// The turn a feature of `class` (as [`symbology::Renderer::class_key`] numbers it) draws at;
+    /// those of no class first.
+    pub fn turn(self, class: Option<usize>) -> u32 {
+        match (self, class.filter(|c| *c < usize::MAX)) {
+            (ClassOrder::Features, _) | (_, None) => 0,
+            (ClassOrder::LastOnTop, Some(c)) => u32::try_from(c).unwrap_or(u32::MAX).saturating_add(1),
+            (ClassOrder::FirstOnTop, Some(c)) => u32::MAX - u32::try_from(c).unwrap_or(u32::MAX - 1),
+        }
+    }
+}
+
 /// A layer: a dataset drawn with a renderer and labels.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(remote = "Self")]
@@ -327,11 +357,10 @@ pub struct Layer {
     /// instead of cutting across them where lines meet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stroke_levels: bool,
-    /// Draws a Unique Values layer class by class, as ArcGIS does: the other values' features at
-    /// the bottom, then the first class's, the last's on top, each in the data's order. Off, and
-    /// under any other renderer, all draw in the data's order. Features drawn in batches (a layer read from its source) are so within each batch.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub class_order: bool,
+    /// Whether a layer of classes draws class by class, and which class ends up on top
+    /// ([`ClassOrder`]). A layer read in place orders each batch it reads.
+    #[serde(default, skip_serializing_if = "ClassOrder::is_features")]
+    pub class_order: ClassOrder,
     /// Lays its fills' hatches and markers from where ArcGIS does in the map's coordinate system
     /// ([`projection::pattern_origin`]), not from the system's origin.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -964,7 +993,7 @@ impl Layer {
             no_fill: None,
             hidden_fills: None,
             stroke_levels: false,
-            class_order: false,
+            class_order: ClassOrder::default(),
             domain_patterns: false,
             fill_outline_level: None,
             marker_rotation: None,
@@ -2053,17 +2082,12 @@ impl Layer {
     /// The rows `drawn` holds true for in the order they draw, while it draws them class by class
     /// ([`Layer::class_order`]) and has classes; `None` in the data's order. Holds 8 bytes a row.
     pub fn rows_by_class(&self, rows: usize, drawn: impl Fn(usize) -> bool) -> Option<Vec<usize>> {
-        if !self.class_order || self.graphics || !matches!(self.renderer, Renderer::Unique { .. }) {
+        if self.class_order.is_features() || self.graphics || !matches!(self.renderer, Renderer::Unique { .. } | Renderer::Graduated { .. })
+        {
             return None;
         }
         let classer = self.renderer.classer(&self.dataset, None);
-        let key = |row: usize| {
-            // The other values (`usize::MAX`) at the bottom, with what has no class at all.
-            match self.renderer.class_key(&self.dataset, row, &classer) {
-                None | Some(usize::MAX) => 0,
-                Some(c) => u32::try_from(c).unwrap_or(u32::MAX).saturating_add(1),
-            }
-        };
+        let key = |row: usize| self.class_order.turn(self.renderer.class_key(&self.dataset, row, &classer));
         let mut order: Vec<(u32, u32)> = (0..rows).filter(|r| drawn(*r)).filter_map(|r| Some((key(r), u32::try_from(r).ok()?))).collect();
         order.sort_unstable();
         Some(order.into_iter().map(|(_, r)| r as usize).collect())
@@ -2110,7 +2134,7 @@ impl Layer {
     /// ([`Layer::class_order`]), patterns from where it lays them, strokes fitted to their lines, markers at a line's ends, fills
     /// along or about an edge, or a symbol for the values of no class.
     pub fn draws_as_arcgis(&self) -> bool {
-        self.class_order
+        !self.class_order.is_features()
             || self.domain_patterns
             || symbology::strokes_are_fitted(&self.line_strokes)
             || self.fill_layers.iter().any(|f| f.pattern.about_edges())

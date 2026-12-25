@@ -170,7 +170,7 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
     let wkid = case["wkid"].as_i64().unwrap_or(3857);
     let degrees = matches!(wkid, 4326 | 4269);
     let kind = if degrees {
-        "equirectangular".into()
+        "degrees".into()
     } else if wkid == 3857 {
         "mercator".into()
     } else if wkid >= 100_000 {
