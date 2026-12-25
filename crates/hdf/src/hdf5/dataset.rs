@@ -468,7 +468,16 @@ impl Dataset {
     fn filled(&self, total: usize) -> Result<Vec<u8>> {
         let mut out = zeroed(total)?;
         if let Some(value) = self.fill.value.as_ref().filter(|v| v.iter().any(|&b| b != 0)) {
-            out.chunks_exact_mut(value.len().max(1)).for_each(|element| element.copy_from_slice(value));
+            // Twice as much each time: element by element took longer than decoding the rest.
+            let mut done = value.len().min(total);
+            if let (Some(first), Some(value)) = (out.get_mut(..done), value.get(..done)) {
+                first.copy_from_slice(value);
+            }
+            while done > 0 && done < total {
+                let more = done.min(total - done);
+                out.copy_within(..more, done);
+                done += more;
+            }
         }
         Ok(out)
     }
