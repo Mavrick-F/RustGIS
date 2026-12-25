@@ -97,6 +97,7 @@ pub(super) fn read(doc: &Document, ctx: &mut Ctx) -> Vec<Project> {
         let turn = headings.get(&at).copied().or_else(|| num(&part.value, "defaultRotation"));
         ctx.turned = turn.is_some_and(|t| t % 360.0 != 0.0);
         let mut project = map(doc, &part.value, ctx);
+        project.uri.clone_from(&part.uri);
         // Turned as its open view was.
         if let Some(turn) = headings.get(&at) {
             project.rotation = *turn;
@@ -123,7 +124,12 @@ pub(super) fn read(doc: &Document, ctx: &mut Ctx) -> Vec<Project> {
     for &at in &doc.layouts {
         let Some(part) = doc.parts.get(at) else { continue };
         ctx.layer = strs(&part.value, "name").unwrap_or_default().to_string();
-        if let Some(l) = layout::read(&part.value, ctx) {
+        if let Some(mut l) = layout::read(&part.value, ctx) {
+            for p in &mut l.pictures {
+                if let Some(b64) = doc.picture(&p.source) {
+                    p.source = format!("base64:{b64}");
+                }
+            }
             if projects.is_empty() {
                 projects.push(Project::default());
             }
