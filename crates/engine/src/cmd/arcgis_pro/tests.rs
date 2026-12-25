@@ -182,3 +182,34 @@ fn corpus() {
     println!("{done} files, {layers} layers; {errors:#?}; slow: {slow:#?}");
     assert!(!errors.keys().any(|e| e.contains("panic") || e.contains("internal")), "{errors:?}");
 }
+
+#[test]
+fn pop_ups_and_templates_come_with_the_layer_and_what_its_fields_cant_hold_is_said() {
+    let dir = std::env::temp_dir().join(format!("rustgis-arcgis-templates-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("trees.csv"), "KIND,AGE\noak,120\n").unwrap();
+    let doc = |dataset: &str| {
+        json!({"type": "CIMMapDocument", "mapDefinition": {"type": "CIMMap", "name": "m", "standaloneTables": ["CIMPATH=t.json"]}, "tableDefinitions": [
+        {"type": "CIMStandaloneTable", "name": "Trees", "uRI": "CIMPATH=t.json", "displayField": "KIND",
+            "dataConnection": {"type": "CIMStandardDataConnection", "workspaceFactory": "DelimitedTextFile", "workspaceConnectionString": "DATABASE=.", "dataset": dataset},
+            "popupInfo": {"type": "CIMPopupInfo", "title": "A {KIND}", "mediaInfos": [{"type": "CIMTableMediaInfo", "fields": ["AGE"]}]},
+            "rowTemplates": [{"type": "CIMRowTemplate", "name": "Oak", "defaultValues": {"type": "PropertySet", "propertySetItems": ["kind", "oak", "AGE", "old", "GONE", 1]}}]}]})
+        .to_string()
+    };
+    let mut s = Session::sample();
+    let out = s.run("project.importArcgis", &json!({"text": doc("trees.csv"), "dir": dir.to_string_lossy()})).unwrap();
+    let l = s.map().layers.first().unwrap();
+    assert_eq!(l.name, "Trees");
+    let [t] = l.design.templates.as_slice() else { panic!("{:?}", l.design.templates) };
+    assert_eq!(t.defaults, [("KIND".to_string(), rustgis_data::Value::Text("oak".into()))]);
+    let note = out["notes"].as_array().unwrap().iter().find(|n| n["loss"] == LossCode::DroppedArcgisEditing.spec().id).unwrap();
+    assert!(note.to_string().contains("can't hold"), "{note}");
+    let id = l.id;
+    let shown = s.run("identify.popup", &json!({"layer": id, "row": 0})).unwrap();
+    assert_eq!((shown["title"].as_str(), &shown["parts"][0]["fields"]["rows"]), (Some("A oak"), &json!([["AGE", "120"]])));
+    // Data that isn't found: both wait for it.
+    s.run("project.importArcgis", &json!({"text": doc("gone.csv"), "dir": dir.to_string_lossy()})).unwrap();
+    let l = s.map().layers.first().unwrap();
+    assert!(l.popup.is_some() && l.design.templates.len() == 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
