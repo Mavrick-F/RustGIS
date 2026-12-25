@@ -975,9 +975,21 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
             .collect(),
         Output::Selection { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
     };
+    if made.is_empty() {
+        return Ok(r);
+    }
+    let n = inputs.zm_rows(spec, p)?;
+    if n == 0 {
+        return Ok(r);
+    }
     let mut shaped = false;
+    let mut seen_rows = 0usize;
     for ds in &made {
         for row in ds.features.rows() {
+            if seen_rows > 0 && seen_rows % 4096 == 0 {
+                control::check()?;
+            }
+            seen_rows += 1;
             if row.zm().is_some() {
                 return Ok(r);
             }
@@ -987,16 +999,13 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
     if !shaped {
         return Ok(r);
     }
-    let n = inputs.zm_rows(spec, p);
-    if n > 0 {
-        r.losses.push(LossMessage {
-            code: LossCode::DroppedZm,
-            text: format!(
-                "{}: {n} feature(s) it read had Z or M values (heights or measures), which its result doesn't have: the tool works in x and y",
-                spec.name
-            ),
-        });
-    }
+    r.losses.push(LossMessage {
+        code: LossCode::DroppedZm,
+        text: format!(
+            "{}: {n} feature(s) it read had Z or M values (heights or measures), which its result doesn't have: the tool works in x and y",
+            spec.name
+        ),
+    });
     Ok(r)
 }
 
@@ -1057,20 +1066,29 @@ impl<'a> LoopsRead<'a> {
     }
 
     /// How many of the features the run of `spec` with `p` read have heights or measures: of each
-    /// layer whose geometry reaches the output ([`contributes_geometry`]), the rows it reads
-    /// ([`Inputs::selection`], [`Inputs::query_rows`] when Check Geometry ignores the selection,
-    /// or every row when that is empty or [`reads_all_rows`]), as the inputs hold them, and those
-    /// of the pieces of a layer read a piece at a time.
-    fn zm_rows(&self, spec: &ToolSpec, p: &Value) -> u64 {
-        // Each contributing layer once, merging row scopes when one layer is named by two
+    /// layer or table whose geometry reaches the output ([`contributes_geometry`]), the rows it
+    /// reads ([`Inputs::selection`], [`Inputs::table_selection`], [`Inputs::query_rows`] when
+    /// Check Geometry ignores the selection, or every row when that is empty or
+    /// [`reads_all_rows`]), as the inputs hold them, and those of the pieces of a layer read a
+    /// piece at a time. Checks Cancel every 4096 rows so large inputs don't hold the window.
+    fn zm_rows(&self, spec: &ToolSpec, p: &Value) -> Result<u64, String> {
+        #[derive(PartialEq, Eq)]
+        enum SourceKey {
+            Layer(String),
+            Table(u32),
+        }
+        // Each contributing layer or table once, merging row scopes when one input is named by two
         // parameters (`None` for all rows).
-        let mut reads: Vec<(String, Option<&Dataset>, Option<Vec<usize>>)> = Vec::new();
+        let mut reads: Vec<(SourceKey, Option<&Dataset>, Option<Vec<usize>>)> = Vec::new();
         let pieced = self.pieced_zm.borrow();
         let ignored_selection = spec.id == "checkGeometry" && p.get("selectedOnly").and_then(Value::as_bool) == Some(false);
-        let mut add_layer = |name: &str, all_rows: bool| {
-            let key = name.to_ascii_lowercase();
-            let ds = self.inner.dataset(name);
-            let selected = if ignored_selection { self.inner.query_rows(name) } else { self.inner.selection(name) };
+        fn push_source<'d>(
+            reads: &mut Vec<(SourceKey, Option<&'d Dataset>, Option<Vec<usize>>)>,
+            key: SourceKey,
+            ds: Option<&'d Dataset>,
+            selected: &[usize],
+            all_rows: bool,
+        ) {
             let these = if selected.is_empty() || all_rows { None } else { Some(selected.to_vec()) };
             match reads.iter_mut().find(|(k, ..)| *k == key) {
                 Some((_, _, rows)) => match (rows.as_mut(), these) {
@@ -1080,6 +1098,12 @@ impl<'a> LoopsRead<'a> {
                 },
                 None => reads.push((key, ds, these)),
             }
+        }
+        let push_layer = |reads: &mut Vec<_>, name: &str, all_rows: bool| {
+            let key = SourceKey::Layer(name.to_ascii_lowercase());
+            let ds = self.inner.dataset(name);
+            let selected = if ignored_selection { self.inner.query_rows(name) } else { self.inner.selection(name) };
+            push_source(reads, key, ds, selected, all_rows);
         };
         for param in spec.params.iter().filter(|param| contributes_geometry(spec, param.name, p)) {
             let Some(val) = p.get(param.name) else { continue };
@@ -1087,13 +1111,15 @@ impl<'a> LoopsRead<'a> {
             match param.kind {
                 ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::LineLayer | ParamKind::VectorLayer => {
                     if let Some(name) = val.as_str() {
-                        add_layer(name, all_rows);
+                        push_layer(&mut reads, name, all_rows);
+                    } else if let Some(id) = val.as_u64().and_then(|id| u32::try_from(id).ok()) {
+                        push_source(&mut reads, SourceKey::Table(id), self.inner.table(id), self.inner.table_selection(id), all_rows);
                     }
                 }
                 ParamKind::VectorLayers => {
                     if let Ok(names) = layer_list(val) {
                         for name in names {
-                            add_layer(name, all_rows);
+                            push_layer(&mut reads, name, all_rows);
                         }
                     }
                 }
@@ -1101,24 +1127,45 @@ impl<'a> LoopsRead<'a> {
             }
         }
         let mut n = 0u64;
+        let mut seen_rows = 0usize;
         for (key, ds, rows) in reads {
-            let with = if let Some((_, count)) = pieced.iter().find(|(k, _)| *k == key) {
-                *count
+            let with = match &key {
+                SourceKey::Layer(layer) => pieced.iter().find(|(k, _)| k == layer).map(|(_, count)| *count),
+                SourceKey::Table(_) => None,
+            };
+            let with = if let Some(count) = with {
+                count
             } else if let Some(ds) = ds {
+                let mut count = 0u64;
                 match rows {
-                    None => ds.features.rows().filter(|row| row.zm().is_some()).count() as u64,
+                    None => {
+                        for row in ds.features.rows() {
+                            if seen_rows > 0 && seen_rows % 4096 == 0 {
+                                control::check()?;
+                            }
+                            seen_rows += 1;
+                            count = count.saturating_add(u64::from(row.zm().is_some()));
+                        }
+                    }
                     Some(mut rows) => {
                         rows.sort_unstable();
                         rows.dedup();
-                        rows.into_iter().filter(|&row| ds.features.zm(row).is_some()).count() as u64
+                        for row in rows {
+                            if seen_rows > 0 && seen_rows % 4096 == 0 {
+                                control::check()?;
+                            }
+                            seen_rows += 1;
+                            count = count.saturating_add(u64::from(ds.features.zm(row).is_some()));
+                        }
                     }
                 }
+                count
             } else {
                 0
             };
             n = n.saturating_add(with);
         }
-        n
+        Ok(n)
     }
 }
 
@@ -1150,6 +1197,17 @@ impl Inputs for LoopsRead<'_> {
     }
     fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
         let mut zm = 0u64;
+        let mut seen_rows = 0usize;
+        let count_piece = |piece: &Dataset, zm: &mut u64, seen_rows: &mut usize| -> Result<(), String> {
+            for row in piece.features.rows() {
+                if *seen_rows > 0 && *seen_rows % 4096 == 0 {
+                    control::check()?;
+                }
+                *seen_rows += 1;
+                *zm = zm.saturating_add(u64::from(row.zm().is_some()));
+            }
+            Ok(())
+        };
         let record_zm = |zm: u64| {
             let key = layer.to_ascii_lowercase();
             let mut counts = self.pieced_zm.borrow_mut();
@@ -1159,7 +1217,7 @@ impl Inputs for LoopsRead<'_> {
         // A tool whose loops aren't read: the pieces as they are.
         if !self.active {
             let done = self.inner.pieces(layer, &mut |piece| {
-                zm = zm.saturating_add(piece.features.rows().filter(|row| row.zm().is_some()).count() as u64);
+                count_piece(piece, &mut zm, &mut seen_rows)?;
                 visit(piece)
             });
             if done.is_some() {
@@ -1169,7 +1227,7 @@ impl Inputs for LoopsRead<'_> {
         }
         let (mut rings, mut features) = (0, 0);
         let done = self.inner.pieces(layer, &mut |piece| {
-            zm = zm.saturating_add(piece.features.rows().filter(|row| row.zm().is_some()).count() as u64);
+            count_piece(piece, &mut zm, &mut seen_rows)?;
             let read = if piece.geometry_type == rustgis_data::GeometryType::Polygon { pole_loops::read_layer(piece)? } else { None };
             let piece = read.as_ref().unwrap_or(piece);
             let (r, f) = rustgis_data::pole_loop_count((0..piece.features.len()).filter_map(|i| piece.features.geometry(i)));

@@ -14071,6 +14071,37 @@ mod tests {
         };
         let cg_filtered = crate::run("checkGeometry", &qmap_filtered, &serde_json::json!({"input": "bad", "selectedOnly": false})).unwrap();
         assert!(zm_losses(&cg_filtered).is_empty(), "{:?}", cg_filtered.losses);
+
+        // Numeric table ID input: same dataset supplied by name or by ID gives the same count.
+        struct TableIdMap {
+            ds: Dataset,
+            sel: Vec<usize>,
+        }
+        impl Inputs for TableIdMap {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                (layer == "pts").then_some(&self.ds)
+            }
+            fn selection(&self, layer: &str) -> &[usize] {
+                if layer == "pts" { &self.sel } else { &[] }
+            }
+            fn table(&self, id: u32) -> Option<&Dataset> {
+                (id == 7).then_some(&self.ds)
+            }
+            fn table_selection(&self, id: u32) -> &[usize] {
+                if id == 7 { &self.sel } else { &[] }
+            }
+        }
+        let id_ds = layer(&[0, 2]).0.remove("pts").unwrap();
+        let by_all = TableIdMap { ds: id_ds.clone(), sel: vec![] };
+        let named_all = crate::run("buffer", &by_all, &serde_json::json!({"input": "pts", "distance": 50})).unwrap();
+        let tid_all = crate::run("buffer", &by_all, &serde_json::json!({"input": 7, "distance": 50})).unwrap();
+        assert_eq!(zm_losses(&tid_all), zm_losses(&named_all));
+        assert_eq!(zm_losses(&tid_all).len(), 1);
+        let by_sel = TableIdMap { ds: id_ds, sel: vec![0, 1] };
+        let named_sel = crate::run("buffer", &by_sel, &serde_json::json!({"input": "pts", "distance": 50})).unwrap();
+        let tid_sel = crate::run("buffer", &by_sel, &serde_json::json!({"input": 7, "distance": 50})).unwrap();
+        assert_eq!(zm_losses(&tid_sel), zm_losses(&named_sel));
+        assert!(zm_losses(&tid_sel)[0].starts_with("Buffer: 1 feature(s) it read had Z or M values"));
     }
 
     struct RasterMap<'a> {
