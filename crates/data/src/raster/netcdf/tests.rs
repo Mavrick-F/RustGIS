@@ -324,3 +324,32 @@ fn an_hdf_eos_grid_is_placed_by_its_metadata() {
     // Its sphere isn't WGS 84's ellipsoid, which is said of any such system.
     assert!(r.lost.iter().all(|n| n.loss.is_none_or(|l| l == LossCode::ApproximatedDatum)), "{:?}", r.lost);
 }
+
+/// A scale factor above 1 is one to divide by in MODIS and VIIRS land products alone.
+#[test]
+fn a_land_products_scale_factor_divides_and_another_files_multiplies() {
+    let scaled = |grid: &str, scale: f64| {
+        let bytes: &[u8] = include_bytes!("../../../../hdf/tests/data/eos.hdf");
+        let (src, mut file) = (Held(bytes), File::open(&Held(bytes)).unwrap());
+        let mut eos = Eos::read(&src, &file).unwrap().unwrap();
+        eos.grids[0].name = grid.to_string();
+        let i = file.variables.iter().position(|v| v.name == "NDVI").unwrap();
+        file.variables[i].path = format!("{grid}/Data Fields/NDVI");
+        let one = Attribute { name: "scale_factor".into(), datatype: Type::Double, values: Values::Double(vec![scale]) };
+        file.variables[i].attributes.push(one);
+        let mut store = store_of(&file);
+        place_grids(&mut store, &file, &eos);
+        let path = file.variables[i].path.clone();
+        let notes = zarr::losses_of(&store, &[format!("{path}/0.0")]);
+        (store.array(&path).unwrap().attrs["scale_factor"].as_f64().unwrap(), notes)
+    };
+    for grid in ["MODIS_Grid_16DAY_250m_500m_VI", "VIIRS_Grid_16Day_VI_500m"] {
+        let (scale, notes) = scaled(grid, 10_000.0);
+        assert_eq!(scale, 0.0001);
+        assert!(notes.len() == 1 && notes[0].loss.is_none() && notes[0].contains("divided by the scale factor"), "{notes:?}");
+        // One below 1 multiplies, as MOD11's 0.02 kelvins do.
+        assert!(matches!(scaled(grid, 0.02), (s, n) if s == 0.02 && n.is_empty()));
+    }
+    assert!(matches!(scaled("Sea_Ice", 10_000.0), (s, n) if s == 10_000.0 && n.is_empty()));
+    assert!(is_land_product("Grid", Some("MYD13A2")) && !is_land_product("Grid", Some("AE_SI12")) && !is_land_product("Grid", None));
+}

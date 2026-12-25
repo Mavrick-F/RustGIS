@@ -372,10 +372,27 @@ fn name_coordinates(arrays: &mut Vec<zarr::Array>) {
     arrays.append(&mut found);
 }
 
+/// The product's short name (`MOD13Q1`) in NASA's inventory metadata.
+fn short_name(file: &File) -> Option<String> {
+    let text = file.attributes().iter().find(|a| a.name.starts_with("CoreMetadata"))?.values.text()?;
+    let object = text.split("SHORTNAME").nth(1)?;
+    let value = object.split("VALUE").nth(1)?;
+    value.split('"').nth(1).map(str::to_string)
+}
+
+/// Whether a grid is a MODIS or VIIRS land product's, by its name or the product's. The vegetation
+/// indices among them give a scale factor of 10000 to divide by, where every other file's is, by
+/// the CF conventions, to multiply by.
+fn is_land_product(grid: &str, product: Option<&str>) -> bool {
+    let starts = |t: &str, with: &[&str]| with.iter().any(|w| t.get(..w.len()).is_some_and(|s| s.eq_ignore_ascii_case(w)));
+    starts(grid, &["MODIS_", "MOD_", "VIIRS_", "VNP_"]) || product.is_some_and(|p| starts(p, &["MOD", "MYD", "MCD", "VNP", "VJ1", "VJ2"]))
+}
+
 /// Places the fields of an HDF-EOS file's grids: their transform and system as a store's
 /// `spatial:` and `proj4` attributes give them.
 fn place_grids(store: &mut Store, file: &File, eos: &Eos) {
     store.notes.extend(eos.notes.iter().cloned());
+    let short_name = short_name(file);
     for (i, v) in file.variables.iter().enumerate() {
         let Some(placed) = eos.grid_of(file, i) else { continue };
         let Some(array) = store.arrays.iter_mut().find(|a| a.path == v.path) else { continue };
@@ -383,6 +400,14 @@ fn place_grids(store: &mut Store, file: &File, eos: &Eos) {
         if size != Some((&placed.grid.size.0, &placed.grid.size.1)) {
             store.notes.push(format!("{} isn't placed: its size isn't its HDF-EOS grid's", v.path));
             continue;
+        }
+        if is_land_product(&placed.grid.name, short_name.as_deref())
+            && matches!(array.dtype.kind, Kind::Int | Kind::UInt)
+            && let Some(scale) = array.attrs.get("scale_factor").and_then(Value::as_f64).filter(|s| *s > 1.0)
+        {
+            array.attrs.insert("scale_factor".into(), Value::from(1.0 / scale));
+            let how = "its values are divided by the scale factor it gives, not multiplied, as MODIS and VIIRS land products mean it";
+            store.read_as.push((v.path.clone(), format!("{}: {how} ({scale})", v.path)));
         }
         let [x0, dx, _, y0, _, dy] = placed.grid.geo_transform();
         let names = array.dim_names();

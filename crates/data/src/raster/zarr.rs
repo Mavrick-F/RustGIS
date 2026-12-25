@@ -477,6 +477,8 @@ pub struct Store {
     pub arrays: Vec<Array>,
     /// What of a NetCDF or HDF5 file isn't read.
     pub notes: Vec<String>,
+    /// How a file's variables are read where it isn't plain, by their paths.
+    pub(super) read_as: Vec<(String, String)>,
     /// What reading its pieces said.
     pub(super) said: Said,
 }
@@ -509,8 +511,8 @@ impl Said {
 }
 
 /// What a read of the pieces `keys` of a NetCDF or HDF5 file loses: what of the file isn't read,
-/// and what the decoder said of those pieces, once a kind, a count they begin with added up.
-/// None for a store's.
+/// and what the decoder said of those pieces, once a kind, a count they begin with added up. Also
+/// how their variables were read, where that isn't plain (no loss). None for a store's.
 pub fn losses_of(store: &Store, keys: &[String]) -> Vec<crate::loss::Note> {
     let loss = |text: String| crate::loss::Note::loss(crate::loss::LossCode::DroppedValue, text);
     let mut out = Vec::new();
@@ -518,6 +520,11 @@ pub fn losses_of(store: &Store, keys: &[String]) -> Vec<crate::loss::Note> {
         let shown = store.notes.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
         let tail = if store.notes.len() > 3 { format!("; and {} more", store.notes.len() - 3) } else { String::new() };
         out.push(loss(format!("not all of the file is read: {shown}{tail}")));
+    }
+    for (path, how) in &store.read_as {
+        if keys.iter().any(|k| k.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with('/'))) {
+            out.push(crate::loss::Note::plain(how.clone()));
+        }
     }
     // Each kind of note: the count it begins with, its text after it, and how many pieces said it.
     let mut kinds: Vec<(Option<u64>, String, u64)> = Vec::new();
