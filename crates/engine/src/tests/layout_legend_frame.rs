@@ -57,3 +57,29 @@ fn a_series_pages_legend_is_measured_on_its_frame() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A series keeping its scale moves its frame to each page's feature at that scale; one that
+/// doesn't fits it.
+#[test]
+fn a_series_that_keeps_its_scale_only_moves_its_frame() {
+    let dir = std::env::temp_dir().join(format!("rustgis-series-scale-{}", std::process::id()));
+    let mut s = atlas(&dir);
+    let view = |s: &Session| match &s.project.layouts[0].elements[0].kind {
+        rustgis_map::layout::ElementKind::MapFrame { center, scale, .. } => (center.x, *scale),
+        _ => unreachable!("a map frame"),
+    };
+    for keep in [true, false] {
+        s.run("layout.seriesPage", &json!({"layout": "L", "page": 0})).unwrap();
+        let layout = &mut s.project.layouts[0];
+        layout.series.as_mut().unwrap().keep_scale = keep;
+        if let rustgis_map::layout::ElementKind::MapFrame { scale, .. } = &mut layout.elements[0].kind {
+            *scale = 50_000.0;
+        }
+        let before = view(&s);
+        s.run("layout.seriesPage", &json!({"layout": "L", "page": 1})).unwrap();
+        let after = view(&s);
+        assert!(after.0 > before.0);
+        assert_eq!(after.1 == 50_000.0, keep, "{after:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -2076,13 +2076,21 @@ fn land_series(
         series.unplaced += once * usize::from(fit.is_none());
         if let (ElementKind::MapFrame { center, scale, .. }, Some((c, sc))) = (&mut e.kind, fit) {
             *center = c;
-            *scale = sc;
+            if !read.keep_scale {
+                *scale = sc;
+            }
             // Brought up to a frame's largest scale (one fitting it exactly is said alike).
-            series.small += usize::from(sc <= rustgis_map::layout::MIN_FRAME_SCALE);
+            series.small += usize::from(!read.keep_scale && sc <= rustgis_map::layout::MIN_FRAME_SCALE);
         }
     }
-    layout.series =
-        Some(rustgis_map::layout::MapSeries { frame: read.frame, layer: shown.name.clone(), name_field, margin: read.margin, page: 0 });
+    layout.series = Some(rustgis_map::layout::MapSeries {
+        frame: read.frame,
+        layer: shown.name.clone(),
+        name_field,
+        margin: read.margin,
+        page: 0,
+        keep_scale: read.keep_scale,
+    });
     true
 }
 

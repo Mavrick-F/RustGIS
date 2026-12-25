@@ -14,7 +14,7 @@ use super::labels::text::{self, Says, flag, list, num, object, word};
 use super::{Ctx, PT, kind};
 use crate::Rgba;
 use crate::layout::{
-    Background, Element, ElementKind, INDICATOR_COLOR, INDICATOR_WIDTH, Layout, MAX_BACKGROUND_PADDING, MAX_BACKGROUND_RADIUS,
+    Background, Element, ElementKind, FIT_MARGIN, INDICATOR_COLOR, INDICATOR_WIDTH, Layout, MAX_BACKGROUND_PADDING, MAX_BACKGROUND_RADIUS,
     MAX_BACKGROUND_WIDTH, MAX_GUIDES, SHADOW_OFFSET_MM, Shadow,
 };
 use crate::qgis::{FrameView, LayoutFrame, LayoutSeries, ProjectLayout};
@@ -222,7 +222,7 @@ fn frame_place(v: &Value, units: Units) -> Option<Place> {
 
 /// How far an element is turned, in degrees clockwise.
 fn turn(v: &Value) -> f64 {
-    crate::layout::rotation(-num(v, "rotation").unwrap_or(0.0))
+    crate::layout::rotation(0.0 - num(v, "rotation").unwrap_or(0.0))
 }
 
 /// `place` moved to where turning the element `degrees` clockwise about its rotation centre puts
@@ -398,18 +398,20 @@ fn map_series(s: &Value, made: &mut Making, ctx: &mut Ctx) {
         ctx.dropped(DROPPED, "a map series with no map frame".to_string());
         return;
     };
-    // A percentage past the feature's own extent is shared by both sides.
-    let margin = match (word(s, "extentOptions"), word(s, "marginType")) {
-        ("BestFit" | "", "Percent" | "") => (num(s, "margin").unwrap_or(0.0) / 200.0).clamp(0.0, 5.0),
-        ("BestFit" | "", _) => {
-            ctx.approximated(APPROXIMATED, "a map series' margin given in units, drawn as a tenth of each feature".to_string());
-            0.05
-        }
+    // RustGIS's fit leaves a little room of its own.
+    let own = |more: f64| ((more / FIT_MARGIN - 1.0) / 2.0).clamp(0.0, 5.0);
+    let keep_scale = word(s, "extentOptions") == "ExtentCenter";
+    let margin = match word(s, "marginType") {
+        _ if keep_scale => 0.0,
+        "Percent" | "" => own(1.0 + num(s, "margin").unwrap_or(0.0) / 100.0),
         _ => {
-            ctx.approximated(APPROXIMATED, "a map series that keeps its scale from page to page, fitted to each feature".to_string());
-            0.05
+            ctx.approximated(APPROXIMATED, "a map series' margin given in units, drawn as a tenth of each feature".to_string());
+            own(1.1)
         }
     };
+    if word(s, "extentOptions") == "DataDriven" {
+        ctx.approximated(APPROXIMATED, "a map series whose scales are in a field, fitted to each feature".to_string());
+    }
     if ["rotationField", "spatialReferenceField", "scaleField"].iter().any(|k| !word(s, k).is_empty()) || flag(s, "clipMapToIndexFeature") {
         ctx.dropped(DROPPED, "a map series' rotation, scale or coordinate system fields, or its clip to each feature".to_string());
     }
@@ -422,6 +424,7 @@ fn map_series(s: &Value, made: &mut Making, ctx: &mut Ctx) {
         uri: Some(word(s, "indexLayerURI").to_string()),
         name: made.page_name.clone().unwrap_or_default(),
         margin,
+        keep_scale,
         first: true,
     });
 }
@@ -497,12 +500,12 @@ mod tests {
             "page": {"type": "CIMPage", "width": 210, "height": 297, "units": {"uwkid": 1025}, "guides": [
                 {"type": "CIMGuide", "position": 10, "orientation": "Vertical"}, {"type": "CIMGuide", "position": 10, "orientation": "Horizontal"}]},
             "mapSeries": {"type": "CIMSpatialMapSeries", "enabled": true, "mapFrameName": "Main", "indexLayerURI": "CIMPATH=a/b.json",
-                "nameField": "Sheet", "sortField": "Sheet", "extentOptions": "BestFit", "marginType": "Percent", "margin": 10}});
+                "nameField": "Sheet", "sortField": "Sheet", "extentOptions": "BestFit", "marginType": "Percent", "margin": 32}});
         let (mut l, notes) = with_ctx(|ctx| read(&v, ctx).unwrap());
         assert_eq!((notes, l.layout.guides.x.clone(), l.layout.guides.y.clone()), (0, vec![10.0], vec![287.0]));
         l.find_layers(|uri| (uri == "CIMPATH=a/b.json").then_some(3));
         let s = l.series.unwrap();
-        assert_eq!((s.layer, s.name.as_str(), s.margin), (3, "Sheet", 0.05));
+        assert_eq!((s.layer, s.name.as_str(), (s.margin * 1e9).round() / 1e9, s.keep_scale), (3, "Sheet", 0.1, false));
     }
 
     #[test]

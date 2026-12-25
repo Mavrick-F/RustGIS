@@ -136,7 +136,7 @@ fn point_text(v: &Value, g: &Value, made: &mut Making, ctx: &mut Ctx) {
     };
     let (text, look) = words(g, made, ctx);
     // The element's turn is also its symbol's angle.
-    let degrees = if turn(v) != 0.0 { turn(v) } else { crate::layout::rotation(-look.angle) };
+    let degrees = if turn(v) != 0.0 { turn(v) } else { crate::layout::rotation(0.0 - look.angle) };
     let [px, py] = made.units.at(at);
     let [ox, oy] = look.offset.map(|o| o * MM_PER_PT);
     // The box only holds the text: its width, estimated, moves neither its aligned edge nor what

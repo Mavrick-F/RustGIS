@@ -108,6 +108,8 @@ pub struct LayoutSeries {
     /// The space around each page's feature, as a map series takes it (each side's share of the
     /// feature's extent).
     pub margin: f64,
+    /// Its pages keep the frame's scale and only move it ([`crate::layout::MapSeries::keep_scale`]).
+    pub keep_scale: bool,
     /// The first page of its atlas made a series: an atlas is counted in the notes there.
     pub first: bool,
 }
