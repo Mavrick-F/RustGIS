@@ -666,21 +666,25 @@ fn a_value_sizes_points_beside_classes() {
 
 #[test]
 fn a_dash_pattern_is_held_at_corners() {
-    let with_ends = |angle: f64, at_corners: &str| {
+    let with_both = |angle: f64, at_corners: &str, at_ends: &str| {
         let (made, notes) = drawn(
             &path(json!([line(
                 1.0,
                 rgb(0, 0, 0),
                 json!([{"type": "CIMGeometricEffectAddControlPoints", "angleTolerance": angle},
-                    {"type": "CIMGeometricEffectDashes", "dashTemplate": [4, 2], "controlPointEnding": at_corners}])
+                    {"type": "CIMGeometricEffectDashes", "dashTemplate": [4, 2], "controlPointEnding": at_corners, "lineDashEnding": at_ends}])
             )])),
             GeometryType::Polyline,
         );
         assert!(notes.is_empty(), "{notes:?}");
         made.strokes[0].fit.map(|f| (f.corner, f.corner_ends))
     };
+    let with_ends = |angle: f64, at_corners: &str| with_both(angle, at_corners, "NoConstraint");
     use crate::DashEnds;
     assert_eq!(with_ends(120.0, "NoConstraint"), None);
+    // A line whose own ends are fitted meets its corners by half dashes unless told otherwise.
+    assert_eq!(with_both(45.0, "NoConstraint", "FullPattern"), Some((Some(135.0), DashEnds::HalfDash)));
+    assert_eq!(with_both(45.0, "FullGap", "FullPattern"), Some((Some(135.0), DashEnds::FullGap)));
     // Corners of less than 120 degrees: where the line turns by more than 60.
     assert_eq!(with_ends(120.0, "HalfPattern"), Some((Some(60.0), DashEnds::HalfDash)));
     assert_eq!(with_ends(300.0, "HalfGap"), Some((Some(60.0), DashEnds::HalfGap)));

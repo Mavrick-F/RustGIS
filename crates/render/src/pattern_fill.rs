@@ -188,6 +188,14 @@ fn reduce(v: f64, m: f64) -> f32 {
     if m > 0.0 && v.is_finite() { v.rem_euclid(m) as f32 } else { 0.0 }
 }
 
+/// `points` as it was set, before it was held in 32 bits: the nearest ten-thousandth of a 72nd of
+/// an inch (as ArcGIS and QGIS files give them) or of a 96th, when it is one. The origin can be ten
+/// million pixels away, so a step off by its last bit is laid most of a pixel off here.
+fn exact(points: f32) -> f64 {
+    let held = f64::from(points);
+    [0.75, 1.0].map(|unit| (held * unit * 1e4).round() / 1e4 / unit).into_iter().find(|v| *v as f32 == points).unwrap_or(held)
+}
+
 /// `pattern`'s tile in `color` at `ppp` pixels a point, and the transform that repeats it with
 /// its lattice through `origin` (device pixels); `None` for a pattern of no size.
 fn pattern_tile(pattern: FillPattern, color: Rgba, ppp: f32, origin: (f64, f64)) -> Option<(Arc<Pixmap>, Transform)> {
@@ -214,9 +222,9 @@ fn pattern_tile(pattern: FillPattern, color: Rgba, ppp: f32, origin: (f64, f64))
                 },
             )?;
             let rad = -angle.to_radians();
-            let (sin, cos) = (f64::from(rad.sin()), f64::from(rad.cos()));
-            let across = reduce(origin.1 * cos - origin.0 * sin + f64::from(offset * ppp), f64::from(period));
-            let first = reduce(origin.0 * cos + origin.1 * sin, f64::from(along));
+            let (sin, cos) = (-f64::from(angle)).to_radians().sin_cos();
+            let across = reduce(origin.1 * cos - origin.0 * sin + f64::from(offset * ppp), exact(spacing) * f64::from(ppp));
+            let first = reduce(origin.0 * cos + origin.1 * sin, stroke.dash.map_or(4.0, |d| exact(d.period()) * f64::from(ppp)));
             let t = Transform::from_scale(along / w, period / h).post_translate(first, across - period / 2.0).post_rotate(rad.to_degrees());
             Some((tile, t))
         }
@@ -241,8 +249,8 @@ fn pattern_tile(pattern: FillPattern, color: Rgba, ppp: f32, origin: (f64, f64))
             )?;
             let rad = -angle.to_radians();
             // The lattice across the lines (their normal) through the origin, shifted by the offset.
-            let (nx, ny) = (-f64::from(rad.sin()), f64::from(rad.cos()));
-            let across = reduce(origin.0 * nx + origin.1 * ny + f64::from(offset * ppp), f64::from(period));
+            let (sin, cos) = (-f64::from(angle)).to_radians().sin_cos();
+            let across = reduce(origin.1 * cos - origin.0 * sin + f64::from(offset * ppp), exact(spacing) * f64::from(ppp));
             let t = Transform::from_scale(1.0, period / h).post_translate(0.0, across - period / 2.0).post_rotate(rad.to_degrees());
             Some((tile, t))
         }
@@ -282,8 +290,8 @@ fn pattern_tile(pattern: FillPattern, color: Rgba, ppp: f32, origin: (f64, f64))
                 }
             })?;
             let (ax, ay) = (
-                reduce(origin.0 + f64::from(offset[0] * ppp), f64::from(tw)),
-                reduce(origin.1 + f64::from(offset[1] * ppp), f64::from(th)),
+                reduce(origin.0 + f64::from(offset[0] * ppp), n as f64 * exact(spacing[0]) * f64::from(ppp)),
+                reduce(origin.1 + f64::from(offset[1] * ppp), n as f64 * exact(spacing[1]) * f64::from(ppp)),
             );
             Some((tile, Transform::from_scale(tw / (tw * k).ceil().max(1.0), th / (th * k).ceil().max(1.0)).post_translate(ax, ay)))
         }
@@ -585,5 +593,56 @@ mod tests {
         assert_eq!(packed, red);
         // One that doesn't decode is drawn as a circle in the fill's colour, so it shows as one.
         assert_eq!(dots(image("not an image")), dots(Marker::Circle));
+    }
+
+    #[test]
+    fn strewn_markers_leave_the_grid_with_as_much_ink() {
+        let tile = |scatter| {
+            let dots = FillPattern::Dots {
+                marker: Marker::Square,
+                size: 2.0,
+                outline: None,
+                outline_width: 0.0,
+                spacing: [8.0, 8.0],
+                displacement: [0.0, 0.0],
+                offset: [0.0, 0.0],
+                scatter,
+            };
+            pattern_tile(dots, Rgba::rgb(0, 0, 0), 2.0, (0.0, 0.0)).unwrap().0
+        };
+        // The share of the tile that is ink. (The strewn's tile holds more cells.)
+        let ink = |pm: &Pixmap| pm.pixels().iter().map(|p| f64::from(p.alpha())).sum::<f64>() / pm.pixels().len() as f64;
+        let grid = tile(None);
+        let one = tile(Some(Scatter { amount: 0.5, seed: 1 }));
+        assert!((ink(&one) / ink(&grid) - 1.0).abs() < 0.08, "{} {}", ink(&one), ink(&grid));
+        // Every marker is somewhere in its own cell, and not all in its middle.
+        let inked = |pm: &Pixmap, x: u32, y: u32| pm.pixel(x, y).is_some_and(|p| p.alpha() > 0);
+        let cells = one.width() / 16;
+        let cell = |x: u32, y: u32| (0..16).any(|i| (0..16).any(|j| inked(&one, 16 * x + i, 16 * y + j)));
+        assert!(cells > 4 && (0..cells).all(|x| (0..cells).all(|y| cell(x, y))));
+        assert!((0..cells).any(|x| !inked(&one, 16 * x + 8, 8)));
+        // The same each time, another by another seed.
+        TILES.with(|t| *t.borrow_mut() = Default::default());
+        assert!(tile(Some(Scatter { amount: 0.5, seed: 1 })).data() == one.data());
+        assert!(tile(Some(Scatter { amount: 0.5, seed: 2 })).data() != one.data());
+    }
+
+    #[test]
+    fn a_pattern_keeps_its_place_far_from_its_origin() {
+        // Lines every 5 ArcGIS points (6⅔ of RustGIS's) at 45 degrees, laid from ten million pixels
+        // off: a whole number of steps along the lines' normal, so one passes through (0, 0).
+        let step = 5.0 / 0.75;
+        let steps = 1_500_000.0 * step;
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        for angle in [45.0f32, -45.0, 30.0] {
+            let (sin, cos) = if angle == 30.0 { (0.5, 0.75f64.sqrt()) } else { (half * f64::from(angle.signum()), half) };
+            let hatch = FillPattern::Hatch { angle, spacing: step as f32, width: 1.0, offset: 0.0 };
+            let (tile, t) = pattern_tile(hatch, Rgba::rgb(0, 0, 0), 1.0, (steps * sin, steps * cos)).unwrap();
+            // The tile's middle line, where it is laid.
+            let mut p = [tiny_skia::Point::from_xy(0.0, tile.height() as f32 / 2.0)];
+            t.map_points(&mut p);
+            let across = (f64::from(p[0].x) * sin + f64::from(p[0].y) * cos).rem_euclid(step);
+            assert!(across.min(step - across) < 0.02, "{angle}: {across}");
+        }
     }
 }

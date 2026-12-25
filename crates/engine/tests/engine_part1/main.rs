@@ -2171,6 +2171,15 @@ fn fill_layers_stack_and_survive_save_and_undo() {
         {"pattern": "dots", "marker": "square", "size": 2, "spacing": [8, 6], "displacement": [4, 0], "outline": "#000000", "outlineWidth": 0.5}
     ]);
     assert_eq!(s.run("layer.fillLayers", &json!({"layer": "Countries", "fills": fills})).unwrap(), json!({"fills": 3}));
+    // Dots strewn from their grid.
+    let strewn = json!([{"pattern": "dots", "scatter": {"amount": 0.5, "seed": 7}}]);
+    s.run("layer.fillLayers", &json!({"layer": "Rivers", "fills": strewn})).unwrap_err();
+    s.run("layer.fillLayers", &json!({"layer": "Lakes", "fills": strewn})).unwrap();
+    let kept = serde_json::to_value(s.map().layer_by_name("Lakes").unwrap()).unwrap().to_string();
+    assert!(kept.contains(r#""scatter":{"amount":0.5,"seed":7}"#), "{kept}");
+    for bad in [json!({"amount": 2}), json!({"seed": -1}), json!(true)] {
+        assert!(s.run("layer.fillLayers", &json!({"layer": "Lakes", "fills": [{"pattern": "dots", "scatter": bad}]})).is_err(), "{bad}");
+    }
     assert_eq!(s.undo_depth(), depth + 1, "one undo step");
     let got = |s: &Session| s.map().layer_by_name("Countries").unwrap().fill_layers.clone();
     let f = got(&s);
@@ -4422,6 +4431,12 @@ fn a_reference_scale_is_set_kept_and_undone() {
         assert!(s.run("layer.referenceScale", &bad).is_err(), "{bad}");
     }
     assert_eq!(s.undo_depth(), depth);
+    // Its labels keep their size with "labels": false, until it is said otherwise.
+    let fixed = |s: &Session| s.map().layer_by_name("Rivers").unwrap().fixed_labels;
+    s.run("layer.referenceScale", &json!({"layer": "Rivers", "scale": 25000, "labels": false})).unwrap();
+    assert!(fixed(&s));
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert!(!fixed(&s) && s.run("layer.referenceScale", &json!({"layer": "Rivers", "scale": 25000, "labels": "no"})).is_err());
     s.run("layer.referenceScale", &json!({"layer": "Rivers", "scale": null})).unwrap();
     assert_eq!(s.map().layer_by_name("Rivers").unwrap().reference_scale, None);
     s.run("edit.undo", &Value::Null).unwrap();

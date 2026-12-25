@@ -162,7 +162,7 @@ impl LookUp for Finder {
         let short: String = field.chars().take(10).collect();
         let (cell, field) = (table.field_index("Value")?, table.field_index(field).or_else(|| table.field_index(&short))?);
         let mut out: HashMap<String, Vec<f64>> = HashMap::new();
-        for row in 0..table.len() {
+        for row in 0..table.features.len() {
             if let Some(n) = table.value(row, cell).as_f64() {
                 out.entry(table_value(&table.value(row, field).to_string())).or_default().push(n);
             }

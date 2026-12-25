@@ -310,7 +310,9 @@ impl Effects {
             dash_offset: if dashed { points(self.dash_offset) } else { 0.0 },
             ends: if dashed { self.dash_ends } else { DashEnds::Free },
             corner: self.corners_hold.filter(|_| dashed).map(|angle| (180.0 - angle) as f32),
-            corner_ends: self.held,
+            // (Where the line's own ends are fitted, a corner left free is met by half a dash: the
+            // dashes of a line of 121.3 points that ends full are 48.5, two fifths, not a third.)
+            corner_ends: if self.held.is_free() && !self.dash_ends.is_free() { DashEnds::HalfDash } else { self.held },
             trim: self.cut.map(points),
         }
         .clamped()
