@@ -6,7 +6,7 @@
 ],
 [
 "Pixels match OpenJPEG on 1,000 Sentinel-2 files",
-"265 of 265 so far",
+"278 of 278 so far",
 "Drawn at random by the checker, and none from a scene the builders have used. The rest are still running."
 ],
 [
@@ -26,8 +26,8 @@
 ],
 [
 "HDF4 values match its own library",
-"Not scored yet",
-"The reader now opens HDF4 and HDF-EOS files, and its builder’s own tests pass. The checker’s 76 test files come next."
+"4,261 of 4,758",
+"First run on 284 small test files, before the builder heard anything; 4,135 until the checker corrected its own rules. Tables and most data are right. One file’s images come out wrong without a warning, about half of all images don’t open, and szip compression, which NASA files use, isn’t read yet. All of this is going to the builder."
 ],
 [
 "Within 1.5 times the C libraries’ time",
