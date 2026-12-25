@@ -8,13 +8,14 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 mod array;
+mod chain;
 mod coders;
 mod element;
 mod table;
 
 use array::{Array, Points, strides};
 use coders::Coder;
-use element::{Body, Directory, Id, Meta, Record, VDATA, VDATA_BYTES, text};
+use element::{Body, CHUNK, Directory, Id, Meta, Record, VDATA, VDATA_BYTES, text};
 use table::{Vdata, Vgroup, is_little, number};
 
 use crate::filters::{self, Filter};
@@ -44,8 +45,11 @@ const CALIBRATION: u16 = 731;
 const FILL: u16 = 732;
 const DATA_GROUP: u16 = 720;
 const VGROUP: u16 = 1965;
-const CHUNK: u16 = 61;
 
+/// Elements that are read whole when the file is opened, if they are there.
+const SMALL: [u16; 9] = [FILE_LABEL, FILE_DESCRIPTION, OBJECT_LABEL, OBJECT_DESCRIPTION, LABELS, UNITS, FORMATS, RANGE, COORDINATES];
+/// How the class of a table of chunks starts.
+const CHUNK_TABLE: &str = "_HDF_CHK_TBL_";
 const ATTRIBUTE: &str = "Attr0.0";
 /// The group of all images.
 const ALL_IMAGES: &str = "RIG0.0";
@@ -97,7 +101,7 @@ pub(crate) fn is_hdf4(bytes: &[u8]) -> bool {
 
 pub(crate) fn open(src: &dyn Source) -> Result<Model> {
     let meta = Meta::in_blocks(src);
-    let directory = Directory::read(&meta)?;
+    let mut directory = Directory::read(&meta)?;
     let described = |id: &&Id| {
         let kinds = [NUMBER, IMAGE_DIMENSIONS, IMAGE_GROUP, OLD_DATA_GROUP, DIMENSIONS, DATA_GROUP, CALIBRATION, FILL, VDATA, VGROUP];
         kinds.contains(&id.0) || directory.get(**id).is_some_and(|p| p.special) && id.0 != CHUNK
@@ -105,7 +109,8 @@ pub(crate) fn open(src: &dyn Source) -> Result<Model> {
     meta.prepare(directory.order.iter().filter(described).filter_map(|id| Some(directory.get(*id)?.range())))?;
     let mut builder = Builder::new(&meta, &directory);
     builder.build()?;
-    let mut model = builder.model;
+    let (mut model, tables) = (builder.model, builder.tables);
+    directory.find_tables(&meta, tables.into_values().filter(|t| t.class.starts_with(CHUNK_TABLE)))?;
     model.store.directory = directory;
     Ok(model)
 }
@@ -145,7 +150,7 @@ fn is_internal(class: &str) -> bool {
         class,
         ATTRIBUTE | "DimVal0.0" | "DimVal0.1" | "CoordVar" | "SDSVar" | "CDF0.0" | "Var0.0" | "Dim0.0" | "UDim0.0" | ALL_IMAGES | "RI0.0"
     ) || class.starts_with("RIATTR0.0")
-        || class.starts_with("_HDF_CHK_TBL_")
+        || class.starts_with(CHUNK_TABLE)
 }
 
 impl<'a> Builder<'a> {
@@ -192,8 +197,13 @@ impl<'a> Builder<'a> {
                 self.tables.insert(reference, table);
             }
         }
-        let small = self.tables.values().filter(|t| is_internal(&t.class)).filter_map(|t| self.directory.get((VDATA_BYTES, t.reference)));
-        self.meta.prepare(small.map(|p| p.range()))?;
+        // Everything the rest needs, but for tables of chunks: those are for the reads.
+        let small = self.tables.values().filter(|t| is_internal(&t.class) && !t.class.starts_with(CHUNK_TABLE));
+        let small = small.filter_map(|t| self.directory.get((VDATA_BYTES, t.reference))).map(|p| p.range());
+        let lists = self.directory.lists(self.meta)?;
+        let texts =
+            self.directory.order.iter().filter(|id| SMALL.contains(&id.0)).filter_map(|id| self.directory.get(*id)).map(|p| p.range());
+        self.meta.prepare(small.chain(lists).chain(texts))?;
         self.model.groups.push(Group { name: "/".into(), path: "/".into(), ..Group::default() });
         self.groups()?;
         self.datasets()?;

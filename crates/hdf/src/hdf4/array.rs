@@ -352,6 +352,7 @@ impl Array {
 
     fn chunk_ranges(&self, directory: &Directory, src: &dyn Source, pieces: &[(Id, Vec<Part>)]) -> Result<Vec<Range<u64>>> {
         let mut out = Vec::new();
+        directory.prepare_headers(src, pieces.iter().map(|(id, _)| *id))?;
         pieces.iter().try_for_each(|(id, _)| directory.chunk_ranges(&Meta::exact(src), *id, &mut out))?;
         Ok(out)
     }

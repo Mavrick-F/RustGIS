@@ -10,9 +10,16 @@ use super::coders::{self, Coder, NBit, Szip};
 use super::table::{Field, Vdata};
 use crate::{Control, Error, Result, Source, filters, format_error, zeroed};
 
-/// Metadata is read in blocks of this many bytes, so that a file over the network takes few
-/// requests.
-const BLOCK: u64 = 1 << 16;
+/// Metadata is read in blocks of this many bytes.
+const BLOCK: u64 = 1 << 12;
+/// Blocks this many bytes apart are asked for as one.
+const GAP: u64 = 1 << 14;
+/// The start of a file, asked for first.
+const HEAD: u64 = 1 << 16;
+/// A file up to this long is asked for whole: that takes less time than finding its parts.
+const SMALL: u64 = 1 << 20;
+/// Where the first block of descriptors is.
+const FIRST: u64 = 4;
 /// The largest piece of metadata.
 const MAX_META: u64 = 1 << 26;
 /// The most bytes of one value in a chunk: all the colours of a point are one there.
@@ -22,7 +29,9 @@ const MAX_DEPTH: u32 = 4;
 
 const NULL: u16 = 1;
 const LINKED: u16 = 20;
-const COMPRESSED: u16 = 40;
+pub(super) const COMPRESSED: u16 = 40;
+/// A chunk of an array.
+pub(super) const CHUNK: u16 = 61;
 pub(super) const VDATA: u16 = 1962;
 pub(super) const VDATA_BYTES: u16 = 1963;
 
@@ -128,8 +137,22 @@ impl<'a> Meta<'a> {
             wanted.extend((range.start / BLOCK..range.end.div_ceil(BLOCK)).filter(|n| !blocks.borrow().contains_key(n)));
         }
         let wanted: Vec<_> = wanted.into_iter().map(|n| n * BLOCK..((n + 1) * BLOCK).min(file)).collect();
-        self.src.prepare(&crate::coalesce(&wanted, 0, u64::MAX, 0))
+        self.src.prepare(&crate::coalesce(&wanted, GAP, u64::MAX, u64::MAX))
     }
+}
+
+/// The descriptors of the block at `at` and the place of the next block. Blocks mostly have as many
+/// as the one before, so that `count` saves a read.
+fn descriptors(src: &dyn Source, at: u64, count: u16) -> Result<(u16, u64, Vec<u8>)> {
+    let len = |count: u16| 6 + 12 * usize::from(count);
+    let end = at.checked_add(len(count) as u64).ok_or(Error::Truncated { at })?;
+    let mut bytes = src.read(at, if src.len().is_none_or(|file| end <= file) { len(count) } else { 6 })?;
+    let mut head = Record(&bytes);
+    let (count, next) = (head.u16()?, head.u32()?);
+    if bytes.len() < len(count) {
+        bytes = src.read(at, len(count))?;
+    }
+    Ok((count, next.into(), bytes.get(6..len(count)).unwrap_or_default().to_vec()))
 }
 
 /// Adds a range, joined to the last one when they touch.
@@ -164,22 +187,29 @@ pub(super) struct Directory {
     pub order: Vec<Id>,
     /// Compressed bytes by where they start: they mostly follow the header that names them.
     compressed: HashMap<u64, u64>,
+    /// The tables of chunks, found when the file is opened, so that a read needs only their bytes.
+    tables: HashMap<u16, (Vdata, Body)>,
 }
 
 impl Directory {
     pub fn read(meta: &Meta<'_>) -> Result<Self> {
         let mut out = Self::default();
-        let mut at = 4;
+        let mut at = FIRST;
         let mut seen = HashSet::new();
+        let mut count = 0;
+        if let Some(len) = meta.src.len() {
+            meta.src.prepare(std::slice::from_ref(&(0..if len <= SMALL { len } else { HEAD })))?;
+        }
         while at != 0 {
             if !seen.insert(at) {
                 return format_error("the file's list of data descriptors goes in a circle");
             }
-            let head = meta.bytes(at, 6)?;
-            let mut head = Record(&head);
-            let count = head.u16()?;
-            let next = head.u32()?;
-            let list = meta.bytes(at + 6, u64::from(count) * 12)?;
+            let block = descriptors(meta.src, at, count);
+            if matches!(block, Err(Error::Missing { .. })) {
+                super::chain::prefetch(meta.src, FIRST)?;
+            }
+            let (here, next, list) = block?;
+            count = here;
             let mut list = Record(&list);
             for _ in 0..count {
                 let (tag, reference) = list.id()?;
@@ -199,7 +229,7 @@ impl Directory {
                     out.compressed.insert(at, len);
                 }
             }
-            at = u64::from(next);
+            at = next;
         }
         Ok(out)
     }
@@ -219,7 +249,11 @@ impl Directory {
         if !place.special {
             return meta.bytes(place.at, place.len);
         }
-        let body = self.resolve(meta, id)?.in_this_file()?;
+        self.load(meta, &self.resolve(meta, id)?.in_this_file()?)
+    }
+
+    /// All of a small body.
+    fn load(&self, meta: &Meta<'_>, body: &Body) -> Result<Vec<u8>> {
         if body.len() > MAX_META {
             return Err(Error::TooLarge(format!("a record of {} bytes in the file's directory", body.len())));
         }
@@ -297,9 +331,36 @@ impl Directory {
         Vdata::parse(&self.bytes(meta, (VDATA, reference))?, reference)
     }
 
+    /// Finds the records of tables of chunks.
+    pub fn find_tables(&mut self, meta: &Meta<'_>, tables: impl Iterator<Item = Vdata>) -> Result<()> {
+        for table in tables {
+            // One that is damaged is an error for those who read its array.
+            match self.resolve(meta, (VDATA_BYTES, table.reference)).and_then(Body::in_this_file) {
+                Ok(body) => drop(self.tables.insert(table.reference, (table, body))),
+                Err(error @ (Error::Missing { .. } | Error::Read(_) | Error::Cancelled)) => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The bytes that say where the blocks of linked elements are, from their headers.
+    pub fn lists(&self, meta: &Meta<'_>) -> Result<Vec<Range<u64>>> {
+        let mut out = Vec::new();
+        for place in self.order.iter().filter(|id| id.0 != CHUNK).filter_map(|id| self.get(*id)).filter(|p| p.special && p.len == 16) {
+            let bytes = meta.bytes(place.at, place.len)?;
+            // Its kind, three numbers and the reference of the first list.
+            if let &[0, 1, .., high, low] = bytes.get(..16).unwrap_or_default() {
+                out.extend(self.get((LINKED, u16::from_be_bytes([high, low]))).map(|p| p.range()));
+            }
+        }
+        Ok(out)
+    }
+
     /// Where each chunk of an array is, by its place in the grid of chunks.
     pub fn chunk_table(&self, meta: &Meta<'_>, chunked: &Chunked) -> Result<HashMap<Vec<u64>, Id>> {
-        let table = self.vdata(meta, chunked.table)?;
+        let known = self.tables.get(&chunked.table);
+        let table = known.map_or_else(|| self.vdata(meta, chunked.table), |(table, _)| Ok(table.clone()))?;
         let rank = chunked.shape.len();
         let [origin, tag, reference] = table.fields.as_slice() else {
             return format_error("the table of an array's chunks isn't one");
@@ -310,7 +371,13 @@ impl Directory {
         if table.count as usize > self.places.len() {
             return format_error("the table of an array's chunks has more of them than the file");
         }
-        let bytes = self.bytes(meta, (VDATA_BYTES, chunked.table))?;
+        if let Some((_, body)) = known {
+            let mut ranges = Vec::new();
+            body.ranges(0..body.len(), &mut ranges);
+            check_ends(meta.src, &ranges)?;
+            meta.src.prepare(&ranges)?;
+        }
+        let bytes = known.map_or_else(|| self.bytes(meta, (VDATA_BYTES, chunked.table)), |(_, body)| self.load(meta, body))?;
         let mut out = HashMap::new();
         for n in 0..u64::from(table.count) {
             let part = |field: &Field| {
@@ -323,6 +390,14 @@ impl Directory {
             out.insert(place, (Record(part(tag)?).u16()?, Record(part(reference)?).u16()?));
         }
         Ok(out)
+    }
+
+    /// Asks for the headers of chunks that don't have their bytes right after them.
+    pub fn prepare_headers(&self, src: &dyn Source, ids: impl Iterator<Item = Id>) -> Result<()> {
+        let apart = ids.filter_map(|id| self.get(id)).filter(|p| p.special && !self.compressed.contains_key(&p.range().end));
+        let ranges: Vec<Range<u64>> = apart.map(|p| p.range()).collect();
+        check_ends(src, &ranges)?;
+        if ranges.is_empty() { Ok(()) } else { src.prepare(&ranges) }
     }
 
     /// The file's bytes that hold a chunk, with the header that says how it is compressed.
