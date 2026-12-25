@@ -70,8 +70,21 @@ fn crop(image: &Image, full: &Decoded, r: &Request) -> Vec<Vec<i32>> {
 
 #[test]
 fn whole_images_match_openjpeg() {
+    let checked = whole_images_match("expected.txt");
+    assert!(checked > 90, "{checked}");
+}
+
+/// A region of interest's planes count for where bypassed passes start (D.6: after the block's
+/// tenth pass; Annex H adds planes, and changes nothing there). OpenJPEG 2.5.0 doesn't read these
+/// files back, so they are checked against the lossless pictures.
+#[test]
+fn a_region_of_interest_with_bypass_is_lossless() {
+    assert_eq!(whole_images_match("original.txt"), 3);
+}
+
+fn whole_images_match(list: &str) -> usize {
     let files = files();
-    let expected = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/files/expected.txt")).unwrap();
+    let expected = std::fs::read_to_string(format!("{}/tests/files/{list}", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let mut checked = 0;
     for line in expected.lines() {
         let mut f = line.split(' ');
@@ -84,7 +97,7 @@ fn whole_images_match_openjpeg() {
         assert_eq!(got.notes.is_empty() && image.notes().is_empty(), listed, "{name}: {:?} {:?}", image.notes(), got.notes);
         checked += 1;
     }
-    assert!(checked > 90, "{checked}");
+    checked
 }
 
 /// Its shift puts samples past what OpenJPEG decodes, so this is checked against the picture.
@@ -120,6 +133,22 @@ fn windows_equal_crops() {
                 assert!(part == crop(&image, &full, &r), "{name} {r:?}");
             }
         }
+    }
+}
+
+/// Where a wrong list points there need not even be a marker. Each tile is read first once, since
+/// the list is dropped for good when it is found wrong.
+#[test]
+fn a_wrong_list_of_tile_parts_never_costs_samples() {
+    let data = file("tlm_parts.wrong_list.j2k");
+    let image = Image::open(&data).unwrap();
+    let full = image.decode(&data, &whole(&image, 0), &Control::default()).unwrap();
+    for (x, y) in [(0, 0), (60, 0), (0, 52), (60, 52)] {
+        let r = Request { x, y, width: 20, height: 5, ..Request::default() };
+        let image = Image::open(&data).unwrap();
+        let part = image.decode(&data, &r, &Control::default()).unwrap();
+        assert!(part.planes[0].data == crop(&image, &full, &r)[0], "{r:?}: {:?}", part.notes);
+        assert!(part.notes.len() == 1 && part.notes[0].contains("list of tile-parts"), "{:?}", part.notes);
     }
 }
 
@@ -413,6 +442,20 @@ fn truncated_files_decode_with_a_note() {
         |rows: Range<usize>| got.planes[0].data[rows.start * 96..rows.end * 96] == full.planes[0].data[rows.start * 96..rows.end * 96];
     assert!(same(0..33), "the first row of tiles is whole");
     assert!(!same(33..75));
+}
+
+/// A tile whose own header can't be read is left at 0, and that is said.
+#[test]
+fn a_damaged_tile_header_is_noted() {
+    let mut data = file("lrcp_53_tiles_precincts.j2k");
+    let sot = data.windows(4).position(|w| w == [0xFF, 0x90, 0, 10]).unwrap();
+    // The marker after the tile-part's first: no longer one.
+    data[sot + 12] = 0;
+    let image = Image::open(&data).unwrap();
+    let r = Request { width: 20, height: 20, ..Request::default() };
+    let got = image.decode(&data, &r, &Control::default()).unwrap();
+    assert!(got.planes[0].data.iter().all(|&v| v == 0));
+    assert!(got.notes.iter().any(|n| n.contains("tile 0") && n.contains("left at 0")), "{:?}", got.notes);
 }
 
 /// Dimensions a header can declare that nothing could hold.
