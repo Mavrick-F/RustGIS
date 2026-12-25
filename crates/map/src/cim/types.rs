@@ -1094,6 +1094,7 @@ pub const TYPES: &[Fate] = &[
 /// The readers' own text, for the tests that look for the names in it.
 #[cfg(test)]
 pub(super) const READERS: &[&str] = &[
+    include_str!("codes.rs"),
     include_str!("labels.rs"),
     include_str!("labels/expression.rs"),
     include_str!("labels/placement.rs"),

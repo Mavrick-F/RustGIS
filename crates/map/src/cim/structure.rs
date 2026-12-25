@@ -216,8 +216,14 @@ fn catalog(doc: &Document, ctx: &mut Ctx) -> HashMap<usize, f64> {
     }
     let mut headings = HashMap::new();
     for view in list(&doc.root, "views") {
-        // Which windows were open, and where: each program's own.
-        ctx.pass(view);
+        // Which windows were open, and where: each program's own. What a view of a map shows its own
+        // way (effects, times, ranges, floors) is for the closing walk.
+        if kind(view) == "CIMMapView" {
+            ctx.seen(view);
+            pass(view, "camera", ctx);
+        } else {
+            ctx.pass(view);
+        }
         let Some(camera) = view.get("camera").filter(|c| kind(view) == "CIMMapView" && num(c, "pitch") == Some(-90.0)) else { continue };
         if let Some(at) = strs(view, "viewableObjectPath").and_then(|uri| doc.place(uri)) {
             headings.entry(at).or_insert(num(camera, "heading").unwrap_or(0.0) % 360.0);
@@ -267,7 +273,10 @@ fn map(doc: &Document, v: &Value, ctx: &mut Ctx) -> Project {
         pass(v, key, ctx);
     }
     // Maplex or standard: read with each label class.
-    pass(v, "generalPlacementProperties", ctx);
+    if let Some(p) = v.get("generalPlacementProperties") {
+        placement(p, ctx);
+        ctx.pass(p);
+    }
     ctx.maplex = v.get("generalPlacementProperties").is_none_or(|p| kind(p) != "CIMStandardGeneralPlacementProperties");
     if let Some(c) = v.get("backgroundColor") {
         project.background = symbol::colour(c, ctx).filter(|c| c.a() > 0);
@@ -684,6 +693,27 @@ pub(super) fn default_format(n: &Value) -> bool {
         && !["useSeparator", "showPlusSign", "zeroPad"].iter().any(|k| on(n, k))
 }
 
+/// What a map asks of the placement of all its labels that RustGIS has no match for.
+fn placement(p: &Value, ctx: &mut Ctx) {
+    let code = LossCode::DroppedArcgisLabel;
+    if on(p, "drawUnplacedLabels") {
+        ctx.dropped(code, "labels without room, drawn in a color of their own");
+    }
+    if on(p, "rotateLabelWithDisplay") {
+        ctx.dropped(code, "labels turned with the map");
+    }
+    if on(p, "allowBorderOverlap") {
+        ctx.dropped(code, "labels cut by the map's edge");
+    }
+    if list(p, "dictionaries").iter().any(|d| !list(d, "maplexDictionary").is_empty()) {
+        ctx.dropped(code, "the map's dictionaries of abbreviations for labels");
+    }
+    // Every map has a group, whose name is in the author's language.
+    if list(p, "keyNumberGroups").len() > 1 {
+        ctx.dropped(code, "groups of key numbers for labels");
+    }
+}
+
 /// A layer's filters between scales.
 fn display_filters(v: &Value, ctx: &mut Ctx) -> Vec<DisplayFilter> {
     // Either those that go with the scale, or one chosen by hand, which holds at every scale.
@@ -692,6 +722,9 @@ fn display_filters(v: &Value, ctx: &mut Ctx) -> Vec<DisplayFilter> {
         if choice.is_some() { ("displayFilterChoices", "displayFilters") } else { ("displayFilters", "displayFilterChoices") };
     let all = list(v, all);
     all.iter().chain(list(v, other)).for_each(|f| ctx.pass(f));
+    if choice.is_none() && !list(v, other).is_empty() {
+        ctx.dropped(LossCode::DroppedArcgisSetting, "display filters to choose by hand");
+    }
     if !on(v, "enableDisplayFilters") {
         return Vec::new();
     }
