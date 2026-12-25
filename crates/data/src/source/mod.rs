@@ -186,6 +186,7 @@ impl SourceInfo {
     /// Marks the source as having Z or M values, which reading drops, and notes it once: in
     /// `features` features when known (every one, when the source declares them). A count of 0 (an
     /// empty source) drops nothing and says nothing.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drop_zm(&mut self, features: Option<u64>) {
         if !self.zm_dropped && features != Some(0) {
             self.zm_dropped = true;
