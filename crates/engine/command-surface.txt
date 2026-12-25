@@ -623,7 +623,7 @@ style.addArcgis path? data?
 style.apply layer? name
 style.exportQgis layer? path
 style.import path? text? data?
-style.importArcgis layer? path? text? url? data? from?
+style.importArcgis layer? path? text? url? data? dir? from?
 style.importQgis layer? path? text? data?
 style.new layer? name?
 style.remove name

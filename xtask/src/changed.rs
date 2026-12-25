@@ -384,6 +384,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
                 .and_then(|_| super::attribution::run(root))
                 // Counted across the workspace: a change anywhere can add a direct use.
                 .and_then(|_| super::rows::run(root, &[]))
+                .and_then(|_| super::saved_fields::run(root, &[]))
                 // The project schema is generated from types in rustgis-engine and below, so any
                 // change there (which checks rustgis-engine too) checks it.
                 .and_then(|_| if checked.contains("rustgis-engine") { super::schema(true) } else { Ok(()) })?;
