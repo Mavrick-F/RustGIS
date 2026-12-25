@@ -44,7 +44,7 @@ async function length() {
 async function get(need) {
   need = need.map(([a, n]) => [a, a + n]).sort((p, q) => p[0] - q[0]);
   const runs = []; for (const [a, b] of need) { const l = runs.at(-1); if (l && a <= l[1] + GAP) l[1] = Math.max(l[1], b); else runs.push([a, b]); }
-  let at = 0; await Promise.all(Array.from({ length: Math.min(6, runs.length) }, async () => { while (at < runs.length) { const [a, b] = runs[at++]; reader.put(a, await range(a, b - a)); } }));
+  let at = 0; await Promise.all(Array.from({ length: Math.min(16, runs.length) }, async () => { while (at < runs.length) { const [a, b] = runs[at++]; reader.put(a, await range(a, b - a)); } }));
 }
 async function until(call) {
   for (let i = 0; i < 2000; i++) { const r = JSON.parse(call()); if (!r.need) return r; await get(r.need); if (i % 4 === 3) send({ t: 'progress' }); }
