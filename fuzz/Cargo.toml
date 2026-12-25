@@ -17,6 +17,7 @@ members = ["."]
 
 [dependencies]
 libfuzzer-sys = "0.4"
+rustgis-hdf = { path = "../crates/hdf" }
 rustgis-jpeg2000 = { path = "../crates/jpeg2000" }
 rustgis-data = { path = "../crates/data" }
 rustgis-engine = { path = "../crates/engine" }
@@ -104,8 +105,36 @@ doc = false
 bench = false
 
 [[bin]]
+name = "netcdf_raster"
+path = "fuzz_targets/netcdf_raster.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hdf5"
+path = "fuzz_targets/hdf5.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "netcdf"
 path = "fuzz_targets/netcdf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hdf4"
+path = "fuzz_targets/hdf4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hdf_filters"
+path = "fuzz_targets/hdf_filters.rs"
 test = false
 doc = false
 bench = false
