@@ -433,6 +433,19 @@ fn block(
             Some((1.0 + f32::from(m) / 2048.0) * ((range - e) as f32).exp2() * 0.5)
         }
     };
+    let at = (usize::from(job.res), usize::from(job.band));
+    let whole = if planes <= u32::PLANES {
+        let whole = narrow.decode(size, orient, style, planes, data, segments, ends_early);
+        store(narrow, job.rect, out, at, comp.roi, real);
+        whole
+    } else {
+        let whole = wide.decode(size, orient, style, planes, data, segments, ends_early);
+        store(wide, job.rect, out, at, comp.roi, real);
+        whole
+    };
+    if !whole {
+        damaged.fetch_add(1, Ordering::Relaxed);
+    }
     Ok(())
 }
 
