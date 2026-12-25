@@ -353,9 +353,9 @@ A PDF page's or world file's coordinates were left out, because the PDF stores t
 
 ### `dropped.package-document` { #dropped.package-document }
 
-An ArcGIS package's project, map, layer or layout file (.aprx, .mapx, .lyrx, .pagx, .mxd, .lyr) was left out: RustGIS opens the data the package holds, not how ArcGIS draws it, so its symbols, labels and layout are not used.
+An ArcGIS package's project, map, layer or layout file (.aprx, .mapx, .lyrx, .pagx, .mxd, .lyr) was left out: Add Data opens the data the package holds, not how ArcGIS draws it, so its symbols, labels and layout are not used.
 
-**What to do:** Style the added layers in RustGIS, or export the map from ArcGIS as a PDF or a picture to see it as drawn there.
+**What to do:** Open the package with `project.importArcgis`, which reads the ArcGIS Pro files (.aprx, .mapx, .lyrx, .pagx); ArcMap's (.mxd, .lyr) are not read: style those layers in RustGIS.
 
 ### `dropped.package-data` { #dropped.package-data }
 

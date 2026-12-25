@@ -806,8 +806,8 @@ loss_codes! {
     DroppedPackageDocument => (
         "dropped.package-document",
         Dropped,
-        "An ArcGIS package's project, map, layer or layout file (.aprx, .mapx, .lyrx, .pagx, .mxd, .lyr) was left out: RustGIS opens the data the package holds, not how ArcGIS draws it, so its symbols, labels and layout are not used.",
-        "Style the added layers in RustGIS, or export the map from ArcGIS as a PDF or a picture to see it as drawn there."
+        "An ArcGIS package's project, map, layer or layout file (.aprx, .mapx, .lyrx, .pagx, .mxd, .lyr) was left out: Add Data opens the data the package holds, not how ArcGIS draws it, so its symbols, labels and layout are not used.",
+        "Open the package with `project.importArcgis`, which reads the ArcGIS Pro files (.aprx, .mapx, .lyrx, .pagx); ArcMap's (.mxd, .lyr) are not read: style those layers in RustGIS."
     ),
     DroppedPackageData => (
         "dropped.package-data",

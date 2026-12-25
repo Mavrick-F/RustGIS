@@ -142,3 +142,43 @@ fn a_styles_symbols_are_added_or_put_on_a_layer() {
     assert!(s.run("style.addArcgis", &json!({"text": "{}"})).is_err());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Imports every file of the folder `RUSTGIS_ARCGIS_FILES` names, for a person looking at what real
+/// files lose: none may panic or take long.
+#[test]
+#[ignore = "needs a folder of ArcGIS Pro files"]
+fn corpus() {
+    let Ok(root) = std::env::var("RUSTGIS_ARCGIS_FILES") else { return };
+    let (mut todo, mut files) = (vec![std::path::PathBuf::from(root)], Vec::new());
+    while let Some(dir) = todo.pop() {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                todo.push(path);
+            } else if cim::is_file(&path.to_string_lossy()) || path.extension().is_some_and(|e| e == "stylx") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let (mut done, mut layers, mut slow) = (0, 0, Vec::new());
+    let mut errors = std::collections::BTreeMap::<String, usize>::new();
+    for path in files {
+        let mut s = Session::new(crate::Project::default());
+        let at = web_time::Instant::now();
+        let command = if path.extension().is_some_and(|e| e == "stylx") { "style.addArcgis" } else { "project.importArcgis" };
+        match s.run(command, &json!({"path": path.display().to_string()})) {
+            Ok(out) => {
+                done += 1;
+                layers += out["layers"].as_array().map_or(0, Vec::len);
+            }
+            Err(e) => *errors.entry(e.chars().take(120).collect()).or_default() += 1,
+        }
+        let took = at.elapsed().as_secs_f64();
+        if took > 5.0 {
+            slow.push(format!("{took:.1} s {}", path.file_name().unwrap_or_default().to_string_lossy()));
+        }
+    }
+    println!("{done} files, {layers} layers; {errors:#?}; slow: {slow:#?}");
+    assert!(!errors.keys().any(|e| e.contains("panic") || e.contains("internal")), "{errors:?}");
+}
