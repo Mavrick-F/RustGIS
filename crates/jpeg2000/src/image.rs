@@ -275,6 +275,13 @@ impl Image {
         self.inner.main.siz.image.height() as u32
     }
 
+    /// The image's upper left corner on the codestream's reference grid, (0, 0) in most files. It
+    /// decides which samples a reduced image keeps.
+    pub fn origin(&self) -> (u32, u32) {
+        let image = self.inner.main.siz.image;
+        (image.x0 as u32, image.y0 as u32)
+    }
+
     pub fn components(&self) -> &[Component] {
         &self.inner.main.siz.components
     }

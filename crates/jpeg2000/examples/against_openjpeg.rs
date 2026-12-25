@@ -3,7 +3,8 @@
 //! `against_openjpeg [--reduce all|N] [--windows N] [--time N] [--threads N] <files>`: for each
 //! file, every sample of every component at the resolutions asked for; `--windows` also checks
 //! that many random windows a resolution against crops of the full decode; `--time` runs both
-//! that many times on one thread and prints the medians.
+//! that many times on one thread and prints the medians; `--dump FILE` writes our samples, plane
+//! by plane, 8-bit or big-endian 16-bit.
 
 use std::path::Path;
 use std::process::Command;
@@ -22,7 +23,7 @@ struct Pgx {
 fn pgx(path: &Path) -> Result<Pgx, Failure> {
     let bytes = std::fs::read(path)?;
     let end = bytes.iter().position(|&b| b == b'\n').ok_or("no PGX header")?;
-    let header = String::from_utf8_lossy(&bytes[..end]).replace('+', " ").replace('-', " -");
+    let header = String::from_utf8_lossy(&bytes[..end]).replace('+', " ").replace("- ", "-").replace('-', " -");
     let fields: Vec<&str> = header.split_whitespace().collect();
     let [_, _, depth, width, height] = fields[..] else { return Err(header.clone().into()) };
     let signed = depth.starts_with('-');
@@ -48,24 +49,56 @@ fn pgx(path: &Path) -> Result<Pgx, Failure> {
 fn openjpeg(file: &str, reduce: u8, dir: &Path) -> Result<Vec<Pgx>, Failure> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir)?;
-    let out = Command::new("opj_decompress").args(["-i", file, "-r", &reduce.to_string(), "-o"]).arg(dir.join("o.pgx")).output()?;
+    // The bare codestream: given a JP2 file the program also converts colours.
+    let data = std::fs::read(file)?;
+    let start = data.windows(4).position(|w| w == [0xff, 0x4f, 0xff, 0x51]).ok_or("no codestream")?;
+    std::fs::write(dir.join("i.j2k"), &data[start..])?;
+    // Three components without a colour transform it takes for YCC, unless read one at a time.
+    let image = Image::open(&data)?;
+    let alone = image.components().len() == 3 && !mixed(&data[start..]);
     let mut planes = Vec::new();
-    for i in 0.. {
-        let path = dir.join(format!("o_{i}.pgx"));
-        let path = if i == 0 && !path.exists() { dir.join("o.pgx") } else { path };
-        if !path.exists() || (i > 0 && path.ends_with("o.pgx")) {
-            break;
+    for i in 0..if alone { 3 } else { 1 } {
+        let mut command = Command::new("opj_decompress");
+        command.arg("-i").arg(dir.join("i.j2k")).args(["-r", &reduce.to_string(), "-o"]).arg(dir.join("o.pgx"));
+        if alone {
+            command.args(["-c", &i.to_string()]);
         }
-        planes.push(pgx(&path)?);
-    }
-    if planes.is_empty() {
-        return Err(format!("opj_decompress: {}", String::from_utf8_lossy(&out.stderr).trim()).into());
+        let out = command.output()?;
+        let before = planes.len();
+        for path in ["o.pgx".to_string()].into_iter().chain((0..image.components().len()).map(|i| format!("o_{i}.pgx"))) {
+            let path = dir.join(path);
+            if path.exists() {
+                planes.push(pgx(&path)?);
+                std::fs::remove_file(&path)?;
+            }
+        }
+        if planes.len() == before {
+            return Err(format!("opj_decompress: {}", String::from_utf8_lossy(&out.stderr).trim()).into());
+        }
     }
     Ok(planes)
 }
 
+/// Whether the COD segment asks for a colour transform.
+fn mixed(codestream: &[u8]) -> bool {
+    let mut at = 2;
+    while let Some(&[a, b, c, d]) = codestream.get(at..at + 4) {
+        if [a, b] == [0xff, 0x52] {
+            return codestream.get(at + 8) == Some(&1);
+        }
+        at += 2 + usize::from(u16::from_be_bytes([c, d]));
+    }
+    false
+}
+
 fn whole(image: &Image, reduce: u8) -> Request {
     Request { width: image.width(), height: image.height(), reduce, ..Request::default() }
+}
+
+/// Differences in each plane.
+fn differ_by_plane(ours: &Decoded, theirs: &[Pgx]) -> Vec<usize> {
+    let count = |(a, b): (&rustgis_jpeg2000::Plane, &Pgx)| a.data.iter().zip(&b.data).filter(|(x, y)| x != y).count();
+    ours.planes.iter().zip(theirs).map(count).collect()
 }
 
 /// Differences and the largest one.
@@ -104,13 +137,14 @@ fn windows(image: &Image, data: &Vec<u8>, full: &Decoded, reduce: u8, count: u64
         let request = Request { x, y, width: 1 + next(most), height: 1 + next(most), reduce, ..Request::default() };
         let part = image.decode(data, &request, control)?;
         let same = part.planes.iter().zip(&full.planes).zip(image.components()).all(|((p, f), c)| {
-            // Every offset here is for images whose origin is 0; others are checked by size only.
             let at = |v: u32, d: u32| v.div_ceil(d).div_ceil(1 << reduce) as usize;
-            let (x, y) = (at(x, c.dx), at(y, c.dy));
-            (0..p.height as usize).all(|j| {
-                let from = (y + j) * f.width as usize + x;
-                p.data[j * p.width as usize..][..p.width as usize] == f.data[from..][..p.width as usize]
-            })
+            let (ox, oy) = image.origin();
+            let (x, y) = (at(ox + x, c.dx) - at(ox, c.dx), at(oy + y, c.dy) - at(oy, c.dy));
+            p.width == 0
+                || (0..p.height as usize).all(|j| {
+                    let from = (y + j) * f.width as usize + x;
+                    p.data[j * p.width as usize..][..p.width as usize] == f.data[from..][..p.width as usize]
+                })
         });
         if !same {
             println!("  window {request:?} differs");
@@ -127,12 +161,14 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 fn main() -> Result<(), Failure> {
     let mut args = std::env::args().skip(1);
+    let mut dump = None;
     let (mut reduce, mut count, mut times, mut threads) = (Some(0u8), 0, 0, 1);
     let mut files = Vec::new();
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or("a value is missing");
         match a.as_str() {
             "--reduce" => reduce = value()?.parse().ok(),
+            "--dump" => dump = Some(value()?),
             "--windows" => count = value()?.parse()?,
             "--time" => times = value()?.parse()?,
             "--threads" => threads = value()?.parse()?,
@@ -162,15 +198,24 @@ fn main() -> Result<(), Failure> {
                     continue;
                 }
             };
+            if let Some(path) = &dump {
+                let wide = image.components().iter().any(|c| c.precision > 8);
+                let samples = ours.planes.iter().flat_map(|p| &p.data);
+                let bytes: Vec<u8> =
+                    if wide { samples.flat_map(|v| (*v as u16).to_be_bytes()).collect() } else { samples.map(|v| *v as u8).collect() };
+                std::fs::write(path, bytes)?;
+            }
             for n in image.notes().iter().chain(&ours.notes) {
                 println!("  note: {n}");
             }
-            match openjpeg(file, r, &dir).map(|t| differ(&ours, &t)) {
+            let theirs = openjpeg(file, r, &dir);
+            let by_plane = theirs.as_ref().map(|t| differ_by_plane(&ours, t)).unwrap_or_default();
+            match theirs.map(|t| differ(&ours, &t)) {
                 Ok(Ok((0, _))) => {
                     same += 1;
                     println!("{file} /{r}: identical");
                 }
-                Ok(Ok((n, most))) => println!("{file} /{r}: {n} samples differ, by up to {most}"),
+                Ok(Ok((n, most))) => println!("{file} /{r}: {n} samples differ, by up to {most} (by component: {by_plane:?})"),
                 Ok(Err(e)) => println!("{file} /{r}: {e}"),
                 Err(e) => println!("{file} /{r}: {e}"),
             }
