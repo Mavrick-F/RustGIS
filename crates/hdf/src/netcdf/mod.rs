@@ -123,6 +123,8 @@ pub struct Variable {
     /// Whether NetCDF's own library leaves the variable out, for a type it doesn't know. HDF5
     /// files from other programs have these.
     pub foreign: bool,
+    /// The other file it is in, when a link leads there. Reading it takes [`File::read_with`].
+    pub file: Option<String>,
 }
 
 /// A type the file defines.
@@ -186,7 +188,7 @@ impl File {
     }
 
     /// Opens a file that may have parts in others: a virtual dataset can be as long as they make
-    /// it. Links to other files are left out, with a note.
+    /// it, and links may lead there. Without `files`, such links are left out, with a note.
     pub fn open_with(src: &dyn Source, files: Option<&dyn Files>) -> Result<Self> {
         let head = classic::read_up_to(src, 4)?;
         if classic::File::is_classic(&head) {
@@ -223,6 +225,7 @@ impl File {
             chunk_shape: None,
             filters: Vec::new(),
             foreign: false,
+            file: None,
         });
         Self {
             format: match file.version {
@@ -274,7 +277,8 @@ impl File {
         self.variables.get(index).ok_or_else(|| Error::Format(format!("the file has no variable {index}")))
     }
 
-    /// The bytes a window of a variable needs from the file. A chunk nobody wrote isn't there.
+    /// The bytes a window of a variable needs from the file, or from [`Variable::file`] where that
+    /// says so: `src` is then that file. A chunk nobody wrote isn't there.
     pub fn plan(&self, src: &dyn Source, variable: usize, selection: &Selection) -> Result<Vec<Range<u64>>> {
         match &self.store {
             Store::Classic(file) => file.plan(variable, selection),
@@ -316,6 +320,14 @@ impl File {
                 check_selection(selection, &description.shape)?;
                 let Some(dataset) = datasets.get(variable) else {
                     return format_error(format!("the file has no variable {variable}"));
+                };
+                let src = match &description.file {
+                    None => src,
+                    Some(name) => files
+                        .map(|files| files.open(name))
+                        .transpose()?
+                        .flatten()
+                        .ok_or_else(|| Error::Unsupported(format!("the variable's values are in \"{name}\", which isn't there")))?,
                 };
                 enhanced::read((src, files), description, dataset, selection, control)
             }

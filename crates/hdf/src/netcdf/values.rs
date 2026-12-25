@@ -257,6 +257,19 @@ impl Values {
         self.len() == 0
     }
 
+    /// Integers as they are; none for other types.
+    pub(crate) fn integers(&self) -> Option<Vec<i128>> {
+        macro_rules! wide {
+            ($($variant:ident)*) => {
+                match self {
+                    $(Self::$variant(v) => Some(v.iter().map(|&n| i128::from(n)).collect()),)*
+                    _ => None,
+                }
+            };
+        }
+        wide!(Byte UByte Short UShort Int UInt Int64 UInt64)
+    }
+
     /// The numbers as 64-bit floating-point ones: the nearest for a 64-bit integer that needs
     /// more digits. None for text, characters and the file's own types.
     pub fn to_f64(&self) -> Option<Vec<f64>> {

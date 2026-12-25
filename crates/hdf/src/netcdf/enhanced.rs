@@ -19,6 +19,9 @@ const ONLY_DIMENSION: &str = "This is a netCDF dimension but not a netCDF variab
 /// In front of the name of a variable that has a dimension's name but isn't its coordinate.
 const NOT_COORDINATE: &str = "_nc4_non_coord_";
 
+/// The most other files links may lead to.
+const MAX_FILES: usize = 1 << 10;
+
 const LATIN1: &str = "names that aren't UTF-8 read as Latin-1";
 
 /// Attributes NetCDF keeps for itself.
@@ -26,7 +29,9 @@ const HIDDEN: &[&str] =
     &["CLASS", "DIMENSION_LIST", "NAME", "REFERENCE_LIST", "_Netcdf4Coordinates", "_Netcdf4Dimid", "_NCProperties", "_nc3_strict"];
 
 /// A dataset, before its dimensions are known.
-struct Found {
+struct Found<'a> {
+    /// The file it is in.
+    from: Origin<'a>,
     group: usize,
     name: String,
     address: u64,
@@ -41,6 +46,21 @@ struct Found {
     types_before: usize,
 }
 
+/// The file objects are read from: the one being read, or one its links lead to.
+#[derive(Clone, Copy)]
+struct Origin<'a> {
+    src: &'a dyn Source,
+    /// Its number among the files; 0 is the one being read.
+    number: usize,
+}
+
+/// Another file that links lead to, and the group there that they show.
+struct Outside<'a> {
+    name: String,
+    src: &'a dyn Source,
+    file: hdf5::File,
+}
+
 /// A dimension with NetCDF's number for it.
 struct Numbered {
     id: u64,
@@ -48,14 +68,19 @@ struct Numbered {
 }
 
 struct Reader<'a> {
-    src: &'a dyn Source,
+    /// The file that is being looked at.
+    from: Origin<'a>,
     files: Option<&'a dyn Files>,
-    file: hdf5::File,
+    /// All files, the one being read first.
+    all: Vec<Outside<'a>>,
+    /// The group that is the root of the model's groups in the file looked at: how much of a
+    /// group's path leads there, and its path in that file.
+    root: (usize, String),
     groups: Vec<Group>,
     types: Vec<(UserType, Datatype)>,
-    found: Vec<Found>,
+    found: Vec<Found<'a>>,
     /// Those of each group, read once all types are known. In the order of `groups`.
-    group_attributes: Vec<Vec<hdf5::Attribute>>,
+    group_attributes: Vec<(Origin<'a>, Vec<hdf5::Attribute>)>,
     dimensions: Vec<Numbered>,
     notes: Notes,
     objects: usize,
@@ -82,14 +107,15 @@ impl Notes {
     }
 }
 
-pub(super) fn open(src: &dyn Source, files: Option<&dyn Files>) -> Result<File> {
+pub(super) fn open<'a>(src: &'a dyn Source, files: Option<&'a dyn Files>) -> Result<File> {
     let file = hdf5::File::open(src)?;
     let root = file.root(src)?;
     let notes = Notes { all: file.notes().to_vec(), ..Notes::default() };
     let mut reader = Reader {
-        src,
+        from: Origin { src, number: 0 },
         files,
-        file,
+        all: vec![Outside { name: String::new(), src, file }],
+        root: (0, String::new()),
         groups: Vec::new(),
         types: Vec::new(),
         found: Vec::new(),
@@ -110,9 +136,47 @@ pub(super) fn open(src: &dyn Source, files: Option<&dyn Files>) -> Result<File> 
     reader.finish(format, properties)
 }
 
-impl Reader<'_> {
+/// Whether an error is about one part of a file, which can be left out.
+fn in_one_part(error: &Error) -> bool {
+    matches!(error, Error::Format(_) | Error::Unsupported(_) | Error::Truncated { .. })
+}
+
+impl<'a> Reader<'a> {
+    fn file(&self) -> Result<hdf5::File> {
+        match self.all.get(self.from.number) {
+            Some(outside) => Ok(outside.file.clone()),
+            None => format_error("a link leads to a file that isn't open"),
+        }
+    }
+
+    /// The object a link to another file leads to, with that file; none when it isn't there.
+    fn outside(&mut self, name: &str, path: &str) -> Result<Option<(Origin<'a>, Object)>> {
+        let number = match self.all.iter().position(|o| o.name == name) {
+            Some(number) => number,
+            None if self.all.len() > MAX_FILES => return Err(Error::TooLarge(format!("links lead to over {MAX_FILES} other files"))),
+            None => {
+                let Some(src) = self.files.map(|files| files.open(name)).transpose()?.flatten() else { return Ok(None) };
+                let file = hdf5::File::open(src)?;
+                for note in file.notes() {
+                    self.notes.count(note, name);
+                }
+                self.all.push(Outside { name: name.to_owned(), src, file });
+                self.all.len() - 1
+            }
+        };
+        let Some(outside) = self.all.get(number) else { return Ok(None) };
+        let from = Origin { src: outside.src, number };
+        Ok(Some((from, outside.file.object(outside.src, path)?)))
+    }
+
+    /// The path of a group in the file looked at.
+    fn path_there(&self, group: usize) -> String {
+        let (before, root) = &self.root;
+        format!("{root}{}", self.path_of(group).get(*before..).unwrap_or_default())
+    }
+
     /// Reads a group and what is in it: its own datasets and types first, then its groups.
-    fn group(&mut self, object: &Object, name: String, parent: Option<usize>, above: &mut Vec<u64>) -> Result<()> {
+    fn group(&mut self, object: &Object, name: String, parent: Option<usize>, above: &mut Vec<(usize, u64)>) -> Result<()> {
         if above.len() > MAX_DEPTH {
             return format_error("groups are nested too deeply");
         }
@@ -126,7 +190,8 @@ impl Reader<'_> {
         if let Some(parent) = parent.and_then(|p| self.groups.get_mut(p)) {
             parent.groups.push(index);
         }
-        let mut links = object.links(self.src)?;
+        let file = self.file()?;
+        let mut links = object.links(self.from.src)?;
         if links.iter().all(|link| link.order.is_some()) {
             links.sort_by_key(|link| link.order);
         }
@@ -147,43 +212,83 @@ impl Reader<'_> {
                 self.notes.count(LATIN1, &link.name);
             }
             let path = if path == "/" { link.name.clone() } else { format!("{path}/{}", link.name) };
+            let mut from = self.from;
             let child = match &link.target {
-                Target::Object(address) => self.file.object_at(self.src, *address),
+                Target::Object(address) => file.object_at(from.src, *address),
                 Target::Soft(target) => {
                     let from_root = target.starts_with('/');
-                    let whole = if from_root { target.clone() } else { format!("{}/{target}", self.path_of(index)) };
-                    match self.file.object(self.src, &whole) {
-                        Err(Error::Format(_) | Error::Unsupported(_)) => {
+                    let whole = if from_root { target.clone() } else { format!("{}/{target}", self.path_there(index)) };
+                    match file.object(from.src, &whole) {
+                        Err(error) if in_one_part(&error) => {
                             self.notes.count("links left out because they lead nowhere", &path);
                             continue;
                         }
                         result => result,
                     }
                 }
-                Target::External { .. } | Target::Other { .. } => {
-                    self.notes.count("links to other files left out", &path);
+                Target::External { file, path: there } => match self.outside(file, there) {
+                    Ok(Some((other, object))) => {
+                        from = other;
+                        Ok(object)
+                    }
+                    Ok(None) => {
+                        self.notes.count("links to other files left out", &path);
+                        continue;
+                    }
+                    Err(error) if in_one_part(&error) => {
+                        self.notes.count(&format!("links to other files left out because {error}"), &path);
+                        continue;
+                    }
+                    Err(error) => Err(error),
+                },
+                Target::Other { .. } => {
+                    self.notes.count("links of an unknown kind left out", &path);
                     continue;
                 }
             }?;
-            match child.kind() {
-                Kind::Group => children.push((link.name, child)),
-                Kind::Dataset => self.dataset(index, link.name, &child)?,
-                Kind::Datatype => {
-                    let datatype = child.datatype(self.src)?;
-                    self.named_type(index, link.name, datatype);
+            let there = match &link.target {
+                Target::External { path, .. } => Some(path.trim_end_matches('/').to_owned()),
+                _ => None,
+            };
+            let before = std::mem::replace(&mut self.from, from);
+            let result = match child.kind() {
+                Kind::Group => {
+                    children.push((link.name, child, from, there));
+                    Ok(())
                 }
-                Kind::Unknown => self.notes.count("objects of an unknown kind left out", &path),
+                Kind::Dataset => self.dataset(index, link.name, &child),
+                Kind::Datatype => child.datatype(from.src).map(|datatype| self.named_type(index, link.name, datatype)),
+                Kind::Unknown => {
+                    self.notes.count("objects of an unknown kind left out", &path);
+                    Ok(())
+                }
+            };
+            self.from = before;
+            match result {
+                Err(error) if in_one_part(&error) => self.notes.count(&format!("objects left out because {error}"), &path),
+                result => result?,
             }
         }
-        let attributes = object.attributes(self.src)?;
-        self.group_attributes.push(attributes);
-        above.push(object.address());
-        for (name, child) in children {
-            if above.contains(&child.address()) {
+        let attributes = object.attributes(self.from.src)?;
+        self.group_attributes.push((self.from, attributes));
+        above.push((self.from.number, object.address()));
+        for (name, child, from, there) in children {
+            if above.contains(&(from.number, child.address())) {
                 self.notes.count("links back to a group around them left out", &name);
                 continue;
             }
+            let before = self.from;
+            // In another file, paths start at the group the link shows.
+            let root = there.map(|there| {
+                let len = if path == "/" { 0 } else { path.len() } + 1 + name.len();
+                std::mem::replace(&mut self.root, (len, there))
+            });
+            self.from = from;
             self.group(&child, name, Some(index), above)?;
+            self.from = before;
+            if let Some(root) = root {
+                self.root = root;
+            }
         }
         above.pop();
         Ok(())
@@ -195,26 +300,27 @@ impl Reader<'_> {
 
     /// Asks for headers all at once. An address outside the file is for the read to report.
     fn prepare(&self, headers: Vec<(u64, u64)>) -> Result<()> {
-        let end = self.src.len().unwrap_or(u64::MAX);
-        let shared = &self.file.shared;
+        let end = self.from.src.len().unwrap_or(u64::MAX);
+        let file = self.file()?;
+        let shared = &file.shared;
         let headers = headers
             .into_iter()
             .filter(|&(at, len)| shared.position(at).ok().and_then(|at| at.checked_add(len)).is_some_and(|stop| stop <= end));
-        shared.prepare(self.src, headers)
+        shared.prepare(self.from.src, headers)
     }
 
     fn dataset(&mut self, group: usize, name: String, object: &Object) -> Result<()> {
         let dataset = match self.files {
-            Some(files) => object.dataset_with(self.src, files),
-            None => object.dataset(self.src),
+            Some(files) => object.dataset_with(self.from.src, files),
+            None => object.dataset(self.from.src),
         }?;
         for note in dataset.notes() {
             self.notes.count(note, &name);
         }
-        let attributes = object.attributes(self.src)?;
+        let attributes = object.attributes(self.from.src)?;
         let text = |name: &str| -> Result<Option<String>> {
             match attributes.iter().find(|a| a.name == name) {
-                Some(a) => Ok(a.read(self.src)?.strings().ok().and_then(|mut s| s.pop())),
+                Some(a) => Ok(a.read(self.from.src)?.strings().ok().and_then(|mut s| s.pop())),
                 None => Ok(None),
             }
         };
@@ -223,6 +329,7 @@ impl Reader<'_> {
         let name = name.strip_prefix(NOT_COORDINATE).map_or(name.clone(), str::to_owned);
         let types_before = self.types.len();
         self.found.push(Found {
+            from: self.from,
             group,
             name,
             address: object.address(),
@@ -242,7 +349,7 @@ impl Reader<'_> {
         for found in self.found.iter_mut().filter(|f| f.is_scale) {
             let own = found.attributes.iter().find(|a| a.name == "_Netcdf4Dimid");
             let id = match own {
-                Some(a) => a.read(self.src)?.to_i128().ok().and_then(|n| u64::try_from(*n.first()?).ok()),
+                Some(a) => a.read(found.from.src)?.to_i128().ok().and_then(|n| u64::try_from(*n.first()?).ok()),
                 None => None,
             };
             let id = id.unwrap_or(next);
@@ -260,16 +367,17 @@ impl Reader<'_> {
     }
 
     fn finish(mut self, format: Format, properties: Option<String>) -> Result<File> {
-        for (index, attributes) in std::mem::take(&mut self.group_attributes).into_iter().enumerate() {
+        for (index, (from, attributes)) in std::mem::take(&mut self.group_attributes).into_iter().enumerate() {
             let path = self.path_of(index).trim_start_matches('/').to_owned();
-            let attributes = self.attributes(attributes, index, &path)?;
+            let attributes = self.attributes(from.src, attributes, index, &path)?;
             if let Some(group) = self.groups.get_mut(index) {
                 group.attributes = attributes;
             }
         }
         let found = std::mem::take(&mut self.found);
         // The first name wins for a scale with several.
-        let by_address: HashMap<u64, usize> = found.iter().rev().filter_map(|f| Some((f.address, f.scale_of?))).collect();
+        let by_address: HashMap<(usize, u64), usize> =
+            found.iter().rev().filter_map(|f| Some(((f.from.number, f.address), f.scale_of?))).collect();
         let by_id: HashMap<u64, usize> = self.dimensions.iter().enumerate().map(|(i, d)| (d.id, i)).collect();
         let mut variables: Vec<(Variable, Found)> = Vec::new();
         let mut places: Vec<Vec<Option<usize>>> = Vec::new();
@@ -288,7 +396,7 @@ impl Reader<'_> {
                 continue;
             }
             places.push(self.named_dimensions(&f, &by_address, &by_id, &path)?);
-            let attributes = self.attributes(f.attributes.clone(), group, &path)?;
+            let attributes = self.attributes(f.from.src, f.attributes.clone(), group, &path)?;
             let variable = Variable {
                 name: f.name.clone(),
                 path,
@@ -300,6 +408,10 @@ impl Reader<'_> {
                 chunk_shape: f.dataset.chunk_shape().map(<[u64]>::to_vec),
                 filters: f.dataset.filters().to_vec(),
                 foreign,
+                file: match f.from.number {
+                    0 => None,
+                    other => self.all.get(other).map(|o| o.name.clone()),
+                },
             };
             variables.push((variable, f));
         }
@@ -367,7 +479,7 @@ impl Reader<'_> {
     fn named_dimensions(
         &mut self,
         f: &Found,
-        by_address: &HashMap<u64, usize>,
+        by_address: &HashMap<(usize, u64), usize>,
         by_id: &HashMap<u64, usize>,
         path: &str,
     ) -> Result<Vec<Option<usize>>> {
@@ -376,15 +488,16 @@ impl Reader<'_> {
         let attribute = |name: &str| f.attributes.iter().find(|a| a.name == name);
         if let Some(ids) = attribute("_Netcdf4Coordinates") {
             // A coordinate variable of several dimensions, which a scale can't say.
-            let ids = ids.read(self.src)?.to_i128().unwrap_or_default();
+            let ids = ids.read(f.from.src)?.to_i128().unwrap_or_default();
             if ids.len() == rank {
                 places = ids.iter().map(|&id| by_id.get(&u64::try_from(id).ok()?).copied()).collect();
             }
         } else if let Some(list) = attribute("DIMENSION_LIST") {
-            for (place, item) in places.iter_mut().zip(list.read(self.src)?.values()) {
+            for (place, item) in places.iter_mut().zip(list.read(f.from.src)?.values()) {
                 let Value::List(scales) = item? else { continue };
-                *place = scales.iter().find_map(|scale| match scale {
-                    Value::Object(Some(address)) => by_address.get(address).copied(),
+                // Of several, NetCDF takes the last.
+                *place = scales.iter().rev().find_map(|scale| match scale {
+                    Value::Object(Some(address)) => by_address.get(&(f.from.number, *address)).copied(),
                     _ => None,
                 });
             }
@@ -407,7 +520,7 @@ impl Reader<'_> {
 
     /// Gives the sizes no scale names a dimension: one of the group's that has the size, or a new
     /// one. NetCDF's library does the same, groups inside before the group around them.
-    fn make_up_dimensions(&mut self, variables: &[(Variable, Found)], places: &mut [Vec<Option<usize>>]) {
+    fn make_up_dimensions(&mut self, variables: &[(Variable, Found<'_>)], places: &mut [Vec<Option<usize>>]) {
         let mut next = self.dimensions.iter().map(|d| d.id.saturating_add(1)).max().unwrap_or(0);
         for foreign in [false, true] {
             for group in self.innermost_first() {
@@ -458,7 +571,7 @@ impl Reader<'_> {
     }
 
     /// The attributes a user should see, with their values.
-    fn attributes(&mut self, attributes: Vec<hdf5::Attribute>, group: usize, owner: &str) -> Result<Vec<Attribute>> {
+    fn attributes(&mut self, src: &dyn Source, attributes: Vec<hdf5::Attribute>, group: usize, owner: &str) -> Result<Vec<Attribute>> {
         let mut seen = Vec::new();
         for a in attributes {
             if HIDDEN.contains(&a.name.as_str()) {
@@ -480,7 +593,13 @@ impl Reader<'_> {
             if a.space.shape().len() > 1 {
                 self.notes.count("attributes of several dimensions read as lists", &path);
             }
-            let read = a.read(self.src)?;
+            let read = match a.read(src) {
+                Err(error) if in_one_part(&error) => {
+                    self.notes.count(&format!("attributes left out because {error}"), &path);
+                    continue;
+                }
+                read => read?,
+            };
             for note in read.notes() {
                 self.notes.count(note, &path);
             }
@@ -747,7 +866,7 @@ pub(super) fn read(
         Some(fill) => fill,
         None => dataset_fill(dataset, variable.datatype).or_else(|| variable.datatype.default_fill()).unwrap_or(Values::User(Vec::new())),
     };
-    let fill = if fill.is_empty() { Values::User(vec![Value::Bytes(Vec::new())]) } else { fill };
+    let fill = if fill.is_empty() { Values::User(vec![zero(dataset.datatype(), 0)]) } else { fill };
     let mut all = fill.repeated(len)?;
     all.overlay(&selection.count, values, &part.count);
     Ok((all, notes))
@@ -817,10 +936,50 @@ fn same_type(a: &Values, b: &Values) -> bool {
     std::mem::discriminant(a) == std::mem::discriminant(b)
 }
 
-/// A dataset's fill value, for the types that are plain numbers.
+/// The value all of whose bytes are 0, which NetCDF gives for a value nobody wrote of a type the
+/// file defines.
+fn zero(datatype: &Datatype, depth: usize) -> Value {
+    let list = |base: &Datatype, len: usize| Value::List(vec![zero(base, depth + 1); len]);
+    match &datatype.class {
+        _ if depth > MAX_DEPTH => Value::Unset,
+        Class::Fixed { .. } | Class::Time { .. } | Class::Bitfield { .. } => Value::Integer(0),
+        Class::Float(_) => Value::Float(0.0),
+        Class::Text { .. } => Value::Text(String::new()),
+        Class::VarText { .. } => Value::Unset,
+        Class::Opaque { .. } => Value::Bytes(vec![0; datatype.size]),
+        Class::Compound(members) => Value::Compound(members.iter().map(|m| (m.name.clone(), zero(&m.datatype, depth + 1))).collect()),
+        Class::Enum { members, .. } => {
+            let name = members.iter().find(|(_, value)| value.iter().all(|&b| b == 0)).map(|(name, _)| name.clone());
+            Value::Enum(0, name)
+        }
+        Class::Sequence(_) => Value::List(Vec::new()),
+        Class::Array { shape, base } => {
+            let len = shape.iter().try_fold(1_usize, |n, &len| n.checked_mul(len as usize));
+            // An array has no more elements than bytes.
+            list(base, len.unwrap_or(0).min(datatype.size))
+        }
+        Class::Complex(_) => Value::Complex(0.0, 0.0),
+        Class::Reference(_) => Value::Object(None),
+    }
+}
+
+/// A dataset's fill value, for plain numbers and names for them.
 fn dataset_fill(dataset: &Dataset, datatype: Type) -> Option<Values> {
-    let bytes = dataset.fill().value.as_ref()?;
-    let big_endian = match &dataset.datatype().class {
+    if let Class::Enum { base, members } = &dataset.datatype().class {
+        let base_type = simple(base)?;
+        let written = dataset.fill().value.as_ref().and_then(|bytes| plain_fill(bytes, base, base_type));
+        let value = *written.or_else(|| base_type.default_fill())?.integers()?.first()?;
+        let name = members.iter().find(|(_, bytes)| {
+            let member = plain_fill(bytes, base, base_type).and_then(|v| v.integers());
+            member.is_some_and(|v| v.first() == Some(&value))
+        });
+        return Some(Values::User(vec![Value::Enum(value, name.map(|(name, _)| name.clone()))]));
+    }
+    plain_fill(dataset.fill().value.as_ref()?, dataset.datatype(), datatype)
+}
+
+fn plain_fill(bytes: &[u8], from: &Datatype, datatype: Type) -> Option<Values> {
+    let big_endian = match &from.class {
         Class::Fixed { order, offset: 0, precision, .. } if usize::from(*precision) == bytes.len() * 8 => *order == Order::Big,
         Class::Float(f) if is_ieee(f) => f.order == Order::Big,
         _ => return None,

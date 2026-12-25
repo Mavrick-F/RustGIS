@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use rustgis_hdf::hdf5::Files;
 use rustgis_hdf::netcdf::{Attribute, Dimension, File, Format, Selection, Type, UserKind, Value, Values, Variable};
@@ -21,22 +21,27 @@ const LINE: usize = 78;
 /// About how many bytes of a variable are held at once.
 const PIECE: u64 = 32 << 20;
 
-/// The files next to the one being read, each read when something leads there.
-struct Siblings(BTreeMap<String, (PathBuf, OnceLock<Option<Vec<u8>>>)>);
+/// The other files that the one being read names, found from its folder.
+struct Siblings {
+    folder: PathBuf,
+    read: Mutex<BTreeMap<String, Option<&'static Vec<u8>>>>,
+}
 
 impl Siblings {
     fn of(path: &Path) -> Self {
-        let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-        Self(entries.map(|e| (e.file_name().to_string_lossy().into_owned(), (e.path(), OnceLock::new()))).collect())
+        Self { folder: path.parent().unwrap_or(Path::new("")).to_owned(), read: Mutex::default() }
     }
 }
 
 impl Files for Siblings {
     fn open(&self, name: &str) -> Result<Option<&dyn Source>, Error> {
-        let name = name.rsplit('/').next().unwrap_or(name);
-        let Some((path, bytes)) = self.0.get(name) else { return Ok(None) };
-        Ok(bytes.get_or_init(|| fs::read(path).ok()).as_ref().map(|bytes| bytes as &dyn Source))
+        let mut read = self.read.lock().map_err(|_| Error::Read("a thread stopped".into()))?;
+        let bytes = read.entry(name.to_owned()).or_insert_with(|| {
+            let bytes = fs::read(self.folder.join(name)).ok()?;
+            // Kept until the program ends, like the file itself.
+            Some(&*Box::leak(Box::new(bytes)))
+        });
+        Ok((*bytes).map(|bytes| bytes as &dyn Source))
     }
 }
 
@@ -192,7 +197,11 @@ impl Dump<'_> {
                 let named =
                     |g: &usize| self.file.groups[*g].types.iter().any(|&n| self.file.types[n].named && self.file.types[n].name == t.name);
                 let nearest = std::iter::successors(Some(group), |&g| self.file.groups[g].parent).find(named);
-                if nearest == Some(t.group) {
+                // One with the same content there does as well.
+                let same = |g: usize| {
+                    self.file.groups[g].types.iter().map(|&n| &self.file.types[n]).any(|n| n.named && n.name == t.name && n.kind == t.kind)
+                };
+                if nearest.is_some_and(same) {
                     return escape_name(&t.name);
                 }
                 let path = &self.file.groups[t.group].path;
@@ -216,7 +225,9 @@ impl Dump<'_> {
                 text + &format!("{pad}  }}; // {name}")
             }
             UserKind::Enum { base, members } => {
-                let members: Vec<String> = members.iter().map(|(name, value)| format!("{} = {value}", escape_name(name))).collect();
+                let shown = |value: i128| if *base == Type::UInt64 { value as i64 as i128 } else { value };
+                let members: Vec<String> =
+                    members.iter().map(|(name, value)| format!("{} = {}", escape_name(name), shown(*value))).collect();
                 let start = format!("{pad}  {} enum {name} {{", base.name());
                 let mut text = Vec::new();
                 let mut lines = Lines { out: &mut text, at: start.len(), pad: pad.len() + 2 };
