@@ -486,7 +486,7 @@ fn a_tilted_views_upright_obstacles_follow_the_markers_drawn() {
     l.labels.enabled = true;
     l.labels.default.field = "name".into();
     let here = placed(&mut m, &shown).expect("a town in the far part of the view");
-    let centre = m.ground_res_at(&shown.camera) / rustgis_geom::PIXEL_M;
+    let centre = m.scale_at(&shown.camera);
     let hospitals = obstacle(
         &mut m,
         rustgis_geom::merc_to_lonlat(shown.camera.to_map(f64::from(here.0), f64::from(here.1), shown.width, shown.height)),
@@ -1585,7 +1585,7 @@ fn shifted_marks_at_a_reference_scale_are_where_they_are_drawn() {
     let v = view();
     let (base, _) = town();
     let here = free(&base, &v);
-    let scale = base.ground_res_at(&v.camera) / rustgis_geom::PIXEL_M;
+    let scale = base.scale_at(&v.camera);
     // Drawn twice as large: the line 40 points above the label, its marks 20 points under it at 1.
     for (shift, blocked) in [(20.0, true), (40.0, false)] {
         let mut m = base.clone();

@@ -78,6 +78,7 @@ pub(super) struct Parsed {
 }
 
 /// The command that imports a project file of `app`'s.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn import_command(app: App) -> &'static str {
     match app {
         App::Qgis => "project.importQgis",
@@ -438,6 +439,7 @@ fn add_map(s: &mut Session, mut project: qgis::Project, whole: &mut Landing, rep
     m.basemap = rustgis_map::Basemap::Blank;
     m.graticule = false;
     m.paper = project.background;
+    m.view.plane_scale = app == App::ArcGis;
     let degrees = project.crs.as_deref().and_then(Geographic::of);
     // The map draws in the project's coordinate system (its saved view reads in it). Without one,
     // the saved view's coordinates are in no known system, so it isn't read.
@@ -1396,14 +1398,15 @@ fn add_styled_layer(
     // source sets, both kept), and what the style names.
     let mut kept = Vec::new();
     for q in layer.definition_query.iter().map(String::as_str).chain(service_filter) {
-        match parse_imported(q, &l.dataset) {
-            Ok(_) => kept.push(q),
+        let by_id = if report.app == App::ArcGis { by_feature_id(q, &l.dataset) } else { q.into() };
+        match parse_imported(&by_id, &l.dataset) {
+            Ok(_) => kept.push(by_id),
             Err(e) => report.skipped(name, format!("its filter `{q}` ({e})")),
         }
     }
     match kept.as_slice() {
         [] => {}
-        [q] => l.definition_query = Some((*q).to_string()),
+        [q] => l.definition_query = Some(q.to_string()),
         both => l.definition_query = Some(both.iter().map(|q| format!("({q})")).collect::<Vec<_>>().join(" AND ")),
     }
     check_fields(l, name, &layer.style.rules, layer.style.categories_by.as_ref(), &layer.style.bool_classes, report);
@@ -1416,6 +1419,43 @@ fn add_styled_layer(
     layer.style.check_merged(l, name, report);
     bind_time(l, name, layer.style.time.as_deref(), report);
     Ok(Some(added_name))
+}
+
+/// `sql` with ArcGIS's own id fields read as the feature's id, where the data has no such field: a
+/// Shapefile's `FID` counts from 0, an `OBJECTID` from 1.
+fn by_feature_id<'q>(sql: &'q str, ds: &rustgis_data::Dataset) -> std::borrow::Cow<'q, str> {
+    let id = |name: &str| {
+        let new = match name.to_ascii_uppercase().as_str() {
+            "FID" => "($id - 1)",
+            "OBJECTID" => "$id",
+            _ => return None,
+        };
+        (!ds.fields.iter().any(|f| f.name.eq_ignore_ascii_case(name))).then_some(new)
+    };
+    let mut out = String::new();
+    let mut rest = sql;
+    let mut changed = false;
+    while let Some(c) = rest.chars().next() {
+        // A text, a quoted name, a name, or any other character.
+        let end = match c {
+            '\'' | '"' => rest.char_indices().skip(1).find(|(_, d)| *d == c).map_or(rest.len(), |(i, _)| i + 1),
+            _ if c.is_alphanumeric() || c == '_' || c == '$' => {
+                rest.find(|d: char| !(d.is_alphanumeric() || matches!(d, '_' | '$' | '.'))).unwrap_or(rest.len())
+            }
+            _ => c.len_utf8(),
+        };
+        let (word, next) = rest.split_at(end);
+        let named = if c == '"' { word.trim_matches('"') } else { word };
+        match id(named).filter(|_| c != '\'') {
+            Some(new) => {
+                out.push_str(new);
+                changed = true;
+            }
+            None => out.push_str(word),
+        }
+        rest = next;
+    }
+    if changed { out.into() } else { sql.into() }
 }
 
 /// That `service.add` added a map layer (now the active one), which the layer's settings go on:

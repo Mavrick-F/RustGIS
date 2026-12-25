@@ -657,6 +657,7 @@ impl Session {
                     match id {
                         "project.importQgis" => "it adds the files and web addresses a QGIS project names",
                         "project.importArcgis" => "it adds the files and web addresses an ArcGIS project names",
+                        "project.convertArcgis" => "it reads the files and web addresses ArcGIS projects name",
                         "map.import" => "it adds the files and web addresses a map file names",
                         _ => "it adds the files and web addresses a GeoLibre project names",
                     }

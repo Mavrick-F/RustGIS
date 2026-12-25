@@ -11,8 +11,11 @@
 //!
 //! The files are hostile input: sizes, depth and counts are bounded, and lookups never panic.
 
+mod codes;
 pub mod coverage;
 mod enums;
+#[cfg(test)]
+mod hostile_tests;
 mod labels;
 mod layout;
 mod open;
@@ -53,6 +56,9 @@ pub struct Ctx<'a, 'i> {
     pub report: &'a mut Report,
     /// Turns an image (`base64:…`) into one RustGIS keeps, or says why not.
     pub images: &'a mut ReadImage<'i>,
+    /// Finds the coded values of the table a layer's data is in, where whoever reads the document
+    /// can look.
+    pub codes: Option<&'a mut FindCodes<'i>>,
     /// The folder relative paths start from.
     pub dir: String,
     /// The map being read labels with the Maplex engine, ArcGIS Pro's default, rather than the
@@ -77,6 +83,7 @@ impl<'a, 'i> Ctx<'a, 'i> {
             layer: String::new(),
             report,
             images,
+            codes: None,
             dir: dir.to_string(),
             maplex: true,
             seen: HashSet::new(),
@@ -154,10 +161,25 @@ pub fn is_file(name: &str) -> bool {
 /// its relative paths start from; `images` reads its symbols' pictures. What can't be carried over
 /// goes to `report`.
 pub fn read_projects(bytes: &[u8], dir: &str, images: &mut ReadImage, report: &mut Report) -> Result<Vec<Project>, String> {
+    read_projects_with(bytes, dir, images, None, report)
+}
+
+/// Finds the coded values and subtypes of the table a source names.
+pub type FindCodes<'i> = dyn FnMut(&Source) -> Option<rustgis_data::arcade::Codes> + 'i;
+
+/// [`read_projects`], its labels and scripts given the coded values `codes` finds.
+pub fn read_projects_with<'a, 'i>(
+    bytes: &[u8],
+    dir: &str,
+    images: &'a mut ReadImage<'i>,
+    codes: Option<&'a mut FindCodes<'i>>,
+    report: &'a mut Report,
+) -> Result<Vec<Project>, String> {
     let mut doc = open::open(bytes)?;
     doc.parts.iter_mut().for_each(|p| source::unjoin(&mut p.value));
     report.app = App::ArcGis;
     let mut ctx = Ctx::new(dir, images, report);
+    ctx.codes = codes;
     let projects = structure::read(&doc, &mut ctx);
     if projects.is_empty() { Err("the file holds no map, layer or layout".into()) } else { Ok(projects) }
 }

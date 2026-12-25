@@ -46,7 +46,7 @@ fn class(l: &Value, geometry: &str, notes: &mut Notes) -> Value {
     let (engine, expression) = expression(l);
     let place = strs(l, "labelPlacement").unwrap_or_default();
     json!({"type": "CIMLabelClass", "name": word(l, "name").unwrap_or("Class 1"), "expressionEngine": engine, "expression": expression,
-        "featuresToLabel": "AllVisibleFeatures", "visibility": true, "priority": num(l, "priority").unwrap_or(-1.0),
+        "featuresToLabel": "AllVisibleFeatures", "useCodedValue": l.get("useCodedValues").and_then(Value::as_bool).unwrap_or(false), "visibility": true, "priority": num(l, "priority").unwrap_or(-1.0),
         "whereClause": word(l, "where"), "minimumScale": num(l, "minScale"), "maximumScale": num(l, "maxScale"),
         "textSymbol": {"type": "CIMSymbolReference", "symbol": text(object(l, "symbol"), geometry, notes)},
         "maplexLabelPlacementProperties": placement(l, place, geometry, notes)})

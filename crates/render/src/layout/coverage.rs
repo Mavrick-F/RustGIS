@@ -6,7 +6,7 @@ use super::*;
 /// [`legend_sizes_mm`] takes).
 pub fn frame_render_scale(map: &Map, center: Coord, scale: f64) -> f64 {
     let cam = frame_camera(map, center, scale, 0.0, 0.0);
-    map.ground_res_at(&cam) / rustgis_geom::PIXEL_M
+    map.scale_at(&cam)
 }
 
 /// Whether a layer only outlines its polygons, with no fill and no labels: context around a map's

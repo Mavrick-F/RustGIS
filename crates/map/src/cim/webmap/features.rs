@@ -48,7 +48,7 @@ pub(super) fn read(mut set: Value, def: &mut Value, name: &str, notes: &mut Note
         features.truncate(MAX_FEATURES);
     }
     let mut fields = fields(def, &set, &features);
-    let drawn = own_symbols(&features, def, &mut fields);
+    let drawn = own_symbols(&features, def, &mut fields, notes);
     let mut ds = Dataset::new(name, kind, fields.clone());
     let system = [object(&set, "spatialReference"), features.iter().find_map(|f| object(f, "geometry")?.get("spatialReference"))]
         .into_iter()
@@ -135,11 +135,21 @@ fn fields(def: &Value, set: &Value, features: &[Value]) -> Vec<Field> {
     out
 }
 
-/// Where the features have symbols of their own (a map's notes) and their layer no renderer: a
-/// field telling which each has, and a renderer by it. Gives each feature's.
-fn own_symbols(features: &[Value], def: &mut Value, fields: &mut Vec<Field>) -> Option<Vec<usize>> {
-    if def.get("drawingInfo").and_then(|d| object(d, "renderer")).is_some() || !features.iter().any(|f| object(f, "symbol").is_some()) {
+/// Where features have symbols of their own (a map's notes), which go before their layer's
+/// renderer: a field telling which each has, and a renderer by it, one without a symbol drawn as
+/// the renderer's one symbol or default. Gives each feature's.
+fn own_symbols(features: &[Value], def: &mut Value, fields: &mut Vec<Field>, notes: &mut Notes) -> Option<Vec<usize>> {
+    if !features.iter().any(|f| object(f, "symbol").is_some()) {
         return None;
+    }
+    let before = def.get("drawingInfo").and_then(|d| object(d, "renderer"));
+    let other = before.and_then(|r| object(r, "symbol").or_else(|| object(r, "defaultSymbol"))).cloned();
+    let without = features.iter().filter(|f| object(f, "symbol").is_none()).count();
+    if without > 0 && before.is_some_and(|r| strs(r, "type") != Some("simple")) {
+        notes.approximated(
+            LossCode::ApproximatedArcgisRenderer,
+            "features without a symbol of their own beside others with one, drawn alike instead of by the layer's renderer",
+        );
     }
     let mut known: HashMap<String, usize> = HashMap::new();
     let mut classes = Vec::new();
@@ -161,7 +171,7 @@ fn own_symbols(features: &[Value], def: &mut Value, fields: &mut Vec<Field>) -> 
         name.push('_');
     }
     fields.push(Field::new(name.clone(), FieldType::Integer));
-    let renderer = json!({"type": "uniqueValue", "field1": name, "uniqueValueInfos": classes});
+    let renderer = json!({"type": "uniqueValue", "field1": name, "uniqueValueInfos": classes, "defaultSymbol": other});
     if let Some(o) = def.as_object_mut() {
         match o.get_mut("drawingInfo").and_then(Value::as_object_mut) {
             Some(d) => {

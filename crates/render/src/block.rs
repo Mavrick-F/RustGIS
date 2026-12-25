@@ -2394,7 +2394,7 @@ pub fn flat_walls(map: &Map, ground: &Ground, b: &Block, res: f64, per_unit: f64
     let res = res.max(1e-9);
     let env = rustgis_data::query::Env::default();
     let camera = rustgis_map::Camera::new(Coord::new((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0), res);
-    let scale = map.ground_res_at(&camera) / rustgis_geom::PIXEL_M;
+    let scale = map.scale_at(&camera);
     // What `runs` approximates is this drawing's, said with it; what frames before it said stays.
     let before = crate::approximations::keep();
     let runs = runs(map, b, scale, &env);

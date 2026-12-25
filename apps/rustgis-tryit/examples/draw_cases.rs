@@ -23,7 +23,7 @@ fn read(path: &Path) -> Res<Value> {
 /// A service's or web map's layers with their features, as one feature collection, bottom first.
 fn collection(dir: &Path, case: &Value) -> Res<Value> {
     let service = case["tier"] == "service";
-    let root = if service { read(&dir.join("service.json"))? } else { Value::Null };
+    let root = read(&dir.join(if service { "service.json" } else { "webmap.json" }))?;
     let mut layers = Vec::new();
     for (i, d) in case["data"].as_array().into_iter().flatten().enumerate() {
         let file = d["file"].as_str().unwrap_or_default();
@@ -47,10 +47,25 @@ fn collection(dir: &Path, case: &Value) -> Res<Value> {
             set["fields"] = def["fields"].clone();
         }
         def["defaultVisibility"] = json!(true);
-        layers.push((place, json!({"layerDefinition": def, "featureSet": set})));
+        let mut layer = json!({"title": def["name"], "visibility": true,
+            "featureCollection": {"layers": [{"layerDefinition": def, "featureSet": set}]}});
+        // What the map says of the layer itself.
+        let over = d["layer"].as_str().and_then(|id| layer_of(&root["operationalLayers"], id));
+        for k in ["opacity", "blendMode", "effect"] {
+            if let Some(v) = over.and_then(|o| o.get(k)) {
+                layer[k] = v.clone();
+            }
+        }
+        layers.push((place, layer));
     }
     layers.sort_by_key(|l| l.0);
-    Ok(json!({"layers": layers.into_iter().map(|l| l.1).collect::<Vec<_>>()}))
+    let layers: Vec<_> = layers.into_iter().map(|l| l.1).collect();
+    Ok(json!({"operationalLayers": layers, "baseMap": {"baseMapLayers": []}, "spatialReference": {"wkid": case["wkid"]}}))
+}
+
+/// The web map's layer of an id, in its groups too.
+fn layer_of<'v>(layers: &'v Value, id: &str) -> Option<&'v Value> {
+    layers.as_array()?.iter().find_map(|l| if l["id"] == id { Some(l) } else { layer_of(&l["layers"], id) })
 }
 
 fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
@@ -82,6 +97,8 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
         "equirectangular".into()
     } else if wkid == 3857 {
         "mercator".into()
+    } else if wkid >= 100_000 {
+        format!("ESRI:{wkid}")
     } else {
         format!("EPSG:{wkid}")
     };

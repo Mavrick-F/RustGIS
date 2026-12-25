@@ -29,6 +29,16 @@ const MAX_DEPTH: usize = 16;
 pub(super) struct Beside {
     pub source: Option<Source>,
     pub cluster: Option<Cluster>,
+    /// What its fields' codes stand for, as its service describes them.
+    pub codes: Option<rustgis_data::arcade::Codes>,
+    /// The scale its symbols are drawn at their own size at, growing and shrinking with the map's.
+    pub reference_scale: Option<f64>,
+}
+
+/// The reference scale of a layer as its service describes it.
+fn reference_scale(def: &Value) -> Option<f64> {
+    let scaled = object(def, "drawingInfo").and_then(|d| flag(d, "scaleSymbols")).unwrap_or(false);
+    num(def, "referenceScale").filter(|s| scaled && *s > 0.0)
 }
 
 /// A loss met while a web map is brought to parts: its layer, whether it is only drawn
@@ -637,9 +647,6 @@ fn features_part(l: &Value, def: &Value, connection: Option<Value>, notes: &mut 
             o.insert("popupInfo".into(), p);
         }
     }
-    if flag(drawing, "scaleSymbols") == Some(true) && num(def, "referenceScale").is_some() {
-        notes.dropped(SETTING, "its symbols growing with the map's scale");
-    }
     let ordered = [l, def].iter().any(|v| !list(v, "orderBy").is_empty());
     if ordered {
         notes.dropped(LossCode::DroppedArcgisRenderer, "the order its features are drawn in");
@@ -877,7 +884,7 @@ fn collected(mut one: Value, l: &Value, b: &mut Build) -> Option<String> {
     }
     let (part, cluster) = features_part(&over, &def, None, &mut b.notes);
     let source = Some(Source::Features(std::sync::Arc::new(dataset)));
-    b.part(part, Beside { source, cluster })
+    b.part(part, Beside { source, cluster, codes: super::codes::of_service(&def), reference_scale: reference_scale(&def) })
 }
 
 // ---- Services ----------------------------------------------------------------------------------
@@ -942,7 +949,7 @@ fn described(l: &Value, url: Option<&str>, b: &mut Build) -> Option<String> {
         return b.part(part, Beside::default());
     }
     let (part, cluster) = features_part(l, l, at.as_deref().map(feature_connection), &mut b.notes);
-    b.part(part, Beside { source: None, cluster })
+    b.part(part, Beside { source: None, cluster, codes: super::codes::of_service(l), reference_scale: reference_scale(l) })
 }
 
 #[cfg(test)]

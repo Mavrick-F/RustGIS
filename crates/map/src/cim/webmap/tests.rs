@@ -268,3 +268,34 @@ fn a_pop_up_is_read_in_both_its_forms() {
         ]
     );
 }
+
+#[test]
+fn features_own_symbols_go_before_their_layers_renderer() {
+    let feature = |symbol: Value| json!({"geometry": {"x": 1, "y": 2}, "attributes": {"T": 0}, "symbol": symbol});
+    let map = |features: Value| {
+        web_map(json!([{"title": "Notes", "featureCollection": {"layers": [{
+            "layerDefinition": {"geometryType": "esriGeometryPoint", "drawingInfo": {"renderer": {"type": "simple", "symbol": dot(9)}}},
+            "featureSet": {"geometryType": "esriGeometryPoint", "features": features, "spatialReference": {"wkid": 4326}}}]}}]))
+    };
+    let (maps, report) = read(&map(json!([feature(dot(1)), feature(Value::Null), feature(dot(2))])));
+    let l = maps[0].layers.iter().find(|l| l.name == "Notes").unwrap();
+    let Source::Features(ds) = &l.source else { panic!() };
+    let Some(r) = &l.style.renderer else { panic!() };
+    let fill = |row: usize| r.symbol_for(ds, row).fill.r();
+    assert_eq!([fill(0), fill(1), fill(2)], [1, 9, 2]);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+#[test]
+fn a_services_reference_scale_is_its_symbols() {
+    let layer = |scaled: bool, scale: f64| {
+        let v = json!({"id": 0, "name": "Wells", "type": "Feature Layer", "geometryType": "esriGeometryPoint", "referenceScale": scale,
+            "url": "https://e.org/arcgis/rest/services/W/MapServer/0",
+            "drawingInfo": {"renderer": {"type": "simple", "symbol": dot(1)}, "scaleSymbols": scaled}});
+        let (maps, report) = read(&v);
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        maps[0].layers[0].style.reference_scale
+    };
+    assert_eq!(layer(true, 50_000.0), Some(50_000.0 * crate::cim::ARCGIS_SCALE));
+    assert_eq!((layer(true, 0.0), layer(false, 50_000.0)), (None, None));
+}
