@@ -8302,16 +8302,13 @@ mod tests {
         assert!(matches!(own_popup(&mut app, &ctx, id, fid), OwnPopup::None));
         set(&mut app, "Count($layer) > 0");
         let OwnPopup::Filling(running) = own_popup(&mut app, &ctx, id, fid) else { panic!("run on the frame") };
-        drop(running);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        let filled = loop {
-            match own_popup(&mut app, &ctx, id, fid) {
-                OwnPopup::Filling(_) => assert!(std::time::Instant::now() < until),
-                OwnPopup::Filled(shown) => break shown,
-                _ => panic!("not filled in"),
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        };
+        while running.slot.lock().unwrap().is_none() {
+            assert!(std::time::Instant::now() < until, "the scripts did not finish");
+            std::thread::yield_now();
+        }
+        drop(running);
+        let OwnPopup::Filled(filled) = own_popup(&mut app, &ctx, id, fid) else { panic!("not filled in") };
         assert_eq!(filled.title, "true");
 
         set(&mut app, "'again'");

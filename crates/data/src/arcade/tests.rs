@@ -276,7 +276,9 @@ fn math_functions() {
         ("Random() < 1", "true"),
         ("Random() == Random()", "false"),
     ]);
-    assert_eq!(run("Random()"), run("Random()"));
+    // The same in each run: a map drawn again looks as it did.
+    let first = run("Random()");
+    assert_eq!(run("Random()"), first);
 }
 
 #[test]
