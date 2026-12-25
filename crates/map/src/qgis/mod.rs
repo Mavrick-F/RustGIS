@@ -488,6 +488,7 @@ pub struct Style {
     /// A polygon layer's stacked fills (a single-symbol fill with patterns, or several fills).
     pub fill_layers: Option<Vec<crate::fills::FillLayer>>,
     pub stroke_levels: Option<bool>,
+    pub class_order: crate::ClassOrder,
     /// A polygon layer's outline level, drawn in levels (`Some(None)`: each outline with its
     /// feature's top fill).
     pub fill_outline_level: Option<Option<u8>>,
@@ -864,6 +865,7 @@ impl Style {
         if let Some(on) = self.stroke_levels {
             layer.stroke_levels = on;
         }
+        layer.class_order = self.class_order;
         // (Only a polygon layer's outlines.)
         if let Some(l) = self.fill_outline_level.filter(|_| layer.geometry_type() == rustgis_data::GeometryType::Polygon) {
             layer.fill_outline_level = l;

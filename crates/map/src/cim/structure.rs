@@ -435,6 +435,9 @@ fn layers(doc: &Document, top: &[String], tables: &[String], reference_scale: f6
                 l.source = source.clone();
             }
             l.style.cluster.clone_from(&beside.cluster);
+            if beside.served && !l.style.class_order.is_features() {
+                l.style.class_order = crate::ClassOrder::FirstOnTop;
+            }
             if let Some(s) = beside.reference_scale {
                 l.style.reference_scale = Some(s * ARCGIS_SCALE);
             }

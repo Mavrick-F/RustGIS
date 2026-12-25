@@ -32,6 +32,14 @@ pub(super) struct Beside {
     pub codes: Option<rustgis_data::arcade::Codes>,
     /// The scale its symbols are drawn at their own size at, growing and shrinking with the map's.
     pub reference_scale: Option<f64>,
+    /// Whether a map service draws it: its classes of unique values the first on top, where
+    /// ArcGIS's own maps draw the last there.
+    pub served: bool,
+}
+
+/// Whether a layer's description is a map service's (a feature service has none of these).
+fn served(def: &Value) -> bool {
+    def.get("canScaleSymbols").is_some() || def.get("canModifyLayer").is_some()
 }
 
 /// The reference scale of a layer as its service describes it.
@@ -891,7 +899,10 @@ fn collected(mut one: Value, l: &Value, b: &mut Build) -> Option<String> {
     }
     let (part, cluster) = features_part(&over, &def, None, &mut b.notes);
     let source = Some(Source::Features(std::sync::Arc::new(dataset)));
-    b.part(part, Beside { source, cluster, codes: super::codes::of_service(&def), reference_scale: reference_scale(&def) })
+    b.part(
+        part,
+        Beside { source, cluster, codes: super::codes::of_service(&def), reference_scale: reference_scale(&def), served: served(&def) },
+    )
 }
 
 // ---- Services ----------------------------------------------------------------------------------
@@ -956,7 +967,10 @@ fn described(l: &Value, url: Option<&str>, b: &mut Build) -> Option<String> {
         return b.part(part, Beside::default());
     }
     let (part, cluster) = features_part(l, l, at.as_deref().map(feature_connection), &mut b.notes);
-    b.part(part, Beside { source: None, cluster, codes: super::codes::of_service(l), reference_scale: reference_scale(l) })
+    b.part(
+        part,
+        Beside { source: None, cluster, codes: super::codes::of_service(l), reference_scale: reference_scale(l), served: served(l) },
+    )
 }
 
 #[cfg(test)]

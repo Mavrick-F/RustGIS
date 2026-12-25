@@ -115,6 +115,11 @@ fn read_with(v: &Value, geometry: GeometryType, levels: Option<&Levels>, style: 
     r.style.symbol_by.get_or_insert_with(SymbolBy::default);
     r.style.size_by.get_or_insert(None);
     r.style.stroke_levels = Some(levels.is_some());
+    // ArcGIS draws unique values class by class, the last class on top, and class breaks in the
+    // features' order.
+    if kind(v) == "CIMUniqueValueRenderer" {
+        r.style.class_order = crate::ClassOrder::LastOnTop;
+    }
     r.style.marker_rotation.get_or_insert(None);
 }
 

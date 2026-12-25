@@ -258,3 +258,19 @@ fn a_services_reference_scale_is_its_symbols() {
     assert_eq!(layer(true, 50_000.0), Some(50_000.0 * crate::cim::ARCGIS_SCALE));
     assert_eq!((layer(true, 0.0), layer(false, 50_000.0)), (None, None));
 }
+
+#[test]
+fn unique_values_draw_class_by_class() {
+    let renderer = json!({"type": "uniqueValue", "field1": "KIND", "uniqueValueInfos": [
+        {"value": "a", "symbol": dot(10)}, {"value": "b", "symbol": dot(20)}]});
+    let order = |more: Value| {
+        let mut v = json!({"id": 0, "name": "Wells", "type": "Feature Layer", "geometryType": "esriGeometryPoint",
+            "url": "https://e.org/arcgis/rest/services/W/MapServer/0", "drawingInfo": {"renderer": renderer}});
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        read(&v).0[0].layers[0].style.class_order
+    };
+    assert_eq!(order(json!({})), crate::ClassOrder::LastOnTop);
+    assert_eq!(order(json!({"canScaleSymbols": false})), crate::ClassOrder::FirstOnTop);
+    let simple = json!({"type": "simple", "symbol": dot(1)});
+    assert_eq!(order(json!({"drawingInfo": {"renderer": simple}, "canScaleSymbols": false})), crate::ClassOrder::Features);
+}

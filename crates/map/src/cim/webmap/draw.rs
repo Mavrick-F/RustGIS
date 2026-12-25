@@ -528,7 +528,8 @@ fn fill(s: &Value, notes: &mut Notes) -> Vec<Value> {
     }
     notes.rest(s, &["type", "style", "color", "outline"], "its fill symbol's ", NEAR);
     let c = colour(s.get("color"), notes);
-    // Lines 6 points apart, as the web's 8 pixel patterns: `/` turned by 45 degrees.
+    // Lines a point wide, 5 points apart where they slant and 7 pixels where they don't, as
+    // ArcGIS's print service writes them to PDF: `/` turned by 45 degrees.
     let angles: &[f64] = match strs(s, "style").unwrap_or("esriSFSSolid") {
         "esriSFSNull" | "esriSFSHollow" => return Vec::new(),
         "esriSFSBackwardDiagonal" => &[45.0],
@@ -545,8 +546,8 @@ fn fill(s: &Value, notes: &mut Notes) -> Vec<Value> {
         }
     };
     let line = json!({"type": "CIMLineSymbol", "symbolLayers": [
-        {"type": "CIMSolidStroke", "enable": true, "color": c, "width": 0.75, "capStyle": "Butt", "joinStyle": "Miter"}]});
-    let separation = if angles.contains(&45.0) || angles.contains(&-45.0) { 6.0 * std::f64::consts::FRAC_1_SQRT_2 } else { 6.0 };
+        {"type": "CIMSolidStroke", "enable": true, "color": c, "width": 1, "capStyle": "Butt", "joinStyle": "Miter"}]});
+    let separation = if angles.contains(&45.0) || angles.contains(&-45.0) { 5.0 } else { 5.25 };
     angles
         .iter()
         .map(|a| json!({"type": "CIMHatchFill", "enable": true, "rotation": a, "separation": separation, "lineSymbol": line}))

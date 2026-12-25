@@ -8039,6 +8039,8 @@ fn render_frame_attempt(
                 && !layer.has_fills()
                 // Outlines at a level of their own go down after every fill below it.
                 && !layer.draws_fill_levels()
+                // Class by class, as the CPU draws it.
+                && layer.class_order.is_features()
                 && layer.marker_rotation.is_none()
                 && layer.diagram.is_none()
                 // Symbols and classes by expression are styled per feature on the CPU.
@@ -8301,10 +8303,22 @@ fn render_frame_attempt(
                     let level_room = if levels || fill_levels { *level_room_cell.get_or_init(levels_room) } else { 0 };
                     // Vertices drawn since the stop was last looked at (see `cancel`).
                     let mut since_look = 0usize;
+                    // Class by class, each class's features in their own order ([`ClassOrder`]).
+                    let by_class: Option<Vec<usize>> = (!layer.class_order.is_features() && inverted.is_none()).then(|| {
+                        let mut turns: Vec<(usize, usize)> = (0..drawn.len())
+                            .filter(|r| rows.get(*r) == Some(&true))
+                            .map(|r| (layer.class_order.turn(styler.class_key(r)), r))
+                            .collect();
+                        turns.sort_unstable();
+                        turns.into_iter().map(|(_, r)| r).collect()
+                    });
                     // A layer filled outside its polygons draws its classes in their order.
                     let in_order: Box<dyn Iterator<Item = (usize, &Option<&Geometry>)>> = match &inverted {
                         Some(inv) => Box::new(inv.hosts.iter().chain(&others).filter_map(|&r| Some((r, drawn.get(r)?)))),
-                        None => Box::new(drawn.iter().enumerate()),
+                        None => match &by_class {
+                            Some(order) => Box::new(order.iter().filter_map(|&r| Some((r, drawn.get(r)?)))),
+                            None => Box::new(drawn.iter().enumerate()),
+                        },
                     };
                     for (row, g) in in_order {
                         // And every few thousand features, or vertices, of a large layer.
@@ -10411,7 +10425,12 @@ fn render_frame_attempt(
             // layer with a drop shadow reads it as far past the map as its shadows reach, at least.
             // These paths make drawing decisions per chunk. Pruning changes row sizes and
             // thus chunk boundaries, which can change layering, tessellation or thinning.
-            let fields = if gpu || chunk.stroke_levels || chunk.diagram.is_some() || !selected_order.is_empty() {
+            let fields = if gpu
+                || chunk.stroke_levels
+                || !chunk.class_order.is_features()
+                || chunk.diagram.is_some()
+                || !selected_order.is_empty()
+            {
                 None
             } else {
                 draw_fields(&chunk)
@@ -25724,6 +25743,8 @@ mod layer_tone_tests;
 #[cfg(test)]
 mod transparent_tests;
 
+#[cfg(test)]
+mod class_order_tests;
 #[cfg(test)]
 mod cluster_tests;
 #[cfg(test)]

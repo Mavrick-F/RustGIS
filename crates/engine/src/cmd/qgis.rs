@@ -454,7 +454,7 @@ fn add_map(s: &mut Session, mut project: qgis::Project, whole: &mut Landing, rep
         let code = match crs.as_str() {
             "EPSG:3857" | "EPSG:900913" => Some("mercator".to_string()),
             // QGIS draws a project in degrees as plate carrée: longitude and latitude as x and y.
-            _ if degrees.is_some() => Some("equirectangular".to_string()),
+            _ if degrees.is_some() => Some(if app == App::ArcGis { "degrees" } else { "equirectangular" }.to_string()),
             other if definition => map_code_of_definition(other),
             other => Some(other.to_string()),
         };

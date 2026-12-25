@@ -227,6 +227,35 @@ impl LegendCount {
     }
 }
 
+/// The order a layer of unique values draws its features in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassOrder {
+    /// The features' own, whatever their class.
+    #[default]
+    Features,
+    /// Every feature of one class before any of the next, the last class on top; those of no
+    /// class (`<all other values>`) go down first.
+    LastOnTop,
+    /// The same with the first class on top.
+    FirstOnTop,
+}
+
+impl ClassOrder {
+    pub fn is_features(&self) -> bool {
+        *self == ClassOrder::Features
+    }
+
+    /// The turn a feature of `class` (as [`symbology::Renderer::class_key`] numbers it) draws at.
+    pub fn turn(self, class: Option<usize>) -> usize {
+        match (self, class.filter(|c| *c < usize::MAX)) {
+            (ClassOrder::Features, _) | (_, None) => 0,
+            (ClassOrder::LastOnTop, Some(c)) => c + 1,
+            (ClassOrder::FirstOnTop, Some(c)) => usize::MAX - c,
+        }
+    }
+}
+
 /// A layer: a dataset drawn with a renderer and labels.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(remote = "Self")]
@@ -327,6 +356,10 @@ pub struct Layer {
     /// instead of cutting across them where lines meet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stroke_levels: bool,
+    /// Whether a layer of unique values draws class by class, and which class ends up on top
+    /// ([`ClassOrder`]). A layer read in place orders each batch it reads.
+    #[serde(default, skip_serializing_if = "ClassOrder::is_features")]
+    pub class_order: ClassOrder,
     /// When a polygon layer draws in levels, the level its outlines draw at: every feature's
     /// outline goes down with that level's fills, over them (QGIS's outline layer at a pass of its
     /// own, so outlines lie over every neighbour's fill). `None` draws each outline with its
@@ -638,6 +671,7 @@ impl Layer {
             no_fill: _,
             hidden_fills: _,
             stroke_levels: _,
+            class_order: _,
             fill_outline_level: _,
             marker_rotation: _,
             diagram: _,
@@ -953,6 +987,7 @@ impl Layer {
             no_fill: None,
             hidden_fills: None,
             stroke_levels: false,
+            class_order: ClassOrder::default(),
             fill_outline_level: None,
             marker_rotation: None,
             diagram: None,
@@ -6673,6 +6708,7 @@ impl Layer {
             no_fill: _,
             hidden_fills: _,
             stroke_levels: _,
+            class_order: _,
             fill_outline_level: _,
             marker_rotation: _,
             symbol_by: _,
