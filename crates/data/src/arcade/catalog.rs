@@ -44,33 +44,35 @@ functions! {
     Asin "Asin" 1 1;
     Atan "Atan" 1 1;
     Atan2 "Atan2" 2 2;
-    Average "Average" 1 ANY;
+    Average "Average" 0 ANY;
     Ceil "Ceil" 1 2;
     Constrain "Constrain" 3 3;
     Cos "Cos" 1 1;
     Exp "Exp" 1 1;
     Floor "Floor" 1 2;
-    Log "Log" 1 1;
+    Log "Log" 1 2;
     Max "Max" 0 ANY;
-    Mean "Mean" 1 ANY;
+    Mean "Mean" 0 ANY;
     Min "Min" 0 ANY;
     Number "Number" 1 2;
     Pow "Pow" 2 2;
+    Product "Product" 0 ANY;
     Random "Random" 0 0;
     Round "Round" 1 2;
     Sin "Sin" 1 1;
     Sqrt "Sqrt" 1 1;
-    Stdev "Stdev" 1 ANY;
-    Sum "Sum" 1 ANY;
+    Stdev "Stdev" 0 ANY;
+    Sign "Sign" 1 1;
+    Sum "Sum" 0 ANY;
     Tan "Tan" 1 1;
-    Variance "Variance" 1 ANY;
+    Variance "Variance" 0 ANY;
     // Logical.
     Boolean "Boolean" 1 1;
     Decode "Decode" 2 ANY;
     DefaultValue "DefaultValue" 2 3;
     Equals "Equals" 2 2;
     Iif "IIf" 3 3;
-    IsEmpty "IsEmpty" 1 1;
+    IsEmpty "IsEmpty" 1 2;
     IsNan "IsNan" 1 1;
     TypeOf "TypeOf" 1 1;
     When "When" 3 ANY;
@@ -78,7 +80,7 @@ functions! {
     ChangeTimeZone "ChangeTimeZone" 2 2;
     Date "Date" 0 8;
     DateAdd "DateAdd" 2 3;
-    DateDiff "DateDiff" 2 3;
+    DateDiff "DateDiff" 2 4;
     DateOnly "DateOnly" 0 3;
     Day "Day" 1 1;
     Hour "Hour" 1 1;
@@ -107,12 +109,14 @@ functions! {
     Back "Back" 1 1;
     Count "Count" 1 1;
     Dictionary "Dictionary" 0 ANY;
-    Distinct "Distinct" 1 ANY;
+    Distinct "Distinct" 0 ANY;
     Erase "Erase" 2 2;
     Filter "Filter" 2 2;
     First "First" 1 1;
     FromJson "FromJSON" 1 1;
     Front "Front" 1 1;
+    GetKeys "GetKeys" 1 1;
+    GetValues "GetValues" 1 1;
     HasKey "HasKey" 2 2;
     HasValue "HasValue" 2 2;
     Includes "Includes" 2 2;
@@ -127,7 +131,7 @@ functions! {
     Reverse "Reverse" 1 1;
     Slice "Slice" 1 3;
     Sort "Sort" 1 2;
-    Splice "Splice" 1 ANY;
+    Splice "Splice" 0 ANY;
     Top "Top" 2 2;
     // Features and feature sets.
     Console "Console" 0 ANY;
@@ -136,8 +140,10 @@ functions! {
     DomainName "DomainName" 2 4;
     Expects "Expects" 1 ANY;
     Feature "Feature" 1 ANY;
+    FeatureInFilter "FeatureInFilter" 2 2;
     FeatureSet "FeatureSet" 1 2;
     FeatureSetByName "FeatureSetByName" 2 4;
+    FilterBySubtypeCode "FilterBySubtypeCode" 2 2;
     GroupBy "GroupBy" 3 3;
     OrderBy "OrderBy" 2 2;
     Schema "Schema" 1 1;
@@ -147,19 +153,20 @@ functions! {
     // Geometry.
     Angle "Angle" 2 3;
     Area "Area" 1 2;
-    AreaGeodetic "AreaGeodetic" 1 2;
+    AreaGeodetic "AreaGeodetic" 1 3;
     Bearing "Bearing" 2 3;
     Buffer "Buffer" 2 3;
-    Centroid "Centroid" 1 1;
+    Centroid "Centroid" 1 2;
     Clip "Clip" 2 2;
     Contains "Contains" 2 2;
+    ConvertDirection "ConvertDirection" 3 3;
     ConvexHull "ConvexHull" 1 1;
     Crosses "Crosses" 2 2;
     Densify "Densify" 2 3;
     Difference "Difference" 2 2;
     Disjoint "Disjoint" 2 2;
     Distance "Distance" 2 3;
-    DistanceGeodetic "DistanceGeodetic" 2 3;
+    DistanceGeodetic "DistanceGeodetic" 2 4;
     DistanceToCoordinate "DistanceToCoordinate" 2 2;
     EnvelopeIntersects "EnvelopeIntersects" 2 2;
     Extent "Extent" 1 1;
@@ -169,7 +176,7 @@ functions! {
     Intersects "Intersects" 2 2;
     LabelPoint "LabelPoint" 1 1;
     Length "Length" 1 2;
-    LengthGeodetic "LengthGeodetic" 1 2;
+    LengthGeodetic "LengthGeodetic" 1 3;
     MultiPartToSinglePart "MultiPartToSinglePart" 1 1;
     Multipoint "Multipoint" 1 1;
     NearestCoordinate "NearestCoordinate" 2 2;
@@ -195,20 +202,18 @@ functions! {
 pub(super) const UNSUPPORTED: &[&str] = &[
     "Attachments",
     "BufferGeodetic",
-    "ConvertDirection",
     "Cut",
     "DensifyGeodetic",
-    "FeatureInFilter",
     "FeatureSetByAssociation",
     "FeatureSetById",
     "FeatureSetByPortalItem",
     "FeatureSetByRelationshipClass",
     "FeatureSetByRelationshipName",
-    "FilterBySubtypeCode",
     "GdbVersion",
     "GetEnvironment",
     "GetFeatureSet",
     "GetFeatureSetInfo",
+    "GetGroups",
     "GetUser",
     "Guid",
     "Hash",
@@ -223,6 +228,7 @@ pub(super) const UNSUPPORTED: &[&str] = &[
     "Portal",
     "QueryGraph",
     "Simplify",
+    "TimeReceived",
     "ToLocal",
     "TrackAccelerationAt",
     "TrackAccelerationWindow",
@@ -342,7 +348,7 @@ impl F {
 
     /// Whether it reads the coded values or subtypes of the feature's layer ([`super::Codes`]).
     pub(super) fn reads_codes(self) -> bool {
-        matches!(self, F::Domain | F::DomainCode | F::DomainName | F::SubtypeCode | F::SubtypeName | F::Subtypes)
+        matches!(self, F::Domain | F::DomainCode | F::DomainName | F::SubtypeCode | F::SubtypeName | F::Subtypes | F::FilterBySubtypeCode)
     }
 
     /// Whether what it gives depends on the time it runs.

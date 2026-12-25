@@ -12,9 +12,13 @@
 //! The files are hostile input: sizes, depth and counts are bounded, and lookups never panic.
 
 pub mod coverage;
+mod enums;
 mod labels;
 mod layout;
 mod open;
+mod popup;
+#[cfg(test)]
+mod popup_tests;
 mod raster;
 mod renderer;
 mod source;
@@ -63,6 +67,8 @@ pub struct Ctx<'a, 'i> {
     pub scene: bool,
     /// The map being read opens turned from north up.
     pub turned: bool,
+    /// A layer of the file goes by time: the settings of its maps' time sliders mean something.
+    pub timed: bool,
 }
 
 impl<'a, 'i> Ctx<'a, 'i> {
@@ -77,6 +83,7 @@ impl<'a, 'i> Ctx<'a, 'i> {
             passed: HashSet::new(),
             scene: false,
             turned: false,
+            timed: false,
         }
     }
 

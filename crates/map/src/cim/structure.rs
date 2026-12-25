@@ -7,15 +7,18 @@ use serde_json::Value;
 
 use super::open::Document;
 use super::{
-    ARCGIS_SCALE, Ctx, Project, ProjectGroup, ProjectLayer, Source, Style, coverage, kind, labels, layout, raster, renderer, source, strs,
-    symbol,
+    ARCGIS_SCALE, Ctx, Project, ProjectGroup, ProjectLayer, Source, Style, coverage, kind, labels, layout, popup, raster, renderer, source,
+    strs, symbol,
 };
+use crate::design::FeatureTemplate;
 use crate::effects::{Blend, DisplayFilter};
 use crate::qgis::{MAX_LAYERS, ProjectBookmark, StandIn};
 use rustgis_data::GeometryType;
 use rustgis_data::loss::LossCode;
 use rustgis_data::raster::{Crs, wkt};
 
+/// The most feature templates of a layer read.
+const MAX_TEMPLATES: usize = 500;
 /// The most maps of one project read, each a map of its own.
 pub const MAX_MAPS: usize = 50;
 /// The most bookmarks of a map read.
@@ -30,16 +33,16 @@ const MAX_ALIAS: usize = 1000;
 /// The most filters between scales of a layer read.
 const MAX_FILTERS: usize = 100;
 
-fn num(v: &Value, key: &str) -> Option<f64> {
+pub(super) fn num(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(Value::as_f64).filter(|n| n.is_finite())
 }
 
 /// Whether a setting is on; what the file leaves out is off.
-fn on(v: &Value, key: &str) -> bool {
+pub(super) fn on(v: &Value, key: &str) -> bool {
     v.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn list<'v>(v: &'v Value, key: &str) -> &'v [Value] {
+pub(super) fn list<'v>(v: &'v Value, key: &str) -> &'v [Value] {
     v.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
@@ -87,6 +90,7 @@ pub(super) fn reference(v: &Value) -> Reference {
 /// order. The layouts go with the first; what no reader used is noted.
 pub(super) fn read(doc: &Document, ctx: &mut Ctx) -> Vec<Project> {
     let mut projects = Vec::new();
+    ctx.timed = timed(doc);
     let headings = catalog(doc, ctx);
     for &at in doc.maps.iter().take(MAX_MAPS) {
         let Some(part) = doc.parts.get(at) else { continue };
@@ -140,6 +144,12 @@ pub(super) fn read(doc: &Document, ctx: &mut Ctx) -> Vec<Project> {
     projects
 }
 
+/// Whether a layer of the file goes by time.
+fn timed(doc: &Document) -> bool {
+    let uses = |v: &Value| v.get("timeDefinition").is_some_and(|t| on(t, "useTime"));
+    doc.parts.iter().any(|p| uses(&p.value) || p.value.get("featureTable").is_some_and(uses))
+}
+
 /// Reads a project's list of items and open views: answers how far its open flat views turn their
 /// maps, by the map's place in the document's parts.
 fn catalog(doc: &Document, ctx: &mut Ctx) -> HashMap<usize, f64> {
@@ -182,10 +192,6 @@ fn catalog(doc: &Document, ctx: &mut Ctx) -> HashMap<usize, f64> {
 /// Notes what of a part wasn't read, about the layer, map or layout it is.
 fn settle(v: &Value, ctx: &mut Ctx) {
     ctx.layer = strs(v, "name").unwrap_or_default().to_string();
-    // A ground surface gives heights to a scene; a flat map shows nothing of it.
-    if kind(v) == "CIMElevationSurfaceLayer" && !ctx.was_seen(v) && !ctx.scene {
-        ctx.pass(v);
-    }
     if kind(v) == "CIMBinaryReference" && !ctx.was_seen(v) && strs(v, "uRI").is_some_and(|u| u.to_ascii_lowercase().contains("metadata")) {
         ctx.pass(v);
         ctx.dropped(LossCode::DroppedArcgisSetting, "layers' metadata");
@@ -210,14 +216,15 @@ fn map(doc: &Document, v: &Value, ctx: &mut Ctx) -> Project {
     };
     let scene = strs(v, "defaultViewingMode").is_some_and(|m| m != "Map") || strs(v, "mapType").is_some_and(|m| m == "Scene");
     if scene {
-        ctx.scene = true;
-        ctx.approximated(LossCode::DroppedArcgis3d, "the scene, drawn as a flat map");
-    } else {
-        // Lighting, a camera over the ground and a globe's look: a flat map uses none of them.
-        for key in ["illumination", "defaultCamera", "surfaceColor", "editingElevation"] {
-            pass(v, key, ctx);
-        }
+        ctx.approximated(LossCode::DroppedArcgis3d, "the scene, drawn as a flat map, without its ground, heights, light and view");
     }
+    ctx.scene = scene;
+    // Lighting, a camera over the ground and a globe's look: a flat map uses none of them, and of a
+    // scene they went with the note above.
+    for key in ["illumination", "defaultCamera", "surfaceColor", "editingElevation"] {
+        pass(v, key, ctx);
+    }
+    datum_transforms(v, ctx);
     // How editing in Pro snaps and how its list of scales reads: no part of the map.
     for key in ["snappingProperties", "scaleFormat", "scales"] {
         pass(v, key, ctx);
@@ -225,9 +232,6 @@ fn map(doc: &Document, v: &Value, ctx: &mut Ctx) -> Project {
     // Maplex or standard: read with each label class.
     pass(v, "generalPlacementProperties", ctx);
     ctx.maplex = v.get("generalPlacementProperties").is_none_or(|p| kind(p) != "CIMStandardGeneralPlacementProperties");
-    if let Some(t) = v.get("timeDisplay").filter(|t| t.get("timeValue").is_none_or(plain) && t.get("fullTimeExtent").is_none_or(plain)) {
-        ctx.pass(t);
-    }
     if let Some(c) = v.get("backgroundColor") {
         project.background = symbol::colour(c, ctx).filter(|c| c.a() > 0);
     }
@@ -241,8 +245,70 @@ fn map(doc: &Document, v: &Value, ctx: &mut Ctx) -> Project {
     project
 }
 
+/// Notes the transformations between datums a map chose, once: RustGIS takes its own, which can put
+/// data a metre or so elsewhere. One that changes nothing isn't a choice.
+fn datum_transforms(v: &Value, ctx: &mut Ctx) {
+    let all = list(v, "datumTransforms");
+    all.iter().for_each(|t| ctx.pass(t));
+    let names = || {
+        let steps = all.iter().filter_map(|t| t.get("geoTransformation")).flat_map(|g| list(g, "geoTransforms"));
+        // NAD 1983 and ETRS 1989 to WGS 1984, their shifts all zero.
+        steps.filter(|s| !matches!(num(s, "wkid"), Some(1188.0 | 1149.0))).filter_map(|s| strs(s, "name"))
+    };
+    if let Some(first) = names().next() {
+        let first: String = first.chars().take(80).collect();
+        ctx.approximated(
+            LossCode::DroppedArcgisSetting,
+            format!(
+                "the datum transformations its map chose ({first}{}): RustGIS's own are used",
+                if names().any(|n| n != first) { " and others" } else { "" }
+            ),
+        );
+    }
+}
+
+/// The feature templates of a layer or table that give values: the tools and their options are each
+/// program's own, and one without values is any new feature.
+fn templates(v: &Value, key: &str, ctx: &mut Ctx) -> Vec<FeatureTemplate> {
+    let mut out: Vec<FeatureTemplate> = Vec::new();
+    for t in list(v, key).iter().filter(|t| matches!(kind(t), "CIMRowTemplate" | "CIMFeatureTemplate" | "CIMBasicFeatureTemplate")) {
+        ctx.pass(t);
+        if !list(t, "relationships").is_empty() {
+            ctx.dropped(LossCode::DroppedArcgisEditing, "related rows its feature templates make");
+        }
+        let items = t.get("defaultValues").map_or(&[][..], |d| list(d, "propertySetItems"));
+        let defaults: Vec<_> = items
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter_map(|[k, v]| Some((k.as_str()?.to_string(), v)))
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| (k, rustgis_data::Value::from_json(v)))
+            .collect();
+        if defaults.is_empty() {
+            continue;
+        }
+        if out.len() >= MAX_TEMPLATES {
+            ctx.dropped(LossCode::DroppedArcgisEditing, format!("its feature templates past the first {MAX_TEMPLATES}"));
+            continue;
+        }
+        let name: String = strs(t, "name").unwrap_or_default().trim().chars().take(200).collect();
+        let name = if name.is_empty() { "Template".to_string() } else { name };
+        // Two of one name would be one to choose.
+        let mut own = name.clone();
+        let mut n = 2;
+        while out.iter().any(|o| o.name.eq_ignore_ascii_case(&own)) {
+            own = format!("{name} ({n})");
+            n += 1;
+        }
+        let description = strs(t, "description").unwrap_or_default().chars().take(500).collect();
+        out.push(FeatureTemplate { name: own, description, defaults });
+    }
+    out
+}
+
 /// Whether an object says nothing beyond its type.
-fn plain(v: &Value) -> bool {
+pub(super) fn plain(v: &Value) -> bool {
     match v {
         Value::Object(o) => o.iter().all(|(k, v)| k == "type" || v.is_null()),
         Value::Null => true,
@@ -372,6 +438,8 @@ fn layers(doc: &Document, top: &[String], tables: &[String], reference_scale: f6
             visible: true,
             definition_query: query,
             aliases: fields(v, ctx),
+            popup: popup::read(v, v, ctx),
+            templates: templates(v, "rowTemplates", ctx),
             ..bare(v, uri, "table", at, None)
         });
     }
@@ -388,10 +456,8 @@ fn common(v: &Value, ctx: &mut Ctx) {
         pass(v, key, ctx);
     }
     // Where a scene stands it and how it is lit there.
-    if !ctx.scene {
-        for key in ["layerElevation", "layer3DProperties", "featureElevationExpressionInfo"] {
-            pass(v, key, ctx);
-        }
+    for key in ["layerElevation", "layer3DProperties", "featureElevationExpressionInfo"] {
+        pass(v, key, ctx);
     }
 }
 
@@ -469,6 +535,8 @@ fn bare(v: &Value, uri: &str, what: &str, source: Source, stand_in: Option<Stand
         stand_in,
         aliases: Vec::new(),
         display_filters: Vec::new(),
+        popup: None,
+        templates: Vec::new(),
     }
 }
 
@@ -524,12 +592,14 @@ fn fields(table: &Value, ctx: &mut Ctx) -> Vec<(String, String)> {
             ctx.dropped(LossCode::DroppedArcgisSetting, format!("the names its fields past the first {MAX_FIELDS} are shown by"));
             continue;
         }
-        if !on(f, "visible") {
-            ctx.dropped(LossCode::DroppedArcgisSetting, "its fields being hidden: its table shows them");
+        if !on(f, "visible") && !strs(f, "fieldName").is_some_and(popup::is_shape) {
+            ctx.dropped(
+                LossCode::DroppedArcgisSetting,
+                "fields hidden in its attribute table: it shows them, and its pop-up leaves them out",
+            );
         }
-        if let Some(n) = f.get("numberFormat").filter(|n| n.is_object() && !default_format(n)) {
-            let how: String = kind(n).chars().take(40).collect();
-            ctx.dropped(LossCode::DroppedArcgisSetting, format!("how its table writes numbers ({how})"));
+        if f.get("numberFormat").is_some_and(|n| n.is_object() && !default_format(n)) {
+            ctx.dropped(LossCode::DroppedArcgisSetting, "how its attribute table writes numbers");
         }
         if let (Some(name), Some(alias)) = (strs(f, "fieldName"), strs(f, "alias"))
             && !alias.trim().is_empty()
@@ -542,7 +612,7 @@ fn fields(table: &Value, ctx: &mut Ctx) -> Vec<(String, String)> {
 }
 
 /// Whether a number is written as Pro does unasked: whole, or to six decimals.
-fn default_format(n: &Value) -> bool {
+pub(super) fn default_format(n: &Value) -> bool {
     kind(n) == "CIMNumericFormat"
         && matches!(num(n, "roundingValue"), Some(0.0 | 6.0))
         && !["useSeparator", "showPlusSign", "zeroPad"].iter().any(|k| on(n, k))
@@ -664,6 +734,8 @@ fn layer(v: &Value, uri: &str, place: Place, reference_scale: f64, ctx: &mut Ctx
                 definition_query: query,
                 aliases: v.get("featureTable").map(|t| fields(t, ctx)).unwrap_or_default(),
                 display_filters: display_filters(v, ctx),
+                popup: popup::read(v, v.get("featureTable").unwrap_or(&Value::Null), ctx),
+                templates: templates(v, "featureTemplates", ctx),
                 ..bare(v, uri, "vector", source, Some(StandIn { geometry }))
             }
         }
