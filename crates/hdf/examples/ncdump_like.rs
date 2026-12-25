@@ -47,9 +47,19 @@ impl Files for Siblings {
 
 struct Options {
     header_only: bool,
-    float_digits: usize,
-    double_digits: usize,
+    float_digits: Option<usize>,
+    double_digits: Option<usize>,
     only: Option<Vec<String>>,
+}
+
+impl Options {
+    fn float_digits(&self) -> usize {
+        self.float_digits.unwrap_or(7)
+    }
+
+    fn double_digits(&self) -> usize {
+        self.double_digits.unwrap_or(15)
+    }
 }
 
 fn main() -> ExitCode {
@@ -63,7 +73,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Failure> {
-    let mut options = Options { header_only: false, float_digits: 7, double_digits: 15, only: None };
+    let mut options = Options { header_only: false, float_digits: None, double_digits: None, only: None };
     let (mut path, mut name) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -73,9 +83,9 @@ fn run() -> Result<(), Failure> {
             "-p" => {
                 let digits = value()?;
                 let (float, double) = digits.split_once(',').unwrap_or((&digits, ""));
-                options.float_digits = float.parse()?;
+                options.float_digits = Some(float.parse()?);
                 if !double.is_empty() {
-                    options.double_digits = double.parse()?;
+                    options.double_digits = Some(double.parse()?);
                 }
             }
             "-v" => options.only = Some(value()?.split(',').map(str::to_owned).collect()),
@@ -297,8 +307,8 @@ impl Dump<'_> {
                     Values::UInt(v) => format!("{}U", v[i]),
                     Values::Int64(v) => format!("{}LL", v[i]),
                     Values::UInt64(v) => format!("{}ULL", v[i]),
-                    Values::Float(v) => format!("{}f", with_point(general(v[i].into(), self.options.float_digits))),
-                    Values::Double(v) => with_point(general(v[i], self.options.double_digits)),
+                    Values::Float(v) => format!("{}f", with_point(general(v[i].into(), self.options.float_digits()))),
+                    Values::Double(v) => with_point(general(v[i], self.options.double_digits())),
                     Values::String(v) => string_text(v[i].as_deref()),
                     Values::User(v) => self.value(&v[i], a.datatype),
                     Values::Char(_) => String::new(),
@@ -366,8 +376,8 @@ impl Dump<'_> {
             (Value::Text(text), _) => string_text(Some(text)),
             (Value::Unset, _) => string_text(None),
             (Value::Integer(n), _) => n.to_string(),
-            (Value::Float(n), _) if datatype == Type::Float => float_data(*n, self.options.float_digits),
-            (Value::Float(n), _) => general(*n, self.options.double_digits),
+            (Value::Float(n), _) if datatype == Type::Float => float_data(*n, self.options.float_digits()),
+            (Value::Float(n), _) => general(*n, self.options.double_digits()),
             (value, _) => format!("{value:?}"),
         }
     }
@@ -587,22 +597,26 @@ impl Lines<'_> {
 struct Formats {
     float_digits: usize,
     double_digits: usize,
-    /// Digits after the point, from a `C_format` such as `%.2f`.
-    fixed: Option<usize>,
+    /// The variable's `C_format`, such as `%.2f`. Digits given to the program go before it.
+    format: Option<CFormat>,
     fill: Option<Values>,
 }
 
 impl Formats {
     fn new(v: &Variable, options: &Options) -> Self {
-        let format = v.attribute("C_format").and_then(Values::text);
-        let fixed = format.and_then(|f| f.trim_start_matches('%').strip_prefix('.')?.strip_suffix('f')?.parse().ok());
+        let given = match v.datatype {
+            Type::Float => options.float_digits.is_some(),
+            Type::Double => options.double_digits.is_some(),
+            _ => false,
+        };
+        let format = v.attribute("C_format").and_then(Values::text).filter(|_| !given).map(|f| CFormat::parse(&f));
         let fill = match v.attribute("_FillValue") {
             Some(fill) => Some(fill.clone()),
             // Every byte is a value unless the file says otherwise.
             None if matches!(v.datatype, Type::Byte | Type::UByte) => None,
             None => v.datatype.default_fill(),
         };
-        Self { float_digits: options.float_digits, double_digits: options.double_digits, fixed, fill }
+        Self { float_digits: options.float_digits(), double_digits: options.double_digits(), format, fill }
     }
 
     fn text(&self, dump: &Dump<'_>, values: &Values, i: usize, datatype: Type) -> String {
@@ -620,29 +634,130 @@ impl Formats {
                 }
             };
         }
+        let integer = |n: i128, wide: bool| match &self.format {
+            Some(format) => format.integer(n, wide),
+            None => n.to_string(),
+        };
         match values {
-            Values::Byte(v) => or_fill!(v, Byte, v[i].to_string()),
-            Values::Short(v) => or_fill!(v, Short, v[i].to_string()),
-            Values::Int(v) => or_fill!(v, Int, v[i].to_string()),
-            Values::UByte(v) => or_fill!(v, UByte, v[i].to_string()),
-            Values::UShort(v) => or_fill!(v, UShort, v[i].to_string()),
-            Values::UInt(v) => or_fill!(v, UInt, v[i].to_string()),
-            Values::Int64(v) => or_fill!(v, Int64, v[i].to_string()),
-            Values::UInt64(v) => or_fill!(v, UInt64, v[i].to_string()),
-            Values::Float(v) => match (&self.fill, self.fixed) {
+            Values::Byte(v) => or_fill!(v, Byte, integer(v[i].into(), false)),
+            Values::Short(v) => or_fill!(v, Short, integer(v[i].into(), false)),
+            Values::Int(v) => or_fill!(v, Int, integer(v[i].into(), false)),
+            Values::UByte(v) => or_fill!(v, UByte, integer(v[i].into(), false)),
+            Values::UShort(v) => or_fill!(v, UShort, integer(v[i].into(), false)),
+            Values::UInt(v) => or_fill!(v, UInt, integer(v[i].into(), false)),
+            Values::Int64(v) => or_fill!(v, Int64, integer(v[i].into(), true)),
+            Values::UInt64(v) => or_fill!(v, UInt64, integer(v[i].into(), true)),
+            Values::Float(v) => match (&self.fill, &self.format) {
                 (Some(Values::Float(fill)), _) if fill.first().is_some_and(|&f| is_fill!(v[i], f, f32)) => "_".into(),
-                (_, Some(places)) if v[i].is_finite() => format!("{:.places$}", v[i]),
+                (_, Some(format)) => format.float(v[i].into()),
                 _ => float_data(v[i].into(), self.float_digits),
             },
-            Values::Double(v) => match (&self.fill, self.fixed) {
+            Values::Double(v) => match (&self.fill, &self.format) {
                 (Some(Values::Double(fill)), _) if fill.first().is_some_and(|&f| is_fill!(v[i], f, f64)) => "_".into(),
-                (_, Some(places)) if v[i].is_finite() => format!("{:.places$}", v[i]),
+                (_, Some(format)) => format.float(v[i]),
                 _ => general(v[i], self.double_digits),
             },
             Values::String(v) => or_fill!(v, String, string_text(v[i].as_deref())),
             Values::User(v) => or_fill!(v, User, dump.value(&v[i], datatype)),
             Values::Char(v) => (v[i] as char).to_string(),
         }
+    }
+}
+
+/// A format of C's `printf` for one number.
+struct CFormat {
+    before: String,
+    after: String,
+    flags: String,
+    width: usize,
+    precision: Option<usize>,
+    long: bool,
+    conversion: char,
+}
+
+impl CFormat {
+    fn parse(text: &str) -> Self {
+        let (before, rest) = text.split_once('%').unwrap_or((text, ""));
+        let take = |text: &str, wanted: fn(char) -> bool| {
+            let end = text.find(|c| !wanted(c)).unwrap_or(text.len());
+            (text[..end].to_owned(), text[end..].to_owned())
+        };
+        let (flags, rest) = take(rest, |c| "-+ 0#".contains(c));
+        let (width, rest) = take(&rest, |c| c.is_ascii_digit());
+        let (precision, rest) = match rest.strip_prefix('.') {
+            Some(rest) => {
+                let (digits, rest) = take(rest, |c| c.is_ascii_digit());
+                (Some(digits.parse().unwrap_or(0).min(1000)), rest)
+            }
+            None => (None, rest),
+        };
+        let (length, rest) = take(&rest, |c| "hlLqjzt".contains(c));
+        let conversion = rest.chars().next();
+        Self {
+            before: before.to_owned(),
+            after: conversion.map_or("", |c| &rest[c.len_utf8()..]).to_owned(),
+            flags,
+            width: width.parse().unwrap_or(0).min(1000),
+            precision,
+            long: length.contains(['l', 'j', 'z', 't', 'q']),
+            conversion: conversion.unwrap_or('\0'),
+        }
+    }
+
+    fn pad(&self, negative: bool, prefix: &str, digits: &str, zeros: bool) -> String {
+        let sign = match negative {
+            true => "-",
+            false if self.flags.contains('+') => "+",
+            false if self.flags.contains(' ') => " ",
+            false => "",
+        };
+        let missing = self.width.saturating_sub(sign.len() + prefix.len() + digits.len());
+        let (left, zero, right) = match () {
+            () if self.flags.contains('-') => (0, 0, missing),
+            () if self.flags.contains('0') && zeros => (0, missing, 0),
+            () => (missing, 0, 0),
+        };
+        let (left, zero, right) = (" ".repeat(left), "0".repeat(zero), " ".repeat(right));
+        format!("{}{left}{sign}{prefix}{zero}{digits}{right}{}", self.before, self.after)
+    }
+
+    fn float(&self, n: f64) -> String {
+        let precision = self.precision.unwrap_or(6);
+        let size = n.abs();
+        let digits = match self.conversion.to_ascii_lowercase() {
+            _ if !n.is_finite() => if n.is_nan() { "nan" } else { "inf" }.to_owned(),
+            'f' => format!("{size:.precision$}"),
+            'g' => general(size, precision),
+            'e' => {
+                let text = format!("{size:.precision$e}");
+                let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+                let (sign, exponent) = exponent.strip_prefix('-').map_or(('+', exponent), |e| ('-', e));
+                format!("{mantissa}e{sign}{exponent:0>2}")
+            }
+            _ => return String::new(),
+        };
+        let digits = if self.conversion.is_ascii_uppercase() { digits.to_uppercase() } else { digits };
+        self.pad(n.is_sign_negative() && !n.is_nan(), "", &digits, n.is_finite())
+    }
+
+    fn integer(&self, n: i128, wide: bool) -> String {
+        // As the machine passes it: 32 bits, or 64.
+        let low = n as u32;
+        let bits = if wide && self.long { n as u64 } else { low.into() };
+        let sharp = self.flags.contains('#') && bits != 0;
+        let (negative, prefix, digits) = match self.conversion {
+            'd' | 'i' => {
+                let n = if self.long { i128::from(bits as i64) } else { i128::from(low as i32) };
+                (n < 0, "", n.unsigned_abs().to_string())
+            }
+            'u' => (false, "", bits.to_string()),
+            'x' => (false, if sharp { "0x" } else { "" }, format!("{bits:x}")),
+            'X' => (false, if sharp { "0X" } else { "" }, format!("{bits:X}")),
+            'o' => (false, if sharp { "0" } else { "" }, format!("{bits:o}")),
+            _ => return String::new(),
+        };
+        let digits = format!("{digits:0>width$}", width = self.precision.unwrap_or(1));
+        self.pad(negative, prefix, &digits, self.precision.is_none())
     }
 }
 
