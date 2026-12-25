@@ -32,9 +32,9 @@ fn a_point_layer_takes_a_minimum_size() {
     assert_eq!(least(&s, "Cities"), None, "null: off");
     assert!(serde_json::to_value(&s.project).unwrap().get("requires").is_none());
     assert!(!saved(&s, "Cities"), "off again isn't written");
-    for bad in [json!(3), json!(73), json!("x"), json!(true), json!(false), json!([6])] {
+    for bad in [json!(0.5), json!(73), json!("x"), json!(true), json!(false), json!([6])] {
         let err = s.run("labels.placement", &json!({"layer": "Cities", "minSize": bad})).unwrap_err();
-        assert!(err.to_string().contains("minSize must be a number of points from 4 to 72"), "{bad}: {err}");
+        assert!(err.to_string().contains("minSize must be a number of points from 1 to 72"), "{bad}: {err}");
         assert_eq!(least(&s, "Cities"), None);
     }
 }

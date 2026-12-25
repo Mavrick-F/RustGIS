@@ -5545,6 +5545,31 @@ impl RasterLayer {
             && !self.mask_hides_all()
     }
 
+    /// The classes its style itself names, for a raster whose data isn't there.
+    fn styled_classes(&self) -> Vec<(Rgba, String)> {
+        let luts = self.style.drawn_luts();
+        let drawn = |c: Rgba| RasterStyle::drawn_color(&luts, c);
+        match &self.style.renderer {
+            RasterRenderer::UniqueValues { values, .. } => {
+                let label = |v: f64| self.style.renderer.class_label_for_value(v).map_or_else(|| fmt_num(v), str::to_owned);
+                values.iter().filter(|(v, _)| !self.style.mask.hides(*v as f32)).map(|(v, c)| (drawn(*c), label(*v))).collect()
+            }
+            RasterRenderer::Classify { ramp, breaks, class_labels, class_colors, .. } => {
+                // Where its lowest class starts is in its data.
+                let range = |i: usize, to: f64| match i.checked_sub(1).and_then(|i| breaks.get(i)) {
+                    Some(from) => format!("{} – {}", fmt_num(*from), fmt_num(to)),
+                    None => format!("≤ {}", fmt_num(to)),
+                };
+                let class = |(i, to): (usize, &f64)| {
+                    let color = class_colors.get(&i).copied().unwrap_or_else(|| ramp.pick(i, breaks.len()));
+                    (drawn(color), class_labels.get(&i).cloned().unwrap_or_else(|| range(i, *to)))
+                };
+                breaks.iter().enumerate().map(class).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// The classes a layout's legend lists for this raster (#1679): the Layers pane's class rows
     /// ([`RasterLayer::legend`]), a colour and a label each, in the renderer's order. `None` for a
     /// renderer that draws no classes (a stretch, a hillshade, RGB bands), which a colorbar keys.
@@ -5565,8 +5590,8 @@ impl RasterLayer {
         if !self.style.renderer.draws_classes() {
             return None;
         }
-        // Not read (yet): no class known.
-        let Some(r) = self.data.as_ref() else { return Some(Vec::new()) };
+        // Not read (yet): the classes its style names, none known to be in it.
+        let Some(r) = self.data.as_ref() else { return Some(if all_classes { self.styled_classes() } else { Vec::new() }) };
         let masked = self.masked_stats();
         let stats = |band: usize| masked.as_ref().and_then(|m| m.first()).or_else(|| r.bands.get(band).map(|b| &b.stats));
         match &self.style.renderer {
@@ -6629,6 +6654,17 @@ mod tests {
     /// A layout's legend lists a classified raster's classes as the Layers pane draws them (#1679):
     /// those the raster holds, or every class of a Unique Values or Classify renderer with
     /// `all_classes`; a colour table the values it holds either way; a ramp or bands none.
+    #[test]
+    fn a_missing_rasters_styled_classes_are_listed() {
+        let mut rl = RasterLayer::missing(None, None, "gone".into());
+        let green = Rgba::rgb(0, 128, 0);
+        let class_labels = BTreeMap::from([(RasterRenderer::exact_value_key(1.0), "Forest".to_string())]);
+        rl.style.renderer =
+            RasterRenderer::UniqueValues { band: 0, ramp: Ramp::Greys, values: vec![(1.0, green), (2.0, green)], class_labels };
+        assert_eq!(rl.legend_classes(true).unwrap(), [(green, "Forest".to_string()), (green, "2".to_string())]);
+        assert_eq!(rl.legend_classes(false).unwrap(), []);
+    }
+
     #[test]
     fn legend_classes_are_the_panes_rows_the_raster_holds() {
         let gt = GeoTransform { origin_x: 10.0, origin_y: 50.0, pixel_width: 0.5, pixel_height: -0.5 };

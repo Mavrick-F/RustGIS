@@ -3591,7 +3591,7 @@ fn jenks(sorted: &[f64], k: usize) -> Vec<f64> {
 }
 
 /// The label sizes `labels.style` accepts, in points (Labeling › Text Symbol).
-pub const LABEL_SIZE: std::ops::RangeInclusive<f64> = 4.0..=72.0;
+pub const LABEL_SIZE: std::ops::RangeInclusive<f64> = 1.0..=72.0;
 
 /// The most label classes a layer keeps besides its Default class.
 pub const MAX_LABEL_CLASSES: usize = 64;

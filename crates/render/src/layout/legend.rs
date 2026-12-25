@@ -1763,6 +1763,11 @@ pub(super) fn legend_rows_headed<'a>(
         let patches = opts.patches.of(&l.name);
         let details = details.and_then(|d| d.of(&l.name));
         let entries = entries.into_iter().map(|mut en| {
+            // With its own spacing it stands as ArcGIS draws it, a raster's patches without an edge.
+            if opts.spacing.is_some() && l.is_raster() {
+                en.symbol.stroke_width = 0.0;
+                en.symbol.stroke = Rgba::TRANSPARENT;
+            }
             let patch = patches.and_then(|p| p.for_row(&en.label)).copied();
             // Nested sizes keep their labels, which is said.
             let detail = details.and_then(|d| d.get(&en.label));

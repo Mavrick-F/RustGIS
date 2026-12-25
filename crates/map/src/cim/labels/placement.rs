@@ -340,9 +340,8 @@ fn maplex_polygon(m: &Value, class: &mut LabelClass, ctx: &mut Ctx) {
     };
     let fixed = flag(m, "enablePolygonFixedPosition");
     class.other_positions = !fixed;
-    // One that may go outside its polygon goes round it, not near its place inside.
-    let outside = flag(m, "canPlaceLabelOutsidePolygon");
-    class.in_view = (!fixed && !outside).then(|| parts(word(m, "multiPartOption")));
+    // One that may go outside its polygon is still tried in the middle of what shows of it first.
+    class.in_view = (!fixed).then(|| parts(word(m, "multiPartOption")));
 }
 
 /// Which parts of a polygon are labelled, as either engine names it.
@@ -533,7 +532,7 @@ mod tests {
         let of = |more| labels(true, GeometryType::Polygon, more).0.default.parts_in_view();
         assert_eq!(of(json!({"multiPartOption": "OneLabelPerPart"})), Some(LabelParts::Each));
         assert_eq!(of(json!({"enablePolygonFixedPosition": true})), None);
-        assert_eq!(of(json!({"canPlaceLabelOutsidePolygon": true})), None);
+        assert_eq!(of(json!({"canPlaceLabelOutsidePolygon": true})), Some(LabelParts::Largest));
         let (_, n) =
             labels(true, GeometryType::Polygon, json!({"polygonPlacementMethod": "RepeatAlongBoundary", "canTruncateLabel": true}));
         assert_eq!(n, 2);

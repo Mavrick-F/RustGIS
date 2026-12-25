@@ -5532,12 +5532,12 @@ fn label_size_stays_within_what_text_symbol_shows() {
     // anything outside is brought back to the nearest end.
     let mut s = world();
     let size = |s: &Session| s.map().layers.iter().find(|l| l.name == "Countries").map(|l| f64::from(l.labels.default.size));
-    for (given, kept) in [(72.0, 72.0), (100.0, 72.0), (1.0, 4.0)] {
+    for (given, kept) in [(72.0, 72.0), (100.0, 72.0), (0.5, 1.0)] {
         s.run("labels.style", &json!({"layer": "Countries", "size": given})).unwrap();
         assert_eq!(size(&s), Some(kept), "size {given}");
     }
     let range = rustgis_map::symbology::LABEL_SIZE;
-    assert_eq!((*range.start(), *range.end()), (4.0, 72.0));
+    assert_eq!((*range.start(), *range.end()), (1.0, 72.0));
 }
 
 #[test]

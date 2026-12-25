@@ -88,7 +88,7 @@ fn compare(s: &mut Session, layout: &str, reference: &Path, name: &str, a: &Args
     let at = |end: &str| a.out.join(format!("{name}{end}"));
     let (pdf, ours, ours_words) = (at(".test.pdf"), at(".test.png"), at(".test.json"));
     let (theirs, theirs_words, diff) = (at(".ref.png"), at(".ref.json"), at(".diff.png"));
-    s.run("layout.export", &json!({"layout": layout, "path": pdf.to_string_lossy(), "dpi": 150, "allPages": false}))?;
+    s.run("layout.export", &json!({"layout": layout, "path": pdf.to_string_lossy(), "dpi": 384, "allPages": false}))?;
     let draw = a.tools.join("pdfref.py");
     python(&draw, &[reference, &theirs, &theirs_words], false)?;
     python(&draw, &[&pdf, &ours, &ours_words], false)?;

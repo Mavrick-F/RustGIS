@@ -99,9 +99,14 @@ fn scale_bar(v: &Value, bar: &str, ctx: &mut Ctx) -> ElementKind {
     let size = |key: &str, usual: f64| num(v, key).unwrap_or(usual).max(0.0);
     let line = look_of(if bar == "CIMScaleLine" { "lineSymbol" } else { "frameSymbol" }, ctx).stroke;
     let shows = |what: &str| word(v, "markFrequency").contains(what);
+    if !matches!(word(v, "markFrequency"), "" | "None" | "Divisions" | "DivisionsAndSubdivisions")
+        || !matches!(word(v, "labelFrequency"), "" | "Divisions" | "DivisionsAndFirstMidpoint")
+    {
+        ctx.approximated(APPROXIMATED, "where a scale bar has its numbers and marks".to_string());
+    }
     let marks = ScaleMarks {
         // (A mark is as wide as the bar's line.)
-        division: if bar == "CIMScaleLine" { size("divisionMarkHeight", 7.0) } else { 0.0 },
+        division: if bar == "CIMScaleLine" && word(v, "markFrequency") != "None" { size("divisionMarkHeight", 7.0) } else { 0.0 },
         subdivision: if bar == "CIMScaleLine" && shows("Subdivision") { size("subdivisionMarkHeight", 5.0) } else { 0.0 },
         width: line.map_or(1.0, |(_, w)| w),
         bar: size("barHeight", 10.0),

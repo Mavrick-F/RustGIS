@@ -396,3 +396,47 @@ fn a_layers_moved_data_is_read_where_the_import_is_told() {
     assert!(e.to_string().contains("no layer Rivers"), "{e}");
     assert!(s.run("project.importArcgis", &json!({"text": file, "sources": {"Towns": 5}})).is_err());
 }
+
+/// A page of a map frame, a legend and a text in the font `font`.
+fn page_file(font: &str) -> String {
+    let mut file: Value = serde_json::from_str(&layer_file("gone")).unwrap();
+    let ring = |x: f64, y: f64| json!({"rings": [[[x, y], [x + 3.0, y], [x + 3.0, y + 2.0], [x, y + 2.0], [x, y]]]});
+    let symbol = json!({"type": "CIMSymbolReference", "symbol": {"type": "CIMTextSymbol", "fontFamilyName": font, "height": 10,
+        "verticalAlignment": "Bottom", "horizontalAlignment": "Left"}});
+    let item = json!({"type": "CIMHorizontalLegendItem", "name": "Towns", "layer": "CIMPATH=map/a.json", "isVisible": true,
+        "showLayerName": true, "showGroupLayerName": true, "labelSymbol": symbol, "groupLayerNameSymbol": symbol});
+    let text = json!({"type": "CIMParagraphTextGraphic", "text": "Some words", "symbol": symbol, "shape": ring(1.0, 8.0)});
+    file["type"] = json!("CIMLayoutDocument");
+    file["layerDefinitions"][1]["renderer"]["label"] = json!(" ");
+    file["mapDefinitions"] = json!([{"type": "CIMMap", "name": "Main", "uRI": "CIMPATH=map/map.json", "layers": ["CIMPATH=map/g.json"],
+        "spatialReference": {"wkid": 4326}}]);
+    file["layoutDefinition"] = json!({"type": "CIMLayout", "name": "Page", "uRI": "CIMPATH=layout/page.json",
+        "page": {"type": "CIMPage", "height": 11, "width": 8.5, "units": {"uwkid": 109008}}, "elements": [
+        {"type": "CIMMapFrame", "name": "Frame", "visible": true, "uRI": "CIMPATH=map/map.json", "frame": ring(1.0, 1.0),
+            "view": {"type": "CIMMapView", "viewableObjectPath": "CIMPATH=map/map.json", "viewingMode": "Map",
+                "camera": {"type": "CIMViewCamera", "x": 5, "y": 6, "scale": 100_000}}},
+        {"type": "CIMLegend", "name": "Legend", "visible": true, "mapFrame": "Frame", "frame": ring(1.0, 4.0), "items": [item]},
+        {"type": "CIMGraphicElement", "name": "Text", "visible": true, "graphic": text}]});
+    file.to_string()
+}
+
+#[test]
+fn a_page_keeps_its_legend_and_says_which_fonts_are_missing() {
+    use rustgis_map::layout::{ElementKind, TextVAlign};
+    let mut s = sample();
+    let out = s.run("project.importArcgis", &json!({"text": page_file("No Such Font"), "dir": "/nowhere"})).unwrap();
+    let page = s.project.layouts.iter().find(|l| l.name == "Page").unwrap();
+    let spacing = page.elements.iter().find_map(|e| if let ElementKind::Legend { spacing, .. } = &e.kind { spacing.clone() } else { None });
+    let spacing = spacing.unwrap();
+    // Its group's name is over it, and its blank label leaves its patch alone.
+    assert_eq!((spacing.group_over("Towns"), spacing.is_bare("Towns")), (Some("Base"), true));
+    assert!(page.elements.iter().any(|e| matches!(e.kind, ElementKind::Text { valign: TextVAlign::Top, .. })));
+    let fonts = |out: &Value| out["notes"].to_string().matches("in the font").count();
+    assert_eq!(fonts(&out), 1, "{}", out["notes"]);
+    assert!(out["notes"].to_string().contains("No Such Font"));
+    // A font that is here is no loss.
+    if let Some(here) = rustgis_render::families::installed().first() {
+        let out = s.run("project.importArcgis", &json!({"text": page_file(&here.name), "dir": "/nowhere"})).unwrap();
+        assert_eq!(fonts(&out), 0, "{}", out["notes"]);
+    }
+}
