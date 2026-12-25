@@ -292,7 +292,7 @@ fn a_services_reference_scale_is_its_symbols() {
         let v = json!({"id": 0, "name": "Wells", "type": "Feature Layer", "geometryType": "esriGeometryPoint", "referenceScale": scale,
             "url": "https://e.org/arcgis/rest/services/W/MapServer/0",
             "drawingInfo": {"renderer": {"type": "simple", "symbol": dot(1)}, "scaleSymbols": scaled}});
-        let (maps, report) = read(&json!({"mapName": "W", "layers": [v]}));
+        let (maps, report) = read(&json!({"url": "https://e.org/arcgis/rest/services/W/MapServer", "layers": [v]}));
         assert!(report.notes.is_empty(), "{:?}", report.notes);
         maps[0].layers[0].style.reference_scale
     };
@@ -308,7 +308,7 @@ fn unique_values_draw_class_by_class() {
         let mut v = json!({"id": 0, "name": "Wells", "type": "Feature Layer", "geometryType": "esriGeometryPoint",
             "url": "https://e.org/arcgis/rest/services/W/MapServer/0", "drawingInfo": {"renderer": renderer}});
         v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-        read(&json!({"mapName": "W", "layers": [v]})).0[0].layers[0].style.class_order
+        read(&json!({"url": "https://e.org/arcgis/rest/services/W/MapServer", "layers": [v]})).0[0].layers[0].style.class_order
     };
     assert_eq!(order(json!({})), crate::ClassOrder::LastOnTop);
     assert_eq!(order(json!({"canScaleSymbols": false})), crate::ClassOrder::FirstOnTop);
