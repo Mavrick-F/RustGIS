@@ -500,7 +500,7 @@ fn character(v: &Value, ctx: &mut Ctx) -> Vec<Piece> {
     let to = Affine::scale(num_or(v, "scaleX", 1.0), 1.0).then(anchor(v, size, size, ctx));
     if !glyph::is_symbol_font(font, code) {
         let Some(ch) = char::from_u32(code) else { return Vec::new() };
-        let glyph = Glyph::new(ch, &styled(v));
+        let glyph = Glyph { ink_middle: true, ..Glyph::new(ch, &styled(v)) };
         return vec![
             Piece::Glyph { glyph, size, at: [0.0, 0.0], angle: 0.0, colour: c, outline: outline.map(|p| (p.colour, p.width)) }
                 .moved(anchor(v, size, size, ctx), 1.0),

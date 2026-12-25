@@ -164,7 +164,20 @@ fn draw(dir: &Path, out: &Path, id: &str) -> Res<()> {
         answer
     } else {
         let text = collection(dir, &case)?.to_string();
-        s.run("project.importArcgis", &json!({"text": text, "name": "case"})).map_err(|e| e.to_string())?
+        let answer = s.run("project.importArcgis", &json!({"text": text, "name": "case"})).map_err(|e| e.to_string())?;
+        if case["tier"] == "service" {
+            // Its features came as a web map's own; its classes draw in a map service's order, as
+            // the importer reads one.
+            let mut service = Session::new(Project::default());
+            let text = read(&dir.join("service.json"))?.to_string();
+            service.run("project.importArcgis", &json!({"text": text, "name": "service"})).map_err(|e| e.to_string())?;
+            for l in &mut s.map_mut().layers {
+                if let Some(of) = service.map().layers.iter().find(|of| of.name == l.name) {
+                    l.class_order = of.class_order;
+                }
+            }
+        }
+        answer
     };
     let num = |v: &Value| v.as_f64().unwrap_or_default();
     let wkid = case["wkid"].as_i64().unwrap_or(3857);

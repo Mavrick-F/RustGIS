@@ -364,3 +364,17 @@ fn a_map_service_draws_its_classes_by_value() {
     assert_eq!(order(values(["1", "0"])), Some(crate::ClassOrder::FirstOnTop));
     assert_eq!(order(values(["0", "1"])), Some(crate::ClassOrder::LastOnTop));
 }
+
+#[test]
+fn a_picture_cut_to_whole_points_is_as_large_as_its_image() {
+    use base64::Engine as _;
+    let sized = |pixels: u32, points: i32| {
+        let mut head = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        head.extend([pixels.to_be_bytes(), pixels.to_be_bytes()].concat());
+        let data = base64::engine::general_purpose::STANDARD.encode(head);
+        let s = json!({"type": "esriPMS", "imageData": data, "contentType": "image/png", "width": points, "height": points});
+        let made = draw::renderer(&json!({"type": "simple", "symbol": s}), "esriGeometryPoint", &mut Notes::default());
+        made["symbol"]["symbol"]["symbolLayers"][0]["size"].as_f64()
+    };
+    assert_eq!((sized(23, 17), sized(32, 24), sized(32, 12)), (Some(17.25), Some(24.0), Some(12.0)));
+}
