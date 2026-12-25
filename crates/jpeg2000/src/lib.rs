@@ -8,8 +8,19 @@
 //! An [`Image`] is cheap to clone, `Send` and `Sync`: windows decode from several threads at once
 //! through `&self`, and share one bounded cache of tile headers.
 
+mod block;
+mod boxes;
+mod decode;
+mod geometry;
+mod header;
 mod image;
+mod mq;
+mod packet;
+mod progression;
+mod read;
 mod source;
+mod tile;
+mod wavelet;
 
 pub use image::{Boxes, Channel, ChannelKind, Colourspace, Component, Control, Decoded, Image, Mapping, Need, Palette, Plane, Request};
 pub use source::Source;
