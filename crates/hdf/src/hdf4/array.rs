@@ -208,7 +208,7 @@ impl Array {
                 src.prepare(&ranges)?;
                 let mut out = self.filled(total, &self.fill)?;
                 let (depth, span) = self.runs(&along);
-                if depth == 0 && span == total as u64 {
+                if depth == 0 && span == total as u64 && from_strides == to_strides {
                     body.read_into(src, self.first(&along), &mut out)?;
                     return Ok(out);
                 }
