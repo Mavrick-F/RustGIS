@@ -780,7 +780,7 @@ fn params_for(spec: &ToolSpec, params: &Value, built_in: bool) -> Result<Value, 
     Ok(Value::Object(p))
 }
 
-pub use tools::JOIN_FIELD_ALIASES;
+pub use tools::{JOIN_FIELD_ALIASES, point_inside};
 
 /// Whether a parameter key is declared by `spec` or accepted as a valid parameter alias.
 pub fn is_accepted_param(spec: &ToolSpec, key: &str) -> bool {
