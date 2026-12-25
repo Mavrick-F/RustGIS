@@ -1,0 +1,37 @@
+[package]
+name = "rustgis-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Prototype: serves a RustGIS project over OGC API Features, OGC API Tiles and the Esri FeatureServer REST API"
+
+[lints]
+workspace = true
+
+# A library too, so the tests in `tests/` drive the same server the program runs.
+[lib]
+name = "rustgis_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustgis-server"
+path = "src/main.rs"
+
+[dependencies]
+rustgis-engine = { workspace = true }
+rustgis-data = { workspace = true }
+rustgis-geom = { workspace = true }
+rustgis-map = { workspace = true }
+rustgis-tiles = { workspace = true }
+serde_json = { workspace = true }
+miniz_oxide = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+rusqlite = { workspace = true }
+geo = { workspace = true }
+# HTTP/1.1 request heads; already in Cargo.lock.
+httparse = "1.10"
+# Password hashes (PBKDF2) and signed tokens, and the random bytes they need; already in Cargo.lock.
+hmac = "0.13"
+getrandom = "0.4"

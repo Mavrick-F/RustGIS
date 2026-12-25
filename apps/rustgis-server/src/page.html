@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RustGIS server</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#10191e);--ink:light-dark(#121212,#e9eef0);--sea:light-dark(#e3ecf0,#18262e);--rule:light-dark(#c3d0d6,#33454f);--hot:#e3120b}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;display:grid;grid-template-columns:minmax(0,1fr) 380px;height:100vh}
+#map{position:relative;background:var(--sea);overflow:hidden;touch-action:none}
+canvas{position:absolute;inset:0;width:100%;height:100%;cursor:grab}
+#zoom{position:absolute;left:12px;top:12px;display:grid;gap:6px}
+button{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--rule);border-radius:6px;min-width:44px;min-height:44px;cursor:pointer}
+button:focus-visible{outline:3px solid var(--hot)}
+aside{padding:20px;overflow-y:auto;border-left:1px solid var(--rule)}
+h1{font-size:26px;line-height:1.1;margin:0 0 4px}
+h2{font-size:17px;margin:22px 0 6px}
+p{margin:0 0 8px}
+code{display:block;font:14px/1.4 ui-monospace,monospace;overflow-wrap:anywhere;padding:8px 10px;background:var(--sea);border-radius:6px;user-select:all}
+ul{list-style:none;margin:0;padding:0}
+li{padding:6px 0;border-bottom:1px solid var(--rule)}
+label{display:flex;gap:8px;align-items:center}
+label span{margin-left:auto;font-size:14px}
+#state{font-size:14px}
+#state b{color:var(--hot)}
+@media(max-width:800px){body{grid-template-columns:minmax(0,1fr);grid-template-rows:55vh auto;height:auto}aside{border-left:0;border-top:1px solid var(--rule)}}
+</style>
+</head>
+<body>
+<div id="map"><canvas id="c" aria-label="Map of the served layers"></canvas><div id="zoom"><button id="in" aria-label="Zoom in">+</button><button id="out" aria-label="Zoom out">−</button></div></div>
+<aside>
+<h1 id="title">RustGIS server</h1>
+<p id="state" role="status">Connecting…</p>
+<h2>Connect</h2>
+<p>ArcGIS REST (QGIS: Layer › Add Layer › Add ArcGIS REST Server Layer)</p>
+<code id="esri"></code>
+<p style="margin-top:10px">OGC API Features (QGIS: Add WFS / OGC API Features Layer)</p>
+<code id="ogc"></code>
+<h2>Layers</h2>
+<ul id="layers"></ul>
+<h2>Edits seen since this page opened</h2>
+<ul id="edits"><li>None yet. Edit a feature in a connected client and it shows here within two seconds.</li></ul>
+</aside>
+<script>
+{
+const $ = id => document.getElementById(id), canvas = $('c'), g = canvas.getContext('2d');
+const R = 6378137, X = lon => R * lon * Math.PI / 180, Y = lat => R * Math.log(Math.tan(Math.PI / 4 + Math.max(-85, Math.min(85, lat)) * Math.PI / 360));
+const lon = x => x / R * 180 / Math.PI, lat = y => (2 * Math.atan(Math.exp(y / R)) - Math.PI / 2) * 180 / Math.PI;
+// Most features drawn of one layer: past it the page says so.
+const MOST = 5000;
+let view = { x: 0, y: 2e6, scale: 40000 }, world = null, seen = 0, first = true, timer = 0;
+const data = new Map(), hidden = new Set(), marks = new Map();
+
+const color = (c, f) => Array.isArray(c) ? `rgba(${c[0]},${c[1]},${c[2]},${(c[3] ?? 255) / 255})` : f;
+function symbol(layer, p) {
+  const r = layer.drawing.renderer;
+  if (r.type === 'uniqueValue') return (r.uniqueValueInfos.find(u => String(p[r.field1]) === u.value) || { symbol: r.defaultSymbol }).symbol;
+  if (r.type === 'classBreaks') return (r.classBreakInfos.find(b => p[r.field] <= b.classMaxValue) || r.classBreakInfos.at(-1)).symbol;
+  return r.symbol;
+}
+function draw() {
+  const w = canvas.clientWidth, h = canvas.clientHeight, d = devicePixelRatio || 1;
+  if (canvas.width !== Math.round(w * d) || canvas.height !== Math.round(h * d)) { canvas.width = Math.round(w * d); canvas.height = Math.round(h * d); }
+  g.setTransform(d, 0, 0, d, 0, 0);
+  g.clearRect(0, 0, w, h);
+  const at = c => [(X(c[0]) - view.x) / view.scale + w / 2, h / 2 - (Y(c[1]) - view.y) / view.scale];
+  for (const layer of world ? [...world.layers].reverse() : []) {
+    if (hidden.has(layer.at)) continue;
+    for (const f of data.get(layer.at)?.features || []) {
+      if (!f.geometry) continue;
+      const s = symbol(layer, f.properties), t = f.geometry.type, c = f.geometry.coordinates;
+      if (t.endsWith('Point')) {
+        for (const p of t === 'Point' ? [c] : c) {
+          const [x, y] = at(p), mark = marks.get(layer.at + ':' + f.id);
+          g.beginPath(); g.arc(x, y, Math.max(1.5, s.size / 1.6), 0, 7);
+          g.fillStyle = color(s.color, '#2e6f8e'); g.fill();
+          g.lineWidth = s.outline?.width || 0; g.strokeStyle = color(s.outline?.color, '#fff'); if (g.lineWidth) g.stroke();
+          if (mark > Date.now()) { g.beginPath(); g.arc(x, y, 14, 0, 7); g.lineWidth = 3; g.strokeStyle = '#e3120b'; g.stroke(); }
+        }
+        continue;
+      }
+      const parts = t === 'LineString' ? [c] : t === 'MultiPolygon' ? c.flat() : c;
+      g.beginPath();
+      for (const part of parts) part.forEach((p, i) => { const [x, y] = at(p); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+      const line = t.endsWith('Polygon') ? s.outline : s;
+      if (t.endsWith('Polygon')) { g.fillStyle = color(s.color, '#ccc'); g.fill('evenodd'); }
+      const marked = marks.get(layer.at + ':' + f.id) > Date.now();
+      g.lineWidth = marked ? 3 : line?.width || 0.5; g.strokeStyle = marked ? '#e3120b' : color(line?.color, '#667');
+      g.stroke();
+    }
+  }
+}
+async function load(layer) {
+  const w = canvas.clientWidth * view.scale / 2, h = canvas.clientHeight * view.scale / 2;
+  const box = [lon(view.x - w), lat(view.y - h), lon(view.x + w), lat(view.y + h)].map((v, i) => Math.max(i % 2 ? -90 : -180, Math.min(i % 2 ? 90 : 180, v)));
+  const r = await fetch(`ogc/collections/${encodeURIComponent(layer.id)}/items?limit=${MOST}&bbox=${box.join(',')}`);
+  if (!r.ok) throw new Error(`${layer.name}: ${r.status}`);
+  const next = await r.json(), before = data.get(layer.at);
+  if (before && !first) {
+    const old = new Map(before.features.map(f => [f.id, f.edited]));
+    for (const f of next.features) f.edited = f.properties.EditDate;
+    for (const f of next.features) if (f.edited && (f.edited > (old.get(f.id) || '')) && Date.now() - Date.parse(f.edited) < 60000) {
+      marks.set(layer.at + ':' + f.id, Date.now() + 8000);
+      note(`${layer.name} ${f.id} ${old.has(f.id) ? 'changed' : 'added'} by ${f.properties.Editor}`);
+    }
+  } else for (const f of next.features) f.edited = f.properties.EditDate;
+  data.set(layer.at, next);
+}
+function note(text) {
+  if (!seen++) $('edits').replaceChildren();
+  const li = document.createElement('li');
+  li.textContent = `${new Date().toLocaleTimeString()}  ${text}`;
+  $('edits').prepend(li);
+  while ($('edits').children.length > 30) $('edits').lastChild.remove();
+}
+function list() {
+  $('layers').replaceChildren(...world.layers.map(l => {
+    const li = document.createElement('li'), label = document.createElement('label'), box = document.createElement('input'), n = document.createElement('span');
+    box.type = 'checkbox'; box.checked = !hidden.has(l.at);
+    box.onchange = () => { box.checked ? hidden.delete(l.at) : hidden.add(l.at); draw(); };
+    const shown = data.get(l.at)?.numberMatched > MOST ? `first ${MOST} in view` : l.editable ? 'editable' : 'read only';
+    n.textContent = `${l.count.toLocaleString()} · ${shown}`;
+    label.append(box, l.name, n); li.append(label);
+    return li;
+  }));
+}
+async function refresh(force) {
+  try {
+    const r = await fetch('live');
+    if (!r.ok) throw new Error(r.status === 401 ? 'sign in' : `status ${r.status}`);
+    const next = await r.json(), before = world;
+    world = next;
+    if (first) {
+      $('title').textContent = next.title;
+      $('esri').textContent = `${location.origin}/arcgis/rest/services/${next.service}/FeatureServer`;
+      $('ogc').textContent = `${location.origin}/ogc`;
+    }
+    // Only layers edited since are read again.
+    const stale = next.layers.filter(l => force || !before || before.layers.find(b => b.at === l.at)?.edited !== l.edited);
+    for (const l of stale) {
+      const was = before?.layers.find(b => b.at === l.at);
+      if (was && was.count > l.count) note(`${l.name}: ${was.count - l.count} deleted`);
+    }
+    await Promise.all(stale.map(load));
+    if (stale.length) { list(); draw(); setTimeout(draw, 8100); }
+    $('state').innerHTML = '<b>●</b> Live';
+    $('state').append(`, ${next.generation} edit${next.generation === 1 ? "" : "s"} kept so far`);
+    first = false;
+  } catch (e) { $('state').textContent = `Not connected: ${e.message}`; }
+}
+const moved = () => { draw(); clearTimeout(timer); timer = setTimeout(() => refresh(true), 300); };
+function zoom(by, x = canvas.clientWidth / 2, y = canvas.clientHeight / 2) {
+  const dx = x - canvas.clientWidth / 2, dy = canvas.clientHeight / 2 - y, next = Math.max(0.1, Math.min(80000, view.scale * by));
+  view.x += dx * (view.scale - next); view.y += dy * (view.scale - next); view.scale = next;
+  moved();
+}
+let held = null;
+canvas.onpointerdown = e => { held = [e.clientX, e.clientY]; canvas.setPointerCapture(e.pointerId); };
+canvas.onpointermove = e => {
+  if (!held) return;
+  view.x -= (e.clientX - held[0]) * view.scale; view.y += (e.clientY - held[1]) * view.scale;
+  held = [e.clientX, e.clientY]; moved();
+};
+canvas.onpointerup = canvas.onpointercancel = () => held = null;
+canvas.addEventListener('wheel', e => { e.preventDefault(); zoom(Math.exp(e.deltaY / 500), e.offsetX, e.offsetY); }, { passive: false });
+$('in').onclick = () => zoom(0.5); $('out').onclick = () => zoom(2);
+new ResizeObserver(draw).observe(canvas);
+refresh().then(() => setInterval(refresh, 2000));
+}
+</script>
+</body>
+</html>
