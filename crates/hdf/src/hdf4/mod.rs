@@ -601,13 +601,15 @@ impl<'a> Builder<'a> {
         }
         for reference in self.directory.of(IMAGE_GROUP) {
             let members = self.members((IMAGE_GROUP, reference));
+            // The library numbers those it has a name for too.
+            let number = count;
+            count += 1;
             let Some(members) = self.kept(members, &format!("the image {reference}"))? else { continue };
             if members.iter().any(|(&tag, &r)| (tag == IMAGE || tag == COMPRESSED_IMAGE) && named.contains(&(tag, r))) {
                 continue;
             }
             let group = self.places.get(&(IMAGE_GROUP, reference)).copied().unwrap_or(0);
-            let result = self.image(&format!("Raster Image #{count}"), group, &members, Vec::new());
-            count += 1;
+            let result = self.image(&format!("Raster Image #{number}"), group, &members, Vec::new());
             self.kept(result, &format!("the image {reference}"))?;
         }
         Ok(())
