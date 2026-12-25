@@ -147,7 +147,9 @@ impl File {
                 if c.address()?.is_some() {
                     notes.push(DRIVER.to_owned());
                 }
-                c.address()?;
+                // The root group's entry starts with where its name is. The specification gives that
+                // the width of an address, but files give it the width of a length.
+                c.length()?;
                 root = c.address()?;
                 extension = None;
             }

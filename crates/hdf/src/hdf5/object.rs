@@ -202,7 +202,7 @@ impl Object {
             },
         )?;
         self.shared.prepare(src, nodes.iter().map(|&at| (at, 8)))?;
-        let entry = 2 * u64::from(widths.offset) + 24;
+        let entry = u64::from(widths.length) + u64::from(widths.offset) + 24;
         for address in nodes {
             let head = self.shared.metadata(src, address, 8)?;
             let mut c = self.shared.cursor(&head);
@@ -214,7 +214,7 @@ impl Object {
             let mut c = self.shared.cursor(&node);
             c.skip(8)?;
             for _ in 0..count {
-                let name = text(heap.text(c.uint(widths.offset.into())?)?);
+                let name = text(heap.text(c.length()?)?);
                 let object = c.address()?;
                 let cache = c.u32()?;
                 c.skip(4)?;
