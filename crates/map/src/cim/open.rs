@@ -49,7 +49,7 @@ pub struct Document {
 
 /// An address as it is looked up: without its `CIMPATH=`, slashes one way, in lower case (Pro
 /// writes one part's address in more than one case).
-fn address(uri: &str) -> String {
+pub(super) fn address(uri: &str) -> String {
     let uri = uri.trim();
     let uri = match uri.get(..8) {
         Some(p) if p.eq_ignore_ascii_case("CIMPATH=") => uri.get(8..).unwrap_or_default(),

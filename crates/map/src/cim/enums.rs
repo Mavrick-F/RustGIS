@@ -655,7 +655,7 @@ pub const PROPERTIES: &[Property] = &[
     p("exclusionSymbolPatch", "PatchShape", Use::Noted { usual: "Default", code: LossCode::ApproximatedArcgisElement, text: "the shapes of a legend's patches" }, "CIMChartRenderer CIMClassBreaksRenderer CIMDotDensityRenderer CIMProportionalRenderer"),
     p("expressionEngine", "LabelExpressionEngine", Use::Read, "CIMLabelClass"),
     p("extensionLineOption", "DimensionPartOptions", Use::Whole, "CIMDimensionStyle"),
-    p("extentIndicatorType", "ExtentIndicatorType", Use::Noted { usual: "Frame", code: LossCode::ApproximatedArcgisElement, text: "extent indicators that are points" }, "CIMExtentIndicator"),
+    p("extentIndicatorType", "ExtentIndicatorType", Use::Read, "CIMExtentIndicator"),
     p("extentOptions", "ExtentFitType", Use::Read, "CIMSpatialMapSeries"),
     p("extentOptions", "ExtentFitType", Use::Whole, "CIMBookmarkMapSeries"),
     p("externalColorMixMode", "ExternalColorMixMode", Use::Whole, "CIMMaterialProperties"),

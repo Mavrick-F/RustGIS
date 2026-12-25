@@ -18,6 +18,7 @@ fn curved(line: &[(f32, f32)]) -> Candidate {
         row: 0,
         remove_duplicates: None,
         marks_point: false,
+        keeps_in: false,
         repel: None,
         ground: None,
         key: (1, 0, 0, 0),

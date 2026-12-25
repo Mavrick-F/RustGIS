@@ -2617,13 +2617,19 @@ fn land_legend(s: &Session, layout: &mut rustgis_map::layout::Layout, read: &qgi
     let mut said: Vec<(String, String)> = Vec::new();
     let mut unnamed: Vec<String> = Vec::new();
     let mut over: Vec<(String, String)> = Vec::new();
+    let mut groups: Vec<(String, String)> = Vec::new();
+    let mut bare: Vec<String> = Vec::new();
     for listed in &read.layers {
         let index = home.layer(&listed.uri).or_else(|| home.layers.iter().position(|(_, n)| *n == listed.name));
         let Some(came) = index.and_then(|i| home.came_in.iter().find(|c| c.index == i)) else { continue };
         for l in came.ids.iter().filter_map(|id| map.layer(*id)) {
             if !order.contains(&l.name) {
                 order.push(l.name.clone());
-                said.extend(listed.label.clone().map(|label| (l.name.clone(), label)));
+                match listed.label.clone() {
+                    Some(label) if label.is_empty() => bare.push(l.name.clone()),
+                    label => said.extend(label.map(|label| (l.name.clone(), label))),
+                }
+                groups.extend(listed.group.clone().map(|text| (l.name.clone(), text)));
                 unnamed.extend(listed.unnamed.then(|| l.name.clone()));
                 over.extend(listed.heading.clone().map(|text| (l.name.clone(), text)));
             }
@@ -2640,6 +2646,7 @@ fn land_legend(s: &Session, layout: &mut rustgis_map::layout::Layout, read: &qgi
         if let Some(s) = spacing {
             s.unnamed = unnamed;
             s.over = over;
+            (s.groups, s.bare) = (groups, bare);
         }
     }
 }
@@ -2671,7 +2678,10 @@ fn layout_picture(pictures: &mut Pictures, picture: &str, dir: Option<&str>) -> 
             let (read, tried) = match checked_annotation_picture(picture, dir) {
                 Err(why) => (Err(format!("{}: {why}", qgis::picture_named(picture))), 0),
                 Ok(qgis::ImageSource::Base64) => {
-                    (super::graphics::picture(&json!({"image": picture.strip_prefix("base64:").unwrap_or_default()})), picture.len())
+                    let given = picture.strip_prefix("base64:").unwrap_or_default();
+                    // ArcGIS keeps pictures it was given in other ways as bitmaps.
+                    let png = rustgis_render::png_of_bmp(given);
+                    (super::graphics::picture(&json!({"image": png.as_deref().unwrap_or(given)})), picture.len())
                 }
                 Ok(qgis::ImageSource::File(path)) => {
                     let len = std::fs::metadata(&path).ok().map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX));

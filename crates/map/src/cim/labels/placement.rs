@@ -250,9 +250,15 @@ fn kinds(m: &Value, along: bool, area: bool, ctx: &mut Ctx) {
     let contour = along && is("lineFeatureType", &["Contour"]);
     let anchored = area && flag(m, "enablePolygonFixedPosition");
     for (on, what) in [
-        (contour && is("contourAlignmentType", &["Uphill"]), "contour labels turned uphill, drawn upright on the page"),
+        (
+            contour && is("contourAlignmentType", &["Uphill", "Downhill"]),
+            "contour labels turned up or down their slopes, drawn upright on the page",
+        ),
         (contour && is("contourLadderType", &["Straight", "Curved"]), "contour labels in ladders, each placed on its own"),
-        (along && is("lineFeatureType", &["Street", "StreetAddress", "River"]), "street, address and river labels, placed as other lines'"),
+        (
+            along && is("lineFeatureType", &["Street", "StreetAddressRange", "River"]),
+            "street, address and river labels, placed as other lines'",
+        ),
         (
             area && is("polygonFeatureType", &["LandParcel", "River", "Boundary"]),
             "land parcel, river and boundary labels, placed as other polygons'",

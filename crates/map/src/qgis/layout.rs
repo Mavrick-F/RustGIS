@@ -80,6 +80,10 @@ pub struct ListedLayer {
     /// Whether the text its renderer has over its classes shows, and that text.
     pub headed: bool,
     pub heading: Option<String>,
+    /// Whether the name of its group shows over the first of the group's layers, and that name, on
+    /// that first one.
+    pub grouped: bool,
+    pub group: Option<String>,
 }
 
 /// What an ArcGIS layout's map frame shows.
