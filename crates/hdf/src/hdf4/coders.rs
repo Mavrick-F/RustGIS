@@ -1,0 +1,179 @@
+//! HDF4's own ways to compress an element: run lengths, skipping Huffman and n-bit.
+
+use crate::{Result, format_error, zeroed};
+
+/// How a compressed element's bytes were made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Coder {
+    None,
+    Rle,
+    /// The run lengths of raster images from before the other coders.
+    RasterRle,
+    /// Each number keeps only some of its bits.
+    NBit(NBit),
+    /// Skipping Huffman, with as many trees as a number has bytes.
+    Huffman(usize),
+    Deflate(u32),
+    Szip(Szip),
+    /// One this reader doesn't undo.
+    Other(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NBit {
+    /// Bytes of a number.
+    pub size: usize,
+    /// Whether the bits above repeat the highest one kept, or else are all as `ones` says.
+    pub signed: bool,
+    pub ones: bool,
+    /// The highest bit kept, counted from the lowest, and how many there are.
+    pub start: u32,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Szip {
+    pub mask: u32,
+    pub scanline: u32,
+    pub bits: u8,
+    pub block: u8,
+}
+
+fn early<T>() -> Result<T> {
+    format_error("compressed data ends early")
+}
+
+/// Refuses a length that `raw` bytes can't unpack to, before memory is asked for it.
+pub(super) fn check_ratio(raw: usize, times: usize, len: usize) -> Result<()> {
+    if raw.saturating_mul(times) < len {
+        return format_error(format!("{raw} compressed bytes are too few for {len}"));
+    }
+    Ok(())
+}
+
+/// The first `len` bytes of a run-length stream. A first byte of 128 and up stands for that many
+/// less 128, and `repeats` more, of the next one; a smaller one for that many bytes, and
+/// `plain` more, as they are.
+pub(super) fn rle(raw: &[u8], len: usize, repeats: usize, plain: usize) -> Result<Vec<u8>> {
+    check_ratio(raw.len(), 65, len)?;
+    let mut out = zeroed(len)?;
+    let (mut from, mut at) = (0, 0);
+    while at < len {
+        let Some(&head) = raw.get(from) else { return early() };
+        from += 1;
+        let count = usize::from(head & 127) + if head > 127 { repeats } else { plain };
+        let end = (at + count).min(len);
+        let Some(to) = out.get_mut(at..end) else { return early() };
+        if head > 127 {
+            let Some(&value) = raw.get(from) else { return early() };
+            to.fill(value);
+            from += 1;
+        } else {
+            let Some(bytes) = raw.get(from..from + to.len()) else { return early() };
+            to.copy_from_slice(bytes);
+            from += count;
+        }
+        at = end;
+    }
+    Ok(out)
+}
+
+/// The first `len` bytes of numbers that kept only some bits.
+pub(super) fn nbit(raw: &[u8], len: usize, coder: &NBit) -> Result<Vec<u8>> {
+    let bits = coder.size as u32 * 8;
+    if !(1..=8).contains(&coder.size) || coder.count == 0 || coder.start >= bits || coder.count > coder.start + 1 {
+        return format_error("n-bit data keeps bits its numbers don't have");
+    }
+    check_ratio(raw.len(), bits as usize, len)?;
+    let mut out = zeroed(len)?;
+    let low = coder.start + 1 - coder.count;
+    let kept = u64::MAX >> (64 - coder.count);
+    let above = u64::MAX.checked_shl(coder.start + 1).unwrap_or(0);
+    let below = (1_u64 << low) - 1;
+    let (mut held, mut have, mut from) = (0_u128, 0_u32, raw.iter());
+    for to in out.chunks_mut(coder.size) {
+        while have < coder.count {
+            let Some(&byte) = from.next() else { return early() };
+            held = held << 8 | u128::from(byte);
+            have += 8;
+        }
+        have -= coder.count;
+        let value = (held >> have) as u64 & kept;
+        let high = if coder.signed { value >> (coder.count - 1) == 1 } else { coder.ones };
+        let whole = value << low | if high { above } else { 0 } | if coder.ones { below } else { 0 };
+        for (to, from) in to.iter_mut().zip(whole.to_be_bytes().into_iter().skip(8 - coder.size)) {
+            *to = from;
+        }
+    }
+    Ok(out)
+}
+
+/// Where the leaves of a [`Splay`] tree start: one for each byte.
+const LEAVES: usize = 256;
+
+/// A tree of prefix codes that moves the bytes it meets toward the root, from D. W. Jones,
+/// "Application of splay trees to data compression", Communications of the ACM 31(8), 1988.
+struct Splay {
+    left: [u16; 2 * LEAVES],
+    right: [u16; 2 * LEAVES],
+    up: [u16; 2 * LEAVES],
+}
+
+impl Splay {
+    /// The tree HDF4 starts with: node 0 is the root, with itself and a balanced tree from node 1
+    /// below it, so that every byte's first code is a 1 and then its bits.
+    fn new() -> Self {
+        let mut tree = Self { left: [0; 2 * LEAVES], right: [0; 2 * LEAVES], up: [0; 2 * LEAVES] };
+        for (n, up) in tree.up.iter_mut().enumerate() {
+            *up = n as u16 / 2;
+        }
+        for (n, (left, right)) in tree.left.iter_mut().zip(&mut tree.right).enumerate().take(LEAVES) {
+            (*left, *right) = (2 * n as u16, 2 * n as u16 + 1);
+        }
+        tree
+    }
+
+    /// Follows bits from the root to a leaf, then halves the length of the way there.
+    fn next(&mut self, mut bit: impl FnMut() -> Option<bool>) -> Option<u8> {
+        let mut at = 0_u16;
+        while usize::from(at) < LEAVES {
+            let side = if bit()? { &self.right } else { &self.left };
+            at = *side.get(usize::from(at))?;
+        }
+        let byte = usize::from(at) - LEAVES;
+        while at != 0 {
+            let parent = *self.up.get(usize::from(at))?;
+            if parent == 0 {
+                break;
+            }
+            // Changes places with the parent's sibling.
+            let above = *self.up.get(usize::from(parent))?;
+            let (left, right) = (self.left.get_mut(usize::from(above))?, self.right.get_mut(usize::from(above))?);
+            let other = std::mem::replace(if *left == parent { right } else { left }, at);
+            let (left, right) = (self.left.get_mut(usize::from(parent))?, self.right.get_mut(usize::from(parent))?);
+            *(if *left == at { left } else { right }) = other;
+            *self.up.get_mut(usize::from(at))? = above;
+            *self.up.get_mut(usize::from(other))? = parent;
+            at = above;
+        }
+        u8::try_from(byte).ok()
+    }
+}
+
+/// The first `len` bytes of a skipping Huffman stream: byte n uses tree n modulo `trees`.
+pub(super) fn huffman(raw: &[u8], len: usize, trees: usize) -> Result<Vec<u8>> {
+    if !(1..=64).contains(&trees) {
+        return format_error(format!("skipping Huffman data with {trees} trees"));
+    }
+    check_ratio(raw.len(), 8, len)?;
+    let mut out = zeroed(len)?;
+    let mut trees: Vec<Splay> = (0..trees).map(|_| Splay::new()).collect();
+    let mut bits = raw.iter().flat_map(|&byte| (0..8).rev().map(move |n| byte >> n & 1 == 1));
+    for row in out.chunks_mut(trees.len()) {
+        for (to, tree) in row.iter_mut().zip(&mut trees) {
+            let Some(byte) = tree.next(|| bits.next()) else { return early() };
+            *to = byte;
+        }
+    }
+    Ok(out)
+}

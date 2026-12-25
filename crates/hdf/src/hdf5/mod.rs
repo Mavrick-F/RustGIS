@@ -19,7 +19,7 @@ mod header;
 mod heap;
 mod object;
 #[cfg(not(target_arch = "wasm32"))]
-mod parallel;
+pub(crate) mod parallel;
 mod region;
 mod space;
 mod values;
