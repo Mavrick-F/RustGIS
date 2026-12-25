@@ -1110,6 +1110,26 @@ fn perspective_reports_shapefile_open_failure() {
     assert!(map.layers[0].source.as_ref().unwrap().error.is_some());
 }
 
+/// A map opened with one layer's shapefile missing still shows its others; an export says it.
+#[test]
+fn a_layer_known_to_be_missing_leaves_the_others_on_screen() {
+    let mut map = Map::new("missing");
+    let mut ds = Dataset::new("there", GeometryType::Point, vec![]);
+    ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+    map.add_dataset(ds);
+    let id = map.add_dataset(Dataset::new("gone", GeometryType::Point, vec![]));
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = SourceLayer::default();
+    source.path = Some(dir.path().join("missing.shp").display().to_string());
+    source.error = Some("not found".into());
+    map.layer_mut(id).unwrap().source = Some(source);
+    let view = View { width: 60.0, height: 60.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 80.0), sky: false };
+    let shown = render(&mut map, &view).unwrap();
+    assert!(shown.pixmap.pixel(30, 30) != shown.pixmap.pixel(2, 2), "the other layer's point is drawn");
+    assert!(map.layer(id).unwrap().source.as_ref().unwrap().error.is_some());
+    assert!(render_png(&mut map, &view).unwrap_err().contains("missing.shp"));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn hidden_source_error_does_not_replace_an_unrelated_drawing_failure() {

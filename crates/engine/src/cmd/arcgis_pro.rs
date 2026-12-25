@@ -202,7 +202,7 @@ fn moved(projects: &mut [rustgis_map::qgis::Project], sources: &Value) -> Result
         let mut found = false;
         for l in projects.iter_mut().flat_map(|m| &mut m.layers) {
             if l.name.eq_ignore_ascii_case(layer) || qgis::same_address(&l.id, layer) {
-                l.source = rustgis_map::qgis::Source::File { path: path.to_string(), layer: None, subset: None, ignored: Vec::new() };
+                l.source = cim::Source::File { path: path.to_string(), layer: None, subset: None, ignored: Vec::new() };
                 found = true;
             }
         }
