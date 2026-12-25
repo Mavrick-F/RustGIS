@@ -246,7 +246,7 @@ fn square(side: f64) -> Path {
 /// A regular polygon with a corner at `angle` degrees, `r` from its middle.
 fn polygon(n: u32, r: f64, angle: f64) -> Path {
     let at = |i: u32| (angle + 360.0 * f64::from(i) / f64::from(n)).to_radians().sin_cos();
-    ring(&(0..n).map(|i| at(i)).map(|(sin, cos)| [r * cos, r * sin]).collect::<Vec<_>>())
+    ring(&(0..n).map(at).map(|(sin, cos)| [r * cos, r * sin]).collect::<Vec<_>>())
 }
 
 /// A star of `n` points, one up.
