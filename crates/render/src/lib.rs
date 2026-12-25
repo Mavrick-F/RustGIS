@@ -24706,6 +24706,9 @@ mod tests {
         m.layer_mut(id).unwrap().class_order = rustgis_map::ClassOrder::LastOnTop;
         assert_eq!(top(&mut m), red, "the last class");
         assert_eq!(m.layers[0].rows_by_class(3, |_| true), Some(vec![2, 1, 0]));
+        m.layer_mut(id).unwrap().class_order = rustgis_map::ClassOrder::FirstOnTop;
+        assert_eq!(top(&mut m), green, "the first class");
+        m.layer_mut(id).unwrap().class_order = rustgis_map::ClassOrder::LastOnTop;
         assert_eq!(m.layers[0].rows_by_class(3, |r| r != 1), Some(vec![2, 0]), "those drawn alone");
     }
 
@@ -25869,8 +25872,6 @@ mod layer_tone_tests;
 #[cfg(test)]
 mod transparent_tests;
 
-#[cfg(test)]
-mod class_order_tests;
 #[cfg(test)]
 mod cluster_tests;
 #[cfg(test)]
