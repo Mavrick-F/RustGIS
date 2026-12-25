@@ -2937,11 +2937,6 @@ mod tests {
             ("layer.addData", "Picker queues reads. Direct reads can run inline (#5705)"),
             ("layer.reloadData", "Layer controls and watcher queue reloads. Inline by ID (#5705)"),
             ("model.run", "Model pane prepares a copy. Inline by ID (#5705)"),
-            ("profile.alongLine", "Profile pane owns the chart job. Inline by ID (#5705)"),
-            ("profile.alongSelected", "Profile pane owns the chart job. Inline by ID (#5705)"),
-            ("profile.autoComplete", "Profile pane owns the chart job. Inline by ID (#5705)"),
-            ("profile.create", "Profile pane owns the chart job. Inline by ID (#5705)"),
-            ("profile.crossSection", "Profile pane owns the chart job. Inline by ID (#5705)"),
             ("raster.gcpFit", "Georeference pane queues the fit. Inline by ID (#5705)"),
             ("raster.georeference", "Georeference pane queues the warp. Inline by ID (#5705)"),
             ("script.run", "Script pane prepares a copy. Inline by ID (#5705)"),
@@ -2982,6 +2977,11 @@ mod tests {
         s.run("layer.copySymbology", &json!({"layer": source_id})).unwrap();
         let polygon_id = s.map_mut().add_dataset(polygon);
 
+        let mut transect = Dataset::new("Transect", GeometryType::Polyline, vec![]);
+        transect.push(Some(Geometry::Line(vec![vec![Coord::new(0.5, 0.5), Coord::new(1.5, 1.5)]])), vec![]);
+        let transect_id = s.map_mut().add_dataset(transect);
+        s.map_mut().layer_mut(transect_id).unwrap().selection = vec![0];
+
         app.reads_off_frame = true;
         app.probe_background_dispatch = true;
         let mut missing = Vec::new();
@@ -2998,6 +2998,10 @@ mod tests {
                 "layer.pasteSymbology" => json!({"layer": polygon_id}),
                 "layer.zoomTo" | "layer.loadAll" => json!({"layer": 1}),
                 "layout.frameZoom" => json!({"to": "layer", "layer": 1}),
+                "profile.alongLine" | "profile.alongSelected" => json!({"layer": dem_id, "lines": "Transect"}),
+                "profile.autoComplete" | "profile.create" | "profile.crossSection" => {
+                    json!({"layer": dem_id, "points": [[0.5, 0.5], [1.5, 1.5]]})
+                }
                 "raster.spectral" => json!({"layer": dem_id}),
                 "style.apply" => json!({"layer": polygon_id, "name": "Areas"}),
                 _ => json!({}),

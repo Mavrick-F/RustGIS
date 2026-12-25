@@ -5582,6 +5582,13 @@ impl RustGisApp {
             if id == "info.chart" {
                 return readjob::run_info_chart(self, params, infocharts::asking(self));
             }
+            // Profiles over a raster read in place show the chart as their file read lands.
+            if id.starts_with("profile.")
+                && let Some(command) = rustgis_engine::cmd::spec(id).filter(|command| command.declares_background_work())
+                && rustgis_engine::cmd::workspace::profile_reads_ahead(&self.session, command.id, &params)
+            {
+                return workspacepanes::start_profile_read(self, command.id, params);
+            }
             if id == "data.similar" {
                 return readjob::run(self, "data.similar", params);
             }

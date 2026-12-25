@@ -100,15 +100,21 @@ pub struct WorkspaceState {
 /// progress and Cancel, and the profile shown as it lands ([`profile_ran`]); any other runs here at
 /// once. Each is numbered, so an older one landing late doesn't replace a newer one.
 fn run_profile(app: &mut RustGisApp, command: &'static str, p: Value) {
-    app.ws.profile_request = app.ws.profile_request.wrapping_add(1);
     #[cfg(not(target_arch = "wasm32"))]
     if rustgis_engine::cmd::workspace::profile_reads_ahead(&app.session, command, &p) {
-        (app.ws.profile, app.ws.message) = (None, None);
-        // The answer here is only that it started (or why it didn't, which lands too).
-        let _ = crate::readjob::run_profile(app, command, p, app.ws.profile_request);
+        let _ = start_profile_read(app, command, p);
         return;
     }
+    app.ws.profile_request = app.ws.profile_request.wrapping_add(1);
     app.ws.profile = run(app, command, p).and_then(first_profile);
+}
+
+/// Starts the file read for either the pane or a profile command invoked by ID.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn start_profile_read(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Value, String> {
+    app.ws.profile_request = app.ws.profile_request.wrapping_add(1);
+    (app.ws.profile, app.ws.message) = (None, None);
+    crate::readjob::run_profile(app, command, p, app.ws.profile_request)
 }
 
 /// The profile the pane draws of what a `profile.*` command answered: Profile Along Selected Lines
@@ -1453,7 +1459,7 @@ mod tests {
     /// whose read can't start is refused, said in the pane.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_profile_from_the_pane_reads_the_file_first() {
+    fn a_profile_by_id_and_from_the_pane_reads_the_file_first() {
         use rustgis_engine::data::{loss::LossCode, raster};
         const N: u32 = 256;
         let grid = |n: u32, z: Vec<f32>| {
@@ -1494,7 +1500,7 @@ mod tests {
         let top = |app: &RustGisApp| app.ws.profile.as_ref().and_then(|p| p["max"].as_f64());
         // This is the window's thread, as `run_inner` marks it: the command waits for no file here.
         app.session.statistics_need_read_ahead(true);
-        run_profile(&mut app, "profile.create", params.clone());
+        app.run("profile.create", params.clone()).unwrap();
         assert_eq!(crate::readjob::under_way(&app), Some("Create Profile"), "read on its thread first");
         assert!(app.ws.profile.is_none(), "the profile comes as it lands: {:?}", app.ws.profile);
         landed(&mut app);
