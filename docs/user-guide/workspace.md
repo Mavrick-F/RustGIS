@@ -317,6 +317,32 @@ or the first supported variable when those choices are absent. Imported Zarr sto
 one at a time with a 128 MiB download-buffer limit; larger slices must be reduced or opened
 through the desktop data workflow.
 
+### ArcGIS Pro layers and maps
+
+Choose **Project › New › ArcGIS Pro Layers…** or drop a `.lyrx` or `.mapx` file to
+make a new map. Undo removes the map. The command line, Python and scripts can run
+`project.importArcgis={"path":"places.mapx"}`. With inline JSON or XML (`text`) or
+base64 (`data`), pass `dir` for the folder that holds the data.
+
+The desktop reads local feature data referenced by the document, including shapefiles,
+GeoJSON and named layers in GeoPackages and file geodatabases. Only open documents
+you trust. The Assistant and MCP cannot approve hidden file reads.
+The browser receives the document through the file picker. It cannot read neighbouring
+files. Unavailable data leaves an empty layer and a notice.
+
+The importer reads feature layers, groups, visibility, transparency, simple symbols,
+unique values and manual breaks. It uses solid RGB fills and strokes and round point
+markers. A layer with no renderer takes the default symbol. A unique value can come
+from a field or a simple concatenation such as `$feature.city + ", " + $feature.state`.
+Other expressions, marker artwork, labels, pop-ups, tables and raster layers are among
+the details reported in Messages. The returned `notes` give the layer, loss code and count.
+Check the result before saving. The original document is never changed.
+
+The reader accepts CIM 2 and 3 documents up to 8 MiB, less when memory is tight.
+It limits nesting to 48 levels, groups to eight levels, layer definitions to 512 and
+structural tokens to 200,000. Split a larger map into layer files. Project archives,
+layouts, style libraries and web maps are outside this command.
+
 ### QGIS projects and styles
 
 A QGIS project (`.qgs`, or a `.qgz` archive) opens as a new map of the current project: **Open**

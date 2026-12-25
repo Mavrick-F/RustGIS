@@ -2777,6 +2777,10 @@ impl Session {
     /// panic restores it. A command run by itself (not as a part of another) that changes the
     /// project, or reaches a file or a service, goes into the session's log (#797).
     pub fn run(&mut self, id: &str, params: &Value) -> CmdResult {
+        // Before the policy plan or the journal makes a copy of inline document text.
+        if id == crate::cmd::arcgis_pro::ID {
+            crate::cmd::arcgis_pro::check_size(params)?;
+        }
         self.command_epilogue(id, params, |s| {
             let native_maintenance = s.depth == 0 && s.policy_ingress_idle();
             // Before every command, a script's or task's too: one before it in the same script may

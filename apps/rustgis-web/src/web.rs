@@ -1634,6 +1634,8 @@ fn services(
                     rustgis_ui_egui::tl!("RustGIS items")
                 };
                 rfd::AsyncFileDialog::new().add_filter(label, exts)
+            } else if purpose == "arcgisProject" {
+                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("ArcGIS Pro layers"), crate::picker::ARCGIS_PROJECT_EXTS)
             } else if purpose == "qgisProject" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("QGIS project"), crate::picker::QGIS_PROJECT_EXTS)
             } else if purpose == "ramp" {

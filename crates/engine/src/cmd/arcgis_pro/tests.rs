@@ -1,0 +1,253 @@
+//! Hand-written examples from the CIM v2/v3 document and symbol specifications.
+use super::*;
+use crate::Project;
+use rustgis_map::{Renderer, Rgba};
+use serde_json::json;
+
+struct Folder(std::path::PathBuf);
+impl Folder {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("rustgis-cim-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("towns.geojson"),r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Lima","n":7},"geometry":{"type":"Point","coordinates":[-77,-12]}}]}"#).unwrap();
+        Self(dir)
+    }
+    fn params(&self, layer: Value) -> Value {
+        json!({"dir":self.0,"text":json!({"type":"CIMLayerDocument","version":"3.2.0","layers":["CIMPATH=map/towns.json"],"layerDefinitions":[layer]}).to_string()})
+    }
+}
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn layer() -> Value {
+    json!({"type":"CIMFeatureLayer","uRI":"CIMPATH=map/towns.json","name":"Towns","featureTable":{
+        "type":"CIMFeatureTable","dataConnection":{"type":"CIMStandardDataConnection","workspaceFactory":"FileSystem","workspaceConnectionString":"DATABASE=.","dataset":"towns.geojson"}
+    }})
+}
+
+fn symbol() -> Value {
+    json!({"type":"CIMSymbolReference","symbol":{"type":"CIMPointSymbol","symbolLayers":[
+        {"type":"CIMVectorMarker","enable":true,"size":9,"markerGraphics":[{"type":"CIMMarkerGraphic","symbol":{"type":"CIMPolygonSymbol","symbolLayers":[
+            {"type":"CIMSolidFill","color":{"type":"CIMRGBColor","values":[20,60,120,100]}},
+            {"type":"CIMSolidStroke","width":1.5,"color":{"type":"CIMRGBColor","values":[10,20,30,100]}}
+        ]}}]}
+    ]}})
+}
+
+#[test]
+fn arcgis_no_renderer_opens_data_and_undo_removes_the_map() {
+    let f = Folder::new("default");
+    let mut s = Session::new(Project::default());
+    let maps = s.project.maps.len();
+    let out = s.run(ID, &f.params(layer())).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    assert_eq!(s.map().layer_by_name("Towns").unwrap().dataset.features.len(), 1);
+    assert_eq!(s.project.maps.len(), maps + 1);
+    assert!(s.undo());
+    assert_eq!(s.project.maps.len(), maps);
+}
+
+#[test]
+fn arcgis_map_groups_and_symbol_on_background_copy() {
+    use crate::cmd::reads;
+    use rustgis_analysis::control::Control;
+    let f = Folder::new("map");
+    let mut towns = layer();
+    towns["renderer"] = json!({"type":"CIMSimpleRenderer","symbol":symbol()});
+    let doc = json!({"type":"CIMMapDocument","mapDefinition":{"type":"CIMMap","name":"Places","layers":["CIMPATH=group"]},
+        "layerDefinitions":[{"type":"CIMGroupLayer","name":"Places group","uRI":"CIMPATH=group","layers":["CIMPATH=map/towns.json"]},towns]});
+    let path = f.0.join("Places.mapx");
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let mut s = Session::new(Project::default());
+    let p = json!({"path":path});
+    let before = s.project.maps.len();
+    let read = reads::read_ahead(&mut s, ID, &p).unwrap();
+    assert!(read.reads());
+    let done = read.run(&Control::new()).unwrap();
+    assert_eq!(s.project.maps.len(), before);
+    let out = reads::read_land(&mut s, done).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    assert_eq!(s.map().name, "Places");
+    assert_eq!(s.map().groups.len(), 1);
+    let sym = s.map().layer_by_name("Towns").unwrap().renderer.base_symbol();
+    assert_eq!(sym.fill, Rgba::rgb(20, 60, 120));
+    assert_eq!(sym.stroke, Rgba::rgb(10, 20, 30));
+    assert_eq!((sym.size, sym.stroke_width), (12., 2.));
+    assert!(s.undo());
+    assert_eq!(s.project.maps.len(), before);
+    let read = reads::read_ahead(&mut s, ID, &p).unwrap();
+    let control = Control::stoppable();
+    control.cancel();
+    assert!(read.run(&control).and_then(|done| reads::read_land(&mut s, done)).is_err());
+    assert_eq!(s.project.maps.len(), before);
+}
+
+#[test]
+fn arcgis_xml_base64() {
+    let f = Folder::new("xml");
+    let xml = r#"<CIMLayerDocument xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+        <Version>2.9</Version><Layers xsi:type="ArrayOfString"><String>a</String></Layers>
+        <LayerDefinitions xsi:type="ArrayOfCIMLayer"><CIMLayer xsi:type="CIMFeatureLayer">
+        <URI>a</URI><Name>Towns</Name><FeatureTable><DataConnection xsi:type="CIMStandardDataConnection">
+        <WorkspaceConnectionString>DATABASE=.</WorkspaceConnectionString><WorkspaceFactory>FileSystem</WorkspaceFactory>
+        <Dataset>towns.geojson</Dataset></DataConnection></FeatureTable></CIMLayer></LayerDefinitions></CIMLayerDocument>"#;
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &json!({"data":base64::engine::general_purpose::STANDARD.encode(xml),"dir":f.0})).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    assert_eq!(s.map().layer_by_name("Towns").unwrap().dataset.features.len(), 1);
+}
+
+#[test]
+fn arcgis_coverage_keeps_exact_count() {
+    let f = Folder::new("extras");
+    let mut towns = layer();
+    towns["renderer"] = json!({"type":"CIMSimpleRenderer","symbol":symbol()});
+    towns["extras"] = Value::Array(vec![json!({"type":"CIMUnknown"}); 10003]);
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &f.params(towns)).unwrap();
+    assert_eq!(out["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(out["notes"][0]["count"], 10003);
+    assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-setting");
+    assert_eq!(out["notes"][0]["layer"], "Towns");
+}
+
+#[test]
+fn arcgis_popup_has_its_own_loss_code() {
+    let f = Folder::new("count");
+    let mut towns = layer();
+    towns["renderer"] = json!({"type":"CIMSimpleRenderer","symbol":symbol()});
+    towns["popupInfo"] = json!({"type":"CIMPopupInfo"});
+
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &f.params(towns)).unwrap();
+    let notes = out["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["loss"], "dropped.arcgis-popup");
+    assert_eq!(notes[0]["count"], 1);
+    assert_eq!(notes[0]["layer"], "Towns");
+    assert!(s.losses_given().iter().any(|(loss, _)| loss.spec().id == "dropped.arcgis-popup"));
+}
+
+#[test]
+fn arcgis_classification_and_expressions() {
+    let f = Folder::new("classes");
+    let mut towns = layer();
+    let mut s = Session::new(Project::default());
+    towns["renderer"] = json!({"type":"CIMClassBreaksRenderer","field":"n","minimumBreak":0,
+        "breaks":[{"type":"CIMClassBreak","upperBound":5,"symbol":symbol()},{"type":"CIMClassBreak","upperBound":10,"symbol":symbol()}]});
+    let out = s.run(ID, &f.params(towns.clone())).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    assert!(matches!(&s.map().layer_by_name("Towns").unwrap().renderer,Renderer::Graduated{breaks,..} if breaks==&[5.,10.]));
+    towns["renderer"] = json!({"type":"CIMUniqueValueRenderer","fields":["name"],"groups":[{"type":"CIMUniqueValueGroup","classes":[
+        {"type":"CIMUniqueValueClass","values":[{"type":"CIMUniqueValue","fieldValues":["Lima"]}],"symbol":symbol()}]}]});
+    for expr in [None, Some("$feature.name"), Some("$feature['name'] + '-' + $feature.n")] {
+        if let Some(expr) = expr {
+            towns["renderer"]["valueExpressionInfo"] = json!({"type":"CIMExpressionInfo","expression":expr})
+        }
+        let out = s.run(ID, &f.params(towns.clone())).unwrap();
+        assert_eq!(out["notes"], json!([]));
+        let l = s.map().layer_by_name("Towns").unwrap();
+        let Renderer::Unique { field, expression, classes, .. } = &l.renderer else { panic!("missing renderer") };
+        assert_eq!(classes[0].0, "Lima");
+        if expr.is_some_and(|e| e.contains('+')) {
+            let value = rustgis_data::query::parse(expression.as_ref().unwrap(), &l.dataset).unwrap();
+            assert_eq!(rustgis_data::query::value(&value, &l.dataset, 0, &Default::default()).to_string(), "Lima-7");
+        } else {
+            assert_eq!(field, "name")
+        }
+    }
+    towns["renderer"]["valueExpressionInfo"]["expression"] = json!("Upper($feature.name)");
+    let out = s.run(ID, &f.params(towns)).unwrap();
+    assert!(
+        out["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["layer"] == "Towns" && n["loss"] == "dropped.arcgis-expression" && n["count"] == 1)
+    );
+}
+
+#[test]
+fn arcgis_refuses_oversize_and_deep_documents() {
+    let mut s = Session::new(Project::default());
+    let maps = s.project.maps.len();
+    for text in [" ".repeat(cim::MAX_BYTES + 1), "[".repeat(50), "<a>".repeat(50) + &"</a>".repeat(50)] {
+        let p = json!({"text":text});
+        if p["text"].as_str().unwrap().len() > cim::MAX_BYTES {
+            assert!(matches!(crate::cmd::reads::read_ahead(&mut s,ID,&p),Err(e) if e.contains(cim::TOO_LARGE)));
+        }
+        assert!(s.run(ID, &p).unwrap_err().contains(cim::TOO_LARGE));
+    }
+    assert_eq!(s.project.maps.len(), maps);
+}
+
+#[test]
+fn arcgis_cancels_between_layer_definitions_before_making_a_map() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct Stop(AtomicBool);
+    impl rustgis_data::progress::Probe for Stop {
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+        fn cancelled(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    let mut s = Session::new(Project::default());
+    let before = s.project.maps.len();
+    let probe = Arc::new(Stop(AtomicBool::new(false)));
+    let _installed = rustgis_data::progress::install(Some(probe.clone()));
+    let doc = json!({"type":"CIMLayerDocument","layerDefinitions":[layer(),layer()]});
+    let error = s.run(ID, &json!({"text":doc.to_string()})).unwrap_err();
+    assert!(probe.0.load(Ordering::SeqCst));
+    assert!(error.contains(&rustgis_data::DataError::Cancelled.to_string()), "{error}");
+    assert_eq!(s.project.maps.len(), before);
+}
+
+#[test]
+fn arcgis_missing_data_keeps_plain_line_and_polygon() {
+    let mut s = Session::new(Project::default());
+    for (kind, paint) in [("CIMLineSymbol", "CIMSolidStroke"), ("CIMPolygonSymbol", "CIMSolidFill")] {
+        let mut towns = layer();
+        let mut part = json!({"type":paint,"color":{"type":"CIMRGBColor","values":[20,30,40,50]}});
+        if paint == "CIMSolidStroke" {
+            part["width"] = json!(3)
+        }
+        towns["renderer"] =
+            json!({"type":"CIMSimpleRenderer","symbol":{"type":"CIMSymbolReference","symbol":{"type":kind,"symbolLayers":[part]}}});
+        let doc = json!({"type":"CIMLayerDocument","layerDefinitions":[towns]});
+        let out = s.run(ID, &json!({"text":doc.to_string()})).unwrap();
+        assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-layer");
+        let l = s.map().layer_by_name("Towns").unwrap();
+        assert_eq!(l.dataset.features.len(), 0);
+        let sym = l.renderer.base_symbol();
+        if kind == "CIMLineSymbol" {
+            assert_eq!(sym.stroke_width, 4.);
+            assert_eq!(sym.stroke, Rgba::new(20, 30, 40, 128));
+        } else {
+            assert_eq!(sym.fill, Rgba::new(20, 30, 40, 128))
+        }
+    }
+}
+
+#[test]
+fn arcgis_unsupported_marker_and_clipped_size_are_counted() {
+    let f = Folder::new("marker");
+    let mut l = layer();
+    let mut marker = symbol();
+    marker["symbol"]["symbolLayers"][0]["size"] = json!(1e100);
+    marker["symbol"]["symbolLayers"].as_array_mut().unwrap().push(json!({"type":"CIMPictureMarker"}));
+    l["renderer"] = json!({"type":"CIMSimpleRenderer","symbol":marker});
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &f.params(l)).unwrap();
+    for code in ["approximated.arcgis-symbol", "dropped.arcgis-symbol"] {
+        assert!(out["notes"].as_array().unwrap().iter().any(|n| n["layer"] == "Towns" && n["loss"] == code && n["count"] == 1));
+    }
+}

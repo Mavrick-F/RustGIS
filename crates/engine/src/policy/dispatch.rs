@@ -217,6 +217,10 @@ impl Session {
     }
 
     fn capture_read_inner(&mut self, command: &str, params: &Value) -> Result<crate::cmd::reads::ReadAhead, String> {
+        // Before the policy plan or the journal makes a copy of inline document text.
+        if command == crate::cmd::arcgis_pro::ID {
+            crate::cmd::arcgis_pro::check_size(params)?;
+        }
         if crate::cmd::reads::in_background(command).is_none() {
             return Err(crate::cmd::reads::not_in_background(command));
         }
@@ -348,7 +352,8 @@ impl Session {
         // A project's import makes a map of its own: the user's own lands whichever map is shown by
         // then, as a tool's project-wide output does, with every other check of its owner (#3120).
         // An open replaces every map, and keeping field-package rows belongs to the whole project.
-        let project_wide = matches!(command, "project.importQgis" | "project.open" | "offline.keepRows") && owner.native_tool_owner();
+        let project_wide = matches!(command, "project.importArcgis" | "project.importQgis" | "project.open" | "offline.keepRows")
+            && owner.native_tool_owner();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.with_deferred_downloads(|s| {
                 s.command_epilogue(command, &params, |s| {
@@ -670,6 +675,7 @@ impl Session {
                 return Err(format!(
                     "{}; RustGIS can't show its operations before reading it; import it yourself",
                     match id {
+                        "project.importArcgis" => "it reads files named by an ArcGIS Pro document",
                         "project.importQgis" => "it adds the files and web addresses a QGIS project names",
                         "map.import" => "it adds the files and web addresses a map file names",
                         _ => "it adds the files and web addresses a GeoLibre project names",

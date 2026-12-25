@@ -347,6 +347,42 @@ loss_codes! {
         "Draw effects of an imported style were left out: the drop shadows and outer glows of annotations', layout items', marker lines' markers, pattern fills', arrow lines', point clusters' and point displacements' own symbols, a group's draw effects where its layers are drawn as one, a second shadow or glow where one is already read (in one effect stack, a renderer inside another, or symbol layers beside the renderer's), shadows and glows that only change the next effect (QGIS's modifier draw mode), and effects RustGIS has none of (inner shadows and glows, blurs, colour effects, transforms, stacks inside a stack and the like).",
         "To draw one, set the layer's Shadow or Glow in RustGIS (its Effects); for an effect RustGIS has none of, change the source style to a drop shadow or an outer glow on its renderer.",
     ),
+    DroppedArcgisSetting => (
+        "dropped.arcgis-setting",
+        Dropped,
+        "Unsupported properties or objects were left out of the ArcGIS Pro import.",
+        "Check the named item in the source document and simplify it before importing again.",
+    ),
+    DroppedArcgisLayer => (
+        "dropped.arcgis-layer",
+        Dropped,
+        "Unsupported layers or data connections were left out of the ArcGIS Pro import.",
+        "Check the named item in the source document and simplify it before importing again.",
+    ),
+    DroppedArcgisPopup => (
+        "dropped.arcgis-popup",
+        Dropped,
+        "Layer pop-ups were left out of the ArcGIS Pro import.",
+        "Check the named item in the source document and simplify it before importing again.",
+    ),
+    DroppedArcgisExpression => (
+        "dropped.arcgis-expression",
+        Dropped,
+        "Expressions outside the supported field and concatenation syntax were left out of the ArcGIS Pro import.",
+        "Check the named item in the source document and simplify it before importing again.",
+    ),
+    DroppedArcgisSymbol => (
+        "dropped.arcgis-symbol",
+        Dropped,
+        "Unsupported symbols or drawing settings were left out of the ArcGIS Pro import.",
+        "Check the named item in the source document and simplify it before importing again.",
+    ),
+    ApproximatedArcgisSymbol => (
+        "approximated.arcgis-symbol",
+        Approximated,
+        "The ArcGIS Pro symbol was drawn with the nearest available shape, size or colour.",
+        "Check the layer in Symbology and adjust its appearance.",
+    ),
     DroppedQgisExport => (
         "dropped.qgis-export",
         Dropped,

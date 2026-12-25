@@ -1,0 +1,345 @@
+//! CIM renderer and symbol layers, in display points (96 pixels per 72 points).
+use super::{Coverage, Item, TOO_LARGE, check};
+use crate::{
+    Ramp, Rgba,
+    symbology::{ClassMethod, MAX_MARKER_SIZE, MAX_STROKE_WIDTH, Marker, OPEN_BELOW, Renderer, Symbol},
+};
+use rustgis_data::loss::LossCode::{ApproximatedArcgisSymbol as APPROX, DroppedArcgisExpression as EXPR, DroppedArcgisSymbol as DROP};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn clear() -> Symbol {
+    Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, stroke_width: 0., size: 7., marker: Marker::Circle }
+}
+
+fn colour(v: Item<'_>, c: &mut Coverage<'_>) -> Rgba {
+    let values = v.list("values");
+    let channel = |i: usize| values.get(i).and_then(|n| n.num());
+    if matches!(v.kind(), "CIMRGBColor" | "Color" | "")
+        && let (Some(r), Some(g), Some(b)) = (channel(0), channel(1), channel(2))
+    {
+        let a = channel(3).unwrap_or(100.);
+        if [r, g, b].iter().any(|v| !(0. ..=255.).contains(v)) || !(0. ..=100.).contains(&a) || values.len() > 4 {
+            c.lost(APPROX, "RGB");
+        }
+        c.rest(v, &["values"]);
+        return Rgba::new(r.round() as u8, g.round() as u8, b.round() as u8, (a * 255. / 100.).round() as u8);
+    }
+    c.lost(APPROX, "color");
+    Rgba::rgb(96, 96, 96)
+}
+
+fn size(v: Item<'_>, key: &str, max: f32, c: &mut Coverage<'_>) -> f32 {
+    let n = v.get(key).num().unwrap_or(1.) * 4. / 3.;
+    let kept = n.clamp(0., max as f64);
+    if kept != n {
+        c.lost(APPROX, key)
+    }
+    kept as f32
+}
+
+fn symbol(reference: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Symbol>, String> {
+    let v = reference.get("symbol");
+    if v.present() {
+        c.rest(reference, &["symbol"])
+    }
+    let v = if v.present() { v } else { reference };
+    let mut s = clear();
+    if matches!(v.kind(), "CIMLineSymbol" | "CIMPolygonSymbol") {
+        s.size = 0.;
+    }
+    let mut painted = false;
+    c.rest(v, &["symbolLayers"]);
+    let mut seen = BTreeSet::new();
+    for layer in v.list("symbolLayers") {
+        check()?;
+        if !layer.get("enable").enabled() {
+            continue;
+        }
+        let kind = layer.kind();
+        if !seen.insert(kind) {
+            c.lost(DROP, kind);
+            continue;
+        }
+        match kind {
+            "CIMSolidFill" => {
+                c.rest(layer, &["enable", "color"]);
+                s.fill = colour(layer.get("color"), c);
+            }
+            "CIMSolidStroke" => {
+                c.rest(layer, &["enable", "color", "width"]);
+                s.stroke = colour(layer.get("color"), c);
+                s.stroke_width = size(layer, "width", MAX_STROKE_WIDTH, c);
+            }
+            "CIMVectorMarker" => {
+                c.rest(layer, &["enable", "size", "markerGraphics", "frame"]);
+                s.size = size(layer, "size", MAX_MARKER_SIZE, c);
+                let graphics = layer.list("markerGraphics");
+                let mut fill = false;
+                for (i, g) in graphics.iter().enumerate() {
+                    check()?;
+                    if i > 0 {
+                        c.lost(DROP, "markerGraphic");
+                        continue;
+                    }
+                    c.rest(*g, &["symbol", "geometry"]);
+                    let shape = g.get("geometry");
+                    if shape.present() {
+                        // This step handles plain markers only. No path is partly consumed.
+                        c.lost(APPROX, "marker geometry");
+                    }
+                    let inner = g.get("symbol");
+                    c.rest(inner, &["symbolLayers"]);
+                    let mut used = BTreeSet::new();
+                    for part in inner.list("symbolLayers") {
+                        check()?;
+                        if !part.get("enable").enabled() {
+                            continue;
+                        }
+                        if !used.insert(part.kind()) {
+                            c.lost(DROP, part.kind());
+                            continue;
+                        }
+                        match part.kind() {
+                            "CIMSolidFill" => {
+                                c.rest(part, &["color", "enable"]);
+                                s.fill = colour(part.get("color"), c);
+                                fill = true;
+                            }
+                            "CIMSolidStroke" => {
+                                c.rest(part, &["color", "enable", "width"]);
+                                s.stroke = colour(part.get("color"), c);
+                                s.stroke_width = size(part, "width", MAX_STROKE_WIDTH, c);
+                                fill = true;
+                            }
+                            _ => c.lost(DROP, part.kind()),
+                        }
+                    }
+                }
+                if !fill {
+                    c.lost(APPROX, "marker fill");
+                    s.fill = Rgba::rgb(96, 96, 96)
+                }
+            }
+            _ => {
+                c.lost(DROP, kind);
+                continue;
+            }
+        }
+        painted = true;
+    }
+    if !painted && seen.is_empty() {
+        c.lost(DROP, "symbol")
+    }
+    Ok(painted.then_some(s))
+}
+
+// Only a sequence of field references and quoted literals separated by +.
+// Construct a new expression from quoted atoms, never evaluate source text.
+fn expression(text: &str) -> Option<(String, Option<String>)> {
+    if text.len() > 2048 {
+        return None;
+    }
+    let mut args = Vec::new();
+    let mut field = None;
+    let mut rest = text.trim();
+    loop {
+        if args.len() >= 32 {
+            return None;
+        }
+        if let Some(f) = rest.strip_prefix("$feature") {
+            let (name, tail) = if let Some(id) = f.strip_prefix('.') {
+                let end = id.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(id.len());
+                (id.get(..end)?, id.get(end..)?)
+            } else {
+                let inner = f.strip_prefix('[')?;
+                let (name, tail) = literal(inner)?;
+                (name, tail.strip_prefix(']')?)
+            };
+            if name.is_empty() {
+                return None;
+            }
+            field = Some(name.to_string());
+            args.push(format!("to_string(\"{}\")", name.replace('"', "\"\"")));
+            rest = tail;
+        } else {
+            let (s, tail) = literal(rest)?;
+            args.push(format!("'{}'", s.replace('\'', "''")));
+            rest = tail;
+        }
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        rest = rest.strip_prefix('+')?.trim_start();
+    }
+    let field = field?;
+    if args.len() == 1 { Some((field, None)) } else { Some((String::new(), Some(format!("concat({})", args.join(", "))))) }
+}
+
+fn literal(s: &str) -> Option<(&str, &str)> {
+    let q = s.chars().next().filter(|q| matches!(q, '\'' | '"'))?;
+    let (body, rest) = s.strip_prefix(q)?.split_once(q)?;
+    (!body.contains('\\')).then_some((body, rest))
+}
+
+pub(super) fn read(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String> {
+    if !v.present() {
+        return Ok(None);
+    }
+    match v.kind() {
+        "CIMSimpleRenderer" => {
+            c.rest(v, &["symbol"]);
+            Ok(symbol(v.get("symbol"), c)?.map(Renderer::Single))
+        }
+        "CIMUniqueValueRenderer" => unique(v, c),
+        "CIMClassBreaksRenderer" => graduated(v, c),
+        _ => {
+            c.lost(DROP, v.kind());
+            c.rest(v, &[]);
+            Ok(None)
+        }
+    }
+}
+
+fn unique(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String> {
+    c.rest(v, &["fields", "groups", "valueExpressionInfo", "defaultSymbol", "defaultLabel", "useDefaultSymbol"]);
+    let info = v.get("valueExpressionInfo");
+    let fields = v.list("fields");
+    let (field, expression) = if info.present() {
+        c.rest(info, &["expression"]);
+        let Some(by) = expression(info.get("expression").text()) else {
+            c.lost(EXPR, "valueExpressionInfo");
+            c.lost(DROP, v.kind());
+            return Ok(None);
+        };
+        by
+    } else if let [one] = fields.as_slice()
+        && !one.text().is_empty()
+    {
+        (one.text().to_string(), None)
+    } else {
+        c.lost(DROP, "fields");
+        return Ok(None);
+    };
+    let mut classes = Vec::new();
+    let mut class_labels = BTreeMap::new();
+    let mut off = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for group in v.list("groups") {
+        check()?;
+        c.rest(group, &["classes"]);
+        for class in group.list("classes") {
+            check()?;
+            c.rest(class, &["symbol", "label", "values", "visible"]);
+            let Some(s) = symbol(class.get("symbol"), c)? else { continue };
+            let label = class.get("label").text();
+            if label.len() > 512 {
+                return Err(TOO_LARGE.into());
+            }
+            for value in class.list("values") {
+                check()?;
+                c.rest(value, &["fieldValues"]);
+                let values = value.list("fieldValues");
+                let [one] = values.as_slice() else {
+                    c.lost(DROP, "fieldValues");
+                    continue;
+                };
+                let key = one.num().map_or_else(|| one.text().to_owned(), |n| n.to_string());
+                if classes.len() >= 1000 || !seen.insert(key.clone()) {
+                    c.lost(DROP, "class");
+                    continue;
+                }
+                if !label.is_empty() {
+                    class_labels.insert(key.clone(), label.into());
+                }
+                if !class.get("visible").enabled() {
+                    off.insert(key.clone());
+                }
+                classes.push((key, s));
+            }
+        }
+    }
+    let fallback = v.get("defaultSymbol");
+    let other = if fallback.present() { symbol(fallback, c)?.unwrap_or_else(clear) } else { clear() };
+    let label = v.get("defaultLabel").text();
+    if classes.is_empty() {
+        c.lost(DROP, v.kind());
+        return Ok(None);
+    }
+    Ok(Some(Renderer::Unique {
+        field,
+        expression,
+        classes,
+        other,
+        ramp: Ramp::default(),
+        class_labels,
+        other_label: (!label.is_empty()).then(|| label.into()),
+        class_strokes: Default::default(),
+        other_strokes: vec![],
+        class_fills: Default::default(),
+        other_fills: vec![],
+        keep_order: true,
+        off,
+        other_off: !v.get("useDefaultSymbol").enabled() || !fallback.present(),
+    }))
+}
+
+fn graduated(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String> {
+    c.rest(v, &["field", "minimumBreak", "breaks", "valueExpressionInfo"]);
+    let info = v.get("valueExpressionInfo");
+    let field = if info.present() {
+        c.rest(info, &["expression"]);
+        let Some((field, None)) = expression(info.get("expression").text()) else {
+            c.lost(EXPR, "valueExpressionInfo");
+            c.lost(DROP, v.kind());
+            return Ok(None);
+        };
+        field
+    } else {
+        v.get("field").text().into()
+    };
+    let min = v.get("minimumBreak").num().unwrap_or(OPEN_BELOW);
+    let mut breaks = Vec::new();
+    let mut symbols = Vec::new();
+    let mut class_labels = BTreeMap::new();
+    let mut off = BTreeSet::new();
+    for b in v.list("breaks") {
+        check()?;
+        c.rest(b, &["symbol", "label", "upperBound", "visible"]);
+        let Some(upper) = b.get("upperBound").num() else {
+            c.lost(DROP, "upperBound");
+            continue;
+        };
+        if breaks.len() >= 1000 || upper < min || breaks.last().is_some_and(|x| *x >= upper) {
+            c.lost(DROP, "class break");
+            continue;
+        }
+        let Some(s) = symbol(b.get("symbol"), c)? else { continue };
+        let label = b.get("label").text();
+        if !label.is_empty() {
+            class_labels.insert(breaks.len(), label.into());
+        }
+        if !b.get("visible").enabled() {
+            off.insert(breaks.len());
+        }
+        breaks.push(upper);
+        symbols.push(s);
+    }
+    if field.is_empty() || breaks.is_empty() {
+        c.lost(DROP, v.kind());
+        return Ok(None);
+    }
+    Ok(Some(Renderer::Graduated {
+        field,
+        classes: breaks.len(),
+        breaks,
+        symbols,
+        min,
+        class_labels,
+        off,
+        ramp: Ramp::default(),
+        method: ClassMethod::Manual,
+        class_strokes: Default::default(),
+        class_fills: Default::default(),
+    }))
+}

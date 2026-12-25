@@ -16,6 +16,46 @@ run.
 
 Dropped means data was left out and is not in the result.
 
+### `dropped.arcgis-symbol` { #dropped.arcgis-symbol }
+
+Unsupported symbols or drawing settings were left out of the ArcGIS Pro import.
+
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgis`.
+
+**What to do:** Check the named item in the source document and simplify it before importing again.
+
+### `dropped.arcgis-expression` { #dropped.arcgis-expression }
+
+Expressions outside the supported field and concatenation syntax were left out of the ArcGIS Pro import.
+
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgis`.
+
+**What to do:** Check the named item in the source document and simplify it before importing again.
+
+### `dropped.arcgis-popup` { #dropped.arcgis-popup }
+
+Layer pop-ups were left out of the ArcGIS Pro import.
+
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgis`.
+
+**What to do:** Check the named item in the source document and simplify it before importing again.
+
+### `dropped.arcgis-layer` { #dropped.arcgis-layer }
+
+Unsupported layers or data connections were left out of the ArcGIS Pro import.
+
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgis`.
+
+**What to do:** Check the named item in the source document and simplify it before importing again.
+
+### `dropped.arcgis-setting` { #dropped.arcgis-setting }
+
+Unsupported properties or objects were left out of the ArcGIS Pro import.
+
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgis`.
+
+**What to do:** Check the named item in the source document and simplify it before importing again.
+
 ### `dropped.legend` { #dropped.legend }
 
 A map service offered legend pictures that RustGIS does not show, so they were left out. These are pictures with addresses that fail RustGIS's checks, are in another format, or past the limit on legends per layer.
@@ -861,6 +901,14 @@ A map frame shaped by a layer's polygons was drawn as its rectangle, because the
 **Where you see it:** adding a map frame shaped by a layer (`"shape": {"layer": …}`) or changing its shape or map (`layout.addFrame`, `layout.update`) says the reasons its map gives (no such polygon layer, one read in place, a filter that doesn't read or picks none, a globe); drawing or exporting its layout says those and the ones only placing the polygons shows (wholly outside the frame, a buffer that leaves nothing in it or is too much to work out, or that the frame's map can't place). The notice names the frame and the reason.
 
 **What to do:** Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, move or untilt the frame's map over them, or use a smaller buffer or a filter that takes fewer polygons.
+
+### `approximated.arcgis-symbol` { #approximated.arcgis-symbol }
+
+The ArcGIS Pro symbol was drawn with the nearest available shape, size or colour.
+
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgis`.
+
+**What to do:** Check the layer in Symbology and adjust its appearance.
 
 ### `approximated.frame-shape` { #approximated.frame-shape }
 

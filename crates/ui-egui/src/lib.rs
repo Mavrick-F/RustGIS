@@ -351,7 +351,7 @@ impl PickKept {
         match purpose {
             "text" => ui.pending_csv = self.csv,
             "shapefile" => ui.pending_shapefile = self.shapefile,
-            "item" | "geolibre" | "qgisProject" | "ramp" | "video" => ui.pending_open = self.open,
+            "item" | "geolibre" | "arcgisProject" | "qgisProject" | "ramp" | "video" => ui.pending_open = self.open,
             "picture" => {
                 ui.pending_layout_picture = self.layout_picture;
                 ui.pending_layout_picture_for = self.layout_picture_for;
@@ -447,7 +447,7 @@ pub const MARKER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "svg"];
 
 /// Extensions offered when opening a project, shared between desktop (`ui.open`) and browser
 /// (`purpose == "project"`).
-pub const PROJECT_EXTS: &[&str] = &["rgis", "rgisx", "rgispkg", "rgisfield", "qgs", "qgz", "geolibre", "json"];
+pub const PROJECT_EXTS: &[&str] = &["rgis", "rgisx", "rgispkg", "rgisfield", "qgs", "qgz", "lyrx", "mapx", "geolibre", "json"];
 
 /// ArcGIS packages, which the desktop's Add Data and Open Project unpack and add the data of
 /// (#4159); the browser has no folder to unpack them to.
@@ -543,6 +543,7 @@ const OPEN_ITEMS: &[(&str, &str, &[&str], &str, &str)] = &[
     ("ramps", "ramp.add", &["rgisramp", "xml", "qml", "txt", "clr", "cpt"], "Colour ramps (RustGIS, QGIS, GDAL, GMT)", "ramp"),
     ("importStyles", "style.import", &["rgislyr", "rgismap", "rgis", "rgisx"], "RustGIS layers, maps and projects", "item"),
     ("geolibreProject", "project.importGeolibre", GEOLIBRE_EXTS, "GeoLibre project", "geolibre"),
+    ("arcgisProject", "project.importArcgis", &["lyrx", "mapx"], "ArcGIS Pro layers", "arcgisProject"),
     ("qgisProject", "project.importQgis", &["qgs", "qgz"], "QGIS project", "qgisProject"),
     ("qgisStyle", "style.importQgis", &["qml"], "QGIS layer style", "item"),
     ("template", "project.fromTemplate", &["rgistemplate"], "RustGIS project template", "item"),
@@ -3901,7 +3902,7 @@ impl RustGisApp {
         let lower = name.to_ascii_lowercase();
         // A project import picked in an embedded session is refused whatever the file is called:
         // a GeoLibre or QGIS project named `map.json` would otherwise pass the name gate below.
-        if self.embedded && matches!(self.ui.pending_open, Some("project.importGeolibre" | "project.importQgis")) {
+        if self.embedded && matches!(self.ui.pending_open, Some("project.importGeolibre" | "project.importQgis" | "project.importArcgis")) {
             self.ui.pending_open = None;
             let error = tl!("Embedded sessions open peer project JSON only").to_string();
             self.session.notify(error.clone(), true);
@@ -3913,6 +3914,7 @@ impl RustGisApp {
             && (rustgis_engine::project::is_project_file(name)
                 || rustgis_engine::map::geolibre::is_project_file(name)
                 || is_qgis_project_file(&lower)
+                || rustgis_engine::map::cim::is_file(&lower)
                 || lower.ends_with(".rgispkg"))
         {
             self.ui.pending_open.take();
@@ -3931,6 +3933,8 @@ impl RustGisApp {
         let item = [
             (".geolibre", "project.importGeolibre"),
             (".geolibre.json", "project.importGeolibre"),
+            (".lyrx", "project.importArcgis"),
+            (".mapx", "project.importArcgis"),
             (".qgs", "project.importQgis"),
             (".qgz", "project.importQgis"),
             (".rgismap", "map.import"),
@@ -4109,7 +4113,7 @@ impl RustGisApp {
             p if p.starts_with("georefPoints:") => {
                 analysispane::georef_points_cancelled(self, p.strip_prefix("georefPoints:").unwrap_or_default());
             }
-            "item" | "geolibre" | "qgisProject" | "ramp" | "video" => self.ui.pending_open = None,
+            "item" | "geolibre" | "arcgisProject" | "qgisProject" | "ramp" | "video" => self.ui.pending_open = None,
             "picture" => {
                 self.ui.pending_layout_picture = false;
                 self.ui.pending_layout_picture_for = None;
@@ -4276,7 +4280,7 @@ impl RustGisApp {
                     dialogs::add_dxf_file(self, q)
                 }
             }
-            "item" | "geolibre" | "qgisProject" | "ramp" => {
+            "item" | "geolibre" | "arcgisProject" | "qgisProject" | "ramp" => {
                 let Some(cmd) = self.ui.pending_open.take() else { return Ok(Value::Null) };
                 if cmd == "model.import" {
                     modeldesigner::import_path(self, path);
@@ -5465,7 +5469,7 @@ impl RustGisApp {
                 // Before the routes below start them (an export, a queued read or table edit, a
                 // workflow tool): each would change the project the open replaces. Selecting by
                 // radius is declared to change it but only selects, which is fine meanwhile.
-                if matches!(id, "service.add" | "layer.repairSource" | "project.importQgis")
+                if matches!(id, "service.add" | "layer.repairSource" | "project.importQgis" | "project.importArcgis")
                     || (id != "select.byRadius" && rustgis_engine::cmd::spec(id).is_some_and(changes_project))
                 {
                     return Err(self.refused_while_opening(id));
@@ -5620,6 +5624,9 @@ impl RustGisApp {
             }
             // Importing a project reads its files and asks its services for their layers: on a copy
             // of the session on a thread of its own, with progress and Cancel (#2476).
+            if id == "project.importArcgis" {
+                return readjob::run(self, "project.importArcgis", params);
+            }
             if id == "project.importQgis" {
                 return readjob::run(self, "project.importQgis", params);
             }
@@ -9208,7 +9215,7 @@ impl RustGisApp {
             if file.is_some_and(rustgis_engine::map::geolibre::is_project_file)
                 || file.is_some_and(|f| {
                     let f = f.to_ascii_lowercase();
-                    f.ends_with(".rgispkg") || is_qgis_project_file(&f)
+                    f.ends_with(".rgispkg") || is_qgis_project_file(&f) || rustgis_engine::map::cim::is_file(&f)
                 })
             {
                 return Err(tl!("Embedded sessions open peer project JSON only").into());
@@ -16922,6 +16929,15 @@ mod peer_output_tests {
         for ext in std::iter::once(&"rgislayout").chain(modeldesigner::MODEL_EXTS.iter()) {
             assert!(ITEM_EXTS.contains(ext), "ITEM_EXTS is missing .{ext}");
         }
+    }
+
+    #[test]
+    fn arcgis_documents_from_the_browser_picker_open_as_maps() {
+        let text=br#"{"type":"CIMLayerDocument","layerDefinitions":[{"type":"CIMFeatureLayer","name":"Towns","featureTable":{"type":"CIMFeatureTable"}}]}"#;
+        let mut app = RustGisApp::new(Session::new(Project::default()));
+        app.open_bytes_with("Towns.LYRX", text, None).unwrap();
+        assert!(app.session.map().layer_by_name("Towns").is_some());
+        assert_eq!(rustgis_engine::project::open_command("Towns.MAPX"), "project.importArcgis");
     }
 
     /// Opening a `.qgs` or `.qgz` file from bytes without a pending picker command (as browser

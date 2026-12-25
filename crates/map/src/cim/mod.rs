@@ -1,0 +1,322 @@
+//! ArcGIS Pro layer and map documents. Independent implementation of the
+//! Cartographic Information Model v2/v3 (https://github.com/Esri/cim-spec).
+//! JSON and XML share the same borrowed view, type dispatch and coverage walk.
+mod document;
+mod renderer;
+
+use crate::qgis::{self, NoteKind, Project, ProjectGroup, ProjectLayer, Report, Source, Style};
+use document::Item;
+use rustgis_data::{GeometryType, loss::LossCode};
+use std::collections::{HashMap, HashSet};
+
+pub const MAX_BYTES: usize = 8 << 20;
+pub const TOO_LARGE: &str = "ArcGIS Pro document exceeds the import limits. Export fewer layers in a separate file.";
+
+pub fn is_file(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case("lyrx") || e.eq_ignore_ascii_case("mapx"))
+}
+
+fn check() -> Result<(), String> {
+    rustgis_data::progress::check().map_err(|e| e.to_string())
+}
+
+// Hand-selected type names from the CIM v2/v3 layer, rendering and popup
+// specifications. These are the categories this reader distinguishes when
+// an object is skipped, not a generated inventory of vendor types.
+fn code(name: &str) -> LossCode {
+    match name {
+        "CIMPopupInfo" | "CIMPopupMediaInfo" => LossCode::DroppedArcgisPopup,
+        "CIMExpressionInfo" | "CIMLabelClassExpressionEngine" => LossCode::DroppedArcgisExpression,
+        "CIMFeatureLayer" | "CIMGroupLayer" | "CIMRasterLayer" | "CIMStandaloneTable" | "CIMStandardDataConnection" => {
+            LossCode::DroppedArcgisLayer
+        }
+        "CIMSymbolReference"
+        | "CIMSolidFill"
+        | "CIMSolidStroke"
+        | "CIMVectorMarker"
+        | "CIMPictureMarker"
+        | "CIMCharacterMarker"
+        | "CIMSimpleRenderer"
+        | "CIMUniqueValueRenderer"
+        | "CIMClassBreaksRenderer" => LossCode::DroppedArcgisSymbol,
+        _ => LossCode::DroppedArcgisSetting,
+    }
+}
+
+struct Coverage<'a> {
+    name: String,
+    report: &'a mut Report,
+}
+
+impl Coverage<'_> {
+    fn lost(&mut self, code: LossCode, what: &str) {
+        let kind = if code == LossCode::ApproximatedArcgisSymbol { NoteKind::Approximated } else { NoteKind::Skipped };
+        self.report.lost(&self.name, kind, code, what.chars().take(120).collect::<String>());
+    }
+
+    /// Count each object of an omitted array. A skipped object owns its
+    /// children, except expressions and pop-ups which get their own counts.
+    fn omitted(&mut self, key: &str, item: Item<'_>) {
+        let mut pending = vec![(key, item, false)];
+        while let Some((key, v, inside)) = pending.pop() {
+            // The enclosing reader propagates cancellation at its next boundary.
+            if rustgis_data::progress::check().is_err() {
+                return;
+            }
+            if !v.present() {
+                continue;
+            }
+            let name = v.kind();
+            let what = if name.starts_with("CIM") { name } else { key };
+            let expression = key.eq_ignore_ascii_case("expression") || key.eq_ignore_ascii_case("valueExpression");
+            let loss = if expression { LossCode::DroppedArcgisExpression } else { code(what) };
+            let array = v.array();
+            if !array && (!inside || matches!(loss, LossCode::DroppedArcgisExpression | LossCode::DroppedArcgisPopup)) {
+                self.lost(loss, what);
+            }
+            if loss == LossCode::DroppedArcgisExpression {
+                continue;
+            }
+            for (k, child) in v.children() {
+                pending.push((if array { key } else { k }, child, inside || !array));
+            }
+        }
+    }
+    fn rest(&mut self, item: Item<'_>, used: &[&str]) {
+        for (k, v) in item.children() {
+            if k != "type" && !used.iter().any(|s| s.eq_ignore_ascii_case(k)) {
+                self.omitted(k, v);
+            }
+        }
+    }
+}
+
+fn address(s: &str) -> String {
+    let s = s.trim().replace('\\', "/").to_ascii_lowercase();
+    s.strip_prefix("cimpath=").unwrap_or(&s).trim_start_matches('/').into()
+}
+
+pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, String> {
+    document::parse(bytes, |root| {
+        let mut c = Coverage { name: "ArcGIS Pro".into(), report };
+        let map = match root.kind() {
+            "CIMLayerDocument" => root,
+            "CIMMapDocument" => root.get("mapDefinition"),
+            _ => return Err("Expected a CIMLayerDocument or CIMMapDocument".into()),
+        };
+        let version = root.get("version").text();
+        if !version.is_empty() && !matches!(version.split('.').next(), Some("2" | "3")) {
+            return Err("Unsupported ArcGIS Pro document version".into());
+        }
+        if !map.present() {
+            return Err("Missing map definition".into());
+        }
+        let mut project = Project::default();
+        let title = map.get("name").text();
+        if title.len() > 256 {
+            return Err(TOO_LARGE.into());
+        }
+        project.title = if title.is_empty() { "ArcGIS Pro".into() } else { title.into() };
+        c.name.clone_from(&project.title);
+        if root.kind() == "CIMMapDocument" {
+            c.rest(root, &["version", "mapDefinition", "layerDefinitions"]);
+            let crs = map.get("spatialReference");
+            if let Some(wkid) =
+                crs.get("latestWkid").num().or_else(|| crs.get("wkid").num()).filter(|w| *w > 0. && *w < 1e7 && w.fract() == 0.)
+            {
+                project.crs = Some(format!("EPSG:{wkid}"));
+                c.rest(crs, &["latestWkid", "wkid"]);
+            } else {
+                c.omitted("spatialReference", crs)
+            }
+            c.rest(map, &["name", "layers", "spatialReference"]);
+        } else {
+            c.rest(root, &["name", "layers", "version", "layerDefinitions"])
+        }
+        let layers = root.list("layerDefinitions");
+        if layers.len() > 512 {
+            return Err(TOO_LARGE.into());
+        }
+        let mut defs = HashMap::new();
+        let mut order = Vec::new();
+        let mut members = HashSet::new();
+        rustgis_data::progress::begin(layers.len());
+        for (i, v) in layers.into_iter().enumerate() {
+            check()?;
+            let uri = v.get("uRI").text();
+            if uri.len() > 4096 || v.get("name").text().len() > 256 {
+                return Err(TOO_LARGE.into());
+            }
+            let id = if uri.is_empty() { format!("#{i}") } else { address(uri) };
+            if defs.insert(id.clone(), v).is_some() {
+                return Err("Duplicate ArcGIS Pro layer address".into());
+            }
+            rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+            order.push(id);
+            if v.kind() == "CIMGroupLayer" {
+                members.extend(v.list("layers").iter().map(|v| address(v.text())));
+            }
+        }
+        let mut top: Vec<_> = map.list("layers").iter().map(|v| address(v.text())).collect();
+        if top.is_empty() && root.kind() == "CIMLayerDocument" {
+            top = order.iter().filter(|id| !members.contains(*id)).cloned().collect();
+        }
+        // Remove on first visit, so cycles and repeated references cannot expand.
+        let mut todo: Vec<_> = top.into_iter().rev().map(|id| (id, None, true, 0usize)).collect();
+        while let Some((id, parent, shown, depth)) = todo.pop() {
+            check()?;
+            let Some(v) = defs.remove(&id) else {
+                c.name.clone_from(&project.title);
+                c.lost(LossCode::DroppedArcgisLayer, &id);
+                continue;
+            };
+            let name = v.get("name").text();
+            c.name = if name.is_empty() { id.chars().take(100).collect() } else { name.into() };
+            let checked = v.get("visibility").enabled();
+            let visible = shown && checked;
+            let transparency = v.get("transparency").num().map(|n| n as f32);
+            if transparency.is_some_and(|n| !(0. ..=100.).contains(&n)) {
+                return Err("Invalid layer transparency".into());
+            }
+            match v.kind() {
+                "CIMGroupLayer" => {
+                    if depth >= crate::MAX_GROUP_DEPTH || project.groups.len() >= crate::MAX_GROUPS {
+                        return Err(TOO_LARGE.into());
+                    }
+                    c.rest(v, &["uRI", "name", "visibility", "layers", "expanded", "transparency"]);
+                    let group = project.groups.len();
+                    project.groups.push(ProjectGroup {
+                        name: c.name.clone(),
+                        checked,
+                        expanded: v.get("expanded").enabled(),
+                        parent,
+                        transparency,
+                        min_scale: None,
+                        max_scale: None,
+                    });
+                    for child in v.list("layers").into_iter().rev() {
+                        todo.push((address(child.text()), Some(group), visible, depth + 1));
+                    }
+                }
+                "CIMFeatureLayer" => {
+                    c.rest(v, &["uRI", "name", "visibility", "renderer", "featureTable", "transparency"]);
+                    let table = v.get("featureTable");
+                    c.rest(table, &["dataConnection"]);
+                    let render = v.get("renderer");
+                    let renderer = renderer::read(render, &mut c)?;
+                    let categories_by = renderer.as_ref().and_then(|r| {
+                        r.expression().map(|e| qgis::CategoriesBy { qgis: e.to_owned(), first: Some((r.base_symbol(), vec![], vec![])) })
+                    });
+                    let style = Style { renderer, categories_by, transparency, ..Default::default() };
+                    let source = connection(table.get("dataConnection"), dir, &mut c).unwrap_or_else(|| {
+                        c.lost(LossCode::DroppedArcgisLayer, "dataConnection");
+                        empty(render)
+                    });
+                    project.layers.push(ProjectLayer {
+                        id,
+                        name: c.name.clone(),
+                        provider: "ogr".into(),
+                        source,
+                        crs: None,
+                        crs_authid: None,
+                        crs_error: None,
+                        crs_notes: vec![],
+                        kind: "vector".into(),
+                        vector: true,
+                        visible,
+                        group: parent,
+                        checked,
+                        definition_query: None,
+                        style,
+                        annotations: vec![],
+                    });
+                }
+                _ => c.omitted("layer", v),
+            }
+        }
+        for id in order {
+            check()?;
+            if let Some(v) = defs.get(&id) {
+                c.name = v.get("name").text().into();
+                c.omitted("layer", *v);
+            }
+        }
+        check()?;
+        if project.layers.is_empty() {
+            return Err("No feature layers in this ArcGIS Pro document".into());
+        }
+        Ok(project)
+    })
+}
+
+/// Missing data still leaves an editable layer, including on the web.
+fn empty(render: Item<'_>) -> Source {
+    let geometry = match render.get("symbol").get("symbol").kind() {
+        "CIMPolygonSymbol" => GeometryType::Polygon,
+        "CIMLineSymbol" => GeometryType::Polyline,
+        _ => GeometryType::Point,
+    };
+    Source::Memory {
+        geometry,
+        crs: None,
+        fields: vec![],
+        as_text: Default::default(),
+        cut: 0,
+        unnamed: 0,
+        taken: 0,
+        zm: false,
+        curved: None,
+        unknown_geometry: None,
+    }
+}
+
+/// Only local file workspaces. Never send a connection string to a provider
+/// or include one in a notice (it can contain credentials).
+fn connection(v: Item<'_>, dir: &str, c: &mut Coverage<'_>) -> Option<Source> {
+    if cfg!(target_arch = "wasm32") || !matches!(v.kind(), "CIMStandardDataConnection" | "DataConnection" | "") {
+        return None;
+    }
+    c.rest(v, &["workspaceConnectionString", "workspaceFactory", "dataset", "datasetType"]);
+    let mut database = "";
+    for pair in v.get("workspaceConnectionString").text().split(';').filter(|s| !s.trim().is_empty()) {
+        let (k, val) = pair.split_once('=')?;
+        if !k.trim().eq_ignore_ascii_case("DATABASE") || !database.is_empty() {
+            return None;
+        }
+        database = val.trim().trim_matches('"');
+    }
+    let dataset = v.get("dataset").text();
+    if database.len() + dataset.len() > 4096 || dataset.contains(['/', '\\', ':']) || database.contains("://") {
+        return None;
+    }
+    let mut path = database.replace('\\', "/");
+    if path.starts_with("//") || path.contains('|') || dataset.contains('|') || qgis::is_drive_relative(&path) {
+        return None;
+    }
+    if path.is_empty() || qgis::is_relative(&path) {
+        if dir.is_empty() {
+            return None;
+        }
+        path = std::path::Path::new(dir).join(path).to_string_lossy().into_owned();
+    }
+    let table = match v.get("workspaceFactory").text() {
+        "FileGDB" | "SQLite" | "GeoPackage" => Some(dataset.to_owned()),
+        factory @ ("Shapefile" | "FileSystem" | "DelimitedTextFile" | "") => {
+            if !dataset.is_empty() && !path.to_ascii_lowercase().ends_with(&format!("/{}", dataset.to_ascii_lowercase())) {
+                path = std::path::Path::new(&path).join(dataset).to_string_lossy().into_owned();
+            }
+            if factory == "Shapefile" && !path.to_ascii_lowercase().ends_with(".shp") {
+                path.push_str(".shp")
+            }
+            None
+        }
+        _ => return None,
+    };
+    if !matches!(
+        path.rsplit('.').next()?.to_ascii_lowercase().as_str(),
+        "shp" | "geojson" | "json" | "gpkg" | "gdb" | "csv" | "fgb" | "sqlite" | "parquet"
+    ) {
+        return None;
+    }
+    Some(Source::File { path, layer: table, subset: None, ignored: vec![] })
+}
