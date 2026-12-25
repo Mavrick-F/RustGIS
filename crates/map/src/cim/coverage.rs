@@ -2,14 +2,15 @@
 //! ([`Ctx::seen`]) is reported, counted by layer and by what is lost ([`types::words`]), with the code
 //! [`types::fate`] gives it. One that says nothing beyond ArcGIS's defaults loses nothing
 //! ([`settled`]). Of the objects that were read, a value of an enumeration that no reader looks at,
-//! or that the specification doesn't list, is noted too ([`enums`]).
+//! or that the specification doesn't list, is noted too ([`enums`]), and so is a plain property no reader
+//! looks at when it isn't at its usual value ([`unlooked`]).
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
 use super::structure::{list, num, on, plain};
-use super::{Ctx, NoteKind, enums, kind, strs, types};
+use super::{Ctx, NoteKind, enums, kind, strs, types, unlooked};
 use rustgis_data::loss::LossCode;
 
 /// Reports what of `doc` wasn't read, about the layer in `ctx.layer`. An object left out is
@@ -40,7 +41,8 @@ pub fn report_unread(doc: &Value, ctx: &mut Ctx) {
             continue;
         }
         for (key, value) in v.as_object().into_iter().flatten() {
-            if let Some((code, text)) = odd(name, key, value) {
+            let own = || unlooked::odd(name, key, value).map(|(code, text)| (code, text.to_string()));
+            if let Some((code, text)) = odd(name, key, value).or_else(own) {
                 count(if code == LossCode::DroppedArcgisType { NoteKind::Skipped } else { NoteKind::Approximated }, code, text);
             }
         }

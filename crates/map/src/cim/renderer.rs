@@ -80,6 +80,13 @@ pub(super) fn read(v: &Value, geometry: GeometryType, style: &mut Style, ctx: &m
     read_with(v, geometry, None, style, ctx);
 }
 
+/// Whether the renderer draws sized symbols of polygons above all the map's layers.
+fn above_layers(v: &Value) -> bool {
+    let sizes = text(v, "classBreakType") == "GraduatedSymbol" && flag(v, "drawGraduatedSymbolsAboveAllLayers");
+    let variable = |vv: &Value| kind(vv) == "CIMSizeClassBreaksVisualVariable" && flag(vv, "drawSizeMarkerSymbolsAboveAllLayers");
+    sizes || flag(v, "drawProportionalSymbolsAboveAllLayers") || list(v, "visualVariables").iter().any(variable)
+}
+
 fn read_with(v: &Value, geometry: GeometryType, levels: Option<&Levels>, style: &mut Style, ctx: &mut Ctx) {
     let mut r = Reader { geometry, levels, style, ctx };
     for k in ["patch", "defaultSymbolPatch"] {
@@ -113,6 +120,9 @@ fn read_with(v: &Value, geometry: GeometryType, levels: Option<&Levels>, style: 
     }
     for vv in list(v, "visualVariables").iter().take(64) {
         r.variable(vv, v);
+    }
+    if geometry == GeometryType::Polygon && above_layers(v) {
+        r.ctx.approximated(APPROXIMATED, "symbols of areas drawn above every layer, drawn with their own");
     }
     r.style.symbol_by.get_or_insert_with(SymbolBy::default);
     r.style.size_by.get_or_insert(None);
@@ -157,7 +167,7 @@ impl Reader<'_, '_, '_, '_> {
     /// The symbol of what is in no class: none where the renderer doesn't draw it.
     fn default_symbol(&mut self, v: &Value) -> Option<Drawn> {
         let s = get(v, "defaultSymbol")?;
-        if !flag(v, "useDefaultSymbol") {
+        if !flag(v, "useDefaultSymbol") || get(v, "isDefaultSymbolVisible") == Some(&Value::Bool(false)) {
             symbol::off(s, self.ctx, 0);
             return None;
         }

@@ -25,12 +25,15 @@ mod popup_tests;
 mod raster;
 mod renderer;
 mod source;
+#[cfg(test)]
+mod spec_tests;
 mod structure;
 #[cfg(test)]
 mod style_tests;
 pub mod stylx;
 mod symbol;
 pub mod types;
+mod unlooked;
 mod webmap;
 mod xml;
 mod xml_text;

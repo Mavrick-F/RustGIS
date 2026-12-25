@@ -109,6 +109,12 @@ fn scale_bar(v: &Value, bar: &str, ctx: &mut Ctx) -> ElementKind {
         unit_gap: size("unitLabelGap", 3.0),
         midpoint: word(v, "labelFrequency").contains("FirstMidpoint"),
     };
+    let odd = |key: &str, drawn: &[&str]| !word(v, key).is_empty() && !drawn.contains(&word(v, key));
+    if odd("labelFrequency", &["Divisions", "DivisionsAndFirstMidpoint"])
+        || (bar == "CIMScaleLine" && odd("markFrequency", &["Divisions", "DivisionsAndFirstMidpoint", "DivisionsAndSubdivisions"]))
+    {
+        ctx.approximated(APPROXIMATED, "where a scale bar has its numbers and marks: at its divisions here".to_string());
+    }
     let under = |key: &str| matches!(word(v, key), "Below" | "Bottom");
     if bar == "CIMScaleLine" && under("markPosition") != under("labelPosition") && marks.division > 0.0 {
         ctx.approximated(APPROXIMATED, "scale lines whose marks point away from their numbers, drawn towards them".to_string());
