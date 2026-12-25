@@ -33,8 +33,8 @@ Formats](data-formats.md).
 | Unreferenced TIFF and PNG scans; JPEG with `"as": "scan"` | Yes | GeoTIFF after georeferencing |
 | PDF pages: GeoPDFs placed by their coordinates, other pages as scans; a page with PDF layers as a group of them | Yes (desktop, command line and Python) | GeoTIFF after georeferencing |
 | JPEG 2000 (`.jp2`, `.j2k`) | Yes | No |
-| NetCDF and HDF5 (`.nc`, `.nc4`, `.h5`, `.hdf5`, `.he5`) | Yes | No |
-| Through GDAL: ERDAS Imagine, HDF4, ENVI, SAGA… | Yes (desktop, when GDAL is installed) | No |
+| NetCDF, HDF5 and HDF4 (`.nc`, `.nc4`, `.h5`, `.hdf5`, `.he5`, `.hdf`) | Yes | No |
+| Through GDAL: ERDAS Imagine, ENVI, SAGA… | Yes (desktop, when GDAL is installed) | No |
 | Web tiles: XYZ/TMS/WMS rasters, Mapbox Vector Tiles, MapLibre styles, PMTiles and MBTiles archives | Yes | Yes (Imagery › Create Hosted Imagery) |
 | RustGIS project (`.rgis`; older `.rgisx` files open too) | Yes | Yes |
 
