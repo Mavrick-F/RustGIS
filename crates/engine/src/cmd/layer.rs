@@ -696,13 +696,17 @@ pub fn commands() -> Vec<C> {
                 }
                 Some(_) => Some(f(p, "scale").filter(|v| (lo..=hi).contains(v)).ok_or("scale is a number from 1 to 1000000000, \"current\" or null")?),
             };
+            let labels = match p.get("labels") {
+                None | Some(Value::Null) => None,
+                Some(on) => Some(on.as_bool().ok_or("labels is true or false")?),
+            };
             let id = s.layer_id(p)?;
             let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
             if l.is_raster() || l.graphics {
                 return Err("this works on feature layers".into());
             }
             l.reference_scale = scale;
-            l.fixed_labels = scale.is_some() && b(p, "labels").map_or(l.fixed_labels, |on| !on);
+            l.fixed_labels = scale.is_some() && labels.map_or(l.fixed_labels, |on| !on);
             let mut answer = json!({"scale": scale});
             if l.fixed_labels {
                 answer["labels"] = json!(false);

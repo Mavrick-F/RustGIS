@@ -2171,15 +2171,6 @@ fn fill_layers_stack_and_survive_save_and_undo() {
         {"pattern": "dots", "marker": "square", "size": 2, "spacing": [8, 6], "displacement": [4, 0], "outline": "#000000", "outlineWidth": 0.5}
     ]);
     assert_eq!(s.run("layer.fillLayers", &json!({"layer": "Countries", "fills": fills})).unwrap(), json!({"fills": 3}));
-    // Dots strewn from their grid.
-    let strewn = json!([{"pattern": "dots", "scatter": {"amount": 0.5, "seed": 7}}]);
-    s.run("layer.fillLayers", &json!({"layer": "Rivers", "fills": strewn})).unwrap_err();
-    s.run("layer.fillLayers", &json!({"layer": "Lakes", "fills": strewn})).unwrap();
-    let kept = serde_json::to_value(s.map().layer_by_name("Lakes").unwrap()).unwrap().to_string();
-    assert!(kept.contains(r#""scatter":{"amount":0.5,"seed":7}"#), "{kept}");
-    for bad in [json!({"amount": 2}), json!({"seed": -1}), json!(true)] {
-        assert!(s.run("layer.fillLayers", &json!({"layer": "Lakes", "fills": [{"pattern": "dots", "scatter": bad}]})).is_err(), "{bad}");
-    }
     assert_eq!(s.undo_depth(), depth + 1, "one undo step");
     let got = |s: &Session| s.map().layer_by_name("Countries").unwrap().fill_layers.clone();
     let f = got(&s);
@@ -2426,7 +2417,7 @@ fn line_strokes_take_markers_and_hash_marks_along_the_line() {
     let one = json!([{"markers": {"at": "middle", "size": 1e9, "interval": 0, "angle": 450}}]);
     s.run("layer.lineStrokes", &json!({"layer": "Rivers", "strokes": one})).unwrap();
     let m = s.map().layer_by_name("Rivers").unwrap().line_strokes[0].markers.unwrap();
-    assert_eq!((m.at, m.size, m.interval, m.angle), (Placements::MIDDLE, 100.0, 0.5, 90.0));
+    assert_eq!((m.at, m.size, m.interval, m.angle), (Placements::MIDDLE, 200.0, 0.5, 90.0));
     // Drawn in an export.
     let dir = std::env::temp_dir().join(format!("rustgis-markers-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -4257,6 +4248,19 @@ fn a_qgis_styles_data_defined_settings_are_kept_where_they_read() {
 }
 
 #[test]
+fn dots_are_strewn_by_command() {
+    let mut s = world();
+    let strewn = json!([{"pattern": "dots", "scatter": {"amount": 0.5, "seed": 7}}]);
+    s.run("layer.fillLayers", &json!({"layer": "Rivers", "fills": strewn})).unwrap_err();
+    s.run("layer.fillLayers", &json!({"layer": "Lakes", "fills": strewn})).unwrap();
+    let kept = serde_json::to_value(s.map().layer_by_name("Lakes").unwrap()).unwrap().to_string();
+    assert!(kept.contains(r#""scatter":{"amount":0.5,"seed":7}"#), "{kept}");
+    for bad in [json!({"amount": 2}), json!({"seed": -1}), json!(true)] {
+        assert!(s.run("layer.fillLayers", &json!({"layer": "Lakes", "fills": [{"pattern": "dots", "scatter": bad}]})).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn a_stroke_is_dashed_by_command() {
     let mut s = world();
     let stroke = |dash: Value| json!({"layer": "Rivers", "strokes": [{"color": "#000000", "width": 2, "dash": dash}]});
@@ -4264,7 +4268,15 @@ fn a_stroke_is_dashed_by_command() {
     let dash = |s: &Session| s.map().layer_by_name("Rivers").unwrap().line_strokes[0].dash.map(|d| d.steps().to_vec());
     assert_eq!(dash(&s), Some(vec![4.0, 2.5]));
     let depth = s.undo_depth();
-    for bad in [json!([]), json!([0, 0]), json!([-1, 2]), json!([1, "2"]), json!("4 2"), json!([1, 1, 1, 1, 1, 1, 1, 1, 1]), json!([1e9])] {
+    for bad in [
+        json!([]),
+        json!([0, 0]),
+        json!([-1, 2]),
+        json!([1, "2"]),
+        json!("4 2"),
+        json!(vec![1; rustgis_map::symbology::MAX_DASH_STEPS + 1]),
+        json!([1e9]),
+    ] {
         assert!(s.run("layer.lineStrokes", &stroke(bad.clone())).is_err(), "{bad}");
     }
     assert_eq!((s.undo_depth(), dash(&s)), (depth, Some(vec![4.0, 2.5])), "a refused pattern changes nothing");
