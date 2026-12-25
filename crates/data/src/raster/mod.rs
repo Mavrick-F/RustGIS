@@ -304,6 +304,20 @@ pub fn is_jpeg2000_name(name: &str) -> bool {
     jp2::EXTENSIONS.contains(&ext.as_str())
 }
 
+/// Whether a file name is one read in place, by window and overview, wherever it is: a GeoTIFF's or
+/// JPEG 2000's.
+pub fn is_tiled_name(name: &str) -> bool {
+    is_tiff_name(name) || is_jpeg2000_name(name)
+}
+
+/// The original grid of a GeoTIFF or JPEG 2000 file's `bytes` ([`geotiff::read_image_grid_given`]).
+pub fn image_grid_of(bytes: &[u8], given: Option<Crs>) -> Result<ImageGrid> {
+    if jpeg2000_extension(bytes).is_some() {
+        return jp2::image_grid(&jp2::Held(bytes), None, given);
+    }
+    geotiff::read_image_grid_given(std::io::Cursor::new(bytes), given)
+}
+
 /// The extension of JPEG 2000 contents, from their first bytes: `jp2` for a JP2 file's signature
 /// box, `j2k` for a bare codestream's first markers (SOC, SIZ). `None` for anything else. The
 /// bytes alone decide, so a download without a file name can be told apart on every platform.

@@ -742,7 +742,7 @@ impl RasterLayer {
         // had were said to be ignored as it was read, and aren't kept.
         let elevation = rustgis_data::raster::is_elevation_name(path);
         // A GeoTIFF's `"crs"` is kept only while it places the file (#4500).
-        let set_aside = rustgis_data::raster::is_tiff_name(path) && !r.crs_given;
+        let set_aside = rustgis_data::raster::is_tiled_name(path) && !r.crs_given;
         let mut layer = RasterLayer {
             path: Some(path.into()),
             in_place: false,
@@ -2624,7 +2624,7 @@ impl RasterLayer {
     fn forget_set_aside_crs(&mut self, read: &Raster) {
         let name = self.file_name.as_deref().or(self.path.as_deref());
         let slice = self.embedded.is_some() && name.is_some_and(|n| is_kept_slice(n, self.subdataset.as_deref()));
-        if self.crs.is_some() && !slice && !read.crs_given && name.is_some_and(rustgis_data::raster::is_tiff_name) {
+        if self.crs.is_some() && !slice && !read.crs_given && name.is_some_and(rustgis_data::raster::is_tiled_name) {
             self.crs = None;
         }
     }

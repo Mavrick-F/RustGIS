@@ -29,8 +29,6 @@ pub const MAX_UPLOAD_BYTES: usize = 512 << 20;
 #[cfg(target_arch = "wasm32")]
 pub const MAX_UPLOAD_BYTES: usize = MAX_BROWSER_UPLOAD_BYTES;
 
-pub(crate) const JPEG2000_WEB_LIMITATION: &str = "JPEG 2000 opens in the desktop app, through GDAL; the web app reads GeoTIFFs";
-
 pub(crate) const OVERVIEW_PENDING: &str = "the raster overview is still being read";
 
 /// A raster layer's pixels, or why it has none, each said the same way wherever pixels are read:
@@ -1221,10 +1219,10 @@ pub(crate) fn wants_scan(p: &Value, name: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if matches!(ext.as_str(), "tif" | "tiff" | "png" | "jpg" | "jpeg" | "pdf") {
+    if matches!(ext.as_str(), "tif" | "tiff" | "png" | "jpg" | "jpeg" | "pdf") || raster::is_jpeg2000_name(name) {
         Ok(true)
     } else {
-        Err(format!("{name}: \"as\": \"scan\" opens a TIFF, PNG, JPEG or PDF"))
+        Err(format!("{name}: \"as\": \"scan\" opens a TIFF, JPEG 2000, PNG, JPEG or PDF"))
     }
 }
 
@@ -1470,7 +1468,7 @@ pub fn ascii_crs<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>, String
 /// The explicit CRS of a raster file added by path: an ASCII grid's ([`ascii_crs`]), or a TIFF's not
 /// opened as a scan, which places one whose own system doesn't (#4500).
 pub fn given_crs<'a>(p: &'a Value, name: &str, scan: bool) -> Result<Option<&'a str>, String> {
-    if raster::is_tiff_name(name) && !scan {
+    if raster::is_tiled_name(name) && !scan {
         return crs_text(p);
     }
     ascii_crs(p, name)
@@ -1491,7 +1489,7 @@ pub fn given_crs_of_path<'a>(p: &'a Value, path: &str, scan: bool) -> Result<Opt
 /// has no coordinates, nor a TIFF's that the file's own system set aside (#4500), which would
 /// otherwise place a file put in its place later.
 fn keeps_crs(name: &str, scan: bool, read: &Raster) -> bool {
-    !scan && (!raster::is_tiff_name(name) || read.crs_given)
+    !scan && (!raster::is_tiled_name(name) || read.crs_given)
 }
 
 /// What a picture says of a `"crs"` given (`name` its file's): a scan has no coordinates, and a PNG,
@@ -2455,18 +2453,21 @@ pub(crate) fn add_gdal_path(s: &mut Session, p: &Value, path: &str) -> CmdResult
     add_gdal_read(s, p, path, scaled, c, r)
 }
 
-/// Adds an uploaded or downloaded JPEG 2000 raster, converted by GDAL to a GeoTIFF that the project
-/// keeps (it opens again without GDAL or the source file, as an uploaded GeoTIFF does).
+/// Adds an uploaded or downloaded JPEG 2000 raster RustGIS doesn't read itself (`why`), converted by
+/// GDAL to a GeoTIFF that the project keeps (it opens again without GDAL or the source file, as an
+/// uploaded GeoTIFF does).
 #[cfg(not(target_arch = "wasm32"))]
-fn add_jpeg2000_bytes(s: &mut Session, p: &Value, name: &str, bytes: Vec<u8>, zoom: Option<bool>) -> CmdResult {
+fn add_jpeg2000_bytes(s: &mut Session, p: &Value, name: &str, bytes: Vec<u8>, why: &str, zoom: Option<bool>) -> CmdResult {
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     crs.map(super::count_typed_crs).transpose()?;
-    let c = raster::gdal::convert_jpeg2000(bytes, crs, MAX_UPLOAD_BYTES as u64).map_err(|e| format!("{name}: {e}"))?;
+    let c = raster::gdal::convert_jpeg2000(bytes, crs, MAX_UPLOAD_BYTES as u64)
+        .map_err(|e| format!("{name}: {why}; nor could GDAL read it: {e}"))?;
     let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
     let file_name = format!("{stem}.tif");
     let mut r = raster::read_bytes(&file_name, &c.tif).map_err(|e| e.with_context(name))?;
     let scaled = super::layer::scaled(p);
     rustgis_map::raster::physical_units(&mut r, scaled);
+    r.lost.push(rustgis_data::loss::Note::plain(format!("read through GDAL, as RustGIS doesn't read this kind itself ({why})")));
     // The GeoTIFF GDAL made names the WGS 84 it assumed, as if the file had.
     r.crs_assumed |= c.assumed_lonlat;
     if c.assumed_lonlat {
@@ -2487,7 +2488,8 @@ pub(crate) fn bytes_file_name(raw: &str) -> Option<&str> {
     (!leaf.is_empty() && leaf != "." && leaf != "..").then_some(leaf)
 }
 
-/// Whether `layer.addDataBytes` names a JPEG 2000 upload (which runs `gdal_translate` via temp files).
+/// Whether `layer.addDataBytes` names a JPEG 2000 upload (which may run `gdal_translate` via temp files,
+/// for a kind RustGIS doesn't read itself).
 pub(crate) fn bytes_is_jpeg2000(p: &Value) -> bool {
     ps(p, "fileName").is_some_and(|raw| raster::is_jpeg2000_name(raw.trim()) || bytes_file_name(raw).is_some_and(raster::is_jpeg2000_name))
 }
@@ -2886,13 +2888,6 @@ pub(crate) fn add_named_bytes_read(
         let layer = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(super::layer::PHOTOS).to_string();
         return super::layer::add_photos_to(s, &layer, zoom, |reader| reader.add(&name, &bytes));
     }
-    // JPEG 2000 (an upload or a download): through GDAL, on the desktop.
-    if raster::is_jpeg2000_name(&name) {
-        #[cfg(not(target_arch = "wasm32"))]
-        return add_jpeg2000_bytes(s, p, &name, Arc::unwrap_or_clone(bytes), zoom);
-        #[cfg(target_arch = "wasm32")]
-        return Err(JPEG2000_WEB_LIMITATION.into());
-    }
     if raster::is_raster_name(&name) {
         let crs = given_crs(p, &name, scan)?;
         // A PDF's page, kept so the project reads the same page from its copy again.
@@ -2923,8 +2918,14 @@ pub(crate) fn add_named_bytes_read(
                     rustgis_data::raster::geotiff::read_asked_in(std::io::Cursor::new(bytes.as_slice()), stem, asked)
                         .map_err(|e| e.with_context(&name))?
                 }
-                None => raster::read_shared_page_with_crs(&name, bytes.clone(), page.as_deref(), !scan, crs)
-                    .map_err(|e| e.with_context(&name))?,
+                None => match raster::read_shared_page_with_crs(&name, bytes.clone(), page.as_deref(), !scan, crs) {
+                    // A part of JPEG 2000 RustGIS doesn't read itself: through GDAL, on the desktop.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Err(rustgis_data::DataError::Unsupported(why)) if raster::is_jpeg2000_name(&name) && !scan => {
+                        return add_jpeg2000_bytes(s, p, &name, Arc::unwrap_or_clone(bytes), &why, zoom);
+                    }
+                    read => read.map_err(|e| e.with_context(&name))?,
+                },
             },
         };
         r.lost.extend(ignored);
@@ -4443,7 +4444,7 @@ fn format_name(ext: &str) -> String {
         "jpg" | "jpeg" => "JPEG".into(),
         "img" => "Erdas Imagine".into(),
         "nc" => "NetCDF".into(),
-        "jp2" => "JPEG 2000".into(),
+        _ if raster::jp2::EXTENSIONS.contains(&ext) => "JPEG 2000".into(),
         "tif" | "tiff" => "TIFF".into(),
         other => other.to_uppercase(),
     }

@@ -96,7 +96,7 @@ pub(crate) fn read(r: &RasterLayer) -> Result<Frame, String> {
         placed()?;
         // In the system a `"crs"` given placed it in, when that is how it is shown (#4500).
         let given = r.preview_ok("checking the given coordinate system").filter(|d| d.crs_given).map(|d| d.crs);
-        rustgis_data::raster::geotiff::read_image_grid_given(std::io::Cursor::new(bytes.as_slice()), given).map_err(|e| e.to_string())
+        rustgis_data::raster::image_grid_of(bytes, given).map_err(|e| e.to_string())
     } else {
         let path = r
             .path
@@ -105,12 +105,8 @@ pub(crate) fn read(r: &RasterLayer) -> Result<Frame, String> {
             .ok_or("choose a local or embedded GeoTIFF; remote original grids must be downloaded and added first")?;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let tiff = std::path::Path::new(path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"));
-            if !tiff {
-                return Err("Original image grids require a GeoTIFF source. Export this image as a GeoTIFF and add that file.".into());
+            if !rustgis_data::raster::is_tiled_name(path) {
+                return Err("Original image grids require a GeoTIFF or JPEG 2000 source. Export this image as a GeoTIFF and add that file.".into());
             }
             placed()?;
             if r.overview_reading() {
@@ -416,7 +412,7 @@ mod tests {
         std::fs::write(&cache, s.map().layer(id).unwrap().raster.as_ref().unwrap().embedded.as_ref().unwrap().as_slice()).unwrap();
         let converted =
             rustgis_data::raster::gdal::Converted { path: cache.clone(), subdataset: None, others: Vec::new(), assumed_lonlat: false };
-        for extension in ["nc", "jp2"] {
+        for extension in ["nc", "img"] {
             let source = dir.0.join(format!("original.{extension}"));
             std::fs::write(&source, b"original source represented by the conversion result").unwrap();
             for queued in [false, true] {

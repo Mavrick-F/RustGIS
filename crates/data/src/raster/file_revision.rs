@@ -135,7 +135,15 @@ impl super::Raster {
         snapshot.record_inputs(path);
         let pam = snapshot.parsed();
         // In the system a `"crs"` given placed it in, when that is how it is shown (#4500).
-        let grid = super::geotiff::read_image_grid_with_pam(file, pam.as_deref(), self.crs_given.then_some(self.crs));
+        let given = self.crs_given.then_some(self.crs);
+        let grid = if super::is_jpeg2000_name(&path.to_string_lossy()) {
+            file.try_clone()
+                .and_then(super::jp2::OpenFile::new)
+                .map_err(crate::DataError::from)
+                .and_then(|file| super::jp2::image_grid(&file, pam.as_deref(), given))
+        } else {
+            super::geotiff::read_image_grid_with_pam(file, pam.as_deref(), given)
+        };
         if !matches!(grid, Err(crate::DataError::Cancelled)) {
             self.check_original_handle(file)?;
             self.check_original_file(path)?;

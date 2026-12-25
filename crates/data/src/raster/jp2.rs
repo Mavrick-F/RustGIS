@@ -477,6 +477,20 @@ impl Picture {
     }
 }
 
+/// The original grid of a file's picture, as [`geotiff::read_image_grid`] reads a GeoTIFF's: from
+/// its boxes or its sidecar, in the system `given` when that placed it. No system is assumed.
+pub(super) fn image_grid(src: &dyn Source, pam: Option<&pam::Pam>, given: Option<Crs>) -> Result<super::ImageGrid> {
+    let picture = Picture::open(src).map_err(fail)?;
+    let boxes = picture.image.boxes();
+    let size = picture.size(0);
+    let (place, _) = place::find(boxes.geojp2.as_deref(), boxes.gmljp2.as_deref(), size, pam).place(size, given)?;
+    let place = place.ok_or_else(|| err("image grid requires coordinates in the file or its .aux.xml sidecar"))?;
+    if place.assumed {
+        return Err(err("image grid requires a recognised embedded coordinate system"));
+    }
+    super::ImageGrid::new(size.0, size.1, place.crs, place.affine)
+}
+
 /// How a read of a whole file, or of part of it, is to be placed.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Asked<'a> {
@@ -490,6 +504,9 @@ pub(super) struct Asked<'a> {
 /// Reads a file at the finest level that fits `max` samples, or `part` of it so (`Ok(None)` for one
 /// turned or without coordinates, which isn't read by part).
 pub(super) fn read(src: &dyn Source, name: &str, max: usize, part: Option<Part>, asked: Asked) -> Result<Option<PartRead>> {
+    if src.read(0, 12).map_or(true, |head| super::jpeg2000_extension(&head).is_none()) {
+        return Err(DataError::Format("not a JPEG 2000 file (it has neither the JP2 signature nor a codestream's markers)".into()));
+    }
     let picture = Picture::open(src).map_err(fail)?;
     let boxes = picture.image.boxes();
     let full = picture.size(0);

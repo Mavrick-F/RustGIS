@@ -3652,7 +3652,7 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     // An Arc/Info grid folder is never a scan, whatever its folder name ends in.
     let scan = if grid {
         if super::raster::as_scan(p)? {
-            return Err(format!("{path}: \"as\": \"scan\" opens a TIFF, PNG, JPEG or PDF"));
+            return Err(format!("{path}: \"as\": \"scan\" opens a TIFF, JPEG 2000, PNG, JPEG or PDF"));
         }
         false
     } else {
@@ -9535,15 +9535,10 @@ fn url_file_name_parts(url: &str) -> (String, String) {
 /// RustGIS reads, else `<segment or "data">.<ext>` with the extension its contents suggest
 /// (an error when they suggest none). The name is cut to 120 characters, keeping an extension
 /// shorter than 60; a `.shp` address whose download is a zip of its parts is named `<stem>.zip`.
-/// JPEG 2000 named or recognised by its contents is refused where GDAL can't run (the browser).
 pub fn url_file_name(url: &str, bytes: &[u8]) -> Result<String, String> {
     let (last, ext) = url_file_name_parts(url);
-    // JPEG 2000 (Sentinel-2's imagery) is read through GDAL, which the browser can't run.
-    let jpeg2000_only_on_desktop = |name: String| {
-        if cfg!(target_arch = "wasm32") { Err(super::raster::JPEG2000_WEB_LIMITATION.to_string()) } else { Ok(name) }
-    };
     if rustgis_data::raster::is_jpeg2000_name(&last) {
-        return jpeg2000_only_on_desktop(last);
+        return Ok(last);
     }
     // A `.shp` address comes with its files fetched beside it, zipped ([`download_data`]).
     if ext == "shp" && is_zip(bytes) {
@@ -9558,10 +9553,7 @@ pub fn url_file_name(url: &str, bytes: &[u8]) -> Result<String, String> {
         return Ok(format!("{stem}.city.json"));
     }
     match rustgis_data::io::sniff_extension(bytes) {
-        Some(ext) => {
-            let name = format!("{stem}.{ext}");
-            if rustgis_data::raster::is_jpeg2000_name(&name) { jpeg2000_only_on_desktop(name) } else { Ok(name) }
-        }
+        Some(ext) => Ok(format!("{stem}.{ext}")),
         None => {
             Err("not a data format RustGIS reads (GeoJSON, CSV, GeoParquet, FlatGeobuf, GeoPackage, zipped Shapefiles, KML, GPX, GeoTIFF)"
                 .into())
@@ -11377,11 +11369,10 @@ fn named_layers(s: &Session, name: &str) -> usize {
     s.map().layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name)).count()
 }
 
-/// Whether a web address names a GeoTIFF (by its path's extension).
+/// Whether a web address names a GeoTIFF or JPEG 2000 file (by its path's extension), read in place.
 pub fn is_tiff_url(url: &str) -> bool {
     let url = rustgis_data::s3_address::inner(crate::render::rustgis_tiles::logins::inner(url));
-    let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
-    path.ends_with(".tif") || path.ends_with(".tiff")
+    rustgis_data::raster::is_tiled_name(url.split(['?', '#']).next().unwrap_or(url))
 }
 
 /// Whether a web address's last path segment has no extension (an API answering with a file,
@@ -11954,7 +11945,8 @@ fn window_checks(p: &Value, url: &str, scan: bool) -> Result<(), String> {
     if b(p, "cog") != Some(true)
         && member.is_none()
         && let Some(ext) =
-            address_extension(rustgis_data::s3_address::inner(url)).filter(|e| !matches!(e.as_str(), "tif" | "tiff" | "geotiff"))
+            address_extension(rustgis_data::s3_address::inner(url))
+                .filter(|e| !matches!(e.as_str(), "tif" | "tiff" | "geotiff") && !rustgis_data::raster::jp2::EXTENSIONS.contains(&e.as_str()))
     {
         return Err(format!(
             "{url}: \"bbox\" reads a window of a cloud-optimised GeoTIFF, and this address names a .{ext} file: leave out \"bbox\" (or give \"cog\": true for a GeoTIFF by another name)"
