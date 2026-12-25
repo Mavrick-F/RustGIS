@@ -279,7 +279,7 @@ impl Dump<'_> {
         }
         let name = escape_name(&a.name);
         write!(self.out, "{pad}\t\t")?;
-        if a.datatype == Type::String || matches!(a.datatype, Type::User(_)) && !a.values.is_empty() {
+        if a.datatype == Type::String || matches!(a.datatype, Type::User(_)) {
             write!(self.out, "{} ", self.type_name(a.datatype, group))?;
         }
         // A word that starts a section would be taken for one next to a colon.
