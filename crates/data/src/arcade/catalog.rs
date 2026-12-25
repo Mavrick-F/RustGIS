@@ -22,6 +22,7 @@ functions! {
     Find "Find" 2 3;
     FromCharCode "FromCharCode" 1 ANY;
     FromCodePoint "FromCodePoint" 1 ANY;
+    Guid "Guid" 0 1;
     Left "Left" 2 2;
     Lower "Lower" 1 1;
     Mid "Mid" 2 3;
@@ -215,7 +216,6 @@ pub(super) const UNSUPPORTED: &[&str] = &[
     "GetFeatureSetInfo",
     "GetGroups",
     "GetUser",
-    "Guid",
     "Hash",
     "IsSelfIntersecting",
     "IsSimple",

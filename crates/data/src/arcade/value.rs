@@ -3,6 +3,7 @@
 use super::catalog::F;
 use super::format;
 use super::shape::Shape;
+use super::zones::{Shown, Zone};
 use crate::date::{Date, DateTime, days_from_civil};
 use crate::raster::Crs;
 use crate::{Dataset, Geometry};
@@ -14,29 +15,65 @@ const DAY_US: i64 = 86_400_000_000;
 
 /// A date and time. One read from a field without a zone is taken as the clock shows it, as UTC.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Moment(pub DateTime);
+pub(super) struct Moment(pub DateTime, Option<Zone>);
+
+/// Where a date's clock is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Place {
+    Unknown,
+    /// Minutes ahead of UTC.
+    Ahead(i16),
+    In(Zone),
+}
 
 impl Moment {
-    /// The clock time `micros` (as if UTC) in the zone `offset` minutes from UTC; none past the
-    /// year 9999.
-    pub fn at_clock(micros: i64, offset: Option<i16>) -> Option<Moment> {
-        match offset {
-            None => DateTime::local(micros),
-            Some(o) => DateTime::with_offset(micros.checked_sub(i64::from(o) * MINUTE_US)?, o),
+    pub fn of(d: DateTime) -> Moment {
+        Moment(d, None)
+    }
+
+    /// The clock time `micros` (as if UTC) at `place`; none past the year 9999.
+    pub fn at_clock(micros: i64, place: Place) -> Option<Moment> {
+        let ahead = match place {
+            Place::Unknown => return DateTime::local(micros).map(Moment::of),
+            Place::Ahead(m) => m,
+            Place::In(z) => z.minutes_at_clock(micros.div_euclid(1_000_000)),
+        };
+        Moment::at(micros.checked_sub(i64::from(ahead) * MINUTE_US)?, place)
+    }
+
+    /// `micros` since 1970 UTC as the clocks at `place` show it.
+    pub fn at(micros: i64, place: Place) -> Option<Moment> {
+        Some(match place {
+            Place::Unknown => Moment::of(DateTime::local(micros)?),
+            Place::Ahead(m) => Moment::of(DateTime::with_offset(micros, m)?),
+            Place::In(z) => Moment(DateTime::with_offset(micros, z.minutes(micros.div_euclid(1_000_000)))?, Some(z)),
+        })
+    }
+
+    pub fn place(self) -> Place {
+        match (self.1, self.0.offset()) {
+            (Some(z), _) => Place::In(z),
+            (None, Some(m)) => Place::Ahead(m),
+            (None, None) => Place::Unknown,
         }
-        .map(Moment)
+    }
+
+    /// What the clocks of its zone show then, when it is one with a name.
+    pub fn shown(self) -> Option<(Zone, Shown)> {
+        let z = self.1?;
+        Some((z, z.at(self.0.micros().div_euclid(1_000_000))?))
     }
 
     pub fn from_epoch_ms(ms: f64) -> Option<Moment> {
         if !ms.is_finite() || ms.abs() > 1e15 {
             return None;
         }
-        DateTime::with_offset((ms.trunc() as i64).checked_mul(1000)?, 0).map(Moment)
+        DateTime::with_offset((ms.trunc() as i64).checked_mul(1000)?, 0).map(Moment::of)
     }
 
     /// The same clock reading a part changed: `micros` more.
     pub fn plus(self, micros: i64) -> Option<Moment> {
-        Moment::at_clock(self.clock().checked_add(micros)?, self.0.offset())
+        Moment::at_clock(self.clock().checked_add(micros)?, self.place())
     }
 
     /// Microseconds since 1970 as its own clock shows them.
@@ -226,7 +263,7 @@ impl Value {
             Value::Bool(b) => b.to_string(),
             Value::Number(n) => format::number(*n),
             Value::Text(t) => t.clone(),
-            Value::Date(d) => Moment(*d).text(),
+            Value::Date(d) => Moment::of(*d).text(),
             Value::DateOnly(d) => d.to_string(),
             Value::Time(t) => time_text(*t),
             Value::Array(items) => format!("[{}]", items.iter().map(Value::to_json_text).collect::<Vec<_>>().join(",")),
@@ -245,7 +282,7 @@ impl Value {
             Value::Null => "null".into(),
             Value::Number(n) if !n.is_finite() => "null".into(),
             Value::Text(t) => format::json_text(t),
-            Value::Date(d) => Moment(*d).epoch_ms().to_string(),
+            Value::Date(d) => Moment::of(*d).epoch_ms().to_string(),
             Value::DateOnly(_) | Value::Time(_) | Value::FeatureSet(_) => format::json_text(&self.to_text()),
             _ => self.to_text(),
         }
@@ -257,5 +294,6 @@ fn json_members(items: &[(String, Value)]) -> String {
 }
 
 pub(super) fn time_text(ms: i64) -> String {
-    format!("{:02}:{:02}:{:02}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60)
+    let whole = format!("{:02}:{:02}:{:02}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60);
+    if ms % 1000 == 0 { whole } else { format!("{whole}.{:03}", ms % 1000) }
 }

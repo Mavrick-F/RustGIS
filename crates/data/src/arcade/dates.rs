@@ -2,7 +2,8 @@
 
 use super::catalog::F;
 use super::eval::{Interp, Res, stop, wrong};
-use super::value::{Moment, Val};
+use super::value::{Moment, Place, Val};
+use super::zones::Zone;
 use super::{ErrorKind, format};
 use crate::date::{Date, DateTime, days_from_civil, days_in_month};
 
@@ -42,20 +43,27 @@ fn add_months(d: Moment, months: i64) -> Option<Moment> {
         return None;
     }
     let days = days_from_civil(y, m, day.min(days_in_month(y, m)));
-    Moment::at_clock(days.checked_mul(DAY_MS * MS)?.checked_add(d.time())?, d.0.offset())
+    Moment::at_clock(days.checked_mul(DAY_MS * MS)?.checked_add(d.time())?, d.place())
 }
 
-/// The minutes from UTC of a zone given as `UTC` or an offset (`+02:00`).
-fn zone(name: &str) -> Option<i16> {
+/// A zone by name: one of the IANA database, an offset (`+02:00`), `UTC`, `default` (the zone
+/// scripts run in here, UTC) or `unknown`. The machine's own (`system`) isn't known.
+fn zone(name: &str) -> Option<Place> {
     let t = name.trim();
-    if ["utc", "z", "etc/utc", "gmt"].iter().any(|z| t.eq_ignore_ascii_case(z)) {
-        return Some(0);
+    let is = |names: &[&str]| names.iter().any(|z| t.eq_ignore_ascii_case(z));
+    if is(&["unknown"]) {
+        return Some(Place::Unknown);
     }
-    let t = t.strip_prefix("UTC").unwrap_or(t);
-    let sign = if t.starts_with('-') { -1 } else { 1 };
-    let (h, m) = t.strip_prefix(['+', '-'])?.split_once(':')?;
+    if is(&["utc", "z", "etc/utc", "gmt", "default"]) {
+        return Some(Place::Ahead(0));
+    }
+    let ahead = t.strip_prefix("UTC").unwrap_or(t);
+    let Some((h, m)) = ahead.strip_prefix(['+', '-']).and_then(|t| t.split_once(':')) else {
+        return Zone::named(t).map(Place::In);
+    };
     let (h, m) = (h.parse::<i16>().ok()?, m.parse::<i16>().ok()?);
-    ((0..=18).contains(&h) && (0..60).contains(&m)).then_some(sign * (h * 60 + m))
+    let sign = if ahead.starts_with('-') { -1 } else { 1 };
+    ((0..=18).contains(&h) && (0..60).contains(&m)).then_some(Place::Ahead(sign * (h * 60 + m)))
 }
 
 /// A time of day in milliseconds; none when a part is out of its range.
@@ -74,26 +82,26 @@ fn time_of(text: &str) -> Option<i64> {
     if text.trim_end().ends_with(['M', 'm']) {
         return ["h:m A", "h:m:s A", "h:mA", "h:m:sA"].iter().find_map(|p| time_by(text, p));
     }
-    DateTime::parse(&format!("2000-01-01T{}", text.trim())).filter(|d| d.offset().is_none()).map(|d| Moment(d).time() / MS)
+    DateTime::parse(&format!("2000-01-01T{}", text.trim())).filter(|d| d.offset().is_none()).map(|d| Moment::of(d).time() / MS)
 }
 
 impl Interp<'_> {
-    fn zoned(&self, name: &str) -> Res<i16> {
+    fn zoned(&self, name: &str) -> Res<Place> {
         zone(name).map_or_else(|| stop(ErrorKind::Unsupported, format!("RustGIS doesn't have the time zone '{name}'")), Ok)
     }
 
     fn now(&self) -> Res<Moment> {
         let clock = || DateTime::with_offset(i64::try_from(crate::diagnostics::now_ms()).ok()?.checked_mul(MS)?, 0);
-        self.ctx.now.or_else(clock).map_or_else(|| wrong("the clock gives no time"), |d| Ok(Moment(d)))
+        self.ctx.now.or_else(clock).map_or_else(|| wrong("the clock gives no time"), |d| Ok(Moment::of(d)))
     }
 
     /// A value as a date and time, none for a null or a text that isn't one.
     pub fn moment(&self, v: &Val) -> Option<Moment> {
         match v {
             Val::Date(d) => Some(*d),
-            Val::DateOnly(d) => Some(Moment(DateTime::from_date(*d))),
+            Val::DateOnly(d) => Some(Moment::of(DateTime::from_date(*d))),
             Val::Num(n) => Moment::from_epoch_ms(*n),
-            Val::Text(t) => DateTime::parse_rounding(t).map(|d| Moment(d.0)),
+            Val::Text(t) => DateTime::parse_rounding(t).map(|d| Moment::of(d.0)),
             _ => None,
         }
     }
@@ -175,25 +183,20 @@ impl Interp<'_> {
             }
             F::TimeZoneOffset => d.offset() * 60_000,
             F::TimeZone => {
-                return Ok(Val::text(match d.0.offset() {
-                    None => "Unknown".into(),
-                    Some(0) => "UTC".to_string(),
-                    Some(_) => format::date_by(&d, "ZZ"),
+                return Ok(Val::text(match d.place() {
+                    Place::Unknown => "Unknown".into(),
+                    Place::Ahead(0) => "UTC".to_string(),
+                    Place::Ahead(_) => format::date_by(&d, "ZZ"),
+                    Place::In(z) => z.name().to_string(),
                 }));
             }
-            F::ToUtc => return Ok(out(DateTime::with_offset(d.0.micros(), 0).map(Moment))),
+            F::ToUtc => return Ok(out(Moment::at(d.0.micros(), Place::Ahead(0)))),
             F::ChangeTimeZone => {
                 let name = self.text(args.get(1).unwrap_or(&Val::Null))?;
                 // One of an unknown zone, or made so, keeps its clock's time.
-                if name.trim().eq_ignore_ascii_case("unknown") {
-                    return Ok(out(Moment::at_clock(d.clock(), None)));
-                }
                 let z = self.zoned(&name)?;
-                return Ok(out(if d.0.offset().is_none() {
-                    Moment::at_clock(d.clock(), Some(z))
-                } else {
-                    DateTime::with_offset(d.0.micros(), z).map(Moment)
-                }));
+                let keeps = z == Place::Unknown || d.place() == Place::Unknown;
+                return Ok(out(if keeps { Moment::at_clock(d.clock(), z) } else { Moment::at(d.0.micros(), z) }));
             }
             f => return wrong(format!("{} isn't a function of dates", f.name())),
         };
@@ -204,7 +207,9 @@ impl Interp<'_> {
     fn date(&mut self, args: &[Val]) -> Res<Val> {
         match args {
             [] => return Ok(Val::Date(self.now()?)),
-            [v @ (Val::Null | Val::Num(_) | Val::Text(_) | Val::Date(_) | Val::DateOnly(_))] => {
+            // A null is read as 0.
+            [Val::Null] => return Ok(Moment::from_epoch_ms(0.0).map_or(Val::Null, Val::Date)),
+            [v @ (Val::Num(_) | Val::Text(_) | Val::Date(_) | Val::DateOnly(_))] => {
                 return Ok(self.moment(v).map_or(Val::Null, Val::Date));
             }
             [Val::DateOnly(d), rest @ ..] if rest.len() <= 2 => {
@@ -215,29 +220,22 @@ impl Interp<'_> {
                 };
                 // Of no known zone unless one is named.
                 let z = match rest.get(1) {
-                    None | Some(Val::Null) => None,
+                    None | Some(Val::Null) => Place::Unknown,
                     Some(v) => {
                         let name = self.text(v)?;
-                        if name.trim().eq_ignore_ascii_case("unknown") { None } else { Some(self.zoned(&name)?) }
+                        self.zoned(&name)?
                     }
                 };
-                let at = Moment(DateTime::from_date(*d)).clock() + time * MS;
+                let at = Moment::of(DateTime::from_date(*d)).clock() + time * MS;
                 return Ok(Moment::at_clock(at, z).map_or(Val::Null, Val::Date));
             }
             _ => {}
         }
         // The zone can come last, as text.
         let (parts, zoned) = match args.split_last() {
-            Some((Val::Text(z), parts)) if args.len() == 8 && z.trim().eq_ignore_ascii_case("unknown") => (parts, None),
-            Some((Val::Text(z), parts)) if zone(z).is_some() || args.len() == 8 => (parts, zone(z)),
-            _ => (args, None),
+            Some((Val::Text(z), parts)) if args.len() == 8 || zone(z).is_some() => (parts, self.zoned(z)?),
+            _ => (args, Place::Unknown),
         };
-        if parts.len() < args.len()
-            && zoned.is_none()
-            && !matches!(args.last(), Some(Val::Text(z)) if z.trim().eq_ignore_ascii_case("unknown"))
-        {
-            return stop(ErrorKind::Unsupported, "RustGIS doesn't have this time zone");
-        }
         let Some(n) = self.whole(parts).filter(|_| parts.len() >= 3) else {
             return wrong("Date needs a year, a month and a day as numbers");
         };
@@ -263,7 +261,7 @@ impl Interp<'_> {
             // Milliseconds since midnight.
             [v] => {
                 let n = self.number(v);
-                if (0.0..DAY_MS as f64).contains(&n) { Val::Time(n as i64) } else { Val::Null }
+                if (0.0..=DAY_MS as f64).contains(&n) { Val::Time(n as i64 % DAY_MS) } else { Val::Null }
             }
             args => {
                 let n = self.whole(args).unwrap_or_default();
@@ -295,7 +293,9 @@ impl Interp<'_> {
         }
         let Some(d) = self.moment(on) else { return wrong(format!("DateAdd needs a date, not a {}", on.type_name())) };
         let sum = match u {
-            Unit::Fixed(ms) => d.plus((by * ms as f64 * 1000.0) as i64),
+            // Days are the calendar's: the clock shows the same time though it went forward between.
+            Unit::Fixed(ms) if ms % DAY_MS == 0 && by.fract() == 0.0 => d.plus((by * ms as f64 * 1000.0) as i64),
+            Unit::Fixed(ms) => d.0.micros().checked_add((by * ms as f64 * 1000.0) as i64).and_then(|at| Moment::at(at, d.place())),
             Unit::Months(n) => (by.trunc() as i64).checked_mul(n).and_then(|n| add_months(d, n)),
         };
         Ok(match (sum, on) {
@@ -318,14 +318,14 @@ impl Interp<'_> {
         let (Some(a), Some(b)) = (self.moment(a), self.moment(b)) else { return wrong("DateDiff needs two dates") };
         // One of an unknown zone is in the one named, else in the other's.
         let given = match args.get(3) {
-            None | Some(Val::Null) => None,
+            None | Some(Val::Null) => Place::Unknown,
             Some(v) => {
                 let name = self.text(v)?;
-                if name.trim().eq_ignore_ascii_case("unknown") { None } else { Some(self.zoned(&name)?) }
+                self.zoned(&name)?
             }
         };
-        let z = given.or(a.0.offset()).or(b.0.offset());
-        let placed = |d: Moment| if d.0.offset().is_none() { Moment::at_clock(d.clock(), z).unwrap_or(d) } else { d };
+        let z = [given, a.place(), b.place()].into_iter().find(|p| *p != Place::Unknown).unwrap_or(Place::Unknown);
+        let placed = |d: Moment| if d.place() == Place::Unknown { Moment::at_clock(d.clock(), z).unwrap_or(d) } else { d };
         let (a, b) = (placed(a), placed(b));
         let ms = |a: Moment, b: Moment| (a.0.micros() - b.0.micros()) as f64 / 1000.0;
         Ok(Val::Num(match u {
