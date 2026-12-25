@@ -22,6 +22,8 @@ pub(crate) struct Shared {
     /// Where the file's address zero is, past any user block.
     pub base: u64,
     pub widths: Widths,
+    /// The address of the root group.
+    pub root: u64,
     /// The fractal heaps of shared messages, with the message types each holds.
     pub shared_messages: Vec<SharedIndex>,
 }
@@ -105,7 +107,6 @@ fn read_metadata(src: &dyn Source, at: u64, len: u64) -> Result<Cow<'_, [u8]>> {
 #[derive(Debug, Clone)]
 pub struct File {
     pub(crate) shared: Arc<Shared>,
-    root: u64,
     superblock: u8,
     notes: Vec<String>,
 }
@@ -147,7 +148,9 @@ impl File {
                 if c.address()?.is_some() {
                     notes.push(DRIVER.to_owned());
                 }
-                c.address()?;
+                // The root group's entry starts with where its name is. The specification gives that
+                // the width of an address, but files give it the width of a length.
+                c.length()?;
                 root = c.address()?;
                 extension = None;
             }
@@ -179,7 +182,7 @@ impl File {
         {
             notes.push(format!("the file is {len} bytes long but says it needs {whole}: some of it is missing"));
         }
-        let mut shared = Shared { base, widths, shared_messages: Vec::new() };
+        let mut shared = Shared { base, widths, root, shared_messages: Vec::new() };
         if let Some(at) = extension {
             let header = Header::read(&shared, src, at)?;
             for message in &header.messages {
@@ -190,7 +193,7 @@ impl File {
                 }
             }
         }
-        Ok(Self { shared: Arc::new(shared), root, superblock, notes })
+        Ok(Self { shared: Arc::new(shared), superblock, notes })
     }
 
     /// The superblock's version, 0 to 3.
@@ -209,11 +212,11 @@ impl File {
     }
 
     pub fn root_address(&self) -> u64 {
-        self.root
+        self.shared.root
     }
 
     pub fn root(&self, src: &dyn Source) -> Result<Object> {
-        self.object_at(src, self.root)
+        self.object_at(src, self.shared.root)
     }
 
     /// The object whose header is at a file address, such as a reference's.
@@ -224,33 +227,41 @@ impl File {
     /// The object at a path such as `/group/data`, through soft links. A link to another file is
     /// an [`Error::Unsupported`] that names it.
     pub fn object(&self, src: &dyn Source, path: &str) -> Result<Object> {
-        let mut todo: Vec<String> = parts(path);
-        let mut at = self.root(src)?;
-        let mut links = 0;
-        while let Some(name) = todo.pop() {
-            let link = at.link(src, &name)?.ok_or_else(|| Error::Format(format!("there is no \"{name}\" on the path \"{path}\"")))?;
-            match link.target {
-                Target::Object(address) => at = self.object_at(src, address)?,
-                Target::Soft(target) => {
-                    links += 1;
-                    if links > 64 {
-                        return format_error(format!("the links on the path \"{path}\" never end"));
-                    }
-                    if target.starts_with('/') {
-                        at = self.root(src)?;
-                    }
-                    todo.extend(parts(&target));
+        match find(&self.shared, src, path)? {
+            Some(object) => Ok(object),
+            None => format_error(format!("there is nothing at the path \"{path}\"")),
+        }
+    }
+}
+
+/// The object at a path, or none when a name on it doesn't exist.
+pub(crate) fn find(shared: &Arc<Shared>, src: &dyn Source, path: &str) -> Result<Option<Object>> {
+    let mut todo: Vec<String> = parts(path);
+    let mut at = Object::read(shared, src, shared.root)?;
+    let mut links = 0;
+    while let Some(name) = todo.pop() {
+        let Some(link) = at.link(src, &name)? else { return Ok(None) };
+        match link.target {
+            Target::Object(address) => at = Object::read(shared, src, address)?,
+            Target::Soft(target) => {
+                links += 1;
+                if links > 64 {
+                    return format_error(format!("the links on the path \"{path}\" never end"));
                 }
-                Target::External { file, path } => {
-                    return Err(Error::Unsupported(format!("\"{name}\" is a link to \"{path}\" in another file, \"{file}\"")));
+                if target.starts_with('/') {
+                    at = Object::read(shared, src, shared.root)?;
                 }
-                Target::Other { kind, .. } => {
-                    return Err(Error::Unsupported(format!("\"{name}\" is a link of the unknown type {kind}")));
-                }
+                todo.extend(parts(&target));
+            }
+            Target::External { file, path } => {
+                return Err(Error::Unsupported(format!("\"{name}\" is a link to \"{path}\" in another file, \"{file}\"")));
+            }
+            Target::Other { kind, .. } => {
+                return Err(Error::Unsupported(format!("\"{name}\" is a link of the unknown type {kind}")));
             }
         }
-        Ok(at)
     }
+    Ok(Some(at))
 }
 
 /// A path's names, the first one last.

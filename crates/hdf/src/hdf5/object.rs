@@ -13,6 +13,7 @@ use super::header::{self, Header};
 use super::heap::LocalHeap;
 use super::space::Dataspace;
 use super::values::Values;
+use super::virtual_data::{Files, Place};
 use crate::{Error, Result, Source, format_error};
 
 /// What an object is.
@@ -93,10 +94,19 @@ impl Object {
     }
 
     pub fn dataset(&self, src: &dyn Source) -> Result<Dataset> {
+        self.dataset_in(Place::new(src, None))
+    }
+
+    /// The dataset, with the size of one made of growing datasets in other files taken from them.
+    pub fn dataset_with(&self, src: &dyn Source, files: &dyn Files) -> Result<Dataset> {
+        self.dataset_in(Place::new(src, Some(files)))
+    }
+
+    pub(crate) fn dataset_in(&self, place: Place<'_>) -> Result<Dataset> {
         if self.kind() != Kind::Dataset {
             return format_error(format!("the object at address {} isn't a dataset", self.address));
         }
-        Dataset::read_header(&self.shared, src, &self.header)
+        Dataset::read_header(&self.shared, place, &self.header)
     }
 
     /// The type a named datatype names, or a dataset's elements have.
@@ -202,7 +212,7 @@ impl Object {
             },
         )?;
         self.shared.prepare(src, nodes.iter().map(|&at| (at, 8)))?;
-        let entry = 2 * u64::from(widths.offset) + 24;
+        let entry = u64::from(widths.length) + u64::from(widths.offset) + 24;
         for address in nodes {
             let head = self.shared.metadata(src, address, 8)?;
             let mut c = self.shared.cursor(&head);
@@ -214,7 +224,7 @@ impl Object {
             let mut c = self.shared.cursor(&node);
             c.skip(8)?;
             for _ in 0..count {
-                let name = text(heap.text(c.uint(widths.offset.into())?)?);
+                let name = text(heap.text(c.length()?)?);
                 let object = c.address()?;
                 let cache = c.u32()?;
                 c.skip(4)?;
