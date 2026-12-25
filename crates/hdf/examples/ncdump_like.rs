@@ -15,7 +15,7 @@ const SECTIONS: [&str; 5] = ["types", "dimensions", "variables", "data", "group"
 /// A line is broken before a value that would take it past this.
 const LINE: usize = 78;
 /// About how many bytes of a variable are held at once.
-const PIECE: u64 = 64 << 20;
+const PIECE: u64 = 32 << 20;
 
 struct Options {
     header_only: bool,
@@ -64,7 +64,7 @@ fn run() -> Result<(), Failure> {
     for note in &file.notes {
         eprintln!("note: {note}");
     }
-    let mut dump = Dump { file: &file, src: &bytes, options, out: BufWriter::new(io::stdout().lock()) };
+    let mut dump = Dump { file: &file, src: &bytes, options, out: BufWriter::new(io::stdout().lock()), column: 0 };
     writeln!(dump.out, "netcdf {} {{", escape_name(&name.unwrap_or(stem)))?;
     dump.group(0, 0)?;
     writeln!(dump.out, "}}")?;
@@ -77,6 +77,8 @@ struct Dump<'a> {
     src: &'a dyn Source,
     options: Options,
     out: BufWriter<io::StdoutLock<'a>>,
+    /// Where `ncdump` takes the line to be: it goes on counting from one attribute to the next.
+    column: usize,
 }
 
 impl Dump<'_> {
@@ -248,8 +250,7 @@ impl Dump<'_> {
             let kind = if let Type::User(t) = a.datatype { Some(&self.file.types[t].kind) } else { None };
             let wraps = matches!(kind, Some(UserKind::Compound(_) | UserKind::Vlen(_)));
             let mut text_out = Vec::new();
-            let at = pad.len() + 2 + self.type_name(a.datatype, group).len() + 1 + owner.len() + 1 + name.len() + 3;
-            let mut lines = Lines { out: &mut text_out, at, pad: pad.len() };
+            let mut lines = Lines { out: &mut text_out, at: self.column, pad: pad.len() };
             for i in 0..count {
                 let text = match &a.values {
                     Values::Byte(v) => format!("{}b", v[i]),
@@ -273,6 +274,8 @@ impl Dump<'_> {
                     lines.raw(if i + 1 < count { ", " } else { "" });
                 }
             }
+            self.column = lines.at;
+
             self.out.write_all(&text_out)?;
         }
         writeln!(self.out, " ;")?;
@@ -322,7 +325,7 @@ impl Dump<'_> {
                 let list: Vec<String> = list.collect();
                 format!("{{{}}}", list.join(", "))
             }
-            (Value::Enum(_, name), _) => name.clone().map_or_else(|| "_UNDEFINED".into(), |name| escape_name(&name)),
+            (Value::Enum(_, name), _) => name.clone().unwrap_or_else(|| "_UNDEFINED".into()),
             (Value::Bytes(bytes), _) => format!("0X{}", bytes.iter().map(|b| format!("{b:02X}")).collect::<String>()),
             (Value::Text(text), _) => string_text(Some(text)),
             (Value::Unset, _) => string_text(None),
@@ -351,11 +354,17 @@ impl Dump<'_> {
         let row = v.shape.last().copied().unwrap_or(1);
         let unlimited: Vec<bool> = v.dimensions.iter().map(|&d| self.file.dimensions[d].unlimited).collect();
         let rows = v.shape.iter().rev().skip(1).product::<u64>();
-        let mut row_text = Vec::new();
+        let mut row_text = RowText::default();
         let mut done = 0_u64;
         // Where in its row the next value is.
         let mut at = 0_u64;
-        for selection in pieces(v) {
+        // Values of the file's own types take several times what they do in the file.
+        let element = match v.datatype {
+            Type::User(_) => self.file.dataset(index).map_or(64, |d| d.datatype().size.saturating_mul(16)),
+            Type::String => 64,
+            simple => simple.size(),
+        };
+        for selection in pieces(v, element) {
             let (values, notes) = self.file.read_with_notes(self.src, index, &selection, &Control::default())?;
             for note in notes {
                 eprintln!("note: {}: {note}", v.path);
@@ -373,11 +382,10 @@ impl Dump<'_> {
                 let last = at == row;
                 let ends = if last { edges(&v.shape, &unlimited, done, true) } else { 0 };
                 if let Values::Char(bytes) = &values {
-                    row_text.push(bytes[i]);
+                    row_text.push(bytes[i], lines.out);
                     if last {
-                        lines.out.extend(quote(&row_text, Some("\n    "), true));
+                        row_text.end(lines.out);
                         lines.raw(&"}".repeat(ends));
-                        row_text.clear();
                     }
                 } else {
                     let mut text = formats.text(self, &values, i, v.datatype);
@@ -397,42 +405,95 @@ impl Dump<'_> {
                 }
             }
         }
+        self.column = lines.at;
         self.out.write_all(lines.out)?;
         writeln!(self.out, " ;")?;
         Ok(())
     }
 }
 
+/// A row of characters as it is written, so a long one is never held.
+#[derive(Default)]
+struct RowText {
+    started: bool,
+    /// Zeros that count only if something follows them.
+    zeros: u64,
+    /// Whether the last character ended a line.
+    line_ended: bool,
+}
+
+impl RowText {
+    fn push(&mut self, byte: u8, out: &mut Vec<u8>) {
+        if !self.started {
+            out.push(b'"');
+            self.started = true;
+        }
+        if byte == 0 {
+            self.zeros += 1;
+            return;
+        }
+        for _ in 0..std::mem::take(&mut self.zeros) {
+            self.write(0, out);
+        }
+        self.write(byte, out);
+    }
+
+    fn write(&mut self, byte: u8, out: &mut Vec<u8>) {
+        if std::mem::take(&mut self.line_ended) {
+            out.extend(b"\",\n    \"");
+        }
+        escape_byte(byte, true, out);
+        self.line_ended = byte == b'\n';
+    }
+
+    fn end(&mut self, out: &mut Vec<u8>) {
+        if std::mem::take(&mut self.line_ended) {
+            out.extend(b"\",\n    \"");
+        }
+        out.push(b'"');
+        *self = Self::default();
+    }
+}
+
 /// A variable in pieces that follow each other in its order, each of a limited size and of whole
 /// chunks where that fits.
-fn pieces(v: &Variable) -> Vec<Selection> {
-    let size = v.datatype.size().max(16) as u64;
-    let rank = v.shape.len();
+fn pieces(v: &Variable, element: usize) -> impl Iterator<Item = Selection> + use<> {
+    let shape = v.shape.clone();
+    let size = element.max(16) as u64;
+    let rank = shape.len();
     // The outermost dimension to cut: an index of the one before it is too much for a piece.
-    let inner = |axis: usize| v.shape.iter().skip(axis + 1).fold(size, |n, &len| n.saturating_mul(len));
-    let axis = (0..rank).find(|&axis| inner(axis) <= PIECE).unwrap_or(rank);
-    let Some(&len) = v.shape.get(axis) else { return vec![Selection::all(&v.shape)] };
-    let mut step = (PIECE / inner(axis)).max(1);
-    if let Some(chunk) = v.chunk_shape.as_ref().map(|c| c[axis].max(1)) {
-        step = (step / chunk).max(1) * chunk;
-    }
-    let outer: u64 = v.shape.iter().take(axis).product();
-    let mut pieces = Vec::new();
-    for index in 0..outer {
-        let mut selection = Selection::all(&v.shape);
-        let mut rest = index;
-        for i in (0..axis).rev() {
-            selection.start[i] = rest % v.shape[i];
+    let inner = |axis: usize| shape.iter().skip(axis + 1).fold(size, |n, &len| n.saturating_mul(len));
+    let axis = (0..rank).find(|&axis| inner(axis) <= PIECE);
+    let cut = axis.map(|axis| {
+        let step = (PIECE / inner(axis)).max(1);
+        let chunk = v.chunk_shape.as_ref().map_or(1, |c| c[axis].max(1));
+        (axis, if chunk <= step { step / chunk * chunk } else { step })
+    });
+    let mut next = Some(vec![0; rank]);
+    std::iter::from_fn(move || {
+        let start = next.take()?;
+        let mut selection = Selection::all(&shape);
+        let Some((axis, step)) = cut else { return Some(selection) };
+        for i in 0..axis {
             selection.count[i] = 1;
-            rest /= v.shape[i];
         }
-        for from in (0..len).step_by(step as usize) {
-            selection.start[axis] = from;
-            selection.count[axis] = step.min(len - from);
-            pieces.push(selection.clone());
+        selection.count[axis] = step.min(shape[axis] - start[axis]);
+        selection.start.clone_from(&start);
+        // The next start, carried over to the dimensions before.
+        let mut start = start;
+        start[axis] += step;
+        for i in (0..=axis).rev() {
+            if start[i] < shape[i] {
+                next = Some(start);
+                break;
+            }
+            start[i] = 0;
+            if i > 0 {
+                start[i - 1] += 1;
+            }
         }
-    }
-    pieces
+        Some(selection)
+    })
 }
 
 /// How many unlimited dimensions after the first start, or end, at a row: each is in braces.
@@ -615,22 +676,24 @@ fn quote(text: &[u8], line_end: Option<&str>, ascii: bool) -> Vec<u8> {
 
 fn escape(text: &[u8], ascii: bool) -> Vec<u8> {
     let mut out = vec![b'"'];
-    for &b in text {
-        match b {
-            b'\n' => out.extend(b"\\n"),
-            b'\t' => out.extend(b"\\t"),
-            b'\r' => out.extend(b"\\r"),
-            0x08 => out.extend(b"\\b"),
-            0x0c => out.extend(b"\\f"),
-            0x0b => out.extend(b"\\v"),
-            b'\\' | b'"' | b'\'' => out.extend([b'\\', b]),
-            0..0x20 | 0x7f => out.extend(format!("\\{b:03o}").as_bytes()),
-            0x80.. if ascii => out.extend(format!("\\{b:03o}").as_bytes()),
-            _ => out.push(b),
-        }
-    }
+    text.iter().for_each(|&b| escape_byte(b, ascii, &mut out));
     out.push(b'"');
     out
+}
+
+fn escape_byte(b: u8, ascii: bool, out: &mut Vec<u8>) {
+    match b {
+        b'\n' => out.extend(b"\\n"),
+        b'\t' => out.extend(b"\\t"),
+        b'\r' => out.extend(b"\\r"),
+        0x08 => out.extend(b"\\b"),
+        0x0c => out.extend(b"\\f"),
+        0x0b => out.extend(b"\\v"),
+        b'\\' | b'"' | b'\'' => out.extend([b'\\', b]),
+        0..0x20 | 0x7f => out.extend(format!("\\{b:03o}").as_bytes()),
+        0x80.. if ascii => out.extend(format!("\\{b:03o}").as_bytes()),
+        _ => out.push(b),
+    }
 }
 
 /// A name with what CDL gives a meaning escaped.
