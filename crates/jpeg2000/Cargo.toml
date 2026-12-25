@@ -1,0 +1,12 @@
+[package]
+name = "rustgis-jpeg2000"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RustGIS L0: a JPEG 2000 Part 1 decoder (codestreams and JP2 files) that reads only the window and resolution asked for"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }

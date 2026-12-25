@@ -35,6 +35,8 @@ use std::process::{Command, ExitCode};
 
 const LAYERS: &[(&str, u8)] = &[
     ("geom", 0),
+    ("jpeg2000", 0),
+    ("hdf", 0),
     ("data", 1),
     ("map", 2),
     ("analysis", 2),

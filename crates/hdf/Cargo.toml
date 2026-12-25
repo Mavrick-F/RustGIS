@@ -1,0 +1,15 @@
+[package]
+name = "rustgis-hdf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RustGIS L0: HDF5, NetCDF-4 and classic NetCDF files read in place, a chunk at a time"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+miniz_oxide = { workspace = true }
+lz4_flex = { workspace = true }
+ruzstd = { workspace = true }
