@@ -6,13 +6,13 @@
 ],
 [
 "Pixels match OpenJPEG on 1,000 Sentinel-2 files",
-"627 of 627 so far",
+"690 of 690 so far",
 "Drawn at random by the checker, and none from a scene the builders have used. The rest are still running."
 ],
 [
 "HDF5 values match h5dump",
 "1,504 of 1,506 files",
-"The first run, before any feedback, got 1,437. One of the two left is arguable, and one may be the checker’s own script. The answers come from the checker’s own program on the official HDF5 library. On a random sample of number datasets it agrees with h5dump wherever h5dump gives an answer."
+"The first run, before any feedback, got 1,437. One of the two left is arguable, and one may be the checker’s own script. The answers come from the checker’s own program on the official HDF5 library. Random samples of numbers, text, attributes and compound types agree with h5dump wherever h5dump gives an answer."
 ],
 [
 "NetCDF values match NetCDF’s own library",
@@ -21,12 +21,12 @@
 ],
 [
 "NetCDF text matches ncdump",
-"2,770 of 2,824 runs",
-"The first run got 2,482 of 2,842. Of the 54 left, 16 runs in 8 files are real differences. In the others ncdump disagrees with itself or gives an undefined answer, the file needs a private plug-in, or it is damaged and refused."
+"2,778 of 2,824 runs",
+"The first run got 2,482 of 2,842. Of the 46 left, 8 runs in 4 files are real differences. In the others ncdump disagrees with itself or gives an undefined answer, the file needs a private plug-in, or it is damaged and refused."
 ],
 [
 "HDF4 values match its own library",
-"4,698 of 4,758",
+"4,701 of 4,758",
 "284 small test files. The first run got 4,261, with two wrong images and no warning; both are fixed. What is left is mostly two old image compressions, refused with a clear message. Real NASA files are the next line."
 ],
 [
