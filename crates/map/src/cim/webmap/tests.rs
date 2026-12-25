@@ -265,7 +265,7 @@ fn corpus() {
         }
     }
     let mut said: Vec<_> = said.into_iter().collect();
-    said.sort_by(|a, b| b.1.cmp(&a.1));
+    said.sort_by_key(|s| std::cmp::Reverse(s.1));
     println!("{read} read, {clean} with no loss, {layers} layers");
     said.iter().take(80).for_each(|(t, n)| println!("{n:6} {t}"));
 }
