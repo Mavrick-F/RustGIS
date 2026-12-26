@@ -1229,6 +1229,10 @@ fn read_geometry(bytes: &[u8], shape: &Reading, tally: &mut Tally) -> Result<Opt
     if z.is_none() && m.is_none() {
         return Ok(Some(crate::Shape::flat(geometry)));
     }
+    if let (Some(z), Some(m)) = (&z, &m) {
+        // `Zm::new` concatenates `m` onto `z`, allocating a combined buffer while `m` and old `z` are live.
+        tally.spend(z.len().saturating_add(m.len()).saturating_mul(std::mem::size_of::<f64>()))?;
+    }
     let zm = Zm::new(z, m).map_err(invalid)?;
     crate::Shape::with_zm(geometry, zm).map(Some).map_err(invalid)
 }

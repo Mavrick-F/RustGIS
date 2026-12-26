@@ -197,13 +197,15 @@ fn a_zero_height_is_a_height_where_the_lowest_value_is_zero() {
     let bytes = answer(&[
         number(7, POINT),
         number(10, 1),
+        number(11, 1),
         lonlat(),
         transform(false, 1.0, 0.0, 0.0),
-        feature(&[geometry(&[], &[4, 6, 0])]),
-        feature(&[geometry(&[], &[4, 6, 100])]),
+        feature(&[geometry(&[], &[4, 6, 0, 0])]),
+        feature(&[geometry(&[], &[4, 6, 100, 25])]),
     ]);
     let (ds, _) = read(&bytes, "t").unwrap();
-    assert_eq!((zm_of(&ds, 0).0, zm_of(&ds, 1).0), (Some(vec![0.0]), Some(vec![100.0])));
+    assert_eq!(zm_of(&ds, 0), (Some(vec![0.0]), Some(vec![0.0])));
+    assert_eq!(zm_of(&ds, 1), (Some(vec![100.0]), Some(vec![25.0])));
 }
 
 #[test]
@@ -230,6 +232,12 @@ fn heights_take_their_memory_from_the_room_and_must_be_numbers() {
     let need = 2 * (PART_BYTES + BLOCK_BYTES + 24) + 16;
     assert!(read_geometry(&bytes, &reading, &mut Tally { geometry_room: need, ..Tally::default() }).is_ok());
     assert!(read_geometry(&bytes, &reading, &mut Tally { geometry_room: need - 1, ..Tally::default() }).is_err());
+    // One XYZM part of two vertices: coordinates, heights, measures, plus peak buffer when Zm::new joins them.
+    let zm_bytes = [message(2, &packed([2])), message(3, &packed([1, 1, 5, 7, 1, 1, 6, 8].map(zz)))].concat();
+    let zm_reading = Reading { kind: POLYLINE, transform: &transform, has_z: true, has_m: true };
+    let zm_need = PART_BYTES + 2 * BLOCK_BYTES + 2 * 32 + 4 * 8;
+    assert!(read_geometry(&zm_bytes, &zm_reading, &mut Tally { geometry_room: zm_need, ..Tally::default() }).is_ok());
+    assert!(read_geometry(&zm_bytes, &zm_reading, &mut Tally { geometry_room: zm_need - 1, ..Tally::default() }).is_err());
     let transform = Transform { given: true, scale: [1.0, 1.0, 1.0, f64::MAX], ..Transform::default() };
     let reading = Reading { kind: POLYLINE, transform: &transform, has_z: true, has_m: false };
     let e = read_geometry(&bytes, &reading, &mut Tally::default()).unwrap_err().to_string();
