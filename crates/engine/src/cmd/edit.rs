@@ -2573,6 +2573,9 @@ pub(crate) fn script_table(
             _ => None,
         };
         let Some(RanAhead::Table(next)) = next else {
+            // The worker can fail to resolve the table before it records an edit.
+            // Diagnose a missing target here without invoking the write on the frame.
+            target(s, p)?;
             return Err("the script's table input changed: run the script again".into());
         };
         let ScriptTableEdit { command: given, params, edit } = *next;

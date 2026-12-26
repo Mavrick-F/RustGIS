@@ -2325,15 +2325,19 @@ fn trailing_script_sql(s: &Session, lines: &[(usize, String, Value)], from: usiz
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Prepares a native script's replayable prefix and any trailing `layer.addSql` queries. Grid
-/// queries and table writes must fit within the copy-ahead prefix; otherwise refuse before any
-/// line runs, so neither header reads nor table edits reach the UI thread. Restricted callers keep
-/// their existing authority and dispatch those operations individually (#4846).
-pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Option<super::reads::ReadWork>, String> {
+struct ScriptPlan {
+    prefix_end: usize,
+    trailing_sql: Vec<(usize, super::layer::SqlSpec)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The file-free check used both before desktop dispatch and when preparing the worker.
+/// A malformed script is diagnosed by ordinary dispatch. The only refusals here are for
+/// queries or table writes that cannot be prepared.
+fn script_plan(s: &Session, p: &Value, native: bool) -> Result<Option<ScriptPlan>, String> {
     let Some(script) = ps(p, "script") else { return Ok(None) };
     let Ok(lines) = script_commands(script) else { return Ok(None) };
-    let table = |id: &str, p: &Value| super::edit::table_edit_in_background(id).is_some() && p.get("table").is_some_and(|t| !t.is_null());
-    if lines.iter().any(|(_, id, p)| table(id, p) || id == "raster.imageGrid") {
+    if lines.iter().any(needs_prepared_script_line) {
         if !native {
             return Err(
                 "this script cannot prepare queries or table writes under its current permissions: run those commands directly".into()
@@ -2345,15 +2349,38 @@ pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Optio
         return Ok(None);
     }
     let prefix_end = lines.iter().position(|(_, id, params)| !runs_on_a_copy(s, id, params)).unwrap_or(lines.len());
-    let trailing = trailing_script_sql(s, &lines, prefix_end);
+    let trailing_sql = trailing_script_sql(s, &lines, prefix_end);
+    Ok((prefix_end > 0 || !trailing_sql.is_empty()).then_some(ScriptPlan { prefix_end, trailing_sql }))
+}
+
+/// Whether a desktop ID call can start background work. A refusal here is determined before
+/// admission, so the ordinary inline command can run without repeating any work.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn script_has_worker(s: &Session, p: &Value) -> bool {
+    script_plan(s, p, true).is_ok_and(|plan| plan.is_some())
+}
+
+/// Whether a script contains grid queries or table writes that need the background worker.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn script_needs_worker(p: &Value) -> bool {
+    ps(p, "script").and_then(|script| script_commands(script).ok()).is_some_and(|lines| lines.iter().any(needs_prepared_script_line))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn needs_prepared_script_line((_, id, p): &(usize, String, Value)) -> bool {
+    id == "raster.imageGrid" || (super::edit::table_edit_in_background(id).is_some() && p.get("table").is_some_and(|t| !t.is_null()))
+}
+
+/// Prepares a native script's replayable prefix and trailing queries (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Option<super::reads::ReadWork>, String> {
+    let Some(ScriptPlan { prefix_end, trailing_sql }) = script_plan(s, p, native)? else { return Ok(None) };
     if prefix_end > 0 {
-        Ok(Some(ahead_on_copy_with_sql(s, SCRIPT_AHEAD, p, trailing)))
-    } else if !trailing.is_empty() {
-        Ok(Some(super::reads::ahead("Run Script", SCRIPT_AHEAD.into(), move || {
-            super::gp::RanAheads::from_sql_steps(prepare_sql_steps(trailing))
-        })))
+        Ok(Some(ahead_on_copy_with_sql(s, SCRIPT_AHEAD, p, trailing_sql)))
     } else {
-        Ok(None)
+        Ok(Some(super::reads::ahead("Run Script", SCRIPT_AHEAD.into(), move || {
+            super::gp::RanAheads::from_sql_steps(prepare_sql_steps(trailing_sql))
+        })))
     }
 }
 
@@ -2362,9 +2389,7 @@ pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Optio
 /// model tool metadata too: their command id alone does not reveal file-producing or plugin steps.
 /// Recheck at landing, since a named model may have changed while the script worker ran.
 fn check_prepared_prefix(s: &Session, lines: &[(usize, String, Value)]) -> Result<(), String> {
-    let Some(last) = lines.iter().rposition(|(_, id, p)| {
-        id == "raster.imageGrid" || (super::edit::table_edit_in_background(id).is_some() && p.get("table").is_some_and(|t| !t.is_null()))
-    }) else {
+    let Some(last) = lines.iter().rposition(needs_prepared_script_line) else {
         return Ok(());
     };
     let recordable_tool = |id: &str| {
