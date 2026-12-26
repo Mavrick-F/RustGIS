@@ -582,17 +582,20 @@ impl Features {
 
     /// Sets row `row`'s geometry to `shape`, with the heights and measures of its vertices when
     /// it has them, returning the one it replaced; `None`, and nothing changes, when there is no
-    /// row `row`. A shape in x and y alone given to a row that has heights or measures drops
-    /// them, and `drops` counts the row; taking a row's geometry away (`None`) counts nothing,
+    /// row `row`. A shape without heights given to a row that has them, or without its measures,
+    /// drops them, and `drops` counts the row; taking a row's geometry away (`None`) counts nothing,
     /// as they go with it.
     pub fn set_shape(&mut self, row: usize, shape: Option<Shape>, drops: &mut ZmDrops) -> Option<Option<Shape>> {
         if row >= self.len() {
             return None;
         }
-        let flat = shape.as_ref().is_some_and(|shape| shape.zm().is_none());
+        let has = |shape: &Shape| shape.zm().map_or((false, false), |zm| (zm.z().is_some(), zm.m().is_some()));
+        let given = shape.as_ref().map(has);
         let (t, mut copy) = self.table_mut(true);
         let old = t.set_shape(row, shape, &mut copy)?;
-        if flat && old.as_ref().is_some_and(|old| old.zm().is_some()) {
+        if let (Some((z, m)), Some((had_z, had_m))) = (given, old.as_ref().map(has))
+            && ((had_z && !z) || (had_m && !m))
+        {
             drops.add_row();
         }
         Some(old)

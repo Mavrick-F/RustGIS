@@ -1,5 +1,6 @@
 """Tests for the rustgis Python package (run after `maturin develop`)."""
 
+import itertools
 import json
 import shutil
 import subprocess
@@ -596,19 +597,21 @@ def test_geojson_export_keeps_duplicate_columns_and_warns_once(tmp_path):
     assert (props["v"], props["v_1"]) == (3, 4)
 
 
-def test_geojson_export_reports_lost_heights_without_repeating_opening_notes(tmp_path):
-    for stream in (False, True):
+def test_geojson_export_keeps_heights_or_reports_them_without_repeating_opening_notes(tmp_path):
+    # A height is kept, read whole or in place; a number past it is dropped, and said.
+    for stream, position in itertools.product((False, True), ([1, 2, 3], [1, 2, 3, 4])):
         session = rustgis.Session()
         path = tmp_path / "heights.geojson"
         path.write_text(json.dumps({"type": "FeatureCollection", "features": [{
-            "type": "Feature", "geometry": {"type": "Point", "coordinates": [1, 2, 3]}, "properties": {}
+            "type": "Feature", "geometry": {"type": "Point", "coordinates": position}, "properties": {}
         }]}))
         layer = session.add_data(path, stream=stream)
         opening = [text for text, _ in session.notices()]
         exported = layer.to_geojson()
-        assert exported["features"][0]["geometry"]["coordinates"] == [1, 2]
+        assert exported["features"][0]["geometry"]["coordinates"] == [1, 2, 3]
         notes = [text for text, _ in session.notices()]
-        assert any("as GeoJSON" in text and "lacks the Z or M" in text for text in notes)
+        lost = [text for text in notes if "lacks the Z or M" in text or "more numbers than x, y and a height" in text]
+        assert len(lost) == (len(position) - 3), (stream, position, notes)
         assert not set(opening).intersection(notes), "opening reader notes must not be replayed"
         clean = session.add_geojson(POINTS, name="clean")
         session.notices()

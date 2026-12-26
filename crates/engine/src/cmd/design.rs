@@ -1047,7 +1047,7 @@ pub fn commands() -> Vec<C> {
         .when(need_editable_selection),
         C::new("edit.setGeometry", "Set Geometry", "Edit › Features › Modify", set_geometry).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_editable)
-            .params(r#"{"layer"?, "row": number, "geometry": GeoJSON geometry}"#),
+            .params(r#"{"layer"?, "row": number, "geometry": GeoJSON geometry (the third number of a position is its height)}"#),
         C::new("edit.vertex", "Edit Vertex", "Edit › Features › Modify", edit_vertex).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE).when(need_editable).params(
             r#"{"layer"?, "row": number, "action": "move"|"insert"|"delete", "part"?: number, "ring"?: number, "index": number (insert: the vertex the new one follows), "lon"?, "lat"?, "x"?, "y"? (in place of lon/lat: in the layer's own coordinates, written as they are)}"#,
         ),
@@ -1867,9 +1867,9 @@ pub(crate) fn unplaced_said(by_layer: &[(String, usize)]) -> String {
 fn set_geometry(s: &mut Session, p: &Json) -> CmdResult {
     let id = s.layer_id(p)?;
     let row = p.get("row").and_then(Json::as_u64).ok_or("row is required")? as usize;
-    let g = super::edit::geometry_param(p)?;
-    replace_geometry(s, id, row, g)?;
-    super::edit::say_dropped_heights(s, p.get("geometry"));
+    let shape = super::edit::shape_param(p)?;
+    replace_with_shape(s, id, row, shape)?;
+    super::edit::say_extra_numbers(s, p.get("geometry"));
     Ok(Json::Null)
 }
 
@@ -2086,12 +2086,21 @@ fn round_trip_reach(c: Coord) -> f64 {
 /// Replaces a feature's shape with one of the layer's kind, as one edit: `g` in longitude/latitude,
 /// written in the layer's own coordinates.
 pub(crate) fn replace_geometry(s: &mut Session, id: u32, row: usize, g: Geometry) -> Result<(), String> {
-    super::edit::validate(&g)?;
+    replace_with_shape(s, id, row, rustgis_data::Shape::flat(g))
+}
+
+/// [`replace_geometry`] with the heights of the shape's vertices when it has them.
+fn replace_with_shape(s: &mut Session, id: u32, row: usize, shape: rustgis_data::Shape) -> Result<(), String> {
+    super::edit::validate(shape.geometry())?;
     // What the edit left of the feature, or snapped to, stays as stored.
     let original = s.map().layer(id).and_then(|l| l.dataset.features.geometry(row));
-    let held = held_places(s, id, &original.into_iter().collect::<Vec<_>>(), &[&g]);
-    let g = s.map().layer(id).ok_or("no such layer")?.dataset.edit_from_lonlat(g, &held)?;
-    replace_geometry_own(s, id, row, g)
+    let held = held_places(s, id, &original.into_iter().collect::<Vec<_>>(), &[shape.geometry()]);
+    let mut drops = rustgis_data::ZmDrops::default();
+    let dataset = &s.map().layer(id).ok_or("no such layer")?.dataset;
+    let shape = shape.moved_by(|g| dataset.edit_from_lonlat(g, &held), &mut drops)?;
+    replace_shape_own(s, id, row, shape)?;
+    super::edit::say_zm_drops(s, &drops, "Set Geometry");
+    Ok(())
 }
 
 /// [`replace_geometry`] with `g` in the layer's own coordinates, written as it is: for a shape

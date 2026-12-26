@@ -2215,7 +2215,9 @@ fn read_whole_rows(
     let taken = || DataError::Format(format!("{}: rows handed to the reader while it was taking others", src.info().name));
     let mut push = |row: Feature, decoder: usize| {
         let mut builder = builder.try_borrow_mut().map_err(|_| taken())?;
-        builder.push(row.id, row.geometry, row.attrs, budget.saturating_sub(decoder), &too_large)?;
+        let Feature { id, geometry, attrs, zm } = row;
+        let shape = crate::Shape::try_of_feature(geometry, zm).map_err(|_| too_large())?;
+        builder.push(id, shape, attrs, budget.saturating_sub(decoder), &too_large)?;
         held.set(builder.held_bytes());
         Ok(())
     };
