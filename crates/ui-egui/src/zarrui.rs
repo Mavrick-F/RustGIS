@@ -196,8 +196,9 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             }
         }
     }
-    // In the browser the connections it opens to a server over HTTP/1.1.
-    let at_once = cache::at_once(&st.root).min(if cfg!(target_arch = "wasm32") { 6 } else { usize::MAX });
+    // Answers are taken once a frame, so a slow page would leave the browser's connections idle: it
+    // is given more than the six it opens to a server over HTTP/1.1, and keeps the rest waiting.
+    let at_once = if cfg!(target_arch = "wasm32") { 32 } else { cache::at_once(&st.root) };
     while st.waiting.len() < at_once
         && let Some(k) = st.queue.pop()
     {
@@ -375,7 +376,7 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         ))
         .weak(),
     );
-    ui.label(egui::RichText::new(crate::tl!("A NetCDF or HDF5 file (.nc, .h5) opens here too, by its web address or its path.")).weak());
+    ui.label(egui::RichText::new(crate::tl!("A NetCDF, HDF5 or HDF4 file (.nc, .h5, .hdf) opens here too, by its web address or its path.")).weak());
     let mut go = false;
     ui.horizontal(|ui| {
         let r = ui.add(egui::TextEdit::singleline(&mut app.ui.zarr.address).hint_text("https://…/store.zarr").desired_width(380.0));
