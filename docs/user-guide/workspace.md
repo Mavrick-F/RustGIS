@@ -361,7 +361,21 @@ Fixed point positions, centred line labels and horizontal polygon labels have
 direct matches. When both placement engines are specified, the importer uses
 Maplex and reports the unused standard placement. Check the position on the map.
 
-Other expressions, marker artwork, pop-ups, tables and raster layers are among
+On desktop, raster layers can link to a local GeoTIFF or ASCII grid. A missing
+grid is skipped with a notice when other layers open. If no layer opens, the import
+fails. The browser cannot follow links to neighbouring raster files.
+
+Raster colouring supports RGB bands, greyscale stretches (minimum to maximum,
+fixed bounds or no stretch), the file’s colour table, manual breaks and unique
+whole cell values. Nearest neighbour and bilinear resampling are available.
+Up to 1,000 increasing breaks keep their colours and labels. The first 1,000
+numeric exclusions on a classified layer are hidden. Exclusion ranges, other
+ramps, attribute table lookups and unsupported stretch settings appear in
+Messages. Unique values keep up to 256 distinct values with labels of up to
+100 characters. A colour setting that needs a missing band leaves the raster
+with its original colouring.
+
+Other expressions, marker artwork, pop-ups and tables are among
 the details reported in Messages. The returned `notes` give the layer, loss code and count.
 Check the result before saving. The original document is never changed.
 

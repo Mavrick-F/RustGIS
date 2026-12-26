@@ -178,7 +178,7 @@ pub fn read_archive(
     }
     check()?;
     if project.layers.is_empty() {
-        return Err("No feature layers in this ArcGIS Pro map".into());
+        return Err("No supported layers in this ArcGIS Pro map".into());
     }
     Ok(project)
 }

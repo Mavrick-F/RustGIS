@@ -117,6 +117,23 @@ fn parse_bytes(bytes: &[u8], dir: &str, map: Option<&str>, mut report: Report) -
     Ok(qgis::Parsed { project, report })
 }
 
+/// Verify the requested colour table against the loaded pixels.
+pub(super) fn check_palette(layer: &mut rustgis_map::raster::RasterLayer, name: &str, report: &mut Report) {
+    use rustgis_map::raster::RasterRenderer;
+    if matches!(layer.style.renderer, RasterRenderer::Colormap { .. })
+        && let Some(grid) = layer.drawing_grid().cloned()
+        && !matches!(grid.color, rustgis_data::raster::ColorHint::Palette(_))
+    {
+        layer.style.repair(&grid);
+        report.lost(
+            name,
+            rustgis_map::qgis::NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedArcgisSetting,
+            "CIMRasterColorMapColorizer",
+        );
+    }
+}
+
 /// One translated notice per code, with an exact total. The result lists every affected layer.
 pub(super) fn notify(s: &mut Session, report: &Report) {
     use rustgis_data::loss::LossCode;

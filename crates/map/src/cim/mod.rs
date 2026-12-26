@@ -6,6 +6,7 @@ pub use archive::{ARCHIVE_TOO_LARGE, archive_limit, read_archive};
 mod document;
 mod labels;
 mod markers;
+mod raster;
 mod renderer;
 
 use crate::qgis::{self, NoteKind, Project, ProjectGroup, ProjectLayer, Report, Source, Style};
@@ -219,7 +220,7 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report, resources: Resources) 
         }
         check()?;
         if project.layers.is_empty() {
-            return Err("No feature layers in this ArcGIS Pro document".into());
+            return Err("No supported layers in this ArcGIS Pro document".into());
         }
         Ok(project)
     })
@@ -248,7 +249,7 @@ fn empty(render: Item<'_>) -> Source {
 
 /// Only local file workspaces. Never send a connection string to a provider
 /// or include one in a notice (it can contain credentials).
-fn connection(v: Item<'_>, dir: &str, c: &mut Coverage<'_>) -> Option<Source> {
+fn connection(v: Item<'_>, dir: &str, raster: bool, c: &mut Coverage<'_>) -> Option<Source> {
     if cfg!(target_arch = "wasm32") || !matches!(v.kind(), "CIMStandardDataConnection" | "DataConnection" | "") {
         return None;
     }
@@ -275,9 +276,13 @@ fn connection(v: Item<'_>, dir: &str, c: &mut Coverage<'_>) -> Option<Source> {
         }
         path = std::path::Path::new(dir).join(path).to_string_lossy().into_owned();
     }
-    let table = match v.get("workspaceFactory").text() {
+    let factory = v.get("workspaceFactory").text();
+    if raster && !matches!(factory, "Raster" | "FileSystem" | "") {
+        return None;
+    }
+    let table = match factory {
         "FileGDB" | "SQLite" | "GeoPackage" => Some(dataset.to_owned()),
-        factory @ ("Shapefile" | "FileSystem" | "DelimitedTextFile" | "") => {
+        factory @ ("Shapefile" | "FileSystem" | "DelimitedTextFile" | "" | "Raster") if raster || factory != "Raster" => {
             if !dataset.is_empty() && !path.to_ascii_lowercase().ends_with(&format!("/{}", dataset.to_ascii_lowercase())) {
                 path = std::path::Path::new(&path).join(dataset).to_string_lossy().into_owned();
             }
@@ -288,10 +293,12 @@ fn connection(v: Item<'_>, dir: &str, c: &mut Coverage<'_>) -> Option<Source> {
         }
         _ => return None,
     };
-    if !matches!(
-        path.rsplit('.').next()?.to_ascii_lowercase().as_str(),
-        "shp" | "geojson" | "json" | "gpkg" | "gdb" | "csv" | "fgb" | "sqlite" | "parquet"
-    ) {
+    let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
+    if raster {
+        if !matches!(ext.as_str(), "tif" | "tiff" | "asc") {
+            return None;
+        }
+    } else if !matches!(ext.as_str(), "shp" | "geojson" | "json" | "gpkg" | "gdb" | "csv" | "fgb" | "sqlite" | "parquet") {
         return None;
     }
     Some(Source::File { path, layer: table, subset: None, ignored: vec![] })
@@ -348,34 +355,48 @@ fn add_layer(
                 todo.push((address(child.text()), Some(group), visible, depth + 1));
             }
         }
-        "CIMFeatureLayer" => {
-            c.rest(v, &["uRI", "name", "visibility", "renderer", "featureTable", "transparency", "labelClasses", "labelVisibility"]);
-            let table = v.get("featureTable");
-            c.rest(table, &["dataConnection"]);
-            let render = v.get("renderer");
-            let mut style = Style { labels: labels::read(v, c)?, ..Default::default() };
-            let renderer = renderer::read(render, c, &mut style)?;
-            let categories_by = renderer.as_ref().and_then(|r| {
-                r.expression().map(|e| qgis::CategoriesBy { qgis: e.to_owned(), first: Some((r.base_symbol(), vec![], vec![])) })
-            });
-            style.renderer = renderer;
-            style.categories_by = categories_by;
+        "CIMFeatureLayer" | "CIMRasterLayer" => {
+            let vector = v.kind() == "CIMFeatureLayer";
+            let (source, mut style) = if vector {
+                c.rest(v, &["uRI", "name", "visibility", "renderer", "featureTable", "transparency", "labelClasses", "labelVisibility"]);
+                let table = v.get("featureTable");
+                c.rest(table, &["dataConnection"]);
+                let render = v.get("renderer");
+                let mut style = Style { labels: labels::read(v, c)?, ..Default::default() };
+                let renderer = renderer::read(render, c, &mut style)?;
+                let categories_by = renderer.as_ref().and_then(|r| {
+                    r.expression().map(|e| qgis::CategoriesBy { qgis: e.to_owned(), first: Some((r.base_symbol(), vec![], vec![])) })
+                });
+                style.renderer = renderer;
+                style.categories_by = categories_by;
+
+                let source = connection(table.get("dataConnection"), dir, false, c).unwrap_or_else(|| {
+                    c.lost(LossCode::DroppedArcgisLayer, "dataConnection");
+                    empty(render)
+                });
+
+                (source, style)
+            } else {
+                c.rest(v, &["uRI", "name", "visibility", "dataConnection", "colorizer", "transparency"]);
+                let Some(source) = connection(v.get("dataConnection"), dir, true, c) else {
+                    c.lost(LossCode::DroppedArcgisLayer, "raster dataConnection");
+                    c.omitted("colorizer", v.get("colorizer"));
+                    return Ok(());
+                };
+                (source, Style { raster: raster::read(v.get("colorizer"), c)?, ..Default::default() })
+            };
             style.transparency = transparency;
-            let source = connection(table.get("dataConnection"), dir, c).unwrap_or_else(|| {
-                c.lost(LossCode::DroppedArcgisLayer, "dataConnection");
-                empty(render)
-            });
             project.layers.push(ProjectLayer {
                 id,
                 name: c.name.clone(),
-                provider: "ogr".into(),
+                provider: if vector { "ogr" } else { "gdal" }.into(),
                 source,
                 crs: None,
                 crs_authid: None,
                 crs_error: None,
                 crs_notes: vec![],
-                kind: "vector".into(),
-                vector: true,
+                kind: if vector { "vector" } else { "raster" }.into(),
+                vector,
                 visible,
                 group: parent,
                 checked,

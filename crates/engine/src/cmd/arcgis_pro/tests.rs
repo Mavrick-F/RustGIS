@@ -664,3 +664,97 @@ fn arcgis_labels_count_every_class_over_the_limit() {
     assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-label");
     assert_eq!(out["notes"][0]["count"], 5);
 }
+
+fn grid(name: &str) -> Folder {
+    let f = Folder::new(name);
+    std::fs::write(f.0.join("dem.asc"), "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n-1 0\n1 2\n").unwrap();
+    std::fs::write(f.0.join("dem.prj"),r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]"#).unwrap();
+    f
+}
+fn dem(colorizer: Value) -> Value {
+    json!({"type":"CIMRasterLayer","uRI":"CIMPATH=map/towns.json","name":"Height","dataConnection":{"type":"CIMStandardDataConnection","workspaceFactory":"Raster","workspaceConnectionString":"DATABASE=.","dataset":"dem.asc"},"colorizer":colorizer})
+}
+fn red_cell() -> Value {
+    json!({"type":"CIMRGBColor","values":[255,0,0,100]})
+}
+
+#[test]
+fn arcgis_raster_zero_break_and_exclusions() {
+    use rustgis_map::raster::RasterRenderer;
+    let f = grid("cells");
+    let mut s = Session::new(Project::default());
+    let out=s.run(ID,&f.params(dem(json!({"type":"CIMRasterClassifyColorizer","minimumBreak":-1,"exclusionValues":[2,1],
+ "classBreaks":[{"type":"CIMRasterClassBreak","color":red_cell(),"label":"low"},{"upperBound":3,"color":{"type":"CIMGrayColor","values":[100,100]}}]})))).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    let r = s.map().layer_by_name("Height").unwrap().raster.as_ref().unwrap();
+    let paint = rustgis_map::raster::Colorizer::new(&r.style, r.drawing_grid().unwrap(), None);
+    assert_eq!(paint.color(&[0.], None), Some([255, 0, 0, 255]));
+    assert_eq!(paint.color(&[1.], None), None);
+    let RasterRenderer::Classify { breaks, class_colors, class_labels, .. } = &r.style.renderer else { panic!() };
+    assert_eq!(breaks, &[0., 3.]);
+    assert_eq!(class_colors[&0], Rgba::rgb(255, 0, 0));
+    assert_eq!(class_labels[&0], "low");
+    assert_eq!((r.style.mask.min, r.style.mask.max), (Some(-1.), Some(3.)));
+    assert_eq!(r.style.mask.values, [1., 2.]);
+}
+
+#[test]
+fn arcgis_raster_unique_stretch_and_rgb() {
+    use rustgis_map::raster::{RasterRenderer, Resampling, Stretch};
+    let f = grid("bands");
+    for (i,v) in [
+ json!({"type":"CIMRasterUniqueValueColorizer","fieldName":"Value","groups":[{"classes":[{"color":red_cell(),"values":[2,0],"label":"red"}]}]}),
+ json!({"type":"CIMRasterStretchColorizer","stretchType":"Custom","customStretchMax":9,"invert":true,"resamplingType":"BilinearInterpolation"}),
+ json!({"type":"CIMRasterRGBColorizer","redBandIndex":0,"greenBandIndex":0,"blueBandIndex":0,"stretchType":"None"})
+ ].into_iter().enumerate(){
+ let mut s=Session::new(Project::default());
+ let out=s.run(ID,&f.params(dem(v))).unwrap();
+ assert_eq!(out["notes"],json!([]));
+ let style=&s.map().layer_by_name("Height").unwrap().raster.as_ref().unwrap().style;
+ match (&style.renderer,i){
+ (RasterRenderer::UniqueValues{values,class_labels,..},0)=>{assert_eq!(values,&[(0.,Rgba::rgb(255,0,0)),(2.,Rgba::rgb(255,0,0))]);assert_eq!(class_labels["0"],"red")},
+ (RasterRenderer::Stretch{invert:true,..},1)=>{assert_eq!(style.stretch,Stretch::custom(0.,9.));assert_eq!(style.resampling,Resampling::Bilinear)},
+ (RasterRenderer::Rgb{red:0,green:0,blue:0},2)=>{},
+ _=>panic!()
+ }
+ }
+}
+
+#[test]
+fn arcgis_raster_losses_and_missing_file() {
+    let f = grid("grid-loss");
+    for (colorizer, code, count) in [
+        (json!({"type":"CIMRasterColorMapColorizer"}), "dropped.arcgis-setting", 1),
+        (json!({"type":"CIMRasterRGBColorizer","redBandIndex":3}), "dropped.arcgis-setting", 1),
+        (json!({"type":"CIMRasterStretchColorizer","stretchType":"Logarithm","sharpening":2}), "dropped.arcgis-setting", 2),
+        (
+            json!({"type":"CIMRasterClassifyColorizer","classBreaks":[{"upperBound":7,"color":red_cell()}],"exclusionRanges":[{},{}]}),
+            "dropped.arcgis-setting",
+            2,
+        ),
+        (
+            json!({"type":"CIMRasterUniqueValueColorizer","groups":[{"classes":[{"values":(0..259).collect::<Vec<_>>(),"color":red_cell()}]}]}),
+            "dropped.arcgis-setting",
+            3,
+        ),
+    ] {
+        let mut s = Session::new(Project::default());
+        let out = s.run(ID, &f.params(dem(colorizer))).unwrap();
+        let raster = s.map().layer_by_name("Height").unwrap().raster.as_ref().unwrap();
+        assert!(!matches!(raster.style.renderer, rustgis_map::raster::RasterRenderer::Colormap { .. }));
+        let notes = out["notes"].as_array().unwrap();
+        assert!(notes.iter().all(|n| n["loss"] == code && n["layer"] == "Height"), "{notes:?}");
+        assert_eq!(notes.iter().map(|n| n["count"].as_u64().unwrap()).sum::<u64>(), count, "{notes:?}");
+    }
+    let mut s = Session::new(Project::default());
+    let mut m = dem(json!({"type":"CIMRasterStretchColorizer"}));
+    m["uRI"] = json!("missing");
+    m["dataConnection"]["dataset"] = json!("missing.tif");
+    let input = json!({"type":"CIMLayerDocument","layers":["missing","CIMPATH=map/towns.json"],"layerDefinitions":[m,layer()]});
+    let out = s.run(ID, &json!({"dir":f.0,"text":input.to_string()})).unwrap();
+    assert_eq!(s.map().layers.len(), 1);
+    assert!(s.map().layer_by_name("Towns").is_some());
+    assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-layer");
+    assert_eq!(out["notes"][0]["layer"], "Height");
+    assert_eq!(out["notes"][0]["count"], 1);
+}

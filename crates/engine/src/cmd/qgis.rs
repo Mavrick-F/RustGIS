@@ -404,10 +404,17 @@ pub(super) fn import_document(s: &mut Session, p: &Value, reader: Option<ArcgisR
             if result.is_err() {
                 report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisLayer, super::arcgis_pro::source_failure(layer));
             }
-            result = super::arcgis_pro::placeholder(s, layer).map(|name| Some((name, None)));
+            // Only feature layers can keep their styling on an empty dataset.
+            result = if layer.vector { super::arcgis_pro::placeholder(s, layer).map(|name| Some((name, None))) } else { Ok(None) };
         }
         match result {
             Ok(Some((name, d))) => {
+                if arcgis
+                    && !layer.vector
+                    && let Some(raster) = s.map_mut().layers.iter_mut().find(|l| !before.contains(&l.id)).and_then(|l| l.raster.as_mut())
+                {
+                    super::arcgis_pro::check_palette(raster, &layer.name, &mut report);
+                }
                 // Style::apply only keeps a fill stack on polygon data.
                 if arcgis
                     && let Some(fills) = &layer.style.fill_layers
@@ -460,6 +467,13 @@ pub(super) fn import_document(s: &mut Session, p: &Value, reader: Option<ArcgisR
     go_to_view(s, &project, degrees, projected);
     add_bookmarks(s, &project, &mut report);
     let layouts = add_layouts(s, &mut project, dir.as_deref(), &came_in, &mut pictures, &mut report, !on_copy)?;
+    if arcgis {
+        // Shared style checks (e.g. a band absent from the file) can
+        // return plain notes. Keep the same code in JSON and Messages.
+        for note in &mut report.notes {
+            note.loss.get_or_insert(LossCode::DroppedArcgisSetting);
+        }
+    }
     let notes: Vec<Value> = report.notes.iter().map(note_json).collect();
     if arcgis {
         super::arcgis_pro::notify(s, &report);
