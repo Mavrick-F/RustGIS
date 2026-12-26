@@ -3499,3 +3499,49 @@ fn a_grib1_constant_field_with_a_decimal_scale_is_divided_and_said() {
     assert_eq!(r.bands[0].data, vec![1.0, 1.0]);
     assert!(r.lost.iter().any(|l| l.contains("1 band is a single value with a decimal scale: divided")), "{:?}", r.lost);
 }
+
+#[test]
+fn a_negative_decimal_scale_multiplies_exactly() {
+    // A NAM stream function: 10,735 × 10^5 is halfway between two f32 values, 64 apart, and goes to
+    // the even one. Divided by the f64 nearest 10^-5 it came out a hair less, and went to the other.
+    let want = 1_073_500_032f32;
+    let x = vec![3u32, 0, 5, 3];
+    let mut two = F2::new(4, 1, x.clone());
+    (two.r, two.d) = (10_732.0, -5);
+    let mut cx = Cx::new(&[(3, 0, &[0]), (0, 3, &[0, 5, 3])]);
+    (cx.r, cx.d) = (10_732.0, -5);
+    let mut aec = Aec::new(8, 8, 2, 8);
+    (aec.r, aec.d) = (10_732.0, -5);
+    // GRIB1 has the IBM float of 10,732: 0x29EC × 16^-4 × 16^4.
+    let mut one = G1::new(4, 1, x.clone());
+    (one.r, one.d, one.bits) = (0x4429_ec00, -5, 16);
+    for (packing, message) in
+        [("GRIB1", one.bytes()), ("simple", grib2_message(&[two])), ("complex", cx.message()), ("CCSDS", aec.message(&x, Pick::Auto))]
+    {
+        let r = read_bytes(&message, "t").unwrap();
+        assert_eq!(r.bands[0].data, vec![want, 1_073_200_000.0, 1_073_700_000.0, want], "{packing}");
+    }
+    // JPEG 2000: its values are J2K_X.
+    let mut j = F2::new(4, 3, J2K_X.to_vec());
+    (j.r, j.d) = (10_735.0, -5);
+    let r = read_bytes(&j2k_message(&j, 12, 40, &unhex(J2K_SIDES)), "t").unwrap();
+    // Rows from the south: the first value, 0, is in the last row.
+    assert_eq!((J2K_X[0], r.bands[0].data[8]), (0, want));
+    // One value for the whole field: GRIB1's is scaled.
+    let mut single = G1::new(2, 1, vec![]);
+    (single.r, single.d, single.bits) = (0x4429_ef00, -5, 0);
+    assert_eq!(read_bytes(&single.bytes(), "t").unwrap().bands[0].data, vec![want, want]);
+}
+
+#[test]
+fn decimal_scales_are_the_nearest_f64_to_their_quotient_or_product() {
+    for v in [10_735.0, 1.0, -7.25, 123_456_789.0] {
+        for n in 1..=22u32 {
+            let ten = format!("1e{n}").parse::<f64>().unwrap();
+            assert_eq!(scaling(v, 0, -i64::from(n))(0.0), v * ten);
+            assert_eq!(scaling(v, 0, i64::from(n))(0.0), v / ten);
+            assert_eq!(scaled_by(v, 0, -i64::from(n)), v * ten);
+            assert_eq!(scaled_by(v, 0, i64::from(n)), v / ten);
+        }
+    }
+}

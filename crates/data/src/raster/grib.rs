@@ -1124,7 +1124,7 @@ fn scaling(r: f64, e: i64, d: i64) -> impl Fn(f64) -> f64 {
     move |x| {
         // X = 0 is R whatever E is (never 0 × ∞).
         let sum = if x == 0.0 { r } else { two.map_or(f64::INFINITY, |s| r + x * s) };
-        let wide = ten.map_or(f64::INFINITY, |ten| sum / ten);
+        let wide = ten.map_or(f64::INFINITY, |ten| ten.scale(sum));
         // A sum that isn't 0 divided down to 0 is made by `scaled_by`, so it is counted as
         // rounded, never read as an exact 0.
         if wide.is_finite() && (wide != 0.0 || sum == 0.0) {
@@ -1137,10 +1137,29 @@ fn scaling(r: f64, e: i64, d: i64) -> impl Fn(f64) -> f64 {
     }
 }
 
-/// 10^`d`, the decimal scale factor's divisor, where `f64` holds it at full precision.
-fn decimal(d: i64) -> Option<f64> {
-    let ten = 10f64.powi(d.clamp(-1000, 1000) as i32);
-    ten.is_normal().then_some(ten)
+/// What a decimal scale factor does to a value: divides it by 10^D or, for a D below 0, multiplies
+/// it by 10^-D. Both powers are whole numbers, which `f64` holds exactly up to 10^22; 10^-5 isn't
+/// one, and dividing by it instead gives a value a hair off, which `f32` then rounds the other way
+/// where the true one is halfway between two of its own (a NAM stream function of 10,735 × 10^5).
+#[derive(Clone, Copy)]
+enum Decimal {
+    Divide(f64),
+    Multiply(f64),
+}
+
+impl Decimal {
+    fn scale(self, v: f64) -> f64 {
+        match self {
+            Decimal::Divide(ten) => v / ten,
+            Decimal::Multiply(ten) => v * ten,
+        }
+    }
+}
+
+/// The decimal scale factor `d`'s power of ten, where `f64` holds it.
+fn decimal(d: i64) -> Option<Decimal> {
+    let ten = 10f64.powi(d.unsigned_abs().min(1000) as i32);
+    ten.is_finite().then_some(if d < 0 { Decimal::Multiply(ten) } else { Decimal::Divide(ten) })
 }
 
 /// `v` × 2^`e` / 10^`d`, by steps of at most 2^±500 and 10^±150, each taken toward 1 while one
@@ -1161,7 +1180,7 @@ fn scaled_by(mut v: f64, mut e: i64, mut d: i64) -> f64 {
             e -= s;
         } else {
             let s = d.clamp(-150, 150);
-            v /= 10f64.powi(s as i32);
+            v = if s < 0 { v * 10f64.powi(-s as i32) } else { v / 10f64.powi(s as i32) };
             d -= s;
         }
     }
@@ -1186,7 +1205,7 @@ fn constant(
 ) -> std::result::Result<(Vec<f32>, u64, u64), Skip> {
     reference(r)?;
     // As in `unpack`: an `R` that isn't 0 divided down to 0 is counted as rounded.
-    let v = decimal(d).map(|ten| r / ten).filter(|v| *v != 0.0 || r == 0.0).unwrap_or_else(|| scaled_by(r, 0, d));
+    let v = decimal(d).map(|ten| ten.scale(r)).filter(|v| *v != 0.0 || r == 0.0).unwrap_or_else(|| scaled_by(r, 0, d));
     field_values(at, mask, count, uncounted, || Ok(Some(v)))
 }
 
