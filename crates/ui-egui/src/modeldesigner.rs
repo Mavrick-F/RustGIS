@@ -470,7 +470,8 @@ fn follow_layer_renames(app: &mut RustGisApp) {
                 && counts.get(&new.to_ascii_lowercase()) == Some(&1)
         });
         if !ambiguous.is_empty() {
-            let affected = [&mb.graph]
+            // Count a name once across the canvas and its history.
+            let mut affected = [&mb.graph]
                 .into_iter()
                 .chain(&mb.undo)
                 .chain(&mb.redo)
@@ -478,12 +479,20 @@ fn follow_layer_renames(app: &mut RustGisApp) {
                 .filter(|n| n.kind == ModelNodeKind::Input)
                 .filter_map(|n| n.layer.as_deref())
                 .map(str::trim)
-                .find(|name| ambiguous.contains(&name.to_ascii_lowercase()));
-            if let Some(name) = affected {
-                let warning = crate::i18n::fmt(
-                    "Check model input '{name}' before running. A rename may hide or expose a standalone table.",
-                    &[("name", name)],
-                );
+                .filter(|name| ambiguous.remove(&name.to_ascii_lowercase()));
+            if let Some(name) = affected.next() {
+                let count = 1 + affected.count();
+                let warning = if count == 1 {
+                    crate::i18n::fmt(
+                        "Check model input '{name}' before running. A rename may hide or expose a standalone table.",
+                        &[("name", name)],
+                    )
+                } else {
+                    crate::i18n::fmt(
+                        "Check {count} model input names including '{name}'. Renames may hide or expose standalone tables.",
+                        &[("count", &count.to_string()), ("name", name)],
+                    )
+                };
                 mb.log(warning.clone(), LogKind::Info);
                 app.session.notify(warning, false);
             }
@@ -2316,6 +2325,20 @@ mod tests {
         follow_layer_renames(&mut app);
         assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("Rivers") && n.text.contains("standalone table")));
         assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Rivers"));
+
+        // Two renames while hidden. Rivers occurs in several snapshots.
+        app.mb.edit();
+        app.mb.edit();
+        app.mb.graph.nodes[0].layer = Some("Lakes".into());
+        let lakes = rustgis_engine::data::Dataset::new("Lakes", GeometryType::Point, vec![]);
+        app.session.project.tables.push(rustgis_engine::project::Table::new(9002, lakes));
+        app.run("layer.rename", json!({"layer":"Streams","name":"Rivers"})).unwrap();
+        app.run("layer.rename", json!({"layer":"Lakes","name":"Ponds"})).unwrap();
+        let mark = app.session.notice_mark();
+        follow_layer_renames(&mut app);
+        let notices = app.session.notices_since(mark);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].text.contains("2 model input names"));
     }
 
     #[test]
