@@ -449,10 +449,11 @@ pub const MAX_SERIES_ITEMS: usize = 10_000;
 pub const MAX_CUBE_PAGES: usize = 100;
 
 /// A STAC collection's band as files: by grid tile, then by day, the address of the first item's
-/// asset found (the search's order), with the asset's scale and offset. What `stac.addCube` adds
-/// as tile layers and `cube.trend` reads as a data cube (#559, #579).
+/// asset found (the search's order) and whether it came from a public `s3://` asset (#5906), with
+/// the asset's scale and offset. What `stac.addCube` adds as tile layers and `cube.trend` reads as
+/// a data cube (#559, #579).
 pub struct CubeFiles {
-    pub tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>>,
+    pub tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, (String, bool)>>,
     /// The first asset's (scale, offset), from `raster:bands` or `eo:bands`.
     pub scale: Option<(f64, f64)>,
     /// Each file's own (scale, offset), by its address: a trend reads each date's values as its
@@ -473,10 +474,10 @@ pub struct CubeFiles {
     pub scales_differ: bool,
     /// Files whose metadata names codes for a failed retrieval (JAXA Earth's `dn.error`).
     pub coded: usize,
-    /// Each file's mask, the same item's quality asset, with the values its metadata says aren't
-    /// values, by the file's tile and day (one item each): only when a mask is asked for
-    /// (`cube.reduce`'s `"mask"`).
-    pub masks: std::collections::HashMap<(String, i64), (String, Vec<f64>)>,
+    /// Each file's mask, the same item's quality asset (with its public `s3://` flag), with the
+    /// values its metadata says aren't values, by the file's tile and day (one item each): only
+    /// when a mask is asked for (`cube.reduce`'s `"mask"`).
+    pub masks: std::collections::HashMap<(String, i64), (String, bool, Vec<f64>)>,
     /// Each file's item's other bands, in the order asked, by the file's tile and day: only when
     /// several are asked for (`cube.reduce`'s `"assets"`).
     pub bands: std::collections::HashMap<(String, i64), Vec<Band>>,
@@ -484,9 +485,9 @@ pub struct CubeFiles {
     pub asset: String,
 }
 
-/// One of an item's other bands: its address, (scale, offset), and the stored values its metadata
-/// says aren't values.
-pub type Band = (String, (f64, f64), Vec<f64>);
+/// One of an item's other bands: its address, whether it stays anonymous (public `s3://` or an
+/// anonymous cube), (scale, offset), and the stored values its metadata says aren't values.
+pub type Band = (String, bool, (f64, f64), Vec<f64>);
 
 /// The first moment after a period given as a year (`"2024"`) or a month (`"2024-03"`), so an
 /// end given so takes all of it; `None` for a date (an end on that day) or anything else.
@@ -577,7 +578,7 @@ fn cube_search(s: &mut Session, p: &Value, max_items: usize, mask: Option<&str>,
 pub fn cube_files(s: &mut Session, p: &Value, max_items: usize, mask: Option<&str>, others: &[String]) -> Result<CubeFiles, String> {
     let search = cube_search(s, p, max_items, mask, others)?;
     let found = search.items_blocking();
-    search.files(found, &mut |why| s.warn(why), &region_finder(None, crate::render::rustgis_tiles::cache::probe_blocking))
+    search.files(found, &mut |why| s.warn(why), &region_finder(None, probe_bucket))
 }
 
 /// A data cube's search, prepared on the session before anything is read (#3883): read waiting
@@ -686,7 +687,7 @@ impl CubeSearch {
             return Err(format!("no item of {collection} in the area and period"));
         }
         // By tile, then by day: the first item found for a tile and day (the search's order).
-        let mut tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>> = Default::default();
+        let mut tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, (String, bool)>> = Default::default();
         let mut scale: Option<(f64, f64)> = None;
         let mut scales: std::collections::HashMap<String, (f64, f64)> = Default::default();
         let mut nodata: std::collections::HashMap<String, Vec<f64>> = Default::default();
@@ -695,12 +696,15 @@ impl CubeSearch {
         let mut codes_unread = 0usize;
         let mut duplicates = 0usize;
         let mut without = 0usize;
-        let mut masks: std::collections::HashMap<(String, i64), (String, Vec<f64>)> = Default::default();
+        let mut masks: std::collections::HashMap<(String, i64), (String, bool, Vec<f64>)> = Default::default();
         let mut unmasked = 0usize;
         let mut bands: std::collections::HashMap<(String, i64), Vec<Band>> = Default::default();
         let mut lacking = 0usize;
         // Each public bucket's region, found once ([`public_web`]).
         let mut regions: std::collections::HashMap<String, Option<String>> = Default::default();
+        let mut resolve_public = |href: String| -> Result<(String, bool), String> {
+            if s3::is_s3(&href) { Ok((public_web(&href, &mut regions, region_of)?, true)) } else { Ok((href, false)) }
+        };
         for i in &items {
             let Some(ms) = rustgis_data::time::parse_text(&i.datetime) else {
                 without += 1;
@@ -759,20 +763,20 @@ impl CubeSearch {
             let href = crate::render::rustgis_tiles::logins::inherit(&api, a.href.split('#').next().unwrap_or(&a.href));
             // A public bucket's `s3://` file (Digital Earth Australia's, the Copernicus DEM's) is read
             // anonymously at its web address, as a cube's files are kept.
-            let href = if s3::is_s3(&href) { public_web(&href, &mut regions, region_of)? } else { href };
+            let (href, public_s3) = resolve_public(href)?;
             if let Some(m) = masked_by {
                 let mh = crate::render::rustgis_tiles::logins::inherit(&api, m.href.split('#').next().unwrap_or(&m.href));
-                let mh = if s3::is_s3(&mh) { public_web(&mh, &mut regions, region_of)? } else { mh };
+                let (mh, m_pub) = resolve_public(mh)?;
                 let stored = m.nodata.iter().chain(&m.invalid).copied().collect();
-                masks.insert((key.clone(), d), (mh, stored));
+                masks.insert((key.clone(), d), (mh, m_pub, stored));
             }
             if !more.is_empty() {
                 let mut these = Vec::with_capacity(more.len());
                 for b in more {
                     let bh = crate::render::rustgis_tiles::logins::inherit(&api, b.href.split('#').next().unwrap_or(&b.href));
-                    let bh = if s3::is_s3(&bh) { public_web(&bh, &mut regions, region_of)? } else { bh };
+                    let (bh, b_pub) = resolve_public(bh)?;
                     let stored = b.nodata.iter().chain(&b.invalid).copied().collect();
-                    these.push((bh, (b.scale.unwrap_or(1.0), b.offset.unwrap_or(0.0)), stored));
+                    these.push((bh, b_pub, (b.scale.unwrap_or(1.0), b.offset.unwrap_or(0.0)), stored));
                 }
                 bands.insert((key, d), these);
             }
@@ -784,7 +788,7 @@ impl CubeSearch {
                 nodata.insert(href.clone(), stored);
             }
             coded += usize::from(!a.invalid.is_empty());
-            by_day.insert(d, href);
+            by_day.insert(d, (href, public_s3));
             scales_differ |= scale.is_some_and(|s| s != this);
             scale.get_or_insert(this);
         }
@@ -818,8 +822,8 @@ impl CubeSearch {
         let all = || {
             tiles
                 .values()
-                .flat_map(|by_day| by_day.values())
-                .chain(masks.values().map(|(m, _)| m))
+                .flat_map(|by_day| by_day.values().map(|(h, _)| h))
+                .chain(masks.values().map(|(m, ..)| m))
                 .chain(bands.values().flatten().map(|(b, ..)| b))
         };
         if let Some(e) = all().find_map(|href| crate::render::rustgis_tiles::address::check(href, Some(&api)).err()) {
@@ -867,6 +871,26 @@ pub(super) fn public_web(
         }
     };
     s3::public_url(href, region.as_deref())
+}
+
+/// Tests: replaces the native bucket probe for [`probe_bucket`] in isolated-process tests.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+type BucketProbe = std::sync::Arc<dyn Fn(&str) -> Result<(), crate::render::rustgis_tiles::failure::Failure> + Send + Sync>;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+static REGION_PROBE: std::sync::Mutex<Option<BucketProbe>> = std::sync::Mutex::new(None);
+
+/// Probes one public bucket address on the desktop, using [`REGION_PROBE`] in tests when installed.
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_bucket(url: &str) -> Result<(), crate::render::rustgis_tiles::failure::Failure> {
+    #[cfg(test)]
+    {
+        let probe = REGION_PROBE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(f) = probe {
+            return f(url);
+        }
+    }
+    crate::render::rustgis_tiles::cache::probe_blocking(url)
 }
 
 /// Where a bucket's files are read on the desktop: AWS's global endpoint, or the bucket's region's
@@ -943,11 +967,11 @@ pub(crate) static BANDS_READ: std::sync::Mutex<Vec<String>> = std::sync::Mutex::
 /// composites can be worked out whole.
 pub struct StacCube {
     dates: Vec<f64>,
-    /// Each date's files, with their (scale, offset), the stored values their metadata says
-    /// aren't values, and when masked their mask (the same item's quality asset): its address and
-    /// the stored values its metadata says aren't values; and its item's other bands, when several
-    /// are asked for (`"assets"`).
-    files: Vec<Vec<(String, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>>,
+    /// Each date's files: address, whether it stays anonymous (public `s3://` or an anonymous
+    /// cube, #5906), (scale, offset), the stored values their metadata says aren't values, and
+    /// when masked their mask (the same item's quality asset), plus its item's other bands when
+    /// several are asked for (`"assets"`).
+    files: Vec<Vec<(String, bool, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>>,
     /// The bands asked for, when several (`"assets"`): a slice holds one band for each.
     assets: Vec<String>,
     /// Pixels with a value in some of the bands but not all at a date, left out of it (so each
@@ -1081,7 +1105,7 @@ fn cube_plan(s: &mut Session, p: &Value) -> Result<CubePlan, String> {
 pub fn stac_cube(s: &mut Session, p: &Value) -> Result<StacCube, String> {
     let plan = cube_plan(s, p)?;
     let found = plan.search.items_blocking();
-    let built = plan.built(found, &mut |why| s.warn(why), &region_finder(None, crate::render::rustgis_tiles::cache::probe_blocking))?;
+    let built = plan.built(found, &mut |why| s.warn(why), &region_finder(None, probe_bucket))?;
     let (cube, notes) = read_waiting(BuildSteps { built, made: None }, &uncancelled())?;
     for note in notes {
         s.notify(note, false);
@@ -1139,7 +1163,7 @@ impl CubePlan {
                 }
                 let heard = stop.clone();
                 #[cfg(not(target_arch = "wasm32"))]
-                let region_of = region_finder(Some(&heard), crate::render::rustgis_tiles::cache::probe_blocking);
+                let region_of = region_finder(Some(&heard), probe_bucket);
                 #[cfg(target_arch = "wasm32")]
                 let region_of = region_finder(Some(&heard));
                 let built = match plan.built(found, &mut |why| said.lock().unwrap_or_else(|e| e.into_inner()).push((why, true)), &region_of)
@@ -1187,9 +1211,9 @@ struct CubeBuild {
     average: bool,
     bbox: [f64; 4],
     assets: Vec<String>,
-    tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>>,
-    by_day: std::collections::BTreeMap<i64, Vec<(String, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>>,
-    first: String,
+    tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, (String, bool)>>,
+    by_day: std::collections::BTreeMap<i64, Vec<(String, bool, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>>,
+    first: (String, bool),
     collection: String,
     asset: String,
     /// Tests: [`CubePlan`]'s.
@@ -1208,15 +1232,31 @@ impl CubePlan {
         #[cfg(test)]
         let piece_values = self.piece_values;
         let CubePlan { mask, size, average, bbox, assets, search, .. } = self;
-        let CubeFiles { tiles, scales, nodata, masks, mut bands, collection, asset, .. } = search.files(found, warn, region_of)?;
+        let anonymous = search.anonymous;
+        let CubeFiles { mut tiles, scales, nodata, masks, mut bands, collection, asset, .. } = search.files(found, warn, region_of)?;
+        if anonymous {
+            for days in tiles.values_mut() {
+                for (_, anon) in days.values_mut() {
+                    *anon = true;
+                }
+            }
+        }
         // Every tile's file for a date, by day.
-        let mut by_day: std::collections::BTreeMap<i64, Vec<(String, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>> = Default::default();
+        let mut by_day: std::collections::BTreeMap<i64, Vec<(String, bool, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>> =
+            Default::default();
         for (tile, days) in &tiles {
-            for (d, href) in days {
+            for (d, (href, anon)) in days {
                 let scale = scales.get(href).copied().unwrap_or((1.0, 0.0));
-                let mask = masks.get(&(tile.clone(), *d)).map(|(m, stored)| (m.clone(), stored.iter().map(|v| *v as f32).collect()));
-                let more = bands.remove(&(tile.clone(), *d)).unwrap_or_default();
-                let file = (href.clone(), scale, nodata.get(href).cloned().unwrap_or_default(), mask, more);
+                let mask = masks
+                    .get(&(tile.clone(), *d))
+                    .map(|(m, m_pub, stored)| (m.clone(), anonymous || *m_pub, stored.iter().map(|v| *v as f32).collect()));
+                let mut more = bands.remove(&(tile.clone(), *d)).unwrap_or_default();
+                if anonymous {
+                    for (_, b_anon, ..) in &mut more {
+                        *b_anon = true;
+                    }
+                }
+                let file = (href.clone(), *anon, scale, nodata.get(href).cloned().unwrap_or_default(), mask, more);
                 by_day.entry(*d).or_default().push(file);
             }
         }
@@ -1228,7 +1268,7 @@ impl CubePlan {
             ));
         }
         // The first file's header gives the coordinate system, the grid and its overviews.
-        let first = by_day.values().flatten().next().map(|(h, ..)| h.clone()).ok_or("no file to read")?;
+        let first = by_day.values().flatten().next().map(|(h, a, ..)| (h.clone(), *a)).ok_or("no file to read")?;
         Ok(CubeBuild {
             mask,
             size,
@@ -1253,9 +1293,9 @@ impl CubeBuild {
     fn cube(&self, reads: &mut dyn SliceReads) -> Result<(StacCube, Vec<String>), Miss> {
         use crate::render::rustgis_tiles::cog;
         let mut notes = Vec::new();
-        let CubeBuild { mask, size, average, bbox, assets, tiles, by_day, first, collection, asset, .. } = self;
+        let CubeBuild { mask, size, average, bbox, assets, tiles, by_day, first: (first, first_anon), collection, asset, .. } = self;
         let (size, average, bbox) = (*size, *average, *bbox);
-        let info = reads.header(first)?;
+        let info = reads.header(first, *first_anon)?;
         let layout = &info.layout;
         if layout.transform.pixel_height > 0.0 {
             return Err(Miss::from(crate::sources::message_with_address(first, "stored bottom up, which a trend doesn't read yet")));
@@ -1360,12 +1400,12 @@ impl CubeBuild {
             let y = span(t.origin_y, t.origin_y + f64::from(full.height) * t.pixel_height);
             i.layout.crs == layout.crs && x.0 < ax.1 && ax.0 < x.1 && y.0 < ay.1 && ay.0 < y.1
         };
-        let mut others = tiles.values().filter_map(|days| days.values().next()).filter(|h| *h != first);
+        let mut others = tiles.values().filter_map(|days| days.values().next()).filter(|(h, _)| h != first);
         let mut covered = covers(&info);
         let mut probed = 0;
         while !covered && probed < COVER_PROBES {
-            let Some(h) = others.next() else { break };
-            covered = covers(&*reads.header(h)?);
+            let Some((h, h_anon)) = others.next() else { break };
+            covered = covers(&*reads.header(h, *h_anon)?);
             probed += 1;
         }
         // Tiles beyond the probes are left to the reading, which leaves what none covers empty.
@@ -1457,9 +1497,10 @@ fn assets(p: &Value) -> Result<Vec<String>, String> {
 /// overview level is the one nearest that many pixels over the area.
 const SHARE_PIXELS: f64 = 1_000_000.0;
 
-/// A file's mask: its address, and the stored values its metadata says aren't values (SCL's 0 at
-/// the Brazil Data Cube), never let through whatever the test says.
-type Mask = (String, Vec<f32>);
+/// A file's mask: its address, whether it stays anonymous (public `s3://` or an anonymous cube),
+/// and the stored values its metadata says aren't values (SCL's 0 at the Brazil Data Cube), never
+/// let through whatever the test says.
+type Mask = (String, bool, Vec<f32>);
 
 /// A mask file's header, its level read for a band window, and the window's columns' and rows'
 /// pixels in it (`None` off the file): [`StacCube::mask_place`].
@@ -1471,11 +1512,12 @@ fn mask_values(
     reads: &mut dyn SliceReads,
     info: &std::sync::Arc<crate::render::rustgis_tiles::cog::Info>,
     href: &str,
+    anonymous: bool,
     level: usize,
     cols: (u32, u32),
     rows: (u32, u32),
 ) -> Result<std::sync::Arc<Values>, Miss> {
-    let read = reads.values(info, href, level, cols, rows)?;
+    let read = reads.values(info, href, anonymous, level, cols, rows)?;
     let (_, rounded, lost) = &*read;
     if rounded + lost > 0 {
         return Err(Miss::Failed(crate::sources::message_with_address(
@@ -1523,13 +1565,14 @@ impl StacCube {
     fn mask_place(
         &self,
         href: &str,
+        anonymous: bool,
         lt: &rustgis_data::raster::GeoTransform,
         cols: (u32, u32),
         rows: (u32, u32),
         reads: &mut dyn SliceReads,
     ) -> Result<MaskPlace, Miss> {
         use super::cube_mask::nearest;
-        let info = reads.header(href)?;
+        let info = reads.header(href, anonymous)?;
         if info.layout.crs != self.crs {
             return Err(crate::sources::message_with_address(href, "a mask in another coordinate system than its band").into());
         }
@@ -1546,7 +1589,7 @@ impl StacCube {
     /// `None` for a pixel the mask file doesn't cover.
     fn mask_window(
         &self,
-        (href, stored): &Mask,
+        (href, anonymous, stored): &Mask,
         test: &super::cube_mask::Test,
         lt: &rustgis_data::raster::GeoTransform,
         cols: (u32, u32),
@@ -1554,9 +1597,9 @@ impl StacCube {
         reads: &mut dyn SliceReads,
     ) -> Result<Vec<Option<bool>>, Miss> {
         use super::cube_mask::span;
-        let (info, level, xs, ys) = self.mask_place(href, lt, cols, rows, reads)?;
+        let (info, level, xs, ys) = self.mask_place(href, *anonymous, lt, cols, rows, reads)?;
         let (Some(mc), Some(mr)) = (span(&xs), span(&ys)) else { return Ok(vec![None; xs.len() * ys.len()]) };
-        let read = mask_values(reads, &info, href, level, mc, mr)?;
+        let read = mask_values(reads, &info, href, *anonymous, level, mc, mr)?;
         let m = &read.0;
         let across = (mc.1 - mc.0) as usize;
         let mut out = Vec::with_capacity(xs.len() * ys.len());
@@ -1704,10 +1747,10 @@ type Decided<'a> = Box<dyn Fn(usize) -> bool + Send + Sync + 'a>;
 /// A read a step of a slice (or of a clear share) needs and doesn't have yet (#3883).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Want {
-    /// A file's header ([`values_header`]).
-    Header(String),
-    /// A window of a file's first band, its header read: the file, its level, columns and rows.
-    Values(String, usize, (u32, u32), (u32, u32)),
+    /// A file's header ([`values_header`]): address and whether it stays anonymous.
+    Header(String, bool),
+    /// A window of a file's first band, its header read: the file, anonymous flag, level, columns and rows.
+    Values(String, bool, usize, (u32, u32), (u32, u32)),
 }
 
 /// Why a step stopped: a read it needs, not had yet ([`Want`]), or why it can't go on.
@@ -1733,20 +1776,21 @@ impl From<&str> for Miss {
 /// ([`Stored`], read with callbacks).
 trait SliceReads {
     /// A file's header, for reading its values (a GeoTIFF in strips too).
-    fn header(&mut self, href: &str) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss>;
+    fn header(&mut self, href: &str, anonymous: bool) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss>;
     /// A window of a file's first band.
     fn values(
         &mut self,
         info: &std::sync::Arc<crate::render::rustgis_tiles::cog::Info>,
         href: &str,
+        anonymous: bool,
         level: usize,
         cols: (u32, u32),
         rows: (u32, u32),
     ) -> Result<std::sync::Arc<Values>, Miss>;
     /// Lets go of a window read for the step under way once the step has counted it, so a step
     /// taken again doesn't hold it (or count it twice): reads that wait hold none.
-    fn forget(&mut self, href: &str, level: usize, cols: (u32, u32), rows: (u32, u32)) {
-        let _ = (href, level, cols, rows);
+    fn forget(&mut self, href: &str, anonymous: bool, level: usize, cols: (u32, u32), rows: (u32, u32)) {
+        let _ = (href, anonymous, level, cols, rows);
     }
 }
 
@@ -1759,18 +1803,21 @@ struct Waiting<'a> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SliceReads for Waiting<'_> {
-    fn header(&mut self, href: &str) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
-        Ok(values_header(href, self.stop)?)
+    fn header(&mut self, href: &str, anonymous: bool) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
+        let fetch = crate::service_logins::fetch_url(anonymous, href);
+        Ok(values_header(&fetch, self.stop)?)
     }
     fn values(
         &mut self,
         info: &std::sync::Arc<crate::render::rustgis_tiles::cog::Info>,
         href: &str,
+        anonymous: bool,
         level: usize,
         cols: (u32, u32),
         rows: (u32, u32),
     ) -> Result<std::sync::Arc<Values>, Miss> {
-        let read = crate::render::rustgis_tiles::cog::read_values_counted_blocking(info, href, level, 0, cols, rows, self.stop)?;
+        let fetch = crate::service_logins::fetch_url(anonymous, href);
+        let read = crate::render::rustgis_tiles::cog::read_values_counted_blocking(info, &fetch, level, 0, cols, rows, self.stop)?;
         Ok(std::sync::Arc::new(read))
     }
 }
@@ -1922,8 +1969,8 @@ enum Got {
 struct Stored<'a>(&'a mut std::collections::HashMap<Want, Result<Got, String>>);
 
 impl SliceReads for Stored<'_> {
-    fn header(&mut self, href: &str) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
-        let want = Want::Header(href.to_string());
+    fn header(&mut self, href: &str, anonymous: bool) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
+        let want = Want::Header(href.to_string(), anonymous);
         match self.0.get(&want) {
             Some(Ok(Got::Header(info))) => Ok(info.clone()),
             Some(Ok(Got::Values(_))) => Err(Miss::Failed(format!("{href}: a header was read as values"))),
@@ -1935,11 +1982,12 @@ impl SliceReads for Stored<'_> {
         &mut self,
         _: &std::sync::Arc<crate::render::rustgis_tiles::cog::Info>,
         href: &str,
+        anonymous: bool,
         level: usize,
         cols: (u32, u32),
         rows: (u32, u32),
     ) -> Result<std::sync::Arc<Values>, Miss> {
-        let want = Want::Values(href.to_string(), level, cols, rows);
+        let want = Want::Values(href.to_string(), anonymous, level, cols, rows);
         match self.0.get(&want) {
             Some(Ok(Got::Values(read))) => Ok(read.clone()),
             Some(Ok(Got::Header(_))) => Err(Miss::Failed(format!("{href}: values were read as a header"))),
@@ -1947,8 +1995,8 @@ impl SliceReads for Stored<'_> {
             None => Err(Miss::Need(want)),
         }
     }
-    fn forget(&mut self, href: &str, level: usize, cols: (u32, u32), rows: (u32, u32)) {
-        self.0.remove(&Want::Values(href.to_string(), level, cols, rows));
+    fn forget(&mut self, href: &str, anonymous: bool, level: usize, cols: (u32, u32), rows: (u32, u32)) {
+        self.0.remove(&Want::Values(href.to_string(), anonymous, level, cols, rows));
     }
 }
 
@@ -2073,11 +2121,11 @@ fn step_on<T: ReadSteps + 'static>(run: &std::sync::Arc<Stepping<T>>) {
             Err(Miss::Need(want)) => {
                 // A window's header was read for this step: it is in the store.
                 let info = match &want {
-                    Want::Values(href, ..) => match state.store.get(&Want::Header(href.clone())) {
+                    Want::Values(href, anonymous, ..) => match state.store.get(&Want::Header(href.clone(), *anonymous)) {
                         Some(Ok(Got::Header(info))) => Some(info.clone()),
                         _ => None,
                     },
-                    Want::Header(_) => None,
+                    Want::Header(..) => None,
                 };
                 drop(state);
                 // Refused once cancelled, under the lock the Cancel takes: the read ends.
@@ -2116,27 +2164,33 @@ fn ask_for<T: ReadSteps + 'static>(
         #[cfg(test)]
         if let Ok(mut made) = DISPATCHED.lock() {
             made.push(match &want {
-                Want::Header(href) => format!("header:{href}"),
+                Want::Header(href, _) => format!("header:{href}"),
                 Want::Values(href, ..) => format!("values:{href}"),
             });
         }
         cache::with_optional_still(run.still.clone(), || match want {
-            Want::Header(href) => cog::window_info(&href, Box::new(move |r| answer(r.map(Got::Header)))),
-            Want::Values(href, level, cols, rows) => match info {
-                Some(info) => cog::read_bands_stepped(
-                    &info,
-                    &href,
-                    level,
-                    &[0],
-                    cols,
-                    rows,
-                    1,
-                    flag,
-                    Box::new(move |r| {
-                        let read = r.and_then(|mut bands| bands.pop().ok_or_else(|| "no band was read".to_string()));
-                        answer(read.map(|v| Got::Values(std::sync::Arc::new(v))));
-                    }),
-                ),
+            Want::Header(href, anonymous) => {
+                let fetch = crate::service_logins::fetch_url(anonymous, &href);
+                cog::window_info(&fetch, Box::new(move |r| answer(r.map(Got::Header))))
+            }
+            Want::Values(href, anonymous, level, cols, rows) => match info {
+                Some(info) => {
+                    let fetch = crate::service_logins::fetch_url(anonymous, &href);
+                    cog::read_bands_stepped(
+                        &info,
+                        &fetch,
+                        level,
+                        &[0],
+                        cols,
+                        rows,
+                        1,
+                        flag,
+                        Box::new(move |r| {
+                            let read = r.and_then(|mut bands| bands.pop().ok_or_else(|| "no band was read".to_string()));
+                            answer(read.map(|v| Got::Values(std::sync::Arc::new(v))));
+                        }),
+                    )
+                }
                 None => answer(Err(format!("{href}: its window was asked for before its header was read"))),
             },
         })
@@ -2205,12 +2259,12 @@ struct Twice<'a> {
 
 #[cfg(test)]
 impl SliceReads for Twice<'_> {
-    fn header(&mut self, href: &str) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
-        let want = Want::Header(href.to_string());
+    fn header(&mut self, href: &str, anonymous: bool) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
+        let want = Want::Header(href.to_string(), anonymous);
         if let Some(Got::Header(info)) = self.had.get(&want) {
             return Ok(info.clone());
         }
-        let info = self.waiting.header(href)?;
+        let info = self.waiting.header(href, anonymous)?;
         self.had.insert(want.clone(), Got::Header(info));
         Err(Miss::Need(want))
     }
@@ -2218,21 +2272,22 @@ impl SliceReads for Twice<'_> {
         &mut self,
         info: &std::sync::Arc<crate::render::rustgis_tiles::cog::Info>,
         href: &str,
+        anonymous: bool,
         level: usize,
         cols: (u32, u32),
         rows: (u32, u32),
     ) -> Result<std::sync::Arc<Values>, Miss> {
-        let want = Want::Values(href.to_string(), level, cols, rows);
+        let want = Want::Values(href.to_string(), anonymous, level, cols, rows);
         if let Some(Got::Values(read)) = self.had.get(&want) {
             *self.looks.entry(want).or_default() += 1;
             return Ok(read.clone());
         }
-        let read = self.waiting.values(info, href, level, cols, rows)?;
+        let read = self.waiting.values(info, href, anonymous, level, cols, rows)?;
         self.had.insert(want.clone(), Got::Values(read));
         Err(Miss::Need(want))
     }
-    fn forget(&mut self, href: &str, level: usize, cols: (u32, u32), rows: (u32, u32)) {
-        self.had.remove(&Want::Values(href.to_string(), level, cols, rows));
+    fn forget(&mut self, href: &str, anonymous: bool, level: usize, cols: (u32, u32), rows: (u32, u32)) {
+        self.had.remove(&Want::Values(href.to_string(), anonymous, level, cols, rows));
     }
 }
 
@@ -2256,7 +2311,7 @@ impl StacCube {
         let most = reads.looks.values().copied().max().unwrap_or(0);
         let mut bands: std::collections::HashMap<&str, std::collections::HashSet<(u32, u32)>> = Default::default();
         for want in reads.looks.keys() {
-            if let Want::Values(href, _, _, rows) = want {
+            if let Want::Values(href, _, _, _, rows) = want {
                 bands.entry(href.as_str()).or_default().insert(*rows);
             }
         }
@@ -2309,13 +2364,13 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
     }
     fn step(&mut self, k: usize, reads: &mut dyn SliceReads) -> Result<(), Miss> {
         let cube = &*self.cube;
-        let Some((href, scale, fill, mask, more)) = cube.files.get(self.i).and_then(|f| f.get(k)) else { return Ok(()) };
+        let Some((href, anon, scale, fill, mask, more)) = cube.files.get(self.i).and_then(|f| f.get(k)) else { return Ok(()) };
         let (w, h, top, f) = (cube.width, self.h, self.top, cube.factor.max(1));
         let grid = &self.grid;
         let (wf, top_f, hf) = (i64::from(w) * i64::from(f), i64::from(top) * i64::from(f), i64::from(h) * i64::from(f));
         // Cached per address for the process (`with_info`, a failure too, for a while), so a
         // file's header is fetched once however many pieces and dates read it.
-        let info = reads.header(href)?;
+        let info = reads.header(href, *anon)?;
         if info.layout.crs != cube.crs {
             return Err(crate::sources::message_with_address(href, "in another coordinate system than the first file").into());
         }
@@ -2364,8 +2419,8 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
         if let Some(decided) = decided
             && (0..pixels).all(|i| decided(cell_of(i)))
             && match (&cube.mask, mask) {
-                (Some(_), Some((m, _))) => {
-                    let (_, _, xs, ys) = cube.mask_place(m, &lt, cols, rows, reads)?;
+                (Some(_), Some((m, m_anon, _))) => {
+                    let (_, _, xs, ys) = cube.mask_place(m, *m_anon, &lt, cols, rows, reads)?;
                     xs.iter().chain(&ys).all(Option::is_some)
                 }
                 _ => cube.mask.is_none(),
@@ -2394,18 +2449,18 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
                 return Ok(());
             }
         }
-        let bands = std::iter::once((href, scale, fill)).chain(more.iter().map(|(h, s, f)| (h, s, f)));
+        let bands = std::iter::once((href, *anon, scale, fill)).chain(more.iter().map(|(h, a, s, f)| (h, *a, s, f)));
         // Every band's window is read before any pixel goes in, so a cell's bands are the mean of
         // the same pixels: one with a value in only some of them goes in none (said).
         let nb = cube.assets.len().max(1);
         let mut reads_of: Vec<(std::sync::Arc<Values>, Vec<f32>, (f64, f64))> = Vec::with_capacity(nb);
-        for (b, (bh, (k, o), fill)) in bands.enumerate() {
+        for (b, (bh, b_anon, (k, o), fill)) in bands.enumerate() {
             let fill: Vec<f32> = fill.iter().map(|v| *v as f32).collect();
             // The item's other bands are read on its first band's pixels, the same window.
             let read = if b == 0 {
-                reads.values(&info, href, cube.level, cols, rows)?
+                reads.values(&info, href, *anon, cube.level, cols, rows)?
             } else {
-                let bi = reads.header(bh)?;
+                let bi = reads.header(bh, b_anon)?;
                 let same = bi.layout.crs == cube.crs
                     && bi.layout.levels.get(cube.level).is_some_and(|l| {
                         (l.width, l.height) == (lv.width, lv.height) && offset_in(grid, &bi.layout.transform_of(l)) == Some((dx, dy))
@@ -2417,7 +2472,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
                     )
                     .into());
                 }
-                reads.values(&bi, bh, cube.level, cols, rows)?
+                reads.values(&bi, bh, b_anon, cube.level, cols, rows)?
             };
             #[cfg(test)]
             if let Ok(mut read) = BANDS_READ.lock() {
@@ -2464,7 +2519,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
         }
         cube.partial.fetch_add(partial, std::sync::atomic::Ordering::Relaxed);
         if outside > 0
-            && let (Ok(mut u), Some((m, _))) = (cube.uncovered.lock(), mask)
+            && let (Ok(mut u), Some((m, _, _))) = (cube.uncovered.lock(), mask)
         {
             u.0 += outside;
             u.1.get_or_insert_with(|| m.clone());
@@ -2529,7 +2584,7 @@ impl<'a, C: std::ops::Deref<Target = StacCube>> ClearSteps<'a, C> {
     fn new(cube: C, i: usize, cancel: &'a std::sync::atomic::AtomicBool) -> Result<Option<Self>, String> {
         let Some(test) = cube.mask.clone() else { return Ok(None) };
         let files = cube.files.get(i).ok_or_else(|| format!("no date {i}"))?;
-        let masks: Vec<Mask> = files.iter().filter_map(|f| f.3.clone()).collect();
+        let masks: Vec<Mask> = files.iter().filter_map(|f| f.4.clone()).collect();
         let t = &cube.transform;
         let (x0, x1) = (t.origin_x, t.origin_x + f64::from(cube.width) * t.pixel_width);
         let (y1, y0) = (t.origin_y, t.origin_y + f64::from(cube.height) * t.pixel_height);
@@ -2561,8 +2616,8 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for ClearSteps<'_, 
     fn step(&mut self, k: usize, reads: &mut dyn SliceReads) -> Result<(), Miss> {
         use super::cube_mask::{nearest, span};
         use std::sync::atomic::Ordering::Relaxed;
-        let Some((href, stored)) = self.masks.get(k).cloned() else { return Ok(()) };
-        let header = reads.header(&href);
+        let Some((href, anon, stored)) = self.masks.get(k).cloned() else { return Ok(()) };
+        let header = reads.header(&href, anon);
         let info = self.heard(header)?;
         if info.layout.crs != self.cube.crs {
             return Err(crate::sources::message_with_address(&href, "a mask in another coordinate system than its band").into());
@@ -2588,7 +2643,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for ClearSteps<'_, 
             let next = r.saturating_add(band).min(gh);
             let ys = nearest(self.y1, -sy, (r, next), mt.origin_y, mt.pixel_height, lv.height);
             if let Some(mr) = span(&ys) {
-                let read = mask_values(reads, &info, &href, level, mc, mr);
+                let read = mask_values(reads, &info, &href, anon, level, mc, mr);
                 let read = self.heard(read)?;
                 let m = &read.0;
                 let across = (mc.1 - mc.0) as usize;
@@ -2605,7 +2660,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for ClearSteps<'_, 
                     }
                 }
                 // Counted: its window is let go, and a step taken again goes on past it.
-                reads.forget(&href, level, mc, mr);
+                reads.forget(&href, anon, level, mc, mr);
             }
             r = next;
             self.row = next;
@@ -2697,7 +2752,7 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
         }
         // Every file a web address of sane length, as a project keeps them (TileLayer::repair),
         // so the cube reopens as it was made.
-        if let Some(bad) = tiles.values().flat_map(|by_day| by_day.values()).find(|h| {
+        if let Some((bad, _)) = tiles.values().flat_map(|by_day| by_day.values()).find(|(h, _)| {
             let plain = crate::render::rustgis_tiles::logins::inner(h);
             let lower = plain.to_ascii_lowercase();
             !(lower.starts_with("https://") || lower.starts_with("http://")) || plain.len() > 4000
@@ -2705,6 +2760,17 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             return Err(format!(
                 "{}: a data cube's files are read in place from web addresses (http, https)",
                 bad.chars().take(200).collect::<String>()
+            ));
+        }
+        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
+        // One TileLayer carries a single anonymous flag: refuse a tile that mixes public `s3://`
+        // dates with other web addresses unless the cube is read anonymously (#5906).
+        if !anonymous
+            && let Some((tile, _)) =
+                tiles.iter().find(|(_, by_day)| by_day.values().any(|(_, pub_s3)| *pub_s3) && by_day.values().any(|(_, pub_s3)| !*pub_s3))
+        {
+            return Err(format!(
+                "{collection}: tile {tile} mixes public s3:// and other web addresses across dates; pass \"anonymous\": true to read the cube anonymously"
             ));
         }
         // The cube's dates, all its tiles' (as the slider will step through them), within the
@@ -2729,7 +2795,6 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                 ));
             }
         }
-        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
         // A range from the files themselves: one for every date and tile, as a range given is.
         let mut sampled = None;
         let range = if !auto {
@@ -2807,7 +2872,7 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             // it in place in strips too (#2592), at every date the slider shows.
             let urls: Vec<(f64, String)> = by_day
                 .iter()
-                .map(|(d, u)| {
+                .map(|(d, (u, _))| {
                     let file = format!("{u}{look}");
                     let mut cube = crate::render::rustgis_tiles::cog::split(&file).1;
                     cube.cube = true;
@@ -2816,9 +2881,14 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                 .collect();
             let Some((_, first)) = urls.first() else { continue };
             let name = if many { format!("{base} {tile}") } else { base.clone() };
-            let mut add = json!({"url": first, "name": name, "cube": true, "connection": p.get("connection")});
-            if anonymous {
+            // Public `s3://` cube assets keep clean https:// URLs on the tile layer while staying
+            // anonymous when probed and drawn (#5906).
+            let tile_anonymous = anonymous || by_day.values().all(|(_, pub_s3)| *pub_s3);
+            let mut add = json!({"url": first, "name": name, "cube": true});
+            if tile_anonymous {
                 add["anonymous"] = json!(true);
+            } else if let Some(connection) = p.get("connection") {
+                add["connection"] = connection.clone();
             }
             let r = match super::layer::add_url(s, &add) {
                 Ok(r) => r,
@@ -2845,6 +2915,10 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                 Some(t) => {
                     t.time_urls = urls;
                     t.name = name;
+                    if tile_anonymous {
+                        t.anonymous = true;
+                        t.connection.clear();
+                    }
                     if let Some(a) = &attribution {
                         t.attribution = a.clone();
                     }
@@ -2961,19 +3035,19 @@ const SAMPLE_SIDE: u32 = 512;
 /// step Cancel doesn't interrupt.
 #[cfg(not(target_arch = "wasm32"))]
 fn sample_range(
-    tiles: &std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>>,
+    tiles: &std::collections::BTreeMap<String, std::collections::BTreeMap<i64, (String, bool)>>,
     scales: &std::collections::HashMap<String, (f64, f64)>,
     scale: Option<(f64, f64)>,
     nodata: &std::collections::HashMap<String, Vec<f64>>,
     anonymous: bool,
 ) -> Result<Sample, String> {
     use crate::render::rustgis_tiles::{cog, cubes};
-    let newest: Vec<&String> = tiles.values().filter_map(|by_day| by_day.values().next_back()).collect();
+    let newest: Vec<&(String, bool)> = tiles.values().filter_map(|by_day| by_day.values().next_back()).collect();
     let n = newest.len();
-    let picked: Vec<&String> = (0..n.min(SAMPLE_FILES)).filter_map(|i| newest.get(i * n / n.min(SAMPLE_FILES))).copied().collect();
+    let picked: Vec<&(String, bool)> = (0..n.min(SAMPLE_FILES)).filter_map(|i| newest.get(i * n / n.min(SAMPLE_FILES))).copied().collect();
     let mut values = Vec::new();
-    for href in picked {
-        let fetch_href = crate::service_logins::fetch_url(anonymous, href);
+    for (href, public_s3) in picked {
+        let fetch_href = crate::service_logins::fetch_url(anonymous || *public_s3, href);
         let info = values_header(&fetch_href, &uncancelled())?;
         let l = &info.layout;
         if l.palette.is_some() {
@@ -3147,6 +3221,347 @@ mod tests {
         s3::disconnect(bucket);
         assert_eq!(region, Ok(Some("af-south-1".to_string())));
         assert_eq!(*signed.lock().unwrap(), [false, false]);
+    }
+
+    /// A connection given a public bucket doesn't sign `stac.addCube` or `StacCube` file reads for
+    /// public `s3://` assets, while stored and reopened cube tile URLs stay clean (#5906).
+    #[test]
+    fn public_web_stays_anonymous_with_a_bucket_connection() {
+        // Connecting and installing fetch hooks are process-wide, so this runs in its own process.
+        if crate::tests::isolate_process_test("cmd::stac::tests::public_web_stays_anonymous_with_a_bucket_connection") {
+            return;
+        }
+        use crate::cmd::cube::TimeCube;
+        use crate::render::rustgis_tiles::{cache, s3};
+        use std::sync::{Arc, Mutex, mpsc};
+
+        let bucket = "stac-cube-anonymous-public-web";
+        s3::connect(s3::Connection {
+            name: bucket.into(),
+            endpoint: None,
+            region: "us-east-1".into(),
+            buckets: vec![bucket.into()],
+            credentials: Some(s3::Credentials {
+                access_key_id: "AKIDEXAMPLE".into(),
+                secret_access_key: "secret".into(),
+                session_token: None,
+            }),
+        })
+        .unwrap();
+
+        let probe_signed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let probe_seen = probe_signed.clone();
+        *super::REGION_PROBE.lock().unwrap() = Some(Arc::new(move |url: &str| {
+            let mut seen = probe_seen.lock().unwrap();
+            seen.push(s3::prepare(url).unwrap().signed);
+            if url.contains(".s3.af-south-1.amazonaws.com/") {
+                return Ok(());
+            }
+            let mut refused = crate::render::rustgis_tiles::failure::Failure::new(url, "http status: 400");
+            refused.answer = Some(Box::new(crate::render::rustgis_tiles::failure::Answer {
+                excerpt: Some("The af-south-1 location constraint is incompatible".into()),
+                ..Default::default()
+            }));
+            Err(refused)
+        }));
+
+        let cog = Arc::new(rustgis_data::raster::cog::example(512, 256));
+        let search_body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "id": "i1",
+                "collection": "cube",
+                "bbox": [10.0, 45.0, 11.0, 46.0],
+                "geometry": null,
+                "properties": {"datetime": "2024-06-01T00:00:00Z", "bdc:tiles": ["T1"]},
+                "assets": {
+                    "B04": {"href": format!("s3://{bucket}/b04.tif")},
+                    "SCL": {"href": format!("s3://{bucket}/scl.tif")}
+                }
+            }]
+        })
+        .to_string();
+        // Blocking STAC searches use the native HTTP agent; serve `/v1/search` locally on loopback.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}/v1", listener.local_addr().unwrap());
+        let reply_body = search_body.clone();
+        let server = std::thread::Builder::new()
+            .spawn(move || {
+                use std::io::{Read, Write};
+                for _ in 0..2 {
+                    let Ok((mut stream, _)) = listener.accept() else { break };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply_body.len(),
+                        reply_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            })
+            .unwrap();
+
+        let bucket_reads = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+        let seen_reads = bucket_reads.clone();
+        let cog_bytes = cog.clone();
+        cache::set_fetcher(move |url, done| {
+            let (clean, _) = cache::split_download_limit(&url);
+            let (base, range) = cache::split_range(clean);
+            let (plain, _) = s3::split_anonymous(base);
+            if plain.contains(bucket) {
+                let prepared = s3::prepare(base).unwrap();
+                seen_reads.lock().unwrap().push((base.to_string(), prepared.signed));
+                let slice = match range {
+                    Some((a, b)) => {
+                        let a = (a as usize).min(cog_bytes.len());
+                        let b = (b as usize).saturating_add(1).min(cog_bytes.len());
+                        cog_bytes[a..b].to_vec()
+                    }
+                    None => cog_bytes.as_ref().clone(),
+                };
+                done(Ok(slice));
+                return;
+            }
+            done(Err(format!("unexpected test URL: {url}")));
+        });
+
+        let expected_url = format!("https://{bucket}.s3.af-south-1.amazonaws.com/b04.tif");
+        let p = serde_json::json!({
+            "url": api,
+            "collection": "cube",
+            "asset": "B04",
+            "bbox": [10.0, 45.0, 11.0, 46.0],
+            "start": "2024-06-01",
+            "end": "2024-06-02",
+            "range": "auto"
+        });
+        let mut s = crate::Session::new(crate::Project::default());
+        let added = s.run("stac.addCube", &p).unwrap_or_else(|e| panic!("stac.addCube failed: {e}"));
+        assert_eq!(added["layers"], 1, "{added}");
+
+        // Stored tile URLs stay clean https:// addresses (no rustgis-anonymous: prefix), while the
+        // layer records anonymous intent so render/tile reads stay unsigned after reopen too.
+        let tile = s.map().tiles.first().expect("cube tile layer added");
+        assert!(tile.anonymous, "public s3:// cube tile layer must stay anonymous");
+        assert_eq!(tile.url.split('#').next(), Some(expected_url.as_str()), "{}", tile.url);
+        assert!(!s3::split_anonymous(&tile.url).1, "stored tile url must stay clean: {}", tile.url);
+        assert_eq!(tile.time_urls.len(), 1);
+        assert_eq!(tile.time_urls[0].1.split('#').next(), Some(expected_url.as_str()), "{:?}", tile.time_urls);
+        assert!(tile.time_urls.iter().all(|(_, u)| !s3::split_anonymous(u).1), "{:?}", tile.time_urls);
+
+        let saved = serde_json::to_string(&s.project).unwrap();
+        let mut reopened = crate::Session::new(crate::Project::default());
+        reopened.run("project.openText", &serde_json::json!({"text": saved})).unwrap();
+        let tile = reopened.map().tiles.first().expect("reopened cube tile layer");
+        assert!(tile.anonymous, "reopened cube tile layer must stay anonymous");
+        assert_eq!(tile.url.split('#').next(), Some(expected_url.as_str()), "{}", tile.url);
+        assert_eq!(tile.time_urls.len(), 1, "reopen must keep public s3:// time_urls");
+        let spec = crate::render::tile_spec(tile);
+        let prepared = s3::prepare(&spec.url).unwrap();
+        assert!(!prepared.signed && prepared.anonymous, "render tile_spec must stay unsigned: {spec:?}");
+
+        // Zoom To Tile Layer and map.setTiles band checks hit the same anonymous COG header cache
+        // key without issuing a signed read.
+        let zoom = reopened.run("map.zoomToTiles", &serde_json::json!({"index": 0})).unwrap();
+        assert!(zoom.get("bounds").is_some(), "extent_of must find the cached anonymous header: {zoom}");
+        let bad_band = reopened.run("map.setTiles", &serde_json::json!({"index": 0, "bands": [99]})).unwrap_err();
+        assert!(
+            bad_band.contains("has ") && bad_band.contains("bands"),
+            "setTiles must validate against cached anonymous header: {bad_band}"
+        );
+
+        let add_cube_reads = std::mem::take(&mut *bucket_reads.lock().unwrap());
+        assert!(!add_cube_reads.is_empty(), "stac.addCube must read bucket files during sample/probe");
+        assert!(add_cube_reads.iter().all(|(_, signed)| !*signed), "addCube reads must be unsigned: {add_cube_reads:?}");
+
+        // A tile mixing a public `s3://` date with a non-public HTTPS date is refused unless the
+        // cube is explicitly read anonymously, so private credentials are never silently dropped
+        // and no duplicate overlapping tile layers are created.
+        let mixed_body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "id": "m1",
+                    "collection": "mixed",
+                    "bbox": [10.0, 45.0, 11.0, 46.0],
+                    "geometry": null,
+                    "properties": {"datetime": "2024-06-01T00:00:00Z", "bdc:tiles": ["T1"]},
+                    "assets": {"B04": {"href": format!("s3://{bucket}/pub.tif")}}
+                },
+                {
+                    "type": "Feature",
+                    "id": "m2",
+                    "collection": "mixed",
+                    "bbox": [10.0, 45.0, 11.0, 46.0],
+                    "geometry": null,
+                    "properties": {"datetime": "2024-06-02T00:00:00Z", "bdc:tiles": ["T1"]},
+                    "assets": {"B04": {"href": format!("https://{bucket}.s3.us-east-1.amazonaws.com/priv.tif")}}
+                }
+            ]
+        })
+        .to_string();
+        let mixed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mixed_api = format!("http://{}/v1", mixed_listener.local_addr().unwrap());
+        let mixed_server = std::thread::Builder::new()
+            .spawn(move || {
+                use std::io::{Read, Write};
+                for _ in 0..2 {
+                    let Ok((mut stream, _)) = mixed_listener.accept() else { break };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        mixed_body.len(),
+                        mixed_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            })
+            .unwrap();
+        let mut mixed_session = crate::Session::new(crate::Project::default());
+        let mixed_err = mixed_session
+            .run(
+                "stac.addCube",
+                &serde_json::json!({
+                    "url": mixed_api,
+                    "collection": "mixed",
+                    "asset": "B04",
+                    "bbox": [10.0, 45.0, 11.0, 46.0],
+                    "start": "2024-06-01",
+                    "end": "2024-06-03"
+                }),
+            )
+            .unwrap_err();
+        assert!(mixed_err.contains("mixes public s3://"), "{mixed_err}");
+        let mixed_anon = mixed_session
+            .run(
+                "stac.addCube",
+                &serde_json::json!({
+                    "url": mixed_api,
+                    "collection": "mixed",
+                    "asset": "B04",
+                    "bbox": [10.0, 45.0, 11.0, 46.0],
+                    "start": "2024-06-01",
+                    "end": "2024-06-03",
+                    "anonymous": true
+                }),
+            )
+            .unwrap();
+        mixed_server.join().unwrap();
+        assert_eq!(mixed_anon["layers"], 1, "{mixed_anon}");
+        assert!(mixed_session.map().tiles[0].anonymous);
+        let mixed_reads = std::mem::take(&mut *bucket_reads.lock().unwrap());
+        assert!(!mixed_reads.is_empty());
+        assert!(mixed_reads.iter().all(|(_, signed)| !*signed), "anonymous mixed cube reads must be unsigned: {mixed_reads:?}");
+
+        // Analytical cube reads (blocking and callbacks, band and mask) must also stay unsigned.
+        let trend_p = serde_json::json!({
+            "url": api,
+            "collection": "cube",
+            "asset": "B04",
+            "mask": {"asset": "SCL", "keep": [0, 1, 2, 3, 4, 5, 6]},
+            "bbox": [10.0, 45.0, 11.0, 46.0],
+            "start": "2024-06-01",
+            "end": "2024-06-02"
+        });
+        let cube = Arc::new(super::stac_cube(&mut s, &trend_p).unwrap());
+        assert!(cube.slice_of(0, 0).unwrap().is_some());
+        assert!(cube.clear_share(0, &std::sync::atomic::AtomicBool::new(false)).unwrap().is_some());
+        let blocking_reads = std::mem::take(&mut *bucket_reads.lock().unwrap());
+        assert!(!blocking_reads.is_empty(), "blocking StacCube must read bucket files");
+        assert!(blocking_reads.iter().all(|(_, signed)| !*signed), "blocking reads must be unsigned: {blocking_reads:?}");
+
+        // Callback cube on fresh asset keys (avoiding cached COG headers from the blocking run)
+        // must also issue every header and value read unsigned.
+        let cb_api = "https://stac-cb.example.org/v1";
+        let cb_search_body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "id": "i2",
+                "collection": "cube",
+                "bbox": [10.0, 45.0, 11.0, 46.0],
+                "geometry": null,
+                "properties": {"datetime": "2024-06-01T00:00:00Z", "bdc:tiles": ["T1"]},
+                "assets": {
+                    "B04": {"href": format!("s3://{bucket}/cb-b04.tif")},
+                    "SCL": {"href": format!("s3://{bucket}/cb-scl.tif")}
+                }
+            }]
+        })
+        .to_string()
+        .into_bytes();
+        let seen_cb = bucket_reads.clone();
+        let cog_cb = cog.clone();
+        cache::set_fetcher(move |url, done| {
+            let (clean, _) = cache::split_download_limit(&url);
+            let (base, range) = cache::split_range(clean);
+            let (plain, _) = s3::split_anonymous(base);
+            if plain.starts_with(cb_api) {
+                done(Ok(cb_search_body.clone()));
+                return;
+            }
+            if plain.contains(bucket) {
+                let prepared = s3::prepare(base).unwrap();
+                seen_cb.lock().unwrap().push((base.to_string(), prepared.signed));
+                let slice = match range {
+                    Some((a, b)) => {
+                        let a = (a as usize).min(cog_cb.len());
+                        let b = (b as usize).saturating_add(1).min(cog_cb.len());
+                        cog_cb[a..b].to_vec()
+                    }
+                    None => cog_cb.as_ref().clone(),
+                };
+                done(Ok(slice));
+                return;
+            }
+            done(Err(format!("unexpected test URL: {url}")));
+        });
+        let cb_p = serde_json::json!({
+            "url": cb_api,
+            "collection": "cube",
+            "asset": "B04",
+            "mask": {"asset": "SCL", "keep": [0, 1, 2, 3, 4, 5, 6]},
+            "bbox": [10.0, 45.0, 11.0, 46.0],
+            "start": "2024-06-01",
+            "end": "2024-06-02"
+        });
+        let (tx, rx) = mpsc::channel();
+        super::stac_cube_with_callbacks(
+            &mut s,
+            &cb_p,
+            Arc::default(),
+            Box::new(move |r| {
+                let _ = tx.send(r);
+            }),
+        );
+        let (cb_cube, _) = rx.recv().unwrap().unwrap();
+        let cb_cube = Arc::new(cb_cube);
+        let (tx, rx) = mpsc::channel();
+        cb_cube.read_slice_with_callbacks(
+            0,
+            0,
+            None,
+            Arc::default(),
+            Box::new(move |r| {
+                let _ = tx.send(r);
+            }),
+        );
+        assert!(rx.recv().unwrap().unwrap().is_some());
+        let cb_reads = std::mem::take(&mut *bucket_reads.lock().unwrap());
+        assert!(!cb_reads.is_empty(), "callback StacCube must read bucket files");
+        assert!(cb_reads.iter().all(|(_, signed)| !*signed), "callback reads must be unsigned: {cb_reads:?}");
+
+        let probes = probe_signed.lock().unwrap();
+        assert!(probes.len() >= 2 && probes.iter().all(|signed| !*signed), "all probes must be unsigned: {probes:?}");
+        drop(probes);
+        *super::REGION_PROBE.lock().unwrap() = None;
+        cache::clear_fetcher();
+        s3::disconnect(bucket);
+        server.join().unwrap();
     }
 
     /// A search's documents asked for through the read's gate and answered at once, each asking

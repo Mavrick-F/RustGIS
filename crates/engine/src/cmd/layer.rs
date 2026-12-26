@@ -11446,14 +11446,14 @@ pub(crate) fn add_cog_with(s: &mut Session, p: &Value, url: &str, strict: bool, 
     // (which follow the time slider) and AlphaEarth's quantised embeddings (which raster styles
     // don't dequantise) are tile layers.
     let (file, mut look) = crate::render::rustgis_tiles::cog::split(url);
-    // A header not read first (a plugin's command in the app, a data cube's file) whose connection
-    // dropped is read again by what draws the layer now, as a probed one is (#2886).
-    if !probed {
-        crate::render::rustgis_tiles::cog::forget_dropped(file);
-    }
     // A key given as `null` (a script's unused one) asks for nothing.
     let given = |k: &str| p.get(k).filter(|v| !v.is_null());
     let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
+    // A header not read first (a plugin's command in the app, a data cube's file) whose connection
+    // dropped is read again by what draws the layer now, as a probed one is (#2886).
+    if !probed {
+        crate::render::rustgis_tiles::cog::forget_dropped(&crate::service_logins::fetch_url(anonymous, file));
+    }
     // A data cube's file stays a tile layer, its project opened again too: its address says so.
     look.cube |= b(p, "cube") == Some(true);
     let dated = rustgis_data::time::is_template(file) || ["start", "end", "unit", "interval", "dates"].iter().any(|k| given(k).is_some());
@@ -11506,7 +11506,7 @@ pub(crate) fn add_cog_with(s: &mut Session, p: &Value, url: &str, strict: bool, 
         // Not probed off the frame: the file shown (not the template) is read again by the map's
         // draw if its connection dropped (#2886).
         let probe = if s.leave_downloads {
-            crate::render::rustgis_tiles::cog::forget_dropped(&dated);
+            crate::render::rustgis_tiles::cog::forget_dropped(&crate::service_logins::fetch_url(anonymous, &dated));
             Ok(false)
         } else {
             let fetch_dated = crate::service_logins::fetch_url(anonymous, &dated);
@@ -11531,7 +11531,7 @@ pub(crate) fn add_cog_with(s: &mut Session, p: &Value, url: &str, strict: bool, 
         }
     };
     #[cfg(target_arch = "wasm32")]
-    let info = crate::render::rustgis_tiles::cog::info(&url);
+    let info = crate::render::rustgis_tiles::cog::info(&crate::service_logins::fetch_url(anonymous, &url));
     let info = match info {
         Ok(info) => info,
         Err(e) => {
@@ -11690,7 +11690,7 @@ fn add_in_place(
     #[cfg(target_arch = "wasm32")]
     let info = {
         let _ = probed;
-        cog::info(file)
+        cog::info(&crate::service_logins::fetch_url(anonymous, file))
     };
     // Its header couldn't be read (a failure recorded and not tried again yet, or now): the view
     // stays where it was, and the answer says why (the layer says so too, once its read fails).

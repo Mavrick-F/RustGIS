@@ -4463,10 +4463,12 @@ impl Session {
         self.cog_headers_seen = landed;
         for m in &mut self.project.maps {
             for t in m.tiles.iter_mut().filter(|t| t.kind == rustgis_map::tiles::TileKind::Cog) {
+                let anonymous = t.anonymous;
+                let fetch = |u: &str| crate::service_logins::fetch_url(anonymous, u);
                 // The address shown now, while its header is being read, is kept among those shown,
                 // whatever showed it (a dated series added, its project opened).
                 let dated = t.time_url.is_some() || !t.time_urls.is_empty();
-                if dated && cog::info_loading(&t.url) {
+                if dated && cog::info_loading(&fetch(&t.url)) {
                     t.note_shown();
                 }
                 let back = look_back.then_some(t.headers_shown.iter().filter(|u| **u != t.url)).into_iter().flatten();
@@ -4477,7 +4479,7 @@ impl Session {
                     if t.headers_said.iter().any(|f| f == file) || hits.iter().any(|(f, _, _, _): &(String, _, _, _)| f == file) {
                         continue;
                     }
-                    let Some(info) = cog::info_landed(address) else { continue };
+                    let Some(info) = cog::info_landed(&fetch(address)) else { continue };
                     hits.push((file.to_string(), cmd::layer::cog_tile_where(t, address), info, cog::split(address).1));
                 }
                 for (file, shown, info, look) in hits {
@@ -4489,7 +4491,8 @@ impl Session {
                     // read, or landed since this look (said on the next).
                     let (said, now) = (&t.headers_said, &t.url);
                     t.headers_shown.retain(|u| {
-                        !said.iter().any(|f| f == cog::split(u).0) && (u == now || cog::info_loading(u) || cog::info_landed(u).is_some())
+                        !said.iter().any(|f| f == cog::split(u).0)
+                            && (u == now || cog::info_loading(&fetch(u)) || cog::info_landed(&fetch(u)).is_some())
                     });
                 }
             }

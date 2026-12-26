@@ -181,6 +181,12 @@ fn fade(mut l: PlacedLabel, opacity: f32) -> PlacedLabel {
     l
 }
 
+/// The address `t` is fetched from: wrapped for an anonymous read when `t.anonymous` is set,
+/// while keeping `t.url` itself clean for display and saving.
+fn fetch_url(t: &TileLayer) -> String {
+    if t.anonymous { rustgis_tiles::s3::anonymous_once(&t.url) } else { t.url.clone() }
+}
+
 /// How the tiles crate sees a tile layer.
 pub fn spec(t: &TileLayer) -> Spec {
     Spec {
@@ -192,7 +198,7 @@ pub fn spec(t: &TileLayer) -> Spec {
             TileKind::MbTiles => Kind::MbTiles,
             TileKind::Cog => Kind::Cog,
         },
-        url: t.url.clone(),
+        url: fetch_url(t),
         subdomains: t.subdomains.clone(),
         min_zoom: t.min_zoom,
         max_zoom: t.max_zoom,
@@ -215,7 +221,7 @@ pub fn source_layers(t: &TileLayer) -> Option<Vec<String>> {
         TileKind::MbTiles => Kind::MbTiles,
         _ => return None,
     };
-    rustgis_tiles::source::source_layers(kind, &t.url)
+    rustgis_tiles::source::source_layers(kind, &fetch_url(t))
 }
 
 /// Non-blocking fetch error recorded when every recent visible fetch of `t` failed (#4086).
@@ -233,7 +239,7 @@ pub(crate) fn known_attributions(t: &TileLayer) -> rustgis_tiles::source::KnownA
 /// raster tiles and a cloud-optimised GeoTIFF do, vector tiles and a style don't, and an archive
 /// is known once its header is read (`None` until then; its error when it can't be).
 pub fn draws_pictures(t: &TileLayer) -> Result<Option<bool>, String> {
-    let archive = |kind| rustgis_tiles::source::archive_holds_vectors(kind, &t.url).map(|v| v.map(|vectors| !vectors));
+    let archive = |kind| rustgis_tiles::source::archive_holds_vectors(kind, &fetch_url(t)).map(|v| v.map(|vectors| !vectors));
     match t.kind {
         TileKind::Raster | TileKind::Cog => Ok(Some(true)),
         TileKind::Vector | TileKind::Style => Ok(Some(false)),
@@ -3057,5 +3063,35 @@ pub(crate) mod tests {
         assert!(labels.iter().any(|l| l == "Tileville"), "{labels:?}");
         assert!(notices.is_empty(), "{notices:?}");
         assert!(map.label_lock.is_some());
+    }
+
+    /// #5906: an anonymous tile layer keeps its stored URL plain while `spec` marks web fetches
+    /// anonymous across tile kinds and leaves local archive paths untouched.
+    #[test]
+    fn anonymous_tile_layer_spec_wraps_web_urls_only() {
+        let mut cog = TileLayer::new("Cube", TileKind::Cog, "https://b.s3.af-south-1.amazonaws.com/a.tif#cube=1");
+        assert_eq!(super::spec(&cog).url, cog.url);
+        cog.anonymous = true;
+        assert_eq!(super::spec(&cog).url, "rustgis-anonymous:https://b.s3.af-south-1.amazonaws.com/a.tif#cube=1");
+
+        let mut pmtiles = TileLayer::new("WebArchive", TileKind::PmTiles, "https://example.org/a.pmtiles");
+        pmtiles.anonymous = true;
+        let pm_spec = super::spec(&pmtiles);
+        assert_eq!(pm_spec.url, "rustgis-anonymous:https://example.org/a.pmtiles");
+        assert!(!rustgis_tiles::pmtiles::is_local(&pm_spec.url));
+
+        let mut style = TileLayer::new("WebStyle", TileKind::Style, "https://example.org/style.json");
+        style.anonymous = true;
+        let st_spec = super::spec(&style);
+        assert_eq!(st_spec.url, "rustgis-anonymous:https://example.org/style.json");
+        assert!(!rustgis_tiles::source::is_local_style(&st_spec.url));
+
+        let mut raster = TileLayer::new("WebRaster", TileKind::Raster, "https://example.org/{z}/{x}/{y}.png");
+        raster.anonymous = true;
+        assert_eq!(super::spec(&raster).url, "rustgis-anonymous:https://example.org/{z}/{x}/{y}.png");
+
+        let mut local = TileLayer::new("Local", TileKind::PmTiles, "/data/a.pmtiles");
+        local.anonymous = true;
+        assert_eq!(super::spec(&local).url, "/data/a.pmtiles");
     }
 }

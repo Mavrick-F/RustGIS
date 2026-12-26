@@ -183,13 +183,12 @@ pub fn is_tile(url: &str) -> bool {
 }
 
 /// Whether an archive address is a file on this computer rather than a web address.
-/// (As `rustgis_map::tiles::is_local_archive` decides it, which a layer's address went through.)
-/// An address read through a saved S3 connection is never a file, well formed or not.
+/// Addresses wrapped for a saved login, saved S3 connection or anonymous read are never files.
 pub fn is_local(archive: &str) -> bool {
-    if rustgis_data::login_address::is_wrapper(archive) {
-        return false;
-    }
-    if rustgis_data::s3_address::is_wrapper(archive) {
+    if rustgis_data::login_address::is_wrapper(archive)
+        || rustgis_data::s3_address::is_wrapper(archive)
+        || crate::s3::split_anonymous(archive).1
+    {
         return false;
     }
     let lower = archive.get(..8).unwrap_or(archive).to_ascii_lowercase();
