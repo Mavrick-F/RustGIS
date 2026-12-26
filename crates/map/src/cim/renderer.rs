@@ -2,7 +2,9 @@
 use super::{Coverage, Item, TOO_LARGE, check};
 use crate::{
     Ramp, Rgba,
+    fills::{FillLayer, MAX_FILLS},
     symbology::{ClassMethod, MAX_MARKER_SIZE, MAX_STROKE_WIDTH, Marker, OPEN_BELOW, Renderer, Symbol},
+    symbology::{Dash, LineStroke, MAX_DASH_STEPS, MAX_STROKES},
 };
 use rustgis_data::loss::LossCode::{ApproximatedArcgisSymbol as APPROX, DroppedArcgisExpression as EXPR, DroppedArcgisSymbol as DROP};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +16,10 @@ fn clear() -> Symbol {
 // Class switches affect clustering and displacement only. Ordinary layers
 // draw the symbol itself, so a hidden class must also have transparent ink.
 fn visible_symbol(s: Symbol, visible: bool, c: &mut Coverage<'_>) -> Symbol {
+    if !visible && matches!(s.marker, Marker::Picture(_)) {
+        c.lost(APPROX, "hidden picture");
+        return clear();
+    }
     if visible || (s.fill.a() == 0 && s.stroke.a() == 0) {
         return s;
     }
@@ -85,88 +91,175 @@ fn size(v: Item<'_>, key: &str, max: f32, c: &mut Coverage<'_>) -> f32 {
     kept as f32
 }
 
-fn symbol(reference: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Symbol>, String> {
+#[derive(Default)]
+struct Stack {
+    strokes: Vec<LineStroke>,
+    fills: Vec<FillLayer>,
+}
+
+fn stroke(layer: Item<'_>, c: &mut Coverage<'_>) -> Result<LineStroke, String> {
+    c.rest(layer, &["enable", "color", "width", "effects"]);
+    let mut stroke = LineStroke {
+        color: Some(colour(layer.get("color"), c)),
+        width: Some(size(layer, "width", MAX_STROKE_WIDTH, c)),
+        ..Default::default()
+    };
+    for effect in layer.list("effects") {
+        check()?;
+        if effect.kind() != "CIMGeometricEffectDashes" || stroke.dash.is_some() {
+            c.lost(DROP, effect.kind());
+            continue;
+        }
+        c.rest(effect, &["dashTemplate"]);
+        let steps = effect.list("dashTemplate");
+        if steps.len() <= MAX_DASH_STEPS {
+            let values: Option<Vec<_>> = steps.iter().map(|v| v.num().map(|n| (n * 4. / 3.) as f32)).collect();
+            stroke.dash = values.as_deref().and_then(Dash::new);
+        }
+        if stroke.dash.is_none() {
+            c.lost(DROP, "dashTemplate");
+        }
+    }
+    Ok(stroke)
+}
+
+fn marker_ink(inner: Item<'_>, s: &mut Symbol, c: &mut Coverage<'_>) -> Result<(), String> {
+    c.rest(inner, &["symbolLayers"]);
+    let mut used = BTreeSet::new();
+    let mut ink = false;
+    for part in inner.list("symbolLayers") {
+        check()?;
+        if !part.get("enable").enabled() {
+            continue;
+        }
+        if !used.insert(part.kind()) {
+            c.lost(DROP, part.kind());
+            continue;
+        }
+        match part.kind() {
+            "CIMSolidFill" => {
+                c.rest(part, &["color", "enable"]);
+                s.fill = colour(part.get("color"), c);
+            }
+            "CIMSolidStroke" => {
+                c.rest(part, &["color", "enable", "width"]);
+                s.stroke = colour(part.get("color"), c);
+                s.stroke_width = size(part, "width", MAX_STROKE_WIDTH, c);
+            }
+            _ => {
+                c.lost(DROP, part.kind());
+                continue;
+            }
+        }
+        ink = true;
+    }
+    if !ink {
+        c.lost(APPROX, "marker fill");
+        s.fill = Rgba::rgb(96, 96, 96);
+    }
+    Ok(())
+}
+
+fn symbol(reference: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<(Symbol, Stack)>, String> {
     let v = reference.get("symbol");
     if v.present() {
         c.rest(reference, &["symbol"])
     }
     let v = if v.present() { v } else { reference };
     let mut s = clear();
-    if matches!(v.kind(), "CIMLineSymbol" | "CIMPolygonSymbol") {
+    let line = v.kind() == "CIMLineSymbol";
+    let polygon = v.kind() == "CIMPolygonSymbol";
+    if line || polygon {
         s.size = 0.;
     }
-    let mut painted = false;
     c.rest(v, &["symbolLayers"]);
-    let mut seen = BTreeSet::new();
+    let mut stack = Stack::default();
+    let mut painted = false;
+    let mut marker = false;
+    let mut outline = false;
+    let mut fill = false;
+    let mut active = false;
     for layer in v.list("symbolLayers") {
         check()?;
         if !layer.get("enable").enabled() {
             continue;
         }
+        active = true;
         let kind = layer.kind();
-        if !seen.insert(kind) {
-            c.lost(DROP, kind);
-            continue;
-        }
         match kind {
-            "CIMSolidFill" => {
+            "CIMSolidFill" if !fill || (polygon && stack.fills.len() < MAX_FILLS) => {
                 c.rest(layer, &["enable", "color"]);
-                s.fill = colour(layer.get("color"), c);
+                let color = colour(layer.get("color"), c);
+                if !fill {
+                    s.fill = color;
+                }
+                if polygon {
+                    stack.fills.push(FillLayer { color: Some(color), ..Default::default() });
+                }
+                fill = true;
             }
-            "CIMSolidStroke" => {
-                c.rest(layer, &["enable", "color", "width"]);
-                s.stroke = colour(layer.get("color"), c);
-                s.stroke_width = size(layer, "width", MAX_STROKE_WIDTH, c);
+            "CIMSolidStroke" if !outline || (line && stack.strokes.len() < MAX_STROKES) => {
+                let st = stroke(layer, c)?;
+                if !outline {
+                    (s.stroke, s.stroke_width) = st.resolve(&s);
+                }
+                if line {
+                    stack.strokes.push(st);
+                } else {
+                    if st.dash.is_some() {
+                        c.lost(DROP, "outline dash");
+                    }
+                    if fill && polygon {
+                        c.lost(APPROX, "outline order");
+                    }
+                }
+                outline = true;
             }
-            "CIMVectorMarker" => {
-                c.rest(layer, &["enable", "size", "markerGraphics", "frame"]);
+            "CIMVectorMarker" if !marker && !line && !polygon => {
+                c.rest(layer, &["enable", "size", "markerGraphics"]);
                 s.size = size(layer, "size", MAX_MARKER_SIZE, c);
                 let graphics = layer.list("markerGraphics");
-                let mut fill = false;
-                for (i, g) in graphics.iter().enumerate() {
-                    check()?;
-                    if i > 0 {
-                        c.lost(DROP, "markerGraphic");
-                        continue;
-                    }
+                if let Some(g) = graphics.first() {
                     c.rest(*g, &["symbol", "geometry"]);
                     let shape = g.get("geometry");
                     if shape.present() {
-                        // This step handles plain markers only. No path is partly consumed.
-                        c.lost(APPROX, "marker geometry");
+                        s.marker = super::markers::geometry(shape, c)?;
                     }
-                    let inner = g.get("symbol");
-                    c.rest(inner, &["symbolLayers"]);
-                    let mut used = BTreeSet::new();
-                    for part in inner.list("symbolLayers") {
-                        check()?;
-                        if !part.get("enable").enabled() {
-                            continue;
-                        }
-                        if !used.insert(part.kind()) {
-                            c.lost(DROP, part.kind());
-                            continue;
-                        }
-                        match part.kind() {
-                            "CIMSolidFill" => {
-                                c.rest(part, &["color", "enable"]);
-                                s.fill = colour(part.get("color"), c);
-                                fill = true;
-                            }
-                            "CIMSolidStroke" => {
-                                c.rest(part, &["color", "enable", "width"]);
-                                s.stroke = colour(part.get("color"), c);
-                                s.stroke_width = size(part, "width", MAX_STROKE_WIDTH, c);
-                                fill = true;
-                            }
-                            _ => c.lost(DROP, part.kind()),
-                        }
-                    }
+                    marker_ink(g.get("symbol"), &mut s, c)?;
+                } else {
+                    c.lost(APPROX, "empty vector marker");
+                    s.fill = Rgba::rgb(96, 96, 96);
                 }
-                if !fill {
-                    c.lost(APPROX, "marker fill");
-                    s.fill = Rgba::rgb(96, 96, 96)
+                for _ in graphics.iter().skip(1) {
+                    check()?;
+                    c.lost(DROP, "markerGraphic");
                 }
+                marker = true;
+            }
+            "CIMCharacterMarker" if !marker && !line && !polygon => {
+                c.rest(layer, &["enable", "size", "characterIndex", "fontFamilyName", "fontStyleName", "symbol", "scaleX"]);
+                let Some(glyph) = super::markers::character(layer, c) else {
+                    c.lost(DROP, kind);
+                    continue;
+                };
+                s.marker = glyph;
+                s.size = size(layer, "size", MAX_MARKER_SIZE, c);
+                marker_ink(layer.get("symbol"), &mut s, c)?;
+                marker = true;
+            }
+            "CIMPictureMarker" if !marker && !line && !polygon => {
+                c.rest(layer, &["enable", "size", "url"]);
+                let Some((picture, aspect)) = super::markers::picture(layer, c) else {
+                    c.lost(DROP, kind);
+                    continue;
+                };
+                s.marker = picture;
+                let width = size(layer, "size", MAX_MARKER_SIZE, c) / aspect;
+                if width > MAX_MARKER_SIZE {
+                    c.lost(APPROX, "picture width");
+                }
+                s.size = width.min(MAX_MARKER_SIZE);
+                marker = true;
             }
             _ => {
                 c.lost(DROP, kind);
@@ -175,10 +268,19 @@ fn symbol(reference: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Symbol>, S
         }
         painted = true;
     }
-    if !painted && seen.is_empty() {
-        c.lost(DROP, "symbol")
+    if !active {
+        c.lost(DROP, "symbol");
     }
-    Ok(painted.then_some(s))
+    // CIM lists the top ink first. RustGIS paints from bottom to top.
+    stack.strokes.reverse();
+    stack.fills.reverse();
+    if stack.strokes.len() == 1 && stack.strokes.first().is_some_and(|s| s.dash.is_none()) {
+        stack.strokes.clear();
+    }
+    if stack.fills.len() == 1 {
+        stack.fills.clear();
+    }
+    Ok(painted.then_some((s, stack)))
 }
 
 // Only a sequence of field references and quoted literals separated by +.
@@ -230,14 +332,22 @@ fn literal(s: &str) -> Option<(&str, &str)> {
     (!body.contains('\\')).then_some((body, rest))
 }
 
-pub(super) fn read(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String> {
+pub(super) fn read(v: Item<'_>, c: &mut Coverage<'_>, style: &mut super::Style) -> Result<Option<Renderer>, String> {
     if !v.present() {
         return Ok(None);
     }
     match v.kind() {
         "CIMSimpleRenderer" => {
             c.rest(v, &["symbol"]);
-            Ok(symbol(v.get("symbol"), c)?.map(Renderer::Single))
+            Ok(symbol(v.get("symbol"), c)?.map(|(s, stack)| {
+                if !stack.strokes.is_empty() {
+                    style.line_strokes = Some(stack.strokes);
+                }
+                if !stack.fills.is_empty() {
+                    style.fill_layers = Some(stack.fills);
+                }
+                Renderer::Single(s)
+            }))
         }
         "CIMUniqueValueRenderer" => unique(v, c),
         "CIMClassBreaksRenderer" => graduated(v, c),
@@ -271,6 +381,8 @@ fn unique(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String>
     };
     let mut classes = Vec::new();
     let mut class_labels = BTreeMap::new();
+    let mut class_strokes = BTreeMap::new();
+    let mut class_fills = BTreeMap::new();
     let mut off = BTreeSet::new();
     let mut seen = BTreeSet::new();
     for group in v.list("groups") {
@@ -279,7 +391,7 @@ fn unique(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String>
         for class in group.list("classes") {
             check()?;
             c.rest(class, &["symbol", "label", "values", "visible"]);
-            let Some(s) = symbol(class.get("symbol"), c)? else { continue };
+            let Some((s, stack)) = symbol(class.get("symbol"), c)? else { continue };
             let label = class.get("label").text();
             if label.len() > 512 {
                 return Err(TOO_LARGE.into());
@@ -309,13 +421,23 @@ fn unique(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String>
                 if !visible {
                     off.insert(key.clone());
                 }
+                if visible && !stack.strokes.is_empty() {
+                    class_strokes.insert(key.clone(), stack.strokes.clone());
+                }
+                if visible && !stack.fills.is_empty() {
+                    class_fills.insert(key.clone(), stack.fills.clone());
+                }
                 classes.push((key, s));
             }
         }
     }
     let fallback = v.get("defaultSymbol");
     let show_other = fallback.present() && v.get("useDefaultSymbol").enabled() && v.get("isDefaultSymbolVisible").enabled();
-    let other = if fallback.present() { symbol(fallback, c)?.unwrap_or_else(clear) } else { clear() };
+    let (other, mut stack) =
+        if fallback.present() { symbol(fallback, c)?.unwrap_or_else(|| (clear(), Stack::default())) } else { (clear(), Stack::default()) };
+    if !show_other {
+        stack = Stack::default();
+    }
     let label = v.get("defaultLabel").text();
     if classes.is_empty() {
         c.lost(DROP, v.kind());
@@ -329,10 +451,10 @@ fn unique(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String>
         ramp: Ramp::default(),
         class_labels,
         other_label: (!label.is_empty()).then(|| label.into()),
-        class_strokes: Default::default(),
-        other_strokes: vec![],
-        class_fills: Default::default(),
-        other_fills: vec![],
+        class_strokes,
+        other_strokes: stack.strokes,
+        class_fills,
+        other_fills: stack.fills,
         keep_order: true,
         off,
         other_off: !show_other,
@@ -361,6 +483,8 @@ fn graduated(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, Stri
     let mut breaks = Vec::new();
     let mut symbols = Vec::new();
     let mut class_labels = BTreeMap::new();
+    let mut class_strokes = BTreeMap::new();
+    let mut class_fills = BTreeMap::new();
     let mut off = BTreeSet::new();
     for b in v.list("breaks") {
         check()?;
@@ -379,7 +503,7 @@ fn graduated(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, Stri
             c.lost(DROP, "class break");
             continue;
         }
-        let Some(s) = symbol(b.get("symbol"), c)? else { continue };
+        let Some((s, stack)) = symbol(b.get("symbol"), c)? else { continue };
         let label = b.get("label").text();
         if !label.is_empty() {
             class_labels.insert(breaks.len(), label.into());
@@ -387,6 +511,12 @@ fn graduated(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, Stri
         let visible = b.get("visible").enabled();
         if !visible {
             off.insert(breaks.len());
+        }
+        if visible && !stack.strokes.is_empty() {
+            class_strokes.insert(breaks.len(), stack.strokes);
+        }
+        if visible && !stack.fills.is_empty() {
+            class_fills.insert(breaks.len(), stack.fills);
         }
         breaks.push(upper);
         symbols.push(visible_symbol(s, visible, c));
@@ -409,7 +539,7 @@ fn graduated(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, Stri
         off,
         ramp: Ramp::default(),
         method: ClassMethod::Manual,
-        class_strokes: Default::default(),
-        class_fills: Default::default(),
+        class_strokes,
+        class_fills,
     }))
 }

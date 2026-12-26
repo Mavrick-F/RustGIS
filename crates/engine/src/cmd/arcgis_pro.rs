@@ -79,12 +79,16 @@ pub(super) fn parse(_session: &Session, p: &Value) -> Result<qgis::Parsed, Strin
 }
 
 fn parse_bytes(bytes: &[u8], dir: &str, map: Option<&str>, mut report: Report) -> Result<qgis::Parsed, String> {
+    let resources = cim::Resources {
+        image: |data| rustgis_render::picture_marker_check(data).ok(),
+        font: |name| rustgis_render::families::find(name).is_some(),
+    };
     let project = if bytes.starts_with(b"PK") {
-        cim::read_archive(bytes, dir, map, &mut report)?
+        cim::read_archive(bytes, dir, map, &mut report, resources)?
     } else if map.is_some() {
         return Err("Choose a map only in an ArcGIS project".into());
     } else {
-        cim::read(bytes, dir, &mut report)?
+        cim::read(bytes, dir, &mut report, resources)?
     };
     Ok(qgis::Parsed { project, report })
 }

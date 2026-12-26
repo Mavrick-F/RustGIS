@@ -4,6 +4,7 @@
 mod archive;
 pub use archive::read_archive;
 mod document;
+mod markers;
 mod renderer;
 
 use crate::qgis::{self, NoteKind, Project, ProjectGroup, ProjectLayer, Report, Source, Style};
@@ -46,9 +47,17 @@ fn code(name: &str) -> LossCode {
     }
 }
 
+/// Decoding and installed fonts belong to the renderer, supplied by the engine.
+#[derive(Clone, Copy)]
+pub struct Resources {
+    pub image: fn(&str) -> Option<f32>,
+    pub font: fn(&str) -> bool,
+}
+
 struct Coverage<'a> {
     name: String,
     report: &'a mut Report,
+    resources: Resources,
 }
 
 impl Coverage<'_> {
@@ -129,9 +138,9 @@ fn epsg(crs: Item<'_>) -> Option<u32> {
     })
 }
 
-pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, String> {
+pub fn read(bytes: &[u8], dir: &str, report: &mut Report, resources: Resources) -> Result<Project, String> {
     document::parse(bytes, |root| {
-        let mut c = Coverage { name: "ArcGIS Pro".into(), report };
+        let mut c = Coverage { name: "ArcGIS Pro".into(), report, resources };
         let map = match root.kind() {
             "CIMLayerDocument" => root,
             "CIMMapDocument" => root.get("mapDefinition"),
@@ -339,11 +348,14 @@ fn add_layer(
             let table = v.get("featureTable");
             c.rest(table, &["dataConnection"]);
             let render = v.get("renderer");
-            let renderer = renderer::read(render, c)?;
+            let mut style = Style::default();
+            let renderer = renderer::read(render, c, &mut style)?;
             let categories_by = renderer.as_ref().and_then(|r| {
                 r.expression().map(|e| qgis::CategoriesBy { qgis: e.to_owned(), first: Some((r.base_symbol(), vec![], vec![])) })
             });
-            let style = Style { renderer, categories_by, transparency, ..Default::default() };
+            style.renderer = renderer;
+            style.categories_by = categories_by;
+            style.transparency = transparency;
             let source = connection(table.get("dataConnection"), dir, c).unwrap_or_else(|| {
                 c.lost(LossCode::DroppedArcgisLayer, "dataConnection");
                 empty(render)

@@ -332,7 +332,18 @@ files. Unavailable data leaves an empty layer and a notice. On desktop a missing
 file geodatabase is identified by `error.file-not-found` in that layer’s note.
 
 The importer reads feature layers, groups, visibility, transparency, simple symbols,
-unique values and manual breaks. It uses solid fills and strokes and round point markers. RGB, HSV, grey and
+unique values and manual breaks. It keeps stacked solid fills and line strokes,
+including simple dash patterns and per-class stacks. The limits are eight fills,
+sixteen strokes and eight dash steps. Extra layers and unsupported effects are counted.
+
+Point symbols can use a circle, square, diamond, triangle, five-point star,
+a character in a local font or an embedded PNG, JPEG or SVG picture. The importer
+checks images before keeping them and won’t fetch external pictures. A missing
+font can change a character’s appearance. Arbitrary paths and multipoint graphics
+become circles with the discarded segments or points counted in the notes.
+A marker can keep one graphic, one fill and one outline.
+
+RGB, HSV, grey and
 unprofiled CMYK colours retain their opacity. CMYK uses the standard unprofiled
 fallback formula, so printed colours can differ. A layer with no renderer takes the default symbol. Hidden classes and
 the hidden default category use transparent symbols. A notice counts

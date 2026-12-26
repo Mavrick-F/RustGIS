@@ -408,6 +408,15 @@ pub(super) fn import_document(s: &mut Session, p: &Value, reader: Option<ArcgisR
         }
         match result {
             Ok(Some((name, d))) => {
+                // Style::apply only keeps a fill stack on polygon data.
+                if arcgis
+                    && let Some(fills) = &layer.style.fill_layers
+                    && s.map().layers.iter().any(|l| !before.contains(&l.id) && l.geometry_type() != rustgis_data::GeometryType::Polygon)
+                {
+                    for _ in fills {
+                        report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisSymbol, "polygon fill on non-polygon data");
+                    }
+                }
                 drawn.push((layer.name.clone(), layer.visible, d));
                 added.push(name);
                 added_from.push(index);

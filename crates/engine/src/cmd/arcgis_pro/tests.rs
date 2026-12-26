@@ -468,3 +468,117 @@ fn arcgis_review_notices_explain_counts_and_name_layers() {
         assert!(text.contains("Towns") && text.contains(phrase) && !text.contains(id), "{text}");
     }
 }
+
+fn with_symbol(kind: &str, parts: Value) -> Value {
+    let mut towns = layer();
+    towns["renderer"] =
+        json!({"type":"CIMSimpleRenderer","symbol":{"type":"CIMSymbolReference","symbol":{"type":kind,"symbolLayers":parts}}});
+    towns
+}
+
+#[test]
+fn arcgis_symbols_stacks_reverse_and_keep_class_ink() {
+    let f = Folder::new("stack");
+    let mut s = Session::new(Project::default());
+    let ink = |r| json!({"type":"CIMRGBColor","values":[r,10,20,100]});
+    let line = json!([{"type":"CIMSolidStroke","color":ink(220),"width":1.5,"effects":[{"type":"CIMGeometricEffectDashes","dashTemplate":[3,6]}]},
+ {"type":"CIMSolidStroke","color":ink(50),"width":3}]);
+    let poly = json!([{"type":"CIMSolidFill","color":ink(220)},{"type":"CIMSolidFill","color":ink(50)}]);
+    let mut roads = with_symbol("CIMLineSymbol", line);
+    let polygons = with_symbol("CIMPolygonSymbol", poly);
+    let mismatch = s.run(ID, &f.params(polygons.clone())).unwrap();
+    assert!(mismatch["notes"].as_array().unwrap().iter().any(|n| n["loss"] == "dropped.arcgis-symbol" && n["count"] == 2));
+    let geometry = |value: Value| {
+        let data = json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Lima"},"geometry":value}]});
+        std::fs::write(f.0.join("towns.geojson"), data.to_string()).unwrap();
+    };
+    let path = json!({"type":"LineString","coordinates":[[0,0],[1,1]]});
+    for doc in [&roads, &polygons] {
+        geometry(if doc == &roads { path.clone() } else { json!({"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}) });
+        let out = s.run(ID, &f.params(doc.clone())).unwrap();
+        assert_eq!(out["notes"], json!([]));
+        let l = s.map().layer_by_name("Towns").unwrap();
+        if doc == &roads {
+            assert_eq!(l.line_strokes.len(), 2);
+            assert_eq!(l.line_strokes[0].width, Some(4.));
+            assert_eq!(l.line_strokes[1].dash.unwrap().steps(), &[4., 8.]);
+        } else {
+            assert_eq!(l.fill_layers.len(), 2);
+            assert_eq!(l.fill_layers[0].color, Some(Rgba::rgb(50, 10, 20)));
+        }
+    }
+    geometry(path);
+    let symbol = roads["renderer"]["symbol"].clone();
+    roads["renderer"] = json!({"type":"CIMUniqueValueRenderer","fields":["name"],"groups":[{"classes":[{"symbol":symbol,"values":[{"fieldValues":["Lima"]}]}]}]});
+    assert_eq!(s.run(ID, &f.params(roads)).unwrap()["notes"], json!([]));
+    let Renderer::Unique { class_strokes, .. } = &s.map().layer_by_name("Towns").unwrap().renderer else { panic!() };
+    assert_eq!(class_strokes["Lima"].len(), 2);
+}
+
+#[test]
+fn arcgis_symbols_marker_geometry_and_characters() {
+    use rustgis_map::symbology::Marker;
+    let f = Folder::new("shapes");
+    let mut s = Session::new(Project::default());
+    for (points, want) in [
+        (json!([[0, 0], [0, 2], [2, 2], [2, 0], [0, 0]]), Marker::Square),
+        (json!([[0, 1], [1, 2], [2, 1], [1, 0], [0, 1]]), Marker::Diamond),
+        (json!([[0, 0], [1, 2], [2, 0], [0, 0]]), Marker::Triangle),
+    ] {
+        let mut parts = symbol()["symbol"]["symbolLayers"].clone();
+        parts[0]["markerGraphics"][0]["geometry"] = json!({"rings":[points]});
+        let out = s.run(ID, &f.params(with_symbol("CIMPointSymbol", parts))).unwrap();
+        assert_eq!(s.map().layer_by_name("Towns").unwrap().renderer.base_symbol().marker, want);
+        assert_eq!(out["notes"], json!([]));
+    }
+    let inner = symbol()["symbol"]["symbolLayers"][0]["markerGraphics"][0]["symbol"].clone();
+    let parts = json!([{"type":"CIMCharacterMarker","size":9,"characterIndex":65,"symbol":inner}]);
+    let out = s.run(ID, &f.params(with_symbol("CIMPointSymbol", parts))).unwrap();
+    assert!(matches!(s.map().layer_by_name("Towns").unwrap().renderer.base_symbol().marker,Marker::Char(g) if g.ch=='A'));
+    assert_eq!(out["notes"], json!([]));
+}
+
+#[test]
+fn arcgis_symbols_geometry_is_never_silently_clipped() {
+    let f = Folder::new("shape-bounds");
+    let mut s = Session::new(Project::default());
+    for (geometry, n) in [(json!({"points":vec![json!([1,2]);1007]}), 1007), (json!({"paths":[vec![json!([1,2]);20013]]}), 20012)] {
+        let mut parts = symbol()["symbol"]["symbolLayers"].clone();
+        parts[0]["markerGraphics"][0]["geometry"] = geometry;
+        let out = s.run(ID, &f.params(with_symbol("CIMPointSymbol", parts))).unwrap();
+        assert!(
+            out["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["loss"] == "dropped.arcgis-symbol" && v["count"] == n && v["layer"] == "Towns"),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn arcgis_symbols_embedded_picture_and_refused_url() {
+    use rustgis_map::symbology::Marker;
+    let f = Folder::new("picture");
+    let mut s = Session::new(Project::default());
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>"#;
+    let data = base64::engine::general_purpose::STANDARD.encode(svg);
+    for (url, good) in [
+        (format!("data:image/svg+xml;base64,{data}"), true),
+        ("https://example.invalid/x.png".into(), false),
+        ("data:image/png;base64,AA==".into(), false),
+    ] {
+        let parts = json!([{"type":"CIMPictureMarker","size":12,"url":url}]);
+        let out = s.run(ID, &f.params(with_symbol("CIMPointSymbol", parts))).unwrap();
+        if good {
+            let sym = s.map().layer_by_name("Towns").unwrap().renderer.base_symbol();
+            assert!(matches!(sym.marker,Marker::Picture(p) if p.base64()==data));
+            assert_eq!(sym.size, 32.);
+            assert_eq!(out["notes"], json!([]));
+        } else {
+            assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-symbol");
+            assert_eq!(out["notes"][0]["count"], 1);
+        }
+    }
+}
