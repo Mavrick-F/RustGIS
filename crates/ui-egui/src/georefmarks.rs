@@ -75,6 +75,17 @@ pub(crate) fn square(p: &egui::Painter, at: Pos2, fill: Color32, edge: Color32) 
     p.rect_stroke(square, 1.0, Stroke::new(1.5, edge), egui::StrokeKind::Outside);
 }
 
+/// The ring around an emphasised mark (#5794), so color isn't the only cue: its radius, and the line's width.
+const RING: f32 = 12.0;
+const LINE: f32 = 1.5;
+const LINE_EMPHASISED: f32 = 3.0;
+
+/// The ring around an emphasised mark: white under the color, so it shows on any picture.
+fn ring(p: &egui::Painter, at: Pos2, color: Color32) {
+    p.circle_stroke(at, RING, Stroke::new(4.0, Color32::WHITE));
+    p.circle_stroke(at, RING, Stroke::new(2.0, color));
+}
+
 /// The pieces of a residual line that stay on one side of a world projection's seam, so a line
 /// across the seam draws on each side at its true length rather than spanning the whole map.
 fn residual_segments(flat: &Flat, from: Coord, to: Coord) -> Vec<[Coord; 2]> {
@@ -114,10 +125,12 @@ pub(crate) fn paint(app: &RustGisApp, p: &egui::Painter, to_screen: impl Fn(Coor
         return;
     }
     let flat = app.session.map().flat();
+    let emphasis = crate::analysispane::georef_emphasis(app);
     for m in items {
+        let strong = emphasis.contains(&m.number.saturating_sub(1));
         let dim = |c: Color32| if m.on { c } else { c.gamma_multiply(0.35) };
         if let (Some(from), Some(to)) = (m.map, m.fitted) {
-            let stroke = Stroke::new(1.5, dim(Color32::from_rgb(0xD0, 0x2A, 0x2A)));
+            let stroke = Stroke::new(if strong { LINE_EMPHASISED } else { LINE }, dim(Color32::from_rgb(0xD0, 0x2A, 0x2A)));
             for [a, b] in residual_segments(&flat, from, to) {
                 if let (Some(sa), Some(sb)) = (to_screen(a), to_screen(b)) {
                     p.line_segment([sa, sb], stroke);
@@ -125,11 +138,17 @@ pub(crate) fn paint(app: &RustGisApp, p: &egui::Painter, to_screen: impl Fn(Coor
             }
         }
         if let Some(at) = m.map.and_then(&to_screen) {
+            if strong {
+                ring(p, at, dim(MAP));
+            }
             square(p, at, dim(MAP), dim(Color32::WHITE));
             // On the other side of the mark, so a well-fitted row's two numbers don't overlap.
             p.text(at + vec2(-9.0, -9.0), Align2::RIGHT_BOTTOM, m.number.to_string(), semibold(11.0), dim(MAP));
         }
         if let Some(at) = m.image.and_then(&to_screen) {
+            if strong {
+                ring(p, at, dim(IMAGE));
+            }
             p.circle_filled(at, 6.0, dim(IMAGE));
             p.circle_stroke(at, 6.0, Stroke::new(1.5, dim(Color32::WHITE)));
             p.text(at + vec2(9.0, -9.0), Align2::LEFT_BOTTOM, m.number.to_string(), semibold(11.0), dim(IMAGE));

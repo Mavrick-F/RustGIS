@@ -4143,6 +4143,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             app.map.camera_moved = true;
             app.map.last_interaction = time;
         }
+        // The view moves under the pointer: no mark is hovered (#5794).
+        if crate::analysispane::georef_set_hover(app, None) {
+            ui.ctx().request_repaint();
+        }
         cancel_changed_selection(app, rect);
         return;
     }
@@ -4154,6 +4158,13 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             || target != crate::analysispane::georef_drag_target(app))
     {
         app.map.drag = None;
+    }
+    // The mark under the pointer is the row the Georeference table shows hovered (#5794); none while anything is dragged.
+    let over = if app.map.drag.is_none() { resp.hover_pos() } else { None };
+    let hit = over.and_then(|at| crate::analysispane::georef_mark_at(app, at, |c| lonlat_to_screen(app, rect, c)));
+    if crate::analysispane::georef_set_hover(app, hit) {
+        // The table drew before the map this frame: one more frame shows the row.
+        ui.ctx().request_repaint();
     }
     if selection_tool(tool) && !middle && !app.map.drag.is_some_and(|(_, k)| matches!(k, DragKind::Pan | DragKind::Turn)) {
         selection_interact(app, ui, resp, rect);
@@ -4632,6 +4643,15 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             app.map.split_mode = false;
             let _ = app.run("edit.split", json!({"lon": c.x, "lat": c.y}));
             return;
+        }
+        // A click on a mark of the Georeference table's rows selects its row (#5794), as a drag of it moves it.
+        if matches!(tool, Tool::Explore | Tool::Select) && !middle && !shift && !ctrl {
+            let hit = crate::analysispane::georef_mark_at(app, p, |c| lonlat_to_screen(app, rect, c));
+            if crate::analysispane::georef_click_mark(app, hit) {
+                // The table drew before this click: one more frame shows the selected row.
+                ui.ctx().request_repaint();
+                return;
+            }
         }
         // A click anywhere on a text graphic's text selects it, not only on its anchor; on the
         // one already selected, it brings back the Format pane closed over it (#516). Shift and
@@ -9263,6 +9283,65 @@ mod tests {
         app.run("edit.enable", json!({"on":false})).unwrap();
         assert!(app.map.sketch.is_empty());
         assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("Editing was turned off")));
+    }
+
+    /// #5794: the pointer over a mark of the Georeference table emphasises its row, a click on it selects the row (and stays
+    /// when the pointer leaves, or a click lands on nothing), and a click on another mark takes the selection.
+    #[test]
+    fn hovering_and_clicking_a_georeference_mark_emphasises_its_row() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut h = selection_harness();
+        let gt = GeoTransform { origin_x: -1.0, origin_y: 5.0, pixel_width: 0.1, pixel_height: -0.1 };
+        let r = Raster::new("scan", 60, 60, vec![vec![0.0; 3600]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = h.state_mut().session.map_mut().add_raster("scan", rustgis_engine::map::RasterLayer::from_path(r, "x.tif"));
+        h.state_mut().run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        h.state_mut().workflow.georef.push((true, ["20".into(), "30".into(), "1".into(), "2".into()]));
+        h.state_mut().workflow.georef.push((true, ["40".into(), "30".into(), "3".into(), "2".into()]));
+        for _ in 0..6 {
+            h.step();
+        }
+        let rect = h.state().map.view_rect.unwrap().0;
+        let screen = |h: &egui_kittest::Harness<'_, RustGisApp>, c| lonlat_to_screen(h.state(), rect, c).unwrap();
+        let (first, second) = (screen(&h, Coord::new(1.05, 1.95)), screen(&h, Coord::new(3.05, 1.95)));
+        let nothing = screen(&h, Coord::new(2.05, 3.9));
+        let primary = egui::PointerButton::Primary;
+        let emphasis = |h: &egui_kittest::Harness<'_, RustGisApp>| crate::analysispane::georef_emphasis(h.state());
+        assert!(emphasis(&h).is_empty());
+        h.event(egui::Event::PointerMoved(first));
+        h.step();
+        assert_eq!(emphasis(&h), [0], "the pointer over a mark");
+        h.event(egui::Event::PointerMoved(nothing));
+        h.step();
+        assert!(emphasis(&h).is_empty(), "and off it");
+        let click = |h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2| {
+            h.event(egui::Event::PointerMoved(at));
+            h.event(egui::Event::PointerButton { pos: at, button: primary, pressed: true, modifiers: egui::Modifiers::NONE });
+            h.step();
+            h.event(egui::Event::PointerButton { pos: at, button: primary, pressed: false, modifiers: egui::Modifiers::NONE });
+            h.step();
+        };
+        click(&mut h, first);
+        h.event(egui::Event::PointerMoved(nothing));
+        h.step();
+        assert_eq!(emphasis(&h), [0], "a click on a mark selects its row, and it stays when the pointer leaves");
+        click(&mut h, nothing);
+        assert_eq!(emphasis(&h), [0], "a click on the empty map keeps it");
+        click(&mut h, second);
+        h.event(egui::Event::PointerMoved(nothing));
+        h.step();
+        assert_eq!(emphasis(&h), [1], "another mark takes it");
+        // A right-button drag turns or pans the map: the hover ring of the mark it started on goes (the selection stays).
+        h.event(egui::Event::PointerMoved(first));
+        h.step();
+        assert_eq!(emphasis(&h), [0, 1]);
+        let secondary = egui::PointerButton::Secondary;
+        h.event(egui::Event::PointerButton { pos: first, button: secondary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerMoved(first + vec2(30., -10.)));
+        h.step();
+        h.event(egui::Event::PointerMoved(first + vec2(60., -20.)));
+        h.step();
+        assert_eq!(emphasis(&h), [1], "no hover ring while the map is dragged");
     }
 
     /// #5493: an image mark of the Georeference table, grabbed and let go on another place of the scan, moves its row to

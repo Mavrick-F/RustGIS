@@ -5977,7 +5977,7 @@ impl RustGisApp {
             // Esc chooses Explore: a plugin's pick stops waiting for the map, as for any tool.
             pluginpanel::cancel_pick(self);
             // And so does a row's Edit in the Georeference section: the key never reaches that pane.
-            analysispane::georef_cancel_edit(&mut self.workflow);
+            analysispane::georef_end_edit_and_selection(&mut self.workflow);
         }
         if let Err(e) = &r {
             self.command_failed(id, e, notice_mark);
