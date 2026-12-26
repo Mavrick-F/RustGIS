@@ -852,7 +852,7 @@ type RegionOf<'a> = dyn Fn(&str) -> Result<Option<String>, String> + 'a;
 /// The web address a public bucket's `s3://` file is read at, anonymously, at its bucket's region
 /// as `region_of` places it. `regions` keeps each bucket's, so a cube's thousands of files cost
 /// one look a bucket.
-fn public_web(
+pub(super) fn public_web(
     href: &str,
     regions: &mut std::collections::HashMap<String, Option<String>>,
     region_of: &RegionOf<'_>,
