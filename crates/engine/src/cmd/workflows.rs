@@ -77,6 +77,7 @@ pub fn commands() -> Vec<C> {
             let n = ps(p, "name").ok_or("name is required")?;
             let before = s.project.models.len();
             s.project.models.retain(|m| !m.name.eq_ignore_ascii_case(n));
+            s.project.model_revisions.retain(|(name, _)| !name.eq_ignore_ascii_case(n));
             s.trusted_models.remove(&n.to_ascii_lowercase());
             if s.project.models.len() == before { Err(format!("no model '{n}'")) } else { Ok(Value::Null) }
         }).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -1899,6 +1900,7 @@ fn new_model(s: &mut Session, p: &Value) -> CmdResult {
     // Of the steps the model keeps.
     let unmade = unmade_at.iter().filter(|&&i| i < n).count();
     s.project.models.push(Model { name: name.clone(), steps, graph });
+    s.project.record_model_save(&name, &name);
     notify_graph_dropped(s, dropped);
     let kept = name.chars().count() - if i > 1 { format!(" {i}").chars().count() } else { 0 };
     // Said here, and in the result (`"cut"`), so a caller doesn't say it again.
@@ -2335,6 +2337,7 @@ fn save_model(s: &mut Session, p: &Value) -> CmdResult {
         Some(m) => *m = model,
         None => s.project.models.push(model),
     }
+    s.project.record_model_save(&name, &new_name);
     s.trusted_models.remove(&name.to_ascii_lowercase());
     notify_graph_dropped(s, dropped);
     Ok(json!({"model": new_name}))

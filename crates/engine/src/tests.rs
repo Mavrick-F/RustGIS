@@ -34014,6 +34014,28 @@ fn layer_rename_follows_only_effective_graph_inputs() {
 }
 
 #[test]
+fn model_revision_tracks_saves_and_undo_without_changing_project_files() {
+    let mut s = world();
+    let graph = json!({"nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":"Cities"}],"edges":[]});
+    s.run("model.new", &json!({"name":"Places","graph":graph})).unwrap();
+    let first = s.project.model_revision("places");
+    assert_ne!(first, 0);
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    assert_eq!(s.project.model_revision("Places"), first);
+    s.run("model.save", &json!({"name":"Places","rename":"Other","graph":graph})).unwrap();
+    assert_eq!(s.project.model_revision("Places"), 0);
+    let second = s.project.model_revision("Other");
+    assert_ne!(second, first);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project.model_revision("Places"), first);
+    s.run("model.save", &json!({"name":"Places","graph":graph})).unwrap();
+    assert_ne!(s.project.model_revision("Places"), second);
+    assert!(serde_json::to_value(&s.project).unwrap().get("model_revisions").is_none());
+    s.run("model.remove", &json!({"name":"Places"})).unwrap();
+    assert_eq!(s.project.model_revision("Places"), 0);
+}
+
+#[test]
 fn layer_rename_preserves_ambiguous_model_input_spelling() {
     let mut s = world();
     s.run(

@@ -4557,6 +4557,7 @@ fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::
         tasks: _,
         gp_env,
         models: _,
+        model_revisions: _,
         workspaces,
         link_views: _,
         thumbnail: _,
