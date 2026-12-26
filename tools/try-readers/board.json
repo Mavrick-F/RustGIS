@@ -56,8 +56,8 @@
 ],
 [
 "GRIB2 files packed with JPEG 2000 read right",
-"14 of 14 files",
-"The builder’s own check against the European weather centre’s reader: 161 million grid points, no difference. The separate checker scores it next."
+"8 of 18 files, none wrong",
+"First blind run on 18 NOAA files drawn at random. Everything it reads is identical to the European weather centre’s reader: 1,223 fields, 151 million values. The other 10 files use Gaussian, polar or Mercator grids, which RustGIS’s GRIB reader doesn’t place on a map yet, and it says so."
 ],
 [
 "Opens in RustGIS on desktop, browser and phone",
