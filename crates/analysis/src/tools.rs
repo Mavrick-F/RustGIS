@@ -3752,7 +3752,7 @@ fn clip_on_with_budget(
     if masks.is_empty() && left.no_polygon + left.no_area > 0 {
         return Err(nothing_covered("Clip", &clip_ds.name, left));
     }
-    let index = ExtentIndex::new(masks.iter().map(|(_, ext)| *ext));
+    let index = ExtentIndex::with_checks(masks.iter().map(|(_, ext)| *ext), crate::control::check)?;
     // The masks reaching each pole: a point at one is in them at any longitude (#1033).
     let at_poles = AtPoles::new(masks.iter().map(|(m, _)| plane_poles(m)));
     let mut out = copy_schema(ds, out_name(p, format!("{}_Clip", ds.name)), ds.geometry_type);
@@ -4043,7 +4043,7 @@ fn erase_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
         return Err(format!("'{}' has no geometry", ds.name));
     }
     let (er, zones, left_out) = overlay_zones_on(inp, p, "erase", "Erase", ZoneUse::Cuts, threads)?;
-    let index = ExtentIndex::new(zones.iter().map(|z| z.ext));
+    let index = ExtentIndex::with_checks(zones.iter().map(|z| z.ext), crate::control::check)?;
     let at_poles = AtPoles::new(zones.iter().map(|z| poles(&z.ext)));
     let mut out = copy_schema(ds, out_name(p, format!("{}_Erase", ds.name)), ds.geometry_type);
     keep_source_crs(&mut out, ds, er);
@@ -4456,7 +4456,7 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
     }
     let use_ = if matches!(op, Overlay::Intersect) { ZoneUse::Inside } else { ZoneUse::Cuts };
     let (ov, zones, left_out) = overlay_zones_on(inp, p, "overlay", op.name(), use_, threads)?;
-    let index = ExtentIndex::new(zones.iter().map(|z| z.ext));
+    let index = ExtentIndex::with_checks(zones.iter().map(|z| z.ext), crate::control::check)?;
     let at_poles = AtPoles::new(zones.iter().map(|z| poles(&z.ext)));
     let mut out = overlay_schema(ds, ov, out_name(p, format!("{}_{}", ds.name, op.suffix())), ds.geometry_type);
     // The overlay's parts outside the input are its own geometry, with what it lost on reading.
@@ -4700,7 +4700,7 @@ fn update_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolR
             }
         })
         .collect::<Result<Vec<Option<usize>>, String>>()?;
-    let index = ExtentIndex::new(zones.iter().map(|z| z.ext));
+    let index = ExtentIndex::with_checks(zones.iter().map(|z| z.ext), crate::control::check)?;
     let at_poles = AtPoles::new(zones.iter().map(|z| poles(&z.ext)));
     let mut out = copy_schema(ds, out_name(p, format!("{}_Update", ds.name)), GeometryType::Polygon);
     keep_source_crs(&mut out, ds, up);
@@ -7766,11 +7766,11 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
             storage.reserve(&mut selectors, made.len())?;
             selectors.extend(made);
         }
-        // The index also has an independent one-million-reference construction limit. Charge its
-        // temporary extent array before building and its retained allocations before selection.
+        // Charge the index's temporary extent array before building it and what it keeps before
+        // selection.
         storage.charge(selectors.len().saturating_mul(std::mem::size_of::<Extent>()))?;
-        // Over the whole layer, strays too: a finer grid holds more bytes, and gives the candidates in
-        // another order, so a run within both limits could go past one.
+        // Outliers stay in the tree: kept apart, each would be a candidate of every input feature,
+        // and the run's limit counts selector checks, so far fewer runs would fit within it.
         let index = ExtentIndex::build(selectors.iter().map(|(_, ext, _)| *ext), false, crate::control::check)?;
         // The selectors reaching each pole, where they meet whatever else reaches it (#1033).
         let at_poles = AtPoles::new(selectors.iter().map(|(_, _, at)| *at));
@@ -7815,7 +7815,7 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
             || (),
             |_, _, &g| Ok::<_, String>(Located { row: 0, ext: g.extent(), finite: g.is_finite(), geo: to_geo(g), geom: g }),
         )?;
-        let index = ExtentIndex::new(selectors.iter().map(|s| s.ext));
+        let index = ExtentIndex::with_checks(selectors.iter().map(|s| s.ext), crate::control::check)?;
         let at_poles = if matches!(rel, JoinMatch::Intersects | JoinMatch::CentreIn) {
             AtPoles::new(selectors.iter().map(|s| poles(&s.ext)))
         } else {
@@ -9550,11 +9550,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         zones.push(SummarizeZone { row, mask, ext, at_poles: poles(&g.extent()) });
     }
     let no_polygon = polys.features.len() - zones.len();
-    let index = if kind == SummaryKind::Points {
-        ExtentIndex::new(zones.iter().map(|z| z.ext))
-    } else {
-        ExtentIndex::with_checks(zones.iter().map(|z| z.ext), crate::control::check)?
-    };
+    let index = ExtentIndex::with_checks(zones.iter().map(|z| z.ext), crate::control::check)?;
     let at_poles = AtPoles::new(zones.iter().map(|z| z.at_poles));
 
     let zone_count = polys.features.len();
@@ -12352,409 +12348,7 @@ pub(crate) fn unique_field(out: &Dataset, base: &str) -> String {
     name
 }
 
-/// Features' extents on a grid, to find those whose extents may meet another extent without
-/// testing every one. Up to 16 features, or when the grid would hold more than a million
-/// references (large features on a fine grid), there is no grid and every feature is a candidate.
-pub(crate) struct ExtentIndex {
-    /// The union of the extents.
-    total: Extent,
-    /// A few features far from the rest, looked at one by one and not in the grid
-    /// ([`ExtentIndex::fence`]); mostly none.
-    strays: Vec<(usize, Extent)>,
-    /// What the grid covers: `total`, or the union of the rest when there are strays.
-    held: Extent,
-    /// How many cells one of a grid over `total` is cut into, in x and in y: 1, or with strays a
-    /// power of two, so that each cell lies in one of that grid's and a query never finds more.
-    split: (f64, f64),
-    cell_w: f64,
-    cell_h: f64,
-    /// The features each cell meets, in order; `None` without a grid.
-    grid: Option<std::collections::HashMap<(i64, i64), Vec<usize>>>,
-    /// How many features there are.
-    len: usize,
-    /// How many cell references the grid holds (0 without one): the most a query can collect
-    /// before each feature is kept once.
-    references: usize,
-}
-
-/// Incremental construction for browser reads. Each step counts at most 128 extents or
-/// inserts at most 128 cell references. Oversized grids use exact linear queries instead.
-pub(crate) struct ExtentIndexBuilder {
-    index: ExtentIndex,
-    limit: usize,
-    part: usize,
-    at: Option<(i64, i64)>,
-    counting: bool,
-    done: bool,
-}
-impl ExtentIndexBuilder {
-    pub(crate) fn new(total: Extent, len: usize, bytes: usize) -> Self {
-        Self {
-            index: ExtentIndex::over(total, len),
-            // A reference can occupy its own bucket and a minimum-sized vector; include
-            // geometric table growth and spare vector capacity before allocating either.
-            limit: (bytes / 256).min(ExtentIndex::MAX_REFERENCES),
-            part: 0,
-            at: None,
-            counting: true,
-            done: len <= ExtentIndex::MAX_LINEAR_FEATURES || total.is_empty(),
-        }
-    }
-    pub(crate) fn step(&mut self, boxes: &[Extent]) -> bool {
-        if self.done {
-            return true;
-        }
-        for _ in 0..128 {
-            let Some(e) = boxes.get(self.part) else {
-                if self.counting {
-                    self.counting = false;
-                    self.part = 0;
-                    self.index.grid = Some(std::collections::HashMap::new());
-                    return false;
-                }
-                self.done = true;
-                return true;
-            };
-            let ((x0, y0), (x1, y1)) = (self.index.key(e.min_x, e.min_y), self.index.key(e.max_x, e.max_y));
-            if self.counting {
-                self.index.references =
-                    self.index.references.saturating_add(((x1 - x0 + 1) as usize).saturating_mul((y1 - y0 + 1) as usize));
-                if self.index.references > self.limit {
-                    self.index.references = 0;
-                    self.done = true;
-                    return true;
-                }
-                self.part += 1;
-            } else {
-                let (x, y) = self.at.unwrap_or((x0, y0));
-                if let Some(grid) = &mut self.index.grid {
-                    grid.entry((x, y)).or_default().push(self.part);
-                }
-                if y < y1 {
-                    self.at = Some((x, y + 1));
-                } else if x < x1 {
-                    self.at = Some((x + 1, y0));
-                } else {
-                    self.at = None;
-                    self.part += 1;
-                }
-            }
-        }
-        false
-    }
-    pub(crate) fn finish(self) -> ExtentIndex {
-        self.index
-    }
-}
-
-impl ExtentIndex {
-    /// Small sets deliberately use a bounded-width linear scan instead of a grid.
-    const MAX_LINEAR_FEATURES: usize = 16;
-    /// The most cell references the grid may hold.
-    const MAX_REFERENCES: usize = 1_000_000;
-    /// The most features kept out of the grid: with more outside the fence it covers them all.
-    const MAX_STRAYS: usize = 64;
-    /// The most features the fence is found from.
-    const SAMPLE: usize = 1024;
-    /// The most references a feature, on average, a grid without the strays may hold.
-    const CLOSE_REFERENCES: usize = 8;
-
-    /// An index of `len` features whose extents' union is `total`, its grid not made yet.
-    fn over(total: Extent, len: usize) -> Self {
-        let cells = Self::cells(len);
-        ExtentIndex {
-            total,
-            strays: Vec::new(),
-            held: total,
-            split: (1.0, 1.0),
-            cell_w: (total.width() / cells).max(1e-9),
-            cell_h: (total.height() / cells).max(1e-9),
-            grid: None,
-            len,
-            references: 0,
-        }
-    }
-
-    /// How many cells a side the grid of `len` features has, about.
-    fn cells(len: usize) -> f64 {
-        (len as f64).sqrt().clamp(4.0, 256.0)
-    }
-
-    /// The box outside which a feature is a stray, when some may stretch `total` as one record at
-    /// 0,0 does to a city's: the middle 90% of the features' centres and three times its width on
-    /// each side, in each direction `total` is more than eight times wider. Found from at most
-    /// [`Self::SAMPLE`] features, picked at random (the same on every run) so that no order of
-    /// rows misleads it: only a guess, which counting the features outside it then settles.
-    fn fence(total: &Extent, extents: &[Extent]) -> Option<Extent> {
-        fn side(centres: &mut [f64], from: f64, to: f64) -> Option<(f64, f64)> {
-            let cut = (centres.len() / 20).max(1);
-            // The high end's place among those above the low end.
-            let top = centres.len().checked_sub(2 * cut + 2)?;
-            let (_, low, above) = centres.select_nth_unstable_by(cut, f64::total_cmp);
-            let (_, high, _) = above.select_nth_unstable_by(top, f64::total_cmp);
-            let width = *high - *low;
-            (width > 0.0 && to - from > 8.0 * width).then_some((*low - 3.0 * width, *high + 3.0 * width))
-        }
-        if extents.len() > Self::MAX_REFERENCES || !total.width().is_finite() || !total.height().is_finite() {
-            return None;
-        }
-        let (mut xs, mut ys, mut seed) = (Vec::new(), Vec::new(), 1_u64);
-        for i in 0..extents.len().min(Self::SAMPLE) {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            let at = if extents.len() <= Self::SAMPLE { i } else { (((seed >> 32) * extents.len() as u64) >> 32) as usize };
-            if let Some(e) = extents.get(at).filter(|e| !e.is_empty()) {
-                xs.push(e.center().x);
-                ys.push(e.center().y);
-            }
-        }
-        let (x, y) = (side(&mut xs, total.min_x, total.max_x), side(&mut ys, total.min_y, total.max_y));
-        if x.is_none() && y.is_none() {
-            return None;
-        }
-        let ((x0, x1), (y0, y1)) = (x.unwrap_or((total.min_x, total.max_x)), y.unwrap_or((total.min_y, total.max_y)));
-        Some(Extent::new(x0, y0, x1, y1))
-    }
-
-    /// This index with `strays` out of its grid, which covers `held`, the rest, in about as many
-    /// cells as it would without them. `None` when that is no finer, or holds too much.
-    fn without<E>(
-        &self,
-        strays: Vec<(usize, Extent)>,
-        held: Extent,
-        extents: &[Extent],
-        check: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Option<Self>, E> {
-        // By powers of two alone, so that scaling a position rounds nothing. Counted in cells, which
-        // no width overflows; a side with no width is not cut.
-        let times = |cell: f64, side: f64| {
-            let (cells, mut n) = (Self::cells(self.len), 1.0_f64);
-            while n < (1_u64 << 40) as f64 && side > 0.0 && side / cell * n * 2.0 <= cells {
-                n *= 2.0;
-            }
-            n
-        };
-        let split = (times(self.cell_w, held.width()), times(self.cell_h, held.height()));
-        if split == (1.0, 1.0) {
-            return Ok(None);
-        }
-        let mut close = ExtentIndex { references: strays.len(), strays, held, split, grid: None, ..*self };
-        for e in extents {
-            check()?;
-            close.references = close.references.saturating_add(close.references_of(e));
-            if close.references > self.len.saturating_mul(Self::CLOSE_REFERENCES).min(Self::MAX_REFERENCES) {
-                return Ok(None);
-            }
-        }
-        Ok(Some(close))
-    }
-
-    /// The cells a feature goes in; `None` for a stray, and beside strays for an empty extent,
-    /// which meets nothing.
-    fn cells_of(&self, e: &Extent) -> Option<((i64, i64), (i64, i64))> {
-        if !self.strays.is_empty() && !extent_contains(&self.held, e) {
-            return None;
-        }
-        Some((self.key(e.min_x, e.min_y), self.key(e.max_x, e.max_y)))
-    }
-
-    /// How many cells a feature goes in.
-    fn references_of(&self, e: &Extent) -> usize {
-        let span = |from: i64, to: i64| usize::try_from(to - from + 1).unwrap_or(usize::MAX);
-        self.cells_of(e).map_or(0, |((x0, y0), (x1, y1))| span(x0, x1).saturating_mul(span(y0, y1)))
-    }
-
-    /// An index of these extents, numbered in order from 0.
-    pub(crate) fn new(extents: impl Iterator<Item = Extent>) -> Self {
-        match Self::with_checks(extents, || Ok::<(), std::convert::Infallible>(())) {
-            Ok(index) => index,
-            Err(never) => match never {},
-        }
-    }
-
-    fn with_checks<E>(extents: impl Iterator<Item = Extent>, check: impl FnMut() -> Result<(), E>) -> Result<Self, E> {
-        Self::build(extents, true, check)
-    }
-
-    /// With `strays_apart` false the grid is over the whole layer, strays and all: for a tool that
-    /// refuses a run by what the index holds and how many candidates it gives before a match.
-    fn build<E>(extents: impl Iterator<Item = Extent>, strays_apart: bool, mut check: impl FnMut() -> Result<(), E>) -> Result<Self, E> {
-        let mut collected = Vec::new();
-        let mut total = Extent::EMPTY;
-        for extent in extents {
-            check()?;
-            total = total.union(&extent);
-            collected.push(extent);
-        }
-        let extents = collected;
-        let mut index = Self::over(total, extents.len());
-        if extents.len() <= Self::MAX_LINEAR_FEATURES || total.is_empty() {
-            return Ok(index);
-        }
-        let mut fence = if strays_apart { Self::fence(&total, &extents) } else { None };
-        let (mut strays, mut held) = (Vec::new(), Extent::EMPTY);
-        let mut references = 0usize;
-        for (i, e) in extents.iter().enumerate() {
-            check()?;
-            references = references.saturating_add(index.references_of(e));
-            if references > Self::MAX_REFERENCES {
-                return Ok(index);
-            }
-            if let Some(inside) = fence.filter(|_| !e.is_empty()) {
-                if extent_contains(&inside, e) {
-                    held = held.union(e);
-                } else if strays.len() < Self::MAX_STRAYS {
-                    strays.push((i, *e));
-                } else {
-                    fence = None;
-                }
-            }
-        }
-        index.references = references;
-        if fence.is_some()
-            && !strays.is_empty()
-            && let Some(close) = index.without(strays, held, &extents, &mut check)?
-        {
-            index = close;
-        }
-        let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
-        for (i, e) in extents.iter().enumerate() {
-            check()?;
-            let Some(((x0, y0), (x1, y1))) = index.cells_of(e) else { continue };
-            for x in x0..=x1 {
-                check()?;
-                for y in y0..=y1 {
-                    grid.entry((x, y)).or_default().push(i);
-                }
-            }
-        }
-        index.grid = Some(grid);
-        Ok(index)
-    }
-
-    /// Conservative retained grid allocation estimate: spare reference capacity plus table
-    /// buckets/control bytes, allowing twice the advertised usable hash capacity.
-    fn storage_bytes(&self) -> usize {
-        self.grid.as_ref().map_or(0, |grid| {
-            let bucket = std::mem::size_of::<((i64, i64), Vec<usize>)>().saturating_add(1);
-            let strays = self.strays.capacity().saturating_mul(std::mem::size_of::<(usize, Extent)>());
-            grid.values().fold(grid.capacity().saturating_mul(2).saturating_mul(bucket).saturating_add(strays), |n, rows| {
-                n.saturating_add(rows.capacity().saturating_mul(std::mem::size_of::<usize>()))
-            })
-        })
-    }
-
-    /// The cell holding a position, clamped to the grid (a non-finite one goes in the first).
-    fn key(&self, x: f64, y: f64) -> (i64, i64) {
-        let kx = if x.is_finite() { ((x - self.total.min_x) / self.cell_w * self.split.0).floor() } else { 0.0 };
-        let ky = if y.is_finite() { ((y - self.total.min_y) / self.cell_h * self.split.1).floor() } else { 0.0 };
-        (kx.clamp(0.0, 512.0 * self.split.0) as i64, ky.clamp(0.0, 512.0 * self.split.1) as i64)
-    }
-
-    /// Whether `b` holds every feature's extent.
-    fn covered_by(&self, b: &Extent) -> bool {
-        extent_contains(b, &self.total)
-    }
-
-    /// The larger side of a cell in degrees (the system's unit in a projected system's own plane),
-    /// when there is a grid.
-    fn cell_size(&self) -> Option<f64> {
-        self.grid.as_ref().map(|_| (self.cell_w / self.split.0).max(self.cell_h / self.split.1))
-    }
-
-    /// The cell bounds of the query's overlap with the grid, excluding empty or disjoint queries.
-    fn query_cells(&self, ext: &Extent) -> Option<((i64, i64), (i64, i64))> {
-        if !ext.intersects(&self.held) {
-            return None;
-        }
-        // Clamp to the grid's own bounds, even for a query far larger than the layer.
-        let t = &self.held;
-        Some((self.key(ext.min_x.max(t.min_x), ext.min_y.max(t.min_y)), self.key(ext.max_x.min(t.max_x), ext.max_y.min(t.max_y))))
-    }
-
-    /// Whether any candidate passes `test`, stopping immediately at the first match. Test each
-    /// candidate at most once even when it spans several cells; candidate order is unspecified.
-    pub(crate) fn any_candidate(&self, ext: &Extent, mut test: impl FnMut(usize) -> bool) -> bool {
-        let Some(grid) = &self.grid else { return (0..self.len).any(test) };
-        if self.strays.iter().any(|(i, e)| e.intersects(ext) && test(*i)) {
-            return true;
-        }
-        let Some(((x0, y0), (x1, y1))) = self.query_cells(ext) else { return false };
-        let mut seen = std::collections::HashSet::new();
-        for x in x0..=x1 {
-            for y in y0..=y1 {
-                if let Some(indices) = grid.get(&(x, y)) {
-                    for &i in indices {
-                        if seen.insert(i) && test(i) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    /// Replaces the contents of `out` with the candidate features meeting `ext`, in order and once each.
-    /// Without a grid that is every feature, whether or not it meets `ext`.
-    fn candidates_into(&self, ext: &Extent, out: &mut Vec<usize>) {
-        out.clear();
-        let Some(grid) = &self.grid else {
-            out.extend(0..self.len);
-            return;
-        };
-        out.extend(self.strays.iter().filter(|(_, e)| e.intersects(ext)).map(|(i, _)| *i));
-        let Some(((x0, y0), (x1, y1))) = self.query_cells(ext) else { return };
-        for x in x0..=x1 {
-            for y in y0..=y1 {
-                if let Some(indices) = grid.get(&(x, y)) {
-                    out.extend_from_slice(indices);
-                }
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-    }
-
-    /// Split's potentially layer-wide preparation lookup, with Cancel during collection.
-    /// The single in-place sort is an unchecked step, bounded by MAX_REFERENCES (one million).
-    fn checked_candidates_into(&self, ext: &Extent, out: &mut Vec<usize>) -> Result<(), String> {
-        out.clear();
-        let Some(grid) = &self.grid else {
-            for i in 0..self.len {
-                if i % 4096 == 0 {
-                    crate::control::check()?;
-                }
-                out.push(i);
-            }
-            return Ok(());
-        };
-        out.extend(self.strays.iter().filter(|(_, e)| e.intersects(ext)).map(|(i, _)| *i));
-        let Some(((x0, y0), (x1, y1))) = self.query_cells(ext) else { return Ok(()) };
-        for x in x0..=x1 {
-            for y in y0..=y1 {
-                crate::control::check()?;
-                if let Some(indices) = grid.get(&(x, y)) {
-                    for chunk in indices.chunks(4096) {
-                        crate::control::check()?;
-                        out.extend_from_slice(chunk);
-                    }
-                }
-            }
-        }
-        out.sort_unstable();
-        crate::control::check()?;
-        out.dedup();
-        Ok(())
-    }
-
-    /// The features whose extents may meet `ext`, in order and once each: every feature without a
-    /// grid. Each still needs its own test.
-    fn candidates(&self, ext: &Extent) -> Vec<usize> {
-        let mut out = Vec::new();
-        self.candidates_into(ext, &mut out);
-        out
-    }
-}
+pub(crate) use crate::extent_index::{ExtentIndex, ExtentIndexBuilder};
 
 /// A feature to join or measure to: its row in its layer, its extent, whether every coordinate is
 /// a number (so its extent holds them all), and its geometry in the analysis plane (`geo`) and in
@@ -13027,7 +12621,7 @@ fn near_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRes
             Some(Located { row, ext: g.extent(), finite: g.is_finite(), geo: to_geo(g), geom: g })
         })
         .collect();
-    let index = ExtentIndex::new(feats.iter().map(|f| f.ext));
+    let index = ExtentIndex::with_checks(feats.iter().map(|f| f.ext), crate::control::check)?;
     let nearby = Nearby { feats: &feats, index: &index };
 
     let mut out = copy_schema(ds, out_name(p, format!("{}_Near", ds.name)), ds.geometry_type);
@@ -13262,7 +12856,7 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
     let target_fields_len = target.fields.len();
     let join_fields_len = join_field_indices.len();
 
-    let index = ExtentIndex::new(join_geoms.iter().map(|j| j.ext));
+    let index = ExtentIndex::with_checks(join_geoms.iter().map(|j| j.ext), crate::control::check)?;
     let nearby = Nearby { feats: &join_geoms, index: &index };
     // For Intersects and Center In, the join features reaching each pole.
     let joins_at_poles = if matches!(mode, JoinMatch::Intersects | JoinMatch::CentreIn) {
@@ -14097,7 +13691,7 @@ mod tests {
             assert_eq!(done, budget == 1);
             if !done {
                 assert_eq!(builder.part, 128);
-                assert!(builder.index.grid.is_none(), "allocation follows the bounded reference count pass");
+                assert!(builder.index.cell_size().is_none(), "tree packing follows the bounded scan pass");
                 let mut steps = 1;
                 while !builder.step(&boxes) {
                     steps += 1;
@@ -14105,7 +13699,7 @@ mod tests {
                 }
             }
             let made = builder.finish();
-            assert_eq!(made.grid.is_some(), budget > 1);
+            assert_eq!(made.cell_size().is_some(), budget > 1);
             for (i, e) in boxes.iter().enumerate() {
                 for which in [i, (i + 1) % boxes.len()] {
                     assert_eq!(
@@ -23187,8 +22781,8 @@ mod tests {
         for (name, boxes) in &layers {
             let index = ExtentIndex::new(boxes.iter().copied());
             let whole = over_the_whole_layer(boxes);
-            let ((x0, y0), (x1, y1)) = index.query_cells(&index.total).unwrap_or_default();
-            assert!(x1 - x0 <= 512 && y1 - y0 <= 512, "{name}: a search of it all looks in {} by {} cells", x1 - x0 + 1, y1 - y0 + 1);
+            assert!(index.cell_size().is_some(), "{name}: packed tree built");
+            assert!(whole.cell_size().is_some(), "{name}: incremental packed tree built");
             let mut queries = vec![
                 Extent::EMPTY,
                 at(0.0, 0.0),
@@ -23210,7 +22804,9 @@ mod tests {
                 let found = index.candidates(q);
                 assert!(found.is_sorted_by(|a, b| a < b), "{name}, {q:?}: in order, once each");
                 let coarse = whole.candidates(q);
-                assert!(found.iter().all(|i| coarse.binary_search(i).is_ok()), "{name}, {q:?}: none a grid over the whole layer spares");
+                assert!(coarse.is_sorted_by(|a, b| a < b), "{name}, {q:?}: whole in order, once each");
+                let coarse_met: Vec<usize> = coarse.into_iter().filter(|&i| boxes[i].intersects(q)).collect();
+                assert_eq!(coarse_met, expected, "{name}, {q:?}: whole");
                 index.checked_candidates_into(q, &mut checked).unwrap();
                 assert_eq!(checked, found, "{name}, {q:?}");
                 let met: Vec<usize> = found.into_iter().filter(|&i| boxes[i].intersects(q)).collect();
@@ -23289,10 +22885,10 @@ mod tests {
         }
     }
 
-    /// More features outside a city than a few strays, or so many wide ones in it that a closer grid
-    /// would hold too much, and the grid is the one over the whole layer.
+    /// More features outside a city than a few strays, or many wide ones in it, still keep queries
+    /// selective and bounded in memory.
     #[test]
-    fn extent_index_keeps_the_whole_grid_when_a_closer_one_does_not_pay() {
+    fn extent_index_stays_selective_with_many_features_outside_a_city() {
         let mut next = places(9);
         let mut country = city_places();
         country.extend((0..90).map(|_| {
@@ -23304,17 +22900,18 @@ mod tests {
         wide.extend([Extent::new(-122.4, 47.5, -122.2, 47.7); 60]);
         for (name, boxes) in [("a thin country", country), ("wide features", wide)] {
             let (index, whole) = (ExtentIndex::new(boxes.iter().copied()), over_the_whole_layer(&boxes));
-            assert!(index.grid.is_some() && index.grid == whole.grid, "{name}");
-            assert_eq!((index.references, index.cell_size()), (whole.references, whole.cell_size()), "{name}");
+            assert!(index.cell_size().is_some() && whole.cell_size().is_some(), "{name}");
+            assert_eq!(index.references, boxes.len(), "{name}");
+            assert_eq!(whole.references, boxes.len(), "{name}");
             // Out in the country, a search sees what is near it, not all that lies outside the city.
             let found = index.candidates(&Extent::new(-74.01, 40.7, -73.99, 40.72));
             assert!(found.len() < 10, "{name}: {} candidates", found.len());
         }
-        // A tool that refuses a run by what the index holds keeps the strays in the grid.
+        // With strays_apart=false, finite outliers stay in the tree and match the incremental builder.
         let mut stray = city_places();
         stray.push(Extent::new(0.0, 0.0, 0.0, 0.0));
         let (kept, whole) = (ExtentIndex::build(stray.iter().copied(), false, || Ok::<(), ()>(())).unwrap(), over_the_whole_layer(&stray));
-        assert!(kept.strays.is_empty() && kept.grid == whole.grid && kept.references == whole.references);
+        assert!(kept.cell_size().is_some() && kept.references == whole.references && kept.storage_bytes() == whole.storage_bytes());
     }
 
     #[test]
