@@ -195,7 +195,7 @@ loss_codes! {
         "dropped.zm",
         Dropped,
         "Z (height) or M (measure) values were not kept.",
-        "Keep the source file where heights or measures matter: only those of a GeoPackage, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, or GeoJSON for heights alone."
+        "Keep the source file where heights or measures matter: only those of a GeoPackage and ArcGIS layers (in protocol buffers; GeoJSON keeps heights only), and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, or GeoJSON for heights alone."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",

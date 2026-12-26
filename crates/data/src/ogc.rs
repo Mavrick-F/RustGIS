@@ -3912,6 +3912,32 @@ fn with_format(query: &str, format: &str) -> String {
     with_query_value(query, "f", format)
 }
 
+/// An ArcGIS query asking for its features' heights (`returnZ`) and measures (`returnM`) too, where
+/// `z` and `m` say: a server leaves them out unasked, without a word (#5867). A query that says
+/// itself whether it wants them is left as it is.
+pub(crate) fn with_heights(query: &str, z: bool, m: bool) -> String {
+    [("returnZ", z), ("returnM", m)]
+        .into_iter()
+        .filter(|(_, has)| *has)
+        .fold(query.to_string(), |q, (key, _)| if given(&q, key).is_some() { q } else { with_query_value(&q, key, "true") })
+}
+
+/// The note of an ArcGIS layer with measures read in GeoJSON, which its server writes without them
+/// even when asked.
+fn measures_left_out() -> crate::loss::Note {
+    crate::loss::Note::loss(
+        crate::loss::LossCode::DroppedZm,
+        "the layer has M values (measures), which its server leaves out of GeoJSON, so they aren't read",
+    )
+}
+
+/// Applies `wrap` to the first note (or `None` when empty) and keeps any remaining notes intact.
+fn with_first_note(notes: crate::loss::Notes, wrap: impl FnOnce(Option<crate::loss::Note>) -> crate::loss::Note) -> crate::loss::Notes {
+    let mut iter = notes.into_iter();
+    let first = wrap(iter.next());
+    std::iter::once(first).chain(iter).collect()
+}
+
 /// Replaces one query value in any case, preserving opaque settings, login bindings and fragments.
 pub(crate) fn with_query_value(query: &str, key: &str, value: &str) -> String {
     if let Ok(Some(bound)) = crate::login_address::parse(query) {
@@ -4274,17 +4300,17 @@ fn unidentified_hash(feature: &RawValue) -> Option<u64> {
 
 /// A service's features at `url` read page by page, each answer `get` returns, up to `max`
 /// features, as [`begin`] leads (the blocking way to drive it). The pages' features in one
-/// collection, and a note when some features were left unread; a first page that leads nowhere
-/// comes back unchanged. An error when the features couldn't be fetched at all.
+/// collection, and any notes when features or values were left unread; a first page that leads
+/// nowhere comes back unchanged. An error when the features couldn't be fetched at all.
 pub fn join_pages(
     url: &str,
     max: usize,
     mut get: impl FnMut(&str) -> Result<Vec<u8>, String>,
-) -> Result<(Vec<u8>, Option<crate::loss::Note>), String> {
+) -> Result<(Vec<u8>, crate::loss::Notes), String> {
     let mut step = begin(url, max);
     loop {
         match step {
-            Step::Done(bytes, note) => return Ok((bytes, note)),
+            Step::Done(bytes, notes) => return Ok((bytes, notes)),
             // Not given by [`begin`], which reads in GeoJSON.
             Step::Decoded(..) => return Err("the pages were read as protocol buffers".into()),
             Step::Failed(e) => return Err(e),
@@ -4301,10 +4327,10 @@ pub fn join_pages(
 pub enum Step {
     /// The next answer to fetch ([`Pages::next_url`]), to hand to [`Pages::land`].
     Fetch(Box<Pages>),
-    /// The collection as read (the pages joined, or the first page as it came) and a note when
-    /// some features were left unread, or it was read in GeoJSON because its protocol buffer
+    /// The collection as read (the pages joined, or the first page as it came) and any notes when
+    /// features or values were left unread, or it was read in GeoJSON because its protocol buffer
     /// pages couldn't be read.
-    Done(Vec<u8>, Option<crate::loss::Note>),
+    Done(Vec<u8>, crate::loss::Notes),
     /// An ArcGIS layer read in protocol buffer pages (`f=pbf`, see [`begin_with_pbf`]): its
     /// features, what reading them said, and a note when some were left unread.
     Decoded(Box<crate::Dataset>, Box<crate::ReadReport>, Option<crate::loss::Note>),
@@ -4344,6 +4370,8 @@ pub struct Pages {
     /// Why an ArcGIS layer's pages from its start failed, when its query is fetched as it is
     /// instead: said in the note it ends with.
     paging_failed: Option<String>,
+    /// Whether an ArcGIS layer read in GeoJSON would lack measures it has ([`measures_left_out`]).
+    measures: bool,
     /// How an ArcGIS layer's description says it is drawn (its `drawingInfo`, an object), or what
     /// says why it couldn't be read, until taken ([`Pages::take_drawing_info`]).
     drawing_info: Option<Result<serde_json::Value, String>>,
@@ -4517,7 +4545,11 @@ pub fn begin_with_pbf(url: &str, max: usize) -> Step {
 /// [`begin`], reading an ArcGIS layer in protocol buffer pages when `pbf` and it lists them.
 fn start(url: &str, max: usize, pbf: bool) -> Step {
     // A query that asks for a window of its own is read as asked.
-    let paged = is_arcgis_query(url) && !asks_window(url);
+    let arcgis = is_arcgis_query(url);
+    let paged = arcgis && !asks_window(url);
+    // Without the layer's description to say whether it has heights, they are asked for.
+    let asked = if arcgis && !paged { with_heights(url, true, true) } else { url.to_string() };
+    let url = asked.as_str();
     let (next, phase) =
         if paged { (arcgis_layer_url(url), Phase::Describe { pbf }) } else { (url.to_string(), Phase::First { paging: None }) };
     Step::Fetch(Box::new(Pages {
@@ -4535,8 +4567,9 @@ fn start(url: &str, max: usize, pbf: bool) -> Step {
         decoded_budget: max_decoded_bytes(),
         pbf_failed: None,
         paging_failed: None,
+        measures: false,
         // A query asking for a window of its own skips the description that says how it is drawn.
-        drawing_info: (is_arcgis_query(url) && !paged).then(|| Err(WINDOW_DRAWING.to_string())),
+        drawing_info: (arcgis && !paged).then(|| Err(WINDOW_DRAWING.to_string())),
     }))
 }
 
@@ -4549,9 +4582,9 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
     let wfs = is_wfs_query(url);
     let legacy_wfs = is_legacy_wfs_query(url);
     if !(linked || limited || wfs || legacy_wfs) {
-        return Step::Done(first, None);
+        return Step::Done(first, crate::loss::Notes::new());
     }
-    let Ok(Some((doc, mut features))) = split_page(&first) else { return Step::Done(first, None) };
+    let Ok(Some((doc, mut features))) = split_page(&first) else { return Step::Done(first, crate::loss::Notes::new()) };
     let (next, phase) = if linked && let Some(next) = next_page(url, &doc) {
         (
             next,
@@ -4579,7 +4612,7 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
     } else {
         let total = doc.get("totalFeatures").and_then(serde_json::Value::as_u64);
         let note = if legacy_wfs { wfs_short_note(url, total, features.len()).map(crate::loss::Note::plain) } else { None };
-        return Step::Done(first, note);
+        return Step::Done(first, note.into_iter().collect());
     };
     let pages = Pages {
         url: url.to_string(),
@@ -4596,6 +4629,7 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
         decoded_budget: max_decoded_bytes(),
         pbf_failed: None,
         paging_failed: None,
+        measures: false,
         drawing_info: None,
     };
     pages.advance()
@@ -4651,7 +4685,25 @@ impl Pages {
     /// Takes the answer to [`next_url`](Self::next_url) (or why it couldn't be fetched): the next
     /// address to fetch, or the collection as read. A layer read in GeoJSON because its protocol
     /// buffer pages couldn't be read says so in its note.
-    pub fn land(mut self, answer: Result<Vec<u8>, String>) -> Step {
+    pub fn land(self, answer: Result<Vec<u8>, String>) -> Step {
+        let measures = self.measures;
+        match self.land_noted(answer) {
+            // Carried to the next page, whichever reading goes on with it.
+            Step::Fetch(mut pages) => {
+                pages.measures |= measures;
+                Step::Fetch(pages)
+            }
+            // Protocol buffers asked for by the query itself hold them.
+            Step::Done(bytes, mut notes) if measures && bytes.trim_ascii_start().starts_with(b"{") => {
+                notes.push(measures_left_out());
+                Step::Done(bytes, notes)
+            }
+            step => step,
+        }
+    }
+
+    /// [`Pages::land`], but for the measures.
+    fn land_noted(mut self, answer: Result<Vec<u8>, String>) -> Step {
         let paging = self.paging_failed.take();
         let step = match self.pbf_failed.take() {
             None => self.land_page(answer),
@@ -4661,7 +4713,7 @@ impl Pages {
                     pages.pbf_failed = Some(why);
                     Step::Fetch(pages)
                 }
-                Step::Done(bytes, note) => Step::Done(bytes, Some(read_in_geojson(&why, note))),
+                Step::Done(bytes, notes) => Step::Done(bytes, with_first_note(notes, |n| read_in_geojson(&why, n))),
                 Step::Decoded(ds, report, note) => Step::Decoded(ds, report, Some(read_in_geojson(&why, note))),
                 step => step,
             },
@@ -4669,11 +4721,9 @@ impl Pages {
         let Some(why) = paging else { return step };
         // Preserve any loss code from the fallback read's terminal outcome, while keeping a
         // fallback-only diagnostic plain (its unstripped answer's own `answer_cut` codes a cut).
-        let join = |note: Option<crate::loss::Note>| {
-            Some(match note {
-                Some(note) => note.map_text(|t| format!("{why}; {t}")),
-                None => crate::loss::Note::plain(why.clone()),
-            })
+        let join = |note: Option<crate::loss::Note>| match note {
+            Some(note) => note.map_text(|t| format!("{why}; {t}")),
+            None => crate::loss::Note::plain(why.clone()),
         };
         match step {
             // Carried on until the read ends (the query as it is may lead to more pages).
@@ -4684,8 +4734,8 @@ impl Pages {
                 });
                 Step::Fetch(pages)
             }
-            Step::Done(bytes, note) => Step::Done(bytes, join(note)),
-            Step::Decoded(ds, report, note) => Step::Decoded(ds, report, join(note)),
+            Step::Done(bytes, notes) => Step::Done(bytes, with_first_note(notes, join)),
+            Step::Decoded(ds, report, note) => Step::Decoded(ds, report, Some(join(note))),
             Step::Failed(e) => Step::Failed(format!("{e} ({why})")),
         }
     }
@@ -4823,6 +4873,17 @@ impl Pages {
                 (Some(_), None) => Some(Err(drawing_unread("not an object"))),
             };
             let pbf = pbf && layer.as_ref().is_some_and(supports_pbf);
+            // Asked for unless the layer says it has none: a map service's layers may not say, and
+            // a layer without them answers as it would unasked.
+            let has = |key: &str| layer.as_ref().and_then(|l| l.get(key)).and_then(serde_json::Value::as_bool);
+            let (z, m) = (has("hasZ"), has("hasM"));
+            self.url = with_heights(&self.url, z != Some(false), m != Some(false));
+            // A query that turned them down, or gives none of the geometry, loses none.
+            let off = |key: &str| given(&self.url, key).is_some_and(|v| v.eq_ignore_ascii_case("false"));
+            self.measures = m == Some(true)
+                && !off("returnM")
+                && !off("returnGeometry")
+                && given(&self.url, "f").is_some_and(|f| ["geojson", "pbf"].iter().any(|k| f.eq_ignore_ascii_case(k)));
             return match layer.as_ref().and_then(arcgis_paging) {
                 Some(ArcgisPaging { size: Some(size), order }) => {
                     let page = arcgis_page_url(&self.url, 0, size, order.as_deref());
@@ -5203,10 +5264,10 @@ impl Pages {
                 if ds.geometry_type == none {
                     ds.geometry_type = page.dataset.geometry_type;
                 }
-                ds.zm_dropped |= page.dataset.zm_dropped;
                 ds.crs_incomplete |= page.dataset.crs_incomplete;
                 for f in page.dataset.features.into_vec() {
-                    ds.push_next(f.geometry, f.attrs);
+                    let (_, shape, attrs) = f.into_shape_parts();
+                    ds.push_next_shape(shape, attrs);
                 }
                 joined.skipped = joined.skipped.saturating_add(report.skipped);
                 for m in report.messages {
@@ -5254,7 +5315,7 @@ impl Pages {
                 if *smaller > 0 { format!("; {smaller} failed page request(s) retried with smaller pages") } else { String::new() };
             let said = |what: &str| format!("the layer couldn't be read in pages from its start, so {what}: {}{retried}", note.text);
             return match first.take() {
-                Some(first) => Step::Done(first, Some(crate::loss::Note::plain(said("only its first page is read")))),
+                Some(first) => Step::Done(first, vec![crate::loss::Note::plain(said("only its first page is read"))].into()),
                 None => {
                     self.paging_failed = Some(said("it is read as its query answers"));
                     self.ask_as_it_is(None)
@@ -5387,7 +5448,7 @@ impl Pages {
         // The other members written (an object, which always writes), then the features' text
         // spliced in as it came.
         let head = serde_json::to_vec(&self.doc).unwrap_or_default();
-        let Some(open) = head.strip_suffix(b"}") else { return Step::Done(Vec::new(), note) };
+        let Some(open) = head.strip_suffix(b"}") else { return Step::Done(Vec::new(), note.into_iter().collect()) };
         // `{` alone when the collection has no other members.
         let key: &[u8] = if open.len() > 1 { b",\"features\":[" } else { b"\"features\":[" };
         let size = self.features.iter().map(|f| f.get().len() + 1).sum::<usize>();
@@ -5401,7 +5462,7 @@ impl Pages {
             out.extend_from_slice(f.get().as_bytes());
         }
         out.extend_from_slice(b"]}");
-        Step::Done(out, note)
+        Step::Done(out, note.into_iter().collect())
     }
 }
 
@@ -6235,21 +6296,22 @@ mod tests {
         let page1 = br#"{"type":"FeatureCollection","features":[{"id":2}]}"#;
 
         // Clean read: no note.
-        let (_, note) = super::join_pages(query, 100, |u| match query_value(u, "resultOffset") {
+        let (_, notes) = super::join_pages(query, 100, |u| match query_value(u, "resultOffset") {
             None => Ok(desc_paged.to_vec()),
             Some("0") => Ok(page0.to_vec()),
             _ => Ok(page1.to_vec()),
         })
         .unwrap();
-        assert_eq!(note, None);
+        assert!(notes.is_empty(), "{notes:?}");
 
         // Row limit reached: `DroppedOverLimit`.
-        let (_, note) = super::join_pages(query, 1, |u| match query_value(u, "resultOffset") {
+        let (_, notes) = super::join_pages(query, 1, |u| match query_value(u, "resultOffset") {
             None => Ok(desc_paged.to_vec()),
             _ => Ok(page0.to_vec()),
         })
         .unwrap();
-        let note = note.unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
         assert_eq!(note.loss, Some(DroppedOverLimit), "{note:?}");
         assert!(note.contains("first 1 features are read"), "{note:?}");
 
@@ -6257,19 +6319,20 @@ mod tests {
         // suppressed or reclassified by server error text.
         let hostile_err =
             br#"{"error":{"code":500,"message":"the layer couldn't be read in pages from its start; would take the layer past 512 MB"}}"#;
-        let (_, note) = super::join_pages(query, 100, |u| match query_value(u, "resultOffset") {
+        let (_, notes) = super::join_pages(query, 100, |u| match query_value(u, "resultOffset") {
             None => Ok(desc_paged.to_vec()),
             Some("0") => Ok(page0.to_vec()),
             _ => Ok(hostile_err.to_vec()),
         })
         .unwrap();
-        let note = note.unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
         assert_eq!(note.loss, Some(DroppedFeature), "{note:?}");
         assert!(note.contains("the page after feature 2 couldn't be read"), "{note:?}");
 
         // Query fallback after offset 0 fails, returning a single unstripped answer: fallback
         // diagnostic is plain (its own `answer_cut` codes `DroppedOverLimit` if cut).
-        let (bytes, note) = super::join_pages(query, 100, |u| {
+        let (bytes, notes) = super::join_pages(query, 100, |u| {
             if !u.contains("/query") {
                 Ok(desc_paged.to_vec())
             } else if u.contains("resultOffset") {
@@ -6279,14 +6342,15 @@ mod tests {
             }
         })
         .unwrap();
-        let note = note.unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
         assert_eq!(note.loss, None, "{note:?}");
         assert!(note.contains("so it is read as its query answers"), "{note:?}");
         assert!(answer_cut(query, &bytes).is_some(), "unstripped cut answer still triggers answer_cut");
 
         // Query fallback whose first-page fallback (`only its first page is read`) is kept:
         // fallback note is plain and the unstripped first page still triggers `answer_cut`.
-        let (bytes, note) = super::join_pages(query, 100, |u| {
+        let (bytes, notes) = super::join_pages(query, 100, |u| {
             if !u.contains("/query") {
                 Ok(desc_no_size.to_vec())
             } else if u.contains("resultOffset") {
@@ -6296,7 +6360,8 @@ mod tests {
             }
         })
         .unwrap();
-        let note = note.unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
         assert_eq!(note.loss, None, "{note:?}");
         assert!(note.contains("so only its first page is read"), "{note:?}");
         assert!(answer_cut(query, &bytes).is_some(), "unstripped first page still triggers answer_cut");
@@ -6305,7 +6370,7 @@ mod tests {
         // kept AND the terminal failure's `DroppedFeature` code is preserved.
         let linked_first =
             br#"{"type":"FeatureCollection","features":[{"id":0}],"links":[{"rel":"next","href":"https://x.org/rest/services/P/MapServer/28/query?page=2"}]}"#;
-        let (bytes, note) = super::join_pages(query, 100, |u| {
+        let (bytes, notes) = super::join_pages(query, 100, |u| {
             if !u.contains("/query") {
                 Ok(desc_paged.to_vec())
             } else if u.contains("resultOffset") {
@@ -6317,7 +6382,8 @@ mod tests {
             }
         })
         .unwrap();
-        let note = note.unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
         assert_eq!(note.loss, Some(DroppedFeature), "{note:?}");
         assert!(note.contains("so it is read as its query answers"), "{note:?}");
         assert!(note.contains("the page after feature 1 couldn't be read"), "{note:?}");
@@ -6325,7 +6391,7 @@ mod tests {
 
         // WFS "may be incomplete" stays plain; WFS paging row limit gives `DroppedOverLimit`.
         let wfs = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a&outputFormat=json";
-        let (_, note) = super::join_pages(wfs, 100, |u| {
+        let (_, notes) = super::join_pages(wfs, 100, |u| {
             if query_value(u, "RESULTTYPE") == Some("hits") {
                 Ok(br#"<FeatureCollection numberMatched="1"/>"#.to_vec())
             } else {
@@ -6333,11 +6399,12 @@ mod tests {
             }
         })
         .unwrap();
-        let note = note.unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
         assert_eq!(note.loss, None, "{note:?}");
         assert!(note.contains("may be incomplete"), "{note:?}");
 
-        let (_, note) = super::join_pages(wfs, 2, |u| {
+        let (_, notes) = super::join_pages(wfs, 2, |u| {
             if query_value(u, "RESULTTYPE") == Some("hits") {
                 Ok(br#"<FeatureCollection numberMatched="5"/>"#.to_vec())
             } else if query_value(u, "STARTINDEX") == Some("1") {
@@ -6347,7 +6414,8 @@ mod tests {
             }
         })
         .unwrap();
-        let note = note.unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
         assert_eq!(note.loss, Some(DroppedOverLimit), "{note:?}");
         assert!(note.contains("WFS paging row limit"), "{note:?}");
     }
@@ -6435,8 +6503,8 @@ mod tests {
         assert_eq!(resolve("https://maps.example.org/api", &first_url).unwrap(), "https://maps.example.org/api/items");
     }
 
-    /// Reads as [`super::join_pages`] does, the address asked for answered with `first` (once) and
-    /// every other with `get`.
+    /// Reads as [`super::join_pages`] does, the address asked for (with its heights, when nothing
+    /// says the layer has none) answered with `first` (once) and every other with `get`.
     fn join_pages(
         url: &str,
         first: Vec<u8>,
@@ -6444,12 +6512,14 @@ mod tests {
         mut get: impl FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> (Vec<u8>, Option<String>) {
         let mut first = Some(first);
-        let (bytes, note) = super::join_pages(url, max, |u| match first.take_if(|_| u == url) {
+        let with_heights = with_heights(url, true, true);
+        let (bytes, notes) = super::join_pages(url, max, |u| match first.take_if(|_| u == url || u == with_heights) {
             Some(first) => Ok(first),
             None => get(u),
         })
         .unwrap();
-        (bytes, note.map(|n| n.text))
+        let note = if notes.is_empty() { None } else { Some(notes.texts().collect::<Vec<_>>().join("; ")) };
+        (bytes, note)
     }
 
     /// A layer's box names its system otherwise than its list (`EPSG:3035` for the URN): found by
@@ -7639,8 +7709,8 @@ mod tests {
         // The service path's WFS 1.x reader judges by `totalFeatures` and `MAXFEATURES` only.
         let url = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=1.1.0&TYPENAME=a&MAXFEATURES=1";
         let answer = br#"{"type":"FeatureCollection","numberMatched":1,"features":[{"id":1}]}"#.to_vec();
-        let Step::Done(_, note) = read_first(url, answer, 100, None) else { panic!("a WFS 1.x answer without a next link is done") };
-        assert!(note.is_some_and(|n| n.contains("requested limit of 1 was reached")));
+        let Step::Done(_, notes) = read_first(url, answer, 100, None) else { panic!("a WFS 1.x answer without a next link is done") };
+        assert!(notes.iter().any(|n| n.contains("requested limit of 1 was reached")));
     }
 
     #[test]
@@ -7925,7 +7995,7 @@ mod tests {
         ] {
             let original = pages * count;
             let mut asked = Vec::new();
-            let (bytes, note) = super::join_pages(URL, 100_000, |url| {
+            let (bytes, notes) = super::join_pages(URL, 100_000, |url| {
                 let param = |key| query_value(url, key);
                 if param("REQUEST") == Some("DescribeFeatureType") {
                     return Ok(WFS_SORT_SCHEMA.to_vec());
@@ -7964,7 +8034,8 @@ mod tests {
             assert_eq!(features.len(), original, "{pages} x {count}, sorted {sorted_count}, {later_error:?}");
             assert_eq!(features[0]["id"], if replaced { "sorted.0" } else { "original.0" });
             assert_eq!(asked[0], (0, original.min(50_000)));
-            let note = note.unwrap();
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            let note = &notes[0];
             assert!(note.contains(&format!("{original} of 90000 WFS features read")), "{note:?}");
             assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedFeature), "{note:?}");
             if replaced {
@@ -7983,7 +8054,7 @@ mod tests {
         let url = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads";
         let first = br#"{"features":[{"id":"old.1"},{"id":"old.1"}]}"#.to_vec();
         for new in [["new.1", "new.1"], ["new.1", "new.2"]] {
-            let (bytes, note) = super::join_pages(url, 4, |next| {
+            let (bytes, notes) = super::join_pages(url, 4, |next| {
                 match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "cursor")) {
                     (Some("DescribeFeatureType"), None, _) => Ok(WFS_SORT_SCHEMA.to_vec()),
                     (_, None, Some("2")) => Ok(br#"{"features":[{"id":"old.2"}]}"#.to_vec()),
@@ -8014,7 +8085,8 @@ mod tests {
             .unwrap();
             let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
-            let note = note.unwrap();
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            let note = &notes[0];
             if new[0] == new[1] {
                 assert_eq!(ids, ["old.1", "old.2"]);
                 assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedFeature), "{note:?}");
@@ -8513,7 +8585,7 @@ mod tests {
         let first = br#"{"features":[{"id":1}],"links":[{"rel":"next","href":"?page=2"}]}"#;
         let later = br#"{"features":[{"id":2}],"links":[{"rel":"next","type":"text/html","href":"?page=3"}]}"#;
         let mut calls = 0;
-        let (joined, note) = super::join_pages(url, 100, |_| {
+        let (joined, notes) = super::join_pages(url, 100, |_| {
             calls += 1;
             Ok(if calls == 1 { first.to_vec() } else { later.to_vec() })
         })
@@ -8522,8 +8594,8 @@ mod tests {
         assert_eq!(joined["features"].as_array().unwrap().len(), 2);
         assert_eq!(calls, 2);
         assert_eq!(
-            note.as_ref().map(|note| (note.loss, note.as_str())),
-            Some((Some(crate::loss::LossCode::DroppedFeature), "the next link after feature 2 couldn't be followed; the rest aren't read"))
+            notes.iter().map(|note| (note.loss, note.as_str())).collect::<Vec<_>>(),
+            [(Some(crate::loss::LossCode::DroppedFeature), "the next link after feature 2 couldn't be followed; the rest aren't read")]
         );
     }
 
@@ -8533,7 +8605,7 @@ mod tests {
         let first = br#"{"features":[{"id":1}],"links":[{"rel":"next","href":"?page=2"}]}"#;
         let later = br#"{"features":[{"id":2}],"links":[{"rel":"next","type":"application/geo+json","href":"ftp://x/p3"}]}"#;
         let mut calls = 0;
-        let (joined, note) = super::join_pages(url, 100, |_| {
+        let (joined, notes) = super::join_pages(url, 100, |_| {
             calls += 1;
             Ok(if calls == 1 { first.to_vec() } else { later.to_vec() })
         })
@@ -8542,8 +8614,8 @@ mod tests {
         assert_eq!(joined["features"].as_array().unwrap().len(), 2);
         assert_eq!(calls, 2);
         assert_eq!(
-            note.as_ref().map(|note| (note.loss, note.as_str())),
-            Some((Some(crate::loss::LossCode::DroppedFeature), "the next link after feature 2 couldn't be followed; the rest aren't read"))
+            notes.iter().map(|note| (note.loss, note.as_str())).collect::<Vec<_>>(),
+            [(Some(crate::loss::LossCode::DroppedFeature), "the next link after feature 2 couldn't be followed; the rest aren't read")]
         );
     }
 
@@ -8554,7 +8626,7 @@ mod tests {
         let second = br#"{"features":[{"id":2}],"links":[{"rel":"next","type":"application/geo+json","href":"ftp://x/p3"},{"rel":"next","type":"application/geo+json","href":"?page=3"}]}"#;
         let third = br#"{"features":[{"id":3}]}"#;
         let mut calls = 0;
-        let (joined, note) = super::join_pages(url, 100, |next| {
+        let (joined, notes) = super::join_pages(url, 100, |next| {
             calls += 1;
             Ok(match next {
                 "https://api.example.org/collections/a/items" => first.to_vec(),
@@ -8568,7 +8640,7 @@ mod tests {
         let ids: Vec<_> = joined["features"].as_array().unwrap().iter().map(|feature| feature["id"].as_u64().unwrap()).collect();
         assert_eq!(ids, [1, 2, 3]);
         assert_eq!(calls, 3);
-        assert_eq!(note, None);
+        assert!(notes.is_empty(), "{notes:?}");
     }
 
     #[test]
@@ -8577,7 +8649,7 @@ mod tests {
         let first = br#"{"features":[{"id":1}],"links":[{"rel":"next","href":"?page=2"}]}"#;
         let later = br#"{"features":[{"id":2}],"links":[{"rel":"self","href":"?page=2"}]}"#;
         let mut calls = 0;
-        let (joined, note) = super::join_pages(url, 100, |_| {
+        let (joined, notes) = super::join_pages(url, 100, |_| {
             calls += 1;
             Ok(if calls == 1 { first.to_vec() } else { later.to_vec() })
         })
@@ -8585,7 +8657,7 @@ mod tests {
         let joined: serde_json::Value = serde_json::from_slice(&joined).unwrap();
         assert_eq!(joined["features"].as_array().unwrap().len(), 2);
         assert_eq!(calls, 2);
-        assert_eq!(note, None);
+        assert!(notes.is_empty(), "{notes:?}");
     }
 
     #[test]
@@ -8594,7 +8666,7 @@ mod tests {
         let first = br#"{"features":[{"id":1}],"totalFeatures":3,"links":[{"rel":"next","href":"?page=2"}]}"#;
         let later = br#"{"features":[{"id":2}],"links":[{"rel":"next","type":"text/html","href":"?page=3"}]}"#;
         let mut calls = 0;
-        let (joined, note) = super::join_pages(url, 100, |_| {
+        let (joined, notes) = super::join_pages(url, 100, |_| {
             calls += 1;
             Ok(if calls == 1 { first.to_vec() } else { later.to_vec() })
         })
@@ -8602,7 +8674,8 @@ mod tests {
         let joined: serde_json::Value = serde_json::from_slice(&joined).unwrap();
         assert_eq!(joined["features"].as_array().unwrap().len(), 2);
         assert_eq!(calls, 2);
-        let note = note.unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
         assert_eq!(note.loss, None, "{note:?}");
         assert_eq!(
             note.as_str(),
@@ -8619,7 +8692,7 @@ mod tests {
             "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=1.1.0&REQUEST=GetFeature&MAXFEATURES=50000",
         ] {
             let mut calls = 0;
-            let (joined, note) = super::join_pages(url, 100, |_| {
+            let (joined, notes) = super::join_pages(url, 100, |_| {
                 calls += 1;
                 Ok(if calls == 1 { first.to_vec() } else { later.to_vec() })
             })
@@ -8628,11 +8701,8 @@ mod tests {
             assert_eq!(joined["features"].as_array().unwrap().len(), 2, "{url}");
             assert_eq!(calls, 2, "{url}");
             assert_eq!(
-                note.as_ref().map(|note| (note.loss, note.as_str())),
-                Some((
-                    Some(crate::loss::LossCode::DroppedFeature),
-                    "the next link after feature 2 couldn't be followed; the rest aren't read"
-                )),
+                notes.iter().map(|note| (note.loss, note.as_str())).collect::<Vec<_>>(),
+                [(Some(crate::loss::LossCode::DroppedFeature), "the next link after feature 2 couldn't be followed; the rest aren't read")],
                 "{url}"
             );
         }
@@ -8641,7 +8711,7 @@ mod tests {
         let wfs2 = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature";
         let mut hits_asked = false;
         let mut calls = 0;
-        let (joined, note) = super::join_pages(wfs2, 100, |u| {
+        let (joined, notes) = super::join_pages(wfs2, 100, |u| {
             calls += 1;
             if query_value(u, "RESULTTYPE") == Some("hits") {
                 hits_asked = true;
@@ -8653,7 +8723,7 @@ mod tests {
         let joined: serde_json::Value = serde_json::from_slice(&joined).unwrap();
         assert_eq!(joined["features"].as_array().unwrap().len(), 2);
         assert!(hits_asked);
-        assert_eq!(note, None);
+        assert!(notes.is_empty(), "{notes:?}");
     }
 
     /// The pages' features are joined as the server wrote them, not read into values and written
@@ -8709,6 +8779,100 @@ mod tests {
         }
     }
 
+    /// An ArcGIS server leaves heights and measures out unless asked for them, without a word
+    /// (#5867): every page asks, but for what the layer says it has none of or the query turned
+    /// down. GeoJSON comes without the measures even so, which is said.
+    #[test]
+    fn arcgis_layers_are_asked_for_their_heights_and_measures() {
+        use crate::esripbf::tests::page_with_z as pbf_z;
+        let base = "https://x.org/arcgis/rest/services/P/FeatureServer/0/query?where=1%3D1&outFields=*&f=geojson";
+        let page = br#"{"type":"FeatureCollection","features":[{"type":"Feature","id":1,"properties":{},"geometry":{"type":"Point","coordinates":[1,2,3]}}]}"#;
+        // The query's pages, with what the layer says of itself, and how the reading ends.
+        let read = |query: &str, says: &str, paged: bool, pbf: bool| {
+            let layer = format!(
+                r#"{{"objectIdField":"OBJECTID","maxRecordCount":2,"supportedQueryFormats":"JSON, geoJSON, PBF"{says},"advancedQueryCapabilities":{{"supportsPagination":{paged}}}}}"#
+            );
+            let mut asked = Vec::new();
+            let mut step = if pbf { begin_with_pbf(query, 100) } else { begin(query, 100) };
+            while let Step::Fetch(pages) = step {
+                let u = pages.next_url().to_string();
+                let answer = if !u.contains("/query") {
+                    layer.clone().into_bytes()
+                } else if query_value(&u, "f") == Some("pbf") {
+                    pbf_z(&[1], false, "OBJECTID")
+                } else {
+                    page.to_vec()
+                };
+                if u.contains("/query") {
+                    asked.push((query_value(&u, "returnZ").map(str::to_string), query_value(&u, "returnM").map(str::to_string)));
+                }
+                step = (*pages).land(Ok(answer));
+            }
+            let notes = match step {
+                Step::Done(_, notes) => notes,
+                Step::Decoded(_, _, note) => note.into_iter().collect(),
+                other => panic!("{other:?}"),
+            };
+            (asked, notes)
+        };
+        let want = |z: Option<&str>, m: Option<&str>| vec![(z.map(str::to_string), m.map(str::to_string))];
+        let empty = crate::loss::Notes::new();
+        let yes = Some("true");
+        for paged in [true, false] {
+            let (asked, notes) = read(base, r#","hasZ":true,"hasM":false"#, paged, false);
+            assert_eq!((asked, notes), (want(yes, None), empty.clone()));
+            // A map service's layer may say nothing of either.
+            assert_eq!(read(base, "", paged, false), (want(yes, yes), empty.clone()));
+            assert_eq!(read(base, r#","hasZ":false,"hasM":false"#, paged, false), (want(None, None), empty.clone()));
+            // Measures: kept in protocol buffers, left out of GeoJSON by the server.
+            let (asked, notes) = read(base, r#","hasZ":true,"hasM":true"#, paged, false);
+            assert_eq!(asked, want(yes, yes));
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].loss == Some(crate::loss::LossCode::DroppedZm) && notes[0].contains("measures"), "{notes:?}");
+            let itself = base.replace("f=geojson", "f=pbf");
+            assert_eq!(read(&itself, r#","hasZ":true,"hasM":true"#, paged, true), (want(yes, yes), empty.clone()));
+        }
+        assert_eq!(read(base, r#","hasZ":true,"hasM":true"#, true, true), (want(yes, yes), empty.clone()));
+        // Turned down by the query itself.
+        let turned = format!("{base}&returnZ=false&returnM=false");
+        assert_eq!(read(&turned, r#","hasZ":true,"hasM":true"#, true, false), (want(Some("false"), Some("false")), empty.clone()));
+        // A window of its own is read without the description.
+        assert_eq!(read(&format!("{base}&resultOffset=0"), "", true, false), (want(yes, yes), empty));
+    }
+
+    /// A GeoJSON layer with measures that hits the feature limit or falls back from PBF emits
+    /// `dropped.zm` as its own coded note alongside the reading's own note.
+    #[test]
+    fn measures_left_out_of_geojson_keep_their_own_loss_code() {
+        use crate::loss::LossCode::{DroppedOverLimit, DroppedZm};
+        let query = "https://x.org/arcgis/rest/services/P/FeatureServer/0/query?where=1%3D1&outFields=*&f=geojson";
+        let desc = br#"{"objectIdField":"OBJECTID","maxRecordCount":2,"hasZ":false,"hasM":true,"supportedQueryFormats":"JSON, geoJSON, PBF","advancedQueryCapabilities":{"supportsPagination":true}}"#;
+        let page0 = br#"{"type":"FeatureCollection","exceededTransferLimit":true,"features":[{"type":"Feature","id":1,"properties":{}},{"type":"Feature","id":2,"properties":{}}]}"#;
+        // Feature limit reached on a GeoJSON layer with measures: both `DroppedOverLimit` and `DroppedZm`.
+        let (_, notes) =
+            super::join_pages(query, 1, |u| if !u.contains("/query") { Ok(desc.to_vec()) } else { Ok(page0.to_vec()) }).unwrap();
+        let codes: Vec<_> = notes.iter().map(|n| n.loss).collect();
+        assert_eq!(codes, [Some(DroppedOverLimit), Some(DroppedZm)], "{notes:?}");
+        assert!(notes[0].contains("first 1 features") && notes[1].contains("measures"), "{notes:?}");
+        // PBF first-page fallback to GeoJSON on a layer with measures: plain fallback note plus `DroppedZm`.
+        let mut step = begin_with_pbf(query, 100);
+        while let Step::Fetch(pages) = step {
+            let u = pages.next_url().to_string();
+            let answer = if !u.contains("/query") {
+                Ok(desc.to_vec())
+            } else if query_value(&u, "f") == Some("pbf") {
+                Ok(br#"{"error":{"code":400}}"#.to_vec())
+            } else {
+                Ok(br#"{"type":"FeatureCollection","features":[{"type":"Feature","id":1,"properties":{}}]}"#.to_vec())
+            };
+            step = (*pages).land(answer);
+        }
+        let Step::Done(_, notes) = step else { panic!("{step:?}") };
+        let codes: Vec<_> = notes.iter().map(|n| n.loss).collect();
+        assert_eq!(codes, [None, Some(DroppedZm)], "{notes:?}");
+        assert!(notes[0].contains("so it is read in GeoJSON") && notes[1].contains("measures"), "{notes:?}");
+    }
+
     /// An ArcGIS layer whose description lists protocol buffers is read in `f=pbf` pages, in the
     /// order of its object ids, into one layer (#1326); [`begin`] keeps reading it in GeoJSON. A
     /// first page that can't be fetched, or comes but can't be read as one, has the layer read in
@@ -8721,7 +8885,7 @@ mod tests {
         let query = "https://x.org/arcgis/rest/services/P/FeatureServer/0/query?where=1%3D1&outFields=*&f=geojson&token=t";
         let description = "https://x.org/arcgis/rest/services/P/FeatureServer/0?f=json&token=t";
         let layer = br#"{"objectIdField": "OBJECTID", "maxRecordCount": 2, "supportedQueryFormats": "JSON, geoJSON, PBF",
-            "advancedQueryCapabilities": {"supportsPagination": true}}"#;
+            "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true}}"#;
         let offset = |u: &str| query_value(u, "resultOffset").and_then(|v| v.parse::<u64>().ok());
         // Five features in pages of two, each cut off unless it reaches the last.
         let pbf_page = |u: &str| offset(u).map(|o| pbf(&(o..(o + 2).min(5)).collect::<Vec<_>>(), o + 2 < 5, "OBJECTID"));
@@ -8768,7 +8932,7 @@ mod tests {
 
         // `begin` reads the same layer in GeoJSON.
         let (step, asked) = run(false, 100, &|u: &str| json_page(u).ok_or_else(|| "404".to_string()));
-        assert!(matches!(step, Step::Done(_, None)), "{step:?}");
+        assert!(matches!(step, Step::Done(_, ref notes) if notes.is_empty()), "{step:?}");
         assert!(asked[1..].iter().all(|u| query_value(u, "f") == Some("geojson")), "{asked:?}");
 
         // A first page refused as a protocol buffer: GeoJSON pages from the start.
@@ -8779,7 +8943,9 @@ mod tests {
                 json_page(u).ok_or_else(|| "404".to_string())
             }
         });
-        let Step::Done(joined, Some(note)) = step else { panic!("{step:?}") };
+        let Step::Done(joined, notes) = step else { panic!("{step:?}") };
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
         assert_eq!(note.loss, None, "{note:?}");
         assert!(note.starts_with("its protocol buffer pages couldn't be read (") && note.ends_with("so it is read in GeoJSON"), "{note:?}");
         let v: serde_json::Value = serde_json::from_slice(&joined).unwrap();
@@ -8804,7 +8970,9 @@ mod tests {
             asked.push(u);
             step = (*pages).land(a);
         }
-        let Step::Done(joined, Some(note)) = step else { panic!("{step:?}") };
+        let Step::Done(joined, notes) = step else { panic!("{step:?}") };
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
         assert_eq!(note.loss, None, "{note:?}");
         assert!(note.starts_with("its protocol buffer pages couldn't be read (") && note.ends_with("so it is read in GeoJSON"), "{note:?}");
         let v: serde_json::Value = serde_json::from_slice(&joined).unwrap();
@@ -8816,7 +8984,9 @@ mod tests {
         let (step, asked) = run(true, 100, &|u: &str| {
             if query_value(u, "f") == Some("pbf") { Err("http status: 500".into()) } else { json_page(u).ok_or_else(|| "404".to_string()) }
         });
-        let Step::Done(joined, Some(note)) = step else { panic!("{step:?}") };
+        let Step::Done(joined, notes) = step else { panic!("{step:?}") };
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
         assert_eq!(note.loss, None, "{note:?}");
         assert!(note.starts_with("its protocol buffer pages couldn't be read (") && note.contains("so it is read in GeoJSON"), "{note:?}");
         let v: serde_json::Value = serde_json::from_slice(&joined).unwrap();
@@ -8829,7 +8999,9 @@ mod tests {
         let (step, _) = run(true, 100, &|u: &str| {
             if query_value(u, "f") == Some("pbf") { Err("x".repeat(1000)) } else { json_page(u).ok_or_else(|| "404".to_string()) }
         });
-        let Step::Done(_, Some(note)) = step else { panic!("{step:?}") };
+        let Step::Done(_, notes) = step else { panic!("{step:?}") };
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
         assert!(note.text.len() < 300 && note.contains("x…)"), "{note:?}");
         // A credential in the reason isn't said (an address's query isn't, nor what follows it).
         let (step, _) = run(true, 100, &|u: &str| {
@@ -8839,7 +9011,9 @@ mod tests {
                 json_page(u).ok_or_else(|| "404".to_string())
             }
         });
-        let Step::Done(_, Some(note)) = step else { panic!("{step:?}") };
+        let Step::Done(_, notes) = step else { panic!("{step:?}") };
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
         assert!(!note.contains("hidden") && note.contains("(timed out: https://x.org/q"), "{note:?}");
 
         // A later page that fails: the pages read, said.
@@ -8881,7 +9055,9 @@ mod tests {
         assert_eq!(ids(&ds), [0.0, 1.0, 2.0]);
         assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedOverLimit), "{note:?}");
         assert!(note.contains("first 3 features"), "{note:?}");
-        assert_eq!(report.messages, [crate::loss::Note::loss(crate::loss::LossCode::DroppedZm, crate::zm_note(Some(3)))]);
+        // The heights are kept across the pages joined.
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
+        assert!(ds.features.rows().all(|r| r.zm().and_then(crate::Zm::z).is_some_and(|z| z.len() == 1)));
 
         let fresh = || Pages {
             url: query.into(),
@@ -8898,6 +9074,7 @@ mod tests {
             decoded_budget: max_decoded_bytes(),
             pbf_failed: None,
             paging_failed: None,
+            measures: false,
             drawing_info: None,
         };
         // A page in another coordinate system, or of another geometry type, isn't joined; one
@@ -8997,7 +9174,10 @@ mod tests {
         let page = br#"{"type": "FeatureCollection", "features": [{"type": "Feature", "id": 0, "properties": {}}]}"#;
         for (layer, first) in [
             // No page size: the query as it is first, in GeoJSON.
-            (r#"{"supportedQueryFormats": "JSON, geoJSON, PBF", "advancedQueryCapabilities": {"supportsPagination": true}}"#, Some(query)),
+            (
+                r#"{"hasZ": false, "hasM": false, "supportedQueryFormats": "JSON, geoJSON, PBF", "advancedQueryCapabilities": {"supportsPagination": true}}"#,
+                Some(query),
+            ),
             // Protocol buffers not listed: GeoJSON pages from the start.
             (
                 r#"{"maxRecordCount": 1, "supportedQueryFormats": "JSON, geoJSON", "advancedQueryCapabilities": {"supportsPagination": true}}"#,
@@ -9012,7 +9192,7 @@ mod tests {
                 asked.push(u);
                 step = (*pages).land(a);
             }
-            assert!(matches!(step, Step::Done(_, None)), "{layer}: {step:?}");
+            assert!(matches!(step, Step::Done(_, ref notes) if notes.is_empty()), "{layer}: {step:?}");
             assert!(asked.len() == 2 && asked[0] == description, "{layer}: {asked:?}");
             assert!(query_value(&asked[1], "f") == Some("geojson"), "{layer}: {asked:?}");
             if let Some(first) = first {
@@ -9049,7 +9229,7 @@ mod tests {
             serde_json::to_vec(&p).unwrap()
         };
         let layer = |extra: &str| {
-            format!(r#"{{"currentVersion": 11.1, "objectIdField": "OBJECTID", "advancedQueryCapabilities": {{"supportsPagination": true}}{extra}}}"#)
+            format!(r#"{{"currentVersion": 11.1, "objectIdField": "OBJECTID", "hasZ": false, "hasM": false, "advancedQueryCapabilities": {{"supportsPagination": true}}{extra}}}"#)
                 .into_bytes()
         };
         let ids = |b: &[u8]| -> Vec<u64> {
@@ -9074,12 +9254,12 @@ mod tests {
         // own order, would be read and thrown away) isn't fetched.
         let mut asked = Vec::new();
         let answer = server(layer(r#", "maxRecordCount": 2"#));
-        let (joined, note) = super::join_pages(query, 100, |u| {
+        let (joined, notes) = super::join_pages(query, 100, |u| {
             assert_ne!(u, query, "the query isn't fetched as it is");
             answer(&mut asked, u)
         })
         .unwrap();
-        assert_eq!((ids(&joined), note), (vec![0, 1, 2, 3, 4], None));
+        assert_eq!((ids(&joined), notes.is_empty()), (vec![0, 1, 2, 3, 4], true));
         assert_eq!(asked[0], "https://x.org/arcgis/rest/services/P/FeatureServer/0?f=json&token=t");
         assert_eq!(asked[1], format!("{query}&resultOffset=0&resultRecordCount=2&orderByFields=OBJECTID"));
         assert!(asked[2].contains("resultOffset=2&resultRecordCount=2") && asked[3].contains("resultOffset=4&resultRecordCount=2"));
@@ -9091,8 +9271,8 @@ mod tests {
         // A layer under its record limit: its description and one page.
         let mut asked = Vec::new();
         let answer = server(layer(r#", "maxRecordCount": 5"#));
-        let (joined, note) = super::join_pages(query, 100, |u| answer(&mut asked, u)).unwrap();
-        assert_eq!((ids(&joined), note, asked.len()), (vec![0, 1, 2, 3, 4], None, 2));
+        let (joined, notes) = super::join_pages(query, 100, |u| answer(&mut asked, u)).unwrap();
+        assert_eq!((ids(&joined), notes.is_empty(), asked.len()), (vec![0, 1, 2, 3, 4], true, 2));
         // Pages that fail before one is read: the query as it is, as it came, saying why; an error
         // when that can't be fetched either.
         let mut asked = Vec::new();
@@ -9184,12 +9364,12 @@ mod tests {
         assert_eq!(asked.len(), 1);
         // A limit of none: an empty collection, said.
         let answer = server(layer(r#", "maxRecordCount": 2"#));
-        let (joined, note) = super::join_pages(query, 0, |u| answer(&mut Vec::new(), u)).unwrap();
+        let (joined, notes) = super::join_pages(query, 0, |u| answer(&mut Vec::new(), u)).unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&joined).unwrap(),
             serde_json::json!({"type": "FeatureCollection", "features": []})
         );
-        assert!(note.is_some_and(|n| n.contains("first 0 features")));
+        assert!(notes.iter().any(|n| n.contains("first 0 features")));
     }
 
     /// Large polygon pages may fail even below the advertised record limit. Retry the same
@@ -9207,9 +9387,12 @@ mod tests {
                 let (ids, note) = loop {
                     let Step::Fetch(pages) = step else {
                         break match step {
-                            Step::Done(bytes, note) => {
+                            Step::Done(bytes, notes) => {
                                 let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                                (v["features"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect::<Vec<_>>(), note)
+                                (
+                                    v["features"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect::<Vec<_>>(),
+                                    notes.into_iter().next(),
+                                )
                             }
                             Step::Decoded(ds, _, note) => (ds.features.iter().map(|f| f.attrs[0].as_f64().unwrap() as u64).collect(), note),
                             other => panic!("{other:?}"),
@@ -9275,7 +9458,7 @@ mod tests {
             ("the pages are larger than RustGIS downloads", vec![8]),
         ] {
             let mut asked = Vec::new();
-            let (bytes, note) = super::join_pages(query, 100, |url| {
+            let (bytes, notes) = super::join_pages(query, 100, |url| {
                 if !url.contains("/query") {
                     return Ok(description.to_vec());
                 }
@@ -9291,7 +9474,8 @@ mod tests {
             assert_eq!(asked, sizes, "{error}");
             let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(doc["features"].as_array().unwrap().len(), 2);
-            let note = note.unwrap();
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            let note = &notes[0];
             assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedFeature), "{note:?}");
             assert!(note.contains("MapServer/28") && note.contains("offset 2"), "{note:?}");
             assert_eq!(note.contains("smaller pages"), sizes.len() > 1, "{note:?}");
@@ -9308,7 +9492,7 @@ mod tests {
         let first = br#"{"type":"FeatureCollection","exceededTransferLimit":true,"features":[{"id":0},{"id":1}]}"#;
         for fails in [true, false] {
             let mut sizes = Vec::new();
-            let (bytes, note) = super::join_pages(query, 100, |url| {
+            let (bytes, notes) = super::join_pages(query, 100, |url| {
                 if !url.contains("/query") {
                     return Ok(description.to_vec());
                 }
@@ -9325,7 +9509,8 @@ mod tests {
             if fails {
                 assert_eq!(sizes, [8, 4, 2, 1]);
                 assert_eq!(bytes, first.to_vec());
-                let note = note.unwrap();
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                let note = &notes[0];
                 assert_eq!(note.loss, None, "{note:?}");
                 assert!(
                     note.starts_with("the layer couldn't be read in pages from its start, so it is read as its query answers"),
@@ -9336,7 +9521,7 @@ mod tests {
             } else {
                 assert_eq!(sizes, [8]);
                 assert_eq!(doc["features"].as_array().unwrap().len(), 3);
-                assert_eq!(note, None);
+                assert!(notes.is_empty(), "{notes:?}");
             }
         }
     }
@@ -9387,7 +9572,8 @@ mod tests {
         }
         let Step::Fetch(pages) = begin(q, 100) else { panic!("the description is fetched first") };
         let Step::Fetch(pages) = pages.land(Err("timed out".into())) else { panic!("then the features") };
-        assert_eq!(pages.next_url(), q);
+        // Whether it has heights or measures isn't known, so they are asked for.
+        assert_eq!(pages.next_url(), format!("{q}&returnZ=true&returnM=true"));
         // A query asking for a window of its own skips the description, and says so from the start;
         // another service's address has nothing to say.
         for window in ["resultOffset=10", "resultRecordCount=5"] {
@@ -9410,7 +9596,7 @@ mod tests {
         let features = |from: u64, to: u64| -> Vec<serde_json::Value> {
             (from..to).map(|i| serde_json::json!({"type": "Feature", "id": i, "properties": {}})).collect()
         };
-        let (joined, note) = super::join_pages(form, 100, |u| {
+        let (joined, notes) = super::join_pages(form, 100, |u| {
             if u == "https://x.org/arcgis/rest/services/P/MapServer/0?f=json" {
                 return Ok(
                     br#"{"objectIdField": "OBJECTID", "maxRecordCount": 2, "advancedQueryCapabilities": {"supportsPagination": true}}"#
@@ -9428,7 +9614,7 @@ mod tests {
         })
         .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&joined).unwrap();
-        assert_eq!((v["features"].as_array().map(Vec::len), note), (Some(5), None));
+        assert_eq!((v["features"].as_array().map(Vec::len), notes.is_empty()), (Some(5), true));
     }
 
     /// The addresses an ArcGIS layer is paged with: its description's (with the token), each page's

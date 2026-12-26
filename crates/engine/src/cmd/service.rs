@@ -899,10 +899,12 @@ fn download_layer_with(
     // The features read when a fetch made after the layer's description ran out of the command's
     // wait (#4169): a read that ends there was cut short by it.
     let mut timed_out = None;
-    let (downloaded, note) = loop {
+    let (downloaded, notes) = loop {
         let pages = match step {
-            Step::Done(bytes, note) => break (Downloaded::Bytes(bytes), note),
-            Step::Decoded(dataset, report, note) => break (Downloaded::Read(Box::new((*dataset, *report))), note),
+            Step::Done(bytes, notes) => break (Downloaded::Bytes(bytes), notes),
+            Step::Decoded(dataset, report, note) => {
+                break (Downloaded::Read(Box::new((*dataset, *report))), note.into_iter().collect());
+            }
             // A first answer that timed out says how to add a large layer instead.
             Step::Failed(e) => return Err(crate::sources::message_with_address(url, &cache::large_file_hint(e))),
             Step::Fetch(pages) => pages,
@@ -964,9 +966,9 @@ fn download_layer_with(
     if let Some(read) = timed_out {
         return Err(rustgis_data::error::ErrorCode::NetworkTimeout.message(crate::sources::message_with_address(url, &cut_by_wait(read))));
     }
-    // A definite cut carries its loss code from `ogc`, so `--strict`, Python and MCP see it;
-    // "may be incomplete" and plain diagnostics stay plain notices (#4599).
-    if let Some(note) = note {
+    // A definite cut or dimension drop carries its loss code from `ogc`, so `--strict`, Python
+    // and MCP see each one; "may be incomplete" and plain diagnostics stay plain notices (#4599).
+    for note in notes {
         s.say(note.prefixed(name));
     }
     Ok((downloaded, drawing))
@@ -2840,7 +2842,7 @@ mod tests {
                         json!({"type": "FeatureCollection", "features": features, "exceededTransferLimit": offset + count < 6})
                     } else {
                         json!({"id": 0, "name": "squares", "type": "Feature Layer", "geometryType": "esriGeometryPolygon",
-                            "maxRecordCount": 2, "advancedQueryCapabilities": {"supportsPagination": true},
+                            "maxRecordCount": 2, "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true},
                             "extent": {"xmin": 0, "ymin": 0, "xmax": 6, "ymax": 1, "spatialReference": {"wkid": 4326}},
                             "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}, {"name": "code", "type": "esriFieldTypeString", "length": 8}]})
                     }
@@ -3090,6 +3092,33 @@ mod tests {
             // The page past the budget isn't read, nor what follows it: a coded loss (#4599).
             assert_eq!(note.loss(), Some(rustgis_data::loss::LossCode::DroppedFeature), "{}", note.text);
         }
+    }
+
+    /// A GeoJSON ArcGIS layer with measures that stops early reports both losses with their own
+    /// codes so `--strict --allow dropped.feature` still sees `dropped.zm`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn arcgis_geojson_measures_loss_keeps_its_own_code_alongside_page_failure() {
+        use crate::render::rustgis_tiles::address::Origin;
+        use crate::render::rustgis_tiles::cache::Fetched;
+        use rustgis_data::loss::LossCode::{DroppedFeature, DroppedZm};
+        let query = "https://gis.example.org/arcgis/rest/services/P/FeatureServer/0/query?where=1%3D1&f=geojson";
+        let desc = br#"{"maxRecordCount":2,"hasZ":false,"hasM":true,"advancedQueryCapabilities":{"supportsPagination":true}}"#;
+        let page0 = br#"{"type":"FeatureCollection","exceededTransferLimit":true,"features":[{"type":"Feature","id":1,"geometry":{"type":"Point","coordinates":[0,0]},"properties":{}},{"type":"Feature","id":2,"geometry":{"type":"Point","coordinates":[1,1]},"properties":{}}]}"#;
+        let mut s = Session::new(crate::Project::default());
+        let result = download_layer_with(&mut s, "routes", query, 65536, false, |url, _, _, ceiling| {
+            let bytes = if !url.contains("/query") {
+                desc.to_vec()
+            } else if url.contains("resultOffset=0") {
+                page0.to_vec()
+            } else {
+                return Err("http status: 500".into());
+            };
+            Ok(Fetched { validators: Default::default(), bytes, origin: Origin::named(url).narrow_reach(ceiling) })
+        });
+        assert!(result.is_ok());
+        let losses: Vec<_> = s.notices_since(0).iter().filter_map(|n| n.loss()).collect();
+        assert_eq!(losses, [DroppedFeature, DroppedZm], "{:?}", s.notices_since(0));
     }
 
     /// A document a service links to is fetched within the reach its linking document's fetch was

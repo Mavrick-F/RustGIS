@@ -8,7 +8,8 @@
 //!
 //! - Coordinates are integers, scaled and translated by the answer's `transform`. X and Y are
 //!   zigzag differences from the vertex before, starting over at each part; Z and M are each
-//!   vertex's own. RustGIS keeps neither Z nor M, and says so.
+//!   vertex's own, and kept beside it. One without a value is sent as 0, the lowest the scale
+//!   gives ([`Dimension::value`]).
 //! - Polygon rings are clockwise when outer and counterclockwise when holes in the outer ring
 //!   before them, as Esri writes them and as [`crate::filegdb`] reads them. A ring with no area is
 //!   left out, and said.
@@ -29,7 +30,7 @@
 //! text values (field names and the WKT included) that would take more than 512 MB. Answers are
 //! hostile input: every length is checked, and nothing is read past the end.
 
-use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
+use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value, Zm};
 use rustgis_geom::Coord;
 
 fn invalid(message: impl std::fmt::Display) -> DataError {
@@ -51,7 +52,10 @@ const MAX_GEOMETRY_BYTES: usize = 1 << 30;
 /// What a part takes of [`MAX_GEOMETRY_BYTES`] before its vertices: its slot in the list of parts,
 /// which grows by doubling (so up to two), and a block for its vertices, which an allocator rounds
 /// up to about 32 bytes at least.
-const PART_BYTES: usize = 2 * std::mem::size_of::<Vec<Coord>>() + 32;
+const PART_BYTES: usize = 2 * std::mem::size_of::<Part>() + BLOCK_BYTES;
+
+/// The least an allocator takes for a list, such as a part's heights.
+const BLOCK_BYTES: usize = 32;
 
 /// Most memory an answer's text values may take, whatever its size: a number of a few bytes
 /// written as text can take hundreds (1e300 is 301 digits), and bytes that aren't UTF-8 three
@@ -134,8 +138,6 @@ pub struct Losses {
     /// Features with a place that can't be given in longitude/latitude (coordinates outside their
     /// coordinate system): kept as the answer gives them, but not drawn.
     pub unprojected: usize,
-    /// Features with Z or M values, dropped.
-    pub with_zm: usize,
     /// Places that convert to beyond longitude/latitude (the answer's system may not fit them).
     pub beyond: usize,
     /// The coordinate system code an answer with features with a geometry names and RustGIS
@@ -154,7 +156,6 @@ impl Losses {
         self.not_utf8 = self.not_utf8.saturating_add(other.not_utf8);
         self.flat_rings = self.flat_rings.saturating_add(other.flat_rings);
         self.unprojected = self.unprojected.saturating_add(other.unprojected);
-        self.with_zm = self.with_zm.saturating_add(other.with_zm);
         self.beyond = self.beyond.saturating_add(other.beyond);
         match (self.unusable_code, other.unusable_code) {
             (Some(a), Some(b)) if a != b => self.other_unusable += 1 + other.other_unusable,
@@ -230,9 +231,6 @@ impl Losses {
             out.push(format!(
                 "{count} {have} coordinates that come out beyond longitude/latitude once converted from the answer's coordinate system: it may not be their coordinate system, and {they} may draw out of place"
             ));
-        }
-        if self.with_zm > 0 {
-            out.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedZm, crate::zm_note(Some(self.with_zm as u64))));
         }
         out
     }
@@ -421,10 +419,10 @@ pub fn read_page_within(bytes: &[u8], name: &str, limit: usize) -> Result<Page> 
         POLYGON => GeometryType::Polygon,
         _ => GeometryType::None,
     };
-    let shape = Shape { kind: shape_kind, transform: &transform, has_z, has_m };
+    let shape = Reading { kind: shape_kind, transform: &transform, has_z, has_m };
     let mut ds = Dataset::new(name, GeometryType::None, fields);
     let width = ds.fields.len();
-    let (mut any_geometry, mut with_zm) = (false, 0usize);
+    let mut any_geometry = false;
     // The datum grids the count of places began with.
     let generation = crate::raster::crs::grid_generation();
     for (n, bytes) in features.into_iter().enumerate() {
@@ -434,8 +432,7 @@ pub fn read_page_within(bytes: &[u8], name: &str, limit: usize) -> Result<Page> 
             e => e,
         })?;
         any_geometry |= geometry.is_some();
-        with_zm += usize::from(geometry.is_some() && (has_z || has_m));
-        ds.push_next(geometry, values);
+        ds.push_next_shape(geometry, values);
     }
     // Kept as the answer holds them, in its own system; counted when they have no place in
     // longitude/latitude, with the layer's box there, on threads once there are many.
@@ -478,9 +475,7 @@ pub fn read_page_within(bytes: &[u8], name: &str, limit: usize) -> Result<Page> 
         flat_rings: tally.flat_rings,
         unprojected: counted.unplaced,
         beyond: counted.beyond,
-        with_zm,
     };
-    ds.zm_dropped = with_zm > 0;
     let memory = rows
         .saturating_add(MAX_GEOMETRY_BYTES.saturating_sub(tally.geometry_room))
         .saturating_add(MAX_TEXT_BYTES.saturating_sub(tally.text_room));
@@ -830,7 +825,7 @@ fn lossy_len(bytes: &[u8]) -> usize {
 }
 
 /// What a feature's values and geometry are read with.
-struct Shape<'a> {
+struct Reading<'a> {
     kind: u64,
     transform: &'a Transform,
     has_z: bool,
@@ -883,9 +878,9 @@ fn feature(
     bytes: &[u8],
     columns: &[Option<(usize, Kind)>],
     width: usize,
-    shape: &Shape,
+    shape: &Reading,
     tally: &mut Tally,
-) -> Result<(Vec<Value>, Option<Geometry>)> {
+) -> Result<(Vec<Value>, Option<crate::Shape>)> {
     let mut values = vec![Value::Null; width];
     let mut column = 0usize;
     let mut geometry = None;
@@ -1019,24 +1014,61 @@ fn value(cell: &Cell, kind: Kind) -> (Value, bool) {
     }
 }
 
+/// A part of a geometry: its vertices, and their heights and measures (empty when the answer has
+/// none), NaN for a vertex without.
+#[derive(Default)]
+struct Part {
+    vertices: Vec<Coord>,
+    z: Vec<f64>,
+    m: Vec<f64>,
+}
+
+/// How a height or measure is read.
+#[derive(Clone, Copy)]
+struct Dimension {
+    scale: f64,
+    translate: f64,
+}
+
+impl Dimension {
+    /// The value sent as `n`, NaN for none. Services send a missing value as 0 (seen on hosted
+    /// layers whose JSON gives `null` there), which is the lowest value the coordinate system can
+    /// hold (-100000 as a rule), so nobody's own; where that lowest is 0, a 0 is taken for a 0.
+    fn value(self, n: i64) -> Result<f64> {
+        if n == 0 && self.translate != 0.0 {
+            return Ok(f64::NAN);
+        }
+        let v = self.translate + self.scale * n as f64;
+        if v.is_finite() { Ok(v) } else { Err(invalid("a height or measure is not a finite number")) }
+    }
+}
+
 /// The vertices of a part: `count` of them, or those left without one. X and Y start over from
-/// zero at each part; Z and M are read and left out. The part and each vertex are taken from
+/// zero at each part. The part and each vertex, with its height and measure, are taken from
 /// `tally`'s room.
-fn part(c: &mut Reader, count: Option<usize>, shape: &Shape, tally: &mut Tally) -> Result<Vec<Coord>> {
-    const VERTEX: usize = std::mem::size_of::<Coord>();
-    tally.spend(PART_BYTES)?;
+fn part(c: &mut Reader, count: Option<usize>, shape: &Reading, tally: &mut Tally) -> Result<Part> {
     let dimensions = 2 + usize::from(shape.has_z) + usize::from(shape.has_m);
+    tally.spend(PART_BYTES + (dimensions - 2) * BLOCK_BYTES)?;
+    let each = dimensions * std::mem::size_of::<f64>();
     let t = shape.transform;
-    let ([scale_x, scale_y, ..], [translate_x, translate_y, ..]) = (t.scale, t.translate);
+    let ([scale_x, scale_y, scale_m, scale_z], [translate_x, translate_y, translate_m, translate_z]) = (t.scale, t.translate);
+    let height = Dimension { scale: scale_z, translate: translate_z };
+    let measure = Dimension { scale: scale_m, translate: translate_m };
     // No more than the coordinates left, nor than the room left, can hold.
-    let mut vertices = Vec::with_capacity(count.unwrap_or(0).min(c.remaining() / dimensions).min(tally.geometry_room / VERTEX));
+    let most = count.unwrap_or(0).min(c.remaining() / dimensions).min(tally.geometry_room / each);
+    let mut vertices = Vec::with_capacity(most);
+    let mut z = Vec::with_capacity(if shape.has_z { most } else { 0 });
+    let mut m = Vec::with_capacity(if shape.has_m { most } else { 0 });
     let (mut sum_x, mut sum_y) = (0i64, 0i64);
     while count.map_or(!c.done(), |n| vertices.len() < n) {
-        tally.spend(VERTEX)?;
+        tally.spend(each)?;
         sum_x = sum_x.checked_add(zigzag(c.varint()?)).ok_or_else(|| invalid("a coordinate is out of range"))?;
         sum_y = sum_y.checked_add(zigzag(c.varint()?)).ok_or_else(|| invalid("a coordinate is out of range"))?;
-        for _ in 2..dimensions {
-            c.varint()?;
+        if shape.has_z {
+            z.push(height.value(zigzag(c.varint()?))?);
+        }
+        if shape.has_m {
+            m.push(measure.value(zigzag(c.varint()?))?);
         }
         let x = translate_x + scale_x * sum_x as f64;
         let dy = scale_y * sum_y as f64;
@@ -1046,7 +1078,7 @@ fn part(c: &mut Reader, count: Option<usize>, shape: &Shape, tally: &mut Tally) 
         }
         vertices.push(Coord::new(x, y));
     }
-    Ok(vertices)
+    Ok(Part { vertices, z, m })
 }
 
 /// Hands `found` each length of a geometry's parts, in order, as they come in its fields: packed,
@@ -1068,8 +1100,32 @@ fn each_length(bytes: &[u8], mut found: impl FnMut(u64) -> Result<()>) -> Result
     Ok(())
 }
 
-/// A geometry. One without coordinates is no geometry.
-fn read_geometry(bytes: &[u8], shape: &Shape, tally: &mut Tally) -> Result<Option<Geometry>> {
+/// The heights or measures `of` the parts' vertices, in order: none when no vertex has one. Those
+/// of several parts are joined into a list taken from `tally`'s room, as the parts still hold theirs.
+fn joined(parts: &mut [Part], of: fn(&mut Part) -> &mut Vec<f64>, tally: &mut Tally) -> Result<Option<Vec<f64>>> {
+    let mut any = false;
+    let mut total = 0usize;
+    for part in &mut *parts {
+        let values = of(part);
+        any |= values.iter().any(|v| !v.is_nan());
+        total = total.saturating_add(values.len());
+    }
+    if !any {
+        return Ok(None);
+    }
+    if let [only] = parts {
+        return Ok(Some(std::mem::take(of(only))));
+    }
+    tally.spend(total.saturating_mul(std::mem::size_of::<f64>()))?;
+    let mut out = Vec::with_capacity(total);
+    for part in parts {
+        out.append(of(part));
+    }
+    Ok(Some(out))
+}
+
+/// A geometry with its heights and measures. One without coordinates is no geometry.
+fn read_geometry(bytes: &[u8], shape: &Reading, tally: &mut Tally) -> Result<Option<crate::Shape>> {
     // Whether the geometry gives its parts' lengths, and whether one of them has vertices. They
     // aren't kept: a few bytes of them would take memory of their own, so the parts are read
     // from them in a second pass.
@@ -1126,7 +1182,20 @@ fn read_geometry(bytes: &[u8], shape: &Shape, tally: &mut Tally) -> Result<Optio
     if !c.done() {
         return Err(invalid("it has more coordinates than its parts count"));
     }
-    Ok(match shape.kind {
+    // The vertices kept, in the order the geometry holds them: a part without any and a ring
+    // without area aren't, so their heights and measures aren't either.
+    parts.retain(|p| !p.vertices.is_empty());
+    if shape.kind == POLYGON {
+        let before = parts.len();
+        parts.retain(|p| {
+            let area = crate::filegdb::signed_area(&p.vertices);
+            area != 0.0 && area.is_finite()
+        });
+        tally.flat_rings += before - parts.len();
+    }
+    let (z, m) = (joined(&mut parts, |p| &mut p.z, tally)?, joined(&mut parts, |p| &mut p.m, tally)?);
+    let parts: Vec<Vec<Coord>> = parts.into_iter().map(|p| p.vertices).collect();
+    let geometry = match shape.kind {
         POINT => {
             let mut vertices = parts.into_iter().flatten();
             let point = vertices.next();
@@ -1152,30 +1221,31 @@ fn read_geometry(bytes: &[u8], shape: &Shape, tally: &mut Tally) -> Result<Optio
             };
             (!points.is_empty()).then_some(Geometry::MultiPoint(points))
         }
-        POLYLINE => {
-            let parts: Vec<Vec<Coord>> = parts.into_iter().filter(|p| !p.is_empty()).collect();
-            (!parts.is_empty()).then_some(Geometry::Line(parts))
-        }
-        POLYGON => polygon(parts, tally),
+        POLYLINE => (!parts.is_empty()).then_some(Geometry::Line(parts)),
+        POLYGON => polygon(parts),
         kind => return Err(invalid(format!("geometries of type {kind} aren't read"))),
-    })
+    };
+    let Some(geometry) = geometry else { return Ok(None) };
+    if z.is_none() && m.is_none() {
+        return Ok(Some(crate::Shape::flat(geometry)));
+    }
+    if let (Some(z), Some(m)) = (&z, &m) {
+        // `Zm::new` concatenates `m` onto `z`, allocating a combined buffer while `m` and old `z` are live.
+        tally.spend(z.len().saturating_add(m.len()).saturating_mul(std::mem::size_of::<f64>()))?;
+    }
+    let zm = Zm::new(z, m).map_err(invalid)?;
+    crate::Shape::with_zm(geometry, zm).map(Some).map_err(invalid)
 }
 
 /// Rings grouped into polygons by their orientation, as Esri writes them: each clockwise ring
-/// starts a polygon, and each counterclockwise one is a hole in the polygon before it. Rings
-/// without area are counted and left out.
-fn polygon(rings: Vec<Vec<Coord>>, tally: &mut Tally) -> Option<Geometry> {
+/// starts a polygon, and each counterclockwise one is a hole in the polygon before it. Their
+/// vertices stay in order.
+fn polygon(rings: Vec<Vec<Coord>>) -> Option<Geometry> {
     let rings: Vec<(Vec<Coord>, bool)> = rings
         .into_iter()
-        .filter(|r| !r.is_empty())
-        .filter_map(|r| {
-            let area = crate::filegdb::signed_area(&r);
-            if area != 0.0 && area.is_finite() {
-                Some((r, area < 0.0))
-            } else {
-                tally.flat_rings += 1;
-                None
-            }
+        .map(|r| {
+            let outer = crate::filegdb::signed_area(&r) < 0.0;
+            (r, outer)
         })
         .collect();
     (!rings.is_empty()).then(|| crate::io::group_rings(rings))

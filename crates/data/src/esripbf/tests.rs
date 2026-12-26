@@ -151,20 +151,97 @@ fn a_ring_without_area_is_left_out_and_said() {
     assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedRing));
 }
 
+/// A transform as services send it for a layer with heights and measures: a scale and an origin for
+/// X, Y, M and Z, in the proto's order.
+fn zm_transform(m: [f64; 2], z: [f64; 2]) -> Vec<u8> {
+    let four = |at: usize| {
+        message(2 + at as u64, &[double(1, [1.0, 0.0][at]), double(2, [1.0, 0.0][at]), double(3, m[at]), double(4, z[at])].concat())
+    };
+    message(12, &[number(1, 1), four(0), four(1)].concat())
+}
+
+/// The heights and measures of a row.
+fn zm_of(ds: &Dataset, row: usize) -> (Option<Vec<f64>>, Option<Vec<f64>>) {
+    let row = ds.features.row(row).unwrap();
+    let zm = row.zm();
+    (zm.and_then(|zm| zm.z()).map(<[f64]>::to_vec), zm.and_then(|zm| zm.m()).map(<[f64]>::to_vec))
+}
+
 #[test]
-fn z_and_m_are_dropped_and_said_even_when_they_are_all_alike() {
+fn heights_and_measures_are_each_vertex_s_own_and_kept() {
     let bytes = answer(&[
+        number(7, POLYLINE),
+        number(10, 1),
+        number(11, 1),
+        lonlat(),
+        zm_transform([0.5, -10.0], [0.25, -100.0]),
+        // X and Y are differences, Z and M aren't: 0, 1 in; heights 0, 1; measures 0, -9.5.
+        feature(&[geometry(&[2, 1], &[4, 6, 400, 20, 1, 1, 404, 1, 9, 9, 408, 22])]),
+        // A vertex without a height or a measure is sent as 0; one of two missing is still missing.
+        feature(&[geometry(&[2], &[4, 6, 0, 0, 1, 1, 404, 0])]),
+        // Neither anywhere: no heights or measures at all.
+        feature(&[geometry(&[1], &[4, 6, 0, 0])]),
+    ]);
+    let (ds, report) = read(&bytes, "t").unwrap();
+    assert!(report.messages.is_empty() && !ds.zm_dropped, "{:?}", report.messages);
+    assert_eq!(ds.features[0].geometry, Some(Geometry::Line(vec![vec![c(4.0, 6.0), c(5.0, 7.0)], vec![c(9.0, 9.0)]])));
+    assert_eq!(zm_of(&ds, 0), (Some(vec![0.0, 1.0, 2.0]), Some(vec![0.0, -9.5, 1.0])));
+    let (z, m) = zm_of(&ds, 1);
+    let z = z.unwrap();
+    assert!(z[0].is_nan() && z[1] == 1.0 && m.is_none(), "{z:?} {m:?}");
+    assert!(ds.features.row(2).unwrap().zm().is_none());
+}
+
+#[test]
+fn a_zero_height_is_a_height_where_the_lowest_value_is_zero() {
+    let bytes = answer(&[
+        number(7, POINT),
         number(10, 1),
         number(11, 1),
         lonlat(),
         transform(false, 1.0, 0.0, 0.0),
-        feature(&[geometry(&[], &[4, 6, 100, 3])]),
-        feature(&[geometry(&[], &[1, 1, 100, 3])]),
+        feature(&[geometry(&[], &[4, 6, 0, 0])]),
+        feature(&[geometry(&[], &[4, 6, 100, 25])]),
     ]);
+    let (ds, _) = read(&bytes, "t").unwrap();
+    assert_eq!(zm_of(&ds, 0), (Some(vec![0.0]), Some(vec![0.0])));
+    assert_eq!(zm_of(&ds, 1), (Some(vec![100.0]), Some(vec![25.0])));
+}
+
+#[test]
+fn a_ring_left_out_takes_its_heights_with_it() {
+    // Three points on a line, a clockwise square and a second one.
+    let flat = [0, 0, 1, 5, 0, 1, 5, 0, 1];
+    let square = [0, 0, 2, 0, 10, 3, 10, 0, 4, 0, -10, 5, -10, 0, 6];
+    let other = [20, 0, 7, 0, 10, 8, 10, 0, 9, 0, -10, 10, -10, 0, 11];
+    let coords = [&flat[..], &square, &other].concat();
+    let bytes =
+        answer(&[number(7, POLYGON), number(10, 1), lonlat(), transform(false, 1.0, 0.0, 0.0), feature(&[geometry(&[3, 5, 5], &coords)])]);
     let (ds, report) = read(&bytes, "t").unwrap();
-    assert_eq!(ds.features[0].geometry, Some(Geometry::Point(c(4.0, 6.0))));
-    assert!(ds.zm_dropped);
-    assert_eq!(report.messages, [crate::loss::Note::loss(crate::loss::LossCode::DroppedZm, crate::zm_note(Some(2)))]);
+    // The flat ring's heights (1) are gone, and the others stay with their vertices.
+    assert_eq!(zm_of(&ds, 0).0, Some((2..=11).map(f64::from).collect()));
+    assert_eq!(report.messages.len(), 1);
+}
+
+#[test]
+fn heights_take_their_memory_from_the_room_and_must_be_numbers() {
+    let transform = Transform { given: true, ..Transform::default() };
+    let bytes = [message(2, &packed([1, 1])), message(3, &packed([1, 1, 5, 1, 1, 6].map(zz)))].concat();
+    let reading = Reading { kind: POLYLINE, transform: &transform, has_z: true, has_m: false };
+    // Two parts of a vertex of three numbers, then the two heights joined.
+    let need = 2 * (PART_BYTES + BLOCK_BYTES + 24) + 16;
+    assert!(read_geometry(&bytes, &reading, &mut Tally { geometry_room: need, ..Tally::default() }).is_ok());
+    assert!(read_geometry(&bytes, &reading, &mut Tally { geometry_room: need - 1, ..Tally::default() }).is_err());
+    // One XYZM part of two vertices: coordinates, heights, measures, plus peak buffer when Zm::new joins them.
+    let zm_bytes = [message(2, &packed([2])), message(3, &packed([1, 1, 5, 7, 1, 1, 6, 8].map(zz)))].concat();
+    let zm_reading = Reading { kind: POLYLINE, transform: &transform, has_z: true, has_m: true };
+    let zm_need = PART_BYTES + 2 * BLOCK_BYTES + 2 * 32 + 4 * 8;
+    assert!(read_geometry(&zm_bytes, &zm_reading, &mut Tally { geometry_room: zm_need, ..Tally::default() }).is_ok());
+    assert!(read_geometry(&zm_bytes, &zm_reading, &mut Tally { geometry_room: zm_need - 1, ..Tally::default() }).is_err());
+    let transform = Transform { given: true, scale: [1.0, 1.0, 1.0, f64::MAX], ..Transform::default() };
+    let reading = Reading { kind: POLYLINE, transform: &transform, has_z: true, has_m: false };
+    let e = read_geometry(&bytes, &reading, &mut Tally::default()).unwrap_err().to_string();
+    assert!(e.contains("not a finite number"), "{e}");
 }
 
 #[test]
@@ -195,20 +272,21 @@ fn field_aliases_are_kept_unless_empty_or_the_name() {
 #[test]
 fn a_page_read_within_a_limit_counts_what_the_features_kept_lost() {
     let bytes = answer(&[
-        number(10, 1),
+        number(7, POLYGON),
         lonlat(),
         transform(false, 1.0, 0.0, 0.0),
-        feature(&[geometry(&[], &[4, 6, 100])]),
-        feature(&[geometry(&[], &[1, 1, 100])]),
-        feature(&[geometry(&[], &[2, 2, 100])]),
+        feature(&[geometry(&[3], &[0, 0, 5, 0, 5, 0])]),
+        feature(&[geometry(&[3], &[0, 0, 5, 0, 5, 0])]),
+        feature(&[geometry(&[3], &[0, 0, 5, 0, 5, 0])]),
     ]);
     let page = read_page_within(&bytes, "t", 1).unwrap();
-    assert_eq!((page.dataset.features.len(), page.left_out, page.losses.with_zm), (1, 2, 1));
-    assert_eq!(page.losses.messages(), [crate::loss::Note::loss(crate::loss::LossCode::DroppedZm, crate::zm_note(Some(1)))]);
+    assert_eq!((page.dataset.features.len(), page.left_out, page.losses.flat_rings), (1, 2, 1));
+    let said = page.losses.messages();
+    assert!(said.len() == 1 && said[0].starts_with("1 polygon rings"), "{said:?}");
     assert!(page.report.messages.is_empty(), "the losses are said apart: {:?}", page.report.messages);
     // Within a limit it doesn't reach, the whole page.
     let page = read_page_within(&bytes, "t", 3).unwrap();
-    assert_eq!((page.dataset.features.len(), page.left_out, page.losses.with_zm), (3, 0, 3));
+    assert_eq!((page.dataset.features.len(), page.left_out, page.losses.flat_rings), (3, 0, 3));
     let all = read_page(&bytes, "t").unwrap();
     assert_eq!((all.left_out, all.memory), (0, page.memory));
     assert!(read_page_within(&bytes, "t", 1).unwrap().memory < all.memory);
@@ -429,12 +507,13 @@ fn line_parts(lengths: &[u64], coords: &[i64]) -> Vec<u8> {
 #[test]
 fn geometries_take_their_memory_from_one_room_for_the_whole_answer() {
     let transform = Transform { given: true, ..Transform::default() };
-    let shape = Shape { kind: POLYLINE, transform: &transform, has_z: false, has_m: false };
+    let shape = Reading { kind: POLYLINE, transform: &transform, has_z: false, has_m: false };
     // Room for ten one-vertex parts, the answer's geometries together.
     let each = PART_BYTES + std::mem::size_of::<Coord>();
     let mut tally = Tally { geometry_room: 10 * each, ..Tally::default() };
     let six = line_parts(&[1; 6], &[1, 1].repeat(6));
-    let Some(Geometry::Line(parts)) = read_geometry(&six, &shape, &mut tally).unwrap() else { panic!("not a line") };
+    let read = read_geometry(&six, &shape, &mut tally).unwrap().unwrap();
+    let Geometry::Line(parts) = read.geometry() else { panic!("not a line") };
     assert_eq!(parts.len(), 6);
     let e = read_geometry(&six, &shape, &mut tally).unwrap_err().to_string();
     assert!(e.contains("the geometries would take more than 1024 MB"), "{e}");
@@ -443,7 +522,7 @@ fn geometries_take_their_memory_from_one_room_for_the_whole_answer() {
 #[test]
 fn a_point_with_a_second_part_is_refused_before_the_rest_is_read() {
     let transform = Transform { given: true, ..Transform::default() };
-    let shape = Shape { kind: POINT, transform: &transform, has_z: false, has_m: false };
+    let shape = Reading { kind: POINT, transform: &transform, has_z: false, has_m: false };
     // The second part's coordinates aren't even there: the refusal comes first.
     let e = read_geometry(&line_parts(&[1, 1], &[1, 1]), &shape, &mut Tally::default()).unwrap_err().to_string();
     assert!(e.contains("a point has more than one vertex"), "{e}");
@@ -452,7 +531,7 @@ fn a_point_with_a_second_part_is_refused_before_the_rest_is_read() {
 #[test]
 fn text_values_take_their_memory_from_one_room_for_the_whole_answer() {
     let transform = Transform::default();
-    let shape = Shape { kind: POINT, transform: &transform, has_z: false, has_m: false };
+    let shape = Reading { kind: POINT, transform: &transform, has_z: false, has_m: false };
     let columns = [Some((0, Kind::Text))];
     // 1e300 is 11 bytes of the answer and 301 digits as text.
     let huge = real(1e300);
@@ -808,7 +887,7 @@ fn text_is_taken_from_the_room_at_its_size_once_read_before_it_is_made() {
         assert_eq!(lossy_len(bytes), String::from_utf8_lossy(bytes).len(), "{bytes:?}");
     }
     let transform = Transform::default();
-    let shape = Shape { kind: POINT, transform: &transform, has_z: false, has_m: false };
+    let shape = Reading { kind: POINT, transform: &transform, has_z: false, has_m: false };
     let columns = [Some((0, Kind::Text))];
     // Ten bytes sent, thirty once read: room for the bytes sent isn't enough.
     let cell = message(1, &message(1, &[0xff; 10]));
@@ -824,10 +903,10 @@ fn text_is_taken_from_the_room_at_its_size_once_read_before_it_is_made() {
 #[test]
 fn a_multipoint_of_one_part_keeps_its_points() {
     let transform = Transform { given: true, upper_left: false, ..Transform::default() };
-    let shape = Shape { kind: MULTIPOINT, transform: &transform, has_z: false, has_m: false };
+    let shape = Reading { kind: MULTIPOINT, transform: &transform, has_z: false, has_m: false };
     let one = line_parts(&[2], &[1, 1, 1, 1]);
     let two = line_parts(&[1, 1], &[1, 1, 2, 2]);
-    let points = |bytes: &[u8]| read_geometry(bytes, &shape, &mut Tally::default()).unwrap();
+    let points = |bytes: &[u8]| read_geometry(bytes, &shape, &mut Tally::default()).unwrap().map(|s| s.into_parts().0);
     assert_eq!(points(&one), Some(Geometry::MultiPoint(vec![c(1.0, 1.0), c(2.0, 2.0)])));
     assert_eq!(points(&two), Some(Geometry::MultiPoint(vec![c(1.0, 1.0), c(2.0, 2.0)])));
 }
@@ -835,7 +914,7 @@ fn a_multipoint_of_one_part_keeps_its_points() {
 #[test]
 fn a_multipoint_of_several_parts_takes_its_joined_points_from_the_room() {
     let transform = Transform { given: true, upper_left: false, ..Transform::default() };
-    let shape = Shape { kind: MULTIPOINT, transform: &transform, has_z: false, has_m: false };
+    let shape = Reading { kind: MULTIPOINT, transform: &transform, has_z: false, has_m: false };
     let two = line_parts(&[1, 1], &[1, 1, 2, 2]);
     let vertex = std::mem::size_of::<Coord>();
     // The two parts fit; the joined list of their two points doesn't.
