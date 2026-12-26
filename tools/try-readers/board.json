@@ -55,14 +55,14 @@
 "One single run on files the builders never saw, scored as it came. Every value, window and pixel that had a reference answer is right. The one check that failed is a text type that NetCDF’s own library lists without a name and ncdump can’t print. 144 are small files with odd cases, and 20 are real MODIS files."
 ],
 [
-"Unseen NASA and Copernicus files open",
-"Last step",
-"Up to 123 fresh files, chosen by a draw that was written down before anyone looked at a list. 31 of them, from ICESat-2, GEDI, SMAP and VIIRS among others, need a NASA token."
+"Unseen NASA, Copernicus and NOAA files read right",
+"85 of 91 files, 89 after review",
+"One run, on files drawn at random after the readers were finished. The true fault is one weather field with 30 points off by the last binary digit, now being fixed. In 4 files the checker’s own program was wrong. In 1, ncdump took too long to finish a text comparison. ICESat-2, GEDI, SMAP and VIIRS are untested until there is a NASA token."
 ],
 [
 "GRIB2 files packed with JPEG 2000 read right",
-"8 of 18 files, none wrong",
-"First blind run on 18 NOAA files drawn at random. Everything it reads is identical to the European weather centre’s reader: 1,223 fields, 151 million values. The other 10 files use Gaussian, polar or Mercator grids, which this version refused with a reason. A new version reads those too and is being tested."
+"24 of 24 files open",
+"In the final check on unseen NOAA files, 3,688 of 3,689 fields match the European weather centre’s reader, over 1.16 billion values. The first blind run read 8 of 18 files, because Gaussian, polar and Mercator grids were missing. They work now, and so do Lambert grids."
 ],
 [
 "Opens in RustGIS on desktop, browser and phone",
