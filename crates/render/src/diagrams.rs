@@ -13,6 +13,7 @@ use rustgis_map::{DiagramLabel, DiagramSettings, Rgba};
 use tiny_skia::{FillRule, LineJoin, PathBuilder, Stroke, Transform};
 
 use crate::Canvas;
+use crate::chart_pixels;
 
 use crate::paint;
 
@@ -175,10 +176,73 @@ pub(crate) fn draw(
     if size < 0.5 {
         return;
     }
+    if let Some(chart) = on_pixels(pm, x, y, d, values, total, size, opacity, ppp, paused, skip) {
+        pm.pixel_op(crate::bands::PixelOp::Chart(chart));
+        return;
+    }
     match d.kind {
         rustgis_map::DiagramKind::Pie => pie(pm, x, y, d, values, total, size, opacity, ppp, paused),
         rustgis_map::DiagramKind::Bar => bars(pm, x, y, d, values, total, size, opacity, ppp, paused, skip),
     }
+}
+
+/// The chart [`draw`] draws, to be drawn straight on the pixels ([`crate::chart_pixels`]): one up to
+/// [`chart_pixels::MAX_SIZE_PX`] on an antialiased canvas that draws pixels, without value labels,
+/// its outline no wider than [`chart_pixels::MAX_WIDTH_PX`] and half of it less than the radius (the
+/// height, for bars).
+/// `None` for any other, drawn with paths.
+fn on_pixels(
+    pm: &Canvas,
+    x: f32,
+    y: f32,
+    d: &DiagramSettings,
+    values: &[(f64, Rgba)],
+    total: f64,
+    size: f32,
+    opacity: f32,
+    ppp: f32,
+    paused: bool,
+    skip: u16,
+) -> Option<chart_pixels::Chart> {
+    if size > chart_pixels::MAX_SIZE_PX || pm.is_recording() || !crate::antialiased() || !(paused || d.labels == DiagramLabel::None) {
+        return None;
+    }
+    // The colours as `paint` gives them.
+    let faded = |c: Rgba| Rgba::new(c.r(), c.g(), c.b(), (f32::from(c.a()) * opacity).round().clamp(0.0, 255.0) as u8);
+    let mut parts = [(0.0, Rgba::new(0, 0, 0, 0)); rustgis_map::diagram::MAX_CATEGORIES];
+    let n = u8::try_from(values.len()).ok().filter(|n| usize::from(*n) <= parts.len())?;
+    let kind = match d.kind {
+        rustgis_map::DiagramKind::Pie => chart_pixels::Kind::Pie { start: d.start_angle },
+        rustgis_map::DiagramKind::Bar => chart_pixels::Kind::Bars,
+    };
+    for (part, (v, colour)) in parts.iter_mut().zip(values) {
+        // A slice's sweep in degrees or a bar's height in pixels, as `pie` and `bars` work them out.
+        let share = match kind {
+            chart_pixels::Kind::Pie { .. } => (v / total * 360.0) as f32,
+            chart_pixels::Kind::Bars => (v / total) as f32 * size,
+        };
+        *part = (share, faded(*colour));
+    }
+    let outlined = d.stroke.a() != 0 && d.stroke_width > 0.0;
+    // An outline past what the pixels draw, or past the chart's middle (its inner edge would cross
+    // the centre: the paths draw that, as tiny-skia strokes it).
+    let width = (d.stroke_width * ppp).max(0.5);
+    if outlined && (width > chart_pixels::MAX_WIDTH_PX || width / 2.0 >= size) {
+        return None;
+    }
+    let back = d.background.filter(|c| c.a() > 0);
+    Some(chart_pixels::Chart {
+        kind,
+        x,
+        y,
+        size,
+        width: if outlined { width } else { 0.0 },
+        stroke: faded(d.stroke),
+        back: back.map(faded),
+        skip,
+        n,
+        parts,
+    })
 }
 
 /// Draws a layer's diagrams on `on`, row 0 first, those of rows `0..rows` that `chart_at` gives
@@ -342,7 +406,7 @@ impl Chart {
 
 /// A bar chart's box at (`x`, `y`), `size` pixels high with `n` bars, as [`bars`] lays it out
 /// (its background's, which holds its bars): left, top, right, bottom.
-fn bar_box(x: f32, y: f32, size: f32, n: usize) -> [f32; 4] {
+pub(crate) fn bar_box(x: f32, y: f32, size: f32, n: usize) -> [f32; 4] {
     let (_, gap, w) = bar_layout(size, n);
     let (left, baseline) = (x - w / 2.0, y + size / 2.0);
     [left - gap, baseline - size - gap, left + w + gap, baseline + gap]
@@ -351,7 +415,7 @@ fn bar_box(x: f32, y: f32, size: f32, n: usize) -> [f32; 4] {
 /// A bar chart of `n` bars at `size` (see [`bars`]): each bar's width, the gap between two, and the
 /// width of the bars together. The cover ([`Cover`]) reads the chart's bars from it as they are
 /// drawn.
-fn bar_layout(size: f32, n: usize) -> (f32, f32, f32) {
+pub(crate) fn bar_layout(size: f32, n: usize) -> (f32, f32, f32) {
     let n = n.max(1) as f32;
     let (bar, gap) = (size / n, size / 16.0);
     (bar, gap, bar * n + gap * (n - 1.0))
@@ -1344,5 +1408,286 @@ mod tests {
         let g1 = ds.features.geometry(0).unwrap().clone();
         let a3 = LayerAnchors::open(&ds, 2, 0, 0, false, "merc", 0).get_or_compute(0, &g1).unwrap();
         assert!((a3.x - 11.0).abs() < 1e-9 && (a3.y - 1.0).abs() < 1e-9);
+    }
+
+    const GROUND: [u8; 4] = [0x9a, 0xa4, 0xb0, 255];
+
+    /// A chart drawn with paths and on the pixels ([`chart_pixels`]), over the same grey ground.
+    fn paths_and_pixels(
+        d: &DiagramSettings,
+        values: &[(f64, Rgba)],
+        total: f64,
+        size: f32,
+        x: f32,
+        y: f32,
+        opacity: f32,
+    ) -> (Canvas, Canvas) {
+        let ground = tiny_skia::Color::from_rgba8(GROUND[0], GROUND[1], GROUND[2], GROUND[3]);
+        let mut paths = Canvas::new(48, 48).unwrap();
+        paths.fill(ground);
+        match d.kind {
+            DiagramKind::Pie => pie(&mut paths, x, y, d, values, total, size, opacity, 1.0, false),
+            DiagramKind::Bar => bars(&mut paths, x, y, d, values, total, size, opacity, 1.0, false, 0),
+        }
+        let mut pixels = Canvas::new(48, 48).unwrap();
+        pixels.fill(ground);
+        let chart = on_pixels(&pixels, x, y, d, values, total, size, opacity, 1.0, false, 0).unwrap();
+        pixels.pixel_op(crate::bands::PixelOp::Chart(chart));
+        (paths, pixels)
+    }
+
+    /// The largest difference of a channel between `a` and `b`, and the sum of the differences and
+    /// the number of channels, over the pixels where either differs from the ground.
+    fn difference(a: &Canvas, b: &Canvas) -> (u8, u64, usize) {
+        let (mut most, mut sum, mut n) = (0u8, 0u64, 0usize);
+        for (p, q) in a.pixmap().data().chunks(4).zip(b.pixmap().data().chunks(4)) {
+            if p == GROUND && q == GROUND {
+                continue;
+            }
+            for (u, v) in p.iter().zip(q) {
+                most = most.max(u.abs_diff(*v));
+                sum += u64::from(u.abs_diff(*v));
+                n += 1;
+            }
+        }
+        (most, sum, n)
+    }
+
+    /// The categories `values` takes, in the palette's colours.
+    fn categories(values: &[f64]) -> Vec<(f64, Rgba)> {
+        values.iter().enumerate().map(|(k, v)| (*v, CATEGORY_COLORS[k % CATEGORY_COLORS.len()])).collect()
+    }
+
+    const SLICES: [&[f64]; 6] = [&[1.0], &[52.0, 48.0], &[50.0, 30.0, 20.0], &[1.0, 99.0], &[10.0, 25.0, 5.0, 40.0, 20.0], &[70.0, 30.0]];
+
+    #[test]
+    fn a_small_chart_on_the_pixels_differs_from_its_paths_only_at_its_edges() {
+        // Every radius up to the largest drawn on the pixels, anchors between pixels, slices of
+        // every kind, outlines from none to wide, with and without a background.
+        for kind in [DiagramKind::Pie, DiagramKind::Bar] {
+            let (mut most, mut sum, mut count) = (0u8, 0u64, 0usize);
+            let mut worst = String::new();
+            let mut by_size = [0u8; 11];
+            // At the largest size drawn on the pixels, where the paths take over: how far apart the
+            // two look there is the step a growing chart shows.
+            let (mut top_sum, mut top_count) = (0u64, 0usize);
+            for width in [0.0, 0.5, 0.75, 1.0, 1.5, 2.5, 4.0] {
+                for back in [None, Some(Rgba::rgb(255, 255, 255))] {
+                    for (at, size) in
+                        [0.6f32, 1.0, 1.5, 2.0, 3.0, 4.0, 5.5, 7.0, 9.0, 12.0, chart_pixels::MAX_SIZE_PX].into_iter().enumerate()
+                    {
+                        for (fx, fy) in [(0.0, 0.0), (0.25, 0.5), (0.5, 0.5), (0.5, 0.73), (0.81, 0.1)] {
+                            for values in SLICES {
+                                for start in [0.0, 37.0] {
+                                    let mut d = settings(kind);
+                                    d.start_angle = start;
+                                    d.background = back;
+                                    d.stroke_width = width;
+                                    if width == 0.0 {
+                                        d.stroke = Rgba::new(0, 0, 0, 0);
+                                    }
+                                    if width / 2.0 >= size {
+                                        continue;
+                                    }
+                                    let total = values.iter().sum();
+                                    let (a, b) = paths_and_pixels(&d, &categories(values), total, size, 24.0 + fx, 24.0 + fy, 1.0);
+                                    let (m, s, n) = difference(&a, &b);
+                                    if m > most {
+                                        worst = format!("width {width} back {back:?} size {size} at +({fx}, {fy}) {values:?} from {start}");
+                                    }
+                                    most = most.max(m);
+                                    if let Some(b) = by_size.get_mut(at) {
+                                        *b = (*b).max(m);
+                                    }
+                                    sum += s;
+                                    count += n;
+                                    if size == chart_pixels::MAX_SIZE_PX {
+                                        top_sum += s;
+                                        top_count += n;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mean = sum as f64 / count.max(1) as f64;
+            eprintln!("{kind:?}: largest {most}, mean {mean:.2}; worst {worst}; largest by size {by_size:?}");
+            let top_mean = top_sum as f64 / top_count.max(1) as f64;
+            eprintln!("{kind:?} at {}: largest {:?}, mean {top_mean:.2}", chart_pixels::MAX_SIZE_PX, by_size.last());
+            assert!(top_mean <= TOP_MEAN, "{kind:?} at the largest size: mean {top_mean:.2}");
+            let largest = if kind == DiagramKind::Pie { PIE_LARGEST } else { BAR_LARGEST };
+            assert!(most <= largest && mean <= MEAN, "{kind:?}: largest {most}, mean {mean:.2}");
+        }
+    }
+
+    /// The most a channel of a chart on the pixels differs from its paths ([`chart_pixels`]), an edge
+    /// pixel's blend (a pie's most at its centre, where the paths let the ground show between two
+    /// slices' blended edges; a bar chart's on a bar far lower than its pixel-wide outline, whose
+    /// top and bottom the paths stroke over each other), the most it differs on average over the
+    /// pixels the chart touches, and that at the largest size drawn on the pixels.
+    const PIE_LARGEST: u8 = 92;
+    const BAR_LARGEST: u8 = 80;
+    const MEAN: f64 = 2.2;
+    const TOP_MEAN: f64 = 1.5;
+    /// The most a channel of the pixel at a pie's centre differs from its paths, the centre on the
+    /// pixel's middle.
+    const CENTRE_LARGEST: u8 = 12;
+
+    #[test]
+    fn a_pie_centred_on_a_pixel_fills_that_pixel_as_its_paths_do() {
+        // Every slice's edges cross the middle of the pixel at the centre: the pixel still takes
+        // the slices, not the ground through them (including when a wide slice is drawn last).
+        let cases: &[&[f64]] = &[&[1.0, 1.0], &[1.0; 3], &[1.0; 4], &[1.0; 5], &[1.0; 6], &[1.0, 100.0, 259.0]];
+        for slices in cases {
+            let d = DiagramSettings { stroke: Rgba::new(0, 0, 0, 0), stroke_width: 0.0, ..settings(DiagramKind::Pie) };
+            let values = categories(slices);
+            let total: f64 = slices.iter().sum();
+            let (paths, pixels) = paths_and_pixels(&d, &values, total, 8.0, 24.5, 24.5, 1.0);
+            let at = (24 * 48 + 24) * 4;
+            let (p, q) = (&paths.pixmap().data()[at..at + 4], &pixels.pixmap().data()[at..at + 4]);
+            let most = p.iter().zip(q).map(|(u, v)| u.abs_diff(*v)).max().unwrap();
+            let from_ground = q.iter().zip(GROUND).map(|(u, v)| u.abs_diff(v)).max().unwrap();
+            eprintln!("{slices:?} at the centre: paths {p:?}, pixels {q:?}");
+            assert!(from_ground > 20 && most <= CENTRE_LARGEST, "{slices:?}: paths {p:?}, pixels {q:?}");
+        }
+    }
+
+    #[test]
+    fn a_pie_slice_does_not_spill_across_the_centre_into_a_neighbouring_pixel() {
+        // With the centre on a pixel corner or edge, neighbouring pixels that lie wholly inside
+        // one slice must match the paths exactly (no centre-floor spill from the opposite slice),
+        // and pixels split along the straight cut stay within rounding of the paths.
+        let values = categories(&[1.0, 1.0]);
+        for start in [0.0, 90.0, 180.0, 270.0] {
+            let d = DiagramSettings { start_angle: start, stroke: Rgba::new(0, 0, 0, 0), stroke_width: 0.0, ..settings(DiagramKind::Pie) };
+            let vertical = start == 0.0 || start == 180.0;
+            for (x, y, check, exact) in [
+                (24.0, 24.0, &[(23u32, 23u32), (24, 23), (23, 24), (24, 24)][..], true),
+                (24.0, 24.5, &[(23, 24), (24, 24)][..], vertical),
+                (24.5, 24.0, &[(24, 23), (24, 24)][..], !vertical),
+            ] {
+                let (paths, pixels) = paths_and_pixels(&d, &values, 2.0, 8.0, x, y, 1.0);
+                for &(col, row) in check {
+                    let at = (row as usize * 48 + col as usize) * 4;
+                    let (p, q) = (&paths.pixmap().data()[at..at + 4], &pixels.pixmap().data()[at..at + 4]);
+                    let most = p.iter().zip(q).map(|(u, v)| u.abs_diff(*v)).max().unwrap();
+                    let limit = if exact { 0 } else { 2 };
+                    assert!(
+                        most <= limit,
+                        "start {start} at ({x}, {y}), pixel ({col}, {row}): paths {p:?}, pixels {q:?} (diff {most} > {limit})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pixel_the_cover_holds_keeps_no_trace_of_what_was_under_the_chart() {
+        // Drawn over black and over white, a chart on the pixels leaves every pixel its cover
+        // marks the same: its own opaque fill, nothing of the ground through it.
+        let (mut held, mut seen) = (0usize, 0usize);
+        for size in [1.6f32, 2.4, 3.3, 5.0, 7.7, 10.1, 12.0, chart_pixels::MAX_SIZE_PX] {
+            for k in 0..25 {
+                let (x, y) = (24.0 + (k % 5) as f32 * 0.2 + 0.03, 24.0 + (k / 5) as f32 * 0.2 + 0.07);
+                for values in SLICES {
+                    for start in [0.0, 13.0, 90.0, 211.0] {
+                        for width in [0.0, 0.75, 2.0] {
+                            for kind in [DiagramKind::Pie, DiagramKind::Bar] {
+                                let mut d = settings(kind);
+                                d.start_angle = start;
+                                d.stroke_width = width;
+                                if kind == DiagramKind::Bar && values.len() > 2 {
+                                    d.background = Some(Rgba::rgb(250, 250, 240));
+                                }
+                                d.size = DiagramSize::Fixed(size);
+                                let (vals, total) = (categories(values), values.iter().sum());
+                                let drawn = |ground: u8| {
+                                    let mut c = Canvas::new(48, 48).unwrap();
+                                    c.fill(tiny_skia::Color::from_rgba8(ground, ground, ground, 255));
+                                    let chart = on_pixels(&c, x, y, &d, &vals, total, size, 1.0, 1.0, false, 0).unwrap();
+                                    c.pixel_op(crate::bands::PixelOp::Chart(chart));
+                                    c
+                                };
+                                let (black, white) = (drawn(0), drawn(255));
+                                let mut cover = Cover::new(&black).unwrap();
+                                let c = Chart::of(x, y, &d, &vals, total, 1.0, 1.0).unwrap();
+                                cover.add(&c, &d, &vals, total, 1.0);
+                                for row in 0..48u32 {
+                                    for col in 0..48u32 {
+                                        seen += 1;
+                                        if cover.all(row as f32, col as f32, col as f32 + 1.0) {
+                                            held += 1;
+                                            assert_eq!(
+                                                black.pixmap().pixel(col, row),
+                                                white.pixmap().pixel(col, row),
+                                                "{kind:?} size {size} at ({x}, {y}), {values:?} from {start}, outline {width}: pixel ({col}, {row})"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(held > seen / 50, "the cover holds {held} of {seen} pixels");
+    }
+
+    #[test]
+    fn charts_on_the_pixels_come_out_the_same_in_bands_and_over_the_whole_frame() {
+        let d = settings(DiagramKind::Pie);
+        let mut bars = settings(DiagramKind::Bar);
+        bars.background = Some(Rgba::rgb(255, 255, 240));
+        let draw_on = |c: &mut Canvas| {
+            for k in 0..3000usize {
+                let (x, y) = ((k * 37 % 1000) as f32 + (k % 7) as f32 * 0.13, (k * 101 % 1000) as f32 + (k % 5) as f32 * 0.21);
+                let values = categories(SLICES[k % SLICES.len()]);
+                let total = values.iter().map(|v| v.0).sum();
+                let d = if k % 3 == 0 { &bars } else { &d };
+                let size = 1.0 + (k % 16) as f32;
+                let chart = on_pixels(c, x, y, d, &values, total, size, 1.0, 1.0, false, 0).unwrap();
+                c.pixel_op(crate::bands::PixelOp::Chart(chart));
+            }
+        };
+        let mut whole = Canvas::new(1024, 1024).unwrap();
+        draw_on(&mut whole);
+        let mut banded = Canvas::new(1024, 1024).unwrap();
+        banded.begin_bands();
+        draw_on(&mut banded);
+        banded.end_bands();
+        assert!(whole.pixmap().data().iter().any(|v| *v > 0));
+        assert!(whole.pixmap().data() == banded.pixmap().data(), "bands differ from the whole frame");
+    }
+
+    #[test]
+    fn what_the_pixels_cannot_draw_is_drawn_with_paths() {
+        let d = settings(DiagramKind::Pie);
+        let vals = [(52.0, CATEGORY_COLORS[0]), (48.0, CATEGORY_COLORS[1])];
+        let c = Canvas::new(64, 64).unwrap();
+        let at = |c: &Canvas, d: &DiagramSettings, size: f32, ppp: f32, paused: bool| {
+            on_pixels(c, 32.0, 32.0, d, &vals, 100.0, size, 1.0, ppp, paused, 0)
+        };
+        assert!(at(&c, &d, 7.0, 1.0, false).is_some());
+        // Too big, or outlined too wide.
+        assert!(at(&c, &d, chart_pixels::MAX_SIZE_PX + 0.5, 1.0, false).is_none());
+        let mut wide = d.clone();
+        wide.stroke_width = 5.0;
+        assert!(at(&c, &wide, 7.0, 1.0, false).is_none());
+        wide.stroke_width = 2.0;
+        assert!(at(&c, &wide, 1.0, 1.0, false).is_none());
+        assert!(at(&c, &wide, 1.5, 1.0, false).is_some());
+        // Value labels, unless paused.
+        let mut labelled = d.clone();
+        labelled.labels = DiagramLabel::Value;
+        assert!(at(&c, &labelled, 7.0, 1.0, false).is_none());
+        assert!(at(&c, &labelled, 7.0, 1.0, true).is_some());
+        // A recording (a vector export).
+        let rec = Canvas::recording(64, 64).unwrap();
+        assert!(at(&rec, &d, 7.0, 1.0, false).is_none());
+        // Without antialiasing.
+        let _off = crate::Antialias::set(false);
+        assert!(at(&c, &d, 7.0, 1.0, false).is_none());
     }
 }

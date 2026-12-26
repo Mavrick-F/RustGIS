@@ -12,6 +12,7 @@ mod bands;
 mod block;
 pub mod cancel;
 mod canvas;
+mod chart_pixels;
 mod diagrams;
 mod effects;
 pub mod families;
