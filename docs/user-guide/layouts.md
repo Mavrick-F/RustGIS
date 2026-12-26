@@ -583,8 +583,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Svalbard's wider zones included). Another system is refused while MGRS labels are on, and a UTM
   zone typed as WKT or a PROJ string isn't read as one; a switch to a graticule turns them off. A
   square is named where all of its label fits in it, clear of the edge labels: a frame too small
-  for one names none, and nor does a frame north of 84° N or south of 80° S, where MGRS leaves
-  UTM for the polar grids (UPS), though its lines are drawn. Across the Equator, the squares on the other side are named as MGRS names
+  for one names none. A frame centred north of 84° N or south of 80° S, where MGRS leaves UTM
+  for the polar grids (UPS), is drawn in the UPS grid of that pole, unless a UTM zone is typed or
+  the map is in one, and its squares are named by the half's letter and their own letters, such as
+  `Z AH`. Across the Equator, the squares on the other side are named as MGRS names
   them there. On a frame across a zone's edge, only the zone the grid is in has its squares named,
   as the lines past its edge are that zone's eastings and northings carried on, not the next
   zone's. From a command: `layout.update={"element":1,"grid":{"type":"measured","mgrs":true}}`. A

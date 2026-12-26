@@ -7083,6 +7083,52 @@ fn measured_grids_draw_eastings_and_northings() {
     assert_eq!((nice_step(2000.0, 1.0), nice_step(7000.0, 1.0), nice_step(1.0, 1.0)), (500.0, 1000.0, 1.0));
 }
 
+/// Past 84° N and 80° S, where MGRS leaves UTM, a measured grid labelled as MGRS is in that
+/// pole's UPS grid, and names the squares as MGRS does there, with no zone number.
+#[test]
+fn mgrs_labels_name_the_polar_squares() {
+    use rustgis_map::layout::{Grid, GridKind};
+    let mut map = Map::new("m");
+    map.projection = rustgis_map::Projection::Custom("EPSG:32661".into());
+    let mut south = Map::new("s");
+    south.projection = rustgis_map::Projection::Custom("EPSG:32761".into());
+    let g = Grid { kind: GridKind::Measured, mgrs: true, ..Grid::default() };
+    for (map, center, epsg, halves) in
+        [(&map, Coord::new(10.0, 87.0), 32661, ['Y', 'Z']), (&south, Coord::new(-30.0, -86.0), 32761, ['A', 'B'])]
+    {
+        let crs = measured_crs(&g, map, center).unwrap();
+        assert_eq!(crs.epsg(), epsg);
+        let tr = crs.transformer().unwrap();
+        let view = View {
+            width: 80.0 * PT_PER_MM,
+            height: 80.0 * PT_PER_MM,
+            pixels_per_point: 1.0,
+            camera: frame_camera(map, center, 4_000_000.0, 0.0, 0.0),
+            sky: false,
+        };
+        let squares = mgrs_squares(map, &view, None, 0, &tr, |_| (30.0, 12.0));
+        assert!(squares.len() >= 2, "{squares:?}");
+        for (text, x, y) in &squares {
+            let at = map.to_lonlat(view.camera.to_map(f64::from(*x), f64::from(*y), view.width, view.height)).unwrap();
+            assert_eq!(&rustgis_geom::to_mgrs(at, 0).unwrap().to_string(), text);
+            assert!(text.starts_with(halves), "{text}");
+        }
+        // The frame's drawn grid names them too: a system typed or the map's zone still wins.
+        let named = Grid { crs: Some("EPSG:32633".into()), ..g.clone() };
+        assert_eq!(measured_crs(&named, map, center).map(|c| c.epsg()), Some(32633));
+    }
+    // UPS from 84° N on and south of 80° S, UTM up to those; a map in a UTM zone keeps it.
+    let web = Map::new("w");
+    let at = |m: &Map, lat: f64| measured_crs(&g, m, Coord::new(10.0, lat)).map(|c| c.epsg());
+    assert_eq!([84.0, 83.9, -80.0, -80.1].map(|lat| at(&web, lat)), [Some(32661), Some(32633), Some(32732), Some(32761)]);
+    let mut utm = Map::new("u");
+    utm.projection = rustgis_map::Projection::Custom("EPSG:32633".into());
+    assert_eq!(at(&utm, 87.0), Some(32633));
+    // Without MGRS labels a measured grid stays in a UTM zone, as before.
+    let plain = Grid { mgrs: false, ..g };
+    assert_eq!(measured_crs(&plain, &web, Coord::new(10.0, 85.0)).map(|c| c.epsg()), Some(32632));
+}
+
 /// A measured grid labelled as MGRS names each 100 km square that shows, by its grid zone
 /// designation and letters, where the label fits in it: one square over Winterthur at
 /// 1:25,000, several at 1:2,000,000, each label in the square it names; in zone 32 only on a

@@ -201,7 +201,8 @@ pub(super) enum Edge {
 
 /// The coordinate system of a measured grid on `map`: the grid's own, else the map's when it is
 /// projected, else the WGS 84 UTM zone at `center` (longitude/latitude). With MGRS labels, only a
-/// WGS 84 UTM zone: the one named, else the map's when it is one, else MGRS's zone at `center`.
+/// WGS 84 UTM zone: the one named, else the map's when it is one, else MGRS's zone at `center`,
+/// or past 84° N and 80° S, where MGRS leaves UTM, the UPS grid of that pole.
 /// `None` for one that can't be read or isn't projected.
 pub fn measured_crs(g: &Grid, map: &Map, center: Coord) -> Option<rustgis_data::raster::Crs> {
     use rustgis_data::raster::Crs;
@@ -229,6 +230,8 @@ pub fn measured_crs(g: &Grid, map: &Map, center: Coord) -> Option<rustgis_data::
                 let c = Coord::new((center.x + 180.0).rem_euclid(360.0) - 180.0, center.y);
                 match rustgis_geom::utm::utm_zone(c).filter(|_| g.mgrs) {
                     Some(zone) => utm((zone, center.y >= 0.0)),
+                    // (No zone at a finite latitude: past the zones, at a pole.)
+                    None if g.mgrs && c.is_finite() => Crs::from_epsg(u32::from(if center.y >= 0.0 { UPS_NORTH } else { UPS_SOUTH })),
                     None => Crs::from_epsg(rustgis_map::layout::utm_epsg(center.x, center.y)),
                 }
             },
@@ -516,9 +519,14 @@ pub(super) fn plan_grid(size: (f32, f32), map: &Map, view: &View, g: &Grid, comm
             let crs = measured_crs(g, map, center)?;
             let tr = crs.transformer().ok()?;
             measured_lines(g, &tr, &lonlats, comma, &mut lines);
+            // The grid's UTM zone, or 0 for a UPS grid, as MGRS writes no zone number there.
+            let zone = match crs.epsg() {
+                UPS_NORTH | UPS_SOUTH => Some(0),
+                code => rustgis_map::layout::utm_zone_of(&code.to_string()).map(|(zone, _)| zone),
+            };
             if g.mgrs
                 && g.labels
-                && let Some((zone, _)) = rustgis_map::layout::utm_zone_of(&crs.epsg().to_string())
+                && let Some(zone) = zone
             {
                 let size = |s: &str| (text::measure(s, MGRS_LABEL_PT * k, true), MGRS_LABEL_PT * k * 1.33 * 1.2);
                 squares = mgrs_squares(map, view, globe.as_ref(), zone, &tr, size);
@@ -642,13 +650,18 @@ pub(super) const MGRS_LABEL_PT: f32 = 10.0;
 /// The places across and down a frame where [`mgrs_squares`] looks which square shows.
 pub(super) const MGRS_SAMPLES: u32 = 32;
 
-/// Where a measured grid in UTM zone `zone` (`tr` its transformer) names its MGRS 100 km squares on
+/// WGS 84's UPS grids, north and south.
+const UPS_NORTH: u16 = 32_661;
+const UPS_SOUTH: u16 = 32_761;
+
+/// Where a measured grid in UTM zone `zone`, or a UPS grid for zone 0 (`tr` its transformer), names its MGRS 100 km squares on
 /// a frame showing `map` in `view` (through `globe` on a globe, as its lines): each square of the
 /// zone, and of each latitude band, that shows, by its grid zone designation and letters
 /// (`32T MT`), at the middle of what shows of it, in the frame's points. Only where all of the
 /// label, `size(text)` points across and down, stays in its square and well inside the frame,
 /// clear of the edge labels. Squares the zone's eastings reach past its edges (a frame across two
-/// zones) are named in the other zone, so not here.
+/// zones) are named in the other zone, so not here. A UPS grid's squares are named by their polar
+/// half and letters (`Z AH`), with no zone number.
 pub(super) fn mgrs_squares(
     map: &Map,
     view: &View,
@@ -665,14 +678,17 @@ pub(super) fn mgrs_squares(
         let c = crate::mapgrid::at(map, view, globe, sx, sy)?;
         // (A copy of the world past ±180° is the same place.)
         let c = Coord::new((c.x + 180.0).rem_euclid(360.0) - 180.0, c.y);
-        if utm::utm_zone(c)? != zone {
+        // Zone 0 is UPS's, which has the places no UTM zone does.
+        if utm::utm_zone(c).unwrap_or(0) != zone {
             return None;
         }
-        let band = utm::latitude_band(c.y)?;
+        // The latitude band, or in the polar areas the half's letter.
+        let band = if zone == 0 { rustgis_geom::to_mgrs(c, 0)?.to_string().chars().next()? } else { utm::latitude_band(c.y)? };
         let p = tr.from_lonlat(c)?;
         // Across the Equator from the grid's hemisphere, the northing MGRS gives there: the other
         // hemisphere's, 10,000 km apart.
         let y = match (c.y < 0.0, p.y) {
+            _ if zone == 0 => p.y,
             (true, y) if y < 0.0 => y + 10_000_000.0,
             (false, y) if y >= 10_000_000.0 => y - 10_000_000.0,
             (_, y) => y,
@@ -693,11 +709,18 @@ pub(super) fn mgrs_squares(
     }
     let mut out = Vec::new();
     for ((e, n, band), (sx, sy, count)) in seen {
-        let mid = |k: i64| (k as f64 + 0.5) * 100_000.0;
-        let Some((column, row)) = utm::square_letters(zone, mid(e), mid(n)) else { continue };
-        let text = format!("{zone:02}{band} {column}{row}");
-        let (tw, th) = size(&text);
         let (cx, cy) = (sx / f64::from(count), sy / f64::from(count));
+        let text = if zone == 0 {
+            // UPS's letters are those of the place at the label's middle, in the square.
+            let at = crate::mapgrid::at(map, view, globe, cx, cy).filter(|_| square(cx, cy) == Some((e, n, band)));
+            let Some(name) = at.and_then(|c| rustgis_geom::to_mgrs(c, 0)) else { continue };
+            name.to_string()
+        } else {
+            let mid = |k: i64| (k as f64 + 0.5) * 100_000.0;
+            let Some((column, row)) = utm::square_letters(zone, mid(e), mid(n)) else { continue };
+            format!("{zone:02}{band} {column}{row}")
+        };
+        let (tw, th) = size(&text);
         let (hw, hh) = (f64::from(tw) / 2.0 + 2.0, f64::from(th) / 2.0 + 2.0);
         // Clear of the edges' labels: three label heights in from each edge.
         let margin = 3.0 * f64::from(th);
