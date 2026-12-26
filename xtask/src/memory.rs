@@ -428,10 +428,12 @@ type Values = Vec<(String, f64)>;
 /// How many times a value over its limit is measured in all.
 const ROUNDS: usize = 3;
 
-/// The measured values over their limits, which are measured again before they fail.
+/// The measured values over their limits, which are measured again before they fail: all of them
+/// when the load is, since a load that read high left what the others add too low.
 fn past_limit(measured: &[(String, f64)], limits: &[(String, f64)]) -> Vec<String> {
     let over = |name: &str, value: f64| limits.iter().any(|(n, limit)| n == name && value > *limit);
-    measured.iter().filter(|(name, value)| over(name, *value)).map(|(name, _)| name.clone()).collect()
+    let all = measured.iter().any(|(name, value)| name == LOAD && over(name, *value));
+    measured.iter().filter(|(name, value)| all || over(name, *value)).map(|(name, _)| name.clone()).collect()
 }
 
 /// Whether the scenario named `scenario` is run again for the values `names`: those it gives, the
@@ -451,7 +453,7 @@ fn settle(measured: &mut [(String, f64)], names: &[String], rounds: &[Vec<(Strin
         let all = values.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(", ");
         values.sort_by(f64::total_cmp);
         *value = values.get(values.len() / 2).copied().unwrap_or(*value);
-        said.push(format!("{name}: over its limit at first, so measured {} times: {all} MiB; {value:.1} is checked", values.len()));
+        said.push(format!("{name}: measured {} times, as over a limit at first: {all} MiB; {value:.1} is checked", values.len()));
     }
     said
 }
@@ -846,8 +848,15 @@ mod tests {
         assert_eq!(names, ["vpc_added_mib"]);
         let said = settle(&mut measured, &names, &[v(57.0, 40.0), v(58.8, 40.0)]);
         assert_eq!(measured, v(58.8, 0.1), "a value within its limit keeps its first reading");
-        assert_eq!(said, ["vpc_added_mib: over its limit at first, so measured 3 times: 65.2, 57.0, 58.8 MiB; 58.8 is checked"]);
+        assert_eq!(said, ["vpc_added_mib: measured 3 times, as over a limit at first: 65.2, 57.0, 58.8 MiB; 58.8 is checked"]);
         assert!(compare(&measured, &limits).0.is_empty());
+        // A load that read high: what the scenario adds is measured again too, and fails.
+        let mut high = v(48.0, 0.1);
+        high[0].1 = 130.0;
+        let all = past_limit(&high, &limits);
+        assert_eq!(all, [LOAD, "vpc_added_mib", GROWTH]);
+        settle(&mut high, &all, &[v(70.0, 0.1), v(69.0, 0.1)]);
+        assert_eq!(high, v(69.0, 0.1));
         // One that holds more fails still, though one reading comes out under the limit.
         let mut measured = v(70.0, 0.1);
         settle(&mut measured, &names, &[v(64.0, 0.1), v(69.0, 0.1)]);
