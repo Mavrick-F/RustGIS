@@ -65,7 +65,8 @@ struct MissingInputs {
     layers: HashSet<String>,
     tables: HashSet<String>,
     /// Automatically renamed inputs still need a choice if several maps offer the name.
-    renamed: HashSet<String>,
+    /// A reselected name confirms only this live map and layer.
+    renamed: HashMap<String, Option<(u64, u64)>>,
 }
 
 impl MissingInputs {
@@ -82,6 +83,12 @@ impl MissingInputs {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum InputRevision {
+    SameInputs,
+    EarlierChoice,
 }
 
 #[derive(Default)]
@@ -102,9 +109,9 @@ pub struct ModelDesigner {
     pub graph: ModelGraph,
     /// The graph as last opened or saved, to tell unsaved changes.
     saved: ModelGraph,
-    /// Only revisions opened or saved here with the same input choices can
-    /// confirm a rename after project Undo. Another editor can reuse node ids.
-    saved_revisions: std::collections::VecDeque<u64>,
+    /// All revisions opened or saved here are safe to revisit after project
+    /// Undo. Only those with unchanged inputs can confirm a layer rename.
+    saved_revisions: HashMap<u64, InputRevision>,
     /// Live names by layer identity at the previous refresh.
     layer_names: HashMap<u64, String>,
     /// Missing inputs still referenced by the canvas or its history. None means
@@ -263,10 +270,13 @@ impl ModelDesigner {
         };
         self.edit();
         let id = model::new_id(&self.graph, prefix(n.kind));
-        for missing in [&mut self.missing_nodes.layers, &mut self.missing_nodes.tables, &mut self.missing_nodes.renamed] {
+        for missing in [&mut self.missing_nodes.layers, &mut self.missing_nodes.tables] {
             if missing.contains(&n.id) {
                 missing.insert(id.clone());
             }
+        }
+        if let Some(binding) = self.missing_nodes.renamed.get(&n.id).copied() {
+            self.missing_nodes.renamed.insert(id.clone(), binding);
         }
         let copy = ModelNode { id: id.clone(), x: n.x + 24.0, y: n.y + 24.0, ..n };
         self.graph.nodes.push(copy);
@@ -448,7 +458,7 @@ fn load_saved(app: &mut RustGisApp, name: &str) -> Result<(), String> {
     let imported = !app.session.item_trusted("model", &m.name);
     let n = m.name.clone();
     app.mb.load(&n, Some(n.clone()), graph, imported);
-    app.mb.saved_revisions.push_back(app.session.project.model_revision(&n));
+    app.mb.saved_revisions.insert(app.session.project.model_revision(&n), InputRevision::SameInputs);
     follow_layer_renames(app);
     Ok(())
 }
@@ -511,7 +521,7 @@ fn follow_layer_renames(app: &mut RustGisApp) {
     let current = mb
         .saved_as
         .as_ref()
-        .filter(|name| mb.saved_revisions.contains(&project.model_revision(name)))
+        .filter(|name| mb.saved_revisions.get(&project.model_revision(name)) == Some(&InputRevision::SameInputs))
         .and_then(|name| project.models.iter().find(|m| m.name.eq_ignore_ascii_case(name)))
         .and_then(|m| m.graph.as_ref());
     let restored = mb
@@ -670,7 +680,7 @@ fn apply_input_renames(
             };
             if let Some(new) = new {
                 lost.forget(&node.id);
-                lost.renamed.insert(node.id.clone());
+                lost.renamed.insert(node.id.clone(), None);
                 layer.clone_from(new);
                 changed = true;
             } else if vanished.contains(&key) {
@@ -697,6 +707,19 @@ fn input_choices(graph: &ModelGraph) -> impl Iterator<Item = (&str, Option<&str>
 /// Saves the canvas as a project model.
 fn save(app: &mut RustGisApp) -> bool {
     follow_layer_renames(app);
+    if let Some(saved) = &app.mb.saved_as
+        && !app.mb.saved_revisions.contains_key(&app.session.project.model_revision(saved))
+        && let Some(model) = app.session.project.models.iter().find(|m| m.name.eq_ignore_ascii_case(saved))
+        && model.graph.as_ref().is_none_or(|graph| !input_choices(graph).eq(input_choices(&app.mb.graph)))
+    {
+        let warning = crate::i18n::fmt(
+            "Saved inputs changed outside this canvas. Close and reopen '{name}' to review them before saving.",
+            &[("name", saved)],
+        );
+        app.mb.log(warning.clone(), LogKind::Error);
+        app.session.notify(warning, true);
+        return false;
+    }
     let name = app.mb.name.trim().to_string();
     let name = if name.is_empty() { untitled(app) } else { name };
     let mut p = json!({"name": app.mb.saved_as.clone().unwrap_or_else(|| name.clone()), "graph": app.mb.graph});
@@ -709,15 +732,23 @@ fn save(app: &mut RustGisApp) -> bool {
         Ok(v) => {
             let saved = v["model"].as_str().unwrap_or(&name).to_string();
             app.mb.name = saved.clone();
-            if app.mb.saved_as.as_ref().is_none_or(|old| !old.eq_ignore_ascii_case(&saved))
-                || !input_choices(&app.mb.saved).eq(input_choices(&app.mb.graph))
-            {
+            if app.mb.saved_as.as_ref().is_none_or(|old| !old.eq_ignore_ascii_case(&saved)) {
                 app.mb.saved_revisions.clear();
+            } else if !input_choices(&app.mb.saved).eq(input_choices(&app.mb.graph)) {
+                for revision in app.mb.saved_revisions.values_mut() {
+                    *revision = InputRevision::EarlierChoice;
+                }
             }
-            app.mb.saved_revisions.push_back(app.session.project.model_revision(&saved));
-            if app.mb.saved_revisions.len() > UNDO_LIMIT + 1 {
-                app.mb.saved_revisions.pop_front();
+            // Project history and canvas edits have different limits. A new
+            // branch after Undo also drops revisions that are no longer reachable.
+            if !app.mb.saved_revisions.is_empty() {
+                app.mb.saved_revisions = app
+                    .session
+                    .model_history_revisions(&saved)
+                    .filter_map(|id| app.mb.saved_revisions.get(&id).map(|&kind| (id, kind)))
+                    .collect();
             }
+            app.mb.saved_revisions.insert(app.session.project.model_revision(&saved), InputRevision::SameInputs);
             app.mb.saved_as = Some(saved.clone());
             app.mb.saved = app.mb.graph.clone();
             follow_layer_renames(app);
@@ -752,6 +783,13 @@ fn shared_layer_name(project: &rustgis_engine::project::Project, name: &str) -> 
     project.maps.len() > 1 && project.maps.iter().filter(|m| m.layer_by_name(name).is_some()).nth(1).is_some()
 }
 
+fn selected_layer(app: &RustGisApp, name: &str) -> Option<(u64, u64)> {
+    let map = app.session.map();
+    let mut matches = map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name));
+    let layer = matches.next()?;
+    matches.next().is_none().then(|| (map.instance_id(), layer.instance_id()))
+}
+
 /// The picker stores just a name, so clicking a namesake cannot distinguish
 /// the table from a layer, or two layers on the active map.
 fn input_recovery(app: &RustGisApp, name: &str, renamed: bool) -> String {
@@ -761,8 +799,10 @@ fn input_recovery(app: &RustGisApp, name: &str, renamed: bool) -> String {
             "A standalone table also uses '{name}'. Choose a different input or give the layer a unique name and select it again.",
             args,
         )
-    } else if renamed && app.session.map().layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name)).count() == 1 {
+    } else if renamed && selected_layer(app, name).is_some() && shared_layer_name(&app.session.project, name) {
         crate::i18n::fmt("Several maps have a layer named '{name}'. Select the input layer again on the intended map before running.", args)
+    } else if renamed && selected_layer(app, name).is_some() {
+        crate::i18n::fmt("The selected layer changed. Select '{name}' again on the intended map before running.", args)
     } else {
         crate::i18n::fmt(
             "Cannot identify a unique layer named '{name}'. Choose a different input or give the intended layer a unique name.",
@@ -778,9 +818,12 @@ fn run_model(app: &mut RustGisApp) {
     app.mb.log.clear();
     // The saved name can be correct even when another map has since taken it.
     for node in &app.mb.graph.nodes {
-        if app.mb.missing_nodes.renamed.contains(&node.id)
+        if let Some(binding) = app.mb.missing_nodes.renamed.get(&node.id)
             && let Some(name) = node.layer.as_deref().map(str::trim)
-            && shared_layer_name(&app.session.project, name)
+            && match binding {
+                Some(selected) => selected_layer(app, name) != Some(*selected),
+                None => shared_layer_name(&app.session.project, name),
+            }
         {
             let warning = input_recovery(app, name, true);
             app.mb.log(warning.clone(), LogKind::Error);
@@ -1911,17 +1954,21 @@ fn input_settings(app: &mut RustGisApp, ui: &mut Ui, i: usize, n: &ModelNode) {
 
 fn pick_input(app: &mut RustGisApp, i: usize, name: String) {
     let Some(node) = app.mb.graph.nodes.get(i) else { return };
-    if node.layer.as_ref() == Some(&name) {
+    let missing = &app.mb.missing_nodes;
+    let renamed = missing.renamed.contains_key(&node.id) && node.layer.as_deref().is_some_and(|old| old.trim().eq_ignore_ascii_case(&name));
+    let mut confirmation = None;
+    if renamed || node.layer.as_ref() == Some(&name) {
         // Reselecting a unique layer can settle a previously missing binding.
-        let missing = &app.mb.missing_nodes;
-        let renamed = missing.renamed.contains(&node.id) && shared_layer_name(&app.session.project, &name);
         if !(renamed || missing.tables.contains(&node.id) || missing.layers.contains(&node.id)) {
             return;
         }
-        let maps = if renamed { std::slice::from_ref(app.session.map()) } else { app.session.project.maps.as_slice() };
-        if rustgis_engine::project::find_table(&app.session.project.tables, &name).is_some()
-            || maps.iter().flat_map(|m| &m.layers).filter(|l| l.name.eq_ignore_ascii_case(&name)).count() != 1
-        {
+        let unique = if renamed {
+            confirmation = selected_layer(app, &name);
+            confirmation.is_some()
+        } else {
+            app.session.project.maps.iter().flat_map(|m| &m.layers).filter(|l| l.name.eq_ignore_ascii_case(&name)).count() == 1
+        };
+        if !unique || rustgis_engine::project::find_table(&app.session.project.tables, &name).is_some() {
             app.mb.log(input_recovery(app, &name, renamed), LogKind::Error);
             return;
         }
@@ -1929,6 +1976,9 @@ fn pick_input(app: &mut RustGisApp, i: usize, name: String) {
     app.mb.edit();
     if let Some(node) = app.mb.graph.nodes.get_mut(i) {
         app.mb.missing_nodes.forget(&node.id);
+        if renamed {
+            app.mb.missing_nodes.renamed.insert(node.id.clone(), confirmation);
+        }
         node.layer = Some(name);
     }
 }
@@ -2560,8 +2610,10 @@ mod tests {
         app.mb.edit();
         app.mb.graph.nodes[0].x += 24.0;
         let moved = app.mb.graph.nodes[0].x;
-        assert!(save(&mut app));
-        for _ in 0..3 {
+        for _ in 0..=UNDO_LIMIT {
+            assert!(save(&mut app));
+        }
+        for _ in 0..UNDO_LIMIT + 3 {
             app.session.run("edit.undo", &Value::Null).unwrap();
         }
         assert!(save(&mut app));
@@ -2642,11 +2694,14 @@ mod tests {
         app.mb.log.clear();
         pick_input(&mut app, 0, "Towns".into());
         assert!(app.mb.log.iter().any(|(line, _)| line.contains("standalone table")));
-        assert!(app.mb.missing_nodes.renamed.contains(&app.mb.graph.nodes[0].id));
+        assert_eq!(app.mb.missing_nodes.renamed.get(&app.mb.graph.nodes[0].id), Some(&None));
         app.run("table.remove", json!({"table":9001})).unwrap();
         follow_layer_renames(&mut app);
         pick_input(&mut app, 0, "Towns".into());
-        assert!(!app.mb.missing_nodes.renamed.contains(&app.mb.graph.nodes[0].id));
+        assert_eq!(app.mb.missing_nodes.renamed.get(&app.mb.graph.nodes[0].id), Some(&selected_layer(&app, "Towns")));
+        app.session.project.active_map = 0;
+        run_model(&mut app);
+        assert!(app.mb.log.iter().any(|(line, _)| line.contains("Several maps")));
     }
 
     #[test]
@@ -2703,6 +2758,8 @@ mod tests {
         app.session.project.active_map = 0;
         follow_layer_renames(&mut app);
         assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+        assert!(!save(&mut app));
+        assert_eq!(app.session.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some("Towns"));
         app.mb.undo();
         assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
     }

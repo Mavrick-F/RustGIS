@@ -2754,6 +2754,9 @@ their name.
   If several maps have the new name, the open Designer asks you to select
   the input layer again on the intended map before running. If a standalone
   table also has that name, give the layer a unique name and select it again.
+  That selection applies only to that layer on that map. If another editor
+  changes the saved inputs, the Designer refuses a conflicting save. Close
+  and reopen the model to review the saved inputs.
   When running a saved model by name from Workflows or a command, check the
   active map first. The model reads its inputs by name on that map.
   A layer name entered directly in a tool parameter stays as written.
