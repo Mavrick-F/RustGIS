@@ -959,6 +959,12 @@ loss_codes! {
         "A layer's or table's heights are recorded in a vertical coordinate system RustGIS cannot use, so RustGIS takes them as in an unknown vertical system.",
         "Open the project in a RustGIS release that reads that vertical system (a newer one, if a newer release saved it), or correct the layer's vertical system in the project file."
     ),
+    AssumedShapefileOrder => (
+        "assumed.shapefile-order",
+        Assumed,
+        "A Shapefile read in place had an unreadable or invalid .shx index, so RustGIS paired its shapes with the .dbf rows in the order the .shp holds them.",
+        "Repair or rebuild the Shapefile's .shx index, or remove a corrupt .shx if file order is intended, then add the layer again."
+    ),
 }
 
 /// The guide's page of loss codes, which has an entry for each, anchored by its identifier.

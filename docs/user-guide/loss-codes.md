@@ -1361,3 +1361,11 @@ A layer's or table's heights are recorded in a vertical coordinate system RustGI
 **Where you see it:** opening a project, importing maps, or adding a layer or group file whose layers or tables record the vertical system of their heights (`crs_block`) in a form this release can't use, such as one a newer release wrote. The definition is kept and saved again unchanged.
 
 **What to do:** Open the project in a RustGIS release that reads that vertical system (a newer one, if a newer release saved it), or correct the layer's vertical system in the project file.
+
+### `assumed.shapefile-order` { #assumed.shapefile-order }
+
+A Shapefile read in place had an unreadable or invalid `.shx` index, so RustGIS paired its shapes with the `.dbf` rows in the order the `.shp` holds them.
+
+**Where you see it:** opening a Shapefile in place (past the whole-read cap or with `"stream": true`) when its `.shx` sidecar is damaged, truncated, or not a regular file.
+
+**What to do:** Repair or rebuild the Shapefile's .shx index, or remove a corrupt .shx if file order is intended, then add the layer again.

@@ -42,7 +42,7 @@ enum Check {
 use Check::{Cases, Gdal, Unchecked};
 
 /// Rows still without a case.
-const UNCHECKED: usize = 18;
+const UNCHECKED: usize = 19;
 
 /// Why rows have no case yet.
 const PARQUET: &str = "needs a binary fixture: RustGIS doesn't write it, and the GDAL CI installs has no Parquet driver";
@@ -52,6 +52,8 @@ const ZIP_LAYERS: &str = "a case would pass the 32 layers a ZIP reads, so `read_
 const AREA: &str = "only a read of an area loses it, and `layer.addData` reads the whole file";
 const CASE: &str = "needs a file system that tells upper from lower case, which Windows' and macOS's don't";
 const IN_PLACE: &str = "only a read in place counts it: `layer.addData` reads these files whole, and leaves the feature out";
+const IN_PLACE_SHX: &str =
+    "only a read in place falls back to .shp order: `layer.addData` reads small files whole and refuses an unreadable .shx";
 
 /// (reader, what its format can hold, what reading does, the cases that show it).
 #[rustfmt::skip]
@@ -76,6 +78,7 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("Shapefile", "a .prj RustGIS can't read, or none, with coordinates that aren't longitude/latitude", Loses(AssumedCrs), Gdal(&["Shapefile: projected coordinates without a .prj"])),
     ("Shapefile", "a companion file under two spellings", Loses(DroppedShapefileCompanion), Unchecked(CASE)),
     ("Shapefile", "shapes with no place in longitude/latitude", Loses(DroppedGeometry), Gdal(&["Shapefile: a shape with no place in longitude/latitude"])),
+    ("Shapefile", "an unreadable .shx, in a read in place", Loses(AssumedShapefileOrder), Unchecked(IN_PLACE_SHX)),
     ("FileGDB", "heights or measures", Loses(DroppedZm), Cases(&["FileGDB: a height"])),
     ("FileGDB", "curved segments", Loses(ApproximatedCurve), Gdal(&["FileGDB: a curved segment"])),
     ("FileGDB", "multipatches", Loses(ApproximatedMultipatch), Gdal(&["FileGDB: a multipatch"])),
@@ -145,6 +148,7 @@ macro_rules! data_src {
 #[rustfmt::skip]
 const SOURCES: &[(&str, (&str, &str), &[&str])] = &[
     ("Shapefile", data_src!("source/shp.rs"), &[]),
+    ("Shapefile", data_src!("source/shp/index.rs"), &[]),
     ("Shapefile", data_src!("dbf.rs"), &[]),
     ("Shapefile", data_src!("io.rs"), &["read_shapefile_readers_with_encoding", "shapefile_crs", "kept_unplaced_note", "nonfinite_note"]),
     ("Shapefile", data_src!("lib.rs"), &["drop_zm"]),
