@@ -438,39 +438,23 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         if let Some(note) = super::saved_zm_note(without_zm.len(), (z != 0, m != 0), &super::saved_target(&name, table)) {
             s.say(note);
         }
-        if moved_zm > 0 {
+        let by_trigger: Vec<String> = [
+            (moved_zm, "had their geometry changed"),
+            (removed_zm, "were removed from the table"),
+            (replaced_zm, "were replaced with a new row"),
+            (zm_written_over, "had the values a trigger gave them as another feature was saved written over with the layer's"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+        if !by_trigger.is_empty() {
             s.say(rustgis_data::loss::Note::loss(
                 rustgis_data::loss::LossCode::DroppedZm,
                 format!(
-                    "{}: {moved_zm} feature(s) lost the Z or M values (heights or measures) they had in the project's layer: the table changed their geometry as it was saved (a trigger)",
-                    super::saved_target(&name, table)
-                ),
-            ));
-        }
-        if removed_zm > 0 {
-            s.say(rustgis_data::loss::Note::loss(
-                rustgis_data::loss::LossCode::DroppedZm,
-                format!(
-                    "{}: {removed_zm} feature(s) lost the Z or M values (heights or measures) they had in the project's layer: a trigger removed them from the table as it was saved",
-                    super::saved_target(&name, table)
-                ),
-            ));
-        }
-        if replaced_zm > 0 {
-            s.say(rustgis_data::loss::Note::loss(
-                rustgis_data::loss::LossCode::DroppedZm,
-                format!(
-                    "{}: {replaced_zm} feature(s) lost the Z or M values (heights or measures) they had in the project's layer: a trigger replaced them with a new row as it was saved",
-                    super::saved_target(&name, table)
-                ),
-            ));
-        }
-        if zm_written_over > 0 {
-            s.say(rustgis_data::loss::Note::loss(
-                rustgis_data::loss::LossCode::DroppedZm,
-                format!(
-                    "{}: {zm_written_over} feature(s) lost the Z or M values (heights or measures) a trigger gave them as another feature was saved: the save then wrote the layer's geometry over them",
-                    super::saved_target(&name, table)
+                    "{}: feature(s) lost Z or M values (heights or measures) to the table's triggers as they were saved: {}",
+                    super::saved_target(&name, table),
+                    by_trigger.join(", ")
                 ),
             ));
         }

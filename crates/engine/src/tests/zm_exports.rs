@@ -210,7 +210,7 @@ fn heights_are_never_put_on_vertices_a_trigger_changed() {
     let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
     assert_eq!(said.len(), 2, "{said:?}");
     assert!(said[0].contains("1 feature(s) had Z or M values") && said[0].contains("stay in the project's layer"), "{said:?}");
-    assert!(said[1].contains("1 feature(s) lost the Z or M values"), "{said:?}");
+    assert!(said[1].contains("lost Z or M values"), "{said:?}");
     let features = &s.map().layer(id).unwrap().dataset.features;
     assert_eq!(features.geometry(0), Some(&line(0.0, true)));
     assert!(features.zm(0).is_none());
@@ -259,7 +259,7 @@ fn a_trigger_removing_a_row_says_the_heights_it_takes_with_it() {
     s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "drop"})).unwrap();
     let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("a trigger removed them"), "{said:?}");
+    assert!(said[0].contains("lost Z or M values") && said[0].contains("1 were removed from the table"), "{said:?}");
     let features = &s.map().layer(id).unwrap().dataset.features;
     assert_eq!(features.len(), 2, "the trigger's row is gone from the layer");
     assert!(features.zm(1).is_none(), "the row after the removed one keeps no height it never had");
@@ -315,7 +315,7 @@ fn a_trigger_replacing_a_row_under_the_same_key_drops_its_heights() {
     s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "replace"})).unwrap();
     let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("a trigger replaced them"), "{said:?}");
+    assert!(said[0].contains("lost Z or M values") && said[0].contains("1 were replaced with a new row"), "{said:?}");
     assert!(
         s.map().layer(id).unwrap().dataset.features.zm(1).is_none(),
         "a row replaced via INSERT OR REPLACE keeps none of the old row's height"
@@ -324,7 +324,7 @@ fn a_trigger_replacing_a_row_under_the_same_key_drops_its_heights() {
     s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "rekey"})).unwrap();
     let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("a trigger replaced them"), "{said:?}");
+    assert!(said[0].contains("lost Z or M values") && said[0].contains("1 were replaced with a new row"), "{said:?}");
     let features = &s.map().layer(id).unwrap().dataset.features;
     assert_eq!(features.len(), 4);
     assert!(features.zm(2).is_none(), "a row replaced via key-changing UPDATE OR REPLACE keeps none of the evicted row's height");
@@ -335,7 +335,7 @@ fn a_trigger_replacing_a_row_under_the_same_key_drops_its_heights() {
     s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "replace"})).unwrap();
     let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
     assert_eq!(said.len(), 1, "submitted replaced row must not be double-counted: {said:?}");
-    assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("a trigger replaced them"), "{said:?}");
+    assert!(said[0].contains("lost Z or M values") && said[0].contains("1 were replaced with a new row"), "{said:?}");
     assert!(s.map().layer(id).unwrap().dataset.features.zm(1).is_none());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -412,7 +412,7 @@ fn a_trigger_stripping_one_vertex_of_its_height_is_said() {
     s.map_mut().layer_mut(id).unwrap().dataset.features.set_shape(0, tall([9.0, 6.0, f64::NAN]), &mut ZmDrops::default());
     let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("changed their geometry"), "{said:?}");
+    assert!(said[0].contains("lost Z or M values") && said[0].contains("1 had their geometry changed"), "{said:?}");
     let z = s.map().layer(id).unwrap().dataset.features.zm(0).and_then(Zm::z).map(<[f64]>::to_vec).unwrap();
     assert!(z[0] == 9.0 && z[1].is_nan() && z[2] == 4.0, "{z:?}");
     let _ = std::fs::remove_dir_all(dir);
@@ -436,10 +436,10 @@ fn a_trigger_with_heights_of_its_own_for_a_saved_row_is_said_once() {
     let replace = r#"INSERT OR REPLACE INTO t ("{key}", "{geom}", name) SELECT NEW."{key}", blob, 'rebuilt' FROM aside"#;
     let update = r#"UPDATE t SET "{geom}" = (SELECT blob FROM aside) WHERE "{key}" = NEW."{key}""#;
     for (event, does, stored, said_as) in [
-        ("UPDATE OF name", replace, Some(3.0), "a trigger replaced them"),
-        ("UPDATE OF name", update, Some(3.0), "changed their geometry"),
-        ("INSERT", replace, None, "a trigger replaced them"),
-        ("INSERT", update, Some(3.0), "changed their geometry"),
+        ("UPDATE OF name", replace, Some(3.0), "1 were replaced with a new row"),
+        ("UPDATE OF name", update, Some(3.0), "1 had their geometry changed"),
+        ("INSERT", replace, None, "1 were replaced with a new row"),
+        ("INSERT", update, Some(3.0), "1 had their geometry changed"),
     ] {
         let dir = dir("trigger-own-heights");
         let path = dir.join("t.gpkg");
@@ -469,7 +469,7 @@ fn a_trigger_with_heights_of_its_own_for_a_saved_row_is_said_once() {
         s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": "name", "value": "go"})).unwrap();
         let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
         assert_eq!(said.len(), 1, "{event} {does}: {said:?}");
-        assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains(said_as), "{event} {does}: {said:?}");
+        assert!(said[0].contains("lost Z or M values") && said[0].contains(said_as), "{event} {does}: {said:?}");
         let z = s.map().layer(id).unwrap().dataset.features.zm(row).and_then(Zm::z).map(<[f64]>::to_vec);
         assert_eq!(z, stored.map(|z| vec![z]), "{event} {does}");
         let _ = std::fs::remove_dir_all(dir);
@@ -555,7 +555,7 @@ fn a_trigger_stripping_saved_heights_is_said_beside_measures_left_out() {
     let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
     assert_eq!(said.len(), 2, "{said:?}");
     assert!(said[0].contains("1 feature(s) had M values") && said[0].contains("stay in the project's layer"), "{said:?}");
-    assert!(said[1].contains("1 feature(s) lost the Z or M values") && said[1].contains("changed their geometry"), "{said:?}");
+    assert!(said[1].contains("lost Z or M values") && said[1].contains("1 had their geometry changed"), "{said:?}");
     let features = &s.map().layer(id).unwrap().dataset.features;
     assert!(features.zm(0).is_none(), "as the table has it");
     assert_eq!(features.zm(1).and_then(Zm::m), Some(&[7.0][..]));
@@ -655,7 +655,7 @@ fn a_trigger_moving_a_line_and_its_heights_is_said() {
         |s, _| rename(s, 0, "b"),
     );
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("changed their geometry"), "{said:?}");
+    assert!(said[0].contains("lost Z or M values") && said[0].contains("1 had their geometry changed"), "{said:?}");
     let z = heights_of(&s, id, 0).unwrap();
     assert!(z[0] == 1.0 && z[1].is_nan() && z[2] == 3.0, "{z:?}");
 }
@@ -681,7 +681,7 @@ fn a_trigger_inserting_a_row_in_the_saved_ones_place_is_said() {
         },
     );
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("a trigger replaced them"), "{said:?}");
+    assert!(said[0].contains("lost Z or M values") && said[0].contains("1 were replaced with a new row"), "{said:?}");
     assert_eq!((s.map().layer(id).unwrap().dataset.features.len(), heights_of(&s, id, 1)), (2, None));
 }
 
@@ -700,7 +700,7 @@ fn a_trigger_stripping_another_rows_heights_is_said() {
         |s, _| rename(s, 0, "b"),
     );
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("changed their geometry"), "{said:?}");
+    assert!(said[0].contains("lost Z or M values") && said[0].contains("1 had their geometry changed"), "{said:?}");
     assert_eq!((heights_of(&s, id, 0), heights_of(&s, id, 1)), (Some(vec![5.0]), None));
 }
 
@@ -717,10 +717,7 @@ fn a_trigger_changing_a_row_the_save_writes_next_is_said() {
         raise(s, id, 1, &[8.0]);
     });
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(
-        said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("wrote the layer's geometry over them"),
-        "{said:?}"
-    );
+    assert!(said[0].contains("lost Z or M values") && said[0].contains("saved written over with the layer's"), "{said:?}");
     assert_eq!(heights_of(&s, id, 1), Some(vec![8.0]));
     // Only its name edited, the trigger's height stays in the table, and the layer takes it.
     let (s, id, said) =
@@ -729,8 +726,22 @@ fn a_trigger_changing_a_row_the_save_writes_next_is_said() {
             rename(s, 1, "c");
         });
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("changed their geometry"), "{said:?}");
+    assert!(said[0].contains("1 had their geometry changed"), "{said:?}");
     assert_eq!(heights_of(&s, id, 1), Some(vec![7.0]));
+    // A height the layer has none for: nothing is saved, and the message says where it came from.
+    let flat = stored(false, &[[1.0, 1.0]], None);
+    let rows = [flat.clone(), flat];
+    saved_past_triggers("trigger-next-flat", ("POINT", 0), &rows, &[point(7.0)], trigger, |s, id| {
+        let place = |s: &mut Session, x: f64| {
+            let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
+            features.set_shape(1, Some(Shape::flat(Geometry::Point(Coord::new(x, 1.0)))), &mut ZmDrops::default());
+        };
+        rename(s, 0, "b");
+        place(s, 3.0);
+        let refused = s.run("gpkg.saveEdits", &json!({"layer": "T"})).unwrap_err();
+        assert!(refused.contains("row 2: a trigger gave its geometry Z or M values"), "{refused}");
+        place(s, 1.0);
+    });
 }
 
 /// A trigger that moves a saved point and leaves its height loses none: the layer has the point where
@@ -770,7 +781,7 @@ fn an_ignored_write_over_a_triggers_height_is_said_once() {
         },
     );
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("changed their geometry"), "{said:?}");
+    assert!(said[0].contains("1 had their geometry changed"), "{said:?}");
     assert_eq!(heights_of(&s, id, 1), Some(vec![7.0]));
 }
 
@@ -909,7 +920,7 @@ fn user_deleted_row_with_heights_is_not_counted_as_trigger_removed() {
     s.run("edit.delete", &json!({"layer": "T"})).unwrap();
     let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("a trigger removed them"), "{said:?}");
+    assert!(said[0].contains("lost Z or M values") && said[0].contains("1 were removed from the table"), "{said:?}");
     assert_eq!(s.map().layer(id).unwrap().dataset.features.len(), 1);
     let _ = std::fs::remove_dir_all(dir);
 }

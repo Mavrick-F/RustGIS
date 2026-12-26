@@ -392,6 +392,15 @@ impl EditTable {
                 part |= now_part;
                 if let Some(now) = now.and_then(|shape| shape.into_parts().1) {
                     zm = self.storable(given, Some(&now))?;
+                    let lacks = |of: fn(&Zm) -> Option<&[f64]>| {
+                        of(&now).is_some() && zm.as_deref().and_then(of).is_none() && held.as_ref().and_then(of).is_none()
+                    };
+                    if lacks(Zm::z) || lacks(Zm::m) {
+                        return Err(DataError::Format(format!(
+                            "row {}: a trigger gave its geometry Z or M values as another feature was saved, and the edited one lacks them, so its geometry can't be saved (its attributes can)",
+                            f.id.cast_signed()
+                        )));
+                    }
                     writes_over = Some(&now) != held.as_ref() && now.lost_in(zm.as_deref());
                     held = Some(now);
                 }
@@ -402,6 +411,7 @@ impl EditTable {
             if geometry_changed {
                 let blob = self.geometry_blob(f.geometry.as_ref(), zm.as_deref(), Some((f.id, held.as_ref(), part)), how)?;
                 own_geometry.insert(f.id.cast_signed(), fingerprint(std::iter::once(ValueRef::from(&blob))));
+                feature_writes.writes_geometry(f.id.cast_signed())?;
                 sets.push(format!("{} = ?", quote(self.geometry_column())));
                 args.push(blob);
             }
@@ -922,7 +932,7 @@ struct ResidentWrite {
     changed: bool,
     replaced: bool,
     /// Once its geometry was written, by the save or a trigger, to other than it was: the hash of the
-    /// one before the first such write, or none when the row was made anew.
+    /// one before the first such write, or none when the row was made anew or the save wrote it.
     geometry_before: Option<Option<i64>>,
 }
 
@@ -963,6 +973,16 @@ impl FeatureWrites {
     fn geometry_before(&self, key: i64) -> Result<Option<Option<i64>>> {
         let residents = self.residents.lock().map_err(|_| DataError::Format("GeoPackage write observer poisoned".into()))?;
         Ok(residents.get(&key).and_then(|w| w.geometry_before))
+    }
+
+    /// The save is about to write the geometry of `key`: what it was before isn't needed, so the
+    /// observer doesn't hash it.
+    fn writes_geometry(&self, key: i64) -> Result<()> {
+        let mut residents = self.residents.lock().map_err(|_| DataError::Format("GeoPackage write observer poisoned".into()))?;
+        if let Some(write) = residents.get_mut(&key) {
+            write.geometry_before.get_or_insert(None);
+        }
+        Ok(())
     }
 
     /// The save's insert of `key` wrote no row (`RAISE(IGNORE)`), so a row under it is a trigger's.
