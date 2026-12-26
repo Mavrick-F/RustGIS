@@ -581,6 +581,12 @@ loss_codes! {
         "A map series page was fitted to the box round its feature rather than to the feature as the map draws it, so the frame shows more room round it than its margin: on a map in another coordinate system, the feature has more than 20,000 places, which a page step doesn't convert one by one, or places the map can't convert.",
         "Show the frame's map in the index layer's own coordinate system, or simplify the index layer's features.",
     ),
+    ApproximatedCellPlaces => (
+        "approximated.cell-places",
+        Approximated,
+        "A raster was read from a grid whose points aren't evenly spaced (a Gaussian grid's rows, or a reduced one's points along them), and drawn on an even grid. Its values are the file's own, none computed or averaged, but they are drawn a little away from where the file has them; the notice says how far at most.",
+        "For most maps the move is far below a cell. Where it isn't, or exact places matter, take the same field on a regular latitude/longitude grid from its provider, or put it on one with a GRIB tool (wgrib2 or CDO)."
+    ),
     ChangedGridTypeStep => (
         "changed.grid-type-step",
         Changed,

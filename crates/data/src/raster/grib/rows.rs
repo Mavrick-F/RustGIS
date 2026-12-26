@@ -322,7 +322,16 @@ fn grib2_head(b: &[u8], len: u64) -> std::result::Result<Found, Stop> {
         let s = b.get(at..at.saturating_add(size)).ok_or_else(|| need(at, size))?;
         let again = match start[4] {
             1 => reference.replace(date(i64::from(be(s, 12, 2)), be(s, 14, 1), be(s, 15, 1), be(s, 16, 1))).is_some(),
-            3 => grid.replace(grib2_grid(s).map_err(why)?).is_some(),
+            3 => {
+                let (found, per_row) = grib2_grid(s).map_err(why)?;
+                if found.is_projected() {
+                    return Err("a grid in a projection can't be read row by row".into());
+                }
+                if per_row.is_some() {
+                    return Err("a reduced Gaussian grid can't be read row by row".into());
+                }
+                grid.replace(found).is_some()
+            }
             4 => product.replace(grib2_product(s)).is_some(),
             5 => {
                 template = be(s, 9, 2);
@@ -348,7 +357,8 @@ impl Rows {
         let (values, rounded, past) =
             unpack_from(run, self.skip, (self.count, self.bits), self.scale, mask, at, Uncounted::new(None, None))
                 .map_err(|s| bad(why(s)))?;
-        let mut r = to_raster(vec![Field { name: self.name.clone(), grid: self.grid, values, rounded, past }], name)?;
+        // Grids read by rows run east and north: no component needs a word.
+        let mut r = to_raster(vec![Field { name: self.name.clone(), grid: self.grid, component: false, values, rounded, past }], name)?;
         r.lost.extend(self.full.notes());
         // Without a bitmap, a cell without a value is one past `f32`'s range, counted in the box.
         let counted = if mask.is_some() { Some("in the rows read") } else { None };
@@ -358,9 +368,40 @@ impl Rows {
 
 /// A record read whole, cut to the cells a box touches (`[west, south, east, north]` in degrees):
 /// what [`Rows::read`] gives of it. An error for a box outside it.
+///
+/// On a grid in a projection, the rows and columns the box reaches are kept, a rectangle of the
+/// projection, so cells past the box's corners are among them (a note says so).
 pub fn cut(r: Raster, bbox: [f64; 4]) -> Result<Raster> {
+    if !r.crs.is_geographic() {
+        let (top, rows) = (r.transform.origin_y, r.height as usize);
+        let within = in_projection(&r, bbox)?;
+        let mut out = cut_rows(r, top, (0, rows), within, Some("in the whole record"))?;
+        out.lost.push(
+            "the box is cut along the rows and columns of the grid's projection, so cells outside its parallels and meridians are kept too",
+        );
+        return Ok(out);
+    }
     let (top, rows) = (r.transform.origin_y, r.height as usize);
     cut_rows(r, top, (0, rows), bbox, Some("in the whole record"))
+}
+
+/// The box in the raster's projection round `bbox`, whose edges are followed a step at a time (the
+/// projection curves them; what is inside them stays inside).
+fn in_projection(r: &Raster, bbox: [f64; 4]) -> Result<[f64; 4]> {
+    const STEPS: u32 = 1024;
+    let to = r.crs.transformer().map_err(bad)?;
+    let (west, east) = as_one_run(bbox[0], bbox[2]);
+    let mut out = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for k in 0..=STEPS {
+        let t = f64::from(k) / f64::from(STEPS);
+        let (lon, lat) = (west + (east - west) * t, bbox[1] + (bbox[3] - bbox[1]) * t);
+        for (lon, lat) in [(lon, bbox[1]), (lon, bbox[3]), (west, lat), (east, lat)] {
+            // Places the projection doesn't reach aren't on the grid either.
+            let Some(c) = to.from_lonlat(rustgis_geom::Coord::new(lon, lat)) else { continue };
+            out = [out[0].min(c.x), out[1].min(c.y), out[2].max(c.x), out[3].max(c.y)];
+        }
+    }
+    if out[0] <= out[2] { Ok(out) } else { Err(bad("the box is outside the record's projection")) }
 }
 
 /// [`cut`] of `r`, rows `row0..` of a grid of `of` rows whose north edge is at `top`. `counted`:
