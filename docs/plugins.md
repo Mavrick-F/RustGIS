@@ -483,7 +483,9 @@ an example.
 
 A plugin can have a panel: a pane on the right of the map with texts, checkboxes, sliders,
 buttons, trees, forms, dropdowns, tab rows, date pickers, range sliders and picks on the map bound
-to its commands. Declare it in `plugin.json`:
+to its commands. The user can move it to a window of its own with **Detach** (see
+[A pane in a window of its own](user-guide/workspace.md#a-pane-in-a-window-of-its-own)); a plugin
+needs nothing for that. Declare it in `plugin.json`:
 
 ```json
 "panel": {
