@@ -1,4 +1,4 @@
-//! Home › Add › Add Data › Zarr…: a store's variables, a slice picked by its other dimensions (a slider for
+//! Home › Add › Add Data › Zarr and NetCDF…: a store's variables (a Zarr store's, or a NetCDF or HDF5 file's), a slice picked by its other dimensions (a slider for
 //! time), added as a raster layer. A store by web address is read off the frame through the tile
 //! cache's downloads (a thread natively, fetch on the web), a few files at a time; a folder (the
 //! desktop) through the commands.
@@ -6,16 +6,17 @@
 use std::collections::HashMap;
 
 use egui::vec2;
-use rustgis_engine::data::raster::{Crs, zarr};
+use rustgis_engine::data::raster::{
+    Crs,
+    netcdf::{self, Step},
+    zarr,
+};
 use rustgis_engine::render::rustgis_tiles::cache;
 use serde_json::{Value, json};
 
 use crate::{RustGisApp, Slot, dialogs::MapOwner, i18n};
 
-type Answer = Slot<Result<Vec<u8>, String>>;
-
-/// Files fetched at once.
-const AT_ONCE: usize = 6;
+type Answer = Slot<Result<cache::Fetched, String>>;
 
 /// What the dialog is fetching.
 #[derive(Default)]
@@ -56,6 +57,8 @@ pub struct State {
     /// result): its files are fetched only from there ([`connect_within`]).
     public: bool,
     store: Option<zarr::Store>,
+    /// The address is a NetCDF or HDF5 file: the parts of it read so far.
+    file: Option<FileRead>,
     /// `raster.zarrInfo`'s answer: variables, dimensions and their labels.
     info: Option<Value>,
     pub variable: usize,
@@ -73,21 +76,70 @@ pub struct State {
     pub follow: bool,
 }
 
+/// A NetCDF or HDF5 file read by range.
+#[derive(Default)]
+struct FileRead {
+    reader: netcdf::Reader,
+    version: cache::Validators,
+    /// The pieces the phase waits for.
+    keys: Vec<String>,
+}
+
 impl State {
     fn busy(&self) -> bool {
         !matches!(self.phase, Phase::Idle)
     }
 
     fn fetch(&mut self, keys: Vec<String>, phase: Phase) {
-        self.queue = keys;
+        self.queue = Vec::new();
+        match &mut self.file {
+            Some(file) => file.keys = keys,
+            None => self.queue = keys,
+        }
         self.waiting.clear();
         self.got.clear();
         self.forbidden = 0;
         self.phase = phase;
     }
+
+    /// The next requests of a file read by range, or whether its phase has what it needs: its
+    /// contents ([`Phase::Meta`]), or the pieces asked for, in `got`.
+    fn advance_file(&mut self) -> Result<bool, String> {
+        let Some(file) = &mut self.file else { return Ok(true) };
+        let step = if matches!(self.phase, Phase::Meta) {
+            file.reader.store().map(|step| match step {
+                Step::Ready(opened) => Step::Ready(self.store = Some(opened.store().clone())),
+                Step::Need(ranges) => Step::Need(ranges),
+            })
+        } else {
+            file.reader.pieces(&file.keys).map(|step| match step {
+                Step::Ready(got) => Step::Ready(self.got = got),
+                Step::Need(ranges) => Step::Need(ranges),
+            })
+        };
+        match step.map_err(|e| e.to_string())? {
+            Step::Ready(()) => Ok(true),
+            Step::Need(ranges) => {
+                self.queue = ranges.iter().map(|(a, b)| format!("{}{a}-{}", cache::RANGE, b.saturating_sub(1))).collect();
+                Ok(false)
+            }
+        }
+    }
+
+    /// Takes the answer to a request [`State::advance_file`] made.
+    fn take_part(file: &mut FileRead, key: &str, got: cache::Fetched) -> Result<(), String> {
+        if !file.version.same_file(&got.validators) {
+            return Err(tl_raw!("the file changed on its server since it was opened: connect to it again").to_string());
+        }
+        file.version.learn(got.validators);
+        if let (_, Some((a, b))) = cache::split_range(key) {
+            file.reader.give(a, got.bytes, cache::range_len(a, b).unwrap_or(0), file.version.length);
+        }
+        Ok(())
+    }
 }
 
-fn take(slot: &Answer) -> Option<Result<Vec<u8>, String>> {
+fn take(slot: &Answer) -> Option<Result<cache::Fetched, String>> {
     slot.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
@@ -100,13 +152,24 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     // Landed answers: a missing file (404, or 403 as S3 says it, by the HTTP status) is left out.
     let mut failed = None;
     let mut forbidden = 0;
+    let root = st.root.clone();
     st.waiting.retain(|(k, slot)| match take(slot) {
-        Some(Ok(b)) => {
-            st.got.insert(k.clone(), b);
+        Some(Ok(got)) => {
+            match &mut st.file {
+                Some(file) => {
+                    if let Err(e) = State::take_part(file, k, got) {
+                        failed = Some(e);
+                    }
+                }
+                None => drop(st.got.insert(k.clone(), got.bytes)),
+            }
             false
         }
         Some(Err(e)) => {
-            if !rustgis_engine::cmd::zarr::is_absent(&e) {
+            // A file's part isn't one that may be missing.
+            if st.file.is_some() {
+                failed = Some(rustgis_engine::sources::message_with_address(&root, &e));
+            } else if !rustgis_engine::cmd::zarr::is_absent(&e) {
                 failed = Some(format!("{k}: {e}"));
             } else if cache::http_status(&e) == Some(403) {
                 forbidden += 1;
@@ -123,17 +186,29 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
         st.waiting.clear();
         return;
     }
-    while st.waiting.len() < AT_ONCE
+    if st.waiting.is_empty() && st.queue.is_empty() {
+        match st.advance_file() {
+            Ok(_) => {}
+            Err(e) => {
+                st.error = Some(rustgis_engine::sources::message_with_address(&root, &e));
+                st.phase = Phase::Idle;
+                return;
+            }
+        }
+    }
+    // In the browser the connections it opens to a server over HTTP/1.1.
+    let at_once = cache::at_once(&st.root).min(if cfg!(target_arch = "wasm32") { 6 } else { usize::MAX });
+    while st.waiting.len() < at_once
         && let Some(k) = st.queue.pop()
     {
         let slot: Answer = Slot::default();
         let land = slot.clone();
-        let url = format!("{}/{k}", st.root);
-        let done: cache::Done = Box::new(move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r));
+        let url = if st.file.is_some() { format!("{}{k}", st.root) } else { format!("{}/{k}", st.root) };
+        let done: cache::FetchedDone = Box::new(move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r));
         if st.public {
-            cache::download_public(&url, done)
+            cache::download_public_with_origin(&url, done)
         } else {
-            cache::download(&url, done)
+            cache::download_with_origin(&url, done)
         }
         st.waiting.push((k, slot));
     }
@@ -144,6 +219,10 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     // The batch is in.
     match std::mem::take(&mut st.phase) {
         Phase::Idle => {}
+        Phase::Meta if st.file.is_some() => {
+            let keys = st.store.as_ref().map(zarr::info_keys).unwrap_or_default();
+            st.fetch(keys, Phase::Labels);
+        }
         Phase::Meta => {
             let docs: Vec<(String, Vec<u8>)> = std::mem::take(&mut st.got).into_iter().collect();
             if docs.is_empty() && st.forbidden > 0 {
@@ -248,6 +327,7 @@ pub(crate) fn connect_within(app: &mut RustGisApp, public: bool) {
     st.error = None;
     st.info = None;
     st.store = None;
+    st.file = None;
     if a.is_empty() {
         st.error = Some(crate::tl!("Give a Zarr store's address or folder").to_string());
         return;
@@ -260,6 +340,7 @@ pub(crate) fn connect_within(app: &mut RustGisApp, public: bool) {
         // Set with the batch it is for, so a connect that starts none leaves a batch under way as
         // it was.
         st.public = public;
+        st.file = netcdf::is_address(&a).then(FileRead::default);
         st.fetch(keys, Phase::Meta);
         return;
     }
@@ -294,6 +375,7 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         ))
         .weak(),
     );
+    ui.label(egui::RichText::new(crate::tl!("A NetCDF or HDF5 file (.nc, .h5) opens here too, by its web address or its path.")).weak());
     let mut go = false;
     ui.horizontal(|ui| {
         let r = ui.add(egui::TextEdit::singleline(&mut app.ui.zarr.address).hint_text("https://…/store.zarr").desired_width(380.0));

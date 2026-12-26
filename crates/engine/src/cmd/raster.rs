@@ -29,8 +29,6 @@ pub const MAX_UPLOAD_BYTES: usize = 512 << 20;
 #[cfg(target_arch = "wasm32")]
 pub const MAX_UPLOAD_BYTES: usize = MAX_BROWSER_UPLOAD_BYTES;
 
-pub(crate) const JPEG2000_WEB_LIMITATION: &str = "JPEG 2000 opens in the desktop app, through GDAL; the web app reads GeoTIFFs";
-
 pub(crate) const OVERVIEW_PENDING: &str = "the raster overview is still being read";
 
 /// A raster layer's pixels, or why it has none, each said the same way wherever pixels are read:
@@ -117,7 +115,7 @@ pub fn commands() -> Vec<C> {
             }
         })
             .read_ahead("Add Data", true, |_, p, _| Ok(add_bytes_ahead(p).into()))
-            .params(r#"{"fileName": "name.tif|.tiff|.asc|.grb|.grib|.grb2|.grib2 (GRIB)|.hgt|.dt0|.dt1|.dt2|.geojson|.csv|.dbf|.zip|.kml|.kmz|.gpx|.parquet|.fgb|.gpkg|.las|.laz|.mbtiles|.jp2|.j2k|.dxf|.pdf (JPEG 2000: desktop, through GDAL; PDF: desktop, command line and Python)", "data": base64, "zoom"?: bool, "layer"?: "one layer of a zip, KML or GPX by name, or a PDF's page number (the first when left out or blank); a GeoParquet's geometry column (as layer.addData)", "name"?: text, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData), "qgisStyleText"?: "a QGIS style (.qml)'s text, applied to the layers the file adds, as Add Data applies a style beside a file (the browser gives a .qml picked with the file this way); only images embedded in it are read", "qgisStyleFile"?: "its file name, for the notice (the file's base name with .qml when left out)", "scaled"?: bool (as layer.addData)}"#),
+            .params(r#"{"fileName": "name.tif|.tiff|.asc|.grb|.grib|.grb2|.grib2 (GRIB)|.hgt|.dt0|.dt1|.dt2|.geojson|.csv|.dbf|.zip|.kml|.kmz|.gpx|.parquet|.fgb|.gpkg|.las|.laz|.mbtiles|.jp2|.j2k|.dxf|.pdf (PDF: desktop, command line and Python)", "data": base64, "zoom"?: bool, "layer"?: "one layer of a zip, KML or GPX by name, or a PDF's page number (the first when left out or blank); a GeoParquet's geometry column (as layer.addData)", "name"?: text, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData), "qgisStyleText"?: "a QGIS style (.qml)'s text, applied to the layers the file adds, as Add Data applies a style beside a file (the browser gives a .qml picked with the file this way); only images embedded in it are read", "qgisStyleFile"?: "its file name, for the notice (the file's base name with .qml when left out)", "scaled"?: bool (as layer.addData)}"#),
         C::new("raster.symbology", "Symbology", "Style › Rendering", symbology).when(need_raster).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"layer"?, "type": "stretch"|"rgb"|"classify"|"unique"|"colormap"|"shadedRelief", "band"?: a whole band number from 1, "ramp"?, "invert"?: bool, "classes"?: 1..32, "method"?: "naturalBreaks"|"equalInterval"|"quantile"|"geometricInterval"|"standardDeviation"|"arithmeticProgression"|"headTailBreaks"|"manual", "breaks"?: [numbers] (classify, manual: the classes' upper bounds, closed by the band's largest value; at most 32 classes; "breaks" alone means manual; manual without breaks keeps the layer's Classify breaks on the same band), "azimuth"?, "altitude"?: 0..90, "zFactor"?: 0.001..1000 (shadedRelief: altitude, zFactor, shadow, sky, fill and ambient outside their range are brought into it, and said), "shadow"?: 0..1 (shadedRelief: how dark the shadows the terrain casts are; left out, kept; 0 casts none), "sky"?: 0..1 (shadedRelief: how much the share of the sky each cell sees dims its ambient light; left out, kept; 0 leaves it whole), "texture"?: 0..1|null (shadedRelief: texture shading, Leland Brown's fractional Laplacian of the heights (alpha 0.5, stretched between their 0.5% and 99.5%), multiplying the sun's light as the cast shadows do: valleys dark and ridges light at every scale; worked out once in the background; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "fill"?: 0..1 (shadedRelief: a fill light from the side opposite the sun that lightens the slopes turned toward it; left out, kept; 0 has none), "ambient"?: 0..1|null (shadedRelief: the share of the colour a slope turned fully from the sun keeps; left out, kept; null, the default: 0.25, or 0.5 balanced), "balanced"?: bool (shadedRelief: flat ground keeps the ramp's colour (tinted when sunColor or shadowColor is set) and slopes facing the sun brighten, up to 1.3; left out, kept; false, the default, lights as before), "shadowSoftness"?: 0.5..15|null (shadedRelief: how soft the edges of its cast shadows are, as half the sun's apparent size in degrees; left out, kept; outside 0.5 to 15, refused; null, the default: 5), "aerial"?: 0..1|null (shadedRelief: aerial perspective, low ground on the layer's stretch lit with less contrast and hazed toward #ECECEC, the more the lower; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "terrain"?: -1..1|null (shadedRelief: terrain type, each cell's gradient g reshaped for the sun's light only as tan 30° × (g / tan 30°)^(1 − 0.5 × terrain), steepened at most 8 times: above 0 gentle relief shows, below 0 steep ground stands out; cast shadows, sky, fill light and rock keep the ground's slope; left out, kept; outside -1 to 1, refused; null or 0, the default: lit as before), "flats"?: {"amount"?: 0..1, "size"?: 1..32} | false (shadedRelief: flat ground's detail, each cell's direct light moved by its height above the mean within size cells around it, 40 per unit of height (a metre on most DEMs) within 80, times amount, fading out by 4° of slope; best on a terrain model, as a surface model's trees and roads show too; left out, kept; an object's missing keys keep the current one's, or 1 and 6; amount 0, false or null: none, the default; outside, refused), "generalize"?: 0..10000|null (shadedRelief: generalisation, in metres: the lights read from the slopes (sun, fill light, rock) are worked out from the heights smoothed with a Gaussian of that size, so small landforms fade and large ones stay; the colour ramp keeps each cell's own height; left out, kept; outside 0 to 10000, refused; null or 0, the default: none), "rock"?: {"from"?: 0..90, "to"?: 0..90, "color"?: #RRGGBB} | false (shadedRelief: steep slopes tinted toward a rock colour before the light (after it on a toned relief, so a slope that is fully rock is the rock colour), from the ground's own slope in degrees, without the Z factor: the ramp below from, the colour above to, blended between; left out, kept; an object's missing keys keep the current rock's, or 25, 40 and #B2ACA4; false or null removes it), "adapt"?: 0..45|null (shadedRelief: adapt light to landforms, after Marston and Jenny 2015: the heights generalised with a Gaussian of 8 cells, the light on each cell turned toward its major slope's face or back, whichever is nearer the sun's azimuth, by at most this many degrees, in full from 10° of generalised slope and less on gentler ground, then the turn smoothed over 4 cells, so a ridge along the light is lit across; the fill light turns with the sun, the cast shadows keep the sun's own azimuth; left out, kept; outside 0 to 45, refused; below about a third of a degree, a step of the stored turn, no cell turns; null or 0, the default: one light), "sunColor"?: #RRGGBB|null (shadedRelief: the sun's colour, the direct light's hue, scaled to unit luminance with Rec. 709's weights so on a grey relief it changes the hue and not the brightness (a channel lit past white is brought back toward the colour's grey; a coloured ramp's brightness can change), as #FFFBF3 for a warm sun; left out, kept; black refused, it has no hue to scale; null, the default: white), "shadowColor"?: #RRGGBB|null (shadedRelief: the colour of the light from the sky, the ambient and fill light's hue, scaled likewise, as #95A7BB for a cool shadow; left out, kept; null, the default: white), "zScaling"?: "none"|"adjusted"|null (shadedRelief: "adjusted" lights with a Z factor that grows as the map zooms out, zFactor + p^zPower × zPixelFactor, p being the ground size of a drawn pixel in metres at the view's centre (never below the DEM's cell), so the relief doesn't flatten; applies to the sun's and the fill light, while cast shadows and the sky keep zFactor; left out, kept; null or "none", the default: zFactor at every scale), "zPower"?: 0..2|null (shadedRelief, adjusted: the power of p, default 0.664; refused without "adjusted"), "zPixelFactor"?: 0..1000|null (shadedRelief, adjusted: the term's factor, default 0.024; refused without "adjusted"), "tones"?: {"shadow"?: #RRGGBB, "flat"?: #RRGGBB, "highlight"?: #RRGGBB} | null (shadedRelief, grey: the relief drawn from flat ground to its shadow and its highlight, each mixed in linear light: flat ground draws the flat color (default white) at any sun altitude, a slope turned from the sun goes toward the shadow color (default the flat color at a quarter of its light) and the sun's brightest light toward the highlight color (default white); rock, haze and the layer's enhancements still apply; makes the relief grey, and is refused beside an explicit "ramp", "sunColor" or "shadowColor", which color it too; left out, kept; a new object replaces the whole, a color left out or null is its default; null or false, the default: none), "grey"?: bool (shadedRelief without its colour ramp)}"#,
         ),
@@ -1221,10 +1219,10 @@ pub(crate) fn wants_scan(p: &Value, name: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if matches!(ext.as_str(), "tif" | "tiff" | "png" | "jpg" | "jpeg" | "pdf") {
+    if matches!(ext.as_str(), "tif" | "tiff" | "png" | "jpg" | "jpeg" | "pdf") || raster::is_jpeg2000_name(name) {
         Ok(true)
     } else {
-        Err(format!("{name}: \"as\": \"scan\" opens a TIFF, PNG, JPEG or PDF"))
+        Err(format!("{name}: \"as\": \"scan\" opens a TIFF, JPEG 2000, PNG, JPEG or PDF"))
     }
 }
 
@@ -1470,7 +1468,7 @@ pub fn ascii_crs<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>, String
 /// The explicit CRS of a raster file added by path: an ASCII grid's ([`ascii_crs`]), or a TIFF's not
 /// opened as a scan, which places one whose own system doesn't (#4500).
 pub fn given_crs<'a>(p: &'a Value, name: &str, scan: bool) -> Result<Option<&'a str>, String> {
-    if raster::is_tiff_name(name) && !scan {
+    if raster::is_tiled_name(name) && !scan {
         return crs_text(p);
     }
     ascii_crs(p, name)
@@ -1491,7 +1489,7 @@ pub fn given_crs_of_path<'a>(p: &'a Value, path: &str, scan: bool) -> Result<Opt
 /// has no coordinates, nor a TIFF's that the file's own system set aside (#4500), which would
 /// otherwise place a file put in its place later.
 fn keeps_crs(name: &str, scan: bool, read: &Raster) -> bool {
-    !scan && (!raster::is_tiff_name(name) || read.crs_given)
+    !scan && (!raster::is_tiled_name(name) || read.crs_given)
 }
 
 /// What a picture says of a `"crs"` given (`name` its file's): a scan has no coordinates, and a PNG,
@@ -2398,19 +2396,20 @@ pub(crate) fn read_key(path: &str, page: Option<&str>, scan: bool, scaled: bool,
 
 /// A raster GDAL converts and the conversion it read.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) type GdalRead = Result<(rustgis_data::raster::gdal::Converted, Raster), String>;
+pub(crate) type GdalRead = Result<(Option<String>, Raster), String>;
 
 /// The raster GDAL converts from `path` (`layer` its subdataset, `crs` a coordinate system the
 /// file doesn't say), with the conversion. The system given is counted here: read back from the
 /// converted file, it is that file's.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_gdal(path: &str, layer: Option<&str>, crs: Option<&str>, scaled: bool) -> GdalRead {
-    use rustgis_data::raster::gdal;
     crs.map(super::count_typed_crs).transpose()?;
-    let c = gdal::convert(Path::new(path), layer, crs).map_err(|e| e.with_context(path))?;
-    let mut r = raster::read_converted(Path::new(path), &c).map_err(|e| e.with_context(path))?;
+    let (part, mut r) = raster::netcdf::read_or_convert(Path::new(path), layer, crs).map_err(|e| e.with_context(path))?;
     rustgis_map::raster::physical_units(&mut r, scaled);
-    Ok((c, r))
+    if !scaled && part.as_deref().is_some_and(|v| raster::netcdf::is_scaled(Path::new(path), v)) {
+        r.lost.push(rustgis_data::loss::Note::plain(SCALED_NETCDF));
+    }
+    Ok((part, r))
 }
 
 /// The key [`add_gdal_path`]'s read of `path` is taken by (see [`super::reads`]).
@@ -2419,16 +2418,13 @@ pub(crate) fn gdal_key(path: &str, scaled: bool) -> String {
     if scaled { format!("gdal:{path}") } else { format!("gdal:{path}#stored") }
 }
 
-/// Adds a raster already converted and read by GDAL ([`read_gdal`]), without running GDAL again.
+/// What `"scaled": false` says of a NetCDF or HDF5 variable.
+const SCALED_NETCDF: &str = "scaled was ignored: a NetCDF or HDF5 variable's scale and offset are always applied";
+
+/// Adds a raster already read by [`read_gdal`], without reading it again: `part` is the variable
+/// or subdataset read.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn add_gdal_read(
-    s: &mut Session,
-    p: &Value,
-    path: &str,
-    scaled: bool,
-    c: rustgis_data::raster::gdal::Converted,
-    r: Raster,
-) -> CmdResult {
+pub(crate) fn add_gdal_read(s: &mut Session, p: &Value, path: &str, scaled: bool, part: Option<String>, r: Raster) -> CmdResult {
     let text = |k: &str| ps(p, k).map(str::trim).filter(|v| !v.is_empty());
     // What converting found (a system GDAL assumed, variables not added) is in `r.lost`
     // ([`raster::read_converted`]), said once with the layer's other losses by `read_notices`.
@@ -2437,13 +2433,13 @@ pub(crate) fn add_gdal_read(
     // converts it again (from the cache, while it is there) when it opens.
     let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
     let mut rl = RasterLayer::from_path(r, full).with_scaled(scaled);
-    rl.subdataset = c.subdataset.clone();
+    rl.subdataset = part;
     rl.crs = text("crs").map(str::to_string);
     add_file_raster(s, &name, rl, None, None)
 }
 
-/// Adds a raster GDAL reads (converted once to a GeoTIFF in the cache): `"layer"` picks a
-/// subdataset (a NetCDF variable) and `"crs"` gives a coordinate system the file doesn't say.
+/// Adds a raster of a type GDAL reads (NetCDF and HDF5 by their own reader, another converted once
+/// to a GeoTIFF in the cache): `"layer"` picks a subdataset (a NetCDF variable) and `"crs"` gives a coordinate system the file doesn't say.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add_gdal_path(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     let text = |k: &str| ps(p, k).map(str::trim).filter(|v| !v.is_empty());
@@ -2455,18 +2451,21 @@ pub(crate) fn add_gdal_path(s: &mut Session, p: &Value, path: &str) -> CmdResult
     add_gdal_read(s, p, path, scaled, c, r)
 }
 
-/// Adds an uploaded or downloaded JPEG 2000 raster, converted by GDAL to a GeoTIFF that the project
-/// keeps (it opens again without GDAL or the source file, as an uploaded GeoTIFF does).
+/// Adds an uploaded or downloaded JPEG 2000 raster RustGIS doesn't read itself (`why`), converted by
+/// GDAL to a GeoTIFF that the project keeps (it opens again without GDAL or the source file, as an
+/// uploaded GeoTIFF does).
 #[cfg(not(target_arch = "wasm32"))]
-fn add_jpeg2000_bytes(s: &mut Session, p: &Value, name: &str, bytes: Vec<u8>, zoom: Option<bool>) -> CmdResult {
+fn add_jpeg2000_bytes(s: &mut Session, p: &Value, name: &str, bytes: Vec<u8>, why: &str, zoom: Option<bool>) -> CmdResult {
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     crs.map(super::count_typed_crs).transpose()?;
-    let c = raster::gdal::convert_jpeg2000(bytes, crs, MAX_UPLOAD_BYTES as u64).map_err(|e| format!("{name}: {e}"))?;
+    let c = raster::gdal::convert_jpeg2000(bytes, crs, MAX_UPLOAD_BYTES as u64)
+        .map_err(|e| format!("{name}: {why}; nor could GDAL read it: {e}"))?;
     let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
     let file_name = format!("{stem}.tif");
     let mut r = raster::read_bytes(&file_name, &c.tif).map_err(|e| e.with_context(name))?;
     let scaled = super::layer::scaled(p);
     rustgis_map::raster::physical_units(&mut r, scaled);
+    r.lost.push(rustgis_data::loss::Note::plain(format!("read through GDAL, as RustGIS doesn't read this kind itself ({why})")));
     // The GeoTIFF GDAL made names the WGS 84 it assumed, as if the file had.
     r.crs_assumed |= c.assumed_lonlat;
     if c.assumed_lonlat {
@@ -2487,7 +2486,8 @@ pub(crate) fn bytes_file_name(raw: &str) -> Option<&str> {
     (!leaf.is_empty() && leaf != "." && leaf != "..").then_some(leaf)
 }
 
-/// Whether `layer.addDataBytes` names a JPEG 2000 upload (which runs `gdal_translate` via temp files).
+/// Whether `layer.addDataBytes` names a JPEG 2000 upload (which may run `gdal_translate` via temp files,
+/// for a kind RustGIS doesn't read itself).
 pub(crate) fn bytes_is_jpeg2000(p: &Value) -> bool {
     ps(p, "fileName").is_some_and(|raw| raster::is_jpeg2000_name(raw.trim()) || bytes_file_name(raw).is_some_and(raster::is_jpeg2000_name))
 }
@@ -2879,19 +2879,32 @@ pub(crate) fn add_named_bytes_read(
     let photo = !scan && rustgis_data::photo::is_photo_name(&name);
     let member = super::layer::zip_member_layer(p, &name).is_some();
     let gpkg = raster::is_gpkg_name(&name);
-    if photo || !(raster::is_jpeg2000_name(&name) || raster::is_raster_name(&name) || member || gpkg) {
+    let netcdf = raster::netcdf::is_upload(&name, &bytes);
+    if photo || !(netcdf || raster::is_jpeg2000_name(&name) || raster::is_raster_name(&name) || member || gpkg) {
         super::layer::scaled_ignored(s, p, super::layer::scaled_ignored_because(&name));
     }
     if photo {
         let layer = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(super::layer::PHOTOS).to_string();
         return super::layer::add_photos_to(s, &layer, zoom, |reader| reader.add(&name, &bytes));
     }
-    // JPEG 2000 (an upload or a download): through GDAL, on the desktop.
-    if raster::is_jpeg2000_name(&name) {
-        #[cfg(not(target_arch = "wasm32"))]
-        return add_jpeg2000_bytes(s, p, &name, Arc::unwrap_or_clone(bytes), zoom);
-        #[cfg(target_arch = "wasm32")]
-        return Err(JPEG2000_WEB_LIMITATION.into());
+    if netcdf {
+        if scan {
+            return Err(format!("{name}: \"as\": \"scan\" opens a TIFF, PNG or JPEG"));
+        }
+        let text = |k: &str| ps(p, k).map(str::trim).filter(|v| !v.is_empty());
+        text("crs").map(super::count_typed_crs).transpose()?;
+        let (part, mut r) = raster::netcdf::read_bytes(&name, &bytes, text("layer"), text("crs")).map_err(|e| e.with_context(&name))?;
+        let scaled = super::layer::scaled(p);
+        rustgis_map::raster::physical_units(&mut r, scaled);
+        if !scaled {
+            r.lost.push(rustgis_data::loss::Note::plain(SCALED_NETCDF));
+        }
+        let title = text("name").map_or_else(|| r.name.clone(), str::to_string);
+        let mut rl = RasterLayer::from_shared(r, name, bytes).with_scaled(scaled);
+        // The variable read, for the project to read the same one from its copy again.
+        rl.subdataset = Some(part);
+        rl.crs = text("crs").map(str::to_string);
+        return add_file_raster(s, &title, rl, zoom, None);
     }
     if raster::is_raster_name(&name) {
         let crs = given_crs(p, &name, scan)?;
@@ -2923,8 +2936,14 @@ pub(crate) fn add_named_bytes_read(
                     rustgis_data::raster::geotiff::read_asked_in(std::io::Cursor::new(bytes.as_slice()), stem, asked)
                         .map_err(|e| e.with_context(&name))?
                 }
-                None => raster::read_shared_page_with_crs(&name, bytes.clone(), page.as_deref(), !scan, crs)
-                    .map_err(|e| e.with_context(&name))?,
+                None => match raster::read_shared_page_with_crs(&name, bytes.clone(), page.as_deref(), !scan, crs) {
+                    // A part of JPEG 2000 RustGIS doesn't read itself: through GDAL, on the desktop.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Err(rustgis_data::DataError::Unsupported(why)) if raster::is_jpeg2000_name(&name) && !scan => {
+                        return add_jpeg2000_bytes(s, p, &name, Arc::unwrap_or_clone(bytes), &why, zoom);
+                    }
+                    read => read.map_err(|e| e.with_context(&name))?,
+                },
             },
         };
         r.lost.extend(ignored);
@@ -4443,7 +4462,7 @@ fn format_name(ext: &str) -> String {
         "jpg" | "jpeg" => "JPEG".into(),
         "img" => "Erdas Imagine".into(),
         "nc" => "NetCDF".into(),
-        "jp2" => "JPEG 2000".into(),
+        _ if raster::jp2::EXTENSIONS.contains(&ext) => "JPEG 2000".into(),
         "tif" | "tiff" => "TIFF".into(),
         other => other.to_uppercase(),
     }

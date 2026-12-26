@@ -1681,7 +1681,7 @@ fn cube_row(app: &mut RustGisApp, ui: &mut egui::Ui, busy: bool) {
     let (first, last) = (days.first().map(|d| d.to_string()).unwrap_or_default(), days.last().map(|d| d.to_string()).unwrap_or_default());
     // The GeoTIFF bands any item has, in the order first met.
     let mut keys: Vec<String> = Vec::new();
-    for a in st.items.iter().flat_map(|i| &i.assets).filter(|a| a.media_type.contains("tiff")) {
+    for a in st.items.iter().flat_map(|i| &i.assets).filter(|a| a.is_geotiff() || a.is_jpeg2000()) {
         if !keys.contains(&a.key) {
             keys.push(a.key.clone());
         }

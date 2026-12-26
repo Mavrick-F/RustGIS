@@ -14,6 +14,8 @@ repository = "https://github.com/opengeos/RustGIS"
 # internal
 rustgis-geom = { path = "crates/geom" }
 rustgis-data = { path = "crates/data" }
+rustgis-hdf = { path = "crates/hdf" }
+rustgis-jpeg2000 = { path = "crates/jpeg2000" }
 rustgis-map = { path = "crates/map" }
 rustgis-analysis = { path = "crates/analysis" }
 rustgis-render = { path = "crates/render" }

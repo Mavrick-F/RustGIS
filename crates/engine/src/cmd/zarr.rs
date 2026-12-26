@@ -7,6 +7,10 @@ use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
+/// A NetCDF or HDF5 file by its web address.
+#[cfg(not(target_arch = "wasm32"))]
+mod file;
+
 #[cfg(not(target_arch = "wasm32"))]
 use rustgis_data::loss::{LossCode, Note};
 use rustgis_data::raster::{self, Crs, zarr};
@@ -22,15 +26,15 @@ pub fn commands() -> Vec<C> {
     vec![
         C::new("raster.zarrInfo", "Zarr Variables", "Home › Add › Add Data › Zarr", info).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files))
             .view()
-            .params(r#"{"path": "a Zarr store's folder" | "url": "https://… a store (one with no consolidated metadata needs variable)", "bbox"?: [west, south, east, north] (in the grid's coordinates: the window of cells it is in a variable's grid, for layer.addZarr's cells), "variable"?: (its path in the store: with bbox, or for a store with no consolidated metadata; default the first), "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)} → variables with their dimensions, chunks and shards' chunks (innerChunks)"#),
+            .params(r#"{"path": "a Zarr store's folder, or a NetCDF or HDF5 file (.nc, .h5)" | "url": "https://… a store (one with no consolidated metadata needs variable) or a NetCDF or HDF5 file, read by range", "bbox"?: [west, south, east, north] (in the grid's coordinates: the window of cells it is in a variable's grid, for layer.addZarr's cells), "variable"?: (its path in the store: with bbox, or for a store with no consolidated metadata; default the first), "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)} → variables with their dimensions, chunks and shards' chunks (innerChunks)"#),
         C::new("zarr.series", "Time Series at a Point", "View › Time Series", series).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files)).view().params(
-            r#"{"lon", "lat", "layer"? (a Zarr layer: its store, variable and steps; default the active layer) | "path": folder | "url": "https://…", "variable"?, "index"?: {"level": 0} (the other dimensions' steps), "start"?, "end"?: dates (default: the layer's period, else the whole axis), "crs"?: for a projected store that doesn't say, "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)} → dates, values (null for no data) and labels along the variable's time dimension at the cell holding the point (desktop)"#,
+            r#"{"lon", "lat", "layer"? (a Zarr layer: its store, variable and steps; default the active layer) | "path": folder or NetCDF/HDF5 file | "url": "https://…", "variable"?, "index"?: {"level": 0} (the other dimensions' steps), "start"?, "end"?: dates (default: the layer's period, else the whole axis), "crs"?: for a projected store that doesn't say, "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)} → dates, values (null for no data) and labels along the variable's time dimension at the cell holding the point (desktop)"#,
         ),
         C::new("zarr.reduce", "Summarise Zarr Over Time", "View › Time Series", reduce).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files)).params(
-            r#"{"layer"? (a Zarr layer: its store, variable and steps; default the active layer) | "path": folder | "url": "https://…", "variable"?, "index"?, "stat": "mean"|"min"|"max"|"sum"|"std" (the population standard deviation, n)|"count"|"countAbove", "above"?: number (countAbove's threshold), "start"?, "end"?: dates (default: the layer's period, else the whole axis), "months"?: [1–12] (a season across years: [12, 1, 2]), "minValid"?: 0–1 (a cell with a smaller share of values is left empty; default 0), "name"?: text, "crs"?, "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)} → a raster layer of the statistic (desktop)"#,
+            r#"{"layer"? (a Zarr layer: its store, variable and steps; default the active layer) | "path": folder or NetCDF/HDF5 file | "url": "https://…", "variable"?, "index"?, "stat": "mean"|"min"|"max"|"sum"|"std" (the population standard deviation, n)|"count"|"countAbove", "above"?: number (countAbove's threshold), "start"?, "end"?: dates (default: the layer's period, else the whole axis), "months"?: [1–12] (a season across years: [12, 1, 2]), "minValid"?: 0–1 (a cell with a smaller share of values is left empty; default 0), "name"?: text, "crs"?, "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)} → a raster layer of the statistic (desktop)"#,
         ),
         C::new("layer.addZarr", "Add Zarr Variable", "Home › Add › Add Data", add).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files)).params(
-            r#"{"path": folder | "url": "https://…", "variable"?: "its path in the store (default: the first)", "index"?: {"time": 3, "level": 0} (other dimensions' steps, default 0), "cells"?: [first column, first row, end column, end row] (a window of the map's cells as stored, the ends not included, at least 2 × 2: only the chunks it touches are read, and in shards only their chunks it needs, by range) | "bbox"?: [west, south, east, north] (a window by the grid's coordinates: degrees for a longitude/latitude grid; its coordinates are read to place it), "crs"?: "EPSG:… for a store that doesn't say", "name"?: text, "time"?: bool (follow the time slider: the layer shows the step the slider is at, and turns the slider on over the variable's dates when it is off; with cells or bbox, each step reads only that window; desktop), "start"?, "end"?: dates (with time: the period to take, for an axis longer than the slider's 20,000 steps), "ran"?: (internal: a slice the app has read), "summary"?: bool (internal: with ran, a summary over time rather than a slice), "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)}"#,
+            r#"{"path": "a Zarr store's folder, or a NetCDF or HDF5 file (.nc, .h5)" | "url": "https://… either", "variable"?: "its path in the store (default: the first)", "index"?: {"time": 3, "level": 0} (other dimensions' steps, default 0), "cells"?: [first column, first row, end column, end row] (a window of the map's cells as stored, the ends not included, at least 2 × 2: only the chunks it touches are read, and in shards only their chunks it needs, by range) | "bbox"?: [west, south, east, north] (a window by the grid's coordinates: degrees for a longitude/latitude grid; its coordinates are read to place it), "crs"?: "EPSG:… for a store that doesn't say", "name"?: text, "time"?: bool (follow the time slider: the layer shows the step the slider is at, and turns the slider on over the variable's dates when it is off; with cells or bbox, each step reads only that window; desktop), "start"?, "end"?: dates (with time: the period to take, for an axis longer than the slider's 20,000 steps), "ran"?: (internal: a slice the app has read), "summary"?: bool (internal: with ran, a summary over time rather than a slice), "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)}"#,
         ),
     ]
 }
@@ -86,6 +90,9 @@ pub fn is_absent(error: &str) -> bool {
 /// (access denied) isn't taken for an empty one.
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch(root: &str, keys: &[String], anonymous: bool) -> Result<(HashMap<String, Vec<u8>>, usize), String> {
+    if raster::netcdf::is_address(root) {
+        return file::pieces(root, keys, anonymous).map(|got| (got, 0));
+    }
     fetch_items(root, &keys.iter().map(|k| (k.clone(), k.clone())).collect::<Vec<_>>(), anonymous)
 }
 
@@ -267,6 +274,17 @@ mod transport_tests {
     }
 }
 
+/// Names the step read of each of the variable's other dimensions, the first where none is asked.
+#[cfg(not(target_arch = "wasm32"))]
+fn name_steps(store: &zarr::Store, sel: &mut zarr::Selection) {
+    let Some(a) = store.array(&sel.variable) else { return };
+    for (dim, _) in zarr::other_dims(a) {
+        if !sel.index.iter().any(|(d, _)| *d == dim) {
+            sel.index.push((dim, 0));
+        }
+    }
+}
+
 /// Rounds of [`zarr::member_keys`] a store whose root lists no arrays is read in: the variable
 /// and its groups, then its dimensions' coordinates, then theirs (none, in the stores seen).
 #[cfg(not(target_arch = "wasm32"))]
@@ -284,6 +302,9 @@ fn store_at(url: &str, variable: &str, anonymous: bool) -> Result<zarr::Store, S
 /// to [`MEMBER_ROUNDS`] rounds; with no `variable`, that is refused.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_store(url: &str, variable: &str, anonymous: bool) -> Result<(zarr::Store, bool), String> {
+    if raster::netcdf::is_address(url) {
+        return file::store(url, anonymous).map(|store| (store, false));
+    }
     let keys: Vec<String> = zarr::METADATA_KEYS.iter().map(|k| k.to_string()).collect();
     let (got, forbidden) = fetch(url, &keys, anonymous)?;
     // Every metadata file refused: access is denied, not a store without metadata.
@@ -371,23 +392,7 @@ fn info_of(p: &Value, anonymous: bool) -> Result<(String, zarr::Store, Value), S
     match source(p)? {
         Source::Dir(d) => {
             let store = zarr::read_metadata(Path::new(&d)).map_err(|e| format!("{d}: {e}"))?;
-            let mut chunks = HashMap::new();
-            // The coordinate chunks, read as read_dir reads a slice's: files only, bounded.
-            let mut total = 0u64;
-            for k in zarr::info_keys(&store) {
-                let path = Path::new(&d).join(&k);
-                let Ok(meta) = std::fs::metadata(&path) else { continue };
-                if !meta.is_file() || meta.len() > zarr::MAX_CHUNK_FILE {
-                    continue;
-                }
-                total = total.saturating_add(meta.len());
-                if total > zarr::MAX_READ {
-                    return Err(format!("{d}: the coordinates are too large to read"));
-                }
-                if let Ok(b) = rustgis_data::provenance::read(&path) {
-                    chunks.insert(k, b);
-                }
-            }
+            let chunks = coordinate_files(&d, &zarr::info_keys(&store))?;
             let v = zarr::info(&store, &chunks);
             Ok((d, store, v))
         }
@@ -398,6 +403,33 @@ fn info_of(p: &Value, anonymous: bool) -> Result<(String, zarr::Store, Value), S
             Ok((u, store, v))
         }
     }
+}
+
+/// The coordinate chunks `keys` of a store's folder, read as a slice's are: files only, bounded.
+/// One that isn't there or can't be read is left out. Those of a NetCDF or HDF5 file are parts of it.
+#[cfg(not(target_arch = "wasm32"))]
+fn coordinate_files(d: &str, keys: &[String]) -> Result<HashMap<String, Vec<u8>>, String> {
+    let mut chunks = HashMap::new();
+    let mut total = 0u64;
+    if raster::netcdf::is_file(Path::new(d)) {
+        zarr::read_files(Path::new(d), keys, &mut chunks, &mut total).map_err(|e| format!("{d}: {e}"))?;
+        return Ok(chunks);
+    }
+    for k in keys {
+        let path = Path::new(d).join(k);
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !meta.is_file() || meta.len() > zarr::MAX_CHUNK_FILE {
+            continue;
+        }
+        total = total.saturating_add(meta.len());
+        if total > zarr::MAX_READ {
+            return Err(format!("{d}: the coordinates are too large to read"));
+        }
+        if let Ok(b) = rustgis_data::provenance::read(&path) {
+            chunks.insert(k.clone(), b);
+        }
+    }
+    Ok(chunks)
 }
 
 /// The variable to read: the one named, else the store's first that can be read.
@@ -548,6 +580,11 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
             let store = zarr::read_metadata(Path::new(&d)).map_err(|e| format!("{d}: {e}"))?;
             pick_variable(&store, &mut sel)?;
             let cut = place_window(&d, &store, &mut sel, asked, false)?;
+            // A NetCDF or HDF5 file's variable by itself is all its steps as bands, when the project
+            // opens again: the one step read here is named.
+            if raster::netcdf::is_file(Path::new(&d)) {
+                name_steps(&store, &mut sel);
+            }
             let mut r = zarr::read_dir_in(&store, Path::new(&d), &sel.label(), crs).map_err(|e| format!("{d}: {e}"))?;
             r.lost.extend(cut);
             let name = ps(p, "name").map(str::to_string).unwrap_or_else(|| r.name.clone());
@@ -579,6 +616,9 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
             let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
             let store = store_at(&u, &sel.variable, anonymous)?;
             pick_variable(&store, &mut sel)?;
+            if raster::netcdf::is_address(&u) {
+                name_steps(&store, &mut sel);
+            }
             let cut = place_window(&u, &store, &mut sel, asked, anonymous)?;
             let plan = zarr::plan(&store, &sel).map_err(|e| crate::sources::message_with_address(&u, &e.to_string()))?;
             let (chunks, forbidden) = fetch_plan(&u, &store, &plan, anonymous)?;
@@ -688,11 +728,15 @@ pub(crate) fn slice_key(zt: &ZarrTime, i: usize) -> String {
     let changed = if is_web(&zt.store) {
         String::new()
     } else {
-        [".zmetadata", "zarr.json", ".zgroup"]
-            .iter()
-            .find_map(|f| std::fs::metadata(Path::new(&zt.store).join(f)).and_then(|m| m.modified()).ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or_else(String::new, |d| d.as_millis().to_string())
+        // (A NetCDF or HDF5 file's own time of change.)
+        let file = std::fs::metadata(&zt.store).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
+        file.or_else(|| {
+            [".zmetadata", "zarr.json", ".zgroup"]
+                .iter()
+                .find_map(|f| std::fs::metadata(Path::new(&zt.store).join(f)).and_then(|m| m.modified()).ok())
+        })
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or_else(String::new, |d| d.as_millis().to_string())
     };
     format!("{}\u{0}{}\u{0}{}\u{0}{changed}\u{0}{}", zt.store, zt.selection(i), zt.crs.as_deref().unwrap_or(""), zt.read_generation)
 }
@@ -1352,22 +1396,7 @@ fn add_following(s: &mut Session, p: &Value, asked: Option<Asked>) -> CmdResult 
                 let store = zarr::read_metadata(Path::new(&d)).map_err(|e| format!("{d}: {e}"))?;
                 // The variable first (the store's first when none is given), so its coordinates are read.
                 pick_variable(&store, &mut sel)?;
-                let mut chunks = HashMap::new();
-                let mut total = 0u64;
-                for k in zarr::coordinate_keys(&store, &sel.variable) {
-                    let path = Path::new(&d).join(&k);
-                    let Ok(meta) = std::fs::metadata(&path) else { continue };
-                    if !meta.is_file() || meta.len() > zarr::MAX_CHUNK_FILE {
-                        continue;
-                    }
-                    total = total.saturating_add(meta.len());
-                    if total > zarr::MAX_READ {
-                        return Err(format!("{d}: the coordinates are too large to read"));
-                    }
-                    if let Ok(b) = rustgis_data::provenance::read(&path) {
-                        chunks.insert(k, b);
-                    }
-                }
+                let chunks = coordinate_files(&d, &zarr::coordinate_keys(&store, &sel.variable))?;
                 let full = std::path::absolute(&d).map(|p| p.display().to_string()).unwrap_or(d);
                 (full, std::sync::Arc::new(store), chunks)
             }
@@ -1620,6 +1649,13 @@ fn store_files_by(
     }
     let mut out = HashMap::new();
     let mut total = 0u64;
+    if raster::netcdf::is_file(Path::new(root)) {
+        for batch in keys.chunks(SERIES_BATCH) {
+            before(batch.len())?;
+            zarr::read_files(Path::new(root), batch, &mut out, &mut total).map_err(|e| format!("{root}: {e}"))?;
+        }
+        return Ok(out);
+    }
     for (i, k) in keys.iter().enumerate() {
         if i % SERIES_BATCH == 0 {
             before((keys.len() - i).min(SERIES_BATCH))?;
@@ -1852,6 +1888,8 @@ impl SeriesRun {
         // is decoded, so no part of a series is given.
         before(0)?;
         let values = zarr::assemble_series(&store, &plan, &chunks).map_err(|e| e.to_string())?;
+        keys.extend(plan.keys);
+        notes.extend(zarr::losses_of(&store, &keys).into_iter().map(|n| n.prefixed(&var)));
         let picked = &dates[from..from + count];
         let labels: Vec<String> = picked.iter().map(|d| rustgis_data::time::format(*d, "YYYY-MM-DD HH:mm")).collect();
         let values: Vec<Value> = values.iter().map(|v| if v.is_finite() { serde_json::json!(v) } else { Value::Null }).collect();

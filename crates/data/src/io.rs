@@ -182,7 +182,10 @@ fn size_refusal(name: &str, len: Option<u64>, limit: u64) -> String {
     }
     let dbf = ext.is_some_and(|ext| ext.eq_ignore_ascii_case("dbf"));
     let table = is_delimited_name(name) || crate::sheets::is_sheet_name(name) || dbf;
-    let raster = crate::raster::is_raster_name(name) || crate::raster::is_jpeg2000_name(name) || crate::mbtiles::is_mbtiles_name(name);
+    let raster = crate::raster::is_raster_name(name)
+        || crate::raster::is_jpeg2000_name(name)
+        || crate::raster::netcdf::is_name(name)
+        || crate::mbtiles::is_mbtiles_name(name);
     let end = if table || raster || crate::source::is_source_name(name) { SPLIT_SIZE_LIMIT_END } else { VECTOR_SIZE_LIMIT_END };
     format!("{name}{FILE_SIZE_LIMIT_START}{size}{FILE_SIZE_LIMIT}{}{end}", limit >> 20)
 }

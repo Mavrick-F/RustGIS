@@ -9,6 +9,12 @@ allocations and hangs that hand-written hostile-input tests don't anticipate.
 | `read_layers` | `io::read_layers`, the first byte picking the extension from `READ_EXTENSIONS` | GeoJSON, CSV, KML/KMZ, GPX, GML, DXF, OSM PBF, TopoJSON, MapInfo, zipped Shapefiles, GeoPackage, GeoParquet, FlatGeobuf, LAS/LAZ and the rest |
 | `sniff` | `io::sniff_extension`, then `raster::read_bytes` for a raster or `read_layers` | files dropped without an extension |
 | `geotiff` | `raster::geotiff::read` | GeoTIFF and the `tiff` crate |
+| `jpeg2000` | `rustgis_jpeg2000::Image`, `raster::read_bytes` | JPEG 2000 and `rustgis-jpeg2000` |
+| `netcdf_raster` | `raster::netcdf::read_bytes`, `Reader` | NetCDF, HDF5 and HDF4 as rasters, whole and by range |
+| `hdf5` | `rustgis_hdf::hdf5` | HDF5's structures and values |
+| `netcdf` | `rustgis_hdf::netcdf` | NetCDF-3 and NetCDF-4 files and their CF attributes |
+| `hdf4` | `rustgis_hdf::netcdf`, `eos` | HDF4 and HDF-EOS files |
+| `hdf_filters` | `rustgis_hdf`'s filters | the compressions of HDF5 chunks |
 | `wkt` | `raster::wkt::read_wkt` | `.prj` files, GeoPackage spatial reference rows |
 | `wkb` | `wkb::decode` | GeoPackage, GeoParquet and PostGIS geometry |
 | `mvt` | `rustgis_tiles::mvt::decode` | vector tiles |

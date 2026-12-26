@@ -290,9 +290,46 @@ pub struct Array {
     /// Chunk keys: a prefix (`c/` in Zarr 3) and the separator between indexes.
     key_prefix: String,
     separator: char,
+    /// A variable of a NetCDF or HDF5 file ([`super::netcdf`]), whose pieces come decoded: the path
+    /// they are named by.
+    file: Option<String>,
 }
 
 impl Array {
+    /// A variable of a NetCDF or HDF5 file, in pieces of the shape `chunks`.
+    pub(super) fn of_file(
+        path: String,
+        shape: Vec<u64>,
+        chunks: Vec<u64>,
+        dtype: DType,
+        dims: Vec<String>,
+        attrs: Map<String, Value>,
+        codecs: Vec<Codec>,
+    ) -> Array {
+        Array {
+            file: Some(path.clone()),
+            path,
+            zarr_format: 2,
+            shape,
+            chunks,
+            dtype,
+            fill: None,
+            fill_exact: None,
+            fortran: false,
+            codecs,
+            dims,
+            attrs,
+            inherited: Vec::new(),
+            key_prefix: String::new(),
+            separator: '.',
+        }
+    }
+
+    /// The same values under another path.
+    pub(super) fn named(&self, path: String) -> Array {
+        Array { path, ..self.clone() }
+    }
+
     /// Its name: the last part of its path.
     pub fn name(&self) -> &str {
         self.path.rsplit('/').next().unwrap_or(&self.path)
@@ -314,6 +351,9 @@ impl Array {
         // A 0-dimensional array's one chunk is `0` in Zarr 2 and `c` in Zarr 3.
         let body = if parts.is_empty() && self.zarr_format == 2 { "0".to_string() } else { parts.join(&self.separator.to_string()) };
         let key = format!("{}{}", self.key_prefix, body).trim_end_matches('/').to_string();
+        if let Some(path) = &self.file {
+            return format!("{path}/{key}");
+        }
         if self.path.is_empty() { key } else { format!("{}/{key}", self.path) }
     }
 
@@ -435,6 +475,83 @@ fn decode_chunk(codecs: &[Codec], bytes: &[u8], shape: &[u64], dtype: DType, fil
 #[derive(Clone, Debug, Default)]
 pub struct Store {
     pub arrays: Vec<Array>,
+    /// What of a NetCDF or HDF5 file isn't read.
+    pub notes: Vec<String>,
+    /// How a file's variables are read where it isn't plain, by their paths.
+    pub(super) read_as: Vec<(String, String)>,
+    /// What reading its pieces said.
+    pub(super) said: Said,
+}
+
+/// What the decoder said of the pieces of a file it read (values missing, a part in another file
+/// that isn't there), by piece, so that whatever is made of a piece says it, also when the piece
+/// was read earlier.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Said(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>>>);
+
+impl Said {
+    /// The most pieces whose notes are kept apart; those of more are said of every read.
+    const APART: usize = 100_000;
+
+    /// What the last read of a piece said: a part in another file may be there the next time.
+    pub(super) fn set(&self, key: &str, notes: Vec<String>) {
+        let mut said = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if notes.is_empty() {
+            said.remove(key);
+        } else if said.len() < Self::APART || said.contains_key(key) {
+            said.insert(key.to_string(), notes);
+        } else {
+            said.entry(String::new()).or_insert(notes);
+        }
+    }
+
+    pub(super) fn has(&self, key: &str) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).contains_key(key)
+    }
+}
+
+/// What a read of the pieces `keys` of a NetCDF or HDF5 file loses: what of the file isn't read,
+/// and what the decoder said of those pieces, once a kind, a count they begin with added up. Also
+/// how their variables were read, where that isn't plain (no loss). None for a store's.
+pub fn losses_of(store: &Store, keys: &[String]) -> Vec<crate::loss::Note> {
+    let loss = |text: String| crate::loss::Note::loss(crate::loss::LossCode::DroppedValue, text);
+    let mut out = Vec::new();
+    if !store.notes.is_empty() {
+        let shown = store.notes.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+        let tail = if store.notes.len() > 3 { format!("; and {} more", store.notes.len() - 3) } else { String::new() };
+        out.push(loss(format!("not all of the file is read: {shown}{tail}")));
+    }
+    for (path, how) in &store.read_as {
+        if keys.iter().any(|k| k.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with('/'))) {
+            out.push(crate::loss::Note::plain(how.clone()));
+        }
+    }
+    // Each kind of note: the count it begins with, its text after it, and how many pieces said it.
+    let mut kinds: Vec<(Option<u64>, String, u64)> = Vec::new();
+    let said = store.said.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = std::collections::BTreeSet::new();
+    for key in keys.iter().map(String::as_str).chain([""]).filter(|k| seen.insert(*k)) {
+        for note in said.get(key).into_iter().flatten() {
+            let text = note.trim_start_matches(|c: char| c.is_ascii_digit());
+            let count = note.get(..note.len() - text.len()).and_then(|n| n.parse::<u64>().ok());
+            match kinds.iter_mut().find(|(c, t, _)| t == text && c.is_some() == count.is_some()) {
+                Some((c, _, pieces)) => {
+                    *c = c.zip(count).map(|(a, b)| a.saturating_add(b));
+                    *pieces += 1;
+                }
+                None => kinds.push((count, text.to_string(), 1)),
+            }
+        }
+    }
+    let more = kinds.len().saturating_sub(8);
+    for (count, text, pieces) in kinds.into_iter().take(8) {
+        let pieces = if pieces > 1 { format!(" (in {pieces} parts of the file)") } else { String::new() };
+        out.push(loss(format!("{}{text}{pieces}", count.map(|c| c.to_string()).unwrap_or_default())));
+    }
+    if more > 0 {
+        out.push(loss(format!("{more} more kinds of damage in the parts read")));
+    }
+    out
 }
 
 impl Store {
@@ -464,14 +581,17 @@ impl Store {
         self.arrays.iter().filter(|a| a.shape.len() >= 2 && !self.is_coordinate(a) && !self.is_bounds(a)).collect()
     }
 
-    /// A dimension's coordinate array, for `of` (in its group first).
+    /// A dimension's coordinate array, for `of` (in its group first, then the groups around it).
     fn coordinate(&self, of: &Array, dim: &str) -> Option<&Array> {
-        let group = of.path.rsplit_once('/').map(|(g, _)| g.to_string());
-        let in_group = group.as_ref().map(|g| format!("{g}/{dim}"));
-        self.arrays
-            .iter()
-            .find(|a| a.shape.len() == 1 && Some(&a.path) == in_group.as_ref())
-            .or_else(|| self.arrays.iter().find(|a| a.shape.len() == 1 && a.path == dim))
+        let mut group = of.path.as_str();
+        while let Some((outer, _)) = group.rsplit_once('/') {
+            group = outer;
+            let path = format!("{group}/{dim}");
+            if let Some(found) = self.arrays.iter().find(|a| a.shape.len() == 1 && a.path == path) {
+                return Some(found);
+            }
+        }
+        self.arrays.iter().find(|a| a.shape.len() == 1 && a.path == dim)
     }
 }
 
@@ -547,7 +667,7 @@ pub fn parse_store(docs: &[(String, Vec<u8>)]) -> Result<Store> {
     for a in arrays.iter_mut().filter(|_| !groups.is_empty()) {
         inherit_georeferencing(a, &groups, &mut parts);
     }
-    Ok(Store { arrays })
+    Ok(Store { arrays, ..Store::default() })
 }
 
 /// `docs` parsed as JSON, those over [`MAX_METADATA`] left out (as [`parse_store`] refuses them),
@@ -833,6 +953,7 @@ fn array_v2(path: &str, z: &Value, attrs: Option<&Value>) -> Option<Array> {
         attrs,
         inherited: Vec::new(),
         key_prefix: String::new(),
+        file: None,
         separator: if z.get("dimension_separator").and_then(Value::as_str) == Some("/") { '/' } else { '.' },
     })
 }
@@ -1094,6 +1215,7 @@ fn array_v3(path: &str, z: &Value) -> Option<Array> {
         inherited: Vec::new(),
         key_prefix,
         separator,
+        file: None,
     })
 }
 
@@ -1587,7 +1709,7 @@ fn read_in_shard(
 /// Whether a 1D array's chunks are its values as they are (no compression), so a window reads
 /// only its own values' bytes of them.
 fn plain(c: &Array) -> bool {
-    c.shape.len() == 1 && c.codecs.iter().all(|k| matches!(k, Codec::Bytes { .. } | Codec::Crc32c))
+    c.file.is_none() && c.shape.len() == 1 && c.codecs.iter().all(|k| matches!(k, Codec::Bytes { .. } | Codec::Crc32c))
 }
 
 /// The bytes of chunk `i` of a plain 1D array ([`plain`]) holding its values `a..b`; an error
@@ -1637,6 +1759,7 @@ fn coord_values(c: &Array, start: u64, end: u64, windowed: bool, chunks: &HashMa
     if out.len() as u64 != end - start {
         return Err(bad(format!("{}: a chunk is cut", c.path)));
     }
+    unpack(c, &mut out);
     Ok(out)
 }
 
@@ -1923,7 +2046,16 @@ fn values_1d(a: &Array, chunks: &HashMap<String, Vec<u8>>) -> Result<Vec<f64>> {
             None => out.extend(std::iter::repeat_n(a.fill.unwrap_or(f64::NAN), take)),
         }
     }
+    unpack(a, &mut out);
     Ok(out)
+}
+
+/// A coordinate's stored values with its scale and offset applied (GOES' angles, some latitudes).
+fn unpack(a: &Array, values: &mut [f64]) {
+    let (scale, offset) = (attr_f64(a, "scale_factor").unwrap_or(1.0), attr_f64(a, "add_offset").unwrap_or(0.0));
+    if scale != 1.0 || offset != 0.0 {
+        values.iter_mut().for_each(|v| *v = *v * scale + offset);
+    }
 }
 
 /// A JSON number exactly: a whole one as one.
@@ -1935,7 +2067,7 @@ fn exact_number(n: &serde_json::Number) -> Option<Exact> {
 }
 
 /// [`fill_of`], with a whole number kept exact.
-fn exact_fill(v: Option<&Value>) -> Option<Exact> {
+pub(super) fn exact_fill(v: Option<&Value>) -> Option<Exact> {
     match v? {
         Value::Number(n) => exact_number(n),
         other => fill_of(Some(other)).map(Exact::Float),
@@ -1966,10 +2098,189 @@ fn attr_str<'a>(a: &'a Array, k: &str) -> Option<&'a str> {
     a.attrs.get(k).and_then(Value::as_str)
 }
 
+/// The values a variable of a NetCDF or HDF5 file says are valid (`valid_range`, `valid_min`,
+/// `valid_max`), as stored: values outside are missing, by the NetCDF conventions. A range given in
+/// the unpacked values of packed ones (floating-point beside whole numbers) isn't applied.
+fn valid_range(a: &Array) -> Option<[f64; 2]> {
+    a.file.as_ref()?;
+    let packed = attr_f64(a, "scale_factor").is_some() || attr_f64(a, "add_offset").is_some();
+    let whole = a.dtype.kind != Kind::Float;
+    let of = |k: &str, at: usize| {
+        let v = match a.attrs.get(k)? {
+            Value::Array(list) => list.get(at)?.clone(),
+            v if at == 0 => v.clone(),
+            _ => return None,
+        };
+        let v = v.as_number()?;
+        if packed && whole && v.is_f64() { None } else { v.as_f64() }
+    };
+    let (lo, hi) = match (of("valid_range", 0), of("valid_range", 1)) {
+        (Some(lo), Some(hi)) => (Some(lo), Some(hi)),
+        _ => (of("valid_min", 0), of("valid_max", 0)),
+    };
+    let range = [lo.unwrap_or(f64::NEG_INFINITY), hi.unwrap_or(f64::INFINITY)];
+    ((lo.is_some() || hi.is_some()) && range[0] <= range[1]).then_some(range)
+}
+
+/// Whether a 1D array is a map or time axis by its attributes (CF's `axis`, units or standard name).
+pub(super) fn is_axis(a: &Array) -> bool {
+    let std = attr_str(a, "standard_name").unwrap_or("");
+    let units = attr_str(a, "units").unwrap_or("").to_ascii_lowercase();
+    a.unsupported().is_none()
+        && (attr_str(a, "axis").is_some()
+            || matches!(std, "latitude" | "longitude" | "projection_x_coordinate" | "projection_y_coordinate" | "time")
+            || (units.starts_with("degree") && (is_y(a.name()) || is_x(a.name())))
+            || units.contains(" since "))
+}
+
+/// A variable's dimensions other than its map's, with their sizes.
+pub fn other_dims(a: &Array) -> Vec<(String, u64)> {
+    let (y, x) = map_dims(a);
+    let all = a.dim_names().into_iter().zip(a.shape.iter().copied()).enumerate();
+    all.filter(|(d, _)| *d != y && *d != x).map(|(_, d)| d).collect()
+}
+
+/// Whether `variable`'s map dimensions have coordinates, or a transform.
+pub(super) fn is_placed(store: &Store, variable: &str) -> bool {
+    store.array(variable).is_some_and(|a| {
+        let names = a.dim_names();
+        let (y, x) = map_dims(a);
+        let has = |d: usize| names.get(d).and_then(|n| store.coordinate(a, n)).is_some_and(|c| c.shape.first() == a.shape.get(d));
+        a.shape.iter().all(|n| *n > 0) && (spatial_grid(a).is_some() || (has(y) && has(x)))
+    })
+}
+
+/// The array holding a variable's grid mapping (CF's `grid_mapping`, which may also list the
+/// coordinates each is for: `crs: x y`).
+fn grid_mapping<'a>(store: &'a Store, a: &Array) -> Option<&'a Array> {
+    let name = attr_str(a, "grid_mapping")?.split_whitespace().next()?.trim_end_matches(':');
+    let mut group = a.path.as_str();
+    while let Some((outer, _)) = group.rsplit_once('/') {
+        group = outer;
+        let path = format!("{group}/{name}");
+        if let Some(found) = store.arrays.iter().find(|g| g.path == path) {
+            return Some(found);
+        }
+    }
+    store.array(name)
+}
+
+/// Why a grid mapping's coordinates can't be placed: a kind of projection RustGIS doesn't have.
+fn unplaced_mapping(store: &Store, a: &Array) -> Option<String> {
+    let g = grid_mapping(store, a)?;
+    match attr_str(g, "grid_mapping_name")? {
+        "rotated_latitude_longitude" => Some("a longitude/latitude grid with a rotated pole".into()),
+        "geostationary" if cf_projection(g).is_none() => {
+            Some("a geostationary satellite's view without the satellite's height and longitude".into())
+        }
+        "vertical_perspective" => Some("a satellite's perspective view".into()),
+        _ => None,
+    }
+}
+
+/// The coordinate system a CF grid mapping's own parameters give (CF Conventions, Appendix F), as a
+/// PROJ definition.
+fn cf_projection(g: &Array) -> Option<String> {
+    let n = |k: &str| attr_f64(g, k).filter(|v| v.is_finite());
+    let or0 = |k: &str| n(k).unwrap_or(0.0);
+    let parallels: Vec<f64> = match g.attrs.get("standard_parallel") {
+        Some(Value::Array(v)) => v.iter().filter_map(Value::as_f64).collect(),
+        Some(v) => v.as_f64().into_iter().collect(),
+        None => Vec::new(),
+    };
+    let lon0 = n("longitude_of_central_meridian").or(n("longitude_of_projection_origin"));
+    let lat0 = or0("latitude_of_projection_origin");
+    let first = parallels.first().copied();
+    let mut p = match attr_str(g, "grid_mapping_name")? {
+        "albers_conical_equal_area" => {
+            format!("+proj=aea +lat_1={} +lat_2={} +lat_0={lat0} +lon_0={}", first?, parallels.get(1).copied().or(first)?, lon0?)
+        }
+        "lambert_conformal_conic" => {
+            format!("+proj=lcc +lat_1={} +lat_2={} +lat_0={lat0} +lon_0={}", first?, parallels.get(1).copied().or(first)?, lon0?)
+        }
+        "lambert_azimuthal_equal_area" => format!("+proj=laea +lat_0={lat0} +lon_0={}", lon0?),
+        "azimuthal_equidistant" => format!("+proj=aeqd +lat_0={lat0} +lon_0={}", lon0?),
+        "geostationary" => {
+            // Which angle the imager turns about first (`x` GOES, `y` Meteosat and Himawari).
+            let sweep = match (attr_str(g, "sweep_angle_axis"), attr_str(g, "fixed_angle_axis")) {
+                (Some("x"), _) | (None, Some("y")) => "x",
+                _ => "y",
+            };
+            format!("+proj=geos +h={} +lon_0={} +sweep={sweep}", n("perspective_point_height").filter(|h| *h > 0.0)?, lon0?)
+        }
+        "orthographic" => format!("+proj=ortho +lat_0={lat0} +lon_0={}", lon0?),
+        "lambert_cylindrical_equal_area" => format!("+proj=cea +lat_ts={} +lon_0={}", first.unwrap_or(0.0), lon0?),
+        "sinusoidal" => format!("+proj=sinu +lon_0={}", lon0?),
+        "transverse_mercator" => {
+            format!("+proj=tmerc +lat_0={lat0} +lon_0={} +k={}", lon0?, n("scale_factor_at_central_meridian").unwrap_or(1.0))
+        }
+        "mercator" => match (first, n("scale_factor_at_projection_origin")) {
+            (Some(ts), _) => format!("+proj=merc +lat_ts={ts} +lon_0={}", lon0?),
+            (None, k) => format!("+proj=merc +lon_0={} +k={}", lon0?, k.unwrap_or(1.0)),
+        },
+        "polar_stereographic" => {
+            let lon0 = n("straight_vertical_longitude_from_pole").or(lon0)?;
+            match (first, n("scale_factor_at_projection_origin")) {
+                (Some(ts), _) => format!("+proj=stere +lat_0={lat0} +lat_ts={ts} +lon_0={lon0}"),
+                (None, k) => format!("+proj=stere +lat_0={lat0} +lon_0={lon0} +k={}", k.unwrap_or(1.0)),
+            }
+        }
+        "stereographic" => {
+            format!("+proj=stere +lat_0={lat0} +lon_0={} +k={}", lon0?, n("scale_factor_at_projection_origin").unwrap_or(1.0))
+        }
+        _ => return None,
+    };
+    p.push_str(&format!(" +x_0={} +y_0={}", or0("false_easting"), or0("false_northing")));
+    let datum = attr_str(g, "horizontal_datum_name").or_else(|| attr_str(g, "geographic_crs_name")).unwrap_or("").to_ascii_lowercase();
+    let ellipsoid = match (n("semi_major_axis"), n("inverse_flattening"), n("semi_minor_axis"), n("earth_radius")) {
+        (Some(a), Some(rf), _, _) if rf > 0.0 => format!(" +a={a} +rf={rf}"),
+        (Some(a), _, Some(b), _) => format!(" +a={a} +b={b}"),
+        (Some(a), ..) => format!(" +a={a} +b={a}"),
+        (.., Some(r)) => format!(" +R={r}"),
+        _ => String::new(),
+    };
+    // WGS 84 by its name or its figure, or when the file names no Earth at all.
+    let wgs84 = datum.contains("wgs") && datum.contains("84")
+        || ellipsoid.is_empty()
+        || (n("semi_major_axis") == Some(6_378_137.0) && n("inverse_flattening").is_some_and(|f| (f - 298.257_223_563).abs() < 1e-6));
+    p.push_str(if wgs84 { " +datum=WGS84" } else { &ellipsoid });
+    p.push_str(" +units=m +no_defs");
+    Some(p)
+}
+
+/// The system [`cf_projection`] gives, and what reading it says.
+fn cf_crs(g: &Array) -> Option<(Crs, Vec<crate::loss::Note>)> {
+    let text = cf_projection(g)?;
+    let (crs, mut notes) = crs_text(&text)?;
+    // Named by its Earth only: CF says no more.
+    if !text.contains("+datum=WGS84") && crs.lacks_datum_shift() && notes.is_empty() {
+        notes.push(crate::loss::Note::loss(crate::loss::LossCode::ApproximatedDatum, NO_DATUM_SHIFT));
+    }
+    Some((crs, notes))
+}
+
+/// Metres in the unit of a projected coordinate of `a` (`km` in many files; the angles a
+/// geostationary satellite looks at, times its height); 1 for any other.
+fn metres(store: &Store, a: &Array, c: &Array) -> f64 {
+    match attr_str(c, "units").unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" if c.file.is_some() => 1000.0,
+        "rad" | "radian" | "radians" => grid_mapping(store, a)
+            .filter(|g| attr_str(g, "grid_mapping_name") == Some("geostationary"))
+            .and_then(|g| attr_f64(g, "perspective_point_height"))
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .unwrap_or(1.0),
+        _ => 1.0,
+    }
+}
+
 /// Whether a coordinate array is longitude/latitude, by its name, units or standard name.
 fn geographic(c: &Array) -> bool {
     let units = attr_str(c, "units").unwrap_or("").to_ascii_lowercase();
     let std = attr_str(c, "standard_name").unwrap_or("").to_ascii_lowercase();
+    // A rotated pole's degrees are no longitude and latitude.
+    if matches!(std.as_str(), "grid_latitude" | "grid_longitude") {
+        return false;
+    }
     units.starts_with("degree")
         || matches!(std.as_str(), "latitude" | "longitude")
         || matches!(c.name().to_ascii_lowercase().as_str(), "lat" | "lon" | "latitude" | "longitude")
@@ -2046,7 +2357,8 @@ fn crs_of(store: &Store, a: &Array) -> Option<(Crs, Vec<crate::loss::Note>)> {
     let said = unread_proj(a);
     let crs = from(&a.attrs)
         .or_else(|| {
-            attr_str(a, "grid_mapping").and_then(|g| store.coordinate(a, g).or_else(|| store.array(g))).and_then(|g| from(&g.attrs))
+            let g = grid_mapping(store, a)?;
+            from(&g.attrs).or_else(|| cf_crs(g))
         })
         // What a group says comes after the variable and its grid mapping.
         .or_else(|| a.inherited.iter().find_map(|m| from(m)))
@@ -2108,7 +2420,13 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
     // They are kept exactly as written, so a whole number past 2^53 matches only itself.
     let v2_fill = if a.zarr_format == 2 { a.fill_exact } else { None };
     let mut missing: Vec<Exact> = [v2_fill, attr_exact(a, "_FillValue"), attr_exact(a, "missing_value")].into_iter().flatten().collect();
+    // CF allows several missing values.
+    if let Some(Value::Array(more)) = a.attrs.get("missing_value") {
+        missing.extend(more.iter().skip(1).take(64).filter_map(|v| exact_fill(Some(v))));
+    }
     missing.dedup();
+    let valid = valid_range(a);
+    let mut invalid = 0u64;
     let scale = attr_f64(a, "scale_factor").unwrap_or(1.0);
     let offset = attr_f64(a, "add_offset").unwrap_or(0.0);
     let mut found = 0usize;
@@ -2201,6 +2519,9 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
                     let is_missing = missing.iter().any(|m| m.same(value));
                     let out = if v.is_nan() || is_missing {
                         f32::NAN
+                    } else if valid.is_some_and(|[lo, hi]| v < lo || v > hi) {
+                        invalid += 1;
+                        f32::NAN
                     } else {
                         let x = v * scale + offset;
                         let f = x as f32;
@@ -2231,6 +2552,8 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
     if found == 0 {
         return Err(DataError::NoChunks(a.path.clone()));
     }
+    // A NetCDF or HDF5 file's grid RustGIS can't place may be one GDAL can.
+    let unplaced = |m: String| if a.file.is_some() { DataError::Unsupported(m) } else { bad(m) };
     // Georeferencing from the spatial:transform, else from the coordinate arrays.
     let coords = |p: &Option<String>, start: u64, end: u64| -> Result<Option<(Vec<f64>, &Array)>> {
         match p.as_ref().and_then(|p| store.array(p)) {
@@ -2241,14 +2564,20 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
     let (((mut y0, mut dy), (mut x0, mut dx)), lonlat) = match spatial_grid(a) {
         Some(g) => (((g.y0 + g.dy * win.y0 as f64, g.dy), (g.x0 + g.dx * win.x0 as f64, g.dx)), lonlat_by_coordinates(store, a)),
         None => {
+            if let Some(kind) = unplaced_mapping(store, a) {
+                return Err(unplaced(format!("{}: its grid is {kind}, which RustGIS can't place on the map yet", a.path)));
+            }
             let (ys, xs) = (coords(&plan.ycoord, win.y0, win.y1)?, coords(&plan.xcoord, win.x0, win.x1)?);
             let (Some((ys, yc)), Some((xs, xc))) = (ys, xs) else {
-                return Err(bad(format!("{}: {}, so it can't be placed on the map", a.path, no_coordinates(a))));
+                return Err(unplaced(format!("{}: {}, so it can't be placed on the map", a.path, no_coordinates(a))));
             };
             match (axis(&ys), axis(&xs)) {
-                (Some(y), Some(x)) => ((y, x), geographic(yc) && geographic(xc)),
+                (Some((y0, dy)), Some((x0, dx))) => {
+                    let (ky, kx) = (metres(store, a, yc), metres(store, a, xc));
+                    (((y0 * ky, dy * ky), (x0 * kx, dx * kx)), geographic(yc) && geographic(xc))
+                }
                 _ => {
-                    return Err(bad(format!(
+                    return Err(unplaced(format!(
                         "{}: its coordinates aren't evenly spaced (a curvilinear or irregular grid isn't read)",
                         a.path
                     )));
@@ -2294,7 +2623,7 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
     };
     let Some(crs) = crs else {
         let said = unread.map(|u| format!(" that is read ({u})")).unwrap_or_default();
-        return Err(bad(format!("{}: the store doesn't say its coordinate system{said}; give \"crs\" (such as EPSG:3035)", a.path)));
+        return Err(unplaced(format!("{}: the store doesn't say its coordinate system{said}; give \"crs\" (such as EPSG:3035)", a.path)));
     };
     // Longitudes of 0–360: a global grid is turned to start at -180; one wholly east of 180 is
     // moved by 360.
@@ -2331,6 +2660,12 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
     }
     r.crs_assumed = crs_assumed;
     r.lost.extend(crs_notes);
+    if let Some([lo, hi]) = valid.filter(|_| invalid > 0) {
+        r.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedValue,
+            format!("{}: {invalid} cells are left empty, as they lie outside the valid range it gives ({lo} to {hi})", a.path),
+        ));
+    }
     // The store's `proj:` keys that name no system read: its system's name isn't kept.
     r.lost.extend(unread.map(|u| crate::loss::Note::loss(crate::loss::LossCode::DroppedCrsName, u)));
     // A transform the coordinates stood in for is said, not dropped without a word.
@@ -2345,6 +2680,7 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
             a.dim_names().get(plan.x).map_or("", String::as_str)
         ));
     }
+    r.lost.extend(losses_of(store, &plan.keys));
     Ok(r)
 }
 
@@ -2555,6 +2891,8 @@ fn grid_axes(store: &Store, a: &Array, chunks: &HashMap<String, Vec<u8>>) -> Res
     let (Some((y0, dy)), Some((x0, dx))) = (axis(&ys), axis(&xs)) else {
         return Err(bad(format!("{}: its coordinates aren't evenly spaced", a.path)));
     };
+    let (ky, kx) = (metres(store, a, yc), metres(store, a, xc));
+    let (y0, dy, x0, dx) = (y0 * ky, dy * ky, x0 * kx, dx * kx);
     // Longitude by the coordinate's name or units, or by the geographic system the store gives
     // (`assemble` wraps such a grid by it too, whatever its axes are called).
     let geo = geographic(xc) || crs_of(store, a).is_some_and(|(c, _)| c.is_geographic());
@@ -2779,6 +3117,10 @@ pub fn assemble_series(store: &Store, plan: &SeriesPlan, chunks: &HashMap<String
     let v2_fill = if a.zarr_format == 2 { a.fill } else { None };
     let mut missing: Vec<f64> = [v2_fill, attr_f64(a, "_FillValue"), attr_f64(a, "missing_value")].into_iter().flatten().collect();
     missing.dedup();
+    if let Some(Value::Array(more)) = a.attrs.get("missing_value") {
+        missing.extend(more.iter().skip(1).take(64).filter_map(Value::as_f64));
+    }
+    let valid = valid_range(a);
     let scale = attr_f64(a, "scale_factor").unwrap_or(1.0);
     let offset = attr_f64(a, "add_offset").unwrap_or(0.0);
     let unit = if plan.shards.is_empty() { &a.chunks } else { series_unit(a) };
@@ -2822,7 +3164,11 @@ pub fn assemble_series(store: &Store, plan: &SeriesPlan, chunks: &HashMap<String
             .fold(0u64, u64::saturating_add);
         let at = usize::try_from(i).ok().and_then(|i| i.checked_mul(dt.size));
         let v = at.and_then(|at| vals.get(at..at.checked_add(dt.size)?)).map(|b| dt.value(b)).unwrap_or(f64::NAN);
-        out.push(if v.is_nan() || missing.contains(&v) { f64::NAN } else { v * scale + offset });
+        out.push(if v.is_nan() || missing.contains(&v) || valid.is_some_and(|[lo, hi]| v < lo || v > hi) {
+            f64::NAN
+        } else {
+            v * scale + offset
+        });
     }
     Ok(out)
 }
@@ -3054,9 +3400,49 @@ pub fn is_store(dir: &std::path::Path) -> bool {
     dir.is_dir() && ["zarr.json", ".zmetadata", ".zarray", ".zgroup"].iter().any(|k| dir.join(k).is_file())
 }
 
+/// The files `keys` of a store at `dir`, or the pieces of a NetCDF or HDF5 file there they name: one
+/// that isn't there (never written) is left out. `total` counts the bytes read, within [`MAX_READ`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_files(dir: &std::path::Path, keys: &[String], chunks: &mut HashMap<String, Vec<u8>>, total: &mut u64) -> Result<()> {
+    let file = if super::netcdf::is_file(dir) { Some(super::netcdf::open(dir)?) } else { None };
+    let too_large = || bad(format!("{}: the chunks to read are too large", dir.display()));
+    for k in keys {
+        crate::progress::check()?;
+        if chunks.contains_key(k) {
+            continue;
+        }
+        if let Some(file) = &file {
+            if let Some(bytes) = file.piece(k)? {
+                *total = total.saturating_add(bytes.len() as u64);
+                if *total > MAX_READ {
+                    return Err(too_large());
+                }
+                chunks.insert(k.clone(), bytes);
+            }
+            continue;
+        }
+        let path = dir.join(k);
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            // Never written: only a file that isn't there. Any other failure is said.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        *total = total.saturating_add(meta.len());
+        if !meta.is_file() || meta.len() > MAX_CHUNK_FILE || *total > MAX_READ {
+            return Err(too_large());
+        }
+        chunks.insert(k.clone(), crate::provenance::read(&path)?);
+    }
+    Ok(())
+}
+
 /// A folder's metadata: consolidated, else each array's files (up to four levels deep).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_metadata(dir: &std::path::Path) -> Result<Store> {
+    if super::netcdf::is_file(dir) {
+        return Ok(super::netcdf::open(dir)?.store().clone());
+    }
     fn read(docs: &mut Vec<(String, Vec<u8>)>, rel: String, p: std::path::PathBuf) -> Result<()> {
         if p.metadata().map(|m| m.len()).unwrap_or(0) as usize > MAX_METADATA {
             return Err(bad(format!("{} is too large", p.display())));
@@ -3162,20 +3548,7 @@ pub fn read_dir_in(store: &Store, dir: &std::path::Path, selection: &str, crs: O
     let p = plan(store, &sel)?;
     let mut chunks = HashMap::new();
     let mut total = 0u64;
-    for k in &p.keys {
-        let path = dir.join(k);
-        let meta = match std::fs::metadata(&path) {
-            Ok(meta) => meta,
-            // Never written: only a file that isn't there. Any other failure is said.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        total = total.saturating_add(meta.len());
-        if !meta.is_file() || meta.len() > MAX_CHUNK_FILE || total > MAX_READ {
-            return Err(bad(format!("{}: the slice's chunks are too large to read", dir.display())));
-        }
-        chunks.insert(k.clone(), crate::provenance::read(&path)?);
-    }
+    read_files(dir, &p.keys, &mut chunks, &mut total)?;
     // A window's bytes of files: shards' indexes and coordinates, then the shards' chunks.
     read_parts(dir, &p.parts, &mut chunks, &mut total)?;
     let inner = inner_parts(store, &p, &chunks)?;

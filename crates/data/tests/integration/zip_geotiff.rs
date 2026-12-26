@@ -95,7 +95,7 @@ fn an_ovr_in_the_zip_is_named_not_read_and_a_world_file_is_held_to_the_tags() {
             .collect::<Vec<_>>()
     };
     // A GeoTIFF keeps its own tags, as one by itself does, and says the world file differs.
-    assert_eq!(said("d/m.tfw"), ["the world file d/m.tfw places it differently from the GeoTIFF's own tags, which are used"]);
+    assert_eq!(said("d/m.tfw"), ["the world file d/m.tfw places it differently from the file's own coordinates, which are used"]);
     assert_eq!((m.raster.transform.origin_x, m.raster.transform.pixel_width), (10.0, 0.5));
     // It doesn't read an external `.tif.ovr`: not offered as a way to use it.
     let ovr = said("d/m.tif.ovr");

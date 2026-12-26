@@ -27,6 +27,7 @@ use web_time::{Duration, Instant};
 use crate::cache::{Done, MAX_BYTES, RANGE, caller_callback};
 
 pub mod area;
+mod pictures;
 pub mod raster;
 
 /// The scheme of a map tile drawn from a COG.
@@ -1197,12 +1198,15 @@ fn with_info_from(url: &str, ceiling: crate::address::Reach, source: HeaderSourc
             }
             let mut waiting = waiting.into_iter();
             if let Some(last) = waiting.next_back() {
-                for w in waiting {
-                    w(r.clone());
-                }
-                // A local admission probe may discard an unused header. Transfer the
-                // final reference instead of holding one across the last callback.
-                last(r);
+                // The map tiles that waited for a picture's header ask for its blocks together.
+                pictures::gather(|| {
+                    for w in waiting {
+                        w(r.clone());
+                    }
+                    // A local admission probe may discard an unused header. Transfer the
+                    // final reference instead of holding one across the last callback.
+                    last(r);
+                });
             }
             crate::cache::notify();
         }),
@@ -1498,16 +1502,19 @@ fn read(url: &str, at: u64, len: u64, ceiling: crate::address::Reach, remote: Ar
     );
 }
 
-/// Whether `url` names a GeoTIFF on this computer, by its full path: the desktop reads a large
-/// local tiled GeoTIFF in place, as it reads a web address's (#2761).
+/// The names of the files read in place: GeoTIFFs and JPEG 2000 (`rustgis_data::raster::jp2`).
+const IN_PLACE: &[&str] = &["tif", "tiff", "jp2", "j2k", "j2c", "jpc", "jpx"];
+
+/// Whether `url` names a GeoTIFF or JPEG 2000 file on this computer, by its full path: the desktop
+/// reads a large local tiled one in place, as it reads a web address's (#2761).
 pub fn is_local_file(url: &str) -> bool {
     // A plain path, as a layer's file is given: a `file:` address isn't read in place.
     !url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))
         && crate::pmtiles::is_local(url)
-        && crate::pmtiles::check_local_path(url, "a GeoTIFF read in place", &["tif", "tiff"]).is_ok()
+        && crate::pmtiles::check_local_path(url, "a file read in place", IN_PLACE).is_ok()
 }
 
-/// Whether a local GeoTIFF may be read in place: a full path to a `.tif` or `.tiff` file, asked
+/// Whether a local GeoTIFF may be read in place: a full path to an [`IN_PLACE`] file, asked
 /// for where this computer may be reached (never by a document limited to public addresses), and
 /// not in the browser, which has no files to read by path.
 fn local_read_allowed(url: &str, ceiling: crate::address::Reach) -> Result<(), String> {
@@ -1517,7 +1524,7 @@ fn local_read_allowed(url: &str, ceiling: crate::address::Reach) -> Result<(), S
     if ceiling != crate::address::Reach::Local {
         return Err(message_with_address(url, "a file on this computer can't be read from here"));
     }
-    crate::pmtiles::check_local_path(url, "a GeoTIFF read in place", &["tif", "tiff"])
+    crate::pmtiles::check_local_path(url, "a file read in place", IN_PLACE)
 }
 
 /// Reads a file's header (then its stretch): the start, then whatever more the IFDs need.
@@ -1555,7 +1562,7 @@ fn load(url: String, ceiling: crate::address::Reach, source: HeaderSource, done:
             }),
         );
     }
-    if named_tiff(&url) {
+    if named_tiff(&url) || named_jpeg2000(&url) {
         return read_header(url, HEAD, ceiling, source, done);
     }
     let u = url.clone();
@@ -1581,6 +1588,16 @@ fn load(url: String, ceiling: crate::address::Reach, source: HeaderSource, done:
 fn named_tiff(url: &str) -> bool {
     let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
     path.ends_with(".tif") || path.ends_with(".tiff")
+}
+
+/// Whether an address is named as JPEG 2000 (its path's extension).
+fn named_jpeg2000(url: &str) -> bool {
+    rustgis_data::raster::is_jpeg2000_name(url.split(['?', '#']).next().unwrap_or(url))
+}
+
+/// What an address whose bytes are neither a GeoTIFF nor JPEG 2000 says.
+fn not_an_image(url: &str) -> String {
+    message_with_address(url, if named_jpeg2000(url) { "not a GeoTIFF or JPEG 2000 file" } else { "not a GeoTIFF" })
 }
 
 /// Whether a `Content-Type` is plainly not a TIFF: JSON, text, a page or XML (a service's error,
@@ -1639,7 +1656,7 @@ fn read_header(
         ceiling,
         revision,
         Box::new(move |r| match r {
-            Ok(b) if cog::is_tiff(&b) => {
+            Ok(b) if cog::is_tiff(&b) || rustgis_data::raster::jpeg2000_extension(&b).is_some() => {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(file) = local {
                     // Resolve and parse PAM on the first range worker, once for the entire load.
@@ -1675,14 +1692,35 @@ fn read_header(
                         }),
                     );
                 }
+                let picture = rustgis_data::raster::jpeg2000_extension(&b).is_some();
                 let have = Sparse::default().with(0, b);
-                let have = match remote.member.get() {
-                    Some(placed) => have.with_len(placed.size),
-                    None => have,
+                let said = remote.first.get().and_then(|v| v.length);
+                let have = match (remote.member.get(), said) {
+                    (Some(placed), _) => have.with_len(placed.size),
+                    // A picture's tiles are looked for in several parts of the file at once.
+                    (None, Some(length)) if picture => have.with_len(length),
+                    _ => have,
                 };
-                step(u, have, 0, ceiling, remote, None, done);
+                if !picture || have.len_known() {
+                    return step(u, have, 0, ceiling, remote, None, done);
+                }
+                // A page may see no `Content-Range`: the length is asked for by itself. Without it
+                // the tiles are found one after another.
+                let file = u.clone();
+                crate::cache::length_with_ceiling(
+                    &file,
+                    ceiling,
+                    Box::new(move |h| {
+                        let have = match h {
+                            Err(e) if crate::cache::is_past_read_limit(&e) => return done(Err(e)),
+                            Ok(crate::cache::Head { length: Some(n), .. }) => have.with_len(n),
+                            _ => have,
+                        };
+                        step(u, have, 0, ceiling, remote, None, done);
+                    }),
+                );
             }
-            Ok(_) => done(Err(message_with_address(&u, "not a GeoTIFF"))),
+            Ok(_) => done(Err(not_an_image(&u))),
             Err(e) => done(Err(message_with_address(&u, &e))),
         }),
     );
@@ -1765,6 +1803,7 @@ fn stats(
     remote: Arc<RemoteRevision>,
     done: Box<dyn FnOnce(Result<Info, String>) + Send>,
 ) {
+    pictures::restore_index(&url, &layout, &remote);
     let transformer = match layout.crs.transformer() {
         Ok(t) => t,
         Err(e) => {
@@ -2281,28 +2320,31 @@ fn fetch_bands(
     chunks.dedup();
     let want = chunks.clone();
     let nb = bands.len();
-    fetch_all(
-        info,
-        file,
-        level,
-        want,
-        stop,
-        Box::new(move |r| {
-            then(r.and_then(|got| {
-                if got.len() != chunks.len() {
-                    return Err("a GeoTIFF tile went missing".into());
-                }
-                Ok(places
-                    .chunks(nb.max(1))
-                    .map(|tile| {
-                        tile.iter()
-                            .filter_map(|(c, at)| chunks.binary_search(c).ok().and_then(|i| got.get(i)).map(|b| (b.clone(), *at)))
-                            .collect()
-                    })
-                    .collect())
-            }))
-        }),
-    );
+    // A picture's blocks are read together.
+    pictures::gather(|| {
+        fetch_all(
+            info,
+            file,
+            level,
+            want,
+            stop,
+            Box::new(move |r| {
+                then(r.and_then(|got| {
+                    if got.len() != chunks.len() {
+                        return Err("a GeoTIFF tile went missing".into());
+                    }
+                    Ok(places
+                        .chunks(nb.max(1))
+                        .map(|tile| {
+                            tile.iter()
+                                .filter_map(|(c, at)| chunks.binary_search(c).ok().and_then(|i| got.get(i)).map(|b| (b.clone(), *at)))
+                                .collect()
+                        })
+                        .collect())
+                }))
+            }),
+        )
+    });
 }
 
 type Gathered = Box<dyn FnOnce(Result<Vec<Bands>, String>) + Send>;
@@ -2579,14 +2621,14 @@ fn get_tile_at(
             }
         }
     }
-    read(
-        &url,
-        at,
-        len,
+    read_chunk(
+        info.clone(),
+        url,
+        (level, idx),
+        (at, len),
         started_reach,
-        info.remote.clone(),
         Box::new(move |r| {
-            let r = r.and_then(|b| info.decode_chunk(level, idx, b).map(Arc::new));
+            let r = r.map(Arc::new);
             // Tiles enter the shared cache independently, including draws with no enclosing
             // scan. A revision check when opening the header cannot cover later chunk reads.
             #[cfg(not(target_arch = "wasm32"))]
@@ -2626,6 +2668,26 @@ fn get_tile_at(
             }
         }),
     );
+}
+
+/// What [`read_chunk`] answers with.
+type ChunkDone = Box<dyn FnOnce(Result<cog::CachedTile, String>) + Send>;
+
+/// Reads and decodes one chunk: a GeoTIFF's from its bytes `len` long from `at`, a JPEG 2000
+/// picture's from the pieces of the file that hold it.
+fn read_chunk(
+    info: Arc<Info>,
+    url: String,
+    (level, index): (usize, u32),
+    (at, len): (u64, u64),
+    ceiling: crate::address::Reach,
+    done: ChunkDone,
+) {
+    if info.layout.picture.is_some() {
+        return pictures::read_block(info, url, level, index, ceiling, done);
+    }
+    let remote = info.remote.clone();
+    read(&url, at, len, ceiling, remote, Box::new(move |r| done(r.and_then(|b| info.decode_chunk(level, index, b)))));
 }
 
 /// `cog:z/x/y@address` → its parts.
@@ -6471,7 +6533,7 @@ mod tests {
         crate::cache::restrict_to_public(archive);
         assert_eq!(crate::cache::ceiling_for(&member), crate::address::Reach::Public);
 
-        let with_etag = crate::cache::Validators { etag: Some("\"v1\"".into()), last_modified: None };
+        let with_etag = crate::cache::Validators { etag: Some("\"v1\"".into()), last_modified: None, length: None };
         let empty = crate::cache::Validators::default();
         assert!(!same_file(&with_etag, &empty));
         assert!(same_file(&with_etag, &with_etag));

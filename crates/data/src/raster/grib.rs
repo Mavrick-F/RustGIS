@@ -3,12 +3,13 @@
 //!
 //! Read: editions 1 and 2, simple packing (GRIB1's grid point data with simple packing, GRIB2's
 //! data representation template 5.0) and GRIB2's complex packing, with or without spatial
-//! differencing (5.2 and 5.3) and CCSDS adaptive entropy coding (5.42, as ECMWF's open data uses),
+//! differencing (5.2 and 5.3), JPEG 2000 (5.40) and CCSDS adaptive entropy coding (5.42, as ECMWF's
+//! open data uses),
 //! on a regular latitude/longitude grid (GRIB1 data representation
 //! type 0, GRIB2 grid definition template 3.0), in any scanning order, with or without a bitmap.
 //! Following WMO's Manual on Codes (WMO-No. 306), Volume I.2, FM 92 GRIB.
 //!
-//! Not read yet, and said: GRIB1's second-order packing, JPEG 2000, PNG and the other packings,
+//! Not read yet, and said: GRIB1's second-order packing, PNG and the other packings,
 //! CCSDS with signed values or restricted code options; other grids (Gaussian, rotated, projected,
 //! quasi-regular). A message the reader can't read is left out with a notice naming why; a file with
 //! nothing it can read is an error naming why.
@@ -22,6 +23,7 @@
 
 mod ccsds;
 mod complex;
+mod jpeg2000;
 mod rows;
 
 pub use rows::{HEAD, HEAD_READS, Plan, Rows, cut, plan};
@@ -971,6 +973,29 @@ fn unpack_ccsds(
     Ok(field)
 }
 
+/// [`unpack`] for JPEG 2000 packing ([`jpeg2000`]): `count` values of `bits` bits from `data`,
+/// decoded a strip of rows at a time.
+fn unpack_jpeg2000(
+    data: &[u8],
+    (count, bits): (usize, u32),
+    (r, e, d): (f64, i64, i64),
+    mask: Option<&[u8]>,
+    at: (usize, &Grid),
+    uncounted: Uncounted,
+) -> std::result::Result<(Vec<f32>, u64, u64), Skip> {
+    // No value to decode (a bitmap masks every point): some producers write no codestream.
+    if bits == 0 || count == 0 {
+        return constant((r, d), count, mask, at, uncounted);
+    }
+    if bits > MAX_BITS {
+        return Err(Skip::Other(format!("values of {bits} bits")));
+    }
+    reference(r)?;
+    let mut values = jpeg2000::Values::of(data, count, bits)?;
+    let scale = scaling(r, e, d);
+    field_values(at, mask, count, uncounted, || values.next().map(|x| Some(scale(f64::from(x)))))
+}
+
 /// What a packed value X stands for, `(R + X × 2^E) / 10^D`.
 fn scaling(r: f64, e: i64, d: i64) -> impl Fn(f64) -> f64 {
     // 2^E and 10^D, where `f64` holds them. Past that (no producer writes such an E or D, but
@@ -1313,6 +1338,7 @@ fn grib2(b: &[u8], room: usize, mut first: Option<Grid>, uncounted: Uncounted) -
                         Packing::Simple(0) => constant((r, d), count, mask, at, uncounted)?,
                         Packing::Simple(bits) => unpack(data, (count, bits), (r, e, d), mask, at, uncounted)?,
                         Packing::Complex(p) => unpack_complex(data, (count, p), (r, e, d), mask, at, uncounted)?,
+                        Packing::Jpeg2000(bits) => unpack_jpeg2000(data, (count, bits), (r, e, d), mask, at, uncounted)?,
                         Packing::Ccsds(p) => unpack_ccsds(data, (count, p), (r, e, d), mask, at, uncounted)?,
                     };
                     held += points;
@@ -1460,19 +1486,21 @@ enum Packing {
     Simple(u32),
     /// Complex packing (templates 5.2 and 5.3).
     Complex(complex::Complex),
+    /// JPEG 2000 (template 5.40), in this many bits a value (0: a constant field).
+    Jpeg2000(u32),
     /// CCSDS adaptive entropy coding (template 5.42).
     Ccsds(ccsds::Ccsds),
 }
 
-/// A GRIB2 data representation section (templates 5.0, 5.2, 5.3 and 5.42): the number of values, R, E, D
-/// and the packing.
+/// A GRIB2 data representation section (templates 5.0, 5.2, 5.3, 5.40 and 5.42): the number of
+/// values, R, E, D and the packing.
 fn grib2_packing(s: &[u8]) -> std::result::Result<(usize, f64, i64, i64, Packing), Skip> {
     let template = be(s, 9, 2);
-    if !matches!(template, 0 | 2 | 3 | 42) {
+    let is_jpeg2000 = jpeg2000::TEMPLATES.contains(&template);
+    if !is_jpeg2000 && !matches!(template, 0 | 2 | 3 | 42) {
         let kind = match template {
             4 => "IEEE floating point",
-            40 => "JPEG 2000",
-            41 => "PNG",
+            41 | 40010 => "PNG",
             _ => "a packing",
         };
         return Err(Skip::Other(format!("GRIB2 {kind} (template 5.{template})")));
@@ -1483,6 +1511,7 @@ fn grib2_packing(s: &[u8]) -> std::result::Result<(usize, f64, i64, i64, Packing
     let packing = match template {
         0 => Packing::Simple(u32::from(s[19])),
         42 => ccsds::Ccsds::of(s)?,
+        _ if is_jpeg2000 => Packing::Jpeg2000(u32::from(s[19])),
         _ => complex::Complex::of(s, template)?,
     };
     let r = f64::from(f32::from_bits(be(s, 11, 4)));

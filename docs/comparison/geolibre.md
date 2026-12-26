@@ -53,7 +53,7 @@ differences in the short answer, in platform, technology and focus, are the ones
   extension and a Jupyter widget. RustGIS runs on the desktop and in the browser; it has no
   mobile app and no touch-first layout.
 - **Data reach.** GeoLibre opens more formats in the app itself, including File Geodatabase,
-  DWG, MapInfo TAB, NetCDF-4/HDF5, Kerchunk and Icechunk, ICESat-2 and GEDI. It connects to
+  DWG, MapInfo TAB, Kerchunk and Icechunk, ICESat-2 and GEDI. It connects to
   SQL Server and Apache Iceberg as well as PostGIS and DuckDB, and its plugins browse dozens of
   catalogs and portals, from NASA Earthdata and Planet to Hugging Face and about 150 US local
   agencies. RustGIS reads a focused set natively, including 2D File Geodatabase feature

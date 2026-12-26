@@ -56,6 +56,9 @@ mod esri_packages;
 #[path = "tests/grads_url.rs"]
 mod grads_url;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/netcdf_files.rs"]
+mod netcdf_files;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/shapefile_url_moved.rs"]
 mod shapefile_url_moved;
 #[cfg(not(target_arch = "wasm32"))]
@@ -20914,91 +20917,51 @@ fn data_from_a_web_address() {
     assert_eq!(crate::cmd::layer::url_file_name("https://x.org", model).unwrap(), "data.city.json");
 }
 
-/// JPEG 2000 from a web address or uploaded bytes is read through GDAL on the desktop, as a file
-/// on disk is; contents that aren't JPEG 2000 never reach GDAL.
+/// JPEG 2000 from a web address or uploaded bytes is read by RustGIS itself, as a file on disk is:
+/// no GDAL. Contents that aren't JPEG 2000 are refused.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn jpeg2000_from_a_web_address() {
     use base64::Engine;
+    // 40 × 30 pixels of `2 x + 3 y` from 600000, 5000000 in EPSG:32632, 10 m each.
+    const PLACED: &[u8] = include_bytes!("../../data/testdata/jp2/placed.jp2");
     let mut s = Session::new(Project::default());
     // A VRT (which would have GDAL read other files on this computer) named like JPEG 2000.
-    let vrt = serve(br#"<VRTDataset rasterXSize="1" rasterYSize="1"></VRTDataset>"#, 1);
+    let vrt = serve(br#"<VRTDataset rasterXSize="1" rasterYSize="1"></VRTDataset>"#, 8);
     let e = s.run("layer.addUrl", &json!({"url": format!("{vrt}/TCI.jp2")})).unwrap_err();
     assert!(e.contains("not a JPEG 2000 file"), "{e}");
     // Without a file name in the address, the contents alone say JPEG 2000 (a JP2 box or a bare
-    // codestream); the same bytes are refused where GDAL can't run. A VRT stays an unknown format.
+    // codestream). A VRT stays an unknown format.
     let jp2_box = b"\0\0\0\x0cjP  \r\n\x87\n";
     let codestream = [0xff, 0x4f, 0xff, 0x51, 0x00];
     let named = |url: &str, bytes: &[u8]| crate::cmd::layer::url_file_name(url, bytes);
     assert_eq!(named("https://x.org/api/tile?f=jp2", jp2_box).unwrap(), "tile.jp2");
     assert_eq!(named("https://x.org/", &codestream).unwrap(), "data.j2k");
     assert!(named("https://x.org/api/tile", br#"<VRTDataset></VRTDataset>"#).unwrap_err().contains("not a data format"));
-    if !rustgis_data::raster::gdal::test_runs().unwrap() {
-        let jp2 = serve(jp2_box, 4);
-        for path in ["TCI.jp2", "api/tile"] {
-            let e = s.run("layer.addUrl", &json!({"url": format!("{jp2}/{path}")})).unwrap_err();
-            assert!(e.contains("needs GDAL"), "{path}: {e}");
-        }
-        return;
-    }
-    let executable = if cfg!(windows) { "gdal_translate.exe" } else { "gdal_translate" };
-    let translate = std::env::var_os("RUSTGIS_GDAL_BIN")
-        .map(|d| std::path::PathBuf::from(d).join(executable))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| executable.into());
-    let formats = std::process::Command::new(&translate).arg("--formats").output().expect("list GDAL drivers");
-    assert!(formats.status.success(), "GDAL driver discovery failed: {}", String::from_utf8_lossy(&formats.stderr));
-    if !String::from_utf8_lossy(&formats.stdout).lines().any(|line| line.split_whitespace().next() == Some("JP2OpenJPEG")) {
-        eprintln!("skipping JPEG 2000 conversion: GDAL has no optional JP2OpenJPEG driver");
-        return;
-    }
-    let dir = std::env::temp_dir().join(format!("rustgis-engine-jp2-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let asc = dir.join("g.asc");
-    std::fs::write(&asc, "ncols 4\nnrows 3\nxllcorner 10\nyllcorner 40\ncellsize 0.5\n1 2 3 4\n5 6 7 8\n9 10 11 12\n").unwrap();
-    let jp2 = dir.join("g.jp2");
-    let made = std::process::Command::new(&translate)
-        .args(["-q", "-of", "JP2OpenJPEG", "-ot", "Byte", "-a_srs", "EPSG:4326"])
-        .arg(&asc)
-        .arg(&jp2)
-        .output()
-        .expect("generate JPEG 2000 fixture");
-    assert!(made.status.success(), "JPEG 2000 fixture conversion failed ({}): {}", made.status, String::from_utf8_lossy(&made.stderr));
-    // `serve` requires a 'static slice; intentionally leak this small test-only fixture so it
-    // stays valid for the server thread's lifetime.
-    let bytes = Vec::leak(std::fs::read(&jp2).unwrap());
-    let uploaded = base64::engine::general_purpose::STANDARD.encode(&*bytes);
-    let base = serve(bytes, 4);
-    let r = s.run("layer.addUrl", &json!({"url": format!("{base}/tiles/33/T/XN/TCI.jp2")})).unwrap();
-    let l = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap();
-    assert_eq!(l.name, "TCI");
-    let rl = l.raster.as_ref().unwrap();
-    let data = rl.preview_ok("test fixture").unwrap();
-    assert_eq!((data.width, data.height, data.georeferenced), (4, 3, true));
-    let e = data.extent();
-    assert!((e.min_x - 10.0).abs() < 1e-6 && (e.max_y - 41.5).abs() < 1e-6, "{e:?}");
-    // The project keeps the converted GeoTIFF, so it opens again without GDAL.
-    assert_eq!(rl.file_name.as_deref(), Some("TCI.tif"));
-    assert!(rl.embedded.is_some() && rl.path.is_none());
-    // The same file from an endpoint with no extension: named by its contents, converted alike.
-    let r = s.run("layer.addUrl", &json!({"url": format!("{base}/api/tile")})).unwrap();
-    let rl = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap();
-    let raster = rl.preview_ok("test fixture").unwrap();
-    assert_eq!((raster.width, raster.height, raster.georeferenced), (4, 3, true));
-    assert_eq!(rl.file_name.as_deref(), Some("tile.tif"));
-    assert!(rl.embedded.is_some() && rl.path.is_none());
-    for file_name in ["uploaded.jp2", "uploaded.J2K"] {
-        let mut upload = Session::new(Project::default());
-        let r = upload.run("layer.addDataBytes", &json!({"fileName": file_name, "data": uploaded})).unwrap();
-        let rl = upload.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap();
-        let raster = rl.preview_ok("test fixture").unwrap();
-        assert_eq!((raster.width, raster.height, raster.georeferenced), (4, 3, true));
-        let e = raster.extent();
-        assert!((e.min_x - 10.0).abs() < 1e-6 && (e.max_y - 41.5).abs() < 1e-6, "{e:?}");
-        assert_eq!(rl.file_name.as_deref(), Some("uploaded.tif"));
+    let check = |s: &Session, r: &Value, file: &str| {
+        let rl = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap();
+        let data = rl.preview_ok("test fixture").unwrap();
+        assert_eq!((data.width, data.height, data.georeferenced, data.crs.epsg()), (40, 30, true, 32632));
+        let t = &data.transform;
+        assert_eq!((t.origin_x, t.origin_y, t.pixel_width, t.pixel_height), (600_000.0, 5_000_000.0, 10.0, -10.0));
+        assert_eq!(data.bands[0].data[30 * 40 - 1], (39 * 2 + 29 * 3) as f32);
+        assert_eq!(rl.file_name.as_deref(), Some(file));
         assert!(rl.embedded.is_some() && rl.path.is_none());
+    };
+    let base = serve(PLACED, 40);
+    for (path, file) in [("tiles/33/T/XN/TCI.jp2", "TCI.jp2"), ("api/tile", "tile.jp2")] {
+        let r = s.run("layer.addUrl", &json!({"url": format!("{base}/{path}"), "whole": true})).unwrap();
+        check(&s, &r, file);
     }
-    let _ = std::fs::remove_dir_all(dir);
+    let uploaded = base64::engine::general_purpose::STANDARD.encode(PLACED);
+    let mark = s.notice_mark();
+    let r = s.run("layer.addDataBytes", &json!({"fileName": "uploaded.jp2", "data": uploaded})).unwrap();
+    check(&s, &r, "uploaded.jp2");
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("GDAL")), "{:?}", s.notices_since(mark));
+    // The project keeps the file's own bytes and opens again with the same values.
+    let (saved, _) = s.project.saved_text(None).unwrap();
+    let again = Project::from_json(&saved).unwrap();
+    assert!(again.maps.iter().flat_map(|m| m.layers.iter()).any(|l| l.name == "uploaded" && l.raster.is_some()));
 }
 
 #[test]

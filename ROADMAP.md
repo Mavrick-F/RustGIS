@@ -269,8 +269,8 @@ Open questions rather than plans; discuss before building.
   already come from its `terrio-crs`): which of its drivers and GDAL-style
   operations could back or replace RustGIS's own readers, or stand in for the GDAL program, and
   which of them build for the web app ([#663](https://github.com/opengeos/RustGIS/issues/663)).
-- Native NetCDF-4/HDF5 without GDAL ([#396](https://github.com/opengeos/RustGIS/issues/396)),
-  kerchunk and Icechunk.
+- What the native NetCDF-4/HDF5 reader ([#396](https://github.com/opengeos/RustGIS/issues/396))
+  can't place yet: swaths, uneven grids and rotated poles; kerchunk and Icechunk.
 - Broader QGIS project compatibility and opening ArcGIS Pro projects (supported QGIS projects
   already open as maps).
 - An in-app Python console, and notebooks whose Python cells run beside the map (`.ipynb` files

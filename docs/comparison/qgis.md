@@ -98,7 +98,7 @@ The same World Atlas data, styled the same way, in each app.
   and writes many of them. RustGIS reads a focused set of formats with its own code (see
   [Data formats](../user-guide/data-formats.md)), including a native, read-only 2D File
   Geodatabase reader; compressed tables, raster fields and sparse row layouts need GDAL.
-  DWG, JPEG 2000 and NetCDF also need GDAL's programs. QGIS connects to
+  DWG and ERDAS Imagine also need GDAL's programs. QGIS connects to
   PostGIS, SpatiaLite, Oracle and SQL Server and edits in them directly; RustGIS reads
   PostGIS, MySQL/MariaDB and SQL Server/Azure SQL tables live and DuckDB databases through
   DuckDB, on the desktop. There it also edits PostGIS tables (see Editing); MySQL/MariaDB

@@ -69,7 +69,7 @@ fn hidden_caller() {
         for expected in [
             "a_file_inside_a_geodatabase_adds_the_geodatabase",
             "postgres_databases",
-            "jpeg2000_from_a_web_address",
+            "conversion_reports_empty_polygons_left_out_but_not_clean_input",
             "sql_workspace_rows_and_schema",
         ]:
             self.assertIn(expected, found)
