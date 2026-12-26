@@ -2357,9 +2357,9 @@ fn ccsds_with_a_bitmap_has_no_value_where_it_masks() {
 #[test]
 fn a_ccsds_field_of_no_bits_is_constant() {
     let mut a = Aec::new(0, 32, 128, 14);
-    (a.r, a.e, a.d) = (273.5, 0, 1);
+    (a.r, a.e, a.d) = (273.5, 0, 0);
     let message = Aec::message_of(10, None, &a.section5(10), &[]);
-    assert!(aec_values(&message).iter().all(|v| (v - 27.35).abs() < 1e-5));
+    assert!(aec_values(&message).iter().all(|v| *v == 273.5));
 }
 
 #[test]
@@ -2777,8 +2777,8 @@ fn jpeg2000_with_a_bitmap_has_no_value_where_it_masks() {
 #[test]
 fn a_jpeg2000_field_of_no_bits_is_constant() {
     let mut f = F2::new(4, 3, vec![]);
-    (f.bits, f.r, f.d) = (0, 273.5, 1);
-    assert!(clean_bits(&j2k_message(&f, 12, 40, &[])).iter().all(|v| f32::from_bits(*v) == 27.35));
+    (f.bits, f.r, f.d) = (0, 273.5, 0);
+    assert!(clean_bits(&j2k_message(&f, 12, 40, &[])).iter().all(|v| f32::from_bits(*v) == 273.5));
 }
 
 #[test]
@@ -3400,4 +3400,106 @@ fn components_along_a_grid_that_runs_east_and_north_need_no_word() {
     plain[three + 54] |= 0x08;
     (plain[four + 9], plain[four + 10]) = (2, 2);
     quiet(&plain);
+}
+
+/// The message from another originating centre (octets 6 and 7 of section 1).
+fn from_centre(mut message: Vec<u8>, centre: u16) -> Vec<u8> {
+    message[16 + 5..16 + 7].copy_from_slice(&centre.to_be_bytes());
+    message
+}
+
+#[test]
+fn a_constant_field_with_a_decimal_scale_is_read_as_its_centre_writes_it() {
+    let f2 = |r: f32, d: i64| {
+        let mut f = F2::new(4, 3, vec![]);
+        (f.bits, f.r, f.d) = (0, r, d);
+        f
+    };
+    let c = Cx::new(&[(0, 0, &[0; 12])]);
+    let no_groups = |r: f32, d: u16| {
+        let (mut s5, _) = c.sections();
+        s5[11..15].copy_from_slice(&r.to_bits().to_be_bytes());
+        s5[15..].fill(0);
+        s5[17..19].copy_from_slice(&d.to_be_bytes());
+        c.message_of(&s5, &[0, 0, 0, 5, 7])
+    };
+    let ccsds = |r: f32, d: i64| {
+        let mut a = Aec::new(0, 32, 128, 14);
+        (a.r, a.e, a.d) = (r, 0, d);
+        Aec::message_of(10, None, &a.section5(10), &[])
+    };
+    let read = |file: &[u8]| {
+        let r = read_bytes(file, "t").unwrap();
+        assert!(r.lost.iter().all(|l| l.loss.is_none()), "{:?}", r.lost);
+        let said: Vec<String> = r.lost.texts().filter(|t| t.contains("decimal scale")).map(String::from).collect();
+        (r.bands.iter().map(|b| b.data[0]).collect::<Vec<_>>(), said)
+    };
+    // The Guam RTMA's gust error, in every packing that has fields of no bits.
+    for (file, plain) in [
+        (grib2_message(&[f2(3.171_383, 2)]), grib2_message(&[f2(3.171_383, 0)])),
+        (j2k_message(&f2(3.171_383, 2), 12, 40, &[]), j2k_message(&f2(3.171_383, 0), 12, 40, &[])),
+        (no_groups(3.171_383, 2), no_groups(3.171_383, 0)),
+        (ccsds(3.171_383, 2), ccsds(3.171_383, 0)),
+    ] {
+        let (values, said) = read(&from_centre(file.clone(), 7));
+        assert_eq!(values, [3.171_383]);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("1 band is a single value with a decimal scale from NCEP") && said[0].contains("read as stored"));
+        for centre in [98, 34, 0xffff] {
+            let (values, said) = read(&from_centre(file.clone(), centre));
+            assert!((values[0] - 0.031_713_83).abs() < 1e-8, "{values:?}");
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].contains("divided by the scale, as the GRIB standard says"), "{said:?}");
+            // Without a scale the two readings are one: nothing to say.
+            assert_eq!(read(&from_centre(plain.clone(), centre)), (vec![3.171_383], vec![]));
+        }
+        assert_eq!(read(&from_centre(plain, 7)), (vec![3.171_383], vec![]));
+    }
+    // A value of 0 is 0 either way; a scale below 0 multiplies.
+    for centre in [7, 98] {
+        assert_eq!(read(&from_centre(grib2_message(&[f2(0.0, 2)]), centre)), (vec![0.0], vec![]));
+    }
+    assert_eq!(read(&from_centre(grib2_message(&[f2(5.0, -2)]), 98)).0, [500.0]);
+    assert_eq!(read(&from_centre(grib2_message(&[f2(5.0, -2)]), 7)).0, [5.0]);
+    // One notice a reading, each with its count, beside a field that isn't constant.
+    let mut file = from_centre(grib2_message(&[f2(3.0, 1), f2(4.0, 1), F2::new(4, 3, (0..12).collect())]), 7);
+    file.extend(from_centre(grib2_message(&[f2(5.0, 1)]), 98));
+    let (values, said) = read(&file);
+    assert_eq!((values[0], values[1], values[3]), (3.0, 4.0, 0.5));
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].starts_with("2 bands are single values with a decimal scale from NCEP"), "{said:?}");
+    assert!(said[1].starts_with("1 band is a single value with a decimal scale: divided"), "{said:?}");
+}
+
+#[test]
+fn a_constant_field_in_a_complex_group_is_divided_from_ncep_too() {
+    // NAM's 100 hPa dew point over Alaska: one group of no bits, R = 1921248.38, D = 4.
+    let c = Cx::new(&[(0, 0, &[0, 0, 0])]);
+    let (mut s5, s7) = c.sections();
+    s5[11..15].copy_from_slice(&1_921_248.4f32.to_bits().to_be_bytes());
+    s5[15..19].copy_from_slice(&[0, 0, 0, 4]);
+    let r = read_bytes(&from_centre(c.message_of(&s5, &s7), 7), "t").unwrap();
+    assert!(r.bands[0].data.iter().all(|v| (v - 192.124_84).abs() < 1e-4), "{:?}", r.bands[0].data);
+    assert!(!r.lost.iter().any(|l| l.contains("decimal scale")), "{:?}", r.lost);
+}
+
+#[test]
+fn a_constant_field_without_a_point_to_give_it_to_says_nothing() {
+    let mut f = F2::new(4, 3, vec![]);
+    (f.bits, f.r, f.d, f.keep) = (0, 3.0, 2, Some(vec![false; 12]));
+    let r = read_bytes(&grib2_message(&[f]), "t").unwrap();
+    assert!(r.bands[0].data.iter().all(|v| v.is_nan()));
+    assert!(!r.lost.iter().any(|l| l.contains("decimal scale")), "{:?}", r.lost);
+}
+
+#[test]
+fn a_grib1_constant_field_with_a_decimal_scale_is_divided_and_said() {
+    let mut g = G1::new(2, 1, vec![]);
+    (g.bits, g.r) = (0, 0x4264_0000);
+    let read = |g: &G1| read_bytes(&g.bytes(), "t").unwrap();
+    assert!(!read(&g).lost.iter().any(|l| l.contains("decimal scale")));
+    g.d = 2;
+    let r = read(&g);
+    assert_eq!(r.bands[0].data, vec![1.0, 1.0]);
+    assert!(r.lost.iter().any(|l| l.contains("1 band is a single value with a decimal scale: divided")), "{:?}", r.lost);
 }
