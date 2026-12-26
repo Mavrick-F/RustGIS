@@ -102,7 +102,9 @@ pub struct ModelDesigner {
     pub graph: ModelGraph,
     /// The graph as last opened or saved, to tell unsaved changes.
     saved: ModelGraph,
-    saved_revision: u64,
+    /// Only revisions opened or saved here with the same input choices can
+    /// confirm a rename after project Undo. Another editor can reuse node ids.
+    saved_revisions: std::collections::VecDeque<u64>,
     /// Live names by layer identity at the previous refresh.
     layer_names: HashMap<u64, String>,
     /// Missing inputs still referenced by the canvas or its history. None means
@@ -216,6 +218,7 @@ impl ModelDesigner {
     fn load(&mut self, name: &str, saved_as: Option<String>, graph: ModelGraph, imported: bool) {
         self.name = name.to_string();
         self.saved_as = saved_as;
+        self.saved_revisions.clear();
         self.layer_names.clear();
         self.missing_inputs.clear();
         self.missing_nodes = MissingInputs::default();
@@ -445,7 +448,7 @@ fn load_saved(app: &mut RustGisApp, name: &str) -> Result<(), String> {
     let imported = !app.session.item_trusted("model", &m.name);
     let n = m.name.clone();
     app.mb.load(&n, Some(n.clone()), graph, imported);
-    app.mb.saved_revision = app.session.project.model_revision(&n);
+    app.mb.saved_revisions.push_back(app.session.project.model_revision(&n));
     follow_layer_renames(app);
     Ok(())
 }
@@ -508,7 +511,7 @@ fn follow_layer_renames(app: &mut RustGisApp) {
     let current = mb
         .saved_as
         .as_ref()
-        .filter(|name| project.model_revision(name) == mb.saved_revision)
+        .filter(|name| mb.saved_revisions.contains(&project.model_revision(name)))
         .and_then(|name| project.models.iter().find(|m| m.name.eq_ignore_ascii_case(name)))
         .and_then(|m| m.graph.as_ref());
     let restored = mb
@@ -687,6 +690,10 @@ fn apply_input_renames(
     retained_tables
 }
 
+fn input_choices(graph: &ModelGraph) -> impl Iterator<Item = (&str, Option<&str>)> {
+    graph.nodes.iter().filter(|n| n.kind == ModelNodeKind::Input).map(|n| (n.id.as_str(), n.layer.as_deref()))
+}
+
 /// Saves the canvas as a project model.
 fn save(app: &mut RustGisApp) -> bool {
     follow_layer_renames(app);
@@ -702,8 +709,16 @@ fn save(app: &mut RustGisApp) -> bool {
         Ok(v) => {
             let saved = v["model"].as_str().unwrap_or(&name).to_string();
             app.mb.name = saved.clone();
+            if app.mb.saved_as.as_ref().is_none_or(|old| !old.eq_ignore_ascii_case(&saved))
+                || !input_choices(&app.mb.saved).eq(input_choices(&app.mb.graph))
+            {
+                app.mb.saved_revisions.clear();
+            }
+            app.mb.saved_revisions.push_back(app.session.project.model_revision(&saved));
+            if app.mb.saved_revisions.len() > UNDO_LIMIT + 1 {
+                app.mb.saved_revisions.pop_front();
+            }
             app.mb.saved_as = Some(saved.clone());
-            app.mb.saved_revision = app.session.project.model_revision(&saved);
             app.mb.saved = app.mb.graph.clone();
             follow_layer_renames(app);
             app.mb.log(crate::i18n::fmt("Saved {name}.", &[("name", &saved)]), LogKind::Ok);
@@ -737,6 +752,25 @@ fn shared_layer_name(project: &rustgis_engine::project::Project, name: &str) -> 
     project.maps.len() > 1 && project.maps.iter().filter(|m| m.layer_by_name(name).is_some()).nth(1).is_some()
 }
 
+/// The picker stores just a name, so clicking a namesake cannot distinguish
+/// the table from a layer, or two layers on the active map.
+fn input_recovery(app: &RustGisApp, name: &str, renamed: bool) -> String {
+    let args = &[("name", name)];
+    if rustgis_engine::project::find_table(&app.session.project.tables, name).is_some() {
+        crate::i18n::fmt(
+            "A standalone table also uses '{name}'. Choose a different input or give the layer a unique name and select it again.",
+            args,
+        )
+    } else if renamed && app.session.map().layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name)).count() == 1 {
+        crate::i18n::fmt("Several maps have a layer named '{name}'. Select the input layer again on the intended map before running.", args)
+    } else {
+        crate::i18n::fmt(
+            "Cannot identify a unique layer named '{name}'. Choose a different input or give the intended layer a unique name.",
+            args,
+        )
+    }
+}
+
 /// Runs the model on the canvas: on the desktop its tools on a thread of their own ([`readjob`]),
 /// the status bar showing it and Cancel; [`landed`] puts what it did in the canvas once it lands.
 fn run_model(app: &mut RustGisApp) {
@@ -748,10 +782,7 @@ fn run_model(app: &mut RustGisApp) {
             && let Some(name) = node.layer.as_deref().map(str::trim)
             && shared_layer_name(&app.session.project, name)
         {
-            let warning = crate::i18n::fmt(
-                "Several maps have a layer named '{name}'. Select the input layer again on the intended map before running.",
-                &[("name", name)],
-            );
+            let warning = input_recovery(app, name, true);
             app.mb.log(warning.clone(), LogKind::Error);
             app.session.notify(warning, true);
             return;
@@ -1884,11 +1915,14 @@ fn pick_input(app: &mut RustGisApp, i: usize, name: String) {
         // Reselecting a unique layer can settle a previously missing binding.
         let missing = &app.mb.missing_nodes;
         let renamed = missing.renamed.contains(&node.id) && shared_layer_name(&app.session.project, &name);
+        if !(renamed || missing.tables.contains(&node.id) || missing.layers.contains(&node.id)) {
+            return;
+        }
         let maps = if renamed { std::slice::from_ref(app.session.map()) } else { app.session.project.maps.as_slice() };
-        if !(renamed || missing.tables.contains(&node.id) || missing.layers.contains(&node.id))
-            || rustgis_engine::project::find_table(&app.session.project.tables, &name).is_some()
+        if rustgis_engine::project::find_table(&app.session.project.tables, &name).is_some()
             || maps.iter().flat_map(|m| &m.layers).filter(|l| l.name.eq_ignore_ascii_case(&name)).count() != 1
         {
+            app.mb.log(input_recovery(app, &name, renamed), LogKind::Error);
             return;
         }
     }
@@ -2539,6 +2573,27 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_graph_cannot_redirect_a_missing_table_input() {
+        let mut app = places_model();
+        let table = rustgis_engine::data::Dataset::new("People", GeometryType::Point, vec![]);
+        app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+        app.session.project.models.last_mut().unwrap().graph.as_mut().unwrap().nodes[0].layer = Some("People".into());
+        open(&mut app, Some("Places")).unwrap();
+        app.run("table.remove", json!({"table":9001})).unwrap();
+        follow_layer_renames(&mut app);
+        app.run("layer.rename", json!({"layer":"Rivers","name":"People"})).unwrap();
+        follow_layer_renames(&mut app);
+        let mut replacement = app.mb.saved.clone();
+        replacement.nodes[0].x += 12.0;
+        app.session.run("model.save", &json!({"name":"Places","graph":replacement})).unwrap();
+        app.run("layer.rename", json!({"layer":"People","name":"Streams"})).unwrap();
+        let mark = app.session.notice_mark();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("People"));
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("standalone table")));
+    }
+
+    #[test]
     fn a_saved_rename_survives_table_removal_and_two_layer_renames() {
         let mut app = places_model();
         let table = rustgis_engine::data::Dataset::new("People", GeometryType::Point, vec![]);
@@ -2579,6 +2634,17 @@ mod tests {
         run_model(&mut app);
         assert!(app.mb.running.is_empty());
         assert!(app.mb.log.iter().any(|(line, _)| line.contains("Several maps") && line.contains("Towns")));
+        let table = rustgis_engine::data::Dataset::new("Towns", GeometryType::Point, vec![]);
+        app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+        run_model(&mut app);
+        assert!(app.mb.running.is_empty());
+        assert!(app.mb.log.iter().any(|(line, _)| line.contains("standalone table")));
+        app.mb.log.clear();
+        pick_input(&mut app, 0, "Towns".into());
+        assert!(app.mb.log.iter().any(|(line, _)| line.contains("standalone table")));
+        assert!(app.mb.missing_nodes.renamed.contains(&app.mb.graph.nodes[0].id));
+        app.run("table.remove", json!({"table":9001})).unwrap();
+        follow_layer_renames(&mut app);
         pick_input(&mut app, 0, "Towns".into());
         assert!(!app.mb.missing_nodes.renamed.contains(&app.mb.graph.nodes[0].id));
     }
