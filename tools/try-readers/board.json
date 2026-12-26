@@ -66,7 +66,7 @@
 ],
 [
 "Opens in RustGIS on desktop, browser and phone",
-"Desktop and browser work",
-"JPEG 2000, NetCDF, HDF5 and HDF4 files open in the browser version and draw in the right place, and two were opened in the desktop window. Through the command line, every cell of seven real files matched the reference programs. Positions, scaling and missing values agree with GDAL. The repository’s checks pass. Python and the phone are untried. This page runs the readers alone."
+"All but a real phone",
+"Files open from an address or an upload in the browser version, from disk on the desktop, and in the command line and Python. They draw in the right place, and positions, scaling and missing values agree with GDAL. The repository’s checks pass, apart from tests that clash with this machine’s older GDAL or with running as administrator. The browser was Chromium only. HDF5 files without coordinates, such as some VIIRS ones, are refused with a reason. This page runs the readers alone."
 ]
 ]
