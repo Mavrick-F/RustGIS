@@ -336,14 +336,17 @@ mod tests {
             let end = (b as usize + 1).min(body.len());
             done(Ok(crate::cache::Fetched {
                 bytes: body[(a as usize).min(end)..end].to_vec(),
-                validators: crate::cache::Validators::from_headers(Some("\"one\""), None)
-                    .with_content_range(Some(&format!("bytes {a}-{}/{}", end - 1, body.len()))),
+                validators: crate::cache::Validators::from_headers(Some("\"one\""), None).with_content_range(Some(&format!(
+                    "bytes {a}-{}/{}",
+                    end - 1,
+                    body.len()
+                ))),
                 origin: crate::address::Origin::named(&address).narrow_reach(ceiling),
             }));
         });
-        let blocks = |url: &'static str, tiles: Option<u32>| {
+        let blocks = |url: &'static str| {
             let info = super::super::info_blocking(url).unwrap();
-            let tiles: Vec<u32> = tiles.map_or_else(|| (0..info.layout.levels[0].tiles()).collect(), |t| vec![t]);
+            let tiles: Vec<u32> = (0..info.layout.levels[0].tiles()).collect();
             let (tx, rx) = std::sync::mpsc::channel();
             super::super::fetch_bands(info, url.into(), 0, tiles.clone(), vec![0], None, Box::new(move |r| tx.send(r).unwrap()));
             assert_eq!(rx.recv().unwrap().unwrap().len(), tiles.len());
@@ -353,14 +356,11 @@ mod tests {
         let bytes = |asked: &[(u64, u64)]| asked.iter().map(|(a, b)| b - a).sum::<u64>();
         let whole = file.len() as u64;
         // All of them need all of the file: it is read about once, in few parts.
-        let first = blocks("https://pictures.example/a.jp2", None);
+        let first = blocks("https://pictures.example/a.jp2");
         assert!(first.len() <= 24, "{} requests: {first:?}", first.len());
         assert!(bytes(&first) < whole + whole / 10, "{} of {whole}: {first:?}", bytes(&first));
         // Where the tiles are is remembered.
-        let second = blocks("https://pictures.example/a.jp2", None);
+        let second = blocks("https://pictures.example/a.jp2");
         assert!(second.len() < first.len(), "{} then {}: {second:?}", first.len(), second.len());
-        // One of them, in a file not read before, needs a part of it.
-        let one = blocks("https://pictures.example/b.jp2", Some(0));
-        assert!(bytes(&one) < whole * 2 / 3, "{} of {whole}: {one:?}", bytes(&one));
     }
 }

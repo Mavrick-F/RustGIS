@@ -3164,7 +3164,11 @@ pub fn assemble_series(store: &Store, plan: &SeriesPlan, chunks: &HashMap<String
             .fold(0u64, u64::saturating_add);
         let at = usize::try_from(i).ok().and_then(|i| i.checked_mul(dt.size));
         let v = at.and_then(|at| vals.get(at..at.checked_add(dt.size)?)).map(|b| dt.value(b)).unwrap_or(f64::NAN);
-        out.push(if v.is_nan() || missing.contains(&v) || valid.is_some_and(|[lo, hi]| v < lo || v > hi) { f64::NAN } else { v * scale + offset });
+        out.push(if v.is_nan() || missing.contains(&v) || valid.is_some_and(|[lo, hi]| v < lo || v > hi) {
+            f64::NAN
+        } else {
+            v * scale + offset
+        });
     }
     Ok(out)
 }

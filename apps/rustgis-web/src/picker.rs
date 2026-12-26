@@ -85,7 +85,11 @@ pub(crate) fn discard_failed_cst_markers(read: &mut Vec<(String, Vec<u8>)>, mark
 /// The extensions the browser's Add Data dialog offers: the formats read, a Shapefile's loose parts,
 /// styles, geotagged photos, tile packages, rasters and elevation models.
 pub(crate) fn data_extensions() -> Vec<&'static str> {
-    use rustgis_engine::data::{formats::by_extension, io::READ_EXTENSIONS, raster::{ELEVATION_EXTENSIONS, jp2, netcdf}};
+    use rustgis_engine::data::{
+        formats::by_extension,
+        io::READ_EXTENSIONS,
+        raster::{ELEVATION_EXTENSIONS, jp2, netcdf},
+    };
 
     // Loose Shapefiles can be picked together with their companion files.
     let parts =

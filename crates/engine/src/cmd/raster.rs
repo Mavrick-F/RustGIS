@@ -2424,14 +2424,7 @@ const SCALED_NETCDF: &str = "scaled was ignored: a NetCDF or HDF5 variable's sca
 /// Adds a raster already read by [`read_gdal`], without reading it again: `part` is the variable
 /// or subdataset read.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn add_gdal_read(
-    s: &mut Session,
-    p: &Value,
-    path: &str,
-    scaled: bool,
-    part: Option<String>,
-    r: Raster,
-) -> CmdResult {
+pub(crate) fn add_gdal_read(s: &mut Session, p: &Value, path: &str, scaled: bool, part: Option<String>, r: Raster) -> CmdResult {
     let text = |k: &str| ps(p, k).map(str::trim).filter(|v| !v.is_empty());
     // What converting found (a system GDAL assumed, variables not added) is in `r.lost`
     // ([`raster::read_converted`]), said once with the layer's other losses by `read_notices`.
@@ -2900,8 +2893,7 @@ pub(crate) fn add_named_bytes_read(
         }
         let text = |k: &str| ps(p, k).map(str::trim).filter(|v| !v.is_empty());
         text("crs").map(super::count_typed_crs).transpose()?;
-        let (part, mut r) =
-            raster::netcdf::read_bytes(&name, &bytes, text("layer"), text("crs")).map_err(|e| e.with_context(&name))?;
+        let (part, mut r) = raster::netcdf::read_bytes(&name, &bytes, text("layer"), text("crs")).map_err(|e| e.with_context(&name))?;
         let scaled = super::layer::scaled(p);
         rustgis_map::raster::physical_units(&mut r, scaled);
         if !scaled {

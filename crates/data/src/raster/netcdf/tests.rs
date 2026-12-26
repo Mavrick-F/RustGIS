@@ -240,8 +240,22 @@ fn a_name_that_leads_out_of_the_folder_is_refused_and_said() {
     let inside = folder.join("in.h5").display().to_string();
     let long = "a".repeat(5000);
     let mut refused = vec![
-        "../out.h5", "below/../../out.h5", "below/../in.h5", "..", ".", "", "below", &absolute, &inside, "http://127.0.0.1/in.h5",
-        "file:in.h5", "C:in.h5", "\\\\host\\in.h5", "..\\out.h5", "in.h5\0", &long,
+        "../out.h5",
+        "below/../../out.h5",
+        "below/../in.h5",
+        "..",
+        ".",
+        "",
+        "below",
+        &absolute,
+        &inside,
+        "http://127.0.0.1/in.h5",
+        "file:in.h5",
+        "C:in.h5",
+        "\\\\host\\in.h5",
+        "..\\out.h5",
+        "in.h5\0",
+        &long,
     ];
     #[cfg(unix)]
     {
@@ -352,4 +366,15 @@ fn a_land_products_scale_factor_divides_and_another_files_multiplies() {
     }
     assert!(matches!(scaled("Sea_Ice", 10_000.0), (s, n) if s == 10_000.0 && n.is_empty()));
     assert!(is_land_product("Grid", Some("MYD13A2")) && !is_land_product("Grid", Some("AE_SI12")) && !is_land_product("Grid", None));
+}
+
+#[test]
+fn addresses_read_by_range_are_known_by_their_file_name() {
+    for url in ["https://x.org/a.nc", "HTTP://x.org/b.H5?sig=a.tif", "https://x.org/MOD13A1.hdf#top"] {
+        assert!(is_address(url), "{url}");
+    }
+    // A `.grd` can be another format's, which only its contents tell; a file on disk is no address.
+    for url in ["https://x.org/a.grd", "/data/a.nc", "https://x.org/a.tif?name=b.nc", "https://x.org/store.zarr"] {
+        assert!(!is_address(url), "{url}");
+    }
 }

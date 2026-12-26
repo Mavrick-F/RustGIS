@@ -11977,9 +11977,8 @@ fn window_checks(p: &Value, url: &str, scan: bool) -> Result<(), String> {
     let member = member_window(p, url);
     if b(p, "cog") != Some(true)
         && member.is_none()
-        && let Some(ext) =
-            address_extension(rustgis_data::s3_address::inner(url))
-                .filter(|e| !matches!(e.as_str(), "tif" | "tiff" | "geotiff") && !rustgis_data::raster::jp2::EXTENSIONS.contains(&e.as_str()))
+        && let Some(ext) = address_extension(rustgis_data::s3_address::inner(url))
+            .filter(|e| !matches!(e.as_str(), "tif" | "tiff" | "geotiff") && !rustgis_data::raster::jp2::EXTENSIONS.contains(&e.as_str()))
     {
         return Err(format!(
             "{url}: \"bbox\" reads a window of a cloud-optimised GeoTIFF, and this address names a .{ext} file: leave out \"bbox\" (or give \"cog\": true for a GeoTIFF by another name)"

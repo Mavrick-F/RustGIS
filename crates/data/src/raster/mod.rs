@@ -180,8 +180,10 @@ pub const MAX_ASCII_BYTES: u64 = 1 << 30;
 /// read natively ([`hgt`], [`dted`]), on the desktop and in the browser: the last four are
 /// [`ELEVATION_EXTENSIONS`] (a test holds them to it). JPEG 2000 is read by [`jp2`]. A GrADS descriptor (`.ctl`, [`grads`]) is
 /// read by its path only, as it names a data file beside it.
-pub const READ_EXTENSIONS: &[&str] =
-    &["tif", "tiff", "asc", "png", "jpg", "jpeg", "grb", "grib", "grb2", "grib2", "ctl", "jp2", "j2k", "j2c", "jpc", "jpx", "hgt", "dt0", "dt1", "dt2"];
+pub const READ_EXTENSIONS: &[&str] = &[
+    "tif", "tiff", "asc", "png", "jpg", "jpeg", "grb", "grib", "grb2", "grib2", "ctl", "jp2", "j2k", "j2c", "jpc", "jpx", "hgt", "dt0",
+    "dt1", "dt2",
+];
 /// The extensions of the elevation files read natively: SRTM height tiles and DTED levels 0–2.
 pub const ELEVATION_EXTENSIONS: [&str; 4] = ["hgt", "dt0", "dt1", "dt2"];
 
@@ -203,8 +205,8 @@ pub fn is_raster_name(name: &str) -> bool {
 /// or `.hdf` files). (Not `.vrt`, which can point GDAL at any file on the machine, nor `.xyz`,
 /// more often a point cloud than a grid.)
 pub const GDAL_RASTER_EXTENSIONS: &[&str] = &[
-    "img", "dem", "nc", "nc4", "hdf", "hdf5", "h5", "he5", "bil", "bsq", "bip", "envi", "grd", "rst", "sdat", "kea", "ers",
-    "ntf", "nitf", "ecw", "sid", "gsb", "bt", "rsw",
+    "img", "dem", "nc", "nc4", "hdf", "hdf5", "h5", "he5", "bil", "bsq", "bip", "envi", "grd", "rst", "sdat", "kea", "ers", "ntf", "nitf",
+    "ecw", "sid", "gsb", "bt", "rsw",
 ];
 
 /// Whether a file name is a raster read through GDAL ([`GDAL_RASTER_EXTENSIONS`]).
@@ -2558,7 +2560,10 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
     // The `.aux.xml` sidecar, read first: a no-data value it gives (for a file that has none) keeps
     // those pixels out of the rounded count as they are read.
     #[cfg(not(target_arch = "wasm32"))]
-    let snapshot = (matches!(ext.as_str(), "tif" | "tiff") || jpeg2000).then(|| pam::Snapshot::capture(path)).transpose().map_err(DataError::Format)?;
+    let snapshot = (matches!(ext.as_str(), "tif" | "tiff") || jpeg2000)
+        .then(|| pam::Snapshot::capture(path))
+        .transpose()
+        .map_err(DataError::Format)?;
     #[cfg(not(target_arch = "wasm32"))]
     let other_pam = snapshot.is_none().then(|| pam::read(path)).transpose().map_err(DataError::Format)?.flatten();
     #[cfg(not(target_arch = "wasm32"))]
@@ -2987,11 +2992,7 @@ fn read_jpeg2000_displayed(
         return Ok(None);
     }
     let kept = same_as.and_then(geotiff::Asked::kept);
-    let asked = jp2::Asked {
-        crs: same_as.filter(|r| r.crs_given).map(|r| r.crs),
-        scan: kept == Some(geotiff::Asked::Scan),
-        pam,
-    };
+    let asked = jp2::Asked { crs: same_as.filter(|r| r.crs_given).map(|r| r.crs), scan: kept == Some(geotiff::Asked::Scan), pam };
     let Some(mut read) = jp2::read(&jp2::OpenFile::new(file)?, name, max, part, asked)? else { return Ok(None) };
     // Said when it was shown.
     if asked.crs.is_some() {

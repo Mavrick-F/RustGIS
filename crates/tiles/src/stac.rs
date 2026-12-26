@@ -1068,7 +1068,9 @@ impl Item {
                 .filter(ok)
                 .find(|a| a.key == "visual")
                 .or_else(|| self.assets.iter().filter(ok).find(|a| a.is_geotiff()))
-                .or_else(|| self.assets.iter().filter(ok).find(|a| a.is_jpeg2000() && !a.roles.iter().any(|r| r == "thumbnail" || r == "overview")))
+                .or_else(|| {
+                    self.assets.iter().filter(ok).find(|a| a.is_jpeg2000() && !a.roles.iter().any(|r| r == "thumbnail" || r == "overview"))
+                })
                 .or_else(|| self.assets.iter().filter(ok).find(|a| a.is_point_cloud()))
                 .or_else(|| self.assets.iter().filter(ok).find(|a| a.roles.iter().any(|r| r == "data")))
         };

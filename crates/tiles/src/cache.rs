@@ -2721,8 +2721,14 @@ pub fn download_blocking_with_origin_within(
 ) -> Result<Fetched, String> {
     let ceiling = ceiling.narrow(ceiling_for(url));
     crate::address::check_reach(url, ceiling)?;
-    let agent = if ceiling == crate::address::Reach::Public { native::public_agent(timeout) } else { native::download_agent(timeout) };
-    native::fetch_answer(&agent, &download_address(url, max), ceiling, true, omit).map_err(|f| f.coded_text())
+    let public = ceiling == crate::address::Reach::Public;
+    let address = download_address(url, max);
+    // A file read in parts asks its server hundreds of times: they share connections.
+    if timeout == BLOCKING_TIMEOUT && split_range(url).1.is_some() {
+        return native::fetch_answer(native::ranges_agent(public), &address, ceiling, true, omit).map_err(|f| f.coded_text());
+    }
+    let agent = if public { native::public_agent(timeout) } else { native::download_agent(timeout) };
+    native::fetch_answer(&agent, &address, ceiling, true, omit).map_err(|f| f.coded_text())
 }
 
 /// Downloads `url` into `out` a chunk at a time, never holding the body: up to `cap` bytes (not
@@ -3675,6 +3681,17 @@ mod native {
             (true, false) => shared_public_agent(),
             (false, true) => LONG.get_or_init(|| agent_with(super::LONG_READ)),
             (true, true) => LONG_PUBLIC.get_or_init(|| public_agent(super::LONG_READ)),
+        }
+    }
+
+    /// The agents blocking reads of a file's parts share, and with each its open connections.
+    pub(super) fn ranges_agent(public: bool) -> &'static ureq::Agent {
+        static ANY: OnceLock<ureq::Agent> = OnceLock::new();
+        static PUBLIC: OnceLock<ureq::Agent> = OnceLock::new();
+        if public {
+            PUBLIC.get_or_init(|| public_agent(super::BLOCKING_TIMEOUT))
+        } else {
+            ANY.get_or_init(|| agent_with(super::BLOCKING_TIMEOUT))
         }
     }
 

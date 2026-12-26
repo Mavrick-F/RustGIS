@@ -106,7 +106,9 @@ pub(crate) fn read(r: &RasterLayer) -> Result<Frame, String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if !rustgis_data::raster::is_tiled_name(path) {
-                return Err("Original image grids require a GeoTIFF or JPEG 2000 source. Export this image as a GeoTIFF and add that file.".into());
+                return Err(
+                    "Original image grids require a GeoTIFF or JPEG 2000 source. Export this image as a GeoTIFF and add that file.".into(),
+                );
             }
             placed()?;
             if r.overview_reading() {

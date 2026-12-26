@@ -157,7 +157,10 @@ fn blocks_read_from_ranges_alone() {
             }
             let bands = cog::decode_tile(&have, &layout, level, index, Vec::new()).unwrap();
             for (i, v) in bands[0].iter().enumerate() {
-                let (x, y) = (i as u32 % l.tile_width + index % l.across() * l.tile_width, i as u32 / l.tile_width + index / l.across() * l.tile_height);
+                let (x, y) = (
+                    i as u32 % l.tile_width + index % l.across() * l.tile_width,
+                    i as u32 / l.tile_width + index / l.across() * l.tile_height,
+                );
                 if x < l.width && y < l.height {
                     assert_eq!(*v, whole.bands[0].data[(y * l.width + x) as usize], "level {level}, {x}, {y}");
                 } else {

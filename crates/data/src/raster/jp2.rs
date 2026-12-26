@@ -192,7 +192,11 @@ impl Picture {
             let order = boxes.mapping.iter().filter_map(|m| m.palette_column).map(usize::from).collect::<Vec<_>>();
             let plain = boxes.channels.iter().enumerate().all(|(i, c)| {
                 usize::from(c.index) == i
-                    && if i < 3 { c.kind == ChannelKind::Colour && usize::from(c.association) == i + 1 } else { c.kind == ChannelKind::Opacity }
+                    && if i < 3 {
+                        c.kind == ChannelKind::Colour && usize::from(c.association) == i + 1
+                    } else {
+                        c.kind == ChannelKind::Opacity
+                    }
             });
             let rgb = !matches!(boxes.colourspace, Some(Colourspace::Sycc | Colourspace::Grey));
             if whole && bytes && plain && rgb && matches!(order.len(), 3 | 4) && palette.entries.len() <= 256 {
@@ -338,12 +342,25 @@ impl Picture {
         let mut components: Vec<usize> = self.bands.iter().map(|b| b.component).collect();
         components.sort_unstable();
         components.dedup();
-        (x0 < x1 && y0 < y1).then_some(Request { x: x0, y: y0, width: x1 - x0, height: y1 - y0, reduce, components: Some(components), layers: None })
+        (x0 < x1 && y0 < y1).then_some(Request {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+            reduce,
+            components: Some(components),
+            layers: None,
+        })
     }
 
     /// Decodes a window: its samples, band after band in each pixel, its size, and what the
     /// decoder said of it.
-    fn samples(&self, src: &dyn Source, request: &Request, threads: usize) -> std::result::Result<(Vec<i32>, (u32, u32), Vec<String>), Error> {
+    fn samples(
+        &self,
+        src: &dyn Source,
+        request: &Request,
+        threads: usize,
+    ) -> std::result::Result<(Vec<i32>, (u32, u32), Vec<String>), Error> {
         let Decoded { width, height, planes, notes, .. } = self.image.decode(src, request, &Control { threads, ..Control::default() })?;
         let (w, h, n) = (width as usize, height as usize, self.bands.len());
         let total = w.checked_mul(h).and_then(|c| c.checked_mul(n)).ok_or_else(|| Error::TooLarge("the window is too large".into()))?;
@@ -595,12 +612,11 @@ pub(super) fn read(src: &dyn Source, name: &str, max: usize, part: Option<Part>,
         (Some(place), Some(straight)) => {
             let scale = f64::from(k);
             let (transform, w, h) = match straight {
-                Some(t) => {
-                    (GeoTransform { pixel_width: t.pixel_width * scale, pixel_height: t.pixel_height * scale, ..t }, w, h)
-                }
+                Some(t) => (GeoTransform { pixel_width: t.pixel_width * scale, pixel_height: t.pixel_height * scale, ..t }, w, h),
                 None => {
                     let [x, xc, xr, y, yc, yr] = place.affine;
-                    let (turned, ow, oh, grid) = super::north_up(&bands, w, h, [x, xc * scale, xr * scale, y, yc * scale, yr * scale], max)?;
+                    let (turned, ow, oh, grid) =
+                        super::north_up(&bands, w, h, [x, xc * scale, xr * scale, y, yc * scale, yr * scale], max)?;
                     lost.push(geotiff::turned_note(place.affine, (ow, oh), &grid));
                     bands = turned;
                     (grid, ow, oh)

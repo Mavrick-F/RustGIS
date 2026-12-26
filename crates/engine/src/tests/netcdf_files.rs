@@ -101,7 +101,8 @@ fn serve_logged(body: Vec<u8>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(
                 let read = read_request_head(&mut s, &mut buf, |_| {});
                 let req = String::from_utf8_lossy(&buf[..read]).to_ascii_lowercase();
                 let range = req.lines().find_map(|l| l.strip_prefix("range: bytes=")).and_then(|r| r.trim().split_once('-'));
-                let (a, b) = range.map_or((0, body.len() - 1), |(a, b)| (a.parse().unwrap(), b.parse::<usize>().unwrap().min(body.len() - 1)));
+                let (a, b) =
+                    range.map_or((0, body.len() - 1), |(a, b)| (a.parse().unwrap(), b.parse::<usize>().unwrap().min(body.len() - 1)));
                 log.lock().unwrap().push((a, b + 1));
                 let part = &body[a..=b];
                 let head = format!("Content-Range: bytes {a}-{b}/{}\r\nContent-Length: {}", body.len(), part.len());

@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use rustgis_hdf::netcdf::{Attribute, File, Files, Format, Selection, Type, Values, Variable};
 use rustgis_hdf::eos::Eos;
+use rustgis_hdf::netcdf::{Attribute, File, Files, Format, Selection, Type, Values, Variable};
 use rustgis_hdf::{Control, Error, Source};
 use serde_json::{Map, Number, Value};
 
@@ -49,11 +49,13 @@ pub fn is_upload(name: &str, bytes: &[u8]) -> bool {
     is_name(name) || ((lower.ends_with(".grd") || lower.ends_with(".hdf")) && is_contents(bytes))
 }
 
-/// Whether `url` is a NetCDF or HDF5 file's web address, by its file name: one read by range.
+/// Whether `url` is a NetCDF, HDF5 or HDF4 (`.hdf`) file's web address, by its file name: one
+/// read by range.
 pub fn is_address(url: &str) -> bool {
     let url = url.trim();
     let web = url.split_once("://").is_some_and(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
-    web && is_name(url.split(['?', '#']).next().unwrap_or(url))
+    let name = url.split(['?', '#']).next().unwrap_or(url);
+    web && (is_name(name) || name.to_ascii_lowercase().ends_with(".hdf"))
 }
 
 fn fail(e: Error) -> DataError {
@@ -131,13 +133,18 @@ impl Opened {
         let variable = self.file.find_variable(path)?;
         let array = self.store.arrays.iter().find(|a| a.path == path)?;
         let shape = &array.shape;
-        let index: Vec<u64> = if shape.is_empty() { Vec::new() } else { index.split('.').map(|i| i.parse().ok()).collect::<Option<_>>()? };
+        let index: Vec<u64> =
+            if shape.is_empty() { Vec::new() } else { index.split('.').map(|i| i.parse().ok()).collect::<Option<_>>()? };
         if index.len() != shape.len() || array.chunks.len() != shape.len() {
             return None;
         }
         let start: Vec<u64> = index.iter().zip(&array.chunks).map(|(i, c)| i.checked_mul(*c)).collect::<Option<_>>()?;
-        let count: Vec<u64> =
-            start.iter().zip(shape).zip(&array.chunks).map(|((s, n), c)| n.checked_sub(*s).filter(|l| *l > 0).map(|l| l.min(*c))).collect::<Option<_>>()?;
+        let count: Vec<u64> = start
+            .iter()
+            .zip(shape)
+            .zip(&array.chunks)
+            .map(|((s, n), c)| n.checked_sub(*s).filter(|l| *l > 0).map(|l| l.min(*c)))
+            .collect::<Option<_>>()?;
         let values = array.chunks.iter().try_fold(1u64, |a, c| a.checked_mul(*c))?;
         Some((variable, start, count, values))
     }
@@ -339,7 +346,8 @@ fn store_of(file: &File) -> Store {
             .flatten()
             .and_then(|f| json_of(&f));
         let dtype = kind.unwrap_or(DType { kind: Kind::UInt, size: 1, little: true });
-        let mut array = zarr::Array::of_file(v.path.clone(), v.shape.clone(), piece_shape(v, dtype.size as u64), dtype, dims, attrs, codecs);
+        let mut array =
+            zarr::Array::of_file(v.path.clone(), v.shape.clone(), piece_shape(v, dtype.size as u64), dtype, dims, attrs, codecs);
         array.fill_exact = unwritten.as_ref().and_then(|v| zarr::exact_fill(Some(v)));
         arrays.push(array);
     }
@@ -352,11 +360,8 @@ fn store_of(file: &File) -> Store {
 fn name_coordinates(arrays: &mut Vec<zarr::Array>) {
     let group = |path: &str| path.rsplit_once('/').map_or(String::new(), |(g, _)| format!("{g}/"));
     let mut found: Vec<zarr::Array> = Vec::new();
-    let mut wanted: Vec<(String, String)> = arrays
-        .iter()
-        .filter(|a| a.shape.len() > 1)
-        .flat_map(|a| a.dims.iter().map(|d| (group(&a.path), d.clone())))
-        .collect();
+    let mut wanted: Vec<(String, String)> =
+        arrays.iter().filter(|a| a.shape.len() > 1).flat_map(|a| a.dims.iter().map(|d| (group(&a.path), d.clone()))).collect();
     wanted.sort();
     wanted.dedup();
     for (g, dim) in wanted {
@@ -364,7 +369,8 @@ fn name_coordinates(arrays: &mut Vec<zarr::Array>) {
         if dim.is_empty() || arrays.iter().any(|a| a.path == path || a.path == dim) {
             continue;
         }
-        let mut along = arrays.iter().filter(|a| a.shape.len() == 1 && group(&a.path) == g && a.dims.first() == Some(&dim) && zarr::is_axis(a));
+        let mut along =
+            arrays.iter().filter(|a| a.shape.len() == 1 && group(&a.path) == g && a.dims.first() == Some(&dim) && zarr::is_axis(a));
         if let (Some(one), None) = (along.next(), along.next()) {
             found.push(one.named(path));
         }

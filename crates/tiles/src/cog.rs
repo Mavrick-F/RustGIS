@@ -2323,27 +2323,27 @@ fn fetch_bands(
     // A picture's blocks are read together.
     pictures::gather(|| {
         fetch_all(
-        info,
-        file,
-        level,
-        want,
-        stop,
-        Box::new(move |r| {
-            then(r.and_then(|got| {
-                if got.len() != chunks.len() {
-                    return Err("a GeoTIFF tile went missing".into());
-                }
-                Ok(places
-                    .chunks(nb.max(1))
-                    .map(|tile| {
-                        tile.iter()
-                            .filter_map(|(c, at)| chunks.binary_search(c).ok().and_then(|i| got.get(i)).map(|b| (b.clone(), *at)))
-                            .collect()
-                    })
-                    .collect())
-            }))
-        }),
-    )
+            info,
+            file,
+            level,
+            want,
+            stop,
+            Box::new(move |r| {
+                then(r.and_then(|got| {
+                    if got.len() != chunks.len() {
+                        return Err("a GeoTIFF tile went missing".into());
+                    }
+                    Ok(places
+                        .chunks(nb.max(1))
+                        .map(|tile| {
+                            tile.iter()
+                                .filter_map(|(c, at)| chunks.binary_search(c).ok().and_then(|i| got.get(i)).map(|b| (b.clone(), *at)))
+                                .collect()
+                        })
+                        .collect())
+                }))
+            }),
+        )
     });
 }
 

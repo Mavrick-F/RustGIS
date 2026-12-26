@@ -505,7 +505,8 @@ fn collection_item(v: &Value, from: &str) -> Option<Value> {
         let href = a.get("href").and_then(Value::as_str).unwrap_or("");
         let path = crate::logins::inner(href).split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
         // Data RustGIS can add (by its media type or extension), or an asset that says it is data.
-        const TYPES: [&str; 11] = ["geotiff", "image/tiff", "image/jp2", "jpeg2000", "parquet", "pmtiles", "flatgeobuf", "geo+json", "vnd.las", "laszip", "zarr"];
+        const TYPES: [&str; 11] =
+            ["geotiff", "image/tiff", "image/jp2", "jpeg2000", "parquet", "pmtiles", "flatgeobuf", "geo+json", "vnd.las", "laszip", "zarr"];
         const EXTENSIONS: [&str; 12] =
             [".tif", ".tiff", ".jp2", ".parquet", ".geoparquet", ".pmtiles", ".fgb", ".geojson", ".laz", ".las", ".zarr", ".gpkg"];
         let addable = TYPES.iter().any(|k| t.contains(k)) || EXTENSIONS.iter().any(|e| path.ends_with(e));

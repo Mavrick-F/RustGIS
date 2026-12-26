@@ -152,9 +152,9 @@ impl Found {
 /// Whether a picture's corners could all be degrees of longitude and latitude.
 fn in_degrees([x, xc, xr, y, yc, yr]: [f64; 6], (w, h): (u32, u32)) -> bool {
     let (w, h) = (f64::from(w), f64::from(h));
-    [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].into_iter().all(|(c, r)| {
-        (-180.0..=180.0).contains(&(x + c * xc + r * xr)) && (-90.0..=90.0).contains(&(y + c * yc + r * yr))
-    })
+    [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)]
+        .into_iter()
+        .all(|(c, r)| (-180.0..=180.0).contains(&(x + c * xc + r * xr)) && (-90.0..=90.0).contains(&(y + c * yc + r * yr)))
 }
 
 /// A grid a GMLJP2 box describes.
@@ -217,8 +217,7 @@ fn read_gml(text: &str, (w, h): (u32, u32)) -> std::result::Result<Option<Grid>,
             }
         }
         // The origin is the first pixel's centre.
-        let affine =
-            [origin.0 - (col.0 + row.0) / 2.0, col.0, row.0, origin.1 - (col.1 + row.1) / 2.0, col.1, row.1];
+        let affine = [origin.0 - (col.0 + row.0) / 2.0, col.0, row.0, origin.1 - (col.1 + row.1) / 2.0, col.1, row.1];
         let det = col.0 * row.1 - row.0 * col.1;
         if !det.is_normal() || !affine.iter().all(|v| v.is_finite()) {
             return Err("its grid's pixels have no area".into());
@@ -232,9 +231,7 @@ fn read_gml(text: &str, (w, h): (u32, u32)) -> std::result::Result<Option<Grid>,
             numbers(all.next().and_then(|c| c.text())).zip(numbers(all.next().and_then(|c| c.text())))
         })
     };
-    let Some((envelope, (low, high))) =
-        doc.descendants().filter(|n| local(n, "Envelope")).find_map(|n| corners(&n).map(|c| (n, c)))
-    else {
+    let Some((envelope, (low, high))) = doc.descendants().filter(|n| local(n, "Envelope")).find_map(|n| corners(&n).map(|c| (n, c))) else {
         return Ok(None);
     };
     let name = named(envelope);
@@ -341,7 +338,8 @@ mod tests {
         let gml = grid("urn:ogc:def:crs:EPSG::32632", "300030 5000010", "60 0", "0 -60");
         let (p, notes) = find(Some(b"not a tiff"), Some(&gml), (10, 10), None).place((10, 10), None).unwrap();
         assert!(p.is_some() && notes.iter().any(|n| n.loss == Some(LossCode::DroppedGeoreference)));
-        for bad in ["<a", "<a><RectifiedGrid/></a>", &grid("EPSG:4326", "x y", "0.1 0", "0 -0.1"), &grid("EPSG:4326", "1 1", "0 0", "0 0")] {
+        for bad in ["<a", "<a><RectifiedGrid/></a>", &grid("EPSG:4326", "x y", "0.1 0", "0 -0.1"), &grid("EPSG:4326", "1 1", "0 0", "0 0")]
+        {
             let (p, notes) = find(None, Some(bad), (10, 10), None).place((10, 10), None).unwrap();
             assert!(p.is_none() && notes.len() == 1, "{bad}: {notes:?}");
         }
