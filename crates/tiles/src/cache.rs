@@ -3648,6 +3648,14 @@ mod native {
             for a in all.iter().filter(|a| crate::address::ip_reach(a.ip()).within(ceiling)) {
                 kept.push(*a);
             }
+            if let Some(first_reach) = kept.first().map(|a| crate::address::ip_reach(a.ip())) {
+                // IPv4 first within each reach group: ureq only tries another address while
+                // connecting, so a dual-stack host whose IPv6 connection opens and then stalls (a
+                // path MTU black hole) would use the whole time limit without ever trying its IPv4
+                // address (#5665). Keeping the first eligible address's reach group first preserves
+                // ReachConnector's reach preference on mixed local/public answers.
+                kept.sort_by_key(|a| (crate::address::ip_reach(a.ip()) != first_reach, !a.is_ipv4()));
+            }
             if kept.is_empty() {
                 let host = uri.host().unwrap_or_default();
                 let msg =
@@ -3699,6 +3707,48 @@ mod native {
                     }
                 }
             }
+        }
+    }
+
+    /// Dual-stack answers put IPv4 before IPv6 within each reach group, keeping the first
+    /// eligible address's reach group first and preserving DNS order within each family (#5665).
+    #[cfg(test)]
+    #[test]
+    fn resolver_orders_ipv4_before_ipv6_within_each_reach_group() {
+        use std::net::IpAddr;
+        use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+        #[derive(Debug)]
+        struct Answer(&'static [&'static str]);
+        impl Resolver for Answer {
+            fn resolve(
+                &self,
+                _: &ureq::http::Uri,
+                _: &ureq::config::Config,
+                _: ureq::unversioned::transport::NextTimeout,
+            ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+                let mut all = self.empty();
+                for address in self.0 {
+                    all.push(address.parse().unwrap());
+                }
+                Ok(all)
+            }
+        }
+        let uri = "http://mixed-dns.example/".parse().unwrap();
+        let config = config_builder(std::time::Duration::from_secs(1)).build();
+        let cases: &[(&[&str], &[&str])] = &[
+            (
+                &["[2001:db8::1]:80", "203.0.113.1:80", "[2001:db8::2]:80", "203.0.113.2:80", "[::1]:80", "127.0.0.1:80"],
+                &["203.0.113.1", "203.0.113.2", "2001:db8::1", "2001:db8::2", "127.0.0.1", "::1"],
+            ),
+            (&["[2001:db8::1]:80", "127.0.0.1:80", "203.0.113.1:80", "[::1]:80"], &["203.0.113.1", "2001:db8::1", "127.0.0.1", "::1"]),
+            (&["[2001:db8::1]:80", "127.0.0.1:80"], &["2001:db8::1", "127.0.0.1"]),
+            (&["[::1]:80", "203.0.113.1:80", "127.0.0.1:80"], &["127.0.0.1", "::1", "203.0.113.1"]),
+        ];
+        for (input, expected) in cases {
+            let kept = CheckedResolver { inner: Answer(input), public_only: false }.resolve(&uri, &config, Default::default()).unwrap();
+            let got: Vec<IpAddr> = kept.iter().map(|a| a.ip()).collect();
+            let expected: Vec<IpAddr> = expected.iter().map(|a| a.parse().unwrap()).collect();
+            assert_eq!(got, expected, "input={input:?}");
         }
     }
 
@@ -3924,6 +3974,25 @@ mod native {
         let got = fetch_answer(&explicit, "http://mixed-fixture.example/style.json", Reach::Local, false, &[]).unwrap();
         assert_eq!(got.bytes, b"tile");
         assert_eq!(got.origin.reach, Reach::Local);
+    }
+
+    /// Putting IPv4 before IPv6 keeps the first DNS reach group first through ReachConnector.
+    #[cfg(test)]
+    #[test]
+    fn mixed_dns_ipv4_preference_keeps_public_reach_first() {
+        let _turn = super::turn();
+        let base = super::tests::serve(vec!["HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntile".into()]);
+        let listener = base.strip_prefix("http://").unwrap().parse().unwrap();
+        let answers = vec![
+            "[2001:db8::1]:80".parse().unwrap(),
+            "127.0.0.1:80".parse().unwrap(),
+            "203.0.113.1:80".parse().unwrap(),
+            "[::1]:80".parse().unwrap(),
+        ];
+        let explicit = fixture_answers(answers, listener, false, false);
+        let got = fetch_answer(&explicit, "http://mixed-ipv4-first.example/style.json", Reach::Local, false, &[]).unwrap();
+        assert_eq!(got.bytes, b"tile");
+        assert_eq!(got.origin.reach, Reach::Public);
     }
 
     /// A public hop narrows both GET and HEAD before redirected local DNS can connect.
