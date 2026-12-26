@@ -1846,6 +1846,9 @@ pub(crate) struct PendingRun {
     pub(crate) crs_converted: Vec<(String, String)>,
     /// The systems its worker thread asked for, as an export's (`Wrote::crs_used`).
     pub(crate) crs_used: Vec<(String, String)>,
+    /// A selection's rows as it completed, fitted again when it is finished
+    /// ([`cmd::gp::Fitted`]).
+    pub(crate) fitted: Option<cmd::gp::Fitted>,
 }
 
 /// Empties the windows of a project's streamed layers (they are read again from their sources, or

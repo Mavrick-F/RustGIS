@@ -43832,6 +43832,121 @@ fn shapefile_exports_say_which_vertices_they_leave_out() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A background selection on a streamed layer whose window moved between the run's end and
+/// `gp.finish` lands on the features it chose, where they are in the window then: not on the rows
+/// they had in the window it ended with. Those outside the new window are said; a layer replaced
+/// meanwhile gets no selection, and that is said too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_background_selection_follows_a_window_moved_before_it_is_finished() {
+    use crate::cmd::gp::{tool_complete, tool_start};
+    use rustgis_analysis::control::Control;
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let path = grid_fgb("bgmoved", 50);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    // The area it selects with: a box over x 0..40, y 0..40.
+    let mut area = Dataset::new("Area", GeometryType::Polygon, Vec::new());
+    area.crs = Some(rustgis_data::raster::Crs::LonLat);
+    let ring = vec![Coord::new(0.0, 0.0), Coord::new(40.0, 0.0), Coord::new(40.0, 40.0), Coord::new(0.0, 40.0), Coord::new(0.0, 0.0)];
+    area.push(Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
+    crate::cmd::layer::add_dataset(&mut s, area);
+    let render = |s: &mut Session, e: rustgis_geom::Extent| {
+        let v = view_of(s, e);
+        crate::render::render_png(s.map_mut(), &v).unwrap();
+    };
+    let ids_of = |s: &Session, rows: &[usize]| -> Vec<u64> {
+        let l = s.map().layer_by_name("bgmoved").unwrap();
+        let mut ids: Vec<u64> = rows.iter().map(|&r| l.dataset.features[r].id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let inside = |s: &Session| -> Vec<u64> {
+        let l = s.map().layer_by_name("bgmoved").unwrap();
+        let p = |f: &rustgis_data::Feature| match &f.geometry {
+            Some(Geometry::Point(c)) => (0.0..=40.0).contains(&c.x) && (0.0..=40.0).contains(&c.y),
+            _ => false,
+        };
+        let mut ids: Vec<u64> = l.dataset.features.iter().filter(|f| p(f)).map(|f| f.id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let params = json!({"input": "bgmoved", "select": "Area", "relationship": "Intersects", "mode": "new"});
+
+    // The window holds the area's corner when the run ends, and the far side of the world, which
+    // the area doesn't reach, by the time it is finished.
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    tool_complete(&mut s, id, done).unwrap();
+    render(&mut s, rustgis_geom::Extent::new(-170.0, -70.0, -100.0, -10.0));
+    assert!(inside(&s).is_empty(), "the area's features are out of this window");
+    s.run("gp.finish", &json!({"id": id})).unwrap();
+    let l = s.map().layer_by_name("bgmoved").unwrap();
+    assert!(l.selection.is_empty(), "selected {:?}, none of which the run chose", ids_of(&s, &l.selection.clone()));
+    let said = &s.project.gp_history.last().unwrap().messages;
+    assert!(said.iter().any(|m| m.contains("outside the part of it read for the view")), "{said:?}");
+
+    // Moved to take in the whole area: every feature it chose is selected where it now is.
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    tool_complete(&mut s, id, done).unwrap();
+    render(&mut s, rustgis_geom::Extent::new(-10.0, -10.0, 60.0, 60.0));
+    let expected = inside(&s);
+    s.run("gp.finish", &json!({"id": id})).unwrap();
+    let selection = s.map().layer_by_name("bgmoved").unwrap().selection.clone();
+    assert!(!expected.is_empty());
+    assert_eq!(ids_of(&s, &selection), expected);
+
+    // Window-read selection (layer already has a selection, so it reads the window rather than the
+    // whole source): panned away before `tool_complete` and back before `gp.finish` still selects
+    // the features it chose, without a stale "no longer there" message.
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    let expected_corner = inside(&s);
+    assert!(!expected_corner.is_empty());
+    let bg_id = s.map().layer_by_name("bgmoved").unwrap().id;
+    let l = s.map_mut().layer_mut(bg_id).unwrap();
+    l.selection = (0..l.dataset.features.len()).collect();
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    render(&mut s, rustgis_geom::Extent::new(-170.0, -70.0, -100.0, -10.0));
+    tool_complete(&mut s, id, done).unwrap();
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    s.run("gp.finish", &json!({"id": id})).unwrap();
+    let selection = s.map().layer_by_name("bgmoved").unwrap().selection.clone();
+    assert_eq!(ids_of(&s, &selection), expected_corner);
+    let said = &s.project.gp_history.last().unwrap().messages;
+    assert!(!said.iter().any(|m| m.contains("no longer there")), "{said:?}");
+    s.map_mut().layer_mut(bg_id).unwrap().selection.clear();
+
+    // The layer's contents replaced or renumbered before the finish (same id and instance, newer
+    // replacement revision): `gp.finish` refuses with the replacement error and selects nothing.
+    render(&mut s, rustgis_geom::Extent::new(-10.0, -10.0, 60.0, 60.0));
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    tool_complete(&mut s, id, done).unwrap();
+    s.map_mut().layer_mut(bg_id).unwrap().touch_replacement();
+    let finished = s.run("gp.finish", &json!({"id": id}));
+    assert!(finished.as_ref().is_err_and(|e| e.contains("removed or replaced")), "{finished:?}");
+    let selected = s.map().layer_by_name("bgmoved").map_or(0, |l| l.selection.len());
+    assert_eq!(selected, 0, "{finished:?}");
+
+    // The layer removed and another added under its name before the finish: refused and no
+    // selection there.
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    tool_complete(&mut s, id, done).unwrap();
+    s.run("layer.remove", &json!({"layer": "bgmoved"})).unwrap();
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    render(&mut s, rustgis_geom::Extent::new(-10.0, -10.0, 60.0, 60.0));
+    let finished = s.run("gp.finish", &json!({"id": id}));
+    assert!(finished.is_err(), "{finished:?}");
+    let selected = s.map().layer_by_name("bgmoved").map_or(0, |l| l.selection.len());
+    assert_eq!(selected, 0, "{finished:?}");
+    let _ = std::fs::remove_file(path);
+}
+
 /// A background selection on a streamed layer renamed while it ran selects the features it chose
 /// where they are in the layer's window; a run whose map moved (one before it was deleted) still
 /// lands on it.
