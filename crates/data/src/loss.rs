@@ -371,6 +371,18 @@ loss_codes! {
         "Layer pop-ups were left out of the ArcGIS Pro import.",
         "Check the named item in the source document and simplify it before importing again.",
     ),
+    DroppedArcgisLabel => (
+        "dropped.arcgis-label",
+        Dropped,
+        "Unsupported label classes or settings were left out of the ArcGIS Pro import.",
+        "Check the label classes of the named layer and adjust their style or placement.",
+    ),
+    ApproximatedArcgisLabel => (
+        "approximated.arcgis-label",
+        Approximated,
+        "The ArcGIS Pro import adjusted label names, text or placement to fit the available settings.",
+        "Check the label classes of the named layer and adjust their style or placement.",
+    ),
     DroppedArcgisExpression => (
         "dropped.arcgis-expression",
         Dropped,

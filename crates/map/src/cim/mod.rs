@@ -4,6 +4,7 @@
 mod archive;
 pub use archive::read_archive;
 mod document;
+mod labels;
 mod markers;
 mod renderer;
 
@@ -62,7 +63,11 @@ struct Coverage<'a> {
 
 impl Coverage<'_> {
     fn lost(&mut self, code: LossCode, what: &str) {
-        let kind = if code == LossCode::ApproximatedArcgisSymbol { NoteKind::Approximated } else { NoteKind::Skipped };
+        let kind = if matches!(code, LossCode::ApproximatedArcgisSymbol | LossCode::ApproximatedArcgisLabel) {
+            NoteKind::Approximated
+        } else {
+            NoteKind::Skipped
+        };
         self.report.lost(&self.name, kind, code, what.chars().take(120).collect::<String>());
     }
 
@@ -344,11 +349,11 @@ fn add_layer(
             }
         }
         "CIMFeatureLayer" => {
-            c.rest(v, &["uRI", "name", "visibility", "renderer", "featureTable", "transparency"]);
+            c.rest(v, &["uRI", "name", "visibility", "renderer", "featureTable", "transparency", "labelClasses", "labelVisibility"]);
             let table = v.get("featureTable");
             c.rest(table, &["dataConnection"]);
             let render = v.get("renderer");
-            let mut style = Style::default();
+            let mut style = Style { labels: labels::read(v, c)?, ..Default::default() };
             let renderer = renderer::read(render, c, &mut style)?;
             let categories_by = renderer.as_ref().and_then(|r| {
                 r.expression().map(|e| qgis::CategoriesBy { qgis: e.to_owned(), first: Some((r.base_symbol(), vec![], vec![])) })

@@ -24,6 +24,22 @@ Unsupported symbols or drawing settings were left out of the ArcGIS Pro import.
 
 **What to do:** Check the named item in the source document and simplify it before importing again.
 
+### `dropped.arcgis-label` { #dropped.arcgis-label }
+
+Unsupported label classes or settings were left out of the ArcGIS Pro import.
+
+**Where you see it:** Importing a labelled layer with `project.importArcgis`.
+
+**What to do:** Check the label classes of the named layer and adjust their style or placement.
+
+### `approximated.arcgis-label` { #approximated.arcgis-label }
+
+The ArcGIS Pro import adjusted label names, text or placement to fit the available settings.
+
+**Where you see it:** Importing a labelled layer with `project.importArcgis`.
+
+**What to do:** Check the label classes of the named layer and adjust their style or placement.
+
 ### `dropped.arcgis-expression` { #dropped.arcgis-expression }
 
 Expressions outside the supported field and concatenation syntax were left out of the ArcGIS Pro import.

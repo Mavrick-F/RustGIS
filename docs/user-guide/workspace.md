@@ -350,7 +350,18 @@ the hidden default category use transparent symbols. A notice counts
 each symbol whose original opacity is lost. A class break with an omitted upper bound ends at zero.
 An explicit invalid bound drops that class with a notice. A unique value can come
 from a field or a simple concatenation such as `$feature.city + ", " + $feature.state`.
-Other expressions, marker artwork, labels, pop-ups, tables and raster layers are among
+Up to 64 label classes keep their order, visibility and scale ranges. The last class
+occupies RustGIS’s default slot. Labels can use a field such as `[name]` or
+`$feature.name`, or the same simple concatenations as unique values. Filters support
+a single comparison of a simple field name with a number or quoted string. A rule
+with an unsupported expression or filter is switched off and reported.
+
+Text can keep its size, family, bold and italic style, solid colour and halo.
+Fixed point positions, centred line labels and horizontal polygon labels have
+direct matches. When both placement engines are specified, the importer uses
+Maplex and reports the unused standard placement. Check the position on the map.
+
+Other expressions, marker artwork, pop-ups, tables and raster layers are among
 the details reported in Messages. The returned `notes` give the layer, loss code and count.
 Check the result before saving. The original document is never changed.
 

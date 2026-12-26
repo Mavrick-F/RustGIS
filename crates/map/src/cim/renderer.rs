@@ -33,7 +33,7 @@ fn visible_symbol(s: Symbol, visible: bool, c: &mut Coverage<'_>) -> Symbol {
 // "Color Gamut Transform Pairs" (SIGGRAPH 1978). For unprofiled CMYK use
 // W3C CSS Color 5, "Naively converting CMYK to RGB". Grey replicates its
 // intensity in each channel as in PNG (ISO/IEC 15948, greyscale expansion).
-fn colour(v: Item<'_>, c: &mut Coverage<'_>) -> Rgba {
+pub(super) fn colour(v: Item<'_>, c: &mut Coverage<'_>) -> Rgba {
     let values = v.list("values");
     let mut changed = false;
     let mut read = |index: usize, max: f64, default: f64| {
@@ -285,7 +285,7 @@ fn symbol(reference: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<(Symbol, S
 
 // Only a sequence of field references and quoted literals separated by +.
 // Construct a new expression from quoted atoms, never evaluate source text.
-fn expression(text: &str) -> Option<(String, Option<String>)> {
+pub(super) fn expression(text: &str) -> Option<(String, Option<String>)> {
     if text.len() > 2048 {
         return None;
     }

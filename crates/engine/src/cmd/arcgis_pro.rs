@@ -112,6 +112,10 @@ pub(super) fn notify(s: &mut Session, report: &Report) {
         let template = match (code, count) {
             (LossCode::DroppedArcgisDocument, 1) => "The import left out 1 document or project part ({names}).",
             (LossCode::DroppedArcgisDocument, _) => "The import left out {count} documents or project parts ({names}).",
+            (LossCode::DroppedArcgisLabel, 1) => "The import skipped 1 label class or setting in {names}.",
+            (LossCode::DroppedArcgisLabel, _) => "The import skipped {count} label classes or settings in {names}.",
+            (LossCode::ApproximatedArcgisLabel, 1) => "The import approximated 1 label setting in {names}.",
+            (LossCode::ApproximatedArcgisLabel, _) => "The import approximated {count} label settings in {names}.",
             (LossCode::DroppedArcgisPopup, 1) => "The import skipped 1 pop-up in {names}.",
             (LossCode::DroppedArcgisPopup, _) => "The import skipped {count} pop-ups in {names}.",
             (LossCode::DroppedArcgisLayer, 1) => "The import could not read 1 layer or data source in {names}.",

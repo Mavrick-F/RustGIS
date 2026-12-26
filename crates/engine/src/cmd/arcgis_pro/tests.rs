@@ -582,3 +582,85 @@ fn arcgis_symbols_embedded_picture_and_refused_url() {
         }
     }
 }
+
+#[test]
+fn arcgis_labels_list_keeps_each_text_style_and_position() {
+    use rustgis_map::symbology::LabelPlacement;
+    let f = Folder::new("labels");
+    let mut s = Session::new(Project::default());
+    let mut towns = layer();
+    towns["labelVisibility"] = json!(true);
+    let ink = |red| json!({"type":"CIMPolygonSymbol","symbolLayers":[{"type":"CIMSolidFill","color":{"type":"CIMRGBColor","values":[red,2,3,100]}}]});
+    towns["labelClasses"] = json!([
+        {"type":"CIMLabelClass","name":"Cities","visibility":true,"expression":"$feature.name","expressionEngine":"Arcade",
+        "whereClause":"n > 1","maplexLabelPlacementProperties":{"type":"CIMMaplexLabelPlacementProperties","pointPlacementMethod":"NorthEastOfPoint"},
+        "textSymbol":{"type":"CIMSymbolReference","symbol":{"type":"CIMTextSymbol","height":12,"fontStyleName":"Bold Italic",
+            "symbol":ink(77),"haloSymbol":ink(255),"haloSize":1.5}}},
+        {"type":"CIMLabelClass","name":"Other","visibility":false,"expression":"$feature.name + ' ' + $feature.n",
+        "standardLabelPlacementProperties":{"type":"CIMStandardLabelPlacementProperties","pointPlacementMethod":"OnTopPoint"},
+        "textSymbol":{"type":"CIMTextSymbol","height":8,"symbol":ink(33)}}
+    ]);
+    let out = s.run(ID, &f.params(towns)).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    let l = s.map().layer_by_name("Towns").unwrap();
+    let labels = &l.labels;
+    assert!(labels.enabled);
+    let a = labels.class("Cities").unwrap();
+    assert!(a.visible && a.bold && a.italic && a.halo);
+    assert_eq!((a.field.as_str(), a.size, a.placement), ("name", 12., LabelPlacement::AboveRight));
+    assert_eq!(a.color, Rgba::rgb(77, 2, 3));
+    assert_eq!(a.halo_color, Some(Rgba::rgb(255, 2, 3)));
+    assert_eq!(a.halo_width, Some(1.5));
+    assert_eq!(a.where_.as_deref(), Some("n > 1"));
+    let b = labels.class("Other").unwrap();
+    assert!(!b.visible && !b.halo && !b.bold);
+    assert_eq!((b.size, b.placement, b.color), (8., LabelPlacement::Center, Rgba::rgb(33, 2, 3)));
+    let e = rustgis_data::query::parse(b.by.text.as_deref().unwrap(), &l.dataset).unwrap();
+    assert_eq!(rustgis_data::query::value(&e, &l.dataset, 0, &Default::default()).to_string(), "Lima 7");
+    assert!(s.undo());
+}
+
+#[test]
+fn arcgis_labels_unsupported_rule_is_hidden_and_counted() {
+    let f = Folder::new("label-loss");
+    let mut s = Session::new(Project::default());
+    let mut towns = layer();
+    towns["labelVisibility"] = json!(true);
+    towns["labelClasses"] = json!([
+        {"type":"CIMLabelClass","name":"Script","visibility":true,"expression":"Upper($feature.name)"},
+        {"type":"CIMLabelClass","name":"Large","visibility":true,"expression":"[name]","expressionEngine":"Python",
+         "textSymbol":{"type":"CIMTextSymbol","height":1234}},
+        {"type":"CIMLabelClass","name":"Filtered","visibility":true,"expression":"$feature.name","whereClause":"unsupported_function(n)"}
+    ]);
+    let out = s.run(ID, &f.params(towns)).unwrap();
+    let labels = &s.map().layer_by_name("Towns").unwrap().labels;
+    assert!(!labels.class("Script").unwrap().visible);
+    assert!(!labels.class("Filtered").unwrap().visible);
+    assert_eq!(labels.class("Large").unwrap().size, 72.);
+    let notes = out["notes"].as_array().unwrap();
+    for (code, n) in [("dropped.arcgis-expression", 2), ("approximated.arcgis-label", 1)] {
+        assert_eq!(
+            notes.iter().filter(|v| v["loss"] == code && v["layer"] == "Towns").map(|v| v["count"].as_u64().unwrap()).sum::<u64>(),
+            n,
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn arcgis_labels_count_every_class_over_the_limit() {
+    let f = Folder::new("label-limit");
+    let mut s = Session::new(Project::default());
+    let mut towns = layer();
+    towns["labelClasses"] = json!(
+        (0..69)
+            .map(|i| json!({"type":"CIMLabelClass","name":format!("Rule {i}"),"visibility":true,"expression":"$feature.name"}))
+            .collect::<Vec<_>>()
+    );
+    let out = s.run(ID, &f.params(towns)).unwrap();
+    let labels = &s.map().layer_by_name("Towns").unwrap().labels;
+    assert_eq!(labels.in_order().count(), 64);
+    assert!(!labels.enabled);
+    assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-label");
+    assert_eq!(out["notes"][0]["count"], 5);
+}
