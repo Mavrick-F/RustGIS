@@ -705,8 +705,7 @@ fn a_trigger_stripping_another_rows_heights_is_said() {
 }
 
 /// A save of one row whose trigger gives a later row of the same save a height: written over by
-/// the layer's, which is said, and refused when the layer has none to put there, as any edited
-/// shape without the heights its row has (#5904).
+/// the layer's, or by none when the layer has none, which is said (#5904).
 #[test]
 fn a_trigger_changing_a_row_the_save_writes_next_is_said() {
     let point = |z: f64| stored(false, &[[1.0, 1.0]], Some(&[z]));
@@ -728,20 +727,74 @@ fn a_trigger_changing_a_row_the_save_writes_next_is_said() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("1 had their geometry changed"), "{said:?}");
     assert_eq!(heights_of(&s, id, 1), Some(vec![7.0]));
-    // A height the layer has none for: nothing is saved, and the message says where it came from.
+    // A height the layer has none for goes too, and is said.
     let flat = stored(false, &[[1.0, 1.0]], None);
-    let rows = [flat.clone(), flat];
-    saved_past_triggers("trigger-next-flat", ("POINT", 0), &rows, &[point(7.0)], trigger, |s, id| {
-        let place = |s: &mut Session, x: f64| {
-            let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
-            features.set_shape(1, Some(Shape::flat(Geometry::Point(Coord::new(x, 1.0)))), &mut ZmDrops::default());
-        };
+    let place = |s: &mut Session, id: u32, x: f64| {
+        let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
+        features.set_shape(1, Some(Shape::flat(Geometry::Point(Coord::new(x, 1.0)))), &mut ZmDrops::default());
+    };
+    let (s, id, said) = saved_past_triggers("trigger-next-flat", ("POINT", 0), &[flat.clone(), flat], &[point(7.0)], trigger, |s, id| {
         rename(s, 0, "b");
-        place(s, 3.0);
-        let refused = s.run("gpkg.saveEdits", &json!({"layer": "T"})).unwrap_err();
-        assert!(refused.contains("row 2: a trigger gave its geometry Z or M values"), "{refused}");
-        place(s, 1.0);
+        place(s, id, 3.0);
     });
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("1 had the values a trigger gave them"), "{said:?}");
+    assert_eq!(heights_of(&s, id, 1), None);
+}
+
+/// A trigger that puts its height back after the save wrote over it: only the layer's is lost.
+#[test]
+fn a_triggers_height_put_back_is_not_said_lost() {
+    let point = |z: f64| stored(false, &[[1.0, 1.0]], Some(&[z]));
+    let trigger = "CREATE TRIGGER own AFTER UPDATE OF name ON t WHEN NEW.{key} = 1 BEGIN
+        UPDATE t SET {geom} = (SELECT blob FROM aside) WHERE {key} = 2; END;
+        CREATE TRIGGER back AFTER UPDATE OF {geom} ON t WHEN NEW.{geom} IS NOT (SELECT blob FROM aside) BEGIN
+        UPDATE t SET {geom} = (SELECT blob FROM aside) WHERE {key} = NEW.{key}; END;";
+    let (s, id, said) = saved_past_triggers("trigger-again", ("POINT", 1), &[point(5.0), point(6.0)], &[point(7.0)], trigger, |s, id| {
+        rename(s, 0, "b");
+        raise(s, id, 1, &[8.0]);
+    });
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].ends_with("saved: 1 had their geometry changed"), "{said:?}");
+    assert_eq!(heights_of(&s, id, 1), Some(vec![7.0]));
+}
+
+/// A trigger that strips the heights of a row the save writes next doesn't lift the refusal of an
+/// edited shape without them.
+#[test]
+fn a_trigger_doesnt_lift_the_refusal_of_a_shape_without_its_heights() {
+    let flat = stored(false, &[[1.0, 1.0]], None);
+    let trigger = "CREATE TRIGGER own AFTER UPDATE OF name ON t WHEN NEW.{key} = 1 BEGIN
+        UPDATE t SET {geom} = (SELECT blob FROM aside) WHERE {key} = 2; END;";
+    let point = |z: f64| stored(false, &[[1.0, 1.0]], Some(&[z]));
+    saved_past_triggers("trigger-strip-next", ("POINT", 0), &[point(5.0), point(6.0)], &[flat], trigger, |s, id| {
+        rename(s, 0, "b");
+        let place = |s: &mut Session, shape: Shape| {
+            s.map_mut().layer_mut(id).unwrap().dataset.features.set_shape(1, Some(shape), &mut ZmDrops::default());
+        };
+        place(s, Shape::flat(Geometry::Point(Coord::new(3.0, 1.0))));
+        let refused = s.run("gpkg.saveEdits", &json!({"layer": "T"})).unwrap_err();
+        assert!(refused.contains("row 2: its stored geometry has Z or M values"), "{refused}");
+        place(s, Shape::with_zm(Geometry::Point(Coord::new(3.0, 1.0)), Zm::new(Some(vec![6.0]), None).unwrap()).unwrap());
+    });
+}
+
+/// An infinite height said at the load isn't said again when a trigger has the save's write ignored.
+#[test]
+fn an_ignored_write_doesnt_say_the_loads_loss_again() {
+    let (s, id, said) = saved_past_triggers(
+        "trigger-ignored-infinite",
+        ("POINT", 0),
+        &[stored(false, &[[1.0, 1.0]], Some(&[f64::INFINITY]))],
+        &[],
+        "CREATE TRIGGER own BEFORE UPDATE OF {geom} ON t BEGIN SELECT RAISE(IGNORE); END;",
+        |s, id| {
+            let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
+            features.set_shape(0, Some(Shape::flat(Geometry::Point(Coord::new(3.0, 1.0)))), &mut ZmDrops::default());
+        },
+    );
+    assert!(said.is_empty(), "{said:?}");
+    assert_eq!(s.map().layer(id).unwrap().dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(1.0, 1.0))));
 }
 
 /// A trigger that moves a saved point and leaves its height loses none: the layer has the point where
