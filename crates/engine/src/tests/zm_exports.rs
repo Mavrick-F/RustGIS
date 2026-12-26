@@ -802,9 +802,9 @@ fn a_geometry_a_trigger_puts_back_keeps_its_height() {
 /// save rewrites the row whole just before.
 #[test]
 fn a_trigger_doesnt_lift_the_refusal_of_a_row_read_in_part() {
-    let whole = Geometry::Line(vec![vec![Coord::new(1.0, 1.0), Coord::new(2.0, 2.0)]]);
-    let Geometry::Line(mut parts) = whole.clone() else { unreachable!() };
-    parts.push(vec![Coord::new(5.0, 5.0)]);
+    let line = vec![Coord::new(1.0, 1.0), Coord::new(2.0, 2.0)];
+    let whole = Geometry::Line(vec![line.clone()]);
+    let in_part = Geometry::Line(vec![line, vec![Coord::new(5.0, 5.0)]]);
     let blob = |g: &Geometry| {
         let mut b = b"GP\0\x01".to_vec();
         b.extend(4326i32.to_le_bytes());
@@ -814,7 +814,7 @@ fn a_trigger_doesnt_lift_the_refusal_of_a_row_read_in_part() {
     let (s, id, _) = saved_past_triggers(
         "trigger-part",
         ("MULTILINESTRING", 0),
-        &[blob(&whole), blob(&Geometry::Line(parts))],
+        &[blob(&whole), blob(&in_part)],
         &[blob(&whole)],
         "CREATE TRIGGER own AFTER UPDATE OF name ON t WHEN NEW.{key} = 1 BEGIN
             UPDATE t SET {geom} = (SELECT blob FROM aside) WHERE {key} = 2; END;",
