@@ -22290,7 +22290,7 @@ fn a_service_query_added_by_address_is_read_in_pages_without_the_app() {
     let blocks = "/arcgis/rest/services/B/MapServer/0";
     let page = |offset: u32| format!("{blocks}/query?{q}&resultOffset={offset}&resultRecordCount=2&orderByFields=OBJECTID");
     let square = json!({"type": "esriSMS", "style": "esriSMSSquare", "color": [230, 0, 0, 255], "size": 10});
-    let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "advancedQueryCapabilities": {"supportsPagination": true},
+    let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true},
         "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}], "drawingInfo": {"renderer": {"type": "simple", "symbol": square}}})
     .to_string();
     let server = Server::new(vec![
@@ -22341,7 +22341,7 @@ fn a_query_added_by_address_reads_every_page_when_asked_and_says_so_when_not() {
     let q = "where=1%3D1&outFields=*&returnGeometry=true&outSR=4326&f=geojson";
     let blocks = "/arcgis/rest/services/B/MapServer/0";
     let page = |offset: u32| format!("{blocks}/query?{q}&resultOffset={offset}&resultRecordCount=2&orderByFields=OBJECTID");
-    let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "advancedQueryCapabilities": {"supportsPagination": true},
+    let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true},
         "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}]})
     .to_string();
     let server = Server::new(vec![
@@ -22475,7 +22475,7 @@ fn arcgis_layer_read_in_protocol_buffer_pages() {
         format!("{}/query?{q}&f=geojson&resultOffset={offset}&resultRecordCount=2&orderByFields=OBJECTID", layer(id))
     };
     let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "supportedQueryFormats": "JSON, geoJSON, PBF",
-        "advancedQueryCapabilities": {"supportsPagination": true}, "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}]})
+        "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true}, "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}]})
     .to_string();
     let server = Server::new(vec![
         Route::new(&layer(0), &described),
@@ -22545,7 +22545,7 @@ fn an_arcgis_layer_comes_in_with_its_services_symbology() {
     let layer = |id: u32| format!("/arcgis/rest/services/S/MapServer/{id}");
     let page = |id: u32| format!("{}/query?{q}&f=geojson&resultOffset=0&resultRecordCount=2&orderByFields=OBJECTID", layer(id));
     let described = |drawing: Value| {
-        json!({"currentVersion": 11.5, "maxRecordCount": 2, "advancedQueryCapabilities": {"supportsPagination": true},
+        json!({"currentVersion": 11.5, "maxRecordCount": 2, "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true},
             "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}], "drawingInfo": drawing})
         .to_string()
     };
@@ -22656,7 +22656,7 @@ fn arcgis_description_past_its_cap_leaves_the_query_as_it_is() {
     use ogc_server::{Route, Server, arcgis_page};
     let layer = "/arcgis/rest/services/P/MapServer/1";
     // A layer that pages, padded past the cap: read, it would be asked for in pages.
-    let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "advancedQueryCapabilities": {"supportsPagination": true},
+    let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true},
         "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}], "description": "x".repeat(rustgis_data::ogc::DESCRIPTION_MAX)})
     .to_string();
     let server = Server::new(vec![Route::new(&format!("{layer}/query"), &arcgis_page(&[0, 1], false)), Route::new(layer, &described)]);

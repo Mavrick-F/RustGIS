@@ -2840,7 +2840,7 @@ mod tests {
                         json!({"type": "FeatureCollection", "features": features, "exceededTransferLimit": offset + count < 6})
                     } else {
                         json!({"id": 0, "name": "squares", "type": "Feature Layer", "geometryType": "esriGeometryPolygon",
-                            "maxRecordCount": 2, "advancedQueryCapabilities": {"supportsPagination": true},
+                            "maxRecordCount": 2, "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true},
                             "extent": {"xmin": 0, "ymin": 0, "xmax": 6, "ymax": 1, "spatialReference": {"wkid": 4326}},
                             "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}, {"name": "code", "type": "esriFieldTypeString", "length": 8}]})
                     }

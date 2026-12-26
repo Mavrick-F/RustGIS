@@ -157,8 +157,8 @@ The clean file serves both pairs. This tests separate dimension flags, not renam
 | `feature-xym.pbf` | 121 | `bf2bb92583b29a78993694e108260d86b9bebcb00b474c4a175e8a8524fe437e` |
 
 The corpus checks exact geometry, feature ID, field names/types and attributes through
-`esripbf::read` and `layer.addData`, with no skipped features. The native and command
-messages must be exactly the one-feature Z/M drop message for XYZ/XYM and absent for XY.
+`esripbf::read` and `layer.addData`, with no skipped features. XYZ and XYM
+keep the 37 as the point's height and as its measure, and none of the three says anything.
 Other geometry and attribute losses and network paging are outside these fixtures.
 
 ## XML partial-geometry notices

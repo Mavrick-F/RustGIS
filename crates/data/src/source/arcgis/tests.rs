@@ -34,7 +34,7 @@ struct Opts {
     sql: bool,
     /// Its description, when not the usual one.
     description: Option<&'static str>,
-    /// Its points have Z values (100).
+    /// Its points have Z values (1, sent as 100), given when asked for (`returnZ`).
     z: bool,
     /// It answers every page from the start, whatever its offset.
     ignores_offset: bool,
@@ -189,6 +189,7 @@ fn service_with(host: &str, opts: Opts) -> (String, Arc<Asked>) {
                 parts.push(field("BAD", 4));
             }
         }
+        let z = z && value("returnZ").as_deref() == Some("true");
         if z {
             parts.insert(1, number(10, 1));
         }
@@ -388,16 +389,28 @@ fn views_anywhere_never_panic_and_ask_for_a_few_cells() {
 }
 
 #[test]
-fn what_pages_lose_is_said_by_each_read_and_none_when_nothing_is() {
-    // Z values: said once, by the layer, as other sources say them; not again by its reads.
+fn heights_are_asked_for_and_kept_by_views_and_visits() {
     let (query, _) = service_with("live-z.test", Opts { z: true, ..Opts::default() });
     let src = open_blocking(&query).unwrap();
-    assert!(
-        src.info.zm_dropped && src.info.notes == vec![crate::loss::Note::loss(crate::loss::LossCode::DroppedZm, crate::zm_note(None))],
-        "{:?}",
-        src.info.notes
-    );
-    assert!(read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap().notes.is_empty());
+    assert!(src.info.notes.is_empty() && !src.info.zm_dropped, "{:?}", src.info.notes);
+    let high = |f: &Feature| f.as_row().zm().and_then(|zm| zm.z()).is_some_and(|z| z.len() == 1);
+    let b = read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap();
+    assert!(b.notes.is_empty() && b.features.len() == 16 && b.features.iter().all(high), "{:?}", b.notes);
+    let mut kept = 0;
+    let mut visit = |chunk: Vec<Feature>| {
+        kept += chunk.iter().filter(|f| high(f)).count();
+        Ok(())
+    };
+    src.visit_chunks(None, 4 << 10, &mut visit).unwrap();
+    assert_eq!(kept as u64, FEATURES);
+    // A query that says it wants none gets none.
+    let flat = open_blocking(&format!("{query}&returnZ=false")).unwrap();
+    let b = read(&flat, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap();
+    assert!(b.features.len() == 16 && !b.features.iter().any(high));
+}
+
+#[test]
+fn what_pages_lose_is_said_by_each_read_and_none_when_nothing_is() {
     // Values each page loses: said by each read, a view's counted in its pages.
     let (query, _) = service_with("live-utf8.test", Opts { bad_text: true, ..Opts::default() });
     let src = open_blocking(&query).unwrap();
@@ -562,17 +575,15 @@ fn pages_whose_answers_are_too_large_are_asked_for_again_shorter() {
 
 #[test]
 fn a_materialized_layer_says_each_loss_once() {
-    for (host, opts, want) in [
-        ("live-once-z.test", Opts { z: true, ..Opts::default() }, "Z or M"),
-        ("live-once-utf8.test", Opts { bad_text: true, ..Opts::default() }, "UTF-8"),
-    ] {
-        let (query, _) = service_with(host, opts);
-        let src = open_blocking(&query).unwrap();
-        let (ds, report) = crate::source::materialize(&src).unwrap();
-        assert_eq!(ds.features.len(), FEATURES as usize);
-        let said: Vec<&crate::loss::Note> = report.messages.iter().filter(|m| m.contains(want)).collect();
-        assert_eq!(said.len(), 1, "{host}: {:?}", report.messages);
-    }
+    let (query, _) = service_with("live-once-utf8.test", Opts { bad_text: true, ..Opts::default() });
+    let (ds, report) = crate::source::materialize(&open_blocking(&query).unwrap()).unwrap();
+    assert_eq!(ds.features.len(), FEATURES as usize);
+    assert_eq!(report.messages.iter().filter(|m| m.contains("UTF-8")).count(), 1, "{:?}", report.messages);
+    // Heights are kept, so there is nothing to say of them.
+    let (query, _) = service_with("live-once-z.test", Opts { z: true, ..Opts::default() });
+    let (ds, report) = crate::source::materialize(&open_blocking(&query).unwrap()).unwrap();
+    assert!(report.messages.is_empty(), "{:?}", report.messages);
+    assert!(ds.features.rows().all(|r| r.zm().and_then(crate::Zm::z).is_some()));
     let (query, _) = service("live-once-clean.test", 30, true, None);
     let (_, report) = crate::source::materialize(&open_blocking(&query).unwrap()).unwrap();
     assert!(report.messages.is_empty(), "{:?}", report.messages);

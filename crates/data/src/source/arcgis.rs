@@ -203,11 +203,8 @@ pub fn open_now(remote: Arc<Remote>) -> Result<ArcgisSource> {
         notes: Default::default(),
         zm_dropped: false,
     };
-    if first.as_ref().is_some_and(|p| p.losses.with_zm > 0) {
-        info.drop_zm(None);
-    }
-    // What the first answer left out of the layer's fields; Z values are said once here, as for
-    // the other sources, and each read says what its own features lost ([`Batch::notes`]).
+    // What the first answer left out of the layer's fields; each read says what its own features
+    // lost ([`Batch::notes`]).
     info.notes.extend(first.iter().flat_map(|p| p.report.messages.iter().cloned()));
     if !sample {
         info.notes.push("its queries don't take standardized SQL, so a view holding more features than are drawn shows the first ones by object id rather than a sample of all of them");
@@ -254,12 +251,15 @@ fn with(query: &str, values: &[(&str, &str)]) -> String {
 }
 
 /// The layer's query asking for features in protocol buffers, in the system `out_sr` codes (none
-/// for longitude/latitude), with every field unless it names its own.
+/// for longitude/latitude), with every field unless it names its own, and with the heights and
+/// measures the layer has unless it says not to ([`crate::ogc::with_heights`]).
 fn features_query(query: &str, out_sr: Option<u32>) -> String {
     // By the code the layer's description gave its own system, or 4326.
     let out_sr = out_sr.unwrap_or(4326).to_string();
     // With geometry, whatever the query said: a view is chosen by it.
     let q = with(query, &[("outSR", &out_sr), ("f", "pbf"), ("returnGeometry", "true")]);
+    // A layer without them answers as it would unasked.
+    let q = crate::ogc::with_heights(&q, true, true);
     if crate::ogc::query_value(&q, "outFields").is_some_and(|f| !f.is_empty()) { q } else { with(&q, &[("outFields", "*")]) }
 }
 
@@ -377,13 +377,9 @@ impl ArcgisSource {
         )
     }
 
-    /// What a read's pages lost, said: Z values only when the layer didn't say it has them, and,
-    /// for a view, as counted in the pages read for it, which hold features around it (and those
-    /// crossing its cells twice).
+    /// What a read's pages lost, said, and, for a view, as counted in the pages read for it, which
+    /// hold features around it (and those crossing its cells twice).
     fn notes(&self, mut losses: crate::esripbf::Losses, view: bool) -> crate::loss::Notes {
-        if self.info.zm_dropped {
-            losses.with_zm = 0;
-        }
         if !view {
             return losses.messages();
         }

@@ -498,14 +498,14 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             "a.feature.pbf",
             include_bytes!("../../testdata/reading-losses/feature-xy.pbf"),
             include_bytes!("../../testdata/reading-losses/feature-xyz.pbf"),
-            Imported("1 feature had Z or M values"),
+            Expect::Kept,
         ),
         case(
             "feature-service PBF: a measure",
             "a.feature.pbf",
             include_bytes!("../../testdata/reading-losses/feature-xy.pbf"),
             include_bytes!("../../testdata/reading-losses/feature-xym.pbf"),
-            Imported("1 feature had Z or M values"),
+            Expect::Kept,
         ),
         // OSM PBF: keep the outer polygon while one inner member is lost.
         case(
@@ -1231,17 +1231,24 @@ fn check_dxf_vertex(ds: &rustgis_engine::data::Dataset, lossy: bool) -> std::io:
     Ok(())
 }
 
-/// The PBF variants differ only in the discarded dimension; fractional XY and attributes survive.
-fn check_feature_pbf(ds: &rustgis_engine::data::Dataset, lossy: bool) -> std::io::Result<()> {
-    use rustgis_engine::data::{Field, FieldType, Geometry, GeometryType, Value};
+/// The PBF variants differ only in the height or measure `content` has, which is kept as `zm`.
+fn check_feature_pbf(ds: &rustgis_engine::data::Dataset, content: &[u8]) -> std::io::Result<()> {
+    use rustgis_engine::data::{Field, FieldType, Geometry, GeometryType, Value, Zm};
     use rustgis_engine::geom::Coord;
+    let (xyz, xym) = (
+        include_bytes!("../../testdata/reading-losses/feature-xyz.pbf") as &[u8],
+        include_bytes!("../../testdata/reading-losses/feature-xym.pbf") as &[u8],
+    );
+    let list = |of: &[u8]| (content == of).then(|| vec![37.0]);
+    let zm = Zm::new(list(xyz), list(xym)).ok();
     if ds.geometry_type != GeometryType::Point
         || ds.fields != [Field::new("id", FieldType::Integer), Field::new("name", FieldType::Text)]
         || ds.features.len() != 1
+        || ds.features.zm(0) != zm.as_ref()
         || ds.features[0].id != 1
         || ds.features[0].geometry != Some(Geometry::Point(Coord::new(11.5, 17.5)))
         || ds.features[0].attrs != [Value::Int(7), Value::Text("Place".into())]
-        || ds.zm_dropped != lossy
+        || ds.zm_dropped
     {
         return Err(std::io::Error::other(format!("feature-service PBF retained unexpected data: {ds:?}")));
     }
@@ -1389,15 +1396,10 @@ pub(super) fn read_keeping(
         }
     }
     let feature_pbf = file == "a.feature.pbf";
-    let pbf_lossy = content != include_bytes!("../../testdata/reading-losses/feature-xy.pbf");
-    let pbf_messages = if pbf_lossy { vec![rustgis_engine::data::zm_note(Some(1))] } else { vec![] };
     if feature_pbf {
         let (native, report) = rustgis_engine::data::esripbf::read(content, "a").map_err(std::io::Error::other)?;
-        check_feature_pbf(&native, pbf_lossy)?;
-        // Coded `dropped.zm`, as the notice the command gives.
-        let coded: Vec<rustgis_engine::data::loss::Note> =
-            pbf_messages.iter().map(|text| rustgis_engine::data::loss::Note::loss(LossCode::DroppedZm, text.clone())).collect();
-        if report.skipped != 0 || report.messages != coded {
+        check_feature_pbf(&native, content)?;
+        if report.skipped != 0 || !report.messages.is_empty() {
             return Err(std::io::Error::other(format!("feature-service PBF has the wrong native report: {report:?}")));
         }
     }
@@ -1502,12 +1504,9 @@ pub(super) fn read_keeping(
         if s.map().layers.len() != 1 || !s.project.tables.is_empty() {
             return Err(std::io::Error::other("feature-service PBF didn't add exactly one layer"));
         }
-        check_feature_pbf(&s.map().layers[0].dataset, pbf_lossy)?;
+        check_feature_pbf(&s.map().layers[0].dataset, content)?;
         let notices = s.notices_since(mark);
-        // Require the exact loss count and subject, and no additional notice.
-        if notices.iter().map(|n| n.text.clone()).collect::<Vec<_>>() != pbf_messages
-            || notices.iter().any(|n| n.loss() != Some(LossCode::DroppedZm))
-        {
+        if !notices.is_empty() {
             return Err(std::io::Error::other(format!("feature-service PBF has the wrong command notices: {notices:?}")));
         }
     }
