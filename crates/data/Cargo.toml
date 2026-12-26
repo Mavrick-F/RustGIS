@@ -88,7 +88,7 @@ tempfile = "3"
 sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
 # ArcGIS packages (.ppkx, .mpkx, .lpkx) are 7z archives, unpacked beside the package (#4159).
 # Decoding only: LZMA, LZMA2 and the BCJ filters; no encryption and no other codecs.
-sevenz-rust2 = { version = "0.28", default-features = false }
+sevenz-rust2 = { version = "0.30", default-features = false }
 
 # Whether a Linux or BSD system has any CA certificates (see `http`); the platform verifier reads
 # the same.
@@ -135,6 +135,6 @@ zlib-rs = { version = "0.6", default-features = false, features = ["rust-allocat
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # Writing the 7z packages the unpack tests read (#4159).
-sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }
 # Writing Zstandard-compressed GeoTIFFs.
 zstd = { workspace = true }

@@ -47,4 +47,4 @@ rustgis-engine = { workspace = true, features = ["testing", "geolibre"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # ArcGIS packages (7-Zip) for the package listing tests (#4650).
-sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }
