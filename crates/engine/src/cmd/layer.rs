@@ -17710,7 +17710,7 @@ mod geodatabase_tests {
         );
 
         // 2. Clean prepared conversions on a mixed .gdb: feature class + both rasters land, zero loss notices.
-        let make_raster = |name: &str, origin_x: f64| -> (Converted, Raster) {
+        let make_raster = |name: &str, origin_x: f64| -> (Option<String>, Raster) {
             let r = Raster::new(
                 name,
                 2,
@@ -17729,7 +17729,7 @@ mod geodatabase_tests {
                 others: Vec::new(),
                 assumed_lonlat: false,
             };
-            (c, r)
+            (c.subdataset, r)
         };
         let mut s_ok = Session::new(crate::Project::default());
         let mark = s_ok.notice_mark();

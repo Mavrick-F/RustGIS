@@ -341,21 +341,26 @@ mod tests {
                 origin: crate::address::Origin::named(&address).narrow_reach(ceiling),
             }));
         });
-        let url = "https://pictures.example/a.jp2";
-        let read_all = || {
+        let blocks = |url: &'static str, tiles: Option<u32>| {
             let info = super::super::info_blocking(url).unwrap();
-            let tiles: Vec<u32> = (0..info.layout.levels[0].tiles()).collect();
+            let tiles: Vec<u32> = tiles.map_or_else(|| (0..info.layout.levels[0].tiles()).collect(), |t| vec![t]);
             let (tx, rx) = std::sync::mpsc::channel();
             super::super::fetch_bands(info, url.into(), 0, tiles.clone(), vec![0], None, Box::new(move |r| tx.send(r).unwrap()));
             assert_eq!(rx.recv().unwrap().unwrap().len(), tiles.len());
             super::super::forget_file(url);
             std::mem::take(&mut *asked.lock().unwrap())
         };
-        let first = read_all();
-        let bytes: u64 = first.iter().map(|(a, b)| b - a).sum();
-        assert!(first.len() <= 40, "{} requests: {first:?}", first.len());
-        assert!(bytes < file.len() as u64 / 2, "{bytes} of {}: {first:?}", file.len());
-        let second = read_all();
+        let bytes = |asked: &[(u64, u64)]| asked.iter().map(|(a, b)| b - a).sum::<u64>();
+        let whole = file.len() as u64;
+        // All of them need all of the file: it is read about once, in few parts.
+        let first = blocks("https://pictures.example/a.jp2", None);
+        assert!(first.len() <= 24, "{} requests: {first:?}", first.len());
+        assert!(bytes(&first) < whole + whole / 10, "{} of {whole}: {first:?}", bytes(&first));
+        // Where the tiles are is remembered.
+        let second = blocks("https://pictures.example/a.jp2", None);
         assert!(second.len() < first.len(), "{} then {}: {second:?}", first.len(), second.len());
+        // One of them, in a file not read before, needs a part of it.
+        let one = blocks("https://pictures.example/b.jp2", Some(0));
+        assert!(bytes(&one) < whole * 2 / 3, "{} of {whole}: {one:?}", bytes(&one));
     }
 }

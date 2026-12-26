@@ -26,8 +26,6 @@ struct Kept {
 
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 const KEPT_FILES: usize = 4;
-/// Requests in flight at once.
-const AT_ONCE: usize = 8;
 /// Rounds of requests a read may take: each reads more of the file, so this only bounds a
 /// damaged one's.
 const ROUNDS: usize = 4096;
@@ -109,7 +107,7 @@ fn fetch(url: &str, anonymous: bool, ranges: &[(u64, u64)]) -> Result<Vec<(u64, 
     };
     std::thread::scope(|scope| {
         // This thread reads too, so one the system refuses costs speed only.
-        for _ in 1..AT_ONCE.min(ranges.len()) {
+        for _ in 1..cache::at_once(url).min(ranges.len()) {
             if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
                 break;
             }

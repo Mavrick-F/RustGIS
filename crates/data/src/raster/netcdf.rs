@@ -431,12 +431,15 @@ fn place_grids(store: &mut Store, file: &File, eos: &Eos) {
 /// The bytes held of a file, noting those asked for that aren't.
 struct Asking<'a> {
     have: &'a Sparse,
+    /// Named beforehand, all that are needed: nothing around them is read.
     wanted: Mutex<Vec<(u64, u64)>>,
+    /// Come upon while reading: what follows is likely needed next.
+    met: Mutex<Vec<(u64, u64)>>,
 }
 
 impl Asking<'_> {
-    fn want(&self, at: u64, len: u64) {
-        self.wanted.lock().unwrap_or_else(|e| e.into_inner()).push((at, at.saturating_add(len)));
+    fn want(list: &Mutex<Vec<(u64, u64)>>, at: u64, len: u64) {
+        list.lock().unwrap_or_else(|e| e.into_inner()).push((at, at.saturating_add(len)));
     }
 }
 
@@ -449,7 +452,7 @@ impl Source for Asking<'_> {
         self.have.span(at, len).map_err(|gap| match gap {
             Gap::PastEnd => Error::Truncated { at },
             Gap::Missing(at, len) => {
-                self.want(at, len);
+                Self::want(&self.met, at, len);
                 Error::Missing { at, len }
             }
         })
@@ -460,7 +463,7 @@ impl Source for Asking<'_> {
         for r in ranges {
             if let Err(Gap::Missing(at, _)) = self.have.span(r.start, r.end.saturating_sub(r.start) as usize) {
                 let len = r.end.saturating_sub(at);
-                self.want(at, len);
+                Self::want(&self.wanted, at, len);
                 first.get_or_insert(Error::Missing { at, len });
             }
         }
@@ -503,7 +506,7 @@ fn requests(ranges: Vec<(u64, u64)>, end: Option<u64>, most: u64) -> Vec<(u64, u
 
 /// The least a request reads while a file is opened, doubled each round to 16 times it: what a
 /// file holds is said in many small parts, one naming the next, mostly near one another. Parts
-/// asked for together share it.
+/// come upon together share it; those the decoder names beforehand are read as they are.
 const LEAST: u64 = 64 << 10;
 
 /// Ranges this near are read in one request.
@@ -526,16 +529,20 @@ impl Reader {
     }
 
     fn step<T>(&self, run: impl FnOnce(&dyn Source) -> std::result::Result<T, Error>) -> Result<Step<T>> {
-        let asking = Asking { have: &self.values, wanted: Mutex::default() };
+        let asking = Asking { have: &self.values, wanted: Mutex::default(), met: Mutex::default() };
         match run(&asking) {
             Ok(v) => Ok(Step::Ready(v)),
             Err(Error::Missing { at, len }) => {
                 let mut wanted = asking.wanted.into_inner().unwrap_or_else(|e| e.into_inner());
-                wanted.push((at, at.saturating_add(len.max(1))));
-                if self.opened.is_none() {
-                    let least = ((LEAST << self.rounds.min(4)) / wanted.len().max(1) as u64).max(4 << 10);
-                    wanted.iter_mut().for_each(|r| r.1 = r.1.max(r.0.saturating_add(least)));
+                let mut met = asking.met.into_inner().unwrap_or_else(|e| e.into_inner());
+                if wanted.is_empty() && met.is_empty() {
+                    met.push((at, at.saturating_add(len.max(1))));
                 }
+                if self.opened.is_none() {
+                    let least = ((LEAST << self.rounds.min(4)) / met.len().max(1) as u64).max(4 << 10);
+                    met.iter_mut().for_each(|r| r.1 = r.1.max(r.0.saturating_add(least)));
+                }
+                wanted.append(&mut met);
                 let asked = requests(wanted, self.values.length(), MOST);
                 let more = asked.iter().fold(self.values.held(), |n, (a, b)| n.saturating_add(b - a));
                 if asked.is_empty() {

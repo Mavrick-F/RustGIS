@@ -18,9 +18,6 @@ use crate::{RustGisApp, Slot, dialogs::MapOwner, i18n};
 
 type Answer = Slot<Result<cache::Fetched, String>>;
 
-/// Files fetched at once.
-const AT_ONCE: usize = 6;
-
 /// What the dialog is fetching.
 #[derive(Default)]
 enum Phase {
@@ -199,7 +196,9 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             }
         }
     }
-    while st.waiting.len() < AT_ONCE
+    // In the browser the connections it opens to a server over HTTP/1.1.
+    let at_once = cache::at_once(&st.root).min(if cfg!(target_arch = "wasm32") { 6 } else { usize::MAX });
+    while st.waiting.len() < at_once
         && let Some(k) = st.queue.pop()
     {
         let slot: Answer = Slot::default();

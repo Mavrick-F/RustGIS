@@ -13,10 +13,28 @@ fn values(rl: &rustgis_map::raster::RasterLayer, b: usize) -> Vec<f32> {
     rl.preview_ok("test fixture").unwrap().bands[b].data.iter().map(|v| if v.is_nan() { -1.0 } else { *v }).collect()
 }
 
+/// A folder of its own, removed when dropped.
+struct Dir(std::path::PathBuf);
+
+impl Dir {
+    fn new() -> Self {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rustgis-netcdf-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn a_netcdf_file_opens_by_path_with_its_steps_as_bands_and_opens_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("air.nc");
+    let dir = Dir::new();
+    let path = dir.0.join("air.nc");
     std::fs::write(&path, AIR).unwrap();
     let mut s = Session::new(Project::default());
     let listed = s.run("info.fileLayers", &json!({"path": path.display().to_string()})).unwrap();
@@ -25,14 +43,17 @@ fn a_netcdf_file_opens_by_path_with_its_steps_as_bands_and_opens_again() {
     let r = s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
     let rl = raster_of(&s, &r);
     assert_eq!((rl.subdataset.as_deref(), rl.preview_ok("test fixture").unwrap().bands.len()), (Some("air"), 3));
-    // North first: the top row is the grid's last, from 180° west its fifth column.
+    // North first, so the top row is the file's last. The cells from 180° east on are west of the
+    // others, but for the one centred on 180° itself, which stays the last: 225° is first.
     let first = values(rl, 0);
-    assert_eq!((first[0], first[39]), (44.0, 3.0));
+    assert_eq!((first[0], first[7], first[39]), (45.0, 44.0, 4.0));
+    let t = &rl.preview_ok("test fixture").unwrap().transform;
+    assert_eq!((t.origin_x, t.origin_y, t.pixel_width, t.pixel_height), (-157.5, 75.0, 45.0, -30.0));
     let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
     assert!(said.iter().any(|(_, loss)| *loss == Some(rustgis_data::loss::LossCode::AssumedCrs)), "{said:?}");
     assert!(said.iter().any(|(t, _)| t.contains("other")) && !said.iter().any(|(t, _)| t.contains("GDAL")), "{said:?}");
     let one = s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "air[time=2]", "name": "March"})).unwrap();
-    assert_eq!(values(raster_of(&s, &one), 0)[0], 244.0);
+    assert_eq!(values(raster_of(&s, &one), 0)[0], 245.0);
     let (text, _) = s.project.saved_text(None).unwrap();
     let mut again = Session::new(Project::from_json(&text).unwrap());
     again.run("map.zoomFull", &json!({})).ok();
@@ -47,7 +68,7 @@ fn a_netcdf_upload_keeps_its_variable() {
     let data = base64::engine::general_purpose::STANDARD.encode(AIR);
     let r = s.run("layer.addDataBytes", &json!({"fileName": "air.nc", "data": data, "layer": "air[time=1]"})).unwrap();
     let rl = raster_of(&s, &r);
-    assert_eq!((rl.subdataset.as_deref(), values(rl, 0)[0]), (Some("air[time=1]"), 144.0));
+    assert_eq!((rl.subdataset.as_deref(), values(rl, 0)[0]), (Some("air[time=1]"), 145.0));
 }
 
 #[test]
@@ -57,7 +78,7 @@ fn a_netcdf_file_at_an_address_is_read_by_range() {
     let mut s = Session::new(Project::default());
     let r = s.run("layer.addUrl", &json!({"url": url, "layer": "air[time=1]"})).unwrap();
     let rl = raster_of(&s, &r);
-    assert_eq!((rl.subdataset.as_deref(), values(rl, 0)[0]), (Some("air[time=1]"), 144.0));
+    assert_eq!((rl.subdataset.as_deref(), values(rl, 0)[0]), (Some("air[time=1]"), 145.0));
     let info = s.run("raster.zarrInfo", &json!({"url": url})).unwrap();
     assert_eq!(info["variables"][0]["name"], "air", "{info}");
     let series = s.run("zarr.series", &json!({"url": url, "variable": "air", "lon": 45.0, "lat": 30.0})).unwrap();

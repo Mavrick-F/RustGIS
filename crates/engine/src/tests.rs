@@ -20941,9 +20941,9 @@ fn jpeg2000_from_a_web_address() {
     let check = |s: &Session, r: &Value, file: &str| {
         let rl = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap();
         let data = rl.preview_ok("test fixture").unwrap();
-        assert_eq!((data.width, data.height, data.georeferenced, data.crs.epsg()), (40, 30, true, Some(32632)));
-        let e = data.extent();
-        assert_eq!((e.min_x, e.max_x, e.min_y, e.max_y), (600_000.0, 600_400.0, 4_999_700.0, 5_000_000.0));
+        assert_eq!((data.width, data.height, data.georeferenced, data.crs.epsg()), (40, 30, true, 32632));
+        let t = &data.transform;
+        assert_eq!((t.origin_x, t.origin_y, t.pixel_width, t.pixel_height), (600_000.0, 5_000_000.0, 10.0, -10.0));
         assert_eq!(data.bands[0].data[30 * 40 - 1], (39 * 2 + 29 * 3) as f32);
         assert_eq!(rl.file_name.as_deref(), Some(file));
         assert!(rl.embedded.is_some() && rl.path.is_none());

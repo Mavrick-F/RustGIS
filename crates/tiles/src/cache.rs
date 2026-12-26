@@ -1394,6 +1394,11 @@ pub fn backoff(wait: Duration, failures: u32) -> Duration {
     wait.saturating_mul(1u32 << doublings).min(most)
 }
 
+/// How many requests to make at once of the server of `url`: what it, or its quota, allows.
+pub fn at_once(url: &str) -> usize {
+    crate::schedule::cap(&crate::schedule::host(url)).clamp(1, crate::schedule::PER_HOST)
+}
+
 /// How many fetches are under way. Once a fetch no longer counts, its [`generation`] shows.
 pub fn in_flight() -> usize {
     IN_FLIGHT.load(Ordering::Acquire)
