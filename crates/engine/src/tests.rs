@@ -34117,11 +34117,13 @@ fn layer_rename_reports_a_shared_raster_destination_even_with_a_namesake_table()
         }}),
     )
     .unwrap();
+    s.run("model.new", &json!({"name":"Stats","steps":[{"tool":"summaryStatistics","params":{"input":"Towns","field":"population"}}]}))
+        .unwrap();
     let mark = s.notice_mark();
     s.run("layer.rename", &json!({"layer":old,"name":"Towns"})).unwrap();
     let notices = s.notices_since(mark);
     assert!(notices.iter().any(|n| n.text.contains("1 layer or project reference(s) already name 'Towns'")));
-    assert!(notices.iter().all(|n| !n.text.contains("standalone table")));
+    assert!(notices.iter().any(|n| n.text.contains("1 saved model input") && n.text.contains("standalone table")));
 }
 
 #[test]

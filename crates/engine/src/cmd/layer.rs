@@ -14202,7 +14202,9 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
     if collision || shared_new || hides_table {
         for model in &s.project.models {
             if collision || shared_new {
-                project_destination_refs += crate::model::count_parameter_inputs(model, |name, _| name.eq_ignore_ascii_case(new));
+                project_destination_refs += crate::model::count_parameter_inputs(model, |name, kind| {
+                    name.eq_ignore_ascii_case(new) && (!hides_table || kind == crate::model::PortKind::Raster)
+                });
             }
             if hides_table {
                 table_inputs += crate::model::count_parameter_inputs(model, |name, kind| {
