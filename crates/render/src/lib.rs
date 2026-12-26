@@ -8237,8 +8237,9 @@ fn draw_frame_attempt(
             let layer_anchors = (diagram.is_some() && !display_only).then(|| {
                 diagrams::LayerAnchors::open(ds_ptr, layer.geometry_rev, anchor_grids, anchor_cache_gen, globe.is_some(), &key, anchor_lod)
             });
-            // Where row's chart goes in the view, and what it shows; `None` when it has none there.
-            let chart_at = |row: usize| -> Option<(f32, f32, Vec<(f64, rustgis_map::Rgba)>, f64)> {
+            // Where row's chart goes in the view and its total, its values put in `values`; `None`
+            // when it has none there.
+            let chart_at = |row: usize, values: &mut Vec<(f64, rustgis_map::Rgba)>| -> Option<(f32, f32, f64)> {
                 let (d, fields, r) = diagram.as_ref()?;
                 let g = geoms.get(row).copied().flatten()?;
                 if rows.get(row) != Some(&true) && displaced_rows.binary_search(&row).is_err() {
@@ -8253,17 +8254,19 @@ fn draw_frame_attempt(
                     None => diagrams::anchor(g)?,
                 };
                 let (x, y) = ctx.px(anchor);
-                let (values, total) = d.values_at(ds_ptr, row, fields)?;
-                Some((x, y, values, total))
+                let total = d.values_into(ds_ptr, row, fields, values)?;
+                Some((x, y, total))
             };
-            // Draws the layer's diagrams on `on`, a feature at a time.
+            // Whether some row has a chart in the view.
+            let any_chart = || {
+                let mut values = Vec::new();
+                (0..geoms.len()).any(|row| chart_at(row, &mut values).is_some())
+            };
+            // Draws the layer's diagrams on `on`, a feature at a time, leaving out those painted
+            // over in full by the ones after them (`diagrams::draw_all`).
             let draw_diagrams = |on: &mut Canvas| {
                 let Some((d, ..)) = diagram.as_ref() else { return };
-                for row in 0..geoms.len() {
-                    if let Some((x, y, values, total)) = chart_at(row) {
-                        diagrams::draw(on, x, y, d, &values, total, if direct { opacity } else { 1.0 }, ctx.ppp, display.paused);
-                    }
-                }
+                diagrams::draw_all(on, geoms.len(), d, if direct { opacity } else { 1.0 }, ctx.ppp, display.paused, &chart_at);
             };
             // False for a layer drawn elsewhere: nothing goes into the picture for it.
             let upright_layer = upright.contains(&lid);
@@ -8319,7 +8322,7 @@ fn draw_frame_attempt(
                         // On a sheet of their own the size of the view (recording if the layer's
                         // picture does), laid over the extrusions once the spool has drawn them;
                         // made only once a chart shows.
-                        if extruded_charts.is_none() && (0..geoms.len()).any(|row| chart_at(row).is_some()) {
+                        if extruded_charts.is_none() && any_chart() {
                             extruded_charts = Some(
                                 dest.sub(dest.width(), dest.height())
                                     .ok_or_else(|| rustgis_data::DataError::Format("cannot allocate the layer's diagrams".into()))?,
@@ -8641,7 +8644,7 @@ fn draw_frame_attempt(
                     if !tilted_extrusion && layer.displacement().is_some() {
                         // Over the displaced points' symbols, which are drawn once all the layer's
                         // points are in: on a sheet of their own laid over them then.
-                        if extruded_charts.is_none() && (0..geoms.len()).any(|row| chart_at(row).is_some()) {
+                        if extruded_charts.is_none() && any_chart() {
                             extruded_charts = Some(
                                 dest.sub(dest.width(), dest.height())
                                     .ok_or_else(|| rustgis_data::DataError::Format("cannot allocate the layer's diagrams".into()))?,
