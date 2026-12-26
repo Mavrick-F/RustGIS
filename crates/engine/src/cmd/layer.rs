@@ -3765,7 +3765,8 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     // A Shapefile past what the whole-file reader takes is kept in place however few its records
-    // (#1055), so it never has to fit in memory whole; "stream": false or Load All loads it.
+    // (#1055), so it never has to fit in memory whole; "stream": false or Load All loads it, through
+    // the same in-place reader within the whole-read budget ([`reads_shapefile_in_place`]).
     #[cfg(not(target_arch = "wasm32"))]
     let past_cap = past_cap_shapefile(path, p);
     #[cfg(not(target_arch = "wasm32"))]
@@ -3775,7 +3776,7 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         let system = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
         let crs = system.map(|text| super::parse_crs(s, text)).transpose()?;
         let name = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("layer");
-        if streams_shapefile(p, path) {
+        if reads_shapefile_in_place(p, path) {
             let Opened { source, whole, .. } = take_opened(s, path, system, encoding.as_deref()).unwrap_or_else(|| {
                 Opened::here(|| {
                     Ok(Box::new(rustgis_data::source::shp::ShpSource::open_path_with_encoding(
@@ -4307,11 +4308,11 @@ fn read_shapefile_with(path: &str, name: &str, crs: Option<rustgis_data::raster:
 /// compared with its file later.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_synced(path: &str, read: impl FnOnce() -> WholeRead) -> WholeRead {
-    // A file past what the readers take (a Shapefile's `.dbf` too) is refused by the read: not
-    // hashed first.
+    // A file past what the whole-file readers take (a Shapefile's `.dbf` too) is read from its
+    // file a part at a time (or refused by the read): not hashed first.
     let over = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.len() > rustgis_data::io::max_bytes());
     let shp = path.to_ascii_lowercase().ends_with(".shp");
-    if over(Path::new(path)) || (shp && over(&Path::new(path).with_extension("dbf"))) {
+    if over(Path::new(path)) || (shp && over(&rustgis_data::io::dbf_sidecar(Path::new(path)))) {
         // Read from its file a part at a time, it opens; Publish to Source reads it whole: said.
         let (ds, mut report) = read()?;
         report.messages.extend(super::publish::past_publish_limit(path));
@@ -4362,6 +4363,20 @@ fn finish_sync(
 fn streams_shapefile(p: &Value, path: &str) -> bool {
     b(p, "stream")
         .unwrap_or_else(|| rustgis_data::source::shp::record_count(Path::new(path)).is_some_and(|n| n > rustgis_map::source::STREAM_ABOVE))
+}
+
+/// Whether Add Data reads the Shapefile at `path` through its in-place reader: when it is kept in
+/// place ([`streams_shapefile`]), and when it is copied but its `.shp` or `.dbf` is past what the
+/// whole-file reader takes ([`rustgis_data::io::max_bytes`]). That reader holds every byte of its
+/// files at once, so its cap follows the file's size; the in-place reader copies the layer a part
+/// at a time within the whole-read budget, which refuses it by what its rows hold, before they are
+/// read when their count alone is too many (#4678 B7). A layer that fits the budget is then never
+/// refused for the size of its files.
+#[cfg(not(target_arch = "wasm32"))]
+fn reads_shapefile_in_place(p: &Value, path: &str) -> bool {
+    let shp = Path::new(path);
+    let past = |f: &Path| std::fs::metadata(f).is_ok_and(|m| m.len() > rustgis_data::io::max_bytes());
+    streams_shapefile(p, path) || past(shp) || past(&rustgis_data::io::dbf_sidecar(shp))
 }
 
 /// Whether Add Data reads the GeoJSON file at `path` in place (when it is a FeatureCollection): as
@@ -4667,8 +4682,10 @@ pub fn asks_link(path: &str) -> bool {
 /// Data always sends the answer (`layer.addData` unasked, once it reads such a file in place,
 /// also copies one of few features). A Cancel is looked at before each table is opened and after
 /// the last: the table being opened when it comes finishes, and no question is made. `copy` is
-/// whether it can be read whole: a GeoJSON file or a Shapefile (and its `.dbf`) within
-/// [`rustgis_data::io::max_bytes`]; a source's whole read is bounded where it is read.
+/// whether it can be read whole: every file asked about can, its whole read bounded by the
+/// whole-read budget where it is read, so a layer is refused by what it holds, not by the size of
+/// its file (a GeoJSON FeatureCollection a part at a time, a Shapefile past what its whole-file
+/// reader takes through its in-place reader, [`reads_shapefile_in_place`], #4678 B7).
 #[cfg(not(target_arch = "wasm32"))]
 fn link_choice(path: &str, tables: &[String]) -> Option<Value> {
     if !asks_link(path) {
@@ -4676,13 +4693,10 @@ fn link_choice(path: &str, tables: &[String]) -> Option<Value> {
     }
     let lower = path.to_ascii_lowercase();
     let unset = json!({});
-    let fits = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.len() <= rustgis_data::io::max_bytes());
     let (linked, copy) = if lower.ends_with(".geojson") {
-        (streams_geojson(&unset, path), fits(Path::new(path)))
+        (streams_geojson(&unset, path), true)
     } else if lower.ends_with(".shp") {
-        let shp = Path::new(path);
-        let linked = past_cap_shapefile(path, &unset).is_some() || streams_shapefile(&unset, path);
-        (linked, fits(shp) && fits(&rustgis_data::io::dbf_sidecar(shp)))
+        (past_cap_shapefile(path, &unset).is_some() || streams_shapefile(&unset, path), true)
     } else {
         // What is left to ask about is a source read in place ([`asks_link`]).
         let gpkg = lower.ends_with(".gpkg");
@@ -5023,8 +5037,7 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
         return None;
     }
     let q = past_cap_shapefile(path, p).unwrap_or_else(|| p.clone());
-    let stream = streams_shapefile(&q, path);
-    if !stream {
+    if !reads_shapefile_in_place(&q, path) {
         return None;
     }
     let text = ps(&q, "crs").map(str::trim).filter(|c| !c.is_empty());
@@ -5207,8 +5220,7 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
     // past the whole-file reader's cap, or with more records than it takes, is read in place).
     if lower.ends_with(".shp") {
         let q = past_cap_shapefile(&path, p).unwrap_or_else(|| p.clone());
-        let stream = streams_shapefile(&q, &path);
-        if stream {
+        if reads_shapefile_in_place(&q, &path) {
             return None;
         }
         let key = whole_key(&path);
@@ -7078,7 +7090,8 @@ fn lidar_renderer(src: &dyn rustgis_data::source::FeatureSource, seed: u32) -> O
 fn past_cap_shapefile(path: &str, p: &Value) -> Option<Value> {
     let shp = Path::new(path);
     let past = |f: &Path| std::fs::metadata(f).is_ok_and(|m| m.len() > rustgis_data::io::BYTES_FLOOR);
-    if !path.to_ascii_lowercase().ends_with(".shp") || b(p, "stream").is_some() || !(past(shp) || past(&shp.with_extension("dbf"))) {
+    if !path.to_ascii_lowercase().ends_with(".shp") || b(p, "stream").is_some() || !(past(shp) || past(&rustgis_data::io::dbf_sidecar(shp)))
+    {
         return None;
     }
     let mut q = p.clone();

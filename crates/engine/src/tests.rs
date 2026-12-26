@@ -33563,7 +33563,8 @@ fn remove_shp(p: &std::path::Path) {
 #[test]
 fn shapefiles_too_large_to_load_whole_still_open() {
     // Few records, but a .shp or .dbf past what the whole-file reader takes (#1055): opened and
-    // kept in place, so it never has to fit in memory whole, rather than refused as too large.
+    // kept in place, so it never has to fit in memory whole, rather than refused as too large;
+    // copied, read a part at a time.
     // Grown sparse where the file system allows.
     for grown in ["dbf", "shp"] {
         let p = line_of_points_shp(&format!("wide-{grown}"), 20);
@@ -33577,13 +33578,16 @@ fn shapefiles_too_large_to_load_whole_still_open() {
             assert_eq!(r["streamed"], true, "{grown}: {r}");
             assert!(s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap().is_streamed());
         }
-        // "stream": false still asks for the whole-file reader, which refuses it where it takes
-        // no more than the floor (it would read it whole on a computer whose reader takes more).
+        // "stream": false copies it through its in-place reader, within the whole-read budget,
+        // where the whole-file reader takes no more than the floor: not refused for the size of
+        // its files (#4678 B7).
         let mut s = Session::new(Project::default());
-        let e = rustgis_data::io::with_max_bytes(rustgis_data::io::BYTES_FLOOR, || {
-            s.run("layer.addData", &json!({"path": path, "stream": false})).unwrap_err()
+        let r = rustgis_data::io::with_max_bytes(rustgis_data::io::BYTES_FLOOR, || {
+            s.run("layer.addData", &json!({"path": path, "stream": false})).unwrap()
         });
-        assert!(e.contains("too large"), "{grown}: {e}");
+        assert_eq!(r["features"], 20, "{grown}: {r}");
+        let layer = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap();
+        assert!(!layer.is_streamed() && layer.dataset.features.len() == 20, "{grown}: copied: {r}");
         remove_shp(&p);
     }
 }

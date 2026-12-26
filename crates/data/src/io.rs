@@ -3082,7 +3082,7 @@ fn finish_collection<'a, I: Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>>(
     members: FeatureMembers,
     mut scan: CollectionScan,
     budget: GeoJsonBudget,
-    second_pass: impl FnOnce(Vec<(usize, usize)>, std::rc::Rc<std::cell::Cell<usize>>) -> I,
+    second_pass: impl FnOnce(Vec<(usize, usize)>, std::rc::Rc<std::cell::Cell<(usize, usize)>>) -> I,
 ) -> Result<(Dataset, ReadReport, bool)> {
     if let Some(error) = scan.refused.take() {
         return Err(error);
@@ -3119,8 +3119,8 @@ fn finish_collection<'a, I: Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>>(
     }
     let staging = crate::memory::allocation_block(scan.ranges.capacity().saturating_mul(size_of::<(usize, usize)>()));
     let skipped_collection = scan.summary.skipped_collection;
-    // What the columns leave of the budget, set before each feature is read again.
-    let room = std::rc::Rc::new(std::cell::Cell::new(budget.limit()));
+    // What the columns leave of the budget and what they hold, set before each feature is read again.
+    let room = std::rc::Rc::new(std::cell::Cell::new((budget.limit(), 0)));
     let rows = second_pass(scan.ranges, room.clone());
     let (ds, report) = finish_geojson(name, rest, scan.summary, budget, staging, 0, Some(&room), rows)?;
     Ok((ds, said(report), skipped_collection))
@@ -4511,6 +4511,13 @@ struct CollectionScan {
     direct: DirectGeoJson,
     /// A later features member can replace a collection that exceeds its workspace.
     refused: Option<DataError>,
+    /// The features of this `"features"` member seen, those after a refusal too, and how
+    /// many were completed before it (with the feature-dependent and root bytes held then):
+    /// how far the read got, for what the refusal says reading the whole file needs.
+    seen: usize,
+    refused_after: usize,
+    refused_held: usize,
+    refused_root: usize,
     /// A feature names a LAS or LAZ file among its assets ([`crate::vpc::NAMES_POINT_CLOUDS`]).
     names_point_clouds: bool,
     /// Where in the file the feature being read starts, when its text was read from a file
@@ -4698,10 +4705,12 @@ impl CollectionScan {
         check_geojson_limit(self.limit, held, self.paste_budget)
     }
 
-    fn defer_refusal(&mut self, error: DataError) {
+    fn defer_refusal(&mut self, error: DataError, after: usize) {
+        let (seen, held, root) = (self.seen, self.held().saturating_sub(self.root_bytes), self.root_bytes);
         self.restart();
         self.direct = DirectGeoJson::Off;
         self.refused = Some(error);
+        (self.seen, self.refused_after, self.refused_held, self.refused_root) = (seen, after, held, root);
     }
 
     /// [`FeatureSink::feature`] for a feature's text read from a file, starting `offset` bytes in:
@@ -4797,6 +4806,7 @@ impl FeatureSink for CollectionScan {
     }
 
     fn feature(&mut self, raw: &str) -> Result<()> {
+        self.seen = self.seen.saturating_add(1);
         if self.refused.is_some() {
             // The visitor still checks syntax and Cancel while it looks for another member.
             return Ok(());
@@ -4811,7 +4821,7 @@ impl FeatureSink for CollectionScan {
         };
         match self.observe_raw(raw, &check_budget) {
             Err(error) if refused.get() => {
-                self.defer_refusal(error);
+                self.defer_refusal(error, self.seen.saturating_sub(1));
                 Ok(())
             }
             result => result,
@@ -4832,7 +4842,7 @@ impl FeatureSink for CollectionScan {
         self.root_bytes = bytes;
         self.check_limit(bytes)?;
         if let Err(error) = self.check_limit(held) {
-            self.defer_refusal(error);
+            self.defer_refusal(error, self.seen);
         } else {
             self.direct.make_room(self.limit, held);
         }
@@ -4856,7 +4866,7 @@ fn finish_geojson<'a>(
     budget: GeoJsonBudget,
     staging: usize,
     initial_rows: usize,
-    room: Option<&std::cell::Cell<usize>>,
+    room: Option<&std::cell::Cell<(usize, usize)>>,
     rows: impl Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>,
 ) -> Result<(Dataset, ReadReport)> {
     let CollectionSummary { schema, kept, mut skipped, members, collections, skipped_collection: _ } = summary;
@@ -4919,23 +4929,39 @@ fn finish_geojson<'a>(
     // Only features kept count toward the numbers dropped. Split rows share the input row ID.
     let (mut extra, mut mixed, mut id) = (0usize, 0usize, 0u64);
     let mut extra_by_kind = [false; 3];
+    // Refused partway, a file's read says what all its features need, judged from what those taken held.
+    let (taken, kept_bytes) = (std::cell::Cell::new(0u64), std::cell::Cell::new(builder.held_bytes()));
+    let fixed_overhead = limit.saturating_sub(left) as u64;
+    let refuse = || match budget.paste {
+        Some(_) => too_large(),
+        None => {
+            let (read, of, held) = (taken.get(), kept as u64, kept_bytes.get() as u64);
+            match crate::source::judged_total(held, fixed_overhead, read, of) {
+                Some(all) if all > limit as u64 => {
+                    crate::source::needing(too_large(), crate::source::Need::Judged { held, fixed: fixed_overhead, read, of })
+                }
+                _ => too_large(),
+            }
+        }
+    };
     let mut rows = rows;
     loop {
         // A reader that reads each feature's text as it is asked for it reads within what the
         // columns built so far leave.
         if let Some(room) = room {
-            room.set(left.saturating_sub(builder.held_bytes()));
+            let held = builder.held_bytes();
+            room.set((left.saturating_sub(held), held));
         }
         let Some(row) = rows.next() else { break };
         crate::progress::check()?;
         let (row, staged_rows) = row?;
-        let row_limit = left.checked_sub(staged_rows).ok_or_else(too_large)?;
+        let row_limit = left.checked_sub(staged_rows).ok_or_else(refuse)?;
         // Text is decoded only once the room the columns built so far leave is known to hold it.
         let decode = |raw: &str| -> Result<Json> {
             let held = builder.held_bytes();
             let workspace = json_decode_workspace_within(raw.as_bytes(), row_limit.saturating_sub(held));
             if held.saturating_add(workspace) > row_limit {
-                return Err(too_large());
+                return Err(refuse());
             }
             serde_json::from_str(raw).map_err(|e| DataError::Format(format!("GeoJSON: a feature could not be read a second time: {e}")))
         };
@@ -4945,9 +4971,9 @@ fn finish_geojson<'a>(
             GeoJsonRow::Parsed(row) => row,
         };
         let (decoded, geometry_workspace) = geojson_feature_workspace(&row);
-        let conversion = row_limit.checked_sub(decoded).ok_or_else(too_large)?;
+        let conversion = row_limit.checked_sub(decoded).ok_or_else(refuse)?;
         if builder.held_bytes().saturating_add(geometry_workspace) > conversion {
-            return Err(too_large());
+            return Err(refuse());
         }
         let (geom, others, row_extra) = match geojson_shape(&row)? {
             Ok(geom) => {
@@ -4969,7 +4995,7 @@ fn finish_geojson<'a>(
         let other_bytes = others.iter().map(|g| g.heap_bytes(&allocation_block)).fold(0usize, usize::saturating_add);
         let fixed = builder.held_bytes().saturating_add(geom.heap_bytes(&allocation_block)).saturating_add(other_bytes);
         let attrs =
-            geojson_attrs(&mut row, &ds.fields, |bytes| if fixed.saturating_add(bytes) > conversion { Err(too_large()) } else { Ok(()) })?;
+            geojson_attrs(&mut row, &ds.fields, |bytes| if fixed.saturating_add(bytes) > conversion { Err(refuse()) } else { Ok(()) })?;
         drop(row);
         id += 1;
         extra += usize::from(row_extra.into_iter().any(|lost| lost));
@@ -4984,14 +5010,17 @@ fn finish_geojson<'a>(
             });
             for other in others {
                 pending = pending.saturating_sub(other.heap_bytes(&allocation_block));
-                let available = row_limit.checked_sub(pending.saturating_add(attrs_bytes)).ok_or_else(too_large)?;
+                let available = row_limit.checked_sub(pending.saturating_add(attrs_bytes)).ok_or_else(refuse)?;
                 if builder.held_bytes().saturating_add(attrs_bytes) > available {
-                    return Err(too_large());
+                    return Err(refuse());
                 }
-                builder.push(id, Some(other), attrs.clone(), available, too_large)?;
+                builder.push(id, Some(other), attrs.clone(), available, refuse)?;
+                kept_bytes.set(builder.held_bytes());
             }
         }
-        builder.push(id, geom, attrs, row_limit, too_large)?;
+        builder.push(id, geom, attrs, row_limit, refuse)?;
+        taken.set(taken.get().saturating_add(1));
+        kept_bytes.set(builder.held_bytes());
     }
     ds.features = builder.finish();
     let mut report = geojson_report(skipped, &members);

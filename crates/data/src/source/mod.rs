@@ -1786,8 +1786,8 @@ pub fn materialize_up_to(src: &dyn FeatureSource, budget: u64, refusal: &str) ->
     let in_parts = src.visits_chunks() || src.visits_extent_chunks();
     let values = if in_parts { 0 } else { info.fields.len().saturating_mul(std::mem::size_of::<crate::Value>()) };
     let row = std::mem::size_of::<Feature>().saturating_add(values);
-    if info.count.is_some_and(|n| n.saturating_mul(row as u64) > budget) {
-        return Err(DataError::Format(refusal.to_string()));
+    if let Some(rows) = info.count.map(|n| n.saturating_mul(row as u64)).filter(|&rows| rows > budget) {
+        return Err(needing(DataError::Format(refusal.to_string()), Need::AtLeast(rows)));
     }
     if src.remote().is_some() && !src.visits_extent_chunks() {
         return Err(DataError::Format(format!(
@@ -2115,14 +2115,15 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
     let no_memory = || DataError::Format(format!("{}: not enough memory to read the whole layer", info.name));
     // A count that alone is too many rows is refused before reading. It isn't trusted to size the
     // rows: a file's header can claim any count.
-    if info.count.is_some_and(|n| n.saturating_mul(row_bytes) > budget) {
-        return Err(too_large());
+    if let Some(rows) = info.count.map(|n| n.saturating_mul(row_bytes)).filter(|&rows| rows > budget) {
+        return Err(needing(too_large(), Need::AtLeast(rows)));
     }
     let builder = crate::columns::ReadBuilder::new(&info.fields);
     let limit = usize::try_from(budget).unwrap_or(usize::MAX);
     if let Some(result) = read_whole_rows(src, builder, limit, too_large, None) {
         return result;
     }
+    let refused = std::cell::Cell::new(None);
     // Each chunk is kept as columns as it comes (#2431), so the rows a chunk was read as are freed
     // before the next is read, and the layer is never held as rows and columns at once.
     let mut features = crate::Features::default();
@@ -2151,14 +2152,60 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
         let decoded = features.decoded_tail_bytes() as u64;
         let estimate = kept.saturating_add(widened).saturating_add(rows).saturating_add(decoded);
         if estimate > budget {
+            let read = (features.len() as u64).saturating_add(chunk.len() as u64);
+            refused.set(Some(Need::Judged { held: estimate, fixed: 0, read, of: info.count.unwrap_or(0) }));
             return Err(too_large());
         }
         // Typing a part's numbers needs their buffers while its values are still held.
         let scratch = usize::try_from(budget - estimate).unwrap_or(usize::MAX);
         features.try_extend_read(chunk, width, Some(scratch)).map_err(|_| no_memory())?;
         Ok(())
+    });
+    let batch = batch.map_err(|e| match refused.get() {
+        Some(need) => needing(e, need),
+        None => e,
     })?;
     Ok((Batch { features: Vec::new(), ..batch }, features))
+}
+
+/// Where [`needing`] starts what it adds to a refusal.
+pub(crate) const NEED_SAID: &str = " Read whole, it needs ";
+
+/// What a whole read refused for its budget would need ([`needing`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Need {
+    /// Its rows alone, by the count it gives: at least these bytes.
+    AtLeast(u64),
+    /// Judged from the part read when it was refused: `read` of its `of` rows (or bytes) held
+    /// `held` feature-dependent bytes, beside `fixed` bytes that do not scale with rows. Said
+    /// only when part of it was read.
+    Judged { held: u64, fixed: u64, read: u64, of: u64 },
+}
+
+/// The bytes a partial read projects for the whole layer: `held` scaled from `read` to `of`,
+/// plus `fixed` counted once. `None` when nothing feature-dependent or all of it was read.
+pub(crate) fn judged_total(held: u64, fixed: u64, read: u64, of: u64) -> Option<u64> {
+    (held > 0 && read > 0 && read < of)
+        .then(|| u64::try_from(u128::from(held) * u128::from(of) / u128::from(read)).unwrap_or(u64::MAX).saturating_add(fixed))
+}
+
+/// The refusal `e` of a whole read past its budget, saying what reading it whole needs, so the
+/// cap can be set to fit it, or the layer cut by as much (#4678 B7): at least what its rows' count
+/// holds, refused before they are read, or about what the part read holds, scaled to all of it.
+pub(crate) fn needing(e: DataError, need: Need) -> DataError {
+    let DataError::Format(text) = e else { return e };
+    let mib = |bytes: u64| bytes.div_ceil(1 << 20);
+    let said = match need {
+        Need::AtLeast(bytes) => format!("{NEED_SAID}at least {} MiB.", mib(bytes)),
+        Need::Judged { held, fixed, read, of } => match judged_total(held, fixed, read, of) {
+            Some(all) => {
+                let part = (read.saturating_mul(100) / of).max(1);
+                format!("{NEED_SAID}about {} MiB, judged from the first {part}% read.", mib(all))
+            }
+            None => String::new(),
+        },
+    };
+    DataError::Format(format!("{text}{said}"))
 }
 
 fn whole_read_budget_error(info: &SourceInfo, budget: u64, refusal: Option<&str>) -> DataError {
@@ -2207,23 +2254,42 @@ fn read_whole_rows(
 ) -> Option<Result<(Batch, crate::Features)>> {
     let held = std::cell::Cell::new(builder.held_bytes());
     let builder = std::cell::RefCell::new(builder);
+    // Whether the budget refused the read, and what a workspace refused asked for in all: for what
+    // the refusal says the read needs.
+    let (refused, asked) = (std::cell::Cell::new(false), std::cell::Cell::new(0));
+    let refuse_budget = || {
+        refused.set(true);
+        too_large()
+    };
     let check_workspace = |scratch: usize| {
-        if held.get().saturating_add(scratch) > budget { Err(too_large()) } else { Ok(()) }
+        let total = held.get().saturating_add(scratch);
+        if total > budget {
+            asked.set(total);
+            Err(refuse_budget())
+        } else {
+            refused.set(false);
+            asked.set(0);
+            Ok(())
+        }
     };
     let workspace_left = || budget.saturating_sub(held.get());
     // A source hands over rows and parts one at a time, never from inside another.
     let taken = || DataError::Format(format!("{}: rows handed to the reader while it was taking others", src.info().name));
     let mut push = |row: Feature, decoder: usize| {
         let mut builder = builder.try_borrow_mut().map_err(|_| taken())?;
+        refused.set(false);
+        asked.set(0);
         let Feature { id, geometry, attrs, zm } = row;
-        let shape = crate::Shape::try_of_feature(geometry, zm).map_err(|_| too_large())?;
-        builder.push(id, shape, attrs, budget.saturating_sub(decoder), &too_large)?;
+        let shape = crate::Shape::try_of_feature(geometry, zm).map_err(|_| refuse_budget())?;
+        builder.push(id, shape, attrs, budget.saturating_sub(decoder), refuse_budget)?;
         held.set(builder.held_bytes());
         Ok(())
     };
     let mut parts = |rows: crate::columns::BuiltRows, beside: usize| {
         let mut builder = builder.try_borrow_mut().map_err(|_| taken())?;
-        let result = builder.append(rows.0, budget.saturating_sub(beside), &too_large);
+        refused.set(false);
+        asked.set(0);
+        let result = builder.append(rows.0, budget.saturating_sub(beside), refuse_budget);
         held.set(builder.held_bytes());
         result
     };
@@ -2233,6 +2299,25 @@ fn read_whole_rows(
         None => src.visit_whole_rows_in_parts(&check_workspace, &workspace_left, &mut push, &mut parts),
     }?;
     let builder = builder.into_inner();
+    // Refused for the budget: what all of it needs, judged from what the rows taken actually held,
+    // or at least what a refused workspace check asked for when transient workspace dominated.
+    let result = result.map_err(|e| {
+        if !refused.get() || matches!(e, DataError::Cancelled) {
+            return e;
+        }
+        if !matches!((&e, too_large()), (DataError::Format(a), DataError::Format(b)) if a == &b) {
+            return e;
+        }
+        let read = builder.len() as u64;
+        let kept = held.get() as u64;
+        let asked = asked.get() as u64;
+        let scaled = src.info().count.and_then(|of| judged_total(kept, 0, read, of).map(|all| (all, of)));
+        match scaled {
+            Some((all, of)) if all > budget as u64 && all >= asked => needing(e, Need::Judged { held: kept, fixed: 0, read, of }),
+            _ if asked > budget as u64 => needing(e, Need::AtLeast(asked)),
+            _ => e,
+        }
+    });
     Some(result.and_then(|batch| {
         use crate::memory::allocation_block as block;
 

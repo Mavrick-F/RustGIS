@@ -984,6 +984,160 @@ fn whole_reads_by_chunk_stay_within_the_memory_budget() {
     }
 }
 
+/// A whole read refused for its budget says what reading it whole needs (#4678 B7): at least what
+/// its rows' count holds, refused before they are read, and about what the rows read held, scaled
+/// to all of them, refused partway (at least what was asked for, refused before any row was taken).
+#[test]
+fn a_refused_whole_read_says_what_it_needs() {
+    let d = dir().join("need");
+    std::fs::create_dir_all(&d).unwrap();
+    let n = 20_000;
+    let mut ds = Dataset::new("lines", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
+    for i in 0..n {
+        let x = f64::from(i) * 0.01;
+        ds.push_next(Some(Geometry::Line(vec![vec![Coord::new(x, 1.0), Coord::new(x, 2.0)]])), vec![Value::Text(format!("line {i}"))]);
+    }
+    let rows = (n as u64) * size_of::<Feature>() as u64;
+    for (ext, partway) in [("gpkg", true), ("fgb", true), ("parquet", false), ("shp", false)] {
+        let p = d.join(format!("lines.{ext}"));
+        let _ = std::fs::remove_file(&p);
+        crate::io::write_path(&ds, &p).unwrap();
+        let src = open_path(&p, None).unwrap();
+        let error = read_chunks(src.as_ref(), rows - 1, None).unwrap_err().to_string();
+        assert!(error.ends_with(&format!(" Read whole, it needs at least {} MiB.", rows.div_ceil(1 << 20))), "{ext}: {error}");
+        // Refused partway: about what the rows read held, scaled to all; refused as it read the
+        // first rows (a GeoParquet's one row group or Shapefile's read buffers), at least what
+        // that asked for.
+        let error = read_chunks(src.as_ref(), rows, None).unwrap_err().to_string();
+        assert!(error.contains("Clip or filter it first"), "{ext}: {error}");
+        if partway {
+            assert!(error.contains(" Read whole, it needs about ") && error.ends_with("% read."), "{ext}: {error}");
+        } else {
+            assert!(error.contains(" Read whole, it needs at least "), "{ext}: {error}");
+        }
+    }
+    // Nothing more is said where nothing of it was read, or all of it.
+    let refused = || DataError::Format("refused".into());
+    for need in [
+        Need::Judged { held: 1 << 20, fixed: 0, read: 0, of: 10 },
+        Need::Judged { held: 1 << 20, fixed: 0, read: 10, of: 10 },
+        Need::Judged { held: 0, fixed: 2 << 20, read: 1, of: 10 },
+    ] {
+        assert_eq!(needing(refused(), need).to_string(), refused().to_string(), "{need:?}");
+    }
+    let said = needing(refused(), Need::Judged { held: 3 << 20, fixed: 0, read: 1, of: 4 }).to_string();
+    assert!(said.ends_with("refused Read whole, it needs about 12 MiB, judged from the first 25% read."), "{said}");
+    let with_fixed = needing(refused(), Need::Judged { held: 3 << 20, fixed: 2 << 20, read: 1, of: 4 }).to_string();
+    assert!(with_fixed.ends_with("refused Read whole, it needs about 14 MiB, judged from the first 25% read."), "{with_fixed}");
+}
+
+/// A workspace refusal partway through a read scales only what the rows held (never the budget),
+/// falling back to "at least" when transient workspace dominates; a recovered workspace probe
+/// never leaks its abandoned bound into a later refusal or unrelated error.
+#[test]
+fn workspace_refusal_uses_held_bytes_and_drops_recovered_probes() {
+    #[derive(Clone, Copy)]
+    enum Scenario {
+        /// 100 of 1000 rows held (~1 MiB); transient 40 MiB workspace trips a 32 MiB budget.
+        /// Scaled rows (~10 MiB) < budget, so it must say "at least" (not 32 MiB * 10 = 320 MiB).
+        TransientDominates,
+        /// 100 of 1000 rows held (~4 MiB); transient 30 MiB workspace trips a 32 MiB budget.
+        /// Scaled rows (~40 MiB) > asked (34 MiB), so it says "about ~40 MiB" (not 320 MiB).
+        RowsDominate,
+        /// A probe check_workspace(50 MiB) fails and recovers, then row 0 fails push on budget:
+        /// the abandoned 50 MiB probe must not be reported.
+        RecoveredProbeThenPushFail,
+        /// A probe check_workspace(50 MiB) fails and recovers, then an unrelated format error
+        /// occurs: no "Read whole, it needs" suffix may be attached.
+        RecoveredProbeThenOtherError,
+    }
+    struct ProbeSource {
+        info: SourceInfo,
+        scenario: Scenario,
+    }
+    impl FeatureSource for ProbeSource {
+        fn info(&self) -> &SourceInfo {
+            &self.info
+        }
+        fn read(&self, _: &Request) -> Result<Batch> {
+            Ok(Batch::default())
+        }
+        fn visit_whole_rows(
+            &self,
+            check_workspace: &dyn Fn(usize) -> Result<()>,
+            visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+        ) -> Option<Result<Batch>> {
+            Some((|| {
+                match self.scenario {
+                    Scenario::TransientDominates => {
+                        let text = "x".repeat(8 << 10);
+                        for i in 0..100u64 {
+                            visit(Feature::new(i + 1, Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Text(text.clone())]), 0)?;
+                        }
+                        check_workspace(40 << 20)?;
+                    }
+                    Scenario::RowsDominate => {
+                        let text = "x".repeat(40 << 10);
+                        for i in 0..100u64 {
+                            visit(Feature::new(i + 1, Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Text(text.clone())]), 0)?;
+                        }
+                        check_workspace(30 << 20)?;
+                    }
+                    Scenario::RecoveredProbeThenPushFail => {
+                        assert!(check_workspace(50 << 20).is_err());
+                        check_workspace(1 << 20)?;
+                        visit(
+                            Feature::new(1, Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Text("x".repeat(1 << 20))]),
+                            32 << 20,
+                        )?;
+                    }
+                    Scenario::RecoveredProbeThenOtherError => {
+                        assert!(check_workspace(50 << 20).is_err());
+                        return Err(DataError::Format("corrupt source".into()));
+                    }
+                }
+                Ok(Batch::default())
+            })())
+        }
+    }
+    let info = SourceInfo {
+        name: "probe".into(),
+        format: "Probe",
+        geometry_type: GeometryType::Point,
+        fields: vec![Field::new("t", FieldType::Text)],
+        extent: Extent::EMPTY,
+        count: Some(1000),
+        crs: String::new(),
+        indexed: false,
+        notes: crate::loss::Notes::default(),
+        zm_dropped: false,
+    };
+    let budget = 32u64 << 20;
+
+    let err = read_chunks(&ProbeSource { info: info.clone(), scenario: Scenario::TransientDominates }, budget, Some("over"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Read whole, it needs at least 41 MiB.") || err.contains("Read whole, it needs at least 42 MiB."), "{err}");
+    assert!(!err.contains("about "), "{err}");
+
+    let err =
+        read_chunks(&ProbeSource { info: info.clone(), scenario: Scenario::RowsDominate }, budget, Some("over")).unwrap_err().to_string();
+    assert!(err.contains("Read whole, it needs about ") && err.ends_with("judged from the first 10% read."), "{err}");
+    // Held was ~4 MiB (scaled ~40 MiB), nowhere near budget * 10 = 320 MiB.
+    let mib: u64 =
+        err.split("Read whole, it needs about ").nth(1).and_then(|s| s.split(" MiB").next()).and_then(|n| n.parse().ok()).unwrap();
+    assert!((35..=60).contains(&mib), "expected ~40 MiB, got {mib}: {err}");
+
+    let err = read_chunks(&ProbeSource { info: info.clone(), scenario: Scenario::RecoveredProbeThenPushFail }, budget, Some("over"))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err, DataError::Format("over".into()).to_string(), "{err}");
+
+    let err =
+        read_chunks(&ProbeSource { info, scenario: Scenario::RecoveredProbeThenOtherError }, budget, Some("over")).unwrap_err().to_string();
+    assert_eq!(err, DataError::Format("corrupt source".into()).to_string(), "{err}");
+}
+
 /// A source as its provider answers, counting its whole reads and the features it walks.
 struct Counted {
     inner: Box<dyn FeatureSource>,
@@ -1067,7 +1221,7 @@ fn linked_geojson_budget_counts_the_decoded_tree_beside_serialized_properties() 
     let budget = kept_bytes as u64 + (128 << 10);
     assert!(matches!(
         materialize_up_to(source.as_ref(), budget, "over the budget"),
-        Err(DataError::Format(e)) if e == "over the budget"
+        Err(DataError::Format(e)) if e.starts_with("over the budget Read whole, it needs ")
     ));
     let (ds, report) = materialize_up_to(source.as_ref(), budget + (1 << 20), "over the budget").unwrap();
     assert_eq!(ds.features.value(0, 0), &Value::Text(nested));
@@ -4541,7 +4695,9 @@ fn shapefile_complete_chunks_keep_all_rows_order_attributes_and_budget() {
     let expected = source.read(&Request::all()).unwrap();
     assert!(source.streams_chunks());
     // The shape and attribute read buffers alone take 2 MiB, before any rows are kept.
-    assert!(matches!(materialize_up_to(&source, 2 << 20, "test budget"), Err(DataError::Format(e)) if e == "test budget"));
+    assert!(
+        matches!(materialize_up_to(&source, 2 << 20, "test budget"), Err(DataError::Format(e)) if e.starts_with("test budget Read whole, it needs at least "))
+    );
     let (whole, report) = materialize_up_to(&source, 4 << 20, "test budget").unwrap();
     assert_eq!(whole.features.to_rows(), expected.features);
     assert!(report.messages.is_empty());

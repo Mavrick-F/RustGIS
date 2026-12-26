@@ -1984,7 +1984,9 @@ mod write_tests {
         let kept = loaded.features.held_bytes() as u64;
         assert!(kept < budget / 2, "the layer keeps {kept} bytes");
         let refused = super::super::materialize_up_to(source.as_ref(), kept - 1, "wide budget").map(|_| ()).map_err(|e| e.to_string());
-        assert_eq!(refused, Err(crate::DataError::Format("wide budget".into()).to_string()));
+        // Its own refusal, then what reading it whole needs (#4678 B7).
+        let said = crate::DataError::Format("wide budget Read whole, it needs ".into()).to_string();
+        assert!(refused.as_ref().is_err_and(|e| e.starts_with(&said)), "{refused:?}");
     }
 
     /// A point layer with points and multipoints (as a GeoJSON file gives) is written whole,
