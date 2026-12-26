@@ -1183,6 +1183,8 @@ pub fn open_path_with_crs(
         // Only large Shapefiles are read in place (see `shp`); `is_source_name` leaves them out.
         #[cfg(not(target_arch = "wasm32"))]
         "shp" => Ok(Box::new(shp::ShpSource::open_path(path, &name)?)),
+        #[cfg(not(target_arch = "wasm32"))]
+        "zip" => Ok(Box::new(shp::ShpSource::open_zip_member(path, layer, crs, None)?)),
         other => {
             let _ = (layer, saved);
             Err(DataError::Unsupported(other.to_string()))

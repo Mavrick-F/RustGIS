@@ -329,18 +329,7 @@ fn disk_space(folder: &Path) -> Option<(u64, u64)> {
     if let Some(space) = tests::DISK_SPACE.with(std::cell::Cell::get) {
         return Some(space);
     }
-    let there = folder.ancestors().find(|f| f.exists())?;
-    // Links resolved on Unix, where a disk is mounted on a folder. Windows' resolved form is
-    // `\\?\C:\…`, which no mount point (`C:\`) prefixes: there the path is only made absolute.
-    let there = if cfg!(unix) { fs::canonicalize(there).ok()? } else { std::path::absolute(there).ok()? };
-    let disks = sysinfo::Disks::new_with_refreshed_list_specifics(sysinfo::DiskRefreshKind::nothing().with_storage()).ok()?;
-    disks
-        .iter()
-        .filter(|d| there.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().as_os_str().len())
-        .map(|d| (d.available_space(), d.total_space()))
-        // A disk that says it holds nothing (some network and virtual ones) doesn't say.
-        .filter(|&(_, total)| total > 0)
+    dirs::disk_space(folder)
 }
 
 /// `bytes` for a person: in GiB from 1 GiB, else in MiB.

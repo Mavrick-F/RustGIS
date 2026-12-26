@@ -1961,3 +1961,244 @@ fn a_shapefile_too_large_to_read_whole_is_refused_before_its_index_is_built() {
         })
     });
 }
+
+fn zip_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let owned: Vec<(String, Vec<u8>)> = entries.iter().map(|(n, b)| ((*n).to_string(), b.to_vec())).collect();
+    crate::zip::write(&owned).unwrap()
+}
+
+/// A zip of the Shapefile at `shp` (its `.shx` and `.dbf` beside it) under `names`' stem.
+fn zip_shapefile(shp: &Path, stem: &str) -> Vec<u8> {
+    let part = |ext: &str| std::fs::read(shp.with_extension(ext)).unwrap();
+    zip_entries(&[(&format!("{stem}.shp"), &part("shp")), (&format!("{stem}.shx"), &part("shx")), (&format!("{stem}.dbf"), &part("dbf"))])
+}
+
+fn read_in_place(zip: &Path, stream: Option<bool>) -> crate::Result<Vec<crate::io::ZipLayerRead>> {
+    let file = crate::provenance::open(zip).unwrap();
+    let stream_opts = crate::io::ZipStreamOptions { stream, stream_above: 100_000 };
+    crate::io::read_zip_layers_file_in_place(zip, &file, &crate::io::CsvOptions::default(), None, stream_opts)
+}
+
+fn unpacked(root: &Path) -> usize {
+    std::fs::read_dir(root.join("zip-shp"))
+        .map_or(0, |d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("zip-shp-")).count())
+}
+
+/// A zipped Shapefile unpacked to be read in place reads as the same files unzipped, following a
+/// reordered `.shx`; its folder is private and named by nothing in the zip; reads record the zip,
+/// never the copy; a changed zip is no longer the one opened; and the copy goes with the layer.
+#[test]
+fn a_zipped_shapefile_unpacked_reads_as_unzipped_and_its_copy_goes_with_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let idx = tmp.path().join("idx");
+    let shp_path = tmp.path().join("sq.shp");
+    squares(&shp_path);
+    grow(&shp_path, 3, 9);
+    let mut entries = shx_entries(&shp_path);
+    entries.swap(0, 1);
+    set_shx(&shp_path, &entries);
+    let zip_path = tmp.path().join("parcels.zip");
+    std::fs::write(&zip_path, zip_shapefile(&shp_path, "../../evil/sq")).unwrap();
+
+    cache::with_index_dir(idx.clone(), || {
+        let (unzipped, unzipped_report) = crate::source::materialize(&ShpSource::open_path(&shp_path, "sq").unwrap()).unwrap();
+        let capture = crate::provenance::Capture::start();
+        let mut layers = read_in_place(&zip_path, Some(true)).unwrap();
+        let crate::io::ZipLayerRead::Streamed(streamed) = layers.remove(0) else { panic!("read whole") };
+        assert_eq!(streamed.member, "../../evil/sq.shp");
+        let dir = streamed.source.workspace_dir().unwrap().to_path_buf();
+        assert!(dir.starts_with(idx.join("zip-shp")), "{}", dir.display());
+        assert!(!tmp.path().join("evil").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(dir.join("layer.shp")).unwrap().mode() & 0o777, 0o600);
+        }
+        let (zipped, zipped_report) = crate::source::materialize(&streamed.source).unwrap();
+        assert_eq!(rows(&zipped), rows(&unzipped));
+        assert_eq!((zipped_report.messages, zipped_report.skipped), (unzipped_report.messages, unzipped_report.skipped));
+        let inputs = capture.inputs();
+        assert!(inputs.iter().any(|f| f.path.ends_with("parcels.zip")), "{inputs:?}");
+        assert!(inputs.iter().all(|f| !f.path.contains("zip-shp-")), "{inputs:?}");
+
+        assert!(streamed.source.same_as_opened().unwrap());
+        let modified = std::fs::metadata(&zip_path).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&zip_path).unwrap().set_modified(modified + std::time::Duration::from_secs(2)).unwrap();
+        assert!(!streamed.source.same_as_opened().unwrap(), "a changed zip is not the one opened");
+        drop(streamed);
+        assert!(!dir.exists());
+        assert_eq!(unpacked(&idx), 0);
+    });
+}
+
+/// Read in place, a zipped Shapefile gives the rows and notices it gives unzipped (a deleted
+/// record, a decimal comma, bad UTF-8, no `.shx`); a member failing its checksum or size, cut
+/// short or missing is an error that leaves nothing behind.
+#[test]
+fn a_zipped_shapefile_read_in_place_keeps_the_notices_and_the_zips_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let idx = tmp.path().join("idx");
+    let shp_path = tmp.path().join("cases.shp");
+    let mut ds =
+        Dataset::new("cases", GeometryType::Point, vec![Field::new("name", FieldType::Text), Field::new("amount", FieldType::Double)]);
+    for (i, name) in ["ok_row", "del_row", "comma", "bad_enc"].into_iter().enumerate() {
+        let x = i as f64;
+        ds.push(Some(Geometry::Point(Coord::new(x, x))), vec![Value::Text(name.into()), Value::Float(10.5 + x)]);
+    }
+    write_shapefile(&ds, &shp_path);
+    let _ = std::fs::remove_file(shp_path.with_extension("cpg"));
+    std::fs::remove_file(shp_path.with_extension("shx")).unwrap();
+    let mut dbf = std::fs::read(shp_path.with_extension("dbf")).unwrap();
+    let header = usize::from(u16::from_le_bytes([dbf[8], dbf[9]]));
+    let row = usize::from(u16::from_le_bytes([dbf[10], dbf[11]]));
+    dbf[header + row] = b'*';
+    let comma = &mut dbf[header + 2 * row..header + 3 * row];
+    let dot = comma.iter().position(|&b| b == b'.').unwrap();
+    comma[dot] = b',';
+    let bad = &mut dbf[header + 3 * row..header + 4 * row];
+    let at = bad.windows(7).position(|w| w == b"bad_enc").unwrap();
+    bad[at] = 0xFF;
+    std::fs::write(shp_path.with_extension("dbf"), &dbf).unwrap();
+    let shp = std::fs::read(&shp_path).unwrap();
+    let write_zip = |name: &str, bytes: Vec<u8>| {
+        let path = tmp.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+
+    cache::with_index_dir(idx.clone(), || {
+        let (unzipped, unzipped_report) = crate::source::materialize(&ShpSource::open_path(&shp_path, "cases").unwrap()).unwrap();
+        assert_eq!(unzipped.features.len(), 3);
+        let losses: Vec<_> = unzipped_report.messages.iter().filter_map(|n| n.loss).collect();
+        assert!(losses.contains(&crate::loss::LossCode::DroppedValue) && losses.contains(&crate::loss::LossCode::ChangedEncoding));
+        let good = write_zip("cases.zip", zip_entries(&[("cases.shp", &shp), ("cases.dbf", &dbf)]));
+        let crate::io::ZipLayerRead::Streamed(streamed) = read_in_place(&good, Some(true)).unwrap().remove(0) else { panic!("read whole") };
+        let (zipped, zipped_report) = crate::source::materialize(&streamed.source).unwrap();
+        assert_eq!(rows(&zipped), rows(&unzipped));
+        assert_eq!((zipped_report.messages, zipped_report.skipped), (unzipped_report.messages, unzipped_report.skipped));
+        drop(streamed);
+
+        // The `.shp`'s checksum, then its size: the central and local headers each carry both.
+        let crc = crate::zip::crc32(&shp).to_le_bytes();
+        let size = u32::try_from(shp.len()).unwrap().to_le_bytes();
+        let damaged = |field: usize| {
+            let mut zip = zip_entries(&[("cases.shp", &shp), ("cases.dbf", &dbf)]);
+            let at: Vec<usize> = (0..zip.len() - 12).filter(|&i| zip[i..i + 4] == crc && zip[i + 8..i + 12] == size).collect();
+            assert_eq!(at.len(), 2);
+            for i in at {
+                zip[i + field] ^= 0x01;
+            }
+            zip
+        };
+        for (name, bytes, says) in [
+            ("crc.zip", damaged(0), "checksum"),
+            ("size.zip", damaged(8), ""),
+            ("short.zip", zip_entries(&[("cases.shp", &shp), ("cases.dbf", &dbf[..10])]), ""),
+            ("no-dbf.zip", zip_entries(&[("cases.shp", &shp)]), ""),
+        ] {
+            let path = write_zip(name, bytes);
+            let err = read_in_place(&path, Some(true)).map(|_| ()).expect_err(name).to_string();
+            assert!(err.contains(says), "{name}: {err}");
+            assert_eq!(unpacked(&idx), 0, "{name}");
+        }
+    });
+}
+
+/// Cancel at any point of an unpack stops it and leaves nothing behind.
+#[test]
+fn a_cancelled_unpack_leaves_nothing_behind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let idx = tmp.path().join("idx");
+    let shp_path = tmp.path().join("sq.shp");
+    squares(&shp_path);
+    let zip_path = tmp.path().join("sq.zip");
+    std::fs::write(&zip_path, zip_shapefile(&shp_path, "sq")).unwrap();
+    cache::with_index_dir(idx.clone(), || {
+        let mut cancelled = 0;
+        for checks in 0..500 {
+            let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(checks), ..Default::default() });
+            let read = {
+                let _probe = crate::progress::install(Some(probe));
+                read_in_place(&zip_path, Some(true))
+            };
+            match read {
+                Err(_) => {
+                    cancelled += 1;
+                    assert_eq!(unpacked(&idx), 0, "after {checks} checks");
+                }
+                Ok(layers) => {
+                    assert!(matches!(layers.first(), Some(crate::io::ZipLayerRead::Streamed(_))));
+                    break;
+                }
+            }
+        }
+        assert!(cancelled > 0);
+    });
+}
+
+/// Too little free space, the folder's limit, a write that fails partway and no cache folder
+/// outside the temporary one each read the zip as before, with a notice, and leave nothing behind.
+/// `stream: false`, and a zip below [`UNPACK_ABOVE`] unless asked, read whole without one.
+#[test]
+fn a_zipped_shapefile_that_cant_be_unpacked_is_read_whole_with_a_notice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let idx = tmp.path().join("idx");
+    let shp_path = tmp.path().join("sq.shp");
+    squares(&shp_path);
+    let zip_path = tmp.path().join("sq.zip");
+    std::fs::write(&zip_path, zip_shapefile(&shp_path, "sq")).unwrap();
+    let whole = |stream: Option<bool>| {
+        let Some(crate::io::ZipLayerRead::Whole(layer)) = read_in_place(&zip_path, stream).unwrap().into_iter().next() else {
+            panic!("not read whole")
+        };
+        assert_eq!(layer.dataset.features.len(), 10);
+        layer.report.messages.iter().find(|m| m.text.contains("not read in place")).map(|m| m.text.clone())
+    };
+    cache::with_index_dir(idx.clone(), || {
+        let low = crate::dirs::with_disk_space((10 << 20, 100 << 20), || whole(Some(true))).unwrap();
+        assert!(low.contains("MiB free"), "{low}");
+        let limit = unpack::with_limits(1 << 20, u64::MAX, || whole(Some(true))).unwrap();
+        assert!(limit.contains("of a limit of"), "{limit}");
+        let full = unpack::with_limits(u64::MAX, 100, || whole(Some(true))).unwrap();
+        assert!(full.contains("disk full"), "{full}");
+        assert_eq!(unpacked(&idx), 0);
+        assert_eq!(whole(Some(false)), None);
+        assert_eq!(whole(None), None);
+    });
+    cache::with_index_dir(cache::index_fallback_dir(), || {
+        assert!(whole(Some(true)).unwrap().contains("no cache folder"));
+    });
+}
+
+/// What an ended process left is removed; a running one's folder stays.
+#[test]
+fn unpacked_copies_an_ended_process_left_are_removed_and_live_ones_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let idx = tmp.path().join("idx");
+    let shp_path = tmp.path().join("sq.shp");
+    squares(&shp_path);
+    let zip_path = tmp.path().join("sq.zip");
+    std::fs::write(&zip_path, zip_shapefile(&shp_path, "sq")).unwrap();
+    cache::with_index_dir(idx.clone(), || {
+        let crate::io::ZipLayerRead::Streamed(live) = read_in_place(&zip_path, Some(true)).unwrap().remove(0) else { panic!("read whole") };
+        let live_dir = live.source.workspace_dir().unwrap().to_path_buf();
+        // One whose owner ended after locking it, one that ended before.
+        let root = idx.join("zip-shp");
+        let ended = root.join("zip-shp-ended");
+        std::fs::create_dir(&ended).unwrap();
+        std::fs::write(ended.join("owner.lock"), b"RustGIS zip-shp workspace v1\n").unwrap();
+        std::fs::write(ended.join("layer.shp"), b"partial").unwrap();
+        std::fs::create_dir(root.join("zip-shp-unlocked")).unwrap();
+        assert_eq!(unpack::cleanup_abandoned_in(&root).unwrap(), 2);
+        assert_eq!(unpacked(&idx), 1);
+        assert_eq!(crate::source::materialize(&live.source).unwrap().0.features.len(), 10);
+        // The next unpack sweeps too.
+        std::fs::create_dir(root.join("zip-shp-unlocked")).unwrap();
+        let second = read_in_place(&zip_path, Some(true)).unwrap();
+        assert_eq!(unpacked(&idx), 2);
+        drop((live, second));
+        assert!(!live_dir.exists());
+        assert_eq!(unpacked(&idx), 0);
+    });
+}

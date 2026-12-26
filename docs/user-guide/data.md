@@ -1746,6 +1746,15 @@ another RustGIS window, and files it couldn't remove, without a readable lease o
 system; and a folder it couldn't empty, without stopping at it. With RustGIS closed, the folder
 can also be deleted by hand.
 
+On the desktop, a zipped Shapefile that would be read in place unzipped (and unpacks to 32 MiB
+or more) is unpacked once into a private folder, `zip-shp` in the index folder, and read there in
+place, with the zip's size and checksum checks; Add Data's `"stream": false` reads it whole
+instead. Its saved path, inputs and reload stay the zip's. The copy goes when the layer and its
+Undo steps do, and one an ended RustGIS left behind goes at the next start; it is never reused,
+so a changed zip is unpacked again. Without room on the disk, past 8 GiB of unpacked copies, or
+with the index folder in the system's temporary folder, the zip is read whole as before, and a
+notice says why.
+
 Idle indexes are evicted in least-recently-used order. Open readers and builders hold
 operating-system leases, so another instance cannot evict their indexes; active files can
 temporarily exceed the budget. An index larger than the budget is session-only. Building an
