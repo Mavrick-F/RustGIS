@@ -4591,6 +4591,8 @@ fn scoped_background_read_declarations_have_the_reviewed_ids() {
         [
             "analysis.route",
             "analysis.simulate",
+            "data.explore",
+            "data.profile",
             "data.similar",
             "edit.addBox",
             "edit.addCircle",

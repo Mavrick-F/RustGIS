@@ -2346,6 +2346,9 @@ infinity or other text) are left out and counted in a notice
 ([`dropped.value`](loss-codes.md#dropped.value)); empty values are skipped. Embeddings also
 compares and standardizes numeric values over every resident row; the selection supplies its
 reference when `row` is omitted or null.
+On the desktop, Data Engineering and Exploratory Analysis read the rows in the background with
+progress and **Cancel**; when the layer changes meanwhile (its name, rows, fields or definition
+query), nothing is shown and the run says to ask again.
 An explicit `row` must be a zero-based whole number in the layer. `count` must be a whole number
 from 1 to 1000; omitting it or passing null uses 10. Invalid values are refused without changing
 selection.

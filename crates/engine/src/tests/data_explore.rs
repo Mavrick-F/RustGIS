@@ -429,3 +429,35 @@ fn a_profile_of_clean_values_and_text_fields_says_nothing() {
     assert_eq!(res["fields"][0]["mean"], 2.0, "{res}");
     assert!(said(&s, mark).is_empty(), "{:?}", said(&s, mark));
 }
+
+/// Read ahead on a thread of the desktop app's, a profile and an exploration answer and say what
+/// they do when read here; a layer changed meanwhile is asked for again (#5768).
+#[test]
+fn a_profile_and_an_exploration_read_ahead_land_as_read_here() {
+    let control = rustgis_analysis::control::Control::new;
+    for command in ["data.profile", "data.explore"] {
+        let mut s = floats("odd", &[("v", broken()), ("ok", clean())]);
+        let p = json!({"layer": "odd"});
+        let mark = s.notice_mark();
+        let here = s.run(command, &p).unwrap();
+        let told = said(&s, mark);
+        assert_eq!(told.len(), 1, "{told:?}");
+
+        let read = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap().run(&control()).unwrap();
+        let mark = s.notice_mark();
+        assert_eq!(crate::cmd::reads::read_land(&mut s, read).unwrap(), here);
+        assert_eq!(said(&s, mark), told);
+
+        let read = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap().run(&control()).unwrap();
+        s.run("edit.setValue", &json!({"layer": "odd", "row": 0, "field": "ok", "value": 9})).unwrap();
+        let mark = s.notice_mark();
+        let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+        assert_eq!(error, "odd: the layer changed while its values were read: ask again");
+        assert_eq!(said(&s, mark), [(error, None)]);
+
+        let read = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap().run(&control()).unwrap();
+        s.run("layer.defineProjection", &json!({"layer": "odd", "crs": "EPSG:3857"})).unwrap();
+        let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+        assert_eq!(error, "odd: the layer changed while its values were read: ask again");
+    }
+}

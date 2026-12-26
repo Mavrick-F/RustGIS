@@ -249,6 +249,8 @@ impl Session {
                 | "table.statistics"
                 | "info.chart"
                 | "data.similar"
+                | "data.profile"
+                | "data.explore"
                 | "raster.imageGrid"
                 | "raster.spectral"
                 | "raster.scaled"

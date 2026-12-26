@@ -131,23 +131,16 @@ pub fn commands() -> Vec<C> {
             .params(
             r#"{"layer": polygons, "count"?: points per polygon (default 100: above 100000 is capped at 100000, with a notice), "seed"?: number, "field"?: numeric field (count per polygon from it, scaled by "rate", also at most 100000), "rate"?: number, "name"?: output}"#,
         ),
-        C::new("data.profile", "Data Engineering", "Analyze › Workflows", |s, p| {
-            // All resident rows: completeness profiling is independent of map filters/selection.
-            let ds = feature_ds(s, p)?;
-            let id = s.layer_id(p)?;
-            let rows: Vec<Value> = network::profile_fields(ds)
-                .into_iter()
-                .map(|f| json!({"field": f.name, "type": f.ty, "count": f.count, "nulls": f.nulls, "distinct": f.distinct, "truncated": f.truncated, "min": f.min, "max": f.max, "mean": f.mean, "top": f.top}))
-                .collect();
-            let answer = json!({"layer": ds.name, "features": ds.features.len(), "fields": rows});
-            say_profile_left_out(s, id, profile_left_out(feature_ds(s, p)?));
-            // The features profiled are the part of a layer read in place that was read for the view.
-            super::select::say_streamed_checked(s, id, super::select::Checked::Analysis);
-            Ok(answer)
-        }).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("data.profile", "Data Engineering", "Analyze › Workflows", |s, p| rows_read(s, "data.profile", p, profile_rows))
+        .scoped_read(crate::ScopedRead::Native)
+        .read_ahead("Data Engineering", true, |s, p, _| Ok(rows_ahead(s, "data.profile", "Data Engineering", p, profile_rows).into()))
+        .roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(r#"{"layer"?} → a notice when a numeric field's min, max and mean leave out values that aren't finite numbers: NaN, infinity, or text that isn't a number"#),
-        C::new("data.explore", "Exploratory Analysis", "Analyze › Workflows", explore).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("data.explore", "Exploratory Analysis", "Analyze › Workflows", |s, p| rows_read(s, "data.explore", p, explore_rows))
+            .scoped_read(crate::ScopedRead::Native)
+            .read_ahead("Exploratory Analysis", true, |s, p, _| Ok(rows_ahead(s, "data.explore", "Exploratory Analysis", p, explore_rows).into()))
+            .roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number} → only the features the layer's definition query keeps, reporting rows, definitionQuery and hiddenByQuery (and a notice when rows are left out, or values that aren't finite numbers: NaN, infinity, or text that isn't a number)"#),
         C::new("data.similar", "Embeddings", "Analyze › Workflows", super::similar::run).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -163,36 +156,112 @@ pub fn commands() -> Vec<C> {
 }
 
 /// A value a numeric field's statistics leave out, by the rule of `table.statistics`' `skipped`:
-/// NaN, infinity or text that isn't a number. Blank text is empty, as null is.
+/// NaN, infinity or text that isn't a number. Blank text is empty, as null is. A profile counts by
+/// the same rule (`profile_fields` in the analysis crate): the two must stay the same.
 fn left_out(v: ValueRef<'_>) -> bool {
     v.as_f64().is_none() && !v.is_null() && !super::table_stats::is_empty_text(v)
 }
 
-/// The numeric fields whose `min`, `max` and `mean` in `data.profile` leave values out, with how
-/// many each does. Other fields are profiled as they are, so nothing of theirs is lost.
-fn profile_left_out(ds: &Dataset) -> Vec<(String, usize)> {
-    let numeric = ds.fields.iter().enumerate().filter(|(_, f)| f.ty.is_numeric());
-    numeric
-        .map(|(fi, f)| (f.name.clone(), (0..ds.features.len()).filter(|r| left_out(ds.value(*r, fi))).count()))
-        .filter(|(_, n)| *n > 0)
-        .collect()
+/// What Data Engineering or Exploratory Analysis found in a layer's rows, and what it says as it
+/// lands: each notice with the loss it reports, if any.
+struct RowsRead {
+    answer: Value,
+    notices: Vec<(Option<rustgis_data::loss::LossCode>, crate::notice_text::NoticeText)>,
+    /// How the features looked at are said of a layer read in place, which holds only a part.
+    checked: super::select::Checked,
 }
 
-fn say_profile_left_out(s: &mut Session, id: u32, affected: Vec<(String, usize)>) {
-    if affected.is_empty() {
-        return;
+/// Works out one of the two from a layer by itself, with progress and Cancel.
+type RowsWork = fn(&rustgis_map::Layer, &Value) -> Result<RowsRead, String>;
+
+/// One of the two made ahead: the layer it read, whose rows are shared with the map's, not copied,
+/// and what it was asked.
+struct RowsAhead {
+    layer: rustgis_map::Layer,
+    asked: Value,
+    read: Result<RowsRead, String>,
+    /// Keeps the rows in Undo's memory budget while the read holds them.
+    _retained: crate::undo_memory::ReadRows,
+}
+
+/// The feature layer `p` names.
+fn feature_layer<'a>(s: &'a Session, p: &Value) -> Result<&'a rustgis_map::Layer, String> {
+    let l = s.map().layer(s.layer_id(p)?).ok_or("no such layer")?;
+    if l.is_raster() { Err("this works on feature layers".into()) } else { Ok(l) }
+}
+
+/// The read `command` makes before it runs in the desktop app: on a thread of its own, with
+/// progress and Cancel. A request that is wrong gives nothing: the command says why.
+fn rows_ahead(s: &Session, command: &'static str, name: &'static str, p: &Value, work: RowsWork) -> Option<super::reads::ReadWork> {
+    let layer = feature_layer(s, p).ok()?.clone();
+    let retained = s.undo_memory.readers().retain(layer.dataset.features.pieces().collect());
+    let p = p.clone();
+    Some(super::reads::ahead(name, format!("{command}:{}", layer.id), move || {
+        let read = work(&layer, &p);
+        RowsAhead { layer, asked: p, read, _retained: retained }
+    }))
+}
+
+/// Answers `command` with the read made ahead ([`rows_ahead`]), which the pane, MCP and the
+/// Assistant ask for. Called any other way it reads the rows here, on the caller's thread: the
+/// command line and Python have no window, the browser no thread, and a task, a notebook or a plugin
+/// runs its commands in order (#5670).
+fn rows_read(s: &mut Session, command: &'static str, p: &Value, work: RowsWork) -> CmdResult {
+    let id = feature_layer(s, p)?.id;
+    let ahead = super::reads::take::<RowsAhead>(s, &format!("{command}:{id}"));
+    let l = feature_layer(s, p)?;
+    let read = match ahead {
+        Some(RowsAhead { layer: was, asked, read, .. })
+            if asked == *p
+                && was.name == l.name
+                && was.dataset.features.shares(&l.dataset.features)
+                && was.dataset.fields == l.dataset.fields
+                // Define Projection changes no row, but a definition query may measure lengths.
+                && was.dataset.coord_crs() == l.dataset.coord_crs()
+                && was.definition_query == l.definition_query =>
+        {
+            read?
+        }
+        // Reading again here would hold the window: the read made on its thread is dropped.
+        Some(RowsAhead { asked, .. }) if asked != *p => return Err(format!("{}: the read was asked for other values: ask again", l.name)),
+        Some(_) => return Err(format!("{}: the layer changed while its values were read: ask again", l.name)),
+        None => work(l, p)?,
+    };
+    for (loss, text) in read.notices {
+        match loss {
+            Some(code) => s.notify_loss(code, text),
+            None => s.notify_text(text, false),
+        }
     }
-    let Some(layer) = s.map().layer(id).map(|l| l.name.clone()) else { return };
+    super::select::say_streamed_checked(s, id, read.checked);
+    Ok(read.answer)
+}
+
+/// Data Engineering: every row the layer holds, whatever its query, filters and selection.
+fn profile_rows(l: &rustgis_map::Layer, _: &Value) -> Result<RowsRead, String> {
     use crate::notice_text::NoticeText;
-    let count = affected.iter().map(|(_, n)| n).sum::<usize>().to_string();
-    let names = NoticeText::list_capped(affected.iter().map(|(name, _)| format!("'{name}'").into()).collect());
-    s.notify_loss(
-        rustgis_data::loss::LossCode::DroppedValue,
-        NoticeText::format(
-            "{layer}: {count} value(s) in {fields} that aren't finite numbers (NaN, infinity or other text) left out of the min, max and mean",
-            [("layer", layer.into()), ("count", count.into()), ("fields", names)],
-        ),
-    );
+    let ds = &l.dataset;
+    let fields = network::profile_fields(ds)?;
+    let affected: Vec<_> = fields.iter().filter(|f| f.left_out > 0).collect();
+    let notices = if affected.is_empty() {
+        Vec::new()
+    } else {
+        let count = affected.iter().map(|f| f.left_out).sum::<usize>().to_string();
+        let names = NoticeText::list_capped(affected.iter().map(|f| format!("'{}'", f.name).into()).collect());
+        vec![(
+            Some(rustgis_data::loss::LossCode::DroppedValue),
+            NoticeText::format(
+                "{layer}: {count} value(s) in {fields} that aren't finite numbers (NaN, infinity or other text) left out of the min, max and mean",
+                [("layer", l.name.clone().into()), ("count", count.into()), ("fields", names)],
+            ),
+        )]
+    };
+    let rows: Vec<Value> = fields
+        .into_iter()
+        .map(|f| json!({"field": f.name, "type": f.ty, "count": f.count, "nulls": f.nulls, "distinct": f.distinct, "truncated": f.truncated, "min": f.min, "max": f.max, "mean": f.mean, "top": f.top}))
+        .collect();
+    let answer = json!({"layer": ds.name, "features": ds.features.len(), "fields": rows});
+    Ok(RowsRead { answer, notices, checked: super::select::Checked::Analysis })
 }
 
 fn feature_ds<'a>(s: &'a Session, p: &Value) -> Result<&'a Dataset, String> {
@@ -5660,20 +5729,10 @@ pub(super) fn numeric_fields(ds: &Dataset, p: &Value) -> Result<Vec<usize>, Stri
 /// through `Layer::query_rows` as the map reads them. On a layer that holds all its rows this
 /// matches `table.statistics`; on a windowed layer a query on `@row_number` counts from the
 /// window's source offset here, as on the map, while `table.statistics` counts resident rows.
-fn explore(s: &mut Session, p: &Value) -> CmdResult {
-    let (id, has_query, answer) = explore_rows(s, p)?;
-    // The features explored are the part of a layer read in place that was read for the view.
-    let what = if has_query { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis };
-    super::select::say_streamed_checked(s, id, what);
-    Ok(answer)
-}
-
-fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String> {
-    let id = s.layer_id(p)?;
-    let l = s.map().layer(id).ok_or("no such layer")?;
-    if l.is_raster() {
-        return Err("this works on feature layers".into());
-    }
+fn explore_rows(l: &rustgis_map::Layer, p: &Value) -> Result<RowsRead, String> {
+    use rustgis_data::progress;
+    let cancelled = |e: rustgis_data::DataError| e.to_string();
+    let mut notices = Vec::new();
     let ds = &l.dataset;
     let fields = numeric_fields(ds, p)?;
     if fields.is_empty() {
@@ -5685,11 +5744,18 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
         Ok(query) => (query.is_filtered(), None),
         Err(error) => (false, Some(error)),
     };
+    // Usually found already: the map keeps the rows it drew the layer by, which this copy of it
+    // shares. When it has to be worked out here, Cancel is looked at only once that is done.
     let kept = if has_query { l.query_rows(ds) } else { None };
+    progress::check().map_err(cancelled)?;
     let mut hidden = 0usize;
     let mut cols: Vec<Vec<Option<f64>>> = fields.iter().map(|_| Vec::new()).collect();
     let mut skipped = vec![0usize; fields.len()];
+    progress::begin(total_rows);
     for r in 0..total_rows {
+        if r % 1024 == 0 {
+            progress::step((total_rows - r).min(1024)).map_err(cancelled)?;
+        }
         if !kept.as_deref().is_none_or(|k| k.get(r).copied().unwrap_or(false)) {
             hidden += 1;
             continue;
@@ -5709,6 +5775,7 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
         .iter()
         .zip(&cols)
         .map(|(fi, c)| {
+            progress::check().map_err(cancelled)?;
             let v: Vec<f64> = c.iter().flatten().copied().collect();
             let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(*x), b.max(*x)));
             let mut counts = vec![0usize; bins];
@@ -5718,9 +5785,9 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
                     *c += 1;
                 }
             }
-            json!({"field": ds.fields.get(*fi).map(|f| f.name.clone()), "min": lo, "max": hi, "counts": counts})
+            Ok(json!({"field": ds.fields.get(*fi).map(|f| f.name.clone()), "min": lo, "max": hi, "counts": counts}))
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     let corr = |a: &[Option<f64>], b: &[Option<f64>]| -> Option<f64> {
         let pairs: Vec<(f64, f64)> = a.iter().zip(b).filter_map(|(x, y)| Some(((*x)?, (*y)?))).collect();
         let n = pairs.len() as f64;
@@ -5732,7 +5799,13 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
             pairs.iter().fold((0.0, 0.0, 0.0), |(a, b, c), (x, y)| (a + (x - mx) * (y - my), b + (x - mx).powi(2), c + (y - my).powi(2)));
         (sxx > 0.0 && syy > 0.0).then(|| sxy / (sxx * syy).sqrt())
     };
-    let matrix: Vec<Vec<Option<f64>>> = cols.iter().map(|a| cols.iter().map(|b| corr(a, b)).collect()).collect();
+    // Cancel is looked at between two fields: one pair is a single pass over the rows.
+    progress::begin(cols.len().saturating_mul(cols.len()));
+    let pair = |a: &[Option<f64>], b: &[Option<f64>]| -> Result<Option<f64>, String> {
+        progress::step(1).map_err(cancelled)?;
+        Ok(corr(a, b))
+    };
+    let matrix: Vec<Vec<Option<f64>>> = cols.iter().map(|a| cols.iter().map(|b| pair(a, b)).collect()).collect::<Result<_, _>>()?;
     let layer_name = l.name.clone();
     // A field asked for twice is counted once.
     let counted = fields.iter().zip(field_names.iter().zip(&skipped)).enumerate();
@@ -5744,19 +5817,19 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
         use crate::notice_text::NoticeText;
         let count = affected.iter().map(|(_, n)| n).sum::<usize>().to_string();
         let names = NoticeText::list_capped(affected.iter().map(|(name, _)| format!("'{name}'").into()).collect());
-        s.notify_loss(
-            rustgis_data::loss::LossCode::DroppedValue,
+        notices.push((
+            Some(rustgis_data::loss::LossCode::DroppedValue),
             NoticeText::format(
                 "{layer}: {count} value(s) in {fields} that aren't finite numbers (NaN, infinity or other text) left out of the exploration",
                 [("layer", layer_name.clone().into()), ("count", count.into()), ("fields", names)],
             ),
-        );
+        ));
     }
     if let Some(error) = query_error {
         use crate::notice_text::NoticeText;
         let detail = NoticeText::format("{layer}: {error}", [("layer", layer_name.clone().into()), ("error", error.into())]);
         if let Some(notice) = NoticeText::unreadable_queries(1, vec![detail]) {
-            s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+            notices.push((Some(rustgis_data::loss::LossCode::AssumedNoQuery), notice));
         }
     }
     if hidden > 0 {
@@ -5772,26 +5845,24 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
                 field_names.len().to_string(),
             )
         };
-        s.notify_text(
+        notices.push((
+            None,
             NoticeText::format(
                 template,
                 [("layer", layer_name.into()), ("fields", fields_arg.into()), ("count", hidden.to_string().into())],
             ),
-            false,
-        );
+        ));
     }
-    Ok((
-        id,
-        has_query,
-        json!({
-            "histograms": hist,
-            "fields": field_names,
-            "correlation": matrix,
-            "rows": kept_rows,
-            "definitionQuery": has_query,
-            "hiddenByQuery": hidden,
-        }),
-    ))
+    let answer = json!({
+        "histograms": hist,
+        "fields": field_names,
+        "correlation": matrix,
+        "rows": kept_rows,
+        "definitionQuery": has_query,
+        "hiddenByQuery": hidden,
+    });
+    let checked = if has_query { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis };
+    Ok(RowsRead { answer, notices, checked })
 }
 
 /// Converts text on the caller's thread for scripts and browser downloads. A streamed layer

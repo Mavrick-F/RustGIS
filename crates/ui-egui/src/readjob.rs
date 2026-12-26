@@ -169,6 +169,8 @@ enum Completion {
     WorkflowSimilar(u64),
     WorkflowRoute(u64),
     WorkflowSimulation(u64),
+    /// Data Engineering or Exploratory Analysis, by its command.
+    WorkflowRows(&'static str, u64),
     WorkflowSight(u64),
     Profile(u64),
     WorkflowGeoref(u64),
@@ -194,6 +196,7 @@ impl Completion {
             Self::WorkflowSimilar(request) => crate::analysispane::similar_ran(app, request, result),
             Self::WorkflowRoute(request) => crate::analysispane::route_ran(app, request, result),
             Self::WorkflowSimulation(request) => crate::analysispane::simulation_ran(app, request, result),
+            Self::WorkflowRows(command, request) => crate::analysispane::rows_ran(app, command, request, result),
             Self::WorkflowSight(request) => crate::analysispane::sight_ran(app, request, result),
             Self::Profile(request) => crate::workspacepanes::profile_ran(app, request, result),
             Self::WorkflowGeoref(request) => crate::analysispane::georef_ran(app, request, result),
@@ -278,6 +281,12 @@ pub(crate) fn run_workflow_route(app: &mut RustGisApp, p: Value, request: u64) -
 /// Gives the simulated points to the Simulation section request that asked for them.
 pub(crate) fn run_workflow_simulation(app: &mut RustGisApp, p: Value, request: u64) -> Result<Value, String> {
     run_presented(app, "analysis.simulate", p, Some(Completion::WorkflowSimulation(request)), None, None)
+}
+
+/// Gives a profile or an exploration of a layer (`command`, `data.profile` or `data.explore`) to the
+/// Workflows section request that asked for it.
+pub(crate) fn run_workflow_rows(app: &mut RustGisApp, command: &'static str, p: Value, request: u64) -> Result<Value, String> {
+    run_presented(app, command, p, Some(Completion::WorkflowRows(command, request)), None, None)
 }
 
 /// Gives a line of sight to the pane request that asked for it.
@@ -395,6 +404,8 @@ fn run_presented(
                 | "table.statistics"
                 | "info.chart"
                 | "data.similar"
+                | "data.profile"
+                | "data.explore"
                 | "raster.imageGrid"
                 | "raster.spectral"
                 | "raster.scaled"
@@ -559,12 +570,19 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
     };
     let params = params.clone();
     let archive = matches!(command, "map.reloadTiles" | "map.repairTiles").then(|| reads::archive_target(&app.session, &params)).flatten();
-    let layer =
-        matches!(command, "table.statistics" | "info.chart" | "data.similar" | "layer.sizeBy" | "analysis.route" | "analysis.simulate")
-            .then(|| {
-                app.session.layer_id(&params).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone()))
-            })
-            .flatten();
+    let layer = matches!(
+        command,
+        "table.statistics"
+            | "info.chart"
+            | "data.similar"
+            | "data.profile"
+            | "data.explore"
+            | "layer.sizeBy"
+            | "analysis.route"
+            | "analysis.simulate"
+    )
+    .then(|| app.session.layer_id(&params).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
+    .flatten();
     let what =
         layer.as_ref().map(|(_, name)| name.clone()).or_else(|| archive.as_ref().map(|(_, tile)| tile.name.clone())).unwrap_or_default();
     let asked = Asked {
@@ -684,6 +702,8 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "table.statistics") => tl_raw!("Column Statistics"),
         (true, "info.chart") => tl_raw!("Chart a Layer"),
         (true, "data.similar") => tl_raw!("Find Similar"),
+        (true, "data.profile") => tl_raw!("Data Engineering"),
+        (true, "data.explore") => tl_raw!("Exploratory Analysis"),
         (true, "analysis.route") => tl_raw!("Network Analysis"),
         (true, "analysis.simulate") => tl_raw!("Simulation"),
         (true, "labels.report") => tl_raw!("Label Report"),
