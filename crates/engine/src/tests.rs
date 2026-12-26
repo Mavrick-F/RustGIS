@@ -189,6 +189,8 @@ mod feature_heights;
 mod held_layers;
 #[path = "tests/polygon_on_left.rs"]
 mod polygon_on_left;
+#[path = "tests/zm_exports.rs"]
+mod zm_exports;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/engineering_crs.rs"]
@@ -10077,12 +10079,13 @@ const PINNED_LEGEND_NOTICES: [u64; 6] = [
     0xbeac_65b5_9e45_eda0, // 5: no-data rows, what the frame draws, and said again once shorter
     0x7010_ddb2_f99e_6f4a, // 6: three columns, too narrow only
 ];
-/// The answer and the layout of each of its publications, in turn.
+/// The answer and the layout of each of its publications, in turn (updated after Proportional
+/// Symbols' middle legend row switched from 0.707 to `scaled_size`'s exact `sqrt(0.5)`).
 #[cfg(not(target_arch = "wasm32"))]
 const PINNED_PUBLICATIONS: [u64; 3] = [
-    0x975c_564c_cd22_6e09, // the default: two columns
-    0xd042_13d6_dfca_489f, // a panel: one column
-    0xb6ba_991c_c801_6290, // a thesis's half page: three columns
+    0xb138_5d7a_cc7d_fb09, // the default: two columns
+    0xe7b6_a5ec_0e9b_2709, // a panel: one column
+    0xb62f_d36d_0c42_eef2, // a thesis's half page: three columns
 ];
 
 /// What main says about a legend's fit in its box, word for word, as added and when made 12 mm
@@ -15217,7 +15220,7 @@ fn saving_kept_conflicts_counts_numbers_written_as_null_and_refuses_bad_shapes()
         let done = s.run("project.saveAs", &json!({"path": path}));
         (done, s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>())
     };
-    let point = |x: f64| Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(x, 1.0)));
+    let point = |x: f64| Some(rustgis_data::Shape::flat(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(x, 1.0))));
     s.project.offline_areas[0].conflicts = vec![kept(vec![("population".into(), rustgis_data::Value::Int(10))], point(1.0)).into()];
     let (done, notices) = said(&mut s);
     assert!(done.is_ok() && notices.iter().all(|n| !n.contains("written as null")), "{notices:?}");
@@ -18712,6 +18715,44 @@ fn select_all_and_switch_on_a_streamed_layer_say_how_much_they_covered() {
             "{command}: {notices:?}"
         );
     }
+    // A filter hiding all resident rows distinguishes drawn from read features.
+    s.run("layer.displayFilters", &json!({"layer": layer, "filters": [{"where": "1 = 0"}]})).unwrap();
+    for (command, verb) in [("select.all", "selected"), ("select.switch", "switched")] {
+        let mark = s.notice_mark();
+        s.run(command, &json!({"layer": layer})).unwrap();
+        assert!(s.map().layer(layer).unwrap().selection.is_empty(), "{command} with 1 = 0");
+        let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(notices.len(), 1, "{command} filtered: {notices:?}");
+        assert!(
+            notices[0].contains("selectall")
+                && notices[0].contains(&format!("0 of the {read} features read for the view (of 2500 total) were {verb}"))
+                && notices[0].contains("layer.loadAll"),
+            "{command} filtered: {notices:?}"
+        );
+    }
+    s.run("layer.displayFilters", &json!({"layer": layer, "filters": []})).unwrap();
+    // Unknown-total streamed layer with a filter hiding resident rows.
+    let unknown_id = s.map().layers.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+    let mut unknown = rustgis_map::Layer::new_streamed(unknown_id, rustgis_map::source::SourceLayer::default());
+    unknown.name = "mystery".into();
+    unknown.dataset.fields.push(rustgis_data::Field::new("x", rustgis_data::FieldType::Integer));
+    unknown.dataset.push(None, vec![rustgis_data::Value::Int(1)]);
+    unknown.dataset.push(None, vec![rustgis_data::Value::Int(2)]);
+    s.map_mut().layers.push(unknown);
+    s.run("layer.displayFilters", &json!({"layer": unknown_id, "filters": [{"where": "x = 1"}]})).unwrap();
+    for (command, verb) in [("select.all", "selected"), ("select.switch", "switched")] {
+        let mark = s.notice_mark();
+        s.run(command, &json!({"layer": unknown_id})).unwrap();
+        let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(notices.len(), 1, "{command} unknown filtered: {notices:?}");
+        assert!(
+            notices[0].contains("mystery")
+                && notices[0].contains(&format!("1 of the 2 features read for the view were {verb}; its total isn't known"))
+                && notices[0].contains("layer.loadAll"),
+            "{command} unknown filtered: {notices:?}"
+        );
+    }
+    s.map_mut().layers.retain(|l| l.id != unknown_id);
     // All of it read for the view: nothing to say.
     let v = view_of(&mut s, rustgis_geom::Extent::new(-180.0, -80.0, 180.0, 80.0));
     crate::render::render_png(s.map_mut(), &v).unwrap();
@@ -18730,6 +18771,75 @@ fn select_all_and_switch_on_a_streamed_layer_say_how_much_they_covered() {
         let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(notices.is_empty(), "{command} on a loaded layer: {notices:?}");
     }
+}
+
+/// Select All and Switch Selection take only the features drawn, as Select By Attributes does: the
+/// ones a definition query, display filter or time window hides stay out, and Delete leaves them (#5836).
+#[test]
+fn select_all_and_switch_leave_out_hidden_features() {
+    let mut s = Session::new(sample::world_project());
+    let countries = json!({"layer": "Countries"});
+    let selection = |s: &Session| s.map().layer_by_name("Countries").unwrap().selection.clone();
+    let count = |s: &Session| s.map().layer_by_name("Countries").unwrap().dataset.features.len();
+    let whole = count(&s);
+    for hide in [
+        ("layer.definitionQuery", json!({"layer": "Countries", "where": "continent = 'Europe'"})),
+        ("layer.displayFilters", json!({"layer": "Countries", "filters": [{"where": "continent = 'Europe'"}]})),
+    ] {
+        s.run("select.all", &countries).unwrap();
+        assert_eq!(selection(&s).len(), whole, "nothing is hidden");
+        s.run(hide.0, &hide.1).unwrap();
+        // Switch drops features that were selected before the filter hid them, and leaves drawn ones unselected.
+        s.run("select.switch", &countries).unwrap();
+        assert!(selection(&s).is_empty(), "{}: Switch drops hidden selected features", hide.0);
+
+        s.run("select.byAttributes", &json!({"layer": "Countries", "where": "1 = 1"})).unwrap();
+        let drawn = selection(&s);
+        assert!(!drawn.is_empty() && drawn.len() < whole, "{}", hide.0);
+        let hidden_row = (0..whole).find(|r| !drawn.contains(r)).unwrap();
+
+        s.run("select.all", &countries).unwrap();
+        assert_eq!(selection(&s), drawn, "{}: Select All", hide.0);
+        s.run("select.switch", &countries).unwrap();
+        assert!(selection(&s).is_empty(), "{}: Switch, all of the drawn selected", hide.0);
+        s.run("select.rows", &json!({"layer": "Countries", "rows": [drawn[0], hidden_row]})).unwrap();
+        s.run("select.switch", &countries).unwrap();
+        assert_eq!(selection(&s), drawn[1..], "{}: Switch, one drawn and one hidden selected", hide.0);
+
+        s.run("select.all", &countries).unwrap();
+        s.run("edit.delete", &json!({})).unwrap();
+        assert_eq!(count(&s), whole - drawn.len(), "{}: Delete", hide.0);
+        s.run("edit.undo", &json!({})).unwrap();
+        s.run("layer.definitionQuery", &json!({"layer": "Countries", "where": ""})).unwrap();
+        s.run("layer.displayFilters", &json!({"layer": "Countries", "filters": []})).unwrap();
+        assert_eq!(count(&s), whole);
+    }
+
+    // Time window: same behaviour for Select All, Switch Selection and Delete.
+    let mut t = timed_events();
+    let events = json!({"layer": "Events"});
+    let t_sel = |s: &Session| s.map().layer_by_name("Events").unwrap().selection.clone();
+    let t_count = |s: &Session| s.map().layer_by_name("Events").unwrap().dataset.features.len();
+    let total_events = t_count(&t);
+    t.run("select.all", &events).unwrap();
+    assert_eq!(t_sel(&t).len(), total_events);
+    t.run("time.bind", &json!({"layer": "Events", "field": "when"})).unwrap();
+    t.run("time.goTo", &json!({"date": "2015-03-15"})).unwrap();
+    t.run("select.switch", &events).unwrap();
+    assert!(t_sel(&t).is_empty(), "time window: Switch drops hidden selected features");
+    t.run("select.byAttributes", &json!({"layer": "Events", "where": "1 = 1"})).unwrap();
+    let drawn = t_sel(&t);
+    assert!(!drawn.is_empty() && drawn.len() < total_events);
+    t.run("select.all", &events).unwrap();
+    assert_eq!(t_sel(&t), drawn, "time window: Select All");
+    t.run("select.rows", &json!({"layer": "Events", "rows": [drawn[0]]})).unwrap();
+    t.run("select.switch", &events).unwrap();
+    assert_eq!(t_sel(&t), drawn[1..], "time window: Switch, one selected");
+    t.run("select.all", &events).unwrap();
+    t.run("edit.delete", &json!({})).unwrap();
+    assert_eq!(t_count(&t), total_events - drawn.len(), "time window: Delete");
+    t.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(t_count(&t), total_events);
 }
 
 /// Removes the file when dropped.
@@ -24652,8 +24762,9 @@ fn csv_and_gpx_exports_say_what_they_leave_out() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A layer whose Z values were dropped on import says so when added, read whole or in place, and
-/// again when exported or converted; a 2D layer's export says nothing of it.
+/// A layer whose Z or M values were dropped on import says so when added, and again when exported
+/// or converted: a GeoJSON number past the height, which itself is kept, read whole or in place. A
+/// 2D layer's export says nothing of it.
 #[test]
 fn dropped_z_values_are_said_on_import_and_export() {
     let dir = std::env::temp_dir().join(format!("rustgis-engine-zm-{}", std::process::id()));
@@ -24661,7 +24772,7 @@ fn dropped_z_values_are_said_on_import_and_export() {
     let src = dir.join("wells.geojson");
     std::fs::write(
         &src,
-        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2,30]}}]}"#,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2,30,7]}}]}"#,
     )
     .unwrap();
     isolate_plugins();
@@ -24669,13 +24780,16 @@ fn dropped_z_values_are_said_on_import_and_export() {
     for stream in [false, true] {
         let mark = s.notice_mark();
         let id = s.run("layer.addData", &json!({"path": src, "stream": stream})).unwrap()["layer"].as_u64().unwrap();
-        assert!(s.notices_since(mark).iter().any(|n| n.text.contains("Z or M values")), "stream {stream}: {:?}", s.notices_since(mark));
+        let what = "more numbers than x, y and a height";
+        assert!(s.notices_since(mark).iter().any(|n| n.text.contains(what)), "stream {stream}: {:?}", s.notices_since(mark));
         let said = |s: &Session, mark, path: &std::path::Path| {
-            let notes: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("Z or M")).map(|n| &n.text).collect();
+            // Heights kept but not written to WKT are said beside it, as another loss.
+            let lost = |n: &&crate::Notice| (n.text.contains("Z or M") || n.text.contains(what)) && !n.text.contains("are left out");
+            let notes: Vec<_> = s.notices_since(mark).iter().filter(lost).map(|n| &n.text).collect();
             let loss = if stream {
-                format!("wells: {}", rustgis_data::zm_note(Some(1)))
+                "wells: 1 feature had a position with more numbers than x, y and a height, or a height that isn't a number, which were dropped: GeoJSON doesn't say what they are"
             } else {
-                "its geometry has no Z or M values, which were dropped when wells was read".into()
+                "its geometry lacks the Z or M values that were dropped when wells was read"
             };
             assert_eq!(notes, [&format!("{}: {loss}", path.display())], "stream {stream}");
         };
@@ -24686,7 +24800,7 @@ fn dropped_z_values_are_said_on_import_and_export() {
             let mark = s.notice_mark();
             s.run("share.exportLayer", &json!({"layer": id, "path": out})).unwrap();
             said(&s, mark, &out);
-            assert!(std::fs::read_to_string(&out).unwrap().contains("[1.0,2.0]"));
+            assert!(std::fs::read_to_string(&out).unwrap().contains("[1.0,2.0,30.0]"));
         }
         let converted = dir.join(format!("converted-{stream}.csv"));
         let mark = s.notice_mark();
@@ -24700,9 +24814,9 @@ fn dropped_z_values_are_said_on_import_and_export() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A standalone table can hold geometry whose Z values were dropped when it was read (a plugin's
+/// A standalone table can hold geometry whose measures were dropped when it was read (a plugin's
 /// output, a project file): exporting it says so, to every format, once the file is written, as
-/// `share.exportLayer` does. A table read without Z, and a write that fails, say nothing of it.
+/// `share.exportLayer` does. A table read without them, and a write that fails, say nothing of it.
 #[test]
 fn exporting_a_table_says_its_dropped_z_values() {
     let dir = std::env::temp_dir().join(format!("rustgis-engine-table-zm-{}", std::process::id()));
@@ -24711,13 +24825,13 @@ fn exporting_a_table_says_its_dropped_z_values() {
     let src = dir.join("source").join("wells.geojson");
     std::fs::write(
         &src,
-        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"depth":30},"geometry":{"type":"Point","coordinates":[1,2,30]}}]}"#,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"depth":30},"geometry":{"type":"Point","coordinates":[1,2,null,30]}}]}"#,
     )
     .unwrap();
     isolate_plugins();
     let mut s = Session::new(Project::default());
     let (wells, report) = rustgis_data::io::read_path(&src).unwrap();
-    assert!(wells.zm_dropped && report.messages.iter().any(|m| m.contains("Z or M")), "premise: the reader dropped Z");
+    assert!(wells.zm_dropped && report.messages.iter().any(|m| m.contains("more numbers")), "premise: the reader dropped them");
     s.project.add_table(wells);
     let said = |s: &Session, mark| -> Vec<String> {
         s.notices_since(mark).iter().filter(|n| n.text.contains("Z or M")).map(|n| n.text.clone()).collect()
@@ -24726,7 +24840,11 @@ fn exporting_a_table_says_its_dropped_z_values() {
         let out = dir.join(format!("wells.{ext}")).display().to_string();
         let mark = s.notice_mark();
         s.run("share.exportTable", &json!({"table": "wells", "path": out})).unwrap();
-        assert_eq!(said(&s, mark), [format!("{out}: its geometry has no Z or M values, which were dropped when wells was read")], ".{ext}");
+        assert_eq!(
+            said(&s, mark),
+            [format!("{out}: its geometry lacks the Z or M values that were dropped when wells was read")],
+            ".{ext}"
+        );
     }
     // The file holds x and y only.
     assert!(std::fs::read_to_string(dir.join("wells.geojson")).unwrap().contains("[1.0,2.0]"));
@@ -24747,7 +24865,7 @@ fn exporting_a_table_says_its_dropped_z_values() {
     let out = dir.join("opened.geojson").display().to_string();
     let mark = t.notice_mark();
     t.run("share.exportTable", &json!({"table": "wells", "path": out})).unwrap();
-    assert_eq!(said(&t, mark), [format!("{out}: its geometry has no Z or M values, which were dropped when wells was read")]);
+    assert_eq!(said(&t, mark), [format!("{out}: its geometry lacks the Z or M values that were dropped when wells was read")]);
     // A write that fails says nothing of what the file would have lacked.
     let missing = dir.join("missing").join("wells.geojson").display().to_string();
     let mark = s.notice_mark();
@@ -36813,6 +36931,82 @@ fn dem_tiles_mosaic_clip_by_polygon_share_a_stretch_and_report_overviews() {
     assert!(e.to_string().contains("overview"), "{e}");
 }
 
+/// `raster.process` clips to the polygons the tools read: the selection or every one, as
+/// `selectedOnly` says, less those the layer's definition query hides.
+#[test]
+fn a_raster_is_not_clipped_to_polygons_a_definition_query_hides() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    use rustgis_geom::Coord;
+    let mut s = world();
+    let add = |s: &mut Session, name: &str, boxes: &[(f64, f64)]| {
+        let mut ds = Dataset::new(name, GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+        for (n, &(x0, x1)) in boxes.iter().enumerate() {
+            let ring = [(x0, 0.0), (x1, 0.0), (x1, 2.0), (x0, 2.0), (x0, 0.0)].map(|(x, y)| Coord::new(x, y));
+            ds.push(Some(Geometry::Polygon(vec![vec![ring.to_vec()]])), vec![V::Int(n as i64)]);
+        }
+        crate::cmd::layer::add_dataset(s, ds);
+    };
+    // A raster of 22 × 2 cells of 1°, and three plots of 2 × 2 of them, 10° apart.
+    add(&mut s, "ground", &[(0.0, 22.0)]);
+    s.run("raster.rasterize", &json!({"layer": "ground", "cellSize": 1, "name": "dem"})).unwrap();
+    add(&mut s, "plots", &[(0.0, 2.0), (10.0, 12.0), (20.0, 22.0)]);
+    let id = s.map().layer_by_name("plots").unwrap().id;
+    // The clip's width and cells with a value, its messages, and the notices.
+    let mut clip = |query: &str, selection: &[usize], selected_only: Value| {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.definition_query = Some(query.into());
+        l.selection = selection.to_vec();
+        let mark = s.notice_mark();
+        let v =
+            s.run("raster.process", &json!({"layer": "dem", "operation": "clip", "polygon": "plots", "selectedOnly": selected_only}))?;
+        let r = out_raster(&s, &v);
+        let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss(), n.translated(|key, _| key.into()))).collect();
+        Ok::<_, String>(((r.width, r.bands[0].stats.count), v["messages"].clone(), said))
+    };
+
+    // The hidden plot is neither kept nor in the clip's extent, selected or not.
+    for (selection, selected_only, kept) in
+        [(&[][..], Value::Null, (12, 8)), (&[0, 2], Value::Null, (2, 4)), (&[0, 2], json!(true), (2, 4)), (&[2], json!(false), (12, 8))]
+    {
+        let (clipped, messages, said) = clip("n < 2", selection, selected_only.clone()).unwrap();
+        assert_eq!(clipped, kept, "{selection:?} {selected_only}");
+        assert!(messages.is_null() && said.is_empty(), "a query's own doing is no loss: {messages} {said:?}");
+    }
+    // With nothing left to clip to, the run is refused, in the tools' words.
+    for (query, selection, selected_only) in [("n > 5", &[][..], Value::Null), ("n < 2", &[2], Value::Null), ("n < 2", &[2], json!(true))] {
+        let e = clip(query, selection, selected_only).unwrap_err();
+        assert!(e.contains("plots: its definition query hides every feature the tool would read"), "{query}: {e}");
+    }
+    // A query that can't be read isn't applied, as on the map, and that is said with its code.
+    let (clipped, messages, said) = clip("no_such_field = 1", &[], Value::Null).unwrap();
+    assert_eq!(clipped, (22, 12));
+    assert!(
+        matches!(&said[..], [(text, Some(LossCode::AssumedNoQuery), Some(key))]
+            if messages == json!([text]) && text.contains("plots: ")
+                && key == "{count} layer with an unreadable definition query; reading without that query: {layers}"),
+        "{messages} {said:?}"
+    );
+}
+
+/// A polygon clip matches the layer's definition query in its work, off the window's thread, and
+/// looks at Cancel there: cancelled as it starts, it stops before the query is found to hide all.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_raster_clip_matches_its_query_in_the_work_and_stops_on_cancel() {
+    use rustgis_analysis::control::Control;
+    let mut s = world();
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
+    let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().name.clone();
+    s.run("layer.definitionQuery", &json!({"layer": "Countries", "where": "1 = 0"})).unwrap();
+    let p = json!({"layer": dem, "operation": "clip", "polygon": "Countries"});
+    let mut run = |control| crate::cmd::workflows::raster_start(&mut s, "raster.process", &p).unwrap().run(&control).err().unwrap();
+    let e = run(std::sync::Arc::new(Control::default()));
+    assert!(e.contains("Countries: its definition query hides every feature the tool would read"), "{e}");
+    let e = run(Control::cancelled_once_started());
+    assert!(e.contains("cancelled"), "{e}");
+}
+
 /// Model Designer graphs: validated, run in flow order, intermediate results dropped, outputs named.
 fn model_graphs(s: &mut Session) {
     let graph = json!({
@@ -44827,6 +45021,91 @@ fn polygons_burned_onto_a_chosen_grid() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// `raster.rasterize` burns the features the tools read: the selection, else every one, less those
+/// the layer's definition query hides, which size no grid and get no code either.
+#[test]
+fn polygons_a_definition_query_hides_are_not_burned() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    use rustgis_geom::Coord;
+    // Squares of 2 × 2 cells, 10° apart: two depths, and a code for a missing one.
+    let all = [(0.0, "clay", 5.5), (10.0, "sand", 7.5), (20.0, "none", -9997.0)];
+    let plots = |of: &[(f64, &str, f64)]| {
+        let mut s = world();
+        let fields = vec![Field::new("soil", FieldType::Text), Field::new("depth", FieldType::Double)];
+        let mut ds = Dataset::new("plots", GeometryType::Polygon, fields);
+        for &(x, soil, depth) in of {
+            let ring = [(x, 0.0), (x + 2.0, 0.0), (x + 2.0, 2.0), (x, 2.0), (x, 0.0)].map(|(x, y)| Coord::new(x, y));
+            ds.push(Some(Geometry::Polygon(vec![vec![ring.to_vec()]])), vec![V::Text(soil.into()), V::Float(depth)]);
+        }
+        crate::cmd::layer::add_dataset(&mut s, ds);
+        s
+    };
+    // The answer, the raster's place and pixels, and the notices with their codes and what is
+    // translated of them, burned from `field`.
+    let burn = |s: &mut Session, field: &str| {
+        let mark = s.notice_mark();
+        let v = s.run("raster.rasterize", &json!({"layer": "plots", "field": field, "cellSize": 1}))?;
+        let r = out_raster(s, &v);
+        let pixels: Vec<_> =
+            (0..r.height as i64).flat_map(|y| (0..r.width as i64).map(move |x| (x, y))).map(|(x, y)| r.value(0, x, y)).collect();
+        let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss(), n.translated(|key, _| key.into()))).collect();
+        Ok::<_, String>((v, (r.width, r.height, r.transform, pixels), said))
+    };
+    let narrowed = |query: &str, selection: &[usize], field: &str| {
+        let mut s = plots(&all);
+        let id = s.map().layer_by_name("plots").unwrap().id;
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.definition_query = Some(query.into());
+        l.selection = selection.to_vec();
+        burn(&mut s, field)
+    };
+    let of = |of: &[(f64, &str, f64)], field: &str| burn(&mut plots(of), field).unwrap();
+
+    // The hidden square is neither burned nor in the grid's extent, as if it weren't there.
+    let (v, raster, said) = narrowed("depth <> -9997", &[], "depth").unwrap();
+    assert_eq!((v["features"].as_u64(), v["cells"].as_u64(), v["width"].as_u64()), (Some(2), Some(8), Some(12)), "{v}");
+    assert_eq!(raster, of(&all[..2], "depth").1);
+    assert!(said.is_empty() && v.get("skipped").is_none(), "a query's own doing is no loss: {said:?} {v}");
+    // Nor does its text get a code.
+    let (v, raster, _) = narrowed("soil <> 'none'", &[], "soil").unwrap();
+    assert_eq!(v["classes"], json!([{"code": 1, "value": "clay"}, {"code": 2, "value": "sand"}]));
+    assert_eq!(raster, of(&all[..2], "soil").1);
+    // A selection is cut to what the query shows.
+    let (v, raster, _) = narrowed("depth <> -9997", &[0, 2], "depth").unwrap();
+    assert_eq!(v["features"].as_u64(), Some(1), "{v}");
+    assert_eq!(raster, of(&all[..1], "depth").1);
+    // With nothing left to burn, the run is refused, in the tools' words.
+    for (query, selection) in [("depth > 100", &[][..]), ("depth <> -9997", &[2])] {
+        let e = narrowed(query, selection, "depth").unwrap_err();
+        assert!(e.contains("plots: its definition query hides every feature the tool would read"), "{query}: {e}");
+    }
+    // But not where the query shows a feature that has no polygon: that one was read.
+    let mut s = plots(&all);
+    let id = s.map().layer_by_name("plots").unwrap().id;
+    let l = s.map_mut().layer_mut(id).unwrap();
+    l.dataset.push(None, vec![V::Text("unmapped".into()), V::Float(1.0)]);
+    l.definition_query = Some("soil = 'unmapped'".into());
+    let e = burn(&mut s, "depth").unwrap_err();
+    assert!(e.contains("plots has no polygons with a value to burn"), "{e}");
+    // A query that can't be read isn't applied, as on the map, and that is said with its code, in
+    // the words other commands use, which are translated.
+    let (_, raster, said) = narrowed("no_such_field = 1", &[], "depth").unwrap();
+    assert_eq!(raster, of(&all, "depth").1);
+    assert!(
+        matches!(&said[..], [(text, Some(LossCode::AssumedNoQuery), Some(key))]
+            if text.starts_with("1 layer with an unreadable definition query; reading without that query: plots: ")
+                && key == "{count} layer with an unreadable definition query; reading without that query: {layers}"),
+        "{said:?}"
+    );
+    // A run that then fails says it with its error.
+    let mut s = plots(&[(0.0, "clay", 5.5)]);
+    let id = s.map().layer_by_name("plots").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().definition_query = Some("no_such_field = 1".into());
+    let e = s.run("raster.rasterize", &json!({"layer": "plots", "cellSize": 1, "extent": [50, 50, 60, 60]})).unwrap_err();
+    assert!(e.contains("no cell centre") && e.contains("reading without that query: plots: "), "{e}");
+}
+
 /// Georeferencing, projecting and rasterizing need a plugin's `files` only when given a `path`: a
 /// null one is no path, and writes no file. A place named another way still needs it.
 #[test]
@@ -47649,6 +47928,8 @@ fn bundled_ca_roots_are_said_once_a_session() {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod archive_render_revision;
+
+mod value_edit_copies;
 
 /// `gp.threads` sets the shared count every place that starts threads for CPU work takes (#1562),
 /// says it, the default's and the cores, refuses what it can't take, and `null` goes back to the
@@ -56327,4 +56608,97 @@ fn the_geostatistical_wizard_reads_the_rows_the_layer_shows() {
             .any(|n| n.loss == Some(rustgis_data::loss::LossCode::AssumedNoQuery) && n.text.contains("unreadable definition query")),
         "{notices:?}"
     );
+}
+
+/// A layer read in place from a table Save Edits wrote counts the rows the table now has (#5796).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_edits_recounts_a_streamed_layer_of_the_same_table() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let path = std::env::temp_dir().join(format!("rustgis-5796-{}.gpkg", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut ds = Dataset::new("sites", GeometryType::Point, Vec::new());
+    for x in [1.0, 2.0, 3.0] {
+        ds.push(Some(Geometry::Point(Coord::new(x, 1.0))), Vec::new());
+    }
+    rustgis_data::source::gpkg::write(&ds, &path).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "streamed"})).unwrap();
+    s.run("gpkg.addLayer", &json!({"path": path.display().to_string(), "table": "sites", "name": "edited"})).unwrap();
+    s.map_mut().editing.settings.enabled = true;
+    let count = |s: &Session, name: &str| s.map().layer_by_name(name).unwrap().feature_count();
+    assert_eq!(count(&s, "streamed"), Some(3));
+    let edited = s.map().layer_by_name("edited").unwrap().id;
+    s.map_mut().layer_mut(edited).unwrap().selection = vec![0];
+    s.active_layer = Some(edited);
+    s.run("edit.delete", &json!({})).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "edited"})).unwrap();
+    assert_eq!(count(&s, "streamed"), Some(2));
+    assert_eq!(s.map().layer_by_name("streamed").unwrap().source.as_ref().unwrap().saved_count, Some(2));
+    // A reload afterwards has nothing missing to report.
+    let mark = s.notice_mark();
+    s.run("layer.reloadData", &json!({"layer": "streamed"})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("before reloading")), "{:?}", s.notices_since(mark));
+    assert_eq!(count(&s, "streamed"), Some(2));
+    // An added row counts too.
+    s.run("edit.addFeature", &json!({"layer": "edited", "geometry": {"type": "Point", "coordinates": [4.0, 1.0]}})).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "edited"})).unwrap();
+    assert_eq!(count(&s, "streamed"), Some(3));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A layer naming no table reads the file's first: a save to another one leaves its count, and a
+/// view that samples it counts what the save left (#5796).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_edits_leaves_the_count_of_a_streamed_layer_of_another_table() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let path = std::env::temp_dir().join(format!("rustgis-5796-two-{}.gpkg", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut ds = Dataset::new("first", GeometryType::Point, Vec::new());
+    for x in [1.0, 2.0, 3.0] {
+        ds.push(Some(Geometry::Point(Coord::new(x, 1.0))), Vec::new());
+    }
+    rustgis_data::source::gpkg::write(&ds, &path).unwrap();
+    let second = rustgis_data::io::GpkgTable { mode: rustgis_data::io::GpkgMode::AddTable, name: Some("second".into()) };
+    rustgis_data::source::gpkg::write_table_in(&ds, &path, rustgis_data::raster::Crs::LonLat, &second).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "streamed"})).unwrap();
+    let streamed = s.map().layer_by_name("streamed").unwrap().id;
+    s.map_mut().layer_mut(streamed).unwrap().source.as_mut().unwrap().table = None;
+    s.run("gpkg.addLayer", &json!({"path": path.display().to_string(), "table": "second", "name": "edited"})).unwrap();
+    s.map_mut().editing.settings.enabled = true;
+    let edited = s.map().layer_by_name("edited").unwrap().id;
+    s.map_mut().layer_mut(edited).unwrap().selection = vec![0];
+    s.active_layer = Some(edited);
+    s.run("edit.delete", &json!({})).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "edited"})).unwrap();
+    assert_eq!(s.map().layer_by_name("streamed").unwrap().feature_count(), Some(3));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The count follows what the save did to the table, a row its trigger deleted included (#5796).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_edits_counts_the_rows_a_trigger_removed() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let path = std::env::temp_dir().join(format!("rustgis-5796-trigger-{}.gpkg", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut ds = Dataset::new("sites", GeometryType::Point, Vec::new());
+    for x in [1.0, 2.0, 3.0] {
+        ds.push(Some(Geometry::Point(Coord::new(x, 1.0))), Vec::new());
+    }
+    rustgis_data::source::gpkg::write(&ds, &path).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER capped AFTER INSERT ON sites BEGIN DELETE FROM sites WHERE fid = 1; END;")
+        .unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "streamed"})).unwrap();
+    s.run("gpkg.addLayer", &json!({"path": path.display().to_string(), "table": "sites", "name": "edited"})).unwrap();
+    s.map_mut().editing.settings.enabled = true;
+    s.run("edit.addFeature", &json!({"layer": "edited", "geometry": {"type": "Point", "coordinates": [4.0, 1.0]}})).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "edited"})).unwrap();
+    assert_eq!(s.map().layer_by_name("streamed").unwrap().feature_count(), Some(3));
+    let _ = std::fs::remove_file(&path);
 }

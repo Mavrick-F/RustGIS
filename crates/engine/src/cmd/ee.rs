@@ -53,6 +53,7 @@ pub fn commands() -> Vec<C> {
         C::new("ee.add", "Add Earth Engine Layer", "Command Search", add)
             .roles(&[])
             .effects(Effects::NONE.with(Effect::Network))
+            .scoped_read(crate::ScopedRead::Native)
             .inputs(add_inputs)
             .read_ahead("Add Earth Engine Layer", true, prepare_add)
             .params(
@@ -61,6 +62,7 @@ pub fn commands() -> Vec<C> {
         C::new("ee.composite", "Add Earth Engine Composite", "Command Search", add_composite)
             .roles(&[])
             .effects(Effects::NONE.with(Effect::Network))
+            .scoped_read(crate::ScopedRead::Native)
             .inputs(add_inputs)
             .read_ahead("Add Earth Engine Composite", true, prepare_composite)
             .params(
@@ -70,6 +72,7 @@ pub fn commands() -> Vec<C> {
             .roles(&[])
             .effects(Effects::NONE.with(Effect::Network))
             .inputs(renew_inputs)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Renew Earth Engine Layer", true, prepare_renew)
             .params(
             r#"{"name"?: unique name | "index"?: number (0 = top) | "id"?: unique catalog id (a tile layer added by ee.add; absent: the one picked in the Layers pane, else the map's only one)} → makes the layer's Earth Engine map again from what the project keeps of it (its asset or expression, bands, values and palette), for when its tiles say the map has expired: in the project signed in with ee.signIn, with a request counted against that project's quota. The layer keeps its place and settings. Desktop app, command line and Python; not in the browser, which has no ee.signIn"#,
@@ -899,12 +902,15 @@ fn sign_in_key(_s: &mut Session, _project: &str, _path: &str) -> CmdResult {
 }
 
 /// Cancels a sign-in under way first, so it can't keep a session after the sign-out, then forgets
-/// the session and revokes it at Google off the window's thread; `ee.status` tells how that went.
+/// the session and what was read with it, and revokes it at Google off the window's thread;
+/// `ee.status` tells how that went.
 fn sign_out(_s: &mut Session, _p: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     ee_auth::cancel_sign_in();
     let revocation = ee_auth::sign_out_client();
     let signed_out = revocation.is_some();
+    // Always: a session that ended by itself (Google refused its renewal) left what it read cached.
+    crate::render::rustgis_tiles::cache::sign_out();
     #[cfg(not(target_arch = "wasm32"))]
     match revocation {
         Some((client_id, Some(r))) => ee_auth::revoke(client_id, r),

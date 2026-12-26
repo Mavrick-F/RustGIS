@@ -943,6 +943,9 @@ fn a_displaced_shape_with_no_place_in_longitude_latitude_refuses_the_return() {
     let err = home.run("offline.bringBack", &json!({"path": path.display().to_string()})).unwrap_err();
     assert!(err.contains(&format!("feature {moved}: the version a conflict would keep")), "{err}");
     assert_eq!(serde_json::to_value(&home.project).unwrap(), before, "a refused return changes nothing");
+    // Nor does one run where nothing undoes it (by a plugin): home's shape isn't replaced unkept.
+    crate::cmd::field::bring_back(&mut home, &json!({"path": path.display().to_string()})).unwrap_err();
+    assert_eq!(serde_json::to_value(&home.project).unwrap(), before, "nor a refused one that isn't undone");
     // Placed at home: it comes back, the conflict kept, with no such refusal, and saves.
     set_home(&mut home, Coord::new(c.x - 10.0, c.y));
     let done = home.run("offline.bringBack", &json!({"path": path.display().to_string()})).unwrap();
@@ -968,10 +971,384 @@ fn a_list_of_an_unknown_version_or_a_system_version_1_hasnt_is_refused() {
     let utm = serde_json::to_value(rustgis_data::raster::Crs::from_epsg(32632).unwrap()).unwrap();
     assert!(crate::cmd::field_changes::Changes::read(&list(1, Value::Null), "p").is_ok());
     assert!(crate::cmd::field_changes::Changes::read(&list(2, utm.clone()), "p").is_ok());
-    let newer = crate::cmd::field_changes::Changes::read(&list(3, Value::Null), "p").unwrap_err();
+    assert!(crate::cmd::field_changes::Changes::read(&list(3, Value::Null), "p").is_ok());
+    let newer = crate::cmd::field_changes::Changes::read(&list(4, Value::Null), "p").unwrap_err();
     assert!(newer.contains("newer RustGIS"), "{newer}");
     let damaged = crate::cmd::field_changes::Changes::read(&list(1, utm), "p").unwrap_err();
     assert!(damaged.contains("damaged"), "{damaged}");
+}
+
+/// Heights or measures in a list that aren't one for each vertex of the shape, that come without
+/// one, or in a version that has none, are damage: refused, naming the feature, never fitted.
+#[test]
+fn a_list_whose_heights_arent_its_shapes_is_refused() {
+    let read = |version: u32, given: Value| {
+        let list = json!({"version": version, "package": "p", "layers": [{"layer": 1, "edited": [given]}]});
+        crate::cmd::field_changes::Changes::read(&serde_json::to_vec(&list).unwrap(), "p").map(|_| ())
+    };
+    let line = json!({"Line": [[[0.0, 0.0], [0.0, 0.0]]]});
+    read(3, json!({"id": 5, "geometry": line, "z": [0.0, null], "m": [1.0, 2.0]})).unwrap();
+    for (version, given) in [
+        (3, json!({"id": 5, "geometry": line, "z": [0.0]})),
+        (3, json!({"id": 5, "geometry": null, "z": [0.0]})),
+        (3, json!({"id": 5, "z": [0.0, 1.0]})),
+        (2, json!({"id": 5, "geometry": line, "z": [0.0, 1.0]})),
+    ] {
+        let e = read(version, given.clone()).unwrap_err();
+        assert!(e.contains("damaged") && e.contains("feature 5"), "{given}: {e}");
+    }
+}
+
+/// Gives feature `id` of layer `layer` heights and measures, at the place it has.
+fn raise(s: &mut Session, layer: u32, id: u64, z: f64, m: Option<f64>) {
+    let ds = &mut s.map_mut().layer_mut(layer).unwrap().dataset;
+    let r = ds.features.iter().position(|f| f.id == id).unwrap();
+    let zm = rustgis_data::Zm::new(Some(vec![z]), m.map(|m| vec![m])).unwrap();
+    let shape = rustgis_data::Shape::with_zm(ds.features.geometry(r).unwrap().clone(), zm).unwrap();
+    ds.features.set_shape(r, Some(shape), &mut rustgis_data::ZmDrops::default());
+}
+
+/// The height and the measure of point `id` of the layer `Cities`.
+fn height(s: &Session, id: u64) -> (Option<f64>, Option<f64>) {
+    let ds = &s.map().layer(layer(s, "Cities")).unwrap().dataset;
+    let r = ds.features.iter().position(|f| f.id == id).unwrap();
+    let zm = ds.features.zm(r);
+    (zm.and_then(|zm| zm.z()).map(|z| z[0]), zm.and_then(|zm| zm.m()).map(|m| m[0]))
+}
+
+/// Heights and measures go out to the field and come home with what was done there, by a list of
+/// changes and as a whole map, in longitude/latitude and in a system of the layer's own: a height
+/// corrected at the same place is an edit, a feature added has its height, one edited in its values
+/// alone keeps the height home has given it since, and nothing is said to be dropped. The version
+/// that lost keeps its height with the conflict, listed, saved and opened again.
+#[test]
+fn heights_come_back_from_the_field_and_stay_with_the_version_that_lost() {
+    for (whole, own_system) in [(false, false), (false, true), (true, false), (true, true)] {
+        heights_come_back(whole, own_system);
+    }
+}
+
+fn heights_come_back(whole: bool, own_system: bool) {
+    let case = format!("whole {whole}, own system {own_system}");
+    let temp = Temp::new("heights");
+    let mut home = home(&temp);
+    let hc = layer(&home, "Cities");
+    let ids: Vec<u64> = home.map().layer(hc).unwrap().dataset.features.iter().map(|f| f.id).collect();
+    for id in &ids {
+        raise(&mut home, hc, *id, 10.0, Some(1.5));
+    }
+    if own_system {
+        home.map_mut().layer_mut(hc).unwrap().dataset.hold_in(rustgis_data::raster::Crs::WebMercator).unwrap();
+    }
+    let (_, out) = package(&mut home, &json!({"name": "Day", "extent": AREA})).unwrap();
+    let mut a = phone(&temp, &out, "a");
+    let cities = layer(&a, "Cities");
+    let name = text_field(&a, cities);
+    let given: Vec<u64> = a.map().layer(cities).unwrap().dataset.features.iter().map(|f| f.id).collect();
+    let (corrected, both, valued, untouched) = (given[0], given[1], given[2], given[3]);
+    assert_eq!(height(&a, corrected), (Some(10.0), Some(1.5)), "{case}");
+    let (_, unedited) = package(&mut a, &Value::Null).unwrap();
+    assert_eq!(changes_in(&unedited).unwrap()["layers"], json!([]), "{case}");
+    if whole {
+        let package_id = a.project.field_origin.as_ref().unwrap().package.clone();
+        std::fs::remove_dir_all(crate::cmd::field_changes::test_bases::root().unwrap().join(package_id)).unwrap();
+    }
+    // In the field: two heights corrected (one lowered to 0, a height like any other), a value of a
+    // third changed, a point added. At home meanwhile: the second's height too, and the third's.
+    raise(&mut a, cities, corrected, 0.0, Some(1.5));
+    raise(&mut a, cities, both, 12.0, Some(1.5));
+    a.run("edit.setValue", &json!({"layer": cities, "row": 2, "field": name, "value": "Crew"})).unwrap();
+    let added = add_point(&mut a, cities, &name, "Captured", [10.0, 5.0]);
+    raise(&mut a, cities, added, 7.25, None);
+    raise(&mut home, hc, both, 11.0, Some(2.5));
+    raise(&mut home, hc, valued, 13.0, None);
+    let (done, said) = bring_back(&temp, &mut a, &mut home, "a");
+    assert_eq!(
+        (done["updated"].as_u64(), done["added"].as_u64(), done["conflicts"].as_u64()),
+        (Some(3), Some(1), Some(1)),
+        "{case}: {done} {said:?}"
+    );
+    assert_eq!(height(&home, corrected), (Some(0.0), Some(1.5)), "{case}");
+    assert_eq!(height(&home, both), (Some(12.0), Some(1.5)), "{case}");
+    assert_eq!(height(&home, valued), (Some(13.0), None), "{case}: the field didn't touch its height");
+    assert_eq!(value_of(&home, hc, valued, &name).as_deref(), Some("Crew"), "{case}");
+    assert_eq!(height(&home, untouched), (Some(10.0), Some(1.5)), "{case}");
+    let new = home.map().layer(hc).unwrap().dataset.features.last().unwrap().id;
+    assert_eq!((value_of(&home, hc, new, &name).as_deref(), height(&home, new)), (Some("Captured"), (Some(7.25), None)), "{case}");
+    assert!(!said.iter().any(|t| t.contains("Z or M")), "{case}: {said:?}");
+    // The office's height lost, and is kept.
+    let listed = home.run("offline.conflicts", &json!({"name": "Day"})).unwrap();
+    let lost = &listed["conflicts"][0];
+    assert_eq!(
+        (&lost["feature"], &lost["geometry"]["coordinates"][2], &lost["m"]),
+        (&json!(both), &json!(11.0), &json!([2.5])),
+        "{case}: {listed}"
+    );
+    let saved = serde_json::to_value(&home.project).unwrap();
+    let again = Project::from_json(&saved.to_string()).unwrap();
+    assert_eq!(again.offline_areas[0].conflicts, home.project.offline_areas[0].conflicts, "{case}");
+}
+
+/// Sync compares heights as Bring Back does: one corrected in the offline map alone comes back, a
+/// feature edited there in its values alone keeps the place and height the map has, and a
+/// feature deleted on one side whose height changed on the other is a conflict that keeps it.
+#[test]
+fn a_sync_compares_heights_and_keeps_those_that_lost() {
+    let temp = Temp::new("heights-sync");
+    let mut home = home(&temp);
+    let source = home.map().name.clone();
+    let hc = layer(&home, "Cities");
+    let ids: Vec<u64> = home.map().layer(hc).unwrap().dataset.features.iter().map(|f| f.id).collect();
+    for id in &ids {
+        raise(&mut home, hc, *id, 10.0, Some(1.5));
+    }
+    home.run("offline.download", &json!({"name": "Day", "extent": AREA})).unwrap();
+    home.run("offline.open", &json!({"name": "Day"})).unwrap();
+    let given: Vec<u64> = home.map().layer(hc).unwrap().dataset.features.iter().map(|f| f.id).collect();
+    let (corrected, gone_offline, gone_at_home, valued) = (given[0], given[1], given[2], given[3]);
+    let name = text_field(&home, hc);
+    let delete = |s: &mut Session, id: u64| s.map_mut().layer_mut(hc).unwrap().dataset.features.retain_rows(|x| x.id() != id);
+    raise(&mut home, hc, corrected, 0.0, Some(1.5));
+    delete(&mut home, gone_offline);
+    raise(&mut home, hc, gone_at_home, 5.0, None);
+    // A value alone, of a feature moved and raised on the map meanwhile: it stays where it went.
+    let row = home.map().layer(hc).unwrap().dataset.features.iter().position(|f| f.id == valued).unwrap();
+    home.run("edit.setValue", &json!({"layer": hc, "row": row, "field": name, "value": "Crew"})).unwrap();
+    home.run("map.activate", &json!({"name": source})).unwrap();
+    raise(&mut home, hc, gone_offline, 20.0, Some(1.5));
+    delete(&mut home, gone_at_home);
+    move_point(&mut home, hc, valued, [1.0, 2.0]);
+    raise(&mut home, hc, valued, 30.0, None);
+    let mark = home.notice_mark();
+    let done = home.run("offline.sync", &json!({"name": "Day"})).unwrap();
+    assert_eq!(
+        done,
+        json!({"updated": 2, "added": 0, "deleted": 1, "skipped": 1, "conflicts": 1, "renumbered": 0}),
+        "{:?}",
+        home.notices_since(mark)
+    );
+    assert!(!home.notices_since(mark).iter().any(|n| n.text.contains("Z or M")), "{:?}", home.notices_since(mark));
+    assert_eq!(height(&home, corrected), (Some(0.0), Some(1.5)));
+    assert_eq!((value_of(&home, hc, valued, &name).as_deref(), height(&home, valued)), (Some("Crew"), (Some(30.0), None)));
+    let features = &home.map().layer(hc).unwrap().dataset.features;
+    let place = features.rows().find(|f| f.id() == valued).and_then(|f| f.geometry().cloned());
+    assert_eq!(place, Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))));
+    let listed = home.run("offline.conflicts", &json!({"name": "Day"})).unwrap();
+    let mut lost: Vec<_> = listed["conflicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["feature"].as_u64().unwrap(), c["kind"].clone(), c["geometry"]["coordinates"][2].clone(), c["m"].clone()))
+        .collect();
+    lost.sort_by_key(|c| c.0);
+    let mut expected =
+        vec![(gone_offline, json!("deleted"), json!(20.0), json!([1.5])), (gone_at_home, json!("dropped"), json!(5.0), Value::Null)];
+    expected.sort_by_key(|c| c.0);
+    assert_eq!(lost, expected);
+}
+
+/// The shape Sync replaces is kept as lost only where the map changed it since the last sync: not
+/// where only the area did, whether the values were changed alike on the map or otherwise.
+#[test]
+fn a_sync_keeps_no_shape_the_map_left_alone() {
+    let temp = Temp::new("heights-sync-alike");
+    let mut home = home(&temp);
+    let source = home.map().name.clone();
+    let hc = layer(&home, "Cities");
+    let name = text_field(&home, hc);
+    home.run("offline.download", &json!({"name": "Day", "extent": AREA})).unwrap();
+    home.run("offline.open", &json!({"name": "Day"})).unwrap();
+    let given: Vec<u64> = home.map().layer(hc).unwrap().dataset.features.iter().map(|f| f.id).collect();
+    let (alike, otherwise) = (given[0], given[1]);
+    let set = |s: &mut Session, id: u64, value: &str| {
+        let row = s.map().layer(hc).unwrap().dataset.features.iter().position(|f| f.id == id).unwrap();
+        s.run("edit.setValue", &json!({"layer": hc, "row": row, "field": name, "value": value})).unwrap();
+    };
+    for id in [alike, otherwise] {
+        set(&mut home, id, "Crew");
+        raise(&mut home, hc, id, 7.0, None);
+    }
+    home.run("map.activate", &json!({"name": source})).unwrap();
+    set(&mut home, alike, "Crew");
+    set(&mut home, otherwise, "Office");
+    let done = home.run("offline.sync", &json!({"name": "Day"})).unwrap();
+    assert_eq!((done["updated"].as_u64(), done["conflicts"].as_u64()), (Some(2), Some(1)), "{done}");
+    assert_eq!((height(&home, alike), height(&home, otherwise)), ((Some(7.0), None), (Some(7.0), None)));
+    let kept = &home.project.offline_areas.iter().find(|a| a.name == "Day").unwrap().conflicts;
+    assert_eq!(kept.iter().map(|c| c.feature).collect::<Vec<_>>(), [otherwise]);
+    assert!(!kept[0].shape && kept[0].lost_shape().unwrap().is_none());
+}
+
+/// Sync, and a package that goes back as a whole map, write only the values the area changed: those the
+/// map changed meanwhile stay (#5819), and one changed in both places is a conflict that keeps the
+/// map's.
+#[test]
+fn a_sync_leaves_the_values_only_the_map_changed() {
+    for whole_map in [false, true] {
+        let temp = Temp::new(if whole_map { "values-whole-map" } else { "values-sync" });
+        let mut home = home(&temp);
+        let source = home.map().name.clone();
+        let hc = layer(&home, "Cities");
+        let name = text_field(&home, hc);
+        home.run("edit.addField", &json!({"layer": hc, "name": "note", "type": "text"})).unwrap();
+        let set = |s: &mut Session, id: u64, field: &str, value: &str| {
+            let row = s.map().layer(hc).unwrap().dataset.features.iter().position(|f| f.id == id).unwrap();
+            s.run("edit.setValue", &json!({"layer": hc, "row": row, "field": field, "value": value})).unwrap();
+        };
+        let mut phone = None;
+        if whole_map {
+            let (_, out) = package(&mut home, &json!({"name": "Day", "extent": AREA})).unwrap();
+            let dir = temp.0.join("phone");
+            let (text, _) = unpack_into(&out, &dir).unwrap();
+            // Its rows aren't kept, so it has no list of changes to send.
+            phone = Some(Session::new(project_in(&text, &dir).unwrap()));
+        } else {
+            home.run("offline.download", &json!({"name": "Day", "extent": AREA})).unwrap();
+            home.run("offline.open", &json!({"name": "Day"})).unwrap();
+        }
+        let ids: Vec<u64> =
+            home.project.offline_areas[0].data.layers.iter().find(|l| l.id == hc).unwrap().dataset.features.iter().map(|f| f.id).collect();
+        let (moved, raised, noted, both) = (ids[0], ids[1], ids[2], ids[3]);
+        let area = phone.as_mut().unwrap_or(&mut home);
+        move_point(area, hc, moved, [1.0, 2.0]);
+        raise(area, hc, raised, 7.0, None);
+        set(area, noted, "note", "Crew");
+        set(area, both, &name, "Crew");
+        set(area, both, "note", "Crew");
+        if !whole_map {
+            home.run("map.activate", &json!({"name": source})).unwrap();
+        }
+        for id in [moved, raised, noted, both] {
+            set(&mut home, id, &name, "Office");
+        }
+
+        let done = match &mut phone {
+            Some(phone) => bring_back(&temp, phone, &mut home, "phone").0,
+            None => home.run("offline.sync", &json!({"name": "Day"})).unwrap(),
+        };
+        assert_eq!((done["updated"].as_u64(), done["conflicts"].as_u64()), (Some(4), Some(1)), "{done}");
+        for id in [moved, raised, noted] {
+            assert_eq!(value_of(&home, hc, id, &name).as_deref(), Some("Office"), "whole map: {whole_map}");
+        }
+        assert_eq!(value_of(&home, hc, both, &name).as_deref(), Some("Crew"));
+        assert_eq!(height(&home, raised), (Some(7.0), None));
+        for id in [noted, both] {
+            assert_eq!(value_of(&home, hc, id, "note").as_deref(), Some("Crew"));
+        }
+        let kept = &home.project.offline_areas[0].conflicts;
+        assert_eq!(kept.iter().map(|c| c.feature).collect::<Vec<_>>(), [both]);
+        // The note, which only the area changed, isn't among what the map lost.
+        assert_eq!(kept[0].values.len(), 1, "{:?}", kept[0].values);
+    }
+}
+
+/// A sync that fails on a later layer, run where nothing undoes it (by a plugin), keeps the versions
+/// that lost in the layers it wrote before, once however often it is tried. And one that finds the map's values already the area's
+/// leaves the place the map gave the feature, and counts no update.
+#[test]
+fn a_failed_sync_keeps_what_lost_and_one_that_writes_nothing_counts_nothing() {
+    let temp = Temp::new("heights-sync-failed");
+    let mut home = home(&temp);
+    let source = home.map().name.clone();
+    let hc = layer(&home, "Cities");
+    let name = text_field(&home, hc);
+    home.run("offline.download", &json!({"name": "Day", "extent": AREA})).unwrap();
+    home.run("offline.open", &json!({"name": "Day"})).unwrap();
+    let given: Vec<u64> = home.map().layer(hc).unwrap().dataset.features.iter().map(|f| f.id).collect();
+    let (raised, valued, gone) = (given[0], given[1], given[2]);
+    let crew = |s: &mut Session| {
+        let row = s.map().layer(hc).unwrap().dataset.features.iter().position(|f| f.id == valued).unwrap();
+        s.run("edit.setValue", &json!({"layer": hc, "row": row, "field": name, "value": "Crew"})).unwrap();
+    };
+    crew(&mut home);
+    let mut edited = home.map().clone();
+    home.run("map.activate", &json!({"name": source})).unwrap();
+    crew(&mut home);
+    move_point(&mut home, hc, valued, [1.0, 2.0]);
+    raise(&mut home, hc, valued, 30.0, None);
+    let done = crate::cmd::workspace::sync_area(&mut home, 0, &edited, "").unwrap();
+    assert_eq!((done["updated"].as_u64(), done["conflicts"].as_u64()), (Some(0), Some(0)), "{done}");
+    assert_eq!(height(&home, valued), (Some(30.0), None));
+
+    // The heights differ on both sides, and another layer, after it, has a field the map hasn't.
+    let cities = edited.layers.iter().position(|l| l.id == hc).unwrap();
+    edited.layers.swap(0, cities);
+    for id in [raised, gone] {
+        let r = edited.layers[0].dataset.features.iter().position(|f| f.id == id).unwrap();
+        let place = edited.layers[0].dataset.features.geometry(r).unwrap().clone();
+        let zm = rustgis_data::Zm::new(Some(vec![20.0]), None).unwrap();
+        let shape = rustgis_data::Shape::with_zm(place, zm).unwrap();
+        edited.layers[0].dataset.features.set_shape(r, Some(shape), &mut rustgis_data::ZmDrops::default());
+    }
+    let other = edited.layers.iter_mut().skip(1).find(|l| !l.is_raster()).unwrap();
+    other.dataset.ensure_field("only here", rustgis_data::FieldType::Text);
+    raise(&mut home, hc, raised, 30.0, None);
+    home.map_mut().layer_mut(hc).unwrap().dataset.features.retain_rows(|x| x.id() != gone);
+    for _ in 0..2 {
+        let e = crate::cmd::workspace::sync_area(&mut home, 0, &edited, "").unwrap_err();
+        assert!(e.contains("only here"), "{e}");
+    }
+    assert_eq!(height(&home, raised), (Some(20.0), None));
+    let kept = &home.project.offline_areas[0].conflicts;
+    let z: Vec<_> = kept.iter().map(|c| (c.feature, c.lost_shape().unwrap().unwrap().zm().unwrap().z().unwrap().to_vec())).collect();
+    assert_eq!(z, [(raised, vec![30.0]), (gone, vec![20.0])]);
+}
+
+/// A shape redrawn in x and y in the field takes the place of one with a height: the height that
+/// went is counted, and kept with the version that lost when home had changed it.
+#[test]
+fn a_shape_redrawn_in_the_field_without_heights_says_what_it_dropped() {
+    let temp = Temp::new("heights-redrawn");
+    let mut home = home(&temp);
+    let hc = layer(&home, "Cities");
+    let first = package(&mut home, &json!({"name": "Look", "extent": AREA})).map(|_| home.project.offline_areas[0].data.clone()).unwrap();
+    let id = first.layers.iter().find(|l| l.id == hc).unwrap().dataset.features[0].id;
+    raise(&mut home, hc, id, 10.0, None);
+    let (_, out) = package(&mut home, &json!({"name": "Day", "extent": AREA})).unwrap();
+    let mut a = phone(&temp, &out, "a");
+    let cities = layer(&a, "Cities");
+    move_point(&mut a, cities, id, [1.0, 2.0]);
+    let (done, said) = bring_back(&temp, &mut a, &mut home, "a");
+    assert_eq!((done["updated"].as_u64(), done["conflicts"].as_u64()), (Some(1), Some(0)), "{done}");
+    assert_eq!(height(&home, id), (None, None));
+    assert_eq!(said.iter().filter(|t| t.contains("1 feature(s) had Z or M values")).count(), 1, "{said:?}");
+}
+
+/// A conflict's heights are what `feature-heights` is required for when nothing else has any, and
+/// one whose list isn't a value for each vertex of its shape is refused as the project is read.
+#[test]
+fn a_kept_conflicts_heights_require_the_capability_and_are_checked() {
+    let mut project = crate::sample::world_project();
+    let temp = Temp::new("heights-conflict");
+    let mut home = home(&temp);
+    package(&mut home, &json!({"name": "Day", "extent": AREA})).unwrap();
+    project.offline_areas = home.project.offline_areas.clone();
+    let conflict =
+        |shape| crate::cmd::workspace::conflict("p", 1, "Cities", 5, crate::project::ConflictKind::Replaced, Vec::new(), Some(Some(shape)));
+    let point = rustgis_data::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0));
+    project.offline_areas[0].conflicts = vec![std::sync::Arc::new(conflict(rustgis_data::Shape::flat(point.clone())))];
+    let flat = serde_json::to_value(&project).unwrap();
+    assert!(!flat["requires"].as_array().unwrap().contains(&json!("feature-heights")));
+    let saved = |p: &Value| p["offlineAreas"].as_array().or_else(|| p["offline_areas"].as_array()).unwrap()[0]["conflicts"][0].clone();
+    assert!(saved(&flat).get("z").is_none() && saved(&flat).get("m").is_none());
+    let zm = rustgis_data::Zm::new(None, Some(vec![f64::NAN])).unwrap();
+    project.offline_areas[0].conflicts = vec![std::sync::Arc::new(conflict(rustgis_data::Shape::with_zm(point, zm).unwrap()))];
+    let tall = serde_json::to_value(&project).unwrap();
+    assert!(tall["requires"].as_array().unwrap().contains(&json!("feature-heights")));
+    assert_eq!(saved(&tall)["m"], json!([null]));
+    let text = tall.to_string();
+    assert_eq!(Project::from_json(&text).unwrap().offline_areas[0].conflicts, project.offline_areas[0].conflicts);
+    let e = Project::from_json(&text.replace(r#""m":[null]"#, r#""m":[null,4.0]"#)).unwrap_err();
+    assert!(e.contains("feature 5") && e.contains("z or m"), "{e}");
+    // As a project was saved with them: a line whose vertices share a place, one without a height.
+    let fixture = Project::from_json(include_str!("../../../../schema/fixtures/field_conflict_heights.rgis")).unwrap();
+    let shape = fixture.offline_areas[0].conflicts[0].lost_shape().unwrap().unwrap();
+    let z = shape.zm().and_then(|zm| zm.z()).unwrap();
+    assert!(z[0] == 0.0 && z[1] == -12.5 && z[2].is_nan(), "{z:?}");
+    assert_eq!(shape.zm().and_then(|zm| zm.m()), Some(&[0.0, 12.5, 40.0][..]));
+    let again = serde_json::to_value(&fixture).unwrap();
+    assert!(again["requires"].as_array().unwrap().contains(&json!("feature-heights")));
+    assert_eq!(Project::from_json(&again.to_string()).unwrap().offline_areas[0].conflicts, fixture.offline_areas[0].conflicts);
 }
 
 /// Two packages of one area. A adds a field and fills it in for a city; B, given the city before

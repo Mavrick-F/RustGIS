@@ -1,5 +1,6 @@
 """Tests for the rustgis Python package (run after `maturin develop`)."""
 
+import itertools
 import json
 import shutil
 import subprocess
@@ -596,24 +597,51 @@ def test_geojson_export_keeps_duplicate_columns_and_warns_once(tmp_path):
     assert (props["v"], props["v_1"]) == (3, 4)
 
 
-def test_geojson_export_reports_lost_heights_without_repeating_opening_notes(tmp_path):
-    for stream in (False, True):
+def test_geojson_export_keeps_heights_or_reports_them_without_repeating_opening_notes(tmp_path):
+    # A height is kept, read whole or in place; a number past it is dropped, and said.
+    for stream, position in itertools.product((False, True), ([1, 2, 3], [1, 2, 3, 4])):
         session = rustgis.Session()
         path = tmp_path / "heights.geojson"
         path.write_text(json.dumps({"type": "FeatureCollection", "features": [{
-            "type": "Feature", "geometry": {"type": "Point", "coordinates": [1, 2, 3]}, "properties": {}
+            "type": "Feature", "geometry": {"type": "Point", "coordinates": position}, "properties": {}
         }]}))
         layer = session.add_data(path, stream=stream)
         opening = [text for text, _ in session.notices()]
         exported = layer.to_geojson()
-        assert exported["features"][0]["geometry"]["coordinates"] == [1, 2]
+        assert exported["features"][0]["geometry"]["coordinates"] == [1, 2, 3]
         notes = [text for text, _ in session.notices()]
-        assert any("as GeoJSON" in text and "no Z or M" in text for text in notes)
+        lost = [text for text in notes if "lacks the Z or M" in text or "more numbers than x, y and a height" in text]
+        assert len(lost) == (len(position) - 3), (stream, position, notes)
         assert not set(opening).intersection(notes), "opening reader notes must not be replayed"
         clean = session.add_geojson(POINTS, name="clean")
         session.notices()
         clean.to_geojson()
         assert session.notices() == []
+
+
+def test_selected_rows_say_the_measures_of_one_that_loses_its_geometry():
+    s = rustgis.Session()
+    s.add_geojson(POINTS, name="gauges")
+    project = json.loads(s.project_json())
+    project["requires"] = ["feature-heights", "native-coordinates"]
+    dataset = project["maps"][0]["layers"][0]["dataset"]
+    dataset["held_in"] = dataset["crs"] = {"Epsg": 32631}
+    # Neither place is one in longitude and latitude that can be given.
+    for row in dataset["features"]:
+        row["geometry"] = {"Point": {"x": 1e9, "y": 5_411_500.0}}
+    dataset["features"][0]["m"] = [7.5]
+    other = rustgis.Session()
+    other.run("project.openText", text=json.dumps(project))
+    layer = other["gauges"]
+    layer.select("name = 'Hong Kong'")
+    other.notices()
+    assert [f["geometry"] for f in layer.to_geojson(selected=True)["features"]] == [None]
+    said = [text for text, _ in other.notices()]
+    assert [text for text in said if "1 feature(s) of gauges have M values" in text], said
+    layer.select("name <> 'Hong Kong'")
+    other.notices()
+    layer.to_geojson(selected=True)
+    assert not [text for text, _ in other.notices() if "M values" in text]
 
 
 def test_a_layer_of_another_session_is_refused(sample):

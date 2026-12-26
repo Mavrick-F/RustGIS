@@ -506,6 +506,8 @@ impl MapLook {
             body,
             next_layer_id,
             instance_id,
+            // What a dialog tells groups apart by; nothing drawn.
+            group_instances: _,
             reads_left: _,
         } = map;
         MapLook {
@@ -539,6 +541,7 @@ impl MapLook {
                 body: body.clone(),
                 next_layer_id: *next_layer_id,
                 instance_id: *instance_id,
+                group_instances: Default::default(),
                 reads_left: false,
             },
         }
@@ -581,6 +584,7 @@ impl MapLook {
             body,
             next_layer_id: _,
             instance_id,
+            group_instances: _,
             reads_left: _,
         } = &self.map;
         *name == map.name

@@ -3953,6 +3953,36 @@ fn geojson_crs_is_read_only_from_the_feature_collection() {
     assert!(ds.features.is_empty() && report.messages.is_empty());
 }
 
+/// Heights are read in place as they are whole, in a system the file names too, by a read of a box
+/// and of a few rows; numbers past the height are said dropped (#726).
+#[test]
+fn geojson_heights_are_read_in_place() {
+    let text = |crs: &str, more: &str| {
+        format!(
+            r#"{{"type":"FeatureCollection","crs":{},"features":[
+            {{"type":"Feature","properties":{{"n":1}},"geometry":{{"type":"LineString","coordinates":[[5,5,0{more}],[5,5,7.5],[6,6]]}}}},
+            {{"type":"Feature","properties":{{"n":2}},"geometry":{{"type":"LineString","coordinates":[[8,8],[9,9]]}}}}]}}"#,
+            named(crs)
+        )
+    };
+    let whole = Extent::new(-180.0, -90.0, 180.0, 90.0);
+    for crs in ["OGC:CRS84", "EPSG:32632"] {
+        // `geojson_paths` compares both reads' rows, heights included, and their notices.
+        assert!(geojson_paths("heights.geojson", &text(crs, "")).1.is_empty(), "{crs}");
+        let src = geojson::GeoJsonSource::open_with(&dir().join("geojson-crs").join("heights.geojson"), "x", 0).unwrap();
+        assert!(!src.info().zm_dropped, "{crs}");
+        // The box in the file's own system: longitude and latitude's whole world has no place in UTM.
+        let own = Some((src.coord_crs(), Extent::new(0.0, 0.0, 10.0, 10.0)));
+        let rows = src.read(&Request { extent: Some(whole), limit: 10, own }).unwrap().features;
+        let z = rows[0].zm().and_then(crate::Zm::z).unwrap();
+        assert!(z[..2] == [0.0, 7.5] && z[2].is_nan() && rows[1].zm().is_none(), "{crs}: {rows:?}");
+    }
+    let (_, said, _) = geojson_paths("measured.geojson", &text("OGC:CRS84", ",42"));
+    assert!(said.len() == 1 && said[0].starts_with("1 feature had a position with more numbers than x, y and a height"), "{said:?}");
+    let src = geojson::GeoJsonSource::open_with(&dir().join("geojson-crs").join("measured.geojson"), "x", 0).unwrap();
+    assert!(src.info().zm_dropped);
+}
+
 #[test]
 fn geojson_features_that_cant_be_converted_are_kept_and_said() {
     // A coordinate the declared system can't convert (UTM 1e9 m east), or converts to beyond

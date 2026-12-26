@@ -68,6 +68,22 @@ fn refused(path: &Path, why: impl std::fmt::Display) -> DataError {
     DataError::Format(format!("{}: {why}; nothing was written", path.display()))
 }
 
+/// Refuses a layer whose features have heights or measures (#726): a publish reads its file and
+/// writes it in x and y, so the file would lack them without the comparisons seeing it.
+/// `held` is what the file's writer keeps of them.
+fn refuse_heights(ds: &Dataset, path: &Path, held: crate::ZmHeld) -> Result<()> {
+    let (mut n, mut pace) = (0usize, crate::sync::Pace::default());
+    for row in ds.features.rows() {
+        pace.row(row)?;
+        n += usize::from(row.zm().is_some_and(|zm| held.leaves_out(zm)));
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    let what = if held == crate::ZmHeld::Heights { "M values (measures)" } else { "Z or M values (heights or measures)" };
+    Err(refused(path, format!("{n} feature(s) of the layer have {what}, which publishing would leave out; export a copy instead")))
+}
+
 /// Placement replaces a directory entry, so following a linked part while reading is unsafe.
 fn refuse_link(source: &Path, part: &Path) -> Result<()> {
     match std::fs::symlink_metadata(part) {
@@ -257,6 +273,7 @@ pub fn shapefile_known(known: &crate::sync::Known<'_>, path: &Path, synced: &Syn
 /// [`shapefile`], with any digests of `ds` made before: `known`, of `ds` itself.
 fn shapefile_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known<'_>>) -> Result<Published> {
     let _lock = source_lock(path)?;
+    refuse_heights(ds, path, crate::ZmHeld::Neither)?;
     // Its parts, found once: each is read from and written back to the name it has.
     let files = Sidecars::shapefile(path);
     if let Some(other) = files.other_shp() {

@@ -116,6 +116,7 @@ pub fn commands() -> Vec<C> {
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Network Analysis", true, |s, p, _| route_ahead(s, p).map(Into::into))
             .params(
                 r#"{"layer": line network, "from": [lon, lat], "to": [lon, lat], "costField"?: field, "connect"?: "Any vertex" (default) | "Line ends" (lines join only where both end), "levelField"?: field (each line's level, 0 when empty: lines at different levels join only where both end), "snapDistance"?: metres, "name"?: output}"#,
@@ -125,6 +126,7 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"lon", "lat", "radius": metres, "layers"?: [names], "select"?: bool}"#),
         C::new("analysis.simulate", "Simulation", "Analyze › Workflows", simulate).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Simulation", true, |s, p, _| simulate_ahead(s, p).map(Into::into))
             .params(
             r#"{"layer": polygons, "count"?: points per polygon (default 100: above 100000 is capped at 100000, with a notice), "seed"?: number, "field"?: numeric field (count per polygon from it, scaled by "rate", also at most 100000), "rate"?: number, "name"?: output}"#,
@@ -150,6 +152,7 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number} → only the features the layer's definition query keeps, reporting rows, definitionQuery and hiddenByQuery (and a notice when rows are left out, or values that aren't finite numbers: NaN, infinity, or text that isn't a number)"#),
         C::new("data.similar", "Embeddings", "Analyze › Workflows", super::similar::run).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Find Similar", true, |s, p, _| Ok(super::similar::ahead(s, p).into()))
             .params(r#"{"layer"?, "row"?: number (zero-based whole number; selected feature when omitted or null), "fields"?: [numeric fields], "count"?: number (whole number 1 to 1000; default 10), "select"?: bool}"#),
         C::new("data.convert", "Data Interop", "Analyze › Workflows", convert).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
@@ -5856,8 +5859,12 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
                 query,
             )
             .map_err(|e| e.to_string())?;
-            let mut notes: rustgis_data::loss::Notes =
-                rustgis_data::export_notes([(&ds, layer.extent())], &path, rustgis_data::raster::Crs::LonLat);
+            let mut notes: rustgis_data::loss::Notes = rustgis_data::export_notes_holding(
+                [(&ds, layer.extent())],
+                &path,
+                rustgis_data::raster::Crs::LonLat,
+                rustgis_data::ZmHeld::of(format),
+            );
             if format == "csv" {
                 notes.extend(result.csv.notes(&ds.fields, &path));
                 notes.extend(result.csv.coordinates_note(&ds.fields, &path));
@@ -5975,7 +5982,8 @@ fn converted(ds: &Dataset, p: &Value, download: Option<super::exports::Room>) ->
     };
     let target = ps(p, "path").unwrap_or(&ds.name);
     let lonlat = ds.lonlat_extent_checked().map_err(|e| e.to_string())?;
-    let mut notes = rustgis_data::export_notes([(ds, lonlat)], target, rustgis_data::raster::Crs::LonLat);
+    let mut notes =
+        rustgis_data::export_notes_holding([(ds, lonlat)], target, rustgis_data::raster::Crs::LonLat, rustgis_data::ZmHeld::of(format));
     notes.extend(rustgis_data::unplaced_note(target, &ds.name, made.unplaced));
     // CSV holds a point a row, GPX a name for each feature and no areas; reading text back, CSV reads blanks as null and KML and GPX trim it.
     notes.extend(rustgis_data::io::export_losses_notes_in_lonlat(ds, format, name_field, target).map_err(|e| e.to_string())?);

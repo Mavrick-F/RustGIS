@@ -48,6 +48,7 @@ pub fn commands() -> Vec<C> {
             .key("Mod+X")
             .when(super::design::need_editable_selection),
         C::new("edit.paste", "Paste", "Edit › Clipboard", paste)
+            .scoped_read(crate::ScopedRead::Surface)
             .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
             .inputs(paste_inputs)
             .roles(&[])
@@ -144,11 +145,16 @@ fn copy(s: &mut Session) -> CmdResult {
     let n = data.features.len();
     let (text, unplaced, changing) = copied_text(&data)?;
     let renamed = rustgis_data::io::geojson_names_note(&data, "Copied text");
+    // The clipboard keeps the measures its text has no place for.
+    let without_zm = rustgis_data::zm_left_out_note([&data], "Copied text", rustgis_data::ZmHeld::Heights);
     let layer = l.name.clone();
     s.copied_text = Some((text_mark(&text), data.polygon_on_left));
     s.clipboard = Some(Clipboard { data });
     s.notify(format!("Copied {n} features from {layer}"), false);
     if let Some(note) = renamed {
+        s.say(note);
+    }
+    if let Some(note) = without_zm {
         s.say(note);
     }
     if let Some(note) = rustgis_data::unplaced_note("Copied text", &layer, unplaced) {

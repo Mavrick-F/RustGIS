@@ -170,6 +170,7 @@ pub fn commands() -> Vec<C> {
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
+        .scoped_read(crate::ScopedRead::AmbiguousAreas)
         .read_ahead("Apply Style", true, |s, p, _| Ok(super::design::areas_ahead(s, "style.apply", p).into()))
         .params(r#"{"layer"?, "name": style}"#),
         C::new("style.remove", "Delete Style", "Browser", |s, p| {
@@ -1431,7 +1432,15 @@ fn package_gp(s: &mut Session, out: Output<'_>) -> Result<Vec<u8>, String> {
         }
     }
     let archive = parts.zip()?;
+    let without_zm = rustgis_data::zm_left_out_note(
+        gp_result_layers(s).into_iter().map(|(_, l)| &l.dataset),
+        "Geoprocessing package",
+        rustgis_data::ZmHeld::Heights,
+    );
     if let Some(note) = renames.geojson_note("Geoprocessing package") {
+        s.say(note);
+    }
+    if let Some(note) = without_zm {
         s.say(note);
     }
     if let Some(said) = rustgis_data::unplaced_note("Geoprocessing package", &unplaced.1.join(", "), unplaced.0) {

@@ -60,8 +60,9 @@ const SHAPES: [fn(&str, &dyn Fn(f64, f64) -> String) -> String; 4] = [
     },
 ];
 
-/// Systems, and a place in each: degrees, and metres.
-const SYSTEMS: [(&str, [f64; 2]); 2] = [("EPSG:4326", [8.5, 47.25]), ("EPSG:32632", [462164.25, 5233067.5])];
+/// Systems, and a place in each: degrees, and metres; and whether the shapes there have heights.
+const SYSTEMS: [(&str, [f64; 2], bool); 3] =
+    [("EPSG:4326", [8.5, 47.25], false), ("EPSG:32632", [462164.25, 5233067.5], false), ("EPSG:32632", [462164.25, 5233067.5], true)];
 
 fn run(command: &mut Command) -> String {
     let out = command.output().unwrap();
@@ -70,15 +71,20 @@ fn run(command: &mut Command) -> String {
 }
 
 /// Writes `rows` as a CSV both programs read, each row's shape `shapes`' at `place`, those edited
-/// and added a little further on, and none for the row of nothing but a name unless `all`.
-fn csv(path: &Path, rows: [&str; 4], shapes: usize, place: [f64; 2], all: bool) {
+/// and added a little further on, and none for the row of nothing but a name unless `all`. With
+/// `heights`, each vertex has one of its own, 0 and ones below it among them.
+fn csv(path: &Path, rows: [&str; 4], shapes: usize, (place, heights): ([f64; 2], bool), all: bool) {
     let edited = rows == AFTER;
     let mut text = "name,text,digits,two words,whole,ratio,open,day,seen,shape\n".to_string();
     for row in rows {
         let name = &row[..2];
         let shift = if edited && ["N2", "N5"].contains(&name) { 0.25 } else { 0.0 };
-        let at = |dx: f64, dy: f64| format!("{} {}", place[0] + dx + shift, place[1] + dy - shift);
+        let at = |dx: f64, dy: f64| {
+            let height = if heights { format!(" {}", 4.0 * dx - 16.0 * dy + shift) } else { String::new() };
+            format!("{} {}{height}", place[0] + dx + shift, place[1] + dy - shift)
+        };
         let shape = if name == "N4" && !all { String::new() } else { format!("\"{}\"", SHAPES[shapes](name, &at)) };
+        let shape = if heights { shape.replacen('(', " Z (", 1) } else { shape };
         text += &format!("{row},{shape}\n");
     }
     std::fs::write(path, text).unwrap();
@@ -196,14 +202,18 @@ fn published(
 ) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let mut jobs = Vec::new();
-    for (system, place) in SYSTEMS {
+    for (system, place, heights) in SYSTEMS {
+        // Publishing to the other two still refuses heights (#726).
+        if heights && !file.ends_with(".geojson") {
+            continue;
+        }
         for shapes in 0..SHAPES.len() {
             for (when, rows) in [("before", BEFORE), ("after", AFTER)] {
-                let dir = dir.path().join(format!("{}-{shapes}-{when}", &system[5..]));
+                let dir = dir.path().join(format!("{}{}-{shapes}-{when}", &system[5..], if heights { "-z" } else { "" }));
                 std::fs::create_dir(&dir).unwrap();
                 let from = dir.join("csv.csv");
                 // A record without a shape can't be published to a Shapefile.
-                csv(&from, rows, shapes, place, file.ends_with(".shp"));
+                csv(&from, rows, shapes, (place, heights), file.ends_with(".shp"));
                 jobs.push((from, dir.join(file), system));
             }
         }
@@ -216,7 +226,10 @@ fn published(
         // The edits, each row keeping its id.
         let edited = crate::io::read_path(expected).unwrap().0;
         let rows = edited.features.iter().zip([1, 2, 4, 5]);
-        ds.features = rows.map(|(f, id)| Feature::new(id, f.geometry.clone(), f.attrs.clone())).collect::<Vec<_>>().into();
+        let rows = rows.map(|(f, id)| Feature { id, ..f.clone() });
+        ds.features = rows.collect::<Vec<_>>().into();
+        let heights = path.parent().unwrap().display().to_string().contains("-z-");
+        assert!(ds.features.rows().all(|r| r.zm().is_some() == (heights && r.geometry().is_some())), "{}", path.display());
         let said = publish(&ds, path, &sync).unwrap_or_else(|e| panic!("{e}")).notes;
         assert!(said.is_empty(), "{}: {said:?}", path.display());
     }

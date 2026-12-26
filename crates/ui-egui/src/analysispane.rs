@@ -397,7 +397,22 @@ pub struct Job {
     section: &'static str,
     /// Stops it, and counts its progress.
     control: std::sync::Arc<rustgis_engine::analysis::control::Control>,
+    /// The recording it was started in: its step goes to no other.
+    recording: Option<u64>,
     kind: JobKind,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Job {
+    /// Its name, when it will add a step to the active recording as it lands.
+    pub(crate) fn recorded_name(&self, app: &RustGisApp) -> Option<&'static str> {
+        let recorded = self.recording.is_some() && self.recording == app.current_recording_gen() && !self.control.is_cancelled();
+        let records = match &self.kind {
+            JobKind::Tool { .. } => true,
+            JobKind::Raster { command, params, .. } => app.records_command(command, params),
+        };
+        (recorded && records).then_some(self.name)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -521,6 +536,9 @@ pub struct Trending {
     /// Its place among the project's work under way: a trend that lands after another project
     /// opened is dropped.
     pub id: u64,
+    /// The map it was run on ([`rustgis_engine::map::Map::instance_id`]): a trend that lands with
+    /// another map in view is dropped, as `cube.trend` adds to the map in view.
+    pub map: u64,
     pub params: Value,
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -1968,7 +1986,7 @@ fn start(app: &mut RustGisApp, command: &'static str, name: &'static str, p: Val
     };
     match kind {
         Ok(kind) => {
-            app.workflow.job = Some(Job { name, section: app.workflow.section, control, kind });
+            app.workflow.job = Some(Job { name, section: app.workflow.section, control, recording: app.current_recording_gen(), kind });
             (app.workflow.result, app.workflow.error) = (None, None);
         }
         Err(e) => show(app, Err(e)),
@@ -2046,14 +2064,14 @@ pub fn land_job(app: &mut RustGisApp) -> bool {
         }
         JobKind::Tool { id, slot } => {
             let Some(done) = take(&slot) else { return false };
-            let r = gp::tool_complete(&mut app.session, id, done).and_then(|_| app.finish_gp(id));
+            let r = gp::tool_complete(&mut app.session, id, done).and_then(|_| app.finish_gp(id, job.recording));
             show_job(app, job.section, r, mark);
         }
         JobKind::Raster { id, command, params, admitted, slot } => match take(&slot) {
             // Added by its command, as if it had run here.
             Some(Ok(made)) => match workflows::raster_land(&mut app.session, id, made) {
                 Ok(true) => {
-                    let result = app.finish_raster(command, id, &admitted, &params);
+                    let result = app.finish_raster(command, id, &admitted, &params, job.recording);
                     show_job(app, job.section, result, mark);
                 }
                 Ok(false) => dropped(app, job.section, job.name),
@@ -4017,6 +4035,7 @@ fn trend(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
             let r = Trending {
                 total: job.total(),
                 id,
+                map: app.session.map().instance_id(),
                 params: p,
                 cancel: Default::default(),
                 done: Default::default(),
@@ -4068,6 +4087,7 @@ pub fn land_trend(app: &mut RustGisApp) -> bool {
     let cancelled = r.cancel.load(Ordering::Relaxed);
     // Still the project it was run in (`false` once another opened).
     let current = app.session.download_done(r.id);
+    let same_map = app.session.map().instance_id() == r.map;
     app.workflow.trend.running = None;
     let mark = app.session.notice_mark();
     match res {
@@ -4076,6 +4096,13 @@ pub fn land_trend(app: &mut RustGisApp) -> bool {
         // Another project opened meanwhile: nothing added, and said.
         Ok(_) if !current => {
             show_job(app, "trend", Err(tl!("The trend finished after another project was opened, so it wasn't added").to_string()), mark);
+        }
+        // Another map in view: its layers would go there. Said in Messages too, so a closed pane
+        // doesn't hide it.
+        Ok(_) if !same_map => {
+            let said = tl!("The trend finished with another map in view, so it wasn't added").to_string();
+            crate::panes::notify_failure_once(app, mark, &said);
+            show_job(app, "trend", Err(said), mark);
         }
         Ok((rasters, dates)) => {
             p["ran"] = json!(rustgis_engine::cmd::cube::land(&mut app.session, rasters, dates));
@@ -8616,6 +8643,69 @@ mod tests {
         }
     }
 
+    /// A trend that finishes with another map in view adds nothing to either map and says so; one
+    /// that finishes on its own map adds its four layers (#5699).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_trend_that_lands_on_another_map_is_not_added() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        for switch in [true, false] {
+            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            app.run("map.new", json!({"name": "Other"})).unwrap();
+            app.session.project.active_map = 0;
+            let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+            let names: Vec<String> = (2001..2005).map(|y| format!("ndvi {y}-01-01")).collect();
+            for (i, name) in names.iter().enumerate() {
+                let r = Raster::new(name, 2, 2, vec![vec![i as f32; 4]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+                app.session.map_mut().add_raster(name, rustgis_engine::map::RasterLayer::from_path(r, "x.tif"));
+            }
+            let layers = |app: &RustGisApp| app.session.project.maps.iter().map(|m| m.layers.len()).collect::<Vec<_>>();
+            let had = layers(&app);
+            app.run("ui.pane.workflows", json!({"section":"trend"})).unwrap();
+            app.workflow.trend.test = "original".into();
+            app.workflow.trend.alpha = "0.05".into();
+            app.workflow.trend.stack = true;
+            app.workflow.trend.ticked = names.to_vec();
+            let mut fonts = false;
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    if !fonts {
+                        crate::theme::install_fonts(ui.ctx(), &[], None);
+                        fonts = true;
+                        return;
+                    }
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run();
+            h.get_by_label("Run").click();
+            h.step();
+            assert!(h.state().workflow.trend.running.is_some(), "{:?}", h.state().workflow.error);
+            // It lands in a later frame at the earliest, so the switch comes first.
+            if switch {
+                h.state_mut().session.project.active_map = 1;
+            }
+            let mark = h.state().session.notice_mark();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while h.state().workflow.trend.running.is_some() {
+                assert!(std::time::Instant::now() < end, "the run never landed");
+                h.step();
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the trend to land
+            }
+            let app = h.state();
+            let said: Vec<_> = app.session.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+            if switch {
+                assert_eq!(layers(app), had, "{said:?}");
+                assert_eq!(said, ["The trend finished with another map in view, so it wasn't added"]);
+            } else {
+                assert_eq!(layers(app), [had[0] + 4, had[1]], "{said:?} {:?}", app.workflow.error);
+                assert!(!said.iter().any(|t| t.contains("wasn't added")), "{said:?}");
+            }
+        }
+    }
+
     /// Ready Trend completions land through the real app frame without replacing another
     /// section's output; Trend still receives its own result/error and Cancel stays quiet.
     #[cfg(not(target_arch = "wasm32"))]
@@ -8638,6 +8728,7 @@ mod tests {
                 app.workflow.trend.running = Some(Trending {
                     total: 1,
                     id,
+                    map: app.session.map().instance_id(),
                     params: Value::Null,
                     cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(outcome == "cancelled")),
                     done: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
@@ -8721,6 +8812,36 @@ mod tests {
         assert!(app.workflow.result.as_ref().is_some_and(|r| r["classTable"].is_string()), "{:?}", app.workflow.result);
         assert_eq!(app.session.map().layers.len(), layers + 1);
         assert_eq!(app.session.project.tables.len(), tables + 1);
+    }
+
+    /// A workflow started before Record Task leaves no step in the recording it lands in. One started
+    /// in it does, and Stop Recording waits for it (#5806).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_background_workflow_goes_only_to_the_recording_it_was_started_in() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let land = |app: &mut RustGisApp| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while land_job(app) {
+                assert!(std::time::Instant::now() < end, "the run never landed");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the workflow to land, as above
+            }
+            assert!(app.workflow.error.is_none(), "{:?}", app.workflow.error);
+        };
+        let rasterize = |cell: u32| json!({"layer": "Countries", "field": "name", "cellSize": cell});
+        app.run("raster.rasterize", rasterize(5)).unwrap();
+        app.run("ui.taskRecord", json!({})).unwrap();
+        land(&mut app);
+        assert!(app.ws.recording.as_ref().unwrap().is_empty(), "it was started before");
+
+        app.run("raster.rasterize", rasterize(6)).unwrap();
+        let waits = app.run("ui.taskRecord", json!({"name": "Early"})).unwrap_err();
+        assert!(waits.starts_with("Polygons to Raster is still running"), "{waits}");
+        land(&mut app);
+        let steps = app.ws.recording.as_ref().unwrap();
+        assert_eq!(steps.iter().map(|s| s.params["cellSize"].as_u64()).collect::<Vec<_>>(), [Some(6)]);
+        assert_eq!(app.run("ui.taskRecord", json!({"name": "Rasters"})).unwrap()["recording"], false);
     }
 
     /// A Cancel that comes once the work is done, before the job lands, still holds: nothing is

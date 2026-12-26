@@ -368,7 +368,7 @@ mod tests {
     /// layer, so the command and export must carry the diagnostics with the rows they read.
     #[test]
     fn detached_whole_reads_relay_new_metadata_and_leave_clean_reads_quiet() {
-        for (tag, coordinates, lossy) in [("3d", "[1,2,3]", true), ("xy", "[1,2]", false)] {
+        for (tag, coordinates, lossy) in [("measured", "[1,2,3,4]", true), ("3d", "[1,2,3]", false), ("xy", "[1,2]", false)] {
             let path = std::env::temp_dir().join(format!("rustgis-whole-notices-{}-{tag}.geojson", std::process::id()));
             let coordinates: serde_json::Value = serde_json::from_str(coordinates).unwrap();
             let text = serde_json::json!({"type":"FeatureCollection","features":[{
@@ -384,7 +384,7 @@ mod tests {
             assert_eq!(dataset.features.len(), 1);
             assert_eq!(dataset.zm_dropped, lossy);
             assert!(layer.source.as_ref().unwrap().info().is_none(), "the live source remains unopened");
-            assert_eq!(unread.lines().iter().filter(|n| n.contains("Z or M")).count(), usize::from(lossy));
+            assert_eq!(unread.lines().iter().filter(|n| n.contains("more numbers than x, y and a height")).count(), usize::from(lossy));
             let mut session = Session::new(crate::Project::new("notices"));
             unread.say(&mut session);
             assert_eq!(session.notices.len(), usize::from(lossy));
@@ -422,7 +422,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("rustgis-whole-export-notices-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         for (tag, coordinates, old_loss, expected) in [
-            ("3d", Some(serde_json::json!([1, 2, 3])), false, 1),
+            ("measured", Some(serde_json::json!([1, 2, 3, 4])), false, 1),
             ("xy", Some(serde_json::json!([1, 2])), false, 0),
             ("resident", None, true, 1),
         ] {
@@ -445,12 +445,14 @@ mod tests {
             let id = session.map_mut().add_layer(layer);
             let output = root.join(format!("{tag}.kml"));
             session.run("share.exportLayer", &serde_json::json!({"layer":id,"path":output})).unwrap();
-            let notes: Vec<_> = session.notices.iter().filter(|n| n.text.contains("Z or M")).collect();
+            // The height kept, which KML has no place for yet, is said beside it, as another loss.
+            let read = |n: &&crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::DroppedZm) && !n.text.contains("left out");
+            let notes: Vec<_> = session.notices.iter().filter(read).collect();
             assert_eq!(notes.len(), expected, "{tag}: {notes:?}");
-            if tag == "3d" {
-                assert!(notes[0].text.contains("1 feature had Z or M"), "the counted reader report survives");
+            if tag == "measured" {
+                assert!(notes[0].text.contains("1 feature had a position with more numbers"), "the counted reader report survives");
             } else if old_loss {
-                assert!(notes[0].text.contains("its geometry has no Z or M"), "the older loss is still reported");
+                assert!(notes[0].text.contains("its geometry lacks the Z or M"), "the older loss is still reported");
             }
         }
         std::fs::remove_dir_all(root).unwrap();

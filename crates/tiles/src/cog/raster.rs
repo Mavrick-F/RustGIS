@@ -154,9 +154,13 @@ fn spawn_local_overview<T: Send + 'static>(
     let probe = progress::current();
     // The file is read under the open guard of the run that asked, as its header is (#4005).
     let guard = rustgis_data::open_guard::current();
+    let observe = rustgis_data::provenance::active();
     let done = Arc::new(Mutex::new(Some(done)));
     let worker = done.clone();
     let started = std::thread::Builder::new().name("TIFF overview".into()).spawn(move || {
+        // The files read are observed here when the caller's command lists them (#5265): `done`
+        // is called inside the capture, to take them (`rustgis_data::provenance::current`).
+        let _capture = observe.then(rustgis_data::provenance::Capture::start);
         rustgis_data::open_guard::with_guard(guard, || {
             crate::cache::with_optional_still(still, || {
                 let _probe = progress::install(probe);

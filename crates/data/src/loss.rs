@@ -149,6 +149,12 @@ loss_codes! {
         "A session script leaves out commands, or has them only as comments: the session log no longer held them (past its limit, cleared, or run while it was off), or they can't be run as they ran (they failed, their parameters were cut or had secrets taken out, or a file they read is gone).",
         "Read the comments in the script: fill in what was taken out, or do the steps it names again by hand. Turn the session log on before work you want a script of.",
     ),
+    DroppedRecordedStep => (
+        "dropped.recorded-step",
+        Dropped,
+        "A recording stopped while a tool started in it was still running, so the tool's step was left out. When that was its only step, no task was made.",
+        "Add the tool to the task as a step by hand. With no task made, record again and stop the recording once the tool has ended.",
+    ),
     DroppedSourceDetails => (
         "dropped.source-details",
         Dropped,
@@ -188,8 +194,8 @@ loss_codes! {
     DroppedZm => (
         "dropped.zm",
         Dropped,
-        "Z (height) or M (measure) values were not kept. RustGIS keeps x and y only.",
-        "Keep the source file where heights or measures matter: RustGIS keeps x and y only."
+        "Z (height) or M (measure) values were not kept.",
+        "Keep the source file where heights or measures matter: only the heights of GeoJSON and TopoJSON are kept so far. To export features that have heights with them, write GeoJSON."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",

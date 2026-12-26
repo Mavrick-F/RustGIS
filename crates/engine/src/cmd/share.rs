@@ -339,7 +339,7 @@ fn report_table(s: &mut Session, path: &str, gpkg: &GpkgTable, default: &str, ta
     s.retain_written_notices(mark);
     if gpkg.mode != GpkgMode::NewFile {
         let (reread, failed) =
-            if table.replaced { super::gpkg::reset_sources(s, Path::new(path), &table.table, true) } else { (0, Vec::new()) };
+            if table.replaced { super::gpkg::reset_sources(s, Path::new(path), &table.table, None) } else { (0, Vec::new()) };
         if reread > 0 {
             let layers = if reread == 1 { "layer reads" } else { "layers read" };
             s.notify(format!("{path}: {reread} {layers} {} in place, now the new table", table.table), false);
@@ -1234,7 +1234,8 @@ pub(crate) fn write_layer(
         meta
     });
     let notes_ds = streamed_meta.as_ref().unwrap_or(ds);
-    let mut notes: rustgis_data::loss::Notes = rustgis_data::export_notes([(notes_ds, extent)], path, crs);
+    let mut notes: rustgis_data::loss::Notes =
+        rustgis_data::export_notes_holding([(notes_ds, extent)], path, crs, rustgis_data::ZmHeld::of(&ext));
     coalesce_read_zm(&mut notes, path, notes_ds, &unreadable);
     if stream_zm_noted && let Some(generic) = rustgis_data::zm_export_note([notes_ds], path) {
         notes.retain(|note| *note != generic);

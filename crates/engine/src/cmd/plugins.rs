@@ -667,6 +667,9 @@ impl<'a> Bridge<'a> {
         // Not a command: counted as the commands it runs are ([`Session::shared_step`]).
         self.s.shared_steps.edited = true;
         let id = super::layer::add_dataset(self.s, ds);
+        for note in report.messages.prefixed(&name) {
+            self.s.say(note);
+        }
         Ok(json!({"layer": id, "skipped": report.skipped}))
     }
 
@@ -1440,6 +1443,45 @@ mod tests {
         assert!(s.undo());
         let undone = seen(&mut s, &view);
         assert_ne!(edited.layers, undone.layers);
+    }
+
+    /// Heights reach a plugin as the third number of each position, and a layer it adds from them
+    /// has them: a height of 0, and vertices at the same x and y with heights of their own (#726).
+    /// A number past the height is said dropped.
+    #[test]
+    fn heights_go_to_a_plugin_and_come_back() {
+        let pkg = rustgis_plugins::Package::from_zip(&rustgis_plugins::testing::package("eng-heights", &["edit"])).unwrap();
+        rustgis_plugins::load(pkg, "test").unwrap();
+        let plugin = rustgis_plugins::get("eng-heights").unwrap();
+        let mut s = Session::new(crate::Project::default());
+        let fc = |ring: Value| json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[ring]}}]});
+        let z = |s: &Session, layer: usize| s.map().layers[layer].dataset.features.zm(0).and_then(rustgis_data::Zm::z).map(<[f64]>::to_vec);
+        let lost = |s: &Session, mark| {
+            let coded = |n: &&crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::DroppedZm);
+            s.notices_since(mark).iter().filter(coded).map(|n| n.text.clone()).collect::<Vec<_>>()
+        };
+        let mark = s.notice_mark();
+        let ring = json!([[0, 0, 0], [4, 0, 0], [4, 4, 0], [4, 4, 10], [0, 0, 0]]);
+        let mut bridge = Bridge::new(&mut s, plugin.clone(), fetch::Calls::for_plugin("eng-heights"));
+        bridge.call("host.addLayer", &json!({"name": "Face", "geojson": fc(ring)})).unwrap();
+        for crs in [json!(null), json!("EPSG:32631")] {
+            let got = bridge.call("host.features", &json!({"layer": "Face", "crs": crs})).unwrap();
+            let heights: Vec<_> =
+                got["features"][0]["geometry"]["coordinates"][0].as_array().unwrap().iter().map(|p| p[2].clone()).collect();
+            assert_eq!(heights, [json!(0.0), json!(0.0), json!(0.0), json!(10.0), json!(0.0)], "{crs}");
+            bridge.call("host.addLayer", &json!({"name": "Back", "geojson": got})).unwrap();
+        }
+        assert_eq!(s.map().layers.len(), 3);
+        for layer in 0..3 {
+            assert_eq!(z(&s, layer), Some(vec![0.0, 0.0, 0.0, 10.0, 0.0]), "layer {layer}");
+        }
+        assert_eq!(lost(&s, mark), Vec::<String>::new());
+        let ring = json!([[0, 0, 1, 9], [4, 0, 1, 9], [4, 4, 1, 9], [0, 0, 1, 9]]);
+        Bridge::new(&mut s, plugin, fetch::Calls::for_plugin("eng-heights"))
+            .call("host.addLayer", &json!({"name": "Measured", "geojson": fc(ring)}))
+            .unwrap();
+        let said = lost(&s, mark);
+        assert!(said.len() == 1 && said[0].contains("Measured: 1 feature had a position with more numbers"), "{said:?}");
     }
 
     /// One notice counts each layer's changed names once, even when A is read twice.

@@ -2279,7 +2279,9 @@ fn read_whole_rows(
         let mut builder = builder.try_borrow_mut().map_err(|_| taken())?;
         refused.set(false);
         asked.set(0);
-        builder.push(row.id, row.geometry, row.attrs, budget.saturating_sub(decoder), refuse_budget)?;
+        let Feature { id, geometry, attrs, zm } = row;
+        let shape = crate::Shape::try_of_feature(geometry, zm).map_err(|_| refuse_budget())?;
+        builder.push(id, shape, attrs, budget.saturating_sub(decoder), refuse_budget)?;
         held.set(builder.held_bytes());
         Ok(())
     };

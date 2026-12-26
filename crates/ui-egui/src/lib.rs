@@ -1740,6 +1740,9 @@ pub struct UiState {
     pub(crate) recorded_url_requests: std::collections::HashMap<u64, u64>,
     /// Inherited recording owner (`Option<u64>`) while draining a queued `UrlRequest` in `logic()`.
     pub(crate) starting_recording_gen: Option<Option<u64>>,
+    /// The recording the read (`readjob`) or background tool now landing was asked in: its step goes
+    /// to no other.
+    pub(crate) landing_read_recording: Option<Option<u64>>,
     /// Recording owner (`Option<u64>`) of the tracked `window_reads`/`table_reads` entry currently
     /// landing via `add_download`, checked by `record_step` (#5114).
     pub(crate) landing_download_recording: Option<Option<u64>>,
@@ -2052,6 +2055,7 @@ impl Default for UiState {
             recorded_downloads: std::collections::HashMap::new(),
             recorded_url_requests: std::collections::HashMap::new(),
             starting_recording_gen: None,
+            landing_read_recording: None,
             landing_download_recording: None,
             reads_opened: 0,
             window_reads: Vec::new(),
@@ -2324,6 +2328,8 @@ pub struct RustGisApp {
     /// Add Data and Load All Features read on a thread of their own (the desktop app; see
     /// [`readjob`]). Off, as for tests and the examples, they read as the command runs.
     pub reads_off_frame: bool,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    probe_background_dispatch: bool,
     /// What another shell draws around the map in place of the ribbon, the panes and the status
     /// bar (the touch interface, `rustgis-ui-touch`). `None` is the desktop interface. Dialogs
     /// and the Project menu's page are drawn either way.
@@ -2780,6 +2786,8 @@ impl RustGisApp {
             #[cfg(any(target_arch = "wasm32", test))]
             surface_reads: surfaceui::State::default(),
             reads_off_frame: false,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            probe_background_dispatch: false,
             chrome: None,
             touch: None,
             last_run: rustgis_engine::problem_report::LastRun::NotReported,
@@ -5035,8 +5043,9 @@ impl RustGisApp {
     }
 
     /// Whether any work a command started runs on in the background: what [`background_busy`]
-    /// shows, a tool run or a raster made in the background. The desktop's run marker keeps the
-    /// command that started it until then, as that work is what most often runs out of memory.
+    /// shows, except a sort of the table's rows, a tool run or a raster made in the background. The
+    /// desktop's run marker keeps the command that started it until then, as that work is what
+    /// most often runs out of memory.
     ///
     /// [`background_busy`]: RustGisApp::background_busy
     pub fn work_under_way(&self) -> bool {
@@ -5044,7 +5053,7 @@ impl RustGisApp {
         if self.gp.tool_run.is_some() || self.workflow.job.is_some() {
             return true;
         }
-        self.background_busy()
+        chrome::command_work_busy(self)
     }
 
     /// Draws that work's progress and Cancel into `ui`, as the desktop's status bar does; with a
@@ -5484,6 +5493,19 @@ impl RustGisApp {
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
             }
+            // Add and reload use the same queue as their pickers. Georeferencing to a file
+            // still writes here because its read-ahead only prepares in-memory placement (#4735).
+            if let Some(command) =
+                ["layer.addData", "layer.reloadData", "raster.gcpFit", "raster.georeference"].into_iter().find(|command| *command == id)
+                && (command != "raster.georeference" || params.get("path").is_none_or(Value::is_null))
+            {
+                return readjob::run(self, command, params);
+            }
+            // Loading a whole layer and keeping field-package rows both grow with the data.
+            if let Some(command) = ["layer.loadAll", "offline.keepRows"].into_iter().find(|command| *command == id) {
+                let params = if params.is_null() { json!({}) } else { params };
+                return readjob::run(self, command, params);
+            }
             // Earth Engine computes for minutes at a time (#5550).
             if id == "ee.add" {
                 return readjob::run(self, "ee.add", params);
@@ -5568,6 +5590,13 @@ impl RustGisApp {
             if id == "info.chart" {
                 return readjob::run_info_chart(self, params, infocharts::asking(self));
             }
+            // Profiles over a raster read in place show the chart as their file read lands.
+            if id.starts_with("profile.")
+                && let Some(command) = rustgis_engine::cmd::spec(id).filter(|command| command.declares_background_work())
+                && rustgis_engine::cmd::workspace::profile_reads_ahead(&self.session, command.id, &params)
+            {
+                return workspacepanes::start_profile_read(self, command.id, params);
+            }
             if id == "data.similar" {
                 return readjob::run(self, "data.similar", params);
             }
@@ -5619,55 +5648,25 @@ impl RustGisApp {
             if id == "project.open" {
                 return readjob::run(self, "project.open", params);
             }
-            // Saving writes the whole project, up to a gigabyte, on a thread of its own, with
-            // progress and Cancel; the project is marked saved as it was when Save was asked.
-            if matches!(id, "project.save" | "project.saveAs") && self.services.download.is_none() {
-                let command = match id {
-                    "project.save" => "project.save",
-                    _ => "project.saveAs",
-                };
-                return self.dispatch_background_start(command, params, exportjob::start);
-            }
-            // Publishing hashes, reads and writes the whole file: on a thread of its own, with
-            // progress and Cancel, as an export is.
-            if id == "source.publish" {
-                let params = if params.is_null() { json!({}) } else { params };
-                // Refused before it starts (another export running, no record): said, as Command
-                // Search shows no answer.
-                return self.dispatch_background_start("source.publish", params, exportjob::start);
-            }
-            // Exporting a layer to a database writes every feature: on a thread of its own, with
-            // progress and Cancel, as an export is.
-            if id == "pg.exportLayer" {
-                let params = if params.is_null() { json!({}) } else { params };
-                return self.dispatch_background_start("pg.exportLayer", params, exportjob::start);
-            }
-            // A block's model waits for elevation tiles and draws its texture (#2319).
-            if id == "map.exportBlock" {
-                return self.dispatch_background_start("map.exportBlock", params, exportjob::start);
-            }
-            // Table exports, field packages, Share As / Manage shares and STAC downloads can all
-            // work on large inputs; an animation draws up to 3,000 frames (#4600, #2922).
-            if let Some(command) = [
-                "share.exportTable",
-                "offline.package",
-                "stac.download",
-                "animation.export",
-                "share.webMap",
-                "share.webLayer",
-                "share.locator",
-                "share.geodataService",
-                "share.webScene",
-                "share.linkChart",
-                "share.saveWebMap",
-                "share.replaceWebLayer",
-                "share.saveWebScene",
-                "share.saveWebLinkChart",
-                "share.upload",
-            ]
-            .into_iter()
-            .find(|c| *c == id)
-            {
+            // The same writer the export dialogs use. Save offered to a download service and
+            // conversion returning text need their inline answers. A map export waits inline
+            // for a pending style view, which must move the map before the export captures it.
+            let export_inline = match id {
+                "project.save" | "project.saveAs" => self.services.download.is_some(),
+                "data.convert" => params.get("path").and_then(Value::as_str).is_none(),
+                "share.exportMap" if self.session.style_view.is_some() => {
+                    if let Err(error) = exportjob::idle(self) {
+                        let mark = self.session.notice_mark();
+                        self.command_failed(id, &error, mark);
+                        return Err(error);
+                    }
+                    true
+                }
+                "share.analyzeGeoLens" | "share.publishGeoLens" => true,
+                _ => false,
+            };
+            if !export_inline && let Some((command, _)) = rustgis_engine::cmd::exports::runs_in_background(id) {
+                let params = if params.is_null() && matches!(command, "source.publish" | "pg.exportLayer") { json!({}) } else { params };
                 return self.dispatch_background_start(command, params, exportjob::start);
             }
             // A command that makes a raster grows with its input: on a thread of its own, its
@@ -5698,7 +5697,17 @@ impl RustGisApp {
         if reading_a_project(self) && rustgis_engine::cmd::spec(id).is_some_and(changes_project) {
             return Err(self.refused_while_opening(id));
         }
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        if self.probe_background_dispatch {
+            return Ok(Value::Null);
+        }
         self.run_with_prepared(id, params, AppDispatch::Direct)
+    }
+
+    /// Lets the dispatch test observe the starter reached without preparing or running a job.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn probed_background_start(&self, command: &str) -> Option<Result<Value, String>> {
+        self.probe_background_dispatch.then(|| Ok(json!(command)))
     }
 
     /// Generic browser Identify uses the popup's asynchronous pixel reader, just as Explore does.
@@ -5712,6 +5721,10 @@ impl RustGisApp {
     }
 
     fn identify_in_popup(&mut self, params: &Value) -> Result<Value, String> {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        if let Some(answer) = self.probed_background_start("identify") {
+            return answer;
+        }
         let mark = self.session.notice_mark();
         let ahead = rustgis_engine::cmd::reads::read_ahead(&mut self.session, "identify", params).inspect_err(|error| {
             // The last click's answer isn't this one's: it closes, as Explore's does.
@@ -5749,6 +5762,10 @@ impl RustGisApp {
         params: Value,
         start: impl FnOnce(&mut Self, &'static str, Value) -> rustgis_engine::CmdResult,
     ) -> rustgis_engine::CmdResult {
+        #[cfg(test)]
+        if let Some(answer) = self.probed_background_start(command) {
+            return answer;
+        }
         let mark = self.session.begin_background_start(command, &params);
         let result = start(self, command, params);
         if let Err(error) = &result {
@@ -6269,30 +6286,75 @@ impl RustGisApp {
         Some((name, shared))
     }
 
-    /// Applies the engine-held background tool owner, then records the completed operation.
-    pub(crate) fn finish_gp(&mut self, id: u64) -> rustgis_engine::CmdResult {
+    /// Applies the engine-held background tool owner, then records the completed operation in the
+    /// recording it was started in, if that is still the one open.
+    pub(crate) fn finish_gp(&mut self, id: u64, recording: Option<u64>) -> rustgis_engine::CmdResult {
         // A tool landing mid-drag records the committed colour in its Undo step, as any command
         // does: the drag preview is taken out first (#4604).
         panes::without_drag_previews(self, true, |app| {
             let result = app.session.finish_gp(id);
             if result.is_ok() {
-                app.record_step("gp.finish", &json!({"id":id}), None);
+                app.record_step_of(recording, "gp.finish", &json!({"id":id}));
             }
             result
         })
     }
 
     /// Applies a workflow's admitted raster completion, checked against the parameters it was
-    /// `admitted` with, and records its replayable command with its `params` as given.
+    /// `admitted` with, and records its replayable command with its `params` as given, in the
+    /// recording it was started in.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn finish_raster(&mut self, command: &str, id: u64, admitted: &Value, params: &Value) -> rustgis_engine::CmdResult {
+    pub(crate) fn finish_raster(
+        &mut self,
+        command: &str,
+        id: u64,
+        admitted: &Value,
+        params: &Value,
+        recording: Option<u64>,
+    ) -> rustgis_engine::CmdResult {
         let result = self.session.finish_raster(command, id, admitted);
         if result.is_ok() {
             let mut recorded = params.clone();
             recorded["ran"] = json!(id);
-            self.record_step(command, &recorded, None);
+            self.record_step_of(recording, command, &recorded);
         }
         result
+    }
+
+    /// [`Self::record_step`] for what was started in `recording` and lands now: it adds nothing to
+    /// another recording (#5806).
+    fn record_step_of(&mut self, recording: Option<u64>, id: &str, params: &Value) {
+        let outer = self.ui.landing_read_recording.replace(recording);
+        self.record_step(id, params, None);
+        self.ui.landing_read_recording = outer;
+    }
+
+    /// The name of a tool or workflow running in the background that will add a step to the active
+    /// recording when it lands. A cancelled one won't. A GeoLibre run in the browser is left to
+    /// [`Self::recorded_web_run_name`].
+    fn recorded_tool_run_name(&self) -> Option<&'static str> {
+        let current = self.current_recording_gen()?;
+        let name = Self::gp_tool_name;
+        let own = |recording: Option<u64>| recording == Some(current);
+        let plugin = self.gp.plugin_run.as_ref().filter(|job| own(job.recording) && !job.control.is_cancelled()).map(|job| name(job.tool));
+        #[cfg(not(target_arch = "wasm32"))]
+        let here = (self.gp.tool_run.as_ref().filter(|job| own(job.recording) && !job.control.is_cancelled()).map(|job| name(job.tool)))
+            .or_else(|| self.workflow.job.as_ref().and_then(|job| job.recorded_name(self)));
+        #[cfg(target_arch = "wasm32")]
+        let here = None;
+        here.or(plugin)
+    }
+
+    /// The name of a GeoLibre run in the browser started in the active recording. Stop Recording
+    /// doesn't wait for it: it has no Cancel, so one that never answers would keep the recording
+    /// from stopping.
+    fn recorded_web_run_name(&self) -> Option<&'static str> {
+        let current = self.current_recording_gen()?;
+        self.gp.web_run.as_ref().filter(|(.., recording)| *recording == Some(current)).map(|(_, tool, ..)| Self::gp_tool_name(tool))
+    }
+
+    fn gp_tool_name(tool: &'static str) -> &'static str {
+        rustgis_engine::analysis::tool(tool).map_or(tool, |t| t.name)
     }
 
     /// A DuckDB file named by `key` in a recorded step, as the full path the layer keeps. A
@@ -6360,8 +6422,10 @@ impl RustGisApp {
     }
 
     /// Active recording generation (`ws.recording_gen`), or `None` when not recording.
-    fn current_recording_gen(&self) -> Option<u64> {
-        self.ws.recording.is_some().then_some(self.ws.recording_gen)
+    /// `None` too while a read asked for outside this recording lands: its step isn't the recording's.
+    pub(crate) fn current_recording_gen(&self) -> Option<u64> {
+        let active = self.ws.recording.is_some().then_some(self.ws.recording_gen);
+        active.filter(|_| self.ui.landing_read_recording.is_none_or(|asked_in| asked_in == active))
     }
 
     /// Whether `id` with `params` will append a step to an active task recording when it succeeds.
@@ -6448,7 +6512,7 @@ impl RustGisApp {
     /// made. Keep the skip rules aligned with `records_command` (desktop Stop Recording guard).
     /// `active` is the active layer's name from [`Self::layer_acted_on`], read before it ran.
     fn record_step(&mut self, id: &str, params: &Value, active: Option<(String, bool)>) {
-        if self.ws.recording.is_none() {
+        if self.current_recording_gen().is_none() {
             return;
         }
         // A tool run in the background is applied by `gp.finish`, whose run id means nothing to a
@@ -8231,9 +8295,13 @@ impl RustGisApp {
                     #[cfg(not(target_arch = "wasm32"))]
                     let running = crate::exportjob::recorded_running_name(self)
                         .or_else(|| crate::readjob::recorded_running_name(self))
-                        .or_else(|| self.recorded_window_read_name());
+                        .or_else(|| self.recorded_window_read_name())
+                        .or_else(|| self.recorded_tool_run_name());
                     #[cfg(target_arch = "wasm32")]
-                    let running = self.recorded_window_read_name();
+                    let running = self
+                        .recorded_window_read_name()
+                        .or_else(|| surfaceui::recorded_running_name(self))
+                        .or_else(|| self.recorded_tool_run_name());
                     if let Some(tool) = running {
                         return Err(crate::i18n::fmt(
                             "{tool} is still running: wait for it, or cancel it, before stopping recording.",
@@ -8241,6 +8309,12 @@ impl RustGisApp {
                         ));
                     }
                 }
+                // Said once the recording has stopped: a task that can't be made keeps it going.
+                let left_out = self.recorded_web_run_name().map(|tool| {
+                    let text =
+                        crate::i18n::fmt("{tool} is still running, so the recording stopped without its step.", &[("tool", tl_raw!(tool))]);
+                    rustgis_engine::data::loss::Note::loss(rustgis_engine::data::loss::LossCode::DroppedRecordedStep, text)
+                });
                 match self.ws.recording.take() {
                     None => {
                         self.ws.recording = Some(Vec::new());
@@ -8257,6 +8331,9 @@ impl RustGisApp {
                     }
                     Some(steps) if steps.is_empty() => {
                         self.report_skipped_renewals();
+                        if let Some(left_out) = left_out {
+                            self.session.say(left_out);
+                        }
                         self.session.notify(tl!("Nothing was recorded, so no task was made."), false);
                         return Ok(json!({"recording": false, "steps": 0}));
                     }
@@ -8273,6 +8350,9 @@ impl RustGisApp {
                             }
                         };
                         self.report_skipped_renewals();
+                        if let Some(left_out) = left_out {
+                            self.session.say(left_out);
+                        }
                         if let Some(task) = r.get("task").and_then(Value::as_str) {
                             self.ws.task = task.to_string();
                             self.ws.task_step = 0;
@@ -8935,9 +9015,8 @@ impl RustGisApp {
             "ui.addZarr" => {
                 self.dialogs.open("zarr", &self.session)?;
                 if let Some(a) = p.get("address").and_then(Value::as_str) {
-                    self.ui.zarr.address = a.to_string();
-                    self.ui.zarr.title = None;
-                    zarrui::connect(self);
+                    // The dialog opened above says why too.
+                    zarrui::connect(self, a.to_string()).inspect_err(|e| self.ui.zarr.error = Some(e.clone()))?;
                 }
             }
             // Edit › Dynamic Text: the text tool, the text it places starting with one of the map's
@@ -9083,6 +9162,7 @@ impl RustGisApp {
                 self.dialogs.open(which, &self.session)?;
                 // Rename Map / Rename Layout remember which one (`target`, by name; default the
                 // one in view), so renaming another from the Browser leaves the view alone.
+                // Rename finds it again by its live instance: names repeat from project to project.
                 if matches!(which, "renameMap" | "renameLayout") {
                     let target = p.get("target").and_then(Value::as_str);
                     let pr = &self.session.project;
@@ -9091,15 +9171,15 @@ impl RustGisApp {
                             Some(n) => pr.maps.iter().find(|m| m.name.eq_ignore_ascii_case(n)),
                             None => pr.maps.get(pr.active_map),
                         }
-                        .map(|m| m.name.clone())
+                        .map(|m| (m.name.clone(), m.instance_id()))
                     } else {
                         match target {
                             Some(n) => pr.layouts.iter().find(|l| l.name.eq_ignore_ascii_case(n)),
                             None => self.session.active_layout.and_then(|i| pr.layouts.get(i)),
                         }
-                        .map(|l| l.name.clone())
+                        .map(|l| (l.name.clone(), l.instance_id()))
                     };
-                    let Some(name) = found else {
+                    let Some((name, instance)) = found else {
                         self.dialogs.open = None;
                         // With no target, only Rename Layout can miss: no layout is open.
                         return Err(match target {
@@ -9107,6 +9187,7 @@ impl RustGisApp {
                             None => tl!("open a layout first").to_string(),
                         });
                     };
+                    self.dialogs.renamed_instance = Some(instance);
                     self.dialogs.a = name.clone();
                     self.dialogs.text = name;
                 }

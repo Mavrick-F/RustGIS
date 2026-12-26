@@ -14,11 +14,39 @@ type Answer = Slot<Result<(Vec<u8>, Reach), String>>;
 
 /// What is being fetched, with the parameters its answer is added with.
 enum Asked {
-    Osm(Value),
+    Osm(Value, AskedIn),
     Countries,
     /// A country's level: its description, then its GeoJSON.
-    Meta(Value),
-    Boundary(Value),
+    Meta(Value, AskedIn),
+    Boundary(Value, AskedIn),
+}
+
+/// The project and map a request was made in: what it brings back goes there or nowhere, as
+/// `osm.download`, `boundaries.add` and `layer.geocode` add to the map in view (#5697).
+#[derive(Clone, Copy)]
+pub(crate) struct AskedIn {
+    opened: u64,
+    map: u64,
+}
+
+impl AskedIn {
+    pub(crate) fn now(app: &RustGisApp) -> Self {
+        AskedIn { opened: app.session.opened, map: app.session.map().instance_id() }
+    }
+
+    pub(crate) fn opened(self) -> u64 {
+        self.opened
+    }
+
+    /// Another project was opened since.
+    pub(crate) fn project_replaced(self, app: &RustGisApp) -> bool {
+        self.opened != app.session.opened
+    }
+
+    /// Another map of the same project is in view.
+    pub(crate) fn other_map(self, app: &RustGisApp) -> bool {
+        self.map != app.session.map().instance_id()
+    }
 }
 
 /// The dialogs' choices and the request under way.
@@ -143,8 +171,27 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     app.ui.portals.error = None;
     app.ui.portals.info = None;
     let text = |b: Vec<u8>| String::from_utf8(b).map_err(|_| "the answer isn't UTF-8 text".to_string());
+    // An answer to add, with its project or map gone: dropped, and said. A request that failed
+    // says why as ever.
+    if r.is_ok()
+        && let Asked::Osm(_, from) | Asked::Meta(_, from) | Asked::Boundary(_, from) = &asked
+    {
+        // A map switched between the description and its boundaries may be switched back.
+        let gone = if from.project_replaced(app) {
+            Some(tl!("The download finished after another project was opened, so it wasn't added"))
+        } else if !matches!(asked, Asked::Meta(..)) && from.other_map(app) {
+            Some(tl!("The download finished with another map in view, so it wasn't added"))
+        } else {
+            None
+        };
+        if let Some(said) = gone {
+            app.session.notify(said, true);
+            app.ui.portals.error = Some(said.to_string());
+            return;
+        }
+    }
     let done = match asked {
-        Asked::Osm(mut p) => r.and_then(text).and_then(|t| {
+        Asked::Osm(mut p, _) => r.and_then(text).and_then(|t| {
             p["answer"] = json!(t);
             app.run("osm.download", p).map(|v| {
                 let n = |k: &str| v["features"][k].as_u64().unwrap_or(0);
@@ -167,12 +214,12 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             };
             Ok(())
         }
-        Asked::Meta(mut p) => r.and_then(|b| boundaries::parse_meta(&b)).map(|m| {
+        Asked::Meta(mut p, from) => r.and_then(|b| boundaries::parse_meta(&b)).map(|m| {
             p["name"] = json!(format!("{} {}", m.name, m.level));
             // The description names where the boundaries are: they are read no further than it was.
-            app.ui.portals.waiting = Some((Asked::Boundary(p), fetch(&m.geojson, reach)));
+            app.ui.portals.waiting = Some((Asked::Boundary(p, from), fetch(&m.geojson, reach)));
         }),
-        Asked::Boundary(mut p) => r.and_then(text).and_then(|t| {
+        Asked::Boundary(mut p, _) => r.and_then(text).and_then(|t| {
             p["text"] = json!(t);
             app.run("boundaries.add", p).map(|_| ())
         }),
@@ -244,7 +291,7 @@ pub fn osm(app: &mut RustGisApp, ui: &mut egui::Ui) {
         match url {
             Ok(url) => {
                 app.ui.portals.error = None;
-                app.ui.portals.waiting = Some((Asked::Osm(p), fetch(&url, Reach::Local)));
+                app.ui.portals.waiting = Some((Asked::Osm(p, AskedIn::now(app)), fetch(&url, Reach::Local)));
             }
             Err(e) => app.ui.portals.error = Some(e),
         }
@@ -386,7 +433,8 @@ pub fn boundaries(app: &mut RustGisApp, ui: &mut egui::Ui) {
             Ok((c, l)) => {
                 let url = boundaries::meta_url(&c, &l);
                 app.ui.portals.error = None;
-                app.ui.portals.waiting = Some((Asked::Meta(json!({"country": c, "level": l})), fetch(&url, Reach::Local)));
+                app.ui.portals.waiting =
+                    Some((Asked::Meta(json!({"country": c, "level": l}), AskedIn::now(app)), fetch(&url, Reach::Local)));
             }
             Err(e) => app.ui.portals.error = Some(e),
         }
@@ -566,6 +614,85 @@ mod tests {
         }
     }
 
+    /// What a download brings back goes to the project and map that asked for it, or is dropped
+    /// with a notice; the description of boundaries whose project is gone fetches nothing (#5697).
+    #[test]
+    fn a_download_is_not_added_to_another_project_or_map() {
+        let osm = br#"{"elements":[{"type":"node","id":1,"lat":46.2,"lon":8.2,"tags":{"amenity":"cafe"}}]}"#;
+        let town = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"shapeName":"A"},"geometry":{"type":"Polygon","coordinates":[[[8,46],[9,46],[9,47],[8,46]]]}}]}"#;
+        // The description's case goes on to ask for its boundaries: answered here, not by the network.
+        let _turn = crate::fetching::turn();
+        cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
+            let clean = cache::split_download_limit(&url).0.to_string();
+            let origin = Origin::with_observed_reach(&clean, Reach::Public.narrow(ceiling)).unwrap();
+            done(Ok(cache::Fetched { validators: Default::default(), bytes: town.to_vec(), origin }));
+        });
+        let meta = br#"{"boundaryISO":"CHE","boundaryName":"Switzerland","boundaryType":"ADM1","gjDownloadURL":"https://boundaries.example/che.geojson"}"#;
+        for kind in ["osm", "boundary", "meta"] {
+            for switch in ["none", "map", "back", "project"] {
+                let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+                app.run("map.new", json!({"name": "Other"})).unwrap();
+                app.session.project.active_map = 0;
+                let from = AskedIn::now(&app);
+                let (asked, body) = match kind {
+                    "osm" => (Asked::Osm(json!({"tags": "amenity=cafe", "bbox": [8.0, 46.0, 8.4, 46.4]}), from), &osm[..]),
+                    "boundary" => (Asked::Boundary(json!({"country": "CHE", "level": "ADM1"}), from), &town[..]),
+                    _ => (Asked::Meta(json!({"country": "CHE", "level": "ADM1"}), from), &meta[..]),
+                };
+                let answer = std::sync::Arc::new(std::sync::Mutex::new(Some(Ok((body.to_vec(), Reach::Public)))));
+                app.ui.portals.waiting = Some((asked, answer));
+                // "back" leaves for the other map and, for one answer, returns before it lands.
+                match switch {
+                    "map" | "back" => app.session.project.active_map = 1,
+                    "project" => {
+                        app.run("project.new", Value::Null).unwrap();
+                    }
+                    _ => {}
+                }
+                if switch == "back" && kind != "meta" {
+                    app.session.project.active_map = 0;
+                }
+                let layers = |app: &RustGisApp| app.session.project.maps.iter().map(|m| m.layers.len()).sum::<usize>();
+                let had = layers(&app);
+                let mark = app.session.notice_mark();
+                poll(&mut app, &egui::Context::default());
+                let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+                let dropped = match (kind, switch) {
+                    (_, "project") => Some("The download finished after another project was opened, so it wasn't added"),
+                    ("meta", _) | (_, "none") => None,
+                    // Switched back before anything landed.
+                    (_, "back") => None,
+                    _ => Some("The download finished with another map in view, so it wasn't added"),
+                };
+                let case = format!("{kind} {switch}: {said:?} {:?}", app.ui.portals.error);
+                if let Some(dropped) = dropped {
+                    assert_eq!(said, [dropped], "{case}");
+                    assert_eq!(app.ui.portals.error.as_deref(), Some(dropped), "{case}");
+                    assert_eq!(layers(&app), had, "{case}");
+                    assert!(app.ui.portals.waiting.is_none(), "nothing more is fetched: {case}");
+                } else {
+                    assert!(!said.iter().any(|s| s.contains("wasn't added")), "{case}");
+                    if kind == "meta" {
+                        assert!(matches!(app.ui.portals.waiting, Some((Asked::Boundary(..), _))), "{case}");
+                        // The boundaries land: added on their own map, switched back to or never
+                        // left, and dropped on the other.
+                        let away = app.session.project.active_map == 1;
+                        if away && switch == "back" {
+                            app.session.project.active_map = 0;
+                        }
+                        let mark = app.session.notice_mark();
+                        poll(&mut app, &egui::Context::default());
+                        let dropped = app.session.notices_since(mark).iter().any(|n| n.text.contains("wasn't added"));
+                        assert_eq!(dropped, switch == "map", "{case}");
+                        assert_eq!(layers(&app), had + usize::from(switch != "map"), "{case}");
+                    } else {
+                        assert_eq!(layers(&app), had + 1, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The boundaries geoBoundaries' description names are read within the reach the description
     /// was read at: only from the internet when it came from there; from a description read on the
     /// local network (a mirror at its name), from a private address too.
@@ -592,7 +719,8 @@ mod tests {
             });
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
             let url = boundaries::meta_url("CHE", "ADM1");
-            app.ui.portals.waiting = Some((Asked::Meta(json!({"country": "CHE", "level": "ADM1"})), fetch(&url, Reach::Local)));
+            app.ui.portals.waiting =
+                Some((Asked::Meta(json!({"country": "CHE", "level": "ADM1"}), AskedIn::now(&app)), fetch(&url, Reach::Local)));
             poll(&mut app, &egui::Context::default());
             let asked = asked.lock().unwrap().clone();
             assert_eq!(asked, [(url, Reach::Local), (geojson.clone(), observed)], "observed {observed:?}");

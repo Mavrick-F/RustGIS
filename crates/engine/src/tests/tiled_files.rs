@@ -281,6 +281,26 @@ fn a_project_keeps_a_tiled_file_as_a_file_and_reads_it_in_place_again() {
     assert_eq!(rl.preview_ok("test fixture").map(|r| (r.width, r.overview)), Some((512, Some((1024, 1024)))));
 }
 
+/// Reload Data reads a tiled file in place by another route than opening a project does; its
+/// session log entry lists the file and its sidecar all the same (#5265).
+#[test]
+fn reload_data_lists_a_tiled_file_in_the_session_log() {
+    let d = dir("reload-log");
+    let path = checkerboard(&d);
+    std::fs::write(d.join("checks.tif.aux.xml"), "<PAMDataset></PAMDataset>").unwrap();
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    s.run("layer.reloadData", &json!({"layer": "checks"})).unwrap();
+    assert!(raster(&s, "checks").tiled, "reloaded in place");
+    let entry = s.log.entries().filter(|e| e.command == "layer.reloadData").last().unwrap();
+    // The log may shorten the folder (`Session::redacted`).
+    for name in ["checks.tif", "checks.tif.aux.xml"] {
+        let listed: Vec<_> = entry.inputs.iter().filter(|i| i.path.ends_with(name)).collect();
+        assert!(listed.len() == 1 && listed[0].size.is_some(), "{name}: {:?}", entry.inputs);
+    }
+}
+
 /// A geoprocessing tool reads the file, not the overview the layer holds: Zonal Statistics over
 /// the whole image counts each of its 1024 × 1024 pixels.
 #[test]

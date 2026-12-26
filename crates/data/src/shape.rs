@@ -353,6 +353,16 @@ impl Shape {
         Ok(Shape(Entry::Tall(Held::new(Tall { geometry, zm }))))
     }
 
+    /// [`Shape::with_zm`], the entry's allocation reserved fallibly; `None` when `zm` doesn't hold a
+    /// value for each vertex.
+    pub fn try_with_zm(geometry: Geometry, mut zm: Zm) -> Result<Option<Shape>, TryReserveError> {
+        if geometry.coord_count() != zm.vertices() {
+            return Ok(None);
+        }
+        zm.of = layout(&geometry);
+        Ok(Some(Shape(Entry::Tall(Held::try_new(Tall { geometry, zm })?))))
+    }
+
     /// A copy of the entry, every allocation of it reserved fallibly ([`Geometry::try_clone`]).
     pub(crate) fn try_clone(&self) -> Result<Shape, TryReserveError> {
         Ok(Shape(match &self.0 {
@@ -692,8 +702,13 @@ mod tests {
         assert_eq!((features.zm(2), drops.rows()), (None, 2));
         // Clean: it has none now; it gets some; its geometry goes, and they with it.
         features.set_geometry(0, flat(shape_of(a)), &mut drops);
-        features.set_shape(0, shape_of(a), &mut drops);
         features.set_shape(0, shape_of(b), &mut drops);
+        features.set_shape(0, shape_of(a), &mut drops);
+        assert_eq!(drops.rows(), 2);
+        // Heights alone, given to a row with measures too: those are dropped.
+        let mut measures = ZmDrops::default();
+        features.set_shape(0, shape_of(b), &mut measures);
+        assert_eq!(measures.rows(), 1);
         features.set_geometry(0, None, &mut drops);
         assert_eq!(drops.rows(), 2);
         // The row's own vertices, moved: the values stay, whatever the places.

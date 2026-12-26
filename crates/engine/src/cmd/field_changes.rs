@@ -24,7 +24,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use rustgis_data::raster::Crs;
-use rustgis_data::{Geometry, RowRef, Value, ValueRef};
+use rustgis_data::{Geometry, PerVertex, RowRef, Shape, Value, ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -39,8 +39,10 @@ pub(crate) const ENTRY: &str = "changes.v1.json";
 pub(crate) const GIVEN: &str = "given.v1.json";
 /// The newest version of the list this RustGIS writes and reads. Version 2 gives each layer's
 /// shapes in its own system ([`LayerChanges::crs`]); a list in which every layer's are in
-/// longitude/latitude is written as version 1, which releases before it read too.
-const VERSION: u32 = 2;
+/// longitude/latitude is written as version 1, which releases before it read too. Version 3 gives
+/// the heights and measures of a shape's vertices ([`Given::z`]), and is written only for a list
+/// that has some: only a RustGIS that opens a project with heights could have given them.
+const VERSION: u32 = 3;
 /// The bytes of one index record: id, place in the rows file, length, fingerprint.
 const RECORD: usize = 8 + 8 + 4 + 16;
 /// The longest row read back from a given copy, in bytes.
@@ -126,6 +128,35 @@ pub(crate) struct Given {
     /// The shape, when it is part of the change (`null` for none).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub geometry: Option<Option<Geometry>>,
+    /// The heights of the shape's vertices and their measures, as a feature is saved with them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<PerVertex<'static>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m: Option<PerVertex<'static>>,
+}
+
+impl Given {
+    fn new(id: u64, values: Vec<(String, Value)>, shape: Option<Option<Shape>>) -> Given {
+        let (geometry, zm) = match shape {
+            None => (None, None),
+            Some(None) => (Some(None), None),
+            Some(Some(shape)) => {
+                let (geometry, zm) = shape.into_parts();
+                (Some(Some(geometry)), zm)
+            }
+        };
+        let (z, m) = PerVertex::lists(zm.as_ref());
+        let (z, m) = (z.map(PerVertex::into_owned), m.map(PerVertex::into_owned));
+        Given { id, values, geometry, z, m }
+    }
+
+    /// The shape with its heights and measures, when it is part of the change.
+    fn shape(&self) -> Result<Option<Option<Shape>>, String> {
+        let Some(geometry) = &self.geometry else {
+            return if self.z.is_none() && self.m.is_none() { Ok(None) } else { Err("it gives z or m values without a shape".into()) };
+        };
+        PerVertex::shape(geometry.clone(), self.z.clone(), self.m.clone()).map(Some)
+    }
 }
 
 /// Reads a field that is there, even as `null`, as `Some`.
@@ -155,6 +186,10 @@ impl Changes {
         let changes: Changes = serde_json::from_slice(bytes).map_err(damaged)?;
         if changes.version == 1 && changes.layers.iter().any(|l| l.crs.is_some()) {
             return Err("the field package's list of changes gives a layer's system in a version that has none: it is damaged".into());
+        }
+        for g in changes.layers.iter().flat_map(|l| l.deleted.iter().chain(&l.edited)).filter(|g| g.z.is_some() || g.m.is_some()) {
+            let read = if changes.version < 3 { Err("it gives z or m values in a version that has none".into()) } else { g.shape() };
+            read.map_err(|e| format!("the field package's list of changes is damaged: feature {}: {e}", g.id))?;
         }
         if changes.package != package {
             return Err("the field package's list of changes is of another package: make a new field package".into());
@@ -217,10 +252,15 @@ struct BaseLayer {
 struct BaseRow {
     geometry: Option<Geometry>,
     values: Vec<Value>,
+    #[serde(default)]
+    z: Option<PerVertex<'static>>,
+    #[serde(default)]
+    m: Option<PerVertex<'static>>,
 }
 
-/// A row's shape and values as they are written and fingerprinted: `fields[i]` is where the row
-/// holds the copy's field `i` (`None`: Null).
+/// A row's shape, its heights and measures, and its values as they are written and fingerprinted
+/// (a row in x and y alone as before there were any, so a copy kept then still matches):
+/// `fields[i]` is where the row holds the copy's field `i` (`None`: Null).
 struct Print<'a> {
     row: RowRef<'a>,
     /// The row's shape in the copy's system ([`BaseLayer::crs`]; converted one row at a time when
@@ -239,9 +279,16 @@ impl Serialize for Print<'_> {
             }
         }
         use serde::ser::SerializeStruct;
-        let mut out = s.serialize_struct("BaseRow", 2)?;
+        let (z, m) = PerVertex::lists(self.row.zm());
+        let mut out = s.serialize_struct("BaseRow", 2 + usize::from(z.is_some()) + usize::from(m.is_some()))?;
         out.serialize_field("geometry", &self.geometry)?;
         out.serialize_field("values", &Values(self))?;
+        if let Some(z) = z {
+            out.serialize_field("z", &z)?;
+        }
+        if let Some(m) = m {
+            out.serialize_field("m", &m)?;
+        }
         out.end()
     }
 }
@@ -624,15 +671,18 @@ fn read_index(path: &Path, rows: usize) -> Result<Vec<Entry>, String> {
     Ok(out)
 }
 
-/// Reads row `e` of a rows file, refusing one without a value for each of the copy's `fields`.
-fn read_row(file: &mut std::fs::File, e: &Entry, fields: usize) -> Result<BaseRow, String> {
+/// Reads the shape and values of row `e` of a rows file, refusing one without a value for each of
+/// the copy's `fields`.
+fn read_row(file: &mut std::fs::File, e: &Entry, fields: usize) -> Result<(Option<Shape>, Vec<Value>), String> {
     let mut bytes = vec![0; e.len as usize];
     file.seek(SeekFrom::Start(e.offset)).and_then(|_| file.read_exact(&mut bytes)).map_err(|e| e.to_string())?;
     let row: BaseRow = serde_json::from_slice(&bytes).map_err(|e| format!("a kept row is damaged: {e}"))?;
     if row.values.len() != fields {
         return Err(format!("a kept row is damaged: feature {} has {} values for {fields} fields", e.id, row.values.len()));
     }
-    Ok(row)
+    let BaseRow { geometry, values, z, m } = row;
+    let shape = PerVertex::shape(geometry, z, m).map_err(|why| format!("a kept row is damaged: feature {}: {why}", e.id))?;
+    Ok((shape, values))
 }
 
 // Making the list, on the phone.
@@ -686,9 +736,9 @@ pub(crate) fn list(map: &rustgis_map::Map, package: &str) -> Result<Option<Chang
         for (k, row) in changed {
             progress::check().map_err(|e| e.to_string())?;
             let Some(e) = index.get(k) else { continue };
-            let base = read_row(&mut rows, e, g.fields.len())?;
+            let (was_shape, was_values) = read_row(&mut rows, e, g.fields.len())?;
             let mut values = Vec::new();
-            for ((name, j), was) in g.fields.iter().zip(&fields).zip(&base.values) {
+            for ((name, j), was) in g.fields.iter().zip(&fields).zip(&was_values) {
                 // A field removed in the field is listed as removed, not by value.
                 if j.is_some_and(|j| row.value(j) != was) {
                     values.push((name.clone(), was.clone()));
@@ -700,17 +750,18 @@ pub(crate) fn list(map: &rustgis_map::Map, package: &str) -> Result<Option<Chang
                 }
             }
             let now = in_system(&to, row, &layer.name)?;
-            let geometry = (now.as_deref() != base.geometry.as_ref()).then_some(base.geometry);
-            if !values.is_empty() || geometry.is_some() {
-                edited.push(Given { id: e.id, values, geometry });
+            let same = now.as_deref() == was_shape.as_ref().map(Shape::geometry) && row.zm() == was_shape.as_ref().and_then(Shape::zm);
+            let shape = (!same).then_some(was_shape);
+            if !values.is_empty() || shape.is_some() {
+                edited.push(Given::new(e.id, values, shape));
             }
         }
         let mut deleted = Vec::new();
         for (e, _) in index.iter().zip(&seen).filter(|(_, seen)| !**seen) {
             progress::check().map_err(|e| e.to_string())?;
-            let base = read_row(&mut rows, e, g.fields.len())?;
-            let values = g.fields.iter().cloned().zip(base.values).collect();
-            deleted.push(Given { id: e.id, values, geometry: Some(base.geometry) });
+            let (shape, values) = read_row(&mut rows, e, g.fields.len())?;
+            let values = g.fields.iter().cloned().zip(values).collect();
+            deleted.push(Given::new(e.id, values, Some(shape)));
         }
         let removed: Vec<String> = g.fields.iter().zip(&fields).filter(|(_, j)| j.is_none()).map(|(n, _)| n.clone()).collect();
         if !(added.is_empty() && deleted.is_empty() && edited.is_empty() && removed.is_empty() && added_fields.is_empty()) {
@@ -720,7 +771,14 @@ pub(crate) fn list(map: &rustgis_map::Map, package: &str) -> Result<Option<Chang
     }
     // Version 1 while every layer's shapes are in longitude/latitude, so a release before 2 reads
     // the list; one with a layer's own system refuses version 2, saying a newer RustGIS made it.
-    changes.version = if changes.layers.iter().any(|l| l.crs.is_some()) { VERSION } else { 1 };
+    let heights = |l: &LayerChanges| l.deleted.iter().chain(&l.edited).any(|g| g.z.is_some() || g.m.is_some());
+    changes.version = if changes.layers.iter().any(heights) {
+        VERSION
+    } else if changes.layers.iter().any(|l| l.crs.is_some()) {
+        2
+    } else {
+        1
+    };
     Ok(Some(changes))
 }
 
@@ -737,24 +795,29 @@ pub(crate) fn list(map: &rustgis_map::Map, package: &str) -> Result<Option<Chang
 /// It runs on the window's thread, as Bring Back does: one pass over each changed layer of the
 /// source and of the package's map, the rest as large as the changes.
 pub(crate) fn apply(s: &mut Session, ai: usize, edited: &rustgis_map::Map, changes: &Changes) -> Result<serde_json::Value, String> {
-    // The features whose heights and measures a shape from the field replaced: the field's copy
-    // is in x and y. Said however it ends, as what was written before a failure may be kept.
+    // The features that lost their heights and measures to a shape from the field without any, and
+    // the versions that lost. Said and kept however it ends, as what was written before a failure
+    // may be kept.
     let mut drops = rustgis_data::ZmDrops::default();
-    let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
-    let done = apply_counting(s, ai, edited, changes, &mut drops);
+    let mut lost = Vec::new();
+    let (name, synced) = s.project.offline_areas.get(ai).map(|a| (a.name.clone(), a.synced)).unwrap_or_default();
+    let done = apply_counting(s, ai, edited, changes, &mut drops, &mut lost);
+    super::workspace::keep_conflicts(s, ai, synced, lost);
     if let Some(said) = drops.note(&format!("Offline area '{name}'")) {
         s.say(said);
     }
     done
 }
 
-/// [`apply`], counting into `drops` the features whose heights and measures it dropped.
+/// [`apply`], counting into `drops` the features whose heights and measures it dropped, and adding
+/// to `kept` the versions that lost.
 fn apply_counting(
     s: &mut Session,
     ai: usize,
     edited: &rustgis_map::Map,
     changes: &Changes,
     drops: &mut rustgis_data::ZmDrops,
+    kept: &mut Vec<crate::project::AreaConflict>,
 ) -> Result<serde_json::Value, String> {
     let area = s.project.offline_areas.get(ai).ok_or("no such area")?;
     let (area_name, source) = (area.name.clone(), area.map.clone());
@@ -834,6 +897,7 @@ fn apply_counting(
             continue;
         };
         let name = sl.name.clone();
+        let kept_before = kept.len();
         let error = |e: String| super::workspace::sync_error(&ol.name, e);
         // The list's shapes are in its layer's system ([`LayerChanges::crs`]). While the home layer
         // and the package's are held in it too, the changes go in as they are held, converting
@@ -842,12 +906,12 @@ fn apply_counting(
         // is changed there, its own coordinates put back after: those it left as they were.
         let listed = lc.crs.unwrap_or(Crs::LonLat);
         let native = listed != Crs::LonLat && sl.dataset.coord_crs() == listed && ol.dataset.coord_crs() == listed;
-        let converted;
+        let in_lonlat;
         let lc = if native || listed == Crs::LonLat {
             lc
         } else {
-            converted = given_in_lonlat(lc, listed).map_err(error)?;
-            &converted
+            in_lonlat = given_in_lonlat(lc, listed).map_err(error)?;
+            &in_lonlat
         };
         // Converted, a feature with a place that can't be given in longitude/latitude loses its
         // shape there: one the list doesn't touch stays as it is (at home as stored, by
@@ -874,20 +938,15 @@ fn apply_counting(
         // with a place that can't be given there can't be kept, so it refuses the return, naming
         // the feature, and nothing changes (the command puts the project back).
         let to_lonlat = if native { Some(listed.to(Crs::LonLat).map_err(error)?) } else { None };
-        let kept_shape = |id: u64, g: Option<Option<Geometry>>| -> Result<Option<Option<Geometry>>, String> {
-            let Some(to) = &to_lonlat else { return Ok(g) };
-            g.map(|g| {
-                g.map(|g| {
-                    rustgis_data::Dataset::converted_to_lonlat(to, &g).map(std::borrow::Cow::into_owned).ok_or_else(|| {
-                        error(format!(
-                            "feature {id}: the version a conflict would keep has a place in {} that can't be given in longitude/latitude, where conflicts are kept, so nothing was changed",
-                            listed.label()
-                        ))
-                    })
-                })
-                .transpose()
-            })
-            .transpose()
+        let kept_shape = |id: u64, shape: Option<Option<Shape>>| -> Result<Option<Option<Shape>>, String> {
+            let Some(to) = &to_lonlat else { return Ok(shape) };
+            let unplaced = || {
+                error(format!(
+                    "feature {id}: the version a conflict would keep has a place in {} that can't be given in longitude/latitude, where conflicts are kept, so the changes weren't brought back",
+                    listed.label()
+                ))
+            };
+            shape.map(|shape| shape.map(|shape| converted(to, shape).ok_or_else(unplaced)).transpose()).transpose()
         };
         // Every id the layer had, or kept new ones above, before this return.
         let home_top = sl.dataset.features.highest_id();
@@ -909,9 +968,8 @@ fn apply_counting(
         let field_value =
             |row: usize, field: &str| theirs.field_index(field).map_or(ValueRef::Null, |i| theirs.features.value(row, i)).to_value();
         let mut written = HashSet::new();
-        let lost = |kind, id, values, shape| -> Result<_, String> {
-            Ok(super::workspace::conflict(&changes.package, lc.layer, &name, id, kind, values, kept_shape(id, shape)?))
-        };
+        // `shape` as [`kept_shape`] gives it.
+        let lost = |kind, id, values, shape| super::workspace::conflict(&changes.package, lc.layer, &name, id, kind, values, shape);
         for g in &lc.edited {
             // An edit naming a feature the package's map hasn't has no values to bring back or keep.
             let Some(&p) = at_field.get(&g.id) else {
@@ -923,11 +981,24 @@ fn apply_counting(
                 done.dropped.push(tag(&name, g.id));
                 // The field's edits lost: the values and shape it changed.
                 let values = g.values.iter().map(|(field, _)| (field.clone(), field_value(p, field))).collect();
-                let shape = g.geometry.as_ref().map(|_| theirs.features.geometry(p).cloned());
-                done.lost.push(lost(ConflictKind::Dropped, g.id, values, shape)?);
+                let shape = g.geometry.as_ref().map(|_| theirs.features.row(p).and_then(RowRef::shape));
+                kept.push(lost(ConflictKind::Dropped, g.id, values, kept_shape(g.id, shape)?));
                 continue;
             };
             let (mut changed, mut values, mut shape) = (false, Vec::new(), None);
+            // Home's shape is made ready to keep before anything of the feature is written, as one
+            // that can't be kept refuses the return, and a plugin's isn't undone.
+            let mut moved = None;
+            if let Some(was) = g.shape()? {
+                let new = theirs.features.row(p).and_then(RowRef::shape);
+                let now = sl.dataset.features.row(r).and_then(RowRef::shape);
+                if now != new {
+                    if now != was {
+                        shape = kept_shape(g.id, Some(now))?;
+                    }
+                    moved = Some(new);
+                }
+            }
             for (field, was) in &g.values {
                 let Some(j) = sl.dataset.field_index(field) else { continue };
                 let new = field_value(p, field);
@@ -941,16 +1012,9 @@ fn apply_counting(
                     changed = true;
                 }
             }
-            if let Some(was) = &g.geometry {
-                let new = theirs.features.geometry(p);
-                let now = sl.dataset.features.geometry(r);
-                if now != new {
-                    if now != was.as_ref() {
-                        shape = Some(now.cloned());
-                    }
-                    sl.dataset.features.set_geometry(r, new.cloned(), drops);
-                    changed = true;
-                }
+            if let Some(new) = moved {
+                sl.dataset.features.set_shape(r, new, drops);
+                changed = true;
             }
             if changed {
                 done.updated += 1;
@@ -958,7 +1022,7 @@ fn apply_counting(
             }
             if !values.is_empty() || shape.is_some() {
                 done.conflicts.push(tag(&name, g.id));
-                done.lost.push(lost(ConflictKind::Replaced, g.id, values, shape)?);
+                kept.push(lost(ConflictKind::Replaced, g.id, values, shape));
             }
         }
         // A deletion goes in while the feature is as it was given; one changed at home stays.
@@ -970,7 +1034,10 @@ fn apply_counting(
         }
         for g in &lc.deleted {
             let Some(row) = at.get(&g.id).and_then(|r| sl.dataset.features.row(*r)) else { continue };
-            let same_place = g.geometry.as_ref().is_none_or(|was| row.geometry() == was.as_ref());
+            let same_place = g.shape()?.is_none_or(|was| match was {
+                Some(was) => row.geometry() == Some(was.geometry()) && row.zm() == was.zm(),
+                None => row.geometry().is_none(),
+            });
             let same_values =
                 g.values.iter().all(|(field, was)| home_fields.get(&field.to_ascii_lowercase()).is_none_or(|j| row.value(*j) == was));
             // A field the package didn't give (added at home since, or by another phone's return)
@@ -982,7 +1049,7 @@ fn apply_counting(
                 gone.insert(g.id);
             } else {
                 done.kept.push(tag(&name, g.id));
-                done.lost.push(lost(ConflictKind::Kept, g.id, Vec::new(), None)?);
+                kept.push(lost(ConflictKind::Kept, g.id, Vec::new(), None));
             }
         }
         if !gone.is_empty() {
@@ -1005,19 +1072,22 @@ fn apply_counting(
                     *cell = v.to_value();
                 }
             }
-            sl.dataset.features.push_parts(own, row.geometry().cloned(), attrs);
+            sl.dataset.features.push_row(rustgis_data::Feature::with_shape(own, row.shape(), attrs));
             written.insert(own);
             done.added += 1;
         }
         if let Some(own) = held {
             let merged = std::mem::replace(&mut sl.dataset, own);
-            sl.dataset = sl.dataset.merged_from_lonlat(merged, &written).map_err(error)?;
+            sl.dataset = sl.dataset.merged_from_lonlat(merged, &written).map_err(|e| {
+                // The layer is as it was, so nothing in it lost.
+                kept.truncate(kept_before);
+                error(e)
+            })?;
         }
         sl.selection.clear();
         sl.touch_geometry();
     }
     super::workspace::renew_area(s, ai, si, offline_map, next_generation)?;
-    super::workspace::keep_conflicts(s, ai, std::mem::take(&mut done.lost));
     done.say(s, &area_name, &source);
     Ok(json!({
         "updated": done.updated,
@@ -1046,6 +1116,15 @@ fn unplaced_touched(own: &rustgis_data::Dataset, lonlat: &rustgis_data::Dataset,
     }
 }
 
+/// `shape` converted by `to`, each vertex keeping its height and measure; `None` when one of its
+/// places can't be, or its heights couldn't stay with it (a conversion only moves vertices, so none
+/// can lose its own).
+fn converted(to: &rustgis_data::raster::Reprojection, shape: Shape) -> Option<Shape> {
+    let moved = |g: Geometry| rustgis_data::Dataset::converted_to_lonlat(to, &g).map(std::borrow::Cow::into_owned).ok_or(());
+    let mut drops = rustgis_data::ZmDrops::default();
+    shape.moved_by(moved, &mut drops).ok().filter(|_| drops.rows() == 0)
+}
+
 /// `lc` with the shapes it gives put in longitude/latitude from `crs`, the system it gives them in,
 /// for a layer changed there; refused, naming the feature, when one of its places can't be.
 fn given_in_lonlat(lc: &LayerChanges, crs: Crs) -> Result<LayerChanges, String> {
@@ -1054,17 +1133,10 @@ fn given_in_lonlat(lc: &LayerChanges, crs: Crs) -> Result<LayerChanges, String> 
         given
             .iter()
             .map(|g| {
-                let geometry = match &g.geometry {
-                    Some(Some(shape)) => Some(Some(
-                        rustgis_data::Dataset::converted_to_lonlat(&to, shape)
-                            .ok_or_else(|| {
-                                format!("feature {} has a place in {} that can't be given in longitude/latitude", g.id, crs.label())
-                            })?
-                            .into_owned(),
-                    )),
-                    other => other.clone(),
-                };
-                Ok(Given { id: g.id, values: g.values.clone(), geometry })
+                let unplaced = || format!("feature {} has a place in {} that can't be given in longitude/latitude", g.id, crs.label());
+                let shape =
+                    g.shape()?.map(|shape| shape.map(|shape| converted(&to, shape).ok_or_else(unplaced)).transpose()).transpose()?;
+                Ok(Given::new(g.id, g.values.clone(), shape))
             })
             .collect()
     };
@@ -1197,8 +1269,6 @@ struct Applied {
     dropped: Vec<String>,
     /// Layers changed in the field that the source map no longer has.
     gone: Vec<String>,
-    /// The versions that lost, of the conflicts, kept and dropped features above, kept on the area.
-    lost: Vec<crate::project::AreaConflict>,
 }
 
 impl Applied {
@@ -1480,15 +1550,16 @@ mod tests {
         assert!(let_go(&dir, "the rows").is_none());
     }
 
-    /// A list of a version RustGIS writes (1 and 2) is read; any other is refused: a newer one asks
+    /// A list of a version RustGIS writes (1 to 3) is read; any other is refused: a newer one asks
     /// for a newer RustGIS.
     #[test]
     fn a_list_of_a_version_rustgis_writes_is_read_and_another_refused() {
         let id = "0123456789abcdef0123456789abcdef";
         let list = |v: u32| format!(r#"{{"version":{v},"package":"{id}","layers":[]}}"#);
-        assert!(Changes::read(list(1).as_bytes(), id).is_ok());
-        assert!(Changes::read(list(2).as_bytes(), id).is_ok());
-        assert!(Changes::read(list(3).as_bytes(), id).unwrap_err().contains("newer RustGIS"));
+        for version in 1..=3 {
+            assert!(Changes::read(list(version).as_bytes(), id).is_ok(), "{version}");
+        }
+        assert!(Changes::read(list(4).as_bytes(), id).unwrap_err().contains("newer RustGIS"));
         assert!(Changes::read(list(0).as_bytes(), id).unwrap_err().contains("damaged"));
     }
 }

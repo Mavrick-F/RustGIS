@@ -102,6 +102,33 @@ impl CrsBlock {
         !matches!(self.0.vertical, Vertical::System(_))
     }
 
+    /// Whether it gives its vertical system's code, which tells it from another of the same definition.
+    pub fn has_code(&self) -> bool {
+        matches!(&self.0.vertical, Vertical::System(map) if code(map).is_some())
+    }
+
+    /// Whether the two give the same vertical system: both unknown, one this version can't use saved
+    /// alike in both, or known by one code (`EPSG:5703`) however each file's program wrote it out, or,
+    /// when one gives no code, by one definition.
+    pub fn same_system(&self, other: &Self) -> bool {
+        let (Vertical::System(a), Vertical::System(b)) = (&self.0.vertical, &other.0.vertical) else {
+            return self == other;
+        };
+        match (code(a), code(b)) {
+            (Some(a), Some(b)) => a == b,
+            // `$schema` names the version of PROJJSON it is written in, for a document of its own,
+            // and a code one of them gives is of the same definition.
+            _ => {
+                let definition = |map: &serde_json::Map<String, serde_json::Value>| {
+                    let mut map = map.clone();
+                    map.retain(|k, _| k != "$schema" && k != "id");
+                    map
+                };
+                definition(a) == definition(b)
+            }
+        }
+    }
+
     /// The vertical system as PROJJSON text, when one is known.
     pub fn projjson(&self) -> Option<String> {
         match &self.0.vertical {
@@ -128,6 +155,14 @@ impl CrsBlock {
             std::sync::Arc::make_mut(&mut self.0).unread = false;
         }
     }
+}
+
+/// The authority and code a system's definition gives (`EPSG`, `5703`).
+fn code(map: &serde_json::Map<String, serde_json::Value>) -> Option<(String, String)> {
+    let id = map.get("id")?;
+    let code = id.get("code")?;
+    let code = code.as_str().map_or_else(|| code.to_string(), str::to_string);
+    Some((id.get("authority")?.as_str()?.to_ascii_uppercase(), code))
 }
 
 fn too_long() -> String {
@@ -213,6 +248,40 @@ mod tests {
         let back: CrsBlock = serde_json::from_value(saved).unwrap();
         assert_eq!(back, block);
         assert!(!back.unread());
+    }
+
+    /// The same system by its code, written with other keys or a code in quotes; without a code, by
+    /// its definition, whatever PROJJSON version it names.
+    #[test]
+    fn a_system_written_two_ways_is_the_same() {
+        let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&navd88_ftus()).unwrap();
+        let block = |edit: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
+            let mut map = map.clone();
+            edit(&mut map);
+            CrsBlock::vertical(&serde_json::Value::Object(map).to_string()).unwrap()
+        };
+        let own = block(&|_| ());
+        let other_name = |map: &mut serde_json::Map<String, serde_json::Value>| map.insert("name".into(), "NAVD88 (feet)".into());
+        let coded = block(&|map| {
+            other_name(map);
+            map.insert("id".into(), serde_json::json!({"authority": "EPSG", "code": "6360"}));
+        });
+        assert!(own != coded && own.same_system(&coded));
+        let uncoded = block(&|map| drop(map.remove("id")));
+        let undated = block(&|map| drop((map.remove("id"), map.remove("$schema"))));
+        let renamed = block(&|map| drop((map.remove("id"), other_name(map))));
+        assert!(uncoded.same_system(&undated) && !uncoded.same_system(&renamed));
+        // One with its code and one without.
+        assert!(own.same_system(&uncoded) && uncoded.same_system(&own) && !own.same_system(&renamed));
+        let depth = terrio_crs::SpatialRef::from_epsg(5715).and_then(|s| s.to_projjson()).unwrap();
+        assert!(!own.same_system(&CrsBlock::vertical(&depth).unwrap()));
+        assert!(CrsBlock::unknown().same_system(&CrsBlock::unknown()));
+        assert!(!own.same_system(&CrsBlock::unknown()) && !CrsBlock::unknown().same_system(&own));
+        // Two this version can't use may be two systems, and neither is just unknown.
+        let newer =
+            |name: &str| serde_json::from_value::<CrsBlock>(serde_json::json!({"vertical": {"type": "Newer", "name": name}})).unwrap();
+        assert!(newer("a").same_system(&newer("a")) && !newer("a").same_system(&newer("b")));
+        assert!(!newer("a").same_system(&CrsBlock::unknown()) && !newer("a").same_system(&own));
     }
 
     #[test]

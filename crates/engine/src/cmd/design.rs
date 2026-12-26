@@ -815,7 +815,7 @@ pub fn commands() -> Vec<C> {
     vec![
         // Data design.
         C::new("data.domain", "Domains", "Data › Data Design", domain).roles(&[]).effects(crate::policy::Effects::NONE).when(need_feature_layer).params(
-            r#"{"layer"?, "field": string, "coded"?: [[code, description], …], "min"?: number, "max"?: number, "clear"?: bool, "force"?: bool (set it even though existing values fall outside)}"#,
+            r#"{"layer"?, "field": string, "coded"?: [[code, description], …] (or min and max, not both), "min"?: number, "max"?: number, "clear"?: bool, "force"?: bool (set it even though existing values fall outside)}"#,
         ),
         C::new("data.subtypes", "Subtypes", "Data › Data Design", subtypes).roles(&[]).effects(crate::policy::Effects::NONE).when(need_feature_layer).params(
             r#"{"layer"?, "field": integer field, "subtypes": [{"code": n, "name": string, "defaults"?: {field: value}}], "symbolize"?: bool, "clear"?: bool}"#,
@@ -1047,7 +1047,7 @@ pub fn commands() -> Vec<C> {
         .when(need_editable_selection),
         C::new("edit.setGeometry", "Set Geometry", "Edit › Features › Modify", set_geometry).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_editable)
-            .params(r#"{"layer"?, "row": number, "geometry": GeoJSON geometry}"#),
+            .params(r#"{"layer"?, "row": number, "geometry": GeoJSON geometry (the third number of a position is its height)}"#),
         C::new("edit.vertex", "Edit Vertex", "Edit › Features › Modify", edit_vertex).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE).when(need_editable).params(
             r#"{"layer"?, "row": number, "action": "move"|"insert"|"delete", "part"?: number, "ring"?: number, "index": number (insert: the vertex the new one follows), "lon"?, "lat"?, "x"?, "y"? (in place of lon/lat: in the layer's own coordinates, written as they are)}"#,
         ),
@@ -1067,6 +1067,7 @@ pub fn commands() -> Vec<C> {
             r#"{"from": [lon, lat], "to": [lon, lat], "layer"?, "row"?: number (else the nearest edge within the tolerance), "tolerancePx"?: number (default: the snapping tolerance); returns fromOffM and toOffM: Web Mercator metres, or metres of the grid of a layer held in a projected system}"#,
         ),
         C::new("edit.traverse", "Traverse", "Edit › Features › Modify", traverse).inputs(new_feature_inputs).roles(&[]).effects(crate::policy::Effects::NONE).when(need_editable)
+            .scoped_read(crate::ScopedRead::Surface)
             .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
             .params(
             r#"{"layer"?, "start": [lon, lat], "units"?: "Meters" (default)|"Feet"|"Kilometers"|"Miles", "legs": [{"distance": number, "bearing": degrees from north}]} (closed in a polygon layer, open in a line layer)"#,
@@ -1118,6 +1119,7 @@ pub fn commands() -> Vec<C> {
         ),
         C::new("topology.validate", "Error Inspector", "Edit › Manage Edits", topology_validate).inputs(validation_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view()
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Error Inspector", true, |s, p, _| Ok(topology_ahead(s, p).into()))
             .params(r#"{"toleranceM"?: metres (dangles)}"#),
     ]
@@ -1865,9 +1867,9 @@ pub(crate) fn unplaced_said(by_layer: &[(String, usize)]) -> String {
 fn set_geometry(s: &mut Session, p: &Json) -> CmdResult {
     let id = s.layer_id(p)?;
     let row = p.get("row").and_then(Json::as_u64).ok_or("row is required")? as usize;
-    let g = super::edit::geometry_param(p)?;
-    replace_geometry(s, id, row, g)?;
-    super::edit::say_dropped_heights(s, p.get("geometry"));
+    let shape = super::edit::shape_param(p)?;
+    replace_with_shape(s, id, row, shape)?;
+    super::edit::say_extra_numbers(s, p.get("geometry"));
     Ok(Json::Null)
 }
 
@@ -2084,12 +2086,21 @@ fn round_trip_reach(c: Coord) -> f64 {
 /// Replaces a feature's shape with one of the layer's kind, as one edit: `g` in longitude/latitude,
 /// written in the layer's own coordinates.
 pub(crate) fn replace_geometry(s: &mut Session, id: u32, row: usize, g: Geometry) -> Result<(), String> {
-    super::edit::validate(&g)?;
+    replace_with_shape(s, id, row, rustgis_data::Shape::flat(g))
+}
+
+/// [`replace_geometry`] with the heights of the shape's vertices when it has them.
+fn replace_with_shape(s: &mut Session, id: u32, row: usize, shape: rustgis_data::Shape) -> Result<(), String> {
+    super::edit::validate(shape.geometry())?;
     // What the edit left of the feature, or snapped to, stays as stored.
     let original = s.map().layer(id).and_then(|l| l.dataset.features.geometry(row));
-    let held = held_places(s, id, &original.into_iter().collect::<Vec<_>>(), &[&g]);
-    let g = s.map().layer(id).ok_or("no such layer")?.dataset.edit_from_lonlat(g, &held)?;
-    replace_geometry_own(s, id, row, g)
+    let held = held_places(s, id, &original.into_iter().collect::<Vec<_>>(), &[shape.geometry()]);
+    let mut drops = rustgis_data::ZmDrops::default();
+    let dataset = &s.map().layer(id).ok_or("no such layer")?.dataset;
+    let shape = shape.moved_by(|g| dataset.edit_from_lonlat(g, &held), &mut drops)?;
+    replace_shape_own(s, id, row, shape)?;
+    super::edit::say_zm_drops(s, &drops, "Set Geometry");
+    Ok(())
 }
 
 /// [`replace_geometry`] with `g` in the layer's own coordinates, written as it is: for a shape
@@ -2767,6 +2778,14 @@ fn domain(s: &mut Session, p: &Json) -> CmdResult {
     }
     let fi = design_field(&l.dataset, field, "a domain")?;
     let (fname, ty) = l.dataset.fields.get(fi).map(|f| (f.name.clone(), f.ty)).ok_or("no field")?;
+    // A domain is one or the other: a range beside coded values would be left out (#5851).
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    if given("coded") && !p.get("coded").is_some_and(Json::is_array) {
+        return Err("coded is a list of [code, description] pairs".into());
+    }
+    if given("coded") && (given("min") || given("max")) {
+        return Err("give coded values, or min and max, not both".into());
+    }
     let kind = if let Some(codes) = p.get("coded").and_then(Json::as_array) {
         // A code its field can't hold as given is refused, not cut to another or left out.
         // Nor is a list too long, an entry that isn't a pair, or a code that asks for null.
