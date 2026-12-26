@@ -66,6 +66,17 @@ fn fail(e: Error) -> DataError {
     }
 }
 
+/// As [`fail`], for a file read by itself, from an address or an upload: with what to do where its
+/// values are in another file, which isn't fetched.
+fn fail_alone(e: Error) -> DataError {
+    match e {
+        Error::Unsupported(why) if why.contains("in another file") || why.contains("in other files") => bad(format!(
+            "{why}, and a file read from an address or an upload is read alone: put the files in one folder and add this one from there, with the desktop app or the command line"
+        )),
+        e => fail(e),
+    }
+}
+
 fn bad(m: impl Into<String>) -> DataError {
     DataError::Format(m.into())
 }
@@ -559,7 +570,7 @@ impl Reader {
                 }
                 Ok(Step::Need(asked))
             }
-            Err(e) => Err(fail(e)),
+            Err(e) => Err(fail_alone(e)),
         }
     }
 
@@ -737,11 +748,11 @@ pub fn read_path(path: &std::path::Path, layer: Option<&str>, crs: Option<&str>)
 /// As [`read_path`], from a file's bytes (an upload, a download).
 pub fn read_bytes(name: &str, bytes: &[u8], layer: Option<&str>, crs: Option<&str>) -> Result<(String, Raster)> {
     let src = Held(bytes);
-    let opened = Opened::open(&src, None).map_err(fail)?;
+    let opened = Opened::open(&src, None).map_err(fail_alone)?;
     let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
     let mut piece = |key: &str| {
         crate::progress::check()?;
-        opened.read(&src, ALONE, key).map_err(fail)
+        opened.read(&src, ALONE, key).map_err(fail_alone)
     };
     read(&opened, &mut piece, stem, layer, crs)
 }

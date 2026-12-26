@@ -208,12 +208,16 @@ fn values_in_other_files_are_read_beside_the_file_only() {
         assert_eq!(said(&r, "a symbolic link"), 0, "{:?}", r.lost);
     }
 
-    // From bytes alone (an upload, the browser) none is read, and that is said.
-    let r = read_bytes("virtual.h5", VIRTUAL, Some("t"), None);
-    match r {
-        Ok((_, r)) => assert!(empty(r.bands[0].data.clone()) && said(&r, "") > 0, "{:?}", r.lost),
-        Err(e) => assert!(e.to_string().contains("other file"), "{e}"),
-    }
+    // An upload or an address is read alone: refused, naming the file and what to do.
+    let told = |e: String| {
+        assert!(e.contains("in another file, \"part.h5\"") && e.contains("put the files in one folder"), "{e}");
+        assert!(!e.contains("unsupported file type"), "{e}");
+    };
+    told(read_bytes("virtual.h5", VIRTUAL, Some("t"), None).unwrap_err().to_string());
+    let mut reader = Reader::default();
+    reader.give(0, VIRTUAL.to_vec(), VIRTUAL.len() as u64, Some(VIRTUAL.len() as u64));
+    assert!(matches!(reader.store().unwrap(), Step::Ready(_)));
+    told(reader.pieces(&["t/0.0".to_string()]).err().unwrap().to_string());
 }
 
 /// Every way a name can lead out of the file's folder.
