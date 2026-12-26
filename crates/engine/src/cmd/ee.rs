@@ -37,7 +37,7 @@ pub fn commands() -> Vec<C> {
             .view()
             .read_ahead("Sign In to Earth Engine", true, prepare_sign_in)
             .params(
-            r#"{"project": "the ID of your Google Cloud project registered for Earth Engine (such as my-ee-project); Earth Engine requests name it", "clientId"?: "the client ID of a Desktop app OAuth client in that project (Google Cloud console › APIs & Services › Credentials), ending in .apps.googleusercontent.com; a Desktop client's loopback redirect needs no registration. Required without serviceAccountKey", "clientSecret"?: "that Desktop client's secret, as Google Cloud shows it beside the client ID: give it only if Google answers that the client secret is missing. Kept in memory for the session; never in the project, the history or the result", "port"?: "the callback server's port (7291)", "serviceAccountKey"?: "instead of clientId, for scripts and the command line without a browser: the path of a Google service account's JSON key file, whose account has Earth Engine access in the project. RustGIS signs a request with its private key and trades it at Google's token endpoint for a read-only access token, renewed the same way; the file is read again for each token, never kept or shown"} → Google's sign-in page to open in the browser, asking for read-only access to Earth Engine; the session is kept in memory when the browser comes back (ee.status tells), never in the project. With serviceAccountKey, the session at once. Desktop and command line only"#,
+            r#"{"project": "the ID of your Google Cloud project registered for Earth Engine (such as my-ee-project); Earth Engine requests name it", "clientId"?: "the client ID of a Desktop app OAuth client in that project (Google Cloud console › APIs & Services › Credentials), ending in .apps.googleusercontent.com; a Desktop client's loopback redirect needs no registration. Required without serviceAccountKey", "clientSecret"?: "that Desktop client's secret, as Google Cloud shows it beside the client ID: give it only if Google answers that the client secret is missing. Kept in memory for the session; never in the project, the history or the result", "port"?: "the callback server's port (7291)", "serviceAccountKey"?: "instead of clientId for sign-in without a browser: the path of a Google service account's JSON key file, whose account has Earth Engine access in the project. RustGIS signs a request with its private key and trades it at Google's token endpoint for a read-only access token, renewed the same way; the file is read again for each token, never kept or shown"} → Google's sign-in page to open in the browser, asking for read-only access to Earth Engine; the session is kept in memory when the browser comes back (ee.status tells), never in the project. With serviceAccountKey, the command line waits for the session. The desktop can return started while the request runs. Use ee.status to see when it is signed in. Desktop and command line only"#,
         ),
         C::new("ee.signOut", "Sign Out of Earth Engine", "Command Search", sign_out).roles(&[]).effects(account).view(),
         C::new("ee.cancelSignIn", "Cancel Earth Engine Sign-In", "Command Search", |_s, _p| {
@@ -829,14 +829,26 @@ fn key_of(p: &Value) -> Result<Option<&str>, String> {
     Ok(Some(path))
 }
 
+/// The key file a valid service-account sign-in reads, if this call uses one.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn service_key_to_read(p: &Value) -> Option<&str> {
+    project_of(p).ok()?;
+    key_of(p).ok().flatten()
+}
+
 /// Reads the service account key and asks Google for an access token off the window's thread:
 /// one file read and one token request, which has no Cancel check inside it and is bounded by its
 /// timeout. A request the command refuses reads nothing.
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_sign_in(_s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
-    let (Ok(_), Ok(Some(path))) = (project_of(p), key_of(p)) else { return Ok(None.into()) };
+    let Some(path) = service_key_to_read(p) else { return Ok(None.into()) };
     let path = std::path::PathBuf::from(path);
-    Ok(Some(super::reads::ahead("Sign In to Earth Engine", "ee.signIn".into(), move || ee_auth::service_grant(&path))).into())
+    let request = ee_auth::begin_service_sign_in(project_of(p)?);
+    Ok(Some(super::reads::ahead("Sign In to Earth Engine", "ee.signIn".into(), move || {
+        let grant = ee_auth::service_grant_if_current(&path, &request);
+        (request, grant)
+    }))
+    .into())
 }
 
 fn sign_in(s: &mut Session, p: &Value) -> CmdResult {
@@ -888,11 +900,9 @@ fn start(_project: &str, _client_id: &str, _client_secret: Option<&str>, _port: 
 #[cfg(not(target_arch = "wasm32"))]
 fn sign_in_key(s: &mut Session, project: &str, path: &str) -> CmdResult {
     let path = std::path::Path::new(path);
-    let (email, grant) = match super::reads::take::<Result<_, String>>(s, "ee.signIn") {
-        Some(got) => got,
-        None => ee_auth::service_grant(path),
-    }?;
-    let info = ee_auth::sign_in_service(project, path, email, grant);
+    let (request, grant) = super::reads::take::<(ee_auth::ServiceSignIn, Result<_, String>)>(s, "ee.signIn")
+        .unwrap_or_else(|| (ee_auth::begin_service_sign_in(project), ee_auth::service_grant(path)));
+    let info = ee_auth::sign_in_service(project, path, &request, grant)?;
     Ok(json!({"project": project, "state": "signedIn", "session": session_of(info)}))
 }
 

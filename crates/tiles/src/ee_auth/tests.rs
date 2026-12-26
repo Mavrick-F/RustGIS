@@ -32,7 +32,13 @@ fn a_sign_in_forgets_what_was_read_and_a_renewal_keeps_it() {
     cached(url);
     let fresh = authorization_fresh_using(|_, _| Ok(br#"{"access_token":"b","expires_in":3599}"#.to_vec()));
     let after_renewal = crate::cache::peek(url).is_some();
-    sign_in_service("my-ee-project", std::path::Path::new("k.json"), SA.into(), grant(i64::MAX));
+    sign_in_service(
+        "my-ee-project",
+        std::path::Path::new("k.json"),
+        &begin_service_sign_in("my-ee-project"),
+        Ok((SA.into(), grant(i64::MAX))),
+    )
+    .unwrap();
     let after_key = crate::cache::peek(url).is_some();
     let _ = sign_out();
     assert_eq!(fresh.as_deref(), Some("Bearer b"));
@@ -476,7 +482,7 @@ fn a_service_account_s_sign_in_renews_with_its_key_and_a_sign_out_forgets_it() {
         Ok(answer("sa-1"))
     })
     .unwrap();
-    let info = sign_in_service("my-ee-project", &path, email, grant);
+    let info = sign_in_service("my-ee-project", &path, &begin_service_sign_in("my-ee-project"), Ok((email, grant))).unwrap();
     assert_eq!((info.account.as_deref(), info.renews, info.expired), (Some(SA), true, false));
     assert_eq!(authorization().as_deref(), Some("Bearer sa-1"));
     assert!(refused(Some("Bearer sa-1")));
@@ -510,7 +516,7 @@ fn a_renewal_with_another_account_s_key_sends_nothing() {
     let path = written("swapped", &key_file(TOKEN));
     let soon = now_secs() + 30;
     let grant = Grant { access_token: "sa-1".into(), refresh_token: None, expires_at: soon, username: String::new() };
-    sign_in_service("my-ee-project", &path, SA.into(), grant);
+    sign_in_service("my-ee-project", &path, &begin_service_sign_in("my-ee-project"), Ok((SA.into(), grant))).unwrap();
     let mut other: Value = serde_json::from_str(&key_file(TOKEN)).unwrap();
     other["client_email"] = "someone-else@my-ee-project.iam.gserviceaccount.com".into();
     std::fs::write(&path, other.to_string()).unwrap();
@@ -539,7 +545,8 @@ fn a_service_account_s_sign_out_says_its_own_outcome() {
     revoke_with("42-x.apps.googleusercontent.com", &r, |_, _| Ok((200, Vec::new())));
     assert_eq!(revoked(), Some(Revoked::Done));
     let grant = Grant { access_token: "sa-1".into(), refresh_token: None, expires_at: i64::MAX, username: String::new() };
-    sign_in_service("my-ee-project", std::path::Path::new("k.json"), SA.into(), grant);
+    sign_in_service("my-ee-project", std::path::Path::new("k.json"), &begin_service_sign_in("my-ee-project"), Ok((SA.into(), grant)))
+        .unwrap();
     let while_signed_in = revoked();
     let out = sign_out_client();
     not_revoked();
@@ -552,7 +559,7 @@ fn a_service_account_s_sign_out_says_its_own_outcome() {
 #[cfg(not(target_arch = "wasm32"))]
 fn expiring(path: &std::path::Path, token: &str) {
     let grant = Grant { access_token: token.into(), refresh_token: None, expires_at: now_secs() + 30, username: String::new() };
-    sign_in_service("my-ee-project", path, SA.into(), grant);
+    sign_in_service("my-ee-project", path, &begin_service_sign_in("my-ee-project"), Ok((SA.into(), grant))).unwrap();
 }
 
 /// A renewal made for one sign-in never lands in a later one, even with the same key file and

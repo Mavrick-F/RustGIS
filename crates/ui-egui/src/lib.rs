@@ -5513,6 +5513,14 @@ impl RustGisApp {
                 let params = if params.is_null() { json!({}) } else { params };
                 return readjob::run(self, command, params);
             }
+            // The model worker prepares its tools on a copy. Service-account sign-in reads a
+            // key and waits for a token. Browser sign-in still returns the URL synchronously.
+            if let Some(command) = ["model.run", "ee.signIn"].into_iter().find(|command| *command == id)
+                && (command == "model.run" || rustgis_engine::cmd::ee::service_key_to_read(&params).is_some())
+            {
+                let params = if params.is_null() { json!({}) } else { params };
+                return readjob::run(self, command, params);
+            }
             // Earth Engine computes for minutes at a time (#5550).
             if id == "ee.add" {
                 return readjob::run(self, "ee.add", params);

@@ -163,3 +163,137 @@ fn the_status_says_why_a_renewal_failed() {
     assert_eq!(session_of(info(Some(why)))["renewalError"], why);
     assert!(session_of(info(None)).get("renewalError").is_none());
 }
+
+/// Hold the prepared result until the intervening command has run, just as the UI does.
+fn check_pending_service_sign_in(command: &str) {
+    let _turn = one_at_a_time();
+    let _ = ee_auth::sign_out();
+    let path = written("pending", &key_file().0);
+    let mut s = Session::new(crate::Project::default());
+    let ask = |s: &mut Session, project| {
+        crate::cmd::reads::read_ahead(s, "ee.signIn", &json!({"project": project, "serviceAccountKey": path})).unwrap()
+    };
+    let token_server = || earth_engine("200 OK", r#"{"access_token":"test-access","expires_in":3599}"#);
+    let run = |ahead: crate::cmd::reads::ReadAhead, base: &str| {
+        ee_maps::set_test_api(Some(base));
+        let result = ahead.run(&crate::analysis::control::Control::stoppable());
+        ee_maps::set_test_api(None);
+        result.unwrap()
+    };
+    let expect_token = |asked: &std::sync::mpsc::Receiver<String>| {
+        assert!(asked.recv_timeout(std::time::Duration::from_secs(5)).unwrap().starts_with("POST /token "));
+    };
+    s.run("ee.signOut", &json!({})).unwrap();
+    let old = ask(&mut s, "old-ee-project");
+    let queued = (command == "queued").then(|| ask(&mut s, "new-ee-project"));
+    let (base, asked) = token_server();
+    let old = run(old, &base);
+    if queued.is_some() {
+        assert!(matches!(asked.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "the stale request must not ask for a token");
+    } else {
+        expect_token(&asked);
+    }
+    match command {
+        "newer" => {
+            let (base, asked) = token_server();
+            let newer = run(ask(&mut s, "new-ee-project"), &base);
+            expect_token(&asked);
+            crate::cmd::reads::read_land(&mut s, newer).unwrap();
+        }
+        "queued" => {}
+        "map.new" => {
+            s.run(command, &json!({"name": "Other"})).unwrap();
+        }
+        _ => {
+            s.run(command, &json!({})).unwrap();
+        }
+    }
+    let old = crate::cmd::reads::read_land(&mut s, old);
+    if command == "map.new" {
+        assert_eq!(old.unwrap()["project"], "old-ee-project");
+    } else {
+        assert!(old.unwrap_err().contains("cancelled or replaced"), "{command}");
+        let current = ee_auth::signed_in().map(|info| info.project);
+        assert_eq!(current.as_deref(), (command == "newer").then_some("new-ee-project"), "{command}");
+    }
+    if let Some(queued) = queued {
+        let newer = run(queued, &base);
+        expect_token(&asked);
+        crate::cmd::reads::read_land(&mut s, newer).unwrap();
+        assert_eq!(ee_auth::signed_in().unwrap().project, "new-ee-project");
+    }
+    s.run("ee.signOut", &json!({})).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn pending_service_sign_in_sign_out() {
+    check_pending_service_sign_in("ee.signOut");
+}
+
+#[test]
+fn pending_service_sign_in_cancel() {
+    check_pending_service_sign_in("ee.cancelSignIn");
+}
+
+#[test]
+fn pending_service_sign_in_newer() {
+    check_pending_service_sign_in("newer");
+}
+
+#[test]
+fn pending_service_sign_in_queued() {
+    check_pending_service_sign_in("queued");
+}
+
+#[test]
+fn pending_service_sign_in_map_switch() {
+    check_pending_service_sign_in("map.new");
+}
+
+/// `ee.status` tells of a key's sign-in from when it is asked for, beside the session still kept:
+/// under way, failed with why, or cancelled when its work is dropped before it ran.
+#[test]
+fn the_status_tells_of_a_service_sign_in_under_way() {
+    let _turn = one_at_a_time();
+    let _ = ee_auth::sign_out();
+    let path = written("status", &key_file().0);
+    let mut s = Session::new(crate::Project::default());
+    let ask = |s: &mut Session, project: &str, path: &std::path::Path| {
+        crate::cmd::reads::read_ahead(s, "ee.signIn", &json!({"project": project, "serviceAccountKey": path})).unwrap()
+    };
+    let run = |ahead: crate::cmd::reads::ReadAhead| ahead.run(&crate::analysis::control::Control::stoppable()).unwrap();
+    let told = || (status()["signIn"].clone(), status()["session"]["project"].clone());
+
+    let first = ask(&mut s, "first-ee-project", &path);
+    assert_eq!(told(), (json!({"state": "pending", "project": "first-ee-project"}), Value::Null));
+    let (base, _asked) = earth_engine("200 OK", r#"{"access_token":"test-access","expires_in":3599}"#);
+    ee_maps::set_test_api(Some(&base));
+    let first = run(first);
+    ee_maps::set_test_api(None);
+    crate::cmd::reads::read_land(&mut s, first).unwrap();
+    assert_eq!(told(), (json!({"state": "signedIn", "project": "first-ee-project"}), json!("first-ee-project")));
+
+    let missing = path.with_extension("missing");
+    let failing = ask(&mut s, "other-ee-project", &missing);
+    assert_eq!(told(), (json!({"state": "pending", "project": "other-ee-project"}), json!("first-ee-project")));
+    let failing = run(failing);
+    let why = crate::cmd::reads::read_land(&mut s, failing).unwrap_err();
+    // Its caller is told the file's path; the status, which any command may read, isn't.
+    let shown = missing.display().to_string();
+    assert!(why.contains(&shown), "{why}");
+    assert_eq!(told(), (json!({"state": "failed", "error": why.replace(&shown, "the key file")}), json!("first-ee-project")));
+    assert!(!status().to_string().contains(&shown));
+
+    drop(ask(&mut s, "other-ee-project", &path));
+    assert_eq!(told(), (json!({"state": "failed", "error": "the sign-in was cancelled"}), json!("first-ee-project")));
+
+    // One replaced by a newer one says nothing of its own.
+    let old = ask(&mut s, "old-ee-project", &path);
+    let newer = ask(&mut s, "new-ee-project", &path);
+    drop(old);
+    assert_eq!(told().0, json!({"state": "pending", "project": "new-ee-project"}));
+    drop(newer);
+    s.run("ee.signOut", &json!({})).unwrap();
+    std::fs::remove_file(path).unwrap();
+}

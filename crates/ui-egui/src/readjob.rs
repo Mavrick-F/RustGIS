@@ -788,8 +788,9 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
     if asked.replaces.is_some_and(|then| then != revision(app)) {
         return Err(Gone::Edited);
     }
-    // An import makes a map, an open replaces them, and keeping field-package rows is project-wide.
-    if !matches!(asked.command, "project.importQgis" | "project.open" | "offline.keepRows") && app.session.map().instance_id() != asked.map
+    // Imports make maps, opens replace them, field-package rows are project-wide, and sign-in owns no map.
+    if !matches!(asked.command, "project.importQgis" | "project.open" | "offline.keepRows" | "ee.signIn")
+        && app.session.map().instance_id() != asked.map
     {
         return Err(Gone::Map);
     }
@@ -1407,6 +1408,9 @@ pub fn status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    // Service-account sign-ins share one process-wide generation.
+    static SERVICE_SIGN_IN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn surface_edits_land_through_app_frames_and_status_cancel_keeps_nothing() {
@@ -2590,6 +2594,75 @@ mod tests {
     }
 
     #[test]
+    fn whole_run_by_id_lands_model_with_one_undo_step() {
+        let mut app = RustGisApp::with_sample();
+        app.run(
+            "model.new",
+            json!({"name": "Buffer cities", "steps": [{"tool": "buffer", "params": {"input": "Cities", "distance": 100}}]}),
+        )
+        .unwrap();
+        let before: Vec<_> = app.session.map().layers.iter().map(|layer| layer.id).collect();
+        let depth = app.session.undo_depth();
+        app.reads_off_frame = true;
+
+        app.run("model.run", json!({"name": "Buffer cities"})).unwrap();
+        assert_eq!(app.session.map().layers.len(), before.len(), "the model added its output before landing");
+        assert_eq!(app.session.undo_depth(), depth);
+        landed(&mut app, 60);
+        assert_eq!(app.session.map().layers.len(), before.len() + 1);
+        let output = app.session.map().layers.iter().find(|layer| !before.contains(&layer.id)).unwrap();
+        assert_eq!(output.geometry_type(), rustgis_engine::data::GeometryType::Polygon);
+        assert!(!output.dataset.features.is_empty());
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        app.run("edit.undo", Value::Null).unwrap();
+        assert_eq!(app.session.map().layers.len(), before.len());
+    }
+
+    #[test]
+    fn whole_run_by_id_lands_service_key_error() {
+        let _turn = SERVICE_SIGN_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-a-key.json");
+        std::fs::write(&path, "invalid JSON").unwrap();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        let depth = app.session.undo_depth();
+        let mark = app.session.notice_mark();
+
+        let started = app.run("ee.signIn", json!({"project": "read-job-test", "serviceAccountKey": path}));
+        assert!(started.is_ok(), "the service key was read on the window thread: {started:?}");
+        app.run("map.new", json!({"name": "Other"})).unwrap();
+        landed(&mut app, 60);
+        let failures: Vec<_> = app.session.notices_since(mark).iter().filter(|notice| notice.error).collect();
+        assert_eq!(failures.len(), 1, "the key failure must land after switching maps");
+        assert_eq!(failures[0].command(), Some("ee.signIn"));
+        assert!(failures[0].text.contains("not-a-key.json") && failures[0].text.ends_with("it isn't JSON"), "{failures:?}");
+        assert_eq!(app.session.undo_depth(), depth + 1);
+    }
+
+    #[test]
+    fn whole_run_by_id_lands_service_key_requests_in_order() {
+        let _turn = SERVICE_SIGN_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        let mark = app.session.notice_mark();
+        for (name, receipt) in [("old-key.json", "started"), ("new-key.json", "waiting")] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "invalid JSON").unwrap();
+            let result = app.run("ee.signIn", json!({"project": "read-job-test", "serviceAccountKey": path})).unwrap();
+            assert!(result.get(receipt).is_some(), "{result}");
+        }
+        landed(&mut app, 60);
+        let errors: Vec<_> = app.session.notices_since(mark).iter().filter(|notice| notice.error).collect();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0].command(), Some("ee.signIn"));
+        assert!(errors[0].text.contains("cancelled or replaced"), "the earlier queued request must be superseded: {errors:?}");
+        assert_eq!(errors[1].command(), Some("ee.signIn"));
+        assert!(errors[1].text.contains("new-key.json") && errors[1].text.ends_with("it isn't JSON"), "{errors:?}");
+    }
+
+    #[test]
     fn desktop_background_load_all_reads_on_a_thread() {
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.reads_off_frame = true;
@@ -3012,9 +3085,7 @@ mod tests {
         // These commands have no direct desktop route. An ID call can still hold the window
         // (#5705), even if a pane or dialog has a worker for the same command.
         const EXCEPTIONS: &[(&str, &str)] = &[
-            ("ee.signIn", "Sign-in flow owns its worker. Direct calls can run inline (#5705)"),
-            ("model.run", "Model pane prepares a copy. Inline by ID (#5705)"),
-            ("script.run", "Script pane prepares a copy. Inline by ID (#5705)"),
+            ("script.run", "The copy refuses some direct scripts with file steps before table writes (#5705)"),
             ("share.analyzeGeoLens", "Runs inline by ID (#5705)"),
             ("share.publishGeoLens", "Runs inline by ID (#5705)"),
         ];
@@ -3066,6 +3137,7 @@ mod tests {
             let params = match id {
                 "analysis.lineOfSight" => json!({"layer": dem_id, "from": [0.5, 0.5], "to": [1.5, 1.5]}),
                 "data.convert" => json!({"path": "sites.geojson", "format": "geojson"}),
+                "ee.signIn" => json!({"project": "read-job-test", "serviceAccountKey": "missing.json"}),
                 "info.fileLayers" => json!({"path": "layers.lpk"}),
                 "layer.addDatabase" => json!({"database": "layers.duckdb"}),
                 "layer.addDataBytes" => json!({"fileName": "grid.asc"}),

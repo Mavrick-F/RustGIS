@@ -481,7 +481,7 @@ mod native {
     pub enum Progress {
         #[default]
         Idle,
-        /// Waiting for the browser to come back from Google's page.
+        /// Waiting for the browser to come back from Google's page, or for a service account's token.
         Pending {
             project: String,
         },
@@ -509,6 +509,8 @@ mod native {
         cancel: Option<Arc<AtomicBool>>,
         /// How many sign-ins were started: a sign-in tells its outcome only while it is the latest.
         pub(super) started: u64,
+        /// Invalidates a service-account grant requested before cancellation or a newer sign-in.
+        generation: u64,
         /// What cancelled sign-ins said of tokens they left valid at Google, one per client: said
         /// until a sign-out of that client is confirmed revoked (Google then revokes the account's
         /// whole grant to it).
@@ -520,8 +522,15 @@ mod native {
     }
 
     pub(super) fn flow() -> std::sync::MutexGuard<'static, Flow> {
-        static F: Mutex<Flow> =
-            Mutex::new(Flow { progress: Progress::Idle, cancel: None, started: 0, unrevoked: Vec::new(), revoked: None, revocations: 0 });
+        static F: Mutex<Flow> = Mutex::new(Flow {
+            progress: Progress::Idle,
+            cancel: None,
+            started: 0,
+            generation: 0,
+            unrevoked: Vec::new(),
+            revoked: None,
+            revocations: 0,
+        });
         F.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -547,9 +556,13 @@ mod native {
         flow().revoked.clone()
     }
 
-    /// Stops a sign-in under way.
+    /// Stops sign-ins under way, including service-account grants requested off-thread.
     pub fn cancel_sign_in() {
-        let mut f = flow();
+        cancel_pending(&mut flow());
+    }
+
+    fn cancel_pending(f: &mut Flow) {
+        f.generation = f.generation.wrapping_add(1);
         if let Some(c) = f.cancel.take() {
             c.store(true, Ordering::SeqCst);
         }
@@ -619,6 +632,7 @@ mod native {
     pub(super) fn install(project: &str, cancel: Arc<AtomicBool>) -> u64 {
         let mut f = flow();
         f.started += 1;
+        f.generation = f.generation.wrapping_add(1);
         f.progress = Progress::Pending { project: project.to_string() };
         if let Some(replaced) = f.cancel.replace(cancel) {
             replaced.store(true, Ordering::SeqCst);
@@ -815,13 +829,58 @@ mod native {
         super::service::grant_using(path, |url, body| post_form_to("Google", &super::token_endpoint(url), body))
     }
 
-    /// Keeps `grant`, the service account `email`'s, with its key file at `path` for renewals, as
-    /// the sign-in for `project`, replacing the one kept before: a browser sign-in under way is
-    /// cancelled, as signing in again does, and what was read before is forgotten, as in [`keep`].
-    pub fn sign_in_service(project: &str, path: &std::path::Path, email: String, grant: Grant) -> Info {
-        cancel_sign_in();
+    /// A service account's sign-in under way ([`begin_service_sign_in`]). Dropped before it ended
+    /// (its work was cancelled while it waited, say), [`progress`] tells it was cancelled.
+    pub struct ServiceSignIn {
+        generation: u64,
+    }
+
+    impl Drop for ServiceSignIn {
+        fn drop(&mut self) {
+            let mut f = flow();
+            if f.generation == self.generation && matches!(f.progress, Progress::Pending { .. }) {
+                f.progress = Progress::Failed(CANCELLED.into());
+            }
+        }
+    }
+
+    /// Makes a service account's sign-in for `project` the one under way, before its worker reads
+    /// the key: one asked for earlier is cancelled, a browser's too, as by [`start_sign_in`].
+    pub fn begin_service_sign_in(project: &str) -> ServiceSignIn {
         let mut f = flow();
+        cancel_pending(&mut f);
         f.started += 1;
+        f.progress = Progress::Pending { project: project.to_string() };
+        ServiceSignIn { generation: f.generation }
+    }
+
+    const STALE_SIGN_IN: &str = "the sign-in was cancelled or replaced. Nothing changed.";
+
+    /// Skips file and network I/O if the request became stale while it waited for its worker.
+    pub fn service_grant_if_current(path: &std::path::Path, request: &ServiceSignIn) -> Result<(String, Grant), String> {
+        if flow().generation != request.generation {
+            return Err(STALE_SIGN_IN.into());
+        }
+        service_grant(path)
+    }
+
+    /// Keeps `grant`, the service account `email`'s, with its key file at `path` for renewals, as
+    /// the sign-in for `project`, replacing the one kept before: what was read before is forgotten,
+    /// as in [`keep`]. A grant that failed keeps the session there was, and [`progress`] tells why,
+    /// without the key file's path.
+    pub fn sign_in_service(
+        project: &str,
+        path: &std::path::Path,
+        request: &ServiceSignIn,
+        grant: Result<(String, Grant), String>,
+    ) -> Result<Info, String> {
+        let mut f = flow();
+        if f.generation != request.generation {
+            return Err(STALE_SIGN_IN.into());
+        }
+        // Any caller may read the progress; only the one who gave the key file is told its path.
+        let (email, grant) =
+            grant.inspect_err(|e| f.progress = Progress::Failed(e.replace(&path.display().to_string(), "the key file")))?;
         // What an earlier sign-out's revocation said belongs to a sign-in no longer shown.
         f.revoked = None;
         f.revocations += 1;
@@ -829,7 +888,7 @@ mod native {
         let info = super::keep_session(project, "", None, Some(service), grant);
         crate::cache::sign_out();
         f.progress = Progress::Done(info.clone());
-        info
+        Ok(info)
     }
 
     /// Like [`authorization`](super::authorization), renewing the access token first when it is
