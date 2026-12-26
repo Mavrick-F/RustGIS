@@ -4623,7 +4623,7 @@ pub(crate) trait GroupRows: Sync {
 
     /// Refuses heights or measures that aren't one for each vertex of `g`, row `i`'s geometry as
     /// written.
-    fn check_zm(&self, i: usize, g: &Geometry) -> Result<()> {
+    fn check_zm(&self, i: usize, g: &crate::Geometry) -> Result<()> {
         match self.row(i).and_then(|row| row.zm()) {
             Some(zm) if zm.vertices() != g.coord_count() => Err(DataError::Format(
                 "GeoParquet: a geometry's heights or measures aren't one for each vertex, so nothing was written".into(),
