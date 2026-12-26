@@ -260,6 +260,12 @@ fn read_limited<R: Read + Seek>(mut source: R, name: &str, sidecar_nodata: Optio
     if along > 0 {
         notes.push(along_note(along));
     }
+    for how in [Constant::AsStored, Constant::Scaled] {
+        let n = fields.iter().filter(|f| f.constant == Some(how)).count();
+        if n > 0 {
+            notes.push(how.note(n));
+        }
+    }
     let mut r = to_raster(fields, name)?;
     r.lost.extend(notes);
     r.lost.extend(skipped.notes(limit));
@@ -777,11 +783,59 @@ struct Field {
     grid: Grid,
     /// Whether it is a component of a vector ([`component`]).
     component: bool,
+    /// How its one value was read, where programs differ ([`Constant`]).
+    constant: Option<Constant>,
     values: Vec<f32>,
     /// Values `f32` changed: decimals (`D` > 0) and sums with more digits than it holds.
     rounded: u64,
     /// Values past `f32`'s range, which have no value.
     past: u64,
+}
+
+/// How a field packed in no bits was read, when its reference value `R` and decimal scale `D`
+/// aren't 0.
+///
+/// FM 92 makes its value `R / 10^D`, as any other's, but the two encoders behind most GRIB2 files
+/// write the value itself as `R` and leave `D` as it was, so the standard's reading is usually 10^D
+/// off:
+/// - NCEP's g2clib and g2lib, as wgrib2's documentation of its `-g2clib` option says
+///   (<https://cpc.ncep.noaa.gov/products/wesley/wgrib2/g2clib.html>). A Guam RTMA has a wind gust
+///   error of `R` = 3.17 m/s with `D` = 2, beside a wind speed error of up to 2.17 m/s.
+/// - ecCodes: a field set to 3.17 with a `D` of 2 is written as `R` = 3.17 and `D` = 2, in simple,
+///   JPEG 2000 and CCSDS packing, and reads back so.
+///
+/// A field in complex packing with a group isn't one of these, though its references may have no
+/// bits either: NCEP divides those (a 100 hPa dew point of `R` = 1,921,248 with `D` = 4 is 192.1 K),
+/// and ecCodes reads them so.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Constant {
+    /// `R`: GRIB2.
+    AsStored,
+    /// `R / 10^D`: GRIB1, of which the above says nothing.
+    Scaled,
+}
+
+impl Constant {
+    /// `self` where the two readings of a field of `count` values differ.
+    fn told(self, count: usize, r: f64, d: i64) -> Option<Constant> {
+        (count > 0 && r != 0.0 && d != 0).then_some(self)
+    }
+
+    fn note(self, n: usize) -> crate::loss::Note {
+        let what = if n == 1 {
+            "1 band is a single value with a decimal scale".to_string()
+        } else {
+            format!("{n} bands are single values with a decimal scale")
+        };
+        crate::loss::Note::plain(match self {
+            Constant::AsStored => format!(
+                "{what}: the stored value is used, as the programs that write most files mean it; the GRIB standard's formula would divide it by a power of ten, and some programs show that"
+            ),
+            Constant::Scaled => {
+                format!("{what}: divided by the scale, as the GRIB standard says, though other programs may read it as stored")
+            }
+        })
+    }
 }
 
 /// The raster of fields on one grid: north up, a whole turn of longitude from −180°. Cancel is
@@ -1121,7 +1175,8 @@ fn reference(r: f64) -> std::result::Result<(), Skip> {
 }
 
 /// A field packed in no bits: its reference value `R / 10^D` at every point a bitmap keeps
-/// ([`field_values`]); past `f32`'s range, the points have no value and are said.
+/// ([`field_values`]; GRIB2's is `R`, given here with a `D` of 0, see [`Constant`]); past `f32`'s
+/// range, the points have no value and are said.
 fn constant(
     (r, d): (f64, i64),
     count: usize,
@@ -1210,8 +1265,10 @@ fn grib1(b: &[u8], room: usize, first: Option<Grid>, uncounted: Uncounted) -> st
     } else {
         unpack(data, (count, bits), (r, e, d), bitmap, (points, &grid), uncounted)?
     };
+    // GRIB1's constant fields are read as the standard says ([`Constant`]).
+    let constant = if bits == 0 { Constant::Scaled.told(count, r, d) } else { None };
     // GRIB1's grids read here are latitude/longitude ones, where every component is east or north.
-    Ok(Field { name, grid, component: false, values, rounded, past })
+    Ok(Field { name, grid, component: false, constant, values, rounded, past })
 }
 
 /// A GRIB1 field's band name, from its product definition section (of 28 octets or more).
@@ -1404,6 +1461,10 @@ fn grib2(b: &[u8], room: usize, mut first: Option<Grid>, uncounted: Uncounted) -
                     if mask.is_some_and(|m| kept(m, points) != count) || (mask.is_none() && count != points) {
                         return Err(Skip::Damaged("a field whose values don't fill its grid".to_string()));
                     }
+                    // A field of no bits: its reference value is its value ([`Constant`]).
+                    let no_bits = matches!(packing, Packing::Simple(0) | Packing::Jpeg2000(0));
+                    let single = if no_bits { Constant::AsStored.told(count, r, d) } else { None };
+                    let d = if no_bits { 0 } else { d };
                     let (data, at) = (s.get(5..).unwrap_or_default(), (points, &grid));
                     let (values, rounded, past) = match packing {
                         Packing::Simple(0) => constant((r, d), count, mask, at, uncounted)?,
@@ -1418,7 +1479,15 @@ fn grib2(b: &[u8], room: usize, mut first: Option<Grid>, uncounted: Uncounted) -
                     };
                     held += laid_out;
                     first.get_or_insert(grid);
-                    Ok(Field { name: format!("{reference}:discipline={discipline}:{product}"), grid, component, values, rounded, past })
+                    Ok(Field {
+                        name: format!("{reference}:discipline={discipline}:{product}"),
+                        grid,
+                        component,
+                        constant: single,
+                        values,
+                        rounded,
+                        past,
+                    })
                 })();
                 let cancelled = matches!(field, Err(Skip::Cancelled));
                 out.push(field);
