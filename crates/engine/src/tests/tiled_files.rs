@@ -1267,7 +1267,12 @@ fn indices_over_a_file_too_large_to_read_whole_run_a_block_at_a_time() {
     let _blocks = BlocksPast::at(900_000);
     // The Assistant asks before a run that writes a file.
     let scope = Scope::assistant(7, std::sync::Arc::new(Live));
-    assert!(matches!(s.review(&scope, &Call::command("raster.index", ndvi.clone())), Outcome::NeedsApproval(_)));
+    let id = s.map().layer_by_name("checks").unwrap().id;
+    for layer in [json!("checks"), json!(id), json!(id.to_string())] {
+        let mut p = ndvi.clone();
+        p["layer"] = layer;
+        assert!(matches!(s.review(&scope, &Call::command("raster.index", p.clone())), Outcome::NeedsApproval(_)), "{p}");
+    }
     // A script step on the app's window thread is refused, with what to do.
     let script = format!("raster.index {ndvi}");
     s.on_window_thread = true;
@@ -1721,10 +1726,20 @@ fn raster_functions_and_resamples_run_a_block_at_a_time() {
             let (before, mark) = (reads(), s.notice_mark());
             // The Assistant asks before a run that writes a file, and only then.
             let scope = crate::policy::Scope::assistant(8, std::sync::Arc::new(Live));
-            match s.review(&scope, &crate::policy::Call::command(command, p.clone())) {
-                crate::policy::Outcome::NeedsApproval(_) => assert!(written, "{why}: the Assistant asks only before a file is written"),
-                crate::policy::Outcome::Allowed => assert!(!written, "{why}: the Assistant asks before a file is written"),
-                crate::policy::Outcome::Refused(e) => panic!("{why}: refused: {e}"),
+            // However the layer is given: by its name, its id, or its id as text.
+            let id = s.map().layer_by_name("checks").unwrap().id;
+            for layer in [json!("checks"), json!(id), json!(id.to_string())] {
+                let mut p = p.clone();
+                p["layer"] = layer;
+                match s.review(&scope, &crate::policy::Call::command(command, p.clone())) {
+                    crate::policy::Outcome::NeedsApproval(_) => {
+                        assert!(written, "{command} {p}: the Assistant asks only before a file is written")
+                    }
+                    crate::policy::Outcome::Allowed => {
+                        assert!(!written, "{command} {p}: the Assistant asks before a file is written")
+                    }
+                    crate::policy::Outcome::Refused(e) => panic!("{command} {p}: refused: {e}"),
+                }
             }
             let got = s.run(command, p).unwrap();
             assert_eq!(reads(), before, "{why}: the file isn't read whole");

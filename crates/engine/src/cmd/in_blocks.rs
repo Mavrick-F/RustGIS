@@ -231,7 +231,8 @@ pub(crate) fn writes_file(context: &impl super::InputSource, id: &str, params: &
     if !resample && !matches!(id, "raster.index" | "raster.classifySupervised" | "raster.function" | "raster.functionChain") {
         return false;
     }
-    let Some(name) = params.get("layer").and_then(Value::as_str) else { return false };
+    // The layer as the run finds it: by its name, its id, or its id as text.
+    let Ok(name) = super::imagery::raster_name(context.input_context().map(), params) else { return false };
     let Ok(input) = Input::of(context, name) else { return false };
     if !resample && !in_blocks(id, params, &input) {
         return false;
