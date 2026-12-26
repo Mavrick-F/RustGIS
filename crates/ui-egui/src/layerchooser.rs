@@ -260,11 +260,11 @@ pub(crate) fn add(app: &mut RustGisApp, p: Value) -> Result<Value, String> {
     app.run("layer.addData", p)
 }
 
-/// The requests that add the layers ticked of `path` (none ticked: the whole file); `linked` as the
-/// user answered (#2350). Each is by name (a failure is told, by the command, and the rest still
-/// added), but for the datasets of a package, two or more of them in one request: its Undo step,
-/// its look through the package and its memory check are one for the selection (#4652).
-fn requests(path: &str, layers: &[String], linked: Option<bool>, encoding: &str, columns: &[String]) -> Vec<Value> {
+/// The request that adds the layers ticked of `path` (none ticked: the whole file); `linked` as the
+/// user answered (#2350). One is added by its name; two or more go in one request (`"layers"`), so
+/// one Undo step takes them away, and those that fail are said while the rest are added (#4652,
+/// #5089).
+fn request(path: &str, layers: &[String], linked: Option<bool>, encoding: &str, columns: &[String]) -> Value {
     let with = |mut p: Value| {
         if let Some(linked) = linked {
             p["stream"] = json!(linked);
@@ -277,17 +277,14 @@ fn requests(path: &str, layers: &[String], linked: Option<bool>, encoding: &str,
         }
         p
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    if is_package(path) && layers.len() > 1 {
-        return vec![with(json!({"path": path, "layers": layers}))];
-    }
-    if layers.is_empty() {
-        return vec![with(json!({"path": path}))];
-    }
-    layers.iter().map(|layer| with(json!({"path": path, "layer": layer}))).collect()
+    with(match layers {
+        [] => json!({"path": path}),
+        [layer] => json!({"path": path, "layer": layer}),
+        _ => json!({"path": path, "layers": layers}),
+    })
 }
 
-/// The layers [`requests`] takes for those ticked in `layers`: none, for the whole file, when all
+/// The layers [`request`] takes for those ticked in `layers`: none, for the whole file, when all
 /// are and some are in a feature dataset (`datasets`), whose group only the whole file makes.
 fn ticked(layers: &[(String, bool)], datasets: bool) -> Vec<String> {
     if datasets && layers.iter().all(|(_, on)| *on) {
@@ -296,11 +293,10 @@ fn ticked(layers: &[(String, bool)], datasets: bool) -> Vec<String> {
     layers.iter().filter(|(_, on)| *on).map(|(n, _)| n.clone()).collect()
 }
 
-/// Adds the layers ticked ([`requests`]), after any file read before them, in turn.
+/// Adds the layers ticked ([`request`]), after any file read before them.
 fn add_chosen(app: &mut RustGisApp, path: &str, layers: &[String], linked: Option<bool>, encoding: &str, columns: &[String]) {
-    for p in requests(path, layers, linked, encoding, columns) {
-        let _ = add(app, p);
-    }
+    // A failure is told by the command.
+    let _ = add(app, request(path, layers, linked, encoding, columns));
     app.map.invalidate();
 }
 
@@ -630,14 +626,14 @@ mod tests {
     }
 
     /// A geodatabase with feature datasets and every layer ticked is added whole, so they become
-    /// groups; with one unticked, or with no dataset, each ticked layer is added by name (#4514).
+    /// groups; with one unticked, or with no dataset, the ticked layers are added by name (#4514).
     #[test]
     fn a_geodatabase_with_feature_datasets_ticked_whole_is_added_whole() {
         let layers = |on: bool| vec![("roads".to_string(), true), ("rails".to_string(), on)];
-        let asked = |on, datasets| requests("t.gdb", &ticked(&layers(on), datasets), None, "", &[]);
-        assert_eq!(asked(true, true), [json!({"path": "t.gdb"})]);
-        assert_eq!(asked(false, true), [json!({"path": "t.gdb", "layer": "roads"})]);
-        assert_eq!(asked(true, false), [json!({"path": "t.gdb", "layer": "roads"}), json!({"path": "t.gdb", "layer": "rails"})]);
+        let asked = |on, datasets| request("t.gdb", &ticked(&layers(on), datasets), None, "", &[]);
+        assert_eq!(asked(true, true), json!({"path": "t.gdb"}));
+        assert_eq!(asked(false, true), json!({"path": "t.gdb", "layer": "roads"}));
+        assert_eq!(asked(true, false), json!({"path": "t.gdb", "layers": ["roads", "rails"]}));
     }
 
     /// A `.sde` file dropped or added opens the geodatabase form filled from it, and adds no layer.
@@ -958,6 +954,42 @@ mod tests {
         assert!(layers[..2].iter().all(|l| !l.is_streamed()));
     }
 
+    /// Two tables ticked of a GeoPackage are one request, so one Undo step takes both away
+    /// (#5089).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn two_ticked_tables_are_one_undo_step() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+        let dir = tempfile::tempdir().unwrap();
+        let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 1.0))), vec![V::Text("p".into())]);
+        let gpkg = dir.path().join("two.gpkg");
+        two_table_gpkg(&ds, &gpkg);
+        let gpkg = gpkg.display().to_string();
+        let mut h = harness(RustGisApp::new(Session::new(Project::default())));
+        // Read as the desktop app reads it, on a thread of its own.
+        h.state_mut().reads_off_frame = true;
+        let opened = h.state().session.opened;
+        h.state_mut().ui.choosing.push(listed(opened, &gpkg, Ok(json!({"count": 2, "layers": ["a", "b"]}))));
+        h.run_steps(2);
+        h.get_by_label("Add 2").click();
+        h.run_steps(1);
+        let started = std::time::Instant::now();
+        while crate::readjob::busy(h.state()) {
+            assert!(started.elapsed().as_secs() < 60, "the read never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the read thread
+            h.run_steps(1);
+        }
+        h.run_steps(2);
+        let names = |h: &egui_kittest::Harness<'static, RustGisApp>| {
+            h.state().session.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&h), ["b", "a"]);
+        h.state_mut().session.run("edit.undo", &json!({})).unwrap();
+        assert!(names(&h).is_empty(), "one Undo takes both away: {:?}", names(&h));
+    }
+
     /// A GeoParquet's nested columns are offered unticked (#3889): added untouched, none is asked
     /// for; one ticked goes in `"columns"` (here a path the file hasn't, which the add then says).
     #[test]
@@ -1155,30 +1187,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(grid_dir.parent().unwrap());
     }
 
-    /// The datasets ticked of a package go in one request (one Undo step, one look through the
-    /// package, one memory check), one ticked by its name, as before; every other file keeps a
-    /// request for each layer (#4652).
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Two or more ticked go in one request (one Undo step), with the answers; one ticked by its
+    /// name (#4652, #5089).
     #[test]
-    fn a_package_s_ticked_datasets_are_one_request() {
+    fn ticked_layers_are_one_request() {
         let ticked = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         let two = ticked(&["p30/a.geojson", "p30/b.geojson"]);
-        assert_eq!(requests("C:/data/Chile.ppkx", &two, None, "", &[]), [json!({"path": "C:/data/Chile.ppkx", "layers": two})]);
+        assert_eq!(request("C:/data/Chile.ppkx", &two, None, "", &[]), json!({"path": "C:/data/Chile.ppkx", "layers": two}));
         // The answers go with it.
         assert_eq!(
-            requests("Chile.mpkx", &two, Some(true), "cp1252", &[]),
-            [json!({"path": "Chile.mpkx", "layers": two, "stream": true, "encoding": "cp1252"})]
+            request("Chile.gpkg", &two, Some(true), "cp1252", &ticked(&["names"])),
+            json!({"path": "Chile.gpkg", "layers": two, "stream": true, "encoding": "cp1252", "columns": ["names"]})
         );
         // One ticked is added by its name, as a layer of a package is exempt from the sizing of all of it.
         let one = ticked(&["p30/a.geojson"]);
-        assert_eq!(requests("Chile.ppkx", &one, None, "", &[]), [json!({"path": "Chile.ppkx", "layer": "p30/a.geojson"})]);
-        assert_eq!(requests("Chile.ppkx", &[], None, "", &[]), [json!({"path": "Chile.ppkx"})]);
-        // A GeoPackage's tables, and what isn't a package, one request each.
-        let tables = ticked(&["roads", "rivers"]);
-        assert_eq!(
-            requests("two.gpkg", &tables, None, "", &[]),
-            [json!({"path": "two.gpkg", "layer": "roads"}), json!({"path": "two.gpkg", "layer": "rivers"})]
-        );
-        assert_eq!(requests("Chile.ppkx.zip", &two, None, "", &[]).len(), 2);
+        assert_eq!(request("Chile.ppkx", &one, None, "", &[]), json!({"path": "Chile.ppkx", "layer": "p30/a.geojson"}));
+        assert_eq!(request("Chile.ppkx", &[], None, "", &[]), json!({"path": "Chile.ppkx"}));
+        for path in ["two.gpkg", "two.gdb", "two.duckdb", "two.tab", "two.parquet"] {
+            assert_eq!(request(path, &two, None, "", &[]), json!({"path": path, "layers": two}));
+        }
+    }
+
+    /// Every file the picker lists the layers of takes them in one request.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn every_file_the_picker_lists_takes_its_layers_together() {
+        use rustgis_engine::cmd::layer_picks::takes_layers;
+        for path in [
+            "x.gdb",
+            "x.GDB/",
+            "x.gdb/a00000009.gdbtable",
+            "x.gpkg",
+            "x.GPKG",
+            "x.parquet",
+            "x.geoparquet",
+            "x.duckdb",
+            "x.tab",
+            "x.dwg",
+            "x.gmt",
+            "x.osm",
+        ] {
+            assert!(lists_layers(path) && takes_layers(path), "{path}");
+        }
+        for path in ["x.ppkx", "x.geojson", "x.kml", "x.zip", "x.tif", "x.fgb", "x.shp", "x.mbtiles", "x.pmtiles"] {
+            assert!(!takes_layers(path), "{path}");
+        }
     }
 }

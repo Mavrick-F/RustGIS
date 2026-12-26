@@ -240,6 +240,9 @@ Where a change meets one made on the computer since the package was made:
 
 - An attribute or shape changed in both places takes the phone's value. The summary names the
   features; **Undo** brings the computer's versions back.
+- A shape comes back with the heights and measures (Z and M) of its vertices, and one changed only
+  in height is changed. A feature whose shape the phone left alone keeps the computer's. One redrawn
+  on the phone in x and y takes the place of the heights it had, and the summary counts them.
 - A feature deleted on the phone but changed on the computer is kept, and named. So is one given a
   value on the computer in a field added there since the package was made.
 - A feature changed on the phone but deleted on the computer stays deleted, and is named.
@@ -261,6 +264,8 @@ Where a change meets one made on the computer since the package was made:
   one of the package's features that it adds or edits. The others stay as stored. A change that
   would keep among the conflicts a version with such a place refuses it too, naming the feature,
   as conflicts are kept in longitude/latitude.
+- A list of changes that gives heights or measures is version 3, which a computer that can't open a
+  project with heights refuses as made by a newer RustGIS.
 - A list of changes with a layer in its own system is version 2, which RustGIS reads from v0.9.0
   on. A computer on an older release refuses it as made by a newer RustGIS: update it, then Bring
   Back again. A package of layers all in longitude/latitude sends version 1, which every release

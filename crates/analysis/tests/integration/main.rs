@@ -1,5 +1,6 @@
 //! Consolidated integration tests (one binary per crate to cut link time in CI).
 
+mod bend_lines;
 mod check_geometry;
 mod compare_repairs;
 mod contour;

@@ -288,3 +288,24 @@ fn a_failed_read_is_not_kept_by_undo() {
     assert_eq!((l.dataset.features.len(), l.source.as_ref().and_then(|src| src.error.clone())), (4, None));
     assert_eq!(reads.load(Ordering::SeqCst), 2);
 }
+
+/// Save Edits leaves its table's rows as they are when a step before it is undone: a layer with a
+/// selection, whose rows Undo and Redo don't keep, still counts what the table has (#5816).
+#[test]
+fn a_selection_does_not_bring_back_the_count_before_save_edits() {
+    let mut s = Session::new(Project::default());
+    let id = s.map_mut().add_streamed("Parcels", parcels(&Arc::default()));
+    draw(&mut s);
+    let counts = |s: &Session| {
+        let l = s.map().layer(id).unwrap();
+        (l.feature_count(), l.source.as_ref().unwrap().saved_count)
+    };
+    assert_eq!(counts(&s), (Some(4), Some(4)));
+    s.map_mut().layer_mut(id).unwrap().selection = vec![0];
+    s.run("layout.new", &json!({"name": "Page"})).unwrap();
+    s.map_mut().layer_mut(id).unwrap().source.as_mut().unwrap().count_written(0, 1);
+    for command in ["edit.undo", "edit.redo"] {
+        s.run(command, &json!({})).unwrap();
+        assert_eq!(counts(&s), (Some(3), Some(3)), "{command}");
+    }
+}

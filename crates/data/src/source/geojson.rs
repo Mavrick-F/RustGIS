@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use super::{Batch, FeatureSource, Reproject, Request, Sampler, SourceInfo, clamp_limit, stride};
 use crate::columns::CellBytes;
 use crate::io::{
-    FeatureSink, Schema, declared_crs, geojson_attrs, geojson_decoded_bytes, geojson_geometry, geojson_geometry_workspace, geojson_has_z,
-    json_decode_workspace, json_decode_workspace_bound, latitude_past_poles, swapped_latitude_note,
+    FeatureSink, Schema, declared_crs, geojson_attrs, geojson_decoded_bytes, geojson_geometry, geojson_geometry_workspace,
+    geojson_has_extra, geojson_shape, json_decode_workspace, json_decode_workspace_bound, latitude_past_poles, swapped_latitude_note,
 };
 use crate::provenance::FileVersion;
 use crate::{DataError, Feature, GeometryType, Result};
@@ -77,8 +77,8 @@ struct Scan {
     skipped_collection: bool,
     /// Features, as the file gives them, with a latitude past the poles.
     swapped: usize,
-    /// The places of features whose heights reading drops.
-    zm: Vec<u32>,
+    /// Features with more numbers in a position than x, y and a height, which reading drops.
+    extra: usize,
     /// The features that name a property first, read again for the order of their keys once the
     /// scan is done ([`order_fields`]): a parsed feature holds them sorted (#4196).
     naming: Vec<Naming>,
@@ -143,9 +143,7 @@ impl Scan {
         let b = match &geom {
             Some(g) => {
                 // Only a geometry kept counts.
-                if geojson_has_z(f) {
-                    self.zm.push(u32::try_from(self.places.len()).unwrap_or(u32::MAX));
-                }
+                self.extra += usize::from(geojson_has_extra(f));
                 let e = g.extent();
                 self.swapped += usize::from(latitude_past_poles(g));
                 self.extent = self.extent.union(&e);
@@ -328,7 +326,11 @@ impl GeoJsonSource {
         };
         let mut fields = scan.schema.fields();
         order_fields(&mut file, &scan.naming, &mut fields)?;
-        let mut info = SourceInfo {
+        // Last, as a read of the whole file notes it.
+        if scan.extra > 0 {
+            notes.push(crate::io::extra_numbers_dropped(scan.extra));
+        }
+        let info = SourceInfo {
             name: name.to_string(),
             format: "GeoJSON",
             geometry_type,
@@ -338,12 +340,8 @@ impl GeoJsonSource {
             crs: reproject.label(),
             indexed: false,
             notes,
-            zm_dropped: false,
+            zm_dropped: scan.extra > 0,
         };
-        let zm = scan.zm.len() as u64;
-        if zm > 0 {
-            info.drop_zm(Some(zm));
-        }
         let unreadable = scan.skipped;
         let skipped_collection = scan.skipped_collection;
         version.check(&file, "GeoJSON")?;
@@ -465,13 +463,13 @@ impl GeoJsonSource {
             } else {
                 0
             };
-            match self.feature_geometry(&json, &req, || true) {
+            match self.feature_geometry(&json, &req, || true)? {
                 Ok(Some(geometry)) => {
                     let live = decoder.saturating_add(geometry.heap_bytes(&block));
                     let attrs = geojson_attrs(&mut json, &self.info.fields, |bytes| rows.check_workspace(live.saturating_add(bytes)))?;
                     batch.matched += 1;
                     drop(json);
-                    let feature = Feature::new(u64::from(i) + 1, geometry, attrs);
+                    let feature = Feature::with_shape(u64::from(i) + 1, geometry, attrs);
                     rows.push(feature, || buffers)?;
                 }
                 Err(()) => batch.skipped += 1,
@@ -672,13 +670,13 @@ impl GeoJsonSource {
         let Some(mut json) = self.places.get(i as usize).and_then(|place| read_place(f, pos, buf, place)) else {
             return Ok(SampleFeature::Unreadable);
         };
-        let geometry = match self.feature_geometry(&json, req, wanted) {
+        let geometry = match self.feature_geometry(&json, req, wanted)? {
             Ok(Some(geometry)) => geometry,
             Ok(None) => return Ok(SampleFeature::Excluded),
             Err(()) => return Ok(SampleFeature::Unreadable),
         };
         let attrs = geojson_attrs(&mut json, &self.info.fields, check_attrs)?;
-        Ok(SampleFeature::Kept(Feature::new(u64::from(i) + 1, geometry, attrs)))
+        Ok(SampleFeature::Kept(Feature::with_shape(u64::from(i) + 1, geometry, attrs)))
     }
 
     /// A matching feature's optional geometry. A null shape still belongs in a whole read.
@@ -687,26 +685,27 @@ impl GeoJsonSource {
         json: &Json,
         req: &Request,
         wanted: impl FnOnce() -> bool,
-    ) -> std::result::Result<Option<Option<crate::Geometry>>, ()> {
-        let geometry = geojson_geometry(json)?;
+    ) -> Result<std::result::Result<Option<Option<crate::Shape>>, ()>> {
+        let Ok(shape) = geojson_shape(json)? else { return Ok(Err(())) };
+        let geometry = shape.as_ref().map(crate::Shape::geometry);
         // Kept as the file holds it, in its own system; its own box answers a request given in
         // that system ([`Request::own`]), else its box in longitude/latitude. One without
         // geometry, or with a place that can't be given in longitude/latitude, doesn't meet a
         // box in longitude/latitude; a read with no box takes it.
         let own = self.reproject.own_box(req);
         let outside = match (own, req.extent) {
-            (Some(r), _) => geometry.as_ref().is_none_or(|g| !g.extent().intersects(&r)),
+            (Some(r), _) => geometry.is_none_or(|g| !g.extent().intersects(&r)),
             (None, None) => false,
             (None, Some(r)) => {
-                let placed = match (self.reproject.transformer(), &geometry) {
+                let placed = match (self.reproject.transformer(), geometry) {
                     (Some(t), Some(g)) => crate::io::places_lonlat_extent(g, t),
-                    (None, g) => g.as_ref().map(crate::Geometry::extent),
+                    (None, g) => g.map(crate::Geometry::extent),
                     (_, None) => None,
                 };
                 placed.is_none_or(|e| !e.intersects(&r))
             }
         };
-        Ok((!outside && wanted()).then_some(geometry))
+        Ok(Ok((!outside && wanted()).then_some(shape)))
     }
 }
 

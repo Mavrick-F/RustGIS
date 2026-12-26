@@ -291,6 +291,8 @@ fn apply(app: &mut RustGisApp, loaded: Loaded, add: bool) {
     if !forced {
         app.workflow.georef_crs_pref = Some(crs);
     }
+    // The file's rows take the table's place: the row that was selected is another point now (#5794).
+    app.workflow.georef_selected = None;
     georef_crs_apply(app, CrsChange { to: crs, follow: false, then_transform: transform }, Some(rows));
 }
 
@@ -632,6 +634,25 @@ mod tests {
         let loaded = app.workflow.georef_loaded.take().unwrap();
         apply(&mut app, loaded, false);
         assert_eq!(app.workflow.georef.len(), 5, "Replace drops the typed point");
+    }
+
+    /// #5794: a selection is of a row of the table that was there: Replace brings other points, Add keeps the rows.
+    #[test]
+    fn replacing_the_points_ends_the_selection_and_adding_keeps_it() {
+        let mut app = RustGisApp::with_sample();
+        let load = |app: &mut RustGisApp| {
+            pick(&file("select.points", QGIS.as_bytes()));
+            load(app);
+            app.workflow.georef_loaded.take().unwrap()
+        };
+        app.workflow.georef = vec![typed(), typed(), typed()];
+        app.workflow.georef_selected = Some(2);
+        let loaded = load(&mut app);
+        apply(&mut app, loaded, true);
+        assert_eq!(app.workflow.georef_selected, Some(2), "Add keeps the rows where they were");
+        let loaded = load(&mut app);
+        apply(&mut app, loaded, false);
+        assert_eq!(app.workflow.georef_selected, None, "Replace: row 3 is another point now");
     }
 
     /// A file that can't be used is said and leaves the table alone.

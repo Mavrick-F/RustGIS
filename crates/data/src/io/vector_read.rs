@@ -435,8 +435,28 @@ pub(crate) fn gzip_path(path: &Path, options: ReadOptions<'_>) -> Result<Vec<Lay
     Ok(plain([super::read_gzip_text(BufReader::new(crate::provenance::open(path)?), &path.to_string_lossy(), &options.csv)?]))
 }
 
+/// A Shapefile whose `.shp` or `.dbf` is past what the whole-file reader takes
+/// ([`super::max_bytes`]) is read through its in-place reader, within the whole-read budget, as
+/// Add Data copies it (#4678 B7): refused by what its rows hold, not by the size of its files.
 pub(crate) fn shp_path(path: &Path, options: ReadOptions<'_>) -> Result<Vec<LayerRead>> {
-    Ok(plain([super::read_shapefile_with_encoding(path, stem(path, "layer"), options.csv.crs, options.encoding)?]))
+    let name = stem(path, "layer");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let past = |f: &Path| std::fs::metadata(f).is_ok_and(|m| m.len() > super::max_bytes());
+        if past(path) || past(&super::dbf_sidecar(path)) {
+            let src = crate::source::shp::ShpSource::open_path_with_encoding(path, name, options.csv.crs, options.encoding)?;
+            // A tool reads only the messages: the records skipped are said there.
+            let (ds, mut report) = crate::source::materialize(&src)?;
+            // Its rows are read with the layout read at open: files replaced since are refused, as
+            // the read itself refuses those replaced while it reads.
+            if !crate::source::FeatureSource::same_as_opened(&src)? {
+                return Err(crate::source::shp::changed_while_read(path));
+            }
+            crate::source::say_skipped(&src, &mut report);
+            return Ok(plain([(ds, report)]));
+        }
+    }
+    Ok(plain([super::read_shapefile_with_encoding(path, name, options.csv.crs, options.encoding)?]))
 }
 
 pub(crate) fn dbf(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {

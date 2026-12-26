@@ -5,7 +5,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use rustgis_data::{Dataset, Geometry};
+use rustgis_data::{Dataset, Geometry, ValueRef};
 use rustgis_geom::{Coord, EARTH_RADIUS_M, WGS84_MIN_RADIUS_M, haversine_m, wgs84_distance_m};
 
 /// A shortest route: its path, length in metres, cost, and the line rows it uses.
@@ -2017,6 +2017,9 @@ pub struct FieldProfile {
     pub ty: String,
     pub count: usize,
     pub nulls: usize,
+    /// In a numeric field, the values `min`, `max` and `mean` leave out: NaN, infinity or text that
+    /// isn't a number. Blank text is empty, as null is. 0 in other fields, which have none of them.
+    pub left_out: usize,
     /// Distinct values, counted until 100,000 are seen (`truncated` says counting stopped there,
     /// so `distinct` and `top` cover only the rows before).
     pub distinct: usize,
@@ -2027,27 +2030,45 @@ pub struct FieldProfile {
     pub top: Vec<(String, usize)>,
 }
 
-/// Profiles every field of a dataset.
-pub fn profile_fields(ds: &Dataset) -> Vec<FieldProfile> {
+/// Profiles every field of a dataset, or `Err` when the run was cancelled. A profile's `left_out`
+/// counts the values its `min`, `max` and `mean` leave out.
+pub fn profile_fields(ds: &Dataset) -> Result<Vec<FieldProfile>, crate::control::Cancelled> {
+    use crate::control;
+    const CHUNK: usize = 1024;
+    let rows = ds.features.len();
+    control::begin(rows.saturating_mul(ds.fields.len()));
     ds.fields
         .iter()
         .enumerate()
         .map(|(fi, f)| {
+            let numeric = f.ty.is_numeric();
             let mut counts: HashMap<String, usize> = HashMap::new();
-            let (mut nulls, mut sum, mut n_num) = (0usize, 0.0, 0usize);
+            let (mut nulls, mut left_out, mut sum, mut n_num) = (0usize, 0usize, 0.0, 0usize);
             let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
             let mut truncated = false;
-            for r in 0..ds.features.len() {
+            for r in 0..rows {
+                if r % CHUNK == 0 {
+                    control::check()?;
+                    control::advance((rows - r).min(CHUNK));
+                }
                 let v = ds.value(r, fi);
                 if v.is_null() {
                     nulls += 1;
                     continue;
                 }
-                if let Some(x) = v.as_f64().filter(|_| f.ty.is_numeric()) {
-                    sum += x;
-                    n_num += 1;
-                    min = min.min(x);
-                    max = max.max(x);
+                if numeric {
+                    match v.as_f64() {
+                        Some(x) => {
+                            sum += x;
+                            n_num += 1;
+                            min = min.min(x);
+                            max = max.max(x);
+                        }
+                        // Blank text is empty, as null is: the rule of the engine's
+                        // `table_stats::is_empty_text`, which its exploration counts by.
+                        None if matches!(v, ValueRef::Text(t) if t.trim().is_empty()) => {}
+                        None => left_out += 1,
+                    }
                 }
                 // Past the cap, counting stops (no text is made for the remaining rows).
                 if truncated {
@@ -2062,18 +2083,19 @@ pub fn profile_fields(ds: &Dataset) -> Vec<FieldProfile> {
             let mut top: Vec<(String, usize)> = counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
             top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             top.truncate(5);
-            FieldProfile {
+            Ok(FieldProfile {
                 name: f.name.clone(),
                 ty: f.ty.label().to_string(),
-                count: ds.features.len(),
+                count: rows,
                 nulls,
+                left_out,
                 distinct: counts.len(),
                 truncated,
                 min: (n_num > 0).then_some(min),
                 max: (n_num > 0).then_some(max),
                 mean: (n_num > 0).then_some(sum / n_num as f64),
                 top,
-            }
+            })
         })
         .collect()
 }
@@ -3030,7 +3052,7 @@ mod tests {
         assert_eq!(pts.len(), 25);
         assert!(pts.iter().all(|(_, c)| c.x > 0.0 && c.x < 1.0 && c.y > 0.0 && c.y < 1.0));
         assert_eq!(random_points(&poly, &[0], 25, 7), pts, "reproducible");
-        let p = profile_fields(&ds);
+        let p = profile_fields(&ds).unwrap();
         assert_eq!((p[0].min, p[0].max, p[0].distinct), (Some(1.0), Some(5.0), 2));
         let sim = similar(&ds, 0, &[0], 2).unwrap();
         assert_eq!(sim.matches[0].0, 1);

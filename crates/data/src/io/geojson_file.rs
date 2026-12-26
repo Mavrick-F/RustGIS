@@ -31,16 +31,27 @@ pub(crate) fn read(path: &Path, name: &str, import: bool) -> Result<(Dataset, Re
     let limit = usize::try_from(reserved.bytes()).unwrap_or(usize::MAX);
     let budget = GeoJsonBudget { paste: None, max_limit: None, file: Some(limit) };
     let refusal = || DataError::Format(crate::source::whole_read_refusal_of(&path.to_string_lossy(), reserved.bytes(), reserved.cap()));
-    let said = |e: DataError| if is_budget_refusal(&e) { refusal() } else { e };
-    let (ds, report, skipped_collection) = read_within(path, name, budget, false).map_err(said)?;
+    // What all of it needs, judged from how far into the file it was refused (#4678 B7).
+    let needed = Cell::new(None);
+    let said = |e: DataError| match (needed.get(), &e) {
+        _ if !is_budget_refusal(&e) => e,
+        // What the reader's refusal says all of it needs, after the budget's own words.
+        (_, DataError::Format(text)) if let Some(at) = text.find(crate::source::NEED_SAID) => {
+            DataError::Format(format!("{}{}", refusal(), &text[at..]))
+        }
+        (Some(need), _) => crate::source::needing(refusal(), need),
+        (None, _) => refusal(),
+    };
+    let (ds, report, skipped_collection) = read_within(path, name, budget, false, &needed).map_err(said)?;
     if !import || !skipped_collection {
         return Ok((ds, report));
     }
     // As a read from text: the collections read too when they fit, else the read without them.
     drop((ds, report));
-    match read_within(path, name, budget, true) {
+    // Its refusal is never said, so what it needs isn't kept for the next read's.
+    match read_within(path, name, budget, true, &Cell::new(None)) {
         Err(DataError::Cancelled) => Err(DataError::Cancelled),
-        Err(_) => read_within(path, name, budget, false).map(|(ds, report, _)| (ds, report)).map_err(said),
+        Err(_) => read_within(path, name, budget, false, &needed).map(|(ds, report, _)| (ds, report)).map_err(said),
         Ok((ds, report, _)) => Ok((ds, report)),
     }
 }
@@ -48,12 +59,23 @@ pub(crate) fn read(path: &Path, name: &str, import: bool) -> Result<(Dataset, Re
 /// Whether `e` is the reader's refusal for its memory limit, said instead as the whole-read
 /// budget's, which says how to change it.
 fn is_budget_refusal(e: &DataError) -> bool {
-    matches!(e, DataError::Format(text) if text.ends_with("exceed the planned memory; use fewer fields or split the file")
+    let DataError::Format(text) = e else { return false };
+    // Its own words, before what all of it needs ([`crate::source::needing`]).
+    let text = text.split(crate::source::NEED_SAID).next().unwrap_or_default();
+    text.ends_with("exceed the planned memory; use fewer fields or split the file")
         || text.ends_with("the reader's working data exceed the memory budget; use fewer fields or split the file")
-        || text.contains("more than the") && text.contains("MiB planned for a file read into memory"))
+        || (text.contains("more than the") && text.contains("MiB planned for a file read into memory"))
 }
 
-fn read_within(path: &Path, name: &str, budget: GeoJsonBudget, collections: bool) -> Result<(Dataset, ReadReport, bool)> {
+/// `needed` is set to what the whole file needs when the first pass is refused for the budget,
+/// judged from how far into the file it got.
+fn read_within(
+    path: &Path,
+    name: &str,
+    budget: GeoJsonBudget,
+    collections: bool,
+    needed: &Cell<Option<crate::source::Need>>,
+) -> Result<(Dataset, ReadReport, bool)> {
     let limit = budget.limit();
     let mut file = crate::provenance::open(path)?;
     let version = crate::provenance::FileVersion::of(&file.metadata()?);
@@ -77,7 +99,19 @@ fn read_within(path: &Path, name: &str, budget: GeoJsonBudget, collections: bool
         let read = read.and_then(|rest| de.end().map(|()| rest));
         match (read, failure) {
             (_, Some(error)) if city_json && is_budget_refusal(&error) => return Err(city()),
-            (_, Some(error)) => return Err(error),
+            (_, Some(error)) => {
+                // Root members too large by themselves come after every feature, or before any:
+                // how far the file was read says nothing of what the features need.
+                if is_budget_refusal(&error) && scan.root_bytes <= limit {
+                    let fixed = scan.root_bytes as u64;
+                    let held = scan.held().saturating_sub(scan.root_bytes) as u64;
+                    let read = cursor.read.get();
+                    if crate::source::judged_total(held, fixed, read, len).is_some_and(|all| all > limit as u64) {
+                        needed.set(Some(crate::source::Need::Judged { held, fixed, read, of: len }));
+                    }
+                }
+                return Err(error);
+            }
             (Err(_), None) if cursor.past.get() && city_json => return Err(city()),
             (Err(_), None) if cursor.past.get() => return Err(one_too_large(name)),
             (Err(_), None) if crate::progress::check().is_err() => return Err(DataError::Cancelled),
@@ -103,11 +137,20 @@ fn read_within(path: &Path, name: &str, budget: GeoJsonBudget, collections: bool
         }
         None => return Err(DataError::Format("GeoJSON: missing \"type\"".into())),
     }
+    // Refused for the budget partway through the features: what all of them need, judged from
+    // what the scan held before it was refused.
+    if scan.refused.is_some() {
+        let (held, fixed, read, of) = (scan.refused_held as u64, scan.refused_root as u64, scan.refused_after as u64, scan.seen as u64);
+        if crate::source::judged_total(held, fixed, read, of).is_some_and(|all| all > limit as u64) {
+            needed.set(Some(crate::source::Need::Judged { held, fixed, read, of }));
+        }
+    }
     version.check(&file, "GeoJSON")?;
     super::finish_collection(name, &rest, members, scan, budget, |ranges, room| {
         let total = ranges.iter().fold(0usize, |n, (start, end)| n.saturating_add(end.saturating_sub(*start)));
         crate::progress::begin(total);
-        SecondPass { file: BufReader::with_capacity(BUFFER, file), version, at: None, ranges: ranges.into_iter(), room }
+        let features = ranges.len();
+        SecondPass { file: BufReader::with_capacity(BUFFER, file), version, at: None, ranges: ranges.into_iter(), room, limit, features }
     })
 }
 
@@ -456,16 +499,34 @@ struct SecondPass {
     /// Where the file is read to, when known.
     at: Option<u64>,
     ranges: std::vec::IntoIter<(usize, usize)>,
-    /// What the columns built so far leave of the budget, set by the reader before each feature.
-    room: Rc<Cell<usize>>,
+    /// What the columns built so far leave of the budget and what they hold, set before each feature.
+    room: Rc<Cell<(usize, usize)>>,
+    /// The budget, and the features read again in all: for what a refusal says all of them need.
+    limit: usize,
+    features: usize,
 }
 
 impl SecondPass {
     fn next_row(&mut self, start: usize, end: usize) -> Result<(GeoJsonRow<'static>, usize)> {
         let len = end.saturating_sub(start);
-        // Its text, within what the columns leave, refused before it is read.
-        if allocation_block(len) > self.room.get() {
-            return Err(one_too_large("GeoJSON"));
+        // Its text, within what the columns leave, refused before it is read, saying what all the
+        // features need, judged from what the columns read before it held (#4678 B7).
+        let (room, builder_held) = self.room.get();
+        if allocation_block(len) > room {
+            let read = self.features.saturating_sub(self.ranges.len()).saturating_sub(1) as u64;
+            let of = self.features as u64;
+            let total_held = self.limit.saturating_sub(room) as u64;
+            let held = builder_held as u64;
+            let fixed = total_held.saturating_sub(held);
+            let asked = total_held.saturating_add(allocation_block(len) as u64);
+            let err = one_too_large("GeoJSON");
+            return Err(match crate::source::judged_total(held, fixed, read, of) {
+                Some(all) if all > self.limit as u64 && all >= asked => {
+                    crate::source::needing(err, crate::source::Need::Judged { held, fixed, read, of })
+                }
+                _ if asked > self.limit as u64 => crate::source::needing(err, crate::source::Need::AtLeast(asked)),
+                _ => err,
+            });
         }
         // Features sit a separator apart, so the next one is a little way on: skipped to within
         // what is read ahead. A seek would drop it, and each feature would cost a read of BUFFER.
@@ -509,11 +570,11 @@ mod tests {
     /// [`read`] within `limit` bytes, as a whole-read budget of that size gives it.
     fn read_limited(path: &Path, import: bool, limit: usize) -> Result<(Dataset, ReadReport)> {
         let budget = GeoJsonBudget { paste: None, max_limit: None, file: Some(limit) };
-        let (ds, report, skipped_collection) = read_within(path, "sites", budget, false)?;
+        let (ds, report, skipped_collection) = read_within(path, "sites", budget, false, &Cell::new(None))?;
         if !import || !skipped_collection {
             return Ok((ds, report));
         }
-        read_within(path, "sites", budget, true).map(|(ds, report, _)| (ds, report))
+        read_within(path, "sites", budget, true, &Cell::new(None)).map(|(ds, report, _)| (ds, report))
     }
 
     fn file(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -690,6 +751,61 @@ mod tests {
         });
         let refused = refused.unwrap_err().to_string();
         assert!(refused.contains("the whole-read budget is 65536 bytes."), "{refused}");
+    }
+
+    /// Refused partway through its features, a file's read says what all of them need, judged
+    /// from those it took (#4678 B7); one that fits says nothing of it.
+    #[test]
+    fn a_budget_refusal_partway_says_what_the_whole_file_needs() {
+        let features = vec![POINT; 2000].join(",");
+        let (_dir, path) = file(&format!(r#"{{"type":"FeatureCollection","features":[{features}]}}"#));
+        let read = |budget: u64| {
+            super::super::with_max_bytes(64, || crate::source::read_budget::with_bytes_for_test(budget, || super::super::read_path(&path)))
+        };
+        let fits = (1..=1024u64).map(|kib| kib << 12).find(|&budget| read(budget).is_ok()).unwrap();
+        let refused = read(fits * 3 / 4).unwrap_err().to_string();
+        assert!(refused.contains("the whole-read budget is") && refused.contains(" Read whole, it needs about "), "{refused}");
+        assert!(refused.ends_with("% read."), "{refused}");
+    }
+
+    /// When trailing root metadata after all features exceeds the workspace budget, every feature
+    /// was already scanned: the refusal must not report a partial-read percentage.
+    #[test]
+    fn root_workspace_refusal_after_all_features_omits_partial_estimate() {
+        let trailing: String = (0..5000).map(|i| format!(r#","k{i}":0"#)).collect();
+        let text = |features: &str| format!(r#"{{"type":"FeatureCollection","features":[{features}]{trailing}}}"#);
+        let (_empty_dir, empty) = file(&text(""));
+        let (mut lo, mut hi) = (1usize, 64 << 20);
+        while hi - lo > 64 {
+            let mid = lo + (hi - lo) / 2;
+            if read_limited(&empty, false, mid).is_ok() { hi = mid } else { lo = mid }
+        }
+        let (_dir, path) = file(&text(&format!("{POINT},{POINT}")));
+        let needed = Cell::new(None);
+        let budget = GeoJsonBudget { paste: None, max_limit: None, file: Some(hi) };
+        let err = read_within(&path, "sites", budget, false, &needed).unwrap_err();
+        let refused = match needed.get() {
+            Some(need) => crate::source::needing(err, need).to_string(),
+            None => err.to_string(),
+        };
+        assert!(!refused.contains(" Read whole, it needs about "), "{refused}");
+    }
+
+    /// The same when one member after the features is past the budget by itself, which refuses the
+    /// read at once, before the end of the file.
+    #[test]
+    fn a_root_member_past_the_budget_after_all_features_omits_partial_estimate() {
+        let member = vec!["0"; 20_000].join(",");
+        // Another member and more than is buffered at once after it, so the file isn't read to
+        // its end.
+        let gap = "\n".repeat(2 * BUFFER);
+        let (_dir, path) =
+            file(&format!(r#"{{"type":"FeatureCollection","features":[{POINT},{POINT}],"note":[{member}],"more":[{member}]}}{gap}"#));
+        let needed = Cell::new(None);
+        let budget = GeoJsonBudget { paste: None, max_limit: None, file: Some(128 << 10) };
+        let refused = read_within(&path, "sites", budget, false, &needed).unwrap_err();
+        assert!(is_budget_refusal(&refused), "{refused}");
+        assert!(needed.get().is_none(), "{:?}", needed.get());
     }
 
     /// The root's members before `"features"`, with the map holding them, stay counted while the
