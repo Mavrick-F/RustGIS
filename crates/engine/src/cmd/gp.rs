@@ -1206,6 +1206,7 @@ pub(crate) struct RanAheads {
     files: Vec<FileAhead>,
     zones: Vec<super::imagery::ZoneMeans>,
     points: Vec<super::imagery::PointRead>,
+    models: Vec<super::workflows::ModelAhead>,
     // The copy's initial project can outlive history while queued or waiting to replay.
     pub(crate) retained: Option<crate::undo_memory::ReadRows>,
     /// Selection effects and inner reads keep the parent admission through live replay.
@@ -1226,6 +1227,7 @@ impl RanAheads {
             files: Vec::new(),
             zones: Vec::new(),
             points: Vec::new(),
+            models: Vec::new(),
             retained: None,
             selection_admission: None,
             grids: Vec::new(),
@@ -1257,12 +1259,14 @@ pub(crate) fn taking<T>(s: &mut Session, ran: RanAheads, run: impl FnOnce(&mut S
     s.grids_ahead = Some(crate::image_grid::Ahead::taking(ran.grids));
     s.zones_ahead = Some(super::imagery::ZonesAhead::Taking(ran.zones.into()));
     s.points_ahead = Some(super::imagery::PointsAhead::Taking(ran.points.into()));
+    s.models_ahead = Some(super::workflows::ModelsAhead::Taking(ran.models.into()));
     s.sql_ahead = ran.sql_steps;
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s)));
     s.tools_ahead = None;
     s.files_ahead = None;
     s.zones_ahead = None;
     s.points_ahead = None;
+    s.models_ahead = None;
     s.sql_ahead.clear();
     s.selection_admission = previous_admission;
     s.grids_ahead = None;
@@ -1300,6 +1304,10 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
         Some(super::imagery::PointsAhead::Recording(read)) => read,
         _ => Vec::new(),
     };
+    let models = match s.models_ahead.take() {
+        Some(super::workflows::ModelsAhead::Recording(models)) => models,
+        _ => Vec::new(),
+    };
     let grids = match s.grids_ahead.take() {
         Some(crate::image_grid::Ahead::Recording(read)) => read,
         _ => Vec::new(),
@@ -1310,6 +1318,7 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
         files,
         zones,
         points,
+        models,
         grids,
         retained: None,
         selection_admission: s.selection_admission.clone(),

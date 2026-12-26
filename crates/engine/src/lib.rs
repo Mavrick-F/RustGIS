@@ -1782,6 +1782,10 @@ pub struct Session {
     /// Full-resolution spectral points read by a script worker, consumed without live file I/O.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) points_ahead: Option<cmd::imagery::PointsAhead>,
+    /// Saved project model snapshots recorded on a worker copy for `model.run` replay (#5877),
+    /// kept separate from `tools_ahead` so tool fallback does not drop model-change guards.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) models_ahead: Option<cmd::workflows::ModelsAhead>,
     /// Trailing `layer.addSql` queries prepared by a script worker past its copy-ahead prefix,
     /// consumed by line number when the live script reaches each line (#4846).
     #[cfg(not(target_arch = "wasm32"))]
@@ -2356,6 +2360,8 @@ impl Session {
             zones_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             points_ahead: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            models_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             sql_ahead: std::collections::VecDeque::new(),
             requests_into: None,
