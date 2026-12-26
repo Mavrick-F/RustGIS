@@ -2007,7 +2007,8 @@ impl ZonalSetup {
         self.boxes.push(extent);
         self.vertices = self.vertices.saturating_add(vertices);
     }
-    /// Advances the extent index by at most 128 extents or cell references.
+    /// Advances the extent index by at most 128 extents, or, in its last step, sorts and packs
+    /// them (as many as its bytes allow, see [`crate::tools::ExtentIndexBuilder`]).
     pub fn prepare_step(&mut self) -> bool {
         if self.index.is_some() {
             return true;

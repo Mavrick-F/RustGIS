@@ -985,8 +985,9 @@ impl ExtentIndex {
 
 /// Incremental construction for browser reads (`rasterops::ZonalSetup`). Each step processes at
 /// most 128 extents while scanning or quantizing; the last sorts and packs them at once, as many
-/// as `bytes` holds at [`BUILD_BYTES`] each (about 280,000 at the browser's 16 MiB), with its
-/// strays counted in the same `bytes`. An index that would hold more falls back to exact linear
+/// as `bytes` holds at [`BUILD_BYTES`] each, with its strays counted in the same `bytes`. Zonal
+/// setup plans 1 to 16 MiB: about 17,000 features in the browser, whose memory isn't known and
+/// so gets the 1 MiB floor, and up to about 280,000 where the memory is known. An index that would hold more falls back to exact linear
 /// queries without allocating a tree.
 pub(crate) struct ExtentIndexBuilder {
     pub(crate) index: ExtentIndex,
@@ -1143,9 +1144,9 @@ fn held_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity().saturating_mul(std::mem::size_of::<T>())
 }
 
-/// Makes room in `strays` for one more, growing it by exact steps up to
-/// [`ExtentIndex::MAX_ALL_STRAYS`], when the bytes it then holds beside `others` stay within
-/// `allowance`. False when they wouldn't, past the cap, or when the allocation fails.
+/// Makes room in `strays` for one more, doubling its capacity (from 4, up to
+/// [`ExtentIndex::MAX_ALL_STRAYS`]) with an exact reservation, when the bytes it then holds beside
+/// `others` stay within `allowance`. False when they wouldn't, past the cap, or when the allocation fails.
 fn room_for_stray(strays: &mut Vec<(usize, Extent)>, others: usize, allowance: usize) -> bool {
     if strays.len() >= ExtentIndex::MAX_ALL_STRAYS {
         return false;

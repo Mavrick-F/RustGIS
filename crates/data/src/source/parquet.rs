@@ -23,7 +23,7 @@ mod table;
 pub use table::{OVER_BUDGET, ParquetTable, TABLE_FORMAT};
 
 use super::remote::{self, Remote};
-use super::{Batch, FeatureSource, Reproject, Request, Sampler, SourceInfo, clamp_limit};
+use super::{Batch, FeatureSource, READ_AT_ONCE, Reproject, Request, Sampler, SourceInfo, clamp_limit};
 use crate::raster::Crs;
 use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, ValueRef, wkb};
 use bytes::Bytes;
@@ -1579,7 +1579,8 @@ impl ParquetSource {
                     }
                     if complete_extent && sample.items.len() == limit {
                         return Err(DataError::Format(format!(
-                            "GeoParquet: the requested area exceeds the {limit} feature read limit; use a smaller {smaller}"
+                            "GeoParquet: the requested area exceeds the {limit} {}; use a smaller {smaller}",
+                            super::FEATURE_READ_LIMIT
                         )));
                     }
                     super::add_unread_dates(&mut unread_dates, &unread);
@@ -4085,7 +4086,7 @@ fn read_vectors_with(file: &Arc<Remote>, extent: &Extent, column: &str, limits: 
         return Err(DataError::Format(format!("GeoParquet: {zm} of its points have Z or M values, which RustGIS doesn't keep")));
     }
     if hit > max_groups || total > max_points {
-        return Err(DataError::Format(format!("the area holds {total} points in {hit} row groups, more than are read at once: zoom in")));
+        return Err(DataError::Format(format!("the area holds {total} points in {hit} row groups, more than are {READ_AT_ONCE}: zoom in")));
     }
     let used: Vec<usize> = found.iter().map(|(g, _)| *g).collect();
     if !want_chunks(file, md, &used, &[vec_col])? {
@@ -4111,7 +4112,7 @@ fn read_vectors_with(file: &Arc<Remote>, extent: &Extent, column: &str, limits: 
             if v.len() == out.dims && out.dims > 0 {
                 if out.values.len().saturating_add(v.len()) > MAX_VECTOR_VALUES {
                     return Err(DataError::Format(format!(
-                        "the area's vectors hold more than {MAX_VECTOR_VALUES} values, more than are read at once: zoom in"
+                        "the area's vectors hold more than {MAX_VECTOR_VALUES} values, more than are {READ_AT_ONCE}: zoom in"
                     )));
                 }
                 out.points.push(*p);

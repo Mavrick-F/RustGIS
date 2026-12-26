@@ -410,8 +410,109 @@ impl Drop for Holding {
     }
 }
 
+/// What a run keeps across the pieces of a layer it reads a piece at a time: one limit, planned
+/// once with [`planned`] when the run starts (at least 64 MiB), and everything the run keeps
+/// charged to it by capacity where it grows, before it is allocated. Past the limit a charge is
+/// refused with the caller's way out, as a [`crate::error::ErrorCode::MemoryBudgetExceeded`] error.
+/// Shared by the threads of a run.
+#[derive(Debug)]
+pub struct Kept {
+    limit: usize,
+    held: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Kept {
+    /// A budget planned now.
+    pub fn new() -> Self {
+        Self::within(planned(64 << 20, usize::MAX, 1))
+    }
+
+    /// A budget of `limit` bytes.
+    pub fn within(limit: usize) -> Self {
+        Self { limit, held: std::sync::atomic::AtomicUsize::new(0) }
+    }
+
+    /// The bytes charged and not released.
+    pub fn held(&self) -> usize {
+        self.held.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Charges `bytes` about to be allocated, or refuses with `way_out` when they would take what
+    /// is held past the limit (and then charges nothing).
+    pub fn charge(&self, bytes: usize, way_out: &str) -> Result<(), String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let limit = self.limit;
+        self.held
+            .try_update(Relaxed, Relaxed, |held| held.checked_add(bytes).filter(|&h| h <= limit))
+            .map(drop)
+            .map_err(|_| crate::error::ErrorCode::MemoryBudgetExceeded.message(way_out))
+    }
+
+    /// Releases `bytes` charged before.
+    pub fn release(&self, bytes: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = self.held.try_update(Relaxed, Relaxed, |held| Some(held.saturating_sub(bytes)));
+    }
+
+    /// Makes room in `v` for `extra` more, growing its capacity by doubling (at least to 4) with an
+    /// exact reservation, the growth charged first.
+    pub fn reserve<T>(&self, v: &mut Vec<T>, extra: usize, way_out: &str) -> Result<(), String> {
+        let (len, cap) = (v.len(), v.capacity());
+        let Some(cap_after) = self.grown(len, cap, extra) else { return Ok(()) };
+        self.charge((cap_after - cap).saturating_mul(std::mem::size_of::<T>()), way_out)?;
+        v.try_reserve_exact(cap_after - len).map_err(|_| {
+            self.release((cap_after - cap).saturating_mul(std::mem::size_of::<T>()));
+            crate::error::ErrorCode::MemoryBudgetExceeded.message(way_out)
+        })
+    }
+
+    /// [`Kept::reserve`] of `extra` more bytes in `s`.
+    pub fn reserve_str(&self, s: &mut String, extra: usize, way_out: &str) -> Result<(), String> {
+        let (len, cap) = (s.len(), s.capacity());
+        let Some(cap_after) = self.grown(len, cap, extra) else { return Ok(()) };
+        self.charge(cap_after - cap, way_out)?;
+        s.try_reserve_exact(cap_after - len).map_err(|_| {
+            self.release(cap_after - cap);
+            crate::error::ErrorCode::MemoryBudgetExceeded.message(way_out)
+        })
+    }
+
+    /// The capacity `extra` more past `len` grows `cap` to, or `None` when it fits.
+    fn grown(&self, len: usize, cap: usize, extra: usize) -> Option<usize> {
+        let needed = len.saturating_add(extra);
+        (needed > cap).then(|| cap.saturating_mul(2).max(needed).max(4))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kept_charges_capacity_and_refuses_past_its_limit() {
+        let kept = super::Kept::within(100);
+        let mut v: Vec<u64> = Vec::new();
+        kept.reserve(&mut v, 1, "filter first").unwrap();
+        assert_eq!((v.capacity(), kept.held()), (4, 32));
+        v.extend([1, 2, 3, 4]);
+        kept.reserve(&mut v, 1, "filter first").unwrap();
+        assert_eq!((v.capacity(), kept.held()), (8, 64));
+        v.extend([5, 6, 7, 8]);
+        let refused = kept.reserve(&mut v, 1, "filter first").unwrap_err();
+        assert!(refused.contains("filter first"), "{refused}");
+        assert_eq!((v.capacity(), kept.held()), (8, 64), "a refusal charges and allocates nothing");
+        let mut s = String::new();
+        kept.reserve_str(&mut s, 30, "filter first").unwrap();
+        assert_eq!(kept.held(), 94);
+        assert!(kept.charge(7, "filter first").is_err());
+        kept.release(94);
+        assert_eq!(kept.held(), 0);
+    }
+
     use super::*;
 
     const GIB: u64 = 1 << 30;

@@ -206,6 +206,13 @@ fn check(case: &Json, layers: &Layers) -> Vec<String> {
                 }
                 None => return vec![format!("a selection in '{layer}', which isn't a reference layer")],
             },
+            Output::SelectionBitmap { layer, rows } => match layers.0.get(&layer) {
+                Some(ds) => {
+                    let key = key_fields(expect);
+                    rows.iter_ones().map(|r| key_text(ds, r, key.as_deref())).collect()
+                }
+                None => return vec![format!("a selection in '{layer}', which isn't a reference layer")],
+            },
             other => match layer_of(other) {
                 Some(ds) => {
                     let key = key_fields(expect);

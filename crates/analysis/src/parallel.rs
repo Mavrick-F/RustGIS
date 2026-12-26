@@ -246,7 +246,7 @@ pub(crate) fn try_map_indices<S, R: Send, E: Send + From<Cancelled>>(
 }
 
 /// Maps by position, each thread taking `take` items at a time.
-fn try_map_by<S, R: Send, E: Send + From<Cancelled>>(
+pub(crate) fn try_map_by<S, R: Send, E: Send + From<Cancelled>>(
     len: usize,
     threads: usize,
     take: usize,

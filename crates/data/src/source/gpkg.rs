@@ -548,7 +548,8 @@ impl GpkgSource {
         let area_too_large = || DataError::Format(format!("GeoPackage: {}; use a smaller {}", super::AREA_OVER_BUDGET, super::CLIP_AREA));
         let too_many = |limit| {
             DataError::Format(format!(
-                "GeoPackage: the requested area exceeds the {limit} feature read limit; use a smaller {}",
+                "GeoPackage: the requested area exceeds the {limit} {}; use a smaller {}",
+                super::FEATURE_READ_LIMIT,
                 super::CLIP_AREA
             ))
         };
@@ -587,8 +588,11 @@ impl GpkgSource {
         // refusal says so instead of asking for a smaller area, which wouldn't help.
         // Which cap they reach: the read budget's (which a larger budget lifts) or the feature limit.
         let unlocated_too_many = |budget_cap: bool| {
-            let cap =
-                if budget_cap { super::AREA_OVER_BUDGET.to_string() } else { format!("reach the {} feature read limit", super::MAX_LIMIT) };
+            let cap = if budget_cap {
+                super::AREA_OVER_BUDGET.to_string()
+            } else {
+                format!("reach the {} {}", super::MAX_LIMIT, super::FEATURE_READ_LIMIT)
+            };
             DataError::Format(format!(
                 "GeoPackage: with the rows without a location, which Clip keeps whatever its area, {cap}; filter the layer first"
             ))

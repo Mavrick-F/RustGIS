@@ -362,8 +362,8 @@ pub struct Merge {
     /// The field's index in the join layer.
     pub field: usize,
     pub rule: Rule,
-    /// What `join` puts between values.
-    pub delimiter: String,
+    /// What `join` puts between values, shared by every target's [`MergeAcc`].
+    pub delimiter: std::sync::Arc<str>,
 }
 
 impl Merge {
@@ -375,99 +375,6 @@ impl Merge {
             Rule::Join => FieldType::Text,
             _ => ty,
         }
-    }
-
-    /// The matches' values (in match order) merged into one, and what merging them lost. Every
-    /// rule but `first` and `last` skips nulls; with nothing left a numeric rule gives null,
-    /// `count` zero and `join` "". An integer field's sum adds its whole numbers exactly: a total
-    /// too large for 64 bits is null, and said so, as is each number it leaves out (a decimal with
-    /// a fraction, or one past the range). The other numeric rules leave out, and count, a number
-    /// too large for a decimal (text such as "1e309", or an infinite decimal). `min` and `max`
-    /// compare whole numbers exactly, past 2^53 too, where their decimals
-    /// can be equal; a `mean` of whole numbers is worked out from their exact sum, and said to be
-    /// rounded when it is a whole number a decimal can't hold.
-    pub fn apply<'v, V: Into<ValueRef<'v>> + Copy>(&self, ty: FieldType, values: &[V]) -> (Value, Lost) {
-        let view = |v: &V| -> ValueRef<'v> { (*v).into() };
-        let present = || values.iter().map(view).filter(|v| !v.is_null());
-        let numbers: Vec<f64> = present().filter_map(ValueRef::as_f64).collect();
-        // The numbers no decimal holds, which `numbers` leaves out.
-        let unread = present().filter(|v| is_number(*v)).count().saturating_sub(numbers.len());
-        let mut lost = Lost::default();
-        let value = match self.rule {
-            Rule::First => values.first().map_or(Value::Null, |v| view(v).to_value()),
-            Rule::Last => values.last().map_or(Value::Null, |v| view(v).to_value()),
-            Rule::Count => Value::Int(i64::try_from(present().count()).unwrap_or(i64::MAX)),
-            Rule::Join => Value::Text(present().map(|v| v.to_string()).collect::<Vec<_>>().join(&self.delimiter)),
-            Rule::Sum if ty == FieldType::Integer => {
-                // A number that isn't a whole number within the 64-bit range can't be added to the
-                // field's sum: it is left out, and counted. Text that isn't a number is no value.
-                let numeric = || present().filter(|v| is_number(*v));
-                let ints: Vec<i64> = numeric().filter_map(whole_number).collect();
-                lost.left_out = numeric().count().saturating_sub(ints.len());
-                // The exact total, checked once: a running total may pass the range and come back.
-                let total = ints.iter().try_fold(0i128, |s, i| s.checked_add(i128::from(*i)));
-                match total.map(i64::try_from) {
-                    _ if ints.is_empty() => Value::Null,
-                    Some(Ok(sum)) => Value::Int(sum),
-                    _ => {
-                        lost.overflowed = true;
-                        Value::Null
-                    }
-                }
-            }
-            Rule::Sum | Rule::Mean if numbers.is_empty() => {
-                lost.left_out = unread;
-                Value::Null
-            }
-            Rule::Sum => {
-                lost.left_out = unread;
-                Value::Float(numbers.iter().sum())
-            }
-            Rule::Mean => {
-                lost.left_out = unread;
-                // An integer field's values, when every one is a whole number, are summed exactly:
-                // their decimals can't be, past 2^53. A decimal field's are decimals already.
-                // Only the numbers a decimal holds count, as in `numbers`: text that isn't a number
-                // is no value, and a number too large for a decimal is left out (counted above).
-                let wholes: Option<Vec<i64>> =
-                    (ty == FieldType::Integer).then(|| present().filter(|v| v.as_f64().is_some()).map(whole_number).collect()).flatten();
-                match wholes {
-                    Some(w) => {
-                        let (sum, n) = (w.iter().map(|i| i128::from(*i)).sum::<i128>(), w.len() as i128);
-                        // An evenly dividing mean is a whole number, rounded once to its decimal,
-                        // and said to be rounded when the decimal isn't it.
-                        let whole = sum % n == 0;
-                        let mean = if whole { (sum / n) as f64 } else { sum as f64 / n as f64 };
-                        lost.rounded = whole && mean as i128 != sum / n;
-                        Value::Float(mean)
-                    }
-                    None => Value::Float(numbers.iter().sum::<f64>() / numbers.len() as f64),
-                }
-            }
-            Rule::Min | Rule::Max => {
-                // Numbers by value, exactly, text by its characters.
-                let cmp = |a: ValueRef<'_>, b: ValueRef<'_>| match (number(a), number(b)) {
-                    (Some(x), Some(y)) if ty.is_numeric() => crate::stats::cmp_number(&x, &y),
-                    _ => a.to_string().cmp(&b.to_string()),
-                };
-                // A number no decimal holds is left out, and counted, as by `mean`.
-                if ty.is_numeric() {
-                    lost.left_out = unread;
-                }
-                let candidates = present().filter(|v| !ty.is_numeric() || v.as_f64().is_some());
-                let best = if self.rule == Rule::Max {
-                    // The first of equal values, as `min_by` keeps.
-                    candidates.fold(None, |best: Option<ValueRef<'_>>, v| match best {
-                        Some(b) if cmp(v, b).is_le() => Some(b),
-                        _ => Some(v),
-                    })
-                } else {
-                    candidates.min_by(|a, b| cmp(*a, *b))
-                };
-                best.map_or(Value::Null, ValueRef::to_value)
-            }
-        };
-        (value, lost)
     }
 }
 
@@ -482,6 +389,266 @@ pub struct Lost {
     pub left_out: usize,
     /// A mean of whole numbers is a whole number past 2^53, which its decimal rounds.
     pub rounded: bool,
+}
+
+/// One target's matches merged as they come, a value at a time, in match order. Every
+/// rule but `first` and `last` skips nulls; with nothing left a numeric rule gives null,
+/// `count` zero and `join` "". An integer field's sum adds its whole numbers exactly: a total
+/// too large for 64 bits is null, and said so, as is each number it leaves out (a decimal with
+/// a fraction, or one past the range). The other numeric rules leave out, and count, a number
+/// too large for a decimal (text such as "1e309", or an infinite decimal). `min` and `max`
+/// compare whole numbers exactly, past 2^53 too, where their decimals can be equal, and keep the
+/// first of equal values; a `mean` of whole numbers is worked out from their exact sum, and said
+/// to be rounded when it is a whole number a decimal can't hold. What it holds doesn't grow with
+/// the matches, but for `join`'s text.
+#[derive(Clone, Debug)]
+pub struct MergeAcc {
+    rule: Rule,
+    ty: FieldType,
+    delimiter: std::sync::Arc<str>,
+    state: MergeAccState,
+}
+
+#[derive(Clone, Debug)]
+enum MergeAccState {
+    First { seen: bool, value: Value },
+    Last { value: Value },
+    Count { count: usize },
+    Join { text: String, any: bool },
+    IntSum { sum: Option<i128>, count: usize, left_out: usize },
+    FloatSum { sum: f64, count: usize, left_out: usize },
+    Mean { float_sum: f64, int_sum: Option<i128>, all_whole: bool, count: usize, left_out: usize },
+    MinMax { best: Option<Value>, left_out: usize },
+}
+
+impl MergeAcc {
+    /// Nothing merged yet by `merge`, on a join field of type `ty`. A decimal sum starts at -0.0,
+    /// as `Iterator::sum` does, so a sum of only -0.0 stays -0.0.
+    pub fn new(merge: &Merge, ty: FieldType) -> Self {
+        let state = match merge.rule {
+            Rule::First => MergeAccState::First { seen: false, value: Value::Null },
+            Rule::Last => MergeAccState::Last { value: Value::Null },
+            Rule::Count => MergeAccState::Count { count: 0 },
+            Rule::Join => MergeAccState::Join { text: String::new(), any: false },
+            Rule::Sum if ty == FieldType::Integer => MergeAccState::IntSum { sum: Some(0), count: 0, left_out: 0 },
+            Rule::Sum => MergeAccState::FloatSum { sum: -0.0, count: 0, left_out: 0 },
+            Rule::Mean => {
+                MergeAccState::Mean { float_sum: -0.0, int_sum: Some(0), all_whole: ty == FieldType::Integer, count: 0, left_out: 0 }
+            }
+            Rule::Min | Rule::Max => MergeAccState::MinMax { best: None, left_out: 0 },
+        };
+        Self { rule: merge.rule, ty, delimiter: merge.delimiter.clone(), state }
+    }
+
+    /// Merges the next match's value, in match order.
+    /// The heap bytes it holds: a held value's text, or `join`'s text by its capacity. The
+    /// delimiter is the merge's, shared.
+    pub fn held_bytes(&self) -> usize {
+        let text = |v: &Value| if let Value::Text(t) = v { t.capacity() } else { 0 };
+        match &self.state {
+            MergeAccState::First { value, .. } | MergeAccState::Last { value } => text(value),
+            MergeAccState::MinMax { best, .. } => best.as_ref().map_or(0, text),
+            MergeAccState::Join { text, .. } => text.capacity(),
+            _ => 0,
+        }
+    }
+
+    /// [`MergeAcc::push`], with what it grows by charged to `kept` before it is allocated, and
+    /// what a replaced value held released: refused with `way_out` past its limit.
+    pub fn push_kept(&mut self, v: ValueRef<'_>, kept: &rustgis_data::memory::Kept, way_out: &str) -> Result<(), String> {
+        if let MergeAccState::Join { text, any } = &mut self.state {
+            if !v.is_null() {
+                // Text is appended from where it is, after its length is charged; only another
+                // value is written out first, a number or date's few bytes.
+                let other;
+                let value = match v {
+                    ValueRef::Text(t) => t,
+                    _ => {
+                        other = v.to_string();
+                        other.as_str()
+                    }
+                };
+                let delimiter = if *any { self.delimiter.len() } else { 0 };
+                kept.reserve_str(text, delimiter.saturating_add(value.len()), way_out)?;
+                if *any {
+                    text.push_str(&self.delimiter);
+                }
+                text.push_str(value);
+                *any = true;
+            }
+            return Ok(());
+        }
+        // The rest hold one value at most: text they will copy is charged first, and what they
+        // changed by settled after. A rule that won't copy it (a count, a first value already
+        // seen, a minimum it doesn't beat) charges nothing.
+        let before = self.held_bytes();
+        let incoming = match v {
+            ValueRef::Text(t) if self.keeps(v) => t.len(),
+            _ => 0,
+        };
+        kept.charge(incoming, way_out)?;
+        self.push(v);
+        let after = self.held_bytes();
+        match after.cmp(&before.saturating_add(incoming)) {
+            std::cmp::Ordering::Less => kept.release(before.saturating_add(incoming) - after),
+            std::cmp::Ordering::Greater => kept.charge(after - before.saturating_add(incoming), way_out)?,
+            std::cmp::Ordering::Equal => {}
+        }
+        Ok(())
+    }
+
+    /// Whether [`Self::push`] would copy `v` into what it holds.
+    fn keeps(&self, v: ValueRef<'_>) -> bool {
+        match &self.state {
+            MergeAccState::First { seen, .. } => !*seen,
+            MergeAccState::Last { .. } => true,
+            MergeAccState::MinMax { best, .. } => {
+                !v.is_null() && !(self.ty.is_numeric() && v.as_f64().is_none()) && Self::beats(self.ty, self.rule, v, best.as_ref())
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `v` takes the place of `best` under a minimum or maximum rule.
+    fn beats(ty: FieldType, rule: Rule, v: ValueRef<'_>, best: Option<&Value>) -> bool {
+        match best {
+            None => true,
+            Some(cur) => {
+                let cur_ref = ValueRef::from(cur);
+                let ord = match (number(v), number(cur_ref)) {
+                    (Some(x), Some(y)) if ty.is_numeric() => crate::stats::cmp_number(&x, &y),
+                    _ => v.to_string().cmp(&cur_ref.to_string()),
+                };
+                if rule == Rule::Max { ord.is_gt() } else { ord.is_lt() }
+            }
+        }
+    }
+
+    pub fn push(&mut self, v: ValueRef<'_>) {
+        match &mut self.state {
+            MergeAccState::First { seen, value } => {
+                if !*seen {
+                    *seen = true;
+                    *value = v.to_value();
+                }
+            }
+            MergeAccState::Last { value } => {
+                *value = v.to_value();
+            }
+            MergeAccState::Count { count } => {
+                if !v.is_null() {
+                    *count = count.saturating_add(1);
+                }
+            }
+            MergeAccState::Join { text, any } => {
+                if !v.is_null() {
+                    if *any {
+                        text.push_str(&self.delimiter);
+                    }
+                    text.push_str(&v.to_string());
+                    *any = true;
+                }
+            }
+            MergeAccState::IntSum { sum, count, left_out } => {
+                if !v.is_null() && is_number(v) {
+                    if let Some(i) = whole_number(v) {
+                        *sum = sum.and_then(|s| s.checked_add(i128::from(i)));
+                        *count += 1;
+                    } else {
+                        *left_out += 1;
+                    }
+                }
+            }
+            MergeAccState::FloatSum { sum, count, left_out } => {
+                if !v.is_null() {
+                    if let Some(f) = v.as_f64() {
+                        *sum += f;
+                        *count += 1;
+                    } else if is_number(v) {
+                        *left_out += 1;
+                    }
+                }
+            }
+            MergeAccState::Mean { float_sum, int_sum, all_whole, count, left_out } => {
+                if !v.is_null() {
+                    if let Some(f) = v.as_f64() {
+                        *float_sum += f;
+                        *count += 1;
+                        if *all_whole {
+                            if let Some(i) = whole_number(v) {
+                                *int_sum = int_sum.and_then(|s| s.checked_add(i128::from(i)));
+                                if int_sum.is_none() {
+                                    *all_whole = false;
+                                }
+                            } else {
+                                *all_whole = false;
+                            }
+                        }
+                    } else if is_number(v) {
+                        *left_out += 1;
+                    }
+                }
+            }
+            MergeAccState::MinMax { best, left_out } => {
+                if v.is_null() {
+                    return;
+                }
+                if self.ty.is_numeric() && v.as_f64().is_none() {
+                    if is_number(v) {
+                        *left_out += 1;
+                    }
+                    return;
+                }
+                if Self::beats(self.ty, self.rule, v, best.as_ref()) {
+                    *best = Some(v.to_value());
+                }
+            }
+        }
+    }
+
+    /// The merged value, and what merging lost.
+    pub fn finish(self) -> (Value, Lost) {
+        let mut lost = Lost::default();
+        let value = match self.state {
+            MergeAccState::First { value, .. } | MergeAccState::Last { value } => value,
+            MergeAccState::Count { count } => Value::Int(i64::try_from(count).unwrap_or(i64::MAX)),
+            MergeAccState::Join { text, .. } => Value::Text(text),
+            MergeAccState::IntSum { sum, count, left_out } => {
+                lost.left_out = left_out;
+                if count == 0 {
+                    Value::Null
+                } else if let Some(Ok(s)) = sum.map(i64::try_from) {
+                    Value::Int(s)
+                } else {
+                    lost.overflowed = true;
+                    Value::Null
+                }
+            }
+            MergeAccState::FloatSum { sum, count, left_out } => {
+                lost.left_out = left_out;
+                if count == 0 { Value::Null } else { Value::Float(sum) }
+            }
+            MergeAccState::Mean { float_sum, int_sum, all_whole, count, left_out } => {
+                lost.left_out = left_out;
+                if count == 0 {
+                    Value::Null
+                } else if all_whole && let Some(sum) = int_sum {
+                    let n = count as i128;
+                    let whole = sum % n == 0;
+                    let mean = if whole { (sum / n) as f64 } else { sum as f64 / n as f64 };
+                    lost.rounded = whole && mean as i128 != sum / n;
+                    Value::Float(mean)
+                } else {
+                    Value::Float(float_sum / count as f64)
+                }
+            }
+            MergeAccState::MinMax { best, left_out } => {
+                lost.left_out = left_out;
+                best.unwrap_or(Value::Null)
+            }
+        };
+        (value, lost)
+    }
 }
 
 /// A value as the whole number it holds exactly: an integer, true or false, a decimal with no
@@ -553,8 +720,8 @@ pub fn parse_merge(join: &Dataset, v: Option<&Json>) -> Result<Vec<Merge>, Strin
             return Err(format!("'{name}' has more than one merge rule"));
         }
         let delimiter = match item.get("delimiter") {
-            None | Some(Json::Null) => ", ".to_string(),
-            Some(Json::String(d)) => d.clone(),
+            None | Some(Json::Null) => ", ".into(),
+            Some(Json::String(d)) => d.as_str().into(),
             Some(_) => return Err(format!("the delimiter for '{name}' must be text")),
         };
         out.push(Merge { field, rule, delimiter });
@@ -565,6 +732,15 @@ pub fn parse_merge(join: &Dataset, v: Option<&Json>) -> Result<Vec<Merge>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The values merged by `m`, in order, and what merging lost.
+    fn apply<'v, V: Into<ValueRef<'v>> + Copy>(m: &Merge, ty: FieldType, values: &[V]) -> (Value, Lost) {
+        let mut acc = MergeAcc::new(m, ty);
+        for &v in values {
+            acc.push(v.into());
+        }
+        acc.finish()
+    }
 
     use rustgis_geom::{haversine_m, wgs84_length_m};
 
@@ -705,44 +881,50 @@ mod tests {
 
     #[test]
     fn an_integer_sum_takes_decimals_over_the_whole_i64_range() {
-        let sum = Merge { field: 0, rule: Rule::Sum, delimiter: String::new() };
+        let sum = Merge { field: 0, rule: Rule::Sum, delimiter: "".into() };
         let (min, past_max) = (Value::Float(i64::MIN as f64), Value::Float(9_223_372_036_854_775_808.0));
-        assert_eq!(sum.apply(FieldType::Integer, &[&min]).0, Value::Int(i64::MIN));
+        assert_eq!(apply(&sum, FieldType::Integer, &[&min]).0, Value::Int(i64::MIN));
         // 2^63 is one past i64::MAX: not a whole number the field holds, so it's left out.
-        assert_eq!(sum.apply(FieldType::Integer, &[&past_max, &Value::Int(3)]).0, Value::Int(3));
-        assert_eq!(sum.apply(FieldType::Integer, &[&Value::Float(2.5)]).0, Value::Null);
+        assert_eq!(apply(&sum, FieldType::Integer, &[&past_max, &Value::Int(3)]).0, Value::Int(3));
+        assert_eq!(apply(&sum, FieldType::Integer, &[&Value::Float(2.5)]).0, Value::Null);
         // What a sum leaves out is counted: 2^63 and 2.5, not text that isn't a number.
-        let skipped = sum.apply(FieldType::Integer, &[&past_max, &Value::Float(2.5), &Value::Text("n/a".into()), &Value::Int(3)]);
+        let skipped = apply(&sum, FieldType::Integer, &[&past_max, &Value::Float(2.5), &Value::Text("n/a".into()), &Value::Int(3)]);
         assert_eq!(skipped, (Value::Int(3), Lost { left_out: 2, ..Lost::default() }));
         // Text written as a number too large for a decimal is a number left out too; "inf" isn't one.
         let huge = [Value::Text("1e309".into()), Value::Text("-1E400".into()), Value::Text("inf".into()), Value::Int(3)];
         let huge: Vec<&Value> = huge.iter().collect();
-        assert_eq!(sum.apply(FieldType::Integer, &huge), (Value::Int(3), Lost { left_out: 2, ..Lost::default() }));
+        assert_eq!(apply(&sum, FieldType::Integer, &huge), (Value::Int(3), Lost { left_out: 2, ..Lost::default() }));
         // The other numeric rules leave out what no decimal holds, and count it.
-        let mean = Merge { field: 0, rule: Rule::Mean, delimiter: String::new() };
+        let mean = Merge { field: 0, rule: Rule::Mean, delimiter: "".into() };
         let left_out = |n| Lost { left_out: n, ..Lost::default() };
-        assert_eq!(mean.apply(FieldType::Integer, &huge), (Value::Float(3.0), left_out(2)));
-        assert_eq!(mean.apply(FieldType::Double, &huge), (Value::Float(3.0), left_out(2)));
-        assert_eq!(sum.apply(FieldType::Double, &huge), (Value::Float(3.0), left_out(2)));
-        assert_eq!(mean.apply(FieldType::Integer, &huge[..1]), (Value::Null, left_out(1)));
+        assert_eq!(apply(&mean, FieldType::Integer, &huge), (Value::Float(3.0), left_out(2)));
+        assert_eq!(apply(&mean, FieldType::Double, &huge), (Value::Float(3.0), left_out(2)));
+        assert_eq!(apply(&sum, FieldType::Double, &huge), (Value::Float(3.0), left_out(2)));
+        assert_eq!(apply(&mean, FieldType::Integer, &huge[..1]), (Value::Null, left_out(1)));
         let infinite = Value::Float(f64::INFINITY);
         // What is left out doesn't stop the exact mean of the rest: 2^53 + 1 twice is rounded.
         let big = Value::Int((1 << 53) + 1);
         let rounded = Lost { left_out: 1, rounded: true, ..Lost::default() };
-        assert_eq!(mean.apply(FieldType::Integer, &[&infinite, &big, &big]), (Value::Float(9_007_199_254_740_992.0), rounded));
-        assert_eq!(mean.apply(FieldType::Integer, &[&big, huge[0], &big]), (Value::Float(9_007_199_254_740_992.0), rounded));
-        assert_eq!(sum.apply(FieldType::Integer, &[&infinite, &Value::Float(f64::NAN), &Value::Int(3)]), (Value::Int(3), left_out(1)));
-        let max = Merge { field: 0, rule: Rule::Max, delimiter: String::new() };
-        let min = Merge { field: 0, rule: Rule::Min, delimiter: String::new() };
-        assert_eq!(max.apply(FieldType::Integer, &huge), (Value::Int(3), left_out(2)));
-        assert_eq!(min.apply(FieldType::Integer, &huge), (Value::Int(3), left_out(2)));
-        assert_eq!(max.apply(FieldType::Double, &[&Value::Int(3), &infinite]), (Value::Int(3), left_out(1)));
+        assert_eq!(apply(&mean, FieldType::Integer, &[&infinite, &big, &big]), (Value::Float(9_007_199_254_740_992.0), rounded));
+        assert_eq!(apply(&mean, FieldType::Integer, &[&big, huge[0], &big]), (Value::Float(9_007_199_254_740_992.0), rounded));
+        assert_eq!(apply(&sum, FieldType::Integer, &[&infinite, &Value::Float(f64::NAN), &Value::Int(3)]), (Value::Int(3), left_out(1)));
+        let max = Merge { field: 0, rule: Rule::Max, delimiter: "".into() };
+        let min = Merge { field: 0, rule: Rule::Min, delimiter: "".into() };
+        assert_eq!(apply(&max, FieldType::Integer, &huge), (Value::Int(3), left_out(2)));
+        assert_eq!(apply(&min, FieldType::Integer, &huge), (Value::Int(3), left_out(2)));
+        assert_eq!(apply(&max, FieldType::Double, &[&Value::Int(3), &infinite]), (Value::Int(3), left_out(1)));
         // A text field's min and max take every value, as text.
-        assert_eq!(max.apply(FieldType::Text, &huge), (Value::Text("inf".into()), Lost::default()));
+        assert_eq!(apply(&max, FieldType::Text, &huge), (Value::Text("inf".into()), Lost::default()));
         // The total is checked once: i64::MAX + 1 - 1 is i64::MAX; i64::MAX + 1 isn't a sum.
         let (max, one, minus) = (Value::Int(i64::MAX), Value::Int(1), Value::Int(-1));
-        assert_eq!(sum.apply(FieldType::Integer, &[&max, &one, &minus]), (max.clone(), Lost::default()));
-        assert_eq!(sum.apply(FieldType::Integer, &[&max, &one]), (Value::Null, Lost { overflowed: true, ..Lost::default() }));
+        assert_eq!(apply(&sum, FieldType::Integer, &[&max, &one, &minus]), (max.clone(), Lost::default()));
+        assert_eq!(apply(&sum, FieldType::Integer, &[&max, &one]), (Value::Null, Lost { overflowed: true, ..Lost::default() }));
+        // A decimal sum or mean of only -0.0 stays -0.0, as `Iterator::sum` gives it.
+        let zero = Value::Float(-0.0);
+        for rule in [Rule::Sum, Rule::Mean] {
+            let merged = apply(&Merge { field: 0, rule, delimiter: "".into() }, FieldType::Double, &[&zero]).0;
+            assert!(matches!(merged, Value::Float(f) if f.to_bits() == (-0.0f64).to_bits()), "{rule:?} gave {merged:?}");
+        }
     }
 
     #[test]

@@ -1879,8 +1879,8 @@ fn area_or_whole(area: DataError, whole: DataError) -> DataError {
 }
 
 /// What an area read past the whole-read budget says ([`read_budget::bytes`]), so
-/// [`area_or_whole`] can tell it from the other ways an area read fails.
-pub(crate) const AREA_OVER_BUDGET: &str = "the requested area exceeds the read budget";
+/// [`area_or_whole`] and the engine can tell it from the other ways an area read fails.
+pub const AREA_OVER_BUDGET: &str = "the requested area exceeds the read budget";
 
 /// What an area read refused for its size ([`materialize_extent`]) says to make smaller, after
 /// "use a smaller": the area Clip asked for. A tool that asks for another layer's area says what
@@ -1913,7 +1913,7 @@ fn materialize_bounded_extent(src: &std::sync::Arc<dyn FeatureSource>, req: &Req
 /// when they aren't (the box drawn, or the area clipped to).
 fn finish_extent(src: &dyn FeatureSource, batch: Batch, budget: u64, smaller: &str) -> Result<(Dataset, ReadReport)> {
     if !batch.complete || batch.features.len() > MAX_LIMIT {
-        return Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} feature read limit", src.info().name)));
+        return Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} {FEATURE_READ_LIMIT}", src.info().name)));
     }
     let estimate = chunk_memory::features_bytes(&batch.features).max(crate::Features::held_bytes_for_rows(&batch.features)) as u64;
     if estimate > budget {
@@ -1980,7 +1980,7 @@ pub fn visit_extent(
         // A read that thinned what it matched (past the feature limit) gave its visitor only part
         // of the area: refused, as the whole read refuses it ([`finish_extent`]).
         Some(Ok(batch)) if !batch.complete => {
-            Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} feature read limit", src.info().name)))
+            Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} {FEATURE_READ_LIMIT}", src.info().name)))
         }
         Some(Ok(batch)) => {
             let mut report = batch_report(src.as_ref(), batch);
@@ -1993,6 +1993,51 @@ pub fn visit_extent(
         Some(Err(e)) if visited || matches!(e, DataError::Cancelled) => Err(e),
         _ => {
             let (ds, report) = materialize_extent(src, req)?;
+            visit(ds)?;
+            Ok(report)
+        }
+    }
+}
+
+/// [`materialize`] a piece at a time ([`FeatureSource::visit_chunks`]), for a caller that keeps
+/// none of the features: each piece goes to `visit` as a dataset holding its rows as [`materialize`]
+/// would hold them, and once every piece is visited, the read's report says what the whole read's
+/// would. So what is held at once is a piece, not the whole layer.
+/// A source that cannot visit chunks falls back to [`materialize`], visited as one piece.
+pub fn visit_whole(
+    src: &std::sync::Arc<dyn FeatureSource>,
+    bytes: usize,
+    visit: &mut dyn FnMut(Dataset) -> Result<()>,
+) -> Result<ReadReport> {
+    let mut visited = false;
+    let mut places: Option<crate::ReadPlaces> = None;
+    let read = if src.remote().is_none() && (src.visits_chunks() || src.visits_extent_chunks()) {
+        Some(src.visit_chunks(None, bytes.max(1), &mut |features| {
+            visited = true;
+            let ds = batch_dataset(src.as_ref(), features, None, None)?;
+            if !src.says_unplaced_at_open()
+                && let Some(counted) = ds.unplaced_places().map_err(DataError::of_conversion)?
+            {
+                places.get_or_insert_with(Default::default).add(counted);
+            }
+            visit(ds)
+        }))
+    } else {
+        None
+    };
+    match read {
+        Some(Ok(batch)) if !batch.complete => Err(DataError::Format(format!("{}: the read did not reach every feature", src.info().name))),
+        Some(Ok(batch)) => {
+            let mut report = batch_report(src.as_ref(), batch);
+            if let Some(places) = places {
+                let notes = places.notes(src.coord_crs());
+                report.messages.extend(notes.map(|n| n.prefixed(&src.info().name)));
+            }
+            Ok(report)
+        }
+        Some(Err(e)) if visited || matches!(e, DataError::Cancelled) => Err(e),
+        _ => {
+            let (ds, report) = materialize(src.as_ref())?;
             visit(ds)?;
             Ok(report)
         }
@@ -2091,7 +2136,7 @@ fn read_at_once(src: &dyn FeatureSource) -> Result<Batch> {
 }
 
 fn too_many_at_once(info: &SourceInfo, count: u64) -> DataError {
-    DataError::Format(format!("{}: the layer has {count} features, more than the {MAX_LIMIT} read at once", info.name))
+    DataError::Format(format!("{}: the layer has {count} features, more than the {MAX_LIMIT} {READ_AT_ONCE}", info.name))
 }
 
 fn check_read_at_once_count(info: &SourceInfo) -> Result<()> {
@@ -2113,7 +2158,7 @@ fn check_read_at_once_summary(info: &SourceInfo, batch: &Batch, rows: usize) -> 
     }
     // Preserve Load All Features' conservative refusal when the source cannot give a count.
     if info.count.is_none() && rows >= MAX_LIMIT {
-        return Err(DataError::Format(format!("{}: the layer has more features than the {MAX_LIMIT} read at once", info.name)));
+        return Err(DataError::Format(format!("{}: the layer has more features than the {MAX_LIMIT} {READ_AT_ONCE}", info.name)));
     }
     Ok(())
 }
@@ -2238,6 +2283,15 @@ fn whole_read_budget_error(info: &SourceInfo, budget: u64, refusal: Option<&str>
 /// What a refused whole read advises ([`whole_read_refusal`]), so a caller that is already clipping
 /// can say instead what would let it read less.
 pub const WHOLE_READ_ADVICE: &str = "Clip or filter it first";
+
+/// The words a reader's refusal of an area holding more features than a request may ask for ends
+/// a count with ("exceeds the 10,000,000 feature read limit"), so a caller can tell a refusal for
+/// size from other errors.
+pub const FEATURE_READ_LIMIT: &str = "feature read limit";
+
+/// The words a reader's refusal of more than it reads at once ends a count with ("more than the
+/// 10,000,000 read at once"), so a caller can tell a refusal for size from other errors.
+pub const READ_AT_ONCE: &str = "read at once";
 
 /// Where the whole-read budget is changed.
 pub fn budget_setting() -> &'static str {

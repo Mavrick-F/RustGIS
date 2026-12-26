@@ -443,7 +443,11 @@ fn points_of<R: Read + Seek + Send + Sync>(mut r: R, name: &str, given: Given<'_
     head.truncate(got);
     let h = header(&head)?;
     if matches!(plan, Plan::File { sample: false, .. }) && h.count > MAX_POINTS as u64 {
-        return Err(DataError::Format(format!("{name}: the file has {} points, more than the {MAX_POINTS} read at once", h.count)));
+        return Err(DataError::Format(format!(
+            "{name}: the file has {} points, more than the {MAX_POINTS} {}",
+            h.count,
+            crate::source::READ_AT_ONCE
+        )));
     }
     let mut report = ReadReport::default();
     let n_vlrs = u32_at(&head, 100).unwrap_or(0);

@@ -796,7 +796,8 @@ impl FgbSource {
         let n = hits.items.len();
         if complete && filter.is_none() && n > limit {
             return Err(DataError::Format(format!(
-                "FlatGeobuf: {n} index matches exceed the {limit} feature read limit; use a smaller box"
+                "FlatGeobuf: {n} index matches exceed the {limit} {}; use a smaller box",
+                super::FEATURE_READ_LIMIT
             )));
         }
         // Each hit's bytes: to the next feature when that follows it, else a guess.
@@ -916,7 +917,8 @@ impl FgbSource {
             }
             if complete && out.features.len() == limit {
                 return Err(DataError::Format(format!(
-                    "FlatGeobuf: the requested area exceeds the {limit} feature read limit; use a smaller box"
+                    "FlatGeobuf: the requested area exceeds the {limit} {}; use a smaller box",
+                    super::FEATURE_READ_LIMIT
                 )));
             }
             super::add_unread_dates(&mut out.unread_dates, &props.unread_dates);
@@ -984,8 +986,9 @@ impl FeatureSource for FgbSource {
             let new_len = features.len() + chunk.len();
             if new_len > req.limit {
                 return Err(DataError::Format(format!(
-                    "FlatGeobuf: the requested area exceeds the {} feature read limit; use a smaller box",
-                    req.limit
+                    "FlatGeobuf: the requested area exceeds the {} {}; use a smaller box",
+                    req.limit,
+                    super::FEATURE_READ_LIMIT
                 )));
             }
             owned_bytes = chunk.iter().fold(owned_bytes, |n, f| n.saturating_add(super::chunk_memory::feature_bytes(f)));
