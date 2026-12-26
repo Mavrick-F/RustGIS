@@ -750,6 +750,89 @@ fn a_trigger_moving_a_point_with_its_height_says_nothing() {
     assert_eq!(s.map().layer(id).unwrap().dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(2.0, 1.0))));
 }
 
+/// A trigger gives a later row of the save a height and then has the save's write of it ignored: the
+/// layer has the trigger's height and its own is said lost, once, not the trigger's.
+#[test]
+fn an_ignored_write_over_a_triggers_height_is_said_once() {
+    let point = |z: f64| stored(false, &[[1.0, 1.0]], Some(&[z]));
+    let (s, id, said) = saved_past_triggers(
+        "trigger-ignored",
+        ("POINT", 1),
+        &[point(5.0), point(6.0)],
+        &[point(7.0)],
+        "CREATE TRIGGER own AFTER UPDATE OF name ON t WHEN NEW.{key} = 1 BEGIN
+            UPDATE t SET {geom} = (SELECT blob FROM aside) WHERE {key} = 2; END;
+        CREATE TRIGGER keep BEFORE UPDATE OF {geom} ON t WHEN OLD.{geom} = (SELECT blob FROM aside) BEGIN
+            SELECT RAISE(IGNORE); END;",
+        |s, id| {
+            rename(s, 0, "b");
+            raise(s, id, 1, &[8.0]);
+        },
+    );
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("changed their geometry"), "{said:?}");
+    assert_eq!(heights_of(&s, id, 1), Some(vec![7.0]));
+}
+
+/// A trigger that writes another row's geometry and puts the first one back: the height only the
+/// layer has for that row stays in it, and nothing is said.
+#[test]
+fn a_geometry_a_trigger_puts_back_keeps_its_height() {
+    let at = |x: f64| stored(false, &[[x, 1.0]], None);
+    let (s, id, said) = saved_past_triggers(
+        "trigger-put-back",
+        ("POINT", 0),
+        &[at(1.0), at(1.0)],
+        &[at(9.0), at(1.0)],
+        "CREATE TRIGGER own AFTER UPDATE OF name ON t WHEN NEW.{key} = 1 BEGIN
+            UPDATE t SET {geom} = (SELECT blob FROM aside WHERE id = 1) WHERE {key} = 2;
+            UPDATE t SET {geom} = (SELECT blob FROM aside WHERE id = 2) WHERE {key} = 2; END;",
+        |s, id| {
+            // Saved before, so the next save doesn't write it.
+            raise(s, id, 1, &[6.0]);
+            s.run("gpkg.saveEdits", &json!({"layer": "T"})).unwrap();
+            rename(s, 0, "b");
+        },
+    );
+    assert!(said.is_empty(), "{said:?}");
+    assert_eq!(heights_of(&s, id, 1), Some(vec![6.0]));
+}
+
+/// A row loaded with only some of its parts refuses an edited shape, also when a trigger of the same
+/// save rewrites the row whole just before.
+#[test]
+fn a_trigger_doesnt_lift_the_refusal_of_a_row_read_in_part() {
+    let whole = Geometry::Line(vec![vec![Coord::new(1.0, 1.0), Coord::new(2.0, 2.0)]]);
+    let Geometry::Line(mut parts) = whole.clone() else { unreachable!() };
+    parts.push(vec![Coord::new(5.0, 5.0)]);
+    let blob = |g: &Geometry| {
+        let mut b = b"GP\0\x01".to_vec();
+        b.extend(4326i32.to_le_bytes());
+        b.extend(rustgis_data::wkb::encode(g));
+        b
+    };
+    let (s, id, _) = saved_past_triggers(
+        "trigger-part",
+        ("MULTILINESTRING", 0),
+        &[blob(&whole), blob(&Geometry::Line(parts))],
+        &[blob(&whole)],
+        "CREATE TRIGGER own AFTER UPDATE OF name ON t WHEN NEW.{key} = 1 BEGIN
+            UPDATE t SET {geom} = (SELECT blob FROM aside) WHERE {key} = 2; END;",
+        |s, id| {
+            let shape = |s: &mut Session, g: &Geometry| {
+                let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
+                features.set_shape(1, Some(Shape::flat(g.clone())), &mut ZmDrops::default());
+            };
+            rename(s, 0, "b");
+            shape(s, &Geometry::Line(vec![vec![Coord::new(3.0, 3.0), Coord::new(4.0, 4.0)]]));
+            let refused = s.run("gpkg.saveEdits", &json!({"layer": "T"})).unwrap_err();
+            assert!(refused.contains("parts RustGIS didn't keep"), "{refused}");
+            shape(s, &whole);
+        },
+    );
+    assert_eq!(s.map().layer(id).unwrap().dataset.features.geometry(1), Some(&whole));
+}
+
 /// A shape the save itself writes and can't read back whole (a part of one vertex) is said, with no
 /// trigger at all.
 #[test]

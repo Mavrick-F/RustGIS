@@ -382,17 +382,19 @@ impl EditTable {
             let geometry_changed = stored != f.geometry || zm.is_some() && zm.as_deref() != held.as_ref();
             spatial_changed |= geometry_changed;
             // The write of an earlier row can have set off a trigger that changed this one: what it
-            // holds now is what this write replaces.
+            // holds now is what this write replaces. What was refused of the row as loaded still is.
+            let mut writes_over = false;
             if geometry_changed
-                && feature_writes.wrote_geometry(f.id.cast_signed())?
+                && feature_writes.geometry_before(f.id.cast_signed())?.is_some()
                 && let Some(now) = self.stored_geometry(&tx, f.id.cast_signed())?
             {
                 let (now, now_part, _) = self.geometry(ValueRef::from(&now), how).map_err(|why| self.unread(f.id, how, why))?;
-                let now = now.and_then(|shape| shape.into_parts().1);
-                zm = self.storable(given, now.as_ref())?;
-                let given_since = now.as_ref().filter(|now| Some(*now) != held.as_ref());
-                zm_written_over += usize::from(given_since.is_some_and(|now| now.lost_in(zm.as_deref())));
-                (held, part) = (now, now_part);
+                part |= now_part;
+                if let Some(now) = now.and_then(|shape| shape.into_parts().1) {
+                    zm = self.storable(given, Some(&now))?;
+                    writes_over = Some(&now) != held.as_ref() && now.lost_in(zm.as_deref());
+                    held = Some(now);
+                }
             }
             if let Some(kinds) = left_out(given, zm.as_deref()) {
                 zm_left_out.insert(f.id, kinds);
@@ -408,8 +410,11 @@ impl EditTable {
                 continue;
             }
             args.push(Sql::Integer(f.id.cast_signed()));
-            direct_changes +=
-                tx.execute(&format!("UPDATE {table} SET {} WHERE {pk} = ?", sets.join(", ")), params_from_iter(args)).map_err(err)? as u64;
+            let written =
+                tx.execute(&format!("UPDATE {table} SET {} WHERE {pk} = ?", sets.join(", ")), params_from_iter(args)).map_err(err)?;
+            direct_changes += written as u64;
+            // None when a trigger had it ignored.
+            zm_written_over += usize::from(writes_over && written > 0);
             saved.updated += 1;
         }
         // What the updated rows held before the save, to tell a value the save changed from one the
@@ -559,10 +564,12 @@ impl EditTable {
                 _ => DataError::Format(format!("row {k}: its stored geometry can't be read, so nothing was saved")),
             })?;
             let written = own_geometry.get(&k);
-            // Where the save wrote none, any write of one was a trigger's.
+            // Where the save wrote none, any write of one was a trigger's, which can also have put
+            // the first one back.
+            let now = || fingerprint(std::iter::once(read_back));
             let by_trigger = match written {
-                Some(own) => *own != fingerprint(std::iter::once(read_back)),
-                None => feature_writes.wrote_geometry(k)?,
+                Some(own) => *own != now(),
+                None => feature_writes.geometry_before(k)?.is_some_and(|before| before != Some(now())),
             };
             if by_trigger {
                 geometry_by_trigger.insert(k.cast_unsigned());
@@ -914,8 +921,9 @@ struct ResidentWrite {
     awaited: bool,
     changed: bool,
     replaced: bool,
-    /// Its geometry was written, by the save or a trigger, to other than it was.
-    geometry: bool,
+    /// Once its geometry was written, by the save or a trigger, to other than it was: the hash of the
+    /// one before the first such write, or none when the row was made anew.
+    geometry_before: Option<Option<i64>>,
 }
 
 struct FeatureWrites {
@@ -950,10 +958,11 @@ impl FeatureWrites {
         Ok(keys)
     }
 
-    /// Whether a write gave the resident `key` another geometry, or made its row anew.
-    fn wrote_geometry(&self, key: i64) -> Result<bool> {
+    /// When a write gave the resident `key` another geometry or made its row anew, the hash of the
+    /// one it had first ([`ResidentWrite::geometry_before`]).
+    fn geometry_before(&self, key: i64) -> Result<Option<Option<i64>>> {
         let residents = self.residents.lock().map_err(|_| DataError::Format("GeoPackage write observer poisoned".into()))?;
-        Ok(residents.get(&key).is_some_and(|w| w.geometry))
+        Ok(residents.get(&key).and_then(|w| w.geometry_before))
     }
 
     /// The save's insert of `key` wrote no row (`RAISE(IGNORE)`), so a row under it is a trigger's.
@@ -1005,7 +1014,7 @@ fn watch_feature_writes(
         residents: Mutex::new(residents),
     });
     let observed = state.clone();
-    conn.create_scalar_function("rustgis_feature_write", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS, move |ctx| {
+    conn.create_scalar_function("rustgis_feature_write", 4, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS, move |ctx| {
         if !observed.allowed.load(Ordering::Relaxed) {
             return Err(rusqlite::Error::UserFunctionError(Box::new(std::io::Error::other(
                 "metadata or spatial-index triggers cannot change feature rows after the saved snapshot",
@@ -1027,7 +1036,10 @@ fn watch_feature_writes(
         for key in old.into_iter().chain(new) {
             if let Some(write) = residents.get_mut(&key) {
                 write.changed = true;
-                write.geometry |= geometry;
+                if geometry && write.geometry_before.is_none() {
+                    let had = old == Some(key);
+                    write.geometry_before = Some(had.then(|| fingerprint(std::iter::once(ctx.get_raw(3)))));
+                }
             }
         }
         if let Some(key) = new
@@ -1045,14 +1057,15 @@ fn watch_feature_writes(
     let geometry = quote(geometry);
     // A row under another key than it had is another row there, whatever its geometry.
     let moved = format!("OLD.{key} IS NOT NEW.{key} OR OLD.{geometry} IS NOT NEW.{geometry}");
-    for (event, old, new, geometry) in [
-        ("INSERT", "NULL".to_string(), format!("NEW.{key}"), "1"),
-        ("UPDATE", format!("OLD.{key}"), format!("NEW.{key}"), moved.as_str()),
-        ("DELETE", format!("OLD.{key}"), "NULL".to_string(), "1"),
+    let before = format!("OLD.{geometry}");
+    for (event, old, new, geometry, before) in [
+        ("INSERT", "NULL".to_string(), format!("NEW.{key}"), "1", "NULL"),
+        ("UPDATE", format!("OLD.{key}"), format!("NEW.{key}"), moved.as_str(), before.as_str()),
+        ("DELETE", format!("OLD.{key}"), "NULL".to_string(), "1", before.as_str()),
     ] {
         conn.execute_batch(&format!(
             "CREATE TEMP TRIGGER rustgis_observe_{event} AFTER {event} ON main.{table}
-             BEGIN SELECT rustgis_feature_write({old}, {new}, {geometry}); END;"
+             BEGIN SELECT rustgis_feature_write({old}, {new}, {geometry}, {before}); END;"
         ))
         .map_err(err)?;
     }
