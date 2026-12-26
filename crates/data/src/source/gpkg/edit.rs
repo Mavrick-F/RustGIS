@@ -90,7 +90,7 @@ pub struct SavedRows {
     pub zm_left_out: HashMap<u64, (bool, bool)>,
     /// Rows in `features` whose stored geometry isn't the one the save wrote or left: a trigger
     /// wrote another.
-    pub geometry_changed: HashSet<u64>,
+    pub geometry_by_trigger: HashSet<u64>,
     /// Rows a trigger gave heights or measures while the save wrote another row, which the save
     /// then wrote its own geometry over.
     pub zm_written_over: usize,
@@ -349,8 +349,8 @@ impl EditTable {
         let mut utc_dates = vec![0usize; fields.len()];
         let mut fine_dates = vec![0usize; fields.len()];
         let (mut unread_dates, mut rounded_dates, mut not_utf8) = (Vec::new(), Vec::new(), Vec::new());
-        // The geometry, hashed, the save wrote in each updated or new row, or left there.
-        let mut own_geometry = HashMap::with_capacity(edits.updates.len() + edits.inserts.len());
+        // The geometry, hashed, the save wrote in each row it gave one, or none to a new row.
+        let mut own_geometry = HashMap::with_capacity(edits.inserts.len());
         let mut zm_written_over = 0usize;
         let mut zm_left_out = HashMap::new();
         for (f, _) in &edits.updates {
@@ -372,7 +372,6 @@ impl EditTable {
                 }
             }
             let old = ValueRef::from(row.get(geom).ok_or_else(|| self.shape_error())?);
-            let mut left_there = fingerprint(std::iter::once(old));
             let (stored, mut part, _) = self.geometry(old, how).map_err(|why| self.unread(f.id, how, why))?;
             let (stored, held) = stored.map(Shape::into_parts).unzip();
             let mut held = held.flatten();
@@ -400,11 +399,10 @@ impl EditTable {
             }
             if geometry_changed {
                 let blob = self.geometry_blob(f.geometry.as_ref(), zm.as_deref(), Some((f.id, held.as_ref(), part)), how)?;
-                left_there = fingerprint(std::iter::once(ValueRef::from(&blob)));
+                own_geometry.insert(f.id.cast_signed(), fingerprint(std::iter::once(ValueRef::from(&blob))));
                 sets.push(format!("{} = ?", quote(self.geometry_column())));
                 args.push(blob);
             }
-            own_geometry.insert(f.id.cast_signed(), left_there);
             if sets.is_empty() {
                 saved.unchanged += 1;
                 continue;
@@ -540,7 +538,7 @@ impl EditTable {
         replaced.dedup();
         saved.deleted = edits.deletes.iter().filter(|(k, _)| !rows.contains_key(&k.cast_signed())).count();
         let mut features = Vec::with_capacity(keys.len());
-        let mut geometry_changed = HashSet::new();
+        let mut geometry_by_trigger = HashSet::new();
         let mut part_kept = 0usize;
         let mut notes = crate::loss::Notes::new();
         let originals = edits
@@ -560,12 +558,18 @@ impl EditTable {
                 (_, Unread::NoMemory) => wkb::no_memory_for_zm(),
                 _ => DataError::Format(format!("row {k}: its stored geometry can't be read, so nothing was saved")),
             })?;
-            let own = own_geometry.get(&k).map(|own| *own == fingerprint(std::iter::once(read_back)));
-            if !own.map_or_else(|| feature_writes.wrote_geometry(k).map(|wrote| !wrote), Ok)? {
-                geometry_changed.insert(k.cast_unsigned());
+            let written = own_geometry.get(&k);
+            // Where the save wrote none, any write of one was a trigger's.
+            let by_trigger = match written {
+                Some(own) => *own != fingerprint(std::iter::once(read_back)),
+                None => feature_writes.wrote_geometry(k)?,
+            };
+            if by_trigger {
+                geometry_by_trigger.insert(k.cast_unsigned());
             }
-            // Said at the load, unless the save (a trigger) replaced it.
-            if (part || infinite) && own != Some(true) {
+            // Said at the load, for an updated row whose geometry is still the one read then.
+            let as_loaded = original.is_some() && written.is_none() && !by_trigger;
+            if (part || infinite) && !as_loaded {
                 part_kept += usize::from(part);
                 notes.count_infinite_zm(infinite.into());
             }
@@ -661,7 +665,7 @@ impl EditTable {
             part_kept,
             notes,
             zm_left_out,
-            geometry_changed,
+            geometry_by_trigger,
             zm_written_over,
         }))
     }

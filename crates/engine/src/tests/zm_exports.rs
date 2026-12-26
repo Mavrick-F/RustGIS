@@ -733,6 +733,39 @@ fn a_trigger_changing_a_row_the_save_writes_next_is_said() {
     assert_eq!(heights_of(&s, id, 1), Some(vec![7.0]));
 }
 
+/// A trigger that moves a saved point and leaves its height loses none: the layer has the point where
+/// the table does, and nothing is said.
+#[test]
+fn a_trigger_moving_a_point_with_its_height_says_nothing() {
+    let (s, id, said) = saved_past_triggers(
+        "trigger-moved-whole",
+        ("POINT", 1),
+        &[stored(false, &[[1.0, 1.0]], Some(&[5.0]))],
+        &[stored(false, &[[2.0, 1.0]], Some(&[5.0]))],
+        "CREATE TRIGGER own AFTER UPDATE OF name ON t BEGIN UPDATE t SET {geom} = (SELECT blob FROM aside); END;",
+        |s, _| rename(s, 0, "b"),
+    );
+    assert!(said.is_empty(), "{said:?}");
+    assert_eq!(heights_of(&s, id, 0), Some(vec![5.0]));
+    assert_eq!(s.map().layer(id).unwrap().dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(2.0, 1.0))));
+}
+
+/// A shape the save itself writes and can't read back whole (a part of one vertex) is said, with no
+/// trigger at all.
+#[test]
+fn a_part_lost_from_the_saves_own_shape_is_said() {
+    let line = vec![Coord::new(1.0, 1.0), Coord::new(2.0, 2.0)];
+    let (s, id, said) =
+        saved_past_triggers("own-part", ("MULTILINESTRING", 0), &[stored(true, &[[1.0, 1.0], [3.0, 3.0]], None)], &[], "", |s, id| {
+            let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
+            let shape = Shape::flat(Geometry::Line(vec![line.clone(), vec![Coord::new(5.0, 5.0)]]));
+            features.set_shape(0, Some(shape), &mut ZmDrops::default());
+        });
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("when read back after the save") && said[0].contains("part"), "{said:?}");
+    assert_eq!(s.map().layer(id).unwrap().dataset.features.geometry(0), Some(&Geometry::Line(vec![line])));
+}
+
 /// A trigger that stamps every row's name leaves their geometry alone: heights only the layer has
 /// stay in it, of the saved row and of the others, and only the saved row's are said to (#5904).
 #[test]

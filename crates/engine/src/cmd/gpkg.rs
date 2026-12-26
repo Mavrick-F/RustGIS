@@ -382,7 +382,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                     false => (z == 0, m == 0),
                 };
                 let replaced = saved_rows.replaced.binary_search(&local.id()).is_ok();
-                let as_saved = !replaced && !saved_rows.geometry_changed.contains(&local.id());
+                let as_saved = !replaced && !saved_rows.geometry_by_trigger.contains(&local.id());
                 let zm = row.take_left_out_zm(local, left_out, as_saved);
                 if zm.lost {
                     *(if replaced { &mut replaced_zm } else { &mut moved_zm }) += 1;
