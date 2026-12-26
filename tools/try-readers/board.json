@@ -7,7 +7,7 @@
 [
 "Pixels match OpenJPEG on 1,000 Sentinel-2 files",
 "1,000 of 1,000",
-"Every pixel at full size and at one reduced size, in 17 GB of files from 2016 to 2026. The checker drew them at random, none from a scene the builders have used. A random 100 will be repeated on the final version."
+"Every pixel at full size and at one reduced size, in 17 GB of files from 2016 to 2026. The checker drew them at random, none from a scene the builders have used. A random 100, repeated on the latest version, match too."
 ],
 [
 "HDF5 values match h5dump",
@@ -47,7 +47,7 @@
 [
 "A window reads only the bytes it needs",
 "31 of 31 windows right",
-"Measured by a server’s log. At most 0.5 MB was read beyond the need, from files up to 304 MB. A Sentinel-2 file’s first picture takes 18 to 43 round trips, down from 82 to 105, and 2 when the file lists its tiles. (This page stores its samples in 4 MB pieces, so your browser downloads more than the counter shows.)"
+"Measured by a server’s log. At most 0.5 MB was read beyond the need, from files up to 304 MB. A Sentinel-2 file’s first picture takes 18 to 43 round trips, down from 82 to 105, and 2 when the file lists its tiles. HDF4 is the exception: just opening a file often fetches much of it, up to 16 MB, to save round trips. (This page stores its samples in 4 MB pieces, so your browser downloads more than the counter shows.)"
 ],
 [
 "Unseen NASA and Copernicus files open",
@@ -56,12 +56,12 @@
 ],
 [
 "GRIB2 files packed with JPEG 2000 read right",
-"14 of 14 files",
-"The builder’s own check against the European weather centre’s reader: 161 million grid points, no difference. The separate checker scores it next."
+"8 of 18 files, none wrong",
+"First blind run on 18 NOAA files drawn at random. Everything it reads is identical to the European weather centre’s reader: 1,223 fields, 151 million values. The other 10 files use Gaussian, polar or Mercator grids, which RustGIS’s GRIB reader doesn’t place on a map yet, and it says so."
 ],
 [
 "Opens in RustGIS on desktop, browser and phone",
-"In your branch; window and browser untried",
-"The readers are now part of RustGIS on your fork’s branch. Through the command line, every cell of seven real files matched the reference programs. The desktop, browser and Python versions compile, but no file has been opened in them yet. The phone version hasn’t been built for a phone. This page runs the readers alone."
+"Desktop and browser work",
+"JPEG 2000, NetCDF, HDF5 and HDF4 files open in the browser version and draw in the right place, and two were opened in the desktop window. Through the command line, every cell of seven real files matched the reference programs. Python and the phone are untried, and the full test run is under way. This page runs the readers alone."
 ]
 ]
