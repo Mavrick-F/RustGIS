@@ -1969,7 +1969,7 @@ impl ParquetSource {
                 let feature = Feature::new(start.saturating_add(r as u64 + 1), geometry, values);
                 out.matched += 1;
                 let decoder = decoder.saturating_add(lossy.as_ref().map_or(0, |b| block(b.capacity())));
-                part_kept += usize::from(super::split::push(&mut sink, feature, part, lossy.as_deref(), decoder)?);
+                part_kept += usize::from(super::split::push(&mut sink, feature, part, lossy.as_deref(), decoder, false)?);
             }
         }
         sink.finish()?;

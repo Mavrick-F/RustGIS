@@ -1,10 +1,11 @@
 //! Well-known binary (WKB) geometry: the encoding GeoParquet and GeoPackage store geometry in.
 //!
-//! Reads ISO WKB (2D, Z, M, ZM) and PostGIS extended WKB (Z/M/SRID flags); Z and M are dropped.
+//! Reads ISO WKB (2D, Z, M, ZM) and PostGIS extended WKB (Z/M/SRID flags): [`decode`] in x and y
+//! alone, [`shape`] with the heights and measures of the vertices kept.
 //! The input is hostile: every count is checked against the bytes left, nesting is bounded and a
 //! malformed geometry is `None`, never a panic.
 
-use crate::{Geometry, GeometryType};
+use crate::{Geometry, GeometryType, Shape, Zm};
 use rustgis_geom::{Coord, Extent};
 
 /// Deepest nesting accepted (a collection of collections of …).
@@ -21,17 +22,71 @@ pub fn decode(bytes: &[u8]) -> Option<Geometry> {
 /// can't be used (a one-vertex line, a ring of fewer than three points, a non-finite coordinate,
 /// a collection with no usable member).
 pub(crate) fn decode_with_empty(bytes: &[u8]) -> Option<Option<Geometry>> {
-    match (Reader { b: bytes, pos: 0 }).geometry(0)? {
+    match Reader::new(bytes).geometry(0)? {
         Some(g) => Some(Some(g)),
-        None => Reader { b: bytes, pos: 0 }.empty(0).filter(|empty| *empty).map(|_| None),
+        None => Reader::new(bytes).empty(0).filter(|empty| *empty).map(|_| None),
     }
+}
+
+/// `geometry`, which [`decode`] read from `bytes`, with the heights and measures `bytes` gives its
+/// vertices, and whether `bytes` has an infinite one, for the caller to say
+/// ([`crate::loss::Notes::count_infinite_zm`]). One that isn't a number (NaN or infinite) is none,
+/// and a geometry whose every height is none has no heights, likewise measures. An error when there
+/// is no memory for them.
+pub(crate) fn shape(geometry: Geometry, bytes: &[u8]) -> crate::Result<(Shape, bool)> {
+    if !has_zm(bytes) {
+        return Ok((Shape::flat(geometry), false));
+    }
+    let mut reader = Reader::of_values(bytes);
+    // It reads as it did for `geometry`, so only the lists can fail.
+    let shape = reader.geometry(0).flatten().and_then(|values| shape_of(geometry, values)).ok_or_else(no_memory_for_zm)?;
+    Ok((shape, reader.infinite))
+}
+
+/// Why a feature can't be read or written: there is no memory for its heights and measures.
+pub(crate) fn no_memory_for_zm() -> crate::DataError {
+    crate::DataError::Format("not enough memory for the heights and measures of a feature".into())
+}
+
+/// `geometry` with the heights and measures in `values`: the geometry read again by
+/// [`Reader::of_values`], so of the same vertices, each holding its height as x and measure as y.
+fn shape_of(geometry: Geometry, values: Geometry) -> Option<Shape> {
+    let (mut has_z, mut has_m) = (false, false);
+    values.for_each_coord(|v| {
+        has_z |= !v.x.is_nan();
+        has_m |= !v.y.is_nan();
+    });
+    let list = |has: bool, of: fn(Coord) -> f64, lists: usize| -> Option<Option<Vec<f64>>> {
+        if !has {
+            return Some(None);
+        }
+        let mut list = Vec::new();
+        list.try_reserve_exact(values.coord_count().saturating_mul(lists)).ok()?;
+        values.for_each_coord(|v| list.push(of(v)));
+        Some(Some(list))
+    };
+    // [`Zm::new`] adds the measures to the list of heights, which has room for both, so it takes no
+    // more memory.
+    let (z, m) = (list(has_z, |v| v.x, 1 + usize::from(has_m))?, list(has_m, |v| v.y, 1)?);
+    drop(values);
+    if z.is_none() && m.is_none() {
+        return Some(Shape::flat(geometry));
+    }
+    Shape::with_zm(geometry, Zm::new(z, m).ok()?).ok()
+}
+
+/// [`decode_workspace`] of a decode and of the heights and measures [`shape`] then reads: the
+/// geometry again, and a list of each.
+pub(crate) fn shape_workspace(bytes: &[u8]) -> usize {
+    let decoded = decode_workspace(bytes);
+    if has_zm(bytes) { decoded.saturating_mul(3).saturating_add(crate::memory::allocation_block(64)) } else { decoded }
 }
 
 /// Upper bound on a decode's buffers, obtained from the same counts as the decoder without
 /// allocating coordinates. Includes the compound geometry's members and their merge workspace.
 /// A malformed record may allocate the containers it reached before being rejected.
 pub(crate) fn decode_workspace(bytes: &[u8]) -> usize {
-    let mut reader = Reader { b: bytes, pos: 0 };
+    let mut reader = Reader::new(bytes);
     let mut allocated = 0;
     let _ = reader.measure(0, &mut allocated);
     allocated
@@ -44,7 +99,7 @@ pub(crate) fn decode_workspace_bound(bytes: &[u8]) -> usize {
     use crate::memory::allocation_block as block;
 
     const BLOCK_PAD: usize = 32;
-    let mut reader = Reader { b: bytes, pos: 0 };
+    let mut reader = Reader::new(bytes);
     let Some(h) = reader.head() else { return 0 };
     match h.ty {
         1 => 0,
@@ -113,8 +168,14 @@ pub(crate) fn decode_workspace_within(bytes: &[u8], available: usize) -> usize {
 
 /// Encodes a geometry as ISO WKB (2D, little-endian).
 pub fn encode(g: &Geometry) -> Vec<u8> {
-    let mut out = Vec::with_capacity(wkb_size(g));
-    encode_into(g, &mut out, false);
+    encode_with(g, None)
+}
+
+/// Encodes a geometry as ISO WKB (little-endian) with the heights and measures `zm` of its
+/// vertices: Z, M or ZM as `zm` has them, NaN for a vertex without one, and 2D without `zm`.
+pub(crate) fn encode_with(g: &Geometry, zm: Option<&Zm>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(wkb_size(g, zm));
+    encode_into(g, zm, &mut out, false);
     out
 }
 
@@ -130,7 +191,7 @@ pub fn fingerprint(g: Option<&Geometry>) -> u128 {
         len: 0,
     };
     match g {
-        Some(g) => encode_into(g, &mut sink, true),
+        Some(g) => encode_into(g, None, &mut sink, true),
         // ISO WKB for an empty GeometryCollection, little-endian.
         None => sink.put(&[1, 7, 0, 0, 0, 0, 0, 0, 0]),
     }
@@ -180,90 +241,107 @@ impl Sink for Hashing {
     }
 }
 
-/// [`encode`] into `out`; `canonical` writes -0.0 as 0.0 and every NaN as one ([`fingerprint`]).
-fn encode_into(g: &Geometry, out: &mut impl Sink, canonical: bool) {
-    let head = |out: &mut dyn Sink, ty: u32| {
-        out.put(&[1]);
-        out.put(&ty.to_le_bytes());
-    };
-    let count = |out: &mut dyn Sink, n: usize| out.put(&(u32::try_from(n).unwrap_or(u32::MAX)).to_le_bytes());
-    let bits = |n: f64| match () {
-        _ if canonical && n == 0.0 => 0,
-        _ if canonical && n.is_nan() => f64::NAN.to_bits(),
-        _ => n.to_bits(),
-    };
-    let coord = |out: &mut dyn Sink, c: &Coord| {
-        out.put(&bits(c.x).to_le_bytes());
-        out.put(&bits(c.y).to_le_bytes());
-    };
-    let ring = |out: &mut dyn Sink, r: &[Coord]| {
-        count(out, r.len());
-        r.iter().for_each(|c| coord(out, c));
-    };
+/// [`encode_with`] into `out`; `canonical` writes -0.0 as 0.0 and every NaN as one ([`fingerprint`]).
+fn encode_into(g: &Geometry, zm: Option<&Zm>, out: &mut impl Sink, canonical: bool) {
+    let mut to = Encoder { out, canonical, z: zm.and_then(Zm::z), m: zm.and_then(Zm::m), at: 0 };
     match g {
         Geometry::Point(c) => {
-            head(out, 1);
-            coord(out, c);
+            to.head(1);
+            to.coord(c);
         }
         Geometry::MultiPoint(v) => {
-            head(out, 4);
-            count(out, v.len());
+            to.head(4);
+            to.count(v.len());
             for c in v {
-                head(out, 1);
-                coord(out, c);
+                to.head(1);
+                to.coord(c);
             }
         }
         Geometry::Line(parts) => {
-            head(out, 5);
-            count(out, parts.len());
+            to.head(5);
+            to.count(parts.len());
             for p in parts {
-                head(out, 2);
-                ring(out, p);
+                to.head(2);
+                to.ring(p);
             }
         }
         Geometry::Polygon(polys) => {
-            head(out, 6);
-            count(out, polys.len());
+            to.head(6);
+            to.count(polys.len());
             for rings in polys {
-                head(out, 3);
-                count(out, rings.len());
-                rings.iter().for_each(|r| ring(out, r));
+                to.head(3);
+                to.count(rings.len());
+                rings.iter().for_each(|r| to.ring(r));
             }
         }
     }
 }
 
+/// Writes a geometry's parts, each vertex with its height and measure when there are any.
+struct Encoder<'a, S> {
+    out: &'a mut S,
+    canonical: bool,
+    z: Option<&'a [f64]>,
+    m: Option<&'a [f64]>,
+    /// The vertex next written, by its place in the geometry.
+    at: usize,
+}
+
+impl<S: Sink> Encoder<'_, S> {
+    /// The byte order and the type `ty`, its thousands the dimensions.
+    fn head(&mut self, ty: u32) {
+        let dims = 1000 * u32::from(self.z.is_some()) + 2000 * u32::from(self.m.is_some());
+        self.out.put(&[1]);
+        self.out.put(&(ty + dims).to_le_bytes());
+    }
+
+    fn count(&mut self, n: usize) {
+        self.out.put(&(u32::try_from(n).unwrap_or(u32::MAX)).to_le_bytes());
+    }
+
+    fn number(&mut self, n: f64) {
+        let bits = match () {
+            _ if self.canonical && n == 0.0 => 0,
+            _ if self.canonical && n.is_nan() => f64::NAN.to_bits(),
+            _ => n.to_bits(),
+        };
+        self.out.put(&bits.to_le_bytes());
+    }
+
+    fn coord(&mut self, c: &Coord) {
+        self.number(c.x);
+        self.number(c.y);
+        for values in [self.z, self.m].into_iter().flatten() {
+            self.number(values.get(self.at).copied().unwrap_or(f64::NAN));
+        }
+        self.at += 1;
+    }
+
+    fn ring(&mut self, r: &[Coord]) {
+        self.count(r.len());
+        r.iter().for_each(|c| self.coord(c));
+    }
+}
+
 /// Encodes a geometry only when it fits a single-type ISO WKB column.
 pub fn encode_single(g: &Geometry) -> Option<Vec<u8>> {
-    let (ty, count) = match g {
-        Geometry::Point(_) => return Some(encode(g)),
-        Geometry::MultiPoint(v) if v.len() == 1 => return v.first().map(|c| encode(&Geometry::Point(*c))),
-        Geometry::Line(p) if p.len() == 1 => (2_u32, p.first()?.len()),
-        Geometry::Polygon(p) if p.len() == 1 => (3_u32, p.first()?.len()),
-        _ => return None,
+    encode_single_with(g, None)
+}
+
+/// [`encode_single`] with the heights and measures of its vertices, as [`encode_with`] writes them.
+pub(crate) fn encode_single_with(g: &Geometry, zm: Option<&Zm>) -> Option<Vec<u8>> {
+    let parts = match g {
+        Geometry::Point(_) => return Some(encode_with(g, zm)),
+        Geometry::MultiPoint(v) => v.len(),
+        Geometry::Line(p) => p.len(),
+        Geometry::Polygon(p) => p.len(),
     };
-    let mut out = Vec::with_capacity(wkb_size(g).checked_sub(9)?);
-    out.push(1);
-    out.extend_from_slice(&ty.to_le_bytes());
-    out.extend_from_slice(&u32::try_from(count).ok()?.to_le_bytes());
-    match g {
-        Geometry::Line(p) => {
-            for c in p.first()? {
-                out.extend_from_slice(&c.x.to_le_bytes());
-                out.extend_from_slice(&c.y.to_le_bytes());
-            }
-        }
-        Geometry::Polygon(p) => {
-            for r in p.first()? {
-                out.extend_from_slice(&u32::try_from(r.len()).ok()?.to_le_bytes());
-                for c in r {
-                    out.extend_from_slice(&c.x.to_le_bytes());
-                    out.extend_from_slice(&c.y.to_le_bytes());
-                }
-            }
-        }
-        _ => return None,
+    if parts != 1 {
+        return None;
     }
+    // A multipart geometry is its header (byte order, type, number of parts), then each part whole.
+    let mut out = encode_with(g, zm);
+    out.drain(..9);
     Some(out)
 }
 
@@ -277,9 +355,14 @@ fn header_type(bytes: &[u8]) -> Option<u32> {
     }
 }
 
-/// Whether a WKB header carries Z or M dimensions.
+/// Whether a WKB geometry carries Z or M dimensions: by its header, or by a member's when it is a
+/// multipart geometry or a collection whose own header says x and y alone.
 pub fn has_zm(bytes: &[u8]) -> bool {
-    header_type(bytes).is_some_and(|ty| ty & 0xC000_0000 != 0 || (ty & 0x0FFF_FFFF) / 1000 > 0)
+    header_type(bytes).is_some_and(|ty| {
+        ty & 0xC000_0000 != 0
+            || (ty & 0x0FFF_FFFF) / 1000 > 0
+            || matches!(ty & 0x0FFF_FFFF, 4..=7) && Reader::new(bytes).any_zm(0) == Some(true)
+    })
 }
 
 /// The type a WKB header gives, without its dimensions: 1 a point to 7 a collection.
@@ -298,7 +381,7 @@ pub(crate) fn drops_members(bytes: &[u8], kept: &Geometry) -> bool {
         Geometry::Line(v) => v.len(),
         Geometry::Polygon(v) => v.len(),
     };
-    let read = || Reader { b: bytes, pos: 0 };
+    let read = || Reader::new(bytes);
     let mut root = read();
     let Some(h) = root.head() else { return false };
     // A geometry that kept them all, as nearly every one does, isn't decoded again.
@@ -322,21 +405,33 @@ pub(crate) fn decode_parts(bytes: &[u8]) -> Option<(Geometry, bool)> {
 /// The members of a geometry that [`decode`] leaves out as they aren't of the kind it kept (`kept`
 /// is what it kept), as one geometry of each other kind (points, lines, polygons), and whether any
 /// part is still left out: one that can't be used ([`UNUSABLE`]), or one a multipart geometry of
-/// another kind holds, counted by its parts. `None` when malformed.
-pub(crate) fn other_kinds(bytes: &[u8], kept: &Geometry) -> Option<(Vec<Geometry>, bool)> {
-    let mut members = Vec::new();
-    Reader { b: bytes, pos: 0 }.members(0, &mut members)?;
-    let mut others = Vec::new();
-    for kind in [GeometryType::Point, GeometryType::Polyline, GeometryType::Polygon] {
-        let (of_kind, rest) = members.into_iter().partition(|g| g.kind() == kind);
-        members = rest;
-        if kind != kept.kind() {
-            others.extend(merge(of_kind));
+/// another kind holds, counted by its parts. With `zm`, each with the heights and measures of its
+/// vertices, an infinite one none ([`shape`] tells of those of every member). `None` when
+/// malformed.
+pub(crate) fn other_kinds(bytes: &[u8], kept: &Geometry, zm: bool) -> Option<(Vec<Shape>, bool)> {
+    let of_kind = |mut reader: Reader<'_>| {
+        let mut members = Vec::new();
+        reader.members(0, &mut members)?;
+        let mut others = Vec::new();
+        for kind in [GeometryType::Point, GeometryType::Polyline, GeometryType::Polygon] {
+            let (of_kind, rest) = members.into_iter().partition(|g: &Geometry| g.kind() == kind);
+            members = rest;
+            if kind != kept.kind() {
+                others.extend(merge(of_kind));
+            }
         }
-    }
+        Some(others)
+    };
+    let others: Vec<Geometry> = of_kind(Reader::new(bytes))?;
     let given = others.iter().chain([kept]).map(part_count).sum::<usize>();
-    let unusable = Reader { b: bytes, pos: 0 }.kinds(0)? & UNUSABLE != 0;
-    Some((others, unusable || given < Reader { b: bytes, pos: 0 }.parts(0)?))
+    let unusable = Reader::new(bytes).kinds(0)? & UNUSABLE != 0;
+    let others = if zm && has_zm(bytes) {
+        let values = of_kind(Reader::of_values(bytes)).filter(|values| values.len() == others.len())?;
+        others.into_iter().zip(values).map(|(g, values)| shape_of(g, values)).collect::<Option<_>>()?
+    } else {
+        others.into_iter().map(Shape::flat).collect()
+    };
+    Some((others, unusable || given < Reader::new(bytes).parts(0)?))
 }
 
 /// How many points, lines or polygons `g` holds.
@@ -357,19 +452,21 @@ pub(crate) fn stored_extent(bytes: &[u8]) -> Option<Extent> {
         return Some(kept.extent());
     }
     let mut all = Extent::EMPTY;
-    Reader { b: bytes, pos: 0 }.expand(0, &mut all)?;
+    Reader::new(bytes).expand(0, &mut all)?;
     Some(all)
 }
 
 /// Encoded width: 16 bytes per coordinate, 4 per count and 5 per geometry head.
-pub(crate) fn wkb_size(g: &Geometry) -> usize {
+pub(crate) fn wkb_size(g: &Geometry, zm: Option<&Zm>) -> usize {
     let ring = |r: &[Coord]| 4 + 16 * r.len();
-    match g {
+    let flat = match g {
         Geometry::Point(_) => 5 + 16,
         Geometry::MultiPoint(v) => 5 + 4 + v.len() * (5 + 16),
         Geometry::Line(parts) => 5 + 4 + parts.iter().map(|p| 5 + ring(p)).sum::<usize>(),
         Geometry::Polygon(polys) => 5 + 4 + polys.iter().map(|p| 5 + 4 + p.iter().map(|r| ring(r)).sum::<usize>()).sum::<usize>(),
-    }
+    };
+    let values = |list: Option<&[f64]>| list.map_or(0, size_of_val::<[f64]>);
+    zm.map_or(flat, |zm| flat + values(zm.z()) + values(zm.m()))
 }
 
 /// One field of a coordinate chunk; `None` when the chunk is too short.
@@ -386,6 +483,10 @@ const UNUSABLE: u8 = 8;
 struct Reader<'a> {
     b: &'a [u8],
     pos: usize,
+    /// Read each vertex's height and measure in place of its x and y ([`Reader::of_values`]).
+    values: bool,
+    /// Whether one of those heights and measures was infinite.
+    infinite: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -393,9 +494,22 @@ struct Head {
     little: bool,
     ty: u32,
     dims: usize,
+    z: bool,
+    m: bool,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { b: bytes, pos: 0, values: false, infinite: false }
+    }
+
+    /// A reader whose geometries hold, for each vertex they keep, its height as x and its measure
+    /// as y, NaN for one it hasn't. What it keeps is chosen by the vertices' own places, as
+    /// [`Reader::new`]'s is, so both give geometries laid out alike.
+    fn of_values(bytes: &'a [u8]) -> Self {
+        Self { b: bytes, pos: 0, values: true, infinite: false }
+    }
+
     fn left(&self) -> usize {
         self.b.len().saturating_sub(self.pos)
     }
@@ -438,7 +552,7 @@ impl Reader<'_> {
             _ => return None,
         }
         ty %= 1000;
-        Some(Head { little, ty, dims: 2 + usize::from(z) + usize::from(m) })
+        Some(Head { little, ty, dims: 2 + usize::from(z) + usize::from(m), z, m })
     }
 
     /// A count of items each at least `min_bytes` long, rejected when it can't fit.
@@ -513,6 +627,17 @@ impl Reader<'_> {
         Some(Coord::new(x, y))
     }
 
+    /// The height and measure, as x and y, of the vertex in `ch`; NaN for one it hasn't or that
+    /// isn't a number, noting an infinite one ([`Reader::infinite`]).
+    fn values_at(&mut self, ch: &[u8], h: Head) -> Coord {
+        let mut at = |has: bool, off: usize| {
+            let value = has.then(|| f64_at(ch, off, h.little)).flatten();
+            self.infinite |= value.is_some_and(f64::is_infinite);
+            value.filter(|v| v.is_finite()).unwrap_or(f64::NAN)
+        };
+        Coord::new(at(h.z, 16), at(h.m, if h.z { 24 } else { 16 }))
+    }
+
     /// A coordinate sequence, and whether every coordinate is finite. `None` when malformed.
     fn coords(&mut self, h: Head) -> Option<(Vec<Coord>, bool)> {
         let stride = h.dims * 8;
@@ -526,7 +651,7 @@ impl Reader<'_> {
         for ch in run.chunks_exact(stride) {
             let c = Coord::new(f64_at(ch, 0, h.little)?, f64_at(ch, 8, h.little)?);
             finite &= c.is_finite();
-            v.push(c);
+            v.push(if self.values { self.values_at(ch, h) } else { c });
         }
         Some((v, finite))
     }
@@ -583,6 +708,40 @@ impl Reader<'_> {
             }
             _ => None,
         }
+    }
+
+    /// Whether the next geometry or any of its members has Z or M. Members are read past by their
+    /// counts, their coordinates unread. `None` when malformed before one that has.
+    fn any_zm(&mut self, depth: usize) -> Option<bool> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let h = self.head()?;
+        if h.z || h.m {
+            return Some(true);
+        }
+        match h.ty {
+            1 => {
+                self.coord(h)?;
+            }
+            2 => {
+                self.skip_coords(h)?;
+            }
+            3 => {
+                for _ in 0..self.count(h, 4)? {
+                    self.skip_coords(h)?;
+                }
+            }
+            4..=7 => {
+                for _ in 0..self.count(h, 5)? {
+                    if self.any_zm(depth + 1)? {
+                        return Some(true);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(false)
     }
 
     /// The kinds of the next geometry's members, a bit each (points, lines, polygons, [`UNUSABLE`]),
@@ -732,9 +891,11 @@ impl Reader<'_> {
         let h = self.head()?;
         match h.ty {
             1 => {
+                let start = self.pos;
                 let c = self.coord(h)?;
+                let kept = if self.values { self.values_at(self.b.get(start..self.pos)?, h) } else { c };
                 // An empty point is NaN, NaN.
-                Some(c.is_finite().then_some(Geometry::Point(c)))
+                Some(c.is_finite().then_some(Geometry::Point(kept)))
             }
             2 => {
                 let (line, finite) = self.coords(h)?;
@@ -828,7 +989,7 @@ mod tests {
             Geometry::MultiPoint(ring(700)),
         ] {
             let mut canonical = Vec::new();
-            encode_into(&g, &mut canonical, true);
+            encode_into(&g, None, &mut canonical, true);
             assert_eq!(fingerprint(Some(&g)), twox_hash::xxhash3_128::Hasher::oneshot(&canonical), "{} bytes", canonical.len());
         }
         assert_eq!(fingerprint(None), twox_hash::xxhash3_128::Hasher::oneshot(&[1, 7, 0, 0, 0, 0, 0, 0, 0]));
@@ -912,6 +1073,38 @@ mod tests {
         assert!(!has_zm(&[7, 255, 255, 255, 255]));
     }
 
+    /// A collection or multipart geometry whose header says x and y alone keeps the heights its
+    /// members have, however deep, and a member without any has none.
+    #[test]
+    fn members_with_heights_keep_them_under_a_flat_header() {
+        let point = |ty: u32, numbers: &[f64]| {
+            let mut out = vec![1];
+            out.extend(ty.to_le_bytes());
+            numbers.iter().for_each(|n| out.extend(n.to_le_bytes()));
+            out
+        };
+        let holding = |ty: u32, members: &[Vec<u8>]| {
+            let mut out = vec![1];
+            out.extend(ty.to_le_bytes());
+            out.extend((members.len() as u32).to_le_bytes());
+            out.extend(members.concat());
+            out
+        };
+        let (flat, tall) = (point(1, &[1.0, 2.0]), point(1001, &[3.0, 4.0, 5.0]));
+        for bytes in [
+            holding(7, &[flat.clone(), tall.clone()]),
+            holding(4, &[flat.clone(), tall.clone()]),
+            holding(7, &[holding(4, &[flat.clone(), tall])]),
+        ] {
+            assert!(has_zm(&bytes));
+            let (shape, infinite) = shape(decode(&bytes).unwrap(), &bytes).unwrap();
+            assert!(!infinite);
+            let z = shape.zm().and_then(Zm::z).unwrap();
+            assert!(z.len() == 2 && z[0].is_nan() && z[1] == 5.0, "{z:?}");
+        }
+        assert!(!has_zm(&holding(7, &[flat.clone(), flat])));
+    }
+
     #[test]
     fn round_trips() {
         for g in [
@@ -929,7 +1122,7 @@ mod tests {
                 vec![vec![Coord::new(5.0, 5.0), Coord::new(6.0, 5.0), Coord::new(6.0, 6.0), Coord::new(5.0, 5.0)]],
             ]),
         ] {
-            assert_eq!(encode(&g).len(), wkb_size(&g));
+            assert_eq!(encode(&g).len(), wkb_size(&g, None));
             assert_eq!(decode(&encode(&g)), Some(g));
         }
     }
@@ -1021,18 +1214,18 @@ mod tests {
         let (kept, part) = decode_parts(&body).unwrap();
         assert_eq!(kept.kind(), GeometryType::Point);
         assert!(part);
-        assert_eq!(other_kinds(&body, &kept), Some((Vec::new(), true)));
+        assert_eq!(other_kinds(&body, &kept, true), Some((Vec::new(), true)));
         // A point lost in a multipoint is said, though another point and the line are kept.
         let line_at = |y: f64| encode(&Geometry::Line(vec![vec![Coord::new(0.0, y), Coord::new(1.0, y)]]));
         let body = multi(7, &[point(1.0), multi(4, &[multi(7, &[line_at(0.0), point(2.0)])]), line_at(3.0)]);
         let (kept, part) = decode_parts(&body).unwrap();
         assert!(part);
-        let (others, lost) = other_kinds(&body, &kept).unwrap();
+        let (others, lost) = other_kinds(&body, &kept, true).unwrap();
         assert_eq!((others.len(), lost), (1, true));
         // A collection whose parts are all given loses nothing.
         let body = multi(7, &[point(1.0), line_at(0.0), point(2.0)]);
         let (kept, _) = decode_parts(&body).unwrap();
-        assert_eq!(other_kinds(&body, &kept).map(|(o, lost)| (o.len(), lost)), Some((1, false)));
+        assert_eq!(other_kinds(&body, &kept, true).map(|(o, lost)| (o.len(), lost)), Some((1, false)));
     }
 
     /// The O(1) header-and-length workspace bound never underestimates `decode_workspace` across

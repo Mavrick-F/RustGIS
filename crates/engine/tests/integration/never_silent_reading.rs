@@ -938,13 +938,7 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
     out.extend([
         case("CityJSON: varying line heights", "a.city.json", cityjson(0), cityjson(5), Expect::Classified(LossCode::DroppedZm, "Z or M")),
         case("CityGML: varying line heights", "a.gml", citygml(0), citygml(5), Expect::Classified(LossCode::DroppedZm, "Z or M")),
-        case(
-            "GeoPackage: a height",
-            "a.gpkg",
-            gpkg(fixture_dir, false),
-            gpkg(fixture_dir, true),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
-        ),
+        case("GeoPackage: a height", "a.gpkg", gpkg(fixture_dir, false), gpkg(fixture_dir, true), Expect::Kept),
         case(
             "FlatGeobuf: a height",
             "a.fgb",
@@ -1045,6 +1039,16 @@ fn citygml(z: i32) -> String {
         <gml:posList>1 2 0 3 4 {z}</gml:posList></gml:LineString></gml:curveMember></gml:MultiCurve>
         </bldg:lod1MultiCurve></bldg:Building></core:cityObjectMember></core:CityModel>"#
     )
+}
+
+/// What [`gpkg`] holds with a height.
+pub(super) fn raised() -> rustgis_engine::data::Dataset {
+    use rustgis_engine::data::{Coord, Dataset, Geometry, GeometryType, Shape, Zm, ZmDrops};
+    let mut ds = Dataset::new("points", GeometryType::Point, Vec::new());
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), Vec::new());
+    let shape = Shape::with_zm(Geometry::Point(Coord::new(1.0, 2.0)), Zm::new(Some(vec![3.0]), None).unwrap()).unwrap();
+    ds.features.set_shape(0, Some(shape), &mut ZmDrops::default());
+    ds
 }
 
 /// An independently encoded ISO WKB point in a minimal GeoPackage. Do not use the 2D

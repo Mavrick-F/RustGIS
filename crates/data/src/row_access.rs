@@ -48,6 +48,15 @@ fn same_places(a: &Geometry, b: &Geometry) -> bool {
     same && at.next().is_none()
 }
 
+/// What became of a layer row's heights and measures in a save ([`Feature::take_left_out_zm`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeftOutZm {
+    /// Some are gone from the row, or others are in their place.
+    pub lost: bool,
+    /// Some the table wasn't given stay in the layer's row.
+    pub stays: bool,
+}
+
 impl Feature {
     /// A standalone row of id `id`, `geometry` and the values `attrs` in field order: a row a
     /// tool builds for its output, before [`Features::push_row`] stores it.
@@ -74,32 +83,48 @@ impl Feature {
         (self.geometry, self.zm) = Shape::into_feature(shape);
     }
 
-    /// Gives the feature the heights `row` has and the feature lacks, and the same of measures: for
-    /// a row read back from a table that holds none, beside the layer's own, which the table's lack
-    /// of them doesn't change. Only when each vertex is where `row` has it, to the rounding of a
-    /// conversion into the table's system and back: a trigger can have moved them or put them in
-    /// another order. Whether a value of `row`'s was left out, for the caller to say.
+    /// For a row read back from a table after a save of the layer's `row`: gives it the heights of
+    /// `row` where the first of `left_out` says the table was given none, and the measures where the
+    /// second does, as the table's lack of them doesn't change the layer's. Only a kind the table
+    /// didn't come to hold by itself, and only when each vertex is where `row` has it, to the
+    /// rounding of a conversion into the table's system and back: a trigger can have moved them or
+    /// put them in another order. None when `replaced`: it is another row under the same key.
+    /// Returns what became of `row`'s values, found by comparing the two, whatever did it.
     #[must_use]
-    pub fn take_missing_zm(&mut self, row: RowRef<'_>) -> bool {
-        let Some(had) = row.zm() else { return false };
+    pub fn take_left_out_zm(&mut self, row: RowRef<'_>, left_out: (bool, bool), replaced: bool) -> LeftOutZm {
+        fn valued(list: Option<&[f64]>) -> Option<&[f64]> {
+            list.filter(|v| v.iter().any(|v| !v.is_nan()))
+        }
+        let Some(had) = row.zm() else { return LeftOutZm::default() };
+        let same = matches!((&self.geometry, row.geometry()), (Some(own), Some(before)) if same_places(own, before));
         let own = self.zm();
-        let (own_z, own_m) = (own.and_then(Zm::z), own.and_then(Zm::m));
-        let missing = |own: Option<&[f64]>, had: Option<&[f64]>| own.is_none() && had.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
-        if !missing(own_z, had.z()) && !missing(own_m, had.m()) {
-            return false;
-        }
-        let shape = match (&self.geometry, row.geometry()) {
-            (Some(geometry), Some(before)) if same_places(geometry, before) => {
-                let list = |own: Option<&[f64]>, had: Option<&[f64]>| own.or(had).map(<[f64]>::to_vec);
-                Zm::new(list(own_z, had.z()), list(own_m, had.m())).and_then(|zm| Shape::with_zm(geometry.clone(), zm)).ok()
+        let kinds = [(own.and_then(Zm::z), had.z(), left_out.0), (own.and_then(Zm::m), had.m(), left_out.1)];
+        let takes = kinds.map(|(own, had, left_out)| left_out && !replaced && same && own.is_none() && valued(had).is_some());
+        let mut lost = kinds.iter().zip(takes).any(|(&(own, had, left_out), take)| match (valued(had), own) {
+            (Some(had), Some(own)) => {
+                let missing = own.iter().zip(had).any(|(own, had)| !had.is_nan() && own.is_nan());
+                let changed = own.len() != had.len() || own.iter().zip(had).any(|(own, had)| !had.is_nan() && own != had);
+                let count = |v: &[f64]| v.iter().filter(|v| !v.is_nan()).count();
+                // A value only the layer had is lost to another in its place, which one the table
+                // was given isn't: the table holds what it made of that, as of any value.
+                if left_out { changed } else { same && missing || count(own) < count(had) }
             }
-            _ => None,
-        };
-        let lost = shape.is_none();
-        if let Some(shape) = shape {
-            self.set_shape(Some(shape));
+            (Some(_), None) => !take,
+            (None, _) => false,
+        });
+        let mut stays = takes != [false, false];
+        if stays {
+            let [z, m] = [0, 1].map(|k| {
+                let (own, had, _) = kinds.get(k).copied().unwrap_or_default();
+                own.or(had.filter(|_| takes.get(k) == Some(&true))).map(<[f64]>::to_vec)
+            });
+            let shape = self.geometry.clone().and_then(|g| Shape::with_zm(g, Zm::new(z, m).ok()?).ok());
+            (lost, stays) = (lost || shape.is_none(), shape.is_some());
+            if let Some(shape) = shape {
+                self.set_shape(Some(shape));
+            }
         }
-        lost
+        LeftOutZm { lost, stays }
     }
 
     /// Borrows a standalone feature as a row, for callers reading a source batch.

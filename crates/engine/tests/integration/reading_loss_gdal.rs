@@ -127,6 +127,13 @@ const RECIPES: &[Recipe] = &[
         let lossy = gpkg(dir, "lossy", "id,WKT\n1,\"MULTILINESTRING((0 0,1 1),(2 2))\"\n", &args, None)?;
         Ok(Files("a.gpkg", clean, lossy, Default::default()))
     }),
+    ("GeoPackage: an infinite height", DroppedZm, "infinite Z or M values", |dir| {
+        let csv = "id,WKT\n1,\"POINT Z(1 2 3)\"\n";
+        let clean = gpkg(dir, "clean", csv, &[], None)?;
+        // The point's last eight bytes are its height.
+        let sql = "UPDATE a SET geom = CAST(substr(geom, 1, length(geom) - 8) || X'000000000000F07F' AS BLOB)";
+        Ok(Files("a.gpkg", clean, gpkg(dir, "lossy", csv, &[], Some(sql))?, Default::default()))
+    }),
     ("GeoPackage: a coordinate epoch", DroppedEpoch, "epoch", |dir| {
         let clean = gpkg(dir, "clean", POINT, &["-a_srs=EPSG:9057"], None)?;
         Ok(Files("a.gpkg", clean, gpkg(dir, "lossy", POINT, &["-a_srs=EPSG:9057", "-a_coord_epoch=2021.5"], None)?, Default::default()))

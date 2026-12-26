@@ -3200,7 +3200,7 @@ impl PostgisSource {
                         let body = row_wkb(&r);
                         let held = super::split::check_server_wkb(&sink, body)?;
                         if let Some((feature, part)) = self.kept(&r, &req, &mut out) {
-                            part_kept += usize::from(super::split::push(&mut sink, feature, part, body, held)?);
+                            part_kept += usize::from(super::split::push(&mut sink, feature, part, body, held, false)?);
                         }
                         crate::progress::step(1)?;
                         waiting.store(since(), Ordering::Release);

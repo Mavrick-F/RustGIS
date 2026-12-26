@@ -273,9 +273,10 @@ fn attr_bytes(row: &Feature) -> usize {
     row.attrs.iter().fold(block(row.attrs.capacity().saturating_mul(size_of::<Value>())), |n, v| n.saturating_add(v.heap_bytes(&block)))
 }
 
-/// What the feature `row` holds on the heap: its values and its geometry.
+/// What the feature `row` holds on the heap: its values and its geometry, with its heights and
+/// measures.
 pub(crate) fn feature_bytes(row: &Feature) -> usize {
-    attr_bytes(row).saturating_add(row.geometry.heap_bytes(&block))
+    attr_bytes(row).saturating_add(row.geometry.heap_bytes(&block)).saturating_add(row.zm().map_or(0, |zm| zm.stored_bytes(&block)))
 }
 
 /// Checks the retained WKB of a server row and its first decode before reading its geometry,
@@ -302,27 +303,29 @@ pub(crate) fn check_server_wkb(rows: &ReadRows<'_>, body: Option<&[u8]>) -> Resu
 
 /// Gives `rows` the feature `row`, read from the WKB `body` with only some of its parts kept when
 /// `part` is set; a sink that takes every type ([`FeatureSource::visit_every_kind`]) gets a row for
-/// each other type first. `decoder` is what the reader holds beside the row. Returns whether the
-/// feature lost parts no row has.
-pub(crate) fn push(rows: &mut ReadRows<'_>, row: Feature, part: bool, body: Option<&[u8]>, decoder: usize) -> Result<bool> {
+/// each other type first. `decoder` is what the reader holds beside the row. With `zm`, those rows
+/// have the heights and measures `body` gives them, as `row` does. Returns whether the feature lost
+/// parts no row has.
+pub(crate) fn push(rows: &mut ReadRows<'_>, row: Feature, part: bool, body: Option<&[u8]>, decoder: usize, zm: bool) -> Result<bool> {
     let mut lost = part;
     if part && let (Some(progress), Some(body), Some(kept)) = (rows.split(), body, row.geometry.as_ref()) {
         let (attrs, held) = (attr_bytes(&row), decoder.saturating_add(feature_bytes(&row)));
         // Its members decoded again, then gathered by type.
-        if let Err(error) = rows.check_workspace(held.saturating_add(crate::wkb::decode_workspace(body).saturating_mul(2))) {
+        let workspace = if zm { crate::wkb::shape_workspace(body) } else { crate::wkb::decode_workspace(body) };
+        if let Err(error) = rows.check_workspace(held.saturating_add(workspace.saturating_mul(2))) {
             progress.note_split_refusal(&error);
             return Err(error);
         }
-        if let Some((others, left_out)) = crate::wkb::other_kinds(body, kept) {
+        if let Some((others, left_out)) = crate::wkb::other_kinds(body, kept, zm) {
             lost = left_out;
             progress.add_mixed(usize::from(!others.is_empty()));
             let held = others.iter().fold(held, |n, g| n.saturating_add(g.heap_bytes(&block)));
-            for geometry in others {
+            for shape in others {
                 if let Err(error) = rows.check_workspace(held.saturating_add(attrs)) {
                     progress.note_split_refusal(&error);
                     return Err(error);
                 }
-                if let Err(error) = rows.push(Feature::new(row.id, Some(geometry), row.attrs.clone()), || held) {
+                if let Err(error) = rows.push(Feature::with_shape(row.id, Some(shape), row.attrs.clone()), || held) {
                     progress.note_split_refusal(&error);
                     return Err(error);
                 }
@@ -389,7 +392,7 @@ mod tests {
         };
         let mut sink = ReadRows::Whole { check_workspace: &check, workspace_left: Some(&left), visit: &mut visit, split: Some(&progress) };
         let held = check_server_wkb(&sink, Some(&body)).unwrap();
-        assert!(!push(&mut sink, row.clone(), part, Some(&body), held).unwrap());
+        assert!(!push(&mut sink, row.clone(), part, Some(&body), held, true).unwrap());
         assert!(lost_note(&sink, 0).is_none());
         drop(sink);
         assert_eq!(progress.mixed(), 1);
@@ -404,7 +407,7 @@ mod tests {
             Ok(())
         };
         let mut sink = ReadRows::Chunks(Chunker::new(1 << 20, &mut take).unwrap());
-        assert!(push(&mut sink, row, part, Some(&body), 0).unwrap());
+        assert!(push(&mut sink, row, part, Some(&body), 0, true).unwrap());
         sink.finish().unwrap();
         assert_eq!(lost_note(&sink, 1).and_then(|n| n.loss), Some(LossCode::DroppedGeometry));
         drop(sink);
@@ -507,7 +510,7 @@ mod tests {
                     let mut failing_visit =
                         |_f: Feature, _d: usize| -> Result<()> { Err(DataError::Format("not enough memory to grow column".into())) };
                     let mut sink = ReadRows::Whole { check_workspace, workspace_left: None, visit: &mut failing_visit, split: Some(split) };
-                    Some(push(&mut sink, row, part, Some(&body), 0).map(|_| super::super::Batch::default()))
+                    Some(push(&mut sink, row, part, Some(&body), 0, true).map(|_| super::super::Batch::default()))
                 }
             }
         }
@@ -558,7 +561,7 @@ mod tests {
         let mut visit = |_: Feature, _: usize| -> Result<()> { Ok(()) };
         let mut sink = ReadRows::Whole { check_workspace: &check, workspace_left: Some(&left), visit: &mut visit, split: Some(&progress) };
         let held = check_server_wkb(&sink, Some(&body)).unwrap();
-        assert!(push(&mut sink, row, part, Some(&body), held).is_err());
+        assert!(push(&mut sink, row, part, Some(&body), held, true).is_err());
         assert!(progress.split_refused());
         assert_eq!(progress.mixed(), 0);
 

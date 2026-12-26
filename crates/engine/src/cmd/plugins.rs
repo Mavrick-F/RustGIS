@@ -1476,6 +1476,42 @@ mod tests {
             assert_eq!(z(&s, layer), Some(vec![0.0, 0.0, 0.0, 10.0, 0.0]), "layer {layer}");
         }
         assert_eq!(lost(&s, mark), Vec::<String>::new());
+
+        // A GeoPackage's LineStringZ and PolygonZ, through a plugin, saved with the project, opened
+        // and exported to a GeoPackage again.
+        let dir = std::env::temp_dir().join(format!("rustgis-plugin-heights-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| dir.join(name);
+        use rustgis_data::{Coord, Geometry, GeometryType};
+        let at = |x: f64, y: f64| Coord::new(x, y);
+        let borehole = vec![at(175.0, -41.0); 3];
+        let face = vec![at(0.0, 0.0), at(4.0, 0.0), at(4.0, 4.0), at(4.0, 4.0), at(0.0, 0.0)];
+        for (name, kind, geometry, heights) in [
+            ("borehole", GeometryType::Polyline, Geometry::Line(vec![borehole]), vec![0.0, -12.5, -40.0]),
+            ("wall", GeometryType::Polygon, Geometry::Polygon(vec![vec![face]]), vec![0.0, 0.0, 0.0, 10.0, 0.0]),
+        ] {
+            let mut ds = rustgis_data::Dataset::new(name, kind, vec![]);
+            ds.push(Some(geometry.clone()), vec![]);
+            let shape = rustgis_data::Shape::with_zm(geometry, rustgis_data::Zm::new(Some(heights.clone()), None).unwrap()).unwrap();
+            ds.features.set_shape(0, Some(shape), &mut rustgis_data::ZmDrops::default());
+            rustgis_data::io::write_path(&ds, &file(&format!("{name}.gpkg"))).unwrap();
+            s.run("layer.addData", &json!({"path": file(&format!("{name}.gpkg"))})).unwrap();
+            let through = format!("{name} through");
+            let mut bridge = Bridge::new(&mut s, plugin.clone(), fetch::Calls::for_plugin("eng-heights"));
+            let got = bridge.call("host.features", &json!({"layer": name})).unwrap();
+            bridge.call("host.addLayer", &json!({"name": through, "geojson": got})).unwrap();
+            let project = file(&format!("{name}.rgis"));
+            s.run("project.saveAs", &json!({"path": project})).unwrap();
+            let mut opened = Session::new(crate::Project::default());
+            opened.run("project.open", &json!({"path": project})).unwrap();
+            let out = file(&format!("{name}-out.gpkg"));
+            opened.run("share.exportLayer", &json!({"layer": through, "path": out})).unwrap();
+            assert_eq!(lost(&opened, 0), Vec::<String>::new());
+            let back = rustgis_data::io::read_path(&out).unwrap().0;
+            assert_eq!(back.features.zm(0).and_then(rustgis_data::Zm::z), Some(heights.as_slice()), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lost(&s, mark), Vec::<String>::new());
         let ring = json!([[0, 0, 1, 9], [4, 0, 1, 9], [4, 4, 1, 9], [0, 0, 1, 9]]);
         Bridge::new(&mut s, plugin, fetch::Calls::for_plugin("eng-heights"))
             .call("host.addLayer", &json!({"name": "Measured", "geojson": fc(ring)}))

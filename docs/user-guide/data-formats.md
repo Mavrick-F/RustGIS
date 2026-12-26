@@ -989,23 +989,24 @@ the same system when adding the file back.
 
 GeoJSON and TopoJSON keep the heights of their vertices: the third number of a position
 is its height, 0 is a height, and a vertex without one has none. A number past the third has no
-meaning there, so it is dropped, with a notice, as is a height that isn't a number. Every other format is read in x and y only. When
-such a source has Z or M values (heights or measures), adding
+meaning there, so it is dropped, with a notice. A GeoPackage keeps heights and measures, read whole
+or in place, and Save Edits writes them back to a table declared with them. Every other format is
+read in x and y only. When such a source has Z or M values (heights or measures), adding
 it says they were dropped, and exporting or converting the layer (or exporting a standalone table that
 holds geometry), or sharing it as a web map, web layer or OGC API Features, says what's written
 lacks them. A project keeps the heights and measures its features have, and GeoJSON written
 from it (an export, copied text, a web layer, OGC API Features, a tool or plugin given its
 features) has each vertex's height as the third number of its position; a vertex without one has
 two (GDAL, and programs that read through it, take such a vertex in a line or polygon with other
-heights as at 0, which an export says). GeoJSON has no place for measures, and the other formats are written in x and y: the export
-says how many features had values it left out.
-Shapefile, GeoPackage, GeoParquet, FlatGeobuf, PostGIS, SQL Server, File Geodatabase, GeoJSON, KML
+heights as at 0, which an export says). GeoPackage holds both, and a vertex without a value is NaN there. GeoJSON has no
+place for measures, and the other formats are written in x and y: the export says how many features
+had values it left out.
+Shapefile, GeoParquet, FlatGeobuf, PostGIS, SQL Server, File Geodatabase, GeoJSON, KML
 (altitudes other than 0), GML and CSV WKT columns are checked; sources read through GDAL or DuckDB
 aren't yet. GPX elevations and LiDAR heights are kept as fields, and a File
 Geodatabase multipatch's heights as `z_min` and `z_max`. Where a source doesn't declare its
 dimensions, only a sample is checked: the first 16 rows of a GeoParquet file without geometry types
-(in its first row group), and the first 16 rows with a geometry of a GeoPackage table with optional
-Z or M (in the web app, its first 16 rows) or of an unconstrained PostGIS column.
+(in its first row group), and the first 16 rows with a geometry of an unconstrained PostGIS column.
 
 Exporting, converting or sharing a layer also repeats what adding it said about its positions. A
 coordinate system defined in a file whose datum has no shift to WGS 84 (a NAD 27 `.prj` without

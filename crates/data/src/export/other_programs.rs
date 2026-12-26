@@ -500,3 +500,35 @@ fn gdal_reads_the_heights_of_our_geojson() {
         }
     }
 }
+
+/// Heights and measures written by us are what GDAL reads, a feature without any keeps its place, and
+/// what GDAL writes of them we read back the same.
+#[test]
+fn gdal_reads_and_writes_the_heights_and_measures_of_our_exports() {
+    if !crate::source::gdal::test_runs().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut ds = Dataset::new("lines", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
+    let line = |x: f64| Geometry::Line(vec![vec![Coord::new(x, 1.0), Coord::new(x + 1.0, 2.0)]]);
+    ds.push_next(Some(line(5.0)), vec![Value::Text("flat".into())]);
+    ds.push_next(Some(line(1.0)), vec![Value::Text("raised".into())]);
+    let zm = crate::Zm::new(Some(vec![0.0, -7.5]), Some(vec![10.0, 20.0])).unwrap();
+    ds.features.set_shape(1, Some(crate::Shape::with_zm(line(1.0), zm.clone()).unwrap()), &mut crate::ZmDrops::default());
+    let ogr2ogr = |args: &[&str]| {
+        let out = Command::new(crate::source::gdal::program("ogr2ogr").unwrap()).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for file in export(&ds, "gpkg", Crs::LonLat, dir.path()) {
+        let path = file.display().to_string();
+        let text = ogr2ogr(&["-f", "CSV", "/vsistdout/", &path, "-lco", "GEOMETRY=AS_WKT"]);
+        assert!(text.contains(" ZM (") && text.contains("(1 1 0 10,2 2 -7.5 20)"), "{path}: {text}");
+        assert!(text.contains("LINESTRING ((5 1,6 2))"), "{path}: {text}");
+        let theirs = file.with_extension("theirs.gpkg");
+        ogr2ogr(&[theirs.display().to_string().as_str(), &path]);
+        let (read, _) = crate::io::read_path(&theirs).unwrap();
+        let found = read.features.rows().find(|r| r.value(0).to_value() == Value::Text("raised".into())).unwrap();
+        assert_eq!(found.zm(), Some(&zm), "{}", theirs.display());
+    }
+}

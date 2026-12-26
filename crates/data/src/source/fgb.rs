@@ -548,7 +548,7 @@ impl FgbSource {
                 _ => None,
             };
             let held = body.as_ref().map_or(0, Vec::capacity);
-            part_kept += usize::from(super::split::push(rows, feature, part, body.as_deref(), held)?);
+            part_kept += usize::from(super::split::push(rows, feature, part, body.as_deref(), held, false)?);
         }
         rows.finish()?;
         out.notes.extend(super::unlocated_area_note(unlocated));

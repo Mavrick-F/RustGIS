@@ -146,7 +146,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         let src = postgis::PostgisSource::open_for_editing(std::sync::Arc::clone(&conn), t, edit.origin.family, edit.origin.crs.as_deref())
             .map_err(err)?;
         let rows = changes.insert_rows.clone();
-        let without_zm = super::saved_zm_note(super::unsaved_zm(&changes), &super::saved_target(&name, &table));
+        let without_zm = super::saved_zm_note(super::unsaved_zm(&changes), (false, false), &super::saved_target(&name, &table));
         let edits = rustgis_data::source::edits::Edits { updates: changes.updates, deletes: changes.deletes, inserts: changes.inserts };
         // In the system the layer holds its geometry in: the table's own, longitude/latitude for
         // a layer a project saved before RustGIS kept a table's own coordinates, or another (the

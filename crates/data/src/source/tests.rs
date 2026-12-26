@@ -4946,8 +4946,9 @@ fn geopackage_flatgeobuf_and_geoparquet_visit_what_a_whole_read_gives() {
     assert_eq!((rows, summary.skipped), (whole.features, 1));
 }
 
-/// GeoPackage (desktop and web readers) and GeoParquet tables that declare Z or M for every
-/// geometry say they lose them, counting the features; the same tables declaring 2D say nothing.
+/// GeoParquet tables that declare Z or M for every geometry say they lose them, counting the features;
+/// the same tables declaring 2D say nothing, and nor does a GeoPackage, which keeps them (desktop and
+/// web readers).
 #[test]
 fn declared_z_and_m_are_said_and_counted() {
     let d = tempfile::tempdir().unwrap();
@@ -4960,11 +4961,8 @@ fn declared_z_and_m_are_said_and_counted() {
     let mem = |path: &Path| gpkg_mem::GpkgMemSource::open_shared(Shared(Arc::new(std::fs::read(path).unwrap())), None).unwrap();
     assert!(quiet(mem(&gpkg).info()));
     rusqlite::Connection::open(&gpkg).unwrap().execute("UPDATE gpkg_geometry_columns SET z = 1", []).unwrap();
-    let info = open_path(&gpkg, None).unwrap().info().clone();
-    assert!(says(&info), "{:?}", info.notes);
-    // The web reader doesn't scan for the count, and says so without one.
-    let info = mem(&gpkg).info().clone();
-    assert!(info.zm_dropped && info.notes.says(&crate::zm_note(None)), "{:?}", info.notes);
+    assert!(quiet(open_path(&gpkg, None).unwrap().info()));
+    assert!(quiet(mem(&gpkg).info()));
 
     let parquet = d.path().join("grid.parquet");
     write_parquet_typed(&parquet, false, r#"["Point"]"#);
@@ -5284,8 +5282,7 @@ fn gpkg_tables(path: &Path) -> Vec<String> {
 
 /// A table's count is the one GDAL keeps in `gpkg_ogr_contents`, when it keeps one with the
 /// triggers that keep it up to date, so a large table isn't scanned to count it (#2849); else its
-/// rows are counted, as before. A table with Z or M on every geometry is still scanned, as that
-/// scan also counts its geometries.
+/// rows are counted, as before. A table with Z or M on every geometry is no exception.
 #[test]
 fn geopackage_count_is_the_one_gdal_keeps_when_it_keeps_one() {
     let workspace = tempfile::tempdir().unwrap();
@@ -5344,8 +5341,8 @@ fn geopackage_count_is_the_one_gdal_keeps_when_it_keeps_one() {
         (
             "z on every geometry",
             format!("{kept} INSERT INTO gpkg_ogr_contents VALUES ('parcels', 250000); UPDATE gpkg_geometry_columns SET z = 1;"),
-            3,
-            false,
+            250_000,
+            true,
         ),
     ];
     for (case, sql, count, is_kept) in cases {

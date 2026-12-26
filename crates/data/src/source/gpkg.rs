@@ -336,9 +336,9 @@ impl GpkgSource {
     }
 
     /// Opens a feature table (`layer`, else the first) on an open database from its metadata,
-    /// noting what reading changes: an unknown coordinate system, other tables, Z or M values
-    /// dropped. `id` identifies the file for later traversals. On-disk sources capture it before
-    /// opening; an upload identifies its private copy.
+    /// noting what reading changes: an unknown coordinate system, other tables. `id` identifies the
+    /// file for later traversals. On-disk sources capture it before opening; an upload identifies
+    /// its private copy.
     /// `path` is the file as the caller named it, made absolute. SQLite's own name for it resolves symbolic links
     /// (macOS's temporary folder `/var` is `/private/var`), so it isn't the path to record.
     fn open_conn(conn: Connection, path: &Path, layer: Option<&str>, id: Option<(u64, u64)>) -> Result<Self> {
@@ -424,31 +424,12 @@ impl GpkgSource {
                 && rtree.as_ref().is_some_and(|rt| has_rtree_keys(&conn, rt))
         });
         let extent = native.map(|e| reproject.extent_to_lonlat(&e)).unwrap_or(Extent::EMPTY);
-        // Z and M are 0 (none), 1 (every geometry) or 2 (optional: looked for in the first rows).
-        let zm: Option<(i64, i64)> = conn
-            .query_row("SELECT z, m FROM gpkg_geometry_columns WHERE table_name = ?1 AND column_name = ?2", [&table, &geom], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .ok();
         // Rows: the count GDAL keeps ([`kept_count`]), so a large table isn't scanned to count it
-        // (#2849), else counted. With Z or M declared for every geometry, also the rows with one
-        // (what the note on them counts), in the same scan. Counting geometries reads every blob,
-        // so only then.
-        let mandatory = zm.is_some_and(|(z, m)| z == 1 || m == 1);
-        let counted = if mandatory { format!("COUNT({})", quote(&geom)) } else { "0".into() };
-        let kept = if mandatory { None } else { kept_count(&conn, &table) };
-        // The rows, and the geometries when `mandatory`.
-        let counts: Option<(i64, Option<i64>)> = match kept {
-            Some(n) => Some((n, None)),
-            None => conn
-                .query_row(&format!("SELECT COUNT(*), {counted} FROM {}", quote(&table)), [], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                })
-                .ok()
-                .map(|(n, g)| (n, mandatory.then_some(g))),
-        };
-        let count = counts.and_then(|(n, _)| u64::try_from(n).ok());
-        let geometries = counts.and_then(|(_, g)| g).and_then(|g| u64::try_from(g).ok());
+        // (#2849), else counted.
+        let kept = kept_count(&conn, &table);
+        let count = kept
+            .or_else(|| conn.query_row(&format!("SELECT COUNT(*) FROM {}", quote(&table)), [], |r| r.get::<_, i64>(0)).ok())
+            .and_then(|n| u64::try_from(n).ok());
         let geometry_type = match geom_type.to_ascii_uppercase().as_str() {
             "POINT" | "MULTIPOINT" => GeometryType::Point,
             "LINESTRING" | "MULTILINESTRING" | "CURVE" | "MULTICURVE" => GeometryType::Polyline,
@@ -493,35 +474,7 @@ impl GpkgSource {
         if src.info.geometry_type == GeometryType::None {
             src.info.geometry_type = src.peek_kind();
         }
-        match zm {
-            // Every geometry has them.
-            Some((z, m)) if z == 1 || m == 1 => src.info.drop_zm(geometries),
-            Some((z, m)) if z == 2 || m == 2 => match src.peek_zm() {
-                Some(true) => src.info.drop_zm(None),
-                Some(false) => {}
-                None => src.info.notes.push("couldn't tell whether it has Z or M values, which RustGIS doesn't keep"),
-            },
-            _ => {}
-        }
         Ok(src)
-    }
-
-    /// Whether any of the first few geometries has Z or M values (a query that stops there);
-    /// `None` when they can't be read.
-    fn peek_zm(&self) -> Option<bool> {
-        let guard = self.conn.lock().ok()?;
-        let conn = guard.as_ref()?;
-        let sql = format!("SELECT {g} FROM {t} WHERE {g} IS NOT NULL LIMIT 16", g = quote(&self.geom), t = quote(&self.table));
-        let mut st = conn.prepare(&sql).ok()?;
-        let mut rows = st.query([]).ok()?;
-        while let Some(r) = rows.next().ok()? {
-            if let Ok(ValueRef::Blob(b)) = r.get_ref(0)
-                && split_blob(b).is_some_and(|(_, body)| wkb::has_zm(body))
-            {
-                return Some(true);
-            }
-        }
-        Some(false)
     }
 
     /// The geometry type of a table declared as plain `GEOMETRY`, from its first few rows (a
@@ -775,7 +728,7 @@ impl GpkgSource {
                 if piecewise {
                     pending_progress = pending_progress.saturating_add(1);
                 }
-                let (cells, decoded) = feature_workspace(r, fields);
+                let (cells, decoded) = feature_workspace(r, fields, true);
                 if cells.saturating_add(decoded) > left {
                     return Err(area_too_large());
                 }
@@ -941,7 +894,15 @@ impl GpkgSource {
             return Ok(Row::Skip);
         }
         let part = keep_geometry && wkb::drops_members(body, &placed.geometry);
-        Ok(Row::Feature(Feature::new(id, keep_geometry.then_some(placed.geometry), attrs()?), part))
+        let shape = if keep_geometry {
+            // Its places are kept as the file has them, so each vertex keeps its height and measure.
+            let (shape, infinite) = wkb::shape(placed.geometry, body)?;
+            out.notes.count_infinite_zm(infinite.into());
+            Some(shape)
+        } else {
+            None
+        };
+        Ok(Row::Feature(Feature::with_shape(id, shape, attrs()?), part))
     }
 }
 
@@ -1468,7 +1429,7 @@ impl GpkgSource {
             crate::progress::step(1)?;
             let decoder = if let Some(check) = workspace {
                 let st = r.as_ref();
-                let (cells, decoded) = feature_workspace(r, fields);
+                let (cells, decoded) = feature_workspace(r, fields, keep_geometry);
                 let rest = cache_bytes.saturating_add(cells).saturating_add(counts).saturating_add(lengths);
                 let statement = if guarded {
                     prepared_bytes
@@ -1500,7 +1461,7 @@ impl GpkgSource {
                         Ok(ValueRef::Blob(blob)) if part => split_blob(blob).map(|(_, body)| body),
                         _ => None,
                     };
-                    part_kept += usize::from(super::split::push(sink, f, part, body, decoder)?);
+                    part_kept += usize::from(super::split::push(sink, f, part, body, decoder, true)?);
                 }
                 Row::Skip => {}
                 Row::Bad => out.skipped += 1,
@@ -1511,8 +1472,9 @@ impl GpkgSource {
     }
 }
 
-/// SQLite's row buffers and the Rust allocations needed to decode them.
-fn feature_workspace(r: &rusqlite::Row<'_>, fields: &[Field]) -> (usize, usize) {
+/// SQLite's row buffers and the Rust allocations needed to decode them, with the heights and
+/// measures only when the geometry is kept.
+fn feature_workspace(r: &rusqlite::Row<'_>, fields: &[Field], keep_geometry: bool) -> (usize, usize) {
     use crate::memory::allocation_block as block;
     let st = r.as_ref();
     let cells = (0..st.column_count()).fold(0usize, |bytes, col| {
@@ -1523,7 +1485,10 @@ fn feature_workspace(r: &rusqlite::Row<'_>, fields: &[Field]) -> (usize, usize) 
         bytes.saturating_add(held)
     });
     let geometry = match r.get_ref(1) {
-        Ok(ValueRef::Blob(blob)) if !is_whole_empty_blob(blob) => split_blob(blob).map_or(0, |(_, body)| wkb::decode_workspace(body)),
+        Ok(ValueRef::Blob(blob)) if !is_whole_empty_blob(blob) => {
+            let workspace = if keep_geometry { wkb::shape_workspace } else { wkb::decode_workspace };
+            split_blob(blob).map_or(0, |(_, body)| workspace(body))
+        }
         _ => 0,
     };
     let text = fields.iter().enumerate().filter_map(|(k, f)| match r.get_ref(k + 2) {
@@ -1716,14 +1681,14 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 const WGS84_WKT: &str = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]";
 
 /// A geometry as a GeoPackage blob: the `GP` header (little-endian, WGS 84, an XY envelope) and
-/// the WKB. Points of a multipoint layer are written as one-point multipoints. `extent` is the
-/// geometry's box.
-fn blob(g: &crate::Geometry, extent: &Extent, multi_points: bool, srs_id: i32) -> Vec<u8> {
+/// the WKB, with the heights and measures `zm` of its vertices. Points of a multipoint layer are
+/// written as one-point multipoints. `extent` is the geometry's box.
+fn blob(g: &crate::Geometry, zm: Option<&crate::Zm>, extent: &Extent, multi_points: bool, srs_id: i32) -> Vec<u8> {
     let g = match g {
         crate::Geometry::Point(c) if multi_points => &crate::Geometry::MultiPoint(vec![*c]),
         g => g,
     };
-    header_blob(&wkb::encode(g), extent, srs_id)
+    header_blob(&wkb::encode_with(g, zm), extent, srs_id)
 }
 
 fn header_blob(wkb: &[u8], e: &Extent, srs_id: i32) -> Vec<u8> {
@@ -1842,8 +1807,8 @@ pub(crate) fn write_features_in(
             Err(Redo::MultiPoints) => multi_points = Some(true),
             Err(Redo::Mixed) => mixed = true,
             Err(Redo::Renumber) => keep_ids = false,
-            Ok((layout, extent)) => {
-                finish(&conn, &layout, extent, pinned)?;
+            Ok((layout, held)) => {
+                finish(&conn, &layout, &held, pinned)?;
                 install(conn, tmp, path)?;
                 return Ok(GpkgWritten {
                     table: layout.table,
@@ -1860,7 +1825,7 @@ pub(crate) fn write_features_in(
 
 /// Feeds the features into the table `make` creates on `conn`, made once the first run shows
 /// whether a point layer holds multipoints (unless `multi_points` already says), its column one
-/// for any kind of geometry when `mixed`: the table and the extent of what went in, or what the
+/// for any kind of geometry when `mixed`: the table and what went in, or what the
 /// export must start again for. With `keep_ids` each feature keeps its id.
 fn fill(
     conn: &Connection,
@@ -1869,8 +1834,8 @@ fn fill(
     keep_ids: bool,
     make: &mut dyn FnMut(bool, bool, &[crate::Feature]) -> Result<Layout>,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[crate::Feature]) -> Result<()>) -> Result<()>,
-) -> Result<std::result::Result<(Layout, Extent), Redo>> {
-    let (mut layout, mut extent, mut redo) = (None, Extent::EMPTY, None);
+) -> Result<std::result::Result<(Layout, Held), Redo>> {
+    let (mut layout, mut held, mut redo) = (None, Held::default(), None);
     let mut boxes = Vec::new();
     let fed = feed(&mut |features| {
         // An empty run (a chunk a definition query emptied) says nothing about the rows to come:
@@ -1885,7 +1850,7 @@ fn fill(
             layout = Some(make(multi, mixed, features)?);
         }
         let Some(l) = layout.as_ref() else { return Err(DataError::Format("GeoPackage: no table to write".into())) };
-        redo = insert(conn, l, features.iter().map(crate::Feature::as_row), keep_ids, &mut boxes, &mut extent)?;
+        redo = insert(conn, l, features.iter().map(crate::Feature::as_row), keep_ids, &mut boxes, &mut held)?;
         match redo {
             // Stops the traversal; the export starts again.
             Some(_) => Err(DataError::Format("GeoPackage: starting again".into())),
@@ -1901,7 +1866,7 @@ fn fill(
                 None => make(multi_points.unwrap_or(false), mixed, &[])?,
             };
             fill_index(conn, &layout, &mut boxes)?;
-            Ok(Ok((layout, extent)))
+            Ok(Ok((layout, held)))
         }
     }
 }
@@ -1978,13 +1943,42 @@ fn build(conn: &Connection, ds: &crate::Dataset, name: &str, crs: Crs, pinned: O
     let keep_ids = ds.features.rows().all(|f| i64::try_from(f.id()).is_ok() && seen.insert(f.id()));
     // The table is made for the whole layer, so nothing should need doing again; should a
     // feature not fit after all, the export fails rather than leave it out.
-    let (mut boxes, mut extent) = (Vec::new(), Extent::EMPTY);
-    if insert(conn, &layout, ds.features.rows(), keep_ids, &mut boxes, &mut extent)?.is_some() {
+    let (mut boxes, mut held) = (Vec::new(), Held::default());
+    if insert(conn, &layout, ds.features.rows(), keep_ids, &mut boxes, &mut held)?.is_some() {
         return Err(DataError::Format("GeoPackage: a feature doesn't fit the table chosen for the layer".into()));
     }
     fill_index(conn, &layout, &mut boxes)?;
-    finish(conn, &layout, extent, pinned)?;
+    finish(conn, &layout, &held, pinned)?;
     Ok(layout.table)
+}
+
+/// What the rows written to a feature table hold: what its records say of it.
+#[derive(Default)]
+struct Held {
+    extent: Extent,
+    /// Rows with a geometry, and how many of those have heights and measures.
+    geometries: u64,
+    z: u64,
+    m: u64,
+}
+
+impl Held {
+    fn add(&mut self, f: crate::RowRef<'_>, zm: Option<&crate::Zm>, extent: &Extent) {
+        self.extent = self.extent.union(extent);
+        self.geometries += u64::from(f.geometry().is_some());
+        self.z += u64::from(zm.is_some_and(|zm| zm.z().is_some()));
+        self.m += u64::from(zm.is_some_and(|zm| zm.m().is_some()));
+    }
+
+    /// The `z` and `m` of `gpkg_geometry_columns`: 0 when no geometry has them, 1 when every one
+    /// does, 2 when some do.
+    fn declared(&self) -> [i64; 2] {
+        [self.z, self.m].map(|n| match n {
+            0 => 0,
+            n if n == self.geometries => 1,
+            _ => 2,
+        })
+    }
 }
 
 /// A feature table being written: its names, and what its rows hold.
@@ -2047,7 +2041,7 @@ fn page_size(fields: &[Field], first: &[crate::RowRef<'_>]) -> Option<usize> {
         .take(PAGE_SAMPLE)
         .map(|f| {
             // The geometry with its blob header, and about what each value takes.
-            let geometry = f.geometry().map_or(0, |g| 40 + wkb::wkb_size(g));
+            let geometry = f.geometry().map_or(0, |g| 40 + wkb::wkb_size(g, f.zm()));
             let values = f.values().take(fields.len()).map(|v| match v {
                 crate::ValueRef::Null => 1,
                 crate::ValueRef::Text(s) => 2 + s.len(),
@@ -2224,7 +2218,7 @@ enum Redo {
     Renumber,
 }
 
-/// Inserts features into the table [`create`] made, grows `extent` to hold their geometry, and
+/// Inserts features into the table [`create`] made, adds them to `held`, and
 /// puts the box of each one with a place in `boxes` for [`fill_index`] to load, loading them
 /// whenever [`INDEX_BATCH`] are waiting; the caller loads the rest at the end. With `keep_ids`
 /// each keeps its id; otherwise SQLite numbers it. Stops at the first feature the table as made
@@ -2236,7 +2230,7 @@ fn insert<'a>(
     features: impl IntoIterator<Item = crate::RowRef<'a>>,
     keep_ids: bool,
     boxes: &mut Vec<IndexBox>,
-    extent: &mut Extent,
+    held: &mut Held,
 ) -> Result<Option<Redo>> {
     use rusqlite::types::Value as Sql;
     let Layout { columns, fields, has_geom, multi_points, srs_id, table_q: t, geom_q: g, fid_q: i, .. } = layout;
@@ -2267,9 +2261,12 @@ fn insert<'a>(
         row.push(id);
         // The geometry's box, for its blob, the table's extent and the index.
         let e = f.geometry().map_or(Extent::EMPTY, crate::Geometry::extent);
-        *extent = extent.union(&e);
+        // A list with no value in it isn't written: read back as none, it would leave the table
+        // needing what the row lacks.
+        let zm = f.zm().map(crate::Zm::valued).transpose().map_err(|_| wkb::no_memory_for_zm())?.flatten();
+        held.add(f, zm.as_deref(), &e);
         if has_geom {
-            row.push(f.geometry().map(|x| Sql::Blob(blob(x, &e, multi_points, srs_id))).unwrap_or(Sql::Null));
+            row.push(f.geometry().map(|x| Sql::Blob(blob(x, zm.as_deref(), &e, multi_points, srs_id))).unwrap_or(Sql::Null));
         }
         for (k, fd) in fields.iter().enumerate() {
             row.push(sql_value(f.value(k), fd.ty));
@@ -2349,19 +2346,19 @@ fn fill_index(conn: &Connection, layout: &Layout, boxes: &mut Vec<IndexBox>) -> 
 }
 
 /// [`register`]s the table, in a new file, and commits.
-fn finish(conn: &Connection, layout: &Layout, extent: Extent, pinned: Option<i64>) -> Result<()> {
-    register(conn, layout, extent, pinned, None)?;
+fn finish(conn: &Connection, layout: &Layout, held: &Held, pinned: Option<i64>) -> Result<()> {
+    register(conn, layout, held, pinned, None)?;
     conn.execute_batch("COMMIT;").map_err(err)
 }
 
-/// Records the table in the GeoPackage's contents with its `extent` (identified by its table
+/// Records the table in the GeoPackage's contents with what it `held` (identified by its table
 /// name, numbered if another table already has that identifier) and adds the triggers that keep its
 /// spatial index in step with edits. Its `last_change` is the `pinned` time ([`pinned_time`]) or
 /// now, and past the `last_change` of the table it `replaced`, if any.
-fn register(conn: &Connection, layout: &Layout, extent: Extent, pinned: Option<i64>, replaced: Option<&str>) -> Result<()> {
+fn register(conn: &Connection, layout: &Layout, held: &Held, pinned: Option<i64>, replaced: Option<&str>) -> Result<()> {
     let Layout { table, geom, has_geom, geom_type, srs_id, table_q: t, geom_q: g, fid_q: i, rtree_q: rt, .. } = layout;
     let (has_geom, srs_id) = (*has_geom, *srs_id);
-    let e = extent;
+    let e = held.extent;
     let bounds: [Option<f64>; 4] = if e.is_empty() { [None; 4] } else { [Some(e.min_x), Some(e.min_y), Some(e.max_x), Some(e.max_y)] };
     let srs: Option<i64> = has_geom.then_some(i64::from(srs_id));
     // The table's name, numbered when another table of an existing GeoPackage has it as its
@@ -2403,9 +2400,10 @@ fn register(conn: &Connection, layout: &Layout, extent: Extent, pinned: Option<i
     )
     .map_err(err)?;
     if has_geom {
+        let [z, m] = held.declared();
         conn.execute(
-            "INSERT INTO gpkg_geometry_columns (table_name, column_name, geometry_type_name, srs_id, z, m) VALUES (?1, ?2, ?3, ?4, 0, 0)",
-            rusqlite::params![table, geom, geom_type, srs_id],
+            "INSERT INTO gpkg_geometry_columns (table_name, column_name, geometry_type_name, srs_id, z, m) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![table, geom, geom_type, srs_id, z, m],
         )
         .map_err(err)?;
         // The GeoPackage 1.4 triggers that keep the index in step with edits.
@@ -2620,6 +2618,9 @@ fn err(e: rusqlite::Error) -> DataError {
 fn not_gpkg(e: rusqlite::Error) -> DataError {
     DataError::Format(format!("not a GeoPackage: {e}"))
 }
+
+#[cfg(test)]
+mod zm_tests;
 
 #[cfg(test)]
 mod tests {

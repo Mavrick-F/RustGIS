@@ -1707,8 +1707,7 @@ of **Choose Layers**, starting at **Link to the file** if any table would be lin
 answer is untouched, a note says each table follows its own size (a large one is linked, a small
 one copied); clicking either answer sends it for every table. A GeoPackage table's size is the
 feature count GDAL keeps in `gpkg_ogr_contents`, when the file has one along with the triggers GDAL
-keeps it up to date by, so a large table isn't scanned to count it; otherwise its rows are counted
-(a table with Z or M on every geometry is always counted, as that also counts its geometries). A
+keeps it up to date by, so a large table isn't scanned to count it; otherwise its rows are counted. A
 linked layer shows "(linked)" after its name in Layers, and Package Project
 names the layers it leaves linked to files outside the package. LiDAR is always linked, and a `.json`
 file (which may be a city model) isn't asked about: it is linked or copied by the size rule above,

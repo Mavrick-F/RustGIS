@@ -92,7 +92,7 @@ pub mod zip_range;
 pub use date::{Date, DateTime};
 pub use geometry::{AMBIGUOUS_WHY, Geometry, GeometryType, Measure, VertexId, ambiguous_area_message, pole_loop_count, pole_loop_message};
 pub use geometry_z::{CoordZ, GeometryZ, Inserted};
-pub use row_access::{PerVertex, RowRef, RowsIter, SavedValues, Values};
+pub use row_access::{LeftOutZm, PerVertex, RowRef, RowsIter, SavedValues, Values};
 pub use rustgis_geom::{Coord, Extent};
 pub use shape::{Shape, Zm, ZmDrops, ZmError};
 pub use value::{Field, FieldType, Value, ValueRef};
@@ -1541,6 +1541,7 @@ impl ZmHeld {
     pub fn of(format: &str) -> ZmHeld {
         match format.to_ascii_lowercase().as_str() {
             "geojson" | "json" => ZmHeld::Heights,
+            "gpkg" => ZmHeld::Both,
             _ => ZmHeld::Neither,
         }
     }

@@ -529,7 +529,14 @@ fn add(out: &mut Batch, from: Batch) {
             crate::source::unread_dates_by(into, k, n);
         }
     }
-    out.notes.extend(from.notes);
+    for note in from.notes.into_vec() {
+        match note.tally.as_deref() {
+            Some(crate::loss::Tally { counted: crate::loss::Counted::InfiniteZm, count, .. }) => {
+                out.notes.count_infinite_zm(count.unwrap_or(0));
+            }
+            _ => out.notes.push(note),
+        }
+    }
 }
 
 #[cfg(test)]
