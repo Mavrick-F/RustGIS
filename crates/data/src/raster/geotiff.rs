@@ -5017,7 +5017,8 @@ mod tests {
             ("Float32", rgba("Float32", [0.1, 0.2, 0.3], [1.0, 0.5, 1.0])),
             ("UInt8, five bands, NaN colour", {
                 let mut r = rgba("UInt8", [1.0, nan, 2.0], [255.0, 128.0, 255.0]);
-                r.bands.push(r.bands[1].clone());
+                let second = r.bands[1].clone();
+                r.bands.push(second);
                 r
             }),
         ];

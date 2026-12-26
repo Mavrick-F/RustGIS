@@ -915,9 +915,8 @@ fn raster_bytes<'a>(projects: impl Iterator<Item = &'a Project>, seen: &mut Hash
             bytes = bytes.saturating_add(exclusions.held_bytes() as u64);
         }
         let Some(raster) = layer.raster.as_ref() else { continue };
-        if let Some(data) =
-            raster.preview_ok("counting the resident allocation").filter(|data| seen.insert(std::sync::Arc::as_ptr(data) as usize))
-        {
+        // By the cells' allocation, not the raster's: a scan moved or renamed shares its cells with the raster Undo keeps.
+        if let Some(data) = raster.preview_ok("counting the resident allocation").filter(|data| seen.insert(data.bands.allocation())) {
             let pixels = data.bands.iter().fold(0usize, |n, band| n.saturating_add(band.data.capacity().saturating_mul(size_of::<f32>())));
             bytes = bytes.saturating_add(pixels as u64);
         }
@@ -1711,6 +1710,28 @@ mod tests {
         }
         assert_eq!(session.undo_depth(), 5);
         assert!(!session.notices_since(mark).iter().any(|n| n.text.contains("older steps are dropped")));
+    }
+
+    /// #5876: a moved scan shares its cells with the step Undo keeps, so the step costs the budget no pixels.
+    #[test]
+    fn a_moved_scan_costs_the_undo_budget_no_pixels() {
+        let mut session = raster_session(1 << 30);
+        let id = session.map().layer_by_name("grid").unwrap().id;
+        let layer = session.map_mut().layer_mut(id).and_then(|l| l.raster.as_mut()).unwrap();
+        layer.placement = Some([0.0, 0.0, 4.0, 4.0]);
+        let mut scan = layer.preview_ok("test fixture").unwrap().as_ref().clone();
+        scan.georeferenced = false;
+        layer.data = Some(rustgis_data::raster::LayerPixels::new(std::sync::Arc::new(scan)));
+        let moved = |session: &mut Session, east: f64| {
+            session.run("raster.moveScan", &json!({"layer": "grid", "extent": [0.0, 0.0, east, 4.0]})).unwrap();
+        };
+        moved(&mut session, 5.0);
+        // Less than one copy of the 16 KiB of pixels above the steps' own records: four moves fit only if none is charged.
+        session.undo_memory.limit = (8 << 10) + 4 * super::step_bytes(session.undo.last().unwrap());
+        for east in 6..9 {
+            moved(&mut session, f64::from(east));
+        }
+        assert_eq!(session.undo_depth(), 4, "every move kept: the cells are held once");
     }
 
     /// Memory planned so the open rows and one copy of them fit with `spare` bytes over,

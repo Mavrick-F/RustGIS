@@ -59,6 +59,10 @@ pub fn commands() -> Vec<C> {
             .params(
             r#"{"layer": raster name|id, "points"?: [[column, row, lon, lat], …] (column and row in the file's pixels, also for a raster read reduced; two or more; each may end with on?: false to leave that point out; with "transform": [column, row, x, y, on?]), "extent"?: [minX, minY, maxX, maxY] in degrees, or in crs when given, | "view" (the map view, in the map's own system on a flat map of the Earth, so the raster fills the view as drawn); not with transform, "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (fits the points and warps the raster onto a north-up grid covering the warped image; without it the points and extent only shift and scale the grid), "pointsCrs"?: EPSG code or "EPSG:n" of the points' x and y (default 4326; with transform only, not with an extent), "crs"?: the output's (default pointsCrs); with an extent of four numbers, their system and the result's, "resampling"?: "nearest"|"bilinear"|"cubic" (default bilinear), "cellSize"?: output units (default about the source pixel's size on the ground), "name"?: new layer for the result (default replaces the layer's raster; on a fitted scan, with transform and no keepSource or path, the new layer is made from its file and the scan stays as it is), "path"?: "*.tif" (also writes the warp as a cloud-optimised GeoTIFF), "keepSource"?: true (a scan with no coordinates, with transform: the layer keeps its file and the fit and is warped from them again, so a second fit starts from the file and the project saves the fit, not the warped pixels; not with name or path); resampling, cellSize, name, path and keepSource with transform only; with keepSource, or a name on a fitted scan, the answer carries rmse and residuals as raster.gcpFit gives them}"#,
         ),
+        // A scan laid over another box stays a scan: `raster.georeference` with an extent makes a raster with coordinates of its own.
+        C::new("raster.moveScan", "Move Scan", "Imagery › Alignment", move_scan).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
+            r#"{"layer": raster name|id (a scan laid over the map: with no coordinates of its own and not fitted to control points), "extent": [west, south, east, north] in degrees, the box to lay it over (each west below its east, each south below its north, latitudes within ±90, longitudes within ±720)} Answers the layer and the box. The scan stays a scan: it reopens in the box, and Apply Control Points fits it again from its file."#,
+        ),
         C::new("raster.project", "Project Raster", "Analyze › Raster", project_raster).inputs(project_inputs).roles(&[]).effects(crate::policy::Effects::NONE).null_path_in_memory().params(
             r#"{"layer": raster name|id, "crs"?: EPSG code or "EPSG:n" of the output (default the layer's), "cellSize"?: number or [x, y] in the output's units (default about the layer's pixel there), "origin"?: [x, y] a cell corner falls on (default [0, 0], so grids of the same cellSize line up), "extent"?: polygon layer (its selected or all features' bounds) | [west, south, east, north] in degrees | "view" (default the layer's footprint), "grid"?: raster layer whose coordinate system, cells and extent are taken exactly (instead of crs, cellSize, origin and extent), "resampling"?: "nearest" (default) | "bilinear" | "cubic" | "average" (the mean of the pixels whose centres fall in a cell) | "mode" (their most frequent value, the least of those tied), "name"?: new layer (default "<layer> projected"), "path"?: GeoTIFF to write it to}"#,
         ),
@@ -354,6 +358,56 @@ fn georeference(s: &mut Session, p: &Value) -> CmdResult {
     let e = ready.preview_ok("finding the bounds of the placed scan").ok_or("the placed raster has no pixels")?.extent();
     let v = replace_layer(s, &layer, ready)?;
     Ok(json!({"layer": v["layer"], "extent": [e.min_x, e.min_y, e.max_x, e.max_y]}))
+}
+
+/// The box `raster.moveScan` lays a scan over: four finite degrees, each west below its east and south below its north,
+/// latitudes within ±90 (a scan can't lie past a pole).
+fn scan_box_param(p: &Value) -> Result<[f64; 4], String> {
+    let a = p.get("extent").and_then(Value::as_array).ok_or("extent is [west, south, east, north] in degrees")?;
+    let [w, south, e, north] = a
+        .iter()
+        .map(|v| v.as_f64().filter(|v| v.is_finite()))
+        .collect::<Option<Vec<f64>>>()
+        .and_then(|n| <[f64; 4]>::try_from(n).ok())
+        .ok_or("extent is four numbers: [west, south, east, north] in degrees")?;
+    if !(w < e && south < north) {
+        return Err("extent is [west, south, east, north]: each west below its east and each south below its north".into());
+    }
+    if south < -90.0 || north > 90.0 {
+        return Err("extent's latitudes are within -90 and 90".into());
+    }
+    // The map repeats the world: a box across the antimeridian reads past 180, but never by many worlds.
+    if w < -720.0 || e > 720.0 {
+        return Err("extent's longitudes are within -720 and 720".into());
+    }
+    Ok([w, south, e, north])
+}
+
+/// `raster.moveScan`: lays a scan over another longitude/latitude box (#5876). It stays a scan: its placement is the new
+/// box, so it reopens there and a fit starts again from its file, which `raster.georeference` with an extent doesn't leave.
+/// No pixel is copied: the raster that describes where the scan lies is a new one, and it shares its bands with the one Undo
+/// holds (`Bands` is copy on write), so the command is a few field writes and runs on the UI thread with nothing to cancel.
+fn move_scan(s: &mut Session, p: &Value) -> CmdResult {
+    let name = raster_name(s.map(), p)?.to_string();
+    let bbox = scan_box_param(p)?;
+    let id = s.map().layer_by_name(&name).map(|l| l.id).ok_or_else(|| format!("no raster layer '{name}'"))?;
+    let rl = s.map().layer(id).and_then(|l| l.raster.as_ref()).ok_or_else(|| format!("no raster layer '{name}'"))?;
+    if rl.georef.is_some() {
+        return Err(format!(
+            "{name} is fitted to its control points: Apply Control Points fits it again from its file, and Undo puts it back where it was"
+        ));
+    }
+    let held = rl.data.as_ref().ok_or_else(|| format!("{name}: its pixels aren't loaded"))?.preview_ok("moving the scan");
+    if rl.placement.is_none() || held.georeferenced {
+        return Err(format!("{name} is not a scan laid over the map: only one with no coordinates of its own is moved"));
+    }
+    let rl = s.map_mut().layer_mut(id).and_then(|l| l.raster.as_mut()).ok_or("no such layer")?;
+    let (data, placed) =
+        rl.data.take().ok_or("the scan's pixels aren't loaded")?.updated_anew("laying the scan over its new box", |scan| scan.place(bbox));
+    rl.data = Some(data);
+    placed.map_err(|e| format!("{name}: {e}"))?;
+    rl.placement = Some(bbox);
+    Ok(json!({"layer": id, "extent": bbox}))
 }
 
 /// A pan or zoom during Fit To Map View can change the placement even

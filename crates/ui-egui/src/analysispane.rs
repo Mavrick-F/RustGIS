@@ -126,6 +126,9 @@ pub struct Workflow {
     georef_edit: Option<usize>,
     /// The row the user selected by clicking one of its marks (#5794).
     georef_selected: Option<usize>,
+    /// The scan the Move Scan toggle is on for (#5876): its map's and its layer's instance. Only while the section shows that
+    /// scan and nothing waits for a click; see [`georef_move_active`].
+    georef_move: Option<(u64, u64)>,
     /// The row the pointer is over in the table, and the row of the mark it is over on the map, as of the last frame (#5794).
     georef_hover_row: Option<usize>,
     georef_hover_mark: Option<usize>,
@@ -1307,6 +1310,7 @@ fn georef_edit_after_removal(w: &mut Workflow, removed: Option<usize>) {
 pub(crate) fn georef_end_edit_and_selection(w: &mut Workflow) {
     georef_end_edit(w);
     w.georef_selected = None;
+    w.georef_move = None;
 }
 
 /// The scan a mark's drag was started on: its map, its layer and whether it is fitted, as the marks are placed by that. The
@@ -1320,6 +1324,73 @@ pub(crate) fn georef_drag_target(app: &RustGisApp) -> Option<(u64, u64, bool, us
     Some((app.session.map().instance_id(), layer.instance_id(), raster.georef.is_some(), pixels))
 }
 
+/// The scan the Georeference section can move by hand (#5876): the section's raster when it is a scan laid over the map and not
+/// fitted (it has a placement and no coordinates of its own). Its id, its map's and layer's instances, and the box it lies over.
+pub(crate) fn georef_scan_movable(app: &RustGisApp) -> Option<(u32, (u64, u64), [f64; 4])> {
+    let layer = georef_active_raster(app)?;
+    let raster = layer.raster.as_ref()?;
+    let held = raster.data.as_ref()?.preview_ok("checking whether the scan can be moved");
+    if raster.georef.is_some() || held.georeferenced {
+        return None;
+    }
+    Some((layer.id, (app.session.map().instance_id(), layer.instance_id()), raster.placement?))
+}
+
+/// Whether the view lets a scan be moved by hand: the Web Mercator map, facing north and looking straight down, with the Explore tool
+/// (a drag off the scan pans with it; Select draws a box and the other tools have their own). On a globe, a turned or a tilted
+/// map the box on the screen is not the box in degrees.
+pub(crate) fn georef_move_view_ok(app: &RustGisApp) -> bool {
+    georef_move_flat(app) && app.session.tool == rustgis_engine::Tool::Explore
+}
+
+/// The map is Web Mercator, faces north and looks straight down. Any other projection bends meridians or parallels, and the
+/// box read from two corners would not be the one the preview shows.
+fn georef_move_flat(app: &RustGisApp) -> bool {
+    let m = app.session.map();
+    m.projection == rustgis_engine::map::Projection::WebMercator && m.camera.pitch == 0.0 && m.camera.bearing == 0.0
+}
+
+/// The scan being moved by hand, with the box it lies over, while the toggle is on and all it needs holds: the section
+/// shows, the scan is the one the toggle was pressed for and can still be moved, and no pick waits for its clicks (so a
+/// drag never competes with placing a point).
+pub(crate) fn georef_move_active(app: &RustGisApp) -> Option<(u32, [f64; 4])> {
+    let key = app.workflow.georef_move?;
+    let shown = app.ui.shows(crate::RightPane::Workflows) && app.workflow.section == "georeference";
+    let (id, now, bbox) = georef_scan_movable(app)?;
+    (shown && now == key && app.workflow.pick.is_none() && georef_move_view_ok(app)).then_some((id, bbox))
+}
+
+/// Ends the toggle when what it needs no longer holds: another layer or section, the pane closed, a pick started, the scan
+/// fitted or gone.
+pub(crate) fn georef_move_settle(app: &mut RustGisApp) {
+    if app.workflow.georef_move.is_some() && georef_move_active(app).is_none() {
+        app.workflow.georef_move = None;
+    }
+}
+
+/// The Move Scan toggle: on for the section's scan, ending the pick or the row's Edit that waits for clicks.
+pub(crate) fn georef_toggle_move(app: &mut RustGisApp) {
+    if app.workflow.georef_move.take().is_some() {
+        return;
+    }
+    let Some((_, key, _)) = georef_scan_movable(app) else { return };
+    // The Explore tool pans with a drag off the scan: with Select a drag off it is a box, with another tool the tool's own.
+    if app.session.tool != rustgis_engine::Tool::Explore
+        && let Err(why) = app.run("tool.set", json!({"tool": "explore"}))
+    {
+        app.workflow.error = Some(why);
+        return;
+    }
+    app.workflow.pick = None;
+    app.workflow.georef_edit = None;
+    app.workflow.georef_move = Some(key);
+}
+
+/// Lays the scan `layer` over `bbox` (a drag let go): one command, so one Undo step. Why it can't says so.
+pub(crate) fn georef_move_scan_to(app: &mut RustGisApp, layer: u32, bbox: [f64; 4]) {
+    app.workflow.error = app.run("raster.moveScan", json!({"layer": layer, "extent": bbox})).err();
+}
+
 /// Starts (or, on the row being edited, ends) the edit of row `row`: the next two map clicks, the image point and then the
 /// map point, give it its points again, and no row is added meanwhile.
 fn georef_toggle_edit(w: &mut Workflow, row: usize) {
@@ -1327,6 +1398,7 @@ fn georef_toggle_edit(w: &mut Workflow, row: usize) {
     georef_end_edit(w);
     w.georef_image = None;
     if !ending {
+        w.georef_move = None;
         w.georef_edit = Some(row);
         w.pick = Some(Pick { purpose: GCP_PURPOSE, needed: 2, points: Vec::new() });
     }
@@ -2502,6 +2574,9 @@ fn pick_button(app: &mut RustGisApp, ui: &mut Ui, purpose: &'static str, needed:
     let active = app.workflow.pick.as_ref().is_some_and(|p| p.purpose == purpose) && !editing;
     if ui.selectable_label(active, tl!(label)).clicked() {
         app.workflow.georef_edit = None;
+        if purpose == GCP_PURPOSE {
+            app.workflow.georef_move = None;
+        }
         app.workflow.pick = if active { None } else { Some(Pick { purpose, needed, points: Vec::new() }) };
     }
 }
@@ -3216,6 +3291,20 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         .on_disabled_hover_text(tl!("A local engineering drawing's map has no place on the globe to pick points on"));
                 } else {
                     pick_button(app, ui, GCP_PURPOSE, 2, "Pick on Map");
+                }
+                // A scan laid over the map, not yet fitted, can be put nearer its place by hand first (#5876).
+                if georef_scan_movable(app).is_some() {
+                    let flat = georef_move_flat(app);
+                    let on = app.workflow.georef_move.is_some();
+                    let button = ui
+                        .add_enabled(flat, egui::Button::selectable(on, tl!("Move Scan")))
+                        .on_hover_text(tl!("Drag the scan over the map to move it, or a corner of it to scale it"))
+                        .on_disabled_hover_text(tl!(
+                            "Move Scan needs the Web Mercator map facing north and looking straight down: leave the globe or another projection, Reset North and level the tilt"
+                        ));
+                    if button.clicked() {
+                        georef_toggle_move(app);
+                    }
                 }
                 if ui.button(tl!("Add Row")).on_hover_text(tl!("Type the point's numbers yourself")).clicked() {
                     app.workflow.georef.push((true, Default::default()));
@@ -5895,6 +5984,114 @@ mod tests {
         show_georeference(&mut app, key).unwrap();
         assert!(app.workflow.georef.is_empty());
         assert_eq!(app.workflow.georef_selected, None);
+    }
+
+    /// A scan laid over [10, 20, 14, 22] with no coordinates of its own, as opening one lays it.
+    fn a_scan(app: &mut RustGisApp) -> u32 {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.025, pixel_height: -0.05 };
+        let mut r = Raster::new("page", 40, 20, vec![vec![0.0; 800]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        r.georeferenced = false;
+        r.place([10.0, 20.0, 14.0, 22.0]).unwrap();
+        let mut layer = rustgis_engine::map::RasterLayer::from_path(r, "page.tif");
+        layer.placement = Some([10.0, 20.0, 14.0, 22.0]);
+        app.session.map_mut().add_raster("page", layer)
+    }
+
+    /// #5876: Move Scan is for a scan laid over the map, and it is on for the section's scan only while the section shows it.
+    #[test]
+    fn move_scan_is_for_a_scan_and_ends_with_what_it_needs() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        assert!(georef_scan_movable(&app).is_none(), "a raster with its own coordinates is not moved");
+        let scan = a_scan(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": scan})).unwrap();
+        let (id, _, bbox) = georef_scan_movable(&app).expect("a scan laid over the map");
+        assert_eq!((id, bbox), (scan, [10.0, 20.0, 14.0, 22.0]));
+        assert!(georef_move_active(&app).is_none(), "off until the toggle is pressed");
+        georef_toggle_move(&mut app);
+        assert_eq!(georef_move_active(&app), Some((scan, [10.0, 20.0, 14.0, 22.0])));
+        georef_toggle_move(&mut app);
+        assert!(georef_move_active(&app).is_none(), "the toggle again");
+
+        // Another section, the pane closed, a pick waiting, the layer changed: each ends it.
+        let ends: [fn(&mut RustGisApp); 4] = [
+            |app| app.workflow.section = "rasterFunctions",
+            |app| app.ui.right = None,
+            |app| app.workflow.pick = Some(Pick { purpose: GCP_PURPOSE, needed: 2, points: Vec::new() }),
+            |app| georef_layer_picked(app, "scan A"),
+        ];
+        for end in ends {
+            app.run_ui("ui.georeference", &json!({"layer": scan})).unwrap();
+            georef_toggle_move(&mut app);
+            assert!(georef_move_active(&app).is_some());
+            end(&mut app);
+            georef_move_settle(&mut app);
+            assert!(georef_move_active(&app).is_none() && app.workflow.georef_move.is_none());
+            app.workflow.pick = None;
+        }
+        // Choosing a tool ends it.
+        app.run_ui("ui.georeference", &json!({"layer": scan})).unwrap();
+        georef_toggle_move(&mut app);
+        app.run("tool.set", json!({"tool": "measure"})).unwrap();
+        assert!(app.workflow.georef_move.is_none());
+    }
+
+    /// #5876: Move Scan takes the Explore tool (a drag off the scan is a box with Select and the tool's own with Measure), and
+    /// works on the flat map facing north and looking straight down only: on a globe, a turned or a tilted map the box on the
+    /// screen is not the box in degrees.
+    #[test]
+    fn move_scan_chooses_a_dragging_tool_and_needs_the_flat_map() {
+        let mut app = RustGisApp::with_sample();
+        let scan = a_scan(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": scan})).unwrap();
+        for tool in ["measure", "select"] {
+            georef_move_settle(&mut app);
+            app.workflow.georef_move = None;
+            app.run("tool.set", json!({"tool": tool})).unwrap();
+            georef_toggle_move(&mut app);
+            assert_eq!(app.session.tool, rustgis_engine::Tool::Explore, "{tool}: the toggle chooses the tool that pans");
+            assert!(georef_move_active(&app).is_some(), "{tool}");
+        }
+        app.session.map_mut().camera.pitch = 30.0;
+        assert!(georef_move_active(&app).is_none(), "tilted");
+        georef_move_settle(&mut app);
+        assert!(app.workflow.georef_move.is_none());
+        app.session.map_mut().camera.pitch = 0.0;
+        app.session.map_mut().camera.bearing = 15.0;
+        assert!(georef_move_active(&app).is_none(), "turned");
+        app.session.map_mut().camera.bearing = 0.0;
+        georef_toggle_move(&mut app);
+        assert!(georef_move_active(&app).is_some());
+        app.session.map_mut().projection = rustgis_engine::map::Projection::Globe;
+        assert!(georef_move_active(&app).is_none(), "a globe");
+        // Another flat projection bends meridians or parallels: two corners would not give back the box the preview shows.
+        for code in ["robinson", "EPSG:32613"] {
+            app.session.map_mut().projection = rustgis_engine::map::Projection::Custom(code.into());
+            assert!(georef_move_active(&app).is_none(), "{code}");
+        }
+        app.session.map_mut().projection = rustgis_engine::map::Projection::Engineering;
+        assert!(georef_move_active(&app).is_none(), "a local plane");
+        app.session.map_mut().projection = rustgis_engine::map::Projection::WebMercator;
+        assert!(georef_move_active(&app).is_some(), "Web Mercator again");
+    }
+
+    /// #5876: a pick or a row's Edit that waits for clicks is ended by turning Move Scan on, and a pick or an Edit turns it off:
+    /// a drag never competes with placing a point.
+    #[test]
+    fn move_scan_and_a_pick_never_wait_together() {
+        let mut app = RustGisApp::with_sample();
+        let scan = a_scan(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": scan})).unwrap();
+        type_points(&mut app);
+        georef_toggle_edit(&mut app.workflow, 0);
+        assert!(app.workflow.pick.is_some() && app.workflow.georef_edit.is_some());
+        georef_toggle_move(&mut app);
+        assert!(app.workflow.pick.is_none() && app.workflow.georef_edit.is_none(), "Move Scan ends the Edit");
+        assert!(georef_move_active(&app).is_some());
+        georef_toggle_edit(&mut app.workflow, 0);
+        assert!(app.workflow.georef_move.is_none(), "an Edit ends Move Scan");
     }
 
     /// #5794: the rows emphasised are the hovered row, the row of the hovered mark and the selected one; none outside the

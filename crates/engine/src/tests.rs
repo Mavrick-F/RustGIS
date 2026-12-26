@@ -152,6 +152,9 @@ mod point_clusters;
 #[path = "tests/point_displacement.rs"]
 mod point_displacement;
 
+#[path = "tests/move_scan.rs"]
+mod move_scan;
+
 #[path = "tests/scan_gps.rs"]
 mod scan_gps;
 

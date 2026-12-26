@@ -54,6 +54,7 @@ pub const IMAGERY: Extension = Extension {
         "imagery.mesh",
         "imagery.hostedImagery",
         "raster.georeference",
+        "raster.moveScan",
         "raster.gcpFit",
         "raster.gcpRead",
         "raster.gcpWrite",
