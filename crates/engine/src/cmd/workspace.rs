@@ -285,13 +285,15 @@ pub fn commands() -> Vec<C> {
         C::new("offline.bringBack", "Bring Back Edits", "Data › Offline", super::field::bring_back)
             .roles(&[])
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
-            .params(r#"{"path"?: "*.rgisfield", "data"?: base64 of one, "legacyArea"?: "native User only: explicitly verified home offline area for an entirely ID-less legacy return; cannot override any present or incomplete identity"}"#),
+            .params(r#"{"path"?: "*.rgisfield", "data"?: base64 of one, "legacyArea"?: "native User only: explicitly verified home offline area for an entirely ID-less legacy return; cannot override any present or incomplete identity"}"#)
+            // Writes layer by layer, so one refused at a later layer has written those before.
+            .atomic(),
         C::new("offline.keepRows", "Keep Field Package Rows", "Data › Offline", super::field_changes::keep_rows)
             .read_ahead("Keep Field Package Rows", false, |s, _, _| Ok(super::field_changes::keep_ahead(s).into()))
             .roles(&[])
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view(),
-        C::new("offline.sync", "Sync", "Data › Offline", offline_sync).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"name": offline area}"#),
+        C::new("offline.sync", "Sync", "Data › Offline", offline_sync).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"name": offline area}"#).atomic(),
         C::new("offline.remove", "Remove", "Data › Offline", |s, p| {
             let n = ps(p, "name").ok_or("name is required")?;
             let ai = s.project.offline_areas.iter().position(|a| a.name.eq_ignore_ascii_case(n)).ok_or_else(|| format!("no offline area '{n}'"))?;
@@ -1251,17 +1253,16 @@ pub(crate) fn sync_error(layer: &str, e: String) -> String {
 /// field package that brought `edited` (empty for a sync).
 pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, package: &str) -> CmdResult {
     // The features that lost their heights and measures to a shape from the area without any, and
-    // the versions that lost. Said and kept however the sync ends: run by a plugin, one that fails
-    // on a later layer keeps what it wrote to the layers before.
+    // the versions that lost. A sync that fails is undone whole, so it has none to say or keep.
     let mut drops = rustgis_data::ZmDrops::default();
     let mut lost = Vec::new();
-    let (name, synced) = s.project.offline_areas.get(ai).map(|a| (a.name.clone(), a.synced)).unwrap_or_default();
-    let done = sync_area_counting(s, ai, edited, package, &mut drops, &mut lost);
-    keep_conflicts(s, ai, synced, lost);
+    let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
+    let done = sync_area_counting(s, ai, edited, package, &mut drops, &mut lost)?;
+    keep_conflicts(s, ai, lost);
     if let Some(said) = drops.note(&format!("Offline area '{name}'")) {
         s.say(said);
     }
-    done
+    Ok(done)
 }
 
 /// [`sync_area`], counting into `drops` the features whose heights and measures it dropped, and
@@ -1679,30 +1680,10 @@ pub(crate) fn conflict(
 
 /// Keeps `found`, the versions a sync or a Bring Back of offline area `ai` replaced or left out,
 /// on the area after those kept before, so they can be looked at after the notice has gone (the
-/// command's Undo takes them away again, with its changes). `synced` is the area's sync time as
-/// they were looked for: a version kept since then was found by a try that failed, so the same one
-/// found again isn't kept twice.
-pub(crate) fn keep_conflicts(s: &mut Session, ai: usize, synced: f64, found: Vec<AreaConflict>) {
-    if found.is_empty() {
-        return;
-    }
-    let Some(a) = s.project.offline_areas.get_mut(ai) else { return };
-    let mut tried: std::collections::HashMap<(u32, u64), Vec<std::sync::Arc<AreaConflict>>> = std::collections::HashMap::new();
-    for c in a.conflicts.iter().filter(|c| c.at >= synced) {
-        tried.entry((c.layer, c.feature)).or_default().push(c.clone());
-    }
-    for mut c in found {
-        let at = c.at;
-        let again = tried.get(&(c.layer, c.feature)).is_some_and(|before| {
-            before.iter().any(|b| {
-                c.at = b.at;
-                **b == c
-            })
-        });
-        if !again {
-            c.at = at;
-            a.conflicts.push(std::sync::Arc::new(c));
-        }
+/// command's Undo takes them away again, with its changes).
+pub(crate) fn keep_conflicts(s: &mut Session, ai: usize, found: Vec<AreaConflict>) {
+    if let Some(a) = s.project.offline_areas.get_mut(ai) {
+        a.conflicts.extend(found.into_iter().map(std::sync::Arc::new));
     }
 }
 

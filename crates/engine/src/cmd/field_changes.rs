@@ -796,17 +796,16 @@ pub(crate) fn list(map: &rustgis_map::Map, package: &str) -> Result<Option<Chang
 /// source and of the package's map, the rest as large as the changes.
 pub(crate) fn apply(s: &mut Session, ai: usize, edited: &rustgis_map::Map, changes: &Changes) -> Result<serde_json::Value, String> {
     // The features that lost their heights and measures to a shape from the field without any, and
-    // the versions that lost. Said and kept however it ends, as what was written before a failure
-    // may be kept.
+    // the versions that lost. A return that fails is undone whole, so it has none to say or keep.
     let mut drops = rustgis_data::ZmDrops::default();
     let mut lost = Vec::new();
-    let (name, synced) = s.project.offline_areas.get(ai).map(|a| (a.name.clone(), a.synced)).unwrap_or_default();
-    let done = apply_counting(s, ai, edited, changes, &mut drops, &mut lost);
-    super::workspace::keep_conflicts(s, ai, synced, lost);
+    let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
+    let done = apply_counting(s, ai, edited, changes, &mut drops, &mut lost)?;
+    super::workspace::keep_conflicts(s, ai, lost);
     if let Some(said) = drops.note(&format!("Offline area '{name}'")) {
         s.say(said);
     }
-    done
+    Ok(done)
 }
 
 /// [`apply`], counting into `drops` the features whose heights and measures it dropped, and adding
@@ -987,7 +986,7 @@ fn apply_counting(
             };
             let (mut changed, mut values, mut shape) = (false, Vec::new(), None);
             // Home's shape is made ready to keep before anything of the feature is written, as one
-            // that can't be kept refuses the return, and a plugin's isn't undone.
+            // that can't be kept refuses the return.
             let mut moved = None;
             if let Some(was) = g.shape()? {
                 let new = theirs.features.row(p).and_then(RowRef::shape);

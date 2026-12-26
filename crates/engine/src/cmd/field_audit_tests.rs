@@ -64,6 +64,20 @@ fn bring_back(temp: &Temp, field: &mut Session, home: &mut Session, name: &str) 
     (done.unwrap(), said)
 }
 
+/// Runs a command as a step of another (a plugin's, which may handle its error and go on), and gives
+/// its error and what it said. It must fail, leaving the project as it was.
+fn failed_step(s: &mut Session, command: &str, params: &Value) -> (String, Vec<String>) {
+    let before = serde_json::to_value(&s.project).unwrap();
+    let mark = s.notice_mark();
+    s.shared_steps = crate::StepTally::default();
+    let op = s.authorize(command, params).unwrap();
+    let err = s.invoke(op, crate::policy::Txn::Shared).unwrap_err();
+    // Not `assert_eq`, which would print both projects.
+    assert!(serde_json::to_value(&s.project).unwrap() == before, "a failed {command} is undone whole");
+    assert!(!s.shared_steps.edited, "so it is no edit of the plugin's");
+    (err, s.notices_since(mark).iter().map(|n| n.text.clone()).collect())
+}
+
 fn layer(s: &Session, name: &str) -> u32 {
     s.map().layers.iter().find(|l| l.name == name).map(|l| l.id).unwrap()
 }
@@ -943,9 +957,6 @@ fn a_displaced_shape_with_no_place_in_longitude_latitude_refuses_the_return() {
     let err = home.run("offline.bringBack", &json!({"path": path.display().to_string()})).unwrap_err();
     assert!(err.contains(&format!("feature {moved}: the version a conflict would keep")), "{err}");
     assert_eq!(serde_json::to_value(&home.project).unwrap(), before, "a refused return changes nothing");
-    // Nor does one run where nothing undoes it (by a plugin): home's shape isn't replaced unkept.
-    crate::cmd::field::bring_back(&mut home, &json!({"path": path.display().to_string()})).unwrap_err();
-    assert_eq!(serde_json::to_value(&home.project).unwrap(), before, "nor a refused one that isn't undone");
     // Placed at home: it comes back, the conflict kept, with no such refusal, and saves.
     set_home(&mut home, Coord::new(c.x - 10.0, c.y));
     let done = home.run("offline.bringBack", &json!({"path": path.display().to_string()})).unwrap();
@@ -1242,11 +1253,12 @@ fn a_sync_leaves_the_values_only_the_map_changed() {
     }
 }
 
-/// A sync that fails on a later layer, run where nothing undoes it (by a plugin), keeps the versions
-/// that lost in the layers it wrote before, once however often it is tried. And one that finds the map's values already the area's
-/// leaves the place the map gave the feature, and counts no update.
+/// A sync that fails on a later layer as a plugin's step takes back what it wrote to the layers
+/// before, and neither keeps a version that lost nor says a height went (#5820). And one that finds
+/// the map's values already the area's leaves the place the map gave the feature, and counts no
+/// update.
 #[test]
-fn a_failed_sync_keeps_what_lost_and_one_that_writes_nothing_counts_nothing() {
+fn a_failed_sync_is_undone_whole_and_one_that_writes_nothing_counts_nothing() {
     let temp = Temp::new("heights-sync-failed");
     let mut home = home(&temp);
     let source = home.map().name.clone();
@@ -1280,18 +1292,69 @@ fn a_failed_sync_keeps_what_lost_and_one_that_writes_nothing_counts_nothing() {
         let shape = rustgis_data::Shape::with_zm(place, zm).unwrap();
         edited.layers[0].dataset.features.set_shape(r, Some(shape), &mut rustgis_data::ZmDrops::default());
     }
+    // Redrawn in x and y offline: writing it drops the height it has in the map.
+    let r = edited.layers[0].dataset.features.iter().position(|f| f.id == valued).unwrap();
+    let flat = Some(rustgis_data::Geometry::Point(rustgis_data::Coord::new(3.0, 4.0)));
+    edited.layers[0].dataset.features.set_geometry(r, flat, &mut rustgis_data::ZmDrops::default());
     let other = edited.layers.iter_mut().skip(1).find(|l| !l.is_raster()).unwrap();
     other.dataset.ensure_field("only here", rustgis_data::FieldType::Text);
     raise(&mut home, hc, raised, 30.0, None);
     home.map_mut().layer_mut(hc).unwrap().dataset.features.retain_rows(|x| x.id() != gone);
-    for _ in 0..2 {
-        let e = crate::cmd::workspace::sync_area(&mut home, 0, &edited, "").unwrap_err();
-        assert!(e.contains("only here"), "{e}");
-    }
-    assert_eq!(height(&home, raised), (Some(20.0), None));
-    let kept = &home.project.offline_areas[0].conflicts;
-    let z: Vec<_> = kept.iter().map(|c| (c.feature, c.lost_shape().unwrap().unwrap().zm().unwrap().z().unwrap().to_vec())).collect();
-    assert_eq!(z, [(raised, vec![30.0]), (gone, vec![20.0])]);
+    let offline = home.project.maps.iter().position(|m| m.offline_area_id.is_some()).unwrap();
+    home.project.maps[offline] = edited;
+    let (err, said) = failed_step(&mut home, "offline.sync", &json!({"name": "Day"}));
+    assert!(err.contains("only here"), "{err}");
+    assert_eq!(said, [err], "nothing else is said");
+    assert_eq!(height(&home, raised), (Some(30.0), None));
+    assert!(home.project.offline_areas[0].conflicts.is_empty());
+}
+
+/// A return that fails on a later layer as a plugin's step takes back what it wrote to the layers
+/// before, and isn't recorded as brought back: once what refused it is put right, the same package
+/// comes back, each feature it added once (#5820).
+#[test]
+fn a_failed_bring_back_is_undone_whole_and_can_be_tried_again() {
+    use rustgis_data::{Coord, Geometry, raster::Crs};
+    let temp = Temp::new("step-failed");
+    let mut home = home(&temp);
+    let hc = layer(&home, "Cities");
+    let name = text_field(&home, hc);
+    // Two layers of points, the second held in a system where a point can have no place in
+    // longitude/latitude.
+    let mut copy = home.map().layer(hc).unwrap().clone();
+    copy.id = home.map().layers.iter().map(|l| l.id).max().unwrap() + 1;
+    copy.name = "Cities again".into();
+    // In the order a return writes them.
+    let (first, second) = (hc, copy.id);
+    home.map_mut().layers.push(copy);
+    home.map_mut().layer_mut(second).unwrap().dataset.hold_in(Crs::from_epsg(8857).unwrap()).unwrap();
+    let (_, out) = package(&mut home, &json!({"name": "Day", "extent": AREA})).unwrap();
+    let mut a = phone(&temp, &out, "a");
+    add_point(&mut a, first, &name, "Well", [11.0, 11.0]);
+    let moved = a.map().layer(second).unwrap().dataset.features[0].id;
+    let shift = |s: &mut Session, to: Coord| {
+        let ds = &mut s.map_mut().layer_mut(second).unwrap().dataset;
+        let row = ds.features.iter().position(|f| f.id == moved).unwrap();
+        ds.features.set_geometry(row, Some(Geometry::Point(to)), &mut rustgis_data::ZmDrops::default());
+    };
+    shift(&mut a, Coord::new(1000.0, 1000.0));
+    // Moved at home too, to where it can't be kept as the version that lost.
+    shift(&mut home, Coord::new(1e9, 0.0));
+    let (_, back) = package(&mut a, &Value::Null).unwrap();
+    let path = temp.0.join("back.rgisfield");
+    std::fs::write(&path, &back).unwrap();
+    let params = json!({"path": path.display().to_string()});
+    let features = count(&home, first);
+    let (err, said) = failed_step(&mut home, "offline.bringBack", &params);
+    assert!(err.contains("the version a conflict would keep"), "{err}");
+    assert_eq!(said, [err], "nothing else is said");
+    assert_eq!(count(&home, first), features);
+    assert!(home.project.offline_areas[0].returned.is_empty());
+
+    shift(&mut home, Coord::new(2000.0, 2000.0));
+    let done = home.run("offline.bringBack", &params).unwrap();
+    assert_eq!((done["added"].as_u64(), done["conflicts"].as_u64()), (Some(1), Some(1)), "{done}");
+    assert_eq!(with_label(&home, first, &name, "Well"), 1);
 }
 
 /// A shape redrawn in x and y in the field takes the place of one with a height: the height that
