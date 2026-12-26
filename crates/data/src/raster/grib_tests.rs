@@ -2635,7 +2635,8 @@ fn ccsds_decoding_looks_at_cancel() {
 fn field_values_stop_filling_when_the_source_fails() {
     // A 16-million-point grid whose source reports Cancelled on its third value: the fill ends
     // there with that error, instead of visiting every remaining point.
-    let grid = Grid { ni: 4096, nj: 4096, lat1: 0.0, lon1: 0.0, lat2: 1.0, lon2: 1.0, dx: 1.0, dy: 1.0, scan: 0, earth: None };
+    let grid =
+        Grid { ni: 4096, nj: 4096, lat1: 0.0, lon1: 0.0, lat2: 1.0, lon2: 1.0, dx: 1.0, dy: 1.0, scan: 0, earth: None, on: On::LonLat };
     let points = grid.ni * grid.nj;
     let mut asked = 0usize;
     let out = field_values((points, &grid), None, points, Uncounted::default(), || {
@@ -2883,4 +2884,427 @@ fn jpeg2000_decoding_looks_at_cancel() {
     let _guard = crate::progress::install(Some(std::sync::Arc::new(probe)));
     let decoded = grib2(&msg, usize::MAX, None, Uncounted::default());
     assert!(matches!(decoded.first(), Some(Err(Skip::Cancelled))));
+}
+
+/// A grid definition section of template `template`, up to its octet 38 (Ni, Nj), on a sphere of
+/// 6,371,229 m.
+fn grid_head(template: u16, ni: u32, nj: u32, points: u32) -> Vec<u8> {
+    let mut s = vec![0, 0, 0, 0, 3, 0];
+    s.extend(u(u64::from(points), 4));
+    s.extend([0, 0]);
+    s.extend(u(u64::from(template), 2));
+    s.push(6);
+    s.extend([0; 15]);
+    s.extend(u(u64::from(ni), 4));
+    s.extend(u(u64::from(nj), 4));
+    s
+}
+
+/// The section with its length written.
+fn sized(mut s: Vec<u8>) -> Vec<u8> {
+    let len = u(s.len() as u64, 4);
+    s[..4].copy_from_slice(&len);
+    s
+}
+
+fn micro(v: f64) -> Vec<u8> {
+    sm((v * 1e6).round() as i64, 4)
+}
+
+/// A polar stereographic (3.20) or, with its parallels, Lambert (3.30) section.
+fn conic(size: (u32, u32), first: (f64, f64), lad: f64, lov: f64, step: u64, flags: (u8, u8), parallels: Option<(f64, f64)>) -> Vec<u8> {
+    let mut s = grid_head(if parallels.is_some() { 30 } else { 20 }, size.0, size.1, size.0 * size.1);
+    s.extend(micro(first.1));
+    s.extend(micro(first.0));
+    s.push(0);
+    s.extend(micro(lad));
+    s.extend(micro(lov));
+    s.extend(u(step, 4));
+    s.extend(u(step, 4));
+    s.extend([flags.0, flags.1]);
+    if let Some((a, b)) = parallels {
+        s.extend(micro(a));
+        s.extend(micro(b));
+        s.extend(micro(-90.0));
+        s.extend(micro(0.0));
+    }
+    sized(s)
+}
+
+fn mercator(size: (u32, u32), first: (f64, f64), last: (f64, f64), lad: f64, step: (u64, u64), scan: u8) -> Vec<u8> {
+    let mut s = grid_head(10, size.0, size.1, size.0 * size.1);
+    s.extend(micro(first.1));
+    s.extend(micro(first.0));
+    s.push(0x30);
+    s.extend(micro(lad));
+    s.extend(micro(last.1));
+    s.extend(micro(last.0));
+    s.push(scan);
+    s.extend(u(0, 4));
+    s.extend(u(step.0, 4));
+    s.extend(u(step.1, 4));
+    sized(s)
+}
+
+/// A Gaussian section (3.40), its rows' points given for a reduced one (`ni` then missing).
+fn gaussian(ni: u32, nj: u32, n: u32, lats: (f64, f64), scan: u8, per_row: Option<&[u16]>) -> Vec<u8> {
+    let most = per_row.map_or(ni, |p| u32::from(p.iter().copied().max().unwrap()));
+    let points = per_row.map_or(ni * nj, |p| p.iter().map(|n| u32::from(*n)).sum());
+    let mut s = grid_head(40, if per_row.is_some() { u32::MAX } else { ni }, nj, points);
+    if per_row.is_some() {
+        s[10..12].copy_from_slice(&[2, 1]);
+    }
+    s.extend(u(0, 4));
+    s.extend(u(u64::from(u32::MAX), 4));
+    s.extend(micro(lats.0));
+    s.extend(micro(0.0));
+    s.push(0x20);
+    s.extend(micro(lats.1));
+    s.extend(micro(360.0 - 360.0 / f64::from(most)));
+    s.extend(if per_row.is_some() { u(u64::from(u32::MAX), 4) } else { micro(360.0 / f64::from(ni)) });
+    s.extend(u(u64::from(n), 4));
+    s.push(scan);
+    for p in per_row.unwrap_or_default() {
+        s.extend(u(u64::from(*p), 2));
+    }
+    sized(s)
+}
+
+/// A message of `x` (12 bits each) on the grid of this section 3.
+fn on_grid(section3: &[u8], x: &[u32]) -> Vec<u8> {
+    let plain = grib2_message(&[F2::new(x.len(), 1, x.to_vec())]);
+    message_of(&[section3, &plain[section_at(&plain, 4)..plain.len() - 4]].concat())
+}
+
+/// The places of a raster's cell centres and their values, by its own system.
+fn placed(r: &Raster) -> Vec<(f64, f64, f32)> {
+    let to = r.crs.transformer().unwrap();
+    let (t, w) = (r.transform, r.width as usize);
+    let centre = |k: usize| {
+        let (c, row) = ((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+        to.to_lonlat(rustgis_geom::Coord::new(t.origin_x + c * t.pixel_width, t.origin_y + row * t.pixel_height)).unwrap()
+    };
+    r.bands[0].data.iter().enumerate().map(|(k, v)| (centre(k).x, centre(k).y, *v)).collect()
+}
+
+fn there_is(places: &[(f64, f64, f32)], lon: f64, lat: f64, value: f32) {
+    let near = |p: &(f64, f64, f32)| ((p.0 - lon + 540.0).rem_euclid(360.0) - 180.0).abs() < 2e-5 && (p.1 - lat).abs() < 2e-5;
+    let found = places.iter().find(|p| near(p)).unwrap_or_else(|| panic!("nothing at {lon}, {lat}: {places:?}"));
+    assert_eq!(found.2, value);
+}
+
+const RADIUS: f64 = 6_371_229.0;
+
+/// Where a polar stereographic grid's point `east`, `up` metres from the pole is, on the sphere
+/// (Snyder, Map Projections: A Working Manual, USGS 1395, equations 21-14 and 20-16 on).
+fn from_pole(east: f64, up: f64, lad: f64, lov: f64, south: bool) -> (f64, f64) {
+    let rho = east.hypot(up);
+    let lat = 90.0 - 2.0 * (rho / (RADIUS * (1.0 + lad.to_radians().sin()))).atan().to_degrees();
+    let turn = if south { east.atan2(up) } else { east.atan2(-up) };
+    (lov + turn.to_degrees(), if south { -lat } else { lat })
+}
+
+#[test]
+fn polar_stereographic_grids_are_placed_by_their_projection() {
+    // 3 × 2 points 100 km apart, from a point 500 km left of the pole and 1,700 km below it, both
+    // hemispheres and every scanning order.
+    for south in [false, true] {
+        for scan in [0x40u8, 0x00, 0xc0, 0x80, 0x60, 0x50] {
+            let (ox, oy) = (-500_000.0, -1_700_000.0);
+            let first = from_pole(ox, oy, 60.0, -135.0, south);
+            let s = conic((3, 2), first, 60.0, 225.0, 100_000_000, (if south { 0x80 } else { 0 }, scan), None);
+            let r = read_bytes(&on_grid(&s, &[1, 2, 3, 4, 5, 6]), "t").unwrap();
+            assert_eq!((r.width, r.height), (3, 2));
+            assert!((r.transform.pixel_width - 100_000.0).abs() < 1e-9 && (r.transform.pixel_height + 100_000.0).abs() < 1e-9);
+            let places = placed(&r);
+            for (k, v) in (1..=6).enumerate() {
+                let (i, j) = if scan & 0x20 != 0 { (k / 2, k % 2) } else { (k % 3, k / 3) };
+                let i = if scan & 0x10 != 0 && j == 1 { 2 - i } else { i };
+                let x = ox + if scan & 0x80 != 0 { -1e5 } else { 1e5 } * i as f64;
+                let y = oy + if scan & 0x40 != 0 { 1e5 } else { -1e5 } * j as f64;
+                let (lon, lat) = from_pole(x, y, 60.0, -135.0, south);
+                there_is(&places, lon, lat, v as f32);
+            }
+            // Only the sphere is said: nothing is moved.
+            assert!(r.lost.iter().all(|l| l.contains("sphere") && l.loss.is_none()), "{:?}", r.lost);
+        }
+    }
+}
+
+#[test]
+fn a_true_scale_latitude_goes_with_the_projection_centre() {
+    // LaD written north, the projection centred on the South Pole: true at 60° S.
+    let first = from_pole(1e6, 1e6, 60.0, 0.0, true);
+    let a = read_bytes(&on_grid(&conic((2, 1), first, 60.0, 0.0, 1_000_000, (0x80, 0), None), &[1, 2]), "t").unwrap();
+    let b = read_bytes(&on_grid(&conic((2, 1), first, -60.0, 0.0, 1_000_000, (0x80, 0), None), &[1, 2]), "t").unwrap();
+    assert_eq!(a.transform, b.transform);
+    assert_eq!(a.crs, b.crs);
+}
+
+#[test]
+fn lambert_grids_are_placed_by_their_projection() {
+    // HRRR's cone: tangent at 38.5° N, on the sphere (Snyder 15-1 to 15-4 with one parallel).
+    let (lad, lov) = (38.5f64, -97.5f64);
+    let n = lad.to_radians().sin();
+    let t = |lat: f64| (std::f64::consts::FRAC_PI_4 - lat.to_radians() / 2.0).tan();
+    let f = lad.to_radians().cos() / (n * t(lad).powf(n));
+    let xy = |lon: f64, lat: f64| {
+        let (rho, th) = (RADIUS * f * t(lat).powf(n), n * (lon - lov).to_radians());
+        (rho * th.sin(), RADIUS * f * t(lad).powf(n) - rho * th.cos())
+    };
+    let first = (-122.719528, 21.138123);
+    let s = conic((4, 3), first, lad, 262.5, 3_000_000_000 / 10, (0, 0x40), Some((38.5, 38.5)));
+    let r = read_bytes(&on_grid(&s, &(1..=12).collect::<Vec<_>>()), "t").unwrap();
+    let places = placed(&r);
+    there_is(&places, first.0, first.1, 1.0);
+    let (x0, y0) = xy(first.0, first.1);
+    for (lon, lat, v) in places {
+        let (x, y) = xy(lon, lat);
+        let (i, j) = ((x - x0) / 3e5, (y - y0) / 3e5);
+        assert!((i - i.round()).abs() < 1e-6 && (j - j.round()).abs() < 1e-6);
+        assert_eq!(v, (j.round() * 4.0 + i.round() + 1.0) as f32);
+    }
+}
+
+#[test]
+fn mercator_grids_are_placed_by_their_projection_across_the_antimeridian_too() {
+    let metres_a_degree = RADIUS * 20f64.to_radians().cos() * 1f64.to_radians();
+    let y = |lat: f64| RADIUS * 20f64.to_radians().cos() * (std::f64::consts::FRAC_PI_4 + lat.to_radians() / 2.0).tan().ln();
+    let lat_at = |y: f64| 2.0 * (y / (RADIUS * 20f64.to_radians().cos())).exp().atan().to_degrees() - 90.0;
+    // From Hawaii's side, from Fiji's across 180°, round the globe but a step, and from 180° itself.
+    for (west, ni, degrees) in [(-161.0, 5u32, 1.0), (175.0, 9, 1.5), (30.0, 36, 10.0), (-180.0, 36, 10.0)] {
+        for scan in [0x40u8, 0xc0] {
+            let last = (f64::from(ni) - 1.0) * degrees;
+            let (from, to) = if scan == 0xc0 { (west + last, west) } else { (west, west + last) };
+            let step = metres_a_degree * degrees;
+            let north = lat_at(y(18.0) + step);
+            let wrap = |l: f64| l.rem_euclid(360.0);
+            let s = mercator((ni, 2), (wrap(from), 18.0), (wrap(to), north), 20.0, ((step * 1e3) as u64, (step * 1e3) as u64), scan);
+            let r = read_bytes(&on_grid(&s, &(1..=2 * ni).collect::<Vec<_>>()), "t").unwrap();
+            let places = placed(&r);
+            for i in 0..ni {
+                let lon = from + if scan == 0xc0 { -degrees } else { degrees } * f64::from(i);
+                there_is(&places, lon, 18.0, (i + 1) as f32);
+                there_is(&places, lon, north, (ni + i + 1) as f32);
+            }
+            assert!(r.lost.iter().all(|l| l.loss.is_none()), "{:?}", r.lost);
+        }
+    }
+}
+
+#[test]
+fn projected_grids_that_dont_hold_together_are_refused() {
+    let first = from_pole(-5e5, -1.7e6, 60.0, 0.0, false);
+    let good = |flags| conic((3, 2), first, 60.0, 0.0, 100_000_000, flags, None);
+    let x = [1, 2, 3, 4, 5, 6];
+    let with = |mut s: Vec<u8>, at: usize, octets: &[u8]| {
+        s[at..at + octets.len()].copy_from_slice(octets);
+        on_grid(&s, &x)
+    };
+    refused(&on_grid(&good((0x40, 0)), &x), "1 field left out: bipolar projected grids, not read yet");
+    refused(&on_grid(&good((0, 0x48)), &x), "scanning mode bits 5 to 8");
+    refused(&with(good((0, 0)), 55, &[0; 4]), "a projected grid without its increments");
+    refused(&with(good((0, 0)), 38, &micro(91.0)), "a projected grid with an angle past the globe's");
+    refused(&with(good((0, 0)), 47, &micro(0.0)), "true scale at the equator");
+    refused(&with(good((0, 0)), 14, &[1]), "a grid on an earth of another size");
+    refused(&with(good((0, 0)), 14, &[200]), "projected grids on an earth of shape 200 (code table 3.2)");
+    refused(&with(good((0, 0)), 55, &[0xff; 4]), "a projected grid without its increments");
+    let merc = |step| mercator((3, 1), (0.0, 0.0), (2.0, 0.0), 0.0, (step, 111_000_000), 0x40);
+    assert!(read_bytes(&on_grid(&merc(111_198_377), &[1, 2, 3]), "t").is_ok());
+    refused(&on_grid(&merc(50_000_000), &[1, 2, 3]), "increments don't lead to its last point");
+    // Turned from the equator: refused, unless its corners are those of a grid that isn't.
+    let mut turned = merc(111_198_377);
+    turned[60..64].copy_from_slice(&micro(200.0));
+    let r = read_bytes(&on_grid(&turned, &[1, 2, 3]), "t").unwrap();
+    assert!(r.lost.iter().any(|l| l.contains("turned from the equator by 200°")), "{:?}", r.lost);
+    turned[64..68].copy_from_slice(&u(60_000_000, 4));
+    refused(&on_grid(&turned, &[1, 2, 3]), "Mercator grids turned from the equator, not read yet");
+    // A grid this reader doesn't know is named.
+    let mut rotated = good((0, 0));
+    rotated[13] = 1;
+    refused(&on_grid(&rotated, &x), "1 field left out: GRIB2 grid template 3.1 (rotated latitude/longitude), not read yet");
+}
+
+#[test]
+fn gaussian_latitudes_are_the_legendre_polynomials_zeros() {
+    // N32's first rows as published (ECMWF's N32 table), and N2's by hand: ±√(3/7 ± 2√(6/5)/7).
+    let n32 = grids::latitudes(32);
+    assert_eq!(n32.len(), 64);
+    for (got, want) in n32.iter().zip([87.8638, 85.0965, 82.3129, 79.5256]) {
+        assert!((got - want).abs() < 6e-5, "{got} {want}");
+    }
+    let root = |sign: f64| (3.0 / 7.0 + sign * 2.0 / 7.0 * (6f64 / 5.0).sqrt()).sqrt().asin().to_degrees();
+    for (got, want) in grids::latitudes(2).iter().zip([root(1.0), root(-1.0), -root(-1.0), -root(1.0)]) {
+        assert!((got - want).abs() < 1e-9, "{got} {want}");
+    }
+    // Every grid's: the polynomial changes sign within 2 millionths of a degree of each.
+    for n in [1usize, 3, 16, 64, 65, 80, 190, 768, 1280] {
+        let p = |lat: f64| {
+            let x = lat.to_radians().sin();
+            (2..=2 * n).fold((1.0, x), |(q, p), m| (p, ((2.0 * m as f64 - 1.0) * x * p - (m as f64 - 1.0) * q) / m as f64)).1
+        };
+        let lats = grids::latitudes(n);
+        assert!(lats.windows(2).all(|w| w[0] > w[1]) && lats.len() == 2 * n);
+        for (k, l) in lats.iter().enumerate().filter(|(k, _)| *k < 12 || k % 37 == 0) {
+            assert!(p(l - 2e-6) * p(l + 2e-6) < 0.0, "row {k} of N{n}: {l}");
+        }
+    }
+}
+
+#[test]
+fn gaussian_rows_are_drawn_evenly_and_said() {
+    let lats = grids::latitudes(2);
+    let x: Vec<u32> = (1..=16).collect();
+    for scan in [0x00u8, 0x40] {
+        let (a, b) = if scan == 0 { (lats[0], lats[3]) } else { (lats[3], lats[0]) };
+        let r = read_bytes(&on_grid(&gaussian(4, 4, 2, (a, b), scan, None), &x), "t").unwrap();
+        assert_eq!((r.width, r.height, r.crs), (4, 4, Crs::LonLat));
+        // The outer rows where the file has them, the values as they are (rolled from −180°).
+        let t = r.transform;
+        assert!((t.origin_y + t.pixel_height / 2.0 - lats[0]).abs() < 1e-6);
+        assert!((t.origin_y + 3.5 * t.pixel_height - lats[3]).abs() < 1e-6);
+        assert_eq!(r.bands[0].data[..4], if scan == 0 { [3.0, 4.0, 1.0, 2.0] } else { [15.0, 16.0, 13.0, 14.0] });
+        // Rows 2 and 3 move by the difference from a third of the way.
+        let shift = (lats[1] - lats[0] / 3.0).abs();
+        let said: Vec<_> = r.lost.iter().filter(|l| l.loss == Some(crate::loss::LossCode::ApproximatedCellPlaces)).collect();
+        assert_eq!(said.len(), 1, "{:?}", r.lost);
+        assert!(said[0].contains(&format!("moved by up to {}°", round6(shift))), "{said:?}");
+    }
+    // Two rows are even as they are: nothing is said but the sphere.
+    let r = read_bytes(&on_grid(&gaussian(4, 2, 2, (lats[0], lats[1]), 0, None), &x[..8]), "t").unwrap();
+    assert!(r.lost.iter().all(|l| l.contains("sphere") && l.loss.is_none()), "{:?}", r.lost);
+    // An increment rounded to a thousandth of a degree, as CFS's: the last column stays in place.
+    let mut rounded = gaussian(384, 2, 2, (lats[0], lats[1]), 0, None);
+    rounded[63..67].copy_from_slice(&micro(0.938));
+    let many = vec![0; 768];
+    let t = read_bytes(&on_grid(&rounded, &many), "t").unwrap().transform;
+    assert_eq!((t.origin_x, t.pixel_width), (-180.46875, 0.9375));
+    rounded[63..67].copy_from_slice(&micro(0.94));
+    refused(&on_grid(&rounded, &many), "increment doesn't lead to its last longitude");
+    // Latitudes that aren't the grid's.
+    refused(&on_grid(&gaussian(4, 2, 2, (lats[0], lats[2]), 0, None), &x[..8]), "latitudes aren't those of its number of rows");
+    refused(&on_grid(&gaussian(4, 2, 2, (50.0, 10.0), 0, None), &x[..8]), "latitudes aren't those of its number of rows");
+}
+
+#[test]
+fn a_reduced_gaussian_grid_takes_the_nearest_point_of_each_row() {
+    let lats = grids::latitudes(2);
+    let rows = [3u16, 6, 4, 6];
+    let x: Vec<u32> = (1..=19).collect();
+    let s = gaussian(0, 4, 2, (lats[0], lats[3]), 0, Some(&rows));
+    let r = read_bytes(&on_grid(&s, &x), "t").unwrap();
+    assert_eq!((r.width, r.height), (6, 4));
+    // Rolled from −180°: the first cell laid out is the fourth.
+    let row = |j: usize| {
+        let mut row = r.bands[0].data[j * 6..j * 6 + 6].to_vec();
+        row.rotate_left(3);
+        row
+    };
+    assert_eq!(row(0), [1.0, 2.0, 2.0, 3.0, 3.0, 1.0]);
+    assert_eq!(row(1), [4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+    // Four points at 0, 90, 180, 270° for cells at 0, 60, 120, 180, 240, 300°.
+    assert_eq!(row(2), [10.0, 11.0, 11.0, 12.0, 13.0, 13.0]);
+    // The farthest: 60° in the row of 3 at 59.4°, or 30° in that of 4 at 19.9°.
+    let km = (60.0 * lats[0].to_radians().cos()).max(30.0 * lats[2].to_radians().cos()) * 111.2;
+    assert!(
+        r.lost
+            .iter()
+            .any(|l| l.loss == Some(crate::loss::LossCode::ApproximatedCellPlaces) && l.contains(&format!("up to {km:.1} km away"))),
+        "{:?}",
+        r.lost
+    );
+    // A list that doesn't add up, a row of no points, a list cut short.
+    let mut wrong = s.clone();
+    wrong[73] = 5;
+    refused(&on_grid(&wrong, &x), "rows don't add up to its points");
+    let mut short = s.clone();
+    short.truncate(76);
+    refused(&on_grid(&sized(short), &x), "without the points of each of its rows");
+    // Values that aren't as many as the points.
+    refused(&on_grid(&s, &x[..18]), "values don't fill its grid");
+}
+
+#[test]
+fn fields_on_projected_grids_go_together_only_on_the_same_one() {
+    let first = from_pole(-5e5, -1.7e6, 60.0, 0.0, false);
+    let grid = |lov: f64, scan: u8| conic((3, 1), first, 60.0, lov, 100_000_000, (0, scan), None);
+    let mut file = on_grid(&grid(0.0, 0), &[1, 2, 3]);
+    file.extend(on_grid(&grid(0.0, 0x40), &[4, 5, 6]));
+    file.extend(on_grid(&grid(10.0, 0), &[7, 8, 9]));
+    file.extend(grib2_message(&[F2::new(3, 1, vec![1, 2, 3])]));
+    let r = read_bytes(&file, "t").unwrap();
+    assert_eq!(r.bands.len(), 2);
+    assert!(r.lost.says("2 fields left out: on another grid than the first field's"), "{:?}", r.lost);
+}
+
+#[test]
+fn a_box_of_a_projected_record_is_cut_in_its_projection() {
+    // 40 × 40 points 50 km apart round the North Pole.
+    let first = from_pole(-975_000.0, -975_000.0, 60.0, 0.0, false);
+    let x: Vec<u32> = (0..1600).collect();
+    let file = on_grid(&conic((40, 40), first, 60.0, 0.0, 50_000_000, (0, 0x40), None), &x);
+    let bbox = [170.0, 82.0, -170.0, 84.0];
+    assert!(matches!(planned(&file, bbox).0, Plan::Whole(why) if why == "a grid in a projection can't be read row by row"));
+    let whole = read_bytes(&file, "t").unwrap();
+    let places = placed(&whole);
+    let r = cut(whole.clone(), bbox).unwrap();
+    assert!(r.width < 40 && r.height < 40);
+    let kept = placed(&r);
+    for (lon, lat, v) in places.iter().filter(|p| p.0.abs() >= 170.0 && p.1 >= 82.0 && p.1 <= 84.0) {
+        there_is(&kept, *lon, *lat, *v);
+    }
+    assert!(r.lost.iter().any(|l| l.contains("the grid's projection")), "{:?}", r.lost);
+    // The pole's own box is the middle of the grid.
+    let r = cut(whole.clone(), [-180.0, 88.0, 180.0, 90.0]).unwrap();
+    assert!((8..=11).contains(&r.width) && r.width == r.height, "{} {}", r.width, r.height);
+    assert!(cut(whole, [0.0, 10.0, 5.0, 20.0]).is_err());
+}
+
+#[test]
+fn hostile_grids_never_panic() {
+    let lats = grids::latitudes(2);
+    let first = from_pole(-5e5, -1.7e6, 60.0, 0.0, false);
+    let x: Vec<u32> = (0..6).collect();
+    let all = [
+        conic((3, 2), first, 60.0, 0.0, 100_000_000, (0, 0), None),
+        conic((3, 2), (-97.0, 40.0), 38.5, 262.5, 100_000_000, (0, 0), Some((38.5, 38.5))),
+        mercator((3, 2), (0.0, 0.0), (2.0, 1.0), 0.0, (111_198_377, 111_198_377), 0x40),
+        gaussian(3, 2, 2, (lats[0], lats[1]), 0, None),
+        gaussian(0, 2, 2, (lats[0], lats[1]), 0, Some(&[2, 4])),
+    ];
+    for s in all {
+        assert!(read_bytes(&on_grid(&s, &x), "t").is_ok());
+        for n in 14..s.len() {
+            let _ = read_bytes(&on_grid(&sized(s[..n].to_vec()), &x), "t");
+        }
+        for i in 5..s.len() {
+            for v in [0x00, 0x01, 0x7f, 0x80, 0xff] {
+                let mut bad = s.clone();
+                bad[i] = v;
+                let _ = read_bytes(&on_grid(&bad, &x), "t");
+                bad[30..38].fill(v);
+                let _ = read_bytes(&on_grid(&bad, &x), "t");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_projected_grid_saved_as_a_geotiff_keeps_its_places() {
+    let first = from_pole(-5e5, -1.7e6, 60.0, -135.0, false);
+    let grids = [
+        conic((3, 2), first, 60.0, 225.0, 100_000_000, (0, 0x40), None),
+        conic((3, 2), from_pole(5e5, 1.7e6, 60.0, 10.0, true), 60.0, 10.0, 100_000_000, (0x80, 0x40), None),
+        conic((3, 2), (-97.0, 40.0), 38.5, 262.5, 100_000_000, (0, 0x40), Some((33.0, 45.0))),
+        mercator((3, 2), (179.0, 0.0), (181.0, 1.0), 0.0, (111_198_377, 111_198_377), 0x40),
+    ];
+    for s in grids {
+        let r = read_bytes(&on_grid(&s, &[1, 2, 3, 4, 5, 6]), "t").unwrap();
+        let bytes = crate::raster::geotiff::write_all(&r).unwrap();
+        let back = crate::raster::read_bytes("t.tif", &bytes).unwrap();
+        assert_eq!(back.transform, r.transform);
+        for ((lon, lat, v), (x, y, w)) in placed(&back).into_iter().zip(placed(&r)) {
+            assert!((lon - x).abs() < 1e-7 && (lat - y).abs() < 1e-7 && v == w, "{lon} {lat} {x} {y}");
+        }
+    }
 }

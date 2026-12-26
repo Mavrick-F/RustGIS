@@ -6,12 +6,14 @@
 //! differencing (5.2 and 5.3), JPEG 2000 (5.40) and CCSDS adaptive entropy coding (5.42, as ECMWF's
 //! open data uses),
 //! on a regular latitude/longitude grid (GRIB1 data representation
-//! type 0, GRIB2 grid definition template 3.0), in any scanning order, with or without a bitmap.
+//! type 0, GRIB2 grid definition template 3.0) and, in GRIB2, on Mercator (3.10), polar
+//! stereographic (3.20), Lambert conformal (3.30) and Gaussian (3.40, reduced ones too) grids
+//! ([`grids`]), in any scanning order, with or without a bitmap.
 //! Following WMO's Manual on Codes (WMO-No. 306), Volume I.2, FM 92 GRIB.
 //!
 //! Not read yet, and said: GRIB1's second-order packing, PNG and the other packings,
-//! CCSDS with signed values or restricted code options; other grids (Gaussian, rotated, projected,
-//! quasi-regular). A message the reader can't read is left out with a notice naming why; a file with
+//! CCSDS with signed values or restricted code options; GRIB1's other grids; GRIB2's
+//! rotated, quasi-regular latitude/longitude and other grids. A message the reader can't read is left out with a notice naming why; a file with
 //! nothing it can read is an error naming why.
 //!
 //! The fields on the grid of the first one read are the raster's bands, in file order; fields on
@@ -23,6 +25,7 @@
 
 mod ccsds;
 mod complex;
+mod grids;
 mod jpeg2000;
 mod rows;
 
@@ -226,7 +229,7 @@ fn read_limited<R: Read + Seek>(mut source: R, name: &str, sidecar_nodata: Optio
     // laid out from BAM's latitudes, one not). Past [`MAX_REASONS`] of them, the fields with more
     // are counted, so the list and the time spent on it stay small; a field on the grid of the one
     // before says what it said.
-    let mut notes: Vec<String> = Vec::new();
+    let mut notes: Vec<crate::loss::Note> = Vec::new();
     let mut unlisted = 0usize;
     let mut last: Option<(Grid, bool)> = None;
     for f in &fields {
@@ -251,7 +254,7 @@ fn read_limited<R: Read + Seek>(mut source: R, name: &str, sidecar_nodata: Optio
         unlisted += usize::from(more);
     }
     if unlisted > 0 {
-        notes.push(format!("more notices about the grids of {} aren't listed", count(unlisted)));
+        notes.push(crate::loss::Note::plain(format!("more notices about the grids of {} aren't listed", count(unlisted))));
     }
     let mut r = to_raster(fields, name)?;
     r.lost.extend(notes);
@@ -579,8 +582,9 @@ fn count(n: usize) -> String {
     if n == 1 { "1 field".to_string() } else { format!("{n} fields") }
 }
 
-/// A regular latitude/longitude grid, as the file gives it: degrees of the first and last points'
-/// centres, the increments, and the scanning mode (WMO flag table 3.4).
+/// A grid as the file gives it: the first and last points' centres and the increments, in degrees
+/// (`lat`, `lon`) or, on a projected grid, in the metres of its projection (y, x), and the scanning
+/// mode (WMO flag table 3.4). A Gaussian grid's rows are given as they are laid out, evenly.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Grid {
     ni: usize,
@@ -594,6 +598,20 @@ struct Grid {
     scan: u8,
     /// The earth's shape when it isn't WGS 84's (or near enough): its description.
     earth: Option<&'static str>,
+    on: On,
+}
+
+/// What a grid's rows and columns are regular on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum On {
+    LonLat,
+    /// Longitudes; the rows are laid out evenly, moved by at most `shift` degrees, and a reduced
+    /// grid's points along them.
+    Gaussian {
+        shift: f64,
+        along: Option<grids::Along>,
+    },
+    Projected(grids::Projection),
 }
 
 const SCAN_I_NEGATIVE: u8 = 0x80;
@@ -606,13 +624,21 @@ impl Grid {
     /// (each band is placed by its own grid): the same sizes, increments and north-west centre,
     /// after BAM's latitudes are laid out ([`Grid::north`]).
     fn same(&self, o: &Grid) -> bool {
-        let close = |a: f64, b: f64| (a - b).abs() <= 1e-6;
-        self.ni == o.ni
+        // A millionth of a degree, or of a projected cell a thousandth (its first point is given in
+        // millionths of a degree, a tenth of a metre).
+        let off = if self.is_projected() { self.dx.min(self.dy) * 1e-3 } else { 1e-6 };
+        let close = |a: f64, b: f64| (a - b).abs() <= off;
+        self.on == o.on
+            && self.ni == o.ni
             && self.nj == o.nj
             && close(self.north(), o.north())
             && close(self.west(), o.west())
             && close(self.dx, o.dx)
             && close(self.dy, o.dy)
+    }
+
+    fn is_projected(&self) -> bool {
+        matches!(self.on, On::Projected(_))
     }
 
     fn goes_north(&self) -> bool {
@@ -641,19 +667,22 @@ impl Grid {
     /// east of 180° is moved west of the antimeridian, as GDAL moves one).
     fn west(&self) -> f64 {
         let w = if self.scan & SCAN_I_NEGATIVE != 0 { self.lon1 - (self.ni.saturating_sub(1)) as f64 * self.dx } else { self.lon1 };
+        if self.is_projected() {
+            return w;
+        }
         let w = w.rem_euclid(360.0);
         if w >= 180.0 { w - 360.0 } else { w }
     }
 
     /// Whether the columns go round the whole globe.
     fn whole_turn(&self) -> bool {
-        (self.columns() as f64 * self.dx - 360.0).abs() <= turn_tolerance(self.columns(), self.dx)
+        !self.is_projected() && (self.columns() as f64 * self.dx - 360.0).abs() <= turn_tolerance(self.columns(), self.dx)
     }
 
     /// Whether the last column is the first again, 360° on (a grid given from 0° to 360°
     /// inclusive): it is left out, and the grid is a whole turn.
     fn repeats_first_column(&self) -> bool {
-        self.ni > 1 && ((self.ni - 1) as f64 * self.dx - 360.0).abs() <= turn_tolerance(self.ni - 1, self.dx)
+        !self.is_projected() && self.ni > 1 && ((self.ni - 1) as f64 * self.dx - 360.0).abs() <= turn_tolerance(self.ni - 1, self.dx)
     }
 
     /// The columns laid out: all of them, less a last one that repeats the first.
@@ -677,11 +706,18 @@ impl Grid {
         (col, row)
     }
 
-    fn notes(&self) -> Vec<String> {
+    fn notes(&self) -> Vec<crate::loss::Note> {
+        use crate::loss::Note;
         let mut out = Vec::new();
+        if let On::Gaussian { shift, along } = self.on {
+            out.extend(grids::note(self, shift, along));
+        }
+        if let On::Projected(p) = self.on {
+            out.extend(p.note());
+        }
         if self.latitudes_disagree() {
             let north = self.north();
-            out.push(format!(
+            out.push(Note::plain(format!(
                 "the grid gives its first row at {}° and its last at {}° but scans {}: its {} rows of {}° are laid out as the scanning mode says, centred between the two, from {}° to {}°",
                 self.lat1,
                 self.lat2,
@@ -690,13 +726,13 @@ impl Grid {
                 self.dy,
                 round6(north),
                 round6(north - (self.nj.saturating_sub(1)) as f64 * self.dy),
-            ));
+            )));
         }
         if self.repeats_first_column() {
-            out.push(format!("its last column repeats the first, 360° on, and is left out: {} columns are read", self.ni - 1));
+            out.push(Note::plain(format!("its last column repeats the first, 360° on, and is left out: {} columns are read", self.ni - 1)));
         }
         if let Some(earth) = self.earth {
-            out.push(format!("its earth is {earth}; latitudes and longitudes are read as WGS 84's"));
+            out.push(Note::plain(format!("its earth is {earth}; latitudes and longitudes are read as WGS 84's")));
         }
         out
     }
@@ -776,7 +812,11 @@ fn to_raster(fields: Vec<Field>, name: &str) -> Result<Raster> {
     }
     let size = |n: usize| u32::try_from(n).map_err(|_| bad("the grid is too large"));
     let transform = GeoTransform { origin_x, origin_y, pixel_width: grid.dx, pixel_height: -grid.dy };
-    let mut r = Raster::new(name, size(w)?, size(h)?, bands, transform, Crs::LonLat, None, Default::default(), "Float32")?;
+    let crs = match grid.on {
+        On::Projected(p) => p.crs().map_err(bad)?,
+        On::LonLat | On::Gaussian { .. } => Crs::LonLat,
+    };
+    let mut r = Raster::new(name, size(w)?, size(h)?, bands, transform, crs, None, Default::default(), "Float32")?;
     for (b, n) in r.bands.iter_mut().zip(names) {
         b.name = n;
     }
@@ -1193,7 +1233,7 @@ fn grib1_grid(g: &[u8]) -> std::result::Result<Grid, Skip> {
     let dy = if given && dj != 0xffff { f64::from(dj) / 1000.0 } else { spacing((lat2 - lat1).abs(), nj) };
     let earth =
         Some(if res & 0x40 != 0 { "the IAU 1965 spheroid (GRIB1's oblate earth)" } else { "a sphere of radius 6,367,470 m (GRIB1's)" });
-    checked(Grid { ni, nj, lat1, lon1, lat2, lon2, dx, dy, scan, earth })
+    checked(Grid { ni, nj, lat1, lon1, lat2, lon2, dx, dy, scan, earth, on: On::LonLat })
 }
 
 /// The distance from the first longitude to the last in the direction the grid scans its columns
@@ -1257,7 +1297,7 @@ fn grib2(b: &[u8], room: usize, mut first: Option<Grid>, uncounted: Uncounted) -
     let discipline = b.get(6).copied().unwrap_or(255);
     let mut at = 16usize;
     let mut reference = String::from("d=?");
-    let mut grid: Option<std::result::Result<Grid, Skip>> = None;
+    let mut grid: Option<std::result::Result<(Grid, Option<Vec<usize>>), Skip>> = None;
     let mut product: Option<String> = None;
     let mut packing: Option<std::result::Result<(usize, f64, i64, i64, Packing), Skip>> = None;
     let mut bitmap: Option<std::result::Result<Option<&[u8]>, Skip>> = None;
@@ -1322,14 +1362,20 @@ fn grib2(b: &[u8], room: usize, mut first: Option<Grid>, uncounted: Uncounted) -
                 // This field's sections 4 to 6, taken: the next field gives its own.
                 let (product, packing, bitmap) = (product.take(), packing.take(), bitmap.take());
                 let field = (|| {
-                    let grid = grid.clone().ok_or_else(|| Skip::Damaged("a field without a grid".to_string()))??;
+                    let (grid, per_row) = match &grid {
+                        Some(Ok((grid, per_row))) => (*grid, per_row.as_deref()),
+                        Some(Err(why)) => return Err(why.clone()),
+                        None => return Err(Skip::Damaged("a field without a grid".to_string())),
+                    };
                     let product = product.ok_or_else(|| Skip::Damaged("a field without its product definition".to_string()))?;
                     let (count, r, e, d, packing) = packing.ok_or_else(|| Skip::Damaged("a field without its packing".to_string()))??;
                     let mask = bitmap.ok_or_else(|| Skip::Damaged("a field without its bitmap section".to_string()))??;
                     if first.is_some_and(|g| !g.same(&grid)) {
                         return Err(Skip::OtherGrid);
                     }
-                    let points = grid.ni.checked_mul(grid.nj).filter(|n| held.saturating_add(*n) <= room).ok_or(Skip::TooLarge)?;
+                    let laid_out = grid.ni.checked_mul(grid.nj).filter(|n| held.saturating_add(*n) <= room).ok_or(Skip::TooLarge)?;
+                    // A reduced grid has fewer points than it is laid out with.
+                    let points = per_row.map_or(laid_out, |rows| rows.iter().sum());
                     if mask.is_some_and(|m| kept(m, points) != count) || (mask.is_none() && count != points) {
                         return Err(Skip::Damaged("a field whose values don't fill its grid".to_string()));
                     }
@@ -1341,7 +1387,11 @@ fn grib2(b: &[u8], room: usize, mut first: Option<Grid>, uncounted: Uncounted) -
                         Packing::Jpeg2000(bits) => unpack_jpeg2000(data, (count, bits), (r, e, d), mask, at, uncounted)?,
                         Packing::Ccsds(p) => unpack_ccsds(data, (count, p), (r, e, d), mask, at, uncounted)?,
                     };
-                    held += points;
+                    let values = match per_row {
+                        Some(rows) => grids::spread(&values, rows, grid.ni)?,
+                        None => values,
+                    };
+                    held += laid_out;
                     first.get_or_insert(grid);
                     Ok(Field { name: format!("{reference}:discipline={discipline}:{product}"), grid, values, rounded, past })
                 })();
@@ -1365,17 +1415,33 @@ fn grib2(b: &[u8], room: usize, mut first: Option<Grid>, uncounted: Uncounted) -
     out
 }
 
-/// A GRIB2 grid definition section: template 3.0 (regular latitude/longitude) only.
-fn grib2_grid(s: &[u8]) -> std::result::Result<Grid, Skip> {
+/// A GRIB2 grid definition section (templates 3.0, 3.10, 3.20, 3.30 and 3.40), and the points of
+/// each row of a reduced Gaussian grid.
+fn grib2_grid(s: &[u8]) -> std::result::Result<(Grid, Option<Vec<usize>>), Skip> {
     if s.get(5).copied().unwrap_or(1) != 0 {
         return Err(Skip::Other("predefined grids".to_string()));
     }
-    if s.get(10).copied().unwrap_or(0) != 0 {
+    let template = be(s, 12, 2);
+    if s.get(10).copied().unwrap_or(0) != 0 && template != 40 {
         return Err(Skip::Other("quasi-regular grids".to_string()));
     }
-    let template = be(s, 12, 2);
-    if template != 0 {
-        return Err(Skip::Other(format!("GRIB2 grid template 3.{template} (not regular latitude/longitude)")));
+    match template {
+        0 | 40 => {}
+        10 | 20 | 30 => return grids::projected(s, template).map(|g| (g, None)),
+        _ => {
+            let kind = match template {
+                1 => "rotated latitude/longitude",
+                12 => "transverse Mercator",
+                31 => "Albers equal area",
+                41 => "rotated Gaussian",
+                50 => "spherical harmonics",
+                90 => "a satellite's view",
+                100 | 101 => "a triangular grid",
+                140 => "Lambert azimuthal equal area",
+                _ => "not a grid this reader knows",
+            };
+            return Err(Skip::Other(format!("GRIB2 grid template 3.{template} ({kind})")));
+        }
     }
     if s.len() < 72 {
         return Err(Skip::Damaged("a damaged grid definition section".to_string()));
@@ -1391,7 +1457,7 @@ fn grib2_grid(s: &[u8]) -> std::result::Result<Grid, Skip> {
         _ => Some("a spheroid the file gives"),
     };
     let (ni, nj) = (be(s, 30, 4) as usize, be(s, 34, 4) as usize);
-    if ni == 0 || nj == 0 || ni == u32::MAX as usize || nj == u32::MAX as usize {
+    if template == 0 && (ni == 0 || nj == 0 || ni == u32::MAX as usize || nj == u32::MAX as usize) {
         return Err(Skip::Other("quasi-regular grids".to_string()));
     }
     let (basic, sub) = (be(s, 38, 4), be(s, 42, 4));
@@ -1402,6 +1468,9 @@ fn grib2_grid(s: &[u8]) -> std::result::Result<Grid, Skip> {
     } else {
         f64::from(basic) / f64::from(sub)
     };
+    if template == 40 {
+        return grids::gaussian(s, unit, earth);
+    }
     let deg = |o: usize| signed(s, o, 4) as f64 * unit;
     let (lat1, lon1, lat2, lon2) = (deg(46), deg(50), deg(55), deg(59));
     // Code table 3.3: bit 3 (0x20) says the i direction's increments are given, bit 4 (0x10)
@@ -1411,7 +1480,7 @@ fn grib2_grid(s: &[u8]) -> std::result::Result<Grid, Skip> {
     let (di, dj) = (be(s, 63, 4), be(s, 67, 4));
     let dx = if res & 0x20 != 0 && di != u32::MAX { f64::from(di) * unit } else { spacing(lon_span(lon1, lon2, scan), ni) };
     let dy = if res & 0x10 != 0 && dj != u32::MAX { f64::from(dj) * unit } else { spacing((lat2 - lat1).abs(), nj) };
-    checked(Grid { ni, nj, lat1, lon1, lat2, lon2, dx, dy, scan, earth })
+    checked(Grid { ni, nj, lat1, lon1, lat2, lon2, dx, dy, scan, earth, on: On::LonLat }).map(|g| (g, None))
 }
 
 /// A GRIB2 product definition section, as part of a band name: the parameter's category and
