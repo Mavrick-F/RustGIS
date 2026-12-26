@@ -712,7 +712,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         "chooseConnection" => "Choose Connection",
         "s3" => "S3 Buckets",
         "s3Connections" => "Choose S3 connection",
-        "zarr" => "Add Zarr Variable",
+        "zarr" => crate::zarrui::title(&app.ui.zarr.address),
         "exportLayer" => "Export Features",
         "exportTable" => "Export Table",
         "saveProject" => "Save Project As",

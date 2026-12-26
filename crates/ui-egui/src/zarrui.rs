@@ -85,6 +85,16 @@ struct FileRead {
     keys: Vec<String>,
 }
 
+/// The dialog's title, for a store or a file at `address`.
+pub fn title(address: &str) -> &'static str {
+    let address = address.trim();
+    if netcdf::is_address(address) || netcdf::is_name(address) || address.to_ascii_lowercase().ends_with(".hdf") {
+        "Add Variable"
+    } else {
+        "Add Zarr Variable"
+    }
+}
+
 impl State {
     fn busy(&self) -> bool {
         !matches!(self.phase, Phase::Idle)
@@ -108,12 +118,18 @@ impl State {
         let Some(file) = &mut self.file else { return Ok(true) };
         let step = if matches!(self.phase, Phase::Meta) {
             file.reader.store().map(|step| match step {
-                Step::Ready(opened) => Step::Ready(self.store = Some(opened.store().clone())),
+                Step::Ready(opened) => {
+                    self.store = Some(opened.store().clone());
+                    Step::Ready(())
+                }
                 Step::Need(ranges) => Step::Need(ranges),
             })
         } else {
             file.reader.pieces(&file.keys).map(|step| match step {
-                Step::Ready(got) => Step::Ready(self.got = got),
+                Step::Ready(got) => {
+                    self.got = got;
+                    Step::Ready(())
+                }
                 Step::Need(ranges) => Step::Need(ranges),
             })
         };
@@ -376,7 +392,10 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         ))
         .weak(),
     );
-    ui.label(egui::RichText::new(crate::tl!("A NetCDF, HDF5 or HDF4 file (.nc, .h5, .hdf) opens here too, by its web address or its path.")).weak());
+    ui.label(
+        egui::RichText::new(crate::tl!("A NetCDF, HDF5 or HDF4 file (.nc, .h5, .hdf) opens here too, by its web address or its path."))
+            .weak(),
+    );
     let mut go = false;
     ui.horizontal(|ui| {
         let r = ui.add(egui::TextEdit::singleline(&mut app.ui.zarr.address).hint_text("https://…/store.zarr").desired_width(380.0));
@@ -577,6 +596,16 @@ fn add(app: &mut RustGisApp, sel: zarr::Selection, labels: &[String]) {
 mod tests {
     use super::*;
     use rustgis_engine::{Project, Session};
+
+    #[test]
+    fn the_title_names_zarr_for_a_store_alone() {
+        for address in ["", "https://x.org/era5.zarr", "/data/store"] {
+            assert_eq!(title(address), "Add Zarr Variable", "{address}");
+        }
+        for address in ["https://x.org/a.nc?sig=1", "/data/MOD13A1.HDF", " https://x.org/a.hdf", "b.h5"] {
+            assert_eq!(title(address), "Add Variable", "{address}");
+        }
+    }
 
     /// A store a document read from the internet named (a Search Open Data result) has its files
     /// fetched only from there; one the user names, wherever its name points.
