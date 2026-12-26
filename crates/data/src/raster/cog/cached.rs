@@ -100,7 +100,8 @@ impl CachedTile {
     pub fn stored(header: &Sparse, layout: &Layout, level: usize, index: u32, bytes: Vec<u8>) -> Result<Self> {
         let l = layout.levels.get(level).ok_or_else(|| err("no such level"))?;
         let mut dec = chunk_decoder(header, l, index, bytes)?;
-        let (samples, gaps) = geotiff::read_chunk_within(&mut dec, index, &mut lerc::Table::default(), super::MAX_TILE_BYTES)?;
+        let mut table = lerc::Table::from_chunks(&l.offsets, &l.counts);
+        let (samples, gaps) = geotiff::read_chunk_within(&mut dec, index, &mut table, super::MAX_TILE_BYTES)?;
         let bands = layout.chunk_bands();
         let tile = if layout.planar { index % l.tiles().max(1) } else { index };
         let (col, row) = (tile % l.across().max(1), tile / l.across().max(1));

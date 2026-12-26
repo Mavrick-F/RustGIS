@@ -993,7 +993,8 @@ pub fn decode_tile_as(
 ) -> Result<Tile> {
     let l = layout.levels.get(level).ok_or_else(|| err("no such level"))?;
     let mut dec = chunk_decoder(header, l, index, bytes)?;
-    decode_chunk(&mut dec, layout, l, index, &mut super::lerc::Table::default(), scalings)
+    let mut table = super::lerc::Table::from_chunks(&l.offsets, &l.counts);
+    decode_chunk(&mut dec, layout, l, index, &mut table, scalings)
 }
 
 fn chunk_decoder(header: &Sparse, l: &Level, index: u32, bytes: Vec<u8>) -> Result<Decoder<impl Read + Seek>> {
@@ -1011,7 +1012,7 @@ fn decode_chunk<R: Read + Seek>(
     layout: &Layout,
     l: &Level,
     index: u32,
-    table: &mut super::lerc::Table,
+    table: &mut super::lerc::Table<'_>,
     scalings: &[Option<super::pam::Scaling>],
 ) -> Result<Tile> {
     let (buf, gaps) = super::geotiff::read_chunk_within(dec, index, table, MAX_TILE_BYTES)?;
