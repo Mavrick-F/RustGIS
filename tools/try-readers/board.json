@@ -55,8 +55,13 @@
 "164 fresh files, 20 of them from NASA’s MODIS, are already locked away for a single final run. More NASA and Copernicus files are chosen only after the builders finish."
 ],
 [
+"GRIB2 files packed with JPEG 2000 read right",
+"14 of 14 files",
+"The builder’s own check against the European weather centre’s reader: 161 million grid points, no difference. The separate checker scores it next."
+],
+[
 "Opens in RustGIS on desktop, browser and phone",
-"Command line works, not merged",
-"Built from the app’s branch, RustGIS’s command line opened six real files, two of them Sentinel-2 and four climate or weather, and every cell matched the reference programs. Its own test suites and the browser build come next, then the desktop and phone. This page runs the readers alone."
+"In your branch; window and browser untried",
+"The readers are now part of RustGIS on your fork’s branch. Through the command line, every cell of seven real files matched the reference programs. The desktop, browser and Python versions compile, but no file has been opened in them yet. The phone version hasn’t been built for a phone. This page runs the readers alone."
 ]
 ]
