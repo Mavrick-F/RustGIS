@@ -8498,6 +8498,8 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     let archive_error = |e: String| DataError::Format(format!("{file_name}: {e}"));
     let entries = crate::zip::entries(&mut archive.reader(), wanted).map_err(archive_error)?;
     crate::progress::check()?;
+    // Names in a code page, without a Unicode Path field to give them, read as UTF-8.
+    let garbled = entries.iter().filter(|e| e.garbled).count();
     // Entries are taken out as they're used; only their places in the archive are held.
     let mut entries: Vec<Option<crate::zip::Entry>> = entries.into_iter().map(Some).collect();
     // What the members read whole may take, all together.
@@ -9003,6 +9005,16 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         && !skipped.is_empty()
     {
         first.report.messages.push(format!("{file_name}: skipped {}", skipped.join("; ")));
+    }
+    if let Some(first) = out.first_mut()
+        && garbled > 0
+    {
+        first.report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::ChangedEncoding,
+            format!(
+                "{file_name}: {garbled} member name(s) aren't UTF-8: the bytes that couldn't be read became the replacement character (U+FFFD)"
+            ),
+        ));
     }
     Ok(out)
 }
@@ -17997,6 +18009,27 @@ mod tests {
         bytes.truncate(u16::from_le_bytes([bytes[8], bytes[9]]) as usize + 2);
         assert!(read_bytes("short.dbf", &bytes).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Member names in a code page come through garbled, and the archive says how many once
+    /// (#4529); names that are UTF-8 say nothing.
+    #[test]
+    fn a_zip_says_its_member_names_were_not_utf_8() {
+        let csv = b"id,n\nA,12\n".to_vec();
+        let mut zip = crate::zip::write(&[("XX.csv".into(), csv.clone()), ("plain.csv".into(), csv)]).unwrap();
+        let clean = read_zip("map.zip", &zip).unwrap();
+        assert!(clean.iter().all(|(_, report)| report.messages.is_empty()));
+        // The same two bytes, a Big5 character, in the local header and the directory.
+        while let Some(at) = zip.windows(6).position(|w| w == b"XX.csv") {
+            zip[at..at + 2].copy_from_slice(&[0xA4, 0xA4]);
+        }
+        let read = read_zip("map.zip", &zip).unwrap();
+        let notes: Vec<_> = read.iter().flat_map(|(_, report)| report.messages.iter()).collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("1 member name(s) aren't UTF-8"), "{notes:?}");
+        // A name that holds the replacement character itself lost nothing.
+        let own = crate::zip::write(&[("a\u{FFFD}.csv".into(), b"id,n\nA,12\n".to_vec())]).unwrap();
+        assert!(read_zip("map.zip", &own).unwrap()[0].1.messages.is_empty());
     }
 
     #[test]

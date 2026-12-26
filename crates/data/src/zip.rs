@@ -541,15 +541,16 @@ fn spreadsheet_end(bytes: &[u8]) -> Result<Option<usize>, Failure> {
 }
 
 /// Info-ZIP Unicode Path (APPNOTE 4.6.9). zip 9.5.1 ignores the version byte and
-/// applies the last UTF-8 name whose checksum matches the original filename.
-fn effective_name<'a>(raw: &'a [u8], mut extra: &'a [u8]) -> Option<&'a [u8]> {
+/// applies the last UTF-8 name whose checksum matches the original filename. `strict` takes only a
+/// field of the one version the APPNOTE defines, as it asks, and one that gives a name.
+fn effective_name<'a>(raw: &'a [u8], mut extra: &'a [u8], strict: bool) -> Option<&'a [u8]> {
     let mut name = raw;
     let mut raw_crc = None;
     while !extra.is_empty() {
         let kind = u16_at(extra, 0)?;
         let end = 4 + u16_at(extra, 2)?;
         let field = extra.get(4..end)?;
-        if kind == 0x7075 {
+        if kind == 0x7075 && (!strict || (field.first() == Some(&1) && field.len() > 5)) {
             let checksum = u32_at(field, 1)?;
             let candidate = field.get(5..)?;
             if checksum == *raw_crc.get_or_insert_with(|| crc32(raw) as usize) && std::str::from_utf8(candidate).is_ok() {
@@ -559,6 +560,20 @@ fn effective_name<'a>(raw: &'a [u8], mut extra: &'a [u8]) -> Option<&'a [u8]> {
         extra = extra.get(end..)?;
     }
     Some(name)
+}
+
+/// A member's name as readers other than the spreadsheet one give it: the name stored, or, where
+/// that isn't UTF-8 and the header's flags don't call it so (bit 11), its Unicode Path field's when
+/// the field's checksum is that of the name stored (#4529). A name that reads as it is stored is
+/// kept: references to members, such as a package's, are written with it. A damaged extra field
+/// changes nothing.
+/// Also whether bytes that aren't UTF-8 were replaced in it: a name may hold U+FFFD itself.
+pub(crate) fn member_name(flags: usize, raw: &[u8], extra: &[u8]) -> (String, bool) {
+    let garbled = flags & 0x800 == 0 && std::str::from_utf8(raw).is_err();
+    let name = if garbled { effective_name(raw, extra, true).unwrap_or(raw) } else { raw };
+    let text = String::from_utf8_lossy(name);
+    let replaced = matches!(text, std::borrow::Cow::Owned(_));
+    (text.into_owned(), replaced)
 }
 
 /// Every member, including directory payloads (spreadsheet relationships may name any member),
@@ -651,11 +666,11 @@ fn read_within_detail(
         let raw = bytes.get(at(46)?..name_end).ok_or_else(bad)?;
         let name = if spreadsheet {
             let extra = bytes.get(name_end..add(&[name_end, xl]).ok_or_else(bad)?).ok_or_else(bad)?;
-            effective_name(raw, extra).ok_or_else(bad)?
+            String::from_utf8_lossy(effective_name(raw, extra, false).ok_or_else(bad)?).into_owned()
         } else {
-            raw
+            // An extra field that runs past the archive changes no name.
+            member_name(flags, raw, add(&[name_end, xl]).and_then(|end| bytes.get(name_end..end)).unwrap_or_default()).0
         };
-        let name = String::from_utf8_lossy(name).into_owned();
         p = add(&[p, 46, nl, xl, cl]).ok_or_else(bad)?;
         if !want(&name) {
             continue;
@@ -740,6 +755,8 @@ impl Source for std::fs::File {
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
     pub name: String,
+    /// Whether bytes that aren't UTF-8 were replaced in `name`.
+    pub garbled: bool,
     method: usize,
     crc: usize,
     csize: u64,
@@ -819,8 +836,11 @@ pub(crate) fn visit_entries(
         let (nl, xl, cl, local) = (field(28, false)?, field(30, false)?, field(32, false)?, field(42, true)?);
         let mut raw = vec![0; nl];
         dir.read_exact(&mut raw).map_err(|_| bad())?;
-        dir.seek_relative((xl + cl) as i64).map_err(|_| bad())?;
-        let name = String::from_utf8_lossy(&raw).into_owned();
+        // A field said to run past the archive is read as far as it goes: it then changes no name.
+        let mut extra = Vec::new();
+        (&mut dir).take(xl as u64).read_to_end(&mut extra).map_err(|_| bad())?;
+        dir.seek_relative(cl as i64).map_err(|_| bad())?;
+        let (name, garbled) = member_name(flags, &raw, &extra);
         if name.ends_with('/') || !want(&name) {
             continue;
         }
@@ -831,7 +851,7 @@ pub(crate) fn visit_entries(
         if csize == 0xFFFF_FFFF || size == 0xFFFF_FFFF || local == 0xFFFF_FFFF {
             return Err("the archive uses ZIP64, which can't be read yet".into());
         }
-        visit(Entry { name, method, crc, csize: csize as u64, size: size as u64, data_at: 0 }, local as u64)?;
+        visit(Entry { name, garbled, method, crc, csize: csize as u64, size: size as u64, data_at: 0 }, local as u64)?;
     }
     Ok(len)
 }
@@ -1195,6 +1215,31 @@ impl<R: std::io::Read + Seek> Seek for Member<R> {
     }
 }
 
+/// A one-member archive whose stored name is `raw`, with a Unicode Path field giving `name`
+/// for the name `of`.
+#[cfg(test)]
+pub(crate) fn with_unicode_path(raw: &[u8], of: &[u8], name: &str) -> Vec<u8> {
+    // Written under a stand-in as long as `raw`, which needn't be UTF-8.
+    let mut archive = write(&[("X".repeat(raw.len()), b"hello".to_vec())]).unwrap();
+    while let Some(at) = archive.windows(raw.len()).position(|w| w.iter().all(|&b| b == b'X')) {
+        archive[at..at + raw.len()].copy_from_slice(raw);
+    }
+    let end = archive.len() - 22;
+    let central = u32_at(&archive, end + 16).unwrap();
+    let mut extra = 0x7075u16.to_le_bytes().to_vec();
+    extra.extend(((5 + name.len()) as u16).to_le_bytes());
+    extra.push(1);
+    extra.extend(crc32(of).to_le_bytes());
+    extra.extend(name.as_bytes());
+    archive[central + 30..central + 32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+    let size = (end - central + extra.len()) as u32;
+    archive[end + 12..end + 16].copy_from_slice(&size.to_le_bytes());
+    archive.splice(end..end, extra);
+    // Stored names other tools wrote aren't called UTF-8.
+    archive[central + 8..central + 10].copy_from_slice(&0u16.to_le_bytes());
+    archive
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1407,24 +1452,42 @@ mod tests {
         assert_eq!(check(Cursor::new(archive.as_slice()), &wrong, &mut budget), Err("t is damaged (checksum mismatch)".into()));
     }
 
+    /// Every way of reading a member whose stored name isn't UTF-8 gives its Unicode Path name
+    /// (#4529). The stored name stays where it reads as it is, and where the field was written for
+    /// another name, has another version or no name, or the header calls the name UTF-8.
     #[test]
-    fn spreadsheet_members_use_unicode_path_names() {
-        let raw = "legacy.txt";
-        let name = "café.txt";
-        let mut archive = write(&[(raw.into(), b"hello".to_vec())]).unwrap();
-        let end = archive.len() - 22;
-        let central = u32_at(&archive, end + 16).unwrap();
-        let mut extra = 0x7075u16.to_le_bytes().to_vec();
-        extra.extend(((5 + name.len()) as u16).to_le_bytes());
-        extra.push(1);
-        extra.extend(crc32(raw.as_bytes()).to_le_bytes());
-        extra.extend(name.as_bytes());
-        archive[central + 30..central + 32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
-        let size = (end - central + extra.len()) as u32;
-        archive[end + 12..end + 16].copy_from_slice(&size.to_le_bytes());
-        archive.splice(end..end, extra);
+    fn members_use_unicode_path_names() {
+        let (raw, lossy, name) = (&b"\xA4\xA4.txt"[..], "\u{FFFD}\u{FFFD}.txt", "café.txt");
+        let listed = |archive: &[u8]| {
+            let names = |e: Vec<Entry>| e.into_iter().map(|e| e.name).collect::<Vec<_>>();
+            (read(archive).unwrap()[0].0.clone(), names(entries(&mut std::io::Cursor::new(archive), |_| true).unwrap()))
+        };
+        let kept = |stored: &str| (stored.to_string(), vec![stored.to_string()]);
+        let archive = with_unicode_path(raw, raw, name);
         assert!(matches!(read_all_within(&archive, 5), Ok(entries) if entries == [(name.into(), b"hello".to_vec())]));
-        assert_eq!(read(&archive).unwrap()[0].0, raw);
+        assert_eq!(listed(&archive), kept(name));
+
+        assert_eq!(listed(&with_unicode_path(raw, b"renamed.txt", name)), kept(lossy));
+        assert_eq!(listed(&with_unicode_path(raw, raw, "")), kept(lossy));
+
+        // A name that reads as stored keeps it, though the spreadsheet reader takes the field's.
+        let ascii = with_unicode_path(b"legacy.txt", b"legacy.txt", name);
+        assert!(matches!(read_all_within(&ascii, 5), Ok(entries) if entries == [(name.into(), b"hello".to_vec())]));
+        assert_eq!(listed(&ascii), kept("legacy.txt"));
+
+        let central = u32_at(&archive, archive.len() - 22 + 16).unwrap();
+        let mut utf8 = archive.clone();
+        utf8[central + 8..central + 10].copy_from_slice(&0x800u16.to_le_bytes());
+        assert_eq!(listed(&utf8), kept(lossy));
+
+        let mut newer = archive.clone();
+        newer[central + 46 + raw.len() + 4] = 2;
+        assert_eq!(listed(&newer), kept(lossy));
+
+        // An extra field said to run past the end still lists and reads the member.
+        let mut long = archive.clone();
+        long[central + 30..central + 32].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(listed(&long), kept(lossy));
     }
 
     #[test]
@@ -1568,7 +1631,7 @@ mod tests {
 
     #[test]
     fn over_limit_checks_member_and_archive_bounds() {
-        let entry = |name: &str, size: u64| Entry { name: name.into(), method: 0, crc: 0, csize: 0, size, data_at: 0 };
+        let entry = |name: &str, size: u64| Entry { name: name.into(), garbled: false, method: 0, crc: 0, csize: 0, size, data_at: 0 };
         let small = entry("stops.txt", 1024);
         assert_eq!(over_limit(&small, MAX_TOTAL), None);
 
