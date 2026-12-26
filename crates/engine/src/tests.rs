@@ -56,6 +56,9 @@ mod esri_packages;
 #[path = "tests/grads_url.rs"]
 mod grads_url;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/layer_picks.rs"]
+mod layer_picks;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/shapefile_url_moved.rs"]
 mod shapefile_url_moved;
 #[cfg(not(target_arch = "wasm32"))]

@@ -1405,12 +1405,13 @@ pub(crate) fn added_with_result(id: &str, p: &Value, result: &Value) -> Option<S
         && text(p, "layer").is_none()
         && p.get("layers").is_some_and(Value::is_array)
         && let Some(last) = result.get("added").and_then(Value::as_array).and_then(|a| a.last())
-        && let Some(item) = text(last, "item")
+        // A package's entry names its dataset (`"item"`) and maybe a layer of it; another file's
+        // (#5089), the layer alone.
+        && let Some(pick) = match (text(last, "item"), text(last, "layer")) {
+            (Some(item), Some(layer)) => Some(format!("{item}/{layer}")),
+            (item, layer) => item.or(layer).map(str::to_string),
+        }
     {
-        let pick = match text(last, "layer") {
-            Some(layer) => format!("{item}/{layer}"),
-            None => item.to_string(),
-        };
         return Some(Source {
             kind: "file".into(),
             name: text(p, "name").unwrap_or_default().to_string(),

@@ -8,7 +8,7 @@ use crate::{Project, Session};
 /// Two buildings, each with its outline's point (`geometry`, the main column) and a `centroid`
 /// elsewhere, both declared in the `geo` metadata, and a number `n`. With `one`, the centroid
 /// column is left out.
-fn buildings(one: bool) -> Vec<u8> {
+pub(super) fn buildings(one: bool) -> Vec<u8> {
     use parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
     let message = if one {
         "message schema { required binary geometry; optional int32 n; }"

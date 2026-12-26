@@ -44,6 +44,8 @@ pub(crate) mod label_report;
 pub mod labels;
 pub mod layer;
 pub mod layer_copy;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod layer_picks;
 pub mod layout;
 pub mod navigate;
 pub mod nldi;

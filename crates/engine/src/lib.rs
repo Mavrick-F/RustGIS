@@ -1701,6 +1701,9 @@ pub struct Session {
     pub(crate) rerun_told: Vec<usize>,
     /// While a plugin command runs again: the errors its earlier runs said, not said again.
     pub(crate) rerun_said: Vec<String>,
+    /// While one command adds several things that each say the same of its parameters
+    /// ([`Session::saying_once`]), what it has said, which isn't said again.
+    pub(crate) said_once: Option<std::collections::HashSet<String>>,
     /// While plugin commands whose downloads are in run again: the downloads they wait for, still
     /// theirs though the commands are out of `plugin_retries` until each has run.
     pub(crate) rerun_requests: Vec<u64>,
@@ -2319,6 +2322,7 @@ impl Session {
             rerun_landed: Vec::new(),
             rerun_told: Vec::new(),
             rerun_said: Vec::new(),
+            said_once: None,
             rerun_requests: Vec::new(),
             retry_tries: 0,
             retry_run: 0,
@@ -4711,6 +4715,16 @@ impl Session {
         self.notice(text.into(), if error { Severity::Error } else { Severity::Info });
     }
 
+    /// Runs `run` saying each notice that isn't a loss or an error once, however many times it
+    /// is given.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn saying_once<R>(&mut self, run: impl FnOnce(&mut Session) -> R) -> R {
+        let outer = self.said_once.replace(Default::default());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
+        self.said_once = outer;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
     /// A notice about a file or database write that has committed, not a pending delivery or
     /// an in-memory edit. It follows the ordinary redaction, bounds and diagnostics path, but
     /// survives a later enclosing command's rollback.
@@ -5408,6 +5422,14 @@ impl Session {
             return;
         }
         let error = severity == rustgis_data::diagnostics::Severity::Error;
+        // Errors and losses are never left out: they are counted.
+        if !error
+            && loss.is_none()
+            && let Some(said) = &mut self.said_once
+            && !said.insert(text.as_str().to_string())
+        {
+            return;
+        }
         if let Some(held) = &mut self.held_notices {
             // Every one: the queue cuts what it keeps when they are relayed, after it has counted them.
             held.push(Notice {

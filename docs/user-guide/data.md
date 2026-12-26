@@ -47,9 +47,11 @@ On the desktop, a file that holds several layers (a File Geodatabase, a GeoPacka
 database or a file read through GDAL) asks which to add when it is picked, dropped or
 double-clicked in the Browser: **Choose Layers** lists them, all ticked, with **Select All**,
 **Select None** and a filter for a long list. Turn **Ask Which Layers to Add** off in the Add Data
-menu to add every layer, as before. Scripts pick one with `layer.addData`'s `"layer"`;
-`info.fileLayers` lists them. A File Geodatabase added whole (everything ticked) puts the layers
-of each feature dataset in a group named after it.
+menu to add every layer, as before. The layers ticked are added together, so one Undo takes them
+away; one that can't be added is said, and the others are added. Scripts pick one with
+`layer.addData`'s `"layer"`, or several with `"layers"`; `info.fileLayers` lists them. A File
+Geodatabase added whole (everything ticked) puts the layers of each feature dataset in a group
+named after it.
 A DXF drawing opens **Import DXF** when it is picked, dropped or double-clicked: it asks for the
 coordinate system the drawing's coordinates are in (the map's, to start with; blank keeps them as
 they are) and whether its blocks (图块) are drawn. Drawings dropped together ask one after the
