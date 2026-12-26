@@ -208,7 +208,7 @@ pub fn note_past_read_limit(message: &str) {
 /// ([`note_past_read_limit`]), or that failure with more said around it: one the readers that go
 /// on past a failed document (counting it unread) or a failed `HEAD` (reading the file anyway)
 /// give as the read's error instead, as the summary's limit is reached (#3883).
-pub(crate) fn is_past_read_limit(message: &str) -> bool {
+pub fn is_past_read_limit(message: &str) -> bool {
     past_limit_failures().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|m| message.contains(m.as_str()))
 }
 
