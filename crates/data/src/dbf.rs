@@ -7,6 +7,7 @@ const MAX_CPG_BYTES: usize = 1024;
 
 /// Keep the selection thread-safe; dbase's dynamic decoder is created per read because it
 /// is `Send` but not `Sync`, whereas feature sources can be shared between readers.
+#[derive(Clone, Copy)]
 pub(crate) enum DbfEncoding {
     Standard(&'static rs::Encoding),
     Oem(CodePageMark),
@@ -336,6 +337,16 @@ impl NotUtf8 {
             }
             at += len;
         }
+    }
+
+    /// The columns (from 1) whose field names aren't valid in the encoding.
+    pub(crate) fn names(&self) -> &[usize] {
+        &self.names
+    }
+
+    /// Takes each column's count of invalid text values, leaving the counter empty.
+    pub(crate) fn take_values(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.values)
     }
 
     /// The field names, by column, and each column's count of values.

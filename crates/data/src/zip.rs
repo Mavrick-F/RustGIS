@@ -749,6 +749,14 @@ pub(crate) struct Entry {
     data_at: u64,
 }
 
+#[cfg(test)]
+impl Entry {
+    /// Byte range of the entry's compressed payload inside the archive.
+    pub(crate) fn compressed_range(&self) -> std::ops::Range<u64> {
+        self.data_at..self.data_at + self.csize
+    }
+}
+
 /// `n` bytes of `src` from `at`; `None` past its end.
 fn read_at(src: &mut (impl std::io::Read + Seek), at: u64, n: usize) -> Option<Vec<u8>> {
     src.seek(SeekFrom::Start(at)).ok()?;

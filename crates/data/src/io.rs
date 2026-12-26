@@ -9167,15 +9167,210 @@ struct ZipShapefile<R> {
     cpg: Option<Vec<u8>>,
 }
 
+/// Tracks encoding validity and deleted records while a zipped `.dbf` streams through `dbase`
+/// in a single inflation pass.
+struct DbfScan {
+    encoding: crate::dbf::DbfEncoding,
+    count: crate::dbf::NotUtf8,
+    rows: Records,
+    marks: Records,
+    /// Next byte offset in the `.dbf` not yet fed to `rows`/`marks`.
+    scanned_to: u64,
+    /// Most recently completed deleted record position (O(1) memory). Enough because `dbase`
+    /// reads the `.dbf` unbuffered, a record at a time, so the last record completed is the row
+    /// being paired ([`DbfScan::deleted`] refuses a read that gets ahead of it).
+    last_deleted: Option<usize>,
+    /// Total deleted records seen so far.
+    deleted_seen: usize,
+    /// Maximum deleted records allowed within `max_bytes()`.
+    deleted_room: usize,
+    too_many_deleted: bool,
+}
+
+impl DbfScan {
+    /// Whether row `k`, just read, is deleted. Rows are read in lockstep with the marks: one
+    /// record past `k` already completed (a reader in front of `dbase` that buffers) would make
+    /// [`DbfScan::last_deleted`] another row's, so it is refused rather than paired wrongly.
+    fn deleted(&self, k: usize) -> std::result::Result<bool, &'static str> {
+        if self.marks.next > k.saturating_add(1) {
+            return Err("the .dbf was read out of step with its shapes");
+        }
+        Ok(self.last_deleted == Some(k))
+    }
+
+    fn feed(&mut self, raw: &[u8]) {
+        let encoding = self.encoding;
+        let count = &mut self.count;
+        self.rows.feed(raw, &mut |_, row| count.row(row, &encoding));
+        let last_deleted = &mut self.last_deleted;
+        let deleted_seen = &mut self.deleted_seen;
+        let deleted_room = self.deleted_room;
+        let too_many = &mut self.too_many_deleted;
+        self.marks.feed(raw, &mut |k, record| {
+            if record.first() != Some(&b'*') {
+                return;
+            }
+            *deleted_seen += 1;
+            if *deleted_seen > deleted_room {
+                *too_many = true;
+            }
+            *last_deleted = Some(k);
+        });
+    }
+}
+
+/// Serves a patched `.dbf` header from memory and streams record bytes from `inner` once,
+/// feeding raw bytes to [`DbfScan`] before clearing deletion marks so `dbase` stays in lockstep
+/// with the `.shp` shapes.
+struct PatchedDbf<'a, R> {
+    inner: &'a std::cell::RefCell<&'a mut crate::zip::Member<R>>,
+    scan: &'a std::cell::RefCell<DbfScan>,
+    head: Vec<u8>,
+    /// `(header_len, record_len, whole_records)`.
+    records: (u64, u64, u64),
+    at: u64,
+}
+
+impl<R: std::io::Read + std::io::Seek> std::io::Read for PatchedDbf<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let head_len = self.head.len() as u64;
+        if self.at < head_len {
+            let from = usize::try_from(self.at).unwrap_or(usize::MAX);
+            let rest = self.head.get(from..).unwrap_or_default();
+            let n = rest.len().min(buf.len());
+            if let (Some(dst), Some(src)) = (buf.get_mut(..n), rest.get(..n)) {
+                dst.copy_from_slice(src);
+            }
+            self.at += n as u64;
+            return Ok(n);
+        }
+        let mut inner = self.inner.borrow_mut();
+        let mut scan = self.scan.borrow_mut();
+        // If `dbase` sought forward over unread bytes, scan through them sequentially so `inner`
+        // never skips uninspected record bytes.
+        if self.at > scan.scanned_to {
+            let mut gap = [0u8; 4096];
+            std::io::Seek::seek(&mut **inner, std::io::SeekFrom::Start(scan.scanned_to))?;
+            while scan.scanned_to < self.at {
+                let want = usize::try_from(self.at - scan.scanned_to).unwrap_or(gap.len()).min(gap.len());
+                let slice = gap.get_mut(..want).unwrap_or_default();
+                let n = std::io::Read::read(&mut **inner, slice)?;
+                if n == 0 {
+                    break;
+                }
+                scan.feed(slice.get(..n).unwrap_or_default());
+                scan.scanned_to = scan.scanned_to.saturating_add(n as u64);
+            }
+        }
+        std::io::Seek::seek(&mut **inner, std::io::SeekFrom::Start(self.at))?;
+        let n = std::io::Read::read(&mut **inner, buf)?;
+        let read = buf.get_mut(..n).unwrap_or_default();
+        let end = self.at.saturating_add(n as u64);
+        if end > scan.scanned_to {
+            let skip = usize::try_from(scan.scanned_to.saturating_sub(self.at)).unwrap_or(usize::MAX);
+            if let Some(fresh) = read.get(skip..) {
+                scan.feed(fresh);
+                scan.scanned_to = end;
+            }
+        }
+        let (header_len, record_len, count) = self.records;
+        if record_len > 0 {
+            let mut k = self.at.saturating_sub(header_len).div_ceil(record_len);
+            while k < count {
+                let Some(start) = k.checked_mul(record_len).and_then(|o| o.checked_add(header_len)) else { break };
+                let Some(byte) = start.checked_sub(self.at).and_then(|i| usize::try_from(i).ok()).and_then(|i| read.get_mut(i)) else {
+                    break;
+                };
+                if *byte == b'*' {
+                    *byte = b' ';
+                }
+                k += 1;
+            }
+        }
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: std::io::Read + std::io::Seek> std::io::Seek for PatchedDbf<'_, R> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let target = match to {
+            std::io::SeekFrom::Start(n) => Some(n),
+            std::io::SeekFrom::Current(k) => self.at.checked_add_signed(k),
+            std::io::SeekFrom::End(k) => self.inner.borrow().size().checked_add_signed(k),
+        };
+        self.at = target.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        Ok(self.at)
+    }
+}
+
+/// Hooks for single-pass streaming `.dbf` scanning inside [`read_shapefile_readers_with_encoding`].
+trait DbfStreamHooks {
+    fn is_deleted(&mut self, k: usize) -> Result<bool>;
+    fn has_fault(&self) -> bool;
+    fn finish(&mut self, name: &str) -> Result<Vec<usize>>;
+}
+
+struct SinglePassHooks<'a, R> {
+    inner: &'a std::cell::RefCell<&'a mut crate::zip::Member<R>>,
+    scan: &'a std::cell::RefCell<DbfScan>,
+    name: &'a str,
+}
+
+impl<R: std::io::Read + std::io::Seek> DbfStreamHooks for SinglePassHooks<'_, R> {
+    fn is_deleted(&mut self, k: usize) -> Result<bool> {
+        let scan = self.scan.borrow();
+        if scan.too_many_deleted {
+            return Err(DataError::Format(format!("{}: the Shapefile's deleted records are too large", self.name)));
+        }
+        scan.deleted(k).map_err(|why| DataError::Format(format!("{}: {why}", self.name)))
+    }
+
+    fn has_fault(&self) -> bool {
+        self.inner.borrow().fault().is_some()
+    }
+
+    fn finish(&mut self, name: &str) -> Result<Vec<usize>> {
+        let mut inner = self.inner.borrow_mut();
+        let mut scan = self.scan.borrow_mut();
+        if scan.rows.left > 0 || scan.marks.left > 0 {
+            let start = scan.scanned_to;
+            if let Err(e) = std::io::Seek::seek(&mut **inner, std::io::SeekFrom::Start(start)) {
+                return Err(DataError::Format(format!("{name}: the .dbf: {e}")));
+            }
+            let mut piece = vec![0u8; 64 << 10];
+            while scan.rows.left > 0 || scan.marks.left > 0 {
+                crate::progress::check()?;
+                match std::io::Read::read(&mut **inner, &mut piece) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        scan.feed(piece.get(..n).unwrap_or_default());
+                        scan.scanned_to = scan.scanned_to.saturating_add(n as u64);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(DataError::Format(format!("{name}: the .dbf: {e}"))),
+                }
+            }
+        }
+        if scan.too_many_deleted {
+            return Err(DataError::Format(format!("{name}: the Shapefile's deleted records are too large")));
+        }
+        Ok(scan.count.take_values())
+    }
+}
+
 /// A Shapefile read from a zip's members as they inflate ([`crate::zip::Member`]), so its `.shp`
-/// and `.dbf` are never held whole, only its `.shx` (8 bytes a shape), `.prj` and `.cpg`. The
-/// `.dbf` is inflated twice: a first pass counts what [`dbf_reader`] finds in a whole file (its text
-/// that isn't valid in its encoding, its records marked deleted) and checks it is whole, then it is
-/// read. Unless the read is cancelled or refused for the budget, both are checked whole once it
-/// ends, whether it gave a layer or not: the `.shp`, and the `.dbf` as the second pass read it, so both passes read the
-/// bytes its directory's checksum names. `advise` is given the `.dbf`'s language driver for its
-/// advisory notes. A damaged member is the archive's error (the outer `Err`, said as a zip's member
-/// is); anything else is the layer's (the inner one).
+/// and `.dbf` are never held whole, only its `.shx` (8 bytes a shape), `.prj` and `.cpg`. When the
+/// `.dbf` header's declared record length matches its field descriptors, the `.dbf` is inflated
+/// once, scanning invalid text and deleted records as rows stream through `dbase`; malformed
+/// headers whose record length disagrees fall back to the two-pass scan. Unless the read is
+/// cancelled or refused for the budget, both members are checked whole once it ends, whether it
+/// gave a layer or not. `advise` is given the `.dbf`'s language driver for its advisory notes. A
+/// damaged member is the archive's error (the outer `Err`, said as a zip's member is); anything
+/// else is the layer's (the inner one).
 fn read_zip_shapefile<R: std::io::Read + std::io::Seek>(
     parts: ZipShapefile<R>,
     name: &str,
@@ -9200,7 +9395,8 @@ fn read_zip_shapefile<R: std::io::Read + std::io::Seek>(
     Ok(read)
 }
 
-/// [`read_zip_shapefile`]'s two passes over the `.dbf`, and its read of the `.shp` with the second.
+/// [`read_zip_shapefile`]'s streaming read over `.dbf` and `.shp`: single-pass over `.dbf` when
+/// its record length matches its field widths, falling back to two passes otherwise.
 #[expect(clippy::too_many_arguments, reason = "the members of a zipped Shapefile, and how its layer is read")]
 fn zip_shapefile_passes<R: std::io::Read + std::io::Seek>(
     shp: &mut crate::zip::Member<R>,
@@ -9234,8 +9430,7 @@ fn zip_shapefile_passes<R: std::io::Read + std::io::Seek>(
         Ok(found) => found,
         Err(e) => return Ok(Err(e)),
     };
-    // The first pass: as `not_utf8` and `take_deleted` look at a whole file.
-    let mut count = crate::dbf::NotUtf8::new(&head, &encoding);
+    let count = crate::dbf::NotUtf8::new(&head, &encoding);
     let le = |at: usize, wide: bool| {
         let b = |i: usize| head.get(at + i).copied().unwrap_or(0);
         if wide { u32::from_le_bytes([b(0), b(1), b(2), b(3)]) as u64 } else { u64::from(u16::from_le_bytes([b(0), b(1)])) }
@@ -9247,11 +9442,73 @@ fn zip_shapefile_passes<R: std::io::Read + std::io::Seek>(
     if records.saturating_mul(slot) > left as u64 {
         return Ok(Err(too_large()));
     }
+    let room = usize::try_from(max_bytes()).unwrap_or(usize::MAX) / size_of::<usize>();
+    // Single-pass inflation whenever the header's record length matches the sum of its field
+    // descriptors (and the header isn't shorter than the 32-byte prefix already read).
+    if header_len >= head.len() && record_len == count.row_len as u64 && record_len > 0 {
+        notes.extend(crate::dbf::not_utf8_names_note(count.names(), encoding.name()));
+        let (date_columns, decimals) = patch_dbf_header(&mut head);
+        let whole = dbf.size().saturating_sub(header_len as u64).checked_div(record_len).unwrap_or(0);
+        let whole_records = records.min(whole);
+        let rows = Records::new(count.row_len, count.rows);
+        let marks = Records::new(usize::try_from(record_len).unwrap_or(0), usize::try_from(records).unwrap_or(usize::MAX));
+        let scanned_to = head.len() as u64;
+        let read = {
+            let scan = std::cell::RefCell::new(DbfScan {
+                encoding,
+                count,
+                rows,
+                marks,
+                scanned_to,
+                last_deleted: None,
+                deleted_seen: 0,
+                deleted_room: room,
+                too_many_deleted: false,
+            });
+            let dbf_cell = std::cell::RefCell::new(&mut *dbf);
+            (|| {
+                let source =
+                    PatchedDbf { inner: &dbf_cell, scan: &scan, head, records: (header_len as u64, record_len, whole_records), at: 0 };
+                let dbf_read = dbf_open(source, encoding, notes, Vec::new(), Vec::new(), &date_columns, decimals, name)?;
+                let fmt = |e: shapefile::Error| DataError::Format(format!("Shapefile: {e}"));
+                let mut shp_head = read_upto(shp, 100)?;
+                let orig_header: Option<[u8; 100]> = shp_head.get(..100).and_then(|h| h.try_into().ok());
+                let actual_shp_len = usize::try_from(shp.size()).unwrap_or(usize::MAX);
+                let stale_header = patch_shp_header_length(&mut shp_head, actual_shp_len);
+                let source = Patched { inner: &mut *shp, head: shp_head, records: None, at: 0 };
+                let shapes = match shx {
+                    Some(shx) => shapefile::ShapeReader::with_shx(source, std::io::Cursor::new(shx)),
+                    None => shapefile::ShapeReader::new(source),
+                }
+                .map_err(fmt)?;
+                let mut hooks = SinglePassHooks { inner: &dbf_cell, scan: &scan, name };
+                read_shapefile_readers_with_encoding(
+                    dbf_read,
+                    shapes,
+                    stale_header,
+                    orig_header,
+                    actual_shp_len,
+                    prj.as_deref(),
+                    name,
+                    crs,
+                    override_name,
+                    left,
+                    too_large,
+                    true,
+                    Some(&mut hooks),
+                )
+            })()
+        };
+        if let Some(fault) = fault(dbf).or_else(|| fault(shp)) {
+            return Err(fault);
+        }
+        return Ok(read);
+    }
+    // Fallback for malformed `.dbf` headers whose declared record length disagrees with the sum
+    // of field descriptors (or `header_len < 32`): preserve the exact two-pass scan.
+    let mut count = count;
     let mut rows = Records::new(count.row_len, count.rows);
     let mut marks = Records::new(usize::try_from(record_len).unwrap_or(0), usize::try_from(records).unwrap_or(usize::MAX));
-    // The positions of the records marked deleted, held within what a file read whole may take, as
-    // a whole `.dbf`'s are (`take_deleted`): past it, or past what can be had, the layer is refused.
-    let room = usize::try_from(max_bytes()).unwrap_or(usize::MAX) / size_of::<usize>();
     let (mut deleted, mut too_many) = (Vec::<usize>::new(), false);
     let mut feed = |piece: &[u8], count: &mut crate::dbf::NotUtf8| {
         rows.feed(piece, &mut |_, row| count.row(row, &encoding));
@@ -9325,6 +9582,7 @@ fn zip_shapefile_passes<R: std::io::Read + std::io::Seek>(
             left,
             too_large,
             true,
+            None,
         )
     })();
     if let Some(fault) = fault(dbf).or_else(|| fault(shp)) {
@@ -9790,6 +10048,7 @@ pub(crate) fn read_shapefile_slices_with_encoding(
         usize::MAX,
         &too_large,
         places,
+        None,
     )
 }
 
@@ -9828,6 +10087,7 @@ pub(crate) fn read_shapefile_parts_with_encoding(
         usize::MAX,
         &|| DataError::Format(format!("{name}: the Shapefile's rows are too large")),
         true,
+        None,
     )
 }
 
@@ -9845,6 +10105,7 @@ fn read_shapefile_readers_with_encoding<RS, RD>(
     left: usize,
     too_large: &dyn Fn() -> DataError,
     places: bool,
+    mut stream_hooks: Option<&mut dyn DbfStreamHooks>,
 ) -> Result<(Dataset, ReadReport)>
 where
     RS: std::io::Read + std::io::Seek,
@@ -9928,6 +10189,7 @@ where
     let mut record_iter = dbf.iter_records();
     let (mut pairs, mut extra_shapes, mut extra_unreadable, mut lost_track) = (0usize, 0usize, 0usize, false);
     while let Some(shape) = shape_iter.next() {
+        crate::progress::check()?;
         let Some(record) = record_iter.next() else {
             // Counted, those that can't be read too; without a `.shx` up to the first of those,
             // past which the file can't be followed.
@@ -9952,7 +10214,14 @@ where
         let k = pairs;
         pairs += 1;
         lost_track = shape.is_err() && !indexed;
-        if is_deleted(k) {
+        if (shape.is_err() || record.is_err()) && stream_hooks.as_ref().is_some_and(|h| h.has_fault()) {
+            break;
+        }
+        let record_deleted = match stream_hooks.as_deref_mut() {
+            Some(hooks) => hooks.is_deleted(k)?,
+            None => is_deleted(k),
+        };
+        if record_deleted {
             left_out += 1;
             if lost_track {
                 break;
@@ -10016,6 +10285,9 @@ where
     }
     drop(shapes);
     drop(dbf);
+    if let Some(hooks) = stream_hooks {
+        counts.not_utf8 = hooks.finish(name)?;
+    }
     ds.features = builder.finish();
     // Each shape is kept as the file holds it, in its own system, and counted when it has no
     // place in longitude/latitude: every place converted to be checked, on several threads for a
@@ -18234,6 +18506,200 @@ mod tests {
             assert_eq!(codes.contains(&crate::loss::LossCode::ChangedEncoding), lossy, "{:?}", plain_report.messages);
             assert_eq!(plain.features.len(), if lossy { 2999 } else { 3000 });
         }
+    }
+
+    /// A deleted row is told only while the marks are read in step with the rows: one record
+    /// completed past the row asked about, as a reader that buffers in front of `dbase` would
+    /// leave them, is refused, not answered for another row.
+    #[test]
+    fn a_dbf_scan_refuses_marks_read_ahead_of_the_row() {
+        let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for i in 0..3 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 0.0))), vec![Value::Int(i64::from(i))]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let shp = dir.path().join("pts.shp");
+        write_path(&ds, &shp).unwrap();
+        let mut dbf = std::fs::read(shp.with_extension("dbf")).unwrap();
+        let header_len = usize::from(u16::from_le_bytes([dbf[8], dbf[9]]));
+        let record_len = usize::from(u16::from_le_bytes([dbf[10], dbf[11]]));
+        // The last two rows deleted.
+        for k in 1..3 {
+            dbf[header_len + k * record_len] = b'*';
+        }
+        let encoding = crate::dbf::DbfEncoding::parse("UTF-8").unwrap();
+        let count = crate::dbf::NotUtf8::new(&dbf[..header_len], &encoding);
+        let mut scan = DbfScan {
+            encoding,
+            rows: Records::new(count.row_len, count.rows),
+            marks: Records::new(record_len, 3),
+            count,
+            scanned_to: header_len as u64,
+            last_deleted: None,
+            deleted_seen: 0,
+            deleted_room: 8,
+            too_many_deleted: false,
+        };
+        let record = |k: usize| &dbf[header_len + k * record_len..header_len + (k + 1) * record_len];
+        // In step: each row asked about as it is read.
+        scan.feed(record(0));
+        assert_eq!(scan.deleted(0), Ok(false));
+        scan.feed(record(1));
+        assert_eq!(scan.deleted(1), Ok(true));
+        // A record ahead of the row asked about: row 1 is deleted, but the last deleted record
+        // completed is row 2, so the answer would be wrong; it is refused.
+        scan.feed(record(2));
+        assert!(scan.deleted(1).is_err(), "{:?}", scan.deleted(1));
+    }
+
+    /// Streaming a zipped Shapefile inflates its `.dbf` once (not twice) while giving the same
+    /// features, order, notices, loss codes and errors as the loose files, including deleted
+    /// records, invalid UTF-8 in paired and trailing records, decimal commas in numeric fields,
+    /// missing `.shx`, and a damaged `.dbf` checksum.
+    #[test]
+    fn zipped_shapefile_inflates_dbf_once() {
+        use std::io::{Cursor, Read, Seek, SeekFrom};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct CountingSource<'a> {
+            bytes: &'a [u8],
+            range: std::ops::Range<u64>,
+            read_in_range: AtomicU64,
+        }
+        struct CountingReader<'a> {
+            inner: Cursor<&'a [u8]>,
+            range: std::ops::Range<u64>,
+            read_in_range: &'a AtomicU64,
+        }
+        impl Read for CountingReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let start = self.inner.position();
+                let n = self.inner.read(buf)?;
+                let end = start + n as u64;
+                let lo = start.max(self.range.start);
+                let hi = end.min(self.range.end);
+                if hi > lo {
+                    self.read_in_range.fetch_add(hi - lo, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        impl Seek for CountingReader<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        impl crate::zip::Source for CountingSource<'_> {
+            type Reader<'a>
+                = CountingReader<'a>
+            where
+                Self: 'a;
+            fn reader(&self) -> Self::Reader<'_> {
+                CountingReader { inner: Cursor::new(self.bytes), range: self.range.clone(), read_in_range: &self.read_in_range }
+            }
+        }
+
+        // Large enough (> 64 KiB compressed and uncompressed) that the `.dbf` spans multiple
+        // streaming windows and cannot stay inside a single `Member` window.
+        let mut ds = Dataset::new(
+            "parcels",
+            GeometryType::Point,
+            vec![Field::new("owner", FieldType::Text), Field::new("acres", FieldType::Double)],
+        );
+        for i in 0..8_000u32 {
+            ds.push(
+                Some(Geometry::Point(Coord::new(-93.0 + f64::from(i) * 1e-4, 44.0))),
+                vec![Value::Text(format!("owner-{i:05}-{:x}", u64::from(i) * 2_654_435_761)), Value::Float(f64::from(i) * 0.25)],
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let shp = dir.path().join("parcels.shp");
+        write_path(&ds, &shp).unwrap();
+
+        // Inject deleted records (side by side too, and across the reads of more than one buffer),
+        // invalid UTF-8, a decimal comma in a numeric field, and an extra trailing DBF record (past
+        // the last shape) with invalid UTF-8 to verify trailing drain.
+        let dbf_path = shp.with_extension("dbf");
+        let mut dbf = std::fs::read(&dbf_path).unwrap();
+        let header_len = u16::from_le_bytes([dbf[8], dbf[9]]) as usize;
+        let record_len = u16::from_le_bytes([dbf[10], dbf[11]]) as usize;
+        let owner_len = usize::from(dbf[32 + 16]);
+        let deleted: Vec<usize> = [0, 1000, 1500, 1501, 2500, 2501, 2502].into_iter().chain(4000..4600).chain([7999]).collect();
+        for &k in &deleted {
+            dbf[header_len + k * record_len] = b'*';
+        }
+        // Invalid UTF-8 in `owner` at 2000
+        dbf[header_len + 2000 * record_len + 1] = 0xFF;
+        // Decimal comma in `acres` at 3000
+        let acres_start = header_len + 3000 * record_len + 1 + owner_len;
+        let acres_len = usize::from(dbf[64 + 16]);
+        let comma_num = b"12,5";
+        dbf[acres_start..acres_start + acres_len].fill(b' ');
+        dbf[acres_start + acres_len - comma_num.len()..acres_start + acres_len].copy_from_slice(comma_num);
+        // Append one extra DBF record past the 8,000 shapes, with invalid UTF-8 in `owner`.
+        let mut extra = dbf[header_len..header_len + record_len].to_vec();
+        extra[0] = b' ';
+        extra[1] = 0xFE;
+        if dbf.last() == Some(&0x1A) {
+            dbf.pop();
+        }
+        dbf.extend_from_slice(&extra);
+        dbf.push(0x1A);
+        dbf[4..8].copy_from_slice(&8_001u32.to_le_bytes());
+        std::fs::write(&dbf_path, &dbf).unwrap();
+
+        let (plain, plain_report) = read_shapefile_in(&shp, "parcels", None).unwrap();
+        // Place `.dbf` first and append an ignored >64 KiB incompressible entry so the archive's
+        // 64 KiB EOCD tail scan never overlaps `.dbf`'s compressed payload; only `Member` reads
+        // from `.dbf`'s byte range.
+        let mut lcg = 1u32;
+        let pad: Vec<u8> = std::iter::repeat_with(|| {
+            lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (lcg >> 24) as u8
+        })
+        .take(70_000)
+        .collect();
+        let mut parts: Vec<(String, Vec<u8>)> = ["parcels.dbf", "parcels.shp", "parcels.shx", "parcels.prj"]
+            .into_iter()
+            .filter_map(|name| std::fs::read(dir.path().join(name)).ok().map(|b| (name.to_string(), b)))
+            .collect();
+        parts.push(("padding.bin".to_string(), pad));
+        let zip = crate::zip::write(&parts).unwrap();
+        let dbf_entry = crate::zip::entries(&mut Cursor::new(zip.as_slice()), |n| n == "parcels.dbf").unwrap().pop().unwrap();
+        let range = dbf_entry.compressed_range();
+        let csize = range.end - range.start;
+        assert!(csize > 65_536, "compressed .dbf should exceed one 64 KiB window (got {csize})");
+
+        let src = CountingSource { bytes: &zip, range, read_in_range: AtomicU64::new(0) };
+        let read =
+            read_zip_source("parcels.zip", &src, &CsvOptions::default(), &mut csv_memory_budget(), None, &mut ZipRows::reserve()).unwrap();
+        let [LayerRead { mut dataset, report, .. }] = <[LayerRead; 1]>::try_from(read).ok().unwrap();
+        dataset.source.clone_from(&plain.source);
+        assert_eq!(dataset, plain);
+        assert_eq!(report.messages, plain_report.messages);
+        let dbf_read_bytes = src.read_in_range.load(Ordering::Relaxed);
+        assert_eq!(dbf_read_bytes, csize, ".dbf should be read/inflated once ({csize} bytes), not twice (read {dbf_read_bytes} bytes)");
+
+        // Same check without `.shx`.
+        let parts_no_shx: Vec<_> = parts.iter().filter(|(n, _)| !n.ends_with(".shx")).cloned().collect();
+        let zip_no_shx = crate::zip::write(&parts_no_shx).unwrap();
+        let dbf_entry_no_shx = crate::zip::entries(&mut Cursor::new(zip_no_shx.as_slice()), |n| n == "parcels.dbf").unwrap().pop().unwrap();
+        let range_no_shx = dbf_entry_no_shx.compressed_range();
+        let csize_no_shx = range_no_shx.end - range_no_shx.start;
+        let src_no_shx = CountingSource { bytes: &zip_no_shx, range: range_no_shx, read_in_range: AtomicU64::new(0) };
+        let read_no_shx =
+            read_zip_source("parcels.zip", &src_no_shx, &CsvOptions::default(), &mut csv_memory_budget(), None, &mut ZipRows::reserve())
+                .unwrap();
+        let [LayerRead { mut dataset, report, .. }] = <[LayerRead; 1]>::try_from(read_no_shx).ok().unwrap();
+        dataset.source.clone_from(&plain.source);
+        assert_eq!(dataset, plain);
+        assert_eq!(report.messages, plain_report.messages);
+        assert_eq!(src_no_shx.read_in_range.load(Ordering::Relaxed), csize_no_shx);
+
+        // A wrong `.dbf` checksum is still refused as an archive error.
+        let bad_crc = wrong_crc(&parts, "parcels.dbf");
+        let err = read_zip_layers("parcels.zip", &bad_crc, &CsvOptions::default()).err().unwrap().to_string();
+        assert!(err.contains("parcels.dbf is damaged (checksum mismatch)"), "{err}");
     }
 
     /// Files unrelated to a gathered Shapefile retain their payload, regardless of extension.
