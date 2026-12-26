@@ -14,9 +14,12 @@
 //! `xtask/memory-limits.txt`. Each scenario's peak as a multiple of the load's is printed too, for
 //! a pull request to give what a change holds as a multiple of the layer.
 //!
-//! A value over its limit fails the check: something now holds more memory than it did. A value
-//! well under its limit is reported, so the limit can come down with the fix that lowered it
-//! (`--update` writes the measured values plus their headroom). The limits only ever move down.
+//! A value over its limit is measured twice more, and its middle value of the three is checked: one
+//! peak moves by several MiB between runs of the same build, so a value near its limit would
+//! otherwise fail now and then on changes that hold nothing more. A value still over its limit
+//! fails the check: something now holds more memory than it did. One well under its limit is
+//! reported, so the limit can come down with the fix that lowered it (`--update` writes the
+//! measured values plus their headroom). The limits only ever move down.
 //!
 //! Without `--cli`, it builds the dev `rustgis-cli` first, the build CI measures. A release build
 //! adds within 1.5 MiB of it in each scenario, but its load peaks 36 MiB lower, so a local run
@@ -346,6 +349,10 @@ fn peak_kib(cli: &Path, dir: &Path, s: &Scenario) -> Result<u64, String> {
     if s.name == "project_open_embedded" && !saved.exists() {
         return Err(format!("scenario {} opens {}, which the save scenario writes: run save before it", s.name, saved.display()));
     }
+    // Measured again, the save finds its own earlier project, which `--save` refuses to replace.
+    if s.save && saved.exists() {
+        std::fs::remove_file(&saved).map_err(|e| format!("{}: {e}", saved.display()))?;
+    }
     peak_of(cli, dir, s.name, &s.cmds, s.save.then_some(saved.as_path()))
 }
 
@@ -413,6 +420,48 @@ pub(crate) fn measures(peaks: &[(&str, u64)]) -> Result<Vec<(String, f64)>, Stri
         out.push((GROWTH.into(), (more - full).max(0.0)));
     }
     Ok(out)
+}
+
+/// Measured values by name, in MiB.
+type Values = Vec<(String, f64)>;
+
+/// How many times a value over its limit is measured in all.
+const ROUNDS: usize = 3;
+
+/// The measured values over their limits, which are measured again before they fail.
+fn past_limit(measured: &[(String, f64)], limits: &[(String, f64)]) -> Vec<String> {
+    let over = |name: &str, value: f64| limits.iter().any(|(n, limit)| n == name && value > *limit);
+    measured.iter().filter(|(name, value)| over(name, *value)).map(|(name, _)| name.clone()).collect()
+}
+
+/// Whether the scenario named `scenario` is run again for the values `names`: those it gives, the
+/// load every other value subtracts, both edit runs the growth compares, and every scenario when
+/// the load itself is over its limit (since every added value subtracted that first load).
+fn runs_again(scenario: &str, names: &[String]) -> bool {
+    let load = names.iter().any(|n| n == LOAD);
+    let growth = names.iter().any(|n| n == GROWTH) && matches!(scenario, "edits_24" | "edits_32");
+    scenario == "load" || load || growth || names.contains(&key(scenario))
+}
+
+/// Puts in `measured`, for the values `names` (and every added value when the load itself is in
+/// `names`), the middle of each one's first reading and its `rounds`, and returns what to say of
+/// each.
+fn settle(measured: &mut [(String, f64)], names: &[String], rounds: &[Vec<(String, f64)>]) -> Vec<String> {
+    let load = names.iter().any(|n| n == LOAD);
+    let mut said = Vec::new();
+    for (name, value) in measured.iter_mut().filter(|(n, _)| names.contains(n) || (load && n != GROWTH)) {
+        let again = rounds.iter().filter_map(|round| round.iter().find(|(n, _)| n == name).map(|(_, v)| *v));
+        let mut values: Vec<f64> = std::iter::once(*value).chain(again).collect();
+        let all = values.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(", ");
+        values.sort_by(f64::total_cmp);
+        *value = values.get(values.len() / 2).copied().unwrap_or(*value);
+        if names.contains(name) {
+            said.push(format!("{name}: over its limit at first, so measured {} times: {all} MiB; {value:.1} is checked", values.len()));
+        } else {
+            said.push(format!("{name}: measured {} times with {LOAD}: {all} MiB; {value:.1} is checked", values.len()));
+        }
+    }
+    said
 }
 
 /// Compares measured values with the limits: the failures, and the notes on limits that could
@@ -494,7 +543,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         return Err("--formats only reports; it changes no limit".into());
     }
     let cli = match cli {
-        Some(c) => c,
+        Some(c) => resolve_cli(c, std::env::var_os("PATH").as_deref()),
         None => build_cli(root)?,
     };
     if formats {
@@ -506,24 +555,28 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
 
     let dir = std::env::temp_dir().join(format!("rustgis-memory-{}", std::process::id()));
     std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let result = measure(&cli, &dir);
+    let result = measure(&cli, &dir).and_then(|peaks| {
+        let (measured, said) = checked(&cli, &dir, &peaks, &limits)?;
+        Ok((peaks, measured, said))
+    });
     let _ = std::fs::remove_dir_all(&dir);
-    let peaks = result?;
+    let (peaks, measured, said) = result?;
 
     let named: Vec<(&str, u64)> = peaks.iter().map(|(s, kib)| (s.name, *kib)).collect();
-    let measured = measures(&named)?;
+    let first = measures(&named)?;
     let base = named.iter().find(|(n, _)| *n == "load").map_or(1.0, |(_, kib)| (*kib).max(1) as f64);
     let fmt = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.1}"));
     let limit_of = |name: &str| limits.iter().find(|(n, _)| n == name).map(|(_, l)| *l);
     // The value checked is the added MiB, or the peak for the load; × load is for pull requests.
+    // The table holds the first reading of each; the lines after it say what was measured again.
     println!("{:<22} {:>8} {:>9} {:>7} {:>8}  what", "scenario", "peak MiB", "added MiB", "× load", "limit");
     for (s, kib) in &peaks {
-        let added = (s.name != "load").then(|| measured.iter().find(|(n, _)| *n == key(s.name)).map_or(0.0, |(_, v)| *v));
+        let added = (s.name != "load").then(|| first.iter().find(|(n, _)| *n == key(s.name)).map_or(0.0, |(_, v)| *v));
         let limit = limit_of(&key(s.name));
         let times = *kib as f64 / base;
         println!("{:<22} {:>8.1} {:>9} {:>7.2} {:>8}  {}", s.name, *kib as f64 / 1024.0, fmt(added), times, fmt(limit), s.what);
     }
-    if let Some((_, g)) = measured.iter().find(|(n, _)| n == GROWTH) {
+    if let Some((_, g)) = first.iter().find(|(n, _)| n == GROWTH) {
         println!(
             "{:<22} {:>8} {:>9.1} {:>7} {:>8}  the peak's growth from 24 to 32 edits",
             "edits_growth",
@@ -534,6 +587,9 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         );
     }
 
+    for s in &said {
+        println!("memory: {s}");
+    }
     let (mut over, under) = compare(&measured, &limits);
     if update {
         let text = updated(&limits_text, &measured, &limits);
@@ -700,6 +756,10 @@ fn measure(cli: &Path, dir: &Path) -> Result<Vec<(Scenario, u64)>, String> {
         return Err(format!("writing rows.fgb and rows.zip failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
     }
     echo_notices("rows.fgb and rows.zip", &out.stderr);
+    // As before each later round ([`checked`]), so that their readings compare.
+    if let Err(e) = evict(cli) {
+        println!("memory: measuring with the program in the page cache: {e}");
+    }
     let mut out = Vec::new();
     for s in scenarios(dir) {
         let kib = peak_kib(cli, dir, &s)?;
@@ -708,9 +768,168 @@ fn measure(cli: &Path, dir: &Path) -> Result<Vec<(Scenario, u64)>, String> {
     Ok(out)
 }
 
+/// The values of `peaks` to check, those over their limits measured again ([`ROUNDS`] in all), and
+/// what to say of these.
+fn checked(cli: &Path, dir: &Path, peaks: &[(Scenario, u64)], limits: &[(String, f64)]) -> Result<(Values, Vec<String>), String> {
+    let named: Vec<(&str, u64)> = peaks.iter().map(|(s, kib)| (s.name, *kib)).collect();
+    let mut measured = measures(&named)?;
+    let names = past_limit(&measured, limits);
+    if names.is_empty() {
+        return Ok((measured, Vec::new()));
+    }
+    let mut rounds = Vec::new();
+    for _ in 1..ROUNDS {
+        // The load runs first in each round, the first one's too with the program's pages dropped
+        // from the page cache. With them all there its peak comes out some 3 MiB higher (115 to
+        // 116 MiB against 112 to 113), which would lower every value of the round. Where they
+        // can't be dropped the first readings are checked.
+        if let Err(e) = evict(cli) {
+            return Ok((measured, vec![format!("{}: over the limit and not measured again: {e}", names.join(", "))]));
+        }
+        let mut round = Vec::new();
+        for (s, _) in peaks.iter().filter(|(s, _)| runs_again(s.name, &names)) {
+            round.push((s.name, peak_kib(cli, dir, s)?));
+        }
+        rounds.push(measures(&round)?);
+    }
+    let said = settle(&mut measured, &names, &rounds);
+    Ok((measured, said))
+}
+
+/// Whether `meta` is a regular file the OS can execute.
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// Resolves a bare executable name (`--cli rustgis-cli`) against `path` once, so both execution
+/// and `dd`'s page-cache eviction open the same file. Paths with a directory component stay as
+/// given.
+fn resolve_cli(cli: PathBuf, path: Option<&std::ffi::OsStr>) -> PathBuf {
+    let mut parts = cli.components();
+    if !matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(_)), None)) {
+        return cli;
+    }
+    let Some(path) = path else { return cli };
+    std::env::split_paths(path)
+        .map(|dir| if dir.as_os_str().is_empty() { Path::new(".").join(&cli) } else { dir.join(&cli) })
+        .find(|candidate| std::fs::metadata(candidate).is_ok_and(|m| is_executable(&m)))
+        .unwrap_or(cli)
+}
+
+/// GNU `dd`, as [`peak_of`] runs GNU time: by its own path.
+const DD: &str = "/usr/bin/dd";
+
+/// Drops `file` from the page cache, through GNU `dd`, which needs no rights for it.
+/// A file system kept in memory (tmpfs) keeps its pages, the same before every round.
+fn evict(file: &Path) -> Result<(), String> {
+    let mut from = std::ffi::OsString::from("if=");
+    from.push(file);
+    let out = Command::new(DD).arg(from).args(["iflag=nocache", "count=0"]).output().map_err(|e| format!("{DD}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("{DD} (GNU coreutils is needed): {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_over_its_limit_is_judged_by_the_middle_of_three_rounds() {
+        let v = |vpc: f64, growth: f64| vec![(LOAD.to_string(), 108.0), ("vpc_added_mib".to_string(), vpc), (GROWTH.to_string(), growth)];
+        let limits = [(LOAD.to_string(), 125.0), ("vpc_added_mib".to_string(), 65.0), (GROWTH.to_string(), 10.0)];
+        // One high reading of a build that holds no more: what CI measured, 65.2 among 56 to 63.
+        let mut measured = v(65.2, 0.1);
+        let names = past_limit(&measured, &limits);
+        assert_eq!(names, ["vpc_added_mib"]);
+        let said = settle(&mut measured, &names, &[v(57.0, 40.0), v(58.8, 40.0)]);
+        assert_eq!(measured, v(58.8, 0.1), "a value within its limit keeps its first reading");
+        assert_eq!(said, ["vpc_added_mib: over its limit at first, so measured 3 times: 65.2, 57.0, 58.8 MiB; 58.8 is checked"]);
+        assert!(compare(&measured, &limits).0.is_empty());
+        // One that holds more fails still, though one reading comes out under the limit.
+        let mut measured = v(70.0, 0.1);
+        settle(&mut measured, &names, &[v(64.0, 0.1), v(69.0, 0.1)]);
+        let (over, _) = compare(&measured, &limits);
+        assert_eq!(over, ["vpc_added_mib: 69.0 MiB, over its limit of 65.0 MiB by 4.0 MiB"]);
+    }
+
+    #[test]
+    fn a_round_runs_the_load_and_what_its_values_need() {
+        let ran = |names: &[&str]| -> Vec<&str> {
+            let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+            scenarios(Path::new("/x")).iter().map(|s| s.name).filter(|s| runs_again(s, &names)).collect()
+        };
+        assert_eq!(ran(&["vpc_added_mib"]), ["load", "vpc"]);
+        assert_eq!(ran(&[GROWTH]), ["load", "edits_24", "edits_32"]);
+        let all: Vec<&str> = scenarios(Path::new("/x")).iter().map(|s| s.name).collect();
+        assert_eq!(ran(&[LOAD]), all);
+    }
+
+    #[test]
+    fn remeasuring_load_also_settles_added_values() {
+        let v = |load: f64, vpc: f64, growth: f64| {
+            vec![(LOAD.to_string(), load), ("vpc_added_mib".to_string(), vpc), (GROWTH.to_string(), growth)]
+        };
+        let limits = [(LOAD.to_string(), 125.0), ("vpc_added_mib".to_string(), 65.0), (GROWTH.to_string(), 10.0)];
+        // A high first load reading lowers every added value computed against it; rerunning load
+        // alone would let a real regression in vpc_added_mib pass once load settles down.
+        let mut measured = v(126.0, 55.0, 0.1);
+        let names = past_limit(&measured, &limits);
+        assert_eq!(names, [LOAD]);
+        let said = settle(&mut measured, &names, &[v(110.0, 71.0, 40.0), v(110.0, 71.0, 40.0)]);
+        assert_eq!(measured, v(110.0, 71.0, 0.1), "added values settle with load; edits_growth_mib keeps its first reading");
+        assert_eq!(
+            said,
+            [
+                "load_mib: over its limit at first, so measured 3 times: 126.0, 110.0, 110.0 MiB; 110.0 is checked",
+                "vpc_added_mib: measured 3 times with load_mib: 55.0, 71.0, 71.0 MiB; 71.0 is checked",
+            ]
+        );
+        let (over, _) = compare(&measured, &limits);
+        assert_eq!(over, ["vpc_added_mib: 71.0 MiB, over its limit of 65.0 MiB by 6.0 MiB"]);
+    }
+
+    #[test]
+    fn a_bare_cli_name_is_resolved_against_path() {
+        let dir = std::env::temp_dir().join(format!("rustgis-memory-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_entry = dir.join("dir_entry");
+        let nonexec = dir.join("nonexec");
+        let exec = dir.join("exec");
+        std::fs::create_dir_all(dir_entry.join("tool")).unwrap();
+        std::fs::create_dir_all(&nonexec).unwrap();
+        std::fs::create_dir_all(&exec).unwrap();
+        std::fs::write(nonexec.join("tool"), b"nope").unwrap();
+        let target = exec.join("tool");
+        std::fs::write(&target, b"ok").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(nonexec.join("tool"), std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(unix)]
+        let search = std::env::join_paths([&dir_entry, &nonexec, &exec]).unwrap();
+        #[cfg(not(unix))]
+        let search = std::env::join_paths([&dir_entry, &exec]).unwrap();
+
+        assert_eq!(resolve_cli(PathBuf::from("tool"), Some(search.as_os_str())), target);
+        assert_eq!(resolve_cli(PathBuf::from("./tool"), Some(search.as_os_str())), PathBuf::from("./tool"));
+        assert_eq!(resolve_cli(PathBuf::from("sub/tool"), Some(search.as_os_str())), PathBuf::from("sub/tool"));
+        assert_eq!(resolve_cli(PathBuf::from("missing"), Some(search.as_os_str())), PathBuf::from("missing"));
+        assert_eq!(resolve_cli(PathBuf::from("tool"), None), PathBuf::from("tool"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_committed_limits_cover_every_scenario() {
