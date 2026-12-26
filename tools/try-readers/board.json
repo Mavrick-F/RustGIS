@@ -36,8 +36,8 @@
 ],
 [
 "Within 1.5 times the C libraries’ time",
-"0.5 to 0.9 times, one exception",
-"So mostly faster than the C libraries, on one thread. Big-endian HDF5 took 2.85 times and is being fixed. Measured on a busy machine, to be repeated on a quiet one."
+"At most 1.13 times",
+"31 cases on a quiet machine, one thread on each side. Most take 0.3 to 0.9 times as long as the C libraries. Whole 10 m Sentinel-2 files take the same time as OpenJPEG. The slowest, big-endian HDF5, is 4 thousandths of a second behind. HDF4 wasn’t timed, and browsers and phones will differ."
 ],
 [
 "Damaged and unusual JPEG 2000 files",
