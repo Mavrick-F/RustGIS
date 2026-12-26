@@ -1,7 +1,7 @@
 //! Data elements: where the bytes that a tag and reference number stand for are, and how to get
 //! them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -15,7 +15,7 @@ const BLOCK: u64 = 1 << 12;
 /// Blocks this many bytes apart are asked for as one.
 const GAP: u64 = 1 << 14;
 /// The start of a file, asked for first.
-const HEAD: u64 = 1 << 16;
+pub(super) const HEAD: u64 = 1 << 16;
 /// A file up to this long is asked for whole: that takes less time than finding its parts.
 const SMALL: u64 = 1 << 20;
 /// Where the first block of descriptors is.
@@ -88,15 +88,17 @@ pub(super) fn text(bytes: &[u8]) -> String {
 pub(super) struct Meta<'a> {
     src: &'a dyn Source,
     blocks: Option<RefCell<HashMap<u64, Rc<[u8]>>>>,
+    /// The bytes read, however often: records that overlap could make far more of them than the file has.
+    taken: Cell<u64>,
 }
 
 impl<'a> Meta<'a> {
     pub fn in_blocks(src: &'a dyn Source) -> Self {
-        Self { src, blocks: Some(RefCell::default()) }
+        Self { src, blocks: Some(RefCell::default()), taken: Cell::new(0) }
     }
 
     pub fn exact(src: &'a dyn Source) -> Self {
-        Self { src, blocks: None }
+        Self { src, blocks: None, taken: Cell::new(0) }
     }
 
     pub fn bytes(&self, at: u64, len: u64) -> Result<Vec<u8>> {
@@ -107,6 +109,12 @@ impl<'a> Meta<'a> {
         if self.src.len().is_some_and(|file| end > file) {
             return Err(Error::Truncated { at });
         }
+        // Records of a sound file don't overlap, and few are looked at more than once.
+        let taken = self.taken.get().saturating_add(len);
+        if taken > self.src.len().unwrap_or(MAX_META).saturating_mul(4).saturating_add(MAX_META / 8) {
+            return Err(Error::TooLarge("the records of the file's directory overlap: together they are far larger than the file".into()));
+        }
+        self.taken.set(taken);
         let (Some(blocks), Some(file)) = (&self.blocks, self.src.len()) else {
             return Ok(self.src.read(at, len as usize)?.into_owned());
         };

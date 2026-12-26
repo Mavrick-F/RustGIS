@@ -347,15 +347,18 @@ impl Source for Remote {
     }
 }
 
-/// A dataset of `rows` rows of 400 bytes, each a chunk packed as run lengths: 130 times the row's
-/// number, 130 times 7 and then noise.
 fn many_chunks(rows: u16) -> Vec<u8> {
-    const COUNT: usize = 20;
+    chunks_of(rows, 400, 20)
+}
+
+/// A dataset of `rows` rows of `columns` bytes, each a chunk packed as run lengths: 130 times the
+/// row's number, 130 times 7 and then noise. Its blocks of descriptors list `listed` elements.
+fn chunks_of(rows: u16, columns: u32, listed: usize) -> Vec<u8> {
     let mut random = Random(5);
     // The elements in the order of the file, with what each holds.
     let mut elements: Vec<(u16, u16, Vec<u8>)> = vec![(30, 1, vec![0; 92])];
     for row in 0..rows {
-        let mut noise = vec![0_u8; 300 + random.below(60) as usize];
+        let mut noise = vec![0_u8; columns as usize - 100 + random.below(60) as usize];
         noise.iter_mut().for_each(|b| *b = random.below(256) as u8);
         // One run of one value, then others as they are.
         let mut packed = vec![255, (row % 251) as u8, 255, 7];
@@ -364,7 +367,7 @@ fn many_chunks(rows: u16) -> Vec<u8> {
             packed.extend(part);
         });
         let [high, low] = (row + 2).to_be_bytes();
-        elements.push((0x4000 | 61, row + 2, vec![0, 3, 0, 0, 0, 0, 1, 144, high, low, 0, 0, 0, 1]));
+        elements.push((0x4000 | 61, row + 2, [&[0, 3, 0, 0], &columns.to_be_bytes()[..], &[high, low, 0, 0, 0, 1]].concat()));
         elements.push((40, row + 2, packed));
     }
     let text = |text: &str| [&(text.len() as u16).to_be_bytes(), text.as_bytes()].concat();
@@ -378,30 +381,31 @@ fn many_chunks(rows: u16) -> Vec<u8> {
     elements.push((1963, 9000, places.collect()));
     elements.push((1962, 9000, table));
     // The dataset, as one from before Vgroups.
-    let mut special = [&[0, 5, 0, 0, 0, 71, 0, 0, 0, 0, 3][..], &(u32::from(rows) * 400).to_be_bytes(), &400_u32.to_be_bytes()].concat();
+    let mut special =
+        [&[0, 5, 0, 0, 0, 71, 0, 0, 0, 0, 3][..], &(u32::from(rows) * columns).to_be_bytes(), &columns.to_be_bytes()].concat();
     special.extend([0, 0, 0, 1, 0x07, 0xaa, 0x23, 0x28, 0, 0, 0, 0, 0, 0, 0, 2]);
-    for (len, chunk) in [(u32::from(rows), 1_u32), (400, 400)] {
+    for (len, chunk) in [(u32::from(rows), 1_u32), (columns, columns)] {
         special.extend([1_u32, len, chunk].iter().flat_map(|n| n.to_be_bytes()));
     }
     special.extend([0, 0, 0, 1, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 1]);
     elements.push((0x4000 | 702, 9001, special));
     elements.push((106, 9002, vec![1, 21, 8, 1]));
-    elements.push((701, 9001, [&[0, 2][..], &u32::from(rows).to_be_bytes(), &400_u32.to_be_bytes(), &[0, 106, 0x23, 0x2a]].concat()));
+    elements.push((701, 9001, [&[0, 2][..], &u32::from(rows).to_be_bytes(), &columns.to_be_bytes(), &[0, 106, 0x23, 0x2a]].concat()));
     elements.push((720, 9001, [701_u16, 9001, 702, 9001].iter().flat_map(|n| n.to_be_bytes()).collect()));
     let mut file = vec![0x0e, 3, 0x13, 1];
-    let blocks = elements.chunks(COUNT);
+    let blocks = elements.chunks(listed);
     let last = blocks.len() - 1;
     for (n, block) in blocks.enumerate() {
-        let mut at = file.len() + 6 + 12 * COUNT;
+        let mut at = file.len() + 6 + 12 * listed;
         let end = at + block.iter().map(|e| e.2.len()).sum::<usize>();
-        file.extend((COUNT as u16).to_be_bytes());
+        file.extend((listed as u16).to_be_bytes());
         file.extend((if n == last { 0 } else { end as u32 }).to_be_bytes());
         for (tag, reference, bytes) in block {
             file.extend([tag.to_be_bytes(), reference.to_be_bytes()].concat());
             file.extend([(at as u32).to_be_bytes(), (bytes.len() as u32).to_be_bytes()].concat());
             at += bytes.len();
         }
-        file.extend([0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].repeat(COUNT - block.len()));
+        file.extend([0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].repeat(listed - block.len()));
         block.iter().for_each(|e| file.extend(&e.2));
     }
     file
@@ -447,6 +451,33 @@ fn a_long_directory_takes_few_round_trips() {
     let src = Remote { bytes: data, listens: false, held: Mutex::default(), told: Mutex::default() };
     let (_, trips, bytes) = src.run(|| File::open(&src));
     assert!(trips < 440 && bytes < 300_000, "{trips} round trips, {bytes} bytes");
+}
+
+#[test]
+fn a_directory_among_large_chunks_takes_few_round_trips() {
+    // 100 blocks, about 400 KB apart, so that no header of a chunk is near most places.
+    let data = chunks_of(500, 80_000, 10);
+    let src = Remote { bytes: data, listens: true, held: Mutex::default(), told: Mutex::default() };
+    let (file, trips, bytes) = src.run(|| File::open(&src));
+    assert!(trips <= 15 && bytes < 10_000_000, "opened in {trips} round trips, {bytes} bytes of {}", src.bytes.len());
+    let whole = File::open(&src.bytes).unwrap();
+    assert_eq!(format!("{:?}", file.variables), format!("{:?}", whole.variables));
+}
+
+#[test]
+fn texts_that_overlap_cannot_fill_the_memory() {
+    // 2,000 descriptions of the file, all in the same 2 MB.
+    let (count, len) = (2000_u16, 2_000_000_u32);
+    let mut data = [&[0x0e, 3, 0x13, 1][..], &count.to_be_bytes(), &[0; 4]].concat();
+    for n in 0..count {
+        data.extend([101_u16.to_be_bytes(), (n + 1).to_be_bytes()].concat());
+        data.extend([(6 + 4 + 12 * u32::from(count)).to_be_bytes(), len.to_be_bytes()].concat());
+    }
+    data.resize(data.len() + len as usize, b'a');
+    let file = File::open(&data).unwrap();
+    let kept: usize = file.groups[0].attributes.iter().map(|a| a.values.len()).sum();
+    assert!(kept > 0 && kept < 20 << 20, "{kept} bytes");
+    assert!(file.notes.iter().any(|n| n.to_string().contains("overlap")), "{:?}", file.notes.first());
 }
 
 /// Opens a file and reads everything in it, whatever comes of it.
