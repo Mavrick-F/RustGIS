@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 pub(crate) use rustgis_data::value::cmp_number;
 use rustgis_data::value::cmp_values;
-use rustgis_data::{Dataset, FieldType, Value, ValueRef, Zone};
+use rustgis_data::{Dataset, FieldType, Moment, Value, ValueRef, Zone};
 use serde_json::Value as Json;
 
 /// A statistic of a field's values within a group.
@@ -197,7 +197,7 @@ pub(crate) enum KeyPart<'a> {
     Bool(bool),
     Date(rustgis_data::Date),
     /// A date-time's instant: the same moment at different offsets is one group.
-    DateTime(i64),
+    DateTime(Moment),
 }
 
 /// The key under which `v` is equal to the values `==` finds equal to it (−0 to 0), or `None`
@@ -219,7 +219,7 @@ pub(crate) fn key_part<'a>(v: impl Into<ValueRef<'a>>, zone: Option<Zone>) -> Ke
         ValueRef::Text(t) => KeyPart::Text(t),
         ValueRef::Bool(b) => KeyPart::Bool(b),
         ValueRef::Date(d) => KeyPart::Date(d),
-        ValueRef::DateTime(t) => KeyPart::DateTime(v.moment_key(zone).unwrap_or_else(|| t.sort_key())),
+        ValueRef::DateTime(t) => KeyPart::DateTime(v.same_moment_key(zone).unwrap_or(Moment { at: t.sort_key(), skipped: None })),
     }
 }
 
@@ -320,8 +320,8 @@ impl PartialEq for Column {
 
 impl Column {
     /// What one of [`dates`](Self::dates) is compared by.
-    fn moment(&self, date: &Value) -> Option<i64> {
-        date.view().moment_key(self.zone)
+    fn moment(&self, date: &Value) -> Option<Moment> {
+        date.view().same_moment_key(self.zone)
     }
 
     /// A column of `values`, in record order, and `nulls` records without one.
@@ -635,7 +635,7 @@ pub fn compute(stat: Stat, column: &Column, separator: &str) -> Value {
         // A date field's distinct instants: the same moment at different offsets is one, as in
         // grouping.
         (Stat::Unique, _) if !column.dates.is_empty() => {
-            let mut keys: Vec<i64> = column.dates.iter().filter_map(|x| column.moment(x)).collect();
+            let mut keys: Vec<Moment> = column.dates.iter().filter_map(|x| column.moment(x)).collect();
             keys.sort_unstable();
             keys.dedup();
             count(keys.len())
@@ -1074,7 +1074,12 @@ mod tests {
         let ds = table(None, &mixed);
         assert_eq!((get(&ds, "UNIQUE").as_str(), get(&ds, "MIN").as_str()), ("3", "2026-03-05T08:00:00"));
         assert_eq!(groups(&ds), [vec![0], vec![2], vec![1]]);
-        // Clocks skip 02:30 there: beside 03:30 it stays a time of its own, and the earlier.
+        // Clocks skip 02:30 there: a value with an offset doesn't make it 03:30.
+        let ds = table(Some("America/Chicago"), &["2026-03-08T03:30:00", "2026-03-08T02:30:00", "2026-03-08T08:30:00Z"]);
+        assert_eq!(get(&ds, "UNIQUE"), "2");
+        assert_eq!(checked_compute(Stat::Unique, &checked_column(&ds, &rows, 0, false).unwrap(), "").unwrap().to_string(), "2");
+        assert_eq!(groups(&ds), [vec![1], vec![0, 2]]);
+        // Beside 03:30 it stays a time of its own, and the earlier.
         let ds = table(Some("America/Chicago"), &["2026-03-08T03:30:00", "2026-03-08T02:30:00", "2026-03-08T04:00:00"]);
         assert_eq!((get(&ds, "UNIQUE").as_str(), get(&ds, "MIN").as_str()), ("3", "2026-03-08T02:30:00"));
         assert_eq!(groups(&ds), [vec![1], vec![0], vec![2]]);

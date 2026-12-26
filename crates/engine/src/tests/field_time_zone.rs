@@ -319,6 +319,11 @@ fn a_publish_or_save_without_the_zone_says_so() {
         assert!(run(&mut s, write, json!({"layer": "T"})).1.is_empty(), "{file}: no zone is set");
         s.run("edit.fieldTimeZone", &json!({"layer": "T", "field": "seen", "zone": "America/Chicago"})).unwrap();
         edit(&mut s, "c");
+        // A GeoPackage save writes only what changed: nothing of the zoned field yet.
+        if write == "gpkg.saveEdits" {
+            assert!(run(&mut s, write, json!({"layer": "T"})).1.is_empty(), "the zoned field isn't written");
+            s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "seen", "value": "2026-03-05T14:31:00"})).unwrap();
+        }
         let (_, said) = run(&mut s, write, json!({"layer": "T"}));
         assert!(said.len() == 1 && said[0].contains("'seen' of T (America/Chicago)"), "{file}: {said:?}");
         // A save of a row whose zoned field has a zone of its own leaves none out.
@@ -346,4 +351,8 @@ fn a_hidden_polygon_does_not_merge_the_classes_of_the_others() {
     s.map_mut().layer_mut(id).unwrap().definition_query = Some("n < 2".into());
     let made = s.run("raster.rasterize", &json!({"layer": id, "field": "seen", "cellSize": 1})).unwrap();
     assert_eq!(made["classes"].as_array().map(Vec::len), Some(2), "{made}");
+    // Nor does one that is burned with them.
+    s.map_mut().layer_mut(id).unwrap().definition_query = None;
+    let made = s.run("raster.rasterize", &json!({"layer": id, "field": "seen", "cellSize": 1})).unwrap();
+    assert_eq!(made["classes"].as_array().map(Vec::len), Some(3), "{made}");
 }

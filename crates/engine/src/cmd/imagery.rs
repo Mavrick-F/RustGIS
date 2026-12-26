@@ -1329,11 +1329,11 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
             let temporal = field.is_some_and(|(_, ty)| ty.is_temporal());
             #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
             enum ClassKey {
-                Instant(i64),
+                Instant(rustgis_data::Moment),
                 Text(String),
             }
             let key = |v: &rustgis_data::Value| {
-                if temporal { v.view().moment_key(zone).map(ClassKey::Instant) } else { text_of(v).map(ClassKey::Text) }
+                if temporal { v.view().same_moment_key(zone).map(ClassKey::Instant) } else { text_of(v).map(ClassKey::Text) }
             };
             let mut labels = std::collections::BTreeMap::new();
             // Each pass over the features looks at Cancel every few thousand, as the first.

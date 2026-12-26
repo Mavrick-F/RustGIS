@@ -2461,13 +2461,23 @@ fn text_in_zone(v: crate::ValueRef<'_>, field: &Field, column: &str) -> Option<S
     Some(format!("{wall}{sign}{:02}:{:02}:{:02}", off / 3600, off / 60 % 60, off % 60))
 }
 
-/// The moment, in UTC, that a date-time without a zone of `field` is stored as in a column of
-/// moments (`column`, its type), where the field has a zone set: what reading the row again gives.
-fn stored_moment(v: &Value, field: &Field, column: &str) -> Option<crate::date::DateTime> {
-    let zone = field.zone.filter(|_| holds_moments(column))?;
-    matches!(v, Value::DateTime(t) if t.offset().is_none())
-        .then(|| v.view().moment_key(Some(zone)))?
-        .and_then(|us| crate::date::DateTime::with_offset(us, 0))
+/// Whether `v`, a date-time without a zone, is held as a moment by a column of type `column`: the
+/// save then takes back what the column holds ([`Saved::moments`]).
+fn becomes_a_moment(v: &Value, column: &str) -> bool {
+    holds_moments(column) && matches!(v, Value::DateTime(t) if t.offset().is_none())
+}
+
+/// What the columns of `asked` (the layer's fields) hold, from a row that returns each as text in
+/// their order, starting at `first`.
+fn moments_held(r: &postgres::Row, first: usize, asked: &[usize]) -> Vec<(usize, crate::date::DateTime)> {
+    let read = |(n, field): (usize, &usize)| {
+        let text = r.try_get::<_, Option<String>>(first + n).ok().flatten();
+        match super::server_date(text.as_deref(), FieldType::DateTime, &mut Vec::new(), 0) {
+            Value::DateTime(t) => Some((*field, t)),
+            _ => None,
+        }
+    };
+    asked.iter().enumerate().filter_map(read).collect()
 }
 
 /// Whether a column of this type (as `format_type` names it) holds moments: `timestamp with time
@@ -2842,6 +2852,8 @@ impl PostgisSource {
             for (f, _) in &edits.updates {
                 let was = current.get(&f.id);
                 let mut sets = Vec::new();
+                // The columns whose moments are taken back, as text, and their fields.
+                let (mut back, mut asked): (Vec<String>, Vec<usize>) = Default::default();
                 let mut params: Vec<Param> = Vec::new();
                 for tg in &targets {
                     let value = f.attrs.get(tg.field).unwrap_or(&Value::Null);
@@ -2849,7 +2861,10 @@ impl PostgisSource {
                         continue;
                     }
                     count_offset(&mut saved, tg.field, tg.zoned.zone, &tg.ty, value.view());
-                    saved.moments.extend(stored_moment(value, tg.zoned, &tg.ty).map(|t| (f.id, tg.field, t)));
+                    if becomes_a_moment(value, &tg.ty) {
+                        back.push(format!("{}::text", ident(&tg.name)));
+                        asked.push(tg.field);
+                    }
                     params.push(Box::new(text_in_zone(value.view(), tg.zoned, &tg.ty)));
                     sets.push(format!("{} = CAST(${}::text AS {})", ident(&tg.name), params.len(), tg.ty));
                 }
@@ -2877,7 +2892,12 @@ impl PostgisSource {
                 }
                 params.push(Box::new(f.id.cast_signed()));
                 let sql = format!("UPDATE {from} SET {} WHERE {k} = ${}::int8", sets.join(", "), params.len());
-                t.execute(sql.as_str(), &refs(&params))?;
+                if back.is_empty() {
+                    t.execute(sql.as_str(), &refs(&params))?;
+                } else if let Some(r) = t.query_opt(format!("{sql} RETURNING {}", back.join(", ")).as_str(), &refs(&params))? {
+                    let held = moments_held(&r, 0, &asked);
+                    saved.moments.extend(held.into_iter().map(|(field, t)| (super::edits::SavedRow::Updated(f.id), field, t)));
+                }
                 saved.updated += 1;
                 written.push(f.id.cast_signed());
             }
@@ -2885,6 +2905,7 @@ impl PostgisSource {
             // New rows: their values, the defaults for the rest.
             for (n, f) in edits.inserts.iter().enumerate() {
                 let (mut names, mut values, mut params): (Vec<String>, Vec<String>, Vec<Param>) = Default::default();
+                let (mut back, mut asked) = (format!("{k}::int8"), Vec::new());
                 if let Some(v) = new_key(f) {
                     params.push(Box::new(v));
                     names.push(k.clone());
@@ -2896,7 +2917,10 @@ impl PostgisSource {
                         continue;
                     }
                     count_offset(&mut saved, tg.field, tg.zoned.zone, &tg.ty, value.view());
-                    saved.moments.extend(stored_moment(value, tg.zoned, &tg.ty).map(|t| (f.id, tg.field, t)));
+                    if becomes_a_moment(value, &tg.ty) {
+                        back.push_str(&format!(", {}::text", ident(&tg.name)));
+                        asked.push(tg.field);
+                    }
                     params.push(Box::new(text_in_zone(value.view(), tg.zoned, &tg.ty)));
                     names.push(ident(&tg.name));
                     values.push(format!("CAST(${}::text AS {})", params.len(), tg.ty));
@@ -2911,11 +2935,14 @@ impl PostgisSource {
                     values.push(self.geometry_in(params.len(), own));
                 }
                 let sql = if names.is_empty() {
-                    format!("INSERT INTO {from} DEFAULT VALUES RETURNING {k}::int8")
+                    format!("INSERT INTO {from} DEFAULT VALUES RETURNING {back}")
                 } else {
-                    format!("INSERT INTO {from} ({}) VALUES ({}) RETURNING {k}::int8", names.join(", "), values.join(", "))
+                    format!("INSERT INTO {from} ({}) VALUES ({}) RETURNING {back}", names.join(", "), values.join(", "))
                 };
-                let id: i64 = t.query_one(sql.as_str(), &refs(&params))?.try_get(0)?;
+                let r = t.query_one(sql.as_str(), &refs(&params))?;
+                let id: i64 = r.try_get(0)?;
+                let held = moments_held(&r, 1, &asked);
+                saved.moments.extend(held.into_iter().map(|(field, t)| (super::edits::SavedRow::Inserted(n), field, t)));
                 saved.inserted.push((f.id, id.cast_unsigned()));
                 written.push(id);
             }
@@ -4304,21 +4331,6 @@ mod tests {
                 ),
             ]
         );
-    }
-
-    /// What a save leaves in the layer for a clock time stored in its field's zone: the moment the
-    /// column now holds. Nothing changes for a value or column the zone says nothing of.
-    #[test]
-    fn a_clock_time_saved_in_its_fields_zone_becomes_the_moment_stored() {
-        let field = |zone: Option<&str>| Field { zone: zone.and_then(crate::Zone::find), ..Field::new("seen", FieldType::DateTime) };
-        let at = |s: &str| Value::parse(s, FieldType::DateTime);
-        let chicago = field(Some("America/Chicago"));
-        let stored = |v: &str, f: &Field, column: &str| stored_moment(&at(v), f, column).map(|t| t.to_string());
-        assert_eq!(stored("2026-01-05T14:30:00", &chicago, "timestamp with time zone").as_deref(), Some("2026-01-05T20:30:00Z"));
-        assert_eq!(stored("2026-01-05T14:30:00Z", &chicago, "timestamptz"), None);
-        assert_eq!(stored("2026-01-05T14:30:00", &chicago, "timestamp without time zone"), None);
-        assert_eq!(stored("2026-01-05T14:30:00", &field(None), "timestamptz"), None);
-        assert_eq!(stored_moment(&Value::Null, &chicago, "timestamptz"), None);
     }
 
     /// Once a client of a connection is encrypted, the connection is: later reconnects require

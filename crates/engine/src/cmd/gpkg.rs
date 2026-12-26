@@ -295,7 +295,6 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
             return Err(format!("{name}: {table} changed shape since it was loaded, so nothing was saved. Discard Edits loads it again"));
         }
         let mut without_zm = super::unsaved_zm(&changes);
-        let without_zones = super::unsaved_zones(&name, &fields, &changes);
         let rows = changes.insert_rows;
         let edits = rustgis_data::source::edits::Edits { updates: changes.updates, deletes: changes.deletes, inserts: changes.inserts };
         // In the system the layer holds its geometry in: the table's own, longitude/latitude for
@@ -319,6 +318,9 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         };
         let saved = saved_rows.changes;
         let utc_dates = saved_rows.utc_dates;
+        // The fields whose zone the save left out, as a table without rows for the note.
+        let left_out = fields.iter().zip(&saved_rows.zone_left_out).filter(|(_, n)| **n > 0).map(|(f, _)| f.clone()).collect();
+        let without_zones = rustgis_data::Dataset::new(&name, rustgis_data::GeometryType::None, left_out);
         let fine_dates = saved_rows.fine_dates;
         let rounded_dates = saved_rows.rounded_dates;
         let not_utf8 = saved_rows.not_utf8;

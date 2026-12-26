@@ -51,6 +51,15 @@ pub(crate) fn parts_refused(what: &str) -> String {
     )
 }
 
+/// A row a save wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedRow {
+    /// The first with this feature id, one that was loaded.
+    Updated(u64),
+    /// By its place among [`Edits::inserts`]: a copy of a loaded row still has that row's id.
+    Inserted(usize),
+}
+
 /// What saving edits did.
 #[derive(Debug, Default)]
 pub struct Saved {
@@ -80,8 +89,8 @@ pub struct Saved {
     /// For each of the layer's fields, the date-times without a zone of a field that has one set,
     /// written to a column without a time zone: the clock time is kept, the field's zone isn't.
     pub zone_left_out: Vec<usize>,
-    /// The moments those of [`in_zone`](Self::in_zone) in date-time fields were stored as, in UTC:
-    /// feature id, field and moment. The layer holds them from then on, so that another zone set
-    /// later doesn't move what is saved.
-    pub moments: Vec<(u64, usize, crate::date::DateTime)>,
+    /// The date-times without a zone that became moments, as the column now holds them: the row,
+    /// the field and the moment, in UTC. The layer holds them from then on, as a reload would, so
+    /// that a zone set later doesn't move what is saved.
+    pub moments: Vec<(SavedRow, usize, crate::date::DateTime)>,
 }

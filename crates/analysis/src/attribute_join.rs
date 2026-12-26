@@ -85,14 +85,10 @@ impl JoinKey {
         let v = v.into();
         match (comparison, Self::from_value(v)?) {
             (KeyComparison::NumberAsText, JoinKey::Int(i)) => Some(JoinKey::Text(i.to_string())),
-            (KeyComparison::Instant, _) => {
-                let wall = v.temporal_key()?;
-                let clock = matches!(v, ValueRef::DateTime(t) if t.offset().is_none());
-                match zone.filter(|_| clock).map(|z| z.offset(wall).1) {
-                    Some(rustgis_data::zone::Shown::Skipped) => v.moment_key(zone).map(|us| JoinKey::Skipped(wall, us)),
-                    _ => v.moment_key(zone).map(JoinKey::Instant),
-                }
-            }
+            (KeyComparison::Instant, _) => v.same_moment_key(zone).map(|m| match m.skipped {
+                Some(wall) => JoinKey::Skipped(wall, m.at),
+                None => JoinKey::Instant(m.at),
+            }),
             (_, key) => Some(key),
         }
     }

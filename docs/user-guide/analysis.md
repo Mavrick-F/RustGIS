@@ -152,9 +152,10 @@ exports to files. The zone is read only where a date-time has to be one moment:
 
 With none set, such values are taken as UTC. The zone is stored by name in the project, and its rules
 come with RustGIS, so a project gives the same answer on every computer. Where the clocks change,
-a time they skip is the later moment and a time they show twice the earlier one; a notice counts
-each by field when you set the zone and when you save to PostGIS. Projects with a time zone set
-need a version of RustGIS that knows it. Undo takes it back. Scripts use `edit.fieldTimeZone`:
+a time they skip is the later moment and a time they show twice the earlier one. In joins, grouping,
+statistics and dissolving, a skipped time equals only the same skipped time, not that moment written
+another way. A notice counts such times by field, when you set the zone and when you save to PostGIS.
+Projects with a time zone set need a version of RustGIS that knows it. Undo takes it back. Scripts use `edit.fieldTimeZone`:
 
 ```json
 {"layer":"Sightings","field":"seen","zone":"America/Chicago"}

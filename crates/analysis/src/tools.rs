@@ -27302,6 +27302,12 @@ mod tests {
             let m = Map(HashMap::from([("log".to_string(), ds)]));
             let out = layer(crate::run("dissolve", &m, &serde_json::json!({"input": "log", "field": "seen"})).unwrap());
             assert_eq!(out.features.len(), 2, "{kind:?}");
+            // Nor does one that is dissolved with them.
+            let mut mixed = m.0["log"].clone();
+            mixed.push(mixed.features.geometry(0).cloned(), vec![Value::parse("2026-03-09T00:00:00Z", FieldType::DateTime)]);
+            let m = Map(HashMap::from([("log".to_string(), mixed)]));
+            let out = layer(crate::run("dissolve", &m, &serde_json::json!({"input": "log", "field": "seen"})).unwrap());
+            assert_eq!(out.features.len(), 3, "{kind:?}, mixed");
         }
     }
 

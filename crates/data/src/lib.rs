@@ -96,7 +96,7 @@ pub use geometry_z::{CoordZ, GeometryZ, Inserted};
 pub use row_access::{RowRef, RowsIter, SavedValues, Values};
 pub use rustgis_geom::{Coord, Extent};
 pub use shape::{Shape, Zm, ZmDrops, ZmError};
-pub use value::{Field, FieldType, Value, ValueRef};
+pub use value::{Field, FieldType, Moment, Value, ValueRef};
 pub use zone::Zone;
 
 use serde::{Deserialize, Serialize};

@@ -54,6 +54,15 @@ pub struct Field {
     pub zone: Option<Zone>,
 }
 
+/// A moment as values are matched and ordered by it ([`ValueRef::same_moment_key`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Moment {
+    /// Microseconds since 1970, UTC.
+    pub at: i64,
+    /// The clock time it was written as, when clocks in its field's zone skip that time.
+    pub skipped: Option<i64>,
+}
+
 impl Field {
     pub fn new(name: impl Into<String>, ty: FieldType) -> Self {
         Field { name: name.into(), ty, alias: None, zone: None }
@@ -303,6 +312,19 @@ impl<'a> ValueRef<'a> {
             (_, Some(z)) => Some(z.instant(key)),
             (_, None) => Some(key),
         }
+    }
+
+    /// What a date or date-time of a field in `zone` is equal by, wherever values are matched or
+    /// grouped: its [`moment_key`](Self::moment_key), and its clock time too when clocks there skip
+    /// it, so that 02:30 on the day clocks go forward isn't 03:30, whatever the other values are.
+    pub fn same_moment_key(self, zone: Option<Zone>) -> Option<Moment> {
+        let at = self.moment_key(zone)?;
+        let wall = match self {
+            ValueRef::DateTime(t) if t.offset().is_none() => Some(t.micros()),
+            _ => None,
+        };
+        let skipped = wall.zip(zone).filter(|(wall, zone)| zone.offset(*wall).1 == crate::zone::Shown::Skipped).map(|(wall, _)| wall);
+        Some(Moment { at, skipped })
     }
 
     /// Orders two values as moments when one is a date or date-time and the other is one too (or

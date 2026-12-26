@@ -172,15 +172,19 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         let versions: std::collections::HashMap<u64, i64> = saved.versions.iter().copied().collect();
         if let Some(l) = s.map_mut().layer_mut(id) {
             if !saved.moments.is_empty() {
-                let mut moments: std::collections::HashMap<u64, Vec<_>> = std::collections::HashMap::new();
-                for (feature, field, moment) in &saved.moments {
-                    moments.entry(*feature).or_default().push((*field, *moment));
-                }
-                let changed: Vec<_> =
-                    l.dataset.features.rows().enumerate().filter_map(|(row, f)| Some((row, moments.remove(&f.id())?))).collect();
-                for (row, values) in changed {
-                    for (field, moment) in values {
-                        l.dataset.features.set_value(row, field, rustgis_data::Value::DateTime(moment));
+                use rustgis_data::source::edits::SavedRow;
+                // The first row of an id is the loaded one, as `Versions::changes` tells them apart.
+                let mut wanted: std::collections::HashSet<u64> =
+                    saved.moments.iter().filter_map(|(r, ..)| if let SavedRow::Updated(id) = r { Some(*id) } else { None }).collect();
+                let updated: std::collections::HashMap<u64, usize> =
+                    l.dataset.features.rows().enumerate().filter(|(_, f)| wanted.remove(&f.id())).map(|(row, f)| (f.id(), row)).collect();
+                for (saved_row, field, moment) in &saved.moments {
+                    let row = match saved_row {
+                        SavedRow::Updated(id) => updated.get(id),
+                        SavedRow::Inserted(n) => rows.get(*n),
+                    };
+                    if let Some(row) = row {
+                        l.dataset.features.set_value(*row, *field, rustgis_data::Value::DateTime(*moment));
                     }
                 }
             }

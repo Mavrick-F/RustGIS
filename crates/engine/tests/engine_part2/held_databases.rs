@@ -42,8 +42,8 @@ fn postgis_time_zone_live() {
     let table = format!("rustgis_zone_test_{}", std::process::id());
     let _cleanup = Cleanup(url.clone(), table.clone());
     db.batch_execute(&format!(
-        "CREATE TABLE public.{table} (id int PRIMARY KEY, seen timestamptz, wall timestamp, geom geometry(Point, 4326));
-         INSERT INTO public.{table} SELECT n, '2020-01-01Z', '2020-01-01', ST_SetSRID(ST_MakePoint(n, n), 4326) FROM generate_series(1, 4) n;"
+        "CREATE TABLE public.{table} (id int PRIMARY KEY, seen timestamptz, wall timestamp, short timestamptz(0), geom geometry(Point, 4326));
+         INSERT INTO public.{table} SELECT n, '2020-01-01Z', '2020-01-01', NULL, ST_SetSRID(ST_MakePoint(n, n), 4326) FROM generate_series(1, 4) n;"
     ))
     .unwrap();
     let mut held = |sql: &str| -> Vec<String> { db.query(sql, &[]).unwrap().iter().map(|r| r.get(0)).collect() };
@@ -82,6 +82,14 @@ fn postgis_time_zone_live() {
         offered[0].2
     );
 
+    // The layer holds the moments saved: a zone set now doesn't move them when the row is saved again.
+    s.run("edit.fieldTimeZone", &json!({"layer": "T", "field": "seen", "zone": "Asia/Tokyo"})).unwrap();
+    for row in 0..4 {
+        s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": "wall", "value": "2026-01-08T00:00:00"})).unwrap();
+    }
+    s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+    assert_eq!(held(&as_utc(&table, "seen")), ["2026-01-05 14:30", "2026-07-05 14:30", "2026-01-05 14:30", "2026-01-05 14:30"]);
+
     // Chicago's: six hours behind in January, five in July; one with a zone of its own stays, and
     // the server agrees on which moment a repeated hour is.
     s.run("edit.fieldTimeZone", &json!({"layer": "T", "field": "seen", "zone": "America/Chicago"})).unwrap();
@@ -115,6 +123,26 @@ fn postgis_time_zone_live() {
         assert_eq!(held(&as_utc(&table, "seen")), want, "{zone}");
         assert!(!texts(&s, mark).iter().any(|t| t.contains("'seen'")), "{:?}", texts(&s, mark));
     }
+
+    // A column of whole seconds rounds: the layer holds what it does. A copy of a row, with that
+    // row's id, takes its own moment and leaves the row's alone.
+    s.run("edit.fieldTimeZone", &json!({"layer": "T", "field": "short", "zone": "America/Chicago"})).unwrap();
+    s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": "short", "value": "2026-01-05T14:30:00.600"})).unwrap();
+    s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+    let ds = |s: &Session| s.map().layer(id).unwrap().dataset.clone();
+    let short = ds(&s).fields.iter().position(|f| f.name == "short").unwrap();
+    assert_eq!(ds(&s).value(row, short).to_string(), "2026-01-05T20:30:01Z");
+    let mut copy = ds(&s).features.row(row).unwrap().to_feature();
+    let key = ds(&s).fields.iter().position(|f| f.name == "id").unwrap();
+    copy.attrs[key] = rustgis_data::Value::Int(9);
+    copy.attrs[short] = rustgis_data::Value::parse("2026-01-05T08:00:00", rustgis_data::FieldType::DateTime);
+    s.map_mut().layer_mut(id).unwrap().dataset.features.push_row(copy);
+    s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+    assert_eq!(ds(&s).value(row, short).to_string(), "2026-01-05T20:30:01Z");
+    assert_eq!(ds(&s).value(ds(&s).features.len() - 1, short).to_string(), "2026-01-05T14:00:00Z");
+    assert!(ds(&s).features.iter().any(|f| f.id == 9));
+    s.map_mut().layer_mut(id).unwrap().dataset.features.retain_rows(|f| f.id() != 9);
+    s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
 
     // Discarded edits keep the zone, and the name a column is shown by.
     s.run("edit.fieldAlias", &json!({"layer": "T", "field": "seen", "alias": "First seen"})).unwrap();
