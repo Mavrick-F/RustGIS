@@ -24,10 +24,15 @@ use rustgis_geom::Extent;
 /// lines per node).
 const NODE: usize = 16;
 
+/// A box that meets no finite query. An infinite query on all four sides still meets it, so
+/// lookups past a node's data must also find nothing (`leaf_ids.get`, `node`).
+const EMPTY_BOX: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+
 /// Peak memory per feature while building the index: the collected 32-byte extent with its
 /// 16-byte local box, 8-byte sort key and 4-byte id; later the same box, key and id beside the
-/// radix sort's 8-byte scratch, or beside the 20 bytes of the packed leaf. What the index keeps is
-/// that leaf and about a fifteenth of it again in internal nodes. A build may use this much for
+/// radix sort's 8-byte scratch, or beside the 20 bytes of the packed leaf; last that leaf beside
+/// the same box put in a node. What the index keeps is the node's 16 bytes and the 4-byte id, and
+/// about a fifteenth of the boxes again in internal nodes. A build may use this much for
 /// each feature it is allowed: the extents' spare capacity and the strays count against the same
 /// allowance, and a build that would go past it gives no tree.
 const BUILD_BYTES: usize = 60;
@@ -82,14 +87,6 @@ fn query_f32_box(e: &Extent, ox: f64, oy: f64) -> [f32; 4] {
 #[inline]
 fn meets(b: &[f32; 4], q: &[f32; 4]) -> bool {
     b[0] <= q[2] && b[2] >= q[0] && b[1] <= q[3] && b[3] >= q[1]
-}
-
-/// Minimum bounding box of a non-empty slice of `[f32; 4]` boxes.
-#[inline]
-fn around(boxes: &[[f32; 4]]) -> [f32; 4] {
-    boxes.iter().fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |a, b| {
-        [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
-    })
 }
 
 /// 16-entry Hilbert state transition table (Butz 1971; Lam & Shapiro 1994):
@@ -252,10 +249,12 @@ struct Occupancy {
 impl Occupancy {
     #[inline]
     fn cell(v: f32, lo: f64, inv: f64) -> usize {
-        ((f64::from(v) - lo) * inv).floor().clamp(0.0, 127.0) as usize
+        // The cast saturates (below 0 and NaN give 0) and truncates, which is the floor at 0 and
+        // up: `floor` itself would be a library call on every query.
+        (((f64::from(v) - lo) * inv) as usize).min(127)
     }
 
-    fn build<E>(root: &[f32; 4], leaves: &[[f32; 4]], check: &mut impl FnMut() -> Result<(), E>) -> Result<Option<Self>, E> {
+    fn build<E>(root: &[f32; 4], leaves: &[Node], count: usize, check: &mut impl FnMut() -> Result<(), E>) -> Result<Option<Self>, E> {
         let rx0 = f64::from(root[0]);
         let ry0 = f64::from(root[1]);
         let rw = f64::from(root[2]) - rx0;
@@ -266,34 +265,40 @@ impl Occupancy {
         let inv_w = 128.0 / rw;
         let inv_h = 128.0 / rh;
         let mut rows = Box::new([[0u64; 2]; 128]);
-        for (i, b) in leaves.iter().enumerate() {
-            // A leaf can set every one of the 128 rows.
-            if i.is_multiple_of(CHECK_EVERY / 128) {
+        let mut rem = count;
+        for (ni, node) in leaves.iter().enumerate() {
+            // A leaf can set every one of the 128 rows; each node holds up to NODE leaves.
+            if ni.is_multiple_of((CHECK_EVERY / 128 / NODE).max(1)) {
                 check()?;
             }
-            let x0 = Self::cell(b[0], rx0, inv_w);
-            let x1 = Self::cell(b[2], rx0, inv_w);
-            let y0 = Self::cell(b[1], ry0, inv_h);
-            let y1 = Self::cell(b[3], ry0, inv_h);
-            let lo_mask = if x0 < 64 {
-                let hi = x1.min(63);
-                let width = hi - x0 + 1;
-                (if width == 64 { u64::MAX } else { (1u64 << width) - 1 }) << x0
-            } else {
-                0
-            };
-            let hi_mask = if x1 >= 64 {
-                let lo = x0.saturating_sub(64);
-                let hi = x1 - 64;
-                let width = hi - lo + 1;
-                (if width == 64 { u64::MAX } else { (1u64 << width) - 1 }) << lo
-            } else {
-                0
-            };
-            if let Some(slice) = rows.get_mut(y0..=y1) {
-                for row in slice {
-                    row[0] |= lo_mask;
-                    row[1] |= hi_mask;
+            let take = rem.min(NODE);
+            rem -= take;
+            let places = node.min_x.iter().zip(&node.min_y).zip(&node.max_x).zip(&node.max_y);
+            for (((&bx0, &by0), &bx1), &by1) in places.take(take) {
+                let x0 = Self::cell(bx0, rx0, inv_w);
+                let x1 = Self::cell(bx1, rx0, inv_w);
+                let y0 = Self::cell(by0, ry0, inv_h);
+                let y1 = Self::cell(by1, ry0, inv_h);
+                let lo_mask = if x0 < 64 {
+                    let hi = x1.min(63);
+                    let width = hi - x0 + 1;
+                    (if width == 64 { u64::MAX } else { (1u64 << width) - 1 }) << x0
+                } else {
+                    0
+                };
+                let hi_mask = if x1 >= 64 {
+                    let lo = x0.saturating_sub(64);
+                    let hi = x1 - 64;
+                    let width = hi - lo + 1;
+                    (if width == 64 { u64::MAX } else { (1u64 << width) - 1 }) << lo
+                } else {
+                    0
+                };
+                if let Some(slice) = rows.get_mut(y0..=y1) {
+                    for row in slice {
+                        row[0] |= lo_mask;
+                        row[1] |= hi_mask;
+                    }
                 }
             }
         }
@@ -321,29 +326,82 @@ impl Occupancy {
     }
 }
 
+/// The boxes of one node, [`NODE`] of them, by coordinate rather than box by box, so that testing
+/// them all against a query is a few four-wide comparisons the compiler can make without
+/// branching. A place past the boxes it has holds [`EMPTY_BOX`], which meets no finite query;
+/// lookups past the node's data guard whole-plane infinite queries.
+#[derive(Clone, Copy)]
+struct Node {
+    min_x: [f32; NODE],
+    min_y: [f32; NODE],
+    max_x: [f32; NODE],
+    max_y: [f32; NODE],
+}
+
+impl Node {
+    const EMPTY: Node = Node {
+        min_x: [f32::INFINITY; NODE],
+        min_y: [f32::INFINITY; NODE],
+        max_x: [f32::NEG_INFINITY; NODE],
+        max_y: [f32::NEG_INFINITY; NODE],
+    };
+
+    /// The node of the first [`NODE`] of `boxes`.
+    fn of(boxes: impl Iterator<Item = [f32; 4]>) -> Self {
+        let mut node = Self::EMPTY;
+        let places = node.min_x.iter_mut().zip(&mut node.min_y).zip(&mut node.max_x).zip(&mut node.max_y);
+        for ((((x0, y0), x1), y1), b) in places.zip(boxes) {
+            (*x0, *y0, *x1, *y1) = (b[0], b[1], b[2], b[3]);
+        }
+        node
+    }
+
+    /// The box around its boxes (empty places don't widen it).
+    fn around(&self) -> [f32; 4] {
+        let low = |v: &[f32; NODE]| v.iter().fold(f32::INFINITY, |a, &b| a.min(b));
+        let high = |v: &[f32; NODE]| v.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+        [low(&self.min_x), low(&self.min_y), high(&self.max_x), high(&self.max_y)]
+    }
+
+    /// Which of its boxes meet `q`, as the bits of their places: every place compared, with no
+    /// branch between them.
+    #[inline]
+    fn meeting(&self, q: &[f32; 4]) -> u32 {
+        let places = self.min_x.iter().zip(&self.min_y).zip(&self.max_x).zip(&self.max_y);
+        places.enumerate().fold(0u32, |mask, (i, (((&x0, &y0), &x1), &y1))| {
+            let meets = (x0 <= q[2]) & (x1 >= q[0]) & (y0 <= q[3]) & (y1 >= q[1]);
+            mask | (u32::from(meets) << i)
+        })
+    }
+}
+
 /// Packed static Hilbert R-tree over finite extents (Kamel & Faloutsos 1993).
 struct PackedTree {
     /// Local origin subtracted before `f32` rounding.
     origin: (f64, f64),
-    /// Leaf bounding boxes, packed in sorted Hilbert order.
-    leaf_boxes: Vec<[f32; 4]>,
-    /// Original feature indices parallel to `leaf_boxes`.
+    /// Leaf bounding boxes in sorted Hilbert order, [`NODE`] to a node: leaf `i` is place
+    /// `i % NODE` of node `i / NODE`.
+    leaves: Vec<Node>,
+    /// Original feature indices of the leaves, in their order.
     leaf_ids: Vec<u32>,
-    /// Internal levels from bottom (`levels[0]` wraps `NODE`-sized chunks of `leaf_boxes`)
-    /// up to the single root box (`levels.last()` has length 1). Empty when `leaf_boxes` is empty.
-    /// Height is at most 8 for up to `u32::MAX` leaves (`16^8 > 2^32`).
-    levels: Vec<Vec<[f32; 4]>>,
+    /// Internal levels from the bottom: node `j` of `levels[0]` holds the boxes of leaf nodes
+    /// `NODE * j..`, node `j` of `levels[k]` those of nodes `NODE * j..` of `levels[k - 1]`, up to
+    /// a level of one node. Empty when there is one leaf node or none. Height is at most 8 levels
+    /// (at most 7 internal levels) for up to `u32::MAX` leaves (`u32::MAX < 16^8`).
+    levels: Vec<Vec<Node>>,
+    /// The box around every leaf.
+    root: [f32; 4],
     /// 2 KiB L1-resident empty-space filter over the root box.
     occupancy: Option<Occupancy>,
 }
 
 impl PackedTree {
     fn empty() -> Self {
-        Self { origin: (0.0, 0.0), leaf_boxes: Vec::new(), leaf_ids: Vec::new(), levels: Vec::new(), occupancy: None }
+        Self { origin: (0.0, 0.0), leaves: Vec::new(), leaf_ids: Vec::new(), levels: Vec::new(), root: EMPTY_BOX, occupancy: None }
     }
 
-    /// Builds the internal node hierarchy above `leaf_boxes`, checking Cancel periodically.
-    /// Returns `Ok(None)` if allocation fails.
+    /// Puts `leaf_boxes` in nodes and builds the internal levels above them, checking Cancel
+    /// periodically. Returns `Ok(None)` if allocation fails.
     fn from_leaves<E>(
         origin: (f64, f64),
         leaf_boxes: Vec<[f32; 4]>,
@@ -351,51 +409,47 @@ impl PackedTree {
         check: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Option<Self>, E> {
         if leaf_boxes.is_empty() {
-            return Ok(Some(Self { origin, leaf_boxes, leaf_ids, levels: Vec::new(), occupancy: None }));
+            return Ok(Some(Self { origin, leaves: Vec::new(), leaf_ids, levels: Vec::new(), root: EMPTY_BOX, occupancy: None }));
         }
-        let mut levels: Vec<Vec<[f32; 4]>> = Vec::new();
-        let mut up: Vec<[f32; 4]> = Vec::new();
-        let first_len = leaf_boxes.len().div_ceil(NODE);
-        if up.try_reserve_exact(first_len).is_err() {
-            return Ok(None);
-        }
-        for (i, chunk) in leaf_boxes.chunks(NODE).enumerate() {
-            if i.is_multiple_of(CHECK_EVERY) {
-                check()?;
-            }
-            up.push(around(chunk));
-        }
-        while up.len() > 1 {
-            let next_len = up.len().div_ceil(NODE);
-            let mut next: Vec<[f32; 4]> = Vec::new();
-            if next.try_reserve_exact(next_len).is_err() {
+        // Nodes of `boxes`, `NODE` to a node.
+        let mut nodes = |boxes: &mut dyn ExactSizeIterator<Item = [f32; 4]>| -> Result<Option<Vec<Node>>, E> {
+            let mut out: Vec<Node> = Vec::new();
+            if out.try_reserve_exact(boxes.len().div_ceil(NODE)).is_err() {
                 return Ok(None);
             }
-            for (i, chunk) in up.chunks(NODE).enumerate() {
-                if i.is_multiple_of(CHECK_EVERY) {
+            let mut boxes = boxes.peekable();
+            while boxes.peek().is_some() {
+                if out.len().is_multiple_of(CHECK_EVERY) {
                     check()?;
                 }
-                next.push(around(chunk));
+                out.push(Node::of(boxes.by_ref().take(NODE)));
             }
-            levels.push(std::mem::replace(&mut up, next));
-        }
-        let occupancy = match up.first() {
-            Some(root) => Occupancy::build(root, &leaf_boxes, check)?,
-            None => None,
+            Ok(Some(out))
         };
-        levels.push(up);
-        Ok(Some(Self { origin, leaf_boxes, leaf_ids, levels, occupancy }))
+        let Some(leaves) = nodes(&mut leaf_boxes.iter().copied())? else { return Ok(None) };
+        drop(leaf_boxes);
+        let mut levels: Vec<Vec<Node>> = Vec::new();
+        let mut top = &leaves;
+        while top.len() > 1 {
+            let Some(next) = nodes(&mut top.iter().map(Node::around))? else { return Ok(None) };
+            levels.push(next);
+            let Some(last) = levels.last() else { return Ok(None) };
+            top = last;
+        }
+        let root = top.first().map_or(EMPTY_BOX, Node::around);
+        let occupancy = Occupancy::build(&root, &leaves, leaf_ids.len(), check)?;
+        Ok(Some(Self { origin, leaves, leaf_ids, levels, root, occupancy }))
     }
 
     fn storage_bytes(&self) -> usize {
         let occ = if self.occupancy.is_some() { std::mem::size_of::<[[u64; 2]; 128]>() } else { 0 };
         let leaves = self
-            .leaf_boxes
+            .leaves
             .capacity()
-            .saturating_mul(std::mem::size_of::<[f32; 4]>())
+            .saturating_mul(std::mem::size_of::<Node>())
             .saturating_add(self.leaf_ids.capacity().saturating_mul(std::mem::size_of::<u32>()))
             .saturating_add(occ);
-        self.levels.iter().fold(leaves, |acc, lvl| acc.saturating_add(lvl.capacity().saturating_mul(std::mem::size_of::<[f32; 4]>())))
+        self.levels.iter().fold(leaves, |acc, lvl| acc.saturating_add(lvl.capacity().saturating_mul(std::mem::size_of::<Node>())))
     }
 
     /// Visits every leaf whose outward-rounded `f32` box intersects `ext`, calling `hit(id)`.
@@ -403,10 +457,11 @@ impl PackedTree {
     /// (at most 8 for `u32::MAX` features), avoiding any stack array initialization or heap scratch.
     #[inline]
     fn visit(&self, ext: &Extent, mut hit: impl FnMut(usize) -> bool) -> bool {
-        let Some(top) = self.levels.len().checked_sub(1) else { return false };
+        if self.leaves.is_empty() {
+            return false;
+        }
         let q = query_f32_box(ext, self.origin.0, self.origin.1);
-        let Some(root) = self.levels.get(top).and_then(|l| l.first()) else { return false };
-        if !meets(root, &q) {
+        if !meets(&self.root, &q) {
             return false;
         }
         if let Some(occ) = &self.occupancy
@@ -414,31 +469,31 @@ impl PackedTree {
         {
             return false;
         }
-        self.visit_node(top, 0, &q, &mut hit)
+        self.visit_node(self.levels.len(), 0, &q, &mut hit)
+    }
+
+    /// The node `node_idx` of `level`: a leaf node at level 0, else one of `levels[level - 1]`.
+    #[inline]
+    fn node(&self, level: usize, node_idx: usize) -> Option<&Node> {
+        match level.checked_sub(1) {
+            None => self.leaves.get(node_idx),
+            Some(up) => self.levels.get(up)?.get(node_idx),
+        }
     }
 
     fn visit_node(&self, level: usize, node_idx: usize, q: &[f32; 4], hit: &mut impl FnMut(usize) -> bool) -> bool {
+        let Some(node) = self.node(level, node_idx) else { return false };
         let start = node_idx.saturating_mul(NODE);
-        if level == 0 {
-            let end = start.saturating_add(NODE).min(self.leaf_boxes.len());
-            if let (Some(boxes), Some(ids)) = (self.leaf_boxes.get(start..end), self.leaf_ids.get(start..end)) {
-                for (b, &id) in boxes.iter().zip(ids) {
-                    if meets(b, q) && !hit(id as usize) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-        if let Some(children) = self.levels.get(level - 1) {
-            let end = start.saturating_add(NODE).min(children.len());
-            if let Some(slice) = children.get(start..end) {
-                let child_level = level - 1;
-                for (offset, b) in slice.iter().enumerate() {
-                    if meets(b, q) && self.visit_node(child_level, start + offset, q, hit) {
-                        return true;
-                    }
-                }
+        let mut mask = node.meeting(q);
+        while mask != 0 {
+            let k = start + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let stop = match level {
+                0 => self.leaf_ids.get(k).is_some_and(|&id| !hit(id as usize)),
+                _ => self.visit_node(level - 1, k, q, hit),
+            };
+            if stop {
+                return true;
             }
         }
         false
@@ -446,10 +501,11 @@ impl PackedTree {
 
     /// Like [`Self::visit`], checking Cancel every [`CHECK_EVERY`] nodes visited.
     fn visit_checked(&self, ext: &Extent, mut hit: impl FnMut(usize)) -> Result<(), String> {
-        let Some(top) = self.levels.len().checked_sub(1) else { return Ok(()) };
+        if self.leaves.is_empty() {
+            return Ok(());
+        }
         let q = query_f32_box(ext, self.origin.0, self.origin.1);
-        let Some(root) = self.levels.get(top).and_then(|l| l.first()) else { return Ok(()) };
-        if !meets(root, &q) {
+        if !meets(&self.root, &q) {
             return Ok(());
         }
         if let Some(occ) = &self.occupancy
@@ -458,7 +514,7 @@ impl PackedTree {
             return Ok(());
         }
         let mut visited = 0usize;
-        self.visit_node_checked(top, 0, &q, &mut visited, &mut hit)
+        self.visit_node_checked(self.levels.len(), 0, &q, &mut visited, &mut hit)
     }
 
     fn visit_node_checked(
@@ -473,27 +529,19 @@ impl PackedTree {
         if visited.is_multiple_of(CHECK_EVERY) {
             crate::control::check()?;
         }
+        let Some(node) = self.node(level, node_idx) else { return Ok(()) };
         let start = node_idx.saturating_mul(NODE);
-        if level == 0 {
-            let end = start.saturating_add(NODE).min(self.leaf_boxes.len());
-            if let (Some(boxes), Some(ids)) = (self.leaf_boxes.get(start..end), self.leaf_ids.get(start..end)) {
-                for (b, &id) in boxes.iter().zip(ids) {
-                    if meets(b, q) {
+        let mut mask = node.meeting(q);
+        while mask != 0 {
+            let k = start + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            match level {
+                0 => {
+                    if let Some(&id) = self.leaf_ids.get(k) {
                         hit(id as usize);
                     }
                 }
-            }
-            return Ok(());
-        }
-        if let Some(children) = self.levels.get(level - 1) {
-            let end = start.saturating_add(NODE).min(children.len());
-            if let Some(slice) = children.get(start..end) {
-                let child_level = level - 1;
-                for (offset, b) in slice.iter().enumerate() {
-                    if meets(b, q) {
-                        self.visit_node_checked(child_level, start + offset, q, visited, hit)?;
-                    }
-                }
+                _ => self.visit_node_checked(level - 1, k, q, visited, hit)?,
             }
         }
         Ok(())
@@ -1182,6 +1230,7 @@ mod tests {
             Extent::new(179.6, 10.1, 180.1, 10.2),
             Extent::new(1e299, -1e301, 1e301, -1e299),
             Extent::new(f64::NEG_INFINITY, 45.5, -1000.0, 45.6),
+            Extent::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY),
         ];
         // Tiny point queries in cities and open ocean, plus random medium/huge queries.
         for &(cx, cy) in &cities {
