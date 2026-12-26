@@ -47,7 +47,7 @@ pub(crate) struct Table {
 impl Table {
     /// Chunk `index`'s offset and byte count, the table read from the decoder's current image the
     /// first time.
-    fn get<R: Read + Seek>(&mut self, dec: &mut Decoder<R>, tiled: bool, index: u32) -> Result<(u64, u64)> {
+    pub(crate) fn get<R: Read + Seek>(&mut self, dec: &mut Decoder<R>, tiled: bool, index: u32) -> Result<(u64, u64)> {
         if self.offsets.is_empty() {
             let (offsets, counts) = if tiled { (Tag::TileOffsets, Tag::TileByteCounts) } else { (Tag::StripOffsets, Tag::StripByteCounts) };
             self.offsets = Arc::new(dec.find_tag_unsigned_vec::<u64>(offsets).ok().flatten().unwrap_or_default());

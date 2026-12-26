@@ -1014,7 +1014,7 @@ fn decode_chunk<R: Read + Seek>(
     table: &mut super::lerc::Table,
     scalings: &[Option<super::pam::Scaling>],
 ) -> Result<Tile> {
-    let (buf, gaps) = super::geotiff::read_chunk(dec, index, table)?;
+    let (buf, gaps) = super::geotiff::read_chunk_within(dec, index, table, MAX_TILE_BYTES)?;
     let changed = super::geotiff::rounded_bits(&buf, super::Uncounted::new(layout.nodata_exact, None));
     // Whether this level's samples are whole numbers, by its own sample format (an overview's
     // may differ from the full image's).

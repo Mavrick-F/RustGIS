@@ -6,7 +6,7 @@
 //! transformation matrix) and the EPSG code in the GeoKey directory. A rotated or skewed image is
 //! resampled to a north-up grid as it's read.
 
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 
 use tiff::ColorType;
 use tiff::decoder::{Decoder, DecodingResult, Limits};
@@ -992,6 +992,174 @@ fn lzw<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
     dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten() == Some(5)
 }
 
+/// The Compression tag value of a WebP-compressed chunk.
+const COMPRESSION_WEBP: u16 = 50001;
+
+/// Whether the current image is WebP-compressed.
+fn webp<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
+    dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten() == Some(COMPRESSION_WEBP)
+}
+
+/// The bytes a WebP frame read from a GeoTIFF may hold: the tighter of the decode limit and the
+/// intermediate buffer `limits()` gives the decoder.
+pub(crate) fn webp_budget() -> usize {
+    decoding_limit().min(limits().intermediate_buffer_size)
+}
+
+/// Refuses a WebP image with any frame whose header declares more bytes than `limit` holds:
+/// `WebPReader::new` sizes its output from the WebP header alone, not the TIFF chunk's dimensions
+/// or `Limits`, so a small chunk could ask for gigabytes (#5709).
+pub(crate) fn refuse_oversized_webp_chunks<R: Read + Seek>(dec: &mut Decoder<R>, limit: usize) -> Result<()> {
+    if !webp(dec) {
+        return Ok(());
+    }
+    let (offsets, counts) = webp_chunk_table(dec)?;
+    for (&offset, &count) in offsets.iter().zip(&counts) {
+        webp_frame_within(dec, offset, count, limit)?;
+    }
+    Ok(())
+}
+
+/// The file offsets and byte counts of the current image's strips or tiles.
+fn webp_chunk_table<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<(Vec<u64>, Vec<u64>)> {
+    let (offsets_tag, counts_tag) = match dec.get_chunk_type() {
+        tiff::decoder::ChunkType::Strip => (Tag::StripOffsets, Tag::StripByteCounts),
+        tiff::decoder::ChunkType::Tile => (Tag::TileOffsets, Tag::TileByteCounts),
+    };
+    let offsets = dec.find_tag_unsigned_vec::<u64>(offsets_tag).map_err(err)?.unwrap_or_default();
+    let counts = dec.find_tag_unsigned_vec::<u64>(counts_tag).map_err(err)?.unwrap_or_default();
+    Ok((offsets, counts))
+}
+
+/// The offset and byte count of chunk `index` of the current image, read from the tags.
+fn webp_chunk_range<R: Read + Seek>(dec: &mut Decoder<R>, index: u32) -> Result<(u64, u64)> {
+    let (offsets, counts) = webp_chunk_table(dec)?;
+    match (offsets.get(index as usize), counts.get(index as usize)) {
+        (Some(&offset), Some(&count)) => Ok((offset, count)),
+        _ => Err(err("no such chunk")),
+    }
+}
+
+/// Refuses the WebP frame at `offset` (of `count` bytes) when its dimensions would hold more
+/// bytes than the decode budget.
+fn webp_frame_within<R: Read + Seek>(dec: &mut Decoder<R>, offset: u64, count: u64, limit: usize) -> Result<()> {
+    if count < 12 {
+        // Nothing there to decode (a sparse file's chunk), and reading would ask a `Sparse`
+        // reader for a range it doesn't hold.
+        return Ok(());
+    }
+    let end = offset.saturating_add(count);
+    let mut riff = [0u8; 12];
+    if !read_exact_at(dec, offset, &mut riff) || &riff[0..4] != b"RIFF" || &riff[8..12] != b"WEBP" {
+        return Ok(());
+    }
+    // Walk every RIFF chunk before deciding: WebPReader sizes its output from the decoder's
+    // dimensions, the larger of a VP8X container's canvas and its image frame, and keeps the
+    // canvas from the first VP8X header. Animation keeps its frames in ANMF chunks, whose nested
+    // frames are decoded at their own sizes, so refuse it outright. Real WebP files hold a
+    // handful of chunks; the walk is capped at 256 of them so a strip of zero bytes can't cost
+    // one seek and read per eight bytes.
+    let mut canvas: Option<(u64, u64)> = None;
+    let mut frame: Option<(u64, u64)> = None;
+    let mut lossless = false;
+    let mut pos = offset.saturating_add(12);
+    let mut seen = 0u32;
+    while pos.saturating_add(8) <= end {
+        seen += 1;
+        if seen > 256 {
+            return Err(err("its WebP image has too many RIFF chunks"));
+        }
+        let mut chunk = [0u8; 8];
+        if !read_exact_at(dec, pos, &mut chunk) {
+            break;
+        }
+        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
+        let payload = pos.saturating_add(8);
+        match &chunk[0..4] {
+            b"VP8X" => {
+                if canvas.is_some() {
+                    return Err(err("its WebP image repeats the VP8X header"));
+                }
+                let mut info = [0u8; 10];
+                if payload.saturating_add(10) <= end && read_exact_at(dec, payload, &mut info) {
+                    let le24 = |b: &[u8]| u64::from(b[0]) | u64::from(b[1]) << 8 | u64::from(b[2]) << 16;
+                    canvas = Some((le24(&info[4..7]) + 1, le24(&info[7..10]) + 1));
+                } else {
+                    break;
+                }
+            }
+            b"ANIM" | b"ANMF" => return Err(err("its WebP image is animated")),
+            b"VP8L" => {
+                let mut header = [0u8; 5];
+                if payload.saturating_add(5) <= end && read_exact_at(dec, payload, &mut header) && header[0] == 0x2f {
+                    let v = u32::from_le_bytes([header[1], header[2], header[3], header[4]]);
+                    let dims = (u64::from(v & 0x3fff) + 1, u64::from((v >> 14) & 0x3fff) + 1);
+                    frame = Some(frame.map_or(dims, |(cols, rows)| (cols.max(dims.0), rows.max(dims.1))));
+                    lossless = true;
+                } else {
+                    break;
+                }
+            }
+            b"VP8 " => {
+                let mut header = [0u8; 10];
+                if payload.saturating_add(10) <= end && read_exact_at(dec, payload, &mut header) && header[3..6] == [0x9d, 0x01, 0x2a] {
+                    let dims = (
+                        u64::from(u16::from_le_bytes([header[6], header[7]]) & 0x3fff),
+                        u64::from(u16::from_le_bytes([header[8], header[9]]) & 0x3fff),
+                    );
+                    frame = Some(frame.map_or(dims, |(cols, rows)| (cols.max(dims.0), rows.max(dims.1))));
+                } else {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        pos = payload.saturating_add(size).saturating_add(size & 1);
+    }
+    if let Some((cols, rows)) = frame {
+        return webp_frame_holds(dec, canvas, cols, rows, limit, lossless);
+    }
+    if let Some((cols, rows)) = canvas {
+        return webp_frame_holds(dec, None, cols, rows, limit, false);
+    }
+    Ok(())
+}
+
+/// Reads `buf` at `offset`.
+fn read_exact_at<R: Read + Seek>(dec: &mut Decoder<R>, offset: u64, buf: &mut [u8]) -> bool {
+    dec.inner().seek(SeekFrom::Start(offset)).is_ok() && dec.inner().read_exact(buf).is_ok()
+}
+
+/// Whether a `cols` × `rows` WebP frame (and the `canvas` of a container, when it has one) fits
+/// the decode budget.
+fn webp_frame_holds<R: Read + Seek>(
+    dec: &mut Decoder<R>,
+    canvas: Option<(u64, u64)>,
+    cols: u64,
+    rows: u64,
+    limit: usize,
+    lossless: bool,
+) -> Result<()> {
+    let (cols, rows) = canvas.map_or((cols, rows), |(cw, ch)| (cols.max(cw), rows.max(ch)));
+    let from_type = match dec.colortype() {
+        Ok(ColorType::RGB(_)) => 3,
+        Ok(ColorType::RGBA(_)) => 4,
+        // `WebPReader` accepts only three or four samples; anything else is refused by the
+        // decoder itself, so hold it to the larger size.
+        _ => 4,
+    };
+    let from_tag = dec.find_tag_unsigned::<u16>(Tag::SamplesPerPixel).ok().flatten().unwrap_or(0);
+    let samples = u64::from(from_tag).max(from_type);
+    // A lossless RGB frame decodes into a four-byte RGBA scratch buffer before it is packed into
+    // the three-byte output buffer, so it peaks at seven bytes a pixel.
+    let peak = if lossless && samples == 3 { samples + 4 } else { samples };
+    let bytes = cols.saturating_mul(rows).saturating_mul(peak);
+    if bytes > limit as u64 {
+        return Err(err(format!("a strip or tile of {cols} × {rows} pixels is too large to read ({} MiB)", bytes >> 20)));
+    }
+    Ok(())
+}
+
 /// Decodes chunk `index` (a strip or tile) of the current image: its samples, and which of them
 /// its own encoding marks invalid (LERC's validity masks), for the caller to make no-data with
 /// [`super::lerc::blank`]. The `tiff` crate fails on some LZW chunks it should read (issue #350):
@@ -1002,9 +1170,25 @@ pub(crate) fn read_chunk<R: Read + Seek>(
     index: u32,
     table: &mut super::lerc::Table,
 ) -> Result<(DecodingResult, Option<Vec<bool>>)> {
+    read_chunk_within(dec, index, table, webp_budget())
+}
+
+/// [`read_chunk`] with the bytes a WebP frame may hold, for callers whose decoder has a tighter
+/// limit than [`webp_budget`] (the COG tile reader's [`super::cog::MAX_TILE_BYTES`]).
+pub(crate) fn read_chunk_within<R: Read + Seek>(
+    dec: &mut Decoder<R>,
+    index: u32,
+    table: &mut super::lerc::Table,
+    webp_limit: usize,
+) -> Result<(DecodingResult, Option<Vec<bool>>)> {
     if super::lerc::is_lerc(dec) {
         let c = super::lerc::chunk(dec, index, table)?;
         return Ok((c.samples, c.gaps));
+    }
+    if webp(dec) {
+        let tiled = matches!(dec.get_chunk_type(), tiff::decoder::ChunkType::Tile);
+        let (offset, count) = table.get(dec, tiled, index).or_else(|_| webp_chunk_range(dec, index))?;
+        webp_frame_within(dec, offset, count, webp_limit)?;
     }
     // Refused before decoding, which may fail first with a less telling error (read in place).
     refuse_sub_byte(dec)?;
@@ -2153,6 +2337,7 @@ fn unpack_rgba_limits(grey: &Raster, bytes: &[u8], check_limit: usize, split_lim
             "its {w} × {h} pixels are too many to check for packed colours: clip the tool's inputs to a smaller area first"
         )));
     }
+    refuse_oversized_webp_chunks(&mut dec, webp_budget())?;
     let DecodingResult::U32(packed) = dec.read_image().map_err(err)? else { return Ok(None) };
     if packed.len() != n {
         return Err(err(format!("its image holds {} values, not {w} × {h}", packed.len())));
@@ -2732,6 +2917,9 @@ fn read_image(
     let whole = if by_chunk || sparse {
         None
     } else {
+        // Chunk reads check each WebP frame as they decode; a whole-image read does not go
+        // through `read_chunk`, so refuse an oversized frame up front.
+        refuse_oversized_webp_chunks(&mut dec, webp_budget())?;
         let mut buf = DecodingResult::U8(Vec::new());
         match dec.read_image_to_buffer(&mut buf) {
             Ok(_) => Some(buf),
@@ -5248,6 +5436,177 @@ mod tests {
         for (band, value) in [200.0, 90.0, 9.0].into_iter().enumerate() {
             assert!((0..256i64).all(|i| r.value(band, i % 16, i / 16) == Some(value)), "band {band}");
         }
+    }
+
+    /// A 16 × 16 RGB GeoTIFF whose only strip is `webp`, with the strip's byte count set to
+    /// `count`. The TIFF tags fit the read budget.
+    fn webp_geotiff_with_count(webp: &[u8], count: u32) -> Vec<u8> {
+        let entries: [(u16, u16, u32); 9] = [
+            (256, 3, 16),    // ImageWidth
+            (257, 3, 16),    // ImageLength
+            (258, 3, 8),     // BitsPerSample
+            (259, 3, 50001), // Compression: WebP
+            (262, 3, 2),     // PhotometricInterpretation: RGB
+            (273, 4, 128),   // StripOffsets
+            (277, 3, 3),     // SamplesPerPixel
+            (278, 3, 16),    // RowsPerStrip: one strip
+            (279, 4, count), // StripByteCounts
+        ];
+        let mut file = b"II*\0".to_vec();
+        file.extend(8u32.to_le_bytes());
+        file.extend((entries.len() as u16).to_le_bytes());
+        for (tag, kind, value) in entries {
+            file.extend(tag.to_le_bytes());
+            file.extend(kind.to_le_bytes());
+            file.extend(1u32.to_le_bytes());
+            file.extend(if kind == 3 { u32::from(value as u16) } else { value }.to_le_bytes());
+        }
+        file.extend(0u32.to_le_bytes());
+        file.resize(128, 0);
+        file.extend(webp);
+        file
+    }
+
+    fn webp_geotiff(webp: &[u8]) -> Vec<u8> {
+        webp_geotiff_with_count(webp, webp.len() as u32)
+    }
+
+    /// A RIFF/WEBP container holding `chunks`.
+    fn webp_file(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
+        for chunk in chunks {
+            webp.extend_from_slice(chunk);
+        }
+        let riff_size = (webp.len() as u32 - 8).to_le_bytes();
+        webp[4..8].copy_from_slice(&riff_size);
+        webp
+    }
+
+    /// A RIFF chunk with `id` and `payload`, padded to an even length.
+    fn webp_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut chunk = id.to_vec();
+        chunk.extend((payload.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(payload);
+        if payload.len() & 1 == 1 {
+            chunk.push(0);
+        }
+        chunk
+    }
+
+    fn vp8x(width: u32, height: u32) -> Vec<u8> {
+        let mut payload = [0u8; 10];
+        payload[4..7].copy_from_slice(&(width - 1).to_le_bytes()[..3]);
+        payload[7..10].copy_from_slice(&(height - 1).to_le_bytes()[..3]);
+        webp_chunk(b"VP8X", &payload)
+    }
+
+    fn vp8_frame(width: u16, height: u16) -> Vec<u8> {
+        let mut payload = [0u8; 10];
+        payload[3..6].copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        payload[6..8].copy_from_slice(&width.to_le_bytes());
+        payload[8..10].copy_from_slice(&height.to_le_bytes());
+        webp_chunk(b"VP8 ", &payload)
+    }
+
+    fn vp8l_frame(width: u16, height: u16) -> Vec<u8> {
+        let mut payload = [0u8; 5];
+        payload[0] = 0x2f;
+        let v = u32::from(width - 1) | (u32::from(height - 1) << 14);
+        payload[1..5].copy_from_slice(&v.to_le_bytes());
+        webp_chunk(b"VP8L", &payload)
+    }
+
+    /// A 16 × 16 RGB WebP GeoTIFF whose only strip is a 48-byte WebP (a VP8X canvas with a
+    /// `VP8 ` frame inside) declaring a 65,535 × 65,535 canvas — about 12 GB as samples. The TIFF
+    /// tags fit the read budget; the frame doesn't (#5709).
+    fn webp_frame_bomb() -> Vec<u8> {
+        let webp = webp_file(&[vp8x(65_535, 65_535), vp8_frame(16_383, 16_383)]);
+        assert_eq!(webp.len(), 48);
+        webp_geotiff(&webp)
+    }
+
+    #[test]
+    fn a_webp_frame_too_large_to_decode_is_refused_before_the_tiff_crate_allocates_it() {
+        let file = webp_frame_bomb();
+        let e = read(std::io::Cursor::new(&file), "webp-frame.tif").map(|r| (r.width, r.height)).unwrap_err().to_string();
+        assert!(e.contains("a strip or tile of 65535 × 65535 pixels is too large to read"), "{e}");
+
+        // A COG reads its tiles through `read_chunk`, not `read_image`.
+        let mut dec = Decoder::new(std::io::Cursor::new(&file)).unwrap().with_limits(limits());
+        let e = read_chunk(&mut dec, 0, &mut super::super::lerc::Table::default()).unwrap_err().to_string();
+        assert!(e.contains("a strip or tile of 65535 × 65535 pixels is too large to read"), "{e}");
+    }
+
+    #[test]
+    fn a_webp_file_that_repeats_its_vp8x_header_is_refused() {
+        // image-webp keeps the first VP8X canvas, so a second small header must not make the
+        // 65,535 × 65,535 canvas look small.
+        let file = webp_geotiff(&webp_file(&[vp8x(65_535, 65_535), vp8x(16, 16), vp8_frame(16, 16)]));
+        let e = read(std::io::Cursor::new(&file), "webp-two-vp8x.tif").map(|r| (r.width, r.height)).unwrap_err().to_string();
+        assert!(e.contains("repeats the VP8X header"), "{e}");
+    }
+
+    #[test]
+    fn an_animated_webp_geotiff_is_refused_before_its_frame_is_decoded() {
+        // A 16 × 16 canvas whose ANMF frame holds a 16,383 × 16,383 VP8 frame: image-webp decodes
+        // the nested frame at its own size.
+        let mut anmf = vec![0u8; 16];
+        anmf[6..9].copy_from_slice(&15u32.to_le_bytes()[..3]);
+        anmf[9..12].copy_from_slice(&15u32.to_le_bytes()[..3]);
+        anmf.extend(vp8_frame(16_383, 16_383));
+        let file = webp_geotiff(&webp_file(&[vp8x(16, 16), webp_chunk(b"ANIM", &[0u8; 6]), webp_chunk(b"ANMF", &anmf)]));
+        let e = read(std::io::Cursor::new(&file), "webp-animated.tif").map(|r| (r.width, r.height)).unwrap_err().to_string();
+        assert!(e.contains("animated"), "{e}");
+
+        // Refused even when a VP8 frame comes before the ANMF chunk.
+        let file = webp_geotiff(&webp_file(&[vp8x(16, 16), vp8_frame(16, 16), webp_chunk(b"ANMF", &anmf)]));
+        let e = read(std::io::Cursor::new(&file), "webp-anmf-after-vp8.tif").map(|r| (r.width, r.height)).unwrap_err().to_string();
+        assert!(e.contains("animated"), "{e}");
+    }
+
+    #[test]
+    fn a_webp_chunk_whose_next_header_cannot_be_read_still_holds_its_canvas() {
+        // The strip claims 40 bytes but the file ends two bytes into the next chunk header.
+        let mut webp = webp_file(&[vp8x(65_535, 65_535)]);
+        webp.extend([0u8, 0u8]);
+        let file = webp_geotiff_with_count(&webp, 40);
+        let e = read(std::io::Cursor::new(&file), "webp-truncated.tif").map(|r| (r.width, r.height)).unwrap_err().to_string();
+        assert!(e.contains("a strip or tile of 65535 × 65535 pixels is too large to read"), "{e}");
+    }
+
+    #[test]
+    fn a_webp_file_with_too_many_riff_chunks_is_refused() {
+        // 300 empty chunks ahead of the frame: walked uncapped, a strip of zero bytes would cost
+        // a seek and read per eight bytes.
+        let mut chunks: Vec<Vec<u8>> = (0..300).map(|_| webp_chunk(b"JUNK", &[])).collect();
+        chunks.extend([vp8x(16, 16), vp8_frame(16, 16)]);
+        let file = webp_geotiff(&webp_file(&chunks));
+        let e = read(std::io::Cursor::new(&file), "webp-many-chunks.tif").map(|r| (r.width, r.height)).unwrap_err().to_string();
+        assert!(e.contains("too many RIFF chunks"), "{e}");
+    }
+
+    #[test]
+    fn unpack_rgba_refuses_an_oversized_webp_strip_before_decoding() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        // A 16 × 16 UInt32 band of packed colours: splitting reads the band again before the
+        // check, and that read is the one the frame doesn't fit.
+        let mut out = std::io::Cursor::new(Vec::new());
+        let packed = [0xFFFF_FFFFu32; 16 * 16];
+        TiffEncoder::new(&mut out).unwrap().write_image::<colortype::Gray32>(16, 16, &packed).unwrap();
+        let grey = read(std::io::Cursor::new(out.into_inner()), "packed").unwrap();
+        let bytes = webp_frame_bomb();
+        let e = unpack_rgba(&grey, &bytes).unwrap_err().to_string();
+        assert!(e.contains("a strip or tile of 65535 × 65535 pixels is too large to read"), "{e}");
+    }
+
+    #[test]
+    fn a_lossless_rgb_frame_is_held_to_its_four_byte_scratch_buffer() {
+        // 2200 × 2200 RGB lossless: 14.5 MiB as three-byte samples, 33.9 MiB with the four-byte
+        // scratch buffer image-webp decodes into, so over the COG tile budget.
+        let file = webp_geotiff(&webp_file(&[vp8x(2200, 2200), vp8l_frame(2200, 2200)]));
+        let mut dec = Decoder::new(std::io::Cursor::new(&file)).unwrap().with_limits(limits());
+        let e = read_chunk_within(&mut dec, 0, &mut super::super::lerc::Table::default(), 32 << 20).unwrap_err().to_string();
+        assert!(e.contains("a strip or tile of 2200 × 2200 pixels is too large to read"), "{e}");
     }
 
     #[test]
