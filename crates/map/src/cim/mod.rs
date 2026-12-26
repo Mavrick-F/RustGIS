@@ -2,7 +2,7 @@
 //! Cartographic Information Model v2/v3 (https://github.com/Esri/cim-spec).
 //! JSON and XML share the same borrowed view, type dispatch and coverage walk.
 mod archive;
-pub use archive::read_archive;
+pub use archive::{ARCHIVE_TOO_LARGE, archive_limit, read_archive};
 mod document;
 mod labels;
 mod markers;

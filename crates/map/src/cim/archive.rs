@@ -6,6 +6,15 @@ use std::collections::BTreeMap;
 
 const PARTS: usize = 2048;
 
+pub const ARCHIVE_TOO_LARGE: &str = "ArcGIS Pro project is too large. Export the chosen map as a .mapx file and import it separately.";
+
+/// Leave room for ZIP headers and the central directory beyond the 32 MiB
+/// expansion cap. Plan for the decoded file plus inline base64, the command
+/// plan, worker parameters and journal copies, even for a path-only import.
+pub fn archive_limit() -> usize {
+    rustgis_data::memory::planned(12 << 20, 40 << 20, 16)
+}
+
 fn choose(maps: &BTreeMap<String, String>, order: &[String], selected: Option<&str>) -> Result<String, String> {
     if let Some(want) = selected {
         let key = address(want);
@@ -31,6 +40,15 @@ fn choose(maps: &BTreeMap<String, String>, order: &[String], selected: Option<&s
 /// First inventory the project, then decode only the selected map's
 /// dependencies again. At most one expanded part and one parse tree live
 /// at a time. Unused maps never materialize layers, even shared ones.
+///
+/// For an F-byte file the input buffer is 1×F, borrowed here without copying.
+/// Inline input also costs about 4/3×F per base64 string held by dispatch.
+/// The 16×F allowance in [`archive_limit`] is a planning estimate for ingress,
+/// not a bound on decompression. Additional memory is the 2,048-member
+/// index, up to 8 MiB for one expanded part, its tree (planned at 128×
+/// the expanded bytes), the selected map and the report. Compression
+/// prevents expressing that extra memory as a fixed multiple of F.
+/// Linked datasets have their own reader budgets.
 pub fn read_archive(
     bytes: &[u8],
     dir: &str,
@@ -38,8 +56,8 @@ pub fn read_archive(
     report: &mut Report,
     resources: super::Resources,
 ) -> Result<Project, String> {
-    if bytes.len() > MAX_BYTES {
-        return Err(TOO_LARGE.into());
+    if bytes.len() > archive_limit() {
+        return Err(ARCHIVE_TOO_LARGE.into());
     }
     let budget = rustgis_data::memory::planned(256 << 10, 32 << 20, 128);
     let parts = zip::document_parts(bytes, budget, PARTS)?;

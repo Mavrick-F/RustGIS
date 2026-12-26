@@ -170,3 +170,46 @@ fn arcgis_archive_nested_package_inventory_and_document_choice() {
         assert!(s.run(ID, &p).is_err());
     }
 }
+
+#[test]
+fn arcgis_archive_larger_than_a_part_opens_by_path_and_base64() {
+    use base64::Engine;
+    let f = Folder::new("large-project");
+    let path = f.0.join("many.aprx");
+    let mut entries = rustgis_data::zip::read(&archive(&[])).unwrap();
+    // Two incompressible resources. Generate them here so the fixture stays tiny.
+    let mut seed = 1u32;
+    for name in ["pictures/a.bin", "pictures/b.bin"] {
+        let mut bytes = Vec::with_capacity(4 << 20);
+        for _ in 0..(1 << 20) {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            bytes.extend_from_slice(&seed.to_le_bytes());
+        }
+        entries.push((name.into(), bytes));
+    }
+    let zip = rustgis_data::zip::write(&entries).unwrap();
+    drop(entries);
+    assert!(zip.len() > 8 << 20);
+    std::fs::write(&path, &zip).unwrap();
+    let mut s = Session::new(Project::default());
+    let result = s.run(ID, &json!({"path":path})).unwrap();
+    assert_eq!(result["notes"].as_array().unwrap().len(), 2);
+    assert_eq!(s.map().layer_by_name("Towns").unwrap().dataset.features.len(), 1);
+    let data = base64::engine::general_purpose::STANDARD.encode(zip);
+    s.run(ID, &json!({"data":data,"dir":f.0})).unwrap();
+    assert_eq!(s.map().layer_by_name("Towns").unwrap().dataset.features.len(), 1);
+}
+
+#[test]
+fn arcgis_archive_past_ceiling_suggests_exporting_a_map() {
+    let f = Folder::new("archive-ceiling");
+    let path = f.0.join("large.aprx");
+    std::fs::File::create(&path).unwrap().set_len((40 << 20) + 1).unwrap();
+    let mut s = Session::new(Project::default());
+    let before = s.project.maps.len();
+    let error = s.run(ID, &json!({"path":path})).unwrap_err();
+    assert!(error.contains("too large") && error.contains(".mapx"), "{error}");
+    assert_eq!(before, s.project.maps.len());
+}

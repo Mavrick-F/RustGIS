@@ -101,7 +101,7 @@ pub(super) fn open(s: &Session, p: &Value, path: &str) -> Result<qgis::Parsed, S
         }
     }
     let file = unpacked.folder.join(chosen);
-    let bytes = crate::project::read_file(&file, cim::MAX_BYTES as u64)?;
+    let bytes = super::read_path(&file)?;
     let dir = ps(p, "dir").filter(|d| !d.trim().is_empty()).or_else(|| file.parent()?.to_str()).ok_or("Invalid package folder")?;
     parse_bytes(&bytes, dir, ps(p, "map"), report)
 }
