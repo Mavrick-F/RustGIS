@@ -2099,6 +2099,187 @@ fn profiles_run_by_the_app_read_the_file_along_their_lines() {
     }
 }
 
+/// `profile.alongLine` and `profile.alongSelected` pin the lines resolved when background
+/// read-ahead is prepared (#5854), so changing or clearing the map selection, editing a selected
+/// line's geometry, or running over more than 50 selected lines (including an unplaced line past
+/// the cap) still profiles the original lines with no overview fallback.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_profile_along_lines_keeps_its_selection_when_the_map_selection_changes_during_read_ahead() {
+    let d = dir("5854");
+    const W: u32 = 1025;
+    const H: u32 = 1025;
+    let z = (0..W * H).map(|i| if matches!(i % W, 513 | 514) { 150.0 } else { 100.0 }).collect();
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: 10.0, pixel_height: -10.0 };
+    let r = Raster::new("dem", W, H, vec![z], gt, Crs::from_epsg(32631).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+    let ll = |x: f64, y: f64| {
+        let c = r.transformer().to_lonlat(rustgis_geom::Coord::new(x, y)).unwrap();
+        json!([c.x, c.y])
+    };
+    let at = |col: u32| ll(500_005.0 + 10.0 * f64::from(col), 5_444_875.0);
+    let path = d.join("dem.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let wall_line = json!({"type": "LineString", "coordinates": [at(400), at(600)]});
+    let flat_line = json!({"type": "LineString", "coordinates": [at(50), at(250)]});
+    let route = d.join("route.geojson");
+    let fc = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {}, "geometry": wall_line},
+            {"type": "Feature", "properties": {}, "geometry": flat_line},
+        ]
+    });
+    std::fs::write(&route, fc.to_string()).unwrap();
+
+    let _held = HeldWhole::at(1000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    s.run("layer.addData", &json!({"path": route.display().to_string(), "name": "route"})).unwrap();
+    assert_eq!(raster(&s, "dem").preview_ok("test fixture").unwrap().overview, Some((W, H)));
+    let losses = |s: &Session, mark: u64| {
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let top = |out: &Value| out.get(0).unwrap_or(out)["max"].as_f64().unwrap();
+    let set_sel = |s: &mut Session, name: &str, sel: Vec<usize>| {
+        s.map_mut().layers.iter_mut().find(|l| l.name == name).unwrap().selection = sel;
+    };
+    s.statistics_need_read_ahead(true);
+
+    // Case 1 & 2: disjoint selection change and cleared selection for both commands.
+    for command in ["profile.alongLine", "profile.alongSelected"] {
+        let p = json!({"layer": "dem", "lines": "route", "samples": 2048});
+        for new_sel in [vec![1], Vec::new()] {
+            set_sel(&mut s, "route", vec![0]);
+            let mark = s.notice_mark();
+            let ahead = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap();
+            set_sel(&mut s, "route", new_sel.clone());
+            let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
+            let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
+            assert!(top(&out) > 140.0, "{command} new_sel={new_sel:?}: expected pinned wall row, got {}", top(&out));
+            assert_eq!(losses(&s, mark), Vec::<String>::new(), "{command} new_sel={new_sel:?}");
+        }
+    }
+
+    // Case 3: explicit row: 0 with selection changed to [1].
+    {
+        let p = json!({"layer": "dem", "lines": "route", "row": 0, "samples": 2048});
+        set_sel(&mut s, "route", vec![0]);
+        let mark = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "profile.alongLine", &p).unwrap();
+        set_sel(&mut s, "route", vec![1]);
+        let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
+        let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert!(top(&out) > 140.0, "explicit row: expected pinned wall row, got {}", top(&out));
+        assert_eq!(losses(&s, mark), Vec::<String>::new(), "explicit row");
+    }
+
+    // Case 4: row 0 geometry edited while read is in flight.
+    {
+        let p = json!({"layer": "dem", "lines": "route", "samples": 2048});
+        set_sel(&mut s, "route", vec![0]);
+        let mark = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "profile.alongLine", &p).unwrap();
+        let flat_geom = rustgis_data::Geometry::Line(vec![vec![
+            r.transformer().to_lonlat(rustgis_geom::Coord::new(500_005.0 + 10.0 * 50.0, 5_444_875.0)).unwrap(),
+            r.transformer().to_lonlat(rustgis_geom::Coord::new(500_005.0 + 10.0 * 250.0, 5_444_875.0)).unwrap(),
+        ]]);
+        let l = s.map_mut().layers.iter_mut().find(|l| l.name == "route").unwrap();
+        let mut drops = rustgis_data::ZmDrops::default();
+        l.dataset.features.set_geometry(0, Some(flat_geom), &mut drops);
+        let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
+        let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert!(top(&out) > 140.0, "edited geometry: expected pinned wall row, got {}", top(&out));
+        assert_eq!(losses(&s, mark), Vec::<String>::new(), "edited geometry");
+    }
+
+    // Case 5: profile.alongSelected with 51 selected lines, selection changed to [1] before landing.
+    {
+        let mut features = Vec::with_capacity(51);
+        for i in 0..51u32 {
+            let geom = if i == 0 {
+                wall_line.clone()
+            } else {
+                let y = 5_444_000.0 + f64::from(i) * 20.0;
+                json!({"type": "LineString", "coordinates": [ll(500_500.0, y), ll(502_500.0, y)]})
+            };
+            features.push(json!({"type": "Feature", "properties": {}, "geometry": geom}));
+        }
+        let many = d.join("many.geojson");
+        std::fs::write(&many, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
+        s.run("layer.addData", &json!({"path": many.display().to_string(), "name": "many"})).unwrap();
+        set_sel(&mut s, "many", (0..51).collect());
+        let p = json!({"layer": "dem", "lines": "many", "samples": 2048});
+        let mark = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "profile.alongSelected", &p).unwrap();
+        set_sel(&mut s, "many", vec![1]);
+        let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
+        let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert_eq!(out.as_array().map(Vec::len), Some(50));
+        assert!(top(&out) > 140.0, "51 lines: expected pinned wall row, got {}", top(&out));
+        assert_eq!(losses(&s, mark), Vec::<String>::new(), "51 lines");
+        assert!(
+            s.notices_since(mark).iter().any(|n| {
+                n.loss() == Some(rustgis_data::loss::LossCode::DroppedOverLimit)
+                    && n.text == "Profile Along Selected Lines: the first 50 of the 51 lines are profiled"
+            }),
+            "missing 50-of-51 loss notice: {:?}",
+            s.notices_since(mark).iter().map(|n| (n.loss(), &n.text)).collect::<Vec<_>>()
+        );
+    }
+
+    // Case 6: profile.alongSelected with 50 usable lines + 1 unplaced line at index 50.
+    {
+        let mut ds = rustgis_data::Dataset::new("unplaced_many", rustgis_data::GeometryType::Polyline, vec![]);
+        let ll_coord = |x: f64, y: f64| r.transformer().to_lonlat(rustgis_geom::Coord::new(x, y)).unwrap();
+        for i in 0..50u32 {
+            let geom = if i == 0 {
+                rustgis_data::Geometry::Line(vec![vec![ll_coord(504_005.0, 5_444_875.0), ll_coord(506_005.0, 5_444_875.0)]])
+            } else {
+                let y = 5_444_000.0 + f64::from(i) * 20.0;
+                rustgis_data::Geometry::Line(vec![vec![ll_coord(500_500.0, y), ll_coord(502_500.0, y)]])
+            };
+            ds.push(Some(geom), vec![]);
+        }
+        let robinson = Crs::parse("+proj=robin +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs").unwrap();
+        ds.hold_in(robinson).unwrap();
+        ds.push(
+            Some(rustgis_data::Geometry::Line(vec![vec![
+                rustgis_geom::Coord::new(1_000_000.0, 5_000_000.0),
+                rustgis_geom::Coord::new(1e12, 1e12),
+            ]])),
+            vec![],
+        );
+        s.map_mut().add_dataset(ds);
+        set_sel(&mut s, "unplaced_many", (0..51).collect());
+        let p = json!({"layer": "dem", "lines": "unplaced_many", "samples": 2048});
+        let mark = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "profile.alongSelected", &p).unwrap();
+        set_sel(&mut s, "unplaced_many", vec![1]);
+        let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
+        let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert_eq!(out.as_array().map(Vec::len), Some(50));
+        assert!(top(&out) > 140.0, "unplaced tail: expected pinned wall row, got {}", top(&out));
+        assert_eq!(losses(&s, mark), Vec::<String>::new(), "unplaced tail");
+        assert!(
+            s.notices_since(mark).iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::DroppedOverLimit)),
+            "unexpected over-limit notice for 50 usable lines: {:?}",
+            s.notices_since(mark).iter().map(|n| (n.loss(), &n.text)).collect::<Vec<_>>()
+        );
+        assert!(
+            s.notices_since(mark).iter().any(|n| {
+                n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalculationResult)
+                    && n.text.contains("1 line(s) have a place that can't be given in longitude/latitude, so they get no profile")
+            }),
+            "missing unplaced line notice: {:?}",
+            s.notices_since(mark).iter().map(|n| (n.loss(), &n.text)).collect::<Vec<_>>()
+        );
+    }
+}
+
 /// `raster.measure` on a layer read in place reads the file under its points, as Line Of Sight does
 /// (#4740): a distance, a height and a volume give what the same raster held whole gives, with
 /// nothing said. On the app's window thread, which doesn't wait for a file, each reads the overview

@@ -1527,6 +1527,84 @@ mod tests {
         assert!(app.session.notices.iter().all(|n| n.loss() != Some(LossCode::ApproximatedOverview)), "{:?}", app.session.notices);
     }
 
+    /// Both `profile.alongLine` and `profile.alongSelected`, whether started from the Profile pane
+    /// or by command ID, keep the lines selected when the read began even if the map selection
+    /// changes to a disjoint flat line before the read lands (#5854).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_profile_along_selected_lines_keeps_its_selection_from_the_pane_and_by_id() {
+        use rustgis_engine::data::{loss::LossCode, raster};
+        const N: u32 = 256;
+        let grid = |n: u32, z: Vec<f32>| {
+            let cell = 2560.0 / f64::from(n);
+            let gt = raster::GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: cell, pixel_height: -cell };
+            raster::Raster::new("dem", n, n, vec![z], gt, raster::Crs::from_epsg(32631).unwrap(), None, raster::ColorHint::Gray, "Float32")
+                .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dem.tif");
+        let file = grid(N, (0..N * N).map(|i| if matches!(i % N, 128 | 129) { 150.0 } else { 100.0 }).collect());
+        raster::cogwrite::write_file(&file, 0, &path).unwrap();
+        let mut held = grid(64, vec![100.0; 64 * 64]);
+        held.overview = Some((N, N));
+        held.set_embedded_source_revision(raster::FileRevision::of(&path).unwrap());
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.session.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        let layer = app.session.map_mut().layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
+        (layer.tiled, layer.data) = (true, Some(rustgis_engine::data::raster::LayerPixels::new(std::sync::Arc::new(held))));
+        let at = |x: f64| {
+            let c = file.transformer().to_lonlat(rustgis_engine::geom::Coord::new(500_000.0 + x, 5_448_725.0)).unwrap();
+            json!([c.x, c.y])
+        };
+        let trails = dir.path().join("Trails.geojson");
+        let fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {}, "geometry": {"type": "LineString", "coordinates": [at(105.0), at(2455.0)]}},
+                {"type": "Feature", "properties": {}, "geometry": {"type": "LineString", "coordinates": [at(50.0), at(400.0)]}},
+            ]
+        });
+        std::fs::write(&trails, fc.to_string()).unwrap();
+        app.session.run("layer.addData", &json!({"path": trails.display().to_string(), "name": "Trails"})).unwrap();
+        app.reads_off_frame = true;
+        app.session.statistics_need_read_ahead(true);
+        let landed = |app: &mut RustGisApp| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while crate::readjob::land(app) {
+                assert!(std::time::Instant::now() < end, "the profile never landed");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the read to land
+            }
+        };
+        let top = |app: &RustGisApp| app.ws.profile.as_ref().and_then(|p| p["max"].as_f64());
+        let params = json!({"layer": "dem", "lines": "Trails", "samples": 1000});
+        for command in ["profile.alongLine", "profile.alongSelected"] {
+            for via_pane in [false, true] {
+                app.session.map_mut().layers.iter_mut().find(|l| l.name == "Trails").unwrap().selection = vec![0];
+                app.ws.profile = None;
+                let mark = app.session.notice_mark();
+                if via_pane {
+                    run_profile(&mut app, command, params.clone());
+                } else {
+                    app.run(command, params.clone()).unwrap();
+                }
+                assert!(crate::readjob::under_way(&app).is_some(), "{command} via_pane={via_pane}: expected background read");
+                app.session.map_mut().layers.iter_mut().find(|l| l.name == "Trails").unwrap().selection = vec![1];
+                landed(&mut app);
+                assert!(
+                    top(&app).is_some_and(|z| z > 140.0),
+                    "{command} via_pane={via_pane}: expected pinned wall row, got {:?} {:?}",
+                    top(&app),
+                    app.ws.message
+                );
+                assert!(
+                    app.session.notices_since(mark).iter().all(|n| n.loss() != Some(LossCode::ApproximatedOverview)),
+                    "{command} via_pane={via_pane}: unexpected overview fallback: {:?}",
+                    app.session.notices_since(mark)
+                );
+            }
+        }
+    }
+
     /// The area under a profile is filled segment by segment: every triangle stays between two
     /// neighbouring samples and between the line and the base, however the line bends.
     #[test]

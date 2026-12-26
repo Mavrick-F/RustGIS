@@ -203,7 +203,7 @@ pub fn commands() -> Vec<C> {
             r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "points": [[lon, lat], [lon, lat]] (the line crossed), "at"?: 0..1 along it, "width"?: metres}"#,
         ),
         C::new("profile.alongLine", "Profile Along a Line", "View › Profile Viewing", |s, p| {
-            let (lines, _) = selected_lines(s, p, false, Some(1))?;
+            let SelectedLines { lines, .. } = resolve_profile_lines(s, p, false)?;
             let first = lines.into_iter().next().ok_or("no line")?;
             profile(s, p, &first, "Profile Along a Line")
         }).read_ahead("Profile Along a Line", true, |s, p, _| Ok(profile_ahead(s, "profile.alongLine", p).into()))
@@ -212,15 +212,18 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "lines": line layer, "row"?: number (the first selected when omitted)}"#),
         C::new("profile.alongSelected", "Profile Along Selected Lines", "View › Profile Viewing", |s, p| {
             let (samples, clamped_samples) = profile_samples(p)?;
-            let (lines, unplaced) = selected_lines(s, p, true, None)?;
-            // The lines past the first 50 get no profile, and that is said (#1896).
-            if lines.len() > MAX_PROFILED_LINES {
-                s.notify(format!("Profile Along Selected Lines: the first {MAX_PROFILED_LINES} of the {} lines are profiled", lines.len()), false);
-            }
+            let SelectedLines { lines, total_usable, unplaced, .. } = resolve_profile_lines(s, p, true)?;
             let profiled: Vec<&[Coord]> = lines.iter().take(MAX_PROFILED_LINES).map(Vec::as_slice).collect();
             // The ground under all of them read once, and said once.
             let r = ground(s, p, &profiled, "Profile Along Selected Lines")?;
             let read: Vec<(Value, (usize, usize))> = profiled.iter().map(|l| profile_on(&r, samples, l)).collect::<Result<_, _>>()?;
+            // The lines past the first 50 get no profile, and that is said (#1896).
+            if total_usable > MAX_PROFILED_LINES {
+                s.notify_loss(
+                    rustgis_data::loss::LossCode::DroppedOverLimit,
+                    format!("Profile Along Selected Lines: the first {MAX_PROFILED_LINES} of the {total_usable} lines are profiled").into(),
+                );
+            }
             say_profile_samples(s, "Profile Along Selected Lines", clamped_samples);
             let of_all = read.iter().fold((0, 0), |(none, of), (_, n)| (none + n.0, of + n.1));
             let along = if read.len() == 1 { "the line" } else { "the lines" };
@@ -621,23 +624,7 @@ fn cross_section_path(p: &Value) -> Result<[Coord; 2], String> {
 fn profile_ahead(s: &Session, command: &str, p: &Value) -> Option<super::reads::ReadWork> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let layer = super::given_layer(s.map(), p, "layer")?.ok()?;
-        let input = super::workflows::Input::of_layer(layer).ok()?;
-        input.file()?;
-        // Each line as the command itself reads it, named as it says what it read.
-        let (name, paths): (&'static str, Vec<Vec<Coord>>) = match command {
-            "profile.create" => ("Create Profile", vec![points(p).ok()?]),
-            "profile.autoComplete" => ("Auto-complete Profile", vec![auto_complete_path(s, p).ok()?.to_vec()]),
-            "profile.crossSection" => ("Cross Section", vec![cross_section_path(p).ok()?.to_vec()]),
-            "profile.alongLine" => ("Profile Along a Line", selected_lines(s, p, false, Some(1)).ok()?.0),
-            "profile.alongSelected" => ("Profile Along Selected Lines", selected_lines(s, p, true, Some(MAX_PROFILED_LINES)).ok()?.0),
-            _ => return None,
-        };
-        let paths: Vec<&[Coord]> = paths.iter().map(Vec::as_slice).collect();
-        if paths.is_empty() || paths.iter().any(|path| path.iter().any(|c| !c.is_finite())) {
-            return None;
-        }
-        super::workflows::ground_ahead(input, super::workflows::Along::of(&paths), name)
+        profile_ahead_inner(s, command, p, true)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -646,10 +633,70 @@ fn profile_ahead(s: &Session, command: &str, p: &Value) -> Option<super::reads::
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn profile_ahead_inner(s: &Session, command: &str, p: &Value, pin_lines: bool) -> Option<super::reads::ReadWork> {
+    let layer = super::given_layer(s.map(), p, "layer")?.ok()?;
+    let input = super::workflows::Input::of_layer(layer).ok()?;
+    input.file()?;
+    // Each line as the command itself reads it, named as it says what it read.
+    let (name, paths): (&'static str, Vec<Vec<Coord>>) = match command {
+        "profile.create" => ("Create Profile", vec![points(p).ok()?]),
+        "profile.autoComplete" => ("Auto-complete Profile", vec![auto_complete_path(s, p).ok()?.to_vec()]),
+        "profile.crossSection" => ("Cross Section", vec![cross_section_path(p).ok()?.to_vec()]),
+        "profile.alongLine" | "profile.alongSelected" => {
+            let all = command == "profile.alongSelected";
+            let name = if all { "Profile Along Selected Lines" } else { "Profile Along a Line" };
+            let cap = if all { MAX_PROFILED_LINES } else { 1 };
+            if pin_lines {
+                let _ = rustgis_data::raster::crs::take_approximated();
+            }
+            let picked = selected_lines(s, p, all, cap, true).ok()?;
+            let converted = if pin_lines { rustgis_data::raster::crs::take_approximated() } else { Vec::new() };
+            let paths: Vec<&[Coord]> = picked.lines.iter().map(Vec::as_slice).collect();
+            if paths.is_empty() || paths.iter().any(|path| path.iter().any(|c| !c.is_finite())) {
+                return None;
+            }
+            let work = super::workflows::ground_ahead(input, super::workflows::Along::of(&paths), name)?;
+            if !pin_lines {
+                return Some(work);
+            }
+            if all
+                && let Some(n) = profile_lines(p).ok()
+                && let Some(l) = s.map().layer_by_name(n).filter(|l| l.geometry_type() == GeometryType::Polyline)
+                && let Some(remaining) = l.selection.get(picked.next_index..)
+                && !remaining.is_empty()
+            {
+                let mut tail = Vec::new();
+                tail.try_reserve_exact(remaining.len()).ok()?;
+                tail.extend_from_slice(remaining);
+                let features = l.dataset.features.clone();
+                let to = l.dataset.lonlat_conversion().ok()?;
+                return Some(work.with_beside(move || {
+                    count_remaining_lines(picked.lines, picked.total_usable, picked.unplaced, converted, &features, &to, &tail)
+                }));
+            }
+            return Some(work.with_beside(move || {
+                Ok::<_, String>(PinnedLines {
+                    lines: picked.lines,
+                    total_usable: picked.total_usable,
+                    unplaced: picked.unplaced,
+                    converted,
+                })
+            }));
+        }
+        _ => return None,
+    };
+    let paths: Vec<&[Coord]> = paths.iter().map(Vec::as_slice).collect();
+    if paths.is_empty() || paths.iter().any(|path| path.iter().any(|c| !c.is_finite())) {
+        return None;
+    }
+    super::workflows::ground_ahead(input, super::workflows::Along::of(&paths), name)
+}
+
 /// Whether the desktop app reads a file before profile `command` runs with `p` ([`profile_ahead`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn profile_reads_ahead(s: &Session, command: &str, p: &Value) -> bool {
-    profile_ahead(s, command, p).is_some()
+    profile_ahead_inner(s, command, p, false).is_some()
 }
 
 /// The elevation raster `layer` names under `paths`, as [`super::workflows::ground_along`] reads it
@@ -747,43 +794,133 @@ fn profile_on(r: &rustgis_data::raster::Raster, samples: usize, path: &[Coord]) 
     Ok((out, (prof.len() - zs.len(), prof.len())))
 }
 
+struct SelectedLines {
+    lines: Vec<Vec<Coord>>,
+    total_usable: usize,
+    unplaced: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    next_index: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PinnedLines {
+    lines: Vec<Vec<Coord>>,
+    total_usable: usize,
+    unplaced: usize,
+    converted: Vec<(String, String)>,
+}
+
+fn resolve_profile_lines(s: &mut Session, p: &Value, all: bool) -> Result<SelectedLines, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pinned) = super::reads::take_beside::<Result<PinnedLines, String>>(s) {
+        let PinnedLines { lines, total_usable, unplaced, converted } = pinned?;
+        s.crs_converted_elsewhere.extend(converted);
+        return Ok(SelectedLines { lines, total_usable, unplaced, next_index: 0 });
+    }
+    selected_lines(s, p, all, if all { MAX_PROFILED_LINES } else { 1 }, !all)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn count_remaining_lines(
+    lines: Vec<Vec<Coord>>,
+    mut total_usable: usize,
+    mut unplaced: usize,
+    mut converted: Vec<(String, String)>,
+    features: &rustgis_data::Features,
+    to: &rustgis_data::raster::Reprojection,
+    tail: &[usize],
+) -> Result<PinnedLines, String> {
+    let _ = rustgis_data::raster::crs::take_approximated();
+    let res = rustgis_data::raster::crs::on_worker(|| {
+        for (i, r) in tail.iter().enumerate() {
+            if i % 1024 == 0 {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            }
+            let Some(f) = features.row(*r) else { continue };
+            let Some(g) = f.geometry().filter(|g| matches!(g, Geometry::Line(_))) else { continue };
+            let Some(g) = rustgis_data::Dataset::converted_to_lonlat(to, g) else {
+                unplaced += 1;
+                continue;
+            };
+            if let Geometry::Line(parts) = &*g
+                && parts.iter().flatten().take(2).count() >= 2
+            {
+                total_usable += 1;
+            }
+        }
+        Ok::<_, String>(())
+    });
+    converted.extend(rustgis_data::raster::crs::take_approximated());
+    res?;
+    Ok(PinnedLines { lines, total_usable, unplaced, converted })
+}
+
 /// The chosen lines of the line layer `lines` names, in longitude/latitude, and how many of them
-/// were left out as a place of theirs can't be given there. Refused when none is left. When `limit`
-/// is given, stops once that many usable lines have been collected.
-fn selected_lines(s: &Session, p: &Value, all: bool, limit: Option<usize>) -> Result<(Vec<Vec<Coord>>, usize), String> {
+/// were left out as a place of theirs can't be given there. Refused when none is left. Collects at
+/// most `cap` line geometries; when `stop_at_cap` is true, stops once `cap` usable lines have been
+/// collected (leaving the tail for [`count_remaining_lines`] during read-ahead).
+fn selected_lines(s: &Session, p: &Value, all: bool, cap: usize, stop_at_cap: bool) -> Result<SelectedLines, String> {
     let n = profile_lines(p)?;
     let l =
         s.map().layer_by_name(n).filter(|l| l.geometry_type() == GeometryType::Polyline).ok_or_else(|| format!("no line layer '{n}'"))?;
-    let rows: Vec<usize> = match p.get("row").and_then(Value::as_u64) {
-        Some(r) if !all => vec![r as usize],
+    let one_row;
+    let rows: &[usize] = match p.get("row").and_then(Value::as_u64) {
+        Some(r) if !all => match usize::try_from(r) {
+            Ok(idx) => {
+                one_row = [idx];
+                &one_row
+            }
+            Err(_) => &[],
+        },
         _ if l.selection.is_empty() => return Err(format!("select lines in {n} first")),
-        _ if all => l.selection.clone(),
-        _ => l.selection.iter().take(1).copied().collect(),
+        _ if all => &l.selection,
+        _ => l.selection.first().map(std::slice::from_ref).unwrap_or(&[]),
     };
     // Sampled in longitude/latitude, whatever system the layer holds its coordinates in.
     let mut out: Vec<Vec<Coord>> = Vec::new();
+    let mut total_usable = 0usize;
     let mut unplaced = 0usize;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut next_index = 0usize;
     let to = l.dataset.lonlat_conversion().map_err(|e| format!("{n}: {e}"))?;
-    for f in rows.iter().filter_map(|r| l.dataset.features.row(*r)) {
-        if limit.is_some_and(|max| out.len() >= max) {
+    for (idx, r) in rows.iter().enumerate() {
+        if stop_at_cap && out.len() >= cap {
             break;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            next_index = idx + 1;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = idx;
+        let Some(f) = l.dataset.features.row(*r) else { continue };
         let Some(g) = f.geometry().filter(|g| matches!(g, Geometry::Line(_))) else { continue };
         let Some(g) = rustgis_data::Dataset::converted_to_lonlat(&to, g) else {
             unplaced += 1;
             continue;
         };
         if let Geometry::Line(parts) = &*g {
-            let v: Vec<Coord> = parts.iter().flatten().copied().collect();
-            if v.len() >= 2 {
-                out.push(v);
+            if out.len() < cap {
+                let v: Vec<Coord> = parts.iter().flatten().copied().collect();
+                if v.len() >= 2 {
+                    out.push(v);
+                    total_usable += 1;
+                }
+            } else if parts.iter().flatten().take(2).count() >= 2 {
+                total_usable += 1;
             }
         }
     }
     match (out.is_empty(), unplaced) {
         (true, 0) => Err("no usable lines".into()),
         (true, u) => Err(format!("no usable lines: {u} have a place that can't be given in longitude/latitude")),
-        (false, _) => Ok((out, unplaced)),
+        (false, _) => Ok(SelectedLines {
+            lines: out,
+            total_usable,
+            unplaced,
+            #[cfg(not(target_arch = "wasm32"))]
+            next_index,
+        }),
     }
 }
 
