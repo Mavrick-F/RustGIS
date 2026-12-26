@@ -2942,3 +2942,113 @@ fn mesh_download_reports_overview_only_when_built() {
     assert!(s.take_gp_files().is_empty());
     assert!(overview_losses(&s, mark).is_empty());
 }
+
+/// An index and a slope give the same cells, bit for bit, and the same notices whether the raster
+/// is held whole or read in blocks, on one thread or several. The raster has a scale and offset
+/// in its sidecar, a last column that repeats its first, and cells without a value at its edge
+/// and where four blocks meet.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn raster_cells_match_held_whole_and_in_blocks() {
+    use rustgis_data::loss::LossCode;
+
+    const W: u32 = 1441;
+    const H: u32 = 515;
+    const MISSING: f32 = -9999.0;
+    let d = dir("cell-operation-edges");
+    let path = d.join("world.tif");
+    let at = |x: u32, y: u32| (y * W + x) as usize;
+    let mut red: Vec<_> = (0..W * H).map(|i| (i % 211 + 1) as f32).collect();
+    red[at(W - 1, 2)] = MISSING;
+    // This sample becomes no-data only when the scale and offset are applied.
+    red[at(383, 511)] = -5000.0;
+    // After PAM scale and offset the first cell is outside the CIgreen domain.
+    red[at(0, 0)] = -3.0;
+    let nir = vec![5.0; red.len()];
+    let blue = vec![0.5; red.len()];
+    let r = Raster::new(
+        "world",
+        W,
+        H,
+        vec![red, nir, blue],
+        GeoTransform { origin_x: -180.125, origin_y: 64.0, pixel_width: 0.25, pixel_height: -0.25 },
+        Crs::LonLat,
+        Some(f64::from(MISSING)),
+        ColorHint::Rgb { alpha: false },
+        "Float32",
+    )
+    .unwrap();
+    assert!(r.repeats_column());
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    std::fs::write(
+        path.with_extension("tif.aux.xml"),
+        "<PAMDataset><PAMRasterBand band=\"1\"><Scale>2</Scale><Offset>1</Offset></PAMRasterBand></PAMDataset>",
+    )
+    .unwrap();
+
+    let run = |command, params: &Value, held_limit, block_limit, threads| {
+        let (_held, _blocks) = (HeldWhole::at(held_limit), BlocksPast::at(block_limit));
+        rustgis_data::threads::within_share(threads, usize::MAX, || {
+            let mut s = Session::new(Project::default());
+            s.run("layer.addData", &json!({"path": path})).unwrap();
+            assert_eq!(raster(&s, "world").tiled, held_limit < 1_000_000);
+            let mark = s.notice_mark();
+            s.run(command, params).unwrap();
+            let result = raster(&s, "out").preview_ok("checking the full-size output").unwrap().clone();
+            let notes = s.notices_since(mark).iter().map(|n| (n.loss(), n.text.clone())).collect::<Vec<_>>();
+            (result, notes)
+        })
+    };
+    for (command, params) in [
+        ("raster.index", json!({"layer":"world", "index":"ci", "green":1, "nir":2, "name":"out"})),
+        ("raster.function", json!({"layer":"world", "function":"slope", "band":1, "name":"out"})),
+    ] {
+        let (want, want_notes) = run(command, &params, 10_000_000, 1_000_000, 1);
+        assert_eq!(
+            (want.width, want.height, want.nodata, want.extent(), want.crs),
+            (W, H, Some(f64::from(rustgis_analysis::rasterops::NODATA)), r.extent(), Crs::LonLat)
+        );
+        let values = &want.bands[0].data;
+        assert!(!want_notes.iter().any(|(_, note)| note.contains("scaled onto the no-data value")));
+        assert_eq!(values[at(W - 1, 2)].to_bits(), rustgis_analysis::rasterops::NODATA.to_bits());
+        assert_eq!(values[at(383, 511)].to_bits(), rustgis_analysis::rasterops::NODATA.to_bits());
+        if command == "raster.index" {
+            assert_eq!(values[at(1, 0)].to_bits(), 0.0_f32.to_bits());
+            assert_eq!(values[0].to_bits(), rustgis_analysis::rasterops::NODATA.to_bits());
+            assert!(
+                want_notes.iter().any(|(code, note)| *code == Some(LossCode::DroppedValue) && note.contains("1 cell")),
+                "{want_notes:?}"
+            );
+        } else {
+            assert!(want.is_valid(values[at(384, 512)]));
+            assert!(
+                want_notes.iter().any(|(_, note)| note.contains("3907 output cells") && note.contains("13 output cells")),
+                "{want_notes:?}"
+            );
+        }
+        for threads in [1, 2, 4] {
+            let same = |got: &Raster, how| {
+                assert_eq!(
+                    (got.width, got.height, got.transform, got.nodata, got.extent(), got.crs),
+                    (want.width, want.height, want.transform, want.nodata, want.extent(), want.crs)
+                );
+                let differ = got.bands[0].data.iter().zip(values.iter()).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                assert_eq!(differ, 0, "{command}, {how}, {threads} threads");
+            };
+            if threads > 1 {
+                let (got, notes) = run(command, &params, 10_000_000, 1_000_000, threads);
+                same(&got, "held whole");
+                assert_eq!(notes, want_notes);
+            }
+            let (got, mut notes) = run(command, &params, 1000, 900_000, threads);
+            same(&got, "in blocks");
+            // A held layer reports the scale loss when it is added, one read in place when the
+            // command reads it.
+            let scaled = notes
+                .iter()
+                .position(|(code, note)| *code == Some(LossCode::DroppedValue) && note.contains("scaled onto the no-data value"));
+            notes.remove(scaled.unwrap_or_else(|| panic!("{command}, {threads} threads: {notes:?}")));
+            assert_eq!(notes, want_notes, "{command}, {threads} threads");
+        }
+    }
+}
