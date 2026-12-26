@@ -1014,7 +1014,7 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
     let mut seen_rows = 0usize;
     for ds in &made {
         for row in ds.features.rows() {
-            if seen_rows > 0 && seen_rows % 4096 == 0 {
+            if seen_rows > 0 && seen_rows.is_multiple_of(4096) {
                 control::check()?;
             }
             seen_rows += 1;
@@ -1304,7 +1304,7 @@ impl<'a> LoopsRead<'a> {
                 match rows {
                     None => {
                         for row in 0..ds.features.len() {
-                            if seen_rows > 0 && seen_rows % 4096 == 0 {
+                            if seen_rows > 0 && seen_rows.is_multiple_of(4096) {
                                 control::check()?;
                             }
                             seen_rows += 1;
@@ -1316,7 +1316,7 @@ impl<'a> LoopsRead<'a> {
                         rows.sort_unstable();
                         rows.dedup();
                         for row in rows {
-                            if seen_rows > 0 && seen_rows % 4096 == 0 {
+                            if seen_rows > 0 && seen_rows.is_multiple_of(4096) {
                                 control::check()?;
                             }
                             seen_rows += 1;
@@ -1367,7 +1367,7 @@ impl Inputs for LoopsRead<'_> {
         // as other areas.
         let count_piece = |piece: &Dataset, given: Option<&Dataset>, zm: &mut ZmRows, seen_rows: &mut usize| -> Result<(), String> {
             for (i, row) in piece.features.rows().enumerate() {
-                if *seen_rows > 0 && *seen_rows % 4096 == 0 {
+                if *seen_rows > 0 && seen_rows.is_multiple_of(4096) {
                     control::check()?;
                 }
                 *seen_rows += 1;
