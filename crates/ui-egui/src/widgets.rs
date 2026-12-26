@@ -246,6 +246,12 @@ pub(crate) fn escaped_this_pass(ctx: &egui::Context) -> Option<egui::Id> {
     escaped.filter(|(_, pass)| *pass == ctx.cumulative_pass_nr()).map(|(id, _)| id)
 }
 
+/// Whether this pass's Escape is a text box's: one has the focus, or this Escape just took it
+/// from one.
+pub(crate) fn text_box_has_escape(ctx: &egui::Context) -> bool {
+    ctx.text_edit_focused() || escaped_this_pass(ctx).is_some_and(|id| egui::widgets::text_edit::TextEditState::load(ctx, id).is_some())
+}
+
 /// Whether a change of `r` is egui setting the text typed into it before Escape. egui sets it on a
 /// lost focus unless it sees the Escape: a shortcut drawn before the field can take the key on the
 /// Escape's own frame, and egui 0.37 tells a field it lost the focus for two frames, the second

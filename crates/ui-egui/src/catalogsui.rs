@@ -7,6 +7,7 @@ use egui::vec2;
 use rustgis_engine::render::rustgis_tiles::{cache, overture, s3, sourcecoop};
 use serde_json::{Value, json};
 
+use crate::portalsui::AskedIn;
 use crate::{RustGisApp, Slot};
 
 type Answer = Slot<Result<Vec<u8>, String>>;
@@ -16,15 +17,18 @@ enum Asked {
     /// The latest release, then the tiles (true) or the collection.
     Latest {
         tiles: bool,
+        from: AskedIn,
     },
     /// A collection's files, for an area.
     Collection {
         area: [f64; 4],
+        from: AskedIn,
     },
     /// An item; the ones after it, and the files' addresses found so far.
     Item {
         rest: Vec<String>,
         urls: Vec<String>,
+        from: AskedIn,
     },
     Products,
     Listing,
@@ -48,9 +52,16 @@ pub struct State {
     pub locked: bool,
     waiting: Option<(Asked, Answer)>,
     /// Overture's files being opened (their headers read), every one before any is added.
-    opening: Option<(Vec<String>, Vec<Slot<Result<(), String>>>)>,
+    opening: Option<Opening>,
     pub error: Option<String>,
     pub info: Option<String>,
+}
+
+/// Overture's files being opened, and where they were asked for.
+struct Opening {
+    urls: Vec<String>,
+    from: AskedIn,
+    slots: Vec<Slot<Result<(), String>>>,
 }
 
 impl Default for State {
@@ -86,7 +97,7 @@ fn fetch(url: &str) -> Answer {
 /// Opens Overture's files (their headers, in the background); once every one is open, they are
 /// added together through `overture.add` (all or none), so a failure adds nothing and trying again
 /// adds nothing twice.
-fn open_files(app: &mut RustGisApp, urls: Vec<String>) {
+fn open_files(app: &mut RustGisApp, urls: Vec<String>, from: AskedIn) {
     let slots = urls
         .iter()
         .map(|url| {
@@ -101,29 +112,45 @@ fn open_files(app: &mut RustGisApp, urls: Vec<String>) {
             slot
         })
         .collect();
-    app.ui.catalogs.opening = Some((urls, slots));
+    app.ui.catalogs.opening = Some(Opening { urls, from, slots });
+}
+
+/// Whether an Overture request may go on in the project and, when its next step takes the map in
+/// view (`on_map`), the map it was made in. If not, it ends here, and Messages says so (#5795).
+fn still_there(app: &mut RustGisApp, from: AskedIn, on_map: bool) -> Result<(), String> {
+    let said = if from.project_replaced(app) {
+        tl!("The download finished after another project was opened, so it wasn't added")
+    } else if on_map && from.other_map(app) {
+        tl!("The download finished with another map in view, so it wasn't added")
+    } else {
+        return Ok(());
+    };
+    app.session.notify(said, true);
+    Err(said.to_string())
 }
 
 /// Adds Overture's files once every one is open.
 fn poll_opening(app: &mut RustGisApp, ctx: &egui::Context) {
-    let Some((_, slots)) = &app.ui.catalogs.opening else { return };
+    let Some(Opening { slots, .. }) = &app.ui.catalogs.opening else { return };
     let done: Vec<Option<Result<(), String>>> = slots.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect();
     if done.iter().any(Option::is_none) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
         return;
     }
-    let Some((urls, _)) = app.ui.catalogs.opening.take() else { return };
+    let Some(Opening { urls, from, .. }) = app.ui.catalogs.opening.take() else { return };
     let failed = done.into_iter().flatten().find_map(Result::err);
     let st = &app.ui.catalogs;
     let (theme, ty) = (st.theme.clone(), st.ty.clone());
     let r = match failed {
         Some(e) => Err(e),
-        None => app.run("overture.add", json!({"theme": theme, "type": ty, "files": urls})).map(|_| {
-            app.ui.catalogs.info = Some(crate::i18n::fmt(
-                "Reading {n} of Overture's {ty} files where the map is: {attribution}",
-                &[("n", &urls.len().to_string()), ("ty", &ty), ("attribution", overture::attribution(&theme))],
-            ));
-        }),
+        None => still_there(app, from, true)
+            .and_then(|()| app.run("overture.add", json!({"theme": theme, "type": ty, "files": urls})))
+            .map(|_| {
+                app.ui.catalogs.info = Some(crate::i18n::fmt(
+                    "Reading {n} of Overture's {ty} files where the map is: {attribution}",
+                    &[("n", &urls.len().to_string()), ("ty", &ty), ("attribution", overture::attribution(&theme))],
+                ));
+            }),
     };
     match r {
         Ok(()) => app.map.invalidate(),
@@ -144,11 +171,15 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     // again. Other failures (the network, a file) keep it.
     let retired = matches!(asked, Asked::Collection { .. }) && r.as_ref().err().is_some_and(|e| cache::http_status(e) == Some(404));
     let done = match asked {
-        Asked::Latest { tiles } => r.and_then(|b| overture::parse_latest(&b)).and_then(|release| {
+        // The tiles are added to the map in view, and the features are asked for where it is.
+        Asked::Latest { tiles, from } => r.and_then(|b| overture::parse_latest(&b)).and_then(|release| {
             app.ui.catalogs.release = Some(release);
+            still_there(app, from, true)?;
             overture_next(app, tiles)
         }),
-        Asked::Collection { area } => r.and_then(|b| overture::parse_collection(&b)).and_then(|files| {
+        // Another map in view may be switched back before the files are added.
+        Asked::Collection { area, from } => r.and_then(|b| overture::parse_collection(&b)).and_then(|files| {
+            still_there(app, from, false)?;
             let ty = app.ui.catalogs.ty.clone();
             let hits: Vec<String> = overture::files_in(&files, area).iter().map(|f| f.item.clone()).collect();
             if hits.is_empty() {
@@ -162,19 +193,21 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             }
             let mut rest = hits.into_iter();
             if let Some(first) = rest.next() {
-                app.ui.catalogs.waiting = Some((Asked::Item { rest: rest.collect(), urls: Vec::new() }, fetch(&first)));
+                app.ui.catalogs.waiting = Some((Asked::Item { rest: rest.collect(), urls: Vec::new(), from }, fetch(&first)));
             }
             Ok(())
         }),
         // Every file's address first, then every file opened: nothing is added until all are.
-        Asked::Item { mut rest, mut urls } => r.and_then(|b| overture::parse_item(&b)).map(|url| {
+        Asked::Item { mut rest, mut urls, from } => r.and_then(|b| overture::parse_item(&b)).and_then(|url| {
+            still_there(app, from, false)?;
             urls.push(url);
             if rest.is_empty() {
-                open_files(app, urls);
+                open_files(app, urls, from);
             } else {
                 let next = rest.remove(0);
-                app.ui.catalogs.waiting = Some((Asked::Item { rest, urls }, fetch(&next)));
+                app.ui.catalogs.waiting = Some((Asked::Item { rest, urls, from }, fetch(&next)));
             }
+            Ok(())
         }),
         Asked::Products => r.and_then(|b| sourcecoop::parse_products(&b)).map(|p| {
             if p.is_empty() {
@@ -215,7 +248,8 @@ fn overture_next(app: &mut RustGisApp, tiles: bool) -> Result<(), String> {
         return Ok(());
     }
     let area = rustgis_engine::cmd::catalogs::area(&app.session, &Value::Null)?;
-    app.ui.catalogs.waiting = Some((Asked::Collection { area }, fetch(&overture::collection_url(&release, theme, ty))));
+    app.ui.catalogs.waiting =
+        Some((Asked::Collection { area, from: AskedIn::now(app) }, fetch(&overture::collection_url(&release, theme, ty))));
     Ok(())
 }
 
@@ -241,6 +275,10 @@ pub fn overture(app: &mut RustGisApp, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new(tl!("Overture Maps' open data: buildings, places, transportation, administrative divisions, base layers and addresses. Where the map is, its features are read in place from Overture's GeoParquet files (zoom to a city or smaller); the whole world comes as map tiles.")).weak());
     let busy = app.ui.catalogs.waiting.is_some() || app.ui.catalogs.opening.is_some();
     egui::Grid::new("overture").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
+        // The files are added as the theme and type picked: not to be changed while they are fetched.
+        if busy {
+            ui.disable();
+        }
         let st = &mut app.ui.catalogs;
         let input_label = ui.label(tl!("Theme"));
         egui::ComboBox::from_id_salt("ov_theme")
@@ -289,7 +327,7 @@ pub fn overture(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let r = match app.ui.catalogs.release.is_some() {
             true => overture_next(app, tiles),
             false => {
-                app.ui.catalogs.waiting = Some((Asked::Latest { tiles }, fetch(&overture::catalog_url())));
+                app.ui.catalogs.waiting = Some((Asked::Latest { tiles, from: AskedIn::now(app) }, fetch(&overture::catalog_url())));
                 Ok(())
             }
         };
@@ -495,4 +533,81 @@ pub fn sourcecoop(app: &mut RustGisApp, ui: &mut egui::Ui) {
         }
     }
     status(app, ui);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An Overture request goes on in the project and map it was made in, or ends with a notice at
+    /// every step; a map only looked at in between may be switched back to (#5795).
+    #[test]
+    fn overture_data_is_not_added_to_another_project_or_map() {
+        // The next step's request is held, not sent.
+        let _turn = crate::fetching::turn();
+        cache::set_fetcher(|_, _| {});
+        let url = "https://overturemaps-us-west-2.s3.amazonaws.com/release/2026-11-18.0/theme=buildings/type=building/part-0.parquet";
+        let item = json!({"assets": {"aws": {"href": url, "type": "application/x-parquet"}}});
+        let collection = json!({
+            "extent": {"spatial": {"bbox": [[-180, -90, 180, 90], [0, 40, 10, 50]]}},
+            "links": [{"rel": "item", "href": "https://stac.overturemaps.org/2026-11-18.0/buildings/building/00000/00000.json"}],
+        });
+        for step in ["tiles", "features", "collection", "item", "files"] {
+            for switch in ["none", "map", "project"] {
+                let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+                app.run("map.new", json!({"name": "Other"})).unwrap();
+                app.session.project.active_map = 0;
+                app.ui.catalogs.release = Some("2026-11-18.0".into());
+                let from = AskedIn::now(&app);
+                let landed = |body: Value| Slot::new(std::sync::Mutex::new(Some(Ok(body.to_string().into_bytes()))));
+                let latest = json!({"latest": "2026-11-18.0"});
+                app.ui.catalogs.waiting = match step {
+                    "tiles" => Some((Asked::Latest { tiles: true, from }, landed(latest))),
+                    "features" => Some((Asked::Latest { tiles: false, from }, landed(latest))),
+                    "collection" => Some((Asked::Collection { area: [7.0, 46.0, 8.0, 47.0], from }, landed(collection.clone()))),
+                    "item" => Some((Asked::Item { rest: Vec::new(), urls: Vec::new(), from }, landed(item.clone()))),
+                    _ => None,
+                };
+                if step == "files" {
+                    app.ui.catalogs.opening =
+                        Some(Opening { urls: vec![url.into()], from, slots: vec![Slot::new(std::sync::Mutex::new(Some(Ok(()))))] });
+                }
+                match switch {
+                    "map" => app.session.project.active_map = 1,
+                    "project" => {
+                        app.run("project.new", Value::Null).unwrap();
+                    }
+                    _ => {}
+                }
+                let layers = |app: &RustGisApp| app.session.project.maps.iter().map(|m| m.layers.len() + m.tiles.len()).sum::<usize>();
+                let (had, mark) = (layers(&app), app.session.notice_mark());
+                poll(&mut app, &egui::Context::default());
+                let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+                let case = format!("{step} {switch}: {said:?} {:?}", app.ui.catalogs.error);
+                let ended = match (switch, step) {
+                    ("project", _) => Some("The download finished after another project was opened, so it wasn't added"),
+                    // The steps that take the map in view.
+                    ("map", "tiles" | "features" | "files") => Some("The download finished with another map in view, so it wasn't added"),
+                    _ => None,
+                };
+                let st = &app.ui.catalogs;
+                if let Some(ended) = ended {
+                    assert_eq!(said, [ended], "{case}");
+                    assert_eq!(st.error.as_deref(), Some(ended), "{case}");
+                    assert!(st.waiting.is_none() && st.opening.is_none(), "nothing more is fetched: {case}");
+                    assert_eq!(layers(&app), had, "{case}");
+                } else {
+                    assert!(!said.iter().any(|s| s.contains("wasn't added")), "{case}");
+                    match step {
+                        "tiles" => assert_eq!(layers(&app), had + 1, "{case}"),
+                        "features" => assert!(matches!(st.waiting, Some((Asked::Collection { .. }, _))), "{case}"),
+                        "collection" => assert!(matches!(st.waiting, Some((Asked::Item { .. }, _))), "{case}"),
+                        "item" => assert!(st.opening.is_some(), "{case}"),
+                        // Added by `overture.add`, whose own tests read the files.
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
 }

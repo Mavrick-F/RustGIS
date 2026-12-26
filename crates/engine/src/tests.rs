@@ -10080,12 +10080,13 @@ const PINNED_LEGEND_NOTICES: [u64; 6] = [
     0xbeac_65b5_9e45_eda0, // 5: no-data rows, what the frame draws, and said again once shorter
     0x7010_ddb2_f99e_6f4a, // 6: three columns, too narrow only
 ];
-/// The answer and the layout of each of its publications, in turn.
+/// The answer and the layout of each of its publications, in turn (updated after Proportional
+/// Symbols' middle legend row switched from 0.707 to `scaled_size`'s exact `sqrt(0.5)`).
 #[cfg(not(target_arch = "wasm32"))]
 const PINNED_PUBLICATIONS: [u64; 3] = [
-    0x975c_564c_cd22_6e09, // the default: two columns
-    0xd042_13d6_dfca_489f, // a panel: one column
-    0xb6ba_991c_c801_6290, // a thesis's half page: three columns
+    0xb138_5d7a_cc7d_fb09, // the default: two columns
+    0xe7b6_a5ec_0e9b_2709, // a panel: one column
+    0xb62f_d36d_0c42_eef2, // a thesis's half page: three columns
 ];
 
 /// What main says about a legend's fit in its box, word for word, as added and when made 12 mm
@@ -15220,7 +15221,7 @@ fn saving_kept_conflicts_counts_numbers_written_as_null_and_refuses_bad_shapes()
         let done = s.run("project.saveAs", &json!({"path": path}));
         (done, s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>())
     };
-    let point = |x: f64| Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(x, 1.0)));
+    let point = |x: f64| Some(rustgis_data::Shape::flat(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(x, 1.0))));
     s.project.offline_areas[0].conflicts = vec![kept(vec![("population".into(), rustgis_data::Value::Int(10))], point(1.0)).into()];
     let (done, notices) = said(&mut s);
     assert!(done.is_ok() && notices.iter().all(|n| !n.contains("written as null")), "{notices:?}");
@@ -18715,6 +18716,44 @@ fn select_all_and_switch_on_a_streamed_layer_say_how_much_they_covered() {
             "{command}: {notices:?}"
         );
     }
+    // A filter hiding all resident rows distinguishes drawn from read features.
+    s.run("layer.displayFilters", &json!({"layer": layer, "filters": [{"where": "1 = 0"}]})).unwrap();
+    for (command, verb) in [("select.all", "selected"), ("select.switch", "switched")] {
+        let mark = s.notice_mark();
+        s.run(command, &json!({"layer": layer})).unwrap();
+        assert!(s.map().layer(layer).unwrap().selection.is_empty(), "{command} with 1 = 0");
+        let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(notices.len(), 1, "{command} filtered: {notices:?}");
+        assert!(
+            notices[0].contains("selectall")
+                && notices[0].contains(&format!("0 of the {read} features read for the view (of 2500 total) were {verb}"))
+                && notices[0].contains("layer.loadAll"),
+            "{command} filtered: {notices:?}"
+        );
+    }
+    s.run("layer.displayFilters", &json!({"layer": layer, "filters": []})).unwrap();
+    // Unknown-total streamed layer with a filter hiding resident rows.
+    let unknown_id = s.map().layers.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+    let mut unknown = rustgis_map::Layer::new_streamed(unknown_id, rustgis_map::source::SourceLayer::default());
+    unknown.name = "mystery".into();
+    unknown.dataset.fields.push(rustgis_data::Field::new("x", rustgis_data::FieldType::Integer));
+    unknown.dataset.push(None, vec![rustgis_data::Value::Int(1)]);
+    unknown.dataset.push(None, vec![rustgis_data::Value::Int(2)]);
+    s.map_mut().layers.push(unknown);
+    s.run("layer.displayFilters", &json!({"layer": unknown_id, "filters": [{"where": "x = 1"}]})).unwrap();
+    for (command, verb) in [("select.all", "selected"), ("select.switch", "switched")] {
+        let mark = s.notice_mark();
+        s.run(command, &json!({"layer": unknown_id})).unwrap();
+        let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(notices.len(), 1, "{command} unknown filtered: {notices:?}");
+        assert!(
+            notices[0].contains("mystery")
+                && notices[0].contains(&format!("1 of the 2 features read for the view were {verb}; its total isn't known"))
+                && notices[0].contains("layer.loadAll"),
+            "{command} unknown filtered: {notices:?}"
+        );
+    }
+    s.map_mut().layers.retain(|l| l.id != unknown_id);
     // All of it read for the view: nothing to say.
     let v = view_of(&mut s, rustgis_geom::Extent::new(-180.0, -80.0, 180.0, 80.0));
     crate::render::render_png(s.map_mut(), &v).unwrap();
@@ -18733,6 +18772,75 @@ fn select_all_and_switch_on_a_streamed_layer_say_how_much_they_covered() {
         let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(notices.is_empty(), "{command} on a loaded layer: {notices:?}");
     }
+}
+
+/// Select All and Switch Selection take only the features drawn, as Select By Attributes does: the
+/// ones a definition query, display filter or time window hides stay out, and Delete leaves them (#5836).
+#[test]
+fn select_all_and_switch_leave_out_hidden_features() {
+    let mut s = Session::new(sample::world_project());
+    let countries = json!({"layer": "Countries"});
+    let selection = |s: &Session| s.map().layer_by_name("Countries").unwrap().selection.clone();
+    let count = |s: &Session| s.map().layer_by_name("Countries").unwrap().dataset.features.len();
+    let whole = count(&s);
+    for hide in [
+        ("layer.definitionQuery", json!({"layer": "Countries", "where": "continent = 'Europe'"})),
+        ("layer.displayFilters", json!({"layer": "Countries", "filters": [{"where": "continent = 'Europe'"}]})),
+    ] {
+        s.run("select.all", &countries).unwrap();
+        assert_eq!(selection(&s).len(), whole, "nothing is hidden");
+        s.run(hide.0, &hide.1).unwrap();
+        // Switch drops features that were selected before the filter hid them, and leaves drawn ones unselected.
+        s.run("select.switch", &countries).unwrap();
+        assert!(selection(&s).is_empty(), "{}: Switch drops hidden selected features", hide.0);
+
+        s.run("select.byAttributes", &json!({"layer": "Countries", "where": "1 = 1"})).unwrap();
+        let drawn = selection(&s);
+        assert!(!drawn.is_empty() && drawn.len() < whole, "{}", hide.0);
+        let hidden_row = (0..whole).find(|r| !drawn.contains(r)).unwrap();
+
+        s.run("select.all", &countries).unwrap();
+        assert_eq!(selection(&s), drawn, "{}: Select All", hide.0);
+        s.run("select.switch", &countries).unwrap();
+        assert!(selection(&s).is_empty(), "{}: Switch, all of the drawn selected", hide.0);
+        s.run("select.rows", &json!({"layer": "Countries", "rows": [drawn[0], hidden_row]})).unwrap();
+        s.run("select.switch", &countries).unwrap();
+        assert_eq!(selection(&s), drawn[1..], "{}: Switch, one drawn and one hidden selected", hide.0);
+
+        s.run("select.all", &countries).unwrap();
+        s.run("edit.delete", &json!({})).unwrap();
+        assert_eq!(count(&s), whole - drawn.len(), "{}: Delete", hide.0);
+        s.run("edit.undo", &json!({})).unwrap();
+        s.run("layer.definitionQuery", &json!({"layer": "Countries", "where": ""})).unwrap();
+        s.run("layer.displayFilters", &json!({"layer": "Countries", "filters": []})).unwrap();
+        assert_eq!(count(&s), whole);
+    }
+
+    // Time window: same behaviour for Select All, Switch Selection and Delete.
+    let mut t = timed_events();
+    let events = json!({"layer": "Events"});
+    let t_sel = |s: &Session| s.map().layer_by_name("Events").unwrap().selection.clone();
+    let t_count = |s: &Session| s.map().layer_by_name("Events").unwrap().dataset.features.len();
+    let total_events = t_count(&t);
+    t.run("select.all", &events).unwrap();
+    assert_eq!(t_sel(&t).len(), total_events);
+    t.run("time.bind", &json!({"layer": "Events", "field": "when"})).unwrap();
+    t.run("time.goTo", &json!({"date": "2015-03-15"})).unwrap();
+    t.run("select.switch", &events).unwrap();
+    assert!(t_sel(&t).is_empty(), "time window: Switch drops hidden selected features");
+    t.run("select.byAttributes", &json!({"layer": "Events", "where": "1 = 1"})).unwrap();
+    let drawn = t_sel(&t);
+    assert!(!drawn.is_empty() && drawn.len() < total_events);
+    t.run("select.all", &events).unwrap();
+    assert_eq!(t_sel(&t), drawn, "time window: Select All");
+    t.run("select.rows", &json!({"layer": "Events", "rows": [drawn[0]]})).unwrap();
+    t.run("select.switch", &events).unwrap();
+    assert_eq!(t_sel(&t), drawn[1..], "time window: Switch, one selected");
+    t.run("select.all", &events).unwrap();
+    t.run("edit.delete", &json!({})).unwrap();
+    assert_eq!(t_count(&t), total_events - drawn.len(), "time window: Delete");
+    t.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(t_count(&t), total_events);
 }
 
 /// Removes the file when dropped.
@@ -56493,4 +56601,97 @@ fn the_geostatistical_wizard_reads_the_rows_the_layer_shows() {
             .any(|n| n.loss == Some(rustgis_data::loss::LossCode::AssumedNoQuery) && n.text.contains("unreadable definition query")),
         "{notices:?}"
     );
+}
+
+/// A layer read in place from a table Save Edits wrote counts the rows the table now has (#5796).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_edits_recounts_a_streamed_layer_of_the_same_table() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let path = std::env::temp_dir().join(format!("rustgis-5796-{}.gpkg", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut ds = Dataset::new("sites", GeometryType::Point, Vec::new());
+    for x in [1.0, 2.0, 3.0] {
+        ds.push(Some(Geometry::Point(Coord::new(x, 1.0))), Vec::new());
+    }
+    rustgis_data::source::gpkg::write(&ds, &path).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "streamed"})).unwrap();
+    s.run("gpkg.addLayer", &json!({"path": path.display().to_string(), "table": "sites", "name": "edited"})).unwrap();
+    s.map_mut().editing.settings.enabled = true;
+    let count = |s: &Session, name: &str| s.map().layer_by_name(name).unwrap().feature_count();
+    assert_eq!(count(&s, "streamed"), Some(3));
+    let edited = s.map().layer_by_name("edited").unwrap().id;
+    s.map_mut().layer_mut(edited).unwrap().selection = vec![0];
+    s.active_layer = Some(edited);
+    s.run("edit.delete", &json!({})).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "edited"})).unwrap();
+    assert_eq!(count(&s, "streamed"), Some(2));
+    assert_eq!(s.map().layer_by_name("streamed").unwrap().source.as_ref().unwrap().saved_count, Some(2));
+    // A reload afterwards has nothing missing to report.
+    let mark = s.notice_mark();
+    s.run("layer.reloadData", &json!({"layer": "streamed"})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("before reloading")), "{:?}", s.notices_since(mark));
+    assert_eq!(count(&s, "streamed"), Some(2));
+    // An added row counts too.
+    s.run("edit.addFeature", &json!({"layer": "edited", "geometry": {"type": "Point", "coordinates": [4.0, 1.0]}})).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "edited"})).unwrap();
+    assert_eq!(count(&s, "streamed"), Some(3));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A layer naming no table reads the file's first: a save to another one leaves its count, and a
+/// view that samples it counts what the save left (#5796).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_edits_leaves_the_count_of_a_streamed_layer_of_another_table() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let path = std::env::temp_dir().join(format!("rustgis-5796-two-{}.gpkg", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut ds = Dataset::new("first", GeometryType::Point, Vec::new());
+    for x in [1.0, 2.0, 3.0] {
+        ds.push(Some(Geometry::Point(Coord::new(x, 1.0))), Vec::new());
+    }
+    rustgis_data::source::gpkg::write(&ds, &path).unwrap();
+    let second = rustgis_data::io::GpkgTable { mode: rustgis_data::io::GpkgMode::AddTable, name: Some("second".into()) };
+    rustgis_data::source::gpkg::write_table_in(&ds, &path, rustgis_data::raster::Crs::LonLat, &second).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "streamed"})).unwrap();
+    let streamed = s.map().layer_by_name("streamed").unwrap().id;
+    s.map_mut().layer_mut(streamed).unwrap().source.as_mut().unwrap().table = None;
+    s.run("gpkg.addLayer", &json!({"path": path.display().to_string(), "table": "second", "name": "edited"})).unwrap();
+    s.map_mut().editing.settings.enabled = true;
+    let edited = s.map().layer_by_name("edited").unwrap().id;
+    s.map_mut().layer_mut(edited).unwrap().selection = vec![0];
+    s.active_layer = Some(edited);
+    s.run("edit.delete", &json!({})).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "edited"})).unwrap();
+    assert_eq!(s.map().layer_by_name("streamed").unwrap().feature_count(), Some(3));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The count follows what the save did to the table, a row its trigger deleted included (#5796).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_edits_counts_the_rows_a_trigger_removed() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let path = std::env::temp_dir().join(format!("rustgis-5796-trigger-{}.gpkg", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut ds = Dataset::new("sites", GeometryType::Point, Vec::new());
+    for x in [1.0, 2.0, 3.0] {
+        ds.push(Some(Geometry::Point(Coord::new(x, 1.0))), Vec::new());
+    }
+    rustgis_data::source::gpkg::write(&ds, &path).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER capped AFTER INSERT ON sites BEGIN DELETE FROM sites WHERE fid = 1; END;")
+        .unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "streamed"})).unwrap();
+    s.run("gpkg.addLayer", &json!({"path": path.display().to_string(), "table": "sites", "name": "edited"})).unwrap();
+    s.map_mut().editing.settings.enabled = true;
+    s.run("edit.addFeature", &json!({"layer": "edited", "geometry": {"type": "Point", "coordinates": [4.0, 1.0]}})).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "edited"})).unwrap();
+    assert_eq!(s.map().layer_by_name("streamed").unwrap().feature_count(), Some(3));
+    let _ = std::fs::remove_file(&path);
 }

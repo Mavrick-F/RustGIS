@@ -1198,7 +1198,8 @@ pub struct OfflineArea {
 /// A feature a sync or a Bring Back of an offline area changed in one place and found changed in
 /// the other too, with the version that lost (#2468).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(try_from = "SavedConflict")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(!try_from))]
 pub struct AreaConflict {
     /// When it was found, in seconds since 1970, as [`OfflineArea::synced`].
     pub at: f64,
@@ -1221,6 +1222,58 @@ pub struct AreaConflict {
     pub shape: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geometry: Option<rustgis_data::Geometry>,
+    /// The height (Z) of each vertex of [`AreaConflict::geometry`], as a feature's `z`: absent when
+    /// it has none. A project that has one requires `feature-heights`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<Vec<Option<f64>>>"))]
+    pub z: Option<rustgis_data::PerVertex<'static>>,
+    /// The measure (M) of each vertex, as `z` gives the heights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<Vec<Option<f64>>>"))]
+    pub m: Option<rustgis_data::PerVertex<'static>>,
+}
+
+impl AreaConflict {
+    /// The shape that lost, with the heights and measures of its vertices.
+    pub fn lost_shape(&self) -> Result<Option<rustgis_data::Shape>, String> {
+        rustgis_data::PerVertex::shape(self.geometry.clone(), self.z.clone(), self.m.clone())
+    }
+}
+
+/// An [`AreaConflict`] as read, before its heights are known to be its shape's.
+#[derive(Deserialize)]
+struct SavedConflict {
+    at: f64,
+    #[serde(default)]
+    package: String,
+    layer: u32,
+    layer_name: String,
+    feature: u64,
+    kind: ConflictKind,
+    #[serde(default)]
+    values: Vec<(String, rustgis_data::Value)>,
+    #[serde(default)]
+    shape: bool,
+    #[serde(default)]
+    geometry: Option<rustgis_data::Geometry>,
+    #[serde(default)]
+    z: Option<rustgis_data::PerVertex<'static>>,
+    #[serde(default)]
+    m: Option<rustgis_data::PerVertex<'static>>,
+}
+
+impl TryFrom<SavedConflict> for AreaConflict {
+    type Error = String;
+
+    /// Refuses heights or measures that aren't one for each vertex of the shape, as a feature's are.
+    fn try_from(saved: SavedConflict) -> Result<AreaConflict, String> {
+        let SavedConflict { at, package, layer, layer_name, feature, kind, values, shape, geometry, z, m } = saved;
+        let conflict = AreaConflict { at, package, layer, layer_name, feature, kind, values, shape, geometry, z, m };
+        if conflict.z.is_some() || conflict.m.is_some() {
+            conflict.lost_shape().map_err(|e| format!("a conflict kept for feature {feature}: {e}"))?;
+        }
+        Ok(conflict)
+    }
 }
 
 /// What happened to a feature changed in both places, and so which version an

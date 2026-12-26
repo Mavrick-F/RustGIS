@@ -731,6 +731,7 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     {
         source_open_status(app, ui, t);
         overview_status(app, ui, t);
+        table_sort_status(app, ui, t);
     }
     // Data cubes' summaries plugin commands left to read off the frame (#3183), with callbacks in
     // the browser (#3883).
@@ -910,8 +911,17 @@ fn geolibre_run_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 
 /// Whether work is running that the status bar or a shell's busy strip shows with its progress and
 /// Cancel: an export, a tool run, a file or a layer being read, a download, a plugin command's
-/// summary or GeoLibre run.
+/// summary or GeoLibre run, or the attribute table's rows being sorted.
 pub(crate) fn background_busy(app: &RustGisApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::table::sorting(app) {
+        return true;
+    }
+    command_work_busy(app)
+}
+
+/// [`background_busy`] without the attribute table's sort, which no command started.
+pub(crate) fn command_work_busy(app: &RustGisApp) -> bool {
     #[cfg(target_arch = "wasm32")]
     if crate::surfaceui::busy(app) {
         return true;
@@ -956,6 +966,7 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
     {
         source_open_status(app, ui, &t);
         overview_status(app, ui, &t);
+        table_sort_status(app, ui, &t);
     }
     summaries_status(app, ui, &t);
     geolibre_run_status(app, ui, &t);
@@ -1035,6 +1046,24 @@ fn overview_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
         for overview in overviews_opening(app) {
             overview.cancel_overview();
         }
+    }
+}
+
+/// The attribute table's rows being sorted off the frame, with Cancel, which leaves them in the
+/// order shown. A sort has no count to show.
+#[cfg(not(target_arch = "wasm32"))]
+fn table_sort_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    if !crate::table::sorting(app) {
+        return;
+    }
+    let size = StripSize::of(app);
+    sep(ui, t);
+    ui.spinner();
+    let mut cancel = size.cancel_first(ui, true);
+    ui.label(egui::RichText::new(tl!("Sorting the table…")).size(size.text).color(t.text_dim));
+    cancel |= size.cancel_last(ui, true);
+    if cancel {
+        crate::table::cancel_sort(app);
     }
 }
 
@@ -1181,6 +1210,8 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     if behind_a_dialog(app, ctx) {
         return;
     }
+    // Before any key is read: what is typed for a table cell about to show is that cell's.
+    crate::table::hold_typing(app, ctx, false);
     let typing = typing(app, ctx);
     // A text field focused, not any widget (a button reached with Tab): it has an undo of its own.
     let text_field = ctx.text_edit_focused();
@@ -1469,6 +1500,9 @@ fn plain_undo(b: &crate::keymap::Binding) -> bool {
 pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context, pane: Pane) {
     if behind_a_dialog(app, ctx) {
         return;
+    }
+    if pane == Pane::Table {
+        crate::table::hold_typing(app, ctx, true);
     }
     let (typing, text_field) = (typing(app, ctx), ctx.text_edit_focused());
     // No cell, box or menu has the keys: the window's own keys act on what it shows.
@@ -3510,7 +3544,7 @@ mod tests {
         control.cancel();
         let done = run.run(&control);
         rustgis_engine::cmd::gp::tool_complete(&mut app.session, id, done).unwrap();
-        app.finish_gp(id).unwrap_err();
+        app.finish_gp(id, None).unwrap_err();
         toast_new_notices(&mut app, 0.0);
         let toast = app.map.toasts.iter().find(|toast| toast.error).unwrap();
         assert_eq!(toast.title.as_deref(), Some("Couldn't run Buffer on Cities."));

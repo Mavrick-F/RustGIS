@@ -593,3 +593,22 @@ fn clip_and_erase_keep_the_heights_of_the_features_they_leave_whole() {
     assert!(said.len() == 1 && said[0].starts_with("Erase: 1 feature(s) had Z or M values"), "{said:?}");
     assert_eq!(heights(&dataset(r)), [None, Some(z.to_vec())]);
 }
+
+/// Hulls made on several threads each have the heights of their own feature (#5811).
+#[test]
+fn many_hulls_have_their_own_features_heights() {
+    let mut l = layer(GeometryType::Polygon);
+    for i in 0..600 {
+        let (x, z) = (f64::from(i) * 0.1, f64::from(i));
+        let ring = [(x, 0.0), (x + 0.05, 0.0), (x, 1.0), (x, 0.0)].map(|(x, y)| Coord::new(x, y)).to_vec();
+        tall(&mut l, Geometry::Polygon(vec![vec![ring]]), &[z, z + 0.25, z + 0.5, z], None);
+    }
+    let r = rustgis_analysis::run("convexHull", &l, &json!({"input": "input", "group": "None"})).unwrap();
+    assert!(drops(&r).is_empty(), "{:?}", drops(&r));
+    let made = heights(&dataset(r));
+    assert_eq!(made.len(), 600);
+    for (i, z) in made.into_iter().enumerate() {
+        let (z, own) = (z.unwrap(), i as f64);
+        assert!(z.len() == 4 && [own, own + 0.25, own + 0.5].iter().all(|v| z.contains(v)), "{i}: {z:?}");
+    }
+}

@@ -339,7 +339,7 @@ fn report_table(s: &mut Session, path: &str, gpkg: &GpkgTable, default: &str, ta
     s.retain_written_notices(mark);
     if gpkg.mode != GpkgMode::NewFile {
         let (reread, failed) =
-            if table.replaced { super::gpkg::reset_sources(s, Path::new(path), &table.table, true) } else { (0, Vec::new()) };
+            if table.replaced { super::gpkg::reset_sources(s, Path::new(path), &table.table, None) } else { (0, Vec::new()) };
         if reread > 0 {
             let layers = if reread == 1 { "layer reads" } else { "layers read" };
             s.notify(format!("{path}: {reread} {layers} {} in place, now the new table", table.table), false);

@@ -2841,7 +2841,8 @@ impl Layer {
     /// selected and no failed read on either side. A layer with a selection is read again, as before Undo kept rows:
     /// what it selects after Undo is left to the read. `live` is left emptied
     /// ([`Layer::empty_read_rows`]), as an Undo step holds it. Returns whether the rows were taken;
-    /// otherwise the view is read again. A different definition query, projection or datum grid
+    /// otherwise the view is read again, and a source of the same opening takes `live`'s count, which
+    /// Save Edits may have changed since. A different definition query, projection or datum grid
     /// is taken from here as when it is changed, by reading again where that needs it.
     pub fn take_read_rows(&mut self, live: &mut Layer) -> bool {
         let reads_as = match (&self.source, &live.source) {
@@ -2867,6 +2868,13 @@ impl Layer {
             || failed(self)
             || failed(live)
         {
+            // The rows aren't taken, but the file has the rows it had just before.
+            if self.replacement_rev == live.replacement_rev
+                && let (Some(restored), Some(read)) = (&mut self.source, &live.source)
+                && restored.same_opening(read)
+            {
+                restored.take_counts(read);
+            }
             return false;
         }
         std::mem::swap(&mut self.source, &mut live.source);
@@ -3179,7 +3187,12 @@ impl Layer {
             let strokes = entries.first().map(|e| e.strokes.as_slice()).filter(|s| !s.is_empty()).unwrap_or(&self.line_strokes);
             entries.extend(s.legend(like, strokes));
         }
-        // Proportional Symbols' rows draw the layer's marks at each size, as the map does.
+        self.with_row_marks(entries)
+    }
+
+    /// Proportional Symbols' own rows with the layer's marks at each row's size, as the map draws
+    /// them; other `entries` as they are.
+    pub fn with_row_marks(&self, mut entries: Vec<symbology::LegendEntry>) -> Vec<symbology::LegendEntry> {
         if let Renderer::Proportional { base, .. } = &self.renderer
             && !self.graphics
             && !self.line_strokes.is_empty()
@@ -3857,6 +3870,10 @@ pub struct Map {
     /// Process-local identity, kept by undo snapshots but never stored in a project.
     #[serde(skip, default = "next_layer_instance")]
     instance_id: u64,
+    /// The live identity of each group and service group added, by id: Undo gives a removed one's
+    /// id to the next one made. Kept and stored as `instance_id` is.
+    #[serde(skip)]
+    group_instances: std::collections::BTreeMap<u32, u64>,
     /// This copy draws what its layers hold: the map it was copied from reads for it
     /// ([`Map::leave_reads`]).
     #[serde(skip)]
@@ -3964,6 +3981,7 @@ impl Map {
             body: _,
             next_layer_id: _,
             instance_id: _,
+            group_instances: _,
             reads_left: _,
         } = self;
         layers.iter().any(|l| l.any_saved_crs(pred))
@@ -4014,6 +4032,7 @@ impl Map {
             body: earth(),
             next_layer_id: 1,
             instance_id: next_layer_instance(),
+            group_instances: Default::default(),
             reads_left: false,
         }
     }
@@ -4067,6 +4086,11 @@ impl Map {
     /// Starts a distinct live map after copying one. Undo snapshots keep the original identity.
     pub fn renew_instance_id(&mut self) {
         self.instance_id = next_layer_instance();
+    }
+
+    /// The live identity of each group and service group added to this map, by id.
+    pub fn group_instances(&self) -> &std::collections::BTreeMap<u32, u64> {
+        &self.group_instances
     }
 
     /// Every address the map keeps to read its data again (service groups and their layers'
@@ -4143,6 +4167,7 @@ impl Map {
     pub fn add_service_group(&mut self, mut group: ServiceGroup) -> u32 {
         group.id = self.next_id();
         let id = group.id;
+        self.group_instances.insert(id, next_layer_instance());
         self.service_groups.push(group);
         id
     }
@@ -4155,6 +4180,7 @@ impl Map {
         let snap = has_children.then(|| self.snapshot_group_outlines());
         group.id = self.next_id();
         let id = group.id;
+        self.group_instances.insert(id, next_layer_instance());
         if group.parent.is_some_and(|p| self.group(p).is_none() || self.group_depth(p) >= MAX_GROUP_DEPTH) {
             group.parent = None;
         }
@@ -6561,6 +6587,7 @@ impl Map {
             body: _,
             next_layer_id: _,
             instance_id: _,
+            group_instances: _,
             reads_left: _,
         } = self;
         let mut out = Vec::new();
@@ -8555,6 +8582,9 @@ mod tests {
             let mut src = source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, Box::new(Applies(handle, applies)));
             src.limit = 50;
             assert_eq!(src.query_sample("week = 1", &ds.fields), Some((Some(400), 50, applies)), "{applies:?}");
+            // Rows RustGIS wrote are counted here too, not only by the layer (#5796).
+            src.count_written(0, 1);
+            assert_eq!(src.query_sample("week = 1", &ds.fields), Some((Some(399), 50, applies)), "{applies:?}");
         }
     }
 

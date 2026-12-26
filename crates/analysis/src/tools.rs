@@ -5391,19 +5391,25 @@ fn convex_hull(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             &features,
             PARALLEL_FEATURES,
             || (),
-            |_, _, (_, g)| {
-                let (these, passed, past) = points(g);
+            |_, _, (f, own)| {
+                let (these, passed, past) = points(own);
                 // A feature with no point to give has no hull: none is written for it.
                 let hull = (!these.is_empty()).then(|| geo::MultiPoint::new(these).convex_hull());
-                Ok::<_, String>((passed, past, hull))
+                let mut flat = 0usize;
+                let made = match hull.and_then(|hull| shape(hull, &mut flat)) {
+                    Some((g, places)) => Some((g, values_at(*f, own, &places)?)),
+                    None => None,
+                };
+                Ok::<_, String>((passed, past, flat, made))
             },
         )?;
-        for ((f, own), (passed, past, hull)) in features.iter().zip(hulls) {
+        for ((f, _), (passed, past, line, made)) in features.iter().zip(hulls) {
+            crate::control::check()?;
             gaps += passed;
             poles += past;
-            match hull.and_then(|hull| shape(hull, &mut flat)) {
-                Some((g, places)) => {
-                    let zm = values_at(*f, own, &places)?;
+            flat += line;
+            match made {
+                Some((g, zm)) => {
                     lost += usize::from(f.zm().is_some() && zm.is_none());
                     out.push_next_shape(crate::heights::shape(g, zm, TOOL)?, f.values().map(|v| v.to_value()).collect());
                 }

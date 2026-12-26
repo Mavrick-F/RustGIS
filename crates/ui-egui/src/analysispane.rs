@@ -397,7 +397,22 @@ pub struct Job {
     section: &'static str,
     /// Stops it, and counts its progress.
     control: std::sync::Arc<rustgis_engine::analysis::control::Control>,
+    /// The recording it was started in: its step goes to no other.
+    recording: Option<u64>,
     kind: JobKind,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Job {
+    /// Its name, when it will add a step to the active recording as it lands.
+    pub(crate) fn recorded_name(&self, app: &RustGisApp) -> Option<&'static str> {
+        let recorded = self.recording.is_some() && self.recording == app.current_recording_gen() && !self.control.is_cancelled();
+        let records = match &self.kind {
+            JobKind::Tool { .. } => true,
+            JobKind::Raster { command, params, .. } => app.records_command(command, params),
+        };
+        (recorded && records).then_some(self.name)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1971,7 +1986,7 @@ fn start(app: &mut RustGisApp, command: &'static str, name: &'static str, p: Val
     };
     match kind {
         Ok(kind) => {
-            app.workflow.job = Some(Job { name, section: app.workflow.section, control, kind });
+            app.workflow.job = Some(Job { name, section: app.workflow.section, control, recording: app.current_recording_gen(), kind });
             (app.workflow.result, app.workflow.error) = (None, None);
         }
         Err(e) => show(app, Err(e)),
@@ -2049,14 +2064,14 @@ pub fn land_job(app: &mut RustGisApp) -> bool {
         }
         JobKind::Tool { id, slot } => {
             let Some(done) = take(&slot) else { return false };
-            let r = gp::tool_complete(&mut app.session, id, done).and_then(|_| app.finish_gp(id));
+            let r = gp::tool_complete(&mut app.session, id, done).and_then(|_| app.finish_gp(id, job.recording));
             show_job(app, job.section, r, mark);
         }
         JobKind::Raster { id, command, params, admitted, slot } => match take(&slot) {
             // Added by its command, as if it had run here.
             Some(Ok(made)) => match workflows::raster_land(&mut app.session, id, made) {
                 Ok(true) => {
-                    let result = app.finish_raster(command, id, &admitted, &params);
+                    let result = app.finish_raster(command, id, &admitted, &params, job.recording);
                     show_job(app, job.section, result, mark);
                 }
                 Ok(false) => dropped(app, job.section, job.name),
@@ -8797,6 +8812,36 @@ mod tests {
         assert!(app.workflow.result.as_ref().is_some_and(|r| r["classTable"].is_string()), "{:?}", app.workflow.result);
         assert_eq!(app.session.map().layers.len(), layers + 1);
         assert_eq!(app.session.project.tables.len(), tables + 1);
+    }
+
+    /// A workflow started before Record Task leaves no step in the recording it lands in. One started
+    /// in it does, and Stop Recording waits for it (#5806).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_background_workflow_goes_only_to_the_recording_it_was_started_in() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let land = |app: &mut RustGisApp| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while land_job(app) {
+                assert!(std::time::Instant::now() < end, "the run never landed");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the workflow to land, as above
+            }
+            assert!(app.workflow.error.is_none(), "{:?}", app.workflow.error);
+        };
+        let rasterize = |cell: u32| json!({"layer": "Countries", "field": "name", "cellSize": cell});
+        app.run("raster.rasterize", rasterize(5)).unwrap();
+        app.run("ui.taskRecord", json!({})).unwrap();
+        land(&mut app);
+        assert!(app.ws.recording.as_ref().unwrap().is_empty(), "it was started before");
+
+        app.run("raster.rasterize", rasterize(6)).unwrap();
+        let waits = app.run("ui.taskRecord", json!({"name": "Early"})).unwrap_err();
+        assert!(waits.starts_with("Polygons to Raster is still running"), "{waits}");
+        land(&mut app);
+        let steps = app.ws.recording.as_ref().unwrap();
+        assert_eq!(steps.iter().map(|s| s.params["cellSize"].as_u64()).collect::<Vec<_>>(), [Some(6)]);
+        assert_eq!(app.run("ui.taskRecord", json!({"name": "Rasters"})).unwrap()["recording"], false);
     }
 
     /// A Cancel that comes once the work is done, before the job lands, still holds: nothing is

@@ -1641,7 +1641,7 @@ pub fn clear() {
 }
 
 /// Forgets everything, as [`clear`], when a login the downloads use without a binding of their
-/// own (Earthdata, ArcGIS, Copernicus, Earth Engine) ends, or a sign-in may replace it. A read
+/// own (Earthdata, ArcGIS, Copernicus, Earth Engine, S3) or an S3 endpoint ends, or a sign-in may replace it. A read
 /// under way that answers after this is not kept either, as [`login_gone`] does for a service
 /// login.
 pub fn sign_out() {
@@ -1650,9 +1650,15 @@ pub fn sign_out() {
     clear();
 }
 
+/// A sign-out recorded and its clear not yet run: what a read landing between the two sees.
+#[cfg(test)]
+pub(crate) fn record_sign_out() {
+    SIGNED_OUT.fetch_max(crate::mbtiles::next_epoch(), Ordering::SeqCst);
+}
+
 /// Whether a read asked for at `asked_at` (an [`mbtiles::epoch`](crate::mbtiles::epoch)) began
 /// before the latest [`sign_out`].
-fn signed_out_since(asked_at: u64) -> bool {
+pub(crate) fn signed_out_since(asked_at: u64) -> bool {
     asked_at < SIGNED_OUT.load(Ordering::SeqCst)
 }
 
@@ -9322,6 +9328,62 @@ Connection: close
         wait(timeout);
         server.join().unwrap();
         assert!(matches!(get(&url, Want::Json), State::Ready(p) if matches!(p.as_ref(), Payload::Json(v) if v["read"] == 1)));
+        clear();
+    }
+
+    /// Starting, replacing or ending a signing S3 login forgets what was read before it (#5701).
+    /// So does an anonymous one with its own endpoint, which says where an address is read from;
+    /// one without reads what no connection reads.
+    #[test]
+    fn what_an_ended_s3_login_read_is_forgotten() {
+        use crate::s3::{Connection, Credentials};
+        let _turn = turn();
+        let login = |name: &str, key: Option<&str>| Connection {
+            name: name.into(),
+            endpoint: None,
+            region: String::new(),
+            buckets: vec!["ended-login".into()],
+            credentials: key.map(|key| Credentials { access_key_id: key.into(), secret_access_key: "secret".into(), session_token: None }),
+        };
+        let url = "s3://ended-login/read.json";
+        let read = || store_from(url, Entry::Ready(Arc::new(Payload::Json(serde_json::json!({}))), 2, None), crate::address::Reach::Local);
+        let (name, binding) = ("ended-login", "00000000000057a1");
+
+        read();
+        crate::s3::connect(login(name, Some("FIRSTKEY"))).unwrap();
+        assert!(peek(url).is_none(), "read before the first login");
+        read();
+        crate::s3::connect(login(name, Some("FIRSTKEY"))).unwrap();
+        assert!(peek(url).is_some(), "the same login again changes nothing");
+        crate::s3::connect(login(name, Some("OTHERKEY"))).unwrap();
+        assert!(peek(url).is_none(), "other keys");
+        read();
+        assert!(crate::s3::disconnect(name));
+        assert!(peek(url).is_none(), "disconnected");
+
+        read();
+        crate::s3::connect_saved(login(name, Some("FIRSTKEY")), binding, "c1").unwrap();
+        assert!(peek(url).is_none(), "read before a saved login");
+        read();
+        crate::s3::connect_saved(login(name, Some("OTHERKEY")), binding, "c1").unwrap();
+        assert!(peek(url).is_none(), "a saved login with other keys");
+        read();
+        crate::s3::connect_saved(login("ended-login-renamed", Some("OTHERKEY")), binding, "c1").unwrap();
+        assert!(peek(url).is_none(), "a saved login under another name");
+        assert!(crate::s3::disconnect("ended-login-renamed"));
+
+        read();
+        crate::s3::connect(login(name, None)).unwrap();
+        assert!(peek(url).is_some(), "an anonymous connection starting");
+        assert!(crate::s3::disconnect(name));
+        assert!(peek(url).is_some(), "an anonymous connection ending");
+
+        let elsewhere = Connection { endpoint: Some("http://127.0.0.1:9".into()), ..login(name, None) };
+        crate::s3::connect(elsewhere).unwrap();
+        assert!(peek(url).is_none(), "an anonymous endpoint starting");
+        read();
+        assert!(crate::s3::disconnect(name));
+        assert!(peek(url).is_none(), "an anonymous endpoint ending");
         clear();
     }
 

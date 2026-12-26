@@ -132,6 +132,12 @@ fn postgis_time_zone_live() {
     let ds = |s: &Session| s.map().layer(id).unwrap().dataset.clone();
     let short = ds(&s).fields.iter().position(|f| f.name == "short").unwrap();
     assert_eq!(ds(&s).value(row, short).to_string(), "2026-01-05T20:30:01Z");
+    // The end of 9999 in Chicago is in 10000 in UTC, which can't be read back: nothing is saved.
+    s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": "short", "value": "9999-12-31T23:59:59"})).unwrap();
+    let refused = s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap_err();
+    assert!(refused.contains("'short'") && refused.contains("America/Chicago") && refused.contains("Nothing was saved"), "{refused}");
+    assert_eq!(held(&format!("SELECT short::text FROM public.{table} WHERE id = 1")), ["2026-01-05 20:30:01+00"]);
+    s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": "short", "value": "2026-01-05T20:30:01Z"})).unwrap();
     let mut copy = ds(&s).features.row(row).unwrap().to_feature();
     let key = ds(&s).fields.iter().position(|f| f.name == "id").unwrap();
     copy.attrs[key] = rustgis_data::Value::Int(9);

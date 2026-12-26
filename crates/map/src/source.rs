@@ -3383,7 +3383,7 @@ impl SourceLayer {
     pub fn query_sample(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<(Option<u64>, usize, Option<Applied>)> {
         let h = self.handle.as_ref()?;
         let most = self.view_limit();
-        let count = h.info().count;
+        let count = self.info().and_then(|i| i.count);
         let query = Query { text: query.to_string(), fields: fields.to_vec(), env: Default::default() };
         let crowded = count.is_none_or(|c| c > most as u64) || self.sampled().is_some();
         (crowded && window::walked(h.as_ref(), &query).is_none()).then(|| (count, most, window::narrows(h.as_ref(), &query)))
@@ -3505,6 +3505,7 @@ impl SourceLayer {
     /// name-based reader keeps their order, even after the layer's schema has changed.
     pub fn reopen(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
         self.handle = None;
+        self.conversion_info = None;
         self.opening = None;
         self.pending = None;
         self.clear_error();
@@ -3522,6 +3523,34 @@ impl SourceLayer {
         self.forget_read_notes();
         self.reset();
         self.open_for_fields(fields)
+    }
+
+    /// RustGIS wrote `inserted` new rows to the source's table and deleted `deleted`: its count
+    /// and the saved count follow, without opening it again. Rows others removed stay counted as
+    /// they were, so the next opening still reports them.
+    pub fn count_written(&mut self, inserted: u64, deleted: u64) {
+        let follow = |n: u64| n.saturating_add(inserted).saturating_sub(deleted);
+        self.saved_count = self.saved_count.map(follow);
+        if inserted == deleted {
+            return;
+        }
+        if let Some(mut info) = self.info().filter(|i| i.count.is_some()).cloned() {
+            info.count = info.count.map(follow);
+            self.conversion_info = Some(info);
+        }
+    }
+
+    /// Takes the count and the saved count of `live`, which reads the same opening
+    /// ([`SourceLayer::same_opening`]): Undo doesn't take back what [`SourceLayer::count_written`]
+    /// counted, as the rows stay in the table.
+    pub(crate) fn take_counts(&mut self, live: &SourceLayer) {
+        self.saved_count = live.saved_count;
+        self.saved_count_checked = live.saved_count_checked;
+        let count = live.info().and_then(|i| i.count);
+        if let Some(mut info) = self.info().filter(|i| i.count != count).cloned() {
+            info.count = count;
+            self.conversion_info = Some(info);
+        }
     }
 
     /// Leaves a read under way to the layer this one was copied from, which takes it when it

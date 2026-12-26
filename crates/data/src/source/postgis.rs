@@ -2468,16 +2468,17 @@ fn becomes_a_moment(v: &Value, column: &str) -> bool {
 }
 
 /// What the columns of `asked` (the layer's fields) hold, from a row that returns each as text in
-/// their order, starting at `first`.
-fn moments_held(r: &postgres::Row, first: usize, asked: &[usize]) -> Vec<(usize, crate::date::DateTime)> {
-    let read = |(n, field): (usize, &usize)| {
-        let text = r.try_get::<_, Option<String>>(first + n).ok().flatten();
-        match super::server_date(text.as_deref(), FieldType::DateTime, &mut Vec::new(), 0) {
-            Value::DateTime(t) => Some((*field, t)),
-            _ => None,
+/// their order, starting at `first`; the field of one RustGIS can't read back, if any.
+fn moments_held(r: &postgres::Row, first: usize, asked: &[usize]) -> std::result::Result<Vec<(usize, crate::date::DateTime)>, usize> {
+    let mut held = Vec::with_capacity(asked.len());
+    for (n, &field) in asked.iter().enumerate() {
+        let Some(text) = r.try_get::<_, Option<String>>(first + n).ok().flatten() else { continue };
+        match super::server_date(Some(&text), FieldType::DateTime, &mut Vec::new(), 0) {
+            Value::DateTime(t) => held.push((field, t)),
+            _ => return Err(field),
         }
-    };
-    asked.iter().enumerate().filter_map(read).collect()
+    }
+    Ok(held)
 }
 
 /// Whether a column of this type (as `format_type` names it) holds moments: `timestamp with time
@@ -2895,7 +2896,10 @@ impl PostgisSource {
                 if back.is_empty() {
                     t.execute(sql.as_str(), &refs(&params))?;
                 } else if let Some(r) = t.query_opt(format!("{sql} RETURNING {}", back.join(", ")).as_str(), &refs(&params))? {
-                    let held = moments_held(&r, 0, &asked);
+                    let held = match moments_held(&r, 0, &asked) {
+                        Ok(held) => held,
+                        Err(field) => return Ok(Err(self.moment_refused(&what(0, true, f), fields.get(field)))),
+                    };
                     saved.moments.extend(held.into_iter().map(|(field, t)| (super::edits::SavedRow::Updated(f.id), field, t)));
                 }
                 saved.updated += 1;
@@ -2941,7 +2945,10 @@ impl PostgisSource {
                 };
                 let r = t.query_one(sql.as_str(), &refs(&params))?;
                 let id: i64 = r.try_get(0)?;
-                let held = moments_held(&r, 1, &asked);
+                let held = match moments_held(&r, 1, &asked) {
+                    Ok(held) => held,
+                    Err(field) => return Ok(Err(self.moment_refused(&what(n, false, f), fields.get(field)))),
+                };
                 saved.moments.extend(held.into_iter().map(|(field, t)| (super::edits::SavedRow::Inserted(n), field, t)));
                 saved.inserted.push((f.id, id.cast_unsigned()));
                 written.push(id);
@@ -2961,6 +2968,18 @@ impl PostgisSource {
         })?;
         // Refused: rolled back, nothing saved.
         outcome.map_err(DataError::Format)
+    }
+
+    /// Why [`Self::save`] refuses a date-time of `what`: in its field's zone it is a moment past the
+    /// years RustGIS reads (the end of 9999 in Chicago is in 10000 in UTC), so it would be lost.
+    fn moment_refused(&self, what: &str, field: Option<&Field>) -> String {
+        let name = field.map(|f| crate::io::dbf_notice_name(&f.name)).unwrap_or_default();
+        let zone = field.and_then(|f| f.zone).map_or("UTC", |z| z.name());
+        format!(
+            "{}: a date-time in '{name}' of {what}, taken as {zone} time, is outside the years 1 to 9999 in UTC, which RustGIS can't read back. \
+             Nothing was saved. Give it a time further inside those years, or a zone of its own (Z)",
+            self.table.label()
+        )
     }
 
     /// Why [`Self::save`] refuses to write `what`'s edited shape: the table holds heights or

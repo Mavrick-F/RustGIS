@@ -256,23 +256,16 @@ impl PartialEq for RowRef<'_> {
 impl serde::Serialize for RowRef<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        /// One of the two lists, counted with the document's geometry.
-        struct PerVertex<'a>(&'a [f64]);
-        impl serde::Serialize for PerVertex<'_> {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                crate::geometry_limit::write_values(self.0, s)
-            }
-        }
-        let (z, m) = self.zm().map_or((None, None), |zm| (zm.z(), zm.m()));
+        let (z, m) = PerVertex::lists(self.zm());
         let mut st = s.serialize_struct("Feature", 3 + usize::from(z.is_some()) + usize::from(m.is_some()))?;
         st.serialize_field("id", &self.id())?;
         st.serialize_field("geometry", &self.geometry())?;
         st.serialize_field("attrs", &self.saved_values())?;
         if let Some(z) = z {
-            st.serialize_field("z", &PerVertex(z))?;
+            st.serialize_field("z", &z)?;
         }
         if let Some(m) = m {
-            st.serialize_field("m", &PerVertex(m))?;
+            st.serialize_field("m", &m)?;
         }
         st.end()
     }
@@ -298,19 +291,67 @@ struct Saved {
     /// has one requires `feature-heights`.
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(with = "Option<Vec<Option<f64>>>"))]
-    z: Option<SavedPerVertex>,
+    z: Option<PerVertex<'static>>,
     /// The measure (M) of each vertex, as `z` gives the heights.
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(with = "Option<Vec<Option<f64>>>"))]
-    m: Option<SavedPerVertex>,
+    m: Option<PerVertex<'static>>,
 }
 
-/// One of `z` and `m` as read: `null` as NaN.
-struct SavedPerVertex(Vec<f64>);
+/// The heights (`z`) or the measures (`m`) of a geometry's vertices as they are saved beside it: a
+/// number for each vertex in vertex order, `null` for one without. Counted with the document's
+/// geometry.
+#[derive(Clone, Debug)]
+pub struct PerVertex<'a>(std::borrow::Cow<'a, [f64]>);
 
-impl<'de> serde::Deserialize<'de> for SavedPerVertex {
+impl<'a> PerVertex<'a> {
+    /// The two lists `zm` is saved as, each only when it has it.
+    pub fn lists(zm: Option<&'a Zm>) -> (Option<Self>, Option<Self>) {
+        let list = |values: &'a [f64]| PerVertex(values.into());
+        zm.map_or((None, None), |zm| (zm.z().map(list), zm.m().map(list)))
+    }
+
+    /// The list on its own, for a saved item that outlives the row.
+    pub fn into_owned(self) -> PerVertex<'static> {
+        PerVertex(self.0.into_owned().into())
+    }
+
+    /// The shape saved as `geometry` with `z` and `m`. Lists that aren't one value for each
+    /// vertex of the geometry are refused, never fitted: there is no telling which vertices they
+    /// are of.
+    pub fn shape(geometry: Option<Geometry>, z: Option<Self>, m: Option<Self>) -> Result<Option<Shape>, String> {
+        if z.is_none() && m.is_none() {
+            return Ok(geometry.map(Shape::flat));
+        }
+        let refused = |why: &dyn std::fmt::Display| format!("its z or m values can't be read: {why}");
+        let geometry = geometry.ok_or_else(|| refused(&"it has no geometry"))?;
+        let (mut z, m) = (z.map(|z| z.0.into_owned()), m.map(|m| m.0));
+        // `Zm` keeps both in one list, the measures after the heights: room for them is asked
+        // for here, where running out is an error of the read and not the end of the program.
+        if let (Some(z), Some(m)) = (&mut z, &m) {
+            z.try_reserve_exact(m.len()).map_err(|_| "not enough memory to store the geometry")?;
+        }
+        let zm = Zm::new(z, m.map(std::borrow::Cow::into_owned)).map_err(|e| refused(&e))?;
+        Shape::with_zm(geometry, zm).map(Some).map_err(|e| refused(&e))
+    }
+}
+
+/// Equal when every value has the same bits, as two [`Zm`] are.
+impl PartialEq for PerVertex<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&*other.0).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+}
+
+impl serde::Serialize for PerVertex<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        crate::geometry_limit::write_values(&self.0, s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PerVertex<'static> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        crate::geometry_limit::values(d).map(SavedPerVertex)
+        crate::geometry_limit::values(d).map(|values| PerVertex(values.into()))
     }
 }
 
@@ -320,20 +361,8 @@ impl<'de> serde::Deserialize<'de> for Feature {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Feature, D::Error> {
         use serde::de::Error as _;
         let Saved { id, geometry, attrs, z, m } = Saved::deserialize(d)?;
-        if z.is_none() && m.is_none() {
-            return Ok(Feature::new(id, geometry, attrs));
-        }
-        let refused = |why: &dyn std::fmt::Display| D::Error::custom(format!("feature {id}: its z or m values can't be read: {why}"));
-        let geometry = geometry.ok_or_else(|| refused(&"it has no geometry"))?;
-        let (mut z, m) = (z.map(|z| z.0), m.map(|m| m.0));
-        // `Zm` keeps both in one list, the measures after the heights: room for them is asked
-        // for here, where running out is an error of the read and not the end of the program.
-        if let (Some(z), Some(m)) = (&mut z, &m) {
-            z.try_reserve_exact(m.len()).map_err(|_| D::Error::custom("not enough memory to store the geometry"))?;
-        }
-        let zm = Zm::new(z, m).map_err(|e| refused(&e))?;
-        let shape = Shape::with_zm(geometry, zm).map_err(|e| refused(&e))?;
-        Ok(Feature::with_shape(id, Some(shape), attrs))
+        let shape = PerVertex::shape(geometry, z, m).map_err(|e| D::Error::custom(format!("feature {id}: {e}")))?;
+        Ok(Feature::with_shape(id, shape, attrs))
     }
 }
 

@@ -2712,6 +2712,19 @@ fn sizing_by_a_field_with_one_value_asks_for_bounds() {
     assert!(err.contains("max (5) must be above min (5)"), "{err}");
 }
 
+/// Proportional Symbols by a field with one value in every row list that value once, at the size
+/// the map draws every feature (#5809).
+#[test]
+fn proportional_symbols_of_one_value_have_one_legend_row() {
+    let mut s = world();
+    s.run("edit.addField", &json!({"layer": "Cities", "name": "flat", "type": "double"})).unwrap();
+    s.run("edit.calculateField", &json!({"layer": "Cities", "field": "flat", "expression": "5"})).unwrap();
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "proportional", "field": "flat"})).unwrap();
+    let l = s.map().layer_by_name("Cities").unwrap();
+    let rows: Vec<(String, f32)> = l.renderer.legend().into_iter().map(|e| (e.label, e.symbol.size)).collect();
+    assert_eq!(rows, [("5".to_string(), l.renderer.symbol_for(&l.dataset, 0).size)]);
+}
+
 /// Proportional Symbols take their marker sizes and the values they stand for from
 /// `layer.symbology`, keep the sizes when applied again on the same field, and `layer.sizeBy`
 /// changes them; what doesn't fit is refused without an undo step (#3387).
@@ -2733,7 +2746,7 @@ fn proportional_symbols_take_the_sizes_they_are_given() {
     assert_eq!(set(&s), (lo, hi, 2.0, 40.0));
     let legend = s.map().layer_by_name("Cities").unwrap().renderer.legend();
     let sizes: Vec<f32> = legend.iter().map(|e| e.symbol.size).collect();
-    assert_eq!(sizes, [2.0, 2.0 + 38.0 * 0.707, 40.0]);
+    assert_eq!(sizes, [2.0, 2.0 + 38.0 * 0.5_f32.sqrt(), 40.0]);
     // Applied again on the same field, the sizes stay; values given are taken.
     s.run("layer.symbology", &json!({"layer": "Cities", "type": "proportional", "min": 0, "max": 2e7})).unwrap();
     assert_eq!(set(&s), (0.0, 2e7, 2.0, 40.0));
@@ -11468,6 +11481,25 @@ fn a_coded_domain_refuses_codes_it_would_leave_out() {
         Some(rustgis_map::design::DomainKind::Coded(pairs)) => assert_eq!(pairs.len(), 2),
         other => panic!("{other:?}"),
     }
+}
+
+/// #5851: a domain is coded values or a range, so neither is left out without a word.
+#[test]
+fn a_domain_refuses_coded_values_beside_a_range() {
+    let mut s = world();
+    s.run("layer.template", &json!({"template": "routes", "name": "Roads"})).unwrap();
+    let domains = |s: &Session| s.map().layer_by_name("Roads").unwrap().design.domains.clone();
+    let coded = json!([["paved", "Paved"]]);
+    for (min, max) in [(json!(0), json!(null)), (json!(null), json!(5)), (json!(0), json!(5))] {
+        let p = json!({"layer": "Roads", "field": "surface", "coded": coded, "min": min, "max": max});
+        assert_eq!(s.run("data.domain", &p).unwrap_err(), "give coded values, or min and max, not both", "{p}");
+    }
+    let p = json!({"layer": "Roads", "field": "surface", "coded": "paved=Paved", "min": 0, "max": 5});
+    assert_eq!(s.run("data.domain", &p).unwrap_err(), "coded is a list of [code, description] pairs");
+    assert!(domains(&s).is_empty(), "a refused domain isn't set");
+    // A null is a parameter not given.
+    s.run("data.domain", &json!({"layer": "Roads", "field": "surface", "coded": coded, "min": null, "max": null})).unwrap();
+    assert_eq!(domains(&s).len(), 1);
 }
 
 #[test]

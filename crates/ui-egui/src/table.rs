@@ -11,7 +11,6 @@ use std::sync::Weak;
 use egui::{Sense, Stroke, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
 use rustgis_engine::cmd::design::layer_delete_disabled;
-use rustgis_engine::data::value::cmp_values;
 use rustgis_engine::data::{Dataset, Field, ValueRef};
 use serde_json::{Value, json};
 
@@ -351,11 +350,107 @@ struct RowOrder {
     /// Selection participates only in the selected-only view.
     selection: Option<Vec<usize>>,
     indices: Vec<usize>,
+    /// What to say of a sort on the frame that failed, leaving `indices` as they came: the next
+    /// frame says it, and the headers then show no sort ([`RowOrder::failure`]).
+    failed: Option<String>,
+    /// The order `indices` are in: `sort`, or until a sort running off the frame lands, the order
+    /// shown before it (empty for the rows as they come). `None` when they are in no order the
+    /// headers can say: kept from before an edit changed the values they were sorted by, or from
+    /// before a column they were sorted by was hidden.
+    #[cfg(not(target_arch = "wasm32"))]
+    sorted: Option<Vec<(usize, bool)>>,
+    /// The sort of `indices` running off the frame, for `sort`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: Option<SortJob>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Rows the table sorts within a frame: a sort of more runs on a thread of its own on the desktop,
+/// so the window isn't held (a frame of about 2 s for 3.2 million rows). Below this a sort takes a
+/// few milliseconds.
+const SORT_ON_FRAME: usize = 50_000;
+
+#[cfg(not(target_arch = "wasm32"))]
+/// A sort of the table's rows running off the frame, until it lands in `slot`. Dropped (another
+/// sort asked, the table closed or Cancel), it is told to stop.
+struct SortJob {
+    slot: crate::Slot<Result<Vec<usize>, SortStopped>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for SortJob {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Why a sort off the frame gave no rows.
+enum SortStopped {
+    /// Told to stop.
+    Cancelled,
+    /// What to say of it: the system refused it a thread, or a bug in RustGIS, said as
+    /// [`crate::bug`] says it.
+    Failed(String),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// A thread refused ends the sort as a failure, with what [`crate::work_off_frame`] says of it: the
+/// rows aren't sorted on the frame instead, which would hold the window as long as the thread was
+/// to take.
+impl From<String> for SortStopped {
+    fn from(said: String) -> Self {
+        Self::Failed(said)
+    }
+}
+
+/// Sorts `rows` of `ds` by the columns and directions of `sort`, on this thread. A column is
+/// compared only where those before it tie, and rows that tie on every one keep the table's order.
+/// No Cancel reaches the window's thread, so it runs to the end; what it gives back says why it
+/// didn't (a sort thread that stopped unexpectedly), the rows then left as they came.
+fn sort_on_frame(ds: &Dataset, rows: &mut [usize], sort: &[(usize, bool)]) -> Result<(), String> {
+    sort_by_columns(rows, sort, |r, c| ds.value(r, c)).map_err(|e| e.to_string())
+}
+
+/// [`value::sort_rows`](rustgis_engine::data::value::sort_rows) by the columns and directions of
+/// `sort`, `value(row, column)` reading a cell.
+fn sort_by_columns<'a>(
+    rows: &mut [usize],
+    sort: &[(usize, bool)],
+    value: impl Fn(usize, usize) -> ValueRef<'a>,
+) -> rustgis_engine::data::Result<()> {
+    let descending: Vec<bool> = sort.iter().map(|&(_, asc)| !asc).collect();
+    rustgis_engine::data::value::sort_rows(rows, &descending, |k, r| sort.get(k).map_or(ValueRef::Null, |&(c, _)| value(r, c)))
+}
+
+/// Starts sorting `rows` of `ds` by `sort` on a thread of its own; the rows are shared with the
+/// thread, not copied, while it runs. The sort uses the threads there are and looks at the job's
+/// stop between its runs.
+#[cfg(not(target_arch = "wasm32"))]
+fn sort_off_frame(ds: &Dataset, mut rows: Vec<usize>, sort: Vec<(usize, bool)>) -> SortJob {
+    let job = SortJob { slot: crate::Slot::default(), stop: std::sync::Arc::default() };
+    let (slot, stop, features) = (job.slot.clone(), job.stop.clone(), ds.features.clone());
+    crate::work_off_frame("rustgis-table-sort", &job.slot, move || {
+        let _stop = rustgis_engine::data::progress::also_stop_when(stop);
+        let sorted =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sort_by_columns(&mut rows, &sort, |r, c| features.value(r, c))));
+        let landed = match sorted {
+            Ok(Ok(())) => Ok(rows),
+            Ok(Err(rustgis_engine::data::DataError::Cancelled)) => Err(SortStopped::Cancelled),
+            Ok(Err(e)) => Err(SortStopped::Failed(e.to_string())),
+            Err(payload) => Err(SortStopped::Failed(crate::bug(tl!("Sorting the table"), payload.as_ref()))),
+        };
+        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(landed);
+    });
+    job
 }
 
 impl RowOrder {
     /// Reuses the row indices until their inputs change. An unsorted, unfiltered view uses the
-    /// selection slice directly, or returns None to display the dataset's rows in place.
+    /// selection slice directly, or returns None to display the dataset's rows in place. A sort of
+    /// many rows runs off the frame on the desktop ([`SORT_ON_FRAME`]): until it lands the rows
+    /// are shown in the order they were, where they are the same rows, else as they come.
     fn displayed<'a>(
         cache: &'a mut Option<Self>,
         ds: &Dataset,
@@ -394,23 +489,137 @@ impl RowOrder {
                     })
                 });
             }
-            if !sort.is_empty() {
-                indices.sort_by(|a, b| {
-                    // A column is compared only where those before it tie, and rows that tie on
-                    // every one keep the table's order. Not `Value`'s `partial_cmp`, which isn't a
-                    // total order: see `cmp_values`.
-                    sort.iter()
-                        .map(|&(c, asc)| {
-                            let o = cmp_values(ds.value(*a, c), ds.value(*b, c));
-                            if asc { o } else { o.reverse() }
-                        })
-                        .find(|o| o.is_ne())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
+            #[cfg(not(target_arch = "wasm32"))]
+            let (mut sorted, mut pending) = (Some(Vec::new()), None);
+            let mut failed = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            let off_frame = !sort.is_empty() && indices.len() > SORT_ON_FRAME;
+            #[cfg(target_arch = "wasm32")]
+            let off_frame = false;
+            if off_frame {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    // The same rows as before: the same rows read, or all of them (or the same
+                    // selected ones), unfiltered, as many as before.
+                    let same_rows = cache.take().filter(|b| {
+                        b.filter == filter
+                            && b.folded == folded
+                            && b.selection.as_deref() == selection
+                            && b.indices.len() == indices.len()
+                            && (b.source.ptr_eq(&source) || filter.is_empty())
+                    });
+                    pending = Some(sort_off_frame(ds, indices.clone(), sort.to_vec()));
+                    if let Some(mut b) = same_rows {
+                        indices = std::mem::take(&mut b.indices);
+                        // Rows kept from before an edit aren't sorted by the values now.
+                        sorted = b.sorted.take().filter(|_| b.source.ptr_eq(&source));
+                    }
+                }
+            } else if !sort.is_empty() {
+                match sort_on_frame(ds, &mut indices, sort) {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Ok(()) => sorted = Some(sort.to_vec()),
+                    #[cfg(target_arch = "wasm32")]
+                    Ok(()) => {}
+                    // The rows as they came, until the next frame says so ([`Self::failed`]).
+                    Err(said) => failed = Some(said),
+                }
             }
-            *cache = Some(Self { source, sort: sort.to_vec(), filter, folded, selection: selection.map(<[usize]>::to_vec), indices });
+            *cache = Some(Self {
+                source,
+                sort: sort.to_vec(),
+                filter,
+                folded,
+                selection: selection.map(<[usize]>::to_vec),
+                indices,
+                failed,
+                #[cfg(not(target_arch = "wasm32"))]
+                sorted,
+                #[cfg(not(target_arch = "wasm32"))]
+                pending,
+            });
         }
         cache.as_ref().map(|order| order.indices.as_slice())
+    }
+
+    /// Takes the rows a sort off the frame sorted, once it lands, for `ds`, the rows it sorted, and
+    /// `sort`, the order the headers ask for: one asked for since is left to be replaced. A sort
+    /// that failed leaves the rows as shown, and `sort` says their order. Gives back what to say
+    /// of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn land(cache: &mut Option<Self>, ds: &Dataset, sort: &mut Vec<(usize, bool)>) -> Option<String> {
+        let order = cache.as_mut().filter(|order| order.source.ptr_eq(&ds.features.allocation_key()) && order.sort == *sort)?;
+        let landed = order.pending.as_ref()?.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()?;
+        match landed {
+            Ok(rows) => {
+                order.pending = None;
+                order.indices = rows;
+                order.sorted = Some(order.sort.clone());
+                None
+            }
+            Err(SortStopped::Cancelled) => {
+                Self::keep_shown(cache, sort);
+                None
+            }
+            Err(SortStopped::Failed(said)) => {
+                Self::keep_shown(cache, sort);
+                Some(said)
+            }
+        }
+    }
+
+    /// Stops the sort running off the frame, leaving the rows as shown, and makes `sort`, the order
+    /// the headers say, theirs; rows in no order they can say are shown as they come instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn keep_shown(cache: &mut Option<Self>, sort: &mut Vec<(usize, bool)>) {
+        let Some(order) = cache.as_mut() else { return };
+        order.pending = None;
+        match order.sorted.clone() {
+            Some(shown) => {
+                order.sort.clone_from(&shown);
+                *sort = shown;
+            }
+            None => {
+                sort.clear();
+                *cache = None;
+            }
+        }
+    }
+
+    /// Says a sort on the frame that failed, if one did: the rows are as they came, so the headers,
+    /// `sort`, show no sort, unless another has been asked for since, which replaces it.
+    fn failure(cache: &mut Option<Self>, sort: &mut Vec<(usize, bool)>) -> Option<String> {
+        let order = cache.as_mut()?;
+        let said = order.failed.take()?;
+        if order.sort == *sort {
+            sort.clear();
+            *cache = None;
+        }
+        Some(said)
+    }
+
+    /// Whether a sort runs off the frame: started and not yet finished.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sorting(cache: &Option<Self>) -> bool {
+        cache
+            .as_ref()
+            .and_then(|order| order.pending.as_ref())
+            .is_some_and(|job| job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Whether the attribute table's rows are being sorted off the frame (shown with its Cancel).
+pub(crate) fn sorting(app: &RustGisApp) -> bool {
+    RowOrder::sorting(&app.table.row_order)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Stops the table's sort running off the frame: the rows stay in the order shown, and the column
+/// headers say that order.
+pub(crate) fn cancel_sort(app: &mut RustGisApp) {
+    if app.table.row_order.as_ref().is_some_and(|order| order.pending.is_some()) {
+        RowOrder::keep_shown(&mut app.table.row_order, &mut app.table.sort);
     }
 }
 
@@ -602,7 +811,7 @@ pub(crate) fn prune_views(app: &mut RustGisApp) {
         app.table.stats = None;
         drop_editing(app);
         if let Some(tab) = app.table.tab.take() {
-            notify_stranded(app, &stranded_text(&tab.typed));
+            notify_unwritten(app, &stranded_text(&tab.typed), Unwritten::NoNextCell);
         }
         app.table.renaming = None;
         app.table.sort.clear();
@@ -866,6 +1075,9 @@ struct CellEdit {
     text: String,
     /// The text it opened with: left as it was, nothing is written (a null stays null).
     was: String,
+    /// Typed in since it opened: what it holds is then compared with what is stored, which a
+    /// save may have changed meanwhile, not with `was`.
+    touched: bool,
     /// Just opened: the editor takes the keyboard focus this frame. Taken every frame, Enter
     /// couldn't let it go and nothing was ever kept (#1182).
     focus: bool,
@@ -873,6 +1085,8 @@ struct CellEdit {
     early: Option<Early>,
     /// The keys pressed before this box could take them.
     typed: Vec<egui::Event>,
+    /// The frames [`hold_typing`] has kept keys for it while it waits to be drawn.
+    waited: u8,
     /// Its row's place among the rows shown, when last drawn: moved (a value saved in the
     /// background re-sorts the rows), it is scrolled to.
     place: Option<usize>,
@@ -928,6 +1142,83 @@ fn take_typing(events: &mut Vec<egui::Event>) -> Vec<egui::Event> {
     typed
 }
 
+/// The most frames a box not drawn yet has keys kept for it. Scrolling to its row takes one or
+/// two; should it never show, the keyboard is the app's again.
+const WAIT_FRAMES: u8 = 8;
+
+/// Keeps a frame's typing for the box Tab, or a row re-sorted, is about to draw: until its row is
+/// scrolled into view no widget has the keyboard, so it would be lost, or taken as shortcuts.
+/// Called before the shortcuts, by the main window's or (`in_window`) the table's own.
+pub(crate) fn hold_typing(app: &mut RustGisApp, ctx: &egui::Context, in_window: bool) {
+    // Only where the table is about to be drawn, and not once a press has moved the user on.
+    let here = in_window == (app.table.window.out && !ctx.embed_viewports());
+    if !here || app.chrome.is_some() || app.ui.backstage || !shown(app) || ctx.input(|i| i.pointer.any_pressed()) {
+        return;
+    }
+    // The Tab arm needs no limit of its own: the next draw of the table takes the Tab.
+    let (held, key, fid, col) = match (&mut app.table.tab, &mut app.table.editing) {
+        (Some(t), _) => (&mut t.typed, t.view, t.fid, t.col),
+        (None, Some(e)) if e.focus && e.early.is_some() && e.waited < WAIT_FRAMES => {
+            e.waited += 1;
+            (&mut e.typed, e.view, e.fid, e.col)
+        }
+        // The box didn't show in time. The app gets the keys from here on, so what was kept isn't
+        // replayed later, after them, nor does the box take the focus from another: undrawn, it
+        // is closed as one scrolled out of view, what it holds kept.
+        (None, Some(e)) if e.focus && e.early.is_some() => {
+            (e.focus, e.early) = (false, None);
+            let kept = std::mem::take(&mut e.typed);
+            notify_unwritten(app, &stranded_text(&kept), Unwritten::Late);
+            return;
+        }
+        _ => return,
+    };
+    // Another box has the keyboard (the filter clicked): the typing is its. Focus still on the
+    // cell Tab left doesn't count: that box isn't drawn again, so the typing is held.
+    if ctx.memory(|m| m.focused()).is_some_and(|f| f != egui::Id::unique(("table_cell", key, fid, col))) {
+        return;
+    }
+    // An open menu closes on Escape: that one isn't the box's.
+    let menu = egui::Popup::is_any_open(ctx);
+    let escape = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Escape, .. });
+    let mut typed = ctx.input_mut(|i| {
+        let (typed, shortcuts): (Vec<_>, Vec<_>) =
+            take_typing(&mut i.events).into_iter().partition(|e| for_a_box(e) && !(menu && escape(e)));
+        i.events.extend(shortcuts);
+        typed
+    });
+    if !typed.is_empty() {
+        // egui has already read a Tab or an arrow here as a move of the focus.
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        held.append(&mut typed);
+    }
+}
+
+/// Whether a text box takes `event`, rather than the app: all but the Ctrl or Cmd chords that
+/// aren't about its text (Save, Open). Undo and redo are the box's, as in any focused box.
+fn for_a_box(event: &egui::Event) -> bool {
+    use egui::Key;
+    let egui::Event::Key { key, modifiers: m, .. } = event else { return true };
+    !(m.ctrl || m.command || m.mac_cmd)
+        || matches!(
+            key,
+            Key::A
+                | Key::C
+                | Key::V
+                | Key::X
+                | Key::Y
+                | Key::Z
+                | Key::Backspace
+                | Key::Delete
+                | Key::ArrowUp
+                | Key::ArrowDown
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::Home
+                | Key::End
+        )
+}
+
 /// Text committed by typing, pasting or an IME in `events`, left without a cell to go into.
 fn stranded_text(events: &[egui::Event]) -> String {
     events
@@ -939,22 +1230,68 @@ fn stranded_text(events: &[egui::Event]) -> String {
         .collect()
 }
 
-/// Reports text typed after a Tab that had no cell left to open.
-fn notify_stranded(app: &mut RustGisApp, text: &str) {
-    if !text.is_empty() {
-        let msg = crate::i18n::fmt("“{text}” wasn't written: no next cell opened after Tab.", &[("text", text)]);
-        app.session.notify(msg, true);
+/// The most characters of unwritten text a notice quotes.
+const QUOTED: usize = 60;
+
+/// `text` as a notice quotes it: only its start, when it is long (a large paste).
+fn shortened(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut start: String = chars.by_ref().take(QUOTED).collect();
+    if chars.next().is_some() {
+        start.push('…');
     }
+    start
+}
+
+/// Why text typed for a cell wasn't written.
+#[derive(Clone, Copy)]
+enum Unwritten {
+    /// Tab had no cell left to open.
+    NoNextCell,
+    /// Another cell's box replaced this one's before it was drawn.
+    Replaced,
+    /// Its box was closed before it was drawn (the table closed, another one shown).
+    Closed,
+    /// Its box wasn't drawn within [`WAIT_FRAMES`].
+    Late,
+}
+
+/// Reports `text`, typed for a cell that has no box to take it.
+fn notify_unwritten(app: &mut RustGisApp, text: &str, why: Unwritten) {
+    if text.is_empty() {
+        return;
+    }
+    let (shown, count) = (shortened(text), text.chars().count());
+    let long = count > QUOTED;
+    let count = count.to_string();
+    let values = [("text", shown.as_str()), ("count", count.as_str())];
+    let fmt = |msg| crate::i18n::fmt(msg, &values);
+    let msg = match (why, long) {
+        (Unwritten::NoNextCell, false) => fmt("“{text}” wasn't written: no next cell opened after Tab."),
+        (Unwritten::NoNextCell, true) => fmt("“{text}” ({count} characters) wasn't written: no next cell opened after Tab."),
+        (Unwritten::Replaced, false) => fmt("“{text}” wasn't written: another cell was opened first."),
+        (Unwritten::Replaced, true) => fmt("“{text}” ({count} characters) wasn't written: another cell was opened first."),
+        (Unwritten::Closed, false) => fmt("“{text}” wasn't written: its cell closed before its box showed."),
+        (Unwritten::Closed, true) => fmt("“{text}” ({count} characters) wasn't written: its cell closed before its box showed."),
+        (Unwritten::Late, false) => fmt("“{text}” wasn't written: its box didn't show in time."),
+        (Unwritten::Late, true) => fmt("“{text}” ({count} characters) wasn't written: its box didn't show in time."),
+    };
+    app.session.notify(msg, true);
 }
 
 /// Drops any open cell editor, reporting committed text buffered in it before its box could draw.
 fn drop_editing(app: &mut RustGisApp) {
     if let Some(e) = app.table.editing.take() {
-        notify_stranded(app, &stranded_text(&e.typed));
+        notify_unwritten(app, &stranded_text(&e.typed), Unwritten::Closed);
     }
 }
 
 impl CellEdit {
+    /// The text it opened with, unless it was typed in since.
+    fn opened_with(&self) -> Option<String> {
+        (!self.touched).then(|| self.was.clone())
+    }
+
     /// An edit of column `col` in its opening schema, starting from `text` and taking focus.
     /// A schema change or table replacement discards it instead of redirecting the draft.
     fn new(view: ViewKey, fid: u64, col: usize, text: String, fields: &[Field], table_instance: Option<u64>) -> CellEdit {
@@ -966,10 +1303,12 @@ impl CellEdit {
             table_instance,
             schema,
             was: text.clone(),
+            touched: false,
             text,
             focus: true,
             early: None,
             typed: Vec::new(),
+            waited: 0,
             place: None,
         }
     }
@@ -1113,7 +1452,7 @@ fn begin(app: &mut RustGisApp, ctx: &egui::Context) -> Option<(Vec<egui::Key>, O
     if app.table.tab.as_ref().is_some_and(|t| Some(t.view) != showing)
         && let Some(tab) = app.table.tab.take()
     {
-        notify_stranded(app, &stranded_text(&tab.typed));
+        notify_unwritten(app, &stranded_text(&tab.typed), Unwritten::NoNextCell);
     }
     if app.table.renaming.as_ref().is_some_and(|r| Some(r.view) != showing) {
         app.table.renaming = None;
@@ -1404,12 +1743,51 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
             });
         });
     }
+    if let Some(said) = RowOrder::failure(&mut app.table.row_order, &mut app.table.sort) {
+        app.session.notify(said, true);
+    }
+    // A sort off the frame that landed shows from this frame; one still running wakes the window
+    // to look again.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let failed = source(&app.session, &app.table.table_selection, layer_id, key).and_then(|(ds, _)| {
+            // Rows sorted by a column since hidden aren't put back in that order by Cancel.
+            if let (Some(view), Some(order)) = (app.table.views.get(&key), app.table.row_order.as_mut())
+                && order.sorted.as_ref().is_some_and(|sorted| sorted.iter().any(|&(c, _)| view.is_hidden(&ds.fields, c)))
+            {
+                order.sorted = None;
+            }
+            // Nor is a sort Cancel put back this frame, before the column was hidden.
+            if let Some(view) = app.table.views.get(&key) {
+                app.table.sort.retain(|&(c, _)| !view.is_hidden(&ds.fields, c));
+            }
+            // Not while a gesture on the rows shown is under way, so it acts on the rows it began
+            // on: a press, a drag or a release this frame, the wait for a double-click's second
+            // click, a key pressed, or a cell being edited. The window looks again meanwhile.
+            let delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+            let gesture = ui.input(|i| {
+                i.pointer.any_pressed()
+                    || i.pointer.any_down()
+                    || i.pointer.any_released()
+                    || f64::from(i.pointer.time_since_last_click()) < delay
+                    || !i.keys_down.is_empty()
+                    || i.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)))
+            });
+            if gesture || app.table.editing.is_some() {
+                return None;
+            }
+            RowOrder::land(&mut app.table.row_order, ds, &mut app.table.sort)
+        });
+        if let Some(said) = failed {
+            app.session.notify(said, true);
+        }
+    }
     // The grid borrows the data source (the toolbar's commands may have changed it) until
     // the frame's commands are resolved to what they need, below.
     let streamed = is_layer && layer_id.and_then(|id| app.session.map().layer(id)).is_some_and(|l| l.is_streamed());
     let Some((ds, selection)) = source(&app.session, &app.table.table_selection, layer_id, key) else {
         if let Some(tab) = app.table.tab.take() {
-            notify_stranded(app, &stranded_text(&tab.typed));
+            notify_unwritten(app, &stranded_text(&tab.typed), Unwritten::NoNextCell);
         }
         return;
     };
@@ -1422,6 +1800,8 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
     }
     // Text typed after a Tab that had no next cell to go to.
     let mut stranded = String::new();
+    // Text typed for a box another cell's replaced before it was drawn.
+    let mut replaced = String::new();
     // Tab's value is kept by now: the next cell opens in the rows as they are with it. A row the
     // filter now leaves out ends the editing.
     if let Some(tab) = app.table.tab.take() {
@@ -1434,7 +1814,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
         };
         // (Nothing is being edited, so there is no earlier value for this to keep.)
         if let Some(next) = next
-            && table.open_editor(next, &mut app.table.editing, &mut Vec::new(), None)
+            && table.open_editor(next, &mut app.table.editing, &mut Vec::new(), None, &mut replaced)
         {
             app.table.current = app.table.current.as_mut().and_then(|c| c.place(&table)).and_then(|at| table.cell(at, Some(next.2)));
             app.table.reveal = true;
@@ -1466,10 +1846,15 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                 // The rows are scrolled to it only by the next frame, so the box may not be drawn in
                 // this one: it takes the focus again when it is, with what is typed until then.
                 e.focus = true;
+                e.waited = 0;
                 let selected = egui::text_edit::TextEditState::load(ui.ctx(), id).and_then(|state| state.cursor.char_range());
                 e.early = Some(Early::Kept(selected));
                 e.typed = ui.input_mut(|i| take_typing(&mut i.events));
             }
+        }
+        // Moved again while still waiting to be drawn: it is scrolled to where it went.
+        if e.focus && e.early.is_some() && e.place.is_some() && place.is_some() && e.place != place {
+            app.table.reveal = true;
         }
         e.place = place.or(e.place);
     }
@@ -1520,7 +1905,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
     // The place and field of the cell clicked.
     let mut pressed: Option<(usize, Option<usize>)> = None;
     let mut clicked: Option<(Vec<usize>, &'static str, Option<Anchor>)> = None;
-    let mut commits: Vec<(u64, usize, String, String)> = Vec::new();
+    let mut commits: Vec<cursor::Commit> = Vec::new();
     // Whether the cell being typed in was laid out (its row scrolled into view).
     let mut drawn = false;
     let mut cancel: Option<(u64, usize)> = None;
@@ -1824,6 +2209,23 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                     }
                                     // Tab is taken here, before the box and egui's own focus moving.
                                     let tab = ui.memory(|m| m.has_focus(id)).then(|| ui.input_mut(|i| take_tab(&mut i.events))).flatten();
+                                    let before = (!e.touched).then(|| e.text.clone());
+                                    // The same text typed over itself leaves it as it was.
+                                    let typing = ui.input(|i| {
+                                        i.events.iter().any(|ev| {
+                                            use egui::accesskit::Action::{ReplaceSelectedText, SetValue};
+                                            match ev {
+                                                egui::Event::Text(_)
+                                                | egui::Event::Paste(_)
+                                                | egui::Event::Ime(egui::ImeEvent::Commit(_)) => true,
+                                                // Text set by a screen reader or another assistive tool.
+                                                egui::Event::AccessKitActionRequest(r) => {
+                                                    matches!(r.action, SetValue | ReplaceSelectedText)
+                                                }
+                                                _ => false,
+                                            }
+                                        })
+                                    });
                                     let te = ui.add(
                                         egui::TextEdit::singleline(&mut e.text)
                                             .id(id)
@@ -1832,6 +2234,9 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                             .text_color(t.text)
                                             .desired_width(f32::INFINITY),
                                     );
+                                    // `changed` alone won't do: a Delete or Backspace with nothing
+                                    // to remove reports it too.
+                                    e.touched |= before.is_some_and(|before| before != e.text || (typing && te.changed()));
                                     if std::mem::take(&mut e.focus) {
                                         te.request_focus();
                                     }
@@ -1848,13 +2253,13 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                         te.surrender_focus();
                                     }
                                     if let Some((back, typed)) = tab {
-                                        commits.push((oid, c, e.text.clone(), e.was.clone()));
+                                        commits.push((oid, c, e.text.clone(), e.opened_with()));
                                         tabbed = Some((at, Tab { view: key, table_instance, fid: oid, col: c, back, typed }));
                                     } else if te.lost_focus() || left_at_once {
                                         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                                             cancel = Some((oid, c));
                                         } else {
-                                            commits.push((oid, c, e.text.clone(), e.was.clone()));
+                                            commits.push((oid, c, e.text.clone(), e.opened_with()));
                                         }
                                     }
                                 }
@@ -1884,7 +2289,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                         let double_clicked = cell.double_clicked() || text.as_ref().is_some_and(|t| t.double_clicked());
                         take(cell, text, Some(c));
                         if double_clicked && !editing {
-                            by_other_name |= !table.open_editor((r, oid, c), &mut app.table.editing, &mut commits, cancel);
+                            by_other_name |= !table.open_editor((r, oid, c), &mut app.table.editing, &mut commits, cancel, &mut replaced);
                         }
                     }
                     if row.response().clicked() {
@@ -1919,7 +2324,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
             // Pressed again before the editor was drawn (its row is being scrolled to):
             // it stays as it is.
             if !app.table.editing.as_ref().is_some_and(|e| e.fid == at.1 && e.col == at.2) {
-                by_other_name |= !table.open_editor(at, &mut app.table.editing, &mut commits, cancel);
+                by_other_name |= !table.open_editor(at, &mut app.table.editing, &mut commits, cancel, &mut replaced);
             }
         } else if let Some(next) = table.step(app.table.current.as_mut(), pressed_key) {
             app.table.current = Some(next);
@@ -1967,7 +2372,8 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
         && let Some(e) = app.table.editing.take_if(|e| !e.focus)
         && !(had_focus(&app.table, pass) && ui.input(|i| i.key_pressed(egui::Key::Escape)))
     {
-        commits.push((e.fid, e.col, e.text, e.was));
+        let was = e.opened_with();
+        commits.push((e.fid, e.col, e.text, was));
     }
     if left.is_some() {
         app.table.current = left;
@@ -1996,8 +2402,9 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
         ui.ctx().request_repaint();
         (tab, ds.fields.clone())
     });
-    let mut refused: Option<(u64, usize, String, String)> = None;
-    notify_stranded(app, &stranded);
+    let mut refused: Option<cursor::Commit> = None;
+    notify_unwritten(app, &stranded, Unwritten::NoNextCell);
+    notify_unwritten(app, &replaced, Unwritten::Replaced);
     if let Some((i, name)) = statistics
         && let Some(layer) = layer_id
     {
@@ -2093,7 +2500,17 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
         };
         let live = rows.and_then(|rows| rows.rows().position(|f| f.id() == fid));
         let (Some(fd), Some(r)) = (field, live) else { continue };
-        if text == was {
+        // Left as it was opened, nothing is written. Typed in, it is compared with the value
+        // stored now; while an edit of the table is still to land, that one may change yet, so
+        // it goes on to be refused below, and said.
+        let unchanged = match &was {
+            Some(was) => text == *was,
+            None => {
+                let stored = rows.and_then(|rows| rows.row(r)).map(|row| cursor::edit_text(row.value(c)));
+                stored.as_deref() == Some(text.as_str()) && !matches!(key, ViewKey::Table(id) if rows_moving(app, id).is_some())
+            }
+        };
+        if unchanged {
             continue;
         }
         // Text that isn't a value of the field (a number mistyped) is refused, not
@@ -2132,7 +2549,10 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
             // It stays on the cell with what was typed; Escape leaves it.
             Some((fid, col, text, was)) => {
                 let mut again = CellEdit::new(key, fid, col, text, &schema, table_instance);
-                again.was = was;
+                match was {
+                    Some(was) => again.was = was,
+                    None => again.touched = true,
+                }
                 // What was typed after the Tab is this box's, the caret where it was.
                 let id = egui::Id::unique(("table_cell", key, fid, col));
                 let selected = egui::text_edit::TextEditState::load(ui.ctx(), id).and_then(|state| state.cursor.char_range());
@@ -2145,6 +2565,18 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
     // Last, so a cell being typed in is kept before the menu's rows act.
     if let Some(at) = menu_row {
         rowmenu::show(app, key, at);
+    }
+    // A sort on the frame that failed is said on the next one, at once; one running off it (started
+    // this frame or before, or finished and waiting for a gesture to end) is looked at again.
+    // Not `sorting`: a job finished since `land` looked has yet to be shown.
+    if let Some(order) = app.table.row_order.as_ref() {
+        if order.failed.is_some() {
+            ui.ctx().request_repaint();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if order.pending.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
     }
 }
 
@@ -2570,6 +3002,126 @@ mod tests {
         }
         let reversed: Vec<_> = expected.iter().rev().cloned().collect();
         assert_eq!(row_order(&values, false, "", None), reversed);
+    }
+
+    /// Whether a sort was started off the frame and not yet taken, finished or not.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn started(cache: &Option<RowOrder>) -> bool {
+        cache.as_ref().is_some_and(|order| order.pending.is_some())
+    }
+
+    /// Waits for the sort running off the frame to finish, without taking it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sort_finishes(cache: &Option<RowOrder>) {
+        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(60);
+        while RowOrder::sorting(cache) {
+            assert!(web_time::Instant::now() < deadline, "the sort never finished");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Waits for the sort running off the frame by `sort` to land, taking it as a frame would.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sort_lands(cache: &mut Option<RowOrder>, ds: &Dataset, sort: &[(usize, bool)]) {
+        sort_finishes(cache);
+        let mut asked = sort.to_vec();
+        assert!(RowOrder::land(cache, ds, &mut asked).is_none(), "the sort failed");
+        assert_eq!(asked, sort);
+        assert!(!started(cache), "the sort landed");
+    }
+
+    /// A sort of more rows than a frame sorts runs off it: the rows show in the order they were
+    /// until it lands, then in the order the frame would have sorted them. Cancel leaves them, and
+    /// the column headers, in the order shown.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_long_sort_runs_off_the_frame_showing_the_rows_as_they_were() {
+        let n = SORT_ON_FRAME + 1;
+        let mut ds = Dataset::new("Values", rustgis_engine::data::GeometryType::Point, fields(&["v", "w"]));
+        for i in 0..n {
+            // Repeats, both cases and a letter that isn't ASCII, so the order has ties to keep.
+            let v = match i % 4 {
+                0 => V::Text(format!("Lot {}", (n - i) % 997)),
+                1 => V::Text(format!("lot {}", i % 991)),
+                2 => V::Text(format!("Łot {}", i % 13)),
+                _ => V::Int((i % 89) as i64),
+            };
+            ds.push(None, vec![v, V::Int((i % 7) as i64)]);
+        }
+        let sorted = |sort: &[(usize, bool)]| {
+            let mut rows: Vec<usize> = (0..n).collect();
+            sort_on_frame(&ds, &mut rows, sort).unwrap();
+            rows
+        };
+        let mut cache = None;
+        let shown = RowOrder::displayed(&mut cache, &ds, &[(0, true)], "", None).map(<[usize]>::to_vec);
+        assert_eq!(shown, Some((0..n).collect()), "as they come until the sort lands");
+        assert!(started(&cache));
+        sort_lands(&mut cache, &ds, &[(0, true)]);
+        let up = sorted(&[(0, true)]);
+        assert_eq!(RowOrder::displayed(&mut cache, &ds, &[(0, true)], "", None), Some(up.as_slice()));
+        // Turned round: ascending until the descending order lands.
+        assert_eq!(RowOrder::displayed(&mut cache, &ds, &[(0, false)], "", None), Some(up.as_slice()));
+        sort_lands(&mut cache, &ds, &[(0, false)]);
+        assert_eq!(RowOrder::displayed(&mut cache, &ds, &[(0, false)], "", None).map(<[usize]>::to_vec), Some(sorted(&[(0, false)])));
+        // By a second column within the first.
+        let by_two = [(1, false), (0, true)];
+        RowOrder::displayed(&mut cache, &ds, &by_two, "", None);
+        sort_lands(&mut cache, &ds, &by_two);
+        assert_eq!(RowOrder::displayed(&mut cache, &ds, &by_two, "", None).map(<[usize]>::to_vec), Some(sorted(&by_two)));
+
+        // Cancel: the rows stay as shown, ascending, and so does the sort the headers say.
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        RowOrder::displayed(&mut app.table.row_order, &ds, &[(0, true)], "", None);
+        sort_lands(&mut app.table.row_order, &ds, &[(0, true)]);
+        app.table.sort = vec![(0, false)];
+        RowOrder::displayed(&mut app.table.row_order, &ds, &[(0, false)], "", None);
+        assert!(started(&app.table.row_order));
+        cancel_sort(&mut app);
+        assert!(!started(&app.table.row_order));
+        assert_eq!(app.table.sort, vec![(0, true)]);
+        let sort = app.table.sort.clone();
+        assert_eq!(RowOrder::displayed(&mut app.table.row_order, &ds, &sort, "", None), Some(up.as_slice()));
+        assert!(!started(&app.table.row_order), "the order shown is the sort's: nothing to sort again");
+
+        // A sort finished after another was asked for doesn't land: the rows stay as shown until
+        // the one asked for does.
+        let mut cache = None;
+        RowOrder::displayed(&mut cache, &ds, &[(0, true)], "", None);
+        sort_lands(&mut cache, &ds, &[(0, true)]);
+        RowOrder::displayed(&mut cache, &ds, &[(0, false)], "", None);
+        sort_finishes(&cache);
+        let mut asked = vec![(1, true)];
+        assert!(RowOrder::land(&mut cache, &ds, &mut asked).is_none());
+        assert_eq!(asked, vec![(1, true)]);
+        assert!(started(&cache), "left for the sort asked for to replace");
+        assert_eq!(RowOrder::displayed(&mut cache, &ds, &[(1, true)], "", None), Some(up.as_slice()));
+        sort_lands(&mut cache, &ds, &[(1, true)]);
+
+        // A sort that fails leaves the rows as shown, and the headers say their order.
+        RowOrder::displayed(&mut cache, &ds, &[(0, true)], "", None);
+        sort_lands(&mut cache, &ds, &[(0, true)]);
+        RowOrder::displayed(&mut cache, &ds, &[(0, false)], "", None);
+        if let Some(job) = cache.as_mut().and_then(|order| order.pending.as_mut()) {
+            job.slot = crate::Slot::default();
+            *job.slot.lock().unwrap() = Some(Err(SortStopped::Failed("refused".into())));
+        }
+        let mut asked = vec![(0, false)];
+        assert_eq!(RowOrder::land(&mut cache, &ds, &mut asked).as_deref(), Some("refused"));
+        assert_eq!(asked, vec![(0, true)]);
+        assert_eq!(RowOrder::displayed(&mut cache, &ds, &asked, "", None), Some(up.as_slice()));
+        assert!(!started(&cache), "the order shown is the headers': nothing to sort again");
+
+        // Rows kept from before an edit are in no order the headers can say: Cancel shows them as
+        // they come, unsorted.
+        let mut edited = ds.clone();
+        edited.features.set_value(0, 1, V::Int(-1));
+        RowOrder::displayed(&mut app.table.row_order, &edited, &[(0, true)], "", None);
+        app.table.sort = vec![(0, true)];
+        assert!(started(&app.table.row_order));
+        cancel_sort(&mut app);
+        assert!(app.table.sort.is_empty());
+        assert_eq!(RowOrder::displayed(&mut app.table.row_order, &edited, &[], "", None), None);
     }
 
     #[test]
@@ -4610,6 +5162,63 @@ mod tests {
         prune_views(&mut app);
         assert!(app.table.views.is_empty());
         assert!(app.table.editing.is_none(), "a pending draft must not reach the new project's same-id table");
+    }
+
+    /// A cell reopened before its last value landed shows that older one. Retyped after the save,
+    /// it is written; left untouched, the saved value stays (#5681).
+    #[test]
+    fn a_retyped_value_is_written_over_one_saved_meanwhile() {
+        // Typed, set by assistive technology, or left untouched.
+        for by in ["keys", "assistive", "none"] {
+            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            let added = app.run("layer.addDataText", json!({"fileName": "stale.csv", "text": "name,n\nold,1\n"})).unwrap();
+            app.run("edit.enable", json!({"on": true})).unwrap();
+            let id = added["id"].as_u64().unwrap() as u32;
+            app.session.table_standalone = Some(id);
+            let fields = app.session.project.tables[0].dataset.fields.clone();
+            let fid = app.session.project.tables[0].dataset.features[0].id;
+            let table_instance = Some(app.session.project.tables[0].instance_id());
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run_steps(4);
+            h.state_mut().table.editing = Some(CellEdit::new(ViewKey::Table(id), fid, 0, "old".into(), &fields, table_instance));
+            h.run_steps(2);
+            // The earlier edit of the cell lands while its box is open.
+            h.state_mut().session.run("edit.setValue", &json!({"table": id, "row": 0, "field": "name", "value": "saved"})).unwrap();
+            h.run_steps(2);
+            if by == "keys" {
+                h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+                h.run_steps(2);
+                h.event(egui::Event::Text("old".into()));
+                h.run_steps(2);
+            }
+            if by == "assistive" {
+                h.event(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::SetValue,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: egui::Id::unique(("table_cell", ViewKey::Table(id), fid, 0usize)).accesskit_id(),
+                    data: Some(egui::accesskit::ActionData::Value("old".into())),
+                }));
+                h.run_steps(2);
+            }
+            if by == "none" {
+                // Keys that remove nothing type nothing.
+                for key in [egui::Key::End, egui::Key::Delete, egui::Key::Home, egui::Key::Backspace] {
+                    h.key_press(key);
+                    h.run_steps(2);
+                }
+            }
+            h.key_press(egui::Key::Enter);
+            h.run_steps(4);
+            let data = &h.state().session.project.tables[0].dataset;
+            assert_eq!(data.value(0, 0).to_string(), if by == "none" { "saved" } else { "old" }, "by={by}");
+        }
     }
 
     /// Schema changes and tool replacements discard a focused draft, but ordinary edits keep it.

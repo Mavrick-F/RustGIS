@@ -767,6 +767,364 @@ fn cmp_folded(a: &str, b: &str) -> std::cmp::Ordering {
     a.chars().flat_map(fold_case).cmp(b.chars().flat_map(fold_case))
 }
 
+/// A value as a sort compares it many times over, in [`cmp_values`]'s order, with the first 16
+/// bytes of a text's folded letters ([`fold_case`]) taken once: most texts differ there, and only
+/// those that start alike are compared by [`cmp_values`], which folds as it goes without a copy.
+struct SortKey<'a> {
+    value: ValueRef<'a>,
+    /// [`SortKey::prefix`].
+    prefix: u128,
+}
+
+impl<'a> SortKey<'a> {
+    fn new(value: ValueRef<'a>) -> Self {
+        let mut bytes = [0u8; 16];
+        if let ValueRef::Text(t) = value {
+            if t.is_ascii() {
+                for (slot, b) in bytes.iter_mut().zip(t.bytes()) {
+                    *slot = b.to_ascii_lowercase();
+                }
+            } else {
+                let mut at = 0;
+                let mut utf8 = [0u8; 4];
+                'fill: for c in t.chars().flat_map(fold_case) {
+                    for b in c.encode_utf8(&mut utf8).bytes() {
+                        let Some(slot) = bytes.get_mut(at) else { break 'fill };
+                        *slot = b;
+                        at += 1;
+                    }
+                }
+            }
+        }
+        Self { value, prefix: u128::from_be_bytes(bytes) }
+    }
+
+    /// The kind of value, the first thing [`cmp_values`] orders by: nulls, numbers, dates, texts.
+    fn rank(&self) -> u8 {
+        match self.value {
+            ValueRef::Null => 0,
+            ValueRef::Date(_) | ValueRef::DateTime(_) => 2,
+            ValueRef::Text(_) => 3,
+            _ => 1,
+        }
+    }
+
+    /// The first 16 bytes of a text's folded letters as UTF-8, as a number that orders as they do:
+    /// a shorter text is padded with zeros. Two texts whose numbers differ order as the numbers
+    /// do; only those that start alike need comparing in full. 0 for other values.
+    fn prefix(&self) -> u128 {
+        self.prefix
+    }
+
+    /// As [`cmp_values`] orders the two values.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.value, other.value) {
+            (ValueRef::Text(_), ValueRef::Text(_)) => self.prefix.cmp(&other.prefix).then_with(|| cmp_values(self.value, other.value)),
+            (x, y) => cmp_value_refs(x, y),
+        }
+    }
+}
+
+/// A value as it is stored, to find the rows that hold the same one: a column often repeats its
+/// values, and each is compared once however many rows hold it.
+#[derive(PartialEq, Eq, Hash)]
+enum Stored<'a> {
+    Null,
+    Int(i64),
+    Float(u64),
+    Text(&'a str),
+    Bool(bool),
+    Date(crate::date::Date),
+    DateTime(DateTime),
+}
+
+impl<'a> From<ValueRef<'a>> for Stored<'a> {
+    fn from(v: ValueRef<'a>) -> Self {
+        match v {
+            ValueRef::Null => Self::Null,
+            ValueRef::Int(i) => Self::Int(i),
+            ValueRef::Float(f) => Self::Float(f.to_bits()),
+            ValueRef::Text(t) => Self::Text(t),
+            ValueRef::Bool(b) => Self::Bool(b),
+            ValueRef::Date(d) => Self::Date(d),
+            ValueRef::DateTime(t) => Self::DateTime(t),
+        }
+    }
+}
+
+/// Rows a sort puts in order on one thread: below this the threads cost more than they save, and
+/// a run of this many is sorted, or merged, between two looks at Cancel.
+const SORT_RUN: usize = 1 << 15;
+
+/// The most [`sort_rows`] holds for each row while it runs, counted from its buffers: about 50
+/// bytes for the rows' places, pairs and merge buffers, 60 more for a second column, and under 200
+/// for each different value, every value different at worst.
+const SORT_ROW_BYTES: u64 = 300;
+
+/// Rows [`sort_rows`] sorts with its workspace however little memory is free: about 300 MB.
+const SORT_PLANNED_FLOOR: usize = 1 << 20;
+
+/// Puts `rows` in the order [`cmp_values`] gives their values in each of the columns `descending`
+/// lists (`value(column, row)`), the greatest first in a column marked descending. A column is
+/// looked at only where those before it tie, and rows that tie on every one keep the order they
+/// came in: the order a stable sort comparing the columns in turn gives, whatever the threads.
+///
+/// Each value is read once, or twice for rows that start in order. In each column the values the
+/// rows hold are found (each once, however many rows hold it) and put in order, comparing texts
+/// by their first letters folded and only where those are alike letter by letter; the rows are
+/// then sorted by their values' places, as whole numbers. While it runs it holds about 50 bytes a
+/// row for one column (about 100 for several), and under 200 bytes for each different value of
+/// the column it is at; nothing once it returns. Where that ([`SORT_ROW_BYTES`] a row) is more than a job plans for, the rows are
+/// compared in pairs instead, slower, holding about 16 bytes a row.
+///
+/// Rows already in order, or in the reverse of it with no two equal, need one look along them and
+/// no sort. Long runs are sorted and merged on up to
+/// [`threads::for_items`](crate::threads::for_items) threads, and the work looks at Cancel ([`progress::check`](crate::progress::check)) between
+/// runs: cancelled, `rows` is left as it came.
+pub fn sort_rows<'a>(rows: &mut [usize], descending: &[bool], value: impl Fn(usize, usize) -> ValueRef<'a>) -> crate::Result<()> {
+    if descending.is_empty() || rows.len() < 2 || already_sorted(rows, descending, &value)? {
+        return Ok(());
+    }
+    if rows.len() > crate::memory::planned(SORT_PLANNED_FLOOR, usize::MAX, SORT_ROW_BYTES) {
+        return sort_rows_lean(rows, descending, &value);
+    }
+    // Each row's place: by the first column, then within each place by the next.
+    let mut place = places(rows, descending.first().copied().unwrap_or(false), |row| value(0, row))?;
+    for (column, &down) in descending.iter().enumerate().skip(1) {
+        let then = places(rows, down, |row| value(column, row))?;
+        let mut both: Vec<(usize, usize, usize)> = place.iter().zip(&then).enumerate().map(|(at, (&a, &b))| (a, b, at)).collect();
+        drop(then);
+        sort_in_runs(&mut both, &|a: &(usize, usize, usize), b: &(usize, usize, usize)| a.cmp(b))?;
+        let mut next = 0;
+        for (i, &(a, b, at)) in both.iter().enumerate() {
+            if i.checked_sub(1).and_then(|i| both.get(i)).is_some_and(|before| (before.0, before.1) != (a, b)) {
+                next += 1;
+            }
+            if let Some(p) = place.get_mut(at) {
+                *p = next;
+            }
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = place.into_iter().enumerate().map(|(at, p)| (p, at)).collect();
+    sort_in_runs(&mut pairs, &|a: &(usize, usize), b: &(usize, usize)| a.cmp(b))?;
+    let from: Vec<usize> = rows.to_vec();
+    for (slot, (_, at)) in rows.iter_mut().zip(&pairs) {
+        if let Some(&row) = from.get(*at) {
+            *slot = row;
+        }
+    }
+    Ok(())
+}
+
+/// [`sort_rows`]'s order where its workspace doesn't fit in the memory a job plans for
+/// ([`memory::planned`](crate::memory::planned)): the rows compared in pairs on this thread by
+/// [`cmp_values`], each value read at each comparison, slower but holding about 16 bytes a row (a
+/// copy of the rows to sort and a merge buffer as long). Runs of rows are sorted, then merged in
+/// passes; it looks at Cancel between runs and every [`SORT_RUN`] rows of a merge, and cancelled
+/// leaves `rows` as they came.
+fn sort_rows_lean<'a>(rows: &mut [usize], descending: &[bool], value: &impl Fn(usize, usize) -> ValueRef<'a>) -> crate::Result<()> {
+    let order = |a: &usize, b: &usize| {
+        descending.iter().enumerate().fold(std::cmp::Ordering::Equal, |o, (c, &down)| {
+            o.then_with(|| {
+                let o = cmp_values(value(c, *a), value(c, *b));
+                if down { o.reverse() } else { o }
+            })
+        })
+    };
+    let mut from = rows.to_vec();
+    for run in from.chunks_mut(SORT_RUN) {
+        crate::progress::check()?;
+        run.sort_by(order);
+    }
+    let mut into = vec![0usize; from.len()];
+    let mut width = SORT_RUN;
+    while width < from.len() {
+        let mut start = 0;
+        while start < from.len() {
+            let mid = (start + width).min(from.len());
+            let end = (start + 2 * width).min(from.len());
+            let (Some(left), Some(right), Some(out)) = (from.get(start..mid), from.get(mid..end), into.get_mut(start..end)) else {
+                break;
+            };
+            merge_checked(out, left, right, &order)?;
+            start = end;
+        }
+        std::mem::swap(&mut from, &mut into);
+        width = width.saturating_mul(2);
+    }
+    rows.copy_from_slice(&from);
+    Ok(())
+}
+
+/// Merges sorted `left` and `right` into `out` (as long as both), `left` first where they tie,
+/// looking at Cancel every [`SORT_RUN`] rows.
+fn merge_checked<T: Copy>(out: &mut [T], left: &[T], right: &[T], order: &impl Fn(&T, &T) -> std::cmp::Ordering) -> crate::Result<()> {
+    let (mut l, mut r) = (left.iter().peekable(), right.iter().peekable());
+    for (at, slot) in out.iter_mut().enumerate() {
+        if at % SORT_RUN == SORT_RUN - 1 {
+            crate::progress::check()?;
+        }
+        let take_right = match (l.peek(), r.peek()) {
+            (Some(a), Some(b)) => order(b, a).is_lt(),
+            (None, _) => true,
+            (_, None) => false,
+        };
+        let next = if take_right { r.next() } else { l.next() };
+        if let Some(v) = next {
+            *slot = *v;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `rows` are in [`sort_rows`]'s order already; in the reverse of it with no two equal,
+/// they are turned round and so are too. Stops at the first pair that is neither, which comes
+/// early in rows in no order.
+fn already_sorted<'a>(rows: &mut [usize], descending: &[bool], value: &impl Fn(usize, usize) -> ValueRef<'a>) -> crate::Result<bool> {
+    let directed = |o: std::cmp::Ordering, column: usize| if descending.get(column).copied().unwrap_or(false) { o.reverse() } else { o };
+    let (mut in_order, mut reversed) = (true, true);
+    // The row before and its key in the first column; later columns are read only where it ties.
+    let mut before: Option<(usize, SortKey<'a>)> = None;
+    for (at, &row) in rows.iter().enumerate() {
+        if at % SORT_RUN == 0 {
+            crate::progress::check()?;
+        }
+        let first = SortKey::new(value(0, row));
+        if let Some((b, key)) = &before {
+            let o = (1..descending.len()).fold(directed(key.cmp(&first), 0), |o, c| {
+                o.then_with(|| directed(SortKey::new(value(c, *b)).cmp(&SortKey::new(value(c, row))), c))
+            });
+            in_order &= o.is_le();
+            reversed &= o.is_gt();
+            if !in_order && !reversed {
+                return Ok(false);
+            }
+        }
+        before = Some((row, first));
+    }
+    if !in_order {
+        rows.reverse();
+    }
+    Ok(true)
+}
+
+/// The place of each of `rows`' values (`value(row)`) among them, in [`cmp_values`]'s order (or
+/// its reverse, `descending`): values that compare equal share one. Row for row with `rows`.
+fn places<'a>(rows: &[usize], descending: bool, value: impl Fn(usize) -> ValueRef<'a>) -> crate::Result<Vec<usize>> {
+    let mut found: std::collections::HashMap<Stored<'a>, usize, foldhash::fast::RandomState> = Default::default();
+    let mut keys: Vec<SortKey<'a>> = Vec::new();
+    let mut ids: Vec<usize> = Vec::with_capacity(rows.len());
+    for (at, &row) in rows.iter().enumerate() {
+        if at % SORT_RUN == 0 {
+            crate::progress::check()?;
+        }
+        let v = value(row);
+        let next = keys.len();
+        let id = *found.entry(Stored::from(v)).or_insert(next);
+        if id == next {
+            keys.push(SortKey::new(v));
+        }
+        ids.push(id);
+    }
+    drop(found);
+    // The values in order, by kind and first letters, then letter by letter where those tie.
+    let mut order: Vec<(u8, u128, usize)> = keys.iter().enumerate().map(|(id, k)| (k.rank(), k.prefix(), id)).collect();
+    sort_in_runs(&mut order, &|a: &(u8, u128, usize), b: &(u8, u128, usize)| {
+        (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| match (keys.get(a.2), keys.get(b.2)) {
+            (Some(x), Some(y)) => x.cmp(y),
+            _ => std::cmp::Ordering::Equal,
+        })
+    })?;
+    // Each value's place; values that compare equal (1 and 1.0 aren't: by kind) share one.
+    let mut place = vec![0usize; keys.len()];
+    let mut at = 0;
+    for (i, &(rank, prefix, id)) in order.iter().enumerate() {
+        if let Some(before) = i.checked_sub(1).and_then(|b| order.get(b))
+            && ((before.0, before.1) != (rank, prefix) || keys.get(before.2).zip(keys.get(id)).is_some_and(|(x, y)| x.cmp(y).is_ne()))
+        {
+            at += 1;
+        }
+        if let Some(p) = place.get_mut(id) {
+            *p = at;
+        }
+    }
+    drop((order, keys));
+    for id in &mut ids {
+        let p = place.get(*id).copied().unwrap_or(0);
+        *id = if descending { at - p } else { p };
+    }
+    Ok(ids)
+}
+
+/// Sorts `items` by `order`, a total order: runs of [`SORT_RUN`] sorted on the threads there are,
+/// then neighbouring runs merged, doubling their length each pass. Each run sorted, and each pair
+/// merged, looks at Cancel first. A thread the system refuses leaves its share to the others.
+fn sort_in_runs<T: Copy + Send + Sync>(items: &mut Vec<T>, order: &(impl Fn(&T, &T) -> std::cmp::Ordering + Sync)) -> crate::Result<()> {
+    let n = items.len();
+    if n <= SORT_RUN {
+        items.sort_unstable_by(order);
+        return Ok(());
+    }
+    on_threads(items.chunks_mut(SORT_RUN).collect(), |run| {
+        run.sort_unstable_by(order);
+    })?;
+    let mut spare: Vec<T> = items.clone();
+    let mut width = SORT_RUN;
+    while width < n {
+        let pairs = spare.chunks_mut(width.saturating_mul(2)).zip(items.chunks(width.saturating_mul(2))).collect();
+        on_threads(pairs, |(out, from): &mut (&mut [T], &[T])| {
+            let (left, right) = from.split_at(width.min(from.len()));
+            merge_into(out, left, right, order);
+        })?;
+        std::mem::swap(items, &mut spare);
+        width = width.saturating_mul(2);
+    }
+    Ok(())
+}
+
+/// Does `work` on each of `jobs`, on up to [`threads::for_items`](crate::threads::for_items)
+/// threads (this one among them), each job after a look at Cancel; a thread the system refuses
+/// leaves its share to the others.
+fn on_threads<J: Send>(jobs: Vec<J>, work: impl Fn(&mut J) + Sync) -> crate::Result<()> {
+    let threads = crate::threads::for_items(jobs.len());
+    let jobs: Vec<std::sync::Mutex<J>> = jobs.into_iter().map(std::sync::Mutex::new).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let probe = crate::progress::current();
+    let worker = || -> crate::Result<()> {
+        let _probe = crate::progress::install(probe.clone());
+        while let Some(job) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            crate::progress::check()?;
+            work(&mut job.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        let helpers: Vec<_> =
+            (1..threads).filter_map(|_| std::thread::Builder::new().name("rustgis-sort".into()).spawn_scoped(scope, worker).ok()).collect();
+        let mine = worker();
+        // A helper that panicked left a job undone, and what follows would be wrong.
+        helpers
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err(crate::DataError::Format("a thread of the sort stopped unexpectedly".into()))))
+            .fold(mine, Result::and)
+    })
+}
+
+/// Writes `left` and `right`, each in order, into `out` in order; on a tie `left` first.
+fn merge_into<T: Copy>(out: &mut [T], left: &[T], right: &[T], order: &impl Fn(&T, &T) -> std::cmp::Ordering) {
+    let (mut l, mut r) = (left.iter().peekable(), right.iter().peekable());
+    for slot in out {
+        let next = match (l.peek(), r.peek()) {
+            (Some(a), Some(b)) if order(a, b) == std::cmp::Ordering::Greater => r.next(),
+            (Some(_), _) => l.next(),
+            (None, _) => r.next(),
+        };
+        if let Some(&v) = next {
+            *slot = v;
+        }
+    }
+}
+
 fn cmp_value_refs(x: ValueRef<'_>, y: ValueRef<'_>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     /// A number's kind, the tie-break between equal values: true/false, then whole, then decimal.
@@ -1207,6 +1565,170 @@ mod tests {
                 assert_eq!(cmp_values(ValueRef::Text(a), ValueRef::Text(b)), plainly(a, b), "{a:?} and {b:?}");
             }
         }
+    }
+
+    /// `sort_rows` gives the order a stable sort by `cmp_values` gives, ascending and descending,
+    /// whatever mix of values a field holds: nulls, numbers of each kind, NaN, dates, numbers in
+    /// text, ASCII and other letters, and ties, which keep the order the rows came in.
+    #[test]
+    fn sort_rows_orders_as_a_stable_sort_by_cmp_values() {
+        let date = |d| Value::Date(crate::date::Date::from_ymd(2024, 1, d).unwrap());
+        let mut kinds: Vec<Value> = vec![
+            Value::Null,
+            Value::Int(0),
+            Value::Int(-3),
+            Value::Int(i64::MAX),
+            Value::Float(0.0),
+            Value::Float(-0.0),
+            Value::Float(2.5),
+            Value::Float(f64::NAN),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NEG_INFINITY),
+            Value::Bool(true),
+            Value::Bool(false),
+            date(1),
+            date(2),
+            Value::Text("2024-01-01".into()),
+        ];
+        let texts = "|1|10|9|01|1.0|-3|NaN|a|A|ab|AB|Main St|MAIN ST|main st|k|K|\u{212A}|ſ|s|S|Straße|STRASSE|ß|ΟΔΟΣ|οδος|é|É|e\u{301}|東京|😀|İ|i\u{307}|ı|zz|Zz|Ünïversität Straße 1|ÜNÏVERSITÄT STRASSE 1|ünïversität straße 1|Ünïversität Straße 2|Ünïversität Straße|ÜNÏVERSITÄT STRAẞE 1|Ελληνική Δημοκρατία α|ΕΛΛΗΝΙΚΗ ΔΗΜΟΚΡΑΤΙΑ Α|Ελληνική Δημοκρατία β";
+        kinds.extend(texts.split('|').map(|t| Value::Text(t.into())));
+        // Rows drawn from the kinds with repeats, so many tie. Repeatable.
+        let mut seed = 7_u64;
+        let mut next = |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        // More rows than one thread sorts, so runs are sorted on threads and merged.
+        let column: Vec<Value> = (0..3 * SORT_RUN + 123).map(|_| kinds[next(kinds.len())].clone()).collect();
+        // All the rows, a few, and some of them in another order (a selection of rows).
+        let all: Vec<usize> = (0..column.len()).collect();
+        let few: Vec<usize> = (0..2000).collect();
+        let some: Vec<usize> = (0..SORT_RUN + 600).map(|_| next(column.len())).collect();
+        // Rows already in order, and in the reverse of it, with ties and without.
+        let mut up = all.clone();
+        up.sort_by(|a, b| cmp_values(&column[*a], &column[*b]));
+        let down: Vec<usize> = up.iter().rev().copied().collect();
+        let mut distinct = up.clone();
+        distinct.dedup_by(|a, b| cmp_values(&column[*a], &column[*b]).is_eq());
+        let distinct_down: Vec<usize> = distinct.iter().rev().copied().collect();
+        for rows in [all, few, some, up, down, distinct, distinct_down] {
+            for descending in [false, true] {
+                let mut want = rows.clone();
+                want.sort_by(|a, b| {
+                    let o = cmp_values(&column[*a], &column[*b]);
+                    if descending { o.reverse() } else { o }
+                });
+                let mut got = rows.clone();
+                sort_rows(&mut got, &[descending], |_, r| column[r].view()).unwrap();
+                assert_eq!(got, want, "descending {descending}");
+                let mut lean = rows.clone();
+                sort_rows_lean(&mut lean, &[descending], &|_, r| column[r].view()).unwrap();
+                assert_eq!(lean, want, "lean, descending {descending}");
+            }
+        }
+    }
+
+    /// Sorting by several columns gives the order a stable sort comparing them in turn gives, each
+    /// in its own direction: a later column only orders rows the earlier ones tie.
+    #[test]
+    fn sort_rows_by_several_columns_compares_them_in_turn() {
+        let texts = ["Main St", "MAIN ST", "main st", "Oak", "oak", "Straße", "STRASSE", "é", "É"];
+        let mut seed = 11_u64;
+        let mut next = |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        let n = 2 * SORT_RUN + 77;
+        let first: Vec<Value> = (0..n).map(|_| Value::Text(texts[next(texts.len())].into())).collect();
+        let second: Vec<Value> = (0..n).map(|_| if next(9) == 0 { Value::Null } else { Value::Int(next(40) as i64) }).collect();
+        let third: Vec<Value> = (0..n).map(|_| Value::Float(next(3) as f64 / 2.0)).collect();
+        let columns = [&first, &second, &third];
+        let all: Vec<usize> = (0..n).collect();
+        let some: Vec<usize> = (0..SORT_RUN + 300).map(|_| next(n)).collect();
+        for rows in [all, some] {
+            for directions in
+                [vec![false, false], vec![true, false], vec![false, true, true], vec![true, true, false], vec![false, false, false]]
+            {
+                let mut want = rows.clone();
+                want.sort_by(|a, b| {
+                    directions
+                        .iter()
+                        .enumerate()
+                        .map(|(c, &down)| {
+                            let o = cmp_values(&columns[c][*a], &columns[c][*b]);
+                            if down { o.reverse() } else { o }
+                        })
+                        .find(|o| o.is_ne())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut got = rows.clone();
+                sort_rows(&mut got, &directions, |c, r| columns[c][r].view()).unwrap();
+                assert_eq!(got, want, "directions {directions:?}");
+                let mut lean = rows.clone();
+                sort_rows_lean(&mut lean, &directions, &|c, r| columns[c][r].view()).unwrap();
+                assert_eq!(lean, want, "lean, directions {directions:?}");
+                // Rows sorted already stay as they are.
+                let mut again = want.clone();
+                sort_rows(&mut again, &directions, |c, r| columns[c][r].view()).unwrap();
+                assert_eq!(again, want, "again {directions:?}");
+            }
+        }
+    }
+
+    /// A sort asked to stop stops, between runs, and leaves the rows as they came.
+    #[test]
+    fn sort_rows_stops_for_cancel_and_leaves_the_rows() {
+        let column: Vec<Value> = (0..4 * SORT_RUN).map(|i| Value::Text(format!("row {}", i % 977))).collect();
+        let rows: Vec<usize> = (0..column.len()).rev().collect();
+        for checks in [1, 3, 6, 10] {
+            let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(checks), ..Default::default() });
+            let _installed = crate::progress::install(Some(probe));
+            let mut got = rows.clone();
+            assert!(matches!(sort_rows(&mut got, &[false], |_, r| column[r].view()), Err(crate::DataError::Cancelled)), "after {checks}");
+            assert_eq!(got, rows);
+        }
+        // And the sort for little memory, between its comparisons.
+        for checks in [1, 2] {
+            let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(checks), ..Default::default() });
+            let _installed = crate::progress::install(Some(probe));
+            let mut got = rows.clone();
+            assert!(
+                matches!(sort_rows_lean(&mut got, &[false], &|_, r| column[r].view()), Err(crate::DataError::Cancelled)),
+                "lean, after {checks}"
+            );
+            assert_eq!(got, rows);
+        }
+    }
+
+    /// The sort for little memory stopped at any of its checks gives the cancel and the rows as they
+    /// came, never a half-sorted list or a panic: its comparison never changes its answers, however
+    /// it is stopped. Keys in no order, on more rows than one run, so it merges.
+    #[test]
+    fn the_lean_sort_stops_cleanly_at_each_of_its_checks() {
+        let mut seed = 3_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let column: Vec<Value> = (0..4 * SORT_RUN + 999).map(|_| Value::Text(format!("{:x}", next() % 50_000))).collect();
+        let rows: Vec<usize> = (0..column.len()).collect();
+        let mut want = rows.clone();
+        want.sort_by(|a, b| cmp_values(&column[*a], &column[*b]));
+        let mut cancelled = 0;
+        for checks in 1..=40 {
+            let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(checks), ..Default::default() });
+            let _installed = crate::progress::install(Some(probe));
+            let mut got = rows.clone();
+            match sort_rows_lean(&mut got, &[false], &|_, r| column[r].view()) {
+                Err(crate::DataError::Cancelled) => {
+                    assert_eq!(got, rows, "after {checks}");
+                    cancelled += 1;
+                }
+                Ok(()) => assert_eq!(got, want, "after {checks}: finished"),
+                Err(e) => panic!("after {checks}: {e}"),
+            }
+        }
+        assert!(cancelled >= 10, "stopped at {cancelled} points");
     }
 
     /// Whole numbers order exactly against whole numbers and against decimals, so values equal to

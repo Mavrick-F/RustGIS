@@ -2243,8 +2243,8 @@ mod tests {
         replace(1);
         let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
         app.watch_files = true;
-        app.reads_off_frame = true;
         let id = layer_id(app.run("layer.addData", json!({"path": path, "stream": true})).unwrap());
+        app.reads_off_frame = true;
         let target = target_of_layer(&app, id);
         let ctx = egui::Context::default();
         scan(&mut app, &ctx, 2);
@@ -2254,7 +2254,7 @@ mod tests {
         // The first reload starts on its thread; the file changes; a second waits behind it. The
         // second's read was prepared before the first replaced the source, so the engine refuses
         // it when it lands (nothing is discarded).
-        app.run("ui.reloadData", json!({"layer": id})).unwrap();
+        app.run("layer.reloadData", json!({"layer": id})).unwrap();
         // Wait for the first read to be done on its thread before the file changes again: a read
         // that began after the change would see it, and the mark would rightly clear.
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
