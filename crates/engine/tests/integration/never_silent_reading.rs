@@ -969,6 +969,13 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             Expect::Classified(LossCode::AssumedEngineeringCrs, "local engineering system in metres"),
         ),
         case("GeoParquet: a row without geometry", "a.parquet", parquet_rows(false), parquet_rows(true), Expect::Kept),
+        case(
+            "GeoParquet: an infinite height",
+            "a.parquet",
+            parquet_height(false),
+            parquet_height(true),
+            Expect::Classified(LossCode::DroppedZm, "infinite Z or M"),
+        ),
     ]);
     // Independently encoded shapes: scalar Z, scalar M, and arrays with/without optional M.
     for (name, clean, lossy, clean_index, lossy_index) in [
@@ -1146,6 +1153,25 @@ fn gpkg_rows(dir: &std::path::Path, unplaced: bool) -> Vec<u8> {
 /// [`rows`] as a GeoParquet file written by RustGIS.
 fn parquet_rows(unplaced: bool) -> Vec<u8> {
     rustgis_engine::data::source::parquet::write(&rows(unplaced)).unwrap()
+}
+
+/// A point with a height as a GeoParquet file written by RustGIS, the height made infinite in the
+/// page that holds it, which no writer of ours gives.
+fn parquet_height(infinite: bool) -> Vec<u8> {
+    use rustgis_engine::data::{Coord, Dataset, Geometry, GeometryType, Shape, Zm, ZmDrops};
+    // Eight bytes that share nothing with the rest of the page, so compression leaves them as they are.
+    let height = [0x11, 0x92, 0x23, 0xa4, 0x35, 0xb6, 0x47, 0x40];
+    let point = Geometry::Point(Coord::new(1.0, 2.0));
+    let shape = Shape::with_zm(point.clone(), Zm::new(Some(vec![f64::from_le_bytes(height)]), None).unwrap()).unwrap();
+    let mut ds = Dataset::new("points", GeometryType::Point, Vec::new());
+    ds.push(Some(point), Vec::new());
+    ds.features.set_shape(0, Some(shape), &mut ZmDrops::default());
+    let mut bytes = rustgis_engine::data::source::parquet::write(&ds).unwrap();
+    if infinite {
+        let at = bytes.windows(8).position(|w| w == height).unwrap();
+        bytes[at..at + 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+    }
+    bytes
 }
 
 /// Both Shapefile inputs must retain the one attribute row and every XY vertex, through

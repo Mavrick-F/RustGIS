@@ -4611,16 +4611,25 @@ pub(crate) trait GroupRows: Sync {
     }
     /// The heights and measures of the vertices of row `i`'s geometry, which a conversion of it
     /// leaves as they are, as a file whose geometries have measures only when `measures` holds
-    /// them.
+    /// them. The first pass over a group checks that there is one for each vertex
+    /// ([`GroupRows::check_zm`]).
     fn zm(&self, i: usize, measures: bool) -> Option<Cow<'_, Zm>> {
         let zm = self.row(i)?.zm()?;
-        if self.geometry(i)?.coord_count() != zm.vertices() {
-            return None;
-        }
         if measures || zm.m().is_none() {
             return Some(Cow::Borrowed(zm));
         }
         Zm::new(Some(zm.z()?.to_vec()), None).ok().map(Cow::Owned)
+    }
+
+    /// Refuses heights or measures that aren't one for each vertex of `g`, row `i`'s geometry as
+    /// written.
+    fn check_zm(&self, i: usize, g: &Geometry) -> Result<()> {
+        match self.row(i).and_then(|row| row.zm()) {
+            Some(zm) if zm.vertices() != g.coord_count() => Err(DataError::Format(
+                "GeoParquet: a geometry's heights or measures aren't one for each vertex, so nothing was written".into(),
+            )),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -4732,7 +4741,9 @@ fn write_groups_on<W: std::io::Write + Send>(
     let mut unfit_counts = vec![0usize; fields.len()];
     feed(true, &mut |rows| {
         crate::progress::step(rows.len())?;
-        for (g, zm) in (0..rows.len()).filter_map(|i| Some((rows.geometry(i)?, rows.zm(i, native)))) {
+        for (i, g) in (0..rows.len()).filter_map(|i| Some((i, rows.geometry(i)?))) {
+            rows.check_zm(i, g)?;
+            let zm = rows.zm(i, native);
             let t = wkb_type_code_with(g, zm.as_deref());
             if !types.contains(&t) {
                 types.push(t);
@@ -4791,7 +4802,8 @@ fn write_groups_on<W: std::io::Write + Send>(
             }});
         }
         if !e.is_empty() {
-            // Measures alone have no place in it (GeoParquet 2.0, bbox).
+            // Measures alone have no place in it: "It is not currently possible to specify M bounds
+            // without Z bounds using a GeoParquet metadata bbox" (GeoParquet 2.0, bbox).
             col["bbox"] = match (heights.0, measures.0) {
                 (Some((z0, z1)), Some((m0, m1))) => serde_json::json!([e.min_x, e.min_y, z0, m0, e.max_x, e.max_y, z1, m1]),
                 (Some((z0, z1)), None) => serde_json::json!([e.min_x, e.min_y, z0, e.max_x, e.max_y, z1]),

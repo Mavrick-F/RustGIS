@@ -120,6 +120,11 @@ fn heights_and_measures_come_back() {
     assert_eq!(column["geometry_types"], serde_json::json!(["MultiPoint ZM", "Point", "Point M", "Point Z"]));
     assert_eq!(column["bbox"], serde_json::json!([1.0, 0.0, -1.5, 1.0, 5.0, 1.0, 0.0, 7.0]));
     assert_eq!((types, ranges), (vec![1, 1001, 2001, 3004], [Some(-1.5), Some(0.0), Some(1.0), Some(7.0)]));
+    // Measures without heights: the box has no place for them, the statistics do.
+    let measured = layer(GeometryType::Point, &[(point(3.0), zm(None, Some(&[7.0])))]);
+    let (column, types, ranges) = says(&written(GeoParquetVersion::V2_0, &measured));
+    assert_eq!(column["bbox"], serde_json::json!([3.0, 1.0, 3.0, 1.0]));
+    assert_eq!((types, ranges), (vec![2001], [None, None, Some(7.0), Some(7.0)]));
     // Its box of four ranges is read by its x and y.
     let src = ParquetSource::open_bytes(written(GeoParquetVersion::V2_0, &points), "t").unwrap();
     assert_eq!(src.info().extent, Extent::new(1.0, 0.0, 5.0, 1.0));
