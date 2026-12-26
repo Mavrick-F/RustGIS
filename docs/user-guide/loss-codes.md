@@ -202,6 +202,14 @@ Whole features, rows or items were left out because they could not be read, are 
 
 **What to do:** Correct those features in the source, or read the source in the way the notice suggests.
 
+### `dropped.unread-feature` { #dropped.unread-feature }
+
+A layer read in place held only the features loaded for its view, so the command looked at those and not at the rest of the layer.
+
+**Where you see it:** selecting (Select All, Switch Selection, Select By Attributes and selecting by rectangle, polygon or radius), Explore, Profile, Domain, Similar Records and the Workflows commands on a layer read in place from its file or database, when not all of it is loaded.
+
+**What to do:** Load All Features on the layer (`layer.loadAll`), which clears its selection, then run the command again, first selecting again whatever it started from.
+
 ### `dropped.geometry` { #dropped.geometry }
 
 A feature's geometry could not be read or written, or its place can't be given in longitude and latitude. The feature was kept without its place, the place was left out, or the place was kept as the file holds it and doesn't draw.

@@ -245,6 +245,12 @@ loss_codes! {
         "Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON \"features\" member.",
         "Correct those features in the source, or read the source in the way the notice suggests."
     ),
+    DroppedUnreadFeature => (
+        "dropped.unread-feature",
+        Dropped,
+        "A layer read in place held only the features loaded for its view, so the command looked at those and not at the rest of the layer.",
+        "Load All Features on the layer (`layer.loadAll`), which clears its selection, then run the command again, first selecting again whatever it started from."
+    ),
     DroppedGeometry => (
         "dropped.geometry",
         Dropped,

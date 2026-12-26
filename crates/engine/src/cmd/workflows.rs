@@ -4905,7 +4905,7 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
                 s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
             }
             if let Some(notice) = streamed {
-                s.notify_text(notice, false);
+                s.notify_loss(rustgis_data::loss::LossCode::DroppedUnreadFeature, notice);
             }
             let mut why = Vec::new();
             if no_point > 0 {

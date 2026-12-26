@@ -322,7 +322,7 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
     // Hidden matches the selection holds (Add or Remove leave one selected before it was hidden)
     // aren't counted as "aren't selected".
     let unselected = hidden.iter().filter(|r| layer.selection.binary_search(r).is_err()).count();
-    let searched = layer.is_streamed().then(|| (layer.dataset.features.len() as u64, layer.feature_count()));
+    let searched = partly_read(layer).map(|(_, read, total)| (read, total));
     // Templates, so a translated interface says them in its language (the CLI keeps English).
     s.notify_text(NoticeText::format("{n} features selected", [("n", selected.to_string().into())]), false);
     if unselected > 0 {
@@ -338,21 +338,21 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
     // tried on: "0 selected" would read as "none match" (#4498). The unread part is said, with
     // the way to search it.
     match searched {
-        Some((read, Some(total))) if total > read => s.notify_text(
+        Some((read, Some(total))) => s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedUnreadFeature,
             NoticeText::format(
                 "Only the {read} of the layer's {total} features read for the view were searched: Load All Features (layer.loadAll) to search them all",
                 [("read", read.to_string().into()), ("total", total.to_string().into())],
             ),
-            false,
         ),
-        Some((read, None)) => s.notify_text(
+        Some((read, None)) => s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedUnreadFeature,
             NoticeText::format(
                 "{read} features read for the view were searched; the layer's total isn't known, so there may be more: Load All Features (layer.loadAll) to search them all",
                 [("read", read.to_string().into())],
             ),
-            false,
         ),
-        _ => {}
+        None => {}
     }
     Ok(json!({"selected": selected, "matched": applied}))
 }
@@ -658,7 +658,7 @@ pub(super) fn say_searched(s: &mut Session, partly: Vec<(String, u64, Option<u64
             [("count", count.to_string().into()), ("layers", crate::listed_text(entries))],
         )
     };
-    s.notify_text(text, false);
+    s.notify_loss(rustgis_data::loss::LossCode::DroppedUnreadFeature, text);
 }
 
 /// A layer read in place that holds only part of its features: its name, how many it holds and,
@@ -725,7 +725,7 @@ fn say_streamed_covered(s: &mut Session, id: u32, what: Covered, drawn: u64) {
             [("layer", layer), ("drawn", drawn), ("read", read)],
         ),
     };
-    s.notify_text(text, false);
+    s.notify_loss(rustgis_data::loss::LossCode::DroppedUnreadFeature, text);
 }
 
 /// What looked at the features of a layer read in place ([`say_streamed_checked`]).
@@ -744,7 +744,7 @@ pub(super) enum Checked {
 /// view (#4940); nothing for a layer read whole or in full.
 pub(super) fn say_streamed_checked(s: &mut Session, id: u32, what: Checked) {
     if let Some(text) = s.map().layer(id).and_then(|l| streamed_checked(l, what)) {
-        s.notify_text(text, false);
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedUnreadFeature, text);
     }
 }
 
