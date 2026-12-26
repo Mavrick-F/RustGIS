@@ -61,7 +61,7 @@
 ],
 [
 "Opens in RustGIS on desktop, browser and phone",
-"In your branch; window and browser untried",
-"The readers are now part of RustGIS on your fork’s branch. Through the command line, every cell of seven real files matched the reference programs. The desktop, browser and Python versions compile, but no file has been opened in them yet. The phone version hasn’t been built for a phone. This page runs the readers alone."
+"Desktop and browser work",
+"JPEG 2000, NetCDF, HDF5 and HDF4 files open in the browser version and draw in the right place, and two were opened in the desktop window. Through the command line, every cell of seven real files matched the reference programs. Python and the phone are untried, and the full test run is under way. This page runs the readers alone."
 ]
 ]
