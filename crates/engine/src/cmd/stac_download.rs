@@ -19,7 +19,7 @@ pub fn commands() -> Vec<C> {
             .opens(open_login)
             .view()
             .params(
-                r#"{"items": [STAC items as stac.search returns them, or {"url": an item's address}, each with its own "asset"?: key], "asset"?: key for those without one (default: each item's, as stac.addAsset picks it), "folder": where the files are saved (made when missing; a file already downloaded there from the same address is kept and not fetched again), "list"?: a .json or .vpc file name in the folder (a STAC ItemCollection of the items saved, naming their files: a .json one for stac.addMosaic, a .vpc one, a virtual point cloud of LAS, LAZ or COPC files, for layer.addData; replaces an earlier list of that name, and is refused if the name holds anything else), "connection"?: "as service.add: the saved web-service connection whose login the items and files at its own address are read with (others are read without it; none is sent when it is left out)", "anonymous"?: bool (read without any saved login or implicit credentials)}"#,
+                r#"{"items": [STAC items as stac.search returns them, or {"url": an item's address, "id"?, "collection"?: the item fails when the one read there has another}, each with its own "asset"?: key], "asset"?: key for those without one (default: each item's, as stac.addAsset picks it), "folder": where the files are saved (made when missing; a file already downloaded there from the same address is kept and not fetched again), "list"?: a .json or .vpc file name in the folder (a STAC ItemCollection of the items saved, naming their files: a .json one for stac.addMosaic, a .vpc one, a virtual point cloud of LAS, LAZ or COPC files, for layer.addData; replaces an earlier list of that name, and is refused if the name holds anything else), "connection"?: "as service.add: the saved web-service connection whose login the items and files at its own address are read with (others are read without it; none is sent when it is left out)", "anonymous"?: bool (read without any saved login or implicit credentials)}"#,
             ),
     ]
 }
@@ -683,6 +683,11 @@ mod desktop {
         }
         let item = crate::cmd::stac::item(&wrapped, anonymous).map_err(|e| (None, e))?;
         let fail = |e: String| (Some(item.id.clone()), e);
+        // An item reread by address must be the one asked for: saved under another's id and listed
+        // as it, its file would pass for the one chosen.
+        if wrapped.get("url").is_some() {
+            check_reread(given, &item).map_err(|e| (given["id"].as_str().map(for_message), e))?;
+        }
         // An item may name its own asset, as the STAC Search pane's choice on each card does.
         let item_asset = parse_asset_key(given).map_err(fail)?.or(asset);
         let picked = item.pick(item_asset).map_err(fail)?;
@@ -996,6 +1001,30 @@ mod desktop {
         entry
     }
 
+    /// Refuses an item read from an address whose `id` or `collection` isn't the one given with the
+    /// address. What isn't given or is blank, or what the item read doesn't name, isn't compared.
+    /// The failure is listed under the `id` asked for, as that is the item that wasn't saved.
+    fn check_reread(given: &Value, item: &stac::Item) -> Result<(), String> {
+        for (key, read) in [("id", &item.id), ("collection", &item.collection)] {
+            let asked = match given.get(key) {
+                None | Some(Value::Null) => continue,
+                Some(Value::String(asked)) if asked.trim().is_empty() => continue,
+                Some(Value::String(asked)) => asked,
+                Some(_) => return Err(format!("its {key} must be text")),
+            };
+            // As given, spaces and all, and cut as the item's own text was when it was read.
+            if !read.is_empty() && !asked.chars().take(stac::MAX_TEXT).eq(read.chars()) {
+                return Err(format!("its address now gives the item with {key} '{}', not '{}'", for_message(read), for_message(asked)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Text from an item, short and without control characters, to be named in a message.
+    fn for_message(text: &str) -> String {
+        text.chars().take(80).map(|c| if c.is_control() { '?' } else { c }).collect()
+    }
+
     /// Reads an optional `"asset"` key name, refusing non-string, non-null values rather than
     /// falling back silently.
     fn parse_asset_key(v: &Value) -> Result<Option<&str>, String> {
@@ -1297,6 +1326,82 @@ mod desktop {
             let s = Session::new(crate::Project::default());
             let _connections = with_test_connections(connections);
             download_work(&s, &json!({"items": items, "folder": folder, "list": "m.json"})).unwrap()()
+        }
+
+        /// An item reread by address that isn't the one asked for fails, naming the one asked for,
+        /// and its file isn't fetched (#4694); what the item doesn't name isn't compared.
+        #[test]
+        fn a_reread_item_that_is_another_is_not_saved() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stopped = done.clone();
+            let files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let fetched = files.clone();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(mut s) = stream else { continue };
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let mut buf = [0u8; 4096];
+                        let read = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                        let path = req.split_whitespace().nth(1).unwrap_or("/");
+                        let id = match path {
+                            "/padded.json" => " padded ".to_string(),
+                            "/long.json" => "a".repeat(2001),
+                            _ => "other".to_string(),
+                        };
+                        let body = if path.ends_with(".json") {
+                            json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "collection": "new", "geometry": null,
+                                "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                "assets": {"data": {"href": "a.tif", "type": "image/tiff"}}})
+                            .to_string()
+                        } else {
+                            fetched.fetch_add(1, Ordering::Relaxed);
+                            "data".to_string()
+                        };
+                        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    }
+                })
+                .unwrap();
+            let server = Server { base: format!("http://{addr}"), addr, done };
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-reread-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let run_at = |doc: &str, given: Value| {
+                let mut item = given;
+                item["url"] = json!(format!("{}/{doc}.json", server.base));
+                let s = Session::new(crate::Project::default());
+                download_work(&s, &json!({"items": [item], "folder": folder})).unwrap()()
+            };
+            let run = |given: Value| run_at("item", given);
+            for (given, why) in [
+                (json!({"id": "asked", "collection": "new"}), "asked: its address now gives the item with id 'other', not 'asked'"),
+                (json!({"id": "other", "collection": "old"}), "other: its address now gives the item with collection 'new', not 'old'"),
+            ] {
+                let said = run(given).map(|w| w.answer.to_string()).unwrap_or_else(|e| e);
+                assert!(said.contains(why), "{said}");
+            }
+            for (given, why) in [(json!({"id": 5}), "its id must be text"), (json!({"collection": ["new"]}), "its collection must be text")]
+            {
+                let said = run(given).map(|w| w.answer.to_string()).unwrap_or_else(|e| e);
+                assert!(said.contains(why), "{said}");
+            }
+            assert_eq!(files.load(Ordering::Relaxed), 0, "no file is fetched for another item");
+            // Spaces are part of an id, and one longer than is kept is compared as far as it is.
+            for (doc, given) in [
+                ("item", json!({"id": "other", "collection": "new"})),
+                ("item", json!({"id": " ", "collection": ""})),
+                ("item", json!({})),
+                ("padded", json!({"id": " padded ", "collection": "new"})),
+                ("long", json!({"id": "a".repeat(2001)})),
+            ] {
+                let wrote = run_at(doc, given).unwrap();
+                assert_eq!(wrote.answer["files"].as_array().unwrap().len(), 1, "{doc}: {}", wrote.answer);
+            }
+            let _ = std::fs::remove_dir_all(&folder);
         }
 
         /// A public bucket's `s3://` asset is read at its web address, not refused (#4694). The file

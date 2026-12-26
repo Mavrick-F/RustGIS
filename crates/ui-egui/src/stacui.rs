@@ -2711,7 +2711,8 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
 
 /// `stac.download`'s parameters for the ticked items, each with the asset chosen on its card. An
 /// item from a local or private network goes by its address, to be read again: given whole, its
-/// files would have to be public. The saved connection picked for the API, if any, goes too: its
+/// files would have to be public. Its id and collection go with the address, so that another item
+/// found there isn't saved for it. The saved connection picked for the API, if any, goes too: its
 /// login is sent for the items and files at its own address.
 #[cfg(not(target_arch = "wasm32"))]
 fn download_params(
@@ -2729,7 +2730,7 @@ fn download_params(
         .filter(|(_, i)| downloadable(i) && ticked.contains(&(i.collection.clone(), i.id.clone())) && seen.insert((&i.collection, &i.id)))
         .map(|(n, i)| {
             let mut given = match &i.url {
-                Some(url) if i.origin_reach != Reach::Public => json!({"url": url}),
+                Some(url) if i.origin_reach != Reach::Public => json!({"url": url, "id": i.id, "collection": i.collection}),
                 _ => stac::item_json(i),
             };
             // A point cloud's count, which the list it is saved in shares its points by: the
@@ -3736,7 +3737,7 @@ pub(crate) mod tests {
         let items = p["items"].as_array().unwrap();
         assert_eq!(items.len(), 2, "{p}");
         assert_eq!((items[0]["id"].as_str(), items[0]["asset"].as_str()), (Some(public.id.as_str()), Some("visual")), "{p}");
-        assert_eq!(items[1], serde_json::json!({"url": "http://10.0.0.5/local.json"}));
+        assert_eq!(items[1], serde_json::json!({"url": "http://10.0.0.5/local.json", "id": "local", "collection": local.collection}));
         // A repeated item is included once, and `set_items` displays one card per `(collection, id)`
         // even when duplicates differ in assets, reporting how many repeats it hid.
         let p_dup = download_params(&[public.clone(), public.clone(), local.clone(), unticked], &chosen, &ticked, "tiles", None, None);
