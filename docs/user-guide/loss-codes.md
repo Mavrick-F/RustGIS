@@ -40,6 +40,14 @@ Layer pop-ups were left out of the ArcGIS Pro import.
 
 **What to do:** Check the named item in the source document and simplify it before importing again.
 
+### `dropped.arcgis-document` { #dropped.arcgis-document }
+
+A document or project part was left out of the selected ArcGIS Pro map.
+
+**Where you see it:** Opening an ArcGIS Pro project or package with `project.importArcgis`.
+
+**What to do:** Import the named map or package document separately, or export its layers as layer files.
+
 ### `dropped.arcgis-layer` { #dropped.arcgis-layer }
 
 Unsupported layers or data connections were left out of the ArcGIS Pro import.

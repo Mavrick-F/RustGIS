@@ -552,7 +552,7 @@ mod tests {
             ("script", &["txt"]),
             ("georefPoints:3", &["points", "json", "jsonld", "csv", "txt"]),
             ("shapefile", &["shp", "dbf", "shx", "prj", "cpg", "cst", "zip"]),
-            ("arcgisProject", &["lyrx", "mapx"]),
+            ("arcgisProject", &["lyrx", "mapx", "aprx"]),
             ("qgisProject", &["qgs", "qgz"]),
             ("ramp", &["rgisramp", "xml", "qml", "txt", "clr", "cpt"]),
             ("layout", &["rgislayout"]),

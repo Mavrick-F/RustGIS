@@ -353,6 +353,12 @@ loss_codes! {
         "Unsupported properties or objects were left out of the ArcGIS Pro import.",
         "Check the named item in the source document and simplify it before importing again.",
     ),
+    DroppedArcgisDocument => (
+        "dropped.arcgis-document",
+        Dropped,
+        "A document or project part was left out of the selected ArcGIS Pro map.",
+        "Import the named map or package document separately, or export its layers as layer files."
+    ),
     DroppedArcgisLayer => (
         "dropped.arcgis-layer",
         Dropped,

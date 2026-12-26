@@ -4,9 +4,9 @@ use crate::Project;
 use rustgis_map::{Renderer, Rgba};
 use serde_json::json;
 
-struct Folder(std::path::PathBuf);
+pub(super) struct Folder(pub(super) std::path::PathBuf);
 impl Folder {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("rustgis-cim-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("towns.geojson"),r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Lima","n":7},"geometry":{"type":"Point","coordinates":[-77,-12]}}]}"#).unwrap();
@@ -22,7 +22,7 @@ impl Drop for Folder {
     }
 }
 
-fn layer() -> Value {
+pub(super) fn layer() -> Value {
     json!({"type":"CIMFeatureLayer","uRI":"CIMPATH=map/towns.json","name":"Towns","featureTable":{
         "type":"CIMFeatureTable","dataConnection":{"type":"CIMStandardDataConnection","workspaceFactory":"FileSystem","workspaceConnectionString":"DATABASE=.","dataset":"towns.geojson"}
     }})

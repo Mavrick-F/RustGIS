@@ -840,6 +840,48 @@ pub(crate) fn resolve_entry(src: &mut (impl std::io::Read + Seek), len: u64, mut
     Ok(entry)
 }
 
+/// A member of a bounded, in-memory document archive. The index borrows
+/// the input. Only the selected member is expanded and checked on demand.
+pub struct Part<'a> {
+    bytes: &'a [u8],
+    entry: Entry,
+}
+
+impl Part<'_> {
+    pub fn name(&self) -> &str {
+        &self.entry.name
+    }
+
+    /// One inflation is indivisible. The caller sets a per-part limit.
+    pub fn read(&self, mut limit: usize) -> Result<Vec<u8>, String> {
+        crate::progress::check().map_err(|e| e.to_string())?;
+        inflate(std::io::Cursor::new(self.bytes), &self.entry, &mut limit)
+    }
+}
+
+/// Index document members within an aggregate expansion budget, without
+/// keeping inflated buffers. Names are bounded by the input directory.
+pub fn document_parts(bytes: &[u8], mut budget: usize, max_parts: usize) -> Result<Vec<Part<'_>>, String> {
+    let mut src = std::io::Cursor::new(bytes);
+    let mut out = Vec::new();
+    budget = budget.min(MAX_TOTAL);
+    visit_entries(
+        &mut src,
+        |_| true,
+        |entry, offset| {
+            crate::progress::check().map_err(|e| e.to_string())?;
+            if out.len() >= max_parts || entry.name.len() > 4096 {
+                return Err("Too many document parts or a name longer than 4096 bytes. Export a smaller document.".into());
+            }
+            expands_within(&entry, &mut budget)?;
+            let entry = resolve_entry(&mut std::io::Cursor::new(bytes), bytes.len() as u64, entry, offset)?;
+            out.push(Part { bytes, entry });
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
 /// The entries of the archive `src` whose names pass `want` (folders aren't offered), with nothing
 /// inflated: the directory [`read_matching`] reads, refused as it refuses it (not a zip or a
 /// damaged one, ZIP64, too many entries, an encrypted member), read from `src` a record at a time,

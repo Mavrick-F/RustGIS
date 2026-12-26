@@ -319,7 +319,7 @@ through the desktop data workflow.
 
 ### ArcGIS Pro layers and maps
 
-Choose **Project › New › ArcGIS Pro Layers…** or drop a `.lyrx` or `.mapx` file to
+Choose **Project › New › ArcGIS Pro Layers…** or drop a `.lyrx`, `.mapx` or `.aprx` file to
 make a new map. Undo removes the map. The command line, Python and scripts can run
 `project.importArcgis={"path":"places.mapx"}`. With inline JSON or XML (`text`) or
 base64 (`data`), pass `dir` for the folder that holds the data.
@@ -344,8 +344,31 @@ Check the result before saving. The original document is never changed.
 
 The reader accepts CIM 2 and 3 documents up to 8 MiB, less when memory is tight.
 It limits nesting to 48 levels, groups to eight levels, layer definitions to 512 and
-structural tokens to 200,000. Split a larger map into layer files. Project archives,
-layouts, style libraries and web maps are outside this command.
+structural tokens to 200,000. Split a larger map into layer files. Layouts, style libraries and web maps
+aren’t opened.
+
+#### Choose a project map or a packaged document
+
+For a project (`.aprx`), the picker opens the first available map in catalogue order,
+falling back to the first map by archive path. To choose another map, use
+`project.importArcgis={"path":"towns.aprx","map":"Inset"}`. If names repeat, use
+the address, for example `"map":"CIMPATH=map/inset.json"`. The importer reads
+one map at a time. It counts each unused project part, including layouts, other
+maps and their unshared layers, under `dropped.arcgis-document`. A project can
+have up to 2,048 parts, 8 MiB per part, 32 MiB expanded in total and 512 layer
+references on the chosen map. A malformed map or layer can prevent opening the
+project even if another map was selected.
+
+On desktop, choose **ArcGIS Pro Layers…** for a 7-Zip project, map or layer package
+(`.ppkx`, `.mpkx`, `.lpkx`). As with Add Data, unpacked files stay in the Packages
+folder after Undo. The importer looks through all folders for a matching document
+type first, then projects, maps and layer files in that order. Ties go to the first
+relative path in case-sensitive alphabetical order. Each other recognised document,
+including a style or layout, counts once. To open a different document, use
+`project.importArcgis={"path":"places.ppkx","document":"p30/site.aprx","map":"Roads"}`.
+Use forward slashes. Paths to data start at the selected document’s folder unless
+you give `dir`. The inventory accepts up to 200,000 entries, 64 directory levels and
+16 MiB of path names. The browser accepts project files, but cannot unpack packages.
 
 ### QGIS projects and styles
 

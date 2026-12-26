@@ -114,7 +114,7 @@ pub(crate) fn answers_empty(mark: &str) -> bool {
 }
 
 pub(crate) const GCP_POINTS_EXTS: &[&str] = rustgis_ui_egui::GCP_FILE_EXTENSIONS;
-pub(crate) const ARCGIS_PROJECT_EXTS: &[&str] = &["lyrx", "mapx"];
+pub(crate) const ARCGIS_PROJECT_EXTS: &[&str] = &["lyrx", "mapx", "aprx"];
 pub(crate) const QGIS_PROJECT_EXTS: &[&str] = &["qgs", "qgz"];
 pub(crate) const RAMP_EXTS: &[&str] = &["rgisramp", "xml", "qml", "txt", "clr", "cpt"];
 pub(crate) const LAYOUT_EXTS: &[&str] = &["rgislayout"];

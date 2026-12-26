@@ -13,11 +13,11 @@ pub(crate) const ID: &str = "project.importArcgis";
 pub(super) const LABEL: &str = "Import ArcGIS Pro Layers";
 
 pub(super) fn command() -> CommandSpec {
-    CommandSpec::new(ID, LABEL, "Project › Import", |s,p| qgis::import_document(s,p,true))
+    CommandSpec::new(ID, LABEL, "Project › Import", |s,p| qgis::import_document(s,p,Some(parse)))
         .roles(&[])
         .effects(Effects::NONE.with(Effect::Reserved).with(Effect::Files))
         .read_ahead(LABEL,true,prepare)
-        .params(r#"{"path"?: "*.lyrx|*.mapx", "text"?: "ArcGIS Pro layer or map document, JSON or XML", "data"?: "base64 document", "dir"?: "folder for relative data paths, defaulting to the document's folder"} → {map, layers, notes}. Reads local files named by the document on desktop."#)
+        .params(r#"{"path"?: "*.lyrx|*.mapx|*.aprx|*.ppkx|*.mpkx|*.lpkx", "text"?: "ArcGIS Pro layer or map document, JSON or XML", "data"?: "base64 document", "dir"?: "folder for relative data paths, defaulting to the document's folder", "map"?: "project map name or CIMPATH", "document"?: "relative document path inside a desktop package"} → {map, layers, notes}. Reads local files named by the document on desktop."#)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -32,15 +32,36 @@ fn prepare(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result
 pub(crate) fn check_size(p: &Value) -> Result<(), String> {
     if ps(p, "text").is_some_and(|s| s.len() > cim::MAX_BYTES)
         || ps(p, "data").is_some_and(|s| s.len() > cim::MAX_BYTES.div_ceil(3) * 4)
-        || ["dir", "path"].iter().any(|k| ps(p, k).is_some_and(|s| s.len() > 4096))
+        || ["dir", "path", "map", "document"].iter().any(|k| ps(p, k).is_some_and(|s| s.len() > 4096))
     {
         return Err(cim::TOO_LARGE.into());
+    }
+    for key in ["map", "document"] {
+        if p.get(key).is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty())) {
+            return Err("Use a non-empty map name or document path".into());
+        }
     }
     Ok(())
 }
 
-pub(super) fn parse(p: &Value) -> Result<qgis::Parsed, String> {
+#[cfg(not(target_arch = "wasm32"))]
+mod package;
+
+pub(super) fn parse(_session: &Session, p: &Value) -> Result<qgis::Parsed, String> {
     check_size(p)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = ps(p, "path")
+        && ps(p, "text").is_none()
+        && ps(p, "data").is_none()
+        && path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| matches!(ext.to_ascii_lowercase().as_str(), "ppkx" | "mpkx" | "lpkx" | "mpk" | "lpk"))
+    {
+        return package::open(_session, p, path);
+    }
+    if p.get("document").is_some() {
+        return Err("Choose a document only with a package path on desktop".into());
+    }
     let owned;
     let bytes = match (ps(p, "text"), ps(p, "data"), ps(p, "path")) {
         (Some(t), None, None) => t.as_bytes(),
@@ -54,8 +75,17 @@ pub(super) fn parse(p: &Value) -> Result<qgis::Parsed, String> {
         }
         _ => return Err("Give one of path, text or data".into()),
     };
-    let mut report = Report::default();
-    let project = cim::read(bytes, qgis::project_dir(p).as_deref().unwrap_or_default(), &mut report)?;
+    parse_bytes(bytes, qgis::project_dir(p).as_deref().unwrap_or_default(), ps(p, "map"), Report::default())
+}
+
+fn parse_bytes(bytes: &[u8], dir: &str, map: Option<&str>, mut report: Report) -> Result<qgis::Parsed, String> {
+    let project = if bytes.starts_with(b"PK") {
+        cim::read_archive(bytes, dir, map, &mut report)?
+    } else if map.is_some() {
+        return Err("Choose a map only in an ArcGIS project".into());
+    } else {
+        cim::read(bytes, dir, &mut report)?
+    };
     Ok(qgis::Parsed { project, report })
 }
 
@@ -120,3 +150,7 @@ pub(super) fn placeholder(s: &mut Session, layer: &rustgis_map::qgis::ProjectLay
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod archive_tests;

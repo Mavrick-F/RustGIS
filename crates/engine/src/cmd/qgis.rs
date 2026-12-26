@@ -237,11 +237,14 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
 /// between layers and by the reads within one (between a service's documents, a file's rows): one
 /// document's download, one file's open, isn't.
 fn import_project(s: &mut Session, p: &Value) -> CmdResult {
-    import_document(s, p, false)
+    import_document(s, p, None)
 }
 
+pub(super) type ArcgisReader = fn(&Session, &Value) -> Result<Parsed, String>;
+
 /// Shared landing for project readers. Each reader supplies its own source and loss policy.
-pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdResult {
+pub(super) fn import_document(s: &mut Session, p: &Value, reader: Option<ArcgisReader>) -> CmdResult {
+    let arcgis = reader.is_some();
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(ahead) = super::reads::take::<ImportAhead>(s, if arcgis { super::arcgis_pro::ID } else { IMPORT_AHEAD }) {
         return land_import(s, ahead);
@@ -257,8 +260,10 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
     let embedded_only = style_pictures_embedded_only(s);
     let Parsed { mut project, mut report } = match parsed {
         Some(parsed) => parsed,
-        None if arcgis => super::arcgis_pro::parse(p)?,
-        None => parse(p, embedded_only)?,
+        None => match reader {
+            Some(read) => read(s, p)?,
+            None => parse(p, embedded_only)?,
+        },
     };
     // A script or model runs this under its Cancel: one that came during the images was noted as a
     // skipped image, and no layer is added for a cancelled run.
@@ -3592,6 +3597,7 @@ pub(crate) fn import_ahead(s: &mut Session, p: &Value, native: bool) -> Option<s
 /// ArcGIS file layers do not need logins. Read their document inside the worker.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn import_worker(s: &mut Session, q: Value, opened: Option<ImportOpened>) -> super::reads::ReadWork {
+    let packages_folder = s.packages_folder.clone();
     let (command, label, logins, held, prepared) = match opened {
         Some(ImportOpened { parsed, logins, base, held, inputs, .. }) => {
             (IMPORT_AHEAD, "Import QGIS Project", logins, held, Some((parsed, base, inputs)))
@@ -3617,6 +3623,7 @@ pub(super) fn import_worker(s: &mut Session, q: Value, opened: Option<ImportOpen
         let _retained = retained;
         let before = connections.connections.clone();
         let mut copy = Session::new(project);
+        copy.set_packages_folder(packages_folder);
         copy.requests_into = Some(requests);
         copy.set_extensions(extensions);
         copy.connections = connections;
@@ -3641,7 +3648,7 @@ pub(super) fn import_worker(s: &mut Session, q: Value, opened: Option<ImportOpen
                 rustgis_data::provenance::record(inputs);
                 Ok((parsed, base))
             }
-            None => super::arcgis_pro::parse(&q).map(|p| {
+            None => super::arcgis_pro::parse(&copy, &q).map(|p| {
                 let base = p.project.title.clone();
                 (p, base)
             }),

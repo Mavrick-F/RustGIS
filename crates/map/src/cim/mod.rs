@@ -1,6 +1,8 @@
 //! ArcGIS Pro layer and map documents. Independent implementation of the
 //! Cartographic Information Model v2/v3 (https://github.com/Esri/cim-spec).
 //! JSON and XML share the same borrowed view, type dispatch and coverage walk.
+mod archive;
+pub use archive::read_archive;
 mod document;
 mod renderer;
 
@@ -13,7 +15,8 @@ pub const MAX_BYTES: usize = 8 << 20;
 pub const TOO_LARGE: &str = "ArcGIS Pro document exceeds the import limits. Export fewer layers in a separate file.";
 
 pub fn is_file(name: &str) -> bool {
-    name.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case("lyrx") || e.eq_ignore_ascii_case("mapx"))
+    name.rsplit_once('.')
+        .is_some_and(|(_, e)| e.eq_ignore_ascii_case("lyrx") || e.eq_ignore_ascii_case("mapx") || e.eq_ignore_ascii_case("aprx"))
 }
 
 fn check() -> Result<(), String> {
@@ -134,16 +137,7 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, Str
         c.name.clone_from(&project.title);
         if root.kind() == "CIMMapDocument" {
             c.rest(root, &["version", "mapDefinition", "layerDefinitions"]);
-            let crs = map.get("spatialReference");
-            if let Some(wkid) =
-                crs.get("latestWkid").num().or_else(|| crs.get("wkid").num()).filter(|w| *w > 0. && *w < 1e7 && w.fract() == 0.)
-            {
-                project.crs = Some(format!("EPSG:{wkid}"));
-                c.rest(crs, &["latestWkid", "wkid"]);
-            } else {
-                c.omitted("spatialReference", crs)
-            }
-            c.rest(map, &["name", "layers", "spatialReference"]);
+            map_settings(map, &mut project, &mut c);
         } else {
             c.rest(root, &["name", "layers", "version", "layerDefinitions"])
         }
@@ -184,69 +178,7 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, Str
                 c.lost(LossCode::DroppedArcgisLayer, &id);
                 continue;
             };
-            let name = v.get("name").text();
-            c.name = if name.is_empty() { id.chars().take(100).collect() } else { name.into() };
-            let checked = v.get("visibility").enabled();
-            let visible = shown && checked;
-            let transparency = v.get("transparency").num().map(|n| n as f32);
-            if transparency.is_some_and(|n| !(0. ..=100.).contains(&n)) {
-                return Err("Invalid layer transparency".into());
-            }
-            match v.kind() {
-                "CIMGroupLayer" => {
-                    if depth >= crate::MAX_GROUP_DEPTH || project.groups.len() >= crate::MAX_GROUPS {
-                        return Err(TOO_LARGE.into());
-                    }
-                    c.rest(v, &["uRI", "name", "visibility", "layers", "expanded", "transparency"]);
-                    let group = project.groups.len();
-                    project.groups.push(ProjectGroup {
-                        name: c.name.clone(),
-                        checked,
-                        expanded: v.get("expanded").enabled(),
-                        parent,
-                        transparency,
-                        min_scale: None,
-                        max_scale: None,
-                    });
-                    for child in v.list("layers").into_iter().rev() {
-                        todo.push((address(child.text()), Some(group), visible, depth + 1));
-                    }
-                }
-                "CIMFeatureLayer" => {
-                    c.rest(v, &["uRI", "name", "visibility", "renderer", "featureTable", "transparency"]);
-                    let table = v.get("featureTable");
-                    c.rest(table, &["dataConnection"]);
-                    let render = v.get("renderer");
-                    let renderer = renderer::read(render, &mut c)?;
-                    let categories_by = renderer.as_ref().and_then(|r| {
-                        r.expression().map(|e| qgis::CategoriesBy { qgis: e.to_owned(), first: Some((r.base_symbol(), vec![], vec![])) })
-                    });
-                    let style = Style { renderer, categories_by, transparency, ..Default::default() };
-                    let source = connection(table.get("dataConnection"), dir, &mut c).unwrap_or_else(|| {
-                        c.lost(LossCode::DroppedArcgisLayer, "dataConnection");
-                        empty(render)
-                    });
-                    project.layers.push(ProjectLayer {
-                        id,
-                        name: c.name.clone(),
-                        provider: "ogr".into(),
-                        source,
-                        crs: None,
-                        crs_authid: None,
-                        crs_error: None,
-                        crs_notes: vec![],
-                        kind: "vector".into(),
-                        vector: true,
-                        visible,
-                        group: parent,
-                        checked,
-                        definition_query: None,
-                        style,
-                        annotations: vec![],
-                    });
-                }
-                _ => c.omitted("layer", v),
-            }
+            add_layer(v, (id, parent, shown, depth), &mut todo, dir, &mut c, &mut project)?;
         }
         for id in order {
             check()?;
@@ -333,4 +265,93 @@ fn connection(v: Item<'_>, dir: &str, c: &mut Coverage<'_>) -> Option<Source> {
         return None;
     }
     Some(Source::File { path, layer: table, subset: None, ignored: vec![] })
+}
+
+fn map_settings(map: Item<'_>, project: &mut Project, c: &mut Coverage<'_>) {
+    let crs = map.get("spatialReference");
+    if let Some(wkid) = crs.get("latestWkid").num().or_else(|| crs.get("wkid").num()).filter(|w| *w > 0. && *w < 1e7 && w.fract() == 0.) {
+        project.crs = Some(format!("EPSG:{wkid}"));
+        c.rest(crs, &["latestWkid", "wkid"]);
+    } else {
+        c.omitted("spatialReference", crs)
+    }
+    c.rest(map, &["name", "layers", "spatialReference", "uRI"]);
+}
+
+// Address, parent group, inherited visibility and group depth.
+type Place = (String, Option<usize>, bool, usize);
+
+fn add_layer(
+    v: Item<'_>,
+    (id, parent, shown, depth): Place,
+    todo: &mut Vec<Place>,
+    dir: &str,
+    c: &mut Coverage<'_>,
+    project: &mut Project,
+) -> Result<(), String> {
+    let name = v.get("name").text();
+    c.name = if name.is_empty() { id.chars().take(100).collect() } else { name.into() };
+    let checked = v.get("visibility").enabled();
+    let visible = shown && checked;
+    let transparency = v.get("transparency").num().map(|n| n as f32);
+    if transparency.is_some_and(|n| !(0. ..=100.).contains(&n)) {
+        return Err("Invalid layer transparency".into());
+    }
+    match v.kind() {
+        "CIMGroupLayer" => {
+            if depth >= crate::MAX_GROUP_DEPTH || project.groups.len() >= crate::MAX_GROUPS {
+                return Err(TOO_LARGE.into());
+            }
+            c.rest(v, &["uRI", "name", "visibility", "layers", "expanded", "transparency"]);
+            let group = project.groups.len();
+            project.groups.push(ProjectGroup {
+                name: c.name.clone(),
+                checked,
+                expanded: v.get("expanded").enabled(),
+                parent,
+                transparency,
+                min_scale: None,
+                max_scale: None,
+            });
+            for child in v.list("layers").into_iter().rev() {
+                check()?;
+                todo.push((address(child.text()), Some(group), visible, depth + 1));
+            }
+        }
+        "CIMFeatureLayer" => {
+            c.rest(v, &["uRI", "name", "visibility", "renderer", "featureTable", "transparency"]);
+            let table = v.get("featureTable");
+            c.rest(table, &["dataConnection"]);
+            let render = v.get("renderer");
+            let renderer = renderer::read(render, c)?;
+            let categories_by = renderer.as_ref().and_then(|r| {
+                r.expression().map(|e| qgis::CategoriesBy { qgis: e.to_owned(), first: Some((r.base_symbol(), vec![], vec![])) })
+            });
+            let style = Style { renderer, categories_by, transparency, ..Default::default() };
+            let source = connection(table.get("dataConnection"), dir, c).unwrap_or_else(|| {
+                c.lost(LossCode::DroppedArcgisLayer, "dataConnection");
+                empty(render)
+            });
+            project.layers.push(ProjectLayer {
+                id,
+                name: c.name.clone(),
+                provider: "ogr".into(),
+                source,
+                crs: None,
+                crs_authid: None,
+                crs_error: None,
+                crs_notes: vec![],
+                kind: "vector".into(),
+                vector: true,
+                visible,
+                group: parent,
+                checked,
+                definition_query: None,
+                style,
+                annotations: vec![],
+            });
+        }
+        _ => c.omitted("layer", v),
+    }
+    Ok(())
 }

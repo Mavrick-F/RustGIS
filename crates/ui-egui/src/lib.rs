@@ -447,7 +447,7 @@ pub const MARKER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "svg"];
 
 /// Extensions offered when opening a project, shared between desktop (`ui.open`) and browser
 /// (`purpose == "project"`).
-pub const PROJECT_EXTS: &[&str] = &["rgis", "rgisx", "rgispkg", "rgisfield", "qgs", "qgz", "lyrx", "mapx", "geolibre", "json"];
+pub const PROJECT_EXTS: &[&str] = &["rgis", "rgisx", "rgispkg", "rgisfield", "qgs", "qgz", "lyrx", "mapx", "aprx", "geolibre", "json"];
 
 /// ArcGIS packages, which the desktop's Add Data and Open Project unpack and add the data of
 /// (#4159); the browser has no folder to unpack them to.
@@ -543,7 +543,13 @@ const OPEN_ITEMS: &[(&str, &str, &[&str], &str, &str)] = &[
     ("ramps", "ramp.add", &["rgisramp", "xml", "qml", "txt", "clr", "cpt"], "Colour ramps (RustGIS, QGIS, GDAL, GMT)", "ramp"),
     ("importStyles", "style.import", &["rgislyr", "rgismap", "rgis", "rgisx"], "RustGIS layers, maps and projects", "item"),
     ("geolibreProject", "project.importGeolibre", GEOLIBRE_EXTS, "GeoLibre project", "geolibre"),
-    ("arcgisProject", "project.importArcgis", &["lyrx", "mapx"], "ArcGIS Pro layers", "arcgisProject"),
+    (
+        "arcgisProject",
+        "project.importArcgis",
+        if cfg!(target_arch = "wasm32") { &["lyrx", "mapx", "aprx"] } else { &["lyrx", "mapx", "aprx", "mpkx", "ppkx", "lpkx"] },
+        "ArcGIS Pro layers",
+        "arcgisProject",
+    ),
     ("qgisProject", "project.importQgis", &["qgs", "qgz"], "QGIS project", "qgisProject"),
     ("qgisStyle", "style.importQgis", &["qml"], "QGIS layer style", "item"),
     ("template", "project.fromTemplate", &["rgistemplate"], "RustGIS project template", "item"),
@@ -3935,6 +3941,7 @@ impl RustGisApp {
             (".geolibre.json", "project.importGeolibre"),
             (".lyrx", "project.importArcgis"),
             (".mapx", "project.importArcgis"),
+            (".aprx", "project.importArcgis"),
             (".qgs", "project.importQgis"),
             (".qgz", "project.importQgis"),
             (".rgismap", "map.import"),
