@@ -886,6 +886,12 @@ A map series page was fitted to the box round its feature rather than to the fea
 
 **What to do:** Show the frame's map in the index layer's own coordinate system, or simplify the index layer's features.
 
+### `approximated.cell-places` { #approximated.cell-places }
+
+A raster was read from a grid whose points aren't evenly spaced (a Gaussian grid's rows, or a reduced one's points along them), and drawn on an even grid. Its values are the file's own, none computed or averaged, but they are drawn a little away from where the file has them; the notice says how far at most.
+
+**What to do:** For most maps the move is far below a cell. Where it isn't, or exact places matter, take the same field on a regular latitude/longitude grid from its provider, or put it on one with a GRIB tool (wgrib2 or CDO).
+
 ### `changed.grid-type-step` { #changed.grid-type-step }
 
 A map frame's grid changed type, between a graticule and a measured grid, so the step it had, and its step across, were cleared, as degrees and map units don't carry over: the grid picks its own step.
