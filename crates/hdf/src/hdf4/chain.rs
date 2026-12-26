@@ -50,6 +50,11 @@ struct Chain<'a> {
     count: u16,
     size: u64,
     blocks: BTreeMap<u64, Block>,
+    /// The places that known blocks lead to and that aren't known yet. A chain can have tens of
+    /// thousands of blocks, so no round goes through all of them for these.
+    leads: BTreeSet<u64>,
+    /// By where a block leads to, where it is.
+    before: BTreeMap<u64, u64>,
     /// The places where chunks start, by number.
     marks: BTreeMap<u64, u64>,
     /// Headers with nothing yet to say that they are ones: number, place and unpacked bytes.
@@ -85,6 +90,8 @@ pub(super) fn prefetch(src: &dyn Source, first: u64) -> Result<()> {
         count,
         size,
         blocks: BTreeMap::new(),
+        leads: BTreeSet::new(),
+        before: BTreeMap::new(),
         marks: BTreeMap::new(),
         single: Vec::new(),
         unpacked: BTreeSet::new(),
@@ -209,12 +216,18 @@ impl Chain<'_> {
         self.marks.extend(marks);
         self.top = top;
         self.blocks.insert(at, Block { next, chunks });
+        self.leads.remove(&at);
+        if next != 0 {
+            self.before.insert(next, at);
+            if !self.blocks.contains_key(&next) {
+                self.leads.insert(next);
+            }
+        }
     }
 
     /// The blocks that known ones lead to.
     fn ahead(&self) -> Vec<Range<u64>> {
-        let ahead = self.blocks.values().map(|b| b.next).filter(|next| *next != 0 && !self.blocks.contains_key(next));
-        ahead.map(|at| at..at + self.size).collect()
+        self.leads.iter().map(|&at| at..at + self.size).collect()
     }
 
     /// Pieces from all over the file, to know about where which chunks are. `span` is the length of
@@ -232,7 +245,9 @@ impl Chain<'_> {
         }
         self.piece = (span / u64::from(self.count) * 5).max(1 << 12);
         let scan = self.piece * left > spare;
-        let (samples, piece) = if scan { (spare / 8 * 7 / span, span + self.size) } else { ((left / 2).clamp(4, MAX_SAMPLES), self.piece) };
+        // No more than fit side by side: those that overlap would use up what may be asked for.
+        let (samples, piece) =
+            if scan { ((spare / 8 * 7 / span).min(left), span + self.size) } else { ((left / 2).clamp(4, MAX_SAMPLES), self.piece) };
         // The chain from the start goes on as well.
         let step = (end - start) / (samples + 1);
         let places = (1..=samples).map(|n| start + n * step).map(|at| at..at + piece);
@@ -315,11 +330,10 @@ impl Chain<'_> {
 
     /// Where blocks are about equally far apart, the places after the next ones.
     fn next_but_one(&self) -> Vec<Range<u64>> {
-        let steps = self.blocks.iter().filter_map(|(at, block)| {
-            let next = self.blocks.get(&block.next)?;
-            let (one, two) = (block.next - at, next.next.checked_sub(block.next)?);
-            let known = self.blocks.contains_key(&next.next);
-            (!known && one.abs_diff(two) <= AHEAD / 2).then(|| next.next + two)
+        let steps = self.leads.iter().filter_map(|lead| {
+            let last = self.before.get(lead)?;
+            let (one, two) = (last - self.before.get(last)?, lead - last);
+            (one.abs_diff(two) <= AHEAD / 2).then(|| lead + two)
         });
         steps.map(|at| at.saturating_sub(AHEAD / 2)..at + AHEAD / 2 + self.size).collect()
     }
