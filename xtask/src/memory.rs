@@ -16,10 +16,10 @@
 //!
 //! A value over its limit is measured twice more, and its middle value of the three is checked: one
 //! peak moves by several MiB between runs of the same build, so a value near its limit would
-//! otherwise fail now and then on changes that hold nothing more. One still over its limit fails the
-//! check: something now holds more memory than it did. A value
-//! well under its limit is reported, so the limit can come down with the fix that lowered it
-//! (`--update` writes the measured values plus their headroom). The limits only ever move down.
+//! otherwise fail now and then on changes that hold nothing more. A value still over its limit
+//! fails the check: something now holds more memory than it did. One well under its limit is
+//! reported, so the limit can come down with the fix that lowered it (`--update` writes the
+//! measured values plus their headroom). The limits only ever move down.
 //!
 //! Without `--cli`, it builds the dev `rustgis-cli` first, the build CI measures. A release build
 //! adds within 1.5 MiB of it in each scenario, but its load peaks 36 MiB lower, so a local run
@@ -349,6 +349,10 @@ fn peak_kib(cli: &Path, dir: &Path, s: &Scenario) -> Result<u64, String> {
     if s.name == "project_open_embedded" && !saved.exists() {
         return Err(format!("scenario {} opens {}, which the save scenario writes: run save before it", s.name, saved.display()));
     }
+    // Measured again, the save finds its own earlier project, which `--save` refuses to replace.
+    if s.save && saved.exists() {
+        std::fs::remove_file(&saved).map_err(|e| format!("{}: {e}", saved.display()))?;
+    }
     peak_of(cli, dir, s.name, &s.cmds, s.save.then_some(saved.as_path()))
 }
 
@@ -437,8 +441,8 @@ fn runs_again(scenario: &str, names: &[String]) -> bool {
     scenario == "load" || growth || names.contains(&key(scenario))
 }
 
-/// Puts the middle of each value's rounds in `measured`, for the values `names`, and returns what
-/// to say of each.
+/// Puts in `measured`, for the values `names`, the middle of each one's first reading and its
+/// `rounds`, and returns what to say of each.
 fn settle(measured: &mut [(String, f64)], names: &[String], rounds: &[Vec<(String, f64)>]) -> Vec<String> {
     let mut said = Vec::new();
     for (name, value) in measured.iter_mut().filter(|(n, _)| names.contains(n)) {
@@ -551,18 +555,20 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let (peaks, measured, said) = result?;
 
     let named: Vec<(&str, u64)> = peaks.iter().map(|(s, kib)| (s.name, *kib)).collect();
+    let first = measures(&named)?;
     let base = named.iter().find(|(n, _)| *n == "load").map_or(1.0, |(_, kib)| (*kib).max(1) as f64);
     let fmt = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.1}"));
     let limit_of = |name: &str| limits.iter().find(|(n, _)| n == name).map(|(_, l)| *l);
     // The value checked is the added MiB, or the peak for the load; × load is for pull requests.
+    // The table holds the first reading of each; the lines after it say what was measured again.
     println!("{:<22} {:>8} {:>9} {:>7} {:>8}  what", "scenario", "peak MiB", "added MiB", "× load", "limit");
     for (s, kib) in &peaks {
-        let added = (s.name != "load").then(|| measured.iter().find(|(n, _)| *n == key(s.name)).map_or(0.0, |(_, v)| *v));
+        let added = (s.name != "load").then(|| first.iter().find(|(n, _)| *n == key(s.name)).map_or(0.0, |(_, v)| *v));
         let limit = limit_of(&key(s.name));
         let times = *kib as f64 / base;
         println!("{:<22} {:>8.1} {:>9} {:>7.2} {:>8}  {}", s.name, *kib as f64 / 1024.0, fmt(added), times, fmt(limit), s.what);
     }
-    if let Some((_, g)) = measured.iter().find(|(n, _)| n == GROWTH) {
+    if let Some((_, g)) = first.iter().find(|(n, _)| n == GROWTH) {
         println!(
             "{:<22} {:>8} {:>9.1} {:>7} {:>8}  the peak's growth from 24 to 32 edits",
             "edits_growth",
@@ -742,6 +748,10 @@ fn measure(cli: &Path, dir: &Path) -> Result<Vec<(Scenario, u64)>, String> {
         return Err(format!("writing rows.fgb and rows.zip failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
     }
     echo_notices("rows.fgb and rows.zip", &out.stderr);
+    // As before each later round ([`checked`]), so that their readings compare.
+    if let Err(e) = evict(cli) {
+        println!("memory: measuring with the program in the page cache: {e}");
+    }
     let mut out = Vec::new();
     for s in scenarios(dir) {
         let kib = peak_kib(cli, dir, &s)?;
@@ -761,10 +771,13 @@ fn checked(cli: &Path, dir: &Path, peaks: &[(Scenario, u64)], limits: &[(String,
     }
     let mut rounds = Vec::new();
     for _ in 1..ROUNDS {
-        // The load runs first and takes the program's pages from the disk, as it did the first
-        // time. Left in the page cache they would raise its peak by some 3 MiB, and so lower
-        // every value of the round.
-        evict(cli)?;
+        // The load runs first in each round, the first one's too with the program's pages dropped
+        // from the page cache. With them all there its peak comes out some 3 MiB higher (115 to
+        // 116 MiB against 112 to 113), which would lower every value of the round. Where they
+        // can't be dropped the first readings are checked.
+        if let Err(e) = evict(cli) {
+            return Ok((measured, vec![format!("{}: over the limit and not measured again: {e}", names.join(", "))]));
+        }
         let mut round = Vec::new();
         for (s, _) in peaks.iter().filter(|(s, _)| runs_again(s.name, &names)) {
             round.push((s.name, peak_kib(cli, dir, s)?));
@@ -803,12 +816,20 @@ fn resolve_cli(cli: PathBuf, path: Option<&std::ffi::OsStr>) -> PathBuf {
         .unwrap_or(cli)
 }
 
+/// GNU `dd`, as [`peak_of`] runs GNU time: by its own path.
+const DD: &str = "/usr/bin/dd";
+
 /// Drops `file` from the page cache, through GNU `dd`, which needs no rights for it.
+/// A file system kept in memory (tmpfs) keeps its pages, the same before every round.
 fn evict(file: &Path) -> Result<(), String> {
     let mut from = std::ffi::OsString::from("if=");
     from.push(file);
-    let out = Command::new("dd").arg(from).args(["iflag=nocache", "count=0"]).output().map_err(|e| format!("dd: {e}"))?;
-    if out.status.success() { Ok(()) } else { Err(format!("dd: {}", String::from_utf8_lossy(&out.stderr).trim())) }
+    let out = Command::new(DD).arg(from).args(["iflag=nocache", "count=0"]).output().map_err(|e| format!("{DD}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("{DD} (GNU coreutils is needed): {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
 }
 
 #[cfg(test)]
