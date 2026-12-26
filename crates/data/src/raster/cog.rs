@@ -391,8 +391,7 @@ pub enum Needs {
 }
 
 impl Layout {
-    /// A JPEG 2000 picture's layout.
-    #[allow(clippy::too_many_arguments)] // The one constructor of a layout without a TIFF header.
+    /// A JPEG 2000 picture's layout: the one constructor of a layout without a TIFF header.
     pub(super) fn of_picture(
         levels: Vec<Level>,
         crs: Crs,

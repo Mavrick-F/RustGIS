@@ -454,6 +454,19 @@ fn a_long_directory_takes_few_round_trips() {
 }
 
 #[test]
+fn a_directory_among_tiny_chunks_takes_few_round_trips() {
+    // 8,000 blocks, a few hundred bytes apart. The places to search overlapped and used up what may be
+    // asked for, and every round went through all blocks: hundreds of round trips, and minutes.
+    let data = chunks_of(16000, 110, 4);
+    assert!(data.len() > 1 << 20, "a small file is fetched whole");
+    let src = Remote { bytes: data, listens: true, held: Mutex::default(), told: Mutex::default() };
+    let (file, trips, _) = src.run(|| File::open(&src));
+    assert!(trips <= 10, "opened in {trips} round trips");
+    let whole = File::open(&src.bytes).unwrap();
+    assert_eq!(format!("{:?}", file.variables), format!("{:?}", whole.variables));
+}
+
+#[test]
 fn a_directory_among_large_chunks_takes_few_round_trips() {
     // 100 blocks, about 400 KB apart, so that no header of a chunk is near most places.
     let data = chunks_of(500, 80_000, 10);
