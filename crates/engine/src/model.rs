@@ -395,8 +395,8 @@ pub fn table_conflicts_on_rename<'a>(project: &crate::project::Project, old: &'a
     [ambiguous.then_some(old), shadows.then_some(new)].into_iter().flatten()
 }
 
-/// Only input nodes can follow a rename. Keep possible matches in unavailable
-/// tools separate from the literal inputs identified by their published ports.
+/// Rewrite eligible input nodes, return the number of literal tool inputs still
+/// naming the old layer, and add possible matches in unavailable tools to `unchecked`.
 pub(crate) fn follow_layer_rename(
     model: &mut crate::project::Model,
     old: &str,
@@ -422,16 +422,20 @@ pub(crate) fn follow_layer_rename(
         }
     }
     let matches = |name: &str| name.eq_ignore_ascii_case(old);
-    inspect_parameter_inputs(model, matches, |value, step| {
-        // Without a spec a string could be a single name, a list or ordinary text.
-        let literal = |text: &str| (!step || step_reference(text).is_none()) && matches(text.trim());
-        let possible = match value {
-            Value::String(text) => literal(text) || (text.contains(';') && port_parts(text, true).any(matches)),
-            Value::Array(values) => values.iter().filter_map(Value::as_str).any(literal),
-            _ => false,
-        };
-        *unchecked += usize::from(possible);
-    })
+    inspect_parameter_inputs(
+        model,
+        |name, _| matches(name),
+        |value, step| {
+            // Without a spec a string could be a single name, a list or ordinary text.
+            let literal = |text: &str| (!step || step_reference(text).is_none()) && matches(text.trim());
+            let possible = match value {
+                Value::String(text) => literal(text) || (text.contains(';') && port_parts(text, true).any(matches)),
+                Value::Array(values) => values.iter().filter_map(Value::as_str).any(literal),
+                _ => false,
+            };
+            *unchecked += usize::from(possible);
+        },
+    )
 }
 
 /// Removal counts both explicit inputs and layer names stored in tool parameters.
@@ -444,13 +448,13 @@ pub(crate) fn count_layer_inputs(model: &crate::project::Model, mut matches: imp
         .filter_map(|node| node.layer.as_deref())
         .filter(|name| matches(name.trim()))
         .count();
-    explicit + count_parameter_inputs(model, matches)
+    explicit + count_parameter_inputs(model, |name, _| matches(name))
 }
 
 /// A connection replaces the whole saved parameter when the graph runs.
 fn count_graph_parameter_inputs(
     graph: &ModelGraph,
-    mut matches: impl FnMut(&str) -> bool,
+    mut matches: impl FnMut(&str, PortKind) -> bool,
     mut unavailable: impl FnMut(&Value, bool),
 ) -> usize {
     let wired = wired_port_pairs(graph);
@@ -467,7 +471,7 @@ fn count_graph_parameter_inputs(
             continue;
         };
         for param in spec.params {
-            let Some((_, many)) = port_kind(param.kind) else { continue };
+            let Some((kind, many)) = port_kind(param.kind) else { continue };
             if wired.contains(&(node.id.as_str(), param.name)) {
                 continue;
             }
@@ -475,25 +479,25 @@ fn count_graph_parameter_inputs(
             // Graph parameters go straight to the tool, without step substitution.
             if many {
                 if let Ok(names) = rustgis_analysis::layer_list(value) {
-                    count += names.into_iter().filter(|name| matches(name)).count();
+                    count += names.into_iter().filter(|name| matches(name, kind)).count();
                 }
             } else if let Some(name) = value.as_str() {
-                count += usize::from(matches(name.trim()));
+                count += usize::from(matches(name.trim(), kind));
             }
         }
     }
     count
 }
 
-/// Rename leaves tool parameters intact. Count the literal inputs that need attention.
+/// Count each matching literal on an unwired graph port, including list entries.
 /// Steps share one input per distinct name and can run without graph conversion.
-pub(crate) fn count_parameter_inputs(model: &crate::project::Model, matches: impl FnMut(&str) -> bool) -> usize {
+pub(crate) fn count_parameter_inputs(model: &crate::project::Model, matches: impl FnMut(&str, PortKind) -> bool) -> usize {
     inspect_parameter_inputs(model, matches, |_, _| {})
 }
 
 fn inspect_parameter_inputs(
     model: &crate::project::Model,
-    mut matches: impl FnMut(&str) -> bool,
+    mut matches: impl FnMut(&str, PortKind) -> bool,
     mut unavailable: impl FnMut(&Value, bool),
 ) -> usize {
     if let Some(graph) = &model.graph {
@@ -510,14 +514,14 @@ fn inspect_parameter_inputs(
             continue;
         };
         for param in tool.spec().params {
-            let Some((_, many)) = port_kind(param.kind) else { continue };
+            let Some((kind, many)) = port_kind(param.kind) else { continue };
             // Join Field takes the first nonblank key, even when it names a step
             // output or a table id. Later aliases cannot supply a layer then.
             let aliases = rustgis_analysis::param_aliases(tool.spec(), param.name);
             let keys = if aliases.is_empty() { std::slice::from_ref(&param.name) } else { aliases };
             let Some(value) = keys.iter().filter_map(|key| step.params.get(*key)).find(|v| is_set(Some(v))) else { continue };
             let mut count = |name: &str| {
-                if !name.is_empty() && matches(name) {
+                if !name.is_empty() && matches(name, kind) {
                     inputs.insert(name.to_ascii_lowercase());
                 }
             };

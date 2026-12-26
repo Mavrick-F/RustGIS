@@ -34068,6 +34068,38 @@ fn layer_rename_preserves_a_temporarily_shadowed_table_id_on_one_map() {
 }
 
 #[test]
+fn layer_rename_warns_when_saved_tools_would_read_a_layer_instead_of_a_table() {
+    let mut s = world();
+    let table = rustgis_data::Dataset::new("Towns", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    s.run(
+        "model.new",
+        &json!({"name":"Steps","steps":[
+            {"tool":"summaryStatistics","params":{"input":"Towns","field":"population"}}
+        ]}),
+    )
+    .unwrap();
+    s.run(
+        "model.new",
+        &json!({"name":"Graph","graph":{
+            "nodes":[
+                {"id":"t","x":0,"y":0,"kind":"tool","tool":"summaryStatistics","params":{"input":"Towns","field":"population"}},
+                {"id":"r","x":0,"y":100,"kind":"tool","tool":"lidarGrid","params":{"grid":"Towns"}}
+            ],
+            "edges":[]
+        }}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Rivers","name":"Streams"})).unwrap();
+    assert!(s.notices_since(mark).is_empty());
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].text.contains("2 saved model input") && notices[0].text.contains("standalone table"));
+}
+
+#[test]
 fn layer_rename_warns_when_a_saved_tool_cannot_be_checked() {
     let mut s = world();
     s.run(

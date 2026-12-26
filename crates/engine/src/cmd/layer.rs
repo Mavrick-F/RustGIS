@@ -14196,9 +14196,19 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
             project_reference(image);
         }
     }
-    if collision || shared_new {
+    // An existing destination layer already wins over a table. Otherwise the
+    // rename can redirect saved tool inputs too, except on raster-only ports.
+    let hides_table = !collision && table_conflicts.contains(&new);
+    if collision || shared_new || hides_table {
         for model in &s.project.models {
-            project_destination_refs += crate::model::count_parameter_inputs(model, |name| name.eq_ignore_ascii_case(new));
+            let count = crate::model::count_parameter_inputs(model, |name, kind| {
+                name.eq_ignore_ascii_case(new) && (!hides_table || kind != crate::model::PortKind::Raster)
+            });
+            if hides_table {
+                table_inputs += count;
+            } else {
+                project_destination_refs += count;
+            }
         }
     }
     if table_inputs > 0 {
