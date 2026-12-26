@@ -103,6 +103,8 @@ pub(crate) fn data_extensions() -> Vec<&'static str> {
         .chain(ELEVATION_EXTENSIONS)
         .chain(jp2::EXTENSIONS.iter().copied())
         .chain(netcdf::EXTENSIONS.iter().copied())
+        // HDF4 (MODIS), and grids that are NetCDF under GMT's name: the contents tell.
+        .chain(["hdf", "grd"])
         .collect()
 }
 
@@ -176,6 +178,15 @@ mod tests {
         }
         for kind in [rustgis_ui_egui::SCRIPT_PICK, rustgis_ui_egui::SHORTCUT_PICK, rustgis_ui_egui::SHAPEFILE_PICK, ""] {
             assert!(!answers_empty(kind), "{kind:?}");
+        }
+    }
+
+    /// A file the browser reads is one its dialog offers: MODIS's `.hdf` was dimmed there.
+    #[test]
+    fn the_data_dialog_offers_every_scientific_file_read() {
+        let offered = data_extensions();
+        for ext in ["jp2", "j2k", "nc", "nc4", "h5", "hdf5", "he5", "hdf", "grd", "grib2"] {
+            assert_eq!(offered.iter().filter(|e| **e == ext).count(), 1, "{ext}");
         }
     }
 
