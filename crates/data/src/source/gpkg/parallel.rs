@@ -454,11 +454,13 @@ impl GpkgSource {
                 return Err(stopped());
             }
             let mut builder = builder.borrow_mut();
-            let (cost, encode) = builder.push_cost(&row.geometry, &row.attrs);
+            let Feature { id, geometry, attrs, zm } = row;
+            let shape = crate::Shape::try_of_feature(geometry, zm).map_err(|_| stopped())?;
+            let (cost, encode) = builder.push_cost(&shape, &attrs);
             if !take(cost.saturating_add(decoder).saturating_add(encode)) {
                 return Err(stopped());
             }
-            builder.push(row.id, row.geometry, row.attrs, allowance.get().saturating_sub(decoder), stopped)?;
+            builder.push(id, shape, attrs, allowance.get().saturating_sub(decoder), stopped)?;
             held.set(builder.held_bytes());
             Ok(())
         };

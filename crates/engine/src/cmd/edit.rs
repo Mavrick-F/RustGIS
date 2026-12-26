@@ -4,7 +4,7 @@
 use rustgis_data::error::ErrorCode;
 use rustgis_data::loss::LossCode;
 use rustgis_data::zone::{Unclear, Zone};
-use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value, ValueRef};
+use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Shape, Value, ValueRef};
 use serde_json::{Value as Json, json};
 
 use super::{need_layer_or_table, ps};
@@ -37,7 +37,7 @@ pub fn commands() -> Vec<C> {
             .scoped_read(crate::ScopedRead::Surface)
             .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
             .when(super::design::need_editable_or_table)
-            .params(r#"{"layer"?, "table"?: name|id (a standalone table: adds a row, without geometry or template), "geometry": GeoJSON geometry (lon/lat; left out for a table), "attributes"?: {field: value}, "template"?: feature template}"#),
+            .params(r#"{"layer"?, "table"?: name|id (a standalone table: adds a row, without geometry or template), "geometry": GeoJSON geometry (lon/lat, the third number of a position its height; left out for a table), "attributes"?: {field: value}, "template"?: feature template}"#),
         C::new("edit.delete", "Delete", "Edit › Features", delete).roles(&[]).effects(crate::policy::Effects::NONE).key("Delete").when(super::design::need_editable_selection_or_graphics)
             .table_edit("Delete Rows", delete)
             .params(r#"{"table"?: name|id (a standalone table: deletes its "rows"; left out, every layer's selected features are deleted), "rows"?: [number|[first, last]] (with "table": the rows to delete, numbered from 0 as the read_features tool's _row; [first, last] is a run of rows, both deleted)}"#),
@@ -339,9 +339,9 @@ pub(crate) fn add_feature(s: &mut Session, p: &Json) -> CmdResult {
         Target::Table(i) => return add_row(s, p, i),
         Target::Layer(id) => id,
     };
-    let g = geometry_param(p)?;
-    let done = add_geometry(s, id, p, g)?;
-    say_dropped_heights(s, p.get("geometry"));
+    let shape = shape_param(p)?;
+    let done = add_shape(s, id, p, shape)?;
+    say_extra_numbers(s, p.get("geometry"));
     Ok(done)
 }
 
@@ -349,7 +349,7 @@ pub(crate) fn add_feature(s: &mut Session, p: &Json) -> CmdResult {
 /// in its own grid (a traverse, #2032 C2f-6).
 pub(crate) fn add_feature_own(s: &mut Session, id: u32, p: &Json, g: Geometry) -> CmdResult {
     fits(s, id, &g)?;
-    insert(s, id, p, g)
+    insert(s, id, p, Shape::flat(g))
 }
 
 /// Refuses `g` where layer `id` can't take it: of another kind, or too few vertices.
@@ -363,8 +363,17 @@ fn fits(s: &Session, id: u32, g: &Geometry) -> Result<(), String> {
 
 /// Inserts an already validated construction through the same attributes, templates and rules.
 pub(crate) fn add_geometry(s: &mut Session, id: u32, p: &Json, g: Geometry) -> CmdResult {
-    let g = stored_geometry(s, id, g)?;
-    insert(s, id, p, g)
+    add_shape(s, id, p, Shape::flat(g))
+}
+
+/// [`add_geometry`] of a shape with the heights of its vertices when it has them.
+fn add_shape(s: &mut Session, id: u32, p: &Json, shape: Shape) -> CmdResult {
+    // Its places are only put in the layer's coordinates, so each vertex keeps its height.
+    let mut drops = rustgis_data::ZmDrops::default();
+    let shape = shape.moved_by(|g| stored_geometry(s, id, g), &mut drops)?;
+    let done = insert(s, id, p, shape)?;
+    say_zm_drops(s, &drops, "Create Feature");
+    Ok(done)
 }
 
 /// Prospective geometry, without inserting or retaining the target's rows.
@@ -376,10 +385,10 @@ pub(crate) fn stored_geometry(s: &Session, id: u32, g: Geometry) -> Result<Geome
     s.map().layer(id).ok_or("no layer")?.dataset.edit_from_lonlat(g, &held)
 }
 
-/// Inserts `g`, in layer `id`'s own coordinates, with a feature template's defaults and the given
+/// Inserts `shape`, in layer `id`'s own coordinates, with a feature template's defaults and the given
 /// attributes, as one edit.
-fn insert(s: &mut Session, id: u32, p: &Json, g: Geometry) -> CmdResult {
-    let points = if super::surface::needs_points(s) { vec![g.label_point()] } else { Vec::new() };
+fn insert(s: &mut Session, id: u32, p: &Json, shape: Shape) -> CmdResult {
+    let points = if super::surface::needs_points(s) { vec![shape.geometry().label_point()] } else { Vec::new() };
     let samples = super::surface::sample(s, id, points)?;
     let l = s.map_mut().layer_mut(id).ok_or("no layer")?;
     // A feature template's defaults, then the given attributes.
@@ -394,7 +403,8 @@ fn insert(s: &mut Session, id: u32, p: &Json, g: Geometry) -> CmdResult {
     let (attrs, losses, left_out) = new_row(&l.dataset.fields, p, defaults)?;
     let row = l.dataset.features.len();
     let fields = l.dataset.fields.len();
-    l.dataset.push(Some(g), attrs);
+    l.dataset.push(None, attrs);
+    l.dataset.features.set_shape(row, Some(shape), &mut rustgis_data::ZmDrops::default());
     if let Err(error) = super::design::apply_sampled(s, id, vec![super::design::Change { before: None, row: Some(row) }], samples) {
         // Design only writes the new row, apart from appending an elevation column of nulls
         // to older rows. Remove both on refusal without retaining another full row vector.
@@ -556,7 +566,17 @@ fn notify_loss(s: &mut Session, (key, code): CellLoss, name: &str, field: String
     );
 }
 
-/// The `geometry` parameter as a geometry. A GeometryCollection of more or fewer than one member
+/// The `geometry` parameter as a shape, with the heights its positions give: [`geometry_param`]
+/// otherwise.
+pub(crate) fn shape_param(p: &Json) -> Result<Shape, String> {
+    let shape = p.get("geometry").map(rustgis_data::io::shape_from_geojson).transpose();
+    if let Some(shape) = shape.map_err(|_| "not enough memory for the geometry's heights")?.flatten() {
+        return Ok(shape);
+    }
+    geometry_param(p).map(Shape::flat)
+}
+
+/// The `geometry` parameter as a geometry in x and y. A GeometryCollection of more or fewer than one member
 /// (at any depth) is refused as such, not as something that isn't GeoJSON.
 pub(crate) fn geometry_param(p: &Json) -> Result<Geometry, String> {
     let given = p.get("geometry");
@@ -576,9 +596,9 @@ pub(crate) fn geometry_param(p: &Json) -> Result<Geometry, String> {
 }
 
 /// What an edit says of the Z or M values (heights or measures) in `given`, a GeoJSON geometry it
-/// took: a layer keeps x and y only, so they were dropped (#726). Said once the edit is made.
+/// took: a line that cuts or reshapes is used in x and y (#726). Said once the edit is made.
 pub(crate) const DROPPED_HEIGHTS: &str =
-    "{n} vertex(es) of the geometry given had Z or M values (heights or measures), which were dropped: RustGIS keeps x and y only";
+    "{n} vertex(es) of the geometry given had Z or M values (heights or measures), which were dropped: the edit uses its x and y only";
 
 /// Says, as [`DROPPED_HEIGHTS`], how many positions of `given` had a height or measure, if any:
 /// a notice the edit's rollback takes back with it (a script failing on a later line).
@@ -588,6 +608,18 @@ pub(crate) fn say_dropped_heights(s: &mut Session, given: Option<&Json>) {
         s.notify_loss(LossCode::DroppedZm, NoticeText::format(DROPPED_HEIGHTS, [("n", n.to_string().into())]));
     }
 }
+
+/// Says how many positions of `given` had a number past the height, which GeoJSON gives no meaning,
+/// or a height that isn't a number, and the edit left out.
+pub(crate) fn say_extra_numbers(s: &mut Session, given: Option<&Json>) {
+    let n = given.map_or(0, rustgis_data::io::geojson_extra_positions);
+    if n > 0 {
+        s.notify_loss(LossCode::DroppedZm, NoticeText::format(DROPPED_EXTRA, [("n", n.to_string().into())]));
+    }
+}
+
+/// What an edit says of the numbers past the height in a geometry it was given.
+const DROPPED_EXTRA: &str = "{n} vertex(es) of the geometry given had more numbers than x, y and a height, or a height that isn't a number, which were dropped: GeoJSON doesn't say what they are";
 
 /// What `what` (an edit, by its name) says of the features whose Z or M values (heights or
 /// measures) it dropped: it gave them a shape that isn't their own vertices moved (#726). The
@@ -3433,22 +3465,57 @@ mod tests {
     use super::*;
     use rustgis_data::{Dataset, Field};
 
-    /// A geometry given with heights or measures, to each command that takes one, says once that
-    /// they were dropped, as `dropped.zm`, counting the vertices that had them; one of x and y
-    /// only, or an edit refused, says nothing (#726).
+    /// A feature drawn or redrawn from GeoJSON has the heights it gives, in the layer's own system
+    /// too; the row's old ones go only when the new shape has none, said once (#726).
     #[test]
-    fn given_heights_are_said_dropped() {
+    fn given_heights_are_kept() {
+        let mut s = Session::new(crate::Project::default());
+        s.run("layer.template", &json!({"template": "polygons", "name": "parcels"})).unwrap();
+        s.map_mut().editing.settings.enabled = true;
+        let z = |s: &Session, row: usize| {
+            let row = s.map().layers[0].dataset.features.get(row).unwrap();
+            row.zm().and_then(rustgis_data::Zm::z).map(<[f64]>::to_vec)
+        };
+        let ring = |a: Json, b: Json| json!({"type": "Polygon", "coordinates": [[[0.0, 0.0, a], [1.0, 0.0, a], [1.0, 1.0, b], [0.0, 1.0, b], [0.0, 0.0, a]]]});
+        for held in [None, Some("EPSG:32631")] {
+            if let Some(crs) = held {
+                let ds = &mut s.map_mut().layers[0].dataset;
+                ds.features = Vec::new().into();
+                ds.held_in = rustgis_data::raster::Crs::parse(crs).unwrap();
+                ds.crs = Some(ds.held_in);
+            }
+            let mark = s.notice_mark();
+            s.run("edit.addFeature", &json!({"layer": "parcels", "geometry": ring(json!(0), json!(8.5))})).unwrap();
+            assert_eq!(z(&s, 0), Some(vec![0.0, 0.0, 8.5, 8.5, 0.0]), "{held:?}");
+            s.run("edit.setGeometry", &json!({"layer": "parcels", "row": 0, "geometry": ring(json!(2), json!(3))})).unwrap();
+            assert_eq!(z(&s, 0), Some(vec![2.0, 2.0, 3.0, 3.0, 2.0]), "{held:?}");
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(z(&s, 0), Some(vec![0.0, 0.0, 8.5, 8.5, 0.0]), "{held:?}");
+            let lost = |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedZm)).count();
+            assert_eq!(lost(&s, mark), 0, "{held:?}");
+            s.run("edit.setGeometry", &json!({"layer": "parcels", "row": 0, "geometry": ring(Json::Null, Json::Null)})).unwrap();
+            assert_eq!((z(&s, 0), lost(&s, mark)), (None, 1), "{held:?}");
+        }
+    }
+
+    /// A geometry given with values a command can't keep says once that they were dropped, as
+    /// `dropped.zm`, counting the vertices that had them: heights or measures for a line that cuts
+    /// or reshapes, numbers past the height for a feature's shape. One without them, or an edit
+    /// refused, says nothing (#726).
+    #[test]
+    fn given_values_not_kept_are_said_dropped() {
         let mut s = Session::new(crate::Project::default());
         s.run("layer.template", &json!({"template": "polygons", "name": "parcels"})).unwrap();
         s.map_mut().editing.settings.enabled = true;
         let dropped = |s: &Session, mark| -> Vec<String> {
             s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedZm)).map(|n| n.text.clone()).collect()
         };
-        // Each command given `z` as a height or measure on some of its vertices: the square on two
-        // (its first and last), the reshape on two, the cut on one (a measure after a `null`
-        // height). A `null` there isn't one.
+        // Each command given `z` on some of its vertices: the square on two (its first and last, a
+        // measure after a `null` height), the reshape on two (a height), the cut on one (a
+        // measure). A `null` there isn't one.
         let runs = |z: Json| {
-            let square = json!({"type": "Polygon", "coordinates": [[[0.0, 0.0, z], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0, z]]]});
+            let square =
+                json!({"type": "Polygon", "coordinates": [[[0.0, 0.0, null, z], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0, null, z]]]});
             let bump = json!({"type": "LineString", "coordinates": [[0.5, 0.5], [0.5, -1.0, z], [0.7, -1.0, z], [0.7, 0.5]]});
             let across = json!({"type": "LineString", "coordinates": [[0.4, -2.0], [0.4, 0.5, null, z], [0.4, 2.0]]});
             [
@@ -3468,7 +3535,8 @@ mod tests {
                     assert!(said.is_empty(), "{cmd}: {said:?}");
                 } else {
                     assert_eq!(said.len(), 1, "{cmd}: {said:?}");
-                    assert!(said[0].starts_with(&format!("{n} vertex(es) ")) && said[0].contains("heights or measures"), "{cmd}: {said:?}");
+                    let what = if cmd.ends_with("Feature") || cmd.ends_with("Geometry") { "more numbers" } else { "heights or measures" };
+                    assert!(said[0].starts_with(&format!("{n} vertex(es) ")) && said[0].contains(what), "{cmd}: {said:?}");
                 }
             }
         }

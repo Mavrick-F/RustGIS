@@ -1508,7 +1508,7 @@ pub fn zm_note(features: Option<u64>) -> String {
         Some(n) => format!("{n} features had Z or M values (heights or measures), which were"),
         None => "its Z or M values (heights or measures) were".to_string(),
     };
-    format!("{what} dropped: RustGIS keeps x and y only, so exports won't have them")
+    format!("{what} dropped: they are read in x and y only, so exports won't have them")
 }
 
 /// What an export of `layers` says when any lost Z or M values on import, or `None`: one notice,

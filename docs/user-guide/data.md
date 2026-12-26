@@ -717,8 +717,8 @@ rustgis-cli run --data permits.geojson \
   with progress and Cancel; building the index is one step that doesn't look at Cancel, followed
   by a check before commit.
 - The layer's coordinates are written as the layer holds them, so its system needs an EPSG code
-  (it is refused otherwise: reproject the layer first). RustGIS keeps x and y only, so a layer
-  that had heights or measures says they weren't written. The layer's definition query applies,
+  (it is refused otherwise: reproject the layer first). The table holds x and y only, so a layer
+  that has or had heights or measures says they weren't written. The layer's definition query applies,
   and the notice says how many features it left out. A layer read in place is read whole first,
   and refused when that wouldn't fit the memory planned for it: filter or clip it first.
 - A table name already taken is refused. With `"replace": true`, a table of that name that holds

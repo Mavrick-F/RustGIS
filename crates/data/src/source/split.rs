@@ -654,7 +654,9 @@ mod tests {
         for i in 0..64 {
             let g = if i == 0 { Geometry::Line(vec![vec![at(0.0), at(1.0)]]) } else { Geometry::Point(at(i as f64)) };
             builder
-                .push(i as u64 + 1, Some(g), vec![Value::Text(text.clone())], usize::MAX, || DataError::Format("too large".into()))
+                .push(i as u64 + 1, Some(crate::Shape::flat(g)), vec![Value::Text(text.clone())], usize::MAX, || {
+                    DataError::Format("too large".into())
+                })
                 .unwrap();
         }
         let mut ds = Dataset::new("c", GeometryType::Point, fields);

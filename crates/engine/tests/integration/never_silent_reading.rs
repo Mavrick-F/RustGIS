@@ -255,11 +255,11 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
     let mut out = vec![
         // GeoJSON.
         case(
-            "GeoJSON: a height",
+            "GeoJSON: a number past the height",
             "a.geojson",
             geojson(&[point]),
-            geojson(&[r#"{"type":"Point","coordinates":[1,2,3]}"#]),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+            geojson(&[r#"{"type":"Point","coordinates":[1,2,3,4]}"#]),
+            Expect::Classified(LossCode::DroppedZm, "more numbers than x, y and a height"),
         ),
         // A measure without a height: GeoJSON positions have no XYM, so the Z is null.
         case(
@@ -267,14 +267,14 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             "a.geojson",
             geojson(&[point]),
             geojson(&[r#"{"type":"Point","coordinates":[1,2,null,4]}"#]),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+            Expect::Classified(LossCode::DroppedZm, "more numbers than x, y and a height"),
         ),
         case(
             "GeoJSON: a measure on a line's later vertex",
             "a.geojson",
             geojson(&[r#"{"type":"LineString","coordinates":[[0,0],[1,1]]}"#]),
             geojson(&[r#"{"type":"LineString","coordinates":[[0,0],[1,1,null,7]]}"#]),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+            Expect::Classified(LossCode::DroppedZm, "more numbers than x, y and a height"),
         ),
         case(
             "GeoJSON: an unreadable geometry",
@@ -295,25 +295,25 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
         ),
         // TopoJSON.
         case(
-            "TopoJSON: a height",
+            "TopoJSON: a number past the height",
             "a.topojson",
             topo_line("[[0,0],[1,1]]"),
-            topo_line("[[0,0,5],[1,1,6]]"),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+            topo_line("[[0,0,5,7],[1,1,6,8]]"),
+            Expect::Classified(LossCode::DroppedZm, "more numbers than x, y and a height"),
         ),
         case(
             "TopoJSON: a measure",
             "a.topojson",
             topo_line("[[0,0],[1,1]]"),
             topo_line("[[0,0,null,7],[1,1,null,8]]"),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+            Expect::Classified(LossCode::DroppedZm, "more numbers than x, y and a height"),
         ),
         case(
             "TopoJSON: a measure on one position",
             "a.topojson",
             topo_line("[[0,0],[1,1]]"),
             topo_line("[[0,0],[1,1,null,8]]"),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+            Expect::Classified(LossCode::DroppedZm, "more numbers than x, y and a height"),
         ),
         case(
             "TopoJSON: an arc index the file doesn't hold",
