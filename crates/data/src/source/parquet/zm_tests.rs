@@ -161,7 +161,10 @@ fn infinite_heights_are_said() {
     let chunks = [None, Some(world)].map(|extent| src.visit_chunks(extent, 1 << 20, &mut |_| Ok(())).unwrap().notes);
     // Of three features a sample of one keeps the first: only its infinite height is said.
     let sampled = |broken: usize| {
-        let rows = [odd, odd * 2.0, odd * 4.0].map(|z| (point(1.0), zm(Some(&[z]), None)));
+        // No two share an end, so that a compressed page still holds each as it is.
+        let second = f64::from_le_bytes([0x5d, 0x3e, 0xc1, 0x78, 0x9b, 0xe2, 0x56, 0x3f]);
+        let third = f64::from_le_bytes([0xf7, 0x6a, 0x84, 0x1f, 0xd3, 0x2c, 0x69, 0xc0]);
+        let rows = [odd, second, third].map(|z| (point(1.0), zm(Some(&[z]), None)));
         let mut bytes = written(GeoParquetVersion::V1_1, &layer(GeometryType::Point, &rows));
         let value = rows[broken].1.as_ref().unwrap().z().unwrap()[0].to_le_bytes();
         let at = bytes.windows(8).position(|w| w == value).unwrap();
