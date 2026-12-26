@@ -1360,6 +1360,12 @@ mod desktop {
         /// item given whole may read its `s3://` asset from: it is judged by the public address.
         #[test]
         fn a_connections_endpoint_does_not_judge_a_public_s3_asset() {
+            // Connecting signs the whole process out of what it read, so this runs in its own.
+            if crate::tests::isolate_process_test(
+                "cmd::stac_download::desktop::tests::a_connections_endpoint_does_not_judge_a_public_s3_asset",
+            ) {
+                return;
+            }
             let bucket = "stac-download-endpoint";
             s3::connect(s3::Connection {
                 name: bucket.into(),
