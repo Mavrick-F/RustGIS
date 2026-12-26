@@ -19038,6 +19038,83 @@ fn grid_squares_fgb(name: &str, n: usize) -> std::path::PathBuf {
     p
 }
 
+/// Neighborhood Explorer, the Geostatistical Wizard and Network Analysis work on the part of a
+/// layer read in place that was read for the view, and say so (#5531); a layer read whole, and a
+/// surface from a selection, say nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn workflows_on_a_streamed_layer_say_how_much_they_looked_at() {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    let points = grid_squares_fgb("streamedworkflows", 50);
+    let _points = scopeguard_remove(&points);
+    // Short road segments end to end: one network, far longer than the view.
+    let mut ds = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("i", FieldType::Integer)]);
+    for i in 0..2000_u32 {
+        let x = -179.0 + 0.175 * f64::from(i);
+        ds.push(Some(Geometry::Line(vec![vec![Coord::new(x, 1.0), Coord::new(x + 0.175, 1.0)]])), vec![V::Int(i64::from(i))]);
+    }
+    let roads = std::env::temp_dir().join(format!("rustgis-engine-{}-streamedroads.fgb", std::process::id()));
+    rustgis_data::io::write_path(&ds, &roads).unwrap();
+    let _roads = scopeguard_remove(&roads);
+    let run = |s: &mut Session, command: &str, p: Value| {
+        let mark = s.notice_mark();
+        s.run(command, &p).unwrap();
+        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("read for the view")).collect::<Vec<_>>()
+    };
+    let open = |path: &std::path::Path, stream: bool, e: [f64; 4]| {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": stream})).unwrap();
+        let id = s.map().layers[0].id;
+        let v = view_of(&mut s, rustgis_geom::Extent::new(e[0], e[1], e[2], e[3]));
+        crate::render::render_png(s.map_mut(), &v).unwrap();
+        (s, id)
+    };
+
+    let view = [0.0, 0.0, 60.0, 40.0];
+    for stream in [true, false] {
+        let (mut s, id) = open(&points, stream, view);
+        let read = s.map().layer(id).unwrap().dataset.features.len();
+        assert_eq!(read < 2500, stream, "{read}");
+        for (command, p, words) in [
+            ("analysis.neighborhood", json!({"lon": 30, "lat": 20, "radius": 1_000_000}), "were searched"),
+            ("analysis.interpolate", json!({"layer": id, "field": "i", "cellSize": 2}), "were analyzed"),
+        ] {
+            let said = run(&mut s, command, p);
+            assert_eq!(said.len(), usize::from(stream), "{command}: {said:?}");
+            let said_of = |t: &String| t.contains("streamedworkflows") && t.contains(&format!("only {read} of its 2500"));
+            assert!(said.iter().all(|t| said_of(t) && t.contains(words)), "{command}: {said:?}");
+        }
+        // A definition query leaves rows read but not searched or analyzed.
+        s.map_mut().layer_mut(id).unwrap().definition_query = Some("i % 2 = 0".into());
+        for (command, p) in [
+            ("analysis.neighborhood", json!({"lon": 30, "lat": 20, "radius": 1_000_000})),
+            ("analysis.interpolate", json!({"layer": id, "field": "i", "cellSize": 2})),
+        ] {
+            let said = run(&mut s, command, p);
+            assert_eq!(said.len(), usize::from(stream), "{command}: {said:?}");
+            assert!(said.iter().all(|t| t.contains("were considered") && t.contains("definition query keeps")), "{command}: {said:?}");
+        }
+        // Several partly-read layers, filtered or not, are one notice.
+        s.run("layer.addData", &json!({"path": points.display().to_string(), "stream": stream})).unwrap();
+        let v = view_of(&mut s, rustgis_geom::Extent::new(view[0], view[1], view[2], view[3]));
+        crate::render::render_png(s.map_mut(), &v).unwrap();
+        let said = run(&mut s, "analysis.neighborhood", json!({"lon": 30, "lat": 20, "radius": 1_000_000}));
+        assert_eq!(said.len(), usize::from(stream), "{said:?}");
+        assert!(said.iter().all(|t| t.starts_with("2 streamed layers were searched")), "{said:?}");
+        s.map_mut().layer_mut(id).unwrap().definition_query = None;
+        s.map_mut().layer_mut(id).unwrap().selection = vec![0, 1, 2, 60, 61, 62];
+        let said = run(&mut s, "analysis.interpolate", json!({"layer": id, "field": "i", "cellSize": 2}));
+        assert!(said.is_empty(), "a selection: {said:?}");
+
+        let (mut s, id) = open(&roads, stream, [0.0, -5.0, 10.0, 5.0]);
+        let read = s.map().layer(id).unwrap().dataset.features.len();
+        assert_eq!(read < 2000, stream, "{read}");
+        let said = run(&mut s, "analysis.route", json!({"layer": id, "from": [2, 1], "to": [6, 1]}));
+        assert_eq!(said.len(), usize::from(stream), "{said:?}");
+        assert!(said.iter().all(|t| t.contains(&format!("only {read} of its 2000")) && t.contains("were analyzed")), "{said:?}");
+    }
+}
+
 /// Simulation makes its points in the polygons read for the view of a layer read in place, and
 /// says how many of the layer's that is, as the other Workflows answers do (#4940). A selection is
 /// of polygons the layer holds, so a run on one says nothing; nor does a layer read in full for

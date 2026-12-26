@@ -4681,6 +4681,13 @@ fn interpolate(s: &mut Session, p: &Value) -> CmdResult {
     made_or_ran(s, p, "analysis.interpolate")
 }
 
+/// How [`super::select::streamed_checked`] words what a run read of `l`: its definition query
+/// filtering it or not.
+fn checked_rows(l: &rustgis_map::Layer) -> super::select::Checked {
+    let filtered = rustgis_data::rows::Query::compile(l.definition_query.as_deref(), &l.dataset).is_ok_and(|query| query.is_filtered());
+    if filtered { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis }
+}
+
 /// What an IDW surface reads of the session, and the work that makes it.
 fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     let id = s.layer_id(p)?;
@@ -4771,6 +4778,9 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     let retained = s.undo_memory.readers().retain(dataset.features.pieces().collect());
     let selection = layer.selection.clone();
     let definition_query = layer.definition_query.clone();
+    // The surface is made from the part of a layer read in place that was read for the view; a
+    // selection is of rows the layer holds, and says nothing.
+    let streamed = selection.is_empty().then(|| super::select::streamed_checked(layer, checked_rows(layer))).flatten();
     Ok(Box::new(move || {
         // Off the window's thread: filter rows, collect points, and make the grid in the system.
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -4886,12 +4896,16 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             && cell_note.is_none()
             && clamped_power.is_none()
             && clamped_neighbors.is_none()
+            && streamed.is_none()
         {
             return Ok(m);
         }
         let then: Then = Box::new(move |s: &mut Session, v: &mut Value| {
             if let Some(notice) = query_notice {
                 s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+            }
+            if let Some(notice) = streamed {
+                s.notify_text(notice, false);
             }
             let mut why = Vec::new();
             if no_point > 0 {
@@ -5249,6 +5263,11 @@ fn route(s: &mut Session, p: &Value) -> CmdResult {
     for note in outcome.join_notes {
         s.notify(format!("Network Analysis: {note}"), false);
     }
+    // The network of a layer read in place is the part read for the view, whatever is selected.
+    if let Some(l) = s.map().layer(input.layer_id) {
+        let what = checked_rows(l);
+        super::select::say_streamed_checked(s, input.layer_id, what);
+    }
     Ok(json!({"layer": nid, "lengthKm": outcome.length_m / 1000.0, "cost": outcome.cost, "segments": outcome.segments}))
 }
 
@@ -5272,9 +5291,18 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
     let mut invalid = Vec::new();
     let mut query_errors = Vec::new();
     let mut query_error_count = 0;
+    let mut partly = Vec::new();
+    // The last partly-read layer a definition query filters.
+    let mut filtered = None;
     for l in s.map().layers.iter().filter(|l| s.map().shows(l) && !l.is_raster() && !l.graphics) {
         if only.as_ref().is_some_and(|o| !o.contains(&l.name.to_ascii_lowercase())) {
             continue;
+        }
+        if let Some(read) = super::select::partly_read(l) {
+            partly.push(read);
+            if matches!(checked_rows(l), super::select::Checked::FilteredAnalysis) {
+                filtered = Some(l.id);
+            }
         }
         let resolved = l.resolve_rows(&l.dataset, rustgis_map::rows::Policy::Query, None)?;
         if let Some(error) = resolved.query_error {
@@ -5324,6 +5352,11 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
     }
     if let Some(notice) = crate::notice_text::NoticeText::unreadable_queries(query_error_count, query_errors) {
         s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+    }
+    // One notice for them all. A filtered layer on its own isn't said as searched in every row read.
+    match filtered {
+        Some(id) if partly.len() == 1 => super::select::say_streamed_checked(s, id, super::select::Checked::FilteredAnalysis),
+        _ => super::select::say_searched(s, partly),
     }
     Ok(json!({"radiusKm": radius / 1000.0, "layers": out}))
 }
@@ -5694,10 +5727,7 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     // The polygons looked at are the part of a layer read in place that was read for the view, worded
     // as Exploratory Analysis words it; nothing for a selection.
     if input.layer.selection.is_empty() {
-        let has_query = rustgis_data::rows::Query::compile(input.layer.definition_query.as_deref(), &input.layer.dataset)
-            .is_ok_and(|query| query.is_filtered());
-        let what = if has_query { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis };
-        super::select::say_streamed_checked(s, id, what);
+        super::select::say_streamed_checked(s, id, checked_rows(&input.layer));
     }
     // A capped `count` is a parameter held to its range, not a loss (#4849).
     let asked = input.count;

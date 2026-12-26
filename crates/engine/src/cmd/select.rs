@@ -621,6 +621,12 @@ pub(crate) fn warn_bounded(s: &mut Session, bounded: &[(String, usize)]) {
 fn say_streamed_searched(s: &mut Session) {
     let scale = s.scale();
     let partly: Vec<(String, u64, Option<u64>)> = s.map_mut().selectable_layers(scale).filter_map(|l| partly_read(l)).collect();
+    say_searched(s, partly);
+}
+
+/// [`say_streamed_searched`]'s one notice, for the layers a search looked at that were only partly
+/// read ([`partly_read`]); nothing for none.
+pub(super) fn say_searched(s: &mut Session, partly: Vec<(String, u64, Option<u64>)>) {
     let mut iter = partly.into_iter();
     let Some(first) = iter.next() else { return };
     let text = if iter.len() == 0 {
@@ -737,9 +743,17 @@ pub(super) enum Checked {
 /// Says that a check or an analysis of layer `id`'s values looked only at the features read for the
 /// view (#4940); nothing for a layer read whole or in full.
 pub(super) fn say_streamed_checked(s: &mut Session, id: u32, what: Checked) {
-    let Some((layer, read, total)) = s.map().layer(id).and_then(partly_read) else { return };
+    if let Some(text) = s.map().layer(id).and_then(|l| streamed_checked(l, what)) {
+        s.notify_text(text, false);
+    }
+}
+
+/// What [`say_streamed_checked`] says of layer `l`, for work that reads its rows now and says it
+/// when it lands.
+pub(super) fn streamed_checked(l: &rustgis_map::Layer, what: Checked) -> Option<NoticeText> {
+    let (layer, read, total) = partly_read(l)?;
     let (layer, read) = (layer.into(), read.to_string().into());
-    let text = match (what, total) {
+    Some(match (what, total) {
         (Checked::Domain, Some(total)) => NoticeText::format(
             "{layer}: only {read} of its {total} features read for the view were checked: Load All Features (layer.loadAll) to check them all",
             [("layer", layer), ("read", read), ("total", total.to_string().into())],
@@ -764,8 +778,7 @@ pub(super) fn say_streamed_checked(s: &mut Session, id: u32, what: Checked) {
             "{layer}: {read} features read for the view were considered; its total isn't known, so there may be more: Load All Features (layer.loadAll) to analyze all features the definition query keeps",
             [("layer", layer), ("read", read)],
         ),
-    };
-    s.notify_text(text, false);
+    })
 }
 
 /// The hit count describes the query, regardless of whether its rows are added or removed.
