@@ -92,7 +92,10 @@ pub(super) fn command(s: &crate::cmd::InputContext<'_>, spec: &CommandSpec, para
     let mut effects = declared(spec, params);
     // A result too large to hold, made a block at a time, is written to the results folder (#2865).
     #[cfg(not(target_arch = "wasm32"))]
-    if crate::cmd::in_blocks::writes_file(s, spec.id, params) {
+    if spec.cell_access.map_or_else(
+        || crate::cmd::in_blocks::writes_file(s, spec.id, params),
+        |access| crate::cmd::cell_run::writes_file(s, params, access),
+    ) {
         effects = effects.with(Effect::Files);
     }
     effects = effects.union(match spec.id {

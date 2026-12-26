@@ -95,26 +95,10 @@ pub(crate) fn chain_halo(steps: &[Value], primary: &str, legacy_raster_name: Opt
     steps.iter().try_fold(0u32, |h, st| Some(h + function_halo(&function(st))?))
 }
 
-/// Whether command `id` with `params` over `input` works in blocks over a large file, and makes
-/// one band: Indices, Classification Tools, and Raster Functions and the Function Editor whose
-/// functions do ([`function_halo`], [`chain_halo`]), excluding multi-raster `bandMath` and
-/// multi-input chains.
+/// Legacy commands whose block capability is still selected here.
 fn in_blocks(id: &str, params: &Value, input: &Input) -> bool {
     match id {
-        "raster.index" | "raster.classifySupervised" => true,
-        "raster.function" => {
-            if params.get("function").and_then(Value::as_str).and_then(function_halo).is_none() {
-                return false;
-            }
-            // Band math that reads another layer reads its own whole, never in blocks; a quote of
-            // its own layer is compared by the name the layer resolves to, as the run does.
-            !(params.get("function").and_then(Value::as_str) == Some("bandMath")
-                && params
-                    .get("expression")
-                    .and_then(Value::as_str)
-                    .and_then(|expr| rustgis_analysis::rasterops::band_math_refs(expr).ok())
-                    .is_some_and(|refs| refs.iter().any(|r| !r.layer.eq_ignore_ascii_case(input.layer_name()))))
-        }
+        "raster.classifySupervised" => true,
         "raster.functionChain" => params
             .get("steps")
             .and_then(Value::as_array)
@@ -193,6 +177,7 @@ fn whole_limit() -> usize {
 thread_local! {
     /// [`whole_limit`]'s limit on this thread, under test: no small fixture reaches the real one.
     pub(crate) static BLOCKS_PAST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_BLOCK_COLUMNS: std::cell::Cell<u32> = const { std::cell::Cell::new(BLOCK_COLUMNS) };
 }
 
 /// The full size of `input`'s file, when it is a layer read in place from a file that a run
@@ -228,7 +213,7 @@ fn written(full: (u32, u32)) -> bool {
 /// as before, and the check has asked for more than the run needed.
 pub(crate) fn writes_file(context: &impl super::InputSource, id: &str, params: &Value) -> bool {
     let resample = id == "raster.process" && params.get("operation").and_then(Value::as_str) == Some("resample");
-    if !resample && !matches!(id, "raster.index" | "raster.classifySupervised" | "raster.function" | "raster.functionChain") {
+    if !resample && !matches!(id, "raster.classifySupervised" | "raster.functionChain") {
         return false;
     }
     let Some(name) = params.get("layer").and_then(Value::as_str) else { return false };
@@ -273,27 +258,51 @@ pub(crate) fn resample_samples(full: (u32, u32), factor: u32, bands: usize) -> u
 /// (the app's, which runs on its window's thread) is refused, as is a result too large to hold
 /// when this computer gives no folder to write it to.
 pub(crate) fn plan(s: &Session, input: &Input, out: &str) -> Result<Option<Blocks>, String> {
-    let (Some(full), Some((layer, path))) = (too_large(input), input.file()) else { return Ok(None) };
-    if s.steps_running > 0 && s.on_window_thread {
-        return Err(format!(
-            "{layer}: its full {} × {} pixels are made a block at a time, which a script step can't do without holding the window: run it on its own",
-            full.0, full.1
-        ));
+    BlockPlan::for_input(input).map_or(Ok(None), |plan| plan.prepare(s, input, out))
+}
+
+/// The shape and destination chosen without opening a file or preparing an output folder.
+pub(super) struct BlockPlan {
+    full: (u32, u32),
+    write: bool,
+    halo: u32,
+}
+
+impl BlockPlan {
+    pub(super) fn for_input(input: &Input) -> Option<Self> {
+        let full = too_large(input)?;
+        Some(Self { full, write: written(full), halo: 0 })
     }
-    let folder = match written(full) {
-        true => Some(results_folder(s)?),
-        false => None,
-    };
-    Ok(Some(Blocks {
-        input: input.clone(),
-        layer: layer.to_string(),
-        path: path.to_string(),
-        out: out.to_string(),
-        folder,
-        full,
-        halo: 0,
-        nodata: Nodata::default(),
-    }))
+
+    pub(super) fn with_halo(self, halo: u32) -> Self {
+        Self { halo, ..self }
+    }
+
+    pub(super) fn writes_file(&self) -> bool {
+        self.write
+    }
+
+    pub(super) fn prepare(self, s: &Session, input: &Input, out: &str) -> Result<Option<Blocks>, String> {
+        let Some((layer, path)) = input.file() else { return Ok(None) };
+        let full = self.full;
+        if s.steps_running > 0 && s.on_window_thread {
+            return Err(format!(
+                "{layer}: its full {} × {} pixels are made a block at a time, which a script step can't do without holding the window: run it on its own",
+                full.0, full.1
+            ));
+        }
+        let folder = if self.write { Some(results_folder(s)?) } else { None };
+        Ok(Some(Blocks {
+            input: input.clone(),
+            layer: layer.to_string(),
+            path: path.to_string(),
+            out: out.to_string(),
+            folder,
+            full,
+            halo: self.halo,
+            nodata: Nodata::default(),
+        }))
+    }
 }
 
 /// The full size of `input`'s file when a command reads it a block at a time ([`plan`]), for one
@@ -516,12 +525,12 @@ impl Blocks {
     /// count disposable margin cells again.
     pub(crate) fn run_window(
         self,
-        cells: impl Fn(&Raster, &rustgis_geom::Extent, [usize; 4]) -> Result<Vec<f32>, String>,
+        mut cells: impl FnMut(&Raster, &rustgis_geom::Extent, [usize; 4]) -> Result<Vec<f32>, String>,
         shape: Shape,
     ) -> Result<Made, String> {
         let Blocks { input, layer, path, out, folder, full, halo, nodata: first } = self;
         let (nodata, kind) = shape.nodata();
-        let cells = |r: &Raster, ground: &rustgis_geom::Extent, core: [usize; 4]| -> Result<Vec<f32>, String> {
+        let mut cells = |r: &Raster, ground: &rustgis_geom::Extent, core: [usize; 4]| -> Result<Vec<f32>, String> {
             let mut v = cells(r, ground, core)?;
             if shape.bytes {
                 v.iter_mut().filter(|v| !v.is_finite() || **v < 1.0).for_each(|v| *v = 0.0);
@@ -575,7 +584,7 @@ impl Blocks {
         let Some(folder) = folder else {
             // A result that fits: held whole, made a block at a time.
             let mut whole = rustgis_analysis::rasterops::new_band(fw as usize, fh as usize, nodata)?;
-            let (grid, crs, rounded) = blocks.each_row::<String>(&cells, halo, |r0, rows, _| {
+            let (grid, crs, rounded) = blocks.each_row::<String>(&mut cells, halo, |r0, rows, _| {
                 count(rows);
                 let at = r0 as usize * fw as usize;
                 if let Some(d) = whole.get_mut(at..at + rows.len()) {
@@ -598,7 +607,7 @@ impl Blocks {
         let (dest, staged, (info, overview, rounded)) = write_new(&folder, &out, |w| {
             let (mut sink, mut stream) = (Some(w), None);
             let (_, _, rounded) = blocks
-                .each_row::<BlockError>(&cells, halo, |_, rows, (grid, crs)| {
+                .each_row::<BlockError>(&mut cells, halo, |_, rows, (grid, crs)| {
                     count(rows);
                     // Placed on the file's full grid, as a read of all of it places it.
                     if stream.is_none() {
@@ -737,6 +746,15 @@ struct Source<'a> {
     nodata: &'a Nodata,
 }
 
+impl super::cell_run::CellSource for Source<'_> {
+    type Window = ((u32, u32), (u32, u32));
+    type Cells = super::gp::TiledPart;
+
+    fn read_cells(&self, (cols, rows): Self::Window) -> Result<Self::Cells, String> {
+        self.block(cols, rows)
+    }
+}
+
 impl Source<'_> {
     /// `part` of the file, read at its full size, holding all of columns `cols` and rows `rows`,
     /// with where it lies on the full grid, and its count in [`rustgis_data::memory::held`].
@@ -768,30 +786,35 @@ impl Source<'_> {
     /// full grid, its system, and how many values were rounded as they were read.
     fn each_row<E: From<String>>(
         &self,
-        cells: &impl Fn(&Raster, &rustgis_geom::Extent, [usize; 4]) -> Result<Vec<f32>, String>,
+        cells: &mut impl FnMut(&Raster, &rustgis_geom::Extent, [usize; 4]) -> Result<Vec<f32>, String>,
         halo: u32,
         mut row: impl FnMut(u32, &[f32], (rustgis_data::raster::GeoTransform, rustgis_data::raster::Crs)) -> Result<(), E>,
     ) -> Result<(rustgis_data::raster::GeoTransform, rustgis_data::raster::Crs, u64), E> {
         let (fw, fh) = self.full;
         let tile = cogwrite::TILE;
-        let (across, down) = (fw.div_ceil(BLOCK_COLUMNS), fh.div_ceil(tile));
+        #[cfg(not(test))]
+        let columns = BLOCK_COLUMNS;
+        #[cfg(test)]
+        let columns = TEST_BLOCK_COLUMNS.with(std::cell::Cell::get);
+        let (across, down) = (fw.div_ceil(columns), fh.div_ceil(tile));
         rustgis_data::progress::begin((across as usize).saturating_mul(down as usize));
         let (mut rounded, mut placed) = (0u64, None);
         for by in 0..down {
             let (r0, r1) = (by * tile, ((by + 1) * tile).min(fh));
             let mut rows = rustgis_analysis::rasterops::new_band(fw as usize, (r1 - r0) as usize, NODATA)?;
             for bx in 0..across {
-                let (c0, c1) = (bx * BLOCK_COLUMNS, ((bx + 1) * BLOCK_COLUMNS).min(fw));
+                let (c0, c1) = (bx * columns, ((bx + 1) * columns).min(fw));
                 // The block's own steps don't count: the run counts blocks.
                 // The block's count in what is held lasts until its values are copied into the row.
                 let ((read, _count, _), values) = rustgis_analysis::control::uncounted(|| -> Result<_, String> {
                     // With the cells around it, within the image.
                     let around = |(a, b): (u32, u32), n: u32| (a.saturating_sub(halo), b.saturating_add(halo).min(n));
-                    let read = self.block(around((c0, c1), fw), around((r0, r1), fh))?;
-                    let (ax, ay) = read.0.at;
-                    let core = [(c0 - ax) as usize, (r0 - ay) as usize, (c1 - ax) as usize, (r1 - ay) as usize];
-                    let values = cells(&read.0.raster, &read.0.bounds, core)?;
-                    Ok((read, values))
+                    use super::cell_run::CellSource;
+                    self.calculate((around((c0, c1), fw), around((r0, r1), fh)), |(read, _, _)| {
+                        let (ax, ay) = read.at;
+                        let core = [(c0 - ax) as usize, (r0 - ay) as usize, (c1 - ax) as usize, (r1 - ay) as usize];
+                        cells(&read.raster, &read.bounds, core)
+                    })
                 })?;
                 let r = &read.raster;
                 let (ax, ay) = read.at;
@@ -848,10 +871,10 @@ mod tests {
         assert!(!in_blocks("raster.functionChain", &multi_chain, &input));
 
         let single_fn = json!({"layer": "checks", "function": "bandMath", "expression": "b1 + 'checks'"});
-        assert!(in_blocks("raster.function", &single_fn, &input));
+        assert_eq!(crate::cmd::cell_run::function_access(&input, &single_fn), Some(0));
 
         let multi_fn = json!({"layer": "checks", "function": "bandMath", "expression": "b1 + 'other'"});
-        assert!(!in_blocks("raster.function", &multi_fn, &input));
+        assert_eq!(crate::cmd::cell_run::function_access(&input, &multi_fn), None);
     }
 
     #[test]

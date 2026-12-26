@@ -100,7 +100,7 @@ pub fn commands() -> Vec<C> {
             .raster("Classification Tools", supervised_work)
             .params(r#"{"layer": raster name|id, "training": polygon layer, "classField": field, "bands"?: [1-based], "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
         C::new("raster.index", "Indices", "Imagery › Imagery Tools", index).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
-            .raster("Indices", index_work)
+            .raster("Indices", index_work).cell_access(super::cell_run::POINTWISE)
             .params(
             r#"{"layer": raster name|id, "index": "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi"|"ci" (CIgreen: nir / green - 1; cells with green 0 or below have no value)|"gemi" (needs reflectance from 0 to 1; cells with red 1 or above, or near infrared plus red -0.5, have no value), "red"?, "green"?, "blue"?, "nir"?, "swir"?: band numbers, "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
@@ -2981,39 +2981,27 @@ pub(crate) fn index_work(s: &Session, p: &Value) -> Result<super::workflows::Wor
     // An index that is undefined in places ([`index_undefined`]) and has no value anywhere is no result.
     let undefined_where = index_undefined(&idx, green, red, nir);
     let guarded = !undefined_where.is_empty();
-    // A file too large to read whole at its full size: a block at a time (#2865).
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(blocks) = super::in_blocks::plan(s, &r, &out)? {
-        return Ok(Box::new(move || {
-            // Cells past the range of 32-bit floats, and cells where the index is undefined, added up over the blocks and said once.
-            let (past, undefined) = (std::cell::Cell::new(0usize), std::cell::Cell::new(0usize));
-            // Whether any block has a cell with a value: the result is judged whole, not block by block.
-            let any = std::cell::Cell::new(false);
-            let made = blocks.run(
-                |block, _| {
-                    let (cells, n, u) = rasterops::band_math_guarded(block, &expr, &undefined_where)?;
-                    past.set(past.get().saturating_add(n));
-                    undefined.set(undefined.get().saturating_add(u));
-                    if guarded && !any.get() && rasterops::has_values(&cells, block.width as usize)? {
-                        any.set(true);
-                    }
-                    Ok(cells)
-                },
-                super::in_blocks::Shape::default(),
-            )?;
-            if guarded && !any.get() {
-                return Err(no_value(&idx, undefined.get(), past.get()));
-            }
-            Ok(super::workflows::also(made, index_notes(&idx, &out, aside, past.get(), undefined.get())))
-        }));
-    }
+    let job = super::cell_run::Job::plan(s, r, &out, p, super::cell_run::POINTWISE)?;
     Ok(Box::new(move || {
-        let r = r.read()?;
-        let (cells, past, undefined) = rasterops::band_math_guarded(&r, &expr, &undefined_where)?;
-        if guarded && !rasterops::has_values(&cells, r.width as usize)? {
+        let (mut past, mut undefined, mut any) = (0usize, 0usize, false);
+        let result = job.run(
+            |r, _| {
+                let (cells, n, u) = rasterops::band_math_guarded(r, &expr, &undefined_where)?;
+                past = past.saturating_add(n);
+                undefined = undefined.saturating_add(u);
+                if guarded && !any && rasterops::has_values(&cells, r.width as usize)? {
+                    any = true;
+                }
+                Ok(cells)
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            super::in_blocks::Shape::default,
+        )?;
+        if guarded && !any {
             return Err(no_value(&idx, undefined, past));
         }
-        super::workflows::made_then(rasterops::derive(&r, &out, vec![cells])?, None, Some(index_notes(&idx, &out, aside, past, undefined)))
+        let notes = index_notes(&idx, &out, aside, past, undefined);
+        result.finish(|r, cells| rasterops::derive(r, &out, vec![cells]), notes)
     }))
 }
 

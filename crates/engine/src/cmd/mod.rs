@@ -3,6 +3,7 @@
 pub mod arcgis;
 pub(crate) mod block_model;
 pub mod catalogs;
+pub(crate) mod cell_run;
 pub mod clipboard;
 pub(crate) mod clipboard_source;
 pub mod connections;

@@ -196,6 +196,8 @@ pub struct CommandSpec {
     pub effects: policy::Effects,
     /// Optional parameter-dependent effects declared by the command itself (#1316, #2642).
     pub(crate) param_effects: Option<fn(&Value) -> policy::Effects>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) cell_access: Option<cmd::cell_run::Access>,
     /// Whether an explicit `"path": null` means no output file (stay in memory) rather than a
     /// place key reaching files (#1316, #2642).
     pub(crate) null_path_in_memory: bool,
@@ -250,6 +252,8 @@ impl CommandSpec {
             run: policy::Handler::new(run),
             effects: policy::Effects::UNREVIEWED,
             param_effects: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            cell_access: None,
             null_path_in_memory: false,
             stays_in_project: None,
             roles: None,
@@ -321,6 +325,18 @@ impl CommandSpec {
     pub(crate) const fn raster(mut self, name: &'static str, start: cmd::workflows::Start) -> Self {
         self.off_the_window = OffTheWindow::Raster { name, start };
         self
+    }
+    /// Lets policy use the raster calculation's own plan to check its output destination.
+    pub(crate) const fn cell_access(self, access: cmd::cell_run::Access) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self { cell_access: Some(access), ..self }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = access;
+            self
+        }
     }
     /// Declares whether the script worker can run this command on a session copy.
     pub(crate) const fn on_a_copy(self, mode: OnACopy) -> Self {

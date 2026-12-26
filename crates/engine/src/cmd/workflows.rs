@@ -85,7 +85,7 @@ pub fn commands() -> Vec<C> {
             .read_ahead("Run Script", true, prepare_script)
             .params(r#"{"script": "one command per line: id {json}; # comments"}"#),
         C::new("raster.function", "Raster Functions", "Analyze › Raster", raster_function).inputs(function_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
-            .raster("Raster Functions", function_work)
+            .raster("Raster Functions", function_work).cell_access(super::cell_run::function_access)
             .params(
             r#"{"layer": raster name|id, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "method"?: "planar"|"ground" (slope, aspect, hillshade; default planar; ground scales each row's cell size by the Mercator ground scale at its row centre on Mercator DEMs), "computeEdges"?: bool (slope, aspect, hillshade; default true: a cell beside no-data takes the centre height for each missing neighbour and one on the raster's edge the clamped edge's, and a notice counts them; false leaves such cells without a value, as gdaldem does by default), "band"?: 1-based, "expression"?: "(b4-b3)/(b4+b3)" (bandMath's own raster calculator, not the field expression language: bands, functions, comparisons, con/setnull/isnull/nodata, 'layer', 'layer'.b2), "resampling"?: "nearest"|"bilinear"|"cubic"|"average"|"mode" (bandMath: how other layers on a different grid or coordinate system are resampled onto layer's grid; default nearest for integer rasters, bilinear otherwise), "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
@@ -3337,52 +3337,51 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
         Some("slope" | "aspect" | "hillshade") => super::settle_bool(&mut p, "computeEdges"),
         _ => {}
     }
-    // A file too large to read whole at its full size: a block at a time, with the cells around
-    // each that a function over a cell's neighbours reads (#2865). Multi-raster bandMath reads
-    // whole layers instead so extra layers can align to the primary grid.
-    #[cfg(not(target_arch = "wasm32"))]
-    if bm_plan.as_ref().is_none_or(|plan| plan.extras.is_empty())
-        && let Some(halo) = ps(&p, "function").and_then(super::in_blocks::function_halo)
-        && let Some(blocks) = super::in_blocks::plan(s, &src, &name)?
-    {
-        let shape = function_shape(&p);
-        return Ok(Box::new(move || {
-            let met = std::cell::RefCell::new(BlockRemaps::default());
-            let made = blocks.with_halo(halo).run_window(
-                |block, ground, core| {
-                    let mut remaps = Remaps::default();
-                    let extras = collect_extra_bands(block, bm_plan.as_ref(), &[]);
-                    let pixels = apply_function(block, &p, None, &extras, &mut remaps, Some(ground), Some((core, false)))?;
-                    met.borrow_mut().add(remaps);
-                    Ok(pixels)
-                },
-                shape,
-            )?;
-            let made = also(made, met.into_inner().met().then());
-            Ok(if is_hillshade(&p) { hillshade_look(made, &defaults) } else { made })
-        }));
-    }
+    let layer_name = src.layer_name.clone();
+    let job = super::cell_run::Job::plan(s, src, &name, &p, super::cell_run::function_access)?;
     Ok(Box::new(move || {
-        let src_read = src.read()?;
-        if has_extras && src_read.overview.is_some() {
-            return Err(full_resolution_error(&src.layer_name, BAND_MATH_FULL_RES_REASON));
+        let mut target_read = None;
+        let mut whole_remaps = Remaps::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut block_remaps = BlockRemaps::default();
+        let out = job.run(
+            |r, window| {
+                let mut remaps = Remaps::default();
+                let mut storage = Vec::new();
+                if window.is_none() {
+                    if has_extras && r.overview.is_some() {
+                        return Err(full_resolution_error(&layer_name, BAND_MATH_FULL_RES_REASON));
+                    }
+                    target_read = read_target(target.as_ref())?;
+                    if let (Some(input), Some(read)) = (&target, &target_read)
+                        && read.overview.is_some()
+                    {
+                        return Err(full_resolution_error(&input.layer_name, RESAMPLE_TARGET_FULL_RES_REASON));
+                    }
+                    if let Some(plan) = &bm_plan {
+                        storage = load_band_math_extras(r, plan, &[], 0, rustgis_data::raster::max_samples(), &mut remaps)?;
+                    }
+                }
+                let extras = collect_extra_bands(r, bm_plan.as_ref(), &storage);
+                let ground = window.map(|(ground, _)| ground);
+                let core = window.map(|(_, core)| (core, false));
+                let cells = apply_function(r, &p, target_read.as_deref(), &extras, &mut remaps, ground, core)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if window.is_some() {
+                    block_remaps.add(remaps);
+                    return Ok(cells);
+                }
+                whole_remaps = remaps;
+                Ok(cells)
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            || function_shape(&p),
+        )?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(&out, super::cell_run::Output::Blocks(_)) {
+            whole_remaps = block_remaps.met();
         }
-        let target_read = read_target(target.as_ref())?;
-        if let (Some(target_input), Some(read)) = (&target, &target_read)
-            && read.overview.is_some()
-        {
-            return Err(full_resolution_error(&target_input.layer_name, RESAMPLE_TARGET_FULL_RES_REASON));
-        }
-        let mut remaps = Remaps::default();
-        let storage = match &bm_plan {
-            Some(plan) => load_band_math_extras(&src_read, plan, &[], 0, rustgis_data::raster::max_samples(), &mut remaps)?,
-            None => Vec::new(),
-        };
-        let extras = collect_extra_bands(&src_read, bm_plan.as_ref(), &storage);
-        let pixels = apply_function(&src_read, &p, target_read.as_deref(), &extras, &mut remaps, None, None)?;
-        // Only a resample takes another raster's grid.
-        let raster = derive_function(target_read.as_deref().unwrap_or(&src_read), &name, &p, pixels)?;
-        let made = made_then(raster, None, Some(remaps.then()))?;
+        let made = out.finish(|r, pixels| derive_function(target_read.as_deref().unwrap_or(r), &name, &p, pixels), whole_remaps.then())?;
         Ok(if is_hillshade(&p) { hillshade_look(made, &defaults) } else { made })
     }))
 }
