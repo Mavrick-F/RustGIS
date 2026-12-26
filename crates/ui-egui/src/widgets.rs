@@ -933,7 +933,10 @@ fn scroll_menu_body<R>(ui: &mut Ui, opener: &Response, tall: egui::Id, on_bar: e
     let reveal_retained = ctx.data(|d| d.get_temp::<f32>(prev_room)).is_none_or(|prev| room < prev);
     // Beside the rows, not floating over them, so a press on it is told from one on a row.
     ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-    let scroll = egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+    // At least `room` too: egui measures a popup it opens again offering only its default height,
+    // and the area would fit itself to that (#5943). Fewer rows than `room` still shrink it.
+    let area = egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room);
+    let scroll = area.show(ui, |ui| {
         let inner = ui.scope_builder(egui::UiBuilder::new().scope_id(rows_id), add).inner;
         reveal_focused_row(ui, reveal_retained);
         inner
@@ -2059,6 +2062,38 @@ mod tests {
         });
         h.run_steps(3);
         assert!(h.get_by_label("Row 8").rect().min.y > y_before, "wheel input still scrolls after revealing focus");
+    }
+
+    /// A menu too tall for the window is as tall each time it opens: egui measures a popup it opens
+    /// again with only its default height (#5943).
+    #[test]
+    fn a_long_menu_is_as_tall_the_second_time_it_opens() {
+        let shown = std::rc::Rc::new(std::cell::Cell::new(0.0_f32));
+        let seen = shown.clone();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(420.0, 800.0)).build_ui(move |ui| {
+            let opener = ui.button("Open");
+            super::show_menu(&opener, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                for i in 0..60 {
+                    let _ = ui.button(format!("Row {i}"));
+                }
+                // The rows' viewport: the window's room once the menu scrolls.
+                seen.set(ui.clip_rect().height());
+            });
+        });
+        h.run_steps(2);
+        let open = |h: &mut egui_kittest::Harness<'_>| {
+            h.get_by_label("Open").click();
+            h.run_steps(5);
+            assert!(h.query_by_label("Row 0").is_some(), "the menu is open");
+            shown.get()
+        };
+        let first = open(&mut h);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert!(h.query_by_label("Row 0").is_none(), "the menu closed");
+        let second = open(&mut h);
+        assert!(first > 600.0, "it uses the window's room: {first}");
+        assert!((first - second).abs() < 1.0, "{first} then {second}");
     }
 
     /// A long context menu scrolls within the window, a press on its scroll bar leaves it open,
