@@ -61,31 +61,38 @@ pub(super) fn parse(p: &Value) -> Result<qgis::Parsed, String> {
 
 /// One translated notice per code, with an exact total. The result lists every affected layer.
 pub(super) fn notify(s: &mut Session, report: &Report) {
-    let mut groups = std::collections::BTreeMap::new();
+    use rustgis_data::loss::LossCode;
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut groups = BTreeMap::new();
     for (i, n) in report.notes.iter().enumerate() {
         let count = report.unnotified_count(i);
         if count == 0 {
             continue;
         }
-        let code = n.loss.unwrap_or(rustgis_data::loss::LossCode::DroppedArcgisSetting);
-        let (_, total, sample) = groups.entry(code.spec().id).or_insert((code, 0usize, Vec::new()));
+        let code = n.loss.unwrap_or(LossCode::DroppedArcgisSetting);
+        let (_, total, names) = groups.entry(code.spec().id).or_insert_with(|| (code, 0usize, BTreeSet::new()));
         *total += count;
-        if sample.len() < 6 {
-            sample.push(format!(
-                "{}: {} ({count})",
-                n.layer.chars().take(100).collect::<String>(),
-                n.text.chars().take(180).collect::<String>()
-            ));
-        }
+        names.insert(if n.layer.is_empty() { "ArcGIS Pro" } else { &n.layer });
     }
-    for (id, (code, count, sample)) in groups {
-        s.notify_loss(
-            code,
-            NoticeText::format(
-                "ArcGIS Pro import, {code} ({count}). {details}",
-                [("code", id.to_string().into()), ("count", count.to_string().into()), ("details", sample.join(", ").into())],
-            ),
-        );
+    for (code, count, names) in groups.into_values() {
+        let template = match (code, count) {
+            (LossCode::DroppedArcgisPopup, 1) => "The import skipped 1 pop-up in {names}.",
+            (LossCode::DroppedArcgisPopup, _) => "The import skipped {count} pop-ups in {names}.",
+            (LossCode::DroppedArcgisLayer, 1) => "The import could not read 1 layer or data source in {names}.",
+            (LossCode::DroppedArcgisLayer, _) => "The import could not read {count} layers or data sources in {names}.",
+            (LossCode::DroppedArcgisExpression, 1) => "The import skipped 1 expression in {names}.",
+            (LossCode::DroppedArcgisExpression, _) => "The import skipped {count} expressions in {names}.",
+            (LossCode::DroppedArcgisSymbol, 1) => "The import skipped 1 symbol detail in {names}.",
+            (LossCode::DroppedArcgisSymbol, _) => "The import skipped {count} symbol details in {names}.",
+            (LossCode::ApproximatedArcgisSymbol, 1) => "The import approximated 1 symbol detail in {names}.",
+            (LossCode::ApproximatedArcgisSymbol, _) => "The import approximated {count} symbol details in {names}.",
+            (LossCode::ApproximatedMapProjection, 1) => "The import approximated 1 map projection in {names}.",
+            (LossCode::ApproximatedMapProjection, _) => "The import approximated {count} map projections in {names}.",
+            (_, 1) => "The import skipped 1 setting in {names}.",
+            _ => "The import skipped {count} settings in {names}.",
+        };
+        let names = NoticeText::list_capped(names.into_iter().map(|name| name.chars().take(100).collect::<String>().into()).collect());
+        s.notify_loss(code, NoticeText::format(template, [("count", count.to_string().into()), ("names", names)]));
     }
 }
 

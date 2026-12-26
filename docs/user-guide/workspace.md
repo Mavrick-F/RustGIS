@@ -332,8 +332,9 @@ files. Unavailable data leaves an empty layer and a notice. On desktop a missing
 file geodatabase is identified by `error.file-not-found` in that layer’s note.
 
 The importer reads feature layers, groups, visibility, transparency, simple symbols,
-unique values and manual breaks. It uses solid RGB fills and strokes and round point
-markers. A layer with no renderer takes the default symbol. Hidden classes and
+unique values and manual breaks. It uses solid fills and strokes and round point markers. RGB, HSV, grey and
+unprofiled CMYK colours retain their opacity. CMYK uses the standard unprofiled
+fallback formula, so printed colours can differ. A layer with no renderer takes the default symbol. Hidden classes and
 the hidden default category use transparent symbols. A notice counts
 each symbol whose original opacity is lost. A class break with an omitted upper bound ends at zero.
 An explicit invalid bound drops that class with a notice. A unique value can come
