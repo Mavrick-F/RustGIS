@@ -105,6 +105,26 @@ pub(crate) fn changed_while_read(shp: &Path) -> DataError {
     ))
 }
 
+/// Refuses a whole read of the Shapefile at `shp` (its layer named `name`) before it is opened,
+/// when its `.shx` lists more shapes than the whole-read budget holds rows for: opening builds its
+/// spatial index, on disk and as large as the shapes are many, which the read would then refuse
+/// anyway ([`super::materialize`]). One without a `.shx` that can be followed gives no count to go
+/// by, and is left to the read.
+pub fn refuse_whole_read_before_open(shp: &Path, name: &str) -> Result<()> {
+    use std::io::Read as _;
+    let crate::sidecar::ShxFound::File(at) = crate::sidecar::shx_at(shp)? else { return Ok(()) };
+    let Ok(mut file) = crate::sidecar::open_shx(&at)? else { return Ok(()) };
+    let Ok(size) = file.metadata().map(|m| m.len()) else { return Ok(()) };
+    let mut header = [0u8; 100];
+    if file.read_exact(&mut header).is_err() {
+        return Ok(());
+    }
+    match crate::sidecar::shx_records(&header, size) {
+        Ok(shapes) => super::refuse_rows_before_open(name, u64::from(shapes)),
+        Err(_) => Ok(()),
+    }
+}
+
 impl Stamp {
     fn of(path: &Path) -> Option<Stamp> {
         #[cfg(unix)]

@@ -3788,8 +3788,13 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         let crs = system.map(|text| super::parse_crs(s, text)).transpose()?;
         let name = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("layer");
         if reads_shapefile_in_place(p, path) {
+            let copied = b(p, "stream") == Some(false);
             let Opened { source, whole, .. } = take_opened(s, path, system, encoding.as_deref()).unwrap_or_else(|| {
                 Opened::here(|| {
+                    // Copied: refused for its rows before its index is built ([`refuse_whole_read_before_open`]).
+                    if copied {
+                        rustgis_data::source::shp::refuse_whole_read_before_open(Path::new(path), name)?;
+                    }
                     Ok(Box::new(rustgis_data::source::shp::ShpSource::open_path_with_encoding(
                         Path::new(path),
                         name,
@@ -5057,8 +5062,13 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
     let crs = text.map(rustgis_data::raster::Crs::parse_typed).transpose().ok()?;
     let encoding = dbf_encoding(&q).ok()?.map(std::borrow::Cow::into_owned);
     let (key, path) = (in_place_key(path, text, encoding.as_deref()), path.to_string());
+    let copied = b(&q, "stream") == Some(false);
     Some(super::reads::ahead(NAME, key, move || {
         Opened::ahead(&path, &q, || {
+            // Copied: refused for its rows before its index is built.
+            if copied {
+                rustgis_data::source::shp::refuse_whole_read_before_open(Path::new(&path), &name)?;
+            }
             Ok(Box::new(rustgis_data::source::shp::ShpSource::open_path_with_encoding(Path::new(&path), &name, crs, encoding.as_deref())?))
         })
     }))

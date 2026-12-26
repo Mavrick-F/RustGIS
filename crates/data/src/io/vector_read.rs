@@ -444,6 +444,8 @@ pub(crate) fn shp_path(path: &Path, options: ReadOptions<'_>) -> Result<Vec<Laye
     {
         let past = |f: &Path| std::fs::metadata(f).is_ok_and(|m| m.len() > super::max_bytes());
         if past(path) || past(&super::dbf_sidecar(path)) {
+            // Refused for its rows before its index is built, where its `.shx` counts them.
+            crate::source::shp::refuse_whole_read_before_open(path, name)?;
             let src = crate::source::shp::ShpSource::open_path_with_encoding(path, name, options.csv.crs, options.encoding)?;
             // A tool reads only the messages: the records skipped are said there.
             let (ds, mut report) = crate::source::materialize(&src)?;

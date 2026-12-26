@@ -1930,3 +1930,34 @@ fn a_shx_read_whole_is_recorded_with_its_digest() {
     assert_eq!(shx.len(), 1, "{shx:?}");
     assert!(shx[0].sha256.is_some(), "{shx:?}");
 }
+
+/// A tool's whole read of a Shapefile past the cap is refused for its rows before its spatial index
+/// is built, where its `.shx` counts them: nothing goes in the index cache, where building one for
+/// a read refused anyway would take disk for nothing. Within the budget it reads as before.
+#[test]
+fn a_shapefile_too_large_to_read_whole_is_refused_before_its_index_is_built() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shp = tmp.path().join("pts.shp");
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..200 {
+        ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 0.0))), vec![Value::Int(i64::from(i))]);
+    }
+    crate::io::write_path(&ds, &shp).unwrap();
+    let dir = tmp.path().join("cache");
+    let held = || std::fs::read_dir(&dir).map_or(0, Iterator::count);
+    let rows = 200 * std::mem::size_of::<crate::Feature>() as u64;
+    // Past the cap (a few bytes here), so a tool reads it in place.
+    crate::io::with_max_bytes(64, || {
+        cache::with_index_dir(dir.clone(), || {
+            crate::source::read_budget::with_bytes_for_test(rows - 1, || {
+                let e = crate::io::read_path(&shp).unwrap_err().to_string();
+                assert!(e.contains("whole-read budget"), "{e}");
+            });
+            assert_eq!(held(), 0, "no index built");
+            // Within it, with room for the read's workspace as well as its rows.
+            crate::source::read_budget::with_bytes_for_test(64 << 20, || {
+                assert_eq!(crate::io::read_path(&shp).unwrap().0.features.len(), 200);
+            });
+        })
+    });
+}

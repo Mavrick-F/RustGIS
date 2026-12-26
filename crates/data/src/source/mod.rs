@@ -2163,6 +2163,24 @@ fn check_read_at_once_summary(info: &SourceInfo, batch: &Batch, rows: usize) -> 
     Ok(())
 }
 
+/// What `count` rows alone hold, when that is more than a whole read's `budget`: the count by
+/// which [`read_chunks`] refuses a read before reading it.
+fn rows_past_budget(count: u64, budget: u64) -> Option<u64> {
+    Some(count.saturating_mul(std::mem::size_of::<Feature>() as u64)).filter(|&rows| rows > budget)
+}
+
+/// Refuses a whole read of `count` rows of the layer `name` before its source is opened, as
+/// [`read_chunks`] refuses it once opened: for a source whose opening costs work that the refusal
+/// would waste (a Shapefile's spatial index, built on disk).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn refuse_rows_before_open(name: &str, count: u64) -> Result<()> {
+    let reserved = read_budget::reserve();
+    match rows_past_budget(count, reserved.bytes()) {
+        Some(rows) => Err(needing(DataError::Format(whole_read_refusal_of(name, reserved.bytes(), reserved.cap())), Need::AtLeast(rows))),
+        None => Ok(()),
+    }
+}
+
 /// Every feature of a source that can be read a chunk at a time, with the rows it skipped and the
 /// values it counted, refusing the source once its features would hold more than `budget` bytes,
 /// with the error `refusal` when given.
@@ -2173,7 +2191,7 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
     let no_memory = || DataError::Format(format!("{}: not enough memory to read the whole layer", info.name));
     // A count that alone is too many rows is refused before reading. It isn't trusted to size the
     // rows: a file's header can claim any count.
-    if let Some(rows) = info.count.map(|n| n.saturating_mul(row_bytes)).filter(|&rows| rows > budget) {
+    if let Some(rows) = info.count.and_then(|n| rows_past_budget(n, budget)) {
         return Err(needing(too_large(), Need::AtLeast(rows)));
     }
     let builder = crate::columns::ReadBuilder::new(&info.fields);
