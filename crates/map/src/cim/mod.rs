@@ -113,6 +113,22 @@ fn address(s: &str) -> String {
     s.strip_prefix("cimpath=").unwrap_or(&s).trim_start_matches('/').into()
 }
 
+// Web Mercator aliases follow RustGIS's existing ArcGIS service reader
+// (rustgis_data::ogc). High vendor WKIDs are not EPSG identifiers.
+fn epsg(crs: Item<'_>) -> Option<u32> {
+    ["latestWkid", "wkid"].into_iter().find_map(|key| {
+        let n = crs.get(key).num()?;
+        if n.fract() != 0. {
+            return None;
+        }
+        match n as u32 {
+            102100 | 102113 | 900913 => Some(3857),
+            code @ 1..=99999 => Some(code),
+            _ => None,
+        }
+    })
+}
+
 pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, String> {
     document::parse(bytes, |root| {
         let mut c = Coverage { name: "ArcGIS Pro".into(), report };
@@ -269,7 +285,7 @@ fn connection(v: Item<'_>, dir: &str, c: &mut Coverage<'_>) -> Option<Source> {
 
 fn map_settings(map: Item<'_>, project: &mut Project, c: &mut Coverage<'_>) {
     let crs = map.get("spatialReference");
-    if let Some(wkid) = crs.get("latestWkid").num().or_else(|| crs.get("wkid").num()).filter(|w| *w > 0. && *w < 1e7 && w.fract() == 0.) {
+    if let Some(wkid) = epsg(crs) {
         project.crs = Some(format!("EPSG:{wkid}"));
         c.rest(crs, &["latestWkid", "wkid"]);
     } else {

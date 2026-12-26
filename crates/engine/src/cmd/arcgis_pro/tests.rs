@@ -387,3 +387,84 @@ fn arcgis_review_missing_file_geodatabase_has_a_specific_reason() {
         assert!(s.map().layer_by_name("Towns").is_some());
     }
 }
+
+#[test]
+fn arcgis_review_colour_models_preserve_alpha() {
+    let f = Folder::new("colour-models");
+    for (kind, values, want) in [
+        ("CIMHSVColor", json!([210, 50, 80, 50]), Rgba::new(102, 153, 204, 128)),
+        ("CIMHSVColor", json!([360, 100, 100, 0]), Rgba::new(255, 0, 0, 0)),
+        ("CIMCMYKColor", json!([0, 50, 100, 20, 40]), Rgba::new(204, 102, 0, 102)),
+        ("CIMGrayColor", json!([167, 80]), Rgba::new(167, 167, 167, 204)),
+        ("CIMRGBColor", json!([5, 15, 25]), Rgba::rgb(5, 15, 25)),
+    ] {
+        let mut towns = layer();
+        let mut marker = symbol();
+        marker["symbol"]["symbolLayers"][0]["markerGraphics"][0]["symbol"]["symbolLayers"][0]["color"] =
+            json!({"type":kind,"values":values});
+        towns["renderer"] = json!({"type":"CIMSimpleRenderer","symbol":marker});
+        let mut s = Session::new(Project::default());
+        let out = s.run(ID, &f.params(towns)).unwrap();
+        assert_eq!(s.map().layer_by_name("Towns").unwrap().renderer.base_symbol().fill, want, "{kind}");
+        assert_eq!(out["notes"], json!([]), "{kind}");
+    }
+}
+
+#[test]
+fn arcgis_review_xml_class_keys_remain_text() {
+    let f = Folder::new("xml-keys");
+    let xml = r#"<CIMLayerDocument xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+    <LayerDefinitions><CIMFeatureLayer><URI>one</URI><Name>Towns</Name>
+    <FeatureTable><DataConnection><WorkspaceConnectionString>DATABASE=.</WorkspaceConnectionString>
+    <Dataset>towns.geojson</Dataset></DataConnection></FeatureTable>
+    <Renderer xsi:type="CIMUniqueValueRenderer"><Fields><String>name</String></Fields>
+    <Groups><CIMUniqueValueGroup><Classes><CIMUniqueValueClass>
+    <Values><CIMUniqueValue><FieldValues><String>007</String></FieldValues></CIMUniqueValue></Values>
+    <Symbol><Symbol xsi:type="CIMPolygonSymbol"><SymbolLayers><CIMSolidFill><Color xsi:type="CIMRGBColor">
+    <Values><Double>1</Double><Double>2</Double><Double>3</Double></Values></Color></CIMSolidFill></SymbolLayers></Symbol></Symbol>
+    </CIMUniqueValueClass></Classes></CIMUniqueValueGroup></Groups></Renderer>
+    </CIMFeatureLayer></LayerDefinitions></CIMLayerDocument>"#;
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &json!({"text":xml,"dir":f.0})).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    assert!(matches!(&s.map().layer_by_name("Towns").unwrap().renderer,Renderer::Unique{classes,..} if classes[0].0=="007"));
+}
+
+#[test]
+fn arcgis_review_wkid_alias_and_unknown_system_keep_layers() {
+    let f = Folder::new("wkid");
+    for id in [102100, 102113, 999999] {
+        let mut s = Session::new(Project::default());
+        let doc = json!({"type":"CIMMapDocument","mapDefinition":{"type":"CIMMap","name":"Places",
+            "spatialReference":{"wkid":id},"layers":["CIMPATH=map/towns.json"]},"layerDefinitions":[layer()]});
+        let out = s.run(ID, &json!({"text":doc.to_string(),"dir":f.0})).unwrap();
+        assert_eq!(s.map().layer_by_name("Towns").unwrap().dataset.features.len(), 1);
+        assert_eq!(s.map().projection, rustgis_map::Projection::WebMercator);
+        if id == 999999 {
+            assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-setting");
+            assert_eq!(out["notes"][0]["count"], 1);
+            assert_eq!(out["notes"][0]["layer"], "Places");
+        } else {
+            assert_eq!(out["notes"], json!([]), "{id}");
+        }
+    }
+}
+
+#[test]
+fn arcgis_review_notices_explain_counts_and_name_layers() {
+    let f = Folder::new("plain-notices");
+    let mut towns = layer();
+    towns["popups"] = json!([{"type":"CIMPopupInfo"},{"type":"CIMPopupInfo"}]);
+    let mut marker = symbol();
+    marker["symbol"]["symbolLayers"][0]["markerGraphics"][0]["symbol"]["symbolLayers"][0]["color"] =
+        json!({"type":"CIMLabColor","values":[45,1,2,80]});
+    towns["renderer"] = json!({"type":"CIMSimpleRenderer","symbol":marker});
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &f.params(towns)).unwrap();
+    for (id, phrase) in [("dropped.arcgis-popup", "2 pop-ups"), ("approximated.arcgis-symbol", "1 symbol")] {
+        let notices: Vec<_> = s.notices.iter().filter(|n| n.loss().is_some_and(|code| code.spec().id == id)).collect();
+        assert_eq!(notices.len(), 1, "{out}");
+        let text = &notices[0].text;
+        assert!(text.contains("Towns") && text.contains(phrase) && !text.contains(id), "{text}");
+    }
+}

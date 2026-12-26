@@ -15,7 +15,12 @@ fn archive(extra: &[(&str, Value)]) -> Vec<u8> {
                 .to_string()
                 .into_bytes(),
         ),
-        ("map/z.json".into(), json!({"type":"CIMMap","name":"Main","layers":["CIMPATH=map/group.json"]}).to_string().into_bytes()),
+        (
+            "map/z.json".into(),
+            json!({"type":"CIMMap","name":"Main","spatialReference":{"wkid":102100},"layers":["CIMPATH=map/group.json"]})
+                .to_string()
+                .into_bytes(),
+        ),
         (
             "map/group.json".into(),
             json!({"type":"CIMGroupLayer","name":"Places","layers":["CIMPATH=map/towns.json"]}).to_string().into_bytes(),
@@ -69,6 +74,7 @@ fn arcgis_archive_catalog_order_shared_layer_and_undo() {
     let out = s.run(ID, &p).unwrap();
     assert_eq!(s.map().name, "Main");
     assert_eq!(omitted(&out), ["layout/a.json", "map/a.json", "tables/A.json"]);
+    assert!(s.notices.iter().any(|n| n.text.contains("3 documents") && n.text.contains("layout/a.json") && n.text.contains("map/a.json")));
     for select in ["Inset", "CIMPATH=MAP/A.json"] {
         let out = s.run(ID, &json!({"path":path,"map":select})).unwrap();
         assert_eq!(s.map().name, "Inset");

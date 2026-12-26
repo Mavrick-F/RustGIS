@@ -22,21 +22,58 @@ fn visible_symbol(s: Symbol, visible: bool, c: &mut Coverage<'_>) -> Symbol {
     Symbol { fill: hidden(s.fill), stroke: hidden(s.stroke), ..s }
 }
 
+// CIM v2/v3 Color.values uses byte grey/RGB, degrees for hue and percentages
+// for saturation, value, ink and opacity. HSV is the hexcone in A. R. Smith,
+// "Color Gamut Transform Pairs" (SIGGRAPH 1978). For unprofiled CMYK use
+// W3C CSS Color 5, "Naively converting CMYK to RGB". Grey replicates its
+// intensity in each channel as in PNG (ISO/IEC 15948, greyscale expansion).
 fn colour(v: Item<'_>, c: &mut Coverage<'_>) -> Rgba {
     let values = v.list("values");
-    let channel = |i: usize| values.get(i).and_then(|n| n.num());
-    if matches!(v.kind(), "CIMRGBColor" | "Color" | "")
-        && let (Some(r), Some(g), Some(b)) = (channel(0), channel(1), channel(2))
-    {
-        let a = channel(3).unwrap_or(100.);
-        if [r, g, b].iter().any(|v| !(0. ..=255.).contains(v)) || !(0. ..=100.).contains(&a) || values.len() > 4 {
-            c.lost(APPROX, "RGB");
+    let mut changed = false;
+    let mut read = |index: usize, max: f64, default: f64| {
+        let Some(n) = values.get(index).and_then(|item| item.num()) else {
+            changed = true;
+            return default;
+        };
+        changed |= !(0. ..=max).contains(&n);
+        n.clamp(0., max)
+    };
+    let (rgb, channels) = match v.kind() {
+        "CIMRGBColor" | "Color" | "" => ([read(0, 255., 96.), read(1, 255., 96.), read(2, 255., 96.)], 3),
+        "CIMGrayColor" => ([read(0, 255., 96.); 3], 1),
+        "CIMCMYKColor" => {
+            let light = 1. - read(3, 100., 0.) / 100.;
+            ([0, 1, 2].map(|i| 255. * (1. - read(i, 100., 0.) / 100.) * light), 4)
         }
-        c.rest(v, &["values"]);
-        return Rgba::new(r.round() as u8, g.round() as u8, b.round() as u8, (a * 255. / 100.).round() as u8);
+        "CIMHSVColor" => {
+            let h = read(0, 360., 0.) / 60.;
+            let s = read(1, 100., 0.) / 100.;
+            let high = 255. * read(2, 100., 0.) / 100.;
+            let low = high * (1. - s);
+            let middle = low + (high - low) * (1. - (h % 2. - 1.).abs());
+            let rgb = match h as u8 {
+                1 => [middle, high, low],
+                2 => [low, high, middle],
+                3 => [low, middle, high],
+                4 => [middle, low, high],
+                5 => [high, low, middle],
+                _ => [high, middle, low],
+            };
+            (rgb, 3)
+        }
+        _ => {
+            c.lost(APPROX, "color");
+            c.rest(v, &["values"]);
+            return Rgba::rgb(96, 96, 96);
+        }
+    };
+    let alpha = if values.len() > channels { read(channels, 100., 100.) } else { 100. };
+    if changed || values.len() > channels + 1 {
+        c.lost(APPROX, "color");
     }
-    c.lost(APPROX, "color");
-    Rgba::rgb(96, 96, 96)
+    c.rest(v, &["values"]);
+    let [r, g, b] = rgb.map(|n| n.round() as u8);
+    Rgba::new(r, g, b, (alpha * 255. / 100.).round() as u8)
 }
 
 fn size(v: Item<'_>, key: &str, max: f32, c: &mut Coverage<'_>) -> f32 {
@@ -257,7 +294,11 @@ fn unique(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String>
                     c.lost(DROP, "fieldValues");
                     continue;
                 };
-                let key = one.num().map_or_else(|| one.text().to_owned(), |n| n.to_string());
+                // XML class values are strings even when they look numeric.
+                let key = match one {
+                    Item::Json(serde_json::Value::Number(n)) => n.to_string(),
+                    _ => one.text().to_owned(),
+                };
                 if classes.len() >= 1000 || !seen.insert(key.clone()) {
                     c.lost(DROP, "class");
                     continue;
