@@ -527,11 +527,11 @@ fn keep(pack: Pack, text: &str) -> Result<usize, String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn download(locale: &str) -> Result<usize, String> {
     let url = url(locale).ok_or_else(|| format!("GeoLibre publishes no tool translations for '{locale}'"))?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(60)))
         .tls_config(rustgis_data::http::tls_config())
-        .build()
-        .into();
+        .build();
+    let agent = rustgis_data::http::agent(config);
     let mut resp = agent
         .get(&url)
         .header("User-Agent", concat!("RustGIS/", env!("CARGO_PKG_VERSION")))
