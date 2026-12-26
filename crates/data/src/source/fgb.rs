@@ -10,8 +10,8 @@
 use super::remote::{self, Remote};
 use super::{Batch, FeatureSource, Reproject, Request, Sampler, SourceInfo, clamp_limit, stride};
 use crate::raster::Crs;
-use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, wkb};
-use flatgeobuf::geozero::{ColumnValue, CoordDimensions, PropertyProcessor, ToWkb};
+use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Shape, Value, Zm, wkb};
+use flatgeobuf::geozero::{self, ColumnValue, CoordDimensions, GeomProcessor, GeozeroGeometry, PropertyProcessor, ToWkb, wkb::WkbWriter};
 use flatgeobuf::{ColumnType, FeatureProperties};
 use rustgis_geom::Extent;
 use std::io::{BufReader, Cursor, Read, Seek};
@@ -124,6 +124,8 @@ pub struct FgbSource {
     /// The type of each of the header's columns, to check a feature's properties against
     /// ([`properties_fit`]).
     kinds: Vec<ColumnType>,
+    /// Whether the header says geometries have heights, and measures.
+    dims: Dims,
     /// Kept after the input so all readers close before the private workspace is removed.
     #[cfg(not(target_arch = "wasm32"))]
     _workspace: Option<Arc<super::gdal::ReloadWorkspace>>,
@@ -298,7 +300,7 @@ impl FgbSource {
             .unwrap_or(Extent::EMPTY);
         let count = h.features_count();
         // An index can't be written without the count, so 0 is no features there. A file without
-        // one may say 0 for a count its writer didn't know: it may have features, and Z values.
+        // one may say 0 for a count its writer didn't know: it may have features.
         let known_count = (count > 0 || h.index_node_size() > 0).then_some(count);
         let mut info = SourceInfo {
             name: h.name().filter(|n| !n.trim().is_empty()).unwrap_or(name).to_string(),
@@ -317,9 +319,6 @@ impl FgbSource {
             &left_out,
             ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
         );
-        if h.has_z() || h.has_m() {
-            info.drop_zm(known_count);
-        }
         let src = FgbSource {
             guard: crate::open_guard::Kept::now(),
             info,
@@ -327,6 +326,7 @@ impl FgbSource {
             reproject,
             slots,
             kinds,
+            dims: Dims { z: h.has_z(), m: h.has_m() },
             #[cfg(not(target_arch = "wasm32"))]
             _workspace: None,
         };
@@ -355,7 +355,7 @@ impl FgbSource {
             // Batch::skipped. Such a feature must not influence the inferred date type either: its
             // geometry is converted as a read converts it, which costs this pass one conversion of
             // each geometry. A cheaper check would have to copy what the conversion refuses.
-            if geometry_of(feature, kind).is_none()
+            if geometry_of(feature, kind, self.dims)?.is_none()
                 || !properties_fit(feature, &self.kinds)
                 || feature.process_properties(&mut props).is_err()
             {
@@ -439,8 +439,8 @@ impl FgbSource {
             if !late && !sample.wants() {
                 continue;
             }
-            let geometry = geometry_of(f, kind).and_then(|(g, part)| Some((self.reproject.place(g, req)?, part)));
-            let Some((geometry, part)) = geometry else {
+            let Some((geometry, zm, Lost { part, infinite })) = geometry_of(f, kind, self.dims)?.and_then(|shape| self.placed(shape, req))
+            else {
                 out.skipped += 1;
                 continue;
             };
@@ -461,13 +461,11 @@ impl FgbSource {
             }
             super::add_unread_dates(&mut out.unread_dates, &props.unread_dates);
             super::add_unread_dates(&mut out.rounded_dates, &props.rounded_dates);
-            sample.keep((Feature::new(id, Some(geometry), props.values), part));
+            sample.keep((Feature::with_shape(id, Some(shape(geometry, zm)?), props.values), Lost { part, infinite }));
         }
         out.matched = if late || matched == 0 { sample.seen() } else { matched };
         out.complete = sample.complete();
-        let (features, parts) = sample.features();
-        out.features = features;
-        out.notes.extend(parts);
+        take_sample(sample, &mut out);
         Ok(out)
     }
 
@@ -511,7 +509,8 @@ impl FgbSource {
             crate::progress::step(1)?;
             n += 1;
             let id = numbers.as_ref().and_then(|v| v.get(usize::try_from(n - 1).unwrap_or(usize::MAX)).copied()).unwrap_or(n);
-            let Some((geometry, part)) = self.place_feature(f, kind, req, area, &mut out.skipped, &mut unlocated) else {
+            let Some((geometry, zm, Lost { part, infinite })) = self.place_feature(f, kind, req, area, &mut out.skipped, &mut unlocated)?
+            else {
                 continue;
             };
             if !geometry.inside {
@@ -529,26 +528,27 @@ impl FgbSource {
                 out.skipped += 1;
                 continue;
             }
-            let feature = Feature::new(id, Some(geometry), props.values);
+            let feature = Feature::with_shape(id, Some(shape(geometry, zm)?), props.values);
             if filter.is_some_and(|query| !query.matches(&feature)) {
                 continue;
             }
             super::add_unread_dates(&mut out.unread_dates, &props.unread_dates);
             super::add_unread_dates(&mut out.rounded_dates, &props.rounded_dates);
+            out.notes.count_infinite_zm(infinite.into());
             out.matched += 1;
             let body = match f.fbs_feature().geometry() {
                 Some(g) if part && rows.split().is_some() => {
                     // Its encoding, made for the other types beside the feature read, is counted
                     // before it is made.
                     // It is written into a buffer that may grow to twice its length.
-                    let encoding = wkb_bound(&g, 0).saturating_mul(2);
+                    let encoding = wkb_bound(&g, self.dims, 0).saturating_mul(2);
                     rows.check_workspace(encoding.saturating_add(super::split::feature_bytes(&feature)))?;
-                    f.to_wkb(CoordDimensions::xy()).ok()
+                    encoded(f, self.dims)
                 }
                 _ => None,
             };
             let held = body.as_ref().map_or(0, Vec::capacity);
-            part_kept += usize::from(super::split::push(rows, feature, part, body.as_deref(), held, false)?);
+            part_kept += usize::from(super::split::push(rows, feature, part, body.as_deref(), held, true)?);
         }
         rows.finish()?;
         out.notes.extend(super::unlocated_area_note(unlocated));
@@ -558,7 +558,7 @@ impl FgbSource {
 
     /// Places a decoded row and counts why it was left out. Area imports distinguish a missing
     /// location from a malformed record, while other reads keep their existing skipped count.
-    /// Gives whether the geometry kept only some of its parts too ([`wkb::drops_members`]).
+    /// Gives what the geometry lost too.
     fn place_feature(
         &self,
         feature: &flatgeobuf::FgbFeature,
@@ -567,15 +567,22 @@ impl FgbSource {
         area: bool,
         skipped: &mut usize,
         unlocated: &mut usize,
-    ) -> Option<(super::Fitted, bool)> {
-        let decoded = if area { area_geometry(feature, kind) } else { geometry_of(feature, kind).map(Some) };
+    ) -> Result<Option<(super::Fitted, Option<Zm>, Lost)>> {
+        let decoded = if area { area_geometry(feature, kind, self.dims)? } else { geometry_of(feature, kind, self.dims)?.map(Some) };
         if matches!(decoded, Some(None)) {
             *unlocated += 1;
-            return None;
+            return Ok(None);
         }
-        let placed = decoded.flatten().and_then(|(g, part)| Some((self.reproject.place(g, req)?, part)));
+        let placed = decoded.flatten().and_then(|shape| self.placed(shape, req));
         *skipped += usize::from(placed.is_none());
-        placed
+        Ok(placed)
+    }
+
+    /// A geometry [`geometry_of`] gives where `req` places it, with the heights and measures of its
+    /// vertices ([`shape`] puts them together), and what it lost.
+    fn placed(&self, (shape, lost): (Shape, Lost), req: &Request) -> Option<(super::Fitted, Option<Zm>, Lost)> {
+        let (geometry, zm) = shape.into_parts();
+        Some((self.reproject.place(geometry, req)?, zm, lost))
     }
 
     /// The geometry type of a file that declares none (mixed output), from its first features: a
@@ -586,8 +593,8 @@ impl FgbSource {
             let kind = iter.geometry_type();
             for _ in 0..16 {
                 let f = iter.next().ok()??;
-                if let Some((g, _)) = geometry_of(f, kind) {
-                    return Some(g.kind());
+                if let Ok(Some((shape, _))) = geometry_of(f, kind, self.dims) {
+                    return Some(shape.geometry().kind());
                 }
             }
             None
@@ -883,7 +890,9 @@ impl FgbSource {
                 continue;
             }
             let id = hits.items.get(this).map(|(_, i)| i + 1).unwrap_or(this as u64 + 1);
-            let Some((geometry, part)) = self.place_feature(feat, kind, req, area, &mut out.skipped, &mut unlocated) else {
+            let Some((geometry, zm, Lost { part, infinite })) =
+                self.place_feature(feat, kind, req, area, &mut out.skipped, &mut unlocated)?
+            else {
                 continue;
             };
             if !geometry.inside || (sample_after_geometry && !sample.wants()) {
@@ -901,7 +910,7 @@ impl FgbSource {
                 out.skipped += 1;
                 continue;
             }
-            let feature = Feature::new(id, Some(geometry), props.values);
+            let feature = Feature::with_shape(id, Some(shape(geometry, zm)?), props.values);
             if filter.is_some_and(|query| !query.matches(&feature)) {
                 continue;
             }
@@ -920,9 +929,10 @@ impl FgbSource {
                 }
             }
             if sample_after_geometry {
-                sample.keep((feature, part));
+                sample.keep((feature, Lost { part, infinite }));
             } else {
                 part_kept += usize::from(part);
+                out.notes.count_infinite_zm(infinite.into());
                 out.features.push(feature);
                 if !complete && out.features.len() >= limit {
                     break;
@@ -932,9 +942,7 @@ impl FgbSource {
         if sample_after_geometry {
             out.matched = sample.seen();
             out.complete = sample.complete();
-            let (features, parts) = sample.features();
-            out.features = features;
-            out.notes.extend(parts);
+            take_sample(sample, &mut out);
         } else {
             out.matched = if complete { out.features.len() as u64 } else { (n as u64).saturating_mul(hits.thin) };
             out.complete = step == 1 && hits.thin == 1;
@@ -1132,30 +1140,146 @@ fn field_type(t: ColumnType) -> Option<FieldType> {
     })
 }
 
-/// A feature's geometry as a read takes it, and whether it kept only some of its parts, or `None`
-/// when it can't be read: also when it doesn't hold what the reader indexes ([`geometry_fits`]).
-/// `kind` is the file's geometry type, from its header. Reads and the date pass all convert through
-/// this, so they skip the same features.
-fn geometry_of(feature: &flatgeobuf::FgbFeature, kind: GeometryKind) -> Option<(crate::Geometry, bool)> {
-    if !geometry_fits(feature, kind) {
-        return None;
+/// Whether geometries have heights (Z) and measures (M).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Dims {
+    z: bool,
+    m: bool,
+}
+
+/// Writes a geometry as WKB with heights and measures, NaN for a vertex the file gives none: the
+/// writer it passes the rest to would write 0, which is a height.
+struct ZmWkb<'a>(WkbWriter<&'a mut Vec<u8>>);
+
+/// The writer's own methods, called with what they are given.
+macro_rules! pass_on {
+    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
+        $(fn $name(&mut self, $($arg: $ty),*) -> geozero::error::Result<()> {
+            self.0.$name($($arg),*)
+        })*
+    };
+}
+
+impl GeomProcessor for ZmWkb<'_> {
+    fn dimensions(&self) -> CoordDimensions {
+        self.0.dimensions()
     }
-    feature.to_wkb(CoordDimensions::xy()).ok().as_deref().and_then(wkb::decode_parts)
+
+    fn coordinate(
+        &mut self,
+        x: f64,
+        y: f64,
+        z: Option<f64>,
+        m: Option<f64>,
+        t: Option<f64>,
+        tm: Option<u64>,
+        idx: usize,
+    ) -> geozero::error::Result<()> {
+        self.0.coordinate(x, y, z.or(Some(f64::NAN)), m.or(Some(f64::NAN)), t, tm, idx)
+    }
+
+    pass_on! {
+        xy(x: f64, y: f64, idx: usize);
+        empty_point(idx: usize);
+        point_begin(idx: usize);
+        point_end(idx: usize);
+        multipoint_begin(size: usize, idx: usize);
+        multipoint_end(idx: usize);
+        linestring_begin(tagged: bool, size: usize, idx: usize);
+        linestring_end(tagged: bool, idx: usize);
+        multilinestring_begin(size: usize, idx: usize);
+        multilinestring_end(idx: usize);
+        polygon_begin(tagged: bool, size: usize, idx: usize);
+        polygon_end(tagged: bool, idx: usize);
+        multipolygon_begin(size: usize, idx: usize);
+        multipolygon_end(idx: usize);
+        geometrycollection_begin(size: usize, idx: usize);
+        geometrycollection_end(idx: usize);
+        circularstring_begin(size: usize, idx: usize);
+        circularstring_end(idx: usize);
+        compoundcurve_begin(size: usize, idx: usize);
+        compoundcurve_end(idx: usize);
+        curvepolygon_begin(size: usize, idx: usize);
+        curvepolygon_end(idx: usize);
+        multicurve_begin(size: usize, idx: usize);
+        multicurve_end(idx: usize);
+        multisurface_begin(size: usize, idx: usize);
+        multisurface_end(idx: usize);
+        triangle_begin(tagged: bool, size: usize, idx: usize);
+        triangle_end(tagged: bool, idx: usize);
+        polyhedralsurface_begin(size: usize, idx: usize);
+        polyhedralsurface_end(idx: usize);
+        tin_begin(size: usize, idx: usize);
+        tin_end(idx: usize);
+    }
+}
+
+/// A feature's geometry as WKB, with the heights and measures the file has (`dims`).
+fn encoded(feature: &flatgeobuf::FgbFeature, dims: Dims) -> Option<Vec<u8>> {
+    if dims == Dims::default() {
+        return feature.to_wkb(CoordDimensions::xy()).ok();
+    }
+    let mut out = Vec::new();
+    let of = CoordDimensions { z: dims.z, m: dims.m, t: false, tm: false };
+    feature.process_geom(&mut ZmWkb(WkbWriter::with_opts(&mut out, geozero::wkb::WkbDialect::Wkb, of, None, Vec::new()))).ok()?;
+    Some(out)
+}
+
+/// `geometry`, as a read placed it, with the heights and measures of its vertices.
+fn shape(geometry: crate::Geometry, zm: Option<Zm>) -> Result<Shape> {
+    Shape::try_of(geometry, zm).map_err(|_| DataError::Format("not enough memory for a FlatGeobuf geometry".into()))
+}
+
+/// What a feature's geometry lost as it was read.
+#[derive(Clone, Copy)]
+struct Lost {
+    /// Whether it kept only some of its parts ([`wkb::drops_members`]).
+    part: bool,
+    /// Whether it had an infinite height or measure, read as missing.
+    infinite: bool,
+}
+
+/// Gives `out` the features a sample kept, and says what those lost: none it left out again.
+fn take_sample(sample: Sampler<(Feature, Lost)>, out: &mut Batch) {
+    let (mut part_kept, mut infinite) = (0usize, 0u64);
+    let kept = sample.items.into_iter().map(|(feature, lost)| {
+        part_kept += usize::from(lost.part);
+        infinite += u64::from(lost.infinite);
+        feature
+    });
+    out.features = kept.collect();
+    out.notes.extend(super::part_kept_note(part_kept));
+    out.notes.count_infinite_zm(infinite);
+}
+
+/// A feature's geometry as a read takes it, with its heights and measures, and what it lost, or
+/// `None` when it can't be read: also when it doesn't hold what the reader indexes
+/// ([`geometry_fits`]). `kind` is the file's geometry type and `dims` what its geometries have, from
+/// its header. Reads and the date pass all convert through this, so they skip the same features.
+/// No memory for the heights is an error, not a feature to skip.
+fn geometry_of(feature: &flatgeobuf::FgbFeature, kind: GeometryKind, dims: Dims) -> Result<Option<(Shape, Lost)>> {
+    if !geometry_fits(feature, kind) {
+        return Ok(None);
+    }
+    let Some(bytes) = encoded(feature, dims) else { return Ok(None) };
+    let Some((geometry, part)) = wkb::decode_parts(&bytes) else { return Ok(None) };
+    let (shape, infinite) = wkb::shape(geometry, &bytes)?;
+    Ok(Some((shape, Lost { part, infinite })))
 }
 
 /// Decodes area geometry as [`geometry_of`], distinguishing null and empty shapes from malformed geometry.
-fn area_geometry(feature: &flatgeobuf::FgbFeature, kind: GeometryKind) -> Option<Option<(crate::Geometry, bool)>> {
+fn area_geometry(feature: &flatgeobuf::FgbFeature, kind: GeometryKind, dims: Dims) -> Result<Option<Option<(Shape, Lost)>>> {
     use GeometryKind as K;
-    let Some(g) = feature.fbs_feature().geometry() else { return Some(None) };
+    let Some(g) = feature.fbs_feature().geometry() else { return Ok(Some(None)) };
     let kind = if kind == K::Unknown { g.type_() } else { kind };
     if geometry_part_fits(&g, kind, 0)
-        && let Ok(bytes) = feature.to_wkb(CoordDimensions::xy())
+        && let Some(bytes) = encoded(feature, dims)
         && let Some(decoded) = wkb::decode_with_empty(&bytes)
     {
-        return Some(decoded.map(|g| {
-            let part = wkb::drops_members(&bytes, &g);
-            (g, part)
-        }));
+        let Some(geometry) = decoded else { return Ok(Some(None)) };
+        let part = wkb::drops_members(&bytes, &geometry);
+        let (shape, infinite) = wkb::shape(geometry, &bytes)?;
+        return Ok(Some(Some((shape, Lost { part, infinite }))));
     }
     // The geometry converter requires coordinate or part vectors even for these empty shapes.
     let empty = match kind {
@@ -1165,21 +1289,22 @@ fn area_geometry(feature: &flatgeobuf::FgbFeature, kind: GeometryKind) -> Option
         K::MultiPolygon | K::GeometryCollection => g.parts().is_none_or(|parts| parts.is_empty()),
         _ => false,
     };
-    empty.then_some(None)
+    Ok(empty.then_some(None))
 }
 
 type GeometryKind = flatgeobuf::GeometryType;
 
-/// The most the 2D WKB of `g`, nested `depth` deep, takes: a head and count for it and for each
-/// part, line and ring, and 21 bytes a coordinate (a multipoint's points each have a head). Deeper
+/// The most the WKB of `g`, nested `depth` deep, takes: a head and count for it and for each part,
+/// line and ring, 21 bytes a coordinate (a multipoint's points each have a head), and 8 more for each
+/// of the heights and measures the file has. Deeper
 /// than [`geometry_part_fits`] reads is counted as nothing, as such a geometry isn't read.
-fn wkb_bound(g: &flatgeobuf::Geometry<'_>, depth: u32) -> usize {
+fn wkb_bound(g: &flatgeobuf::Geometry<'_>, dims: Dims, depth: u32) -> usize {
     if depth > 32 {
         return 0;
     }
-    let coords = g.xy().map_or(0, |xy| xy.len() / 2).saturating_mul(21);
+    let coords = g.xy().map_or(0, |xy| xy.len() / 2).saturating_mul(21 + 8 * (usize::from(dims.z) + usize::from(dims.m)));
     let ends = g.ends().map_or(1, |e| e.len().max(1)).saturating_mul(18);
-    let parts = g.parts().map_or(0, |p| p.iter().fold(0usize, |n, part| n.saturating_add(wkb_bound(&part, depth + 1))));
+    let parts = g.parts().map_or(0, |p| p.iter().fold(0usize, |n, part| n.saturating_add(wkb_bound(&part, dims, depth + 1))));
     crate::memory::allocation_block(coords.saturating_add(ends).saturating_add(parts).saturating_add(9))
 }
 
@@ -1349,7 +1474,9 @@ pub fn write_in(ds: &crate::Dataset, crs: Crs) -> Result<Vec<u8>> {
 /// A point layer's file takes the type of its first point. Should a later one be of the other
 /// kind (a multipoint after points, or a point after multipoints), the export starts again
 /// (feeding the features again) with each feature's type in the file, which a file of one type
-/// can't hold. Nothing reaches `out` before the last feature, so the first run leaves it empty.
+/// can't hold. It starts again too when a feature has the first heights, or the first measures: the
+/// file says at its start whether its geometries have them, and then each one gives them, NaN for a
+/// vertex without one. Nothing reaches `out` before the last feature, so the first run leaves it empty.
 pub(crate) fn write_features(
     name: &str,
     geometry_type: GeometryType,
@@ -1358,9 +1485,12 @@ pub(crate) fn write_features(
     out: &mut dyn std::io::Write,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
 ) -> Result<usize> {
-    for mixed_points in [false, true] {
-        if let Some(left_out) = write_run(name, geometry_type, fields, crs, mixed_points, out, feed)? {
-            return Ok(left_out);
+    let mut holds = Holds::default();
+    // Each run that starts again finds one of the three it didn't know of.
+    for _ in 0..4 {
+        match write_run(name, geometry_type, fields, crs, holds, out, feed)? {
+            Ok(left_out) => return Ok(left_out),
+            Err(found) => holds = found,
         }
     }
     Err(DataError::Format("FlatGeobuf: the export didn't settle on a geometry type".into()))
@@ -1395,20 +1525,43 @@ fn browser_staging_accepts_its_limit_and_refuses_the_next_row() {
     assert!(stage_row(0, usize::MAX).is_err());
 }
 
-/// One run of [`write_features`], each feature's geometry type in the file when `mixed_points`:
-/// how many were left out, or `None` when a point layer turned out to mix points and
-/// multipoints and the export must start again so. With `mixed_points`, a point layer's
-/// geometry of another kind (a line, a polygon) is refused: a file of mixed types is read as
-/// the layer of its first feature's kind.
+/// What a FlatGeobuf file says of its features before the first: whether each gives its own geometry
+/// type, as points and multipoints together do, and whether they have heights and measures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Holds {
+    mixed_points: bool,
+    dims: Dims,
+}
+
+/// The heights and measures of a geometry of `n` vertices as a file with `dims` gives them, NaN where
+/// `zm` has none: a reader takes a geometry without them there for a damaged one.
+fn filled(zm: Option<&Zm>, dims: Dims, n: usize) -> Option<Zm> {
+    let list = |has: bool, values: Option<&[f64]>| has.then(|| values.map_or_else(|| vec![f64::NAN; n], <[f64]>::to_vec));
+    Zm::new(list(dims.z, zm.and_then(Zm::z)), list(dims.m, zm.and_then(Zm::m))).ok()
+}
+
+/// What [`filled`] adds to a row whose own values are `zm`: a number for each of its `n` vertices in
+/// each list the file has and the row doesn't.
+#[cfg(any(target_arch = "wasm32", test))]
+fn filled_bytes(zm: Option<&Zm>, dims: Dims, n: usize) -> usize {
+    let lists = usize::from(dims.z && zm.and_then(Zm::z).is_none()) + usize::from(dims.m && zm.and_then(Zm::m).is_none());
+    n.saturating_mul(lists).saturating_mul(size_of::<f64>())
+}
+
+/// One run of [`write_features`] of a file that `holds` what is known so far: how many were left
+/// out, or, when the features turned out to need more, what the file holds then. With
+/// `mixed_points`, a point layer's geometry of another kind (a line, a polygon) is refused: a
+/// file of mixed types is read as the layer of its first feature's kind.
 fn write_run(
     name: &str,
     geometry_type: GeometryType,
     fields: &[Field],
     crs: Crs,
-    mixed_points: bool,
+    holds: Holds,
     out: &mut dyn std::io::Write,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
-) -> Result<Option<usize>> {
+) -> Result<std::result::Result<usize, Holds>> {
+    let Holds { mixed_points, dims } = holds;
     use flatgeobuf::geozero::wkb::Wkb;
     use flatgeobuf::{FgbCrs, FgbWriter, FgbWriterOptions, GeometryType as G};
     let ty = match geometry_type {
@@ -1424,6 +1577,8 @@ fn write_run(
     let options = FgbWriterOptions {
         crs: FgbCrs { org: (code > 0).then_some("EPSG"), code, wkt: wkt.as_deref(), ..Default::default() },
         detect_type: !mixed_points,
+        has_z: dims.z,
+        has_m: dims.m,
         ..Default::default()
     };
     let mut w = FgbWriter::create_with_options(name, ty, options).map_err(err)?;
@@ -1437,10 +1592,19 @@ fn write_run(
         };
         w.add_column(&f.name, t, |_, c| c.nullable = true);
     }
-    let (mut left_out, mut first_multi, mut again) = (0, None, false);
+    let (mut left_out, mut first_multi, mut again) = (0, None, None);
     #[cfg(target_arch = "wasm32")]
     let mut staging = 0usize;
     let fed = feed(&mut |features| {
+        let found = features
+            .iter()
+            .filter_map(|f| f.as_row().zm())
+            .fold(dims, |d, zm| Dims { z: d.z || zm.z().is_some(), m: d.m || zm.m().is_some() });
+        if found != dims {
+            again = Some(Holds { dims: found, ..holds });
+            // Stops the traversal; the export starts again.
+            return Err(DataError::Format("FlatGeobuf: starting again".into()));
+        }
         for feat in features {
             crate::progress::step(1)?;
             let Some(g) = &feat.geometry else {
@@ -1455,7 +1619,7 @@ fn write_run(
                 };
                 match (multi, mixed_points) {
                     (Some(m), false) if *first_multi.get_or_insert(m) != m => {
-                        again = true;
+                        again = Some(Holds { mixed_points: true, ..holds });
                         // Stops the traversal; the export starts again.
                         return Err(DataError::Format("FlatGeobuf: starting again".into()));
                     }
@@ -1471,7 +1635,8 @@ fn write_run(
             #[cfg(target_arch = "wasm32")]
             {
                 let row_bytes = crate::Features::held_bytes_for_rows(std::slice::from_ref(feat));
-                staging = stage_row(staging, row_bytes)?;
+                let filled = filled_bytes(feat.as_row().zm(), dims, g.coord_count());
+                staging = stage_row(staging, row_bytes.saturating_add(filled))?;
             }
             // Refuse an invalid date before writing its native column: otherwise another reader
             // could replace it with null, while this writer reported a successful, lossless export.
@@ -1487,7 +1652,7 @@ fn write_run(
                 }
             }
             let mut failed = None;
-            w.add_feature_geom(Wkb(wkb::encode(g)), |out| {
+            w.add_feature_geom(Wkb(wkb::encode_with(g, filled(feat.as_row().zm(), dims, g.coord_count()).as_ref())), |out| {
                 use flatgeobuf::geozero::PropertyProcessor;
                 for (i, (f, v)) in fields.iter().zip(&feat.attrs).enumerate() {
                     let r = match v {
@@ -1521,12 +1686,12 @@ fn write_run(
         }
         Ok(())
     });
-    if again {
-        return Ok(None);
+    if let Some(found) = again {
+        return Ok(Err(found));
     }
     fed?;
     w.write(out).map_err(err)?;
-    Ok(Some(left_out))
+    Ok(Ok(left_out))
 }
 
 #[cfg(test)]
@@ -1700,7 +1865,7 @@ mod geometry_fits_tests {
             assert!(!index || read.is_err());
             let source = super::super::open_bytes("empty.fgb", bytes, None).unwrap();
             assert_eq!(source.info().count, index.then_some(0), "index: {index}");
-            assert_eq!(source.info().notes.is_empty(), index, "{:?}", source.info().notes);
+            assert!(source.info().notes.is_empty(), "index: {index}: {:?}", source.info().notes);
             assert!(super::super::materialize(source.as_ref()).unwrap().0.features.is_empty());
         }
     }
@@ -1936,6 +2101,9 @@ mod geometry_fits_tests {
         assert!(multi(&[2, 4]));
     }
 }
+
+#[cfg(test)]
+mod zm_tests;
 
 #[cfg(test)]
 mod write_tests {

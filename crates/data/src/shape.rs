@@ -129,6 +129,18 @@ impl Zm {
         }
     }
 
+    /// [`Zm::new`] of one list, which takes no more memory: the heights when `z`, then the measures
+    /// when `m`. `None` for neither, an infinite value, or both in a list of an odd length.
+    pub(crate) fn of_list(values: Vec<f64>, z: bool, m: bool) -> Option<Zm> {
+        let has = match (z, m) {
+            (true, false) => Has::Z,
+            (false, true) => Has::M,
+            (true, true) if values.len().is_multiple_of(2) => Has::Both,
+            _ => return None,
+        };
+        (!values.iter().any(|v| v.is_infinite())).then(|| Zm { values: Values::of(values), has, of: 0 })
+    }
+
     /// How many vertices it has values for.
     pub fn vertices(&self) -> usize {
         let values = self.values.as_slice().len();
@@ -534,6 +546,10 @@ mod tests {
     fn values_that_cannot_be_kept_are_refused() {
         assert_eq!(Zm::new(None, None), Err(ZmError::Neither));
         assert_eq!(Zm::new(Some(vec![1.0]), Some(vec![1.0, 2.0])), Err(ZmError::Lengths { z: 1, m: 2 }));
+        // One list of both is the same values.
+        assert_eq!(Zm::of_list(vec![1.0, 2.0, 3.0, 4.0], true, true), Zm::new(Some(vec![1.0, 2.0]), Some(vec![3.0, 4.0])).ok());
+        assert_eq!(Zm::of_list(vec![1.0], false, true), Zm::new(None, Some(vec![1.0])).ok());
+        assert_eq!([Zm::of_list(vec![1.0], true, true), Zm::of_list(vec![f64::INFINITY], true, false)], [None, None]);
         assert_eq!(Zm::new(Some(vec![f64::INFINITY, 0.0]), Some(vec![0.0, f64::NEG_INFINITY])), Err(ZmError::Infinite(2)));
         let z = Zm::new(Some(vec![1.0, 2.0]), None).unwrap();
         assert_eq!(Shape::with_zm(line(3), z), Err(ZmError::Vertices { vertices: 3, values: 2 }));

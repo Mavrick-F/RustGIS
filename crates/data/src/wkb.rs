@@ -56,23 +56,20 @@ fn shape_of(geometry: Geometry, values: Geometry) -> Option<Shape> {
         has_z |= !v.x.is_nan();
         has_m |= !v.y.is_nan();
     });
-    let list = |has: bool, of: fn(Coord) -> f64, lists: usize| -> Option<Option<Vec<f64>>> {
-        if !has {
-            return Some(None);
-        }
-        let mut list = Vec::new();
-        list.try_reserve_exact(values.coord_count().saturating_mul(lists)).ok()?;
-        values.for_each_coord(|v| list.push(of(v)));
-        Some(Some(list))
-    };
-    // [`Zm::new`] adds the measures to the list of heights, which has room for both, so it takes no
-    // more memory.
-    let (z, m) = (list(has_z, |v| v.x, 1 + usize::from(has_m))?, list(has_m, |v| v.y, 1)?);
-    drop(values);
-    if z.is_none() && m.is_none() {
+    if !has_z && !has_m {
         return Some(Shape::flat(geometry));
     }
-    Shape::with_zm(geometry, Zm::new(z, m).ok()?).ok()
+    // One list of both, as [`Zm`] holds them: [`shape_workspace`] counts no more.
+    let mut list = Vec::new();
+    list.try_reserve_exact(values.coord_count().saturating_mul(usize::from(has_z) + usize::from(has_m))).ok()?;
+    if has_z {
+        values.for_each_coord(|v| list.push(v.x));
+    }
+    if has_m {
+        values.for_each_coord(|v| list.push(v.y));
+    }
+    drop(values);
+    Shape::try_with_zm(geometry, Zm::of_list(list, has_z, has_m)?).ok().flatten()
 }
 
 /// [`decode_workspace`] of a decode and of the heights and measures [`shape`] then reads: the
@@ -408,7 +405,7 @@ pub(crate) fn decode_parts(bytes: &[u8]) -> Option<(Geometry, bool)> {
 /// another kind holds, counted by its parts. With `zm`, each with the heights and measures of its
 /// vertices, an infinite one none ([`shape`] tells of those of every member). `None` when
 /// malformed.
-pub(crate) fn other_kinds(bytes: &[u8], kept: &Geometry, zm: bool) -> Option<(Vec<Shape>, bool)> {
+pub(crate) fn other_kinds(bytes: &[u8], kept: &Geometry, zm: bool) -> crate::Result<Option<(Vec<Shape>, bool)>> {
     let of_kind = |mut reader: Reader<'_>| {
         let mut members = Vec::new();
         reader.members(0, &mut members)?;
@@ -422,16 +419,18 @@ pub(crate) fn other_kinds(bytes: &[u8], kept: &Geometry, zm: bool) -> Option<(Ve
         }
         Some(others)
     };
-    let others: Vec<Geometry> = of_kind(Reader::new(bytes))?;
+    let Some(others) = of_kind(Reader::new(bytes)) else { return Ok(None) };
+    let (Some(kinds), Some(parts)) = (Reader::new(bytes).kinds(0), Reader::new(bytes).parts(0)) else { return Ok(None) };
     let given = others.iter().chain([kept]).map(part_count).sum::<usize>();
-    let unusable = Reader::new(bytes).kinds(0)? & UNUSABLE != 0;
+    let unusable = kinds & UNUSABLE != 0;
     let others = if zm && has_zm(bytes) {
-        let values = of_kind(Reader::of_values(bytes)).filter(|values| values.len() == others.len())?;
-        others.into_iter().zip(values).map(|(g, values)| shape_of(g, values)).collect::<Option<_>>()?
+        // It reads as it did for `others`, so only the lists can fail, as in [`shape`].
+        let values = of_kind(Reader::of_values(bytes)).filter(|values| values.len() == others.len()).ok_or_else(no_memory_for_zm)?;
+        others.into_iter().zip(values).map(|(g, values)| shape_of(g, values)).collect::<Option<_>>().ok_or_else(no_memory_for_zm)?
     } else {
         others.into_iter().map(Shape::flat).collect()
     };
-    Some((others, unusable || given < Reader::new(bytes).parts(0)?))
+    Ok(Some((others, unusable || given < parts)))
 }
 
 /// How many points, lines or polygons `g` holds.
@@ -1214,18 +1213,18 @@ mod tests {
         let (kept, part) = decode_parts(&body).unwrap();
         assert_eq!(kept.kind(), GeometryType::Point);
         assert!(part);
-        assert_eq!(other_kinds(&body, &kept, true), Some((Vec::new(), true)));
+        assert_eq!(other_kinds(&body, &kept, true).unwrap(), Some((Vec::new(), true)));
         // A point lost in a multipoint is said, though another point and the line are kept.
         let line_at = |y: f64| encode(&Geometry::Line(vec![vec![Coord::new(0.0, y), Coord::new(1.0, y)]]));
         let body = multi(7, &[point(1.0), multi(4, &[multi(7, &[line_at(0.0), point(2.0)])]), line_at(3.0)]);
         let (kept, part) = decode_parts(&body).unwrap();
         assert!(part);
-        let (others, lost) = other_kinds(&body, &kept, true).unwrap();
+        let (others, lost) = other_kinds(&body, &kept, true).unwrap().unwrap();
         assert_eq!((others.len(), lost), (1, true));
         // A collection whose parts are all given loses nothing.
         let body = multi(7, &[point(1.0), line_at(0.0), point(2.0)]);
         let (kept, _) = decode_parts(&body).unwrap();
-        assert_eq!(other_kinds(&body, &kept, true).map(|(o, lost)| (o.len(), lost)), Some((1, false)));
+        assert_eq!(other_kinds(&body, &kept, true).unwrap().map(|(o, lost)| (o.len(), lost)), Some((1, false)));
     }
 
     /// The O(1) header-and-length workspace bound never underestimates `decode_workspace` across

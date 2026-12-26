@@ -109,7 +109,7 @@ fn an_export_counts_the_heights_and_measures_it_leaves_out() {
     let notes = |layers: &[&Dataset], format: &str| {
         crate::export_notes_holding(layers.iter().map(|ds| (*ds, ds.extent())), "out", Crs::LonLat, ZmHeld::of(format))
     };
-    for format in ["shp", "fgb", "parquet", "csv", "kml", "gpx", "wkt"] {
+    for format in ["shp", "parquet", "csv", "kml", "gpx", "wkt"] {
         let said = notes(&[&mixed], format);
         assert_eq!(said.len(), 1, "{format}: {said:?}");
         assert_eq!(said[0].loss, Some(LossCode::DroppedZm));
@@ -125,8 +125,10 @@ fn an_export_counts_the_heights_and_measures_it_leaves_out() {
         crate::zm_left_out_note([&mixed, &heights, &flat], "out", ZmHeld::Neither).unwrap().text,
         "out: 3 feature(s) of 2 layers (wells, spots) have Z or M values (heights or measures), which are left out: it holds x and y only"
     );
-    // A GeoPackage holds both.
-    assert!(notes(&[&mixed, &heights], "gpkg").is_empty());
+    // A GeoPackage and a FlatGeobuf hold both.
+    for format in ["gpkg", "fgb"] {
+        assert!(notes(&[&mixed, &heights], format).is_empty(), "{format}");
+    }
     // GeoJSON holds the heights, under either extension: only measures are left out.
     for format in ["geojson", "json", "JSON"] {
         let said = notes(&[&mixed, &heights], format);

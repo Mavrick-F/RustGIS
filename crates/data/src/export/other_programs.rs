@@ -520,15 +520,24 @@ fn gdal_reads_and_writes_the_heights_and_measures_of_our_exports() {
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };
-    for file in export(&ds, "gpkg", Crs::LonLat, dir.path()) {
-        let path = file.display().to_string();
-        let text = ogr2ogr(&["-f", "CSV", "/vsistdout/", &path, "-lco", "GEOMETRY=AS_WKT"]);
-        assert!(text.contains(" ZM (") && text.contains("(1 1 0 10,2 2 -7.5 20)"), "{path}: {text}");
-        assert!(text.contains("LINESTRING ((5 1,6 2))"), "{path}: {text}");
-        let theirs = file.with_extension("theirs.gpkg");
-        ogr2ogr(&[theirs.display().to_string().as_str(), &path]);
-        let (read, _) = crate::io::read_path(&theirs).unwrap();
-        let found = read.features.rows().find(|r| r.value(0).to_value() == Value::Text("raised".into())).unwrap();
-        assert_eq!(found.zm(), Some(&zm), "{}", theirs.display());
+    for ext in ["gpkg", "fgb"] {
+        for file in export(&ds, ext, Crs::LonLat, dir.path()) {
+            let path = file.display().to_string();
+            let text = ogr2ogr(&["-f", "CSV", "/vsistdout/", &path, "-lco", "GEOMETRY=AS_WKT"]);
+            assert!(text.contains(" ZM ((1 1 0 10,2 2 -7.5 20))"), "{path}: {text}");
+            // A FlatGeobuf file has one shape of coordinate, so what a row lacks is missing there, not 0.
+            let flat = if ext == "fgb" { "LINESTRING ZM ((5 1 nan nan,6 2 nan nan))" } else { "LINESTRING ((5 1,6 2))" };
+            assert!(text.contains(flat), "{path}: {text}");
+            for back in ["gpkg", "fgb"] {
+                let theirs = file.with_extension(format!("theirs.{back}"));
+                let _ = std::fs::remove_file(&theirs);
+                // GDAL is told which shape of coordinate a FlatGeobuf file has.
+                let dim: &[&str] = if back == "fgb" { &["-dim", "XYZM"] } else { &[] };
+                ogr2ogr(&[&[theirs.display().to_string().as_str(), &path], dim].concat());
+                let (read, _) = crate::io::read_path(&theirs).unwrap();
+                let found = read.features.rows().find(|r| r.value(0).to_value() == Value::Text("raised".into())).unwrap();
+                assert_eq!(found.zm(), Some(&zm), "{}", theirs.display());
+            }
+        }
     }
 }

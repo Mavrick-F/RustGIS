@@ -1796,14 +1796,15 @@ pub(crate) struct FirstLayerWatch {
 /// in. `None` for a layer in WGS 84 longitude/latitude, whether its file named it or named nothing
 /// (a reader leaves `Dataset::crs` empty for such a feature layer, and a raster whose coordinates
 /// look like degrees is read as WGS 84), and for a scan not yet placed: as the first layer of a new
-/// project, the ordinary case, it leaves the project as it was. A raster that names another system
-/// in degrees gives that.
+/// project, the ordinary case, it leaves the project as it was. So does a feature layer in EPSG:4979,
+/// which is WGS 84 longitude/latitude with a height: a file with heights names it for the same places.
+/// A raster that names another system in degrees gives that.
 pub fn layer_system(l: &rustgis_map::Layer) -> Option<rustgis_data::raster::Crs> {
     match &l.raster {
         Some(r) => {
             r.drawing_grid().filter(|d| d.georeferenced && !d.crs_assumed && d.crs != rustgis_data::raster::Crs::LonLat).map(|d| d.crs)
         }
-        None => l.dataset.crs,
+        None => l.dataset.crs.filter(|c| *c != rustgis_data::raster::Crs::Epsg(4979)),
     }
 }
 

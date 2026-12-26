@@ -155,7 +155,7 @@ fn wkb_of_other_programs_gives_each_vertex_its_values() {
     collection.extend(point(1001, &[4.0, 5.0, 6.0]));
     let kept = shape(&collection);
     assert_eq!(kept.zm().and_then(Zm::z), Some(&[3.0, 6.0][..]));
-    let (others, lost) = wkb::other_kinds(&collection, kept.geometry(), true).unwrap();
+    let (others, lost) = wkb::other_kinds(&collection, kept.geometry(), true).unwrap().unwrap();
     assert!(!lost);
     assert_eq!(others, [Shape::with_zm(line, heights).unwrap()]);
     // What reading it needs room for holds the geometry twice and its values.

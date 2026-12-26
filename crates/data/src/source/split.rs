@@ -316,7 +316,7 @@ pub(crate) fn push(rows: &mut ReadRows<'_>, row: Feature, part: bool, body: Opti
             progress.note_split_refusal(&error);
             return Err(error);
         }
-        if let Some((others, left_out)) = crate::wkb::other_kinds(body, kept, zm) {
+        if let Some((others, left_out)) = crate::wkb::other_kinds(body, kept, zm)? {
             lost = left_out;
             progress.add_mixed(usize::from(!others.is_empty()));
             let held = others.iter().fold(held, |n, g| n.saturating_add(g.heap_bytes(&block)));

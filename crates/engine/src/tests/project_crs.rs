@@ -38,6 +38,17 @@ fn a_new_project_waits_for_its_first_layer_without_requiring_project_crs() {
     assert!(!crate::sample::world_project().crs_from_first_layer);
 }
 
+/// WGS 84 with a height is the longitude/latitude every layer without a system is in, so a first layer
+/// in it leaves the project as one does, the map's view and all; another system in degrees is taken.
+#[test]
+fn a_first_layer_in_wgs_84_with_a_height_leaves_the_project_as_it_was() {
+    for (crs, taken) in [(4979, None), (4267, Some(Crs::Epsg(4267)))] {
+        let mut layer = rustgis_map::Layer::new(1, rustgis_data::Dataset::new("wells", rustgis_data::GeometryType::Point, Vec::new()));
+        layer.dataset.crs = Some(Crs::Epsg(crs));
+        assert_eq!(crate::cmd::project::layer_system(&layer), taken, "EPSG:{crs}");
+    }
+}
+
 /// A project saved without the option, as every project before it was on, keeps it off.
 #[test]
 fn a_project_saved_without_the_option_keeps_it_off() {
