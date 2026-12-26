@@ -389,8 +389,13 @@ fn port_parts(value: &str, many: bool) -> impl Iterator<Item = &str> {
 /// Names to keep and flag when a rename could hide or expose a table.
 /// The old input cannot safely follow either collision. An input already
 /// using the destination is affected only if the layer now hides its table.
-pub fn table_conflicts_on_rename<'a>(project: &crate::project::Project, old: &'a str, new: &'a str) -> impl Iterator<Item = &'a str> {
-    let shadows = crate::project::find_table(&project.tables, new).is_some();
+pub fn table_conflicts_on_rename<'a>(
+    project: &crate::project::Project,
+    old: &'a str,
+    new: &'a str,
+    collision: bool,
+) -> impl Iterator<Item = &'a str> {
+    let shadows = !collision && crate::project::find_table(&project.tables, new).is_some();
     let ambiguous = shadows || crate::project::find_table(&project.tables, old).is_some();
     [ambiguous.then_some(old), shadows.then_some(new)].into_iter().flatten()
 }

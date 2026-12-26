@@ -14179,7 +14179,7 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
     }
     let mut saved_inputs = 0;
     // Inputs store only a name. Even on one map a layer can temporarily hide a table.
-    let table_conflicts: Vec<_> = crate::model::table_conflicts_on_rename(&s.project, old, new).collect();
+    let table_conflicts: Vec<_> = crate::model::table_conflicts_on_rename(&s.project, old, new, collision).collect();
     let mut unchecked = 0usize;
     let mut table_inputs = 0usize;
     for model in &mut s.project.models {
@@ -14196,18 +14196,18 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
             project_reference(image);
         }
     }
-    // An existing destination layer already wins over a table. Otherwise the
-    // rename can redirect saved tool inputs too, except on raster-only ports.
-    let hides_table = !collision && table_conflicts.contains(&new);
+    // A rename can both hide a table here and duplicate a name on another
+    // map. Raster-only ports cannot read tables but still see the duplicate.
+    let hides_table = table_conflicts.contains(&new);
     if collision || shared_new || hides_table {
         for model in &s.project.models {
-            let count = crate::model::count_parameter_inputs(model, |name, kind| {
-                name.eq_ignore_ascii_case(new) && (!hides_table || kind != crate::model::PortKind::Raster)
-            });
+            if collision || shared_new {
+                project_destination_refs += crate::model::count_parameter_inputs(model, |name, _| name.eq_ignore_ascii_case(new));
+            }
             if hides_table {
-                table_inputs += count;
-            } else {
-                project_destination_refs += count;
+                table_inputs += crate::model::count_parameter_inputs(model, |name, kind| {
+                    name.eq_ignore_ascii_case(new) && kind != crate::model::PortKind::Raster
+                });
             }
         }
     }

@@ -469,10 +469,19 @@ fn follow_layer_renames(app: &mut RustGisApp) {
         .map(|(_, name)| name.to_ascii_lowercase())
         .collect::<HashSet<_>>();
     let mut vanished = HashSet::new();
+    let mut ambiguous = HashSet::new();
     for (id, old) in previous {
         match mb.layer_names.get(&id) {
             Some(new) if !old.eq_ignore_ascii_case(new) => {
-                candidates.entry(old.to_ascii_lowercase()).or_insert_with(Vec::new).push(new.clone());
+                let old = old.to_ascii_lowercase();
+                // Only a namesake on the renamed layer's own map already hid the table.
+                let collision = counts.get(&new.to_ascii_lowercase()).is_some_and(|&n| n > 1)
+                    && project.maps.iter().any(|m| {
+                        m.layers.iter().any(|l| l.instance_id() == id)
+                            && m.layers.iter().any(|l| l.instance_id() != id && l.name.eq_ignore_ascii_case(new))
+                    });
+                ambiguous.extend(model::table_conflicts_on_rename(project, &old, new, collision).map(str::to_ascii_lowercase));
+                candidates.entry(old).or_insert_with(Vec::new).push(new.clone());
             }
             None => {
                 // A surviving namesake is not evidence that an input belonged to
@@ -488,13 +497,7 @@ fn follow_layer_renames(app: &mut RustGisApp) {
         // A canvas-only choice has no saved graph to disambiguate it. Both
         // snapshots must identify a single layer, even if a map disappeared.
         let mut changes = HashMap::new();
-        let mut ambiguous = HashSet::new();
         for (old, names) in &candidates {
-            // A table chosen before a layer hid it and a layer chosen while it
-            // hid the table have identical saved values. Do not guess between them.
-            for new in names {
-                ambiguous.extend(model::table_conflicts_on_rename(project, old, new).map(str::to_ascii_lowercase));
-            }
             if prior_tables.contains(old) {
                 ambiguous.insert(old.clone());
             }

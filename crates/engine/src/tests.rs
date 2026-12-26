@@ -34100,6 +34100,50 @@ fn layer_rename_warns_when_saved_tools_would_read_a_layer_instead_of_a_table() {
 }
 
 #[test]
+fn layer_rename_reports_a_shared_raster_destination_even_with_a_namesake_table() {
+    let mut s = with_raster();
+    let table = rustgis_data::Dataset::new("Towns", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    let mut second = s.map().clone();
+    second.name = "Second".into();
+    let raster = second.layers.iter_mut().find(|l| l.is_raster()).unwrap();
+    let old = std::mem::replace(&mut raster.name, "Towns".into());
+    s.project.maps.push(second);
+    s.run(
+        "model.new",
+        &json!({"name":"Grid","graph":{
+            "nodes":[{"id":"r","x":0,"y":0,"kind":"tool","tool":"lidarGrid","params":{"grid":"Towns"}}],
+            "edges":[]
+        }}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":old,"name":"Towns"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text.contains("1 layer or project reference(s) already name 'Towns'")));
+    assert!(notices.iter().all(|n| !n.text.contains("standalone table")));
+}
+
+#[test]
+fn layer_rename_reports_a_duplicate_when_the_destination_already_hides_a_table() {
+    let mut s = world();
+    let table = rustgis_data::Dataset::new("Countries", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    s.run(
+        "model.new",
+        &json!({"name":"Graph","graph":{
+            "nodes":[{"id":"i","x":0,"y":0,"kind":"input","layer":"Countries"}],"edges":[]
+        }}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Countries"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text.contains("already name 'Countries'")));
+    assert!(notices.iter().all(|n| !n.text.contains("standalone table")));
+}
+
+#[test]
 fn layer_rename_warns_when_a_saved_tool_cannot_be_checked() {
     let mut s = world();
     s.run(
