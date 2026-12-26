@@ -1741,6 +1741,19 @@ pub(crate) fn check_format(text: &str, kind: &str) -> Result<(), String> {
     text_requires(text, kind).map(|_| ())
 }
 
+/// Clears `source.table` on GeoParquet layers. A caller does this only for a file whose `requires`
+/// lacks [`PARQUET_GEOMETRY_COLUMN`]: saved before it, a file could hold an unused value there
+/// while the main column was read.
+pub(crate) fn clear_legacy_parquet_tables<'a>(layers: impl IntoIterator<Item = &'a mut rustgis_map::Layer>) {
+    for layer in layers {
+        if let Some(source) = &mut layer.source
+            && source.path.as_deref().or(source.file_name.as_deref()).is_some_and(crate::cmd::layer::is_parquet_name)
+        {
+            source.table = None;
+        }
+    }
+}
+
 /// Whether a document this version reads lists `capability` in its `requires`.
 pub(crate) fn requires(text: &str, kind: &str, capability: &str) -> Result<bool, String> {
     text_requires(text, kind).map(|requires| requires.has(capability))
@@ -2777,15 +2790,8 @@ impl Project {
         // instead of switching geometry or failing to open, while leaving raw capability inspection
         // (`normalize = false`) intact.
         if normalize && !has_parquet_geometry_column {
-            for map in &mut p.maps {
-                for layer in &mut map.layers {
-                    if let Some(source) = &mut layer.source
-                        && source.path.as_deref().or(source.file_name.as_deref()).is_some_and(crate::cmd::layer::is_parquet_name)
-                    {
-                        source.table = None;
-                    }
-                }
-            }
+            let areas = p.offline_areas.iter_mut().flat_map(|area| &mut area.data.layers);
+            clear_legacy_parquet_tables(p.maps.iter_mut().flat_map(|map| &mut map.layers).chain(areas));
         }
         let mut area_ids = std::collections::HashSet::new();
         let mut offline_map_ids = std::collections::HashSet::new();

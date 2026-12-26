@@ -626,7 +626,7 @@ const MAX_IMPORTED_MAPS: usize = 100;
 /// Adds maps from a map file, project or package.
 fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     let text = read_text(p)?;
-    crate::project::check_format(&text, "map file, project or package")?;
+    let names_columns = crate::project::requires(&text, "map file, project or package", crate::project::PARQUET_GEOMETRY_COLUMN)?;
     let dir = ps(p, "path").and_then(|path| std::path::absolute(path).ok()).and_then(|p| p.parent().map(Path::to_path_buf));
     super::connections::clear_active();
     // What they name is held within this before anything they name is read: a map file's before
@@ -641,6 +641,9 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             if crate::project::ensure_map_imports_complete(&m).is_err() {
                 super::connections::restore_active(s);
                 return Err("a map file cannot contain runtime GeoLibre download reservations".into());
+            }
+            if !names_columns {
+                crate::project::clear_legacy_parquet_tables(&mut m.layers);
             }
             if let Some(d) = dir.as_deref().and_then(Path::to_str) {
                 crate::project::resolve_file_paths(d, m.file_paths_mut());
