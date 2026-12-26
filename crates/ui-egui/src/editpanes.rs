@@ -41,7 +41,7 @@ pub struct Forms {
     pub contingent_name: String,
     pub contingent_combos: String,
     pub rel_name: String,
-    pub expression: String,
+    pub rule_expression: String,
     pub calc: bool,
     pub fields: String,
     pub rel_origin: String,
@@ -566,15 +566,19 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.horizontal(|ui| {
         let hint = if app.forms.calc { tl!("field * 2, 'text', a + b") } else { tl!("SQL that must be true, e.g. pop > 0") };
         // Suggestions from the layer's fields (#1240).
-        let _ = crate::exprcomplete::expr_edit(ui, egui::Id::unique("rule_expression"), &mut app.forms.expression, Some(&l.dataset), |e| {
-            e.hint_text(hint).desired_width(190.0)
-        });
+        let _ = crate::exprcomplete::expr_edit(
+            ui,
+            egui::Id::unique("rule_expression"),
+            &mut app.forms.rule_expression,
+            Some(&l.dataset),
+            |e| e.hint_text(hint).desired_width(190.0),
+        );
         if ui.button(tl!("Add")).clicked() {
             let kind = if app.forms.calc { "calculation" } else { "constraint" };
             run(
                 app,
                 "data.attributeRule",
-                json!({"name": app.forms.rule_name, "kind": kind, "field": app.forms.calc_field, "expression": app.forms.expression}),
+                json!({"name": app.forms.rule_name, "kind": kind, "field": app.forms.calc_field, "expression": app.forms.rule_expression}),
             );
         }
     });
