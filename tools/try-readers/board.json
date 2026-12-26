@@ -6,7 +6,7 @@
 ],
 [
 "Pixels match OpenJPEG on 1,000 Sentinel-2 files",
-"690 of 690 so far",
+"784 of 784 so far",
 "Drawn at random by the checker, and none from a scene the builders have used. The rest are still running."
 ],
 [
@@ -21,8 +21,8 @@
 ],
 [
 "NetCDF text matches ncdump",
-"2,778 of 2,824 runs",
-"The first run got 2,482 of 2,842. Of the 46 left, 8 runs in 4 files are real differences. In the others ncdump disagrees with itself or gives an undefined answer, the file needs a private plug-in, or it is damaged and refused."
+"2,782 of 2,824 runs",
+"The first run got 2,482 of 2,842. Of the 42 left, 4 runs in 2 files are real differences. In the others ncdump prints uninitialised memory or gives an undefined answer, the file needs a private plug-in, or it is damaged and refused."
 ],
 [
 "HDF4 values match its own library",
