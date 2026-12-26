@@ -14520,6 +14520,13 @@ pub fn take_approximations(relays: &[&ApproximationRelay]) -> Vec<(String, rustg
 
 pub use approximations::{Relay as ApproximationRelay, missing_glyphs_note};
 
+/// What to say of the elevation tiles that drew nothing of live tile layer `index`, named `layer`
+/// ([`Live::elevation`]), as (kind, notice) like [`take_approximations`]; the kinds are those a
+/// drawing of the whole map says them under, so each is said once ([`notice_key`]).
+pub fn elevation_gap_notices(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGaps) -> Vec<(String, rustgis_data::loss::Note)> {
+    approximations::elevation_gap_notices(index, layer, gaps)
+}
+
 fn take_shadow_notices() -> Vec<String> {
     SHADOW_NOTICES.with(|n| std::mem::take(&mut *n.borrow_mut()))
 }

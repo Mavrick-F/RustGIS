@@ -2390,6 +2390,12 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 for error in f.tile_errors.drain(..) {
                     say_tile_error(&mut app.map.tile_errors, &mut app.session, error);
                 }
+                // Only from a frame of this view of the map as it is: a scene standing in for a
+                // changed map, or placed for the camera or size it was drawn for, would count
+                // other layers or tiles, and the kind is said once.
+                if app.map.key.is_some_and(|k| (k.rev, k.map) == (key.rev, key.map)) && f.camera == cam && gf.size == [w, h] {
+                    say_once(&mut app.map.tile_errors, &mut app.session, f.elevation.drain(..));
+                }
                 // A layer no longer drawn live (its style turned out to draw more than raster
                 // tiles): the map is drawn again, as tiles arriving would draw it.
                 if declined && app.map.live_rev.take().is_some() {
@@ -2699,9 +2705,20 @@ pub(crate) fn say_tile_error(said: &mut std::collections::HashSet<String>, sessi
 /// seen: read after each frame it shows, with what its workers' frames handed over.
 fn say_approximations(app: &mut RustGisApp) {
     let relays = [&app.map.tilt_settle.relay, &app.map.motion_frame.relay, &app.map.tilt_drape.relay];
-    for (kind, e) in rustgis_engine::render::take_approximations(&relays) {
-        if app.map.tile_errors.insert(rustgis_engine::render::notice_key(&kind)) {
-            app.session.say_warning(e);
+    let said = rustgis_engine::render::take_approximations(&relays);
+    say_once(&mut app.map.tile_errors, &mut app.session, said);
+}
+
+/// Says each notice of a kind not said in this project yet; `said` is the map view's
+/// [`MapView::tile_errors`].
+fn say_once(
+    said: &mut std::collections::HashSet<String>,
+    session: &mut rustgis_engine::Session,
+    notices: impl IntoIterator<Item = (String, rustgis_engine::data::loss::Note)>,
+) {
+    for (kind, e) in notices {
+        if said.insert(rustgis_engine::render::notice_key(&kind)) {
+            session.say_warning(e);
         }
     }
 }
