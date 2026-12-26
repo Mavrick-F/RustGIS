@@ -23,8 +23,7 @@ const SHX_BUFFER: usize = 64 << 10;
 /// The `.shx` sidecar entry beside `path`, whether a regular file or an unreadable entry
 /// (such as a directory or dangling link).
 pub(super) fn shx_path(path: &Path) -> Option<std::path::PathBuf> {
-    let files = crate::sidecar::Sidecars::shapefile(path);
-    files.existing("shx").or_else(|| files.unreadable("shx")).or_else(|| files.spellings("shx").into_iter().next()).map(Path::to_path_buf)
+    crate::sidecar::shx_entry(&crate::sidecar::Sidecars::shapefile(path))
 }
 
 /// File version for cache signatures: file type, length, signed mtime nanoseconds (preserving
@@ -175,7 +174,7 @@ impl DiskIndex {
             let mut record = tx.prepare("INSERT INTO records VALUES(?1,?2,?3)").map_err(sql)?;
             let mut bounds = tx.prepare("INSERT INTO bounds VALUES(?1,?2,?3,?4,?5)").map_err(sql)?;
             let mut paced = Paced::begin(len);
-            scan_boxed(path, len, |id, place, b| {
+            scan_boxed(path, len, &crate::sidecar::shx_at(path)?, |id, place, b| {
                 paced.at(id, place)?;
                 record.execute(params![id, place.offset, place.len]).map_err(sql)?;
                 if union(&mut all_bounds, b) {
@@ -485,10 +484,10 @@ pub(super) struct Scanned {
 
 /// The records counted by scanning their headers, their boxes' union, and the shapes whose box
 /// isn't one.
-pub(super) fn scanned(path: &Path, len: u64) -> Result<Scanned> {
+pub(super) fn scanned(path: &Path, len: u64, shx: &crate::sidecar::ShxFound) -> Result<Scanned> {
     let (mut bounds, mut unboxed) = (None, 0u32);
     let mut paced = Paced::begin(len);
-    let (count, by_shx, notes) = scan_boxed(path, len, |id, place, b| {
+    let (count, by_shx, notes) = scan_boxed(path, len, shx, |id, place, b| {
         paced.at(id, place)?;
         if !union(&mut bounds, b) && not_a_box(b) {
             unboxed += 1;
@@ -499,7 +498,70 @@ pub(super) fn scanned(path: &Path, len: u64) -> Result<Scanned> {
 }
 enum Storage {
     Disk(DiskIndex),
-    Scan { path: std::path::PathBuf, len: u64 },
+    Scan { path: std::path::PathBuf, len: u64, opened: Opened },
+}
+
+/// What a scan found at opening: whether it followed the `.shx`, which `.shx` and its version,
+/// and what it said. A later scan that finds otherwise would pair shapes and rows unlike the
+/// layer as opened, and say nothing of it: refused instead ([`Opened::rescan`]).
+struct Opened {
+    by_shx: bool,
+    shx: Option<(std::path::PathBuf, String)>,
+    said: Vec<String>,
+}
+
+impl Opened {
+    /// The `.shx` entry `at`, with its version.
+    fn stamped(at: Option<&Path>) -> Option<(std::path::PathBuf, String)> {
+        at.map(|p| (p.to_path_buf(), file_stamp(p).unwrap_or_default()))
+    }
+
+    /// A read after opening, its `.shx` found once for every pass over the records
+    /// ([`Rescan::pass`]): refused when it isn't the one found at opening, or changed since.
+    fn rescan<'a>(&'a self, path: &'a Path, len: u64) -> Result<Rescan<'a>> {
+        let at = shx_path(path);
+        // A `.shx` the guard refuses is refused as such, before it is compared.
+        let shx = crate::sidecar::shx_kind(at.clone())?;
+        if Opened::stamped(at.as_deref()) != self.shx {
+            return Err(changed());
+        }
+        Ok(Rescan { opened: self, path, len, shx })
+    }
+}
+
+/// What a read of the `.shp` or its `.shx` finds changed since the layer was opened.
+fn changed() -> crate::DataError {
+    bad("the .shp or its .shx changed since the layer was opened, so its shapes may not match its rows: open the layer again")
+}
+
+/// A read of a layer without an index ([`Opened::rescan`]), with the `.shx` it found.
+struct Rescan<'a> {
+    opened: &'a Opened,
+    path: &'a Path,
+    len: u64,
+    shx: crate::sidecar::ShxFound,
+}
+
+impl Rescan<'_> {
+    /// One pass over the records ([`scan_for`]): refused when it follows the `.shx`, or says,
+    /// otherwise than at opening.
+    fn pass(&self, by_area: bool, visit: impl FnMut(u32, Place, [f32; 4]) -> Result<()>) -> Result<u32> {
+        let (count, by_shx, notes) = scan_for(self.path, self.len, &self.shx, by_area, visit)?;
+        let said: Vec<String> = notes.iter().map(|n| n.text.clone()).collect();
+        if by_shx != self.opened.by_shx || said != self.opened.said {
+            return Err(changed());
+        }
+        Ok(count)
+    }
+
+    /// After the last pass: refused when the `.shx` changed while it was read.
+    fn end(self) -> Result<()> {
+        let now = Opened::stamped(self.opened.shx.as_ref().map(|(p, _)| p.as_path()));
+        if now != self.opened.shx {
+            return Err(changed());
+        }
+        Ok(())
+    }
 }
 impl Index {
     pub fn open(path: &Path, len: u64, notes: &mut crate::loss::Notes) -> Result<Self> {
@@ -522,9 +584,12 @@ impl Index {
     }
     /// The index without a cache: the records' headers scanned now, and again for each read.
     pub(super) fn scanning(path: &Path, len: u64, notes: &mut crate::loss::Notes) -> Result<Self> {
-        let Scanned { count, by_shx, notes: scan_notes, bounds, unboxed } = scanned(path, len)?;
+        let at = shx_path(path);
+        let shx = Opened::stamped(at.as_deref());
+        let Scanned { count, by_shx, notes: scan_notes, bounds, unboxed } = scanned(path, len, &crate::sidecar::shx_kind(at)?)?;
+        let opened = Opened { by_shx, shx, said: scan_notes.iter().map(|n| n.text.clone()).collect() };
         notes.extend(scan_notes);
-        Ok(Self { count: u64::from(count), by_shx, bounds, unboxed, storage: Storage::Scan { path: path.to_path_buf(), len } })
+        Ok(Self { count: u64::from(count), by_shx, bounds, unboxed, storage: Storage::Scan { path: path.to_path_buf(), len, opened } })
     }
     /// Additional workspace for a whole read. The scan opens a new `.shp` file buffer and `.shx`
     /// buffer; the disk directory opens its own connection with an 8 MiB page cache and no mmap.
@@ -593,10 +658,12 @@ impl Index {
                 disk.visit_hits(&db, &hits, matched, visit)
             }
             // Without an index, the record headers are scanned and those numbered visited.
-            Storage::Scan { path, len } => {
+            Storage::Scan { path, len, opened } => {
                 crate::progress::begin(usize::try_from(matched).unwrap_or(usize::MAX));
                 let hit = |id: u32| usize::try_from(id / 64).ok().and_then(|w| hits.get(w)).is_some_and(|w| w & (1u64 << (id % 64)) != 0);
-                scan_for(path, *len, false, |id, place, _| if hit(id) { visit(id, place) } else { Ok(()) })?;
+                let read = opened.rescan(path, *len)?;
+                read.pass(false, |id, place, _| if hit(id) { visit(id, place) } else { Ok(()) })?;
+                read.end()?;
                 Ok((matched, true))
             }
         }
@@ -604,7 +671,7 @@ impl Index {
     pub fn visit(&self, extent: Option<[f32; 4]>, limit: usize, mut visit: impl FnMut(u32, Place) -> Result<()>) -> Result<(u64, bool)> {
         match &self.storage {
             Storage::Disk(disk) => disk.visit(extent, limit, visit),
-            Storage::Scan { path, len } => {
+            Storage::Scan { path, len, opened } => {
                 // By area, only a record whose box is one ([`usable`], after [`scan_boxed`] has put
                 // a backwards box right from its points), as the disk index's R-tree takes it.
                 let matches = |b: [f32; 4]| {
@@ -614,14 +681,15 @@ impl Index {
                     })
                 };
                 let mut matched = 0u64;
-                scan_for(path, *len, extent.is_some(), |_, _, b| {
+                let read = opened.rescan(path, *len)?;
+                read.pass(extent.is_some(), |_, _, b| {
                     matched += u64::from(matches(b));
                     Ok(())
                 })?;
                 let step = crate::source::stride(matched, limit);
                 let mut ordinal = 0u64;
                 let mut kept = 0usize;
-                scan_for(path, *len, extent.is_some(), |id, place, b| {
+                read.pass(extent.is_some(), |id, place, b| {
                     if matches(b) {
                         if ordinal.is_multiple_of(step) && kept < limit {
                             visit(id, place)?;
@@ -631,6 +699,7 @@ impl Index {
                     }
                     Ok(())
                 })?;
+                read.end()?;
                 Ok((matched, step == 1))
             }
         }
@@ -642,10 +711,11 @@ impl Index {
 fn scan_for(
     path: &Path,
     len: u64,
+    shx: &crate::sidecar::ShxFound,
     by_area: bool,
     visit: impl FnMut(u32, Place, [f32; 4]) -> Result<()>,
 ) -> Result<(u32, bool, Vec<crate::loss::Note>)> {
-    if by_area { scan_boxed(path, len, visit) } else { scan(path, len, visit) }
+    if by_area { scan_boxed(path, len, shx, visit) } else { scan(path, len, shx, visit) }
 }
 
 /// [`scan`], a record whose stored box is backwards (numbers, but out of order: a writer's slip)
@@ -658,10 +728,11 @@ fn scan_for(
 fn scan_boxed(
     path: &Path,
     len: u64,
+    shx: &crate::sidecar::ShxFound,
     mut visit: impl FnMut(u32, Place, [f32; 4]) -> Result<()>,
 ) -> Result<(u32, bool, Vec<crate::loss::Note>)> {
     let (mut shp, mut buf) = (None, Vec::new());
-    scan(path, len, |id, place, b| {
+    scan(path, len, shx, |id, place, b| {
         let backwards = b.iter().all(|v| v.is_finite()) && !usable(b);
         let b = if backwards {
             // A whole record read: Cancel is looked at for each, as there may be many.
@@ -714,20 +785,27 @@ fn box_from_points(shp: &mut Option<super::Cursor>, buf: &mut Vec<u8>, path: &Pa
 /// them, so a record the `.shx` no longer lists (left behind when an editor wrote a grown shape at
 /// the end of the file) isn't one, and one it lists out of file order is still paired with its row;
 /// without a `.shx`, in file order. A `.shx` that can't be followed is said, and file order taken.
-fn scan(path: &Path, len: u64, visit: impl FnMut(u32, Place, [f32; 4]) -> Result<()>) -> Result<(u32, bool, Vec<crate::loss::Note>)> {
+fn scan(
+    path: &Path,
+    len: u64,
+    shx: &crate::sidecar::ShxFound,
+    visit: impl FnMut(u32, Place, [f32; 4]) -> Result<()>,
+) -> Result<(u32, bool, Vec<crate::loss::Note>)> {
     let mut notes = Vec::new();
-    let (order, capacity) = match shx_order(path)? {
+    let (order, capacity) = match shx_order(shx, len)? {
         Shx::None => (None, BUFFER),
         Shx::Unusable(note) => {
-            notes.push(crate::loss::Note::loss(crate::loss::LossCode::AssumedShapefileOrder, note));
+            notes.push(note);
             (None, BUFFER)
         }
         // Each place listed before the end of the one before it moves the read back, refilling the
-        // buffer: a smaller one where many do (floored at one 4 KiB page so small or multi-part
-        // headers do not add extra read syscalls per record).
+        // buffer: a smaller one where many do. Each move costs a read call whatever the buffer,
+        // so a small one costs little time and reads little: on a 448,126-record parcel layer
+        // (109 MB) with its .shx shuffled, 256 bytes read 1.05 times the file in 1.06 s, 4 KiB
+        // 16.8 times in 1.19 s, and 64 KiB 269 times in 4.3 s.
         Shx::Follow { order, back: 0 } => (Some(order), BUFFER),
         Shx::Follow { order, back } => {
-            let capacity = usize::try_from(len / back.saturating_mul(2)).unwrap_or(BUFFER).clamp(4096, BUFFER);
+            let capacity = usize::try_from(len / back.saturating_mul(2)).unwrap_or(BUFFER).clamp(256, BUFFER);
             (Some(order), capacity)
         }
     };
@@ -750,37 +828,39 @@ enum Shx {
     /// None there.
     None,
     /// One that can't be followed, and the note that says so.
-    Unusable(String),
+    Unusable(crate::loss::Note),
     /// Its places, and how many of them lie before the end of the record listed before.
     Follow { order: Order<std::fs::File>, back: u64 },
 }
 
-/// The `.shx` beside the `.shp` at `path`, checked as a whole read reads one (its file code, and a
-/// length its file holds) and gone through once, for how often it moves back.
-fn shx_order(path: &Path) -> Result<Shx> {
-    let Some(at) = shx_path(path) else { return Ok(Shx::None) };
-    crate::open_guard::check(&at)?;
-    let unusable = |why: String| {
-        Ok(Shx::Unusable(format!("the .shx {why}, so shapes are paired with the .dbf's rows in the order the .shp holds them")))
+/// The `.shx` [`crate::sidecar::shx_at`] found beside a `.shp` of `len` bytes, checked as a whole
+/// read reads one (its file code, and a length its file holds) and gone through once, for how often
+/// it moves back.
+fn shx_order(found: &crate::sidecar::ShxFound, len: u64) -> Result<Shx> {
+    use crate::sidecar::ShxFound;
+    let unusable = |why: String| Ok(Shx::Unusable(crate::sidecar::record_order_note(&why)));
+    let at = match found {
+        ShxFound::None => return Ok(Shx::None),
+        ShxFound::FileOrder(why) => return unusable(why.clone()),
+        ShxFound::File(at) => at,
     };
-    let size = match std::fs::metadata(&at) {
-        Ok(m) if !m.is_file() => return unusable("isn't a file".into()),
+    let file = match crate::sidecar::open_shx(at)? {
+        Ok(file) => file,
+        Err(why) => return unusable(why),
+    };
+    let size = match file.metadata() {
         Ok(m) => m.len(),
         Err(e) => return unusable(format!("can't be read ({e})")),
     };
-    let mut shx = match crate::provenance::open(&at) {
-        Ok(f) => BufReader::with_capacity(SHX_BUFFER, f),
-        Err(e) if crate::open_guard::refusal(&e) => return Err(e.into()),
-        Err(e) => return unusable(format!("can't be read ({e})")),
-    };
+    let mut shx = BufReader::with_capacity(SHX_BUFFER, file);
     let mut header = [0u8; 100];
-    if shx.read_exact(&mut header).is_err() || be_i32(&header, 0) != Some(9994) {
+    if shx.read_exact(&mut header).is_err() {
         return unusable("isn't one".into());
     }
-    let Some(bytes) = be_i32(&header, 24).and_then(|w| u64::try_from(w).ok()).map(|w| w * 2).filter(|b| (100..=size).contains(b)) else {
-        return unusable(format!("gives a length its {size} bytes don't hold"));
+    let left = match crate::sidecar::shx_records(&header, size) {
+        Ok(left) => left,
+        Err(why) => return unusable(why),
     };
-    let Ok(left) = u32::try_from((bytes - 100) / 8) else { return unusable("lists more records than a .shp holds".into()) };
     let (mut end, mut back, mut entry) = (0u64, 0u64, [0u8; 8]);
     for i in 0..left {
         if i.is_multiple_of(1 << 16) {
@@ -789,9 +869,16 @@ fn shx_order(path: &Path) -> Result<Shx> {
         if shx.read_exact(&mut entry).is_err() {
             return unusable("is cut short".into());
         }
-        let (at, content) = (place_of(&entry, 0), place_of(&entry, 4));
+        let at = place_of(&entry, 0);
+        // A place the `.shp` doesn't hold is skipped when read, never moved to ([`scan_from`]
+        // skips the same): it doesn't move the read back. Any other is moved to whatever length
+        // the `.shx` gives it, as the scan reads the length from the `.shp`: a move back is a
+        // place before the last one's header ends.
+        if unreadable_at(at, len) {
+            continue;
+        }
         back += u64::from(at < end);
-        end = at.saturating_add(8).saturating_add(content);
+        end = at.saturating_add(8);
     }
     shx.seek(std::io::SeekFrom::Start(100))?;
     Ok(Shx::Follow { order: Order { shx, left }, back })
@@ -807,6 +894,13 @@ fn place_of(entry: &[u8; 8], at: usize) -> u64 {
 /// end, or its length past the end): a record that's skipped when read ([`super::MAX_RECORD`]),
 /// framing nothing, as a whole read skips it.
 const UNREADABLE: Place = Place { offset: 0, len: u32::MAX };
+
+/// Whether a `.shx` place `at` is one a `.shp` of `len` bytes doesn't hold: before its records, or
+/// without room for a record's header. [`scan_from`] reads it as [`UNREADABLE`], so [`shx_order`]
+/// never counts a move to it.
+fn unreadable_at(at: u64, len: u64) -> bool {
+    at < 100 || at.saturating_add(8) > len
+}
 
 /// [`scan`] of a reader `len` bytes long, following `order` when given. A file that ends before
 /// then (cut, or changed since its length was taken) keeps the records read before it, with a note
@@ -854,7 +948,7 @@ fn scan_from<R: Read + std::io::Seek, S: Read>(
                 place_of(&entry, 0)
             }
         };
-        if at < 100 || at.saturating_add(8) > len {
+        if unreadable_at(at, len) {
             visit(count, UNREADABLE, record_box(&[], 0))?;
             count += 1;
             continue;
@@ -1016,7 +1110,7 @@ mod tests {
         let mut b = std::fs::read(&path).unwrap();
         b[112..120].copy_from_slice(&f64::NAN.to_le_bytes());
         std::fs::write(&path, &b).unwrap();
-        let s = scanned(&path, b.len() as u64).unwrap();
+        let s = scanned(&path, b.len() as u64, &crate::sidecar::shx_at(&path).unwrap()).unwrap();
         assert_eq!((s.count, s.notes.is_empty()), (3, true));
         assert_eq!(s.bounds, Some([11.0, 21.0, 12.0, 22.0]));
         assert_eq!(s.unboxed, 1, "the NaN shape is counted as left out");
@@ -1046,7 +1140,7 @@ mod tests {
         std::fs::write(&path, &b).unwrap();
         let len = b.len() as u64;
         let whole = Some([10.0, 20.0, 12.5, 22.5]);
-        let s = scanned(&path, len).unwrap();
+        let s = scanned(&path, len, &crate::sidecar::shx_at(&path).unwrap()).unwrap();
         assert_eq!((s.bounds, s.unboxed), (whole, 0));
         // Around the first record only.
         let area = Some([9.0f32, 19.0, 11.0, 21.0]);
@@ -1230,6 +1324,48 @@ mod tests {
         let note = note.expect("expected a cut-short .shx note");
         assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedFeature));
         assert!(note.contains("the .shx couldn't be read from record 1; the rest are left out"), "{note:?}");
+    }
+
+    /// A `.shx` entry at a place the `.shp` doesn't hold is skipped when read, never moved to: it
+    /// doesn't count as a move back, so one bad entry in a `.shx` in order doesn't shrink the read
+    /// buffer for the rest of the scan.
+    #[test]
+    fn a_shx_place_past_the_file_isnt_a_move_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pts.shp");
+        let mut ds = Dataset::new("pts", GeometryType::Point, vec![]);
+        for i in 0..6 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 0.0))), vec![]);
+        }
+        crate::io::write_path(&ds, &path).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        let back = || match shx_order(&crate::sidecar::shx_at(&path).unwrap(), len).unwrap() {
+            Shx::Follow { back, .. } => back,
+            _ => panic!("the .shx is followed"),
+        };
+        assert_eq!(back(), 0, "in order");
+        // The third entry's place past the end of the `.shp`.
+        let shx = path.with_extension("shx");
+        let mut bytes = std::fs::read(&shx).unwrap();
+        bytes[116..120].copy_from_slice(&i32::MAX.to_be_bytes());
+        std::fs::write(&shx, &bytes).unwrap();
+        assert_eq!(back(), 0, "a place past the file");
+        // Before the records.
+        bytes[116..120].copy_from_slice(&10i32.to_be_bytes());
+        std::fs::write(&shx, &bytes).unwrap();
+        assert_eq!(back(), 0, "a place before the records");
+        // A length the file doesn't hold, at a place it does: moved to all the same, so the
+        // entries listed backwards move back each time.
+        crate::io::write_path(&ds, &path).unwrap();
+        let mut bytes = std::fs::read(&shx).unwrap();
+        let entries: Vec<[u8; 8]> = bytes[100..].chunks(8).map(|e| e.try_into().unwrap()).collect();
+        for (i, entry) in entries.iter().rev().enumerate() {
+            let at = 100 + i * 8;
+            bytes[at..at + 4].copy_from_slice(&entry[..4]);
+            bytes[at + 4..at + 8].copy_from_slice(&i32::MAX.to_be_bytes());
+        }
+        std::fs::write(&shx, &bytes).unwrap();
+        assert_eq!(back(), 5, "backwards, with lengths past the file");
     }
 
     /// Canceled while the records are scanned, an index build stops the open: no scan in its

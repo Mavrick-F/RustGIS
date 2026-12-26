@@ -411,7 +411,7 @@ fn check_size(path: &Path) -> Result<()> {
 
 /// Refuses an oversized file with advice supplied by its reader, and one the run's guard forbids
 /// before its size is looked at ([`crate::open_guard::check`]).
-fn check_size_with(path: &Path, message: impl FnOnce(&str, u64, u64) -> String) -> Result<()> {
+pub(crate) fn check_size_with(path: &Path, message: impl FnOnce(&str, u64, u64) -> String) -> Result<()> {
     crate::open_guard::check(path)?;
     let len = std::fs::metadata(path)?.len();
     let max = max_bytes();
@@ -7643,15 +7643,19 @@ pub fn read_shapefile_with_encoding(path: &Path, name: &str, crs: Option<Crs>, e
         return Err(DataError::Format(format!("Shapefile: {} is missing", dbf.display())));
     }
     check_size_with(&dbf, shapefile_too_large)?;
-    let shx = files.existing("shx");
-    if let Some(shx) = shx {
+    let shx = crate::sidecar::shx_kind(crate::sidecar::shx_entry(&files))?;
+    if let crate::sidecar::ShxFound::File(shx) = &shx {
         check_size_with(shx, shapefile_too_large)?;
     }
     let mut notes = crate::loss::Notes::new();
     let shp = crate::provenance::read(path)?;
-    let shx = match shx {
-        Some(shx) => Some(crate::provenance::read(shx)?),
-        None => None,
+    // A `.shx` that can't be followed is said, and the shapes read in file order, as in place.
+    let shx = match shx_whole(shx)? {
+        Ok(shx) => shx,
+        Err(why) => {
+            notes.push(crate::sidecar::record_order_note(&why));
+            None
+        }
     };
     let dbf = crate::provenance::read(dbf)?;
     // The `.dbf`'s language driver, for what an unreadable `.cpg` falls back to.
@@ -7676,6 +7680,34 @@ pub fn read_shapefile_with_encoding(path: &Path, name: &str, crs: Option<Crs>, e
         _ => true,
     }));
     Ok((ds, report))
+}
+
+/// The `.shx` [`crate::sidecar::shx_at`] found, read whole when it can be followed; else why it
+/// can't (the inner `Err`), for a reader to say as it reads the shapes in file order. The outer
+/// `Err` is a refusal: one the open guard refuses.
+pub(crate) fn shx_whole(found: crate::sidecar::ShxFound) -> Result<std::result::Result<Option<Vec<u8>>, String>> {
+    use std::io::Read as _;
+    let at = match found {
+        crate::sidecar::ShxFound::None => return Ok(Ok(None)),
+        crate::sidecar::ShxFound::FileOrder(why) => return Ok(Err(why)),
+        crate::sidecar::ShxFound::File(at) => at,
+    };
+    let file = match crate::sidecar::open_shx(&at)? {
+        Ok(file) => file,
+        Err(why) => return Ok(Err(why)),
+    };
+    // Within the size checked before it was opened: one grown since is cut there, and is then
+    // one whose header gives a length the bytes read don't hold.
+    let mut shx = Vec::new();
+    if let Err(e) = (&file).take(max_bytes()).read_to_end(&mut shx) {
+        return Ok(Err(format!("can't be read ({e})")));
+    }
+    // Read whole, its bytes go in the run's record of what it read, as `provenance::read` puts
+    // them; one cut short isn't the file.
+    if (shx.len() as u64) < max_bytes() {
+        crate::provenance::buffer(&at, &file, &shx);
+    }
+    Ok(crate::sidecar::followable_shx(shx).map(Some))
 }
 
 /// The files of a Shapefile besides its `.shp` that [`gather_shapefiles`] zips with it.
@@ -8609,8 +8641,17 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
             skipped.push(format!("{n} ({})", rows.refusal(&name)));
             continue;
         }
-        let shx = shx.map(|e| inflate(&e)).transpose()?;
         let mut advisory = crate::loss::Notes::new();
+        // A `.shx` damaged in the archive stops the read, as any damaged member does. One that
+        // inflates whole but can't be followed is said, and the shapes read in file order, as loose.
+        let shx = match shx.map(|e| inflate(&e)).transpose()?.map(crate::sidecar::followable_shx) {
+            Some(Err(why)) => {
+                advisory.push(crate::sidecar::record_order_note(&why));
+                None
+            }
+            Some(Ok(shx)) => Some(shx),
+            None => None,
+        };
         let advise = |ldid| {
             if encoding.is_none() {
                 crate::dbf::unused_cst(cpg.as_deref(), ldid, || cst_names.contains(&format!("{base}.cst")), &mut advisory);
@@ -9444,7 +9485,8 @@ fn zip_shapefile_passes<R: std::io::Read + std::io::Seek>(
     }
     let room = usize::try_from(max_bytes()).unwrap_or(usize::MAX) / size_of::<usize>();
     // Single-pass inflation whenever the header's record length matches the sum of its field
-    // descriptors (and the header isn't shorter than the 32-byte prefix already read).
+    // descriptors and the header gives itself a length no shorter than the 32-byte prefix already
+    // read. A header the member cut short comes here too; `dbase` then says the `.dbf` is cut short.
     if header_len >= head.len() && record_len == count.row_len as u64 && record_len > 0 {
         notes.extend(crate::dbf::not_utf8_names_note(count.names(), encoding.name()));
         let (date_columns, decimals) = patch_dbf_header(&mut head);
@@ -10029,13 +10071,19 @@ pub(crate) fn read_shapefile_slices_with_encoding(
     let mut header = shp.get(..100.min(shp.len())).unwrap_or(shp).to_vec();
     let stale_header = patch_shp_header_length(&mut header, actual_shp_len);
     let shp_reader = PatchedSlice::new(header, shp.get(100.min(shp.len())..).unwrap_or(&[]));
+    // A `.shx` that can't be followed is said, and the shapes read in file order, as by the other
+    // readers ([`crate::sidecar::followable_shx`]).
+    let (shx, order) = match shx.map(|shx| crate::sidecar::shx_records(shx, shx.len() as u64)) {
+        Some(Err(why)) => (None, Some(crate::sidecar::record_order_note(&why))),
+        _ => (shx, None),
+    };
     let shapes = match shx {
         Some(shx) => shapefile::ShapeReader::with_shx(shp_reader, Cursor::new(shx)),
         None => shapefile::ShapeReader::new(shp_reader),
     }
     .map_err(fmt)?;
     let too_large = || DataError::Format(format!("{name}: the Shapefile's rows are too large"));
-    read_shapefile_readers_with_encoding(
+    let (ds, mut report) = read_shapefile_readers_with_encoding(
         dbf_read,
         shapes,
         stale_header,
@@ -10049,7 +10097,9 @@ pub(crate) fn read_shapefile_slices_with_encoding(
         &too_large,
         places,
         None,
-    )
+    )?;
+    report.messages.extend(order.map(|note| note.prefixed(name)));
+    Ok((ds, report))
 }
 
 /// Decodes attributes and shapes together, tracking geometry lost during CRS conversion so
@@ -18552,6 +18602,41 @@ mod tests {
         assert!(scan.deleted(1).is_err(), "{:?}", scan.deleted(1));
     }
 
+    /// A zipped `.dbf` read in one pass is still checked whole (its size and checksum) when bytes
+    /// after its last record reach past the last window the rows were read from: a damaged one is
+    /// the archive's error, as when it is read in two passes.
+    #[test]
+    fn a_zipped_dbf_with_a_long_tail_and_a_bad_checksum_is_refused() {
+        let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for i in 0..20 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 0.0))), vec![Value::Int(i64::from(i))]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let shp = dir.path().join("pts.shp");
+        write_path(&ds, &shp).unwrap();
+        let mut dbf = std::fs::read(shp.with_extension("dbf")).unwrap();
+        // More than a window (64 KiB) after the last record, past the end-of-file mark.
+        dbf.resize(dbf.len() + (200 << 10), 0x1A);
+        let parts = vec![
+            ("pts.shp".to_string(), std::fs::read(&shp).unwrap()),
+            ("pts.shx".to_string(), std::fs::read(shp.with_extension("shx")).unwrap()),
+            ("pts.dbf".to_string(), dbf),
+        ];
+        let good = crate::zip::write(&parts).unwrap();
+        assert_eq!(read_bytes("pts.zip", &good).unwrap().0.features.len(), 20, "read whole when it isn't damaged");
+        // The `.dbf`'s checksum, in its local header and in the directory, made wrong.
+        let mut zip = good.clone();
+        let word = |zip: &[u8], at: usize| usize::from(u16::from_le_bytes([zip[at], zip[at + 1]]));
+        for (sig, crc_at, name_len_at, name_at) in [(*b"PK\x03\x04", 14, 26, 30), (*b"PK\x01\x02", 16, 28, 46)] {
+            let at = (0..zip.len() - name_at)
+                .find(|&o| zip[o..o + 4] == sig && zip[o + name_at..o + name_at + word(&zip, o + name_len_at)].ends_with(b".dbf"))
+                .unwrap();
+            zip[at + crc_at] ^= 0xFF;
+        }
+        let e = read_bytes("pts.zip", &zip).expect_err("a damaged .dbf is refused").to_string();
+        assert!(e.contains("pts.dbf") && e.contains("damaged"), "{e}");
+    }
+
     /// Streaming a zipped Shapefile inflates its `.dbf` once (not twice) while giving the same
     /// features, order, notices, loss codes and errors as the loose files, including deleted
     /// records, invalid UTF-8 in paired and trailing records, decimal commas in numeric fields,
@@ -19731,11 +19816,28 @@ mod tests {
             report.messages
         );
 
-        // 7. Stale `.shp` header paired with a corrupt `.shx`: `ShapeReader::with_shx` rejects the
-        //    corrupt index with an error rather than panicking or claiming `.shx` read the shapes.
+        // 7. Stale `.shp` header paired with a corrupt `.shx`: read in file order and said, never
+        //    claimed to be read by the `.shx`.
         let corrupt_shx = five_points_with_header_words(dir.path(), "corrupt_shx", 50);
         std::fs::write(corrupt_shx.with_extension("shx"), [0u8; 10]).unwrap();
-        assert!(read_shapefile_in(&corrupt_shx, "corrupt_shx", None).is_err());
+        let (ds, report) = read_shapefile_in(&corrupt_shx, "corrupt_shx", None).unwrap();
+        assert_eq!(ds.features.len(), 5);
+        assert!(report.messages.iter().any(|m| m.loss == Some(crate::loss::LossCode::AssumedShapefileOrder)), "{:?}", report.messages);
+        assert!(report.messages.iter().all(|m| !m.contains("read by the .shx")), "{:?}", report.messages);
+        // A folder where the `.shx` would be: said too, not read silently in file order.
+        let folder = five_points_with_header_words(dir.path(), "folder_shx", 50);
+        std::fs::remove_file(folder.with_extension("shx")).unwrap();
+        std::fs::create_dir(folder.with_extension("shx")).unwrap();
+        let (ds, report) = read_shapefile_in(&folder, "folder_shx", None).unwrap();
+        assert_eq!(ds.features.len(), 5);
+        assert!(
+            report
+                .messages
+                .iter()
+                .any(|m| m.loss == Some(crate::loss::LossCode::AssumedShapefileOrder) && m.contains("the .shx isn't a file")),
+            "{:?}",
+            report.messages
+        );
     }
 
     #[test]

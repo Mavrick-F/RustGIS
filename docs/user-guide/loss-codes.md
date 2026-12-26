@@ -1372,8 +1372,8 @@ A layer's or table's heights are recorded in a vertical coordinate system RustGI
 
 ### `assumed.shapefile-order` { #assumed.shapefile-order }
 
-A Shapefile read in place had an unreadable or invalid `.shx` index, so RustGIS paired its shapes with the `.dbf` rows in the order the `.shp` holds them.
+A Shapefile's `.shx` index couldn't be read or isn't one, so RustGIS paired its shapes with the `.dbf` rows in the order the `.shp` holds them.
 
-**Where you see it:** opening a Shapefile in place (past the whole-read cap or with `"stream": true`) when its `.shx` sidecar is damaged, truncated, or not a regular file.
+**Where you see it:** adding a Shapefile, read whole or in place, when its `.shx` sidecar is damaged, truncated, or not a regular file.
 
 **What to do:** Repair or rebuild the Shapefile's .shx index, or remove a corrupt .shx if file order is intended, then add the layer again.

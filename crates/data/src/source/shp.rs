@@ -75,6 +75,9 @@ pub struct ShpSource {
     boxes: AtomicU8,
     /// The `.shx` read with it, which orders the records, when there is one.
     shx: Option<PathBuf>,
+    /// Every spelling of the `.shx`, in the order a reader takes them
+    /// ([`crate::sidecar::Sidecars::spellings_in_order`]).
+    shx_spellings: Vec<PathBuf>,
     /// The `.shp`'s, the `.dbf`'s and the `.shx`'s versions as opened
     /// ([`FeatureSource::same_as_opened`]).
     stamps: [Option<Stamp>; 3],
@@ -165,7 +168,8 @@ impl ShpSource {
             return Err(bad(format!("{} is missing", dbf.display())));
         }
         // Taken before anything is read, so a file written while it opens is seen as changed.
-        let shx = index::shx_path(path);
+        let shx = crate::sidecar::shx_entry(&files);
+        let shx_spellings = files.spellings_in_order("shx");
         let stamps = [Stamp::of(path), Stamp::of(&dbf), shx.as_deref().and_then(Stamp::of)];
         let mut notes = crate::loss::Notes::new();
         let table = read_table(&dbf)?;
@@ -217,10 +221,25 @@ impl ShpSource {
         drop(f);
         let index = index::Index::open(path, shp_len, &mut notes)?;
         if table.rows != index.count {
-            notes.push(if index.by_shx {
+            let matched = if index.by_shx {
                 format!("the .shx lists {} shapes and the .dbf {} rows; rows are matched by the .shx's order", index.count, table.rows)
             } else {
                 format!("the .shp holds {} shapes and the .dbf {} rows; rows are matched by position", index.count, table.rows)
+            };
+            // Rows past the last shape aren't read; shapes past the last row are kept without
+            // attributes.
+            notes.push(if table.rows > index.count {
+                let left = table.rows - index.count;
+                crate::loss::Note::loss(
+                    crate::loss::LossCode::DroppedFeature,
+                    format!("{matched}: the {left} row(s) past the last shape are left out"),
+                )
+            } else {
+                let bare = index.count - table.rows;
+                crate::loss::Note::loss(
+                    crate::loss::LossCode::DroppedValue,
+                    format!("{matched}: the {bare} shape(s) past the last row have no attributes"),
+                )
             });
         }
         let prj = if crs.is_none() { files.existing("prj").map(crate::raster::read_prj_file).transpose()?.flatten() } else { None };
@@ -317,7 +336,7 @@ impl ShpSource {
         // Points too: each record's own type is read, whatever the header says.
         let boxes = AtomicU8::new(BOXES_UNKNOWN);
         let guard = crate::open_guard::Kept::now();
-        Ok(ShpSource { info, shp: path.to_path_buf(), dbf, shx, index, table, encoding, reproject, boxes, stamps, guard })
+        Ok(ShpSource { info, shp: path.to_path_buf(), dbf, shx, shx_spellings, index, table, encoding, reproject, boxes, stamps, guard })
     }
 }
 
@@ -737,13 +756,33 @@ impl FeatureSource for ShpSource {
         self.guard.check(&self.dbf)?;
         drop(crate::provenance::open(&self.shp)?);
         drop(crate::provenance::open(&self.dbf)?);
-        let shx = index::shx_path(&self.shp);
-        if let Some(shx) = &shx {
-            self.guard.check(shx)?;
-        }
-        let now = [Stamp::of(&self.shp), Stamp::of(&self.dbf), shx.as_deref().and_then(Stamp::of)];
+        // The `.shx` found at opening, and each spelling a reader would take before it, in the
+        // reader's own order, looked at by name (at most eight): this runs for each drawn layer
+        // on each frame, where listing the folder would cost a read of all of it. Any a reader
+        // would now take instead ([`crate::sidecar::shx_entry`]) is a change.
+        let spellings = || self.shx_spellings.iter();
+        let shx = match &self.shx {
+            Some(shx) => {
+                self.guard.check(shx)?;
+                let usable = std::fs::metadata(shx).is_ok_and(|m| m.is_file());
+                // A file now under a spelling taken first, or under any when this one is no file.
+                let taken_first =
+                    spellings().take_while(|p| !usable || *p != shx).any(|p| p != shx && p.is_file() && !crate::sidecar::same_file(p, shx));
+                !taken_first
+                    && match (std::fs::symlink_metadata(shx), &self.stamps[2], Stamp::of(shx)) {
+                        (Err(_), _, _) => false,
+                        (Ok(_), Some(was), Some(now)) => *was == now,
+                        // No usable `.shx` (a link to nothing, say), as at opening: it still isn't.
+                        // One there without a version is no more trusted than a `.shp` without one.
+                        (Ok(_), None, None) => !usable,
+                        (Ok(_), _, _) => false,
+                    }
+            }
+            // None at opening: one come since, under any spelling a reader takes.
+            None => !spellings().any(|p| p.symlink_metadata().is_ok()),
+        };
         let [shp, dbf, _] = &self.stamps;
-        Ok(shp.is_some() && dbf.is_some() && (shx.is_none() || now[2].is_some()) && shx == self.shx && now == self.stamps)
+        Ok(shp.is_some() && dbf.is_some() && shx && Stamp::of(&self.shp) == *shp && Stamp::of(&self.dbf) == *dbf)
     }
     /// Visits located shapes in a spatial request; geometry-less rows belong only to whole reads.
     /// Counts scanned records and checks Cancel before filtering them.

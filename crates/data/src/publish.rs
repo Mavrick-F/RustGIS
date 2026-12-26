@@ -210,7 +210,16 @@ impl Original {
         let missing = |ext: &str| refused(path, format!("its .{ext} isn't there"));
         let shp = read(path)?.ok_or_else(|| missing("shp"))?;
         let dbf = read(&files.path("dbf"))?.ok_or_else(|| missing("dbf"))?;
-        let shx = read(&files.path("shx"))?;
+        // Its `.shx` as every reader takes it. A reader reads past one it can't follow, pairing
+        // shapes and rows in file order, but publishing would write a new `.shx` over it: refused,
+        // before anything is written. A folder or a link there is refused before this is read.
+        let found = crate::sidecar::shx_kind(crate::sidecar::shx_entry(files))?;
+        if let crate::sidecar::ShxFound::File(at) = &found {
+            crate::io::check_size_with(at, crate::io::shapefile_too_large)?;
+        }
+        let shx = crate::io::shx_whole(found)?.map_err(|why| {
+            refused(path, format!("its .shx {why}, and publishing would write a new one over it; export the layer to a new Shapefile instead, or repair or delete the .shx"))
+        })?;
         let prj = read(&files.path("prj"))?;
         let cpg_path = files.path("cpg");
         let cpg = read(&cpg_path)?.map(|bytes| (cpg_path, bytes));
@@ -2799,6 +2808,75 @@ mod tests {
         let limit = (max_bytes() >> 20).to_string();
         assert_eq!(file_size_error_args(&error), Some((dbf.to_str().unwrap(), limit.as_str(), FileSizeAdvice::Shapefile)));
         assert_eq!(std::fs::metadata(&dbf).unwrap().len(), max_bytes() + 1);
+    }
+
+    /// A reader reads past a `.shx` it can't follow, in file order, but publishing would write a
+    /// new one over it: refused before anything is written, saying what is wrong with it and the
+    /// way out. (A folder or a link there is refused before the file is read.) One it can follow,
+    /// listing the shapes out of file order, is read with each shape on the row it lists, and
+    /// refused as on main: written again, the `.shp` would hold them in another order.
+    #[test]
+    fn a_shx_that_cant_be_followed_or_lists_shapes_out_of_order_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let edited = |ds: &mut Dataset| {
+            let mut rows: Vec<_> = ds.features.iter().cloned().collect();
+            rows[0].attrs[0] = Value::Text("Smyth".into());
+            ds.features = rows.into();
+        };
+        type Make = fn(&mut Vec<u8>);
+        let cases: [(&str, Make, &str); 3] = [
+            ("not one", |b| b[..4].fill(0), "isn't one"),
+            ("cut short", |b| b.truncate(b.len() - 8), "gives a length"),
+            ("a length past its end", |b| b[24..28].copy_from_slice(&1000i32.to_be_bytes()), "gives a length"),
+        ];
+        for (case, make, says) in cases {
+            let path = dir.path().join(format!("{}.shp", case.replace(' ', "_")));
+            crate::io::write_path(&parcels(), &path).unwrap();
+            let shx = path.with_extension("shx");
+            let mut bytes = std::fs::read(&shx).unwrap();
+            make(&mut bytes);
+            std::fs::write(&shx, &bytes).unwrap();
+            let parts = |p: &Path| ["shp", "shx", "dbf"].map(|e| std::fs::read(p.with_extension(e)).unwrap());
+            let before = parts(&path);
+            let (mut ds, sync) = read(&path);
+            edited(&mut ds);
+            let e = shapefile(&ds, &path, &sync).err().expect("refused").to_string();
+            assert!(e.contains(&format!("its .shx {says}")) && e.contains("export the layer to a new Shapefile"), "{case}: {e}");
+            assert!(e.contains("nothing was written"), "{case}: {e}");
+            assert_eq!(parts(&path), before, "{case}: the files as they were");
+        }
+
+        // Without the right to read it, where rights hold (not for root): the record of the files
+        // can't be made then either, so this is the original read alone.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.path().join("locked.shp");
+            crate::io::write_path(&parcels(), &path).unwrap();
+            let shx = path.with_extension("shx");
+            std::fs::set_permissions(&shx, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&shx).is_err() {
+                let e = Original::read(&Sidecars::shapefile(&path)).err().expect("refused").to_string();
+                assert!(e.contains("its .shx can't be read") && e.contains("repair or delete the .shx"), "{e}");
+            }
+            std::fs::set_permissions(&shx, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // Listed backwards: the first row's shape is the file's second.
+        let path = dir.path().join("backwards.shp");
+        crate::io::write_path(&parcels(), &path).unwrap();
+        let shx = path.with_extension("shx");
+        let bytes = std::fs::read(&shx).unwrap();
+        let entries: Vec<&[u8]> = bytes[100..].chunks(8).rev().collect();
+        std::fs::write(&shx, [&bytes[..100], &entries.concat()].concat()).unwrap();
+        let before = ["shp", "shx", "dbf"].map(|e| std::fs::read(path.with_extension(e)).unwrap());
+        let (mut ds, sync) = read(&path);
+        let shapes = |ds: &Dataset| ds.features.rows().map(|f| f.geometry().cloned()).collect::<Vec<_>>();
+        assert_eq!(shapes(&ds).first(), shapes(&parcels()).get(1), "read as the .shx lists them");
+        edited(&mut ds);
+        let e = shapefile(&ds, &path, &sync).err().expect("refused").to_string();
+        assert!(e.contains("written again, its shapes wouldn't be the same") && e.contains("nothing was written"), "{e}");
+        assert_eq!(["shp", "shx", "dbf"].map(|e| std::fs::read(path.with_extension(e)).unwrap()), before);
     }
 
     /// A duplicated descriptor must not keep a finished publisher's lock alive.

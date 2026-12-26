@@ -968,7 +968,7 @@ loss_codes! {
     AssumedShapefileOrder => (
         "assumed.shapefile-order",
         Assumed,
-        "A Shapefile read in place had an unreadable or invalid .shx index, so RustGIS paired its shapes with the .dbf rows in the order the .shp holds them.",
+        "A Shapefile's .shx index couldn't be read or isn't one, so RustGIS paired its shapes with the .dbf rows in the order the .shp holds them.",
         "Repair or rebuild the Shapefile's .shx index, or remove a corrupt .shx if file order is intended, then add the layer again."
     ),
 }

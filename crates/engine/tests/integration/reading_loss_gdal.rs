@@ -63,6 +63,12 @@ const RECIPES: &[Recipe] = &[
         let lossy = both.into_iter().map(|(name, bytes)| if name == "a.dbf" { (name, file(&clean, name)) } else { (name, bytes) }).collect();
         Ok(Files("a.shp", shp, two, [clean, lossy]))
     }),
+    ("Shapefile: a .shx that isn't one", AssumedShapefileOrder, "so shapes are paired with the .dbf's rows in the order the .shp holds them", |dir| {
+        let (shp, clean) = shapefile(dir, "clean", "id,WKT\n1,\"POINT(1 2)\"\n2,\"POINT(3 4)\"\n", &[])?;
+        // Its file code (9994) gone: not a `.shx` a read can follow.
+        let lossy = changed(&clean, "a.shx", |shx| Ok([&[0u8; 4][..], shx.get(4..).unwrap_or_default()].concat()))?;
+        Ok(Files("a.shp", shp.clone(), shp, [clean, lossy]))
+    }),
     ("Shapefile: a coordinate that isn't a number", DroppedGeometry, "isn't a number", |dir| {
         let (shp, beside) = shapefile(dir, "clean", POINT, &[])?;
         // The point's x, after the 100-byte header, the record's 8-byte header and its shape type.
