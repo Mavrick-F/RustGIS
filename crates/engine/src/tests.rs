@@ -28048,6 +28048,8 @@ fn cancel_stops_a_cogs_overview_after_tile_requests_start() {
     gate.1.notify_all();
     let error = rl.wait_for_overview().unwrap_err();
     assert!(error.contains("cancelled"), "{error}");
+    // The wait ends at the Cancel (#4777): the requests in flight finish after it.
+    crate::render::rustgis_tiles::cache::wait(std::time::Duration::from_secs(30));
     let tile_bytes = sent.load(Ordering::Relaxed);
     assert!(tile_bytes > 0, "in-flight tile requests should finish");
     // First batch is 256 tiles (262,144 bytes); the second batch (remaining 144 tiles, 409,600 total) must not be fetched.

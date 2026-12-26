@@ -1566,6 +1566,10 @@ impl RasterLayer {
                 self.fail(e.clone());
                 return Err((e, false));
             }
+            if self.cancelled_from_status_row() {
+                self.settle_cancelled_read();
+                return self.error.clone().map_or(Ok(()), |e| Err((e, true)));
+            }
             if let Some(result) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 self.opening = None;
                 // A project replaced since the look above ends the wait, not the read: its read
@@ -1716,12 +1720,29 @@ impl RasterLayer {
             crate::source::another_frame();
             return false;
         }
+        if self.cancelled_from_status_row() {
+            self.settle_cancelled_read();
+            crate::source::another_frame();
+            return false;
+        }
         let Some(result) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return true };
         self.opening = None;
         self.land_read(result);
         // Installed while the map draws: a frame after it says what reading them lost.
         crate::source::another_frame();
         false
+    }
+
+    /// Whether the status row's Cancel ([`RasterLayer::cancel_overview`]) asked its read to stop.
+    fn cancelled_from_status_row(&self) -> bool {
+        self.overview_progress.as_ref().is_some_and(|p| p.cancelled.load(Ordering::Relaxed))
+    }
+
+    /// Ends a cancelled read without waiting for its worker, which may be in a decoder that looks
+    /// at no Cancel (#4777). The worker keeps its flag set, and what it answers with is dropped.
+    fn settle_cancelled_read(&mut self) {
+        self.opening = None;
+        self.land_read(Err(rustgis_data::DataError::Cancelled.to_string()));
     }
 
     fn land_read(&mut self, result: Result<OpenedRaster, String>) {
@@ -6446,6 +6467,44 @@ mod tests {
         assert!(!layer.poll_reload());
         assert!(layer.data.is_none() && layer.error.as_deref().is_some_and(|e| e.contains("cancelled")), "{:?}", layer.error);
         assert!(layer.read_failure().is_none(), "a cancelled read isn't read again by itself");
+    }
+
+    /// A Cancel from the status row ends a read whose decoder looks at none, for a frame's poll
+    /// and a blocking wait alike, without waiting for it; what it answers with later is dropped,
+    /// by copies of the opening too, and Reload Data reads again (#4777).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cancelled_read_ends_before_its_decoder_returns() {
+        let _reader = READER.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = in_place_reader().lock().unwrap().take();
+        let held: Arc<Mutex<Vec<InPlaceRead>>> = Arc::default();
+        let keep = held.clone();
+        set_in_place_reader(move |_, done| keep.lock().unwrap().push(done));
+        let mut polled = RasterLayer::from_path(dem(), "held-decode.tif");
+        polled.tiled = true;
+        polled.begin_reload().unwrap();
+        let mut waited = polled.clone();
+        let mut late = polled.clone();
+        assert!(polled.is_reading());
+        polled.cancel_overview();
+        polled.poll_preview_hold();
+        let waiting = waited.wait_for_read_ending(Instant::now() + web_time::Duration::from_millis(200));
+        let ended = !polled.is_reading();
+        // The decoder returns now, its pixels too late for every copy.
+        let decode = held.lock().unwrap().pop().unwrap();
+        decode(Ok(dem()));
+        assert!(!late.poll_reload());
+        polled.begin_reload().unwrap();
+        *in_place_reader().lock().unwrap() = previous;
+        let cancelled = |l: &RasterLayer| l.error.as_deref().is_some_and(|e| e.contains("cancelled. Use Reload Data"));
+        assert!(ended, "still loading after Cancel");
+        assert!(matches!(&waiting, Err((e, true)) if e.contains("cancelled")), "{waiting:?}");
+        assert!(cancelled(&waited) && cancelled(&late), "{:?} {:?}", waited.error, late.error);
+        assert!(late.data.is_none() && !late.is_reading());
+        let decode = held.lock().unwrap().pop().unwrap();
+        assert!(polled.is_reading() && polled.overview_progress().is_some(), "Reload Data starts another read");
+        decode(Ok(dem()));
+        assert!(!polled.poll_reload() && polled.data.is_some(), "{:?}", polled.error);
     }
 
     /// A completed read can wait for a render copy or the blocking consumer. Revocation
