@@ -140,7 +140,7 @@ fn layers() -> Result<(Project, Vec<Dataset>)> {
         .iter()
         .map(|l| {
             let mut ds = l.dataset.clone();
-            ds.features.truncate(FEATURES);
+            ds.features.truncate_rows(FEATURES);
             ds
         })
         .collect();
@@ -271,7 +271,7 @@ fn main() -> Result<()> {
 
     let (dir, mut n) = (corpus("wkb")?, 0);
     for ds in &layers {
-        for g in ds.features.iter().filter_map(|f| f.geometry.as_ref()).take(4) {
+        for g in ds.features.rows().filter_map(|f| f.geometry()).take(4) {
             seed(&dir, &mut n, &wkb::encode(g))?;
         }
     }
@@ -333,7 +333,7 @@ fn main() -> Result<()> {
     let (dir, mut n) = (corpus("project")?, 0);
     let mut small = project;
     for layer in &mut small.map_mut().layers {
-        layer.dataset.features.truncate(FEATURES);
+        layer.dataset.features.truncate_rows(FEATURES);
     }
     seed(&dir, &mut n, serde_json::to_string(&small).map_err(|e| e.to_string())?.as_bytes())?;
     // A project whose first layer holds dates.
