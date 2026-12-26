@@ -3457,6 +3457,12 @@ fn deinterleave<T: Copy + Into<f32>>(raw: &[T], w: u32, h: u32, ch: usize, k: u3
     let (ow, oh) = oriented_size(orientation, w.div_ceil(k), h.div_ceil(k));
     let (ow, oh) = (ow as usize, oh as usize);
     let mut bands: Vec<Vec<f32>> = (0..ch).map(|_| grid(ow, oh)).collect::<Result<_>>()?;
+    /// Whether its rows are the band's, left to right and top to bottom: [`SampleGrid::index`] is
+    /// then `row * width + col`.
+    pub fn is_upright(self) -> bool {
+        self.orientation == Orientation::NoTransforms
+    }
+
     for row in 0..oh {
         crate::progress::check()?;
         for col in 0..ow {
