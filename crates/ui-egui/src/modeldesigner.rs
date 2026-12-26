@@ -511,6 +511,7 @@ fn follow_layer_renames(app: &mut RustGisApp) {
         .filter(|(id, _)| !previous.contains_key(id))
         .map(|(_, name)| name.to_ascii_lowercase())
         .collect::<HashSet<_>>();
+    let mut unchanged = HashSet::new();
     let mut vanished = HashSet::new();
     let mut ambiguous = HashSet::new();
     for (&id, old) in &previous {
@@ -536,15 +537,18 @@ fn follow_layer_renames(app: &mut RustGisApp) {
                 vanished.insert(old.to_ascii_lowercase());
                 missing.entry(old.to_ascii_lowercase()).and_modify(|slot| *slot = None).or_insert(Some(id));
             }
-            _ => {}
+            Some(_) => {
+                unchanged.insert(old.to_ascii_lowercase());
+            }
         }
     }
     if !vanished.is_empty() || !candidates.is_empty() || !restored.is_empty() {
         // A canvas-only choice has no saved graph to disambiguate it. Both
         // snapshots must identify a single layer, even if a map disappeared.
         let mut changes = HashMap::new();
+        let was_table = |name: &str| prior_tables.contains(name) || name.trim().parse::<u32>().is_ok_and(|id| prior_ids.contains(&id));
         for (old, names) in &candidates {
-            if prior_tables.contains(old) || old.trim().parse::<u32>().is_ok_and(|id| prior_ids.contains(&id)) {
+            if was_table(old) {
                 ambiguous.insert(old.clone());
             }
             if let [new] = names.as_slice()
@@ -563,17 +567,29 @@ fn follow_layer_renames(app: &mut RustGisApp) {
             affected_names.extend(names.iter().map(|name| name.to_ascii_lowercase()));
         }
         let retained_tables = apply_input_renames(mb, current, &affected_names, &changes, &vanished, &missing, |old, new| {
-            // An independent model save can match a real rename. It cannot
-            // settle a table conflict that kept the engine from renaming this input.
             let old = old.to_ascii_lowercase();
-            if ambiguous.contains(&old) {
+            let new = new.to_ascii_lowercase();
+            // A layer that kept either name on another map prevented the
+            // engine from following this rename. An outside Save cannot confirm it.
+            if unchanged.contains(&old) || unchanged.contains(&new) {
                 return false;
             }
-            if candidates.get(&old).is_some_and(|names| names.iter().any(|n| n.eq_ignore_ascii_case(new))) {
+            let moved = candidates.get(&old).is_some_and(|names| names.iter().any(|n| n.eq_ignore_ascii_case(&new)));
+            if ambiguous.contains(&old) {
+                // A table imported after a unique rename must not undo the
+                // saved graph's change. Keep pre-existing table choices untouched.
+                return moved
+                    && !was_table(&old)
+                    && !was_table(&new)
+                    && sources.get(&old) == Some(&1)
+                    && !sources.contains_key(&new)
+                    && !counts.contains_key(&old)
+                    && counts.get(&new) == Some(&1);
+            }
+            if moved {
                 return true;
             }
             // Copying a map renews every identity. Require a change of names too.
-            let new = new.to_ascii_lowercase();
             vanished.contains(&old) && !counts.contains_key(&old) && !sources.contains_key(&new) && restored.contains(&new)
         });
         ambiguous.extend(retained_tables);
@@ -2496,6 +2512,43 @@ mod tests {
             assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some(name));
             assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("standalone table")));
         }
+    }
+
+    #[test]
+    fn importing_a_table_after_a_rename_does_not_revert_the_saved_input() {
+        let mut app = places_model();
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].x += 24.0;
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        let table = rustgis_engine::data::Dataset::new("Cities", GeometryType::Point, vec![]);
+        app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+        follow_layer_renames(&mut app);
+        assert!(save(&mut app));
+        assert_eq!(app.session.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some("Towns"));
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
+    }
+
+    #[test]
+    fn independent_model_save_cannot_confirm_a_rename_on_another_map() {
+        let mut app = places_model();
+        app.run("map.duplicate", json!({"name":"Second"})).unwrap();
+        app.session.project.active_map = 0;
+        app.run("layer.rename", json!({"layer":"Rivers","name":"Towns"})).unwrap();
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].x += 24.0;
+        app.session.project.active_map = 1;
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        let mut graph = app.mb.saved.clone();
+        graph.nodes[0].layer = Some("Towns".into());
+        app.session.run("model.save", &json!({"name":"Places","graph":graph})).unwrap();
+        app.session.project.active_map = 0;
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
     }
 
     #[test]
