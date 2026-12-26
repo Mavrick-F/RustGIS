@@ -871,7 +871,8 @@ pub(super) fn public_web(
 
 /// Where a bucket's files are read on the desktop: AWS's global endpoint, or the bucket's region's
 /// when the global one doesn't reach it (Digital Earth Africa's af-south-1), found by reading one
-/// byte of the bucket's first file with `probe`. A build with callbacks gives its `stop`: once it
+/// byte of the bucket's first file with `probe`, anonymously: a connection given the bucket doesn't
+/// sign it (#5897). A build with callbacks gives its `stop`: once it
 /// is cancelled, no other bucket is probed, nor another probe of the same bucket (its retry or
 /// its region's, #3883); a probe under way ends first.
 #[cfg(not(target_arch = "wasm32"))]
@@ -879,7 +880,7 @@ fn region_finder<'a>(
     stop: Option<&'a Stop>,
     probe: impl Fn(&str) -> Result<(), crate::render::rustgis_tiles::failure::Failure> + 'a,
 ) -> impl Fn(&str) -> Result<Option<String>, String> + 'a {
-    move |href| s3::public_region(href, &probe, || stop.is_some_and(Stop::is_stopped))
+    move |href| s3::public_region(href, |url| probe(&s3::anonymous_once(url)), || stop.is_some_and(Stop::is_stopped))
 }
 
 /// Where a bucket's files are read in the browser, which can't wait for a probe (#3883): the region
@@ -3103,6 +3104,49 @@ mod tests {
         };
         let found = search().files(Ok((items, 0)), &mut |_| {}, &super::region_finder(Some(&super::Stop::default()), counting));
         assert_eq!((found.map(|f| f.tiles.len()), probes.load(Ordering::SeqCst)), (Ok(1), 3));
+    }
+
+    /// A connection given a public bucket doesn't sign the probe for the bucket's region, at the
+    /// global endpoint or at the region's (#5897).
+    #[test]
+    fn a_connection_given_the_bucket_does_not_sign_the_region_probe() {
+        // Connecting signs the whole process out of what it read, so this runs in its own.
+        if crate::tests::isolate_process_test("cmd::stac::tests::a_connection_given_the_bucket_does_not_sign_the_region_probe") {
+            return;
+        }
+        use crate::render::rustgis_tiles::s3;
+        let bucket = "stac-cube-anonymous-probe";
+        s3::connect(s3::Connection {
+            name: bucket.into(),
+            endpoint: None,
+            region: "us-east-1".into(),
+            buckets: vec![bucket.into()],
+            credentials: Some(s3::Credentials {
+                access_key_id: "AKIDEXAMPLE".into(),
+                secret_access_key: "secret".into(),
+                session_token: None,
+            }),
+        })
+        .unwrap();
+        let signed = std::sync::Mutex::new(Vec::new());
+        // The global endpoint names the bucket's region, so the region's is probed too.
+        let probe = |url: &str| {
+            let mut signed = signed.lock().unwrap();
+            signed.push(s3::prepare(url).unwrap().signed);
+            if signed.len() > 1 {
+                return Ok(());
+            }
+            let mut refused = crate::render::rustgis_tiles::failure::Failure::new(url, "http status: 400");
+            refused.answer = Some(Box::new(crate::render::rustgis_tiles::failure::Answer {
+                excerpt: Some("The af-south-1 location constraint is incompatible".into()),
+                ..Default::default()
+            }));
+            Err(refused)
+        };
+        let region = super::region_finder(None, probe)(&format!("s3://{bucket}/a.tif"));
+        s3::disconnect(bucket);
+        assert_eq!(region, Ok(Some("af-south-1".to_string())));
+        assert_eq!(*signed.lock().unwrap(), [false, false]);
     }
 
     /// A search's documents asked for through the read's gate and answered at once, each asking
