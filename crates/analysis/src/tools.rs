@@ -14,6 +14,7 @@ mod hot_spot;
 mod lidar;
 mod network_analysis;
 mod repair_geometry;
+mod set_null;
 mod tabulate_area;
 mod texture_shading;
 
@@ -638,6 +639,33 @@ pub static TOOLS: &[ToolSpec] = &[
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
         ],
         run: crate::merge::run,
+    },
+    ToolSpec {
+        id: "setValuesToNull",
+        name: "Set Values To Null",
+        toolbox: "Data Management › General",
+        summary: "Copies a layer or table with the numbers that stand for missing values made null.",
+        params: &[
+            P { name: "input", label: "Input Features", kind: K::Layer, required: true, default: "", help: "" },
+            P {
+                name: "values",
+                label: "Values",
+                kind: K::Text,
+                required: true,
+                default: "",
+                help: "Numbers to make null, separated by commas, such as -99997, -99995.",
+            },
+            P {
+                name: "fields",
+                label: "Fields",
+                kind: K::Fields { input: "input" },
+                required: false,
+                default: "",
+                help: "Numeric fields to change; every numeric field when empty.",
+            },
+            P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
+        ],
+        run: set_null::run,
     },
     ToolSpec {
         id: "featureVerticesToPoints",

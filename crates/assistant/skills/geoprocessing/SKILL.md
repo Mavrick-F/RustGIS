@@ -30,6 +30,8 @@ Based on the RustGIS user guide, Analysis › Geoprocessing tools
      numeric field cluster among the points of a point layer; adds a z-score, a p-value and a hot or cold bin to each point; each point is compared with its nearest `neighbors`, or with `neighborhood` `Distance band` every point within `distance` in `units`)
    - joins: `spatialJoin` (by location), `joinField` (by a key field)
    - conversion: `exportFeatures`
+   - missing-value codes: `setValuesToNull` (a copy of a layer or table with numbers such as -99997 made
+     null in its numeric fields, so statistics and class breaks leave them out)
    - density: `kernelDensity`
    - terrain: `contour` (contour lines, with `outputType` `Polygons` the bands between levels, or with `Shells` everything at or above each level, of a raster band such as a DEM; by `interval` or a list of `levels`; optionally clipped to a polygon `mask` layer)
 2. **Run it:** use `run_tool` with layers named in `params`. The output is usually one new layer,

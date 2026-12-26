@@ -2327,18 +2327,24 @@ mod tests {
         h.state().mb.graph.nodes.iter().map(|n| (n.tool.clone().unwrap_or_default(), n.x, n.y)).collect()
     }
 
+    /// The palette's first tool row: a row further down, such as Buffer's, leaves the window when a
+    /// tool is added to a toolbox above it.
+    fn first_tool() -> &'static ToolSpec {
+        &rustgis_engine::analysis::TOOLS[0]
+    }
+
     /// #3034: a swipe of a finger over the tool rows scrolls the palette; it drags no tool.
     #[test]
     fn a_swipe_over_the_palette_scrolls_and_adds_no_tool() {
         use egui_kittest::kittest::Queryable;
         let mut h = palette_harness();
-        let row = h.get_by_label("Buffer").rect();
+        let row = h.get_by_label(first_tool().name).rect();
         let from = row.center();
         // Onto the canvas, so a row that took the swipe would drop its tool there.
         crate::panes::tests::touch_drag(&mut h, from, pos2(700.0, from.y - 3.0 * row.height()), 0);
         h.run_steps(3);
         assert!(tools(&h).is_empty(), "{:?}", tools(&h));
-        assert!(h.get_by_label("Buffer").rect().center().y < from.y - 1.0, "the swipe did not scroll the palette");
+        assert!(h.get_by_label(first_tool().name).rect().center().y < from.y - 1.0, "the swipe did not scroll the palette");
     }
 
     /// #3034: a tap of a finger on a tool row still adds the tool.
@@ -2347,7 +2353,7 @@ mod tests {
         use egui::{PointerButton, TouchDeviceId, TouchId, TouchPhase};
         use egui_kittest::kittest::Queryable;
         let mut h = palette_harness();
-        let at = h.get_by_label("Buffer").rect().center();
+        let at = h.get_by_label(first_tool().name).rect().center();
         let touch = |phase| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1), phase, pos: at, force: None };
         let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         h.input_mut().events.extend([Event::PointerMoved(at), touch(TouchPhase::Start), button(true)]);
@@ -2355,7 +2361,7 @@ mod tests {
         h.input_mut().events.extend([touch(TouchPhase::End), button(false), Event::PointerGone]);
         h.step();
         h.run_steps(3);
-        assert_eq!(tools(&h).iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["buffer"]);
+        assert_eq!(tools(&h).iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), [first_tool().id]);
     }
 
     /// #3034: a finger held on a tool row adds nothing until it moves; moved to the canvas and
@@ -2365,7 +2371,7 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let to = pos2(700.0, 400.0);
         let mut mouse = palette_harness();
-        let from = mouse.get_by_label("Buffer").rect().center();
+        let from = mouse.get_by_label(first_tool().name).rect().center();
         crate::panes::tests::drag_layer(&mut mouse, from, to);
         mouse.run_steps(3);
         assert_eq!(tools(&mouse).len(), 1, "the mouse drag drops the tool");
@@ -2379,7 +2385,7 @@ mod tests {
         let mut up = palette_harness();
         crate::panes::tests::touch_drag(&mut up, from, from - vec2(0.0, 80.0), 6);
         up.run_steps(10);
-        assert!((up.get_by_label("Buffer").rect().center().y - from.y).abs() < 0.5, "the palette scrolled");
+        assert!((up.get_by_label(first_tool().name).rect().center().y - from.y).abs() < 0.5, "the palette scrolled");
 
         let mut secondary = palette_harness();
         let button =

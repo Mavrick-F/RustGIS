@@ -97,6 +97,10 @@ mod model_script;
 mod said_not_silent;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/missing_codes.rs"]
+mod missing_codes;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/cancellation.rs"]
 mod cancellation;
 #[path = "tests/change_notices.rs"]

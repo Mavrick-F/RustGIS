@@ -48,6 +48,7 @@ impl Heights {
 pub(crate) fn of_tool(id: &str) -> Option<Heights> {
     Some(match id {
         "exportFeatures"
+        | "setValuesToNull"
         | "joinField"
         | "calculateGeometry"
         | "polygonToLine"

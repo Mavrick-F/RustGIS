@@ -426,6 +426,14 @@ See [Editing](editing.md) for field
 calculations and data-design rules. Streamed layers must first be loaded with **Load All
 Features**.
 
+**Codes for missing values.** Some published tables write a missing value as a number, such as
+-99997, which then counts in means, sums and class breaks. When a layer or table added from a file
+has a numeric field with -999, or a number of four digits or more that is all nines but the last,
+which isn't 0 (-9999, -99997, -999999), in three or more rows, and every other value not itself
+written this way is above a tenth of that number, a notice names the number, the field and the
+count. No value is changed, since a file doesn't say which numbers are codes: [Set Values To Null](analysis.md#geoprocessing-tools)
+makes them null. A layer read in place isn't checked.
+
 ## Formats through GDAL
 
 When [GDAL](https://gdal.org) is installed (its `ogr2ogr` and `ogrinfo` programs on the `PATH`,
