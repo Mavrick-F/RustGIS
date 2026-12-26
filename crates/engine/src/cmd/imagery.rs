@@ -4030,8 +4030,20 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
             let name = out.name.clone();
             // Written beside it, the file is put in its place as the layer is added: a run cancelled
             // before then leaves the file there as it was.
-            let wrote = path.as_deref().map(|p| super::raster::write_plain_staged(&out, 0, p, super::raster::RESULT_BAND)).transpose()?;
-            let layer = layer_of(out)?;
+            let stage = |r: &Raster, bytes: Option<&[u8]>| {
+                path.as_deref().map(|p| super::raster::write_plain_staged(r, 0, p, super::raster::RESULT_BAND, bytes)).transpose()
+            };
+            // The file is the one the layer keeps when it holds every band: encoded once then.
+            let (layer, wrote) = if path.is_some() && raster::geotiff::written_bands(&out, 0).len() == out.band_count() {
+                let layer = layer_of(out)?;
+                let mosaic =
+                    layer.preview_ok("writing the mosaic, made from whole rasters").cloned().ok_or("the mosaic holds no pixels")?;
+                let wrote = stage(&mosaic, layer.written_file().map(|b| b.as_slice()))?;
+                (layer, wrote)
+            } else {
+                let wrote = stage(&out, None)?;
+                (layer_of(out)?, wrote)
+            };
             let (written, staged) = wrote.map(|(wrote, file)| (wrote.notes, file)).unzip();
             let written = written.unwrap_or_default();
             // Said with the error should its file not go in place; what the file holds then isn't.
