@@ -772,7 +772,7 @@ pub struct Project {
     /// Models: chains of tools, each step able to use an earlier step's output.
     #[serde(default)]
     pub models: Vec<Model>,
-    /// Graph replacements since opening this project. Layer renames edit a
+    /// Model input replacements since opening this project. Layer renames edit a
     /// graph in place, and project Undo restores its previous revision.
     #[serde(skip)]
     pub(crate) model_revisions: Vec<(String, u64)>,
@@ -1751,8 +1751,9 @@ fn requires_known(requires: &Requires, kind: &str, open: &str) -> Result<(), Str
 }
 
 impl Project {
-    /// Identifies the saved graph across layer renames. Models loaded from
-    /// disk start at zero. A new save, including one after Undo, gets a fresh id.
+    /// Identifies saved input choices across layer renames and layout edits.
+    /// Models loaded from disk start at zero. Saving different inputs, even
+    /// after Undo, gives the model a fresh id.
     pub fn model_revision(&self, name: &str) -> u64 {
         self.model_revisions.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map_or(0, |(_, revision)| *revision)
     }

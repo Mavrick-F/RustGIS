@@ -34029,6 +34029,7 @@ fn model_revision_tracks_saves_and_undo_without_changing_project_files() {
     s.run("edit.undo", &Value::Null).unwrap();
     assert_eq!(s.project.model_revision("Places"), first);
     s.run("model.save", &json!({"name":"Places","graph":graph})).unwrap();
+    assert_ne!(s.project.model_revision("Places"), first);
     assert_ne!(s.project.model_revision("Places"), second);
     assert!(serde_json::to_value(&s.project).unwrap().get("model_revisions").is_none());
     s.run("model.remove", &json!({"name":"Places"})).unwrap();

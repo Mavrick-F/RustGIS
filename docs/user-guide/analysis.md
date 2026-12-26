@@ -2751,6 +2751,8 @@ their name.
   and still finds the layer. If either name also identifies a standalone table,
   check the input before running the model. A layer can hide a table of the same
   name, and renaming it can make the input read the table instead.
+  If several maps have the new name, the open Designer asks you to select
+  the input layer again on the intended map before running.
   A layer name entered directly in a tool parameter stays as written.
   Check any parameters that still use the old name before running the model again.
   If a tool is unavailable, RustGIS warns when a parameter matches the old name

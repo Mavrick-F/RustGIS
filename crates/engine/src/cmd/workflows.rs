@@ -2321,6 +2321,12 @@ pub(crate) fn model_save_names(p: &Value) -> Result<(String, String), String> {
     Ok((name, new_name))
 }
 
+/// The Designer can follow a rename through Undo of a layout edit when
+/// the saved input nodes still correspond in order.
+fn model_inputs(graph: &crate::project::ModelGraph) -> impl Iterator<Item = (&str, Option<&str>)> {
+    graph.nodes.iter().filter(|n| n.kind == crate::project::ModelNodeKind::Input).map(|n| (n.id.as_str(), n.layer.as_deref()))
+}
+
 /// Saves a graph as a model, replacing the one of that name (or adding it).
 fn save_model(s: &mut Session, p: &Value) -> CmdResult {
     let (name, new_name) = model_save_names(p)?;
@@ -2330,6 +2336,8 @@ fn save_model(s: &mut Session, p: &Value) -> CmdResult {
     if !new_name.eq_ignore_ascii_case(&name) && s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(&new_name)) {
         return Err(format!("a model named '{new_name}' already exists"));
     }
+    let same_inputs = name.eq_ignore_ascii_case(&new_name)
+        && i.and_then(|i| s.project.models.get(i)).and_then(|m| m.graph.as_ref()).is_some_and(|old| model_inputs(old).eq(model_inputs(&g)));
     let model = Model { name: new_name.clone(), steps: crate::model::graph_to_steps(&g), graph: Some(g) };
     // A model that came in a file stays one when saved over (or renamed): its tools still may not
     // touch files. So does a graph saved as `imported`.
@@ -2337,7 +2345,9 @@ fn save_model(s: &mut Session, p: &Value) -> CmdResult {
         Some(m) => *m = model,
         None => s.project.models.push(model),
     }
-    s.project.record_model_save(&name, &new_name);
+    if !same_inputs {
+        s.project.record_model_save(&name, &new_name);
+    }
     s.trusted_models.remove(&name.to_ascii_lowercase());
     notify_graph_dropped(s, dropped);
     Ok(json!({"model": new_name}))
