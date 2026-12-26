@@ -531,7 +531,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         return Err("--formats only reports; it changes no limit".into());
     }
     let cli = match cli {
-        Some(c) => c,
+        Some(c) => resolve_cli(c, std::env::var_os("PATH").as_deref()),
         None => build_cli(root)?,
     };
     if formats {
@@ -775,6 +775,34 @@ fn checked(cli: &Path, dir: &Path, peaks: &[(Scenario, u64)], limits: &[(String,
     Ok((measured, said))
 }
 
+/// Whether `meta` is a regular file the OS can execute.
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// Resolves a bare executable name (`--cli rustgis-cli`) against `path` once, so both execution
+/// and `dd`'s page-cache eviction open the same file. Paths with a directory component stay as
+/// given.
+fn resolve_cli(cli: PathBuf, path: Option<&std::ffi::OsStr>) -> PathBuf {
+    let mut parts = cli.components();
+    if !matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(_)), None)) {
+        return cli;
+    }
+    let Some(path) = path else { return cli };
+    std::env::split_paths(path)
+        .map(|dir| if dir.as_os_str().is_empty() { Path::new(".").join(&cli) } else { dir.join(&cli) })
+        .find(|candidate| std::fs::metadata(candidate).is_ok_and(|m| is_executable(&m)))
+        .unwrap_or(cli)
+}
+
 /// Drops `file` from the page cache, through GNU `dd`, which needs no rights for it.
 fn evict(file: &Path) -> Result<(), String> {
     let mut from = std::ffi::OsString::from("if=");
@@ -815,6 +843,38 @@ mod tests {
         assert_eq!(ran(&["vpc_added_mib"]), ["load", "vpc"]);
         assert_eq!(ran(&[GROWTH]), ["load", "edits_24", "edits_32"]);
         assert_eq!(ran(&[LOAD]), ["load"]);
+    }
+
+    #[test]
+    fn a_bare_cli_name_is_resolved_against_path() {
+        let dir = std::env::temp_dir().join(format!("rustgis-memory-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_entry = dir.join("dir_entry");
+        let nonexec = dir.join("nonexec");
+        let exec = dir.join("exec");
+        std::fs::create_dir_all(dir_entry.join("tool")).unwrap();
+        std::fs::create_dir_all(&nonexec).unwrap();
+        std::fs::create_dir_all(&exec).unwrap();
+        std::fs::write(nonexec.join("tool"), b"nope").unwrap();
+        let target = exec.join("tool");
+        std::fs::write(&target, b"ok").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(nonexec.join("tool"), std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(unix)]
+        let search = std::env::join_paths([&dir_entry, &nonexec, &exec]).unwrap();
+        #[cfg(not(unix))]
+        let search = std::env::join_paths([&dir_entry, &exec]).unwrap();
+
+        assert_eq!(resolve_cli(PathBuf::from("tool"), Some(search.as_os_str())), target);
+        assert_eq!(resolve_cli(PathBuf::from("./tool"), Some(search.as_os_str())), PathBuf::from("./tool"));
+        assert_eq!(resolve_cli(PathBuf::from("sub/tool"), Some(search.as_os_str())), PathBuf::from("sub/tool"));
+        assert_eq!(resolve_cli(PathBuf::from("missing"), Some(search.as_os_str())), PathBuf::from("missing"));
+        assert_eq!(resolve_cli(PathBuf::from("tool"), None), PathBuf::from("tool"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
