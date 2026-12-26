@@ -34047,6 +34047,27 @@ fn layer_rename_preserves_ambiguous_model_input_spelling() {
 }
 
 #[test]
+fn layer_rename_preserves_a_temporarily_shadowed_table_id_on_one_map() {
+    let mut s = world();
+    let table = rustgis_data::Dataset::new("People", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    s.run(
+        "model.new",
+        &json!({"name":"People model","graph":{
+            "nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":" 9001 "}],"edges":[]
+        }}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"9001"})).unwrap();
+    let after = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"9001","name":"Towns"})).unwrap();
+    assert_eq!(s.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some(" 9001 "));
+    assert_eq!(s.notices_since(mark).iter().filter(|n| n.text.contains("standalone table")).count(), 2);
+    assert!(s.notices_since(after).iter().any(|n| n.text.contains("9001")));
+}
+
+#[test]
 fn layer_rename_warns_when_a_saved_tool_cannot_be_checked() {
     let mut s = world();
     s.run(

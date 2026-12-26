@@ -448,12 +448,18 @@ fn follow_layer_renames(app: &mut RustGisApp) {
         // A canvas-only choice has no saved graph to disambiguate it. Both
         // snapshots must identify a single layer, even if a map disappeared.
         let mut changes = HashMap::new();
+        let mut ambiguous = std::collections::HashSet::new();
         for (old, names) in &candidates {
+            // A table chosen before a layer hid it and a layer chosen while it
+            // hid the table have identical saved values. Do not guess between them.
+            for new in names {
+                ambiguous.extend(model::table_conflicts_on_rename(project, old, new).map(str::to_ascii_lowercase));
+            }
             if let [new] = names.as_slice()
                 && sources.get(old) == Some(&1)
                 && !counts.contains_key(old)
                 && counts.get(&new.to_ascii_lowercase()) == Some(&1)
-                && !model::rename_conflicts_with_table(project, old, new)
+                && !ambiguous.contains(old)
             {
                 changes.insert(old.clone(), new);
             }
@@ -463,6 +469,25 @@ fn follow_layer_renames(app: &mut RustGisApp) {
                 && restored.contains(&new.to_ascii_lowercase())
                 && counts.get(&new.to_ascii_lowercase()) == Some(&1)
         });
+        if !ambiguous.is_empty() {
+            let affected = [&mb.graph]
+                .into_iter()
+                .chain(&mb.undo)
+                .chain(&mb.redo)
+                .flat_map(|g| &g.nodes)
+                .filter(|n| n.kind == ModelNodeKind::Input)
+                .filter_map(|n| n.layer.as_deref())
+                .map(str::trim)
+                .find(|name| ambiguous.contains(&name.to_ascii_lowercase()));
+            if let Some(name) = affected {
+                let warning = crate::i18n::fmt(
+                    "Check model input '{name}' before running. A rename may hide or expose a standalone table.",
+                    &[("name", name)],
+                );
+                mb.log(warning.clone(), LogKind::Info);
+                app.session.notify(warning, false);
+            }
+        }
     }
 
     // Keep at most one absent identity per referenced name. It is not a live
@@ -2276,6 +2301,21 @@ mod tests {
         app.run("layer.rename", json!({"layer":"People","name":"Streams"})).unwrap();
         follow_layer_renames(&mut app);
         assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("People"));
+    }
+
+    #[test]
+    fn a_local_input_warns_when_a_rename_exposes_a_namesake_table() {
+        let mut app = places_model();
+        let table = rustgis_engine::data::Dataset::new("Rivers", GeometryType::Point, vec![]);
+        app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].layer = Some("Rivers".into());
+        let mark = app.session.notice_mark();
+        app.run("layer.rename", json!({"layer":"Rivers","name":"Streams"})).unwrap();
+        follow_layer_renames(&mut app);
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("Rivers") && n.text.contains("standalone table")));
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Rivers"));
     }
 
     #[test]

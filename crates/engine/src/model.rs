@@ -386,9 +386,13 @@ fn port_parts(value: &str, many: bool) -> impl Iterator<Item = &str> {
     value.split(move |c| many && c == ';').map(str::trim).filter(move |part| !many || !part.is_empty())
 }
 
-/// Either spelling could select a standalone table when no layer shadows it.
-pub fn rename_conflicts_with_table(project: &crate::project::Project, old: &str, new: &str) -> bool {
-    [old, new].iter().any(|name| crate::project::find_table(&project.tables, name).is_some())
+/// Names to keep and flag when a rename could hide or expose a table.
+/// The old input cannot safely follow either collision. An input already
+/// using the destination is affected only if the layer now hides its table.
+pub fn table_conflicts_on_rename<'a>(project: &crate::project::Project, old: &'a str, new: &'a str) -> impl Iterator<Item = &'a str> {
+    let shadows = crate::project::find_table(&project.tables, new).is_some();
+    let ambiguous = shadows || crate::project::find_table(&project.tables, old).is_some();
+    [ambiguous.then_some(old), shadows.then_some(new)].into_iter().flatten()
 }
 
 /// Only input nodes can follow a rename. Keep possible matches in unavailable

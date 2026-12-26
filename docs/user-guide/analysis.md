@@ -2748,7 +2748,10 @@ their name.
   instead, in the settings on the right.
 - When you rename a layer, a saved input node follows the new name if the layer is
   unambiguous. If only the capitalization changes, the input keeps its spelling
-  and still finds the layer. A layer name entered directly in a tool parameter stays as written.
+  and still finds the layer. If either name also identifies a standalone table,
+  check the input before running the model. A layer can hide a table of the same
+  name, and renaming it can make the input read the table instead.
+  A layer name entered directly in a tool parameter stays as written.
   Check any parameters that still use the old name before running the model again.
   If a tool is unavailable, RustGIS warns when a parameter matches the old name
   but cannot tell whether the tool uses it as a layer.

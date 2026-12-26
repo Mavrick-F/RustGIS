@@ -13979,7 +13979,7 @@ fn frames_showing(layout: &rustgis_map::layout::Layout, map: &str) -> Vec<u32> {
 /// frames stay in their map. A name still present there keeps its references, as legends do;
 /// project-wide references without a map stay unchanged when another map still has that name.
 /// Saved graph inputs follow unambiguous renames unless either name can select a table
-/// on another map. Script text, tool parameters and command history are not rewritten.
+/// by name or ID. Script text, tool parameters and command history are not rewritten.
 fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
     use rustgis_map::design::{Elevation, TopologyRule};
     use rustgis_map::layout::ElementKind;
@@ -14178,13 +14178,13 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
         project_reference(&mut report.layer);
     }
     let mut saved_inputs = 0;
-    // A graph can run on another map where the same input selects a table by name or id.
-    let table_fallback = s.project.maps.len() > 1 && crate::model::rename_conflicts_with_table(&s.project, old, new);
+    // Inputs store only a name. Even on one map a layer can temporarily hide a table.
+    let table_conflicts: Vec<_> = crate::model::table_conflicts_on_rename(&s.project, old, new).collect();
     let mut unchecked = 0usize;
     let mut table_inputs = 0usize;
     for model in &mut s.project.models {
         saved_inputs += crate::model::follow_layer_rename(model, old, &mut unchecked, &mut |name| {
-            if table_fallback && name.eq_ignore_ascii_case(old) {
+            if table_conflicts.iter().any(|n| name.eq_ignore_ascii_case(n)) {
                 table_inputs += 1;
             } else {
                 project_reference(name);
@@ -14202,10 +14202,13 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
         }
     }
     if table_inputs > 0 {
-        s.notify_text(NoticeText::format(
-            "{count} saved model input(s) still name '{old}' because the old or new name can select a standalone table on another map. Check the intended input.",
-            [("count", table_inputs.to_string().into()), ("old", old.to_string().into())],
-        ), false);
+        s.notify_text(
+            NoticeText::format(
+                "Check {count} saved model input(s) after renaming '{old}' to '{new}'. A name may select a standalone table.",
+                [("count", table_inputs.to_string().into()), ("old", old.to_string().into()), ("new", new.to_string().into())],
+            ),
+            false,
+        );
     }
     if unchecked > 0 {
         let key = if unchecked == 1 {
