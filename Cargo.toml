@@ -88,8 +88,9 @@ weezl = "0.2"
 zstd = { version = "0.14", default-features = false }
 # Coordinate systems and transformations: EPSG, ESRI and IAU tables, datum shifts and grids, in pure
 # Rust (opengeos/RustGIS#2032). From opengeos/terrio until a release after terrio-crs 0.5.0 carries
-# the tables of EPSG v13.108 (PROJ 9.9.1, opengeos/terrio#2264).
-terrio-crs = { git = "https://github.com/opengeos/terrio", rev = "c01faab88911d3a6262ae7848c9f278dae369934", default-features = false }
+# the tables of EPSG v13.108 (PROJ 9.9.1, opengeos/terrio#2264) and datum shifts at a point's
+# height between compound systems (opengeos/terrio#2277).
+terrio-crs = { git = "https://github.com/opengeos/terrio", rev = "b8928481333b707a0b72bd3701fb1b9d9c00ad52", default-features = false }
 base64 = "0.23"
 # Deflate for PDF image streams.
 miniz_oxide = "0.9"
