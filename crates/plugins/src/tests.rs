@@ -587,6 +587,34 @@ fn geojson_input_renames_reach_the_plugin_tool_result() {
     crate::unload("unit-rename-tool");
 }
 
+/// A layer given under two spellings has its rings around a pole counted once (#5280).
+#[test]
+fn a_layer_given_twice_counts_its_left_rings_once() {
+    use rustgis_data::{Dataset, Geometry, GeometryType};
+    struct Caps(Dataset);
+    impl rustgis_analysis::Inputs for Caps {
+        fn dataset(&self, _: &str) -> Option<&Dataset> {
+            Some(&self.0)
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+    }
+    let mut manifest: Value = serde_json::from_str(&testing::manifest("unit-side-tool", &[])).unwrap();
+    manifest["tools"][0]["params"][1] = json!({"name":"other","label":"Other","kind":"vectorLayer"});
+    let bytes = testing::zip_of(&[("plugin.json", manifest.to_string().as_bytes()), ("plugin.wasm", &testing::wasm())]);
+    let plugin = crate::load(Package::from_zip(&bytes).unwrap(), "test").unwrap();
+    let ring = [0.0, -90.0, 180.0, 90.0, 0.0].iter().map(|x| rustgis_data::Coord::new(*x, 80.0)).collect();
+    let mut caps = Caps(Dataset::new("caps", GeometryType::Polygon, vec![]));
+    caps.0.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+    caps.0.polygon_on_left = true;
+    let job = crate::tools::prepare_pinned(&plugin, "m", &caps, &json!({"input":"caps","other":"CAPS"})).unwrap();
+    let result = job.run(&crate::tools::Control::default()).unwrap();
+    let sides: Vec<_> = result.losses.iter().filter(|m| m.code == rustgis_data::loss::LossCode::DroppedRingSide).collect();
+    assert!(sides.len() == 1 && sides[0].text.contains("of caps says") && sides[0].text.contains("1 ring(s)"), "{sides:?}");
+    crate::unload("unit-side-tool");
+}
+
 /// Old prepared tool jobs cannot run after their plugin is toggled, replaced or removed.
 #[test]
 fn prepared_tools_keep_their_load_and_refuse_revoked_handles() {
@@ -1984,7 +2012,7 @@ fn process_tools_show_progress_and_can_be_cancelled() {
     let p = crate::load(Package::from_dir(&dir).unwrap(), "test").unwrap();
     let job = crate::tools::Job {
         plugin: p.clone(),
-        input_renames: None,
+        input_losses: Vec::new(),
         name: "Work Forever".into(),
         request: json!({"abi": 1, "kind": "tool", "id": "w", "params": {}, "layers": {}, "lang": "en"}),
     };
@@ -2008,7 +2036,7 @@ fn process_tools_show_progress_and_can_be_cancelled() {
     // Progress shows while a tool runs, but isn't kept in its messages as log lines are.
     let job = crate::tools::Job {
         plugin: p,
-        input_renames: None,
+        input_losses: Vec::new(),
         name: "Make Points".into(),
         request: json!({"abi": 1, "kind": "tool", "id": "m", "params": {}, "layers": {}, "lang": "en"}),
     };
@@ -3300,7 +3328,7 @@ fn plugin_settings_are_for_commands_not_tools() {
     // The tool `t` sends its params to the host as a request (see `testing`).
     let job = |params: Value| crate::tools::Job {
         plugin: plugin.clone(),
-        input_renames: None,
+        input_losses: Vec::new(),
         name: "Remember".into(),
         request: json!({"abi": 1, "kind": "tool", "id": "t", "params": params, "layers": {}, "lang": "en"}),
     };

@@ -1602,6 +1602,40 @@ mod tests {
         rustgis_plugins::unload("eng-left");
     }
 
+    /// A plugin tool given a layer whose polygons lie on the left of their rings says so as
+    /// `host.features` does, counting the rows the tool was given: the selected ones (#5280).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_plugin_tool_given_polygons_on_the_left_is_told_the_side_is_dropped() {
+        use rustgis_data::{Dataset, GeometryType};
+        let pkg = rustgis_plugins::Package::from_zip(&rustgis_plugins::testing::package("eng-left-tool", &["edit"])).unwrap();
+        rustgis_plugins::load(pkg, "test").unwrap();
+        let mut s = Session::new(crate::Project::default());
+        for (name, left) in [("Plain", false), ("Left", true)] {
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            for _ in 0..2 {
+                let lon = [0.0, -90.0, 180.0, 90.0, 0.0];
+                let ring = lon.iter().map(|x| rustgis_geom::Coord::new(*x, 80.0)).collect();
+                ds.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring]])), vec![]);
+            }
+            ds.polygon_on_left = left;
+            crate::cmd::layer::add_dataset(&mut s, ds);
+        }
+        let said = |s: &mut Session, layer: &str| {
+            let mark = s.notice_mark();
+            s.run("gp.run", &json!({"tool": "plugin:eng-left-tool/m", "params": {"input": layer}})).unwrap();
+            let dropped = |n: &&crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::DroppedRingSide);
+            s.notices_since(mark).iter().filter(dropped).map(|n| n.text.clone()).collect::<Vec<_>>()
+        };
+        assert!(said(&mut s, "Plain").is_empty());
+        let notes = said(&mut s, "Left");
+        assert!(notes.len() == 1 && notes[0].contains("Left") && notes[0].contains("2 ring(s)"), "{notes:?}");
+        s.run("select.byAttributes", &json!({"layer": "Left", "where": "$id = 1"})).unwrap();
+        let notes = said(&mut s, "Left");
+        assert!(notes.len() == 1 && notes[0].contains("1 ring(s)"), "{notes:?}");
+        rustgis_plugins::unload("eng-left-tool");
+    }
+
     /// A plugin's local engineering drawing (#1971) is added to a map of its own and read back in
     /// its own metres, named ENGINEERING; asked for in another system, it is refused.
     #[cfg(not(target_arch = "wasm32"))]
