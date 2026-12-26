@@ -745,8 +745,8 @@ class _Api:
 
         Args:
             path: The file: GeoJSON, CSV, Shapefile (or a zip of them), GeoPackage, GeoParquet,
-                FlatGeobuf, KML/KMZ, GPX, GeoTIFF, JPEG 2000, NetCDF, HDF5, ASCII grid, and
-                the formats GDAL or DuckDB read when they are installed. An ArcGIS package (``.ppkx``, ``.mpkx``,
+                FlatGeobuf, KML/KMZ, GPX, GeoTIFF, JPEG 2000, NetCDF, HDF5, HDF4, ASCII grid,
+                and the formats GDAL or DuckDB read when they are installed. An ArcGIS package (``.ppkx``, ``.mpkx``,
                 ``.lpkx``, ``.mpk``, ``.lpk``) is unpacked to the packages folder
                 (``RUSTGIS_PACKAGES_DIR``, else ``RustGIS/Packages`` among the documents) and
                 the data in it added; ``layer=`` picks one dataset by its path inside it
@@ -757,7 +757,7 @@ class _Api:
             encoding: A dBASE code page name or number (e.g. ``"Shift_JIS"`` or ``932``) for
                 Shapefiles and dBASE tables, including ZIP members. Overrides file metadata.
             **params: More ``layer.addData`` parameters, e.g. ``layer=`` for one table of a
-                GeoPackage or one variable of a NetCDF or HDF5 file (``"air"``, or
+                GeoPackage or one variable of a NetCDF, HDF5 or HDF4 file (``"air"``, or
                 ``"air[time=3]"`` for one step), ``x=`` and ``y=`` for a CSV's coordinate columns, ``scaled=False``
                 to keep a raster's values as stored rather than applying its bands' scale and
                 offset.
