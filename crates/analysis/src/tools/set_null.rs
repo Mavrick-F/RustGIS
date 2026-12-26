@@ -44,6 +44,11 @@ impl Code {
         }
         let f = text.parse::<f64>().ok()?;
         let code = Code::of(f)?;
+        // A number too small for a double reads as 0, but no cell holds it, 0 included.
+        let mantissa = text.split(['e', 'E']).next().unwrap_or(text);
+        if f == 0.0 && mantissa.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+            return Some(Code { whole: None, double: None });
+        }
         let Some(digits) = whole_digits(text) else {
             return Some(Code { whole: None, ..code });
         };
@@ -383,6 +388,27 @@ mod tests {
         assert_eq!(left(json!(long)), odd_nulled);
         let long = format!("{}{ODD}e-0", "0".repeat(100_000));
         assert_eq!(left(json!(long)), odd_nulled);
+    }
+
+    #[test]
+    fn a_number_too_small_for_a_double_matches_no_zero() {
+        let mut ds = Dataset::new("d", GeometryType::None, vec![Field::new("x", FieldType::Double)]);
+        for x in [0.0, 0.5] {
+            ds.push(None, vec![Value::Float(x)]);
+        }
+        let ds = One(ds, Vec::new());
+        let left = |values: &str| {
+            let r = crate::run("setValuesToNull", &ds, &json!({"input": "d", "values": values})).unwrap();
+            let Output::Table(out) = r.output else { panic!("a table gives a table") };
+            column(&out, 0)
+        };
+        let tiny = format!("-0.{}1", "0".repeat(400));
+        for values in ["1e-400", "-1.5E-999999999999999999999", tiny.as_str()] {
+            assert_eq!(left(values), [Value::Float(0.0), Value::Float(0.5)], "{values}");
+        }
+        for values in ["0", "-0.0", "0.000", "0e-400"] {
+            assert_eq!(left(values), [Value::Null, Value::Float(0.5)], "{values}");
+        }
     }
 
     #[test]
