@@ -6,8 +6,8 @@
 ],
 [
 "Pixels match OpenJPEG on 1,000 Sentinel-2 files",
-"690 of 690 so far",
-"Drawn at random by the checker, and none from a scene the builders have used. The rest are still running."
+"1,000 of 1,000",
+"Every pixel at full size and at one reduced size, in 17 GB of files from 2016 to 2026. The checker drew them at random, none from a scene the builders have used. A random 100 will be repeated on the final version."
 ],
 [
 "HDF5 values match h5dump",
@@ -21,8 +21,8 @@
 ],
 [
 "NetCDF text matches ncdump",
-"2,778 of 2,824 runs",
-"The first run got 2,482 of 2,842. Of the 46 left, 8 runs in 4 files are real differences. In the others ncdump disagrees with itself or gives an undefined answer, the file needs a private plug-in, or it is damaged and refused."
+"2,782 of 2,824 runs",
+"The first run got 2,482 of 2,842. Of the 42 left, 4 runs in 2 files are real differences. In the others ncdump prints uninitialised memory or gives an undefined answer, the file needs a private plug-in, or it is damaged and refused."
 ],
 [
 "HDF4 values match its own library",
@@ -36,8 +36,8 @@
 ],
 [
 "Within 1.5 times the C libraries’ time",
-"0.5 to 0.9 times, one exception",
-"So mostly faster than the C libraries, on one thread. Big-endian HDF5 took 2.85 times and is being fixed. Measured on a busy machine, to be repeated on a quiet one."
+"At most 1.13 times",
+"31 cases on a quiet machine, one thread on each side. Most take 0.3 to 0.9 times as long as the C libraries. Whole 10 m Sentinel-2 files take the same time as OpenJPEG. The slowest, big-endian HDF5, is 4 thousandths of a second behind. HDF4 wasn’t timed, and browsers and phones will differ."
 ],
 [
 "Damaged and unusual JPEG 2000 files",
@@ -55,8 +55,13 @@
 "164 fresh files, 20 of them from NASA’s MODIS, are already locked away for a single final run. More NASA and Copernicus files are chosen only after the builders finish."
 ],
 [
+"GRIB2 files packed with JPEG 2000 read right",
+"14 of 14 files",
+"The builder’s own check against the European weather centre’s reader: 161 million grid points, no difference. The separate checker scores it next."
+],
+[
 "Opens in RustGIS on desktop, browser and phone",
-"Command line works, not merged",
-"Built from the app’s branch, RustGIS’s command line opened six real files, two of them Sentinel-2 and four climate or weather, and every cell matched the reference programs. Its own test suites and the browser build come next, then the desktop and phone. This page runs the readers alone."
+"In your branch; window and browser untried",
+"The readers are now part of RustGIS on your fork’s branch. Through the command line, every cell of seven real files matched the reference programs. The desktop, browser and Python versions compile, but no file has been opened in them yet. The phone version hasn’t been built for a phone. This page runs the readers alone."
 ]
 ]
