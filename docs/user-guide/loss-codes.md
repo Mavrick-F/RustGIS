@@ -210,6 +210,14 @@ A feature's geometry could not be read or written, or its place can't be given i
 
 **What to do:** Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in.
 
+### `dropped.bent-vertices` { #dropped.bent-vertices }
+
+A line with more than two vertices was bent between its two ends, so the vertices between them were left out.
+
+**Where you see it:** Bend Lines; the notice says how many lines.
+
+**What to do:** Keep the input layer where its path matters, or run Split Line At Vertices first to bend each segment on its own.
+
 ### `dropped.mask` { #dropped.mask }
 
 A layer's mask was cleared because its map no longer has a compatible mask layer by that name.

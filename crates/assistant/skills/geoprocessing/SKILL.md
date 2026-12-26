@@ -18,6 +18,7 @@ Based on the RustGIS user guide, Analysis › Geoprocessing tools
      `update` (one layer's polygons laid over the other's), `split` (one clipped layer per split polygon, or per
      value of its `field`)
    - generalization: `dissolve`, `simplify`
+   - cartography: `bendLines` (turns straight origin-destination lines into arcs to the left of travel)
    - geometry: `convexHull`, `featureToPoint`, `featureVerticesToPoints`, `pointsAlongLines`,
      `xyTableToPoint`, `calculateGeometry`, `polygonToLine`, `splitLineAtVertices`,
      `featureEnvelopeToPolygon`, `unsplitLine`, `checkGeometry`, `repairGeometry`, `compareRepairs`

@@ -861,6 +861,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("featureEnvelopeToPolygon", json!({"input": "Countries"})),
         ("splitLineAtVertices", json!({"input": "Rivers"})),
         ("unsplitLine", json!({"input": "Rivers"})),
+        ("bendLines", json!({"input": "Rivers"})),
         ("exportFeatures", json!({"input": "Cities", "where": "pop_max > 0"})),
         ("checkGeometry", json!({"input": "Countries"})),
         ("repairGeometry", json!({"input": "Countries"})),

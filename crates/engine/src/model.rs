@@ -978,6 +978,7 @@ fn rename(s: &mut Session, id: u32, wanted: &str) -> Option<String> {
 pub(crate) const SCRIPT_NAMED: &[&str] = &[
     "a5Aggregate",
     "a5Grid",
+    "bendLines",
     "buffer",
     "checkGeometry",
     "clip",

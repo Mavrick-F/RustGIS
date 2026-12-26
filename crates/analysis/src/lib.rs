@@ -379,6 +379,8 @@ const OWN_SYSTEM_TOOLS: &[&str] = &[
     "simplify",
     "pointsAlongLines",
     "near",
+    // Arcs drawn in the system's own plane, their height flat there.
+    "bendLines",
     // Grids and zones on rasters, from the system's own coordinates (#2032 C2e-4).
     "lidarGrid",
     "idwInterpolation",

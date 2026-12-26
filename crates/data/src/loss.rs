@@ -323,6 +323,12 @@ loss_codes! {
         "A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room; a range draws its rows as bars when its second field is gone from its layer, a row past its maximum to the end of its scale, and nothing but its placeholder when its labels, values and marks leave its rows no room.",
         "Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower \"bars\" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum."
     ),
+    DroppedBentVertices => (
+        "dropped.bent-vertices",
+        Dropped,
+        "A line with more than two vertices was bent between its two ends, so the vertices between them were left out.",
+        "Keep the input layer where its path matters, or run Split Line At Vertices first to bend each segment on its own.",
+    ),
     DroppedCurve => (
         "dropped.curve",
         Dropped,

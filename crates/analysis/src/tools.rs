@@ -1,5 +1,6 @@
 //! The tools.
 
+mod bend_lines;
 mod check_dem;
 pub use check_dem::PLAUSIBLE_ELEVATION;
 mod check_geometry;
@@ -761,6 +762,33 @@ pub static TOOLS: &[ToolSpec] = &[
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
         ],
         run: simplify,
+    },
+    ToolSpec {
+        id: "bendLines",
+        name: "Bend Lines",
+        toolbox: "Cartography › Flow Maps",
+        summary: "Turns each line into an arc to the left of its direction of travel, so lines there and back stay apart.",
+        params: &[
+            P { name: "input", label: "Input Line Features", kind: K::LineLayer, required: true, default: "", help: "" },
+            P {
+                name: "bulge",
+                label: "Bulge",
+                kind: K::Number,
+                required: false,
+                default: "0.2",
+                help: "The arc's height as a share of the straight distance between the line's ends: above 0, at most 1.",
+            },
+            P {
+                name: "vertices",
+                label: "Vertices",
+                kind: K::Number,
+                required: false,
+                default: "24",
+                help: "Vertices of each arc, its two ends among them: a whole number from 3 to 1000.",
+            },
+            P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
+        ],
+        run: bend_lines::run,
     },
     ToolSpec {
         id: "tissot",

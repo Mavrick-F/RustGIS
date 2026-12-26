@@ -343,7 +343,7 @@ Line, Split Line At Vertices, Feature Envelope To Polygon, Unsplit Line, Feature
 Points, Check Geometry, Repair Geometry and Compare Repairs; the overlays Clip, Erase, Intersect, Identity, Union,
 Symmetrical Difference, Update, Split and Dissolve; Minimum Bounding Geometry (convex hull),
 Feature To Point and Summarize Within; Select Layer By Location and Spatial Join; Buffer,
-Simplify, Points Along Lines and Near; Hot Spot Analysis (Getis-Ord Gi\*); and IDW Interpolation,
+Simplify, Bend Lines, Points Along Lines and Near; Hot Spot Analysis (Getis-Ord Gi\*); and IDW Interpolation,
 Kriging, Kernel Density, Zonal Statistics and Tabulate Area (the last five as said below). Their other vector inputs are converted
 into that system for the run, and their new layers are kept in it, so the coordinates of what they
 copy stay exactly as they were. An overlay there takes each edge as straight in that system, not in
@@ -610,6 +610,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | XY Table To Point | `xyTableToPoint` | Data Management › Features |
 | Calculate Geometry Attributes | `calculateGeometry` | Data Management › Features |
 | Simplify | `simplify` | Cartography › Generalization |
+| Bend Lines | `bendLines` | Cartography › Flow Maps |
 | Tissot's Indicatrix | `tissot` | Cartography › Projections |
 | Generate Tessellation | `a5Grid` | Analysis › DGGS |
 | Aggregate Points to Grid | `a5Aggregate` | Analysis › DGGS |
@@ -646,9 +647,9 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
   are dropped, with a notice. Minimum Bounding Geometry gives a hull the values of the vertices it
   runs through (where several are at one place, the first's), and the one hull of a whole layer has
   them when every feature in it does.
-- *Keeps those of the features it leaves unchanged*: Repair Geometry, Check Geometry, Clip and
-  Erase. A repaired or cut feature has none, nor has one written without its geometry, with a
-  notice.
+- *Keeps those of the features it leaves unchanged*: Repair Geometry, Check Geometry, Clip, Erase
+  and Bend Lines. A repaired, cut or bent feature has none, nor has one written without its
+  geometry, with a notice.
 - *Interpolates them along the edge*: Points Along Lines, with a notice. Between a vertex with a
   height and one without, a point has none.
 - *Drops them*, with a notice: every other tool that makes features from its input's, such as
@@ -756,6 +757,24 @@ fewer than 2 vertices beside a longer one is left out; and, in a run that can't 
 feature too intricate to simplify whole within the work allowed keeps more vertices than asked in
 part of it (a run you can cancel takes no limit, looking at Cancel within each feature). The tool
 says how many of each.
+
+**Bend Lines** (`bendLines`) turns each line into an arc from its first vertex to its last, to the
+left of the direction of travel, so a flow from A to B and one from B to A become two separate
+arcs. `bulge` is the arc's height as a share of the straight distance between the ends (default
+0.2, above 0 and at most 1), and `vertices` is how many each arc has, its ends among them (default
+24, from 3 to 1000). The arc is real geometry, so it exports and takes labels like any line. It is
+made in the layer's own system when that is a projected one the tool works in (see above), and
+otherwise in the plane of Web Mercator. There, ends more than 180° of longitude apart are joined
+the short way round, across the antimeridian, even where the input line is drawn the other way, and
+the arc's longitudes continue past ±180°. A line with more than two vertices is bent between its
+ends, and the tool says how many were (`dropped.bent-vertices`). Copied as they are, with a count,
+are lines with no length between their ends (closed ones included), and lines with a missing or
+infinite end or whose arc would pass a pole or be too large to compute. Each part of a multipart
+line is bent on its own.
+
+```text
+gp.run={"tool":"bendLines","params":{"input":"flows","bulge":0.2}}
+```
 
 **Kernel Density** (`kernelDensity`) calculates a continuous magnitude-per-unit-area raster
 surface from point features using a Quartic (biweight, default) or Gaussian kernel (truncated at 3σ and
