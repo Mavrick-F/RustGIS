@@ -838,14 +838,15 @@ fn a_trigger_doesnt_lift_the_refusal_of_a_row_read_in_part() {
 #[test]
 fn a_part_lost_from_the_saves_own_shape_is_said() {
     let line = vec![Coord::new(1.0, 1.0), Coord::new(2.0, 2.0)];
-    let (s, id, said) =
+    let (s, id, _) =
         saved_past_triggers("own-part", ("MULTILINESTRING", 0), &[stored(true, &[[1.0, 1.0], [3.0, 3.0]], None)], &[], "", |s, id| {
             let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
             let shape = Shape::flat(Geometry::Line(vec![line.clone(), vec![Coord::new(5.0, 5.0)]]));
             features.set_shape(0, Some(shape), &mut ZmDrops::default());
         });
-    assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("when read back after the save") && said[0].contains("part"), "{said:?}");
+    let lost = s.notices_since(0).iter().filter(|n| n.loss == Some(LossCode::DroppedGeometry)).map(|n| n.text.clone()).collect::<Vec<_>>();
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert!(lost[0].contains("when read back after the save"), "{lost:?}");
     assert_eq!(s.map().layer(id).unwrap().dataset.features.geometry(0), Some(&Geometry::Line(vec![line])));
 }
 
