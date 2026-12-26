@@ -427,7 +427,7 @@ impl Picture {
             // The file's own tiles, when they are of a handy size at this level.
             let side = |tile: u32| {
                 let own = tile >> reduce;
-                if tile % (1u32 << reduce) == 0 && (256..=1024).contains(&own) { own } else { BLOCK }
+                if tile.is_multiple_of(1u32 << reduce) && (256..=1024).contains(&own) { own } else { BLOCK }
             };
             let mut level = Level {
                 ifd: usize::from(reduce),
@@ -436,8 +436,8 @@ impl Picture {
                 tile_width: side(tw),
                 tile_height: side(th),
                 native_sample_bytes: match self.bits {
-                    ..=8 => 1,
-                    ..=16 => 2,
+                    0..=8 => 1,
+                    9..=16 => 2,
                     _ => 4,
                 },
                 offsets: Vec::new(),
