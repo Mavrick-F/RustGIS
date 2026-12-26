@@ -75,6 +75,13 @@ pub fn filled<T: Clone>(w: usize, h: usize, fill: T) -> Result<Vec<T>> {
     Ok(v)
 }
 
+/// A `w × h` band of zeros, for a raster that is described and not read: the system gives memory
+/// for zeros only once it is touched.
+fn blank(w: usize, h: usize) -> Result<Vec<f32>> {
+    drop(grid::<f32>(w, h)?);
+    Ok(vec![0.0; w * h])
+}
+
 /// A `w × h` band of `values`, its memory reserved first ([`grid`]). More than `w × h` values are
 /// an error, not cut off.
 pub fn collected<T>(w: usize, h: usize, values: impl IntoIterator<Item = T>) -> Result<Vec<T>> {

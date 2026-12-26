@@ -193,6 +193,10 @@ fn values_in_other_files_are_read_beside_the_file_only() {
     assert!(empty(row(&r, 1)) && empty(row(&r, 2)), "{:?}", r.bands[0].data);
     assert_eq!(said(&r, "\"../part.h5\" it takes values from isn't read: only a file in the same folder"), 1, "{:?}", r.lost);
 
+    // Describing the file says so too.
+    let (_, d) = describe_path(&path, Some("t"), None).unwrap();
+    assert_eq!((&d.lost, &d.transform, &d.data_type, d.width, d.height), (&r.lost, &r.transform, &r.data_type, r.width, r.height));
+
     // The third, a symbolic link to the one above, leads out; within the folder it is followed.
     #[cfg(unix)]
     {

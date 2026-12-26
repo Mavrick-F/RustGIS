@@ -211,23 +211,27 @@ fn copy_box(to: &mut [u8], outer: &[u64], from: &[u8], inner: &[u64], size: usiz
     }
 }
 
-fn little_endian(values: &Values) -> Option<Vec<u8>> {
-    macro_rules! bytes {
-        ($v:expr) => {
-            $v.iter().flat_map(|v| v.to_le_bytes()).collect()
-        };
+/// Each value's bytes, one after another.
+fn bytes_of<T: Copy, const N: usize>(values: &[T], bytes: impl Fn(T) -> [u8; N]) -> Vec<u8> {
+    let mut out = vec![0u8; values.len().saturating_mul(N)];
+    for (b, v) in out.as_chunks_mut::<N>().0.iter_mut().zip(values) {
+        *b = bytes(*v);
     }
+    out
+}
+
+fn little_endian(values: &Values) -> Option<Vec<u8>> {
     Some(match values {
-        Values::Byte(v) => bytes!(v),
+        Values::Byte(v) => bytes_of(v, i8::to_le_bytes),
         Values::UByte(v) => v.clone(),
-        Values::Short(v) => bytes!(v),
-        Values::UShort(v) => bytes!(v),
-        Values::Int(v) => bytes!(v),
-        Values::UInt(v) => bytes!(v),
-        Values::Int64(v) => bytes!(v),
-        Values::UInt64(v) => bytes!(v),
-        Values::Float(v) => bytes!(v),
-        Values::Double(v) => bytes!(v),
+        Values::Short(v) => bytes_of(v, i16::to_le_bytes),
+        Values::UShort(v) => bytes_of(v, u16::to_le_bytes),
+        Values::Int(v) => bytes_of(v, i32::to_le_bytes),
+        Values::UInt(v) => bytes_of(v, u32::to_le_bytes),
+        Values::Int64(v) => bytes_of(v, i64::to_le_bytes),
+        Values::UInt64(v) => bytes_of(v, u64::to_le_bytes),
+        Values::Float(v) => bytes_of(v, f32::to_le_bytes),
+        Values::Double(v) => bytes_of(v, f64::to_le_bytes),
         Values::Char(_) | Values::String(_) | Values::User(_) => return None,
     })
 }
@@ -738,9 +742,22 @@ impl Local {
 /// what was read, as `layer` names it, too.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_path(path: &std::path::Path, layer: Option<&str>, crs: Option<&str>) -> Result<(String, Raster)> {
+    read_local(path, layer, crs, true)
+}
+
+/// What [`read_path`] reads, without its cells, which are all 0, and without statistics: for
+/// describing the file, from its headers and coordinates. What reading the values would say
+/// (some rounded, or outside the valid range) isn't said.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn describe_path(path: &std::path::Path, layer: Option<&str>, crs: Option<&str>) -> Result<(String, Raster)> {
+    read_local(path, layer, crs, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_local(path: &std::path::Path, layer: Option<&str>, crs: Option<&str>, cells: bool) -> Result<(String, Raster)> {
     let file = open(path)?;
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
-    let (variable, mut r) = read(&file.opened, &mut |key| file.piece(key), stem, layer, crs)?;
+    let (variable, mut r) = read(&file.opened, &mut |key| file.piece(key), stem, layer, crs, cells)?;
     r.source = Some(path.display().to_string());
     Ok((variable, r))
 }
@@ -754,7 +771,7 @@ pub fn read_bytes(name: &str, bytes: &[u8], layer: Option<&str>, crs: Option<&st
         crate::progress::check()?;
         opened.read(&src, ALONE, key).map_err(fail_alone)
     };
-    read(&opened, &mut piece, stem, layer, crs)
+    read(&opened, &mut piece, stem, layer, crs, true)
 }
 
 /// The variable a layer's name for part of a file means: `air[time=3]`, `air`, or GDAL's
@@ -770,10 +787,10 @@ fn asked_layer(layer: Option<&str>) -> &str {
 
 type Pieces<'a> = &'a mut dyn FnMut(&str) -> Result<Option<Vec<u8>>>;
 
-fn read(opened: &Opened, piece: Pieces, stem: &str, layer: Option<&str>, crs: Option<&str>) -> Result<(String, Raster)> {
+fn read(opened: &Opened, piece: Pieces, stem: &str, layer: Option<&str>, crs: Option<&str>, cells: bool) -> Result<(String, Raster)> {
     // The reader of stores says "the store" of what is a file here.
     let said = |m: String| m.replace("the store's", "the file's").replace("the store", "the file");
-    let (variable, mut r) = read_steps(opened, piece, stem, layer, crs).map_err(|e| match e {
+    let (variable, mut r) = read_steps(opened, piece, stem, layer, crs, cells).map_err(|e| match e {
         DataError::Format(m) => DataError::Format(said(m)),
         DataError::Unsupported(m) => DataError::Unsupported(said(m)),
         e => e,
@@ -782,7 +799,14 @@ fn read(opened: &Opened, piece: Pieces, stem: &str, layer: Option<&str>, crs: Op
     Ok((variable, r))
 }
 
-fn read_steps(opened: &Opened, piece: Pieces, stem: &str, layer: Option<&str>, crs: Option<&str>) -> Result<(String, Raster)> {
+fn read_steps(
+    opened: &Opened,
+    piece: Pieces,
+    stem: &str,
+    layer: Option<&str>,
+    crs: Option<&str>,
+    values: bool,
+) -> Result<(String, Raster)> {
     let store = &opened.store;
     let asked = asked_layer(layer);
     let mut sel = zarr::Selection::parse_strict(asked)?;
@@ -799,6 +823,11 @@ fn read_steps(opened: &Opened, piece: Pieces, stem: &str, layer: Option<&str>, c
     }
     let array = store.array(&sel.variable).ok_or_else(|| bad(format!("no variable named {}", sel.variable)))?;
     sel.variable = array.path.clone();
+    // A variable of values in other files has no chunks of its own, and which of them aren't there
+    // is said only by reading it.
+    let values = values
+        || matches!(opened.file.format, Format::NetCdf4 | Format::NetCdf4Classic)
+            && opened.file.find_variable(&array.path).and_then(|v| opened.file.variables.get(v)).is_none_or(|v| v.chunk_shape.is_none());
     let others = zarr::other_dims(array);
     let steps = others.iter().fold(1u64, |n, (_, size)| n.saturating_mul(*size));
     let cells = array.shape.iter().fold(1u64, |n, s| n.saturating_mul(*s));
@@ -820,14 +849,16 @@ fn read_steps(opened: &Opened, piece: Pieces, stem: &str, layer: Option<&str>, c
         }
         let plan = zarr::plan(store, &at)?;
         held.retain(|k, _| plan.keys.contains(k));
-        for key in &plan.keys {
+        let keys: Vec<&String> = if values { plan.keys.iter().collect() } else { zarr::place_keys(&plan).collect() };
+        for key in keys {
             if !held.contains_key(key)
                 && let Some(bytes) = piece(key)?
             {
                 held.insert(key.clone(), bytes);
             }
         }
-        let r = zarr::assemble(store, &plan, &held, &format!("{stem} {}", sel.label()), system)?;
+        let make = if values { zarr::assemble } else { zarr::describe };
+        let r = make(store, &plan, &held, &format!("{stem} {}", sel.label()), system)?;
         match &mut out {
             None => out = Some(r),
             Some(first) => stack(first, r, &mut also)?,
