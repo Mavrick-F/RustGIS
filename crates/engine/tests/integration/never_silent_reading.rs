@@ -683,6 +683,20 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             georss(&["<georss:point>45 -71</georss:point><georss:elev>313</georss:elev>"]),
             Expect::Classified(LossCode::DroppedElement, "elev on 1 item"),
         ),
+        case(
+            "GeoRSS: an item's second place",
+            "a.rss",
+            georss(&["<georss:point>45 -71</georss:point>"]),
+            georss(&["<georss:point>45 -71</georss:point><georss:point>46 -72</georss:point>"]),
+            Expect::Classified(LossCode::DroppedElement, "second point on 1 item"),
+        ),
+        case(
+            "GeoRSS: a category's vocabulary",
+            "a.rss",
+            georss(&["<georss:point>45 -71</georss:point><category>quake</category>"]),
+            georss(&["<georss:point>45 -71</georss:point><category domain=\"https://example.com/kinds\">quake</category>"]),
+            Expect::Classified(LossCode::DroppedElement, "category domain on 1 item"),
+        ),
         // DXF.
         case(
             "DXF: an unreadable entity",
