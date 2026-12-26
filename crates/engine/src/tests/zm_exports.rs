@@ -759,6 +759,25 @@ fn a_triggers_height_put_back_is_not_said_lost() {
     assert_eq!(heights_of(&s, id, 1), Some(vec![7.0]));
 }
 
+/// A trigger's height the save wrote over is said also when another trigger then moves the row.
+#[test]
+fn a_triggers_height_written_over_is_said_of_a_row_moved_after() {
+    let point = |x: f64, z: f64| stored(false, &[[x, 1.0]], Some(&[z]));
+    let trigger = "CREATE TRIGGER own AFTER UPDATE OF name ON t WHEN NEW.{key} = 1 BEGIN
+        UPDATE t SET {geom} = (SELECT blob FROM aside WHERE id = 1) WHERE {key} = 2; END;
+        CREATE TRIGGER move AFTER UPDATE OF {geom} ON t WHEN NEW.{key} = 2 AND NEW.{geom} IS NOT (SELECT blob FROM aside WHERE id = 1)
+        BEGIN UPDATE t SET {geom} = (SELECT blob FROM aside WHERE id = 2) WHERE {key} = 2; END;";
+    let (rows, aside) = ([point(1.0, 5.0), point(1.0, 6.0)], [point(1.0, 7.0), point(3.0, 8.0)]);
+    let (s, id, said) = saved_past_triggers("trigger-moved-after", ("POINT", 1), &rows, &aside, trigger, |s, id| {
+        rename(s, 0, "b");
+        raise(s, id, 1, &[8.0]);
+    });
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("1 had the values a trigger gave them"), "{said:?}");
+    let features = &s.map().layer(id).unwrap().dataset.features;
+    assert_eq!((features.geometry(1), heights_of(&s, id, 1)), (Some(&Geometry::Point(Coord::new(3.0, 1.0))), Some(vec![8.0])));
+}
+
 /// A trigger that strips the heights of a row the save writes next doesn't lift the refusal of an
 /// edited shape without them.
 #[test]
@@ -779,22 +798,28 @@ fn a_trigger_doesnt_lift_the_refusal_of_a_shape_without_its_heights() {
     });
 }
 
-/// An infinite height said at the load isn't said again when a trigger has the save's write ignored.
+/// An infinite height said at the load isn't said again when a trigger has the save's write ignored,
+/// or puts the row's geometry back after it.
 #[test]
-fn an_ignored_write_doesnt_say_the_loads_loss_again() {
-    let (s, id, said) = saved_past_triggers(
-        "trigger-ignored-infinite",
-        ("POINT", 0),
-        &[stored(false, &[[1.0, 1.0]], Some(&[f64::INFINITY]))],
-        &[],
-        "CREATE TRIGGER own BEFORE UPDATE OF {geom} ON t BEGIN SELECT RAISE(IGNORE); END;",
-        |s, id| {
+fn an_undone_write_doesnt_say_the_loads_loss_again() {
+    let infinite = stored(false, &[[1.0, 1.0]], Some(&[f64::INFINITY]));
+    for (name, trigger) in [
+        ("trigger-ignored-infinite", "CREATE TRIGGER own BEFORE UPDATE OF {geom} ON t BEGIN SELECT RAISE(IGNORE); END;"),
+        (
+            "trigger-back-infinite",
+            "CREATE TRIGGER own AFTER UPDATE OF {geom} ON t WHEN NEW.{geom} IS NOT (SELECT blob FROM aside) BEGIN
+                UPDATE t SET {geom} = (SELECT blob FROM aside); END;",
+        ),
+    ] {
+        let one = std::slice::from_ref(&infinite);
+        let (s, id, said) = saved_past_triggers(name, ("POINT", 0), one, one, trigger, |s, id| {
             let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
             features.set_shape(0, Some(Shape::flat(Geometry::Point(Coord::new(3.0, 1.0)))), &mut ZmDrops::default());
-        },
-    );
-    assert!(said.is_empty(), "{said:?}");
-    assert_eq!(s.map().layer(id).unwrap().dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(1.0, 1.0))));
+        });
+        assert!(said.is_empty(), "{name}: {said:?}");
+        let features = &s.map().layer(id).unwrap().dataset.features;
+        assert_eq!(features.geometry(0), Some(&Geometry::Point(Coord::new(1.0, 1.0))), "{name}");
+    }
 }
 
 /// A trigger that moves a saved point and leaves its height loses none: the layer has the point where

@@ -351,7 +351,8 @@ impl EditTable {
         let (mut unread_dates, mut rounded_dates, mut not_utf8) = (Vec::new(), Vec::new(), Vec::new());
         // The geometry, hashed, the save wrote in each row it gave one, or none to a new row.
         let mut own_geometry = HashMap::with_capacity(edits.inserts.len());
-        let mut written_over: Vec<i64> = Vec::new();
+        // Heights a trigger gave a row before the save wrote over them.
+        let mut written_over: HashMap<i64, Zm> = HashMap::new();
         let mut zm_left_out = HashMap::new();
         for (f, _) in &edits.updates {
             let row = current.get(&f.id.cast_signed()).ok_or_else(|| self.shape_error())?;
@@ -372,7 +373,7 @@ impl EditTable {
                 }
             }
             let old = ValueRef::from(row.get(geom).ok_or_else(|| self.shape_error())?);
-            let (stored, part, _) = self.geometry(old, how).map_err(|why| self.unread(f.id, how, why))?;
+            let (stored, part, infinite) = self.geometry(old, how).map_err(|why| self.unread(f.id, how, why))?;
             let (stored, held) = stored.map(Shape::into_parts).unzip();
             let held = held.flatten();
             let given = f.as_row().zm();
@@ -396,10 +397,13 @@ impl EditTable {
                     && Some(&now) != held.as_ref()
                     && now.lost_in(zm.as_deref())
                 {
-                    written_over.push(f.id.cast_signed());
+                    written_over.insert(f.id.cast_signed(), now);
                 }
                 own_geometry.insert(f.id.cast_signed(), fingerprint(std::iter::once(ValueRef::from(&blob))));
-                feature_writes.writes_geometry(f.id.cast_signed())?;
+                // Of one the load said a loss of, whether a trigger puts it back matters.
+                if !part && !infinite {
+                    feature_writes.writes_geometry(f.id.cast_signed())?;
+                }
                 sets.push(format!("{} = ?", quote(self.geometry_column())));
                 args.push(blob);
             }
@@ -539,7 +543,7 @@ impl EditTable {
         saved.deleted = edits.deletes.iter().filter(|(k, _)| !rows.contains_key(&k.cast_signed())).count();
         let mut features = Vec::with_capacity(keys.len());
         let mut geometry_by_trigger = HashSet::new();
-        let mut part_kept = 0usize;
+        let (mut part_kept, mut zm_written_over) = (0usize, 0usize);
         let mut notes = crate::loss::Notes::new();
         let originals = edits
             .updates
@@ -558,6 +562,9 @@ impl EditTable {
                 (_, Unread::NoMemory) => wkb::no_memory_for_zm(),
                 _ => DataError::Format(format!("row {k}: its stored geometry can't be read, so nothing was saved")),
             })?;
+            // Unless a trigger put them back after the save's write.
+            let zm = geometry.as_ref().and_then(Shape::zm);
+            zm_written_over += usize::from(written_over.get(&k).is_some_and(|given| given.lost_in(zm)));
             let now = || fingerprint(std::iter::once(read_back));
             // Nobody wrote it another, or a trigger put the first one back.
             let first = feature_writes.geometry_before(k)?.is_none_or(|before| before.is_some_and(|before| before == now()));
@@ -662,11 +669,7 @@ impl EditTable {
             part_kept,
             notes,
             zm_left_out,
-            // One that isn't as the save wrote it is the trigger's again, or another's.
-            zm_written_over: written_over
-                .iter()
-                .filter(|k| rows.contains_key(*k) && !geometry_by_trigger.contains(&k.cast_unsigned()))
-                .count(),
+            zm_written_over,
             geometry_by_trigger,
         }))
     }
