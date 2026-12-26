@@ -5014,8 +5014,9 @@ fn finish_geojson<'a>(
                 if builder.held_bytes().saturating_add(attrs_bytes) > available {
                     return Err(refuse());
                 }
+                // `kept_bytes` stays at what the features taken hold: a feature's parts count with
+                // it once it is complete, so the estimate never scales a part feature as a whole one.
                 builder.push(id, Some(other), attrs.clone(), available, refuse)?;
-                kept_bytes.set(builder.held_bytes());
             }
         }
         builder.push(id, geom, attrs, row_limit, refuse)?;
@@ -12716,6 +12717,50 @@ mod tests {
         assert!(said.starts_with("file is too large (3 MiB;") && said.contains("is 1 MiB"), "{said}");
     }
 
+    /// A Shapefile past what the whole-file reader takes, given by its path (as a tool's input is),
+    /// is read through its in-place reader within the whole-read budget, not refused for its size;
+    /// past the budget it is refused by what its rows hold.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_shapefile_path_past_the_whole_readers_cap_is_read_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pts.shp");
+        let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for i in 0..40 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), vec![Value::Int(i64::from(i))]);
+        }
+        write_path(&ds, &path).unwrap();
+        let (whole, _) = read_path(&path).unwrap();
+        let (read, _) = with_max_bytes(64, || read_path(&path)).unwrap();
+        assert_eq!(read.features.len(), 40);
+        assert_eq!(
+            read.features.iter().map(|f| f.attrs.clone()).collect::<Vec<_>>(),
+            whole.features.iter().map(|f| f.attrs.clone()).collect::<Vec<_>>()
+        );
+        let e = with_max_bytes(64, || crate::source::read_budget::with_bytes_for_test(64, || read_path(&path))).unwrap_err().to_string();
+        assert!(!e.contains(FILE_SIZE_LIMIT_START), "{e}");
+        // A record longer than the in-place reader reads is skipped and said with its code, as a
+        // tool reads only the messages; a clean read says none.
+        let dropped =
+            |report: &ReadReport| report.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedFeature)).count();
+        let (_, clean) = with_max_bytes(64, || read_path(&path)).unwrap();
+        assert_eq!(dropped(&clean), 0, "{:?}", clean.messages);
+        let two = dir.path().join("two.shp");
+        let mut pair = Dataset::new("two", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for i in 0..2 {
+            pair.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), vec![Value::Int(i64::from(i))]);
+        }
+        write_path(&pair, &two).unwrap();
+        // The second record's header is at 100 + 28; its length (16-bit words) at +4: past what is read.
+        let bytes = BYTES_FLOOR + 2;
+        let mut shp = std::fs::read(&two).unwrap();
+        shp.splice(132..136, i32::try_from(bytes / 2).unwrap().to_be_bytes());
+        std::fs::write(&two, &shp).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&two).unwrap().set_len(136 + bytes).unwrap();
+        let (read, report) = with_max_bytes(64, || read_path(&two)).unwrap();
+        assert_eq!((read.features.len(), dropped(&report)), (1, 1), "{:?}", report.messages);
+    }
+
     /// A file past the limit is refused before it is parsed, by each reader that takes it whole,
     /// saying its size and the limit. A file at the limit is read when its decoded data fit too.
     #[test]
@@ -17530,7 +17575,15 @@ mod tests {
             let sidecar = path.with_extension(ext);
             let file = std::fs::File::create(&sidecar).unwrap();
             file.set_len(max_bytes() + 1).unwrap();
-            for result in [read_path(&path), read_shapefile_in(&path, "roads", Some(Crs::LonLat))] {
+            // By its path (as a tool reads it), a `.shp` or `.dbf` past the cap is read in place
+            // instead: refused here for what the empty files hold, not for their size.
+            let by_path = read_path(&path).unwrap_err().to_string();
+            assert_eq!(file_size_error_args(&by_path).is_some(), ext == "shx", "{ext}: {by_path}");
+            let mut results = vec![read_shapefile_in(&path, "roads", Some(Crs::LonLat))];
+            if ext == "shx" {
+                results.push(read_path(&path));
+            }
+            for result in results {
                 let error = result.unwrap_err().to_string();
                 assert_eq!(file_size_error_args(&error), Some((sidecar.to_str().unwrap(), limit.as_str(), FileSizeAdvice::Shapefile)));
                 assert!(error.contains("Split the whole Shapefile"), "{error}");

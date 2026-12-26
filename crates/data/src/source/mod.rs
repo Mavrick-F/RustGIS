@@ -2042,6 +2042,19 @@ fn batch_dataset(
     Ok(ds)
 }
 
+/// Says in `report` the rows a whole read of `src` left out that nothing has said yet: those it
+/// skipped while it read, not those it left out at open, which its notes at open say already
+/// (a GeoJSON file's unreadable geometry). A caller that hands a read on as it is, rather than as
+/// Load All Features says it, calls this so the rows aren't left out silently.
+pub fn say_skipped(src: &dyn FeatureSource, report: &mut ReadReport) {
+    let text = match report.skipped.saturating_sub(src.skipped_at_open()) {
+        0 => return,
+        1 => "1 row couldn't be read and was left out".to_string(),
+        n => format!("{n} rows couldn't be read and were left out"),
+    };
+    report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text).prefixed(&src.info().name));
+}
+
 /// What a read says beside its features: rows skipped, values unread or rounded, the source's
 /// notes and the batch's.
 fn batch_report(src: &dyn FeatureSource, batch: Batch) -> ReadReport {
@@ -2152,8 +2165,18 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
         let decoded = features.decoded_tail_bytes() as u64;
         let estimate = kept.saturating_add(widened).saturating_add(rows).saturating_add(decoded);
         if estimate > budget {
-            let read = (features.len() as u64).saturating_add(chunk.len() as u64);
-            refused.set(Some(Need::Judged { held: estimate, fixed: 0, read, of: info.count.unwrap_or(0) }));
+            // Only the columns grow with the layer: the chunk's rows and the part decoded beside
+            // them are freed before the next, so they count once. Before any row is kept, the
+            // refused chunk is all there is to judge from; once it holds the last rows, every row
+            // is in hand and nothing is judged from a part.
+            let read = features.len() as u64;
+            let with_chunk = read.saturating_add(chunk.len() as u64);
+            let of = info.count.unwrap_or(0);
+            refused.set(Some(if read == 0 || with_chunk >= of {
+                Need::Judged { held: estimate, fixed: 0, read: with_chunk, of }
+            } else {
+                Need::Judged { held: kept.saturating_add(widened), fixed: rows.saturating_add(decoded), read, of }
+            }));
             return Err(too_large());
         }
         // Typing a part's numbers needs their buffers while its values are still held.
@@ -2312,11 +2335,16 @@ fn read_whole_rows(
         let kept = held.get() as u64;
         let asked = asked.get() as u64;
         let scaled = src.info().count.and_then(|of| judged_total(kept, 0, read, of).map(|all| (all, of)));
-        match scaled {
-            Some((all, of)) if all > budget as u64 && all >= asked => needing(e, Need::Judged { held: kept, fixed: 0, read, of }),
-            _ if asked > budget as u64 => needing(e, Need::AtLeast(asked)),
-            _ => e,
+        let need = match scaled {
+            Some((all, of)) if all > budget as u64 && all >= asked => Need::Judged { held: kept, fixed: 0, read, of },
+            _ if asked > budget as u64 => Need::AtLeast(asked),
+            _ => return e,
+        };
+        // A read by type says its own refusal: what it needs goes with it.
+        if let Some(split) = split {
+            split.note_need(need);
         }
+        needing(e, need)
     });
     Some(result.and_then(|batch| {
         use crate::memory::allocation_block as block;

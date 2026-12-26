@@ -48,7 +48,8 @@ pub(crate) fn read(path: &Path, name: &str, import: bool) -> Result<(Dataset, Re
     }
     // As a read from text: the collections read too when they fit, else the read without them.
     drop((ds, report));
-    match read_within(path, name, budget, true, &needed) {
+    // Its refusal is never said, so what it needs isn't kept for the next read's.
+    match read_within(path, name, budget, true, &Cell::new(None)) {
         Err(DataError::Cancelled) => Err(DataError::Cancelled),
         Err(_) => read_within(path, name, budget, false, &needed).map(|(ds, report, _)| (ds, report)).map_err(said),
         Ok((ds, report, _)) => Ok((ds, report)),
@@ -99,7 +100,9 @@ fn read_within(
         match (read, failure) {
             (_, Some(error)) if city_json && is_budget_refusal(&error) => return Err(city()),
             (_, Some(error)) => {
-                if is_budget_refusal(&error) {
+                // Root members too large by themselves come after every feature, or before any:
+                // how far the file was read says nothing of what the features need.
+                if is_budget_refusal(&error) && scan.root_bytes <= limit {
                     let fixed = scan.root_bytes as u64;
                     let held = scan.held().saturating_sub(scan.root_bytes) as u64;
                     let read = cursor.read.get();
@@ -786,6 +789,23 @@ mod tests {
             None => err.to_string(),
         };
         assert!(!refused.contains(" Read whole, it needs about "), "{refused}");
+    }
+
+    /// The same when one member after the features is past the budget by itself, which refuses the
+    /// read at once, before the end of the file.
+    #[test]
+    fn a_root_member_past_the_budget_after_all_features_omits_partial_estimate() {
+        let member = vec!["0"; 20_000].join(",");
+        // Another member and more than is buffered at once after it, so the file isn't read to
+        // its end.
+        let gap = "\n".repeat(2 * BUFFER);
+        let (_dir, path) =
+            file(&format!(r#"{{"type":"FeatureCollection","features":[{POINT},{POINT}],"note":[{member}],"more":[{member}]}}{gap}"#));
+        let needed = Cell::new(None);
+        let budget = GeoJsonBudget { paste: None, max_limit: None, file: Some(128 << 10) };
+        let refused = read_within(&path, "sites", budget, false, &needed).unwrap_err();
+        assert!(is_budget_refusal(&refused), "{refused}");
+        assert!(needed.get().is_none(), "{:?}", needed.get());
     }
 
     /// The root's members before `"features"`, with the map holding them, stay counted while the

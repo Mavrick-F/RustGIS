@@ -4693,10 +4693,11 @@ pub fn asks_link(path: &str) -> bool {
 /// Data always sends the answer (`layer.addData` unasked, once it reads such a file in place,
 /// also copies one of few features). A Cancel is looked at before each table is opened and after
 /// the last: the table being opened when it comes finishes, and no question is made. `copy` is
-/// whether it can be read whole: every file asked about can, its whole read bounded by the
-/// whole-read budget where it is read, so a layer is refused by what it holds, not by the size of
-/// its file (a GeoJSON FeatureCollection a part at a time, a Shapefile past what its whole-file
-/// reader takes through its in-place reader, [`reads_shapefile_in_place`], #4678 B7).
+/// whether it can be read whole: every file asked about can. The whole-read budget then refuses a
+/// layer by what it holds, not by the size of its file (a GeoJSON FeatureCollection a part at a
+/// time, a Shapefile past what its whole-file reader takes through its in-place reader,
+/// [`reads_shapefile_in_place`], #4678 B7); a smaller Shapefile is held to that reader's file size
+/// alone.
 #[cfg(not(target_arch = "wasm32"))]
 fn link_choice(path: &str, tables: &[String]) -> Option<Value> {
     if !asks_link(path) {
@@ -6829,6 +6830,9 @@ fn add_source_prepared(
                     materialize_copy(src.as_ref(), p, path)
                 })
                 .map_err(err)?;
+            // The rows skipped while it was read, said as its other messages are: read here, or
+            // ahead of the command (the desktop app's way), from the source opened with it.
+            source::say_skipped(src.as_ref(), &mut report);
             // The record of the file read, kept with the layer: by its whole path, as a relative one
             // would be taken from wherever RustGIS runs later.
             let synced = report.synced.take();

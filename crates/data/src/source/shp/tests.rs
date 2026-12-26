@@ -999,6 +999,47 @@ fn reads_by_area_find_every_shape_once_a_whole_read_has_seen_the_boxes_hold() {
     });
 }
 
+/// A whole read refuses a Shapefile replaced while its rows are read, rather than mixing the two files.
+#[test]
+fn a_whole_read_refuses_a_shapefile_replaced_while_it_is_read() {
+    // A whole read (a copy, Load All) reads the rows a part at a time: a .shp or .dbf replaced
+    // meanwhile would mix two files, so the read is refused and nothing is kept.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("grid.shp");
+    points_shapefile(&path);
+    let later = |p: &Path| {
+        let at = std::fs::metadata(p).unwrap().modified().unwrap() + std::time::Duration::from_secs(10);
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(at).unwrap();
+    };
+    let ok = |_: usize| Ok(());
+    cache::with_index_dir(tmp.path().join("cache"), || {
+        let s = ShpSource::open_path(&path, "grid").unwrap();
+        let mut rows = 0;
+        s.visit_whole_rows(&ok, &mut |_, _| {
+            rows += 1;
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(rows, 600, "as it is");
+        for ext in ["shp", "dbf"] {
+            let s = ShpSource::open_path(&path, "grid").unwrap();
+            let mut first = true;
+            let e = s
+                .visit_whole_rows(&ok, &mut |_, _| {
+                    if std::mem::take(&mut first) {
+                        later(&path.with_extension(ext));
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("changed on disk while it was read"), "{ext}: {e}");
+        }
+    });
+}
+
 /// A Shapefile says whether it is as it was opened (#1065): yes until it is written again (on Unix
 /// at the same size and time too), and a read's error once it is gone.
 #[test]

@@ -953,6 +953,8 @@ fn whole_read_budget_includes_the_packed_tail_a_chunk_decodes() {
     let values = first.iter().chain(&second).map(|f| chunk_memory::feature_bytes(f) + size_of::<Feature>()).sum::<usize>() as u64;
     let error = read_chunks(&source, values, None).unwrap_err().to_string();
     assert!(error.contains("Clip or filter it first"), "{error}");
+    // The refused chunk holds the last rows: every row is in hand, so nothing is judged from a part.
+    assert!(!error.contains(" judged from the first "), "{error}");
     let (_, read) = read_chunks(&source, values + (2 << 20), None).unwrap();
     assert_eq!(read.to_rows(), [first, second].concat());
 }

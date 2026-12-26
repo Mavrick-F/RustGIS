@@ -1800,9 +1800,11 @@ are read at once, up to 2 million features (500,000 in the web app; a source tha
 that, since a read that reaches the limit is refused). A source past its limit, memory or
 count, is refused rather than processed as a sample, and these limits also apply to a file added
 without streaming (`layer.addData` with `"stream": false`) or given to a geoprocessing tool as a
-file path (a Shapefile added with `"stream": false` goes through the whole-file Shapefile reader up
-to its file-size limit, `fileBytes`, and past it through its in-place reader, within the budget; a
-Shapefile path given directly to a tool keeps the file-size limit). An
+file path. A Shapefile, added with `"stream": false` or given to a tool, goes through the
+whole-file Shapefile reader up to its file-size limit, `fileBytes`. One whose `.shp` or `.dbf` is
+past that limit is read through its in-place reader instead, a part at a time within the budget and
+without the feature count limit, so a file that fits the budget needn't be split; a `.shx` alone
+past the limit still gets the file-size error. An
 incomplete read is an error, not a successful sample. In the web app, a GeoParquet or FlatGeobuf
 file read in place by its web address isn't read whole: download it to load it. A tool given a
 streamed layer with a selection uses the selected features read for the view.

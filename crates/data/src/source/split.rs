@@ -24,6 +24,7 @@ pub struct SplitProgress {
     budget_refused: Cell<bool>,
     split_refused: Cell<bool>,
     stop_failed: Cell<bool>,
+    need: Cell<Option<super::Need>>,
 }
 
 impl SplitProgress {
@@ -41,6 +42,11 @@ impl SplitProgress {
     /// Records that the read budget itself refused space.
     pub(crate) fn note_budget_refusal(&self) {
         self.budget_refused.set(true);
+    }
+
+    /// What the read refused for its budget would need, kept for the refusal said in its stead.
+    pub(crate) fn note_need(&self, need: super::Need) {
+        self.need.set(Some(need));
     }
 
     /// Whether the read budget refused space during this read.
@@ -131,11 +137,19 @@ fn read_split(src: &dyn FeatureSource, first: bool) -> Result<Option<(Dataset, R
     let reserved = super::read_budget::reserve();
     let budget = usize::try_from(reserved.bytes()).unwrap_or(usize::MAX);
     let info = src.info();
-    let refusal = || DataError::Format(super::whole_read_refusal(info, reserved.bytes(), reserved.cap()));
-    if info.count.is_some_and(|n| n.saturating_mul(size_of::<Feature>() as u64) > reserved.bytes()) {
+    let progress = SplitProgress::default();
+    // In the ordinary read's words, with what it needs when that is known.
+    let refusal = || {
+        let e = DataError::Format(super::whole_read_refusal(info, reserved.bytes(), reserved.cap()));
+        match progress.need.get() {
+            Some(need) => super::needing(e, need),
+            None => e,
+        }
+    };
+    if let Some(rows) = info.count.map(|n| n.saturating_mul(size_of::<Feature>() as u64)).filter(|&rows| rows > reserved.bytes()) {
+        progress.note_need(super::Need::AtLeast(rows));
         return if first { Err(refusal()) } else { Ok(None) };
     }
-    let progress = SplitProgress::default();
     let too_large = || {
         progress.note_budget_refusal();
         DataError::Format(format!("{}: past the read budget", info.name))
@@ -406,6 +420,7 @@ mod tests {
         DriverError,
         SplitBudgetRefusedRedacted { mixed: usize, stop_failed: bool },
         SplitAllocFailed,
+        BudgetRefused,
     }
 
     /// A source that loses parts in its ordinary read and fails its read by type: `one_read` reads
@@ -479,6 +494,7 @@ mod tests {
                     }
                     Some(Err(err))
                 }
+                FailureMode::BudgetRefused => Some(check_workspace(1 << 40).map(|()| super::super::Batch::default())),
                 FailureMode::SplitAllocFailed => {
                     let at = |x: f64| Coord::new(x, 0.0);
                     let mut body = vec![1u8];
@@ -562,6 +578,21 @@ mod tests {
         let error = materialize(&table).unwrap_err().to_string();
         assert!(error.contains("the whole-read budget"), "{error}");
         assert_eq!((table.reads.load(Relaxed), table.by_type.load(Relaxed)), (0, 1));
+    }
+
+    /// A table read by type first and refused for the budget says what it needs, as the ordinary
+    /// read would: by its count before it is read, or by what the refused read asked for.
+    #[test]
+    fn a_table_refused_by_type_says_what_it_needs() {
+        let mut table = Failing::new(true);
+        table.mode = FailureMode::BudgetRefused;
+        let error = materialize(&table).unwrap_err().to_string();
+        assert!(error.contains("the whole-read budget") && error.contains(" Read whole, it needs at least 1048"), "{error}");
+        let mut many = Failing::new(true);
+        many.info.count = Some(u64::MAX);
+        let error = materialize(&many).unwrap_err().to_string();
+        assert!(error.contains(" Read whole, it needs at least "), "{error}");
+        assert_eq!(many.by_type.load(Relaxed), 0);
     }
 
     /// Once a mixed feature has been counted, a retry still requires a successful stop.
