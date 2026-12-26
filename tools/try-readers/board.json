@@ -7,7 +7,7 @@
 [
 "Pixels match OpenJPEG on 1,000 Sentinel-2 files",
 "1,000 of 1,000",
-"Every pixel at full size and at one reduced size, in 17 GB of files from 2016 to 2026. The checker drew them at random, none from a scene the builders have used. A random 100 will be repeated on the final version."
+"Every pixel at full size and at one reduced size, in 17 GB of files from 2016 to 2026. The checker drew them at random, none from a scene the builders have used. A random 100, repeated on the latest version, match too."
 ],
 [
 "HDF5 values match h5dump",
@@ -47,7 +47,7 @@
 [
 "A window reads only the bytes it needs",
 "31 of 31 windows right",
-"Measured by a server’s log. At most 0.5 MB was read beyond the need, from files up to 304 MB. A Sentinel-2 file’s first picture takes 18 to 43 round trips, down from 82 to 105, and 2 when the file lists its tiles. (This page stores its samples in 4 MB pieces, so your browser downloads more than the counter shows.)"
+"Measured by a server’s log. At most 0.5 MB was read beyond the need, from files up to 304 MB. A Sentinel-2 file’s first picture takes 18 to 43 round trips, down from 82 to 105, and 2 when the file lists its tiles. HDF4 is the exception: just opening a file often fetches much of it, up to 16 MB, to save round trips. (This page stores its samples in 4 MB pieces, so your browser downloads more than the counter shows.)"
 ],
 [
 "Unseen NASA and Copernicus files open",
