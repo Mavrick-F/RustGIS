@@ -1373,6 +1373,9 @@ impl ParquetSource {
         // one, and by id for a sample, which may leave some out again.
         let mut part_kept = 0usize;
         let mut in_part = std::collections::HashSet::new();
+        // Features read with an infinite height or measure, likewise.
+        let mut infinite_kept = 0u64;
+        let mut had_infinite = std::collections::HashSet::new();
         let mut starts = Vec::with_capacity(md.num_row_groups());
         let mut first_row = 0u64;
         // From the declared row counts, not the capped ones, so ids stay put whatever is read.
@@ -1534,7 +1537,8 @@ impl ParquetSource {
                     let attrs = query_attrs.as_ref().map_or_else(Vec::new, |attrs| {
                         attrs.iter().enumerate().map(|(field, col)| col.value(k, field, &mut unread, &mut rounded)).collect()
                     });
-                    let feature = Feature::with_shape(id, shape(geometry.map(|p| p.geometry), stored, &mut notes)?, attrs);
+                    let (geometry, infinite) = shape(geometry.map(|p| p.geometry), stored)?;
+                    let feature = Feature::with_shape(id, geometry, attrs);
                     if filter.is_some_and(|query| !query.matches(&feature)) || !sample.wants() {
                         continue;
                     }
@@ -1558,6 +1562,13 @@ impl ParquetSource {
                             part_kept += 1;
                         } else {
                             in_part.insert(feature.id);
+                        }
+                    }
+                    if infinite {
+                        if complete_extent {
+                            infinite_kept += 1;
+                        } else {
+                            had_infinite.insert(feature.id);
                         }
                     }
                     sample.keep(feature);
@@ -1647,13 +1658,16 @@ impl ParquetSource {
                 if !matches_extent {
                     continue;
                 }
-                let geometry = shape(geometry.map(|p| p.geometry), stored, &mut notes)?;
+                let (geometry, infinite) = shape(geometry.map(|p| p.geometry), stored)?;
                 let values =
                     attrs.iter().enumerate().map(|(field, col)| col.value(k, field, &mut unread_dates, &mut rounded_dates)).collect();
                 let feature = Feature::with_shape(base.saturating_add(r as u64 + 1), geometry, values);
                 let (added, before) = (super::memory::feature_bytes(&feature) as u64, sample.items.len());
                 if drops(k, &feature) {
                     in_part.insert(feature.id);
+                }
+                if infinite {
+                    had_infinite.insert(feature.id);
                 }
                 sample.keep(feature);
                 charge(&sample.items, added, sample.items.len() <= before, g)?;
@@ -1672,6 +1686,7 @@ impl ParquetSource {
         }
         part_kept += sample.items.iter().filter(|f| in_part.contains(&f.id)).count();
         notes.extend(super::part_kept_note(part_kept));
+        notes.count_infinite_zm(infinite_kept + sample.items.iter().filter(|f| had_infinite.contains(&f.id)).count() as u64);
         let complete = sample.complete() && thinned == 1;
         let features = match pieces {
             Some((_, visit)) if complete_extent => {
@@ -1849,7 +1864,9 @@ impl ParquetSource {
                     if let Some(c) = chosen.get_mut(r) {
                         *c = true;
                     }
-                    found.push((r, shape(geometry.map(|p| p.geometry), stored, &mut out.notes)?));
+                    let (geometry, infinite) = shape(geometry.map(|p| p.geometry), stored)?;
+                    out.notes.count_infinite_zm(infinite.into());
+                    found.push((r, geometry));
                 }
                 if found.is_empty() {
                     continue;
@@ -1908,7 +1925,8 @@ impl ParquetSource {
                         continue;
                     }
                     // A read of some fields keeps none.
-                    let kept = shape(only.is_none().then_some(placed.geometry), Some(&encoded), &mut out.notes)?;
+                    let (kept, infinite) = shape(only.is_none().then_some(placed.geometry), Some(&encoded))?;
+                    out.notes.count_infinite_zm(infinite.into());
                     // Kept only for a read that takes the other types too.
                     lossy = (part && sink.split().is_some()).then_some(encoded);
                     kept
@@ -1942,13 +1960,12 @@ impl ParquetSource {
 }
 
 /// `geometry`, as a read placed it, with the heights and measures `stored`, the WKB it was read
-/// from, gives its vertices. `notes` says that it had an infinite one, read as missing.
-fn shape(geometry: Option<crate::Geometry>, stored: Option<&[u8]>, notes: &mut crate::loss::Notes) -> Result<Option<Shape>> {
-    let Some(geometry) = geometry else { return Ok(None) };
-    let Some(stored) = stored else { return Ok(Some(Shape::flat(geometry))) };
+/// from, gives its vertices, and whether it had an infinite one, read as missing.
+fn shape(geometry: Option<crate::Geometry>, stored: Option<&[u8]>) -> Result<(Option<Shape>, bool)> {
+    let Some(geometry) = geometry else { return Ok((None, false)) };
+    let Some(stored) = stored else { return Ok((Some(Shape::flat(geometry)), false)) };
     let (shape, infinite) = wkb::shape(geometry, stored)?;
-    notes.count_infinite_zm(infinite.into());
-    Ok(Some(shape))
+    Ok((Some(shape), infinite))
 }
 
 /// A whole traversal keeps the encoded geometries and decoded fields of one row group

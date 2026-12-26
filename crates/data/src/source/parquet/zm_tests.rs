@@ -159,7 +159,20 @@ fn infinite_heights_are_said() {
     assert_eq!(whole.features.iter().filter(|f| f.as_row().zm().is_none()).count(), 1);
     let area = src.read_complete_extent(&Request { extent: Some(world), limit: 1000, own: None }).unwrap();
     let chunks = [None, Some(world)].map(|extent| src.visit_chunks(extent, 1 << 20, &mut |_| Ok(())).unwrap().notes);
-    for notes in [whole.notes, area.notes].into_iter().chain(chunks) {
+    // Of three features a sample of one keeps the first: only its infinite height is said.
+    let sampled = |broken: usize| {
+        let rows = [odd, odd * 2.0, odd * 4.0].map(|z| (point(1.0), zm(Some(&[z]), None)));
+        let mut bytes = written(GeoParquetVersion::V1_1, &layer(GeometryType::Point, &rows));
+        let value = rows[broken].1.as_ref().unwrap().z().unwrap()[0].to_le_bytes();
+        let at = bytes.windows(8).position(|w| w == value).unwrap();
+        bytes[at..at + 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+        let src = ParquetSource::open_bytes(bytes, "t").unwrap();
+        let read = src.read(&Request { extent: Some(Extent::new(0.5, 0.5, 1.5, 1.5)), limit: 1, own: None }).unwrap();
+        assert_eq!((read.features.len(), read.features[0].id, read.matched), (1, 1, 3));
+        read.notes
+    };
+    assert!(sampled(1).is_empty());
+    for notes in [whole.notes, area.notes, sampled(0)].into_iter().chain(chunks) {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(notes[0].loss, Some(crate::loss::LossCode::DroppedZm));
         assert!(notes[0].starts_with("1 feature had infinite Z or M values"), "{notes:?}");
