@@ -108,6 +108,16 @@ impl Values {
 }
 
 impl Zm {
+    /// Whether `now`, what the same row has instead, lacks a height or measure this has, or has
+    /// another number for that vertex.
+    pub(crate) fn lost_in(&self, now: Option<&Zm>) -> bool {
+        let lost = |had: Option<&[f64]>, now: Option<&[f64]>| {
+            let now = now.unwrap_or_default();
+            had.is_some_and(|had| had.iter().enumerate().any(|(i, v)| !v.is_nan() && now.get(i) != Some(v)))
+        };
+        lost(self.z(), now.and_then(Zm::z)) || lost(self.m(), now.and_then(Zm::m))
+    }
+
     /// The heights `z`, the measures `m`, or both, each holding one value per vertex in vertex
     /// order.
     pub fn new(z: Option<Vec<f64>>, m: Option<Vec<f64>>) -> Result<Zm, ZmError> {

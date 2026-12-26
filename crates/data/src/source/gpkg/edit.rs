@@ -8,10 +8,10 @@ use crate::{DataError, Feature, Field, Geometry, Result, Shape, Value, Zm, wkb};
 use rusqlite::config::DbConfig;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value as Sql, ValueRef};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use rustgis_geom::Extent;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
@@ -88,6 +88,12 @@ pub struct SavedRows {
     /// Rows written, by key, whose heights (the first) or measures (the second) were left out: the
     /// table is declared without them.
     pub zm_left_out: HashMap<u64, (bool, bool)>,
+    /// Rows in `features` whose stored geometry isn't the one the save wrote or left: a trigger
+    /// wrote another.
+    pub geometry_changed: HashSet<u64>,
+    /// Rows a trigger gave heights or measures while the save wrote another row, which the save
+    /// then wrote its own geometry over.
+    pub zm_written_over: usize,
 }
 
 /// An existing feature table; its read connection is never reused for writes.
@@ -303,7 +309,7 @@ impl EditTable {
         let reserved_high_water = if edits.inserts.is_empty() { 0 } else { residents.keys().copied().max().unwrap_or(0).max(0) };
         // Residents already gone (deleted elsewhere since loading) aren't evicted by this save.
         let absent_before = self.missing_keys(&tx, &residents.keys().copied().collect::<Vec<_>>())?;
-        let feature_writes = watch_feature_writes(&tx, self.table(), self.key(), residents)?;
+        let feature_writes = watch_feature_writes(&tx, self.table(), self.key(), self.geometry_column(), residents)?;
         let mut direct_changes = 0_u64;
         let mut saved = Saved::default();
         let mut targets = Vec::new();
@@ -343,9 +349,9 @@ impl EditTable {
         let mut utc_dates = vec![0usize; fields.len()];
         let mut fine_dates = vec![0usize; fields.len()];
         let (mut unread_dates, mut rounded_dates, mut not_utf8) = (Vec::new(), Vec::new(), Vec::new());
-        // The stored geometry, hashed, of each updated row read with only some of its parts or with
-        // an infinite height or measure.
-        let mut lossy_before = HashMap::new();
+        // The geometry, hashed, the save wrote in each updated or new row, or left there.
+        let mut own_geometry = HashMap::with_capacity(edits.updates.len() + edits.inserts.len());
+        let mut zm_written_over = 0usize;
         let mut zm_left_out = HashMap::new();
         for (f, _) in &edits.updates {
             let row = current.get(&f.id.cast_signed()).ok_or_else(|| self.shape_error())?;
@@ -366,26 +372,39 @@ impl EditTable {
                 }
             }
             let old = ValueRef::from(row.get(geom).ok_or_else(|| self.shape_error())?);
-            let (stored, part, infinite) = self.geometry(old, how).map_err(|why| self.unread(f.id, how, why))?;
-            if part || infinite {
-                lossy_before.insert(f.id.cast_signed(), fingerprint(std::iter::once(old)));
-            }
+            let mut left_there = fingerprint(std::iter::once(old));
+            let (stored, mut part, _) = self.geometry(old, how).map_err(|why| self.unread(f.id, how, why))?;
             let (stored, held) = stored.map(Shape::into_parts).unzip();
-            let held = held.flatten();
+            let mut held = held.flatten();
             let given = f.as_row().zm();
-            let zm = self.storable(given, held.as_ref())?;
-            if let Some(kinds) = left_out(given, zm.as_deref()) {
-                zm_left_out.insert(f.id, kinds);
-            }
+            let mut zm = self.storable(given, held.as_ref())?;
             // Without any, as a layer saved by a RustGIS that read none has them, the row's own stay
             // as they are while its places do.
             let geometry_changed = stored != f.geometry || zm.is_some() && zm.as_deref() != held.as_ref();
             spatial_changed |= geometry_changed;
+            // The write of an earlier row can have set off a trigger that changed this one: what it
+            // holds now is what this write replaces.
+            if geometry_changed
+                && feature_writes.wrote_geometry(f.id.cast_signed())?
+                && let Some(now) = self.stored_geometry(&tx, f.id.cast_signed())?
+            {
+                let (now, now_part, _) = self.geometry(ValueRef::from(&now), how).map_err(|why| self.unread(f.id, how, why))?;
+                let now = now.and_then(|shape| shape.into_parts().1);
+                zm = self.storable(given, now.as_ref())?;
+                let given_since = now.as_ref().filter(|now| Some(*now) != held.as_ref());
+                zm_written_over += usize::from(given_since.is_some_and(|now| now.lost_in(zm.as_deref())));
+                (held, part) = (now, now_part);
+            }
+            if let Some(kinds) = left_out(given, zm.as_deref()) {
+                zm_left_out.insert(f.id, kinds);
+            }
             if geometry_changed {
                 let blob = self.geometry_blob(f.geometry.as_ref(), zm.as_deref(), Some((f.id, held.as_ref(), part)), how)?;
+                left_there = fingerprint(std::iter::once(ValueRef::from(&blob)));
                 sets.push(format!("{} = ?", quote(self.geometry_column())));
                 args.push(blob);
             }
+            own_geometry.insert(f.id.cast_signed(), left_there);
             if sets.is_empty() {
                 saved.unchanged += 1;
                 continue;
@@ -457,6 +476,7 @@ impl EditTable {
             high_water = new_key;
             let mut names = vec![pk.clone()];
             let mut args = vec![Sql::Integer(new_key)];
+            let mut geometry = fingerprint(std::iter::once(ValueRef::Null));
             if let Some(g) = &f.geometry {
                 let given = f.as_row().zm();
                 let zm = self.storable(given, None)?;
@@ -464,9 +484,11 @@ impl EditTable {
                     zm_left_out.insert(new_key.cast_unsigned(), kinds);
                 }
                 let blob = self.geometry_blob(Some(g), zm.as_deref(), None, how)?;
+                geometry = fingerprint(std::iter::once(ValueRef::from(&blob)));
                 names.push(quote(self.geometry_column()));
                 args.push(blob);
             }
+            own_geometry.insert(new_key, geometry);
             for &(i, c) in &targets {
                 let attr = f.attrs.get(i).unwrap_or(&Value::Null);
                 if *attr != Value::Null {
@@ -478,7 +500,11 @@ impl EditTable {
             }
             feature_writes.expect_insert(new_key)?;
             let sql = format!("INSERT INTO {table} ({}) VALUES ({})", names.join(", "), vec!["?"; names.len()].join(", "));
-            direct_changes += tx.execute(&sql, params_from_iter(args)).map_err(err)? as u64;
+            let inserted = tx.execute(&sql, params_from_iter(args)).map_err(err)?;
+            if inserted == 0 {
+                feature_writes.insert_ignored(new_key)?;
+            }
+            direct_changes += inserted as u64;
             let key = new_key;
             saved.inserted.push((f.id, key.cast_unsigned()));
         }
@@ -514,6 +540,7 @@ impl EditTable {
         replaced.dedup();
         saved.deleted = edits.deletes.iter().filter(|(k, _)| !rows.contains_key(&k.cast_signed())).count();
         let mut features = Vec::with_capacity(keys.len());
+        let mut geometry_changed = HashSet::new();
         let mut part_kept = 0usize;
         let mut notes = crate::loss::Notes::new();
         let originals = edits
@@ -533,8 +560,12 @@ impl EditTable {
                 (_, Unread::NoMemory) => wkb::no_memory_for_zm(),
                 _ => DataError::Format(format!("row {k}: its stored geometry can't be read, so nothing was saved")),
             })?;
+            let own = own_geometry.get(&k).map(|own| *own == fingerprint(std::iter::once(read_back)));
+            if !own.map_or_else(|| feature_writes.wrote_geometry(k).map(|wrote| !wrote), Ok)? {
+                geometry_changed.insert(k.cast_unsigned());
+            }
             // Said at the load, unless the save (a trigger) replaced it.
-            if (part || infinite) && lossy_before.get(&k) != Some(&fingerprint(std::iter::once(read_back))) {
+            if (part || infinite) && own != Some(true) {
                 part_kept += usize::from(part);
                 notes.count_infinite_zm(infinite.into());
             }
@@ -630,6 +661,8 @@ impl EditTable {
             part_kept,
             notes,
             zm_left_out,
+            geometry_changed,
+            zm_written_over,
         }))
     }
 
@@ -834,6 +867,12 @@ impl EditTable {
         Ok(missing)
     }
 
+    /// The geometry the row `key` holds now, as stored; `None` without the row.
+    fn stored_geometry(&self, conn: &Connection, key: i64) -> Result<Option<Sql>> {
+        let sql = format!("SELECT {} FROM {} WHERE {} = ?1", quote(self.geometry_column()), quote(self.table()), quote(self.key()));
+        conn.query_row(&sql, [key], |r| r.get(0)).optional().map_err(err)
+    }
+
     fn fetch_rows(&self, conn: &Connection, columns: &[String], key: usize, keys: &[i64]) -> Result<HashMap<i64, Vec<Sql>>> {
         let mut out = HashMap::new();
         for chunk in keys.chunks(CHUNK) {
@@ -871,6 +910,8 @@ struct ResidentWrite {
     awaited: bool,
     changed: bool,
     replaced: bool,
+    /// Its geometry was written, by the save or a trigger, to other than it was.
+    geometry: bool,
 }
 
 struct FeatureWrites {
@@ -905,6 +946,21 @@ impl FeatureWrites {
         Ok(keys)
     }
 
+    /// Whether a write gave the resident `key` another geometry, or made its row anew.
+    fn wrote_geometry(&self, key: i64) -> Result<bool> {
+        let residents = self.residents.lock().map_err(|_| DataError::Format("GeoPackage write observer poisoned".into()))?;
+        Ok(residents.get(&key).is_some_and(|w| w.geometry))
+    }
+
+    /// The save's insert of `key` wrote no row (`RAISE(IGNORE)`), so a row under it is a trigger's.
+    fn insert_ignored(&self, key: i64) -> Result<()> {
+        let mut residents = self.residents.lock().map_err(|_| DataError::Format("GeoPackage write observer poisoned".into()))?;
+        if let Some(write) = residents.get_mut(&key) {
+            write.replaced = true;
+        }
+        Ok(())
+    }
+
     /// Residents no write was observed on.
     fn unmarked(&self) -> Result<Vec<i64>> {
         let residents = self.residents.lock().map_err(|_| DataError::Format("GeoPackage write observer poisoned".into()))?;
@@ -930,7 +986,13 @@ fn count_utc(counts: &mut [usize], fine: &mut [usize], i: usize, attr: &Value, t
     }
 }
 
-fn watch_feature_writes(conn: &Connection, table: &str, key: &str, residents: HashMap<i64, ResidentWrite>) -> Result<Arc<FeatureWrites>> {
+fn watch_feature_writes(
+    conn: &Connection,
+    table: &str,
+    key: &str,
+    geometry: &str,
+    residents: HashMap<i64, ResidentWrite>,
+) -> Result<Arc<FeatureWrites>> {
     let state = Arc::new(FeatureWrites {
         count: AtomicU64::new(0),
         added: AtomicU64::new(0),
@@ -939,7 +1001,7 @@ fn watch_feature_writes(conn: &Connection, table: &str, key: &str, residents: Ha
         residents: Mutex::new(residents),
     });
     let observed = state.clone();
-    conn.create_scalar_function("rustgis_feature_write", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS, move |ctx| {
+    conn.create_scalar_function("rustgis_feature_write", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS, move |ctx| {
         if !observed.allowed.load(Ordering::Relaxed) {
             return Err(rusqlite::Error::UserFunctionError(Box::new(std::io::Error::other(
                 "metadata or spatial-index triggers cannot change feature rows after the saved snapshot",
@@ -948,6 +1010,7 @@ fn watch_feature_writes(conn: &Connection, table: &str, key: &str, residents: Ha
         observed.count.fetch_add(1, Ordering::Relaxed);
         let old = ctx.get::<Option<i64>>(0)?;
         let new = ctx.get::<Option<i64>>(1)?;
+        let geometry = ctx.get::<bool>(2)?;
         match (old, new) {
             (None, Some(_)) => observed.added.fetch_add(1, Ordering::Relaxed),
             (Some(_), None) => observed.deleted.fetch_add(1, Ordering::Relaxed),
@@ -960,6 +1023,7 @@ fn watch_feature_writes(conn: &Connection, table: &str, key: &str, residents: Ha
         for key in old.into_iter().chain(new) {
             if let Some(write) = residents.get_mut(&key) {
                 write.changed = true;
+                write.geometry |= geometry;
             }
         }
         if let Some(key) = new
@@ -974,14 +1038,17 @@ fn watch_feature_writes(conn: &Connection, table: &str, key: &str, residents: Ha
     // Connection-local observers see file-owned triggers without growing beyond resident keys.
     let table = quote(table);
     let key = quote(key);
-    for (event, old, new) in [
-        ("INSERT", "NULL".to_string(), format!("NEW.{key}")),
-        ("UPDATE", format!("OLD.{key}"), format!("NEW.{key}")),
-        ("DELETE", format!("OLD.{key}"), "NULL".to_string()),
+    let geometry = quote(geometry);
+    // A row under another key than it had is another row there, whatever its geometry.
+    let moved = format!("OLD.{key} IS NOT NEW.{key} OR OLD.{geometry} IS NOT NEW.{geometry}");
+    for (event, old, new, geometry) in [
+        ("INSERT", "NULL".to_string(), format!("NEW.{key}"), "1"),
+        ("UPDATE", format!("OLD.{key}"), format!("NEW.{key}"), moved.as_str()),
+        ("DELETE", format!("OLD.{key}"), "NULL".to_string(), "1"),
     ] {
         conn.execute_batch(&format!(
             "CREATE TEMP TRIGGER rustgis_observe_{event} AFTER {event} ON main.{table}
-             BEGIN SELECT rustgis_feature_write({old}, {new}); END;"
+             BEGIN SELECT rustgis_feature_write({old}, {new}, {geometry}); END;"
         ))
         .map_err(err)?;
     }

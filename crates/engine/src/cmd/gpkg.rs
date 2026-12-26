@@ -330,6 +330,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         let not_utf8 = saved_rows.not_utf8;
         let unread_dates = saved_rows.unread_dates;
         let part_kept = saved_rows.part_kept;
+        let zm_written_over = saved_rows.zm_written_over;
         let read_back = saved_rows.notes;
         let rows_written = (saved_rows.rows_added, saved_rows.rows_removed);
         let mut without_zm = saved_rows.zm_left_out;
@@ -373,15 +374,16 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 let Some(mut row) = stored.remove(&local.id()) else { continue };
                 geometry_changed |= row.as_row().geometry() != local.geometry();
                 // Heights and measures the table wasn't given stay in the layer, as values it has no
-                // column for do. A row a trigger replaced under the same key, or whose geometry a
-                // trigger changed, has the table's instead: what the layer's row had and it doesn't
-                // is said.
+                // column for do, where the table's geometry is the one the save wrote or left. A row a
+                // trigger replaced under the same key, or whose geometry one changed, is as the table
+                // has it: a value the layer's row had that is gone or another now is said.
                 let left_out = match submitted.contains(&local.id()) {
                     true => without_zm.get(&local.id()).copied().unwrap_or_default(),
                     false => (z == 0, m == 0),
                 };
                 let replaced = saved_rows.replaced.binary_search(&local.id()).is_ok();
-                let zm = row.take_left_out_zm(local, left_out, replaced);
+                let as_saved = !replaced && !saved_rows.geometry_changed.contains(&local.id());
+                let zm = row.take_left_out_zm(local, left_out, as_saved);
                 if zm.lost {
                     *(if replaced { &mut replaced_zm } else { &mut moved_zm }) += 1;
                 }
@@ -459,6 +461,15 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 rustgis_data::loss::LossCode::DroppedZm,
                 format!(
                     "{}: {replaced_zm} feature(s) lost the Z or M values (heights or measures) they had in the project's layer: a trigger replaced them with a new row as it was saved",
+                    super::saved_target(&name, table)
+                ),
+            ));
+        }
+        if zm_written_over > 0 {
+            s.say(rustgis_data::loss::Note::loss(
+                rustgis_data::loss::LossCode::DroppedZm,
+                format!(
+                    "{}: {zm_written_over} feature(s) lost the Z or M values (heights or measures) a trigger gave them as another feature was saved: the save then wrote the layer's geometry over them",
                     super::saved_target(&name, table)
                 ),
             ));

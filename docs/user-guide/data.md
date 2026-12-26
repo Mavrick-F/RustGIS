@@ -768,7 +768,9 @@ is rounded to the nearest millisecond, and a notice says each. A stored date tha
 unless that value is edited. If a DELETE trigger recreates
 a target row, that stored row reappears in the layer and is not counted as deleted. If triggers
 change or remove other rows already loaded in the layer, those rows are refreshed or removed
-before the next edits; rows outside the load are not added.
+before the next edits; rows outside the load are not added. The layer takes the geometry a trigger
+gave a row with the heights and measures it has in the table, and a notice counts the features that
+lost some to a trigger ([`dropped.zm`](loss-codes.md#dropped.zm)).
 
 New-feature saves also check the table's persisted `last_change` revision. If it changed since
 the layer was loaded, the save is refused rather than risking duplicate inserts from an older

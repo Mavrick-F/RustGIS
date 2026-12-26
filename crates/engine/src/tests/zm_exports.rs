@@ -562,6 +562,202 @@ fn a_trigger_stripping_saved_heights_is_said_beside_measures_left_out() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A GeoPackage point or line geometry in longitude/latitude, with a height for each vertex when
+/// `z` is given.
+fn stored(line: bool, places: &[[f64; 2]], z: Option<&[f64]>) -> Vec<u8> {
+    let mut b = b"GP\0\x01".to_vec();
+    b.extend(4326i32.to_le_bytes());
+    b.push(1);
+    b.extend((1 + u32::from(line) + if z.is_some() { 1000 } else { 0 }).to_le_bytes());
+    if line {
+        b.extend((places.len() as u32).to_le_bytes());
+    }
+    for (i, place) in places.iter().enumerate() {
+        place.iter().chain(z.and_then(|z| z.get(i))).for_each(|v| b.extend(v.to_le_bytes()));
+    }
+    b
+}
+
+/// Saves edits to a table `t` of `geometry`, declared with heights or without, whose triggers are
+/// `triggers`: its rows are given as stored, and the SQL can take a blob from `aside`. Returns the
+/// session, the layer and what the save said.
+fn saved_past_triggers(
+    name: &str,
+    (geometry, declared): (&str, i64),
+    rows: &[Vec<u8>],
+    aside: &[Vec<u8>],
+    triggers: &str,
+    edit: impl FnOnce(&mut Session, u32),
+) -> (Session, u32, Vec<String>) {
+    let dir = dir(name);
+    let path = dir.join("t.gpkg");
+    let kind = if geometry == "POINT" { GeometryType::Point } else { GeometryType::Polyline };
+    let mut ds = Dataset::new("t", kind, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
+    let place = if geometry == "POINT" {
+        Geometry::Point(Coord::new(1.0, 1.0))
+    } else {
+        Geometry::Line(vec![vec![Coord::new(1.0, 1.0), Coord::new(2.0, 2.0)]])
+    };
+    rows.iter().for_each(|_| ds.push(Some(place.clone()), vec![rustgis_data::Value::Text("a".into())]));
+    rustgis_data::io::write_path(&ds, &path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let key: String = conn.query_row("SELECT name FROM pragma_table_info('t') WHERE pk = 1", [], |r| r.get(0)).unwrap();
+    let geom: String = conn.query_row("SELECT column_name FROM gpkg_geometry_columns WHERE table_name = 't'", [], |r| r.get(0)).unwrap();
+    // The spatial index's own triggers need functions only a GeoPackage reader has.
+    let index: Vec<String> = {
+        let mut st = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 't'").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    index.iter().for_each(|t| conn.execute_batch(&format!("DROP TRIGGER \"{t}\"")).unwrap());
+    conn.execute("UPDATE gpkg_geometry_columns SET geometry_type_name = ?1, z = ?2", rusqlite::params![geometry, declared]).unwrap();
+    for (i, row) in rows.iter().enumerate() {
+        conn.execute(&format!(r#"UPDATE t SET "{geom}" = ?1 WHERE "{key}" = ?2"#), rusqlite::params![row, i as i64 + 1]).unwrap();
+    }
+    conn.execute_batch("CREATE TABLE aside (id INTEGER PRIMARY KEY, blob BLOB)").unwrap();
+    aside.iter().for_each(|blob| assert_eq!(conn.execute("INSERT INTO aside (blob) VALUES (?1)", [blob]).unwrap(), 1));
+    conn.execute_batch(&triggers.replace("{key}", &format!("\"{key}\"")).replace("{geom}", &format!("\"{geom}\""))).unwrap();
+    drop(conn);
+    let mut s = Session::new(Project::default());
+    let id = s.run("gpkg.addLayer", &json!({"path": path, "table": "t", "name": "T"})).unwrap()["layer"].as_u64().unwrap() as u32;
+    s.map_mut().editing.settings.enabled = true;
+    edit(&mut s, id);
+    let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
+    let _ = std::fs::remove_dir_all(dir);
+    (s, id, said)
+}
+
+fn heights_of(s: &Session, id: u32, row: usize) -> Option<Vec<f64>> {
+    s.map().layer(id).unwrap().dataset.features.zm(row).and_then(Zm::z).map(<[f64]>::to_vec)
+}
+
+fn raise(s: &mut Session, id: u32, row: usize, z: &[f64]) {
+    let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
+    let raised = Shape::with_zm(features.geometry(row).unwrap().clone(), Zm::new(Some(z.to_vec()), None).unwrap()).unwrap();
+    features.set_shape(row, Some(raised), &mut ZmDrops::default());
+}
+
+fn rename(s: &mut Session, row: usize, name: &str) {
+    s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": "name", "value": name})).unwrap();
+}
+
+/// A trigger that moves a saved line and changes its heights, leaving as many vertices with one as
+/// before: the heights that are gone are said (#5904).
+#[test]
+fn a_trigger_moving_a_line_and_its_heights_is_said() {
+    let nan = f64::NAN;
+    let line = |x: f64, z: [f64; 3]| stored(true, &[[x, 1.0], [2.0, 2.0], [3.0, 3.0]], Some(&z));
+    let (s, id, said) = saved_past_triggers(
+        "trigger-moved",
+        ("LINESTRING", 1),
+        &[line(1.0, [1.0, 2.0, nan])],
+        &[line(1.5, [1.0, nan, 3.0])],
+        "CREATE TRIGGER own AFTER UPDATE OF name ON t BEGIN UPDATE t SET {geom} = (SELECT blob FROM aside); END;",
+        |s, _| rename(s, 0, "b"),
+    );
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("changed their geometry"), "{said:?}");
+    let z = heights_of(&s, id, 0).unwrap();
+    assert!(z[0] == 1.0 && z[1].is_nan() && z[2] == 3.0, "{z:?}");
+}
+
+/// A trigger that inserts a row under the key of a row being saved and has the save's own insert
+/// ignored: the layer's height isn't put on the trigger's row, and is said lost (#5904).
+#[test]
+fn a_trigger_inserting_a_row_in_the_saved_ones_place_is_said() {
+    let flat = stored(false, &[[1.0, 1.0]], None);
+    let (s, id, said) = saved_past_triggers(
+        "trigger-instead",
+        ("POINT", 0),
+        std::slice::from_ref(&flat),
+        &[],
+        "CREATE TRIGGER own BEFORE INSERT ON t WHEN NEW.name = 'go' BEGIN
+            INSERT INTO t ({key}, {geom}, name) VALUES (NEW.{key}, NEW.{geom}, 'instead');
+            SELECT RAISE(IGNORE);
+        END;",
+        |s, id| {
+            s.run("edit.addFeature", &json!({"layer": "T", "geometry": {"type": "Point", "coordinates": [1.0, 1.0]}})).unwrap();
+            raise(s, id, 1, &[9.0]);
+            rename(s, 1, "go");
+        },
+    );
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("a trigger replaced them"), "{said:?}");
+    assert_eq!((s.map().layer(id).unwrap().dataset.features.len(), heights_of(&s, id, 1)), (2, None));
+}
+
+/// A table declared without heights whose rows have them: a trigger that strips those of a row the
+/// save didn't touch is said, and the layer has the row as the table does (#5904).
+#[test]
+fn a_trigger_stripping_another_rows_heights_is_said() {
+    let point = |z: Option<f64>| stored(false, &[[1.0, 1.0]], z.as_ref().map(std::slice::from_ref));
+    let (s, id, said) = saved_past_triggers(
+        "trigger-strip-other",
+        ("POINT", 0),
+        &[point(Some(5.0)), point(Some(6.0))],
+        &[point(None)],
+        "CREATE TRIGGER own AFTER UPDATE OF name ON t WHEN NEW.{key} = 1 BEGIN
+            UPDATE t SET {geom} = (SELECT blob FROM aside) WHERE {key} = 2; END;",
+        |s, _| rename(s, 0, "b"),
+    );
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("changed their geometry"), "{said:?}");
+    assert_eq!((heights_of(&s, id, 0), heights_of(&s, id, 1)), (Some(vec![5.0]), None));
+}
+
+/// A save of one row whose trigger gives a later row of the same save a height: written over by
+/// the layer's, which is said, and refused when the layer has none to put there, as any edited
+/// shape without the heights its row has (#5904).
+#[test]
+fn a_trigger_changing_a_row_the_save_writes_next_is_said() {
+    let point = |z: f64| stored(false, &[[1.0, 1.0]], Some(&[z]));
+    let trigger = "CREATE TRIGGER own AFTER UPDATE OF name ON t WHEN NEW.{key} = 1 BEGIN
+        UPDATE t SET {geom} = (SELECT blob FROM aside) WHERE {key} = 2; END;";
+    let (s, id, said) = saved_past_triggers("trigger-next", ("POINT", 1), &[point(5.0), point(6.0)], &[point(7.0)], trigger, |s, id| {
+        rename(s, 0, "b");
+        raise(s, id, 1, &[8.0]);
+    });
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("wrote the layer's geometry over them"),
+        "{said:?}"
+    );
+    assert_eq!(heights_of(&s, id, 1), Some(vec![8.0]));
+    // Only its name edited, the trigger's height stays in the table, and the layer takes it.
+    let (s, id, said) =
+        saved_past_triggers("trigger-next-name", ("POINT", 1), &[point(5.0), point(6.0)], &[point(7.0)], trigger, |s, _| {
+            rename(s, 0, "b");
+            rename(s, 1, "c");
+        });
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("changed their geometry"), "{said:?}");
+    assert_eq!(heights_of(&s, id, 1), Some(vec![7.0]));
+}
+
+/// A trigger that stamps every row's name leaves their geometry alone: heights only the layer has
+/// stay in it, of the saved row and of the others, and only the saved row's are said to (#5904).
+#[test]
+fn a_trigger_leaving_geometry_alone_loses_no_heights() {
+    let flat = stored(false, &[[1.0, 1.0]], None);
+    let (mut s, id, said) = saved_past_triggers(
+        "trigger-stamp",
+        ("POINT", 0),
+        &[flat.clone(), flat],
+        &[],
+        "CREATE TRIGGER own AFTER UPDATE OF name ON t WHEN NEW.name = 'go' BEGIN UPDATE t SET name = 'stamped'; END;",
+        |s, id| {
+            // Saved before, so the next save doesn't write it.
+            raise(s, id, 1, &[6.0]);
+            s.run("gpkg.saveEdits", &json!({"layer": "T"})).unwrap();
+            raise(s, id, 0, &[5.0]);
+            rename(s, 0, "go");
+        },
+    );
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("stay in the project's layer"), "{said:?}");
+    assert_eq!((heights_of(&s, id, 0), heights_of(&s, id, 1)), (Some(vec![5.0]), Some(vec![6.0])));
+    assert_eq!(s.run("gpkg.pendingEdits", &json!({"layer": "T"})).unwrap()["updates"], 0);
+}
+
 /// Deleting a row with heights ourselves must not be counted as a trigger removing it (#5788).
 #[test]
 fn user_deleted_row_with_heights_is_not_counted_as_trigger_removed() {
