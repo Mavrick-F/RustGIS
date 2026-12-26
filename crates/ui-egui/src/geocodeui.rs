@@ -306,12 +306,15 @@ pub fn find_place(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     let mut go = false;
     ui.horizontal(|ui| {
         let r = ui.add(egui::TextEdit::singleline(&mut app.dialogs.a).hint_text(tl!("A place or an address")).desired_width(330.0));
-        // Focus the box when the dialog opens, not every frame (the Server box is typed in too).
+        // Read before the focus is taken back below: Enter gives it up.
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        // Take the focus whenever nothing has it: on opening, and after Enter. A box in use, such as
+        // the Server box, keeps it.
         if ui.memory(|m| m.focused().is_none()) {
             r.request_focus();
         }
-        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if ui.add_enabled(!app.ui.geocode.searching, egui::Button::new(tl!("Search"))).clicked() || enter {
+        let idle = !app.ui.geocode.searching;
+        if ui.add_enabled(idle, egui::Button::new(tl!("Search"))).clicked() || (enter && idle) {
             go = true;
         }
     });
@@ -795,6 +798,37 @@ mod tests {
         assert_eq!(attribution(&st, "nominatim"), osm);
         assert_eq!(attribution(&st, "locatieserver"), pdok);
         assert_eq!(attribution(&st, "census"), census);
+    }
+
+    /// Enter in the place box searches, as Search does, and leaves the box ready to type in;
+    /// pressed again while that search is out, it starts no other (#5940).
+    #[test]
+    fn enter_in_the_place_box_searches() {
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 500.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                find_place(app, ui);
+            },
+            RustGisApp::with_sample(),
+        );
+        let app = h.state_mut();
+        app.dialogs.open("findPlace", &app.session).unwrap();
+        app.dialogs.a = "Paris".into();
+        // Nothing listens here: no request leaves the machine.
+        app.dialogs.b = "http://127.0.0.1:1".into();
+        h.step();
+        h.step();
+        h.key_press(egui::Key::Enter);
+        h.step();
+        let first = h.state().ui.geocode.search.as_ref().map(|(_, slot)| slot.clone()).expect("Enter searched");
+        assert!(h.state().ui.geocode.searching);
+        h.step();
+        h.event(egui::Event::Text("x".into()));
+        h.step();
+        assert!(h.state().dialogs.a.contains('x'), "the place box keeps the focus: {}", h.state().dialogs.a);
+        h.key_press(egui::Key::Enter);
+        h.step();
+        let now = h.state().ui.geocode.search.as_ref().map(|(_, slot)| slot.clone()).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &now), "a search is already out");
     }
 
     /// A search's places land with the kind of geocoder that found them.
