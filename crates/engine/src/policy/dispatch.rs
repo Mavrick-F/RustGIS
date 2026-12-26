@@ -1054,6 +1054,23 @@ impl Session {
                             return Err("the planned dataset was not produced by its approved tool".into());
                         }
                     }
+                    Target::MadeDataset { map, name } => {
+                        let layer = self
+                            .project
+                            .maps
+                            .iter()
+                            .find(|m| m.instance_id() == *map)
+                            .and_then(|m| m.layer_by_name(name).map(|l| LayerKey::of(m, l)));
+                        let made = match layer {
+                            Some(key) => cursor.made_layers.contains(&key),
+                            None => crate::project::find_table(&self.project.tables, name)
+                                .and_then(|i| self.project.tables.get(i))
+                                .is_some_and(|t| t.id > cursor.plan.last_table && cursor.made_tables.contains(&t.id)),
+                        };
+                        if !made {
+                            return Err("the planned dataset was not made by this run".into());
+                        }
+                    }
                     Target::MadeTable(name) => {
                         if !crate::project::find_table(&self.project.tables, name)
                             .and_then(|i| self.project.tables.get(i))

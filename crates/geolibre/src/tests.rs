@@ -1279,6 +1279,284 @@ fn pca_numbered_rasters_all_come_back_in_numeric_order() {
     );
 }
 
+/// Principal Component Analysis or its inverse, as the runner's manifest declares them: wbcore
+/// guesses `pca_report` a JSON file input from the word "JSON" in its description.
+fn pca_manifest(id: &str) -> Value {
+    let mut params = vec![
+        json!({"name": "inputs", "io_role": "input", "data_kind": "raster", "required": true, "schema": {"cardinality": "multiple"}}),
+        json!({"name": "output", "io_role": "output", "data_kind": "raster", "schema": {"kind": "output"}}),
+    ];
+    if id == "inverse_pca" {
+        params.push(json!({"name": "pca_report", "io_role": "input", "data_kind": "json", "required": true,
+            "description": "JSON report string from PCA.",
+            "schema": {"kind": "input", "mode": "existing", "dataset": {"kind": "json"}, "cardinality": "single"}}));
+    }
+    let name = if id == "inverse_pca" { "Inverse PCA" } else { "Principal Component Analysis" };
+    json!({"id": id, "display_name": name, "category": "Raster", "params": params})
+}
+
+/// A three-band report whose matrices are not symmetric, so a transposed table shows.
+fn three_band_report() -> Value {
+    json!({
+        "num_images": 3, "num_components": 2, "standardized": false,
+        "eigenvalues": [3.0, 2.0, 1.0],
+        "explained_variances": [50.0, 33.25, 16.75],
+        "cumulative_variances": [50.0, 83.25, 100.0],
+        "eigenvectors": [[0.6, 0.8, 0.0], [-0.8, 0.6, 0.0], [0.0, 0.0, 1.0]],
+        "factor_loadings": [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]],
+    })
+}
+
+/// A finished PCA run named `PC` whose runner printed `report`.
+fn finish_pca(inputs: &dyn Inputs, report: &str) -> ToolResult {
+    let (spec, meta) = spec_of(&pca_manifest("principal_component_analysis")).unwrap();
+    let job = prepare_with(&spec, &meta, inputs, &json!({"inputs": "dem;dem;dem", "output": "PC"})).unwrap();
+    let line = json!({"report": report}).to_string();
+    finish(&job, &mut [], &[line], None)
+}
+
+fn tables(result: &ToolResult) -> Vec<&Dataset> {
+    let Output::Layers(layers) = &result.output else { panic!("layers") };
+    layers.iter().filter_map(|l| if let OutputLayer::Table(t) = l { Some(t) } else { None }).collect()
+}
+
+/// The fixture's rasters and one standalone table, its first row selected.
+struct WithTable<'a>(&'a Fixture, &'a Dataset);
+
+impl Inputs for WithTable<'_> {
+    fn dataset(&self, layer: &str) -> Option<&Dataset> {
+        (layer == self.1.name).then_some(self.1)
+    }
+    fn selection(&self, _: &str) -> &[usize] {
+        &[0]
+    }
+    fn raster(&self, layer: &str) -> Option<RasterInput<'_>> {
+        self.0.raster(layer)
+    }
+}
+
+/// PCA's report comes back as a table, which Inverse PCA's `pca_report` takes by name (#5394):
+/// as a message it was replaced by diagnostics redaction, so nothing could be given to it.
+#[test]
+fn pca_report_comes_back_as_a_table_inverse_pca_reads() {
+    let f = Fixture::new();
+    let result = finish_pca(&f, &three_band_report().to_string());
+    let made = tables(&result);
+    assert_eq!(made.len(), 1, "one table: {:?}", result.messages);
+    let table = made[0];
+    assert_eq!(table.name, "PC report");
+    assert_eq!(
+        table.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        [
+            "component",
+            "eigenvalue",
+            "explained_variance_percent",
+            "cumulative_variance_percent",
+            "eigenvector_band1",
+            "eigenvector_band2",
+            "eigenvector_band3",
+            "loading_band1",
+            "loading_band2",
+            "loading_band3",
+        ]
+    );
+    let rows: Vec<Vec<f64>> =
+        (0..table.features.len()).map(|r| (0..table.fields.len()).map(|c| table.value(r, c).as_f64().unwrap()).collect()).collect();
+    assert_eq!(
+        rows,
+        [
+            [1.0, 3.0, 50.0, 50.0, 0.6, 0.8, 0.0, 1.0, 4.0, 7.0],
+            [2.0, 2.0, 33.25, 83.25, -0.8, 0.6, 0.0, 2.0, 5.0, 8.0],
+            [3.0, 1.0, 16.75, 100.0, 0.0, 0.0, 1.0, 3.0, 6.0, 9.0],
+        ]
+    );
+    let said = "Principal Component Analysis: the report is in the table 'PC report'. To reverse the components, give Inverse PCA that name in 'pca_report'";
+    assert_eq!(result.messages, [said]);
+    assert_eq!(rustgis_data::diagnostics::redact(said), said);
+    assert!(result.losses.is_empty(), "{:?}", result.losses);
+
+    // A second run doesn't take the first report's place.
+    let again = finish_pca(&WithTable(&f, table), &three_band_report().to_string());
+    assert_eq!(tables(&again)[0].name, "PC report 2");
+    assert!(again.messages.iter().any(|m| m.contains("'PC report' is now 'PC report 2'")), "{:?}", again.messages);
+
+    let (spec, meta) = spec_of(&pca_manifest("inverse_pca")).unwrap();
+    let param = spec.params.iter().find(|p| p.name == "pca_report").unwrap();
+    assert_eq!(param.kind, ParamKind::Text, "text the runner parses, not a file or layer to stage");
+    let help = param.help;
+    assert_eq!(help, "JSON report string from PCA. Or the name of the report table Principal Component Analysis added.");
+    let inverse = |table: &Dataset, report: &str| {
+        prepare_with(&spec, &meta, &WithTable(&f, table), &json!({"inputs": "dem;dem;dem", "pca_report": report}))
+    };
+    let passed = |report: &str| {
+        let args = inverse(table, report).unwrap().argv("/work");
+        args.iter().find_map(|a| a.strip_prefix("--pca_report=")).unwrap().to_string()
+    };
+    // Every row is read, whatever is selected.
+    let from_table: Value = serde_json::from_str(&passed("PC report")).unwrap();
+    assert_eq!(from_table, json!({"eigenvectors": three_band_report()["eigenvectors"]}));
+    let text = r#" {"eigenvectors": [[1, 0], [0, 1]]}"#;
+    assert_eq!(passed(text), text);
+
+    assert_eq!(
+        inverse(table, "PC repot").unwrap_err(),
+        "Inverse PCA: there is no table named 'PC repot': give the report table Principal Component Analysis added, or its JSON report"
+    );
+    assert_eq!(inverse(&f.points, "pts").unwrap_err(), "Inverse PCA: 'pts' isn't a PCA report table: it has no 'eigenvector_band1' column");
+    let edited = |order: &[usize]| {
+        let mut edited = Dataset::new("edited", rustgis_data::GeometryType::None, table.fields.clone());
+        for &r in order {
+            edited.push(None, rows[r].iter().map(|&v| rustgis_data::Value::Float(v)).collect());
+        }
+        inverse(&edited, "edited").unwrap_err()
+    };
+    assert_eq!(
+        edited(&[0, 1]),
+        "Inverse PCA: 'edited' isn't a whole PCA report table: it needs one row for each of its 3 eigenvector columns"
+    );
+    assert_eq!(
+        edited(&[0, 2, 1]),
+        "Inverse PCA: 'edited' isn't a whole PCA report table: row 2 needs component 2 and a number in every eigenvector column"
+    );
+}
+
+/// A report that can't be made into a table is said as a loss and kept as the message it was, and
+/// a value the tool wrote as NaN (null in the report) is counted.
+#[test]
+fn a_pca_report_that_makes_no_table_or_loses_values_is_said() {
+    let f = Fixture::new();
+    let mut ragged = three_band_report();
+    ragged["eigenvectors"] = json!([[0.6, 0.8, 0.0], [-0.8, 0.6], [0.0, 0.0, 1.0]]);
+    let mut short = three_band_report();
+    short["cumulative_variances"] = json!([50.0]);
+    let too_wide = json!({"eigenvalues": vec![1.0; 513]});
+    let mut unlisted = three_band_report();
+    unlisted["eigenvalues"] = json!("3, 2, 1");
+    for (report, why) in [
+        (ragged.to_string(), "the report's 'eigenvectors' doesn't match its 3 bands"),
+        (short.to_string(), "the report's 'cumulative_variances' doesn't match its 3 bands"),
+        (too_wide.to_string(), "the report has 513 bands, and a table is made for 1 to 512"),
+        ("not a report".to_string(), "the report isn't a JSON object"),
+        (json!({"eigenvectors": []}).to_string(), "the report has no 'eigenvalues' list"),
+        (unlisted.to_string(), "the report has no 'eigenvalues' list"),
+    ] {
+        let result = finish_pca(&f, &report);
+        assert!(tables(&result).is_empty(), "{why}");
+        let losses: Vec<_> = result.losses.iter().map(|l| (l.code, l.text.as_str())).collect();
+        let said = format!("Principal Component Analysis: no report table was made for Inverse PCA: {why}");
+        assert_eq!(losses, [(LossCode::DroppedValue, said.as_str())]);
+        assert!(result.messages.iter().any(|m| m.starts_with("Report: ")), "{:?}", result.messages);
+    }
+
+    let mut nan = three_band_report();
+    nan["eigenvalues"] = json!([3.0, null, 1.0]);
+    let result = finish_pca(&f, &nan.to_string());
+    assert!(tables(&result)[0].value(1, 1).is_null());
+    let losses: Vec<_> = result.losses.iter().map(|l| (l.code, l.text.as_str())).collect();
+    assert_eq!(
+        losses,
+        [(LossCode::DroppedValue, "PC report: 1 value the tool wrote as NaN or infinite in a column of numbers, read as empty")]
+    );
+}
+
+/// A report table is found under a name that starts like JSON, one with a gap in its eigenvector
+/// columns is refused, and a report Inverse PCA can't take is not offered to it (#5394).
+#[test]
+fn a_pca_report_table_is_read_whole_or_not_offered() {
+    let f = Fixture::new();
+    let result = finish_pca(&f, &three_band_report().to_string());
+    let table = tables(&result)[0];
+    let (spec, meta) = spec_of(&pca_manifest("inverse_pca")).unwrap();
+    let inverse =
+        |table: &Dataset| prepare_with(&spec, &meta, &WithTable(&f, table), &json!({"inputs": "dem;dem;dem", "pca_report": table.name}));
+
+    let mut braced = table.clone();
+    braced.name = "{PC} report".into();
+    let args = inverse(&braced).unwrap().argv("/work");
+    let passed = args.iter().find_map(|a| a.strip_prefix("--pca_report=")).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(passed).unwrap(), json!({"eigenvectors": three_band_report()["eigenvectors"]}));
+
+    // A report's JSON is never looked up, even where a table is named the same.
+    let text = r#"{"eigenvectors": [[1]]}"#;
+    let mut named_as_json = table.clone();
+    named_as_json.name = text.into();
+    let args = inverse(&named_as_json).unwrap().argv("/work");
+    assert_eq!(args.iter().find_map(|a| a.strip_prefix("--pca_report=")), Some(text));
+
+    // Without `eigenvector_band2`, one row would read as a whole report of one band.
+    let kept: Vec<usize> = (0..table.fields.len()).filter(|&c| table.fields[c].name != "eigenvector_band2").collect();
+    let mut gapped = Dataset::new("gapped", rustgis_data::GeometryType::None, kept.iter().map(|&c| table.fields[c].clone()).collect());
+    gapped.push(None, kept.iter().map(|&c| rustgis_data::Value::Float(table.value(0, c).as_f64().unwrap())).collect());
+    assert_eq!(inverse(&gapped).unwrap_err(), "Inverse PCA: 'gapped' isn't a whole PCA report table: its eigenvector columns skip a band");
+
+    let mut nan = three_band_report();
+    nan["eigenvectors"][1][2] = Value::Null;
+    let result = finish_pca(&f, &nan.to_string());
+    assert_eq!(tables(&result).len(), 1);
+    assert_eq!(
+        result.messages,
+        [
+            "Principal Component Analysis: the report is in the table 'PC report'. Inverse PCA can't use it: some of its eigenvector values are empty"
+        ]
+    );
+
+    // A report already structured as a JSON object (not a JSON-encoded string) is also made into a table.
+    let (pca_spec, pca_meta) = spec_of(&pca_manifest("principal_component_analysis")).unwrap();
+    let pca_job = prepare_with(&pca_spec, &pca_meta, &f, &json!({"inputs": "dem;dem;dem", "output": "PC"})).unwrap();
+    let object_line = json!({"report": three_band_report()}).to_string();
+    let object_result = finish(&pca_job, &mut [], &[object_line], None);
+    assert_eq!(tables(&object_result).len(), 1);
+    assert_eq!(tables(&object_result)[0].features.len(), 3);
+
+    // Oversized reports (both from a wide 200-band table and pasted JSON text) are refused before
+    // native spawn, and PCA completion notes the size limit instead of offering Inverse PCA.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let wide_n = 200;
+        let mut wide_fields = vec![rustgis_data::Field::new("component", rustgis_data::FieldType::Integer)];
+        wide_fields
+            .extend((1..=wide_n).map(|b| rustgis_data::Field::new(format!("{EIGENVECTOR_COLUMN}{b}"), rustgis_data::FieldType::Double)));
+        let mut wide = Dataset::new("wide", rustgis_data::GeometryType::None, wide_fields);
+        for r in 0..wide_n {
+            let mut row = Vec::with_capacity(wide_n + 1);
+            row.push(rustgis_data::Value::Int(r as i64 + 1));
+            row.extend((0..wide_n).map(|c| rustgis_data::Value::Float(if r == c { 1.0 } else { 0.123456789 })));
+            wide.push(None, row);
+        }
+        let table_err = inverse(&wide).unwrap_err();
+        assert!(
+            table_err.contains(&format!("past the {MAX_PCA_REPORT_ARG}-byte argument limit")),
+            "expected arg-limit refusal for 200-band table, got: {table_err}"
+        );
+        let oversized_json = format!(r#"{{"eigenvectors":[[{}]]}}"#, "0.1,".repeat(MAX_PCA_REPORT_ARG / 4 + 10) + "0.1");
+        let json_err = prepare_with(&spec, &meta, &f, &json!({"inputs": "dem;dem;dem", "pca_report": oversized_json})).unwrap_err();
+        assert!(
+            json_err.contains(&format!("past the {MAX_PCA_REPORT_ARG}-byte argument limit")),
+            "expected arg-limit refusal for oversized JSON report, got: {json_err}"
+        );
+
+        let wide_vec: Vec<f64> = (0..wide_n).map(|_| 0.123456789).collect();
+        let wide_mat: Vec<Vec<f64>> = (0..wide_n).map(|_| wide_vec.clone()).collect();
+        let wide_report = json!({
+            "eigenvalues": vec![1.0; wide_n],
+            "explained_variances": vec![0.5; wide_n],
+            "cumulative_variances": vec![100.0; wide_n],
+            "eigenvectors": wide_mat,
+            "factor_loadings": wide_mat,
+        });
+        let wide_result = finish_pca(&f, &wide_report.to_string());
+        assert_eq!(tables(&wide_result).len(), 1);
+        assert!(
+            wide_result.messages.iter().any(|m| {
+                m.contains("Inverse PCA can't use it: its eigenvectors are")
+                    && m.contains(&format!("past the {MAX_PCA_REPORT_ARG}-byte argument limit"))
+            }),
+            "expected size-limit warning in PCA completion message, got: {:?}",
+            wide_result.messages
+        );
+    }
+}
+
 /// Panchromatic Sharpening's default output, one `UInt32` band of packed colour `0xAABBGGRR`,
 /// comes back as red, green, blue and alpha byte bands, exact: held as one band of 32-bit floats,
 /// its red byte was lost and it drew grey (#2594). A band of IDs or counts stays as written.
