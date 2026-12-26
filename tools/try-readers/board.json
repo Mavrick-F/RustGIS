@@ -50,18 +50,23 @@
 "Measured by a server’s log. At most 0.5 MB was read beyond the need, from files up to 304 MB. A Sentinel-2 file’s first picture takes 18 to 43 round trips, down from 82 to 105, and 2 when the file lists its tiles. HDF4 is the exception: just opening a file often fetches much of it, up to 16 MB, to save round trips. (This page stores its samples in 4 MB pieces, so your browser downloads more than the counter shows.)"
 ],
 [
+"Locked-away test files read right",
+"163 of 164",
+"One single run on files the builders never saw, scored as it came. Every value, window and pixel that had a reference answer is right. The one check that failed is a text type that NetCDF’s own library lists without a name and ncdump can’t print. 144 are small files with odd cases, and 20 are real MODIS files."
+],
+[
 "Unseen NASA and Copernicus files open",
 "Last step",
-"164 fresh files, 20 of them from NASA’s MODIS, are already locked away for a single final run. More NASA and Copernicus files are chosen only after the builders finish."
+"Up to 123 fresh files, chosen by a draw that was written down before anyone looked at a list. 31 of them, from ICESat-2, GEDI, SMAP and VIIRS among others, need a NASA token."
 ],
 [
 "GRIB2 files packed with JPEG 2000 read right",
 "8 of 18 files, none wrong",
-"First blind run on 18 NOAA files drawn at random. Everything it reads is identical to the European weather centre’s reader: 1,223 fields, 151 million values. The other 10 files use Gaussian, polar or Mercator grids, which RustGIS’s GRIB reader doesn’t place on a map yet, and it says so."
+"First blind run on 18 NOAA files drawn at random. Everything it reads is identical to the European weather centre’s reader: 1,223 fields, 151 million values. The other 10 files use Gaussian, polar or Mercator grids, which this version refused with a reason. A new version reads those too and is being tested."
 ],
 [
 "Opens in RustGIS on desktop, browser and phone",
 "Desktop and browser work",
-"JPEG 2000, NetCDF, HDF5 and HDF4 files open in the browser version and draw in the right place, and two were opened in the desktop window. Through the command line, every cell of seven real files matched the reference programs. Python and the phone are untried, and the full test run is under way. This page runs the readers alone."
+"JPEG 2000, NetCDF, HDF5 and HDF4 files open in the browser version and draw in the right place, and two were opened in the desktop window. Through the command line, every cell of seven real files matched the reference programs. Positions, scaling and missing values agree with GDAL. The repository’s checks pass. Python and the phone are untried. This page runs the readers alone."
 ]
 ]
