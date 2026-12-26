@@ -57,7 +57,28 @@ pub enum LogKind {
 /// snapshots that saw the original layer disappear lose that binding.
 struct CanvasEdit {
     graph: ModelGraph,
-    missing: HashSet<String>,
+    missing: MissingInputs,
+}
+
+#[derive(Clone, Default)]
+struct MissingInputs {
+    layers: HashSet<String>,
+    tables: HashSet<String>,
+}
+
+impl MissingInputs {
+    fn forget(&mut self, id: &str) {
+        self.layers.remove(id);
+        self.tables.remove(id);
+    }
+
+    fn remember_tables(&mut self, graph: &ModelGraph, removed: impl Fn(&str) -> bool) {
+        for node in &graph.nodes {
+            if node.kind == ModelNodeKind::Input && node.layer.as_deref().is_some_and(&removed) {
+                self.tables.insert(node.id.clone());
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -83,7 +104,7 @@ pub struct ModelDesigner {
     /// Missing inputs still referenced by the canvas or its history. None means
     /// several identities disappeared, so a survivor cannot establish a binding.
     missing_inputs: HashMap<String, Option<u64>>,
-    missing_nodes: HashSet<String>,
+    missing_nodes: MissingInputs,
     table_names: HashSet<String>,
     table_ids: HashSet<u32>,
     layer_revision: Option<u64>,
@@ -193,7 +214,7 @@ impl ModelDesigner {
         self.saved_as = saved_as;
         self.layer_names.clear();
         self.missing_inputs.clear();
-        self.missing_nodes.clear();
+        self.missing_nodes = MissingInputs::default();
         self.table_names.clear();
         self.table_ids.clear();
         self.layer_revision = None;
@@ -214,7 +235,7 @@ impl ModelDesigner {
     pub fn delete_selected(&mut self) -> bool {
         if let Some(id) = self.selected.clone() {
             self.edit();
-            self.missing_nodes.remove(&id);
+            self.missing_nodes.forget(&id);
             self.graph.nodes.retain(|n| n.id != id);
             self.graph.edges.retain(|e| e.from != id && e.to != id);
             self.selected = None;
@@ -433,6 +454,20 @@ fn follow_layer_renames(app: &mut RustGisApp) {
     let tables = project.tables.iter().map(|t| t.name.to_ascii_lowercase()).collect();
     let prior_ids = std::mem::replace(&mut mb.table_ids, project.tables.iter().map(|t| t.id).collect());
     let prior_tables = std::mem::replace(&mut mb.table_names, tables);
+    // A table-only revision can leave a layer with the same name. Remember
+    // the affected choices before discarding the old table lookup.
+    if !prior_tables.is_subset(&mb.table_names) || !prior_ids.is_subset(&mb.table_ids) {
+        let removed = |name: &str| {
+            let name = name.trim();
+            let key = name.to_ascii_lowercase();
+            (prior_tables.contains(&key) && !mb.table_names.contains(&key))
+                || name.parse::<u32>().is_ok_and(|id| prior_ids.contains(&id) && !mb.table_ids.contains(&id))
+        };
+        mb.missing_nodes.remember_tables(&mb.graph, removed);
+        for edit in mb.undo.iter_mut().chain(&mut mb.redo) {
+            edit.missing.remember_tables(&edit.graph, removed);
+        }
+    }
     if mb.layer_names == live {
         return;
     }
@@ -516,13 +551,14 @@ fn follow_layer_renames(app: &mut RustGisApp) {
                 changes.insert(old.clone(), new);
             }
         }
-        apply_input_renames(mb, current, &candidates, &changes, &vanished, &missing, |old, new| {
+        let retained_tables = apply_input_renames(mb, current, &candidates, &changes, &vanished, &missing, |old, new| {
             // Copying a map renews every identity. An unrelated model Save or
             // Undo is not a rename if the copy still has both names.
             let old = old.to_ascii_lowercase();
             let new = new.to_ascii_lowercase();
             vanished.contains(&old) && !counts.contains_key(&old) && !sources.contains_key(&new) && restored.contains(&new)
         });
+        ambiguous.extend(retained_tables);
         if !ambiguous.is_empty() {
             // Count a name once across the canvas and its history.
             let mut affected = [&mb.graph]
@@ -578,7 +614,7 @@ fn apply_input_renames(
     vanished: &HashSet<String>,
     missing: &HashMap<String, Option<u64>>,
     restored: impl Fn(&str, &str) -> bool,
-) {
+) -> HashSet<String> {
     let mut confirmed = HashMap::new();
     if let Some(current) = current {
         for (saved, node) in mb.saved.nodes.iter().zip(&current.nodes) {
@@ -597,7 +633,8 @@ fn apply_input_renames(
             }
         }
     }
-    let rewrite = |graph: &mut ModelGraph, lost: &mut HashSet<String>, history: bool| {
+    let mut retained_tables = HashSet::new();
+    let mut rewrite = |graph: &mut ModelGraph, lost: &mut MissingInputs, history: bool| {
         let mut changed = false;
         for node in &mut graph.nodes {
             if node.kind != ModelNodeKind::Input {
@@ -606,22 +643,28 @@ fn apply_input_renames(
             let Some(layer) = &mut node.layer else { continue };
             let key = layer.trim().to_ascii_lowercase();
             if !missing.contains_key(&key) {
-                lost.remove(&node.id);
+                lost.layers.remove(&node.id);
             }
             // A confirmed map replacement applies to edits that still had
             // this binding at the last refresh, even though its id just vanished.
             let new = match confirmed.get(&node.id) {
-                _ if history && lost.contains(&node.id) => None,
+                _ if history && lost.layers.contains(&node.id) => None,
                 Some((old, new)) if old.eq_ignore_ascii_case(layer.trim()) => *new,
-                _ if vanished.contains(&key) || lost.contains(&node.id) => None,
+                _ if lost.tables.contains(&node.id) => {
+                    if candidates.contains_key(&key) {
+                        retained_tables.insert(key);
+                    }
+                    None
+                }
+                _ if vanished.contains(&key) || lost.layers.contains(&node.id) => None,
                 _ => changes.get(&key).copied(),
             };
             if let Some(new) = new {
-                lost.remove(&node.id);
+                lost.forget(&node.id);
                 layer.clone_from(new);
                 changed = true;
             } else if vanished.contains(&key) {
-                lost.insert(node.id.clone());
+                lost.layers.insert(node.id.clone());
             }
         }
         changed
@@ -630,10 +673,11 @@ fn apply_input_renames(
         // Only changing the live inputs invalidates the previous run's node statuses.
         mb.status.clear();
     }
-    rewrite(&mut mb.saved, &mut HashSet::new(), false);
+    rewrite(&mut mb.saved, &mut MissingInputs::default(), false);
     for edit in mb.undo.iter_mut().chain(&mut mb.redo) {
         rewrite(&mut edit.graph, &mut edit.missing, true);
     }
+    retained_tables
 }
 
 /// Saves the canvas as a project model.
@@ -1805,7 +1849,7 @@ fn input_settings(app: &mut RustGisApp, ui: &mut Ui, i: usize, n: &ModelNode) {
     if let Some(p) = picked.filter(|p| *p != cur) {
         app.mb.edit();
         if let Some(m) = app.mb.graph.nodes.get_mut(i) {
-            app.mb.missing_nodes.remove(&m.id);
+            app.mb.missing_nodes.forget(&m.id);
             m.layer = Some(p);
         }
     }
@@ -2422,6 +2466,34 @@ mod tests {
             assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some(name));
             assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("standalone table")));
         }
+    }
+
+    #[test]
+    fn table_removal_between_renames_keeps_the_canvas_choice_and_history() {
+        let mut app = places_model();
+        let table = rustgis_engine::data::Dataset::new("People", GeometryType::Point, vec![]);
+        app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].layer = Some("People".into());
+        app.mb.edit();
+        app.mb.graph.nodes[0].x += 24.0;
+        app.run("layer.rename", json!({"layer":"Rivers","name":"People"})).unwrap();
+        follow_layer_renames(&mut app);
+        app.run("table.remove", json!({"table":9001})).unwrap();
+        follow_layer_renames(&mut app);
+        // A fresh input selected after removal has no table binding.
+        app.mb.add(&Add::Input, pos2(0., 0.));
+        app.mb.graph.nodes[1].layer = Some("People".into());
+        app.run("layer.rename", json!({"layer":"People","name":"Streams"})).unwrap();
+        let mark = app.session.notice_mark();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("People"));
+        assert_eq!(app.mb.graph.nodes[1].layer.as_deref(), Some("Streams"));
+        assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.text.contains("standalone table")).count(), 1);
+        app.mb.undo();
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("People"));
     }
 
     #[test]
