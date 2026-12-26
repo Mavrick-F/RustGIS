@@ -14,7 +14,10 @@
 //! `xtask/memory-limits.txt`. Each scenario's peak as a multiple of the load's is printed too, for
 //! a pull request to give what a change holds as a multiple of the layer.
 //!
-//! A value over its limit fails the check: something now holds more memory than it did. A value
+//! A value over its limit is measured twice more, and its middle value of the three is checked: one
+//! peak moves by several MiB between runs of the same build, so a value near its limit would
+//! otherwise fail now and then on changes that hold nothing more. One still over its limit fails the
+//! check: something now holds more memory than it did. A value
 //! well under its limit is reported, so the limit can come down with the fix that lowered it
 //! (`--update` writes the measured values plus their headroom). The limits only ever move down.
 //!
@@ -415,6 +418,40 @@ pub(crate) fn measures(peaks: &[(&str, u64)]) -> Result<Vec<(String, f64)>, Stri
     Ok(out)
 }
 
+/// Measured values by name, in MiB.
+type Values = Vec<(String, f64)>;
+
+/// How many times a value over its limit is measured in all.
+const ROUNDS: usize = 3;
+
+/// The measured values over their limits, which are measured again before they fail.
+fn past_limit(measured: &[(String, f64)], limits: &[(String, f64)]) -> Vec<String> {
+    let over = |name: &str, value: f64| limits.iter().any(|(n, limit)| n == name && value > *limit);
+    measured.iter().filter(|(name, value)| over(name, *value)).map(|(name, _)| name.clone()).collect()
+}
+
+/// Whether the scenario named `scenario` is run again for the values `names`: those it gives, the
+/// load every other value subtracts, and both edit runs the growth compares.
+fn runs_again(scenario: &str, names: &[String]) -> bool {
+    let growth = names.iter().any(|n| n == GROWTH) && matches!(scenario, "edits_24" | "edits_32");
+    scenario == "load" || growth || names.contains(&key(scenario))
+}
+
+/// Puts the middle of each value's rounds in `measured`, for the values `names`, and returns what
+/// to say of each.
+fn settle(measured: &mut [(String, f64)], names: &[String], rounds: &[Vec<(String, f64)>]) -> Vec<String> {
+    let mut said = Vec::new();
+    for (name, value) in measured.iter_mut().filter(|(n, _)| names.contains(n)) {
+        let again = rounds.iter().filter_map(|round| round.iter().find(|(n, _)| n == name).map(|(_, v)| *v));
+        let mut values: Vec<f64> = std::iter::once(*value).chain(again).collect();
+        let all = values.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(", ");
+        values.sort_by(f64::total_cmp);
+        *value = values.get(values.len() / 2).copied().unwrap_or(*value);
+        said.push(format!("{name}: over its limit at first, so measured {} times: {all} MiB; {value:.1} is checked", values.len()));
+    }
+    said
+}
+
 /// Compares measured values with the limits: the failures, and the notes on limits that could
 /// come down.
 pub(crate) fn compare(measured: &[(String, f64)], limits: &[(String, f64)]) -> (Vec<String>, Vec<String>) {
@@ -506,12 +543,14 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
 
     let dir = std::env::temp_dir().join(format!("rustgis-memory-{}", std::process::id()));
     std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let result = measure(&cli, &dir);
+    let result = measure(&cli, &dir).and_then(|peaks| {
+        let (measured, said) = checked(&cli, &dir, &peaks, &limits)?;
+        Ok((peaks, measured, said))
+    });
     let _ = std::fs::remove_dir_all(&dir);
-    let peaks = result?;
+    let (peaks, measured, said) = result?;
 
     let named: Vec<(&str, u64)> = peaks.iter().map(|(s, kib)| (s.name, *kib)).collect();
-    let measured = measures(&named)?;
     let base = named.iter().find(|(n, _)| *n == "load").map_or(1.0, |(_, kib)| (*kib).max(1) as f64);
     let fmt = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.1}"));
     let limit_of = |name: &str| limits.iter().find(|(n, _)| n == name).map(|(_, l)| *l);
@@ -534,6 +573,9 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         );
     }
 
+    for s in &said {
+        println!("memory: {s}");
+    }
     let (mut over, under) = compare(&measured, &limits);
     if update {
         let text = updated(&limits_text, &measured, &limits);
@@ -708,9 +750,72 @@ fn measure(cli: &Path, dir: &Path) -> Result<Vec<(Scenario, u64)>, String> {
     Ok(out)
 }
 
+/// The values of `peaks` to check, those over their limits measured again ([`ROUNDS`] in all), and
+/// what to say of these.
+fn checked(cli: &Path, dir: &Path, peaks: &[(Scenario, u64)], limits: &[(String, f64)]) -> Result<(Values, Vec<String>), String> {
+    let named: Vec<(&str, u64)> = peaks.iter().map(|(s, kib)| (s.name, *kib)).collect();
+    let mut measured = measures(&named)?;
+    let names = past_limit(&measured, limits);
+    if names.is_empty() {
+        return Ok((measured, Vec::new()));
+    }
+    let mut rounds = Vec::new();
+    for _ in 1..ROUNDS {
+        // The load runs first and takes the program's pages from the disk, as it did the first
+        // time. Left in the page cache they would raise its peak by some 3 MiB, and so lower
+        // every value of the round.
+        evict(cli)?;
+        let mut round = Vec::new();
+        for (s, _) in peaks.iter().filter(|(s, _)| runs_again(s.name, &names)) {
+            round.push((s.name, peak_kib(cli, dir, s)?));
+        }
+        rounds.push(measures(&round)?);
+    }
+    let said = settle(&mut measured, &names, &rounds);
+    Ok((measured, said))
+}
+
+/// Drops `file` from the page cache, through GNU `dd`, which needs no rights for it.
+fn evict(file: &Path) -> Result<(), String> {
+    let mut from = std::ffi::OsString::from("if=");
+    from.push(file);
+    let out = Command::new("dd").arg(from).args(["iflag=nocache", "count=0"]).output().map_err(|e| format!("dd: {e}"))?;
+    if out.status.success() { Ok(()) } else { Err(format!("dd: {}", String::from_utf8_lossy(&out.stderr).trim())) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_over_its_limit_is_judged_by_the_middle_of_three_rounds() {
+        let v = |vpc: f64, growth: f64| vec![(LOAD.to_string(), 108.0), ("vpc_added_mib".to_string(), vpc), (GROWTH.to_string(), growth)];
+        let limits = [(LOAD.to_string(), 125.0), ("vpc_added_mib".to_string(), 65.0), (GROWTH.to_string(), 10.0)];
+        // One high reading of a build that holds no more: what CI measured, 65.2 among 56 to 63.
+        let mut measured = v(65.2, 0.1);
+        let names = past_limit(&measured, &limits);
+        assert_eq!(names, ["vpc_added_mib"]);
+        let said = settle(&mut measured, &names, &[v(57.0, 40.0), v(58.8, 40.0)]);
+        assert_eq!(measured, v(58.8, 0.1), "a value within its limit keeps its first reading");
+        assert_eq!(said, ["vpc_added_mib: over its limit at first, so measured 3 times: 65.2, 57.0, 58.8 MiB; 58.8 is checked"]);
+        assert!(compare(&measured, &limits).0.is_empty());
+        // One that holds more fails still, though one reading comes out under the limit.
+        let mut measured = v(70.0, 0.1);
+        settle(&mut measured, &names, &[v(64.0, 0.1), v(69.0, 0.1)]);
+        let (over, _) = compare(&measured, &limits);
+        assert_eq!(over, ["vpc_added_mib: 69.0 MiB, over its limit of 65.0 MiB by 4.0 MiB"]);
+    }
+
+    #[test]
+    fn a_round_runs_the_load_and_what_its_values_need() {
+        let ran = |names: &[&str]| -> Vec<&str> {
+            let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+            scenarios(Path::new("/x")).iter().map(|s| s.name).filter(|s| runs_again(s, &names)).collect()
+        };
+        assert_eq!(ran(&["vpc_added_mib"]), ["load", "vpc"]);
+        assert_eq!(ran(&[GROWTH]), ["load", "edits_24", "edits_32"]);
+        assert_eq!(ran(&[LOAD]), ["load"]);
+    }
 
     #[test]
     fn the_committed_limits_cover_every_scenario() {
