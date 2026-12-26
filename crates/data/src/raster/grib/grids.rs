@@ -276,7 +276,23 @@ pub(super) fn projected(s: &[u8], template: u32) -> Read<Grid> {
     if [x, y, x2, y2].iter().any(|v| v.abs() > 1e8) {
         return damaged("a projected grid that isn't on the globe");
     }
-    Ok(Grid { ni: ni as usize, nj: nj as usize, lat1: y, lon1: x, lat2: y2, lon2: x2, dx, dy, scan, earth, on: On::Projected(projection) })
+    // Flag table 3.3, bit 5: u and v are along the grid's x and y. On a Mercator grid (one turned
+    // from the equator is refused) those are east and north.
+    let along_grid = !matches!(projection.kind, Kind::Mercator { .. }) && byte(s, 46) & 0x08 != 0;
+    Ok(Grid {
+        ni: ni as usize,
+        nj: nj as usize,
+        lat1: y,
+        lon1: x,
+        lat2: y2,
+        lon2: x2,
+        dx,
+        dy,
+        scan,
+        earth,
+        along: along_grid,
+        on: On::Projected(projection),
+    })
 }
 
 fn byte(s: &[u8], o: usize) -> u8 {
@@ -321,7 +337,7 @@ pub(super) fn gaussian(s: &[u8], unit: f64, earth: Option<&'static str>) -> Read
     };
     let (dy, shift) = rows(n as usize, nj as usize, lat1, lat2, scan & SCAN_J_POSITIVE != 0)?;
     let along = per_row.as_ref().map(|p| Along::of(p, ni, |j| lat1 + (lat2 - lat1) * j as f64 / (nj.max(2) - 1) as f64));
-    let grid = Grid { ni, nj: nj as usize, lat1, lon1, lat2, lon2, dx, dy, scan, earth, on: On::Gaussian { shift, along } };
+    let grid = Grid { ni, nj: nj as usize, lat1, lon1, lat2, lon2, dx, dy, scan, earth, along: false, on: On::Gaussian { shift, along } };
     Ok((checked(grid)?, per_row))
 }
 

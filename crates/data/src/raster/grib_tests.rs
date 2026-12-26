@@ -2635,8 +2635,20 @@ fn ccsds_decoding_looks_at_cancel() {
 fn field_values_stop_filling_when_the_source_fails() {
     // A 16-million-point grid whose source reports Cancelled on its third value: the fill ends
     // there with that error, instead of visiting every remaining point.
-    let grid =
-        Grid { ni: 4096, nj: 4096, lat1: 0.0, lon1: 0.0, lat2: 1.0, lon2: 1.0, dx: 1.0, dy: 1.0, scan: 0, earth: None, on: On::LonLat };
+    let grid = Grid {
+        ni: 4096,
+        nj: 4096,
+        lat1: 0.0,
+        lon1: 0.0,
+        lat2: 1.0,
+        lon2: 1.0,
+        dx: 1.0,
+        dy: 1.0,
+        scan: 0,
+        earth: None,
+        along: false,
+        on: On::LonLat,
+    };
     let points = grid.ni * grid.nj;
     let mut asked = 0usize;
     let out = field_values((points, &grid), None, points, Uncounted::default(), || {
@@ -3307,4 +3319,85 @@ fn a_projected_grid_saved_as_a_geotiff_keeps_its_places() {
             assert!((lon - x).abs() < 1e-7 && (lat - y).abs() < 1e-7 && v == w, "{lon} {lat} {x} {y}");
         }
     }
+}
+
+/// `section3` with its resolution and component flags (octet 47 of a projected grid's).
+fn flagged(mut section3: Vec<u8>, flags: u8) -> Vec<u8> {
+    section3[46] = flags;
+    section3
+}
+
+/// A message on this grid of a field for each (category, number), of this discipline.
+fn products(section3: &[u8], discipline: u8, list: &[(u8, u8)]) -> Vec<u8> {
+    let points = be(section3, 6, 4) as usize;
+    let plain = grib2_message(&[F2::new(points, 1, vec![1; points])]);
+    let mut sections = section3.to_vec();
+    for (category, number) in list {
+        let mut field = plain[section_at(&plain, 4)..plain.len() - 4].to_vec();
+        (field[9], field[10]) = (*category, *number);
+        sections.extend(field);
+    }
+    let mut out = message_of(&sections);
+    out[6] = discipline;
+    out
+}
+
+#[test]
+fn components_along_the_grid_are_said_once_with_a_count() {
+    let polar = || conic((3, 2), from_pole(-5e5, -1.7e6, 60.0, 0.0, false), 60.0, 0.0, 100_000_000, (0, 0x40), None);
+    let lambert = || conic((3, 2), (-97.0, 40.0), 38.5, 262.5, 100_000_000, (0, 0x40), Some((38.5, 38.5)));
+    let said = |file: &[u8]| -> Vec<String> {
+        let r = read_bytes(file, "t").unwrap();
+        assert!(r.lost.iter().all(|l| l.loss.is_none()), "{:?}", r.lost);
+        r.lost.texts().filter(|t| t.contains("not towards east and north")).map(String::from).collect()
+    };
+    // u, v and a temperature; then two messages in one file.
+    let wind = [(2, 2), (2, 3), (0, 0)];
+    for grid in [polar(), lambert()] {
+        let file = products(&flagged(grid.clone(), 0x38), 0, &wind);
+        let one = said(&file);
+        assert_eq!(one.len(), 1);
+        assert!(one[0].starts_with("2 bands are components of vectors"), "{one:?}");
+        let two = said(&[file, products(&flagged(grid.clone(), 0x08), 0, &[(2, 23)])].concat());
+        assert_eq!(two.len(), 1);
+        assert!(two[0].starts_with("3 bands are"), "{two:?}");
+        // Towards east and north, by the flag: nothing to say.
+        assert!(said(&products(&flagged(grid.clone(), 0x30), 0, &wind)).is_empty());
+        // The flag, but no component of a vector: a temperature, a wind's speed and direction, and
+        // a stress the code table itself calls eastward.
+        assert!(said(&products(&flagged(grid, 0x08), 0, &[(0, 0), (2, 0), (2, 1), (2, 62)])).is_empty());
+    }
+    // Currents, ice drift and stress; the same numbers mean other things in another discipline.
+    let one = said(&products(&flagged(polar(), 0x08), 10, &[(1, 2)]));
+    assert!(one[0].starts_with("1 band is a component of a vector"), "{one:?}");
+    assert!(said(&products(&flagged(polar(), 0x08), 10, &[(1, 3), (2, 4), (3, 7), (0, 21)]))[0].starts_with("4 bands"));
+    assert!(said(&products(&flagged(polar(), 0x08), 2, &[(2, 2)])).is_empty());
+    // NCEP's own number for a component is its alone.
+    let mut own = products(&flagged(polar(), 0x08), 0, &[(2, 222)]);
+    assert_eq!(said(&own).len(), 1);
+    own[16 + 6] = 8;
+    assert!(said(&own).is_empty());
+    // A box of the record says it too.
+    let r = cut(read_bytes(&products(&flagged(polar(), 0x08), 0, &wind), "t").unwrap(), [-180.0, 60.0, 180.0, 90.0]).unwrap();
+    assert!(r.lost.iter().any(|l| l.contains("2 bands are components")), "{:?}", r.lost);
+}
+
+#[test]
+fn components_along_a_grid_that_runs_east_and_north_need_no_word() {
+    let quiet = |file: &[u8]| {
+        let r = read_bytes(file, "t").unwrap();
+        assert!(!r.lost.iter().any(|l| l.contains("component")), "{:?}", r.lost);
+    };
+    let wind = [(2, 2), (2, 3)];
+    quiet(&products(&flagged(mercator((3, 1), (0.0, 0.0), (2.0, 0.0), 0.0, (111_198_377, 111_000_000), 0x40), 0x38), 0, &wind));
+    // Latitude/longitude and Gaussian: their flags are octet 55.
+    let lats = grids::latitudes(2);
+    let mut gauss = gaussian(3, 2, 2, (lats[0], lats[1]), 0, None);
+    gauss[54] |= 0x08;
+    quiet(&products(&gauss, 0, &wind));
+    let mut plain = grib2_message(&[F2::new(3, 2, vec![1; 6])]);
+    let (three, four) = (section_at(&plain, 3), section_at(&plain, 4));
+    plain[three + 54] |= 0x08;
+    (plain[four + 9], plain[four + 10]) = (2, 2);
+    quiet(&plain);
 }

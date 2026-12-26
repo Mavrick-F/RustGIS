@@ -256,6 +256,10 @@ fn read_limited<R: Read + Seek>(mut source: R, name: &str, sidecar_nodata: Optio
     if unlisted > 0 {
         notes.push(crate::loss::Note::plain(format!("more notices about the grids of {} aren't listed", count(unlisted))));
     }
+    let along = fields.iter().filter(|f| f.component && f.grid.along).count();
+    if along > 0 {
+        notes.push(along_note(along));
+    }
     let mut r = to_raster(fields, name)?;
     r.lost.extend(notes);
     r.lost.extend(skipped.notes(limit));
@@ -325,6 +329,18 @@ fn ends_message<R: Read + Seek>(source: &mut R, end: u64) -> Result<bool> {
     source.seek(SeekFrom::Start(end.saturating_sub(4)))?;
     source.read_exact(&mut tail)?;
     Ok(&tail == b"7777")
+}
+
+/// What to say of `n` bands whose vectors' components follow a grid that isn't east and north.
+fn along_note(n: usize) -> crate::loss::Note {
+    let what = if n == 1 {
+        "1 band is a component of a vector (wind, stress, current)".to_string()
+    } else {
+        format!("{n} bands are components of vectors (wind, stress, current)")
+    };
+    crate::loss::Note::plain(format!(
+        "{what} along the grid's own x and y directions, as the file says, not towards east and north: the values are as stored, not turned"
+    ))
 }
 
 /// The bytes counted for the progress, in KiB, with what is left of a KiB carried over.
@@ -598,6 +614,9 @@ struct Grid {
     scan: u8,
     /// The earth's shape when it isn't WGS 84's (or near enough): its description.
     earth: Option<&'static str>,
+    /// Whether the components of its vectors are along its rows and columns where those don't run
+    /// east and north.
+    along: bool,
     on: On,
 }
 
@@ -756,6 +775,8 @@ fn round6(v: f64) -> f64 {
 struct Field {
     name: String,
     grid: Grid,
+    /// Whether it is a component of a vector ([`component`]).
+    component: bool,
     values: Vec<f32>,
     /// Values `f32` changed: decimals (`D` > 0) and sums with more digits than it holds.
     rounded: u64,
@@ -1189,7 +1210,8 @@ fn grib1(b: &[u8], room: usize, first: Option<Grid>, uncounted: Uncounted) -> st
     } else {
         unpack(data, (count, bits), (r, e, d), bitmap, (points, &grid), uncounted)?
     };
-    Ok(Field { name, grid, values, rounded, past })
+    // GRIB1's grids read here are latitude/longitude ones, where every component is east or north.
+    Ok(Field { name, grid, component: false, values, rounded, past })
 }
 
 /// A GRIB1 field's band name, from its product definition section (of 28 octets or more).
@@ -1233,7 +1255,7 @@ fn grib1_grid(g: &[u8]) -> std::result::Result<Grid, Skip> {
     let dy = if given && dj != 0xffff { f64::from(dj) / 1000.0 } else { spacing((lat2 - lat1).abs(), nj) };
     let earth =
         Some(if res & 0x40 != 0 { "the IAU 1965 spheroid (GRIB1's oblate earth)" } else { "a sphere of radius 6,367,470 m (GRIB1's)" });
-    checked(Grid { ni, nj, lat1, lon1, lat2, lon2, dx, dy, scan, earth, on: On::LonLat })
+    checked(Grid { ni, nj, lat1, lon1, lat2, lon2, dx, dy, scan, earth, along: false, on: On::LonLat })
 }
 
 /// The distance from the first longitude to the last in the direction the grid scans its columns
@@ -1298,7 +1320,8 @@ fn grib2(b: &[u8], room: usize, mut first: Option<Grid>, uncounted: Uncounted) -
     let mut at = 16usize;
     let mut reference = String::from("d=?");
     let mut grid: Option<std::result::Result<(Grid, Option<Vec<usize>>), Skip>> = None;
-    let mut product: Option<String> = None;
+    let mut centre = u32::MAX;
+    let mut product: Option<(String, bool)> = None;
     let mut packing: Option<std::result::Result<(usize, f64, i64, i64, Packing), Skip>> = None;
     let mut bitmap: Option<std::result::Result<Option<&[u8]>, Skip>> = None;
     let mut previous_bitmap: Option<&[u8]> = None;
@@ -1333,6 +1356,7 @@ fn grib2(b: &[u8], room: usize, mut first: Option<Grid>, uncounted: Uncounted) -
         }
         match number {
             1 => {
+                centre = be(s, 5, 2);
                 reference = date(
                     i64::from(be(s, 12, 2)),
                     u32::from(s.get(14).copied().unwrap_or(0)),
@@ -1341,7 +1365,7 @@ fn grib2(b: &[u8], room: usize, mut first: Option<Grid>, uncounted: Uncounted) -
                 );
             }
             3 => grid = Some(grib2_grid(s)),
-            4 => product = Some(grib2_product(s)),
+            4 => product = Some((grib2_product(s), component(centre, discipline, s))),
             5 => packing = Some(grib2_packing(s)),
             6 => {
                 bitmap = Some(match s.get(5).copied() {
@@ -1367,7 +1391,8 @@ fn grib2(b: &[u8], room: usize, mut first: Option<Grid>, uncounted: Uncounted) -
                         Some(Err(why)) => return Err(why.clone()),
                         None => return Err(Skip::Damaged("a field without a grid".to_string())),
                     };
-                    let product = product.ok_or_else(|| Skip::Damaged("a field without its product definition".to_string()))?;
+                    let (product, component) =
+                        product.ok_or_else(|| Skip::Damaged("a field without its product definition".to_string()))?;
                     let (count, r, e, d, packing) = packing.ok_or_else(|| Skip::Damaged("a field without its packing".to_string()))??;
                     let mask = bitmap.ok_or_else(|| Skip::Damaged("a field without its bitmap section".to_string()))??;
                     if first.is_some_and(|g| !g.same(&grid)) {
@@ -1393,7 +1418,7 @@ fn grib2(b: &[u8], room: usize, mut first: Option<Grid>, uncounted: Uncounted) -
                     };
                     held += laid_out;
                     first.get_or_insert(grid);
-                    Ok(Field { name: format!("{reference}:discipline={discipline}:{product}"), grid, values, rounded, past })
+                    Ok(Field { name: format!("{reference}:discipline={discipline}:{product}"), grid, component, values, rounded, past })
                 })();
                 let cancelled = matches!(field, Err(Skip::Cancelled));
                 out.push(field);
@@ -1480,7 +1505,7 @@ fn grib2_grid(s: &[u8]) -> std::result::Result<(Grid, Option<Vec<usize>>), Skip>
     let (di, dj) = (be(s, 63, 4), be(s, 67, 4));
     let dx = if res & 0x20 != 0 && di != u32::MAX { f64::from(di) * unit } else { spacing(lon_span(lon1, lon2, scan), ni) };
     let dy = if res & 0x10 != 0 && dj != u32::MAX { f64::from(dj) * unit } else { spacing((lat2 - lat1).abs(), nj) };
-    checked(Grid { ni, nj, lat1, lon1, lat2, lon2, dx, dy, scan, earth, on: On::LonLat }).map(|g| (g, None))
+    checked(Grid { ni, nj, lat1, lon1, lat2, lon2, dx, dy, scan, earth, along: false, on: On::LonLat }).map(|g| (g, None))
 }
 
 /// A GRIB2 product definition section, as part of a band name: the parameter's category and
@@ -1533,6 +1558,32 @@ fn grib2_product(s: &[u8]) -> String {
         name.push_str(&format!(":statistic={}:rangeU={}:range={}", s[at + 12], s[at + 14], be(s, at + 15, 4)));
     }
     name
+}
+
+/// Whether a GRIB2 product is a u-, v-, x- or y-component of a horizontal vector, by its
+/// discipline and code table 4.2's names. Those the table names by the compass (an "eastward"
+/// stress, a "zonal" flux) are towards it whatever the grid. NCEP (centre 7) has its own numbers.
+fn component(centre: u32, discipline: u8, s: &[u8]) -> bool {
+    let (category, number) = (s.get(9).copied().unwrap_or(255), s.get(10).copied().unwrap_or(255));
+    match (discipline, category) {
+        // Moisture flux.
+        (0, 1) => matches!(number, 91 | 92),
+        // Wind, shear, momentum flux, gusts, storm motion, geostrophic wind, stress, neutral wind;
+        // NCEP's storm motion and the hour's strongest wind.
+        (0, 2) => {
+            matches!(number, 2 | 3 | 15..=18 | 23 | 24 | 27 | 28 | 41 | 42 | 52 | 53 | 56 | 57)
+                || (centre == 7 && matches!(number, 194 | 195 | 222 | 223))
+        }
+        // Stokes drift, momentum fluxes, the waves' stress on ice.
+        (10, 0) => matches!(number, 21 | 22 | 90 | 91 | 101..=104),
+        (10, 1) => matches!(number, 2 | 3),
+        // Ice drift.
+        (10, 2) => matches!(number, 4 | 5 | 24 | 25),
+        // Surface stress and velocity.
+        (10, 3) => matches!(number, 7 | 8 | 16 | 17),
+        (10, 4) => matches!(number, 25 | 26),
+        _ => false,
+    }
 }
 
 /// The value at octets `o + 1..o + 5` scaled by 10^-(the signed scale factor at octet `o`), as

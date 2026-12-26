@@ -357,7 +357,8 @@ impl Rows {
         let (values, rounded, past) =
             unpack_from(run, self.skip, (self.count, self.bits), self.scale, mask, at, Uncounted::new(None, None))
                 .map_err(|s| bad(why(s)))?;
-        let mut r = to_raster(vec![Field { name: self.name.clone(), grid: self.grid, values, rounded, past }], name)?;
+        // Grids read by rows run east and north: no component needs a word.
+        let mut r = to_raster(vec![Field { name: self.name.clone(), grid: self.grid, component: false, values, rounded, past }], name)?;
         r.lost.extend(self.full.notes());
         // Without a bitmap, a cell without a value is one past `f32`'s range, counted in the box.
         let counted = if mask.is_some() { Some("in the rows read") } else { None };
