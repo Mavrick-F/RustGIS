@@ -7,9 +7,10 @@
 //! position in the image and sampled there; cells whose position falls outside the image are
 //! no data.
 //!
-//! The way back to the image is computed exactly at every [`STEP`]th cell of a row and linearly
-//! between, as GDAL's approximate transformer does: where the midpoint of a stretch is off by more
-//! than [`TOLERANCE`] image pixels, the whole stretch is computed exactly.
+//! The way back to the image is computed exactly at the ends of stretches of a row, up to [`LONG`]
+//! cells, and linearly between, as GDAL's approximate transformer does. A stretch off by more than
+//! half of [`TOLERANCE`] image pixels at its middle or quarters is halved, and one of [`STEP`] cells
+//! computed exactly, so a cell is placed within [`TOLERANCE`] of its exact position.
 
 use std::collections::HashMap;
 

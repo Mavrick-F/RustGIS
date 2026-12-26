@@ -3010,7 +3010,8 @@ commands described here aren't on the tab or part of the extension, and run whet
   "extent": "Study area", "resampling": "average", "path": "ndvi_100m.tif"}`. It has no pane yet:
   run it from the Script pane, the AI Assistant, the command line or Python. The result is a new
   layer (`name`, by default the layer's name with "projected"), and with `path` a cloud-optimised
-  GeoTIFF too.
+  GeoTIFF too, compressed with Deflate; `"compress": "none"` leaves its pixels as they are, for a
+  larger file written sooner.
   - **The grid:** `crs` (by default the layer's), `cellSize` in its units (one number, or
     `[x, y]`; by default about the layer's pixel there), `origin`, a point a cell corner falls on
     (`[0, 0]` by default, so cell corners are whole multiples of the cell size and any two rasters
@@ -3019,6 +3020,9 @@ commands described here aren't on the tab or part of the extension, and run whet
     `"view"`, by default the layer's footprint. The extent is widened to whole cells.
   - **Another raster's grid:** `"grid": "dem_100m"` takes its coordinate system, cells and extent
     exactly, instead of `crs`, `cellSize`, `origin` and `extent`.
+  - **Exactness:** `nearest`, `bilinear` and `cubic` place a cell within an eighth of a pixel of the
+    raster (0.125) of where the exact transformation puts it, the threshold gdalwarp also takes by
+    default. A cell whose centre lies that near the edge of a pixel can take the pixel beside it.
   - **Resampling:** `nearest` (the default: it never invents a value, which is right for classes),
     `bilinear` or `cubic` sample each cell at its centre. A cell whose centre falls on a no-data
     pixel (or on NaN, with or without a no-data value; in a colour image, no-data in every

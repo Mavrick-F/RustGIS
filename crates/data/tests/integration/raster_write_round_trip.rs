@@ -179,7 +179,7 @@ fn rasters_read_back_as_written() {
     let mut runner = TestRunner::new_with_rng(config, TestRng::from_seed(RngAlgorithm::ChaCha, &bytes));
     let result = runner.run(&case(), |c| {
         let r = raster(&c);
-        let options = ExportOptions { data_type: c.pixel, nodata: None };
+        let options = ExportOptions { data_type: c.pixel, nodata: None, ..Default::default() };
         let strips = geotiff::write_all_as(&r, options).map_err(|e| TestCaseError::fail(format!("GeoTIFF: {e}")))?.0;
         read_back("GeoTIFF", &strips, &r)?;
         let again = geotiff::write_all_as(&r, options).map_err(|e| TestCaseError::fail(format!("GeoTIFF: {e}")))?.0;
@@ -198,7 +198,7 @@ fn nonfinite_bits_read_back_as_nan() {
     let c = Case { w: 1, h: 1, values: Values::Bits, pixel: None, rgb: false, seed: 0x70f4_785b_cacd_8ddb };
     let r = raster(&c);
     assert!(r.bands[0].data[0].is_infinite(), "seed should exercise an infinity");
-    let options = ExportOptions { data_type: c.pixel, nodata: None };
+    let options = ExportOptions { data_type: c.pixel, nodata: None, ..Default::default() };
     let strips = geotiff::write_all_as(&r, options).expect("GeoTIFF").0;
     read_back("GeoTIFF", &strips, &r).expect("GeoTIFF read back");
     let tiles = cogwrite::write_as(&r, 0, options).expect("COG").0;

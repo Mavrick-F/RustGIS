@@ -194,6 +194,16 @@ fn tilejson_zoom_diagnostics_distinguish_repaired_and_undrawable_ranges() {
     let changes: Vec<_> = notices.iter().filter_map(|n| n.loss.map(|code| (n.text.as_str(), code))).collect();
     assert_eq!(changes, [("fixed: took minzoom -5 as 0 and maxzoom 9999 as 30", rustgis_data::loss::LossCode::ChangedRepaired)]);
     assert_eq!(s.run("map.tiles", &json!({})).unwrap()[0]["error"], Value::Null);
+    // Its pixels uncompressed: the same picture.
+    let mut plain = args.clone();
+    plain["compress"] = json!("none");
+    s.run("share.exportRaster", &plain).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(super::tiff_compression(&bytes), Some(1));
+    let same = rustgis_data::raster::geotiff::read(std::io::Cursor::new(bytes), "block").unwrap();
+    assert!(r.bands.iter().zip(&same.bands).all(|(a, b)| a.data == b.data));
+    plain["compress"] = json!("zip");
+    assert!(s.run("share.exportRaster", &plain).unwrap_err().contains("choose \"deflate\" or \"none\""));
     std::fs::remove_file(&path).unwrap();
 
     let map = path.with_extension("png");

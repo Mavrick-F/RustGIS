@@ -41,7 +41,7 @@ use std::sync::Mutex;
 
 use rustgis_analysis::{Inputs, Output, OutputLayer, ParamKind, ParamSpec, ToolResult, ToolSpec};
 use rustgis_data::loss::{LossCode, LossMessage, Note};
-use rustgis_data::raster::{Crs, Transformer};
+use rustgis_data::raster::{Compress, Crs, Transformer};
 use rustgis_data::{Coord, Dataset, Extent, Geometry};
 use rustgis_geom::wgs84_distance_m;
 use serde_json::{Value, json};
@@ -2443,7 +2443,7 @@ fn colours_split(
             r.map(|r| {
                 let scratch = pixels.saturating_mul(REWRITE_SCRATCH_PER_PIXEL);
                 let out_cap = usize::try_from(remaining.saturating_sub(scratch)).unwrap_or(usize::MAX);
-                geotiff::write_all_within(&r, &Limit::new(out_cap))
+                geotiff::write_all_within(&r, Compress::Deflate, &Limit::new(out_cap))
             })
             .transpose()
         }),

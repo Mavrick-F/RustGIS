@@ -9,7 +9,7 @@ use rustgis_analysis::georef::{self, Gcp, Kind};
 use rustgis_analysis::rasterops::{self, NODATA};
 use rustgis_analysis::warp;
 use rustgis_data::loss::LossCode;
-use rustgis_data::raster::{self, ColorHint, Crs, GeoTransform, Raster};
+use rustgis_data::raster::{self, ColorHint, Compress, Crs, GeoTransform, Raster};
 use rustgis_data::{FieldType, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent};
 use rustgis_map::RasterLayer;
@@ -60,7 +60,7 @@ pub fn commands() -> Vec<C> {
             r#"{"layer": raster name|id, "points"?: [[column, row, lon, lat], …] (column and row in the file's pixels, also for a raster read reduced; two or more; each may end with on?: false to leave that point out; with "transform": [column, row, x, y, on?]), "extent"?: [minX, minY, maxX, maxY] in degrees, or in crs when given, | "view" (the map view, in the map's own system on a flat map of the Earth, so the raster fills the view as drawn); not with transform, "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (fits the points and warps the raster onto a north-up grid covering the warped image; without it the points and extent only shift and scale the grid), "pointsCrs"?: EPSG code or "EPSG:n" of the points' x and y (default 4326; with transform only, not with an extent), "crs"?: the output's (default pointsCrs); with an extent of four numbers, their system and the result's, "resampling"?: "nearest"|"bilinear"|"cubic" (default bilinear), "cellSize"?: output units (default about the source pixel's size on the ground), "name"?: new layer for the result (default replaces the layer's raster; on a fitted scan, with transform and no keepSource or path, the new layer is made from its file and the scan stays as it is), "path"?: "*.tif" (also writes the warp as a cloud-optimised GeoTIFF), "keepSource"?: true (a scan with no coordinates, with transform: the layer keeps its file and the fit and is warped from them again, so a second fit starts from the file and the project saves the fit, not the warped pixels; not with name or path); resampling, cellSize, name, path and keepSource with transform only; with keepSource, or a name on a fitted scan, the answer carries rmse and residuals as raster.gcpFit gives them}"#,
         ),
         C::new("raster.project", "Project Raster", "Analyze › Raster", project_raster).inputs(project_inputs).roles(&[]).effects(crate::policy::Effects::NONE).null_path_in_memory().params(
-            r#"{"layer": raster name|id, "crs"?: EPSG code or "EPSG:n" of the output (default the layer's), "cellSize"?: number or [x, y] in the output's units (default about the layer's pixel there), "origin"?: [x, y] a cell corner falls on (default [0, 0], so grids of the same cellSize line up), "extent"?: polygon layer (its selected or all features' bounds) | [west, south, east, north] in degrees | "view" (default the layer's footprint), "grid"?: raster layer whose coordinate system, cells and extent are taken exactly (instead of crs, cellSize, origin and extent), "resampling"?: "nearest" (default) | "bilinear" | "cubic" | "average" (the mean of the pixels whose centres fall in a cell) | "mode" (their most frequent value, the least of those tied), "name"?: new layer (default "<layer> projected"), "path"?: GeoTIFF to write it to}"#,
+            r#"{"layer": raster name|id, "crs"?: EPSG code or "EPSG:n" of the output (default the layer's), "cellSize"?: number or [x, y] in the output's units (default about the layer's pixel there), "origin"?: [x, y] a cell corner falls on (default [0, 0], so grids of the same cellSize line up), "extent"?: polygon layer (its selected or all features' bounds) | [west, south, east, north] in degrees | "view" (default the layer's footprint), "grid"?: raster layer whose coordinate system, cells and extent are taken exactly (instead of crs, cellSize, origin and extent), "resampling"?: "nearest" (default) | "bilinear" | "cubic" | "average" (the mean of the pixels whose centres fall in a cell) | "mode" (their most frequent value, the least of those tied), "name"?: new layer (default "<layer> projected"), "path"?: cloud-optimised GeoTIFF to write it to, "compress"?: "deflate" (default) | "none" (that file's pixels as they are: larger, written sooner)}. nearest, bilinear and cubic place each cell within an eighth of a raster pixel of its exact position"#,
         ),
         C::new("raster.rasterize", "Polygons to Raster", "Analyze › Raster", rasterize).inputs(rasterize_inputs).roles(&[]).effects(crate::policy::Effects::NONE).null_path_in_memory()
             .raster("Polygons to Raster", rasterize_work)
@@ -1095,7 +1095,7 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
         // The plan makes no layer for a kept scan.
         (WarpOut::Layer(_), None) if keep => return Err("the warp was made for a layer; ask again".into()),
         (WarpOut::Raster(out), Some(path)) => {
-            let wrote = super::raster::write_and_report(s, &out, 0, path)?;
+            let wrote = super::raster::write_and_report(s, &out, 0, Compress::Deflate, path)?;
             info["path"] = json!(path);
             info["cog"] = wrote.get("cog").cloned().unwrap_or(Value::Null);
             RasterLayer::from_path(*out, path.clone())
@@ -1133,6 +1133,10 @@ fn project_raster(s: &mut Session, p: &Value) -> CmdResult {
     };
     let grid = grid_param(s, p, r.crs, |crs| warp::footprint_in(&r, crs).map(|(bounds, pixel)| (bounds, Some(pixel))))?;
     let path = tif_path(p)?;
+    let compress = super::raster::compress_param(p)?;
+    if path.is_none() && p.get("compress").is_some_and(|v| !v.is_null()) {
+        return Err("compress is for the file: give a path, or export the layer with share.exportRaster".into());
+    }
     let out_name = name(p, format!("{} projected", r.name))?;
     let out = warp::project(&r, &grid, method, out_name.clone())?;
     let used = method.used_on(&r);
@@ -1157,7 +1161,7 @@ fn project_raster(s: &mut Session, p: &Value) -> CmdResult {
         );
         info["projectedFromOverview"] = json!({"width": r.width, "height": r.height, "of": [fw, fh]});
     }
-    add_output(s, out, path, false, info)
+    add_output(s, out, path, compress, false, info)
 }
 
 /// Report categorical labels removed by value-mixing resampling, with bounded band numbers.
@@ -1632,7 +1636,7 @@ fn tif_path(p: &Value) -> Result<Option<String>, String> {
 /// Adds `out` as a new layer, its classes drawn with unique values when `classes`; with a `path`,
 /// written there first as a cloud-optimised GeoTIFF, which becomes the layer's source. `info`,
 /// with the extent, the file and the name the layer got, is the result.
-fn add_output(s: &mut Session, out: Raster, path: Option<String>, classes: bool, mut info: Value) -> CmdResult {
+fn add_output(s: &mut Session, out: Raster, path: Option<String>, compress: Compress, classes: bool, mut info: Value) -> CmdResult {
     let owner = s.continuation()?;
     owner.check()?;
     let _progress = rustgis_analysis::control::install_progress(None);
@@ -1642,7 +1646,7 @@ fn add_output(s: &mut Session, out: Raster, path: Option<String>, classes: bool,
     // A file written is the layer's source; without one the pixels are kept in the project.
     let mut rl = match &path {
         Some(path) => {
-            let wrote = super::raster::write_and_report(s, &out, 0, path)?;
+            let wrote = super::raster::write_and_report(s, &out, 0, compress, path)?;
             info["path"] = json!(path);
             info["cog"] = wrote.get("cog").cloned().unwrap_or(Value::Null);
             RasterLayer::from_path(out, path.clone())

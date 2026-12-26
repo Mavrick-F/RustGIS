@@ -830,7 +830,9 @@ fn geotiff_work(
                 // Tiles go to the file as they are made (a download holds them all); its tiling
                 // is in the answer, as Export Raster gives it.
                 let c = if let Some(room) = download {
-                    let (bytes, c) = room.encode(&path, |limit| rustgis_data::raster::cogwrite::write_with_info_within(&r, 0, limit))?;
+                    let (bytes, c) = room.encode(&path, |limit| {
+                        rustgis_data::raster::cogwrite::write_with_info_within(&r, 0, rustgis_data::raster::Compress::Deflate, limit)
+                    })?;
                     held = Some(std::sync::Arc::new(bytes));
                     c
                 } else {
@@ -840,7 +842,9 @@ fn geotiff_work(
                 (c.bytes, Some(json!({"overviews": c.levels.len().saturating_sub(1), "bigTiff": c.big})))
             } else {
                 let bytes = match download {
-                    Some(room) => room.encode(&path, |limit| rustgis_data::raster::geotiff::write_within(&r, 0, limit))?,
+                    Some(room) => room.encode(&path, |limit| {
+                        rustgis_data::raster::geotiff::write_within(&r, 0, rustgis_data::raster::Compress::Deflate, limit)
+                    })?,
                     None => rustgis_data::raster::geotiff::write(&r, 0).map_err(|e| super::exports::data_error(&e, &path))?,
                 };
                 let len = bytes.len() as u64;

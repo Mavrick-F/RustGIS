@@ -14,7 +14,7 @@ use tiff::tags::Tag;
 
 use super::cog::Sparse;
 use super::crs::CustomCrs;
-use super::{ColorHint, Crs, Exact, GeoTransform, ImageGrid, Raster, Uncounted, max_samples};
+use super::{ColorHint, Compress, Crs, Exact, GeoTransform, ImageGrid, Raster, Uncounted, max_samples};
 use crate::capped::Limit;
 use crate::loss::{LossCode, Note};
 use crate::{DataError, Result};
@@ -3182,17 +3182,17 @@ fn alpha_hits_no_data(r: &Raster, opaque: f32, alpha: &[f32]) -> bool {
 /// COG writer ([`super::cogwrite::write_strips`]). A cancelled run stops it (with
 /// [`DataError::Cancelled`]) within a strip.
 pub fn write(r: &Raster, band: usize) -> Result<Vec<u8>> {
-    write_within(r, band, &Limit::none())
+    write_within(r, band, Compress::Deflate, &Limit::none())
 }
 
-/// [`write`] within `limit`: refused as soon as the file would pass it.
-pub fn write_within(r: &Raster, band: usize, limit: &Limit) -> Result<Vec<u8>> {
+/// [`write`] packed as `compress` says, within `limit`: refused as soon as the file would pass it.
+pub fn write_within(r: &Raster, band: usize, compress: Compress, limit: &Limit) -> Result<Vec<u8>> {
     let mut out = limit.buffer();
-    let made = encode(r, band, false, &mut out);
+    let made = encode(r, band, false, compress, &mut out);
     limit.whole(made.map(|()| out.into_inner()))
 }
 
-/// [`write`] with an explicit pixel type and/or NoData value, returning the file bytes and the
+/// [`write`] with an explicit pixel type, NoData value and/or compression, returning the file bytes and the
 /// conversion summary.
 pub fn write_as(r: &Raster, band: usize, options: super::ExportOptions) -> Result<(Vec<u8>, super::ExportSummary)> {
     write_as_within(r, band, options, &Limit::none())
@@ -3213,18 +3213,18 @@ pub fn write_as_within(r: &Raster, band: usize, options: super::ExportOptions, l
 /// by its opaque value, as [`write`] does.
 pub fn write_all(r: &Raster) -> Result<Vec<u8>> {
     let mut out = std::io::Cursor::new(Vec::new());
-    encode(r, 0, true, &mut out)?;
+    encode(r, 0, true, Compress::Deflate, &mut out)?;
     Ok(out.into_inner())
 }
 
-/// [`write_all`] within `limit`: refused as soon as the file would pass it.
-pub fn write_all_within(r: &Raster, limit: &Limit) -> Result<Vec<u8>> {
+/// [`write_all`] packed as `compress` says, within `limit`: refused as soon as the file would pass it.
+pub fn write_all_within(r: &Raster, compress: Compress, limit: &Limit) -> Result<Vec<u8>> {
     let mut out = limit.buffer();
-    let made = encode(r, 0, true, &mut out);
+    let made = encode(r, 0, true, compress, &mut out);
     limit.whole(made.map(|()| out.into_inner()))
 }
 
-/// [`write_all`] with an explicit pixel type and/or NoData value, returning the file bytes and the
+/// [`write_all`] with an explicit pixel type, NoData value and/or compression, returning the file bytes and the
 /// conversion summary.
 pub fn write_all_as(r: &Raster, options: super::ExportOptions) -> Result<(Vec<u8>, super::ExportSummary)> {
     write_all_as_within(r, options, &Limit::none())
@@ -3305,7 +3305,7 @@ fn put_cells<T: Sync, const N: usize>(
 /// checked after it. The writing thread checks Cancel at each strip, including when workers
 /// prepare the strips in parallel: interleaving every band of a strip is one step, which for a
 /// row wider than 1,048,576 pixels (a strip holds at least one row) runs that row with no look.
-fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write + std::io::Seek)) -> Result<()> {
+fn encode(r: &Raster, band: usize, every: bool, compress: Compress, out: &mut (impl std::io::Write + std::io::Seek)) -> Result<()> {
     use super::cogwrite::{Sample, Strips, compressed_as_classes, geo_entries};
     // A scan's place is only where it was laid on the view: not coordinates to write into a file.
     r.require_coordinates().map_err(missing_georeferencing)?;
@@ -3345,6 +3345,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
             photometric: if rgb { 2 } else { u16::from(!r.white_is_zero) },
             extra,
             classes: matches!(written, [b] if r.bands.get(*b).is_some_and(|b| compressed_as_classes(r, b, w as usize, sample == Sample::UInt8, r.nodata))),
+            compress,
             tags: geo_entries(r, &geo, written, nodata_tag()),
         })
     };
@@ -3619,6 +3620,7 @@ fn encode_as(
         photometric: if rgb { 2 } else { u16::from(!r.white_is_zero) },
         extra,
         classes: matches!(written.as_slice(), [b] if r.bands.get(*b).is_some_and(|b| compressed_as_classes(r, b, w as usize, target == super::PixelType::UInt8, summary.written_nodata))),
+        compress: options.compress,
         tags: geo_entries(r, &geo, &written, nodata_tag),
     };
     let src_opaque = super::alpha_max(&r.data_type);
@@ -8470,7 +8472,7 @@ mod tests {
         for (dt, band0, nodata, want_predictor) in cases {
             // Single-band round trip.
             let r = Raster::new("t", w, h, vec![band0.clone()], gt, Crs::LonLat, nodata, ColorHint::Gray, "Float32").unwrap();
-            let (bytes, summary) = write_as(&r, 0, ExportOptions { data_type: Some(dt), nodata: None }).unwrap();
+            let (bytes, summary) = write_as(&r, 0, ExportOptions { data_type: Some(dt), nodata: None, ..Default::default() }).unwrap();
             assert_eq!((summary.data_type, summary.rounded_cells, summary.clipped_cells, summary.nodata_fitted), (dt, 0, 0, false));
             let mut dec = Decoder::new(std::io::Cursor::new(bytes.as_slice())).unwrap();
             assert_eq!(dec.find_tag_unsigned::<u16>(Tag::Predictor).unwrap(), Some(want_predictor), "single {dt:?}");
@@ -8484,7 +8486,8 @@ mod tests {
             let band1: Vec<f32> = band0.iter().copied().rev().collect();
             let multi =
                 Raster::new("m", w, h, vec![band0.clone(), band1.clone()], gt, Crs::LonLat, nodata, ColorHint::Gray, "Float32").unwrap();
-            let (mbytes, msummary) = write_all_as(&multi, ExportOptions { data_type: Some(dt), nodata: None }).unwrap();
+            let (mbytes, msummary) =
+                write_all_as(&multi, ExportOptions { data_type: Some(dt), nodata: None, ..Default::default() }).unwrap();
             assert_eq!((msummary.data_type, msummary.bands.len(), msummary.rounded_cells, msummary.clipped_cells), (dt, 2, 0, 0));
             let mback = read(std::io::Cursor::new(mbytes), "mback").unwrap();
             assert_eq!((mback.data_type.as_str(), mback.nodata, mback.band_count()), (dt.name(), nodata, 2), "multi {dt:?}");

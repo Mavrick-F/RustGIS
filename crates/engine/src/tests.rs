@@ -42705,11 +42705,106 @@ fn export_raster_band_all_says_nodata_written_as_nan_and_holds_to_memory() {
     // The file of every band is held to what memory allows: refused past it, whole within it.
     let r = grey_alpha("Hits", Some(7.0));
     let at = dir.join("limited.tif").display().to_string();
-    let e = crate::cmd::raster::every_band_bytes(&r, &at, 10).unwrap_err();
+    let e = crate::cmd::raster::every_band_bytes(&r, rustgis_data::raster::Compress::Deflate, &at, 10).unwrap_err();
     assert!(e.starts_with(&at) && e.contains("would take more than the 1 MiB there is memory for"), "{e}");
-    let bytes = crate::cmd::raster::every_band_bytes(&r, &at, 1 << 20).unwrap();
+    let bytes = crate::cmd::raster::every_band_bytes(&r, rustgis_data::raster::Compress::Deflate, &at, 1 << 20).unwrap();
     assert_eq!(bytes, rustgis_data::raster::geotiff::write_all(&r).unwrap());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The Compression tag of a classic little-endian TIFF's first image: 1 none, 8 Deflate.
+pub(crate) fn tiff_compression(bytes: &[u8]) -> Option<u16> {
+    let short = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+    let ifd = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    (0..short(ifd)? as usize).map(|i| ifd + 2 + 12 * i).find(|at| short(*at) == Some(259)).and_then(|at| short(at + 8))
+}
+
+/// `"compress": "none"` in `share.exportRaster` (a file, a download and `geotiff_bytes`, plain, cloud-
+/// optimised, of every band and with a pixel type) and in `raster.project` writes the same pixels
+/// uncompressed, with the same notices; the room a download has is kept, and a value that is
+/// neither, or no file for it to pack, is refused.
+#[test]
+fn rasters_are_exported_and_projected_uncompressed() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff, read_path};
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_100_000.0, pixel_width: 30.0, pixel_height: -30.0 };
+    let bands: Vec<Vec<f32>> = (0..2).map(|b| (0..900).map(|i| (i / 30) as f32 * 1.5 + b as f32).collect()).collect();
+    let r = Raster::new("Grid", 30, 30, bands, gt, Crs::from_epsg(32632).unwrap(), Some(3.0), ColorHint::Gray, "Float32").unwrap();
+    let session = |download: bool| {
+        let mut s = Session::new(Project::default());
+        s.queue_gp_files = download;
+        let layer = rustgis_map::RasterLayer::from_written(r.clone(), "Grid.tif", geotiff::write_all(&r).unwrap());
+        crate::cmd::raster::add_raster(&mut s, "Grid", layer).unwrap();
+        s
+    };
+    let dir = write_notices::Files::new();
+    let path = dir.path().join("Grid.tif");
+    for more in [
+        json!({}),
+        json!({"cog": true}),
+        json!({"band": "all"}),
+        json!({"dataType": "Int16"}),
+        json!({"dataType": "Int16", "cog": true}),
+        json!({"dataType": "Float64", "band": "all"}),
+    ] {
+        let mut made = Vec::new();
+        for (compress, tag) in [(Value::Null, 8), (json!("deflate"), 8), (json!("none"), 1)] {
+            let mut p = more.clone();
+            p["layer"] = json!("Grid");
+            p["path"] = json!(path);
+            p["compress"] = compress;
+            let mut s = session(false);
+            let mark = s.notice_mark();
+            s.run("share.exportRaster", &p).unwrap();
+            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(tiff_compression(&bytes), Some(tag), "{p}");
+            // A download, and the bytes on their own, are the same file.
+            p["path"] = json!("Grid.tif");
+            let mut web = session(true);
+            web.run("share.exportRaster", &p).unwrap();
+            assert_eq!(web.take_gp_files()[0].2.as_slice(), bytes, "{p}");
+            assert_eq!(crate::cmd::raster::geotiff_bytes(&mut web, &p).unwrap().1, bytes, "{p}");
+            let read = geotiff::read(std::io::Cursor::new(&bytes[..]), "Grid").unwrap();
+            made.push((said, bytes.len(), read));
+        }
+        let [(a, a_len, deflated), _, (b, b_len, plain)] = &made[..] else { panic!("three files") };
+        assert!(a == b && a_len < b_len, "{a:?} {b:?}");
+        assert_eq!((deflated.nodata, &deflated.transform, deflated.crs), (plain.nodata, &plain.transform, plain.crs));
+        for (x, y) in deflated.bands.iter().zip(&plain.bands) {
+            assert!(x.data.iter().zip(&y.data).all(|(x, y)| x.to_bits() == y.to_bits()), "{more}");
+        }
+    }
+    // The room a download has is kept, and says why.
+    let mut small = session(true);
+    small.download_cap = Some(crate::cmd::raster::geotiff_bytes(&mut small, &json!({"layer": "Grid"})).unwrap().1.len() + 1);
+    small.run("share.exportRaster", &json!({"layer": "Grid", "path": "g.tif"})).unwrap();
+    assert_eq!(small.take_gp_files().len(), 1);
+    for cog in [false, true] {
+        let e = small.run("share.exportRaster", &json!({"layer": "Grid", "path": "g.tif", "cog": cog, "compress": "none"})).unwrap_err();
+        assert!(e.contains("g.tif: stopped once the file passed the"), "{e}");
+    }
+
+    let mut s = session(false);
+    for bad in [json!("lzw"), json!(true), json!("")] {
+        for command in ["share.exportRaster", "raster.project"] {
+            let e = s.run(command, &json!({"layer": "Grid", "path": path, "compress": bad})).unwrap_err();
+            assert!(e.contains("choose \"deflate\" or \"none\""), "{command}: {e}");
+        }
+    }
+    let layers = s.map().layers.len();
+    let e = s.run("raster.project", &json!({"layer": "Grid", "compress": "none"})).unwrap_err();
+    assert!(e.contains("give a path"), "{e}");
+    assert_eq!(s.map().layers.len(), layers);
+    let mut projected = Vec::new();
+    for (compress, tag) in [(Value::Null, 8), (json!("none"), 1)] {
+        let to = dir.path().join(format!("projected{tag}.tif"));
+        let v = s.run("raster.project", &json!({"layer": "Grid", "crs": 4326, "path": to, "name": "p", "compress": compress})).unwrap();
+        assert_eq!(v["cog"]["bytes"], json!(std::fs::metadata(&to).unwrap().len()));
+        assert_eq!(tiff_compression(&std::fs::read(&to).unwrap()), Some(tag));
+        projected.push(read_path(&to).unwrap());
+    }
+    let same = projected[0].bands[0].data.iter().zip(&projected[1].bands[0].data).all(|(x, y)| x.to_bits() == y.to_bits());
+    assert!(same && projected[0].transform == projected[1].transform);
 }
 
 /// `"band": "all"` where files are downloaded (the browser): `share.exportRaster` and
