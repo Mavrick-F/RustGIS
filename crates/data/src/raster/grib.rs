@@ -793,25 +793,32 @@ struct Field {
 }
 
 /// How a field packed in no bits was read, when its reference value `R` and decimal scale `D`
-/// aren't 0. FM 92 makes its value `R / 10^D`, as any other's. NCEP's libraries (g2clib, g2lib)
-/// write and read `R` as the value itself, as wgrib2's documentation of `-g2clib` says, and its
-/// files bear that out: a Guam RTMA wind gust error of `R` = 3.17 m/s with `D` = 2.
+/// aren't 0.
 ///
-/// A field in complex packing with a group isn't one of these, though its references have no bits
-/// either: NCEP divides those (a 100 hPa dew point of `R` = 1,921,248 with `D` = 4 is 192.1 K), and
-/// so does every program.
+/// FM 92 makes its value `R / 10^D`, as any other's, but the two encoders behind most GRIB2 files
+/// write the value itself as `R` and leave `D` as it was, so the standard's reading is usually 10^D
+/// off:
+/// - NCEP's g2clib and g2lib, as wgrib2's documentation of its `-g2clib` option says
+///   (<https://cpc.ncep.noaa.gov/products/wesley/wgrib2/g2clib.html>). A Guam RTMA has a wind gust
+///   error of `R` = 3.17 m/s with `D` = 2, beside a wind speed error of up to 2.17 m/s.
+/// - ecCodes: a field set to 3.17 with a `D` of 2 is written as `R` = 3.17 and `D` = 2, in simple,
+///   JPEG 2000 and CCSDS packing, and reads back so.
+///
+/// A field in complex packing with a group isn't one of these, though its references may have no
+/// bits either: NCEP divides those (a 100 hPa dew point of `R` = 1,921,248 with `D` = 4 is 192.1 K),
+/// and ecCodes reads them so.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Constant {
-    /// `R`, from NCEP (centre 7).
+    /// `R`: GRIB2.
     AsStored,
-    /// `R / 10^D`, from anyone else.
+    /// `R / 10^D`: GRIB1, of which the above says nothing.
     Scaled,
 }
 
 impl Constant {
-    /// How to read a constant GRIB2 field from `centre`; `None` when both ways are the same.
-    fn of(centre: u32, r: f64, d: i64) -> Option<Constant> {
-        (r != 0.0 && d != 0).then_some(if centre == 7 { Constant::AsStored } else { Constant::Scaled })
+    /// `self` where the two readings of a field of `count` values differ.
+    fn told(self, count: usize, r: f64, d: i64) -> Option<Constant> {
+        (count > 0 && r != 0.0 && d != 0).then_some(self)
     }
 
     fn note(self, n: usize) -> crate::loss::Note {
@@ -821,11 +828,9 @@ impl Constant {
             format!("{n} bands are single values with a decimal scale")
         };
         crate::loss::Note::plain(match self {
-            Constant::AsStored => {
-                format!(
-                    "{what} from NCEP, whose libraries store such a value unscaled: read as stored, though other programs may divide it by the scale"
-                )
-            }
+            Constant::AsStored => format!(
+                "{what}: the stored value is used, as the programs that write most files mean it; the GRIB standard's formula would divide it by a power of ten, and some programs show that"
+            ),
             Constant::Scaled => {
                 format!("{what}: divided by the scale, as the GRIB standard says, though other programs may read it as stored")
             }
@@ -1170,7 +1175,8 @@ fn reference(r: f64) -> std::result::Result<(), Skip> {
 }
 
 /// A field packed in no bits: its reference value `R / 10^D` at every point a bitmap keeps
-/// ([`field_values`]; NCEP's is `R`, given here with a `D` of 0, see [`Constant`]); past `f32`'s range, the points have no value and are said.
+/// ([`field_values`]; GRIB2's is `R`, given here with a `D` of 0, see [`Constant`]); past `f32`'s
+/// range, the points have no value and are said.
 fn constant(
     (r, d): (f64, i64),
     count: usize,
@@ -1259,8 +1265,8 @@ fn grib1(b: &[u8], room: usize, first: Option<Grid>, uncounted: Uncounted) -> st
     } else {
         unpack(data, (count, bits), (r, e, d), bitmap, (points, &grid), uncounted)?
     };
-    // What NCEP's GRIB2 libraries do says nothing of its GRIB1 files: the standard's reading.
-    let constant = (bits == 0 && count > 0 && r != 0.0 && d != 0).then_some(Constant::Scaled);
+    // GRIB1's constant fields are read as the standard says ([`Constant`]).
+    let constant = if bits == 0 { Constant::Scaled.told(count, r, d) } else { None };
     // GRIB1's grids read here are latitude/longitude ones, where every component is east or north.
     Ok(Field { name, grid, component: false, constant, values, rounded, past })
 }
@@ -1455,10 +1461,10 @@ fn grib2(b: &[u8], room: usize, mut first: Option<Grid>, uncounted: Uncounted) -
                     if mask.is_some_and(|m| kept(m, points) != count) || (mask.is_none() && count != points) {
                         return Err(Skip::Damaged("a field whose values don't fill its grid".to_string()));
                     }
-                    // A field of no bits: what its reference value is depends on who wrote it.
-                    let no_bits = matches!(packing, Packing::Simple(0) | Packing::Jpeg2000(0)) && count > 0;
-                    let single = if no_bits { Constant::of(centre, r, d) } else { None };
-                    let d = if single == Some(Constant::AsStored) { 0 } else { d };
+                    // A field of no bits: its reference value is its value ([`Constant`]).
+                    let no_bits = matches!(packing, Packing::Simple(0) | Packing::Jpeg2000(0));
+                    let single = if no_bits { Constant::AsStored.told(count, r, d) } else { None };
+                    let d = if no_bits { 0 } else { d };
                     let (data, at) = (s.get(5..).unwrap_or_default(), (points, &grid));
                     let (values, rounded, past) = match packing {
                         Packing::Simple(0) => constant((r, d), count, mask, at, uncounted)?,

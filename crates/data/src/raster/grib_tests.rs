@@ -3409,7 +3409,7 @@ fn from_centre(mut message: Vec<u8>, centre: u16) -> Vec<u8> {
 }
 
 #[test]
-fn a_constant_field_with_a_decimal_scale_is_read_as_its_centre_writes_it() {
+fn a_constant_field_with_a_decimal_scale_is_read_as_stored_and_said() {
     let f2 = |r: f32, d: i64| {
         let mut f = F2::new(4, 3, vec![]);
         (f.bits, f.r, f.d) = (0, r, d);
@@ -3441,38 +3441,34 @@ fn a_constant_field_with_a_decimal_scale_is_read_as_its_centre_writes_it() {
         (no_groups(3.171_383, 2), no_groups(3.171_383, 0)),
         (ccsds(3.171_383, 2), ccsds(3.171_383, 0)),
     ] {
-        let (values, said) = read(&from_centre(file.clone(), 7));
-        assert_eq!(values, [3.171_383]);
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].starts_with("1 band is a single value with a decimal scale from NCEP") && said[0].contains("read as stored"));
-        for centre in [98, 34, 0xffff] {
+        // Whoever wrote it.
+        for centre in [7, 98, 34, 0xffff] {
             let (values, said) = read(&from_centre(file.clone(), centre));
-            assert!((values[0] - 0.031_713_83).abs() < 1e-8, "{values:?}");
+            assert_eq!(values, [3.171_383]);
             assert_eq!(said.len(), 1, "{said:?}");
-            assert!(said[0].contains("divided by the scale, as the GRIB standard says"), "{said:?}");
+            assert!(said[0].starts_with("1 band is a single value with a decimal scale: the stored value is used"), "{said:?}");
+            assert!(said[0].contains("would divide it by a power of ten, and some programs show that"), "{said:?}");
             // Without a scale the two readings are one: nothing to say.
             assert_eq!(read(&from_centre(plain.clone(), centre)), (vec![3.171_383], vec![]));
         }
-        assert_eq!(read(&from_centre(plain, 7)), (vec![3.171_383], vec![]));
     }
-    // A value of 0 is 0 either way; a scale below 0 multiplies.
-    for centre in [7, 98] {
-        assert_eq!(read(&from_centre(grib2_message(&[f2(0.0, 2)]), centre)), (vec![0.0], vec![]));
-    }
-    assert_eq!(read(&from_centre(grib2_message(&[f2(5.0, -2)]), 98)).0, [500.0]);
-    assert_eq!(read(&from_centre(grib2_message(&[f2(5.0, -2)]), 7)).0, [5.0]);
-    // One notice a reading, each with its count, beside a field that isn't constant.
-    let mut file = from_centre(grib2_message(&[f2(3.0, 1), f2(4.0, 1), F2::new(4, 3, (0..12).collect())]), 7);
-    file.extend(from_centre(grib2_message(&[f2(5.0, 1)]), 98));
+    // A value of 0 is 0 either way; a scale below 0 isn't applied either.
+    assert_eq!(read(&grib2_message(&[f2(0.0, 2)])), (vec![0.0], vec![]));
+    assert_eq!(read(&grib2_message(&[f2(5.0, -2)])).0, [5.0]);
+    // One notice with a count, beside a field that isn't constant, which is divided.
+    let mut varied = F2::new(4, 3, (10..22).collect());
+    varied.d = 1;
+    let mut file = grib2_message(&[f2(3.0, 1), f2(4.0, 1), varied]);
+    file.extend(grib2_message(&[f2(5.0, 1)]));
     let (values, said) = read(&file);
-    assert_eq!((values[0], values[1], values[3]), (3.0, 4.0, 0.5));
-    assert_eq!(said.len(), 2, "{said:?}");
-    assert!(said[0].starts_with("2 bands are single values with a decimal scale from NCEP"), "{said:?}");
-    assert!(said[1].starts_with("1 band is a single value with a decimal scale: divided"), "{said:?}");
+    assert_eq!((values[0], values[1], values[3]), (3.0, 4.0, 5.0));
+    assert!(values[2] <= 2.2, "{values:?}");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("3 bands are single values with a decimal scale: the stored"), "{said:?}");
 }
 
 #[test]
-fn a_constant_field_in_a_complex_group_is_divided_from_ncep_too() {
+fn a_constant_field_in_a_complex_group_is_divided() {
     // NAM's 100 hPa dew point over Alaska: one group of no bits, R = 1921248.38, D = 4.
     let c = Cx::new(&[(0, 0, &[0, 0, 0])]);
     let (mut s5, s7) = c.sections();
