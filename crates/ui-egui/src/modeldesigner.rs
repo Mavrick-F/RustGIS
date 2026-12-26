@@ -654,7 +654,7 @@ fn apply_input_renames(
                     if candidates.contains_key(&key) {
                         retained_tables.insert(key);
                     }
-                    None
+                    continue;
                 }
                 _ if vanished.contains(&key) || lost.layers.contains(&node.id) => None,
                 _ => changes.get(&key).copied(),
