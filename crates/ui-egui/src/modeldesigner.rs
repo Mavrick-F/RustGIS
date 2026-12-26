@@ -2536,8 +2536,9 @@ mod tests {
         app.session.project.models.last_mut().unwrap().graph.as_mut().unwrap().nodes[0].layer = Some(" Cities ".into());
         let original = app.session.map().name.clone();
         open(&mut app, Some("Places")).unwrap();
+        let original_x = app.mb.graph.nodes[0].x;
         app.mb.edit();
-        app.mb.graph.nodes[0].x = 24.0;
+        app.mb.graph.nodes[0].x += 24.0;
         app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
         for name in ["First", "Second"] {
             app.run("map.duplicate", json!({"name":name})).unwrap();
@@ -2546,7 +2547,7 @@ mod tests {
         assert!(save(&mut app));
         assert_eq!(app.session.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some("Towns"));
         app.mb.undo();
-        assert_eq!(app.mb.graph.nodes[0].x, 0.0);
+        assert_eq!(app.mb.graph.nodes[0].x, original_x);
         assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
     }
 
