@@ -1557,6 +1557,7 @@ fn cli(args: Vec<String>) -> u8 {
         }
         "info" => {
             let path = args.get(1).ok_or("info needs a file")?;
+            s.describe_only = true;
             load(&mut s, None, path)?;
             print(&run(&mut s, "info.project", Value::Null)?);
             Ok(())

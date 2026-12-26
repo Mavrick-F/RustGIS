@@ -2412,6 +2412,24 @@ pub(crate) fn read_gdal(path: &str, layer: Option<&str>, crs: Option<&str>, scal
     Ok((part, r))
 }
 
+/// What [`read_gdal`] reads of a NetCDF, HDF5 or HDF4 file, from its headers alone
+/// ([`raster::netcdf::describe_path`]), its cells all 0, for a session that only describes it
+/// ([`Session::describe_only`]). `None` when it can't say how the layer would look (whole
+/// numbers, drawn by class when there are few of them) or doesn't read the file: it is then read.
+#[cfg(not(target_arch = "wasm32"))]
+fn describe_netcdf(path: &str, layer: Option<&str>, crs: Option<&str>, scaled: bool) -> Option<(Option<String>, Raster)> {
+    let file = Path::new(path);
+    if !scaled || !raster::netcdf::is_file(file) {
+        return None;
+    }
+    let (variable, r) = raster::netcdf::describe_path(file, layer, crs).ok()?;
+    if r.data_type.contains("Int") && r.band_count() != 3 {
+        return None;
+    }
+    crs.map(super::count_typed_crs).transpose().ok()?;
+    Some((Some(variable), r))
+}
+
 /// The key [`add_gdal_path`]'s read of `path` is taken by (see [`super::reads`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn gdal_key(path: &str, scaled: bool) -> String {
@@ -2446,7 +2464,10 @@ pub(crate) fn add_gdal_path(s: &mut Session, p: &Value, path: &str) -> CmdResult
     let scaled = super::layer::scaled(p);
     let (c, r) = match super::reads::take::<GdalRead>(s, &gdal_key(path, scaled)) {
         Some(read) => read,
-        None => read_gdal(path, text("layer"), text("crs"), scaled),
+        None => match s.describe_only.then(|| describe_netcdf(path, text("layer"), text("crs"), scaled)).flatten() {
+            Some(described) => Ok(described),
+            None => read_gdal(path, text("layer"), text("crs"), scaled),
+        },
     }?;
     add_gdal_read(s, p, path, scaled, c, r)
 }

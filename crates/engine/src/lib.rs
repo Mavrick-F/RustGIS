@@ -1732,6 +1732,10 @@ pub struct Session {
     /// one succeeds) through this. Python leaves it unset: a run there holds the interpreter's
     /// lock and can't be interrupted, so it keeps the Script pane's bounds.
     pub long_runs: Option<fn(&str, f64)>,
+    /// Whether what is added is only described (the command line's `info`): a NetCDF, HDF5 or HDF4
+    /// layer then holds its size, type and place, but no values, when its description needs none.
+    /// Nothing is to be drawn, computed or saved from such a session.
+    pub describe_only: bool,
     /// Zarr layers that follow the time slider read a step not read yet on a thread of their
     /// own, showing the step before until it lands (the desktop app; see
     /// [`Session::follow_time_landed`]). Off, as for scripts and the command line, a slider move
@@ -2329,6 +2333,7 @@ impl Session {
             raster_results: Vec::new(),
             raster_runs: Vec::new(),
             long_runs: None,
+            describe_only: false,
             zarr_off_frame: false,
             zarr_seen: 0,
             #[cfg(not(target_arch = "wasm32"))]

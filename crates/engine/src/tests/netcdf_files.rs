@@ -178,3 +178,25 @@ fn a_window_of_a_file_at_an_address_takes_a_few_requests() {
     assert!(asked.len() <= 8, "{} requests: {asked:?}", asked.len());
     assert!(read < len / 2, "{read} of {len} bytes: {asked:?}");
 }
+
+/// `rustgis-cli info` describes a file without its values, and lists the project a read would make.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_file_only_described_is_listed_as_one_read() {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/testdata/netcdf");
+    for file in ["air.nc", "lcc.nc", "geos.nc", "virtual.h5"] {
+        let listed = |describe_only: bool| {
+            let mut s = Session::new(Project::default());
+            s.describe_only = describe_only;
+            let r = s.run("layer.addData", &json!({"path": data.join(file)})).unwrap();
+            let read = raster_of(&s, &r).preview_ok("test fixture").unwrap().bands.iter().any(|b| b.data.iter().any(|v| *v != 0.0));
+            (s.run("info.project", &json!({})).unwrap(), read)
+        };
+        let (described, read) = (listed(true), listed(false));
+        assert_eq!(described.0, read.0, "{file}");
+        assert!(read.1);
+        // Packed values in chunks don't change how the layer looks. Whole numbers do, and HDF5 values
+        // without chunks may be in other files: those are read.
+        assert_eq!(described.1, file != "air.nc", "{file}");
+    }
+}
