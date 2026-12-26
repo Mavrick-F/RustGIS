@@ -44,6 +44,7 @@ pub mod topology;
 pub mod trend;
 mod validity;
 pub mod warp;
+pub mod zoning;
 
 pub use attribute_join::{DuplicateStrategy, JoinFieldOptions, JoinFieldReport, join_field};
 pub use density::{
@@ -344,6 +345,11 @@ pub struct ToolSpec {
 /// distances in metres, measured flat there in its unit ([`convert::own_length`]). Areas they
 /// report are still measured on the ground.
 const OWN_SYSTEM_TOOLS: &[&str] = &[
+    "zoningCapacity",
+    "zoningChange",
+    "zoningEnvelopes",
+    "castShadows",
+    "sunHours",
     "summaryStatistics",
     "pivotTable",
     "joinField",

@@ -465,7 +465,7 @@ fn missing_neighbors(k: usize) -> String {
 
 /// Why a row isn't analyzed.
 #[derive(Clone, Copy)]
-enum Skip {
+pub(super) enum Skip {
     NoGeometry,
     NoPlace,
     NotSingle,
@@ -473,7 +473,7 @@ enum Skip {
 
 /// The place of a row's point, or why it has none to analyze: a multipoint of one point is that
 /// point; an empty or many-part geometry is no single point.
-fn single_point(g: Option<&Geometry>) -> Result<Coord, Skip> {
+pub(super) fn single_point(g: Option<&Geometry>) -> Result<Coord, Skip> {
     let c = match g {
         None => return Err(Skip::NoGeometry),
         Some(Geometry::Point(c)) => *c,

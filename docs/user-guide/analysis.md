@@ -340,7 +340,8 @@ Line, Split Line At Vertices, Feature Envelope To Polygon, Unsplit Line, Feature
 Points, Check Geometry, Repair Geometry and Compare Repairs; the overlays Clip, Erase, Intersect, Identity, Union,
 Symmetrical Difference, Update, Split and Dissolve; Minimum Bounding Geometry (convex hull),
 Feature To Point and Summarize Within; Select Layer By Location and Spatial Join; Buffer,
-Simplify, Points Along Lines and Near; Hot Spot Analysis (Getis-Ord Gi\*); and IDW Interpolation,
+Simplify, Points Along Lines and Near; Hot Spot Analysis (Getis-Ord Gi\*); Zoning Capacity, Zoning Change By District, Zoning Envelopes, Cast
+Shadows and Hours Of Sun; and IDW Interpolation,
 Kriging, Kernel Density, Zonal Statistics and Tabulate Area (the last five as said below). Their other vector inputs are converted
 into that system for the run, and their new layers are kept in it, so the coordinates of what they
 copy stay exactly as they were. An overlay there takes each edge as straight in that system, not in
@@ -616,6 +617,11 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Summary Statistics | `summaryStatistics` | Analysis › Statistics |
 | Pivot Table | `pivotTable` | Analysis › Statistics |
 | Tabulate Intersection | `tabulateIntersection` | Analysis › Statistics |
+| Zoning Capacity | `zoningCapacity` | Analysis › Zoning |
+| Zoning Change By District | `zoningChange` | Analysis › Zoning |
+| Zoning Envelopes | `zoningEnvelopes` | Analysis › Zoning |
+| Cast Shadows | `castShadows` | Analysis › Zoning |
+| Hours Of Sun | `sunHours` | Analysis › Zoning |
 | Hot Spot Analysis (Getis-Ord Gi*) | `getisOrdGiStar` | Analysis › Statistics |
 | Export Features | `exportFeatures` | Conversion |
 | Vector to PMTiles | `vectorToPmtiles` | Analyze › Tools |
@@ -1734,6 +1740,98 @@ Projection; metres that happen to fall within what degrees hold can't be told fr
 point with no value (or none that is a finite number), no geometry, a coordinate that isn't a
 finite number, or an empty or multi-part geometry is kept with empty results, and counted in a
 notice (`dropped.calculation-result`). Polygon layers aren't supported yet.
+
+### Zoning tools
+
+**Zoning Capacity** (`zoningCapacity`) works out what a zoning code lets be built on each parcel:
+the ground left inside its setbacks, the envelope under the height limit, and the floor area and
+units allowed, each with the limit that binds it.
+
+```text
+gp.run={"tool":"zoningCapacity","params":{"input":"parcels","zoning":"districts","zoning_field":"CODE","rules":"rules"}}
+```
+
+The code goes in a table, a row for each district or for each kind of building a district allows,
+in feet or in meters (**Units**). Only `district` is required; an empty cell is a limit the code
+doesn't set.
+
+| Columns | What they hold |
+|---|---|
+| `district`, `kind` | The district's code as the parcels or the zoning layer have it, and the building type |
+| `front`, `street_side`, `side`, `rear` | Setbacks; a corner lot's side street has the front's when `street_side` is empty |
+| `side_one`, `sides_total` | What one side may be cut to, and what both add up to at least |
+| `rear_corner`, `corner_width`, `flag_side` | The rear setback of a corner lot, how wide such a lot may be (the rear of the ground past it is `rear`), and the side setbacks of a flag lot past its stem |
+| `street_center`, `street_center_ratio` | Setback from the middle of a street, as a length and as a share of the building's height |
+| `side_above`, `side_step`, `side_add` | Side setbacks that grow by `side_add` for each `side_step` of height, or part of one, above `side_above`; the rear is then at least as deep |
+| `abutting`, `abutting_yard`, `abutting_above`, `abutting_step`, `abutting_add` | The setback beside the districts listed (separated by semicolons), and how it grows |
+| `min_lot_area`, `min_lot_width`, `undersized` | The smallest lot, and `yes` where a lot of record under it may be built on |
+| `width_middle`, `width_front` | `yes` where the lot must be that wide halfway back too, and `yes` where the width may be that of a front part of the lot as large as `min_lot_area` |
+| `lot_from`, `lot_to` | Lot areas the row is for, for limits that change with the lot |
+| `max_height`, `max_stories`, `story_height` | Height; a story is taken as 10 feet when `story_height` is empty |
+| `max_coverage`, `coverage_lot`, `max_footprint` | Percent of the lot covered, the lot area it is figured on for smaller lots, and the most ground covered |
+| `far`, `density`, `lot_area_per_unit`, `max_units`, `unit_size` | Floor area ratio; units an acre (a hectare in meters); lot area a unit; units a lot, or `no limit` where the code allows dwellings and sets none; floor area a unit |
+| `stepback_height`, `stepback_front`, `stepback_side`, `stepback_rear` | How far the building steps back above a height |
+| `unsupported` | Rules these columns can't hold, in words: they are reported, never guessed |
+
+Columns called `note`, `source`, `section` or the like are passed over; any other is named in the messages.
+
+The table may also be an export of the [National Zoning Atlas](https://www.zoningatlas.org), as it is,
+told by columns such as `1-Family Treatment` and `1-Family Min. Lot`. Each housing type a district
+marks `Allowed/Conditional` becomes a row, in acres and feet whatever **Units** says; housing that
+needs a public hearing and overlay districts are left out. The atlas rounds lots to a hundredth of an acre, so a lot
+up to 218 square feet under the figure is taken to meet it. Parking, sewer connections, notes and
+cells that aren't one number, such as `20, 25`, are reported as `unsupported`. Codes repeat from town to
+town, so keep one jurisdiction's rows. The atlas's web map files (`1F`, `1MLS`) hold only ranges and are refused.
+
+Give each parcel's district in **District Field**, or a layer of districts in **Zoning Districts**.
+With the layer, a parcel a district line splits is worked out part by part: each part has its own
+district's limits on its own area, inside the setbacks of the whole lot. A strip of another
+district under 10 feet wide is taken for the two maps' disagreement.
+
+A lot's sides are told apart by what is across them. A side is on a street where the ground
+between the parcels is at least 29 feet wide, or, with **Street Centerlines**, where one runs
+through it. Leave out of that layer a limited-access highway the code doesn't count as a street.
+Parcels drawn on the same ground, as a condominium's units are, don't hide the street from each other;
+each is given what the whole ground allows, and a notice says how many there are, since totals count it again. Its middle is halfway to the parcel across, so give the parcels of the whole neighborhood and select those to work out.
+The width is measured every few feet where it changes; past the mouth of a street opposite, and
+around a rounded corner, it is the width beside it. On a corner lot the shorter street line is the front. The rear is the line farthest from the front
+and most nearly parallel to it; where those are two lines, the one that makes the lot deeper. Lot
+depth joins the middles of the front and the rear, and width is the area over the depth. A
+setback is the least distance to the lot line, so it rounds a corner that points into the lot.
+The rounding is drawn in chords within 1 mm of the arc.
+Where setbacks grow with height, every whole story is tried and the height with the most floor
+area is kept.
+
+The parcels get these fields, in feet or meters as the rules are:
+
+| Field | What it holds |
+|---|---|
+| `zc_district`, `zc_lot` | The districts, and `Interior`, `Corner`, `Through`, `Flag` or `No street` |
+| `zc_lot_area`, `zc_buildable`, `zc_footprint` | The lot, the ground inside its setbacks, and what of it buildings may cover |
+| `zc_stories`, `zc_height`, `zc_volume` | The envelope |
+| `zc_floor_area`, `zc_floor_limit`, `zc_floor_kind` | The most floor area allowed, the limit that sets it and the kind of building |
+| `zc_units`, `zc_units_limit`, `zc_units_kind` | The same for units, which another kind of building may allow more of |
+| `zc_note` | Why a parcel has no figures, or what to check in them |
+
+**New Rules Table** adds what a rezoning would allow, and the change. **Zoning Change By
+District** (`zoningChange`) sums the same up in a table, a row for each district.
+
+Parcels with no answer, those allowed nothing and those whose figures leave out a rule are counted
+in notices (`dropped.zoning-parcel`, `dropped.buildable-area`, `approximated.zoning-rule`). The
+figures are what the table says, not a zoning determination: site plans, variances, averaged
+setbacks and easements aren't in it.
+
+**Zoning Envelopes** (`zoningEnvelopes`) makes the envelopes themselves: a polygon for each tier with
+its `base_m` and `top_m` in meters, and `height_m` between them. The new layer is extruded by
+`height_m` from `base_m`, so **Publish › Share As › Web Scene** writes the envelopes as solids, in
+glTF or, with a path ending in `.glb`, binary glTF (see [Sharing](sharing.md)).
+
+**Cast Shadows** (`castShadows`) makes the shadow each polygon with a height casts at a date and
+time, exactly, on level ground. The sun's place is worked out with the equations NOAA's Global
+Monitoring Laboratory publishes, without refraction. **Hours From UTC** is the clock the time is on,
+the hour of the longitude when empty: give it for summer time. **Hours Of Sun** (`sunHours`) adds to
+a point layer how long the sun reaches each point over the day, in steps of 10 minutes unless
+**Step** says otherwise, and how long it would with nothing in the way.
 
 ### Network tools
 

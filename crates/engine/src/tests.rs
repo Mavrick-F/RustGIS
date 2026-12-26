@@ -77,6 +77,10 @@ mod raster_mask;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/scene_losses.rs"]
 mod scene_losses;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/scene_solids.rs"]
+mod scene_solids;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/services_own.rs"]
 mod services_own;

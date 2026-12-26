@@ -185,6 +185,24 @@ loss_codes! {
         "A calculation gave no result for some rows, or for some points along a line over an elevation raster, so the field or the elevation was left empty there, or a total the notice gives leaves them out or takes the ground there as level. The input may have no place that can be given in longitude and latitude, the result may be too large to hold, or a point may be off the raster or on no-data.",
         "Check the rows the notice names (or its expression, for a calculated field). For an elevation profile or a distance over the surface, use an elevation raster that covers the whole line, or fill its no-data cells first (Fill No Data)."
     ),
+    DroppedZoningParcel => (
+        "dropped.zoning-parcel",
+        Dropped,
+        "A zoning tool gave no answer for some parcels, or for a part of them. They have no polygon, are in no zoning district or in one the rules table has no row for, or are on no street, so their front can't be told from their sides.",
+        "Add the districts the notice names to the rules table, and give the whole neighborhood's parcels, so the streets between them show. The note field says why for each parcel."
+    ),
+    DroppedBuildableArea => (
+        "dropped.buildable-area",
+        Dropped,
+        "The zoning rules allow nothing on some parcels, or on a part of them, so their floor area and units are 0. The parcel is smaller or narrower than the district's smallest lot, or its setbacks leave no ground.",
+        "Check the parcels the note field marks. Where the code lets lots of record be built on, set undersized to yes in the rules table."
+    ),
+    ApproximatedZoningRule => (
+        "approximated.zoning-rule",
+        Approximated,
+        "Some parcels' zoning figures leave out a rule of the code or rest on a reading of it. The rules table names rules it can't hold, a street's width was not found, a district line splits the lot, or the lot is one the code treats in its own way, such as a lot of record or a corner lot with equal fronts.",
+        "Check those parcels against the code before relying on their figures. The note field says why for each parcel."
+    ),
     DroppedZm => (
         "dropped.zm",
         Dropped,
@@ -922,6 +940,12 @@ loss_codes! {
         Assumed,
         "A DXF entity was placed using a fallback extrusion direction because the supplied Z component (group 230) could not be read.",
         "Correct the extrusion direction in the source drawing and import it again."
+    ),
+    AssumedExtrusionHeight => (
+        "assumed.extrusion-height",
+        Assumed,
+        "Some features of an extruded layer have no height or base that can be used: the field is empty, holds text that is no number, holds a value below 0, or is gone from the layer. A 3D scene gave them the layer's constant height or base (0 unless one is set), or 0 for a value below 0, so they may lie flat.",
+        "Fill in the height and base fields the notice names, or filter those features out, then export again."
     ),
     AssumedNoQuery => (
         "assumed.no-query",

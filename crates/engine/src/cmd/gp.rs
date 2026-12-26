@@ -5996,8 +5996,19 @@ fn apply_with(
             }
         }
         Output::Layer(ds) => {
-            let id = super::layer::add_dataset(s, ds);
-            json!({"layer": id})
+            let layer = super::layer::add_dataset(s, ds);
+            // Zoning envelopes stand up when the map is seen in 3D: each tier from its base to its
+            // top, by its height, which an extrusion takes above the base.
+            if id == "zoningEnvelopes"
+                && let Some(l) = s.map_mut().layer_mut(layer)
+            {
+                l.extrusion = Some(rustgis_map::effects::Extrusion {
+                    field: Some("height_m".into()),
+                    base_field: Some("base_m".into()),
+                    ..Default::default()
+                });
+            }
+            json!({"layer": layer})
         }
         Output::Selection { layer, rows } => {
             let layer_id = s.map().layer_by_name(&layer).map(|l| l.id).ok_or("the input layer disappeared")?;

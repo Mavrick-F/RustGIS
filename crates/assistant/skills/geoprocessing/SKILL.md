@@ -27,6 +27,7 @@ Based on the RustGIS user guide, Analysis › Geoprocessing tools
    - statistics: `countPoints` (Summarize Within), `summaryStatistics`, `pivotTable`,
      `tabulateIntersection`, `getisOrdGiStar` (Hot Spot Analysis: where high or low values of a
      numeric field cluster among the points of a point layer; adds a z-score, a p-value and a hot or cold bin to each point; each point is compared with its nearest `neighbors`, or with `neighborhood` `Distance band` every point within `distance` in `units`)
+   - zoning: `zoningCapacity` (floor area and units a table of zoning rules allows on each parcel, with the limit that binds; `newRules` compares a rezoning), `zoningChange` (the same by district, as a table), `zoningEnvelopes` (3D envelopes with their base and top heights in meters), `castShadows` (shadows of polygons with a height at a `date` and `time`), `sunHours` (hours of sun a day at points)
    - joins: `spatialJoin` (by location), `joinField` (by a key field)
    - conversion: `exportFeatures`
    - density: `kernelDensity`

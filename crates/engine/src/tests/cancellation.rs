@@ -73,6 +73,22 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         let geometry = json!({"type": "Polygon", "coordinates": [square]});
         s.run("edit.addFeature", &json!({"layer": "Squares", "geometry": geometry, "attributes": {"name": name}})).unwrap();
     }
+    // A street of house lots and the rules for them.
+    let encoded = |text: &str| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(text)
+    };
+    let lots: Vec<Value> = (0..if boundaries { 3 } else { 400 })
+        .map(|i| {
+            let (x, y) = (f64::from(i % 20).mul_add(0.0003, -150.0), f64::from(i / 20).mul_add(0.0008, -50.0));
+            let ring = [[x, y], [x + 0.0003, y], [x + 0.0003, y + 0.0004], [x, y + 0.0004], [x, y]];
+            json!({"type": "Feature", "properties": {"name": "R-6"}, "geometry": {"type": "Polygon", "coordinates": [ring]}})
+        })
+        .collect();
+    let lots = json!({"type": "FeatureCollection", "features": lots}).to_string();
+    s.run("layer.addDataBytes", &json!({"fileName": "Zoned.geojson", "data": encoded(&lots)})).unwrap();
+    let rules = "district,front,side,rear,max_height,max_units\nR-6,25,10,25,35,1\n";
+    s.run("layer.addDataBytes", &json!({"fileName": "Zoning rules.csv", "data": encoded(rules)})).unwrap();
     s.run("imagery.workspace", &json!({"kind": "ortho", "name": "Valley", "images": [dem, "dem_later"]})).unwrap();
     s.run("imagery.workspaceOptions", &json!({"name": "Valley", "cellSize": 0.002})).unwrap();
     s.run("layer.addDataBytes", &json!({"fileName": "scene.tif", "data": if boundaries { tiny_raster(true) } else { two_class_b64() }}))
@@ -839,6 +855,14 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         // The distance band takes its own path: 1.2 km holds each of the four local points of the
         // boundaries pass and the next one along, but not all of them.
         ("getisOrdGiStar", json!({"input": "Cities", "field": "pop_max", "neighborhood": "Distance band", "distance": 1.2})),
+        ("zoningCapacity", json!({"input": "Zoned", "districtField": "name", "rules": "Zoning rules"})),
+        (
+            "zoningChange",
+            json!({"input": "Zoned", "zoning": "Countries", "zoning_field": "name", "rules": "Zoning rules", "newRules": "Zoning rules"}),
+        ),
+        ("zoningEnvelopes", json!({"input": "Zoned", "districtField": "name", "rules": "Zoning rules"})),
+        ("castShadows", json!({"input": "Countries", "heightField": "pop_est", "date": "2026-03-20", "time": "12:00", "utcOffset": 0})),
+        ("sunHours", json!({"input": "Cities", "obstacles": "Countries", "obstacles_height": "pop_est", "date": "2026-03-20", "step": 60})),
         ("tabulateArea", json!({"raster": dem, "zones": "Countries"})),
         ("checkDem", json!({"input": dem})),
         ("flowpathCharacteristics", json!({"flowpath": "Rivers", "input": dem, "basins": "Countries"})),

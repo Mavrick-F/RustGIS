@@ -245,6 +245,13 @@ pane), or the one `store` names. The browser has no data stores: a Share As comm
   to another project; `model` chooses a model by name.
 - **Web Scene** (`share.webScene`): the visible vector layers as glTF, polygons extruded by their
   layer's extrusion setting, with a camera that looks at the map's centre from its bearing and pitch.
+  A path ending in `.glb` gives binary glTF, one file that Blender and web viewers open; `.gltf`
+  gives the same scene as JSON with everything embedded. Positions are metres, y up, from a local
+  origin at the map's centre, whose longitude and latitude the file's `extras` give. An extruded
+  polygon is a closed solid, from its base to its base plus its height, with its holes cut through
+  and its faces looking outward. Features of a layer are merged by color, without their
+  attributes. Only visible layers are in the scene, so hide the rest to share one. A height or
+  base that is empty, no number or below 0 is counted in a notice (`assumed.extrusion-height`).
   Caps are fanned as in OBJ and STL: over the outer ring when the cap can't be triangulated
   (filling any holes), or over what is left of it when the triangulator can only finish it as a
   fan. Either fan may spill outside the polygon, and a notice says how many caps are fans. A

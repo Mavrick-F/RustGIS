@@ -25,7 +25,7 @@ pub(in crate::tests) fn blocked() -> (crate::Session, String) {
 }
 
 /// A GLB's JSON and binary chunk, its header and chunk lengths checked.
-fn read_glb(bytes: &[u8]) -> (Value, Vec<u8>) {
+pub(in crate::tests) fn read_glb(bytes: &[u8]) -> (Value, Vec<u8>) {
     let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
     assert_eq!(&bytes[0..4], b"glTF");
     assert_eq!(u32_at(4), 2);
@@ -43,7 +43,7 @@ fn read_glb(bytes: &[u8]) -> (Value, Vec<u8>) {
 
 /// Accessor `i`'s floats (positions, normals, texture coordinates), its view checked to lie in
 /// the buffer.
-fn floats(doc: &Value, bin: &[u8], i: u64) -> Vec<f32> {
+pub(in crate::tests) fn floats(doc: &Value, bin: &[u8], i: u64) -> Vec<f32> {
     let a = &doc["accessors"][i as usize];
     let v = &doc["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
     let (off, len) = (v["byteOffset"].as_u64().unwrap() as usize, v["byteLength"].as_u64().unwrap() as usize);

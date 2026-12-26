@@ -458,19 +458,24 @@ fn gltf(
         "buffers": [buffer],
         "extras": extras,
     });
-    let mut text = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+    let text = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
     if !glb {
         return Ok(text);
     }
-    // Binary glTF: a 12-byte header, the JSON chunk padded with spaces, the binary chunk with zeros.
+    binary(text, buf).ok_or_else(|| "the model would pass glTF's 4 GB: give a smaller texture".into())
+}
+
+/// Binary glTF (`.glb`) of the JSON `text` and its buffer: a 12-byte header, the JSON chunk padded
+/// with spaces, the binary chunk with zeros. `None` past the 4 GB its lengths can say. Also what a
+/// web scene ([`super::sharing`]) is written with.
+pub(super) fn binary(mut text: Vec<u8>, mut buf: Vec<u8>) -> Option<Vec<u8>> {
     while !text.len().is_multiple_of(4) {
         text.push(b' ');
     }
     while !buf.len().is_multiple_of(4) {
         buf.push(0);
     }
-    let total = 12 + 8 + text.len() + 8 + buf.len();
-    let total = u32::try_from(total).map_err(|_| "the model would pass glTF's 4 GB: give a smaller texture".to_string())?;
+    let total = u32::try_from(12 + 8 + text.len() + 8 + buf.len()).ok()?;
     let mut out = Vec::with_capacity(total as usize);
     out.extend_from_slice(b"glTF");
     out.extend_from_slice(&2u32.to_le_bytes());
@@ -481,5 +486,5 @@ fn gltf(
     out.extend_from_slice(&(buf.len() as u32).to_le_bytes());
     out.extend_from_slice(b"BIN\0");
     out.extend_from_slice(&buf);
-    Ok(out)
+    Some(out)
 }

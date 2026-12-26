@@ -292,7 +292,7 @@ pub fn commands() -> Vec<C> {
         share_as("share.locator", "Locator", locator_cmd, r#"{"layer"?: name, "fields"?: [fields searched] (default: text fields), "path"?: "*.rgisloc"}"#),
         share_as("share.geodataService", "Geodata Service", geodata, r#"{"map"?: name, "path"?: "*.zip" (every layer and table as OGC API Features collections)}"#),
         share_as("share.webTool", "Web Tool", web_tool, r#"{"model"?: name (default: the last model), "path"?: "*.rgistool"}"#),
-        share_as("share.webScene", "Web Scene", web_scene, r#"{"map"?: name, "path"?: "*.gltf" (polygons extruded by their layer's extrusion)}"#),
+        share_as("share.webScene", "Web Scene", web_scene, r#"{"map"?: name, "path"?: "*.gltf" | "*.glb" (binary glTF); polygons extruded by their layer's extrusion, as closed solids}"#),
         share_as("share.linkChart", "Web Link Chart", web_link_chart, r#"{"relationship"?: name (default: every relationship), "path"?: "*.html"}"#),
         C::new("share.jobs", "Jobs", "Publish › Share As", |s, _| {
             let items: Vec<Value> = s.project.shared.iter().rev().map(|i| serde_json::to_value(i).unwrap_or(Value::Null)).collect();
@@ -523,7 +523,8 @@ fn share_bytes_inner(
         "webScene" => {
             let mut m = map_of(s, p)?;
             m.layers.iter_mut().filter(|l| shared_layer("webScene", l)).try_for_each(|l| load_whole(s, l, out, &mut held))?;
-            let scene = gltf(&m, s.view_size, out)?;
+            let glb = ps(p, "path").is_some_and(|path| path.to_ascii_lowercase().ends_with(".glb"));
+            let scene = gltf(&m, s.view_size, glb, out)?;
             for note in scene.notes() {
                 s.say(note);
             }
@@ -2322,6 +2323,8 @@ struct SceneBytes {
     /// Per layer, in scene order: its name and how many features had their base or height held
     /// to [`SCENE_TOP`].
     held: Vec<(String, usize)>,
+    /// Per layer, in scene order: what is said of features whose height or base can't be used.
+    heightless: Vec<String>,
 }
 
 impl SceneBytes {
@@ -2366,6 +2369,7 @@ impl SceneBytes {
                 format!("Skipped {} line part(s) with a single vertex", self.single_vertex_lines),
             ));
         }
+        notes.extend(self.heightless.iter().map(|text| Note::loss(LossCode::AssumedExtrusionHeight, text.clone())));
         for (layer, n) in &self.held {
             notes.push(Note::plain(format!(
                 "{n} feature(s) of '{layer}' had their extrusion base or height held to the web scene's limit: base plus height stays within 1,000 km"
@@ -2375,13 +2379,14 @@ impl SceneBytes {
     }
 }
 
-/// A glTF 2.0 scene (embedded buffer): polygon layers extruded by their extrusion setting (flat
-/// otherwise), lines and points, coloured by their symbology. Metres east (x), up (y) and south
+/// A glTF 2.0 scene (binary when `glb`, otherwise JSON with its buffer embedded): polygon layers
+/// extruded by their extrusion setting (flat otherwise), each polygon a closed solid whose faces
+/// look outward, lines and points, coloured by their symbology. Metres east (x), up (y) and south
 /// (z) of the map's centre, with a camera where the map view (`view` points across) looks
 /// from: its bearing and pitch, as far off as MapLibre's camera would be. Also the number of
 /// polygon caps that are fans (the triangulator gave up, or fell back to one), and counted
 /// explanations of features or parts left out.
-fn gltf(m: &Map, view: (f64, f64), out: Output<'_>) -> Result<SceneBytes, String> {
+fn gltf(m: &Map, view: (f64, f64), glb: bool, out: Output<'_>) -> Result<SceneBytes, String> {
     // A downloaded scene's geometry is written in base64, a third larger: held to what fits.
     let most = MAX_SCENE_BYTES.min(out.most() / 4 * 3);
     let too_large =
@@ -2421,6 +2426,8 @@ fn gltf(m: &Map, view: (f64, f64), out: Output<'_>) -> Result<SceneBytes, String
         };
         let (mut built, mut last): (usize, Option<([u8; 4], usize)>) = (0, None);
         let mut held = 0usize;
+        // Features drawn whose height field, or base field, gives no height (not a number, below 0).
+        let (mut no_height, mut no_base) = (0usize, 0usize);
         // The layer's conversion to longitude/latitude, made once (none: a system that can't be
         // converted, whose features are all left out, and said); a local engineering drawing's as
         // its map draws it (#1971).
@@ -2525,7 +2532,7 @@ fn gltf(m: &Map, view: (f64, f64), out: Output<'_>) -> Result<SceneBytes, String
                         };
                         // What this polygon adds (its cap's positions and indices, and its walls),
                         // checked before it is built, so a fan over a huge ring can't run away.
-                        let walls = if h > 0.0 { flat.len() * (4 * 12 + 6 * 4) } else { 0 };
+                        let walls = if h > 0.0 { flat.len() * (4 * 12 + 6 * 4) + triangles * 12 } else { 0 };
                         let grown = size(&tri, &lines, &key).saturating_sub(last.map_or(0, |(_, before)| before));
                         if buffer.len() + built + grown + cap * 12 + triangles * 12 + walls > most {
                             return Err(too_large());
@@ -2549,9 +2556,20 @@ fn gltf(m: &Map, view: (f64, f64), out: Output<'_>) -> Result<SceneBytes, String
                             idx.extend([base + t[0] as u32, base + t[2] as u32, base + t[1] as u32]);
                         }
                         if h > 0.0 {
+                            // The underside, facing down, on the walls' feet: each vertex of the
+                            // rings starts a wall of four positions with its foot.
+                            let feet = pos.len() as u32;
+                            for t in &tris {
+                                idx.extend(t.map(|v| feet + 4 * v as u32));
+                            }
                             let mut first = 0usize;
-                            for r in &open {
+                            for (k, r) in open.iter().enumerate() {
                                 let n = r.len();
+                                // Files run their rings either way. Walls wound along the ring look
+                                // outward when the outer ring is clockwise in x and z (counter-clockwise
+                                // seen from above) and a hole the other way; else they are turned.
+                                let area: f64 = r.iter().zip(r.iter().cycle().skip(1)).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum();
+                                let turned = (area > 0.0) == (k == 0);
                                 for i in 0..n {
                                     let (a, b) = (flat.get(first + i).copied(), flat.get(first + (i + 1) % n).copied());
                                     let (Some(a), Some(b)) = (a, b) else { continue };
@@ -2559,7 +2577,11 @@ fn gltf(m: &Map, view: (f64, f64), out: Output<'_>) -> Result<SceneBytes, String
                                     for (p, y) in [(a, foot), (b, foot), (b, top), (a, top)] {
                                         pos.push([p.0 as f32, y, p.1 as f32]);
                                     }
-                                    idx.extend([w, w + 1, w + 2, w, w + 2, w + 3]);
+                                    idx.extend(if turned {
+                                        [w, w + 2, w + 1, w, w + 3, w + 2]
+                                    } else {
+                                        [w, w + 1, w + 2, w, w + 2, w + 3]
+                                    });
                                 }
                                 first += n;
                             }
@@ -2594,7 +2616,27 @@ fn gltf(m: &Map, view: (f64, f64), out: Output<'_>) -> Result<SceneBytes, String
                 }
             }
             // A feature adds only to its own colour: it drew something when that grew.
-            held += usize::from(clipped && last.is_some_and(|(k, before)| size(&tri, &lines, &k) > before));
+            let drew = last.is_some_and(|(k, before)| size(&tri, &lines, &k) > before);
+            held += usize::from(clipped && drew);
+            if let Some(e) = ex.filter(|_| drew) {
+                let unusable = |field: &Option<String>, column: Option<usize>| {
+                    field.is_some() && column.and_then(|c| l.dataset.value(row, c).as_f64()).is_none_or(|v| !v.is_finite() || v < 0.0)
+                };
+                no_height += usize::from(unusable(&e.field, columns.height));
+                no_base += usize::from(unusable(&e.base_field, columns.base));
+            }
+        }
+        if let Some(e) = ex {
+            for (n, what, field, constant) in [(no_height, "height", &e.field, e.height), (no_base, "base", &e.base_field, e.base)] {
+                if n > 0 {
+                    scene.heightless.push(format!(
+                        "{n} feature(s) of '{}' have no usable extrusion {what} in '{}': one that is no number took the layer's constant, {} m, and one below 0 took 0 m",
+                        l.name,
+                        field.as_deref().unwrap_or_default(),
+                        constant * e.factor
+                    ));
+                }
+            }
         }
         if held > 0 {
             scene.held.push((l.name.clone(), held));
@@ -2662,6 +2704,11 @@ fn gltf(m: &Map, view: (f64, f64), out: Output<'_>) -> Result<SceneBytes, String
     let (camera, node) = viewpoint(m, &at, view);
     nodes.push(node);
     let n = nodes.len();
+    let mut described = json!({"byteLength": buffer.len()});
+    if !glb {
+        described["uri"] =
+            json!(format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(&buffer)));
+    }
     let doc = json!({
         "asset": {"version": "2.0", "generator": "RustGIS"},
         "scene": 0,
@@ -2671,12 +2718,14 @@ fn gltf(m: &Map, view: (f64, f64), out: Output<'_>) -> Result<SceneBytes, String
         "materials": materials,
         "accessors": accessors,
         "bufferViews": views,
-        "buffers": [{"byteLength": buffer.len(), "uri": format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(&buffer))}],
+        "buffers": [described],
         "cameras": [camera],
         "extras": {"origin": [c.x, c.y], "units": "metres east, up and south of origin (longitude, latitude)",
             "bearing": at.bearing, "pitch": at.pitch},
     });
-    scene.bytes = out.json(&doc)?;
+    let text = out.json(&doc)?;
+    scene.bytes = if glb { super::block_model::binary(text, buffer).ok_or_else(too_large)? } else { text };
+    out.check(scene.bytes.len())?;
     Ok(scene)
 }
 

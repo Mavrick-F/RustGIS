@@ -8383,7 +8383,9 @@ impl RustGisApp {
                     .unwrap_or_else(|| "shared".into());
                 let suggested = format!("{name}.{ext}");
                 let owner = dialogs::MapOwner::of(&self.session);
-                return self.ask_save(&suggested, &[ext], tl!(label), move |app, picked| {
+                // A scene is also written as binary glTF.
+                let exts: &[&str] = if kind == "webScene" { &["gltf", "glb"] } else { &[ext] };
+                return self.ask_save(&suggested, exts, tl!(label), move |app, picked| {
                     if let Some(path) = picked {
                         if !owner.holds(&app.session) {
                             stale_pick(app, tl!("the project or map"));

@@ -148,9 +148,25 @@ Cells of a raster were left without a value in a result because they lie outside
 
 A calculation gave no result for some rows, or for some points along a line over an elevation raster, so the field or the elevation was left empty there, or a total the notice gives leaves them out or takes the ground there as level. The input may have no place that can be given in longitude and latitude, the result may be too large to hold, or a point may be off the raster or on no-data.
 
-**Where you see it:** Calculate Field; Calculate Geometry Attributes; table statistics; Dissolve on lines, for repeated pieces it can't measure; an elevation profile (`profile.*`) with points off the raster or on no-data, which its minimum, maximum, gain and loss leave out; a distance over the surface (`raster.measure`) with such points, where it takes the ground as level, and a volume with cells of no data, which it leaves out; Profile Along Selected Lines, for lines it can't place; surface elevation for added features whose label point is outside the surface or has no data (a calculation rule may still supply `z`).
+**Where you see it:** Calculate Field; Calculate Geometry Attributes; Cast Shadows and Hours Of Sun, for shapes with no height or no place; table statistics; Dissolve on lines, for repeated pieces it can't measure; an elevation profile (`profile.*`) with points off the raster or on no-data, which its minimum, maximum, gain and loss leave out; a distance over the surface (`raster.measure`) with such points, where it takes the ground as level, and a volume with cells of no data, which it leaves out; Profile Along Selected Lines, for lines it can't place; surface elevation for added features whose label point is outside the surface or has no data (a calculation rule may still supply `z`).
 
 **What to do:** Check the rows the notice names (or its expression, for a calculated field). For an elevation profile or a distance over the surface, use an elevation raster that covers the whole line, or fill its no-data cells first (Fill No Data).
+
+### `dropped.zoning-parcel` { #dropped.zoning-parcel }
+
+A zoning tool gave no answer for some parcels, or for a part of them. They have no polygon, are in no zoning district or in one the rules table has no row for, or are on no street, so their front can't be told from their sides.
+
+**Where you see it:** Zoning Capacity, Zoning Change By District and Zoning Envelopes.
+
+**What to do:** Add the districts the notice names to the rules table, and give the whole neighborhood's parcels, so the streets between them show. The note field says why for each parcel.
+
+### `dropped.buildable-area` { #dropped.buildable-area }
+
+The zoning rules allow nothing on some parcels, or on a part of them, so their floor area and units are 0. The parcel is smaller or narrower than the district's smallest lot, or its setbacks leave no ground.
+
+**Where you see it:** Zoning Capacity, Zoning Change By District and Zoning Envelopes.
+
+**What to do:** Check the parcels the note field marks. Where the code lets lots of record be built on, set undersized to yes in the rules table.
 
 ### `dropped.zm` { #dropped.zm }
 
@@ -862,6 +878,14 @@ A map frame shaped by a layer's polygons was drawn as its rectangle, because the
 
 **What to do:** Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, move or untilt the frame's map over them, or use a smaller buffer or a filter that takes fewer polygons.
 
+### `approximated.zoning-rule` { #approximated.zoning-rule }
+
+Some parcels' zoning figures leave out a rule of the code or rest on a reading of it. The rules table names rules it can't hold, a street's width was not found, a district line splits the lot, or the lot is one the code treats in its own way, such as a lot of record or a corner lot with equal fronts.
+
+**Where you see it:** Zoning Capacity, Zoning Change By District and Zoning Envelopes.
+
+**What to do:** Check those parcels against the code before relying on their figures. The note field says why for each parcel.
+
 ### `approximated.frame-shape` { #approximated.frame-shape }
 
 A map frame shaped by a layer's polygons was cut to a thinned outline of them. The notice says what that lost: rings narrower than the outline's spacing; corners merged to stay under 65535 sides; detail finer than the whole layer's outline, where a polygon that can't be placed on the frame's map, or crosses its edge, keeps the frame from having its own; or holes no wider than 0.3 mm on the page, which an inward buffer closed instead of widening.
@@ -1311,6 +1335,14 @@ A DXF entity was placed using a fallback extrusion direction because the supplie
 **Where you see it:** importing DXF entities placed by their extrusion direction (circles, arcs, ellipses, 2D polylines, hatches, text, solids and block inserts) with an unreadable extrusion Z. The extrusion direction determines how the entity is placed; it is not its elevation.
 
 **What to do:** Correct the extrusion direction in the source drawing and import it again.
+
+### `assumed.extrusion-height` { #assumed.extrusion-height }
+
+Some features of an extruded layer have no height or base that can be used: the field is empty, holds text that is no number, holds a value below 0, or is gone from the layer. A 3D scene gave them the layer's constant height or base (0 unless one is set), or 0 for a value below 0, so they may lie flat.
+
+**Where you see it:** Publish › Share As › Web Scene (`share.webScene`) and Save Web Scene, a notice per layer and field with the count.
+
+**What to do:** Fill in the height and base fields the notice names, or filter those features out, then export again.
 
 ### `assumed.no-query` { #assumed.no-query }
 

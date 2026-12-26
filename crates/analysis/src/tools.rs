@@ -15,6 +15,7 @@ mod network_analysis;
 mod repair_geometry;
 mod tabulate_area;
 mod texture_shading;
+mod zoning;
 
 use geo::{
     Centroid, Contains, ConvexHull, CoordsIter, InteriorPoint, Intersects, MultiPolygon, Orient, Relate, indexed::PreparedGeometry,
@@ -83,6 +84,106 @@ const SEPARATOR: P = P {
 
 /// Each grid system's resolutions and their sizes, for both grid tools' Resolution.
 const DGGS_RESOLUTIONS: &str = "H3 0–15 (each step about a seventh: 5 is about 250 km², 9 about 0.1 km²); S2 0–30 (a quarter: 10 is about 80 km²); A5 0–30 and Hexagon 0–24 (a quarter: 5 is about 33,000 km², 12 about 2 km²).";
+
+/// The parameters the zoning tools share.
+const ZONING_INPUT: P = P {
+    name: "input",
+    label: "Parcels",
+    kind: K::PolygonLayer,
+    required: true,
+    default: "",
+    help: "A parcel for each feature. The ground between parcels is read as streets, so give the whole neighborhood and select the parcels to work out.",
+};
+const ZONING_DISTRICT_FIELD: P = P {
+    name: "districtField",
+    label: "District Field",
+    kind: K::Field,
+    required: false,
+    default: "",
+    help: "The parcels' field with their zoning district, when there is no Zoning Districts layer.",
+};
+const ZONING_LAYER: P = P {
+    name: "zoning",
+    label: "Zoning Districts",
+    kind: K::PolygonLayer,
+    required: false,
+    default: "",
+    help: "A layer of zoning districts. A parcel a district line splits is worked out part by part. A strip of another district under 10 feet wide is taken for the maps' disagreement.",
+};
+const ZONING_FIELD: P = P {
+    name: "zoning_field",
+    label: "Zoning District Field",
+    kind: K::Field,
+    required: false,
+    default: "",
+    help: "The Zoning Districts layer's field with the district.",
+};
+const ZONING_RULES: P = P {
+    name: "rules",
+    label: "Rules Table",
+    kind: K::Layer,
+    required: true,
+    default: "",
+    help: "A row for each district, or for each kind of building in one, with any of the columns district, kind, front, street_side, side, sides_total, side_one, rear, rear_corner, corner_width, flag_side, street_center, street_center_ratio, side_above, side_step, side_add, abutting, abutting_yard, abutting_above, abutting_step, abutting_add, lot_from, lot_to, undersized, min_lot_area, min_lot_width, width_middle, width_front, max_height, max_stories, story_height, max_coverage, coverage_lot, max_footprint, far, density, lot_area_per_unit, max_units, unit_size, stepback_height, stepback_front, stepback_side, stepback_rear and unsupported. An empty cell is no limit; max_units takes the words no limit where dwellings are allowed without one.",
+};
+const ZONING_NEW_RULES: P = P {
+    name: "newRules",
+    label: "New Rules Table",
+    kind: K::Layer,
+    required: false,
+    default: "",
+    help: "A second table, such as a proposed rezoning, to compare with the first.",
+};
+const ZONING_UNITS: P = P {
+    name: "units",
+    label: "Units",
+    kind: K::Choice(&["Feet", "Meters"]),
+    required: false,
+    default: "\"Feet\"",
+    help: "What the rules are written in, and the results: feet, square feet and units an acre, or meters, square meters and units a hectare.",
+};
+const ZONING_STREETS: P = P {
+    name: "streets",
+    label: "Street Centerlines",
+    kind: K::LineLayer,
+    required: false,
+    default: "",
+    help: "Only open ground one of these runs through is then a street, and setbacks from the middle of a street are measured from it. Without them a street is ground at least 29 feet wide between parcels, its middle halfway across.",
+};
+const SUN_DATE: P =
+    P { name: "date", label: "Date", kind: K::Text, required: true, default: "", help: "As YYYY-MM-DD, from 1901 to 2099." };
+const SUN_OFFSET: P = P {
+    name: "utcOffset",
+    label: "Hours From UTC",
+    kind: K::Number,
+    required: false,
+    default: "",
+    help: "The clock the times are on: -5 for US Eastern Standard Time, -4 for its summer time. Empty: the hour of the longitude.",
+};
+const HEIGHT_FIELD: P = P {
+    name: "heightField",
+    label: "Height Field",
+    kind: K::NumericField,
+    required: true,
+    default: "",
+    help: "How high above the ground each polygon's top is.",
+};
+const BASE_FIELD: P = P {
+    name: "baseField",
+    label: "Base Field",
+    kind: K::NumericField,
+    required: false,
+    default: "",
+    help: "How high its bottom is; the ground when empty.",
+};
+const HEIGHT_UNITS: P = P {
+    name: "heightUnits",
+    label: "Height Units",
+    kind: K::Choice(&["Meters", "Feet"]),
+    required: false,
+    default: "\"Meters\"",
+    help: "",
+};
 
 pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
@@ -1048,6 +1149,123 @@ pub static TOOLS: &[ToolSpec] = &[
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
         ],
         run: pivot_table,
+    },
+    ToolSpec {
+        id: "zoningCapacity",
+        name: "Zoning Capacity",
+        toolbox: "Analysis › Zoning",
+        summary: "Works out what a table of zoning rules lets be built on each parcel: the ground left inside its setbacks, the envelope under the height limit, and the floor area and units allowed, with the limit that binds each. Adds the results to the parcels as zc_ fields. A New Rules Table adds what a rezoning would change.",
+        params: &[
+            ZONING_INPUT,
+            ZONING_DISTRICT_FIELD,
+            ZONING_LAYER,
+            ZONING_FIELD,
+            ZONING_RULES,
+            ZONING_NEW_RULES,
+            ZONING_UNITS,
+            ZONING_STREETS,
+        ],
+        run: zoning::capacity,
+    },
+    ToolSpec {
+        id: "zoningChange",
+        name: "Zoning Change By District",
+        toolbox: "Analysis › Zoning",
+        summary: "Compares two tables of zoning rules over the same parcels: a table with each district's parcels, units and floor area allowed under each and the difference.",
+        params: &[
+            ZONING_INPUT,
+            ZONING_DISTRICT_FIELD,
+            ZONING_LAYER,
+            ZONING_FIELD,
+            ZONING_RULES,
+            P { required: true, ..ZONING_NEW_RULES },
+            ZONING_UNITS,
+            ZONING_STREETS,
+            P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
+        ],
+        run: zoning::change,
+    },
+    ToolSpec {
+        id: "zoningEnvelopes",
+        name: "Zoning Envelopes",
+        toolbox: "Analysis › Zoning",
+        summary: "Makes the envelope a table of zoning rules leaves on each parcel, a polygon for each tier with its base_m and top_m in meters: extrude them by those fields to see them in 3D, or give them to Cast Shadows.",
+        params: &[
+            ZONING_INPUT,
+            ZONING_DISTRICT_FIELD,
+            ZONING_LAYER,
+            ZONING_FIELD,
+            ZONING_RULES,
+            ZONING_UNITS,
+            ZONING_STREETS,
+            P {
+                name: "idField",
+                label: "Parcel ID Field",
+                kind: K::Field,
+                required: false,
+                default: "",
+                help: "Copied to each envelope as parcel; the row's number when empty.",
+            },
+            P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
+        ],
+        run: zoning::envelopes,
+    },
+    ToolSpec {
+        id: "castShadows",
+        name: "Cast Shadows",
+        toolbox: "Analysis › Zoning",
+        summary: "Makes the shadow polygons with a height, such as buildings or zoning envelopes, cast on level ground at a date and time, from the solar equations NOAA publishes.",
+        params: &[
+            P { name: "input", label: "Buildings Or Envelopes", kind: K::PolygonLayer, required: true, default: "", help: "" },
+            HEIGHT_FIELD,
+            BASE_FIELD,
+            HEIGHT_UNITS,
+            SUN_DATE,
+            P { name: "time", label: "Time", kind: K::Text, required: true, default: "\"12:00\"", help: "As HH:MM on a 24-hour clock." },
+            SUN_OFFSET,
+            P {
+                name: "dissolve",
+                label: "Dissolve",
+                kind: K::Choice(&["None", "All"]),
+                required: false,
+                default: "\"None\"",
+                help: "All: one shadow of them all.",
+            },
+            P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
+        ],
+        run: zoning::shadows,
+    },
+    ToolSpec {
+        id: "sunHours",
+        name: "Hours Of Sun",
+        toolbox: "Analysis › Zoning",
+        summary: "Counts how many hours of a day the sun reaches each point past the buildings or zoning envelopes around it, on level ground. Adds sun_hours, and sun_possible with nothing in the way, to the points.",
+        params: &[
+            P { name: "input", label: "Points", kind: K::PointLayer, required: true, default: "", help: "" },
+            P { name: "obstacles", label: "Buildings Or Envelopes", kind: K::PolygonLayer, required: true, default: "", help: "" },
+            P {
+                help: "The field of Buildings Or Envelopes with how high above the ground each polygon's top is.",
+                name: "obstacles_height",
+                ..HEIGHT_FIELD
+            },
+            P {
+                help: "The field of Buildings Or Envelopes with how high its bottom is; the ground when empty.",
+                name: "obstacles_base",
+                ..BASE_FIELD
+            },
+            HEIGHT_UNITS,
+            SUN_DATE,
+            SUN_OFFSET,
+            P {
+                name: "step",
+                label: "Step (Minutes)",
+                kind: K::Number,
+                required: false,
+                default: "10",
+                help: "How often the sun's place is looked at, 1 to 60 minutes.",
+            },
+        ],
+        run: zoning::hours,
     },
     ToolSpec {
         id: "getisOrdGiStar",
