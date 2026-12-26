@@ -355,8 +355,9 @@ falling back to the first map by archive path. To choose another map, use
 `project.importArcgis={"path":"towns.aprx","map":"Inset"}`. If names repeat, use
 the address, for example `"map":"CIMPATH=map/inset.json"`. The importer reads
 one map at a time. It counts each unused project part, including layouts, other
-maps and their unshared layers, under `dropped.arcgis-document`. A project can
-have up to 2,048 parts, 8 MiB per part, 32 MiB expanded in total and 512 layer
+maps and their unshared layers, under `dropped.arcgis-document`. The importer reads the complete ZIP into memory. Depending on available memory,
+its file-size limit ranges from 12 to 40 MiB. If the archive is too large, export
+the chosen map as a separate `.mapx` file. A project can have up to 2,048 parts, 8 MiB per part, 32 MiB expanded in total and 512 layer
 references on the chosen map. A malformed map or layer can prevent opening the
 project even if another map was selected.
 

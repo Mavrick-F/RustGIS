@@ -31,10 +31,21 @@ fn prepare(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result
 
 pub(crate) fn check_size(p: &Value) -> Result<(), String> {
     if ps(p, "text").is_some_and(|s| s.len() > cim::MAX_BYTES)
-        || ps(p, "data").is_some_and(|s| s.len() > cim::MAX_BYTES.div_ceil(3) * 4)
         || ["dir", "path", "map", "document"].iter().any(|k| ps(p, k).is_some_and(|s| s.len() > 4096))
     {
         return Err(cim::TOO_LARGE.into());
+    }
+    // UEs is the base64 prefix of a ZIP local file header (PK 03).
+    // Limit before cloning parameters, then check decoded bytes again.
+    if let Some(data) = ps(p, "data")
+        && data.len() > cim::MAX_BYTES.div_ceil(3) * 4
+    {
+        if data.len() > cim::archive_limit().div_ceil(3) * 4 {
+            return Err(cim::ARCHIVE_TOO_LARGE.into());
+        }
+        if !data.starts_with("UEs") {
+            return Err(cim::TOO_LARGE.into());
+        }
     }
     for key in ["map", "document"] {
         if p.get(key).is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty())) {
@@ -46,6 +57,19 @@ pub(crate) fn check_size(p: &Value) -> Result<(), String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod package;
+
+fn read_path(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("aprx")) {
+        let limit = cim::archive_limit() as u64;
+        if path.metadata().is_ok_and(|meta| meta.len() > limit) {
+            return Err(cim::ARCHIVE_TOO_LARGE.into());
+        }
+        // The shared reader also checks the opened handle and bounds the read.
+        crate::project::read_file(path, limit)
+    } else {
+        crate::project::read_file(path, cim::MAX_BYTES as u64)
+    }
+}
 
 pub(super) fn parse(_session: &Session, p: &Value) -> Result<qgis::Parsed, String> {
     check_size(p)?;
@@ -70,7 +94,7 @@ pub(super) fn parse(_session: &Session, p: &Value) -> Result<qgis::Parsed, Strin
             &owned
         }
         (None, None, Some(path)) => {
-            owned = crate::project::read_file(std::path::Path::new(path), cim::MAX_BYTES as u64)?;
+            owned = read_path(std::path::Path::new(path))?;
             &owned
         }
         _ => return Err("Give one of path, text or data".into()),
