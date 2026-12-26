@@ -1157,6 +1157,17 @@ fn webp_frame_holds<R: Read + Seek>(
     if bytes > limit as u64 {
         return Err(err(format!("a strip or tile of {cols} × {rows} pixels is too large to read ({} MiB)", bytes >> 20)));
     }
+    let (w, h) = dec.dimensions().map_err(err)?;
+    let tag = |dec: &mut Decoder<R>, t: Tag| dec.find_tag_unsigned::<u32>(t).ok().flatten();
+    let (cw, ch) = match tag(dec, Tag::TileWidth) {
+        Some(tw) => (tw, tag(dec, Tag::TileLength).unwrap_or(0)),
+        None => (w, tag(dec, Tag::RowsPerStrip).unwrap_or(h).min(h)),
+    };
+    if cols > u64::from(cw) || rows > u64::from(ch) {
+        return Err(err(format!(
+            "a WebP picture of {cols} × {rows} pixels is stored in a strip or tile of {cw} × {ch}: the file is damaged"
+        )));
+    }
     Ok(())
 }
 
@@ -5607,6 +5618,31 @@ mod tests {
         let mut dec = Decoder::new(std::io::Cursor::new(&file)).unwrap().with_limits(limits());
         let e = read_chunk_within(&mut dec, 0, &mut super::super::lerc::Table::default(), 32 << 20).unwrap_err().to_string();
         assert!(e.contains("a strip or tile of 2200 × 2200 pixels is too large to read"), "{e}");
+    }
+
+    #[test]
+    fn a_webp_picture_larger_than_its_tile_is_refused() {
+        // The unmodified WebP GeoTIFF fixture still reads cleanly.
+        const FILE: &[u8] = include_bytes!("../../tests/data/webp_lossless.tif");
+        let ok = read(std::io::Cursor::new(FILE), "webp").unwrap();
+        assert_eq!((ok.width, ok.height), (16, 16));
+
+        // A tile whose VP8L header claims 16,384 × 16,384 pixels in a 16 × 16 image is refused.
+        let mut bytes = FILE.to_vec();
+        let at = bytes.windows(4).position(|w| w == b"VP8L").unwrap() + 9;
+        bytes[at..at + 3].fill(0xFF);
+        bytes[at + 3] |= 0x0F;
+        let e = read(std::io::Cursor::new(bytes), "webp").unwrap_err().to_string();
+        assert!(e.contains("16384 × 16384"), "{e}");
+
+        // Even when the picture fits the decode byte budget, a WebP picture larger than its TIFF
+        // strip or tile (simple VP8 or nested inside a 16 × 16 VP8X canvas) is refused as libtiff
+        // does.
+        for webp in [webp_file(&[vp8_frame(512, 512)]), webp_file(&[vp8x(16, 16), vp8_frame(512, 512)])] {
+            let file = webp_geotiff(&webp);
+            let e = read(std::io::Cursor::new(&file), "webp-oversized-tile.tif").unwrap_err().to_string();
+            assert!(e.contains("a WebP picture of 512 × 512 pixels is stored in a strip or tile of 16 × 16"), "{e}");
+        }
     }
 
     #[test]
