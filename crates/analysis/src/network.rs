@@ -1174,8 +1174,8 @@ impl Network {
     }
 }
 
-/// Split the retained network budget equally between layer graphs and scheduled networks.
-pub(crate) const GRAPH_CACHE_BYTES: usize = (512 << 20) / 2;
+/// The most bytes of layer graphs kept for reuse.
+const GRAPH_CACHE_BYTES: usize = 256 << 20;
 
 struct CachedNetwork {
     features: Weak<rustgis_data::Table>,
@@ -1624,10 +1624,10 @@ fn route_on(graph: &Network, ds: &Dataset, from: Coord, to: Coord, snap_m: f64) 
         let (row, weight) = graph.line_info(seg);
         let len = wgs84_distance_m(a, b);
         let ways = graph.ways_of(seg);
-        if ways & (if t_t >= s_t { 1 } else { 2 }) != 0 {
+        if t_t == s_t || ways & (if t_t > s_t { 1 } else { 2 }) != 0 {
             extra.push_edge(s, (t, len * weight, len, row));
         }
-        if ways & (if t_t >= s_t { 2 } else { 1 }) != 0 {
+        if t_t == s_t || ways & (if t_t > s_t { 2 } else { 1 }) != 0 {
             extra.push_edge(t, (s, len * weight, len, row));
         }
     }
@@ -1848,7 +1848,7 @@ impl Graph {
         let ways = self.0.ways_of(seg);
         let to = [(2, seg.a, p.to_a), (1, seg.b, p.to_b)];
         to.into_iter()
-            .filter(|(bit, ..)| ways & bit != 0)
+            .filter(|&(bit, _, length)| length == 0.0 || ways & bit != 0)
             .map(|(_, node, length)| Start { node: node as usize, cost: length * w, length, source })
             .collect()
     }
@@ -1863,7 +1863,7 @@ impl Graph {
         let mut best = (f64::INFINITY, f64::INFINITY);
         let ways = self.0.ways_of(seg);
         for (bit, node, along) in [(1, a, to.to_a), (2, b, to.to_b)] {
-            if ways & bit == 0 {
+            if along > 0.0 && ways & bit == 0 {
                 continue;
             }
             let cost = search.cost(node) + along * w;
@@ -1871,7 +1871,7 @@ impl Graph {
                 best = (cost, search.length(node) + along);
             }
         }
-        if from.seg == to.seg && ways & (if to.fraction >= from.fraction { 1 } else { 2 }) != 0 {
+        if from.seg == to.seg && (to.fraction == from.fraction || ways & (if to.fraction > from.fraction { 1 } else { 2 }) != 0) {
             let along = wgs84_distance_m(from.at, to.at);
             if along * w <= best.0 {
                 best = (along * w, along);
