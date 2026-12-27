@@ -48,7 +48,7 @@ pub fn commands() -> Vec<C> {
             Ok(Value::Array(
                 rustgis_analysis::published_tools()
                     .map(|t| {
-                        json!({"id": t.id, "name": t.name, "toolbox": t.toolbox, "summary": t.summary,
+                        json!({"id": t.id, "name": t.name, "toolbox": t.toolbox, "summary": t.summary, "heights": t.heights().map(rustgis_analysis::heights::Heights::help),
                             "params": t.params.iter().map(|p| json!({"name": p.name, "label": p.label, "required": p.required, "kind": format!("{:?}", p.kind)})).collect::<Vec<_>>()})
                     })
                     .collect(),
@@ -1206,6 +1206,7 @@ pub(crate) struct RanAheads {
     files: Vec<FileAhead>,
     zones: Vec<super::imagery::ZoneMeans>,
     points: Vec<super::imagery::PointRead>,
+    models: Vec<super::workflows::ModelAhead>,
     // The copy's initial project can outlive history while queued or waiting to replay.
     pub(crate) retained: Option<crate::undo_memory::ReadRows>,
     /// Selection effects and inner reads keep the parent admission through live replay.
@@ -1226,6 +1227,7 @@ impl RanAheads {
             files: Vec::new(),
             zones: Vec::new(),
             points: Vec::new(),
+            models: Vec::new(),
             retained: None,
             selection_admission: None,
             grids: Vec::new(),
@@ -1257,12 +1259,14 @@ pub(crate) fn taking<T>(s: &mut Session, ran: RanAheads, run: impl FnOnce(&mut S
     s.grids_ahead = Some(crate::image_grid::Ahead::taking(ran.grids));
     s.zones_ahead = Some(super::imagery::ZonesAhead::Taking(ran.zones.into()));
     s.points_ahead = Some(super::imagery::PointsAhead::Taking(ran.points.into()));
+    s.models_ahead = Some(super::workflows::ModelsAhead::Taking(ran.models.into()));
     s.sql_ahead = ran.sql_steps;
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s)));
     s.tools_ahead = None;
     s.files_ahead = None;
     s.zones_ahead = None;
     s.points_ahead = None;
+    s.models_ahead = None;
     s.sql_ahead.clear();
     s.selection_admission = previous_admission;
     s.grids_ahead = None;
@@ -1300,6 +1304,10 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
         Some(super::imagery::PointsAhead::Recording(read)) => read,
         _ => Vec::new(),
     };
+    let models = match s.models_ahead.take() {
+        Some(super::workflows::ModelsAhead::Recording(models)) => models,
+        _ => Vec::new(),
+    };
     let grids = match s.grids_ahead.take() {
         Some(crate::image_grid::Ahead::Recording(read)) => read,
         _ => Vec::new(),
@@ -1310,6 +1318,7 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
         files,
         zones,
         points,
+        models,
         grids,
         retained: None,
         selection_admission: s.selection_admission.clone(),
@@ -10007,7 +10016,7 @@ mod batch_tests {
                 "type": "Feature",
                 "geometry": {
                     "type": "Point",
-                    "coordinates": [10.0, 20.0, 30.0]
+                    "coordinates": [10.0, 20.0, 30.0, 7.0]
                 },
                 "properties": {"name": "Test"}
             }]
@@ -10043,15 +10052,17 @@ mod batch_tests {
         assert_eq!(warnings.len(), 4);
         for (i, w) in warnings.iter().enumerate() {
             assert!(w["input"].as_str().unwrap().contains(&format!("file_{}", i + 1)));
-            assert!(w["warning"].as_str().unwrap().contains("Z or M"));
+            assert!(w["warning"].as_str().unwrap().contains("more numbers"));
         }
 
         // Notices aggregated into a single notice per warning kind without truncating later files
-        // A Z/M loss has its code, so it is said as one loss notice for the batch.
-        let notice = s.notices_since(mark).iter().find(|n| n.text.contains("Z or M")).unwrap();
+        // A loss of measures has its code, so it is said as one loss notice for the batch.
+        let notice = s.notices_since(mark).iter().find(|n| n.text.contains("more numbers")).unwrap();
         assert_eq!(notice.loss(), Some(rustgis_data::loss::LossCode::DroppedZm));
-        assert!(notice.text.starts_with("gp.batch: 4 loss report(s) (4 inputs ("), "{}", notice.text);
-        assert!(!notice.text.contains("(×"), "{}", notice.text);
+        // Beside it, that Buffer's results don't have the heights read.
+        assert!(notice.text.starts_with("gp.batch: 8 loss report(s) (Buffer: 1 feature(s) it read had Z or M values"), "{}", notice.text);
+        assert!(notice.text.contains("(×4); 4 inputs ("), "{}", notice.text);
+        assert_eq!(notice.text.matches("(×").count(), 1, "{}", notice.text);
         assert!(notice.text.contains("file_1.geojson"));
         assert!(notice.text.contains("file_2.geojson"));
         assert!(notice.text.contains("file_3.geojson"));
@@ -10062,14 +10073,14 @@ mod batch_tests {
         assert_eq!(s.project.gp_history.len(), 4);
         for record in &s.project.gp_history {
             assert!(record.ok);
-            assert!(record.messages.iter().any(|m| m.contains("Z or M")));
+            assert!(record.messages.iter().any(|m| m.contains("more numbers")));
         }
 
         // An input named twice is read, and its loss counted, twice.
         let mark = s.notice_mark();
         s.run("gp.batch", &json!({"tool": "buffer", "inputs": [&files[0], &files[0]], "params": {"distance": 5}})).unwrap();
-        let twice = s.notices_since(mark).iter().find(|n| n.text.contains("Z or M")).unwrap().text.clone();
-        assert!(twice.starts_with("gp.batch: 2 loss report(s) (1 input ("), "{twice}");
+        let twice = s.notices_since(mark).iter().find(|n| n.text.contains("more numbers")).unwrap().text.clone();
+        assert!(twice.starts_with("gp.batch: 4 loss report(s) (Buffer: "), "{twice}");
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -10090,7 +10101,7 @@ mod batch_tests {
                 "type": "Feature",
                 "geometry": {
                     "type": "Point",
-                    "coordinates": [10.0, 20.0, 30.0]
+                    "coordinates": [10.0, 20.0, 30.0, 7.0]
                 },
                 "properties": {"name": "Inside"}
             }]
@@ -10106,7 +10117,7 @@ mod batch_tests {
                 "type": "Feature",
                 "geometry": {
                     "type": "Point",
-                    "coordinates": [100.0, 100.0, 30.0]
+                    "coordinates": [100.0, 100.0, 30.0, 7.0]
                 },
                 "properties": {"name": "Outside"}
             }]
@@ -10138,7 +10149,7 @@ mod batch_tests {
         let warnings = res["warnings"].as_array().unwrap();
         assert_eq!(warnings.len(), 3);
         assert!(warnings[0]["input"].as_str().unwrap().contains("f1.geojson"));
-        for notice in ["Z or M", "latitude past ±90°"] {
+        for notice in ["more numbers", "latitude past ±90°"] {
             assert!(
                 warnings.iter().any(|w| w["input"] == f2_str && w["warning"].as_str().is_some_and(|m| m.contains(notice))),
                 "{notice}: {warnings:?}"
@@ -10157,7 +10168,7 @@ mod batch_tests {
         let rec1 = &s.project.gp_history[0];
         assert!(rec1.ok);
         assert_eq!(rec1.params["input"], f1_str);
-        assert!(rec1.messages.iter().any(|m| m.contains("Z or M")));
+        assert!(rec1.messages.iter().any(|m| m.contains("more numbers")));
         assert!(!rec1.messages.iter().any(|m| m.contains("environment's extent")));
 
         // f2 record: created for setup failure, contains its own error and reader warning
@@ -10165,7 +10176,7 @@ mod batch_tests {
         assert!(!rec2.ok);
         assert_eq!(rec2.params["input"], f2_str);
         assert!(rec2.messages.iter().any(|m| m.contains("environment's extent")));
-        assert!(rec2.messages.iter().any(|m| m.contains("Z or M")));
+        assert!(rec2.messages.iter().any(|m| m.contains("more numbers")));
         assert!(rec2.messages.iter().any(|m| m.contains("latitude past ±90°")));
 
         let _ = std::fs::remove_dir_all(root);

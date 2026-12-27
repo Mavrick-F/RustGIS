@@ -100,15 +100,21 @@ pub struct WorkspaceState {
 /// progress and Cancel, and the profile shown as it lands ([`profile_ran`]); any other runs here at
 /// once. Each is numbered, so an older one landing late doesn't replace a newer one.
 fn run_profile(app: &mut RustGisApp, command: &'static str, p: Value) {
-    app.ws.profile_request = app.ws.profile_request.wrapping_add(1);
     #[cfg(not(target_arch = "wasm32"))]
     if rustgis_engine::cmd::workspace::profile_reads_ahead(&app.session, command, &p) {
-        (app.ws.profile, app.ws.message) = (None, None);
-        // The answer here is only that it started (or why it didn't, which lands too).
-        let _ = crate::readjob::run_profile(app, command, p, app.ws.profile_request);
+        let _ = start_profile_read(app, command, p);
         return;
     }
+    app.ws.profile_request = app.ws.profile_request.wrapping_add(1);
     app.ws.profile = run(app, command, p).and_then(first_profile);
+}
+
+/// Starts the file read for either the pane or a profile command invoked by ID.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn start_profile_read(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Value, String> {
+    app.ws.profile_request = app.ws.profile_request.wrapping_add(1);
+    (app.ws.profile, app.ws.message) = (None, None);
+    crate::readjob::run_profile(app, command, p, app.ws.profile_request)
 }
 
 /// The profile the pane draws of what a `profile.*` command answered: Profile Along Selected Lines
@@ -691,6 +697,9 @@ pub struct Reducing {
     /// Its place among the project's downloads: a summary that lands after another project
     /// opened is dropped.
     pub id: u64,
+    /// The map it was asked on ([`rustgis_engine::map::Map::instance_id`]): a summary that lands
+    /// with another map in view is dropped, as `layer.addZarr` adds to the map in view.
+    pub map: u64,
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// The summary as a GeoTIFF, and what reading its slices said, which the GeoTIFF doesn't carry.
@@ -899,10 +908,19 @@ pub fn land_summary(app: &mut RustGisApp) -> bool {
     let (root, variable, name, id) = (r.run.root.clone(), r.run.variable.clone(), r.run.name.clone(), r.id);
     // A run the user cancelled stops quietly: no error for it.
     let cancelled = r.cancel.load(Ordering::Relaxed);
+    let same_map = app.session.map().instance_id() == r.map;
     app.ws.reducing = None;
     match res {
         // Cancelled as it finished: nothing added either.
         Ok(_) if cancelled => app.session.download_failed(id),
+        // Another map of the same project in view: its layer would go there. Said in Messages too,
+        // so a closed pane doesn't hide it.
+        Ok(_) if !same_map && app.session.download_is_pending(id) => {
+            app.session.download_failed(id);
+            let said = tl!("The summary finished with another map in view, so it wasn't added").to_string();
+            app.session.notify(said.clone(), true);
+            app.ws.message = Some((said, true));
+        }
         // Added to the project it was run in: one opened meanwhile doesn't get it.
         Ok((tif, lost)) => {
             if app.session.download_landed(id, tif) {
@@ -1010,8 +1028,14 @@ fn summarise(app: &mut RustGisApp, ui: &mut Ui) {
             match rustgis_engine::cmd::zarr::reduce_start(&app.session, &p) {
                 Ok(job) => {
                     let id = app.session.download_started();
-                    let r =
-                        Reducing { run: job.clone(), id, cancel: Default::default(), done: Default::default(), result: Default::default() };
+                    let r = Reducing {
+                        run: job.clone(),
+                        id,
+                        map: app.session.map().instance_id(),
+                        cancel: Default::default(),
+                        done: Default::default(),
+                        result: Default::default(),
+                    };
                     let (cancel, done, result) = (r.cancel.clone(), r.done.clone(), r.result.clone());
                     // A panic on the thread (a hostile store) lands as an error, so the run always
                     // ends; a thread the system can't start is said.
@@ -1429,13 +1453,13 @@ pub fn catalog_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 mod tests {
     use super::*;
 
-    /// A profile from the Profile pane over a raster read in place reads the file on a thread of its
-    /// own, then shows it as it lands (#4740): a wall only the file has tops it, and no overview is
-    /// said. A newer profile answered at once isn't replaced by the older one landing late, and one
-    /// whose read can't start is refused, said in the pane.
+    /// A profile over a raster read in place (invoked by command ID or from the Profile pane)
+    /// reads the file on a thread of its own, then shows it as it lands (#4740): a wall only the
+    /// file has tops it, and no overview is said. A newer profile answered at once isn't replaced
+    /// by the older one landing late, and one whose read can't start is refused, said in the pane.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_profile_from_the_pane_reads_the_file_first() {
+    fn a_profile_by_id_and_from_the_pane_reads_the_file_first() {
         use rustgis_engine::data::{loss::LossCode, raster};
         const N: u32 = 256;
         let grid = |n: u32, z: Vec<f32>| {
@@ -1476,7 +1500,7 @@ mod tests {
         let top = |app: &RustGisApp| app.ws.profile.as_ref().and_then(|p| p["max"].as_f64());
         // This is the window's thread, as `run_inner` marks it: the command waits for no file here.
         app.session.statistics_need_read_ahead(true);
-        run_profile(&mut app, "profile.create", params.clone());
+        app.run("profile.create", params.clone()).unwrap();
         assert_eq!(crate::readjob::under_way(&app), Some("Create Profile"), "read on its thread first");
         assert!(app.ws.profile.is_none(), "the profile comes as it lands: {:?}", app.ws.profile);
         landed(&mut app);
@@ -1490,10 +1514,95 @@ mod tests {
         assert!(flat_top(&app), "the older profile replaced it: {:?}", top(&app));
         // A read whose thread can't start isn't made on the frame instead: refused, said in the pane.
         app.reads.fail_spawn = true;
+        let err = app.run("profile.create", params.clone()).unwrap_err();
+        let said = app.ws.message.clone().map(|(m, _)| m).unwrap_or_default();
+        assert!(
+            err.contains("worker could not start") && said.contains("worker could not start") && app.ws.profile.is_none(),
+            "{err:?} {said:?} {:?}",
+            app.ws.profile
+        );
         run_profile(&mut app, "profile.create", params);
         let said = app.ws.message.clone().map(|(m, _)| m).unwrap_or_default();
         assert!(said.contains("worker could not start") && app.ws.profile.is_none(), "{said:?} {:?}", app.ws.profile);
         assert!(app.session.notices.iter().all(|n| n.loss() != Some(LossCode::ApproximatedOverview)), "{:?}", app.session.notices);
+    }
+
+    /// Both `profile.alongLine` and `profile.alongSelected`, whether started from the Profile pane
+    /// or by command ID, keep the lines selected when the read began even if the map selection
+    /// changes to a disjoint flat line before the read lands (#5854).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_profile_along_selected_lines_keeps_its_selection_from_the_pane_and_by_id() {
+        use rustgis_engine::data::{loss::LossCode, raster};
+        const N: u32 = 256;
+        let grid = |n: u32, z: Vec<f32>| {
+            let cell = 2560.0 / f64::from(n);
+            let gt = raster::GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: cell, pixel_height: -cell };
+            raster::Raster::new("dem", n, n, vec![z], gt, raster::Crs::from_epsg(32631).unwrap(), None, raster::ColorHint::Gray, "Float32")
+                .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dem.tif");
+        let file = grid(N, (0..N * N).map(|i| if matches!(i % N, 128 | 129) { 150.0 } else { 100.0 }).collect());
+        raster::cogwrite::write_file(&file, 0, &path).unwrap();
+        let mut held = grid(64, vec![100.0; 64 * 64]);
+        held.overview = Some((N, N));
+        held.set_embedded_source_revision(raster::FileRevision::of(&path).unwrap());
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.session.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        let layer = app.session.map_mut().layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
+        (layer.tiled, layer.data) = (true, Some(rustgis_engine::data::raster::LayerPixels::new(std::sync::Arc::new(held))));
+        let at = |x: f64| {
+            let c = file.transformer().to_lonlat(rustgis_engine::geom::Coord::new(500_000.0 + x, 5_448_725.0)).unwrap();
+            json!([c.x, c.y])
+        };
+        let trails = dir.path().join("Trails.geojson");
+        let fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {}, "geometry": {"type": "LineString", "coordinates": [at(105.0), at(2455.0)]}},
+                {"type": "Feature", "properties": {}, "geometry": {"type": "LineString", "coordinates": [at(50.0), at(400.0)]}},
+            ]
+        });
+        std::fs::write(&trails, fc.to_string()).unwrap();
+        app.session.run("layer.addData", &json!({"path": trails.display().to_string(), "name": "Trails"})).unwrap();
+        app.reads_off_frame = true;
+        app.session.statistics_need_read_ahead(true);
+        let landed = |app: &mut RustGisApp| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while crate::readjob::land(app) {
+                assert!(std::time::Instant::now() < end, "the profile never landed");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the read to land
+            }
+        };
+        let top = |app: &RustGisApp| app.ws.profile.as_ref().and_then(|p| p["max"].as_f64());
+        let params = json!({"layer": "dem", "lines": "Trails", "samples": 1000});
+        for command in ["profile.alongLine", "profile.alongSelected"] {
+            for via_pane in [false, true] {
+                app.session.map_mut().layers.iter_mut().find(|l| l.name == "Trails").unwrap().selection = vec![0];
+                app.ws.profile = None;
+                let mark = app.session.notice_mark();
+                if via_pane {
+                    run_profile(&mut app, command, params.clone());
+                } else {
+                    app.run(command, params.clone()).unwrap();
+                }
+                assert!(crate::readjob::under_way(&app).is_some(), "{command} via_pane={via_pane}: expected background read");
+                app.session.map_mut().layers.iter_mut().find(|l| l.name == "Trails").unwrap().selection = vec![1];
+                landed(&mut app);
+                assert!(
+                    top(&app).is_some_and(|z| z > 140.0),
+                    "{command} via_pane={via_pane}: expected pinned wall row, got {:?} {:?}",
+                    top(&app),
+                    app.ws.message
+                );
+                assert!(
+                    app.session.notices_since(mark).iter().all(|n| n.loss() != Some(LossCode::ApproximatedOverview)),
+                    "{command} via_pane={via_pane}: unexpected overview fallback: {:?}",
+                    app.session.notices_since(mark)
+                );
+            }
+        }
     }
 
     /// The area under a profile is filled segment by segment: every triangle stays between two
@@ -1783,6 +1892,68 @@ mod tests {
         }
         // The frame it landed in drew the pane before it: more show the chart and its buttons.
         h.run_steps(2);
+    }
+
+    /// A summary over time that finishes with another map in view adds nothing to either map and
+    /// says so; one that finishes on its own map adds its layer (#5699).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_summary_that_lands_on_another_map_is_not_added() {
+        use egui_kittest::kittest::Queryable;
+        for switch in [true, false] {
+            let (base, gate, _asked) = gated_store();
+            let set_gate = |open: bool| {
+                let (o, cv) = &*gate;
+                *o.lock().unwrap() = open;
+                cv.notify_all();
+            };
+            let mut app = RustGisApp::with_sample();
+            app.run("layer.addZarr", json!({"url": format!("{base}/air.zarr"), "variable": "t", "time": true, "name": "air"})).unwrap();
+            app.run("map.new", json!({"name": "Other"})).unwrap();
+            app.session.project.active_map = 0;
+            app.ws.series_layer = "air".into();
+            let layers = |app: &RustGisApp| app.session.project.maps.iter().map(|m| m.layers.len()).collect::<Vec<_>>();
+            let had = layers(&app);
+            // The layer's first step was read with the gate open; the summary's others wait.
+            set_gate(false);
+            let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_size(egui::vec2(420.0, 600.0)).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let t = crate::theme::Tokens::get(ui.ctx());
+                    time_series(app, ui, &t);
+                },
+                app,
+            );
+            h.run_steps(2);
+            h.get_by_label("Summarise over time").click();
+            h.run_steps(2);
+            h.get_by_label("Summarise").click();
+            h.run_steps(1);
+            assert!(h.state().ws.reducing.is_some(), "{:?}", h.state().ws.message);
+            if switch {
+                h.state_mut().session.project.active_map = 1;
+            }
+            let mark = h.state().session.notice_mark();
+            set_gate(true);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while h.state().ws.reducing.is_some() {
+                assert!(std::time::Instant::now() < end, "the summary never landed");
+                h.run_steps(1);
+                // As the app's frame does: on the other map the pane no longer draws the section.
+                land_summary(h.state_mut());
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the summary to land
+            }
+            let app = h.state();
+            let said = "The summary finished with another map in view, so it wasn't added";
+            let now: Vec<_> = app.session.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+            if switch {
+                assert_eq!(layers(app), had, "{now:?}");
+                assert_eq!(app.ws.message, Some((said.to_string(), true)));
+                assert_eq!(now, [said]);
+            } else {
+                assert_eq!(layers(app), [had[0] + 1, had[1]], "{now:?} {:?}", app.ws.message);
+                assert!(!now.contains(&said), "{now:?}");
+            }
+        }
     }
 
     /// The Time Series pane reads a point's series off the frame (opengeos/RustGIS#2282): while a

@@ -28,6 +28,7 @@ pub fn geojson_known(known: &crate::sync::Known<'_>, path: &Path, synced: &Synce
 
 /// [`geojson`], with any digests of `ds` made before: `known`, of `ds` itself.
 fn geojson_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known<'_>>) -> Result<Published> {
+    super::refuse_heights(ds, path, crate::ZmHeld::Heights)?;
     let _lock = source_lock(path)?;
     let unchanged = || -> Result<()> {
         refuse_link(path, path)?;
@@ -176,6 +177,10 @@ struct CollectionDoc {
     ranges: Vec<(usize, usize)>,
     has_ids: bool,
     feature_boxes: bool,
+    /// Whether a feature has heights, and whether the feature boxes keep four numbers when rows
+    /// change: one has four over heights and none has six.
+    heights: bool,
+    four_number_boxes: bool,
     mixed_prop_shapes: bool,
 }
 
@@ -286,7 +291,7 @@ impl SourceDoc {
                         if !is_collection || !saw_features || !features_is_array {
                             return Ok(None);
                         }
-                        // `has_ids`, `feature_boxes` and `mixed_prop_shapes` are populated during
+                        // `has_ids`, the box fields and `mixed_prop_shapes` are populated during
                         // `verify_round_trip` (which already parses every feature), avoiding an
                         // extra full-file JSON parse pass.
                         Ok(Some(CollectionDoc {
@@ -297,6 +302,8 @@ impl SourceDoc {
                             ranges,
                             has_ids: false,
                             feature_boxes: false,
+                            heights: false,
+                            four_number_boxes: false,
                             mixed_prop_shapes: false,
                         }))
                     }
@@ -362,6 +369,9 @@ impl SourceDoc {
                 let mut feature_diff: Option<String> = None;
                 let mut has_ids = false;
                 let mut has_boxes = false;
+                let mut heights = false;
+                let mut four_number_boxes = false;
+                let mut six_number_boxes = false;
                 let mut shapes = std::collections::HashSet::new();
                 if as_read.features.len() != col.ranges.len() {
                     feature_diff = Some("features, whose length changes".into());
@@ -374,8 +384,13 @@ impl SourceDoc {
                         has_ids |= orig.get("id").is_some();
                         let orig_has_box = orig.get("bbox").is_some();
                         has_boxes |= orig_has_box;
+                        let tall = has_heights(&orig);
+                        heights |= tall;
+                        four_number_boxes |= orig.get("bbox").is_some_and(|b| keeps_four(b, tall));
+                        six_number_boxes |= has_six(&orig);
                         shapes.insert(orig.get("properties").map(Json::is_null));
-                        let mut rebuilt = build_feature(as_read, f, Some(&orig), false, orig_has_box, &mut total).map_err(fmt_err)?;
+                        let mut rebuilt =
+                            build_feature(as_read, f, Some(&orig), false, orig_has_box, false, &mut total).map_err(fmt_err)?;
                         keep_numbers(&mut rebuilt, &orig)?;
                         if feature_diff.is_none()
                             && let Some(at) = difference(&orig, &rebuilt)
@@ -386,6 +401,8 @@ impl SourceDoc {
                 }
                 col.has_ids = has_ids;
                 col.feature_boxes = has_boxes;
+                col.heights = heights;
+                col.four_number_boxes = four_number_boxes && !six_number_boxes;
                 col.mixed_prop_shapes = shapes.len() > 1;
                 // Check top-level keys in BTreeMap order (`bbox`, foreign < "features", `features`, foreign > "features").
                 // When feature count changed, `total` was never accumulated; skip the bbox error so
@@ -394,7 +411,7 @@ impl SourceDoc {
                     Some(orig_bbox) if as_read.features.len() == col.ranges.len() => {
                         let total =
                             total.ok_or_else(|| fmt_err("its bbox can't be kept: no geometry is left to bound; export a copy instead"))?;
-                        let mut rebuilt_bbox = json!(total);
+                        let mut rebuilt_bbox = total.to_json(keeps_four(orig_bbox, total.z.is_some()));
                         keep_numbers(&mut rebuilt_bbox, orig_bbox)?;
                         difference(orig_bbox, &rebuilt_bbox).map(|at| {
                             if at == "the document" {
@@ -456,19 +473,24 @@ impl SourceDoc {
                 let mut need_comma = false;
                 let top_bbox = match &col.bbox {
                     Some(orig_bbox) => {
-                        let mut pre_total: Option<[f64; 4]> = None;
+                        let mut pre_total: Option<Bounds> = None;
                         for f in ds.features.rows() {
                             crate::progress::check()?;
-                            if let Some(g) = f.geometry() {
-                                let e = g.extent();
-                                if !e.is_empty() {
-                                    grow(&mut pre_total, [e.min_x, e.min_y, e.max_x, e.max_y]);
-                                }
+                            let Some(g) = f.geometry() else { continue };
+                            let e = g.extent();
+                            if !e.is_empty() {
+                                let heights = f.zm().and_then(|zm| zm.z()).unwrap_or_default();
+                                let z = heights
+                                    .iter()
+                                    .copied()
+                                    .filter(|z| z.is_finite())
+                                    .fold(None, |r, z| Some(r.map_or([z, z], |[low, high]: [f64; 2]| [low.min(z), high.max(z)])));
+                                grow(&mut pre_total, Bounds { xy: [e.min_x, e.min_y, e.max_x, e.max_y], z });
                             }
                         }
                         let pre_total = pre_total
                             .ok_or_else(|| fmt_err("its bbox can't be kept: no geometry is left to bound; export a copy instead"))?;
-                        let mut bbox = json!(pre_total);
+                        let mut bbox = pre_total.to_json(keeps_four(orig_bbox, col.heights));
                         keep_numbers(&mut bbox, orig_bbox)?;
                         out.extend_from_slice(br#""bbox":"#);
                         serde_json::to_writer(&mut out, &bbox).map_err(fmt_err)?;
@@ -504,7 +526,8 @@ impl SourceDoc {
                         }
                         None => None,
                     };
-                    let mut feat = build_feature(ds, f, orig.as_ref(), rows_changed, col.feature_boxes, &mut total).map_err(fmt_err)?;
+                    let mut feat = build_feature(ds, f, orig.as_ref(), rows_changed, col.feature_boxes, col.four_number_boxes, &mut total)
+                        .map_err(fmt_err)?;
                     if let Some(orig) = &orig {
                         keep_numbers(&mut feat, orig)?;
                     }
@@ -531,7 +554,8 @@ fn build_feature(
     template: Option<&Json>,
     rows_changed: bool,
     feature_boxes: bool,
-    total: &mut Option<[f64; 4]>,
+    four_number_boxes: bool,
+    total: &mut Option<Bounds>,
 ) -> std::result::Result<Json, String> {
     let mut properties = serde_json::Map::new();
     if f.values().len() != ds.fields.len() {
@@ -545,7 +569,7 @@ fn build_feature(
             return Err(format!("field name '{}' occurs more than once", field.name));
         }
     }
-    let mut feature = json!({"type": "Feature", "properties": properties, "geometry": f.geometry().map(crate::io::geometry_to_geojson)});
+    let mut feature = json!({"type": "Feature", "properties": properties, "geometry": f.geometry().map(|g| crate::io::geometry_to_geojson_with(g, f.zm()))});
     if let Some(id) = template.and_then(|f| f.get("id")) {
         feature["id"] = id.clone();
     }
@@ -576,7 +600,11 @@ fn build_feature(
             _ => feature_boxes,
         };
         if boxed {
-            feature["bbox"] = json!(own);
+            let four = match template.and_then(|t| t.get("bbox").map(|bbox| (t, bbox))) {
+                Some((template, bbox)) if !rows_changed => keeps_four(bbox, has_heights(template)),
+                _ => four_number_boxes,
+            };
+            feature["bbox"] = own.to_json(four);
         }
     }
     Ok(feature)
@@ -599,7 +627,8 @@ fn verify_written_collection(
         crate::progress::step(1)?;
         let slice = output.get(start..end).ok_or_else(|| fmt_err("written feature slice out of bounds"))?;
         let expected: Json = serde_json::from_str(slice).map_err(fmt_err)?;
-        let mut rebuilt = build_feature(read, f, Some(&expected), false, expected.get("bbox").is_some(), &mut total).map_err(fmt_err)?;
+        let mut rebuilt =
+            build_feature(read, f, Some(&expected), false, expected.get("bbox").is_some(), false, &mut total).map_err(fmt_err)?;
         keep_numbers(&mut rebuilt, &expected)?;
         if rebuilt != expected {
             return Ok(false);
@@ -607,7 +636,7 @@ fn verify_written_collection(
     }
     if let Some(expected_bbox) = written_top_bbox {
         let Some(total) = total else { return Ok(false) };
-        let mut rebuilt_bbox = json!(total);
+        let mut rebuilt_bbox = total.to_json(keeps_four(expected_bbox, total.z.is_some()));
         keep_numbers(&mut rebuilt_bbox, expected_bbox)?;
         if rebuilt_bbox != *expected_bbox {
             return Ok(false);
@@ -737,6 +766,9 @@ fn document(ds: &Dataset, original: &Json) -> Result<Json> {
     // A bbox describes the coordinates, so it is recomputed from what is written; a source box
     // that doesn't match its own coordinates fails the round trip and is refused.
     let feature_boxes = originals.iter().any(|f| f.get("bbox").is_some());
+    let heights = originals.iter().any(|f| has_heights(f));
+    let four_number_boxes =
+        originals.iter().any(|f| f.get("bbox").is_some_and(|b| keeps_four(b, has_heights(f)))) && !originals.iter().any(|f| has_six(f));
     let mut total = None;
     crate::progress::begin(ds.features.len());
     let mut features = Vec::with_capacity(ds.features.len());
@@ -754,8 +786,7 @@ fn document(ds: &Dataset, original: &Json) -> Result<Json> {
                 return Err(fmt_err(format!("field name '{}' occurs more than once", field.name)));
             }
         }
-        let mut feature =
-            json!({"type": "Feature", "properties": properties, "geometry": f.geometry().map(crate::io::geometry_to_geojson)});
+        let mut feature = json!({"type": "Feature", "properties": properties, "geometry": f.geometry().map(|g| crate::io::geometry_to_geojson_with(g, f.zm()))});
         if let Some(id) = originals.get(i).and_then(|f| f.get("id")) {
             feature["id"] = id.clone();
         }
@@ -786,7 +817,11 @@ fn document(ds: &Dataset, original: &Json) -> Result<Json> {
                 _ => feature_boxes,
             };
             if boxed {
-                feature["bbox"] = json!(own);
+                let four = match originals.get(i).and_then(|t| t.get("bbox").map(|bbox| (t, bbox))) {
+                    Some((template, bbox)) if !rows_changed => keeps_four(bbox, has_heights(template)),
+                    _ => four_number_boxes,
+                };
+                feature["bbox"] = own.to_json(four);
             }
         }
         features.push(feature);
@@ -797,9 +832,9 @@ fn document(ds: &Dataset, original: &Json) -> Result<Json> {
             if let Some(name) = original.get("name") {
                 out["name"] = name.clone();
             }
-            if original.get("bbox").is_some() {
+            if let Some(bbox) = original.get("bbox") {
                 let total = total.ok_or_else(|| fmt_err("its bbox can't be kept: no geometry is left to bound; export a copy instead"))?;
-                out["bbox"] = json!(total);
+                out["bbox"] = total.to_json(keeps_four(bbox, heights));
             }
             out
         }
@@ -820,14 +855,53 @@ fn document(ds: &Dataset, original: &Json) -> Result<Json> {
     Ok(out)
 }
 
-/// Widens `acc` (`[west, south, east, north]`) by the positions of a written GeoJSON geometry:
-/// its `coordinates`, or the members of a GeometryCollection. A null geometry adds nothing.
-/// The geometry was written by RustGIS from a layer whose nesting the reader bounded.
-fn extent(geometry: &Json, acc: &mut Option<[f64; 4]>) {
+/// What a `bbox` bounds: west, south, east and north, and the lowest and highest height.
+#[derive(Clone, Copy)]
+struct Bounds {
+    xy: [f64; 4],
+    z: Option<[f64; 2]>,
+}
+
+impl Bounds {
+    /// Six numbers when there are heights (RFC 7946 §5), unless the box is one that had `four`.
+    fn to_json(self, four: bool) -> Json {
+        let [w, s, e, n] = self.xy;
+        match self.z {
+            Some([low, high]) if !four => json!([w, s, low, e, n, high]),
+            _ => json!(self.xy),
+        }
+    }
+}
+
+/// Whether a source box stays at four numbers: one of four over coordinates that already had
+/// heights (#5861).
+fn keeps_four(bbox: &Json, had_heights: bool) -> bool {
+    had_heights && bbox.as_array().is_some_and(|a| a.len() == 4)
+}
+
+/// Whether a source feature has a box of six numbers.
+fn has_six(feature: &Json) -> bool {
+    feature.get("bbox").and_then(Json::as_array).is_some_and(|a| a.len() == 6)
+}
+
+/// Whether a source feature's geometry has heights.
+fn has_heights(feature: &Json) -> bool {
+    let mut bounds = None;
+    if let Some(geometry) = feature.get("geometry") {
+        extent(geometry, &mut bounds);
+    }
+    bounds.is_some_and(|b: Bounds| b.z.is_some())
+}
+
+/// Widens `acc` by the positions of a GeoJSON geometry: its `coordinates`, or the members of a
+/// GeometryCollection. A null geometry adds nothing. The geometry was written by RustGIS from a
+/// layer, or read into one, so its nesting is bounded.
+fn extent(geometry: &Json, acc: &mut Option<Bounds>) {
     match geometry {
         Json::Array(items) if items.first().is_some_and(Json::is_number) => {
             if let (Some(x), Some(y)) = (items.first().and_then(Json::as_f64), items.get(1).and_then(Json::as_f64)) {
-                grow(acc, [x, y, x, y]);
+                let z = items.get(2).and_then(Json::as_f64).map(|z| [z, z]);
+                grow(acc, Bounds { xy: [x, y, x, y], z });
             }
         }
         Json::Array(items) => items.iter().for_each(|item| extent(item, acc)),
@@ -843,10 +917,18 @@ fn extent(geometry: &Json, acc: &mut Option<[f64; 4]>) {
     }
 }
 
-/// Widens `acc` to cover `other`, both `[west, south, east, north]`.
-fn grow(acc: &mut Option<[f64; 4]>, [w, s, e, n]: [f64; 4]) {
-    let [aw, as_, ae, an] = *acc.get_or_insert([w, s, e, n]);
-    *acc = Some([aw.min(w), as_.min(s), ae.max(e), an.max(n)]);
+/// Widens `acc` to cover `other`.
+fn grow(acc: &mut Option<Bounds>, other: Bounds) {
+    let Some(bounds) = acc else {
+        *acc = Some(other);
+        return;
+    };
+    let ([aw, as_, ae, an], [w, s, e, n]) = (bounds.xy, other.xy);
+    bounds.xy = [aw.min(w), as_.min(s), ae.max(e), an.max(n)];
+    bounds.z = match (bounds.z, other.z) {
+        (Some([a, b]), Some([c, d])) => Some([a.min(c), b.max(d)]),
+        (a, b) => a.or(b),
+    };
 }
 
 /// Keeps the original JSON number type where it says exactly the same decimal value. Geometry
@@ -1293,7 +1375,7 @@ mod tests {
         for text in [
             SOURCE.replace("\"type\":\"FeatureCollection\"", "\"type\":\"FeatureCollection\",\"custom\":42"),
             SOURCE.replace("\"type\":\"Point\"", "\"type\":\"Point\",\"bbox\":[1,2,1,2]"),
-            SOURCE.replace("[1,2]", "[1,2,3]"),
+            SOURCE.replace("[1,2]", "[1,2,3,4]"),
             SOURCE.replace("\"features\":[", "\"bbox\":[0,0,9,9],\"features\":["),
             SOURCE.replace("[1,2]", "[1.00,2]"),
             SOURCE.replace("\"owner\":\"Smith\"", "\"owner\":\"Lost\",\"owner\":\"Smith\""),
@@ -1330,6 +1412,58 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), unreadable);
     }
 
+    /// A layer with heights isn't published in x and y alone: refused with their count, to each
+    /// format written so, before its file is looked at.
+    #[test]
+    fn a_layer_with_heights_is_refused() {
+        use crate::{Shape, Zm, ZmDrops};
+        let (_dir, path, mut ds, sync) = loaded(SOURCE);
+        let g = ds.features.geometry(0).unwrap().clone();
+        let zm = Zm::new(Some(vec![5.0; g.coord_count()]), None).unwrap();
+        ds.features.set_shape(0, Some(Shape::with_zm(g, zm).unwrap()), &mut ZmDrops::default());
+        for publish in [super::super::shapefile, super::super::geoparquet] {
+            let error = publish(&ds, &path, &sync).err().unwrap().to_string();
+            assert!(error.contains("1 feature(s) of the layer have Z or M values"), "{error}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SOURCE);
+    }
+
+    /// Heights go back to the file with an edit: those of the features left alone, and new ones.
+    #[test]
+    fn heights_are_published() {
+        use crate::{Shape, Zm, ZmDrops};
+        let text = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"owner":"Smith"},"geometry":{"type":"Point","coordinates":[1,2,30]}},{"type":"Feature","properties":{"owner":"Jones"},"geometry":{"type":"LineString","coordinates":[[3,4,0],[5,6]]}}]}"#;
+        let (_dir, path, mut ds, sync) = loaded(text);
+        let line = ds.features.geometry(1).unwrap().clone();
+        let zm = Zm::new(Some(vec![7.5, f64::NAN]), None).unwrap();
+        ds.features.set_shape(1, Some(Shape::with_zm(line, zm).unwrap()), &mut ZmDrops::default());
+        geojson(&ds, &path, &sync).unwrap();
+        let written: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let expected: Json = serde_json::from_str(text).unwrap();
+        assert_eq!(written["features"][0], expected["features"][0]);
+        assert_eq!(written["features"][1]["geometry"]["coordinates"], json!([[3, 4, 7.5], [5, 6]]));
+    }
+
+    /// GeoJSON has no place for a measure: a layer given one is refused, its file left as it is. A
+    /// list of measures with no value in it leaves nothing out.
+    #[test]
+    fn measures_are_refused() {
+        use crate::{Shape, Zm, ZmDrops};
+        for (m, refused) in [(4.0, true), (f64::NAN, false)] {
+            let (_dir, path, mut ds, sync) = loaded(SOURCE);
+            let g = ds.features.geometry(0).unwrap().clone();
+            let n = g.coord_count();
+            let zm = Zm::new(Some(vec![5.0; n]), Some(vec![m; n])).unwrap();
+            ds.features.set_shape(0, Some(Shape::with_zm(g, zm).unwrap()), &mut ZmDrops::default());
+            let done = geojson(&ds, &path, &sync);
+            let same = std::fs::read_to_string(&path).unwrap() == SOURCE;
+            assert_eq!((done.is_err(), same), (refused, refused), "{m}");
+            if let Err(e) = done {
+                assert!(e.to_string().contains("1 feature(s) of the layer have M values (measures)"), "{e}");
+            }
+        }
+    }
+
     #[test]
     fn a_bbox_is_recomputed_from_the_edited_geometry() {
         let text = r#"{"type":"FeatureCollection","bbox":[1,2,5,6],"features":[{"type":"Feature","bbox":[1,2,1,2],"properties":{"owner":"Smith"},"geometry":{"type":"Point","coordinates":[1,2]}},{"type":"Feature","bbox":[3,4,5,6],"properties":{"owner":"Jones"},"geometry":{"type":"LineString","coordinates":[[3,4],[5,6]]}}]}"#;
@@ -1358,6 +1492,81 @@ mod tests {
         let written: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written["bbox"], json!([3.0, 4.0, 5, 6]));
         assert_eq!(written["features"][1]["bbox"], json!([4.0, 5.0, 4.0, 5.0]));
+    }
+
+    /// A box of six numbers over coordinates with heights is kept up to date (RFC 7946 §5, #5861).
+    #[test]
+    fn a_bbox_with_heights_is_published_and_recomputed() {
+        let text = r#"{"type":"FeatureCollection","bbox":[1,2,7,5,6,9],"features":[{"type":"Feature","bbox":[1,2,7,1,2,7],"properties":{"owner":"Smith"},"geometry":{"type":"Point","coordinates":[1,2,7]}},{"type":"Feature","bbox":[3,4,8,5,6,9],"properties":{"owner":"Jones"},"geometry":{"type":"LineString","coordinates":[[3,4,8],[5,6,9]]}}]}"#;
+        let single =
+            r#"{"type":"Feature","bbox":[1,2,7,1,2,7],"properties":{"owner":"Smith"},"geometry":{"type":"Point","coordinates":[1,2,7]}}"#;
+        for text in [text, single] {
+            let (_dir, path, mut ds, sync) = loaded(text);
+            rename_owner(&mut ds, "Taylor");
+            geojson(&ds, &path, &sync).unwrap();
+            let parsed = |t: &str| serde_json::from_str::<Json>(t).unwrap();
+            assert_eq!(parsed(&std::fs::read_to_string(&path).unwrap()), parsed(&text.replace("Smith", "Taylor")));
+        }
+        // A row removed takes its heights out of the collection's box.
+        let (_dir, path, mut ds, sync) = loaded(text);
+        let rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+        ds.features = rows.into();
+        geojson(&ds, &path, &sync).unwrap();
+        let written: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["bbox"], json!([3.0, 4.0, 8.0, 5, 6, 9]));
+    }
+
+    /// Features given heights get a box of six; a file that had heights and a box of four keeps
+    /// four (#5861).
+    #[test]
+    fn a_bbox_gains_heights_only_when_the_file_had_none() {
+        let flat = r#"{"type":"FeatureCollection","bbox":[1,2,1,2],"features":[{"type":"Feature","bbox":[1,2,1,2],"properties":{"owner":"Smith"},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        let tall = flat.replace("[1,2]}", "[1,2,7]}");
+        let publish = |text: &str, height: f64| {
+            let (_dir, path, mut ds, sync) = loaded(text);
+            let point = crate::Geometry::Point(crate::Coord::new(1.0, 2.0));
+            let shape = crate::Shape::with_zm(point, crate::Zm::new(Some(vec![height]), None).unwrap()).unwrap();
+            ds.features.set_shape(0, Some(shape), &mut crate::ZmDrops::default());
+            geojson(&ds, &path, &sync).unwrap();
+            serde_json::from_str::<Json>(&std::fs::read_to_string(&path).unwrap()).unwrap()
+        };
+        let written = publish(flat, 7.0);
+        assert_eq!(written["bbox"], json!([1, 2, 7.0, 1.0, 2.0, 7.0]));
+        assert_eq!(written["features"][0]["bbox"], json!([1, 2, 7.0, 1.0, 2.0, 7.0]));
+        let written = publish(&tall, 9.0);
+        assert_eq!(written["bbox"], json!([1, 2, 1, 2]));
+        assert_eq!(written["features"][0]["bbox"], json!([1, 2, 1, 2]));
+    }
+
+    /// Boxes of four numbers over heights stay four after rows are removed and added (#5861).
+    #[test]
+    fn four_number_boxes_over_heights_stay_four_when_rows_change() {
+        let text = r#"{"type":"FeatureCollection","bbox":[1,2,3,4],"features":[{"type":"Feature","bbox":[1,2,1,2],"properties":{"owner":"Smith"},"geometry":{"type":"Point","coordinates":[1,2,7]}},{"type":"Feature","bbox":[3,4,3,4],"properties":{"owner":"Jones"},"geometry":{"type":"Point","coordinates":[3,4,8]}}]}"#;
+        let (_dir, path, mut ds, sync) = loaded(text);
+        let mut rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+        rows.push(rows.first().unwrap().clone());
+        rows.push(rows.first().unwrap().clone());
+        ds.features = rows.into();
+        geojson(&ds, &path, &sync).unwrap();
+        let written: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["features"].as_array().unwrap().len(), 3);
+        assert_eq!(written["bbox"].as_array().unwrap().len(), 4, "{written}");
+        for feature in written["features"].as_array().unwrap() {
+            assert_eq!(feature["bbox"].as_array().unwrap().len(), 4, "{written}");
+        }
+    }
+
+    /// Where the file mixes boxes of four and six numbers, rows that move get six: no box loses
+    /// its heights (#5861).
+    #[test]
+    fn mixed_boxes_keep_their_heights_when_rows_change() {
+        let text = r#"{"type":"FeatureCollection","features":[{"type":"Feature","bbox":[1,2,1,2],"properties":{"owner":"Smith"},"geometry":{"type":"Point","coordinates":[1,2,7]}},{"type":"Feature","bbox":[3,4,8,3,4,8],"properties":{"owner":"Jones"},"geometry":{"type":"Point","coordinates":[3,4,8]}}]}"#;
+        let (_dir, path, mut ds, sync) = loaded(text);
+        let rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+        ds.features = rows.into();
+        geojson(&ds, &path, &sync).unwrap();
+        let written: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["features"][0]["bbox"], json!([3.0, 4.0, 8.0, 3.0, 4.0, 8.0]));
     }
 
     #[test]

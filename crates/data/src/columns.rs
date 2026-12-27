@@ -1604,6 +1604,11 @@ impl ReadBuilder {
         self.held
     }
 
+    /// The rows taken so far.
+    pub(crate) fn len(&self) -> usize {
+        self.table.len()
+    }
+
     pub(crate) fn push_next(
         &mut self,
         geometry: Option<Geometry>,
@@ -1611,14 +1616,25 @@ impl ReadBuilder {
         left: usize,
         too_large: impl FnOnce() -> crate::DataError,
     ) -> crate::Result<()> {
+        self.push_next_shape(geometry.map(Shape::flat), attrs, left, too_large)
+    }
+
+    /// [`ReadBuilder::push_next`] of a geometry with the heights and measures of its vertices.
+    pub(crate) fn push_next_shape(
+        &mut self,
+        shape: Option<Shape>,
+        attrs: Vec<Value>,
+        left: usize,
+        too_large: impl FnOnce() -> crate::DataError,
+    ) -> crate::Result<()> {
         let id = self.table.len().saturating_add(1) as u64;
-        self.push(id, geometry, attrs, left, too_large)
+        self.push(id, shape, attrs, left, too_large)
     }
 
     /// What [`ReadBuilder::push`] needs `left` to be for this row, and the scratch encoding the
     /// part it fills takes at most (0 when it does not fill a part).
     #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop's GeoPackage reader builds parts on threads"))]
-    pub(crate) fn push_cost(&self, geometry: &Option<Geometry>, attrs: &Vec<Value>) -> (usize, usize) {
+    pub(crate) fn push_cost(&self, geometry: &Option<Shape>, attrs: &Vec<Value>) -> (usize, usize) {
         let growth = self.growth();
         let (needed, payload) = self.needed(&growth, geometry, attrs);
         let encode = if growth.part_len.saturating_add(1) == PART { self.encode_bound(payload) } else { 0 };
@@ -1626,7 +1642,7 @@ impl ReadBuilder {
     }
 
     /// What `left` must be for a push growing `growth`, and the row's payload.
-    fn needed(&self, growth: &Growth, geometry: &Option<Geometry>, attrs: &Vec<Value>) -> (usize, usize) {
+    fn needed(&self, growth: &Growth, geometry: &Option<Shape>, attrs: &Vec<Value>) -> (usize, usize) {
         let geometry_bytes = geometry.heap_bytes(&allocation_block);
         let payload = attrs.iter().fold(geometry_bytes, |n, v| n.saturating_add(v.heap_bytes(&allocation_block)));
         let row = allocation_block(attrs.capacity().saturating_mul(size_of::<Value>()));
@@ -1713,7 +1729,7 @@ impl ReadBuilder {
     pub(crate) fn push(
         &mut self,
         id: u64,
-        geometry: Option<Geometry>,
+        geometry: Option<Shape>,
         attrs: Vec<Value>,
         left: usize,
         too_large: impl FnOnce() -> crate::DataError,
@@ -1748,7 +1764,7 @@ impl ReadBuilder {
                 part.try_grow(rows).map_err(no_memory)?;
             }
             Arc::make_mut(&mut part.ids).push(id);
-            Arc::make_mut(&mut part.geoms).push(geometry.map(Shape::flat));
+            Arc::make_mut(&mut part.geoms).push(geometry);
             let mut attrs = attrs.into_iter();
             for col in &mut part.cols {
                 Arc::make_mut(col).make_dense().push(attrs.next().unwrap_or(Value::Null));
@@ -3646,7 +3662,8 @@ mod tests {
     fn rows_built_in_pieces_and_joined_are_held_as_pushed() {
         let fields = [crate::Field::new("kind", crate::FieldType::Text), crate::Field::new("n", crate::FieldType::Integer)];
         let text = |i: usize| Value::Text(format!("cat_{i}"));
-        let row = |i: usize| (Some(Geometry::Point(crate::Coord::new(i as f64, 0.0))), vec![text(i % 50), Value::Int(i as i64)]);
+        let row =
+            |i: usize| (Some(Shape::flat(Geometry::Point(crate::Coord::new(i as f64, 0.0)))), vec![text(i % 50), Value::Int(i as i64)]);
         let too_large = || crate::DataError::Format("too large".into());
         let rows = PART * 5 + 17;
         let mut one = ReadBuilder::new(&fields);
@@ -3742,7 +3759,7 @@ mod tests {
 
     impl ReadBuilder {
         /// Whether pushing the row into a copy of this builder within `left` is refused.
-        fn clone_cost_refused(&self, id: u64, geometry: Option<Geometry>, attrs: Vec<Value>, left: usize) -> bool {
+        fn clone_cost_refused(&self, id: u64, geometry: Option<Shape>, attrs: Vec<Value>, left: usize) -> bool {
             let mut copy = ReadBuilder {
                 table: self.table.clone(),
                 held: self.held,

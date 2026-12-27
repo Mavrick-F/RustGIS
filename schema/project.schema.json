@@ -38,6 +38,20 @@
         "layer_name": {
           "type": "string"
         },
+        "m": {
+          "description": "The measure (M) of each vertex, as `z` gives the heights.",
+          "items": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "package": {
           "description": "The field package that brought it ([`FieldOrigin::package`]); empty for a sync, or for a\npackage made before packages had one.",
           "type": "string"
@@ -62,6 +76,20 @@
             "type": "array"
           },
           "type": "array"
+        },
+        "z": {
+          "description": "The height (Z) of each vertex of [`AreaConflict::geometry`], as a feature's `z`: absent when\nit has none. A project that has one requires `feature-heights`.",
+          "items": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [
@@ -250,6 +278,7 @@
           "type": "integer"
         },
         "m": {
+          "default": null,
           "description": "The measure (M) of each vertex, as `z` gives the heights.",
           "items": {
             "format": "double",
@@ -264,6 +293,7 @@
           ]
         },
         "z": {
+          "default": null,
           "description": "The height (Z) of each vertex of the geometry, in the order the geometry lists them;\n`null` for a vertex without one. Absent when the feature has no heights. A project that\nhas one requires `feature-heights`.",
           "items": {
             "format": "double",

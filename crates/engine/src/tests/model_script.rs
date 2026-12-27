@@ -211,6 +211,7 @@ fn each_tool_a_script_names_makes_that_layer_and_the_others_make_none() {
     let cases = [
         ("a5Aggregate", json!({"input": "Cities"})),
         ("a5Grid", json!({})),
+        ("bendLines", json!({"input": "Lines"})),
         ("buffer", json!({"input": "Cities", "distance": 5})),
         ("checkGeometry", json!({"input": "Countries"})),
         ("clip", json!({"input": "Cities", "clip": "Countries"})),

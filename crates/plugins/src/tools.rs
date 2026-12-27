@@ -787,7 +787,10 @@ mod tests {
                 "name": "Clean",
                 "geojson": {
                     "type": "FeatureCollection",
-                    "features": [{"type": "Feature", "properties": {"a": 1}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0]}}]
+                    "features": [
+                        {"type": "Feature", "properties": {"a": 1}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0]}},
+                        {"type": "Feature", "properties": {"a": 2}, "geometry": {"type": "Point", "coordinates": [11.0, 51.0, 30.0]}}
+                    ]
                 }
             }],
             "tables": [{
@@ -808,7 +811,7 @@ mod tests {
                 "name": "Solo",
                 "geojson": {
                     "type": "FeatureCollection",
-                    "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 100.0]}}]
+                    "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 100.0, 7.0]}}]
                 }
             }]
         });
@@ -822,7 +825,7 @@ mod tests {
         let point_3d = |name: &str, crs: Option<&str>| {
             let mut fc = json!({
                 "type": "FeatureCollection",
-                "features": [{"type": "Feature", "properties": {"name": name}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 1200.0]}}]
+                "features": [{"type": "Feature", "properties": {"name": name}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 1200.0, 7.0]}}]
             });
             if let Some(crs) = crs {
                 fc["crs"] = json!({"type": "name", "properties": {"name": crs}});
@@ -864,8 +867,8 @@ mod tests {
         // Unnamed outputs share the fallback tool name, but each output is still counted accurately.
         let unnamed = json!({
             "layers": [
-                {"geojson": {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 1.0]}}]}},
-                {"geojson": {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [11.0, 51.0, 2.0]}}]}},
+                {"geojson": {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 1.0, 7.0]}}]}},
+                {"geojson": {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [11.0, 51.0, 2.0, 7.0]}}]}},
                 point_3d("Peaks", None),
             ]
         });

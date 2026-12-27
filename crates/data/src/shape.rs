@@ -156,6 +156,33 @@ impl Zm {
         }
     }
 
+    /// These without a list whose every value is missing (NaN), which reads back as none; `None`
+    /// when neither has any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn valued(&self) -> Result<Option<std::borrow::Cow<'_, Zm>>, TryReserveError> {
+        let any = |list: Option<&[f64]>| list.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
+        self.only(any(self.z()), any(self.m()))
+    }
+
+    /// The heights of these where `z` says so and the measures where `m` does; `None` when that
+    /// leaves neither. Copied only when one of the two is left out, fallibly as in
+    /// [`Zm::try_clone`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn only(&self, z: bool, m: bool) -> Result<Option<std::borrow::Cow<'_, Zm>>, TryReserveError> {
+        use std::borrow::Cow;
+        let (list, has) = match (self.has, z, m) {
+            (Has::Z, true, _) | (Has::M, _, true) | (Has::Both, true, true) => return Ok(Some(Cow::Borrowed(self))),
+            (Has::Both, true, false) => (self.z(), Has::Z),
+            (Has::Both, false, true) => (self.m(), Has::M),
+            _ => return Ok(None),
+        };
+        let list = list.unwrap_or_default();
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(list.len())?;
+        copy.extend_from_slice(list);
+        Ok(Some(Cow::Owned(Zm { values: Values::of(copy), has, of: self.of })))
+    }
+
     /// A copy, its values reserved fallibly, so a large copy can give an allocation error where
     /// `clone` would end the program.
     pub(crate) fn try_clone(&self) -> Result<Zm, TryReserveError> {
@@ -351,6 +378,16 @@ impl Shape {
         }
         zm.of = layout(&geometry);
         Ok(Shape(Entry::Tall(Held::new(Tall { geometry, zm }))))
+    }
+
+    /// [`Shape::with_zm`], the entry's allocation reserved fallibly; `None` when `zm` doesn't hold a
+    /// value for each vertex.
+    pub fn try_with_zm(geometry: Geometry, mut zm: Zm) -> Result<Option<Shape>, TryReserveError> {
+        if geometry.coord_count() != zm.vertices() {
+            return Ok(None);
+        }
+        zm.of = layout(&geometry);
+        Ok(Some(Shape(Entry::Tall(Held::try_new(Tall { geometry, zm })?))))
     }
 
     /// A copy of the entry, every allocation of it reserved fallibly ([`Geometry::try_clone`]).
@@ -692,8 +729,13 @@ mod tests {
         assert_eq!((features.zm(2), drops.rows()), (None, 2));
         // Clean: it has none now; it gets some; its geometry goes, and they with it.
         features.set_geometry(0, flat(shape_of(a)), &mut drops);
-        features.set_shape(0, shape_of(a), &mut drops);
         features.set_shape(0, shape_of(b), &mut drops);
+        features.set_shape(0, shape_of(a), &mut drops);
+        assert_eq!(drops.rows(), 2);
+        // Heights alone, given to a row with measures too: those are dropped.
+        let mut measures = ZmDrops::default();
+        features.set_shape(0, shape_of(b), &mut measures);
+        assert_eq!(measures.rows(), 1);
         features.set_geometry(0, None, &mut drops);
         assert_eq!(drops.rows(), 2);
         // The row's own vertices, moved: the values stay, whatever the places.

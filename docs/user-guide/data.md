@@ -47,9 +47,11 @@ On the desktop, a file that holds several layers (a File Geodatabase, a GeoPacka
 database or a file read through GDAL) asks which to add when it is picked, dropped or
 double-clicked in the Browser: **Choose Layers** lists them, all ticked, with **Select All**,
 **Select None** and a filter for a long list. Turn **Ask Which Layers to Add** off in the Add Data
-menu to add every layer, as before. Scripts pick one with `layer.addData`'s `"layer"`;
-`info.fileLayers` lists them. A File Geodatabase added whole (everything ticked) puts the layers
-of each feature dataset in a group named after it.
+menu to add every layer, as before. The layers ticked are added together, so one Undo takes them
+away; one that can't be added is said, and the others are added. Scripts pick one with
+`layer.addData`'s `"layer"`, or several with `"layers"`; `info.fileLayers` lists them. A File
+Geodatabase added whole (everything ticked) puts the layers of each feature dataset in a group
+named after it.
 A DXF drawing opens **Import DXF** when it is picked, dropped or double-clicked: it asks for the
 coordinate system the drawing's coordinates are in (the map's, to start with; blank keeps them as
 they are) and whether its blocks (图块) are drawn. Drawings dropped together ask one after the
@@ -424,6 +426,14 @@ See [Editing](editing.md) for field
 calculations and data-design rules. Streamed layers must first be loaded with **Load All
 Features**.
 
+**Codes for missing values.** Some published tables write a missing value as a number, such as
+-99997, which then counts in means, sums and class breaks. When a layer or table added from a file
+has a numeric field with -999, or a number of four digits or more that is all nines but the last,
+which isn't 0 (-9999, -99997, -999999), in three or more rows, and every other value not itself
+written this way is above a tenth of that number, a notice names the number, the field and the
+count. No value is changed, since a file doesn't say which numbers are codes: [Set Values To Null](analysis.md#geoprocessing-tools)
+makes them null. A layer read in place isn't checked.
+
 ## Formats through GDAL
 
 When [GDAL](https://gdal.org) is installed (its `ogr2ogr` and `ogrinfo` programs on the `PATH`,
@@ -714,8 +724,8 @@ rustgis-cli run --data permits.geojson \
   with progress and Cancel; building the index is one step that doesn't look at Cancel, followed
   by a check before commit.
 - The layer's coordinates are written as the layer holds them, so its system needs an EPSG code
-  (it is refused otherwise: reproject the layer first). RustGIS keeps x and y only, so a layer
-  that had heights or measures says they weren't written. The layer's definition query applies,
+  (it is refused otherwise: reproject the layer first). The table holds x and y only, so a layer
+  that has or had heights or measures says they weren't written. The layer's definition query applies,
   and the notice says how many features it left out. A layer read in place is read whole first,
   and refused when that wouldn't fit the memory planned for it: filter or clip it first.
 - A table name already taken is refused. With `"replace": true`, a table of that name that holds
@@ -1697,14 +1707,15 @@ project** or **Link to the file**. The size rule above picks the answer already 
 **Add** (or Enter) takes the file as before; a `.geojson` file is taken as the answer shows (one
 past 32 MiB starts at Link, and stays linked even when it holds few features). A linked layer is read in place, and the project keeps
 the file's path (relative to the project's folder when it can, so a folder moved whole keeps it),
-not its features: to edit it or define its projection, choose **Load All Features** first. A file
-too large to read whole can only be linked. A GeoPackage of several tables asks once, at the foot
+not its features: to edit it or define its projection, choose **Load All Features** first. A
+Shapefile or GeoJSON FeatureCollection past the size read into memory whole (`fileBytes` in
+[Environments](analysis.md)) can still be copied: it is read from its file within the whole-read
+budget. A GeoPackage of several tables asks once, at the foot
 of **Choose Layers**, starting at **Link to the file** if any table would be linked. While that
 answer is untouched, a note says each table follows its own size (a large one is linked, a small
 one copied); clicking either answer sends it for every table. A GeoPackage table's size is the
 feature count GDAL keeps in `gpkg_ogr_contents`, when the file has one along with the triggers GDAL
-keeps it up to date by, so a large table isn't scanned to count it; otherwise its rows are counted
-(a table with Z or M on every geometry is always counted, as that also counts its geometries). A
+keeps it up to date by, so a large table isn't scanned to count it; otherwise its rows are counted. A
 linked layer shows "(linked)" after its name in Layers, and Package Project
 names the layers it leaves linked to files outside the package. LiDAR is always linked, and a `.json`
 file (which may be a city model) isn't asked about: it is linked or copied by the size rule above,
@@ -1781,7 +1792,9 @@ three-quarters of the computer's memory, less what RustGIS already holds, and no
 free less a margin, so the last quarter stays for drawing and the window. A cap of 256 MiB or
 less is always given in full, and a larger one never gets less than 256 MiB. When the cap is
 more than RustGIS can give, it says so when you set it, and a read it refuses names the smaller
-budget. When it can't determine total memory, the cap is given up to 4 GiB. The web app allows
+budget. A read refused for the budget also says what reading it whole needs: at least what its
+feature count takes, when that alone is too much, or about what the part it read took, scaled to
+the whole file. When it can't determine total memory, the cap is given up to 4 GiB. The web app allows
 caps up to 1,024 MiB to leave space for the rest of the app. The preference is kept with the
 app's settings.
 For a command-line invocation, use `--read-budget-mib N`. In Python use
@@ -1794,7 +1807,11 @@ are read at once, up to 2 million features (500,000 in the web app; a source tha
 that, since a read that reaches the limit is refused). A source past its limit, memory or
 count, is refused rather than processed as a sample, and these limits also apply to a file added
 without streaming (`layer.addData` with `"stream": false`) or given to a geoprocessing tool as a
-file path (a Shapefile so added goes through the Shapefile reader and its file-size limit). An
+file path. A Shapefile, added with `"stream": false` or given to a tool, goes through the
+whole-file Shapefile reader up to its file-size limit, `fileBytes`. One whose `.shp` or `.dbf` is
+past that limit is read through its in-place reader instead, a part at a time within the budget and
+without the feature count limit, so a file that fits the budget needn't be split; a `.shx` alone
+past the limit still gets the file-size error. An
 incomplete read is an error, not a successful sample. In the web app, a GeoParquet or FlatGeobuf
 file read in place by its web address isn't read whole: download it to load it. A tool given a
 streamed layer with a selection uses the selected features read for the view.
