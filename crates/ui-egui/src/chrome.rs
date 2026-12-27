@@ -2052,7 +2052,7 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "style.import" => OpenItem("importStyles"),
         "style.importQgis" => OpenItem("qgisStyle"),
         "project.importGeolibre" => OpenItem("geolibreProject"),
-        "project.importArcgis" => OpenItem("arcgisProject"),
+        "project.importArcgisPro" => OpenItem("arcgisProject"),
         "project.importQgis" => OpenItem("qgisProject"),
         "style.save" => SaveItem("styles"),
         "style.exportQgis" => SaveItem("qgisStyle"),

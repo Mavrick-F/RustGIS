@@ -9,7 +9,7 @@ use base64::Engine;
 use rustgis_map::{cim, qgis::Report};
 use serde_json::Value;
 
-pub(crate) const ID: &str = "project.importArcgis";
+pub(crate) const ID: &str = "project.importArcgisPro";
 pub(super) const LABEL: &str = "Import ArcGIS Pro Layers";
 
 pub(super) fn command() -> CommandSpec {
