@@ -574,10 +574,22 @@ fn literal_reference(value: &Value, many: bool) -> bool {
     }
 }
 
+/// Conversion has no map and must not probe the filesystem. Leave possible
+/// file paths with the tool, since an input node requires a layer or table.
+fn possible_file_path(name: &str) -> bool {
+    let name = name.trim();
+    name.contains(['/', '\\'])
+        || rustgis_data::raster::is_raster_name(name)
+        || rustgis_data::raster::is_gdal_raster_name(name)
+        || name.rsplit_once('.').is_some_and(|(_, ext)| rustgis_data::formats::by_extension(&ext.to_ascii_lowercase()).is_some())
+}
+
 /// Text lists use semicolons. Array elements are already separate names.
 /// Leave values of other shapes in the tool parameters for normal validation.
 fn step_parts(value: &Value, many: bool) -> Option<impl Iterator<Item = &str>> {
-    if literal_reference(value, many) {
+    if literal_reference(value, many)
+        || (many && value.as_array().is_some_and(|items| items.iter().filter_map(Value::as_str).any(possible_file_path)))
+    {
         return None;
     }
     let text = value.as_str();
@@ -659,7 +671,7 @@ pub fn checked_steps_to_graph(steps: &[ModelStep]) -> Result<ModelGraph, String>
                     && value.as_array().is_some_and(|items| items.iter().filter_map(Value::as_str).any(|s| step_reference(s).is_some()))
                 {
                     return Err(format!(
-                        "model step {} mixes a step reference with inputs that cannot be wired. Run the original steps or rename the literal input before conversion.",
+                        "model step {} mixes a step reference with inputs that cannot be wired. Run the original steps or use project layers with unambiguous names before conversion.",
                         index + 1
                     ));
                 }

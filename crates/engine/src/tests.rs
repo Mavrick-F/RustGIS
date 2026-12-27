@@ -34525,6 +34525,21 @@ fn a_step_output_with_a_semicolon_is_one_merge_input() {
 }
 
 #[test]
+fn merge_file_arrays_stay_with_the_tool_during_step_conversion() {
+    for path in ["/tmp/points.geojson", "local.geojson", "data/a;b.geojson", "height.TIF", "grid.nc", r"C:\data\points.shp"] {
+        let step = crate::project::ModelStep { tool: "merge".into(), params: json!({"inputs":[path,"First;Second"]}) };
+        let graph = crate::model::checked_steps_to_graph(std::slice::from_ref(&step)).unwrap();
+        assert!(graph.edges.is_empty());
+        assert_eq!(crate::model::graph_to_steps(&graph), [step]);
+        let mixed = [
+            crate::project::ModelStep { tool: "buffer".into(), params: json!({"input":"Cities","distance":10}) },
+            crate::project::ModelStep { tool: "merge".into(), params: json!({"inputs":["%1",path]}) },
+        ];
+        assert!(crate::model::checked_steps_to_graph(&mixed).unwrap_err().contains("Run the original steps"));
+    }
+}
+
+#[test]
 fn model_conversion_distinguishes_literal_layer_names_from_step_outputs() {
     let convert = |inputs: Value| {
         let steps = [
