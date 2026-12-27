@@ -3459,6 +3459,7 @@ fn toolbox_levels(
 
 #[cfg(target_arch = "wasm32")]
 struct WorkerRun {
+    recording: Option<u64>,
     id: u64,
     tool: &'static str,
     output: crate::Slot<Result<Vec<u8>, String>>,
@@ -3752,7 +3753,7 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     if let Some(job) = &app.gp.worker {
         use rustgis_engine::cmd::gp;
-        let (id, tool) = (job.id, job.tool);
+        let (id, tool, recording) = (job.id, job.tool, job.recording);
         if !gp::plugin_waiting(&app.session, id) {
             if let Some(cancel) = app.services.analysis_cancel {
                 cancel();
@@ -3762,7 +3763,7 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
             app.gp.worker = None;
             let mark = app.session.notice_mark();
             let result = packet.and_then(|p| gp::worker::decode(&p));
-            let r = gp::plugin_complete(&mut app.session, id, result).and_then(|_| app.finish_gp(id));
+            let r = gp::plugin_complete(&mut app.session, id, result).and_then(|_| app.finish_gp(id, recording));
             finished(app, tool, r, mark);
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -4697,7 +4698,7 @@ fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysi
                 let progress = crate::Slot::default();
                 let files = app.gp.handles.iter().filter(|(k, _)| params.get(**k).is_some()).map(|(&k, &v)| (k, v)).collect();
                 run(packet, files, output.clone(), progress.clone());
-                app.gp.worker = Some(WorkerRun { id, tool: spec.id, output, progress });
+                app.gp.worker = Some(WorkerRun { id, tool: spec.id, output, progress, recording: app.current_recording_gen() });
                 app.gp.last = None;
             }
             Err(e) => app.gp.last = Some((false, vec![e])),

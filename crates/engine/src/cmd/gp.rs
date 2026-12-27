@@ -4720,15 +4720,17 @@ impl Inputs for MapInputs<'_> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn open_input(&self, path: &str, what: &str) -> Result<std::fs::File, String> {
+    fn open_input(&self, path: &str, what: &str) -> Result<rustgis_analysis::LocalInput, String> {
         if path.is_empty() {
             return Err(format!("{what} is required"));
         }
         let file = std::fs::File::open(path).map_err(|e| format!("{what} '{path}' can't be opened: {e}"))?;
-        if !file.metadata().is_ok_and(|m| m.is_file()) {
+        let metadata = file.metadata().map_err(|e| format!("{what}: {e}"))?;
+        if !metadata.is_file() {
             return Err(format!("{what}: choose a regular file"));
         }
-        Ok(file)
+        let revision = metadata.modified().ok().map(|modified| (metadata.len(), modified));
+        Ok(rustgis_analysis::LocalInput { reader: Box::new(file), revision })
     }
 
     fn vector_to_pmtiles(

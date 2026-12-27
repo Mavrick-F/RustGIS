@@ -181,8 +181,8 @@ fn input(inp: &dyn Inputs, p: &Json, key: &str, what: &str) -> Result<Input, Str
     #[cfg(not(target_arch = "wasm32"))]
     {
         let file = inp.open_input(name, what)?;
-        let stamp = file.metadata().ok().and_then(|m| Some(Stamp::Local(m.len(), m.modified().ok()?)));
-        Ok(Input { reader: Box::new(file), stamp })
+        let stamp = file.revision.map(|(len, modified)| Stamp::Local(len, modified));
+        Ok(Input { reader: file.reader, stamp })
     }
 }
 
