@@ -13978,8 +13978,9 @@ fn frames_showing(layout: &rustgis_map::layout::Layout, map: &str) -> Vec<u32> {
 /// Carries typed references to a renamed layer along with it. Map-local references and layout
 /// frames stay in their map. A name still present there keeps its references, as legends do;
 /// project-wide references without a map stay unchanged when another map still has that name.
-/// Saved graph inputs follow unambiguous renames unless either name can select a table
-/// by name or ID. Script text, tool parameters and command history are not rewritten.
+/// Saved graph inputs keep their spelling if the old name remains, the new name
+/// is duplicated, another map has either name, or either can select a table by
+/// name or ID. Script text, tool parameters and command history are not rewritten.
 fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
     use rustgis_map::design::{Elevation, TopologyRule};
     use rustgis_map::layout::ElementKind;

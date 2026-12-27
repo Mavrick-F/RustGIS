@@ -61,13 +61,20 @@ struct CanvasEdit {
     missing: MissingInputs,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RenamedInput {
+    Automatic,
+    NeedsSelection,
+    Selected(u64, u64),
+}
+
 #[derive(Clone, Default)]
 struct MissingInputs {
     layers: HashSet<String>,
     tables: HashSet<String>,
     /// Automatically renamed inputs still need a choice if several maps offer the name.
     /// A reselected name confirms only this live map and layer.
-    renamed: HashMap<String, Option<(u64, u64)>>,
+    renamed: HashMap<String, RenamedInput>,
 }
 
 impl MissingInputs {
@@ -646,13 +653,18 @@ fn apply_input_renames(
 ) -> HashSet<String> {
     let mut confirmed = HashMap::new();
     if let Some(current) = current {
-        let input = |n: &&ModelNode| n.kind == ModelNodeKind::Input;
-        for (saved, node) in mb.saved.nodes.iter().filter(input).zip(current.nodes.iter().filter(input)) {
+        // Only changes in the stored graph advance the clean baseline. A
+        // canvas-only rename (including a model loaded from steps) needs Save.
+        let baseline = mb.saved.nodes.iter_mut().filter(|n| n.kind == ModelNodeKind::Input);
+        for (saved, node) in baseline.zip(current.nodes.iter().filter(|n| n.kind == ModelNodeKind::Input)) {
             if saved.id == node.id
                 && let (Some(old), Some(new)) = (&saved.layer, &node.layer)
             {
                 let same = old.trim().eq_ignore_ascii_case(new.trim());
                 confirmed.insert(saved.id.clone(), (old.trim().to_owned(), (!same).then_some(new)));
+                if !same {
+                    saved.layer = Some(new.clone());
+                }
             }
         }
     }
@@ -686,8 +698,15 @@ fn apply_input_renames(
                 _ => changes.get(&key).copied(),
             };
             if let Some(new) = new {
+                // The saved name can follow a rename even when the original
+                // layer disappeared before the next frame. Require a new pick.
+                let binding = if vanished.contains(&key) || lost.renamed.get(&node.id) == Some(&RenamedInput::NeedsSelection) {
+                    RenamedInput::NeedsSelection
+                } else {
+                    RenamedInput::Automatic
+                };
                 lost.forget(&node.id);
-                lost.renamed.insert(node.id.clone(), None);
+                lost.renamed.insert(node.id.clone(), binding);
                 layer.clone_from(new);
                 changed = true;
             } else if vanished.contains(&key) {
@@ -700,7 +719,6 @@ fn apply_input_renames(
         // Only changing the live inputs invalidates the previous run's node statuses.
         mb.status.clear();
     }
-    rewrite(&mut mb.saved, &mut MissingInputs::default(), false);
     for edit in mb.undo.iter_mut().chain(&mut mb.redo) {
         rewrite(&mut edit.graph, &mut edit.missing, true);
     }
@@ -838,8 +856,11 @@ fn run_model(app: &mut RustGisApp) {
         let Some(name) = node.layer.as_deref().map(str::trim) else { continue };
         let selected = selected_layer(app, name);
         let changed = match binding {
-            Some(confirmed) => selected != Some(*confirmed),
-            None => selected.is_none() || app.mb.missing_nodes.layers.contains(&node.id) || shared_layer_name(&app.session.project, name),
+            RenamedInput::Selected(map, layer) => selected != Some((*map, *layer)),
+            RenamedInput::NeedsSelection => true,
+            RenamedInput::Automatic => {
+                selected.is_none() || app.mb.missing_nodes.layers.contains(&node.id) || shared_layer_name(&app.session.project, name)
+            }
         };
         if changed {
             let warning = input_recovery(app, name, true);
@@ -1997,8 +2018,8 @@ fn pick_input(app: &mut RustGisApp, i: usize, name: String) {
     app.mb.edit();
     if let Some(node) = app.mb.graph.nodes.get_mut(i) {
         app.mb.missing_nodes.forget(&node.id);
-        if renamed {
-            app.mb.missing_nodes.renamed.insert(node.id.clone(), confirmation);
+        if let Some((map, layer)) = confirmation {
+            app.mb.missing_nodes.renamed.insert(node.id.clone(), RenamedInput::Selected(map, layer));
         }
         node.layer = Some(name);
     }
@@ -2715,11 +2736,12 @@ mod tests {
         app.mb.log.clear();
         pick_input(&mut app, 0, "Towns".into());
         assert!(app.mb.log.iter().any(|(line, _)| line.contains("standalone table")));
-        assert_eq!(app.mb.missing_nodes.renamed.get(&app.mb.graph.nodes[0].id), Some(&None));
+        assert_eq!(app.mb.missing_nodes.renamed.get(&app.mb.graph.nodes[0].id), Some(&RenamedInput::Automatic));
         app.run("table.remove", json!({"table":9001})).unwrap();
         follow_layer_renames(&mut app);
         pick_input(&mut app, 0, "Towns".into());
-        assert_eq!(app.mb.missing_nodes.renamed.get(&app.mb.graph.nodes[0].id), Some(&selected_layer(&app, "Towns")));
+        let (map, layer) = selected_layer(&app, "Towns").unwrap();
+        assert_eq!(app.mb.missing_nodes.renamed.get(&app.mb.graph.nodes[0].id), Some(&RenamedInput::Selected(map, layer)));
         app.session.project.active_map = 0;
         run_model(&mut app);
         assert!(app.mb.log.iter().any(|(line, _)| line.contains("Several maps")));
@@ -3294,6 +3316,35 @@ mod tests {
         keep_result(&mut app.mb, &buffer);
         app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
         app
+    }
+
+    #[test]
+    fn renamed_input_lost_before_refresh_requires_reselection() {
+        let mut app = renamed_buffer(false);
+        app.run("layer.remove", json!({"layer":"Towns"})).unwrap();
+        app.run("layer.rename", json!({"layer":"Rivers","name":"Towns"})).unwrap();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
+        run_model(&mut app);
+        assert!(app.mb.log.iter().any(|(line, _)| line.contains("selected layer changed")), "{:?}", app.mb.log);
+        pick_input(&mut app, 0, "Towns".into());
+        run_model(&mut app);
+        assert!(app.mb.log.iter().any(|(line, _)| line.starts_with("Run finished.")));
+    }
+
+    #[test]
+    fn a_steps_only_rename_remains_dirty_until_saved() {
+        let mut app = RustGisApp::with_sample();
+        app.run("model.new", json!({"name":"Old","steps":[{"tool":"buffer","params":{"input":"Cities","distance":5}}]})).unwrap();
+        open(&mut app, Some("Old")).unwrap();
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        follow_layer_renames(&mut app);
+        assert!(app.mb.dirty());
+        assert_eq!(input_choices(&app.mb.saved).next().unwrap().1, Some("Cities"));
+        assert!(save(&mut app));
+        load_saved(&mut app, "Old").unwrap();
+        assert_eq!(input_choices(&app.mb.graph).next().unwrap().1, Some("Towns"));
+        assert!(!app.mb.dirty());
     }
 
     #[test]

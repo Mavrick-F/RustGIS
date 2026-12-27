@@ -943,7 +943,8 @@ fn run_into(s: &mut Session, g: &ModelGraph, report: &mut RunReport) -> Result<V
                         return Err(e);
                     }
                     if !from.is_empty() {
-                        params.insert(port.id.into(), json!(from.join(";")));
+                        // A wired layer name may itself contain the list separator.
+                        params.insert(port.id.into(), if port.many { json!(from) } else { json!(from.join(";")) });
                     }
                 }
                 let params = Value::Object(params);

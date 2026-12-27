@@ -34014,6 +34014,34 @@ fn layer_rename_follows_only_effective_graph_inputs() {
 }
 
 #[test]
+fn layer_rename_keeps_a_semicolon_name_literal_on_a_many_port() {
+    let mut s = world();
+    let count = s.map().layer_by_name("Cities").unwrap().dataset.features.len();
+    for name in ["First", "Second", "Third"] {
+        let mut data = rustgis_data::Dataset::new(name, rustgis_data::GeometryType::Point, vec![]);
+        data.push_next(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![]);
+        s.map_mut().add_dataset(data);
+    }
+    s.run(
+        "model.new",
+        &json!({"name":"Combine","graph":{
+            "nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":" Cities "},
+                     {"id":"j","kind":"input","x":0,"y":100,"layer":"Third"},
+                     {"id":"m","kind":"tool","x":240,"y":0,"tool":"merge"},
+                     {"id":"o","kind":"output","x":480,"y":0,"name":"Combined"}],
+            "edges":[{"from":"i","fromPort":"out","to":"m","toPort":"inputs"},
+                     {"from":"j","fromPort":"out","to":"m","toPort":"inputs"},
+                     {"from":"m","fromPort":"out","to":"o","toPort":"in"}]
+        }}),
+    )
+    .unwrap();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"First;Second"})).unwrap();
+    let graph = s.project.models.last().unwrap().graph.clone().unwrap();
+    s.run("model.run", &json!({"graph":graph})).unwrap();
+    assert_eq!(s.map().layer_by_name("Combined").unwrap().dataset.features.len(), count + 1);
+}
+
+#[test]
 fn model_revision_tracks_saves_and_undo_without_changing_project_files() {
     let mut s = world();
     let graph = json!({"nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":"Cities"}],"edges":[]});
