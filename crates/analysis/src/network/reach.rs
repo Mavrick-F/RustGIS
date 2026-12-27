@@ -8,10 +8,22 @@ use rustgis_geom::{Coord, Extent};
 
 use rustgis_data::{DataError, Result};
 
-/// The most cells a surface has (4 bytes each while an area is drawn).
-const MAX_CELLS: usize = if cfg!(target_arch = "wasm32") { 4_000_000 } else { 64_000_000 };
+/// The fewest cells a surface plans for (the browser's limit and the desktop floor).
+const CELLS_FLOOR: usize = 4_000_000;
+/// The most cells a surface plans for, however much memory the computer has.
+const CELLS_CEILING: usize = 64_000_000;
+/// Estimated bytes per cell across the `f32` distance grid and marching-squares contour map.
+const CELL_BYTES: u64 = 8;
 /// Metres in a degree of latitude, about: cells are square on the ground to a fraction of a percent.
 const DEGREE_M: f64 = 111_195.0;
+
+/// Maximum surface cells allowed under [`rustgis_data::memory::planned`].
+pub(crate) fn max_surface_cells() -> usize {
+    if cfg!(target_arch = "wasm32") || rustgis_data::memory::on_phone() {
+        return CELLS_FLOOR;
+    }
+    rustgis_data::memory::planned(CELLS_FLOOR, CELLS_CEILING, CELL_BYTES)
+}
 
 /// Lines and the cost of reaching their ends, and the grid their surroundings are drawn on.
 #[derive(Clone, Debug)]
@@ -23,6 +35,8 @@ pub struct Surface {
     dy: f64,
     /// Metres between nodes.
     cell_m: f64,
+    /// Whether `cell_m` was raised above what was asked for to stay within the cell budget.
+    coarsened: bool,
     columns: usize,
     rows: usize,
     /// Straight pieces of line, and the cost at each end.
@@ -36,6 +50,10 @@ impl Surface {
     /// A surface over `area`, its nodes `cell_m` metres apart (more where that would be too many),
     /// for places up to `reach_m` metres from a line, at `per_metre` the metre.
     pub fn new(area: Extent, cell_m: f64, per_metre: f64, reach_m: f64) -> Result<Surface> {
+        Self::new_with_max_cells(area, cell_m, per_metre, reach_m, max_surface_cells())
+    }
+
+    pub(crate) fn new_with_max_cells(area: Extent, cell_m: f64, per_metre: f64, reach_m: f64, max_cells: usize) -> Result<Surface> {
         let numbers = [area.min_x, area.min_y, area.max_x, area.max_y, cell_m, per_metre, reach_m];
         if numbers.iter().any(|v| !v.is_finite())
             || cell_m <= 0.0
@@ -43,31 +61,42 @@ impl Surface {
             || reach_m < 0.0
             || area.min_x > area.max_x
             || area.min_y > area.max_y
+            || max_cells == 0
         {
             return Err(DataError::Format("the area reached has no usable extent".into()));
         }
         let widest = area.min_y.abs().max(area.max_y.abs()).min(89.0).to_radians().cos();
         let middle = ((area.min_y + area.max_y) / 2.0).clamp(-89.0, 89.0).to_radians().cos();
         let mut cell_m = cell_m;
+        let mut coarsened = false;
         loop {
+            if !cell_m.is_finite() {
+                return Err(DataError::Format("the area reached is too large for a grid".into()));
+            }
             // Room around the lines for what lies off them, and an empty edge that closes every ring.
             let around = reach_m + 3.0 * cell_m;
             let (dx, dy) = (cell_m / (DEGREE_M * middle), cell_m / DEGREE_M);
             let (margin_x, margin_y) = (around / (DEGREE_M * widest), around / DEGREE_M);
             let columns = ((area.width() + 2.0 * margin_x) / dx).ceil() + 2.0;
             let rows = ((area.height() + 2.0 * margin_y) / dy).ceil() + 2.0;
-            if columns * rows <= MAX_CELLS as f64 {
+            if columns * rows <= max_cells as f64 {
                 let (columns, rows) = (columns as usize, rows as usize);
                 let (x0, y0) = (area.min_x - margin_x, area.min_y - margin_y);
-                return Ok(Surface { x0, y0, dx, dy, cell_m, columns, rows, pieces: Vec::new(), per_metre, reach_m });
+                return Ok(Surface { x0, y0, dx, dy, cell_m, coarsened, columns, rows, pieces: Vec::new(), per_metre, reach_m });
             }
             cell_m *= 1.25;
+            coarsened = true;
         }
     }
 
     /// Metres between nodes.
     pub fn cell_m(&self) -> f64 {
         self.cell_m
+    }
+
+    /// Whether the grid spacing had to be coarsened to stay within the cell budget.
+    pub fn coarsened(&self) -> bool {
+        self.coarsened
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -89,6 +118,7 @@ impl Surface {
         let at = |c: Coord| ((c.x - self.x0) / self.dx, (c.y - self.y0) / self.dy);
         // In cells: beyond this nothing is inside, nor next to a node that is.
         let far = self.reach_m / self.cell_m + 1.5;
+        let mut pace = crate::control::Pace::default();
         for (n, &(a, from, b, to)) in self.pieces.iter().enumerate() {
             if n.is_multiple_of(1024) {
                 crate::control::check()?;
@@ -107,8 +137,31 @@ impl Surface {
             let long2 = vx * vx + vy * vy;
             let column = |x: f64| x.clamp(0.0, (self.columns - 1) as f64) as usize;
             let row = |y: f64| y.clamp(0.0, (self.rows - 1) as f64) as usize;
-            for j in row((py.min(py + vy) - far).floor())..=row((py.max(py + vy) + far).ceil()) {
-                for i in column((px.min(px + vx) - far).floor())..=column((px.max(px + vx) + far).ceil()) {
+            let j_lo = row((py.min(py + vy) - far).floor());
+            let j_hi = row((py.max(py + vy) + far).ceil());
+            let (x_lo_all, x_hi_all) = (px.min(px + vx), px.max(px + vx));
+            for j in j_lo..=j_hi {
+                // Restrict each scanline to columns within `far` of the segment's y-overlap band.
+                let (x_min, x_max) = if vy.abs() <= 1e-12 {
+                    (x_lo_all - far, x_hi_all + far)
+                } else {
+                    let y = j as f64;
+                    let ta = (y - far - py) / vy;
+                    let tb = (y + far - py) / vy;
+                    let s0 = ta.min(tb).clamp(0.0, 1.0);
+                    let s1 = ta.max(tb).clamp(0.0, 1.0);
+                    let (xa, xb) = (px + s0 * vx, px + s1 * vx);
+                    (xa.min(xb) - far, xa.max(xb) + far)
+                };
+                let i_lo = column(x_min.floor());
+                let i_hi = column(x_max.ceil());
+                if pace.stop(1024) {
+                    return Err(crate::control::Cancelled.into());
+                }
+                for i in i_lo..=i_hi {
+                    if (i - i_lo).is_multiple_of(4096) && pace.stop(65_536) {
+                        return Err(crate::control::Cancelled.into());
+                    }
                     let (x, y) = (i as f64 - px, j as f64 - py);
                     let t = if long2 > 0.0 { ((x * vx + y * vy) / long2).clamp(0.0, 1.0) } else { 0.0 };
                     let off = (x - t * vx).hypot(y - t * vy) * self.cell_m;
@@ -134,11 +187,15 @@ impl Surface {
         let mut next: std::collections::HashMap<usize, usize, foldhash::fast::FixedState> = Default::default();
         let value = |i: usize, j: usize| outside.get(j * self.columns + i).map_or(f64::INFINITY, |v| f64::from(*v));
         let inside = |i: usize, j: usize| value(i, j) <= 0.0;
+        let mut scan_pace = crate::control::Pace::default();
         for j in 0..self.rows.saturating_sub(1) {
-            if j.is_multiple_of(64) {
+            if j.is_multiple_of(64) || scan_pace.stop(self.columns.saturating_mul(16).max(1)) {
                 crate::control::check()?;
             }
             for i in 0..self.columns.saturating_sub(1) {
+                if i.is_multiple_of(65_536) && scan_pace.stop(65_536) {
+                    return Err(crate::control::Cancelled.into());
+                }
                 let corners = [inside(i, j), inside(i + 1, j), inside(i + 1, j + 1), inside(i, j + 1)];
                 let case = corners.iter().enumerate().fold(0, |c, (k, on)| c | usize::from(*on) << k);
                 if case == 0 || case == 15 {
@@ -184,10 +241,17 @@ impl Surface {
         let mut starts: Vec<usize> = next.keys().copied().collect();
         starts.sort_unstable();
         let (mut outer, mut holes) = (Vec::new(), Vec::new());
+        let mut trace_pace = crate::control::Pace::default();
         for start in starts {
+            if trace_pace.stop(1024) {
+                return Err(crate::control::Cancelled.into());
+            }
             let mut ring = Vec::new();
             let mut at = start;
             while let Some(to) = next.remove(&at) {
+                if trace_pace.stop(1024) {
+                    return Err(crate::control::Cancelled.into());
+                }
                 ring.push(place(at));
                 at = to;
             }
@@ -306,6 +370,27 @@ mod tests {
         assert!(Surface::new(e(0.0, 0.0, 1.0, 1.0), 0.0, 1.0, 10.0).is_err());
         assert!(Surface::new(Extent::EMPTY, 10.0, 1.0, 10.0).is_err());
         let world = Surface::new(e(-180.0, -90.0, 180.0, 90.0), 10_000.0, 1.0, 10.0).unwrap();
-        assert!(world.size().0 * world.size().1 <= MAX_CELLS);
+        assert!(world.size().0 * world.size().1 <= max_surface_cells());
+        let fine = Surface::new_with_max_cells(e(0.0, 0.0, 0.01, 0.01), 10.0, 0.0, 50.0, 1_000_000).unwrap();
+        assert!(!fine.coarsened());
+        let coarse = Surface::new_with_max_cells(e(0.0, 0.0, 0.1, 0.1), 10.0, 0.0, 50.0, 10_000).unwrap();
+        assert!(coarse.coarsened());
+        assert!(coarse.cell_m() > 10.0);
+        assert!(coarse.size().0 * coarse.size().1 <= 10_000);
+    }
+
+    #[test]
+    fn diagonal_street_band_matches_expected_area() {
+        let a = Coord::new(0.0, 0.0);
+        let b = Coord::new(1000.0 / DEGREE_M, 1000.0 / DEGREE_M);
+        let len = (1000.0_f64).hypot(1000.0);
+        let mut s = Surface::new(Extent::from_points(a, b), 10.0, 0.0, 50.0).unwrap();
+        s.line(a, 0.0, b, len);
+        let p = s.within(len).unwrap();
+        assert_eq!(p.len(), 1);
+        let scale = DEGREE_M * DEGREE_M;
+        let area: f64 = p.iter().flatten().map(|r| signed_area(r) * scale).sum();
+        let expected = len * 100.0 + std::f64::consts::PI * 50.0 * 50.0;
+        assert!((area / expected - 1.0).abs() < 0.03, "{area} {expected}");
     }
 }

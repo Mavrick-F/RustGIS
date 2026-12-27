@@ -680,8 +680,14 @@ loss_codes! {
     ApproximatedTravelTime => (
         "approximated.travel-time",
         Approximated,
-        "A travel time was worked out with something assumed: streets with no usable speed limit were given their class's usual speed, or a timetable's clock changes aren't known for its time zone.",
-        "Add the missing speeds to the streets, or check journeys on the days the clocks change against the operator's timetable.",
+        "A travel time was worked out with something assumed: a line with no usable speed was travelled at the tool's configured Speed.",
+        "Add the missing speeds to the network layer's speed field, or set Speed to the value you want for lines without one.",
+    ),
+    ApproximatedAreaGrid => (
+        "approximated.area-grid",
+        Approximated,
+        "A reached-area polygon was drawn on a coarser grid than its trim distance asked for, to stay within memory, so its outline is rougher than the requested spacing.",
+        "Use smaller breaks or a larger Trim Distance, or run on a computer with more free memory, for a finer polygon outline.",
     ),
     ApproximatedDatum => (
         "approximated.datum",
@@ -1000,6 +1006,12 @@ loss_codes! {
         Assumed,
         "A Shapefile's .shx index couldn't be read or isn't one, so RustGIS paired its shapes with the .dbf rows in the order the .shp holds them.",
         "Repair or rebuild the Shapefile's .shx index, or remove a corrupt .shx if file order is intended, then add the layer again."
+    ),
+    AssumedTravelDirection => (
+        "assumed.travel-direction",
+        Assumed,
+        "A line's one-way value was not understood, so RustGIS took the line as open both ways.",
+        "Write the one-way field using supported values (1, yes, FT or F as drawn; -1, reverse, TF or T against it; 0, no, B, both or empty for both ways; N or none for closed)."
     ),
 }
 

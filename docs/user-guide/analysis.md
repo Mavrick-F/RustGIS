@@ -1904,8 +1904,12 @@ nearer, so each part keeps the line's attributes and adds `facility_fid` (the ne
 With **Output** (`outputType`) set to `Polygons`, Service Area draws areas instead: one polygon for
 each break, covering everything within **Trim Distance** metres (`trimDistance`, 100 by default) of a
 line reached at that cost or less from any facility. The largest comes first, so the smaller ones draw
-over it. The edges follow a grid whose spacing the message gives. **Point** (`point`), a longitude and
-latitude, measures from a place on the map instead of a facilities layer.
+over it. The edges follow a grid whose spacing the message gives; if memory forces a coarser grid than
+a quarter of Trim Distance, an `approximated.area-grid` notice reports the spacing used (and if even
+the coarsened grid cannot resolve Trim Distance, the run returns an error). Reached segments that cross
+the antimeridian or have no finite cost are left out of polygon output with a `dropped.geometry` notice.
+**Point** (`point`), a longitude and latitude, measures from a place on the map instead of a facilities
+layer.
 
 OD Cost Matrix makes a table with a row for each origin and destination the network connects:
 `origin_fid`, `destination_fid`, `rank` (1 for the cheapest from that origin), `cost` and
@@ -1918,13 +1922,14 @@ threads on the desktop; a matrix may hold up to 10 million rows.
 
 Set **Units** to `Minutes` to count travel time. **Speed Field** (`speedField`) holds each line's speed
 in km/h, and **Speed** (`speed`) is that of lines that give none: 5 km/h, a walk, unless you change it.
-Lines that had to be given that speed are counted in an `approximated.travel-time` notice; a speed of 0
-or less closes a line. A Cost Field still multiplies the time. OD Cost Matrix then gives `cost` in
-minutes and `length` in kilometres.
+When **Speed Field** is empty, every line is travelled at that uniform **Speed** with no approximation
+notice. When **Speed Field** is set, lines that lack a usable speed fall back to **Speed** and are
+counted in an `approximated.travel-time` notice; a speed of 0 or less closes a line. A Cost Field
+still multiplies the time. OD Cost Matrix then gives `cost` in minutes and `length` in kilometres.
 
 **One-Way Field** (`onewayField`) says which way each line may be travelled: 1 or `yes` as it is drawn,
 −1 against that, 0, `no` or empty both ways. The codes `FT`, `TF`, `B` and `N` (closed) are read too.
-Another value leaves the line open both ways, with a notice.
+Another value leaves the line open both ways, with an `assumed.travel-direction` notice.
 
 #### Where lines join
 
