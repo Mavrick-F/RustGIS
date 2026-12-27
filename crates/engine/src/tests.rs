@@ -36608,7 +36608,7 @@ fn dem_tiles_mosaic_clip_by_polygon_share_a_stretch_and_report_overviews() {
     // The file is the one the layer keeps, a plain GeoTIFF.
     let kept = s.map().layer(v["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().written_file().unwrap();
     let file = std::fs::read(&path).unwrap();
-    assert!(&**kept == &file && file == rustgis_data::raster::geotiff::write(&m, 0).unwrap());
+    assert!(**kept == file && file == rustgis_data::raster::geotiff::write(&m, 0).unwrap());
     // An input naming its band otherwise than the first is said; the mosaic keeps the first's.
     let over = s.map().layer_by_name("over").unwrap().id;
     let named = |s: &mut Session, band: &str| {
