@@ -516,7 +516,7 @@ raster.measure layer? kind points base?
 raster.measurements clear?
 raster.mosaic inputs name? path? ran?
 raster.process layer operation extent? polygon? selectedOnly? factor? name? ran?
-raster.project layer crs? cellSize? origin? extent? grid? resampling? name? path?
+raster.project layer crs? cellSize? origin? extent? grid? resampling? name? path? compress?
 raster.rasterize layer field? value? nodata? crs? cellSize? origin? extent? grid? name? path? ran?
 raster.reliefPreset layer? preset settings?
 raster.resampling layer? type
@@ -578,7 +578,7 @@ share.dataStore name? path? remove?
 share.export3d layer? path heightField? height? zScale?
 share.exportLayer layer? path crs? mode? tableName? geoparquet? covering? spatialOrder?
 share.exportMap path width? height? dpi? fit? cog?
-share.exportRaster layer? path band? cog? dataType? noData? tiles? bbox? zoom?
+share.exportRaster layer? path band? cog? dataType? noData? compress? tiles? bbox? zoom?
 share.exportTable table path mode? tableName? sort? limit?
 share.geodataService map? path?
 share.jobs
