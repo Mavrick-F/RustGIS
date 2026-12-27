@@ -1172,8 +1172,8 @@ impl Network {
     }
 }
 
-/// Split the retained network budget equally between layer graphs and scheduled networks.
-pub(crate) const GRAPH_CACHE_BYTES: usize = (512 << 20) / 2;
+/// The most bytes of layer graphs kept for reuse.
+const GRAPH_CACHE_BYTES: usize = 256 << 20;
 
 struct CachedNetwork {
     features: Weak<rustgis_data::Table>,

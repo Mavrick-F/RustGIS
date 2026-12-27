@@ -12,8 +12,9 @@ use rustgis_data::{DataError, Result};
 const CELLS_FLOOR: usize = 4_000_000;
 /// The most cells a surface plans for, however much memory the computer has.
 const CELLS_CEILING: usize = 64_000_000;
-/// Estimated bytes per cell across the `f32` distance grid and marching-squares contour map.
-const CELL_BYTES: u64 = 8;
+/// Estimated peak bytes per cell across the `f32` distance grid, marching-squares contour map,
+/// start-key list, and traced ring coordinates.
+const CELL_BYTES: u64 = 24;
 /// Metres in a degree of latitude, about: cells are square on the ground to a fraction of a percent.
 const DEGREE_M: f64 = 111_195.0;
 
@@ -109,6 +110,13 @@ impl Surface {
         if from.is_finite() && to.is_finite() && a.is_finite() && b.is_finite() {
             self.pieces.push((a, from, b, to));
         }
+    }
+
+    /// Transfers ownership of pre-collected line pieces into the surface without duplicating the
+    /// buffer, keeping only pieces with finite coordinates and costs.
+    pub(crate) fn set_lines(&mut self, mut pieces: Vec<(Coord, f64, Coord, f64)>) {
+        pieces.retain(|&(a, from, b, to)| from.is_finite() && to.is_finite() && a.is_finite() && b.is_finite());
+        self.pieces = pieces;
     }
 
     /// How far, in metres, each node lies outside the area whose cost is at most `limit` (below zero
@@ -263,6 +271,8 @@ impl Surface {
             }
             if signed_area(&ring) > 0.0 { outer.push(vec![ring]) } else { holes.push(ring) }
         }
+        drop(next);
+        drop(outside);
         // Each hole belongs to the smallest ring around it.
         let boxes: Vec<(Extent, f64)> = outer.iter().filter_map(|p| p.first()).map(|r| (extent(r), signed_area(r))).collect();
         for hole in holes {

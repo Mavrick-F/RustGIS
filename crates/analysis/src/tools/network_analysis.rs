@@ -126,7 +126,7 @@ fn network<'a>(inp: &'a dyn Inputs, p: &Json, tool: &str) -> Result<Network<'a>,
         }
     }
     if speed_field.is_some() || oneway.is_some() {
-        let (mut slow, mut closed, mut unread) = (0usize, 0usize, 0usize);
+        let (mut slow, mut closed, mut closed_way, mut unread) = (0usize, 0usize, 0usize, 0usize);
         for &r in &rows {
             crate::control::check()?;
             if !has_segment(r) {
@@ -138,7 +138,13 @@ fn network<'a>(inp: &'a dyn Inputs, p: &Json, tool: &str) -> Result<Network<'a>,
                 Some(None) => slow += 1,
                 None => {}
             }
-            unread += usize::from(oneway.is_some_and(|fi| way_of(ds.value(r, fi)).is_none()));
+            if let Some(fi) = oneway {
+                match way_of(ds.value(r, fi)) {
+                    Some(0) => closed_way += 1,
+                    Some(_) => {}
+                    None => unread += 1,
+                }
+            }
         }
         let mut lost = |code, text: String| losses.push(rustgis_data::loss::LossMessage { code, text: format!("{tool}: {text}") });
         if slow > 0 {
@@ -155,6 +161,9 @@ fn network<'a>(inp: &'a dyn Inputs, p: &Json, tool: &str) -> Result<Network<'a>,
         }
         if closed > 0 {
             notes.push(format!("{tool}: {closed} line(s) of '{}' have a speed of zero or less, and are closed", ds.name));
+        }
+        if closed_way > 0 {
+            notes.push(format!("{tool}: {closed_way} line(s) of '{}' are closed by their one-way value", ds.name));
         }
     }
     let graph = Graph::of(ds, &rows, travel, joins)?;
@@ -427,15 +436,16 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
     let mut net = network(inp, p, TOOL)?;
     let breaks = breaks(p)?;
     let limits: Vec<f64> = breaks.iter().map(|b| b * net.unit_m).collect();
-    let facilities = match map_point(p)? {
+    let facilities: Vec<(Option<u64>, Placed)> = match map_point(p)? {
         Some(_) if param_given(p, "facilities") => return Err(format!("{TOOL}: give Facilities or a Point, not both")),
         Some(at) => {
             let placed = net.graph.place(at, net.snap_m, false)?.ok_or_else(|| {
                 format!("{TOOL}: the point lies more than {} from '{}'", rustgis_geom::format_distance(net.snap_m), net.ds.name)
             })?;
-            vec![(0, placed)]
+            vec![(None, placed)]
         }
-        None => place(inp, p, "facilities", None, &mut net, TOOL)?.0,
+        None if !param_given(p, "facilities") => return Err(format!("{TOOL}: give Facilities or a Point")),
+        None => place(inp, p, "facilities", None, &mut net, TOOL)?.0.into_iter().map(|(id, at)| (Some(id), at)).collect(),
     };
     let polygons = match s(p, "outputType").trim() {
         "" => false,
@@ -571,7 +581,7 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
             let Some(f) = ds.features.row(row) else { continue };
             reached.insert(facility);
             let mut attrs: Vec<Value> = (0..ds.fields.len()).map(|i| f.value(i).to_value()).collect();
-            let fid = facilities.get(facility).map_or(Value::Null, |(id, _)| Value::Int(id.cast_signed()));
+            let fid = facilities.get(facility).and_then(|(id, _)| *id).map_or(Value::Null, |id| Value::Int(id.cast_signed()));
             let from = if band == 0 { 0.0 } else { breaks.get(band - 1).copied().unwrap_or(0.0) };
             attrs.extend([fid, Value::Float(from), Value::Float(breaks.get(band).copied().unwrap_or(0.0))]);
             out.push(Some(Geometry::Line(held(lines)?)), attrs);
@@ -629,9 +639,12 @@ fn areas(
     };
     let limit = limits.last().copied().unwrap_or(0.0);
     let graph = &net.graph;
-    let max_pieces = rustgis_data::memory::planned(4_000_000, usize::MAX, std::mem::size_of::<(Coord, f64, Coord, f64)>() as u64).max(1);
+    // Budget the single piece vector (transferred into Surface without copying) plus Vec growth headroom.
+    const PIECE_BYTES: u64 = (std::mem::size_of::<(Coord, f64, Coord, f64)>() * 5 / 4) as u64;
+    let max_pieces = rustgis_data::memory::planned(1_000_000, usize::MAX, PIECE_BYTES).max(1);
     // Each reached piece and the cost at its ends, from the end it is reached by.
     let mut pieces: Vec<(Coord, f64, Coord, f64)> = Vec::new();
+    let mut stops: Vec<(Coord, f64)> = Vec::new();
     let mut skipped_pieces = 0usize;
     let mut area = Extent::EMPTY;
     crate::control::begin(graph.segments());
@@ -644,7 +657,8 @@ fn areas(
             crate::control::reached(i);
         }
         let Some(sg) = graph.segment(i) else { continue };
-        let mut stops = vec![(sg.from, search.cost(sg.a))];
+        stops.clear();
+        stops.push((sg.from, search.cost(sg.a)));
         stops.extend(on.get(&i).into_iter().flatten().map(|&(_, at, _)| (at, 0.0)));
         stops.push((sg.to, search.cost(sg.b)));
         for w in stops.windows(2) {
@@ -666,10 +680,11 @@ fn areas(
                         "{TOOL}: too many reached segments to build polygons in available memory; use smaller breaks or output Lines"
                     ));
                 }
-                let end = if ca + c <= limit || c <= 0.0 { b } else { along(a, b, ((limit - ca) / c).clamp(0.0, 1.0)) };
+                let (end, end_cost) =
+                    if ca + c <= limit || c <= 0.0 { (b, ca + c) } else { (along(a, b, ((limit - ca) / c).clamp(0.0, 1.0)), limit) };
                 area.expand(a);
                 area.expand(end);
-                pieces.push((a, ca, b, ca + c));
+                pieces.push((a, ca, end, end_cost));
             }
             if reach_back {
                 if pieces.len() >= max_pieces {
@@ -677,13 +692,15 @@ fn areas(
                         "{TOOL}: too many reached segments to build polygons in available memory; use smaller breaks or output Lines"
                     ));
                 }
-                let start = if cb + c <= limit || c <= 0.0 { a } else { along(b, a, ((limit - cb) / c).clamp(0.0, 1.0)) };
+                let (start, start_cost) =
+                    if cb + c <= limit || c <= 0.0 { (a, cb + c) } else { (along(b, a, ((limit - cb) / c).clamp(0.0, 1.0)), limit) };
                 area.expand(start);
                 area.expand(b);
-                pieces.push((a, cb + c, b, cb));
+                pieces.push((start, start_cost, b, cb));
             }
         }
     }
+    crate::control::finish();
     if skipped_pieces > 0 {
         net.losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedGeometry,
@@ -719,9 +736,7 @@ fn areas(
             ),
         });
     }
-    for (a, ca, b, cb) in &pieces {
-        surface.line(*a, *ca, *b, *cb);
-    }
+    surface.set_lines(pieces);
     let cell = surface.cell_m();
     let made = limits.iter().map(|l| surface.within(*l)).collect::<rustgis_data::Result<Vec<_>>>().map_err(|e| format!("{TOOL}: {e}"))?;
     let ds = net.ds;
@@ -1263,6 +1278,22 @@ mod tests {
             r.losses.iter().any(|l| l.code == rustgis_data::loss::LossCode::AssumedTravelDirection && l.text.contains("isn't understood"))
         );
         assert!(!r.losses.iter().any(|l| l.code == rustgis_data::loss::LossCode::ApproximatedTravelTime));
+        assert!(!r.messages.iter().any(|m| m.contains("closed by their one-way value")));
+
+        // Lines closed by `N` are counted in a note; clean input has no such note.
+        let mut closed_ds = block();
+        closed_ds.push(Some(Geometry::Line(vec![vec![c(0., 0.), c(0., -0.01)]])), vec![Value::Text("N".into()), Value::Null]);
+        let r = crate::run(
+            "serviceArea",
+            &map(vec![closed_ds, points("at", &[Some(c(0., 0.))])]),
+            &json!({"network": "streets", "facilities": "at", "breaks": "1", "onewayField": "oneway"}),
+        )
+        .unwrap();
+        assert!(
+            r.messages.iter().any(|m| m.contains("1 line(s)") && m.contains("closed by their one-way value")),
+            "expected one-way closed note, got {:?}",
+            r.messages
+        );
     }
 
     #[test]
@@ -1367,6 +1398,38 @@ mod tests {
             )
             .is_err()
         );
+
+        // Point-mode line output leaves facility_fid Null instead of synthesizing row 0.
+        let pt_lines =
+            crate::run("serviceArea", &inputs, &json!({"network": "streets", "point": "0, 0", "breaks": "500", "units": "Meters"}))
+                .unwrap();
+        let pt_ds = dataset(&pt_lines);
+        let fid_col = pt_ds.field_index("facility_fid").unwrap();
+        assert!(!pt_ds.features.is_empty());
+        for row in 0..pt_ds.features.len() {
+            assert_eq!(pt_ds.value(row, fid_col).to_value(), Value::Null, "point mode must leave facility_fid null");
+        }
+
+        // Neither Facilities nor Point names both options in its error.
+        let missing = crate::run("serviceArea", &inputs, &json!({"network": "streets", "breaks": "1"})).unwrap_err();
+        assert!(missing.contains("give Facilities or a Point"), "{missing}");
+
+        // Partially reached segment whose unclipped far-end cost overflows f64::MAX still renders its reachable portion.
+        let mut extreme = Dataset::new("extreme", GeometryType::Polyline, vec![Field::new("cost", FieldType::Double)]);
+        extreme.push(Some(Geometry::Line(vec![vec![c(0., 0.), c(0.01, 0.), c(0.02, 0.)]])), vec![Value::Float(1e305)]);
+        let ext_res = crate::run(
+            "serviceArea",
+            &map(vec![extreme]),
+            &json!({"network": "extreme", "point": "0, 0", "breaks": "1.5e308", "units": "Meters", "costField": "cost", "outputType": "Polygons", "trimDistance": 50.0}),
+        )
+        .unwrap();
+        let ext_ds = dataset(&ext_res);
+        assert_eq!(ext_ds.features.len(), 1);
+        let max_x = match ext_ds.features.geometry(0) {
+            Some(Geometry::Polygon(parts)) => parts.iter().flatten().flatten().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max),
+            _ => f64::NEG_INFINITY,
+        };
+        assert!(max_x > 0.012, "partially reached second segment should appear in polygon (max_x={max_x})");
     }
 
     #[test]
