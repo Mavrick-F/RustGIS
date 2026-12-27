@@ -151,6 +151,7 @@ pub type Then = fn(&mut RustGisApp, Landed);
 #[derive(Clone)]
 enum Completion {
     Command(Then),
+    Designer(Then, Vec<(String, u64)>),
     Arrived(crate::Slot<Landed>),
     ShapeConversion(Option<u64>),
     WorkflowSimilar(u64),
@@ -173,7 +174,7 @@ enum Completion {
 impl Completion {
     fn deliver(self, app: &mut RustGisApp, result: Landed) {
         match self {
-            Self::Command(then) => then(app, result),
+            Self::Command(then) | Self::Designer(then, _) => then(app, result),
             Self::Arrived(slot) => {
                 *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
             }
@@ -227,6 +228,11 @@ pub fn run(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Valu
 /// it never ran.
 pub fn run_then(app: &mut RustGisApp, command: &'static str, p: Value, then: Option<Then>) -> Result<Value, String> {
     run_presented(app, command, p, then.map(Completion::Command), None, None)
+}
+
+/// Keep renamed inputs with this request even if the canvas changes while it waits.
+pub(crate) fn run_designer(app: &mut RustGisApp, p: Value, then: Then, inputs: Vec<(String, u64)>) -> Result<Value, String> {
+    run_presented(app, "model.run", p, Some(Completion::Designer(then, inputs)), None, None)
 }
 
 /// The caller keeps its input until this one-use completion slot receives the real result.
@@ -686,6 +692,7 @@ enum Gone {
     /// The project it would replace was changed, unsaved, while it was read.
     Edited,
     Map,
+    ModelInput,
     Layer,
     Archive,
     Source,
@@ -700,6 +707,7 @@ impl std::fmt::Display for Gone {
             Gone::Superseded => tl_raw!("another project was asked for"),
             Gone::Edited => tl_raw!("the open project changed after the open was asked for; open it again to save those changes first"),
             Gone::Map => tl_raw!("the map it was asked for isn't open"),
+            Gone::ModelInput => tl_raw!("a model input changed; check the layer and run again"),
             Gone::Layer => tl_raw!("its layer was removed"),
             Gone::Archive => tl_raw!("its tile archive changed or was removed"),
             Gone::Source => tl_raw!("its data source changed"),
@@ -722,6 +730,11 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
     if !matches!(asked.command, "project.importQgis" | "project.open" | "offline.keepRows") && app.session.map().instance_id() != asked.map
     {
         return Err(Gone::Map);
+    }
+    if let Some(Completion::Designer(_, inputs)) = &asked.then
+        && inputs.iter().any(|(name, id)| app.session.map().layer_by_name(name).is_none_or(|layer| layer.instance_id() != *id))
+    {
+        return Err(Gone::ModelInput);
     }
     if let Some((i, original)) = &asked.archive
         && app.session.map().tiles.get(*i) != Some(original)
@@ -1097,7 +1110,9 @@ pub fn land(app: &mut RustGisApp) -> bool {
         }
     }
     // Those left, one notice for each reason, with a count, naming the first.
-    for why in [Gone::Project, Gone::Superseded, Gone::Edited, Gone::Map, Gone::Layer, Gone::Archive, Gone::Source, Gone::Data] {
+    for why in
+        [Gone::Project, Gone::Superseded, Gone::Edited, Gone::Map, Gone::ModelInput, Gone::Layer, Gone::Archive, Gone::Source, Gone::Data]
+    {
         let of: Vec<&String> = left.iter().filter(|(_, w)| *w == why).map(|(what, _)| what).collect();
         let reason = why.to_string();
         match of.as_slice() {

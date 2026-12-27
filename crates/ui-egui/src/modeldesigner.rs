@@ -7,13 +7,14 @@
 //! (`rustgis_engine::model`), which validates, lays out and runs it: the canvas only edits a copy
 //! and saves it with `model.save`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use rustgis_engine::analysis::{ParamKind, ToolSpec};
 use rustgis_engine::data::GeometryType;
 use rustgis_engine::model::{self, IN, OUT, PortKind};
-use rustgis_engine::project::{ModelEdge, ModelGraph, ModelNode, ModelNodeKind};
+use rustgis_engine::project::{Model, ModelEdge, ModelGraph, ModelNode, ModelNodeKind};
 use serde_json::{Value, json};
 
 use crate::RustGisApp;
@@ -446,15 +447,21 @@ fn untitled(app: &RustGisApp) -> String {
     name
 }
 
+/// Compare the same inputs the Designer would show on reopening, without
+/// copying an existing graph or truncating a steps-only model.
+fn saved_graph(saved: &Model) -> Result<Cow<'_, ModelGraph>, String> {
+    match &saved.graph {
+        Some(graph) => Ok(Cow::Borrowed(graph)),
+        None => model::checked_steps_to_graph(&saved.steps).map(Cow::Owned),
+    }
+}
+
 /// Loads a saved model only when its graph can be shown without truncating its steps.
 fn load_saved(app: &mut RustGisApp, name: &str) -> Result<(), String> {
     let Some(m) = app.session.project.models.iter().find(|m| m.name.eq_ignore_ascii_case(name)) else {
         return Err(crate::i18n::fmt("no model '{name}'", &[("name", name)]));
     };
-    let graph = match &m.graph {
-        Some(graph) => graph.clone(),
-        None => model::checked_steps_to_graph(&m.steps)?,
-    };
+    let graph = saved_graph(m)?.into_owned();
     let imported = !app.session.item_trusted("model", &m.name);
     let n = m.name.clone();
     app.mb.load(&n, Some(n.clone()), graph, imported);
@@ -710,15 +717,20 @@ fn save(app: &mut RustGisApp) -> bool {
     if let Some(saved) = &app.mb.saved_as
         && !app.mb.saved_revisions.contains_key(&app.session.project.model_revision(saved))
         && let Some(model) = app.session.project.models.iter().find(|m| m.name.eq_ignore_ascii_case(saved))
-        && model.graph.as_ref().is_none_or(|graph| !input_choices(graph).eq(input_choices(&app.mb.graph)))
     {
-        let warning = crate::i18n::fmt(
-            "Saved inputs changed outside this canvas. Close and reopen '{name}' to review them before saving.",
-            &[("name", saved)],
-        );
-        app.mb.log(warning.clone(), LogKind::Error);
-        app.session.notify(warning, true);
-        return false;
+        let warning = match saved_graph(model) {
+            Ok(graph) if input_choices(&graph).eq(input_choices(&app.mb.graph)) => None,
+            Ok(_) => Some(crate::i18n::fmt(
+                "Saved inputs changed outside this canvas. Close and reopen '{name}' to review them before saving.",
+                &[("name", saved)],
+            )),
+            Err(error) => Some(error),
+        };
+        if let Some(warning) = warning {
+            app.mb.log(warning.clone(), LogKind::Error);
+            app.session.notify(warning, true);
+            return false;
+        }
     }
     let name = app.mb.name.trim().to_string();
     let name = if name.is_empty() { untitled(app) } else { name };
@@ -816,19 +828,26 @@ fn input_recovery(app: &RustGisApp, name: &str, renamed: bool) -> String {
 fn run_model(app: &mut RustGisApp) {
     app.mb.status.clear();
     app.mb.log.clear();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut inputs = Vec::new();
     // The saved name can be correct even when another map has since taken it.
     for node in &app.mb.graph.nodes {
-        if let Some(binding) = app.mb.missing_nodes.renamed.get(&node.id)
-            && let Some(name) = node.layer.as_deref().map(str::trim)
-            && match binding {
-                Some(selected) => selected_layer(app, name) != Some(*selected),
-                None => shared_layer_name(&app.session.project, name),
-            }
-        {
+        let Some(binding) = app.mb.missing_nodes.renamed.get(&node.id) else { continue };
+        let Some(name) = node.layer.as_deref().map(str::trim) else { continue };
+        let selected = selected_layer(app, name);
+        let changed = match binding {
+            Some(confirmed) => selected != Some(*confirmed),
+            None => app.mb.missing_nodes.layers.contains(&node.id) || shared_layer_name(&app.session.project, name),
+        };
+        if changed {
             let warning = input_recovery(app, name, true);
             app.mb.log(warning.clone(), LogKind::Error);
             app.session.notify(warning, true);
             return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((_, layer)) = selected {
+            inputs.push((name.to_owned(), layer));
         }
     }
     let mut p = json!({"name": app.mb.name.trim(), "graph": app.mb.graph});
@@ -844,7 +863,7 @@ fn run_model(app: &mut RustGisApp) {
     app.mb.running.push_back((app.session.project_starts, app.mb.graph.clone()));
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = crate::readjob::run_then(app, "model.run", p, Some(landed));
+        let _ = crate::readjob::run_designer(app, p, landed, inputs);
         // Not landed yet: it says so until it does.
         if app.mb.log.is_empty() {
             app.mb.waiting = true;
@@ -3254,6 +3273,43 @@ mod tests {
         assert!(app.mb.confirm.is_none(), "{:?}", app.mb.confirm);
     }
 
+    fn finish_model_run(app: &mut RustGisApp) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::readjob::land(app) {
+            assert!(std::time::Instant::now() < end, "the model never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: legacy polling for model completion
+        }
+    }
+
+    #[test]
+    fn renamed_inputs_reject_a_replacement_before_run_and_at_landing() {
+        let mut app = places_model();
+        open(&mut app, Some("Places")).unwrap();
+        let input = app.mb.graph.nodes[0].id.clone();
+        let buffer = app.mb.add(&Add::Tool("buffer"), pos2(220.0, 0.0));
+        app.mb.connect(&input, &buffer, "input", false).unwrap();
+        keep_result(&mut app.mb, &buffer);
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        follow_layer_renames(&mut app);
+        let replace = |app: &mut RustGisApp, source: &str| {
+            app.session.run("layer.remove", &json!({"layer":"Towns"})).unwrap();
+            app.session.run("layer.rename", &json!({"layer":source,"name":"Towns"})).unwrap();
+        };
+        replace(&mut app, "Rivers");
+        follow_layer_renames(&mut app);
+        run_model(&mut app);
+        assert!(app.mb.log.iter().any(|(line, _)| line.contains("selected layer changed")), "{:?}", app.mb.log);
+        pick_input(&mut app, 0, "Towns".into());
+        app.reads_off_frame = true;
+        run_model(&mut app);
+        assert!(app.mb.waiting);
+        replace(&mut app, "Countries");
+        let layers = app.session.map().layers.len();
+        finish_model_run(&mut app);
+        assert_eq!(app.session.map().layers.len(), layers);
+        assert!(app.mb.log.iter().any(|(line, _)| line.contains("model input changed")), "{:?}", app.mb.log);
+    }
+
     /// A model built on the canvas runs: its tools in flow order, the intermediate result
     /// dropped, the output named; the nodes show how they fared.
     #[test]
@@ -3287,11 +3343,7 @@ mod tests {
         assert_eq!(app.session.map().layers.len(), layers + 1, "nothing added before it lands");
         // A node moved meanwhile still gets its mark: the graph runs the same.
         app.mb.graph.nodes[0].x += 40.0;
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while crate::readjob::land(&mut app) {
-            assert!(std::time::Instant::now() < end, "the model never landed");
-            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: legacy polling for model completion
-        }
+        finish_model_run(&mut app);
         assert_eq!(app.session.map().layers.len(), layers + 2);
         assert!(app.mb.graph.nodes.iter().all(|n| app.mb.status.get(&n.id) == Some(&Status::Done)));
         assert!(
@@ -3302,10 +3354,7 @@ mod tests {
         // Run pressed twice: the second waits for the first, and each marks the canvas as it lands.
         run_model(&mut app);
         run_model(&mut app);
-        while crate::readjob::land(&mut app) {
-            assert!(std::time::Instant::now() < end, "the models never landed");
-            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: legacy polling for model completion
-        }
+        finish_model_run(&mut app);
         assert_eq!(app.session.map().layers.len(), layers + 4);
         assert!(app.mb.graph.nodes.iter().all(|n| app.mb.status.get(&n.id) == Some(&Status::Done)));
         assert!(app.mb.log.iter().any(|(line, _)| line.starts_with("Buffer made")), "{:?}", app.mb.log);
@@ -3313,10 +3362,7 @@ mod tests {
         // Cancelled: nothing added, and the canvas says so without the last run's marks.
         run_model(&mut app);
         app.reads.cancel_for_tests();
-        while crate::readjob::land(&mut app) {
-            assert!(std::time::Instant::now() < end, "the model never landed");
-            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: legacy polling for model completion
-        }
+        finish_model_run(&mut app);
         assert_eq!(app.session.map().layers.len(), layers + 4);
         assert!(app.mb.status.is_empty());
         assert_eq!(app.mb.log, vec![("Run failed: Run Model of Model was cancelled".to_string(), LogKind::Error)]);
@@ -3678,6 +3724,26 @@ mod tests {
         assert_eq!(app.mb.graph.nodes.len(), 3);
         assert_eq!(app.mb.graph.edges.len(), 2);
         assert!(!app.mb.imported);
+    }
+
+    #[test]
+    fn saving_after_undo_restores_steps_compares_their_inputs() {
+        let mut app = RustGisApp::with_sample();
+        app.run("model.new", json!({"name": "Old", "steps": [{"tool": "buffer", "params": {"input": "Cities", "distance": 5}}]})).unwrap();
+        open(&mut app, Some("Old")).unwrap();
+        assert!(save(&mut app));
+        load_saved(&mut app, "Old").unwrap();
+        app.session.run("edit.undo", &Value::Null).unwrap();
+        assert!(app.session.project.models.last().unwrap().graph.is_none());
+
+        let i = app.mb.graph.nodes.iter().position(|n| n.kind == ModelNodeKind::Input).unwrap();
+        pick_input(&mut app, i, "Countries".into());
+        assert!(!save(&mut app));
+        assert!(app.session.project.models.last().unwrap().graph.is_none());
+        app.mb.undo();
+        app.mb.graph.nodes[i].x += 24.0;
+        assert!(save(&mut app));
+        assert_eq!(app.session.project.models.last().unwrap().graph.as_ref(), Some(&app.mb.graph));
     }
 
     /// A step model beyond the conversion limit keeps its steps and the current canvas on
