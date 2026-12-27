@@ -393,10 +393,14 @@ impl Geometry {
         Ok(projection.saturating_add(rustgis_geom::wgs84_ring_scratch_bytes(largest_ring, allocation_block)))
     }
 
+    /// The number of vertices, from the lengths of its parts rather than a walk over them.
     pub fn coord_count(&self) -> usize {
-        let mut n = 0;
-        self.for_each_coord(|_| n += 1);
-        n
+        match self {
+            Geometry::Point(_) => 1,
+            Geometry::MultiPoint(v) => v.len(),
+            Geometry::Line(parts) => parts.iter().map(Vec::len).sum(),
+            Geometry::Polygon(polys) => polys.iter().flatten().map(Vec::len).sum(),
+        }
     }
 
     pub fn extent(&self) -> Extent {

@@ -573,12 +573,7 @@ pub fn thinnable(g: &Geometry) -> usize {
 
 /// The number of vertices in a geometry.
 pub fn vertices(g: &Geometry) -> usize {
-    match g {
-        Geometry::Point(_) => 1,
-        Geometry::MultiPoint(p) => p.len(),
-        Geometry::Line(parts) => parts.iter().map(Vec::len).sum(),
-        Geometry::Polygon(polys) => polys.iter().flatten().map(Vec::len).sum(),
-    }
+    g.coord_count()
 }
 
 #[cfg(test)]
