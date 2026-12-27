@@ -95,6 +95,9 @@ impl Project {
                 required.push(name);
             }
         }
+        if self.models.iter().any(|m| model_needs_layer_lists(&m.steps, m.graph.as_ref())) {
+            required.push(MODEL_LAYER_LISTS);
+        }
         // One walk over the saved commands for every check: a notebook's lines are parsed on each
         // walk, and a walk for each check made saving a 10,000-line notebook take 0.7 s. The walk
         // doesn't depend on the check, so this finds what a walk for each would.
@@ -947,6 +950,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::PARQUET_GEOMETRY_COLUMN, command_uses_parquet_geometry_column),
     ("layout-scale-bar-details", command_uses_scale_bar_details),
     ("dggs-system", command_uses_dggs_system),
+    (MODEL_LAYER_LISTS, command_needs_layer_lists),
     ("label-weight", command_weighs_labels),
     ("label-obstacles", command_sets_obstacles),
     (super::HEAT_MAP, command_draws_heat_map),
@@ -3447,6 +3451,74 @@ fn imported_layout_text<'a>(id: &str, params: &'a Value) -> Option<(Option<Strin
     }
 }
 
+const MODEL_LAYER_LISTS: &str = "model-layer-lists";
+
+/// Older graph runners join wired names with semicolons. An unavailable tool
+/// may also take a list, so keep the boundary until its ports can be checked.
+fn takes_list(tool: &str, port: &str) -> bool {
+    rustgis_analysis::resolve_published(tool).is_none_or(|resolved| {
+        resolved.spec().params.iter().any(|p| p.name == port && crate::model::port_kind(p.kind).is_some_and(|(_, many)| many))
+    })
+}
+
+fn wired_lists<'a>(
+    inputs: impl Iterator<Item = (&'a str, &'a str)>,
+    tools: impl Iterator<Item = (&'a str, &'a str)>,
+    edges: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+) -> bool {
+    let names: std::collections::HashSet<_> = inputs.filter(|(_, name)| name.contains(';')).map(|(id, _)| id).collect();
+    if names.is_empty() {
+        return false;
+    }
+    let tools: HashMap<_, _> = tools.collect();
+    edges.filter(|(from, _, _)| names.contains(from)).any(|(_, to, port)| tools.get(to).is_some_and(|tool| takes_list(tool, port)))
+}
+
+fn graph_needs_layer_lists(graph: &ModelGraph) -> bool {
+    wired_lists(
+        graph.nodes.iter().filter(|n| n.kind == ModelNodeKind::Input).filter_map(|n| Some((n.id.as_str(), n.layer.as_deref()?))),
+        graph.nodes.iter().filter(|n| n.kind == ModelNodeKind::Tool).filter_map(|n| Some((n.id.as_str(), n.tool.as_deref()?))),
+        graph.edges.iter().map(|e| (e.from.as_str(), e.to.as_str(), e.to_port.as_str())),
+    )
+}
+
+fn command_needs_layer_lists(id: &str, params: &Value) -> bool {
+    if id == "script.run" {
+        return params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_needs_layer_lists));
+    }
+    if id == "model.new" && inline_steps_uses(params, &step_needs_layer_lists) {
+        return true;
+    }
+    if matches!(id, "model.run" | "model.new" | "model.save") {
+        let Some(graph) = params.get("graph") else { return false };
+        let Some(nodes) = graph.get("nodes").and_then(Value::as_array).filter(|n| n.len() <= crate::model::MAX_NODES) else { return false };
+        let Some(edges) = graph.get("edges").and_then(Value::as_array).filter(|e| e.len() <= crate::model::MAX_EDGES) else { return false };
+        return wired_lists(
+            nodes
+                .iter()
+                .filter(|n| n.get("kind").and_then(Value::as_str) == Some("input"))
+                .filter_map(|n| Some((n.get("id")?.as_str()?, n.get("layer")?.as_str()?))),
+            nodes
+                .iter()
+                .filter(|n| n.get("kind").and_then(Value::as_str) == Some("tool"))
+                .filter_map(|n| Some((n.get("id")?.as_str()?, n.get("tool")?.as_str()?))),
+            edges.iter().filter_map(|e| Some((e.get("from")?.as_str()?, e.get("to")?.as_str()?, e.get("toPort")?.as_str()?))),
+        );
+    }
+    false
+}
+
+fn step_needs_layer_lists(id: &str, params: &Value) -> bool {
+    params.as_object().is_some_and(|p| {
+        p.iter()
+            .any(|(key, value)| value.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string)) && takes_list(id, key))
+    })
+}
+
+fn model_needs_layer_lists(steps: &[ModelStep], graph: Option<&ModelGraph>) -> bool {
+    steps.iter().any(|step| step_needs_layer_lists(&step.tool, &step.params)) || graph.is_some_and(graph_needs_layer_lists)
+}
+
 /// Require only executable payloads being saved: graph files omit steps, web tools omit graphs.
 pub(crate) fn model_capabilities(steps: &[ModelStep], graph: Option<&ModelGraph>) -> Vec<&'static str> {
     let reads = OpenedReads::default();
@@ -3475,6 +3547,9 @@ pub(crate) fn model_capabilities(steps: &[ModelStep], graph: Option<&ModelGraph>
     }
     let mut required: Vec<&'static str> =
         COMMAND_CAPABILITIES.iter().zip(found).filter_map(|(&(name, _), hit)| hit.then_some(name)).collect();
+    if model_needs_layer_lists(steps, graph) && !required.contains(&MODEL_LAYER_LISTS) {
+        required.push(MODEL_LAYER_LISTS);
+    }
     merge_opened(&mut required, opened);
     inline.finish(&reads, &mut required);
     required
@@ -5891,6 +5966,25 @@ mod tests {
         let rustgis_map::Marker::Picture(picture) = symbol.marker else { panic!("an image marker") };
         assert!(picture.base64().starts_with("iVBORw0KGgo") && !picture.is_dropped());
         assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["picture-markers"]));
+    }
+
+    #[test]
+    fn model_layer_lists_preserve_literal_names() {
+        let project = Project::from_json(include_str!("../../../schema/fixtures/model_layer_lists.rgis")).unwrap();
+        let steps = &project.models[0].steps;
+        assert_eq!(steps[0].params["inputs"], json!(["First;Second", "Third"]));
+        assert_eq!(serde_json::to_value(&project).unwrap()["requires"], json!(["model-layer-lists"]));
+        let mut graph = crate::model::checked_steps_to_graph(steps).unwrap();
+        assert_eq!(graph.edges.len(), 2);
+        assert_eq!(model_capabilities(&[], Some(&graph)), ["model-layer-lists"]);
+        assert!(requires("model-layer-lists", "model.run", json!({"graph":graph})));
+        for input in &mut graph.nodes {
+            if input.layer.as_deref() == Some("First;Second") {
+                input.layer = Some("First".into());
+            }
+        }
+        assert!(model_capabilities(&[], Some(&graph)).is_empty());
+        assert!(!requires("model-layer-lists", "merge", json!({"inputs":"First;Third"})));
     }
 
     /// A grid system other than A5 on A5's tools requires `dggs-system` wherever a run is saved;

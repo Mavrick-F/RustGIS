@@ -34053,6 +34053,7 @@ fn layer_rename_many_port_round_trips_literal_names_in_steps_and_files() {
     let steps = &s.project.models.last().unwrap().steps;
     assert_eq!(steps[0].params["inputs"], json!(["First;Second"]));
     let web = crate::model::to_web_tool_file("Combine", steps);
+    assert_eq!(web["requires"], json!(["model-layer-lists"]));
     s.run("model.import", &json!({"text":web.to_string()})).unwrap();
     let restored = crate::model::checked_steps_to_graph(&s.project.models.last().unwrap().steps).unwrap();
     assert_eq!(restored.edges.len(), 1);

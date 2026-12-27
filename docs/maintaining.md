@@ -232,6 +232,10 @@ The same containers require `dggs-system` when Generate Tessellation or Aggregat
 reader would make A5 cells, warning only that it ignored the key. A blank `system`, `A5` or none
 needs nothing.
 
+The `model-layer-lists` capability protects array inputs on multi-layer step ports and graph
+inputs wired to those ports whose names contain a semicolon. Older graph runners split one
+such name into several layers. A text list of ordinary names still needs no capability.
+
 Every capability a saved command can need, except `table-export-order` (no tool node runs
 `share.exportTable`), also reads a `model.run` whose `graph` is given inline, in a saved task step,
 script line, notebook cell or history entry: each of the graph's tool nodes needs what the same

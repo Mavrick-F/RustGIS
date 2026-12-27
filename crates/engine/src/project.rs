@@ -202,6 +202,7 @@ pub const CAPABILITIES: &[&str] = &[
     "label-weight",
     PROJECT_CRS,
     "dggs-system",
+    "model-layer-lists",
     "label-clearance",
     "svg-markers",
     "label-duplicates",
