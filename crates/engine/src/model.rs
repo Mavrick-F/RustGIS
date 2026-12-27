@@ -317,10 +317,10 @@ pub fn topological_order(g: &ModelGraph) -> Option<Vec<usize>> {
     let mut ready: Vec<usize> = (0..g.nodes.len()).filter(|i| indegree.get(*i) == Some(&0)).collect();
     let mut order = Vec::with_capacity(g.nodes.len());
     while !ready.is_empty() {
-        // The left-most (then top-most) ready node next.
+        // The left-most (then top-most, then earlier in node order) ready node next.
         ready.sort_by(|a, b| {
             let (pa, pb) = (place(a), place(b));
-            pb.0.total_cmp(&pa.0).then(pb.1.total_cmp(&pa.1))
+            pb.0.total_cmp(&pa.0).then(pb.1.total_cmp(&pa.1)).then(b.cmp(a))
         });
         let Some(i) = ready.pop() else { break };
         order.push(i);
