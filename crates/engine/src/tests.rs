@@ -34585,6 +34585,15 @@ fn project_layers_named_like_files_stay_wired_and_follow_renames() {
         crate::project::ModelStep { tool: "merge".into(), params: json!({"inputs":["%1","Second.geojson"]}) },
     ];
     assert_eq!(crate::model::checked_steps_to_graph_in(&s, &mixed).unwrap().edges.len(), 3);
+
+    // Built-in Merge resolves absent map names as files before standalone tables, so a
+    // standalone table named like a file stays in the tool parameter rather than wiring.
+    let table_ds = Dataset::new("Sales.csv", GeometryType::None, vec![Field::new("id", FieldType::Integer)]);
+    s.project.tables.push(crate::project::Table::new(9001, table_ds));
+    let table_merge = [crate::project::ModelStep { tool: "merge".into(), params: json!({"inputs":["Towns","Sales.csv"]}) }];
+    let table_graph = crate::model::checked_steps_to_graph_in(&s, &table_merge).unwrap();
+    assert!(table_graph.edges.is_empty());
+    assert_eq!(crate::model::graph_to_steps(&table_graph), table_merge);
 }
 
 #[test]
@@ -34641,7 +34650,10 @@ fn unwired_merge_preserves_step_order_after_selection_and_trims_script_array_nam
             params: json!({"input":"Cities","where":format!("name = '{first_city}'")}),
         },
     ];
-    let deeper_graph = crate::model::checked_steps_to_graph_in(&s, &deeper).unwrap();
+    let mut deeper_graph = crate::model::checked_steps_to_graph_in(&s, &deeper).unwrap();
+    assert_eq!(crate::model::graph_to_steps(&deeper_graph), deeper);
+    // Re-running auto-layout on a deeper chain also preserves step order around the unwired Merge.
+    crate::model::layout(&mut deeper_graph);
     assert_eq!(crate::model::graph_to_steps(&deeper_graph), deeper);
 
     // Script export trims typed array entries on an unwired Merge node.

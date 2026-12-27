@@ -336,8 +336,9 @@ pub fn topological_order(g: &ModelGraph) -> Option<Vec<usize>> {
     (order.len() == g.nodes.len()).then_some(order)
 }
 
-/// Places nodes into columns from `depth`, keeping each column's current top-to-bottom order.
-fn place_columns(g: &mut ModelGraph, depth: &[usize]) {
+/// Places nodes into columns from `depth`, keeping each column's current top-to-bottom order
+/// (or `order_pos` for columns that hold tools when preserving order around unwired tools).
+fn place_columns(g: &mut ModelGraph, depth: &[usize], order_pos: Option<&[usize]>) {
     let mut columns: Vec<Vec<usize>> = Vec::new();
     for (i, d) in depth.iter().enumerate() {
         if columns.len() <= *d {
@@ -348,10 +349,15 @@ fn place_columns(g: &mut ModelGraph, depth: &[usize]) {
         }
     }
     for (c, nodes) in columns.iter_mut().enumerate() {
-        nodes.sort_by(|a, b| {
-            let y = |i: &usize| g.nodes.get(*i).map(|n| n.y).unwrap_or_default();
-            y(a).total_cmp(&y(b))
-        });
+        let by_order = order_pos.filter(|_| nodes.iter().any(|&i| g.nodes.get(i).is_some_and(|n| n.kind == ModelNodeKind::Tool)));
+        if let Some(pos) = by_order {
+            nodes.sort_by_key(|&i| pos.get(i).copied().unwrap_or(usize::MAX));
+        } else {
+            nodes.sort_by(|a, b| {
+                let y = |i: &usize| g.nodes.get(*i).map(|n| n.y).unwrap_or_default();
+                y(a).total_cmp(&y(b))
+            });
+        }
         for (r, &i) in nodes.iter().enumerate() {
             if let Some(n) = g.nodes.get_mut(i) {
                 n.x = MARGIN + c as f32 * COLUMN;
@@ -361,14 +367,36 @@ fn place_columns(g: &mut ModelGraph, depth: &[usize]) {
     }
 }
 
-/// Lays the nodes out along the flow: each node in the column of its longest path from an
-/// input, the nodes of a column in their current top-to-bottom order.
-pub fn layout(g: &mut ModelGraph) {
-    let order = topological_order(g).unwrap_or_else(|| (0..g.nodes.len()).collect());
+/// Whether a tool node has no incoming edges or keeps a set input-port value in its parameters.
+fn tool_has_unwired_input(g: &ModelGraph, n: &ModelNode) -> bool {
+    if n.kind != ModelNodeKind::Tool {
+        return false;
+    }
+    !g.edges.iter().any(|e| e.to == n.id)
+        || input_ports(n)
+            .into_iter()
+            .any(|port| !g.edges.iter().any(|e| e.to == n.id && e.to_port == port.id) && is_set(n.params.get(port.id)))
+}
+
+/// Lays out nodes in `order` along the flow: each wired node sits after its upstream edges,
+/// and unwired tools stay at or after earlier tools' columns so execution order is preserved.
+fn layout_in_order(g: &mut ModelGraph, order: &[usize]) {
     let index: HashMap<String, usize> = g.nodes.iter().enumerate().map(|(i, n)| (n.id.clone(), i)).collect();
     let has_inputs = g.nodes.iter().any(|n| n.kind == ModelNodeKind::Input);
-    let mut depth: Vec<usize> = g.nodes.iter().map(|n| usize::from(has_inputs && n.kind == ModelNodeKind::Tool)).collect();
-    for &i in &order {
+    let unwired: HashSet<usize> = g.nodes.iter().enumerate().filter(|(_, n)| tool_has_unwired_input(g, n)).map(|(i, _)| i).collect();
+    let mut depth: Vec<usize> = g.nodes.iter().enumerate().map(|(i, _)| usize::from(has_inputs && unwired.contains(&i))).collect();
+    let mut max_tool_depth = 0usize;
+    let mut floor = 0usize;
+    for &i in order {
+        if g.nodes.get(i).is_some_and(|n| n.kind == ModelNodeKind::Tool) {
+            if unwired.contains(&i) {
+                floor = floor.max(max_tool_depth);
+            }
+            if let Some(d) = depth.get_mut(i) {
+                *d = (*d).max(floor).min(MAX_NODES);
+            }
+            max_tool_depth = max_tool_depth.max(depth.get(i).copied().unwrap_or(0));
+        }
         let Some(id) = g.nodes.get(i).map(|n| n.id.clone()) else { continue };
         let d = depth.get(i).copied().unwrap_or(0);
         for e in g.edges.iter().filter(|e| e.from == id) {
@@ -377,8 +405,24 @@ pub fn layout(g: &mut ModelGraph) {
             }
         }
     }
+    let order_pos = (!unwired.is_empty()).then(|| {
+        let mut pos = vec![usize::MAX; g.nodes.len()];
+        for (rank, &i) in order.iter().enumerate() {
+            if let Some(slot) = pos.get_mut(i) {
+                *slot = rank;
+            }
+        }
+        pos
+    });
     // Outputs line up in the column after their result.
-    place_columns(g, &depth);
+    place_columns(g, &depth, order_pos.as_deref());
+}
+
+/// Lays the nodes out along the flow: each wired node in the column of its longest path from an
+/// input, and any unwired tool at or after earlier tools in the current run order.
+pub fn layout(g: &mut ModelGraph) {
+    let order = topological_order(g).unwrap_or_else(|| (0..g.nodes.len()).collect());
+    layout_in_order(g, &order);
 }
 
 /// An id not used by any node: `prefix` and the first free number.
@@ -660,7 +704,6 @@ pub(crate) fn steps_to_graph(steps: &[ModelStep]) -> ModelGraph {
 fn steps_to_graph_in(session: Option<&Session>, steps: &[ModelStep]) -> ModelGraph {
     let mut g = ModelGraph::default();
     let mut inputs: HashMap<String, String> = HashMap::new();
-    let mut unwired_tools: HashSet<usize> = HashSet::new();
     for (i, st) in steps.iter().enumerate() {
         let id = format!("t{}", i + 1);
         let mut params = match &st.params {
@@ -668,14 +711,9 @@ fn steps_to_graph_in(session: Option<&Session>, steps: &[ModelStep]) -> ModelGra
             _ => serde_json::Map::new(),
         };
         let node = ModelNode { id: id.clone(), kind: ModelNodeKind::Tool, tool: Some(st.tool.clone()), ..Default::default() };
-        let mut kept_unwired = false;
-        let mut added_edge = false;
         for port in input_ports(&node) {
             let Some(value) = st.params.get(port.id) else { continue };
-            let Some(parts) = step_parts(session, &node, &port, value) else {
-                kept_unwired |= is_set(Some(value));
-                continue;
-            };
+            let Some(parts) = step_parts(session, &node, &port, value) else { continue };
             for part in parts {
                 let from = match step_reference(part) {
                     Some(n) if (1..=i).contains(&n) => format!("t{n}"),
@@ -695,46 +733,14 @@ fn steps_to_graph_in(session: Option<&Session>, steps: &[ModelStep]) -> ModelGra
                     }
                 };
                 g.edges.push(ModelEdge { from, from_port: OUT.into(), to: id.clone(), to_port: port.id.into() });
-                added_edge = true;
             }
             params.remove(port.id);
         }
-        let node_index = g.nodes.len();
-        if kept_unwired || !added_edge {
-            unwired_tools.insert(node_index);
-        }
         g.nodes.push(ModelNode { params: Value::Object(params), ..node });
     }
-    if unwired_tools.is_empty() {
-        layout(&mut g);
-    } else {
-        // Keep unwired tools in step order relative to earlier and later steps:
-        // every edge in `steps_to_graph_in` goes strictly forward in `g.nodes`.
-        let index: HashMap<&str, usize> = g.nodes.iter().enumerate().map(|(i, n)| (n.id.as_str(), i)).collect();
-        let has_inputs = g.nodes.iter().any(|n| n.kind == ModelNodeKind::Input);
-        let mut depth: Vec<usize> = g.nodes.iter().map(|n| usize::from(has_inputs && n.kind == ModelNodeKind::Tool)).collect();
-        let mut max_tool_depth = 0usize;
-        let mut floor = 0usize;
-        for i in 0..g.nodes.len() {
-            if g.nodes.get(i).is_some_and(|n| n.kind == ModelNodeKind::Tool) {
-                if unwired_tools.contains(&i) {
-                    floor = floor.max(max_tool_depth);
-                }
-                if let Some(d) = depth.get_mut(i) {
-                    *d = (*d).max(floor).min(MAX_NODES);
-                }
-                max_tool_depth = max_tool_depth.max(depth.get(i).copied().unwrap_or(0));
-            }
-            let Some(id) = g.nodes.get(i).map(|n| n.id.as_str()) else { continue };
-            let d = depth.get(i).copied().unwrap_or(0);
-            for e in g.edges.iter().filter(|e| e.from == id) {
-                if let Some(dj) = index.get(e.to.as_str()).and_then(|&j| depth.get_mut(j)) {
-                    *dj = (*dj).max(d + 1).min(MAX_NODES);
-                }
-            }
-        }
-        place_columns(&mut g, &depth);
-    }
+    // Every edge created above goes strictly forward in `g.nodes`, so node order is step order.
+    let order: Vec<usize> = (0..g.nodes.len()).collect();
+    layout_in_order(&mut g, &order);
     g
 }
 
