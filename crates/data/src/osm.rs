@@ -284,7 +284,7 @@ fn append_repeated(out: &mut Vec<u64>, value: Wire<'_>) -> Result<()> {
         Wire::Bytes(b) => {
             let mut p = Pb::new(b);
             while p.i < b.len() {
-                push(p.varint().ok_or_else(|| bad("a packed relation value"))?)?;
+                push(p.varint().ok_or_else(|| bad("a packed value"))?)?;
             }
             Ok(())
         }
