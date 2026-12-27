@@ -142,8 +142,10 @@ fn access_tags_open_and_close_ways() {
     assert_eq!(one(&[("highway", "service"), ("access", "private")]), Some((0, 0)));
     assert_eq!(one(&[("highway", "service"), ("access", "private"), ("foot", "yes")]), Some((WALK, WALK)));
     assert_eq!(one(&[("highway", "motorway")]), Some((DRIVE, 0)));
+    assert_eq!(one(&[("highway", "motorway_link")]), Some((DRIVE, DRIVE)));
     assert_eq!(one(&[("highway", "footway"), ("access", "yes")]), Some((WALK, WALK)));
     assert_eq!(one(&[("highway", "footway"), ("bicycle", "designated")]), Some((WALK | BIKE, WALK | BIKE)));
+    assert_eq!(one(&[("highway", "pedestrian"), ("motorcar", "yes")]), Some((WALK | DRIVE, WALK | DRIVE)));
     assert_eq!(one(&[("highway", "construction"), ("foot", "yes")]), Some((0, 0)));
     assert_eq!(one(&[("highway", "tertiary"), ("oneway", "-1")]), Some((WALK, all)));
     assert_eq!(one(&[("highway", "tertiary"), ("junction", "roundabout")]), Some((all, WALK)));
@@ -156,6 +158,9 @@ fn access_tags_open_and_close_ways() {
         (r.forward, r.private)
     };
     assert_eq!(drive(&[("highway", "service"), ("access", "private")]), (all, all), "open to those who start or end there");
+    assert_eq!(drive(&[("highway", "residential"), ("motor_vehicle", "destination")]), (all, DRIVE));
+    assert_eq!(drive(&[("highway", "service"), ("access", "customers")]), (all, all));
+    assert_eq!(drive(&[("highway", "pedestrian"), ("motor_vehicle", "delivery")]), (WALK | DRIVE, DRIVE));
     assert_eq!(drive(&[("highway", "service"), ("access", "no")]), (0, 0));
 }
 
@@ -225,13 +230,169 @@ fn damaged_files_are_refused() {
 
 #[test]
 fn missing_nodes_do_not_shift_crossings_or_duplicate_junctions() {
-    let mut found = Collected::default();
-    let rules = rules(|k| (k == "highway").then_some("path")).unwrap();
-    found.add(vec![RawWay { id: 1, rules, name: None, refs: vec![1, 2, 3, 2, 4, 5] }], 0, WALK).unwrap();
+    let mut found = Collected::new();
+    let r = rules(|k| (k == "highway").then_some("path")).unwrap();
+    found
+        .add(
+            BlockWays {
+                ways: vec![RawWay {
+                    id: 1,
+                    rules: WayRules {
+                        class: 0,
+                        forward: r.forward,
+                        backward: r.backward,
+                        private: r.private,
+                        drive_kmh: r.drive_kmh,
+                        speed_tagged: r.speed_tagged,
+                        speed_unread: r.speed_unread,
+                        steps: r.steps,
+                        area: r.area,
+                    },
+                    name: None,
+                    refs: vec![1, 2, 3, 2, 4, 5],
+                }],
+                strings: vec![r.class.to_string()],
+                closed: 0,
+            },
+            WALK,
+        )
+        .unwrap();
     let ids = found.node_ids();
     let s = found.placed(ids, vec![NOWHERE, (2, 2), NOWHERE, (4, 4), NOWHERE], &[1, 3, 4, 5]).unwrap();
     assert_eq!(s.nodes, [(2, 2), (4, 4)]);
     assert_eq!(s.refs, [0, 1]);
     assert_eq!(s.signals, [1]);
     assert_eq!(s.skipped.missing_nodes, 3);
+}
+
+#[test]
+fn missing_interior_nodes_split_ways_without_bridging() {
+    let ways: &[(i64, &[i64], &[(&str, &str)])] =
+        &[(10, &[1, 2, 99, 3, 5], &[("highway", "path")]), (11, &[1, 98, 6], &[("highway", "path")])];
+    let s = read(&file(NODES, ways, 10), WALK, None).unwrap();
+    assert_eq!(s.ways.len(), 2, "way 10 splits into two chains; way 11 leaves no chain of two vertices");
+    assert_eq!(s.ways.iter().map(|w| w.id).collect::<Vec<_>>(), [10, 10]);
+    let chains: Vec<Vec<(i32, i32)>> = s.ways.iter().map(|w| s.refs(w).iter().map(|&n| s.nodes[n as usize]).collect()).collect();
+    assert_eq!(chains[0].len(), 2);
+    assert_eq!(chains[1].len(), 2);
+    assert_ne!(chains[0][1], chains[1][0]);
+    assert_eq!((s.skipped.missing_nodes, s.skipped.short_ways), (2, 1));
+}
+
+#[test]
+fn repeated_split_protobuf_fields_are_concatenated() {
+    let mut table = Vec::new();
+    for t in ["", "highway", "footway", "crossing", "traffic_signals"] {
+        pbf::field_bytes(1, t.as_bytes(), &mut table);
+    }
+    // Dense nodes with split packed and unpacked occurrences for ids, lats, lons and keys_vals.
+    let mut dense = Vec::new();
+    pbf::field_bytes(1, &pbf::delta(&[1]), &mut dense);
+    pbf::field_varint(1, 2, &mut dense); // zigzag(+1) => node id 2
+    pbf::field_bytes(8, &pbf::delta(&[0]), &mut dense);
+    pbf::field_varint(8, 2, &mut dense);
+    pbf::field_bytes(9, &pbf::delta(&[0]), &mut dense);
+    pbf::field_varint(9, 2, &mut dense);
+    pbf::field_bytes(10, &pbf::packed_of(&[0]), &mut dense);
+    pbf::field_bytes(10, &pbf::packed_of(&[3, 4, 0]), &mut dense);
+
+    // Way with split field-8 ref payloads and split key/val payloads.
+    let mut way = Vec::new();
+    pbf::field_varint(1, 42, &mut way);
+    pbf::field_varint(2, 1, &mut way);
+    pbf::field_varint(3, 2, &mut way);
+    pbf::field_bytes(8, &pbf::packed_of(&[2]), &mut way); // zigzag(+1) => 1
+    pbf::field_bytes(8, &pbf::packed_of(&[2]), &mut way); // delta +1 => 2
+
+    let (mut ng, mut wg, mut block) = (Vec::new(), Vec::new(), Vec::new());
+    pbf::field_bytes(2, &dense, &mut ng);
+    pbf::field_bytes(3, &way, &mut wg);
+    pbf::field_bytes(1, &table, &mut block);
+    pbf::field_bytes(2, &ng, &mut block);
+    pbf::field_bytes(2, &wg, &mut block);
+
+    let mut bytes = Vec::new();
+    let mut header = Vec::new();
+    pbf::field_bytes(4, b"OsmSchema-V0.6", &mut header);
+    pbf::field_bytes(4, b"DenseNodes", &mut header);
+    pbf::blob("OSMHeader", &header, false, &mut bytes);
+    pbf::blob("OSMData", &block, true, &mut bytes);
+
+    let s = read(&bytes, WALK, None).unwrap();
+    assert_eq!(s.ways.len(), 1);
+    assert_eq!(s.refs(&s.ways[0]), [0, 1]);
+    assert_eq!(s.signals, [1]);
+}
+
+#[test]
+fn shared_block_names_stay_deduplicated_and_text_budget_is_enforced() {
+    let big_name = "Main ".repeat(20_000);
+    let ways: Vec<(i64, &[i64], Vec<(&str, &str)>)> =
+        (10..110).map(|id| (id, &[1, 2][..], vec![("highway", "residential"), ("name", big_name.as_str())])).collect();
+    let way_slices: Vec<(i64, &[i64], &[(&str, &str)])> = ways.iter().map(|(id, r, t)| (*id, *r, t.as_slice())).collect();
+    let bytes = file(NODES, &way_slices, 200);
+    let s = read(&bytes, WALK, None).unwrap();
+    assert_eq!(s.ways.len(), 100);
+    assert_eq!(s.names.len(), 1);
+
+    // Distinct names past the configured text budget are refused with too_large().
+    let err = read_streets_with_limits(&mut std::io::Cursor::new(&bytes), WALK, None, 1_000, 1_024);
+    assert!(err.is_err());
+}
+
+#[test]
+fn losses_produce_coded_notices_and_clean_input_produces_none() {
+    let clean = read(&file(NODES, &[(10, &[1, 2], &[("highway", "residential"), ("maxspeed", "50")])], 10), DRIVE, None).unwrap();
+    assert!(clean.notes().is_empty());
+
+    let ways: &[(i64, &[i64], &[(&str, &str)])] = &[
+        (10, &[1, 2, 77], &[("highway", "primary"), ("maxspeed", "signals")]),
+        (11, &[3, 78], &[("highway", "path")]),
+        (12, &[1, 2, 5, 1], &[("highway", "pedestrian"), ("area", "yes")]),
+    ];
+    let lossy = read(&file(NODES, ways, 10), WALK | DRIVE, None).unwrap();
+    let notes = lossy.notes();
+    assert_eq!(notes.len(), 4);
+    assert!(notes.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry) && n.contains("2 street vertices")));
+    assert!(notes.iter().any(|n| n.loss == Some(LossCode::DroppedFeature) && n.contains("1 street way")));
+    assert!(notes.iter().any(|n| n.loss == Some(LossCode::DroppedValue) && n.contains("1 maxspeed value")));
+    assert!(notes.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry) && n.contains("1 walkable area")));
+}
+
+#[test]
+fn placement_stops_immediately_on_cancel() {
+    let mut found = Collected::new();
+    let r = rules(|k| (k == "highway").then_some("path")).unwrap();
+    let long_refs: Vec<i64> = (1..=10_000).collect();
+    found
+        .add(
+            BlockWays {
+                ways: vec![RawWay {
+                    id: 1,
+                    rules: WayRules {
+                        class: 0,
+                        forward: r.forward,
+                        backward: r.backward,
+                        private: r.private,
+                        drive_kmh: r.drive_kmh,
+                        speed_tagged: r.speed_tagged,
+                        speed_unread: r.speed_unread,
+                        steps: r.steps,
+                        area: r.area,
+                    },
+                    name: None,
+                    refs: long_refs,
+                }],
+                strings: vec![r.class.to_string()],
+                closed: 0,
+            },
+            WALK,
+        )
+        .unwrap();
+    let ids = found.node_ids();
+    let places = vec![(0, 0); ids.len()];
+    let probe = std::sync::Arc::new(crate::progress::tests::Counted { after: Some(0), ..Default::default() });
+    let _guard = crate::progress::install(Some(probe));
+    let err = found.placed(ids, places, &[]).unwrap_err();
+    assert!(matches!(err, DataError::Cancelled));
 }

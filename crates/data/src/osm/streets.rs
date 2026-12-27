@@ -15,14 +15,34 @@ use std::io::{Read, Seek, SeekFrom};
 
 use rustgis_geom::{Coord, Extent};
 
-use super::{MAX_BLOB, Pb, Wire, bad, packed, zigzag};
+use super::{MAX_BLOB, Pb, Wire, append_repeated, bad, zigzag};
+use crate::loss::{LossCode, Note, Notes};
 use crate::{DataError, Result};
 
-/// The most node references the kept ways may hold, about 24 bytes each while reading: past a
-/// large state's walkable ways many times over.
-const MAX_STREET_REFS: usize = if cfg!(target_arch = "wasm32") { 12_000_000 } else { 400_000_000 };
+/// The most node references the kept ways may hold in the browser, and the floor on the desktop
+/// (about 32 bytes each at peak while reading: raw refs, unique ids, coordinates and output refs).
+const STREET_REFS_FLOOR: usize = 12_000_000;
+/// The most node references on a large desktop machine: past a large state's walkable ways many
+/// times over.
+const STREET_REFS_CEILING: usize = 400_000_000;
+/// Distinct street name and class text bytes kept: floor (and browser cap) and desktop ceiling.
+const STREET_TEXT_FLOOR: usize = 64 << 20;
+const STREET_TEXT_CEILING: usize = 512 << 20;
+/// Per-string overhead charged beside text bytes for a retained class or name and its intern map
+/// entry.
+const INTERNED_OVERHEAD: usize = size_of::<String>() * 2 + 32;
 /// Bytes of compressed blocks read at a time, between looks at Cancel.
 const BATCH_BYTES: usize = 24 << 20;
+
+/// Maximum node references kept for this computer's planned memory (fixed floor in the browser).
+fn max_street_refs() -> usize {
+    if cfg!(target_arch = "wasm32") { STREET_REFS_FLOOR } else { crate::memory::planned(STREET_REFS_FLOOR, STREET_REFS_CEILING, 32) }
+}
+
+/// Maximum distinct street name and class text bytes kept for this computer's planned memory.
+fn max_street_text() -> usize {
+    if cfg!(target_arch = "wasm32") { STREET_TEXT_FLOOR } else { crate::memory::planned(STREET_TEXT_FLOOR, STREET_TEXT_CEILING, 1) }
+}
 
 /// A way of travelling, as a bit of [`StreetWay::forward`] and [`StreetWay::backward`].
 pub const WALK: u8 = 1;
@@ -73,6 +93,40 @@ pub struct StreetsSkipped {
     pub areas: u64,
 }
 
+impl StreetsSkipped {
+    /// Coded loss notices for what was dropped or approximated while reading.
+    pub fn notes(&self) -> Notes {
+        let mut out = Notes::new();
+        if self.missing_nodes > 0 {
+            let n = self.missing_nodes;
+            let (what, whose) = if n == 1 { ("vertex", "its node") } else { ("vertices", "their nodes") };
+            out.push(Note::loss(
+                LossCode::DroppedGeometry,
+                format!("{n} street {what} left out because the extract doesn't hold {whose}; affected ways were split at the gap"),
+            ));
+        }
+        if self.short_ways > 0 {
+            let n = self.short_ways;
+            let what = if n == 1 { "way" } else { "ways" };
+            out.push(Note::loss(LossCode::DroppedFeature, format!("{n} street {what} left out with fewer than two vertices")));
+        }
+        if self.unread_speeds > 0 {
+            let n = self.unread_speeds;
+            let what = if n == 1 { "value" } else { "values" };
+            out.push(Note::loss(
+                LossCode::DroppedValue,
+                format!("{n} maxspeed {what} couldn't be read; the road class's usual speed was used"),
+            ));
+        }
+        if self.areas > 0 {
+            let n = self.areas;
+            let (what, pron) = if n == 1 { ("area", "its") } else { ("areas", "their") };
+            out.push(Note::loss(LossCode::DroppedGeometry, format!("{n} walkable {what} can only be walked along {pron} outline")));
+        }
+        out
+    }
+}
+
 /// The streets read from an extract.
 #[derive(Clone, Debug, Default)]
 pub struct Streets {
@@ -118,6 +172,11 @@ impl Streets {
 
     pub fn name(&self, way: &StreetWay) -> Option<&str> {
         self.names.get(way.name as usize).map(String::as_str)
+    }
+
+    /// Coded loss notices for what was dropped or approximated while reading these streets.
+    pub fn notes(&self) -> Notes {
+        self.skipped.notes()
     }
 
     /// Heap bytes held.
@@ -169,10 +228,8 @@ enum Open {
 /// What an access value says; `None` for one that says nothing known.
 fn opens(value: &str) -> Option<Open> {
     match value {
-        "yes" | "designated" | "permissive" | "official" | "destination" | "customers" | "public" | "delivery" | "discouraged" => {
-            Some(Open::All)
-        }
-        "private" | "permit" | "residents" | "employees" => Some(Open::Private),
+        "yes" | "designated" | "permissive" | "official" | "public" | "discouraged" => Some(Open::All),
+        "private" | "permit" | "residents" | "employees" | "destination" | "customers" | "delivery" => Some(Open::Private),
         "no" | "use_sidepath" | "agricultural" | "forestry" | "military" | "emergency" => Some(Open::Closed),
         _ => None,
     }
@@ -193,8 +250,8 @@ fn read_speed(value: &str) -> Option<f32> {
 }
 
 /// What a way's tags say of travelling along it.
-struct Rules {
-    class: String,
+struct Rules<'t> {
+    class: &'t str,
     forward: u8,
     backward: u8,
     private: u8,
@@ -206,7 +263,7 @@ struct Rules {
 }
 
 /// Reads a way's tags, or `None` when it is no road, path or platform.
-fn rules<'t>(tag: impl Fn(&str) -> Option<&'t str>) -> Option<Rules> {
+fn rules<'t>(tag: impl Fn(&str) -> Option<&'t str>) -> Option<Rules<'t>> {
     let class = match tag("highway") {
         Some(class) => class,
         None if tag("public_transport") == Some("platform") || tag("railway") == Some("platform") => "platform",
@@ -216,7 +273,7 @@ fn rules<'t>(tag: impl Fn(&str) -> Option<&'t str>) -> Option<Rules> {
     let usual = usual_modes(class);
     let general = tag("access").and_then(opens);
     let vehicles = tag("vehicle").and_then(opens).or(general);
-    let motor = tag("motorcar").or_else(|| tag("motor_vehicle")).and_then(opens).or(vehicles);
+    let motor_own = tag("motorcar").and_then(opens).or_else(|| tag("motor_vehicle").and_then(opens));
     // `access=yes` on a footway doesn't open it to cars: only a mode's own tag widens a class.
     let built = usual != 0;
     let mode = |bit: u8, own: Option<Open>, inherited: Option<Open>| match own.filter(|_| built) {
@@ -227,7 +284,7 @@ fn rules<'t>(tag: impl Fn(&str) -> Option<&'t str>) -> Option<Rules> {
     let modes = [
         (WALK, mode(WALK, tag("foot").and_then(opens), general)),
         (BIKE, mode(BIKE, tag("bicycle").and_then(opens), vehicles)),
-        (DRIVE, mode(DRIVE, None, motor)),
+        (DRIVE, mode(DRIVE, motor_own, vehicles)),
     ];
     let bits = |which: fn(Open) -> bool| modes.iter().filter(|(_, o)| which(*o)).fold(0, |b, (bit, _)| b | bit);
     let private = bits(|o| o == Open::Private);
@@ -257,7 +314,7 @@ fn rules<'t>(tag: impl Fn(&str) -> Option<&'t str>) -> Option<Rules> {
     let tagged = tag("maxspeed");
     let speed = tagged.and_then(read_speed);
     Some(Rules {
-        class: class.to_string(),
+        class,
         forward,
         backward,
         private,
@@ -316,33 +373,55 @@ fn signals_in(block: &Block<'_>) -> Result<Vec<i64>> {
     for g in &block.groups {
         let mut p = Pb::new(g);
         while let Some((f, v)) = p.next()? {
-            let (1 | 2, Wire::Bytes(m)) = (f, v) else { continue };
-            let (mut ids, mut keys, mut vals, mut id): (&[u8], &[u8], &[u8], i64) = (&[], &[], &[], 0);
-            let mut d = Pb::new(m);
-            while let Some((g, v)) = d.next()? {
-                match (g, v) {
-                    (1, Wire::Bytes(b)) => ids = b,
-                    (1, Wire::Varint(v)) => id = zigzag(v),
-                    (2 | 10, Wire::Bytes(b)) => keys = b,
-                    (3, Wire::Bytes(b)) => vals = b,
-                    _ => {}
-                }
-            }
-            if f == 1 {
-                if packed(keys)?.into_iter().zip(packed(vals)?).any(|kv| kv == (key, value)) {
-                    out.push(id);
-                }
-                continue;
-            }
-            // Dense nodes: each one's keys and values in turn, ended by a zero.
-            let (mut ids, mut tags) = (Pb::new(ids), Pb::new(keys));
-            while let Some(step) = ids.varint() {
-                id = id.wrapping_add(zigzag(step));
-                while let Some(k) = tags.varint().filter(|k| *k != 0) {
-                    if (k, tags.varint()) == (key, Some(value)) {
+            match (f, v) {
+                (1, Wire::Bytes(node)) => {
+                    let (mut id, mut keys, mut vals) = (0i64, Vec::new(), Vec::new());
+                    let mut d = Pb::new(node);
+                    while let Some((nf, nv)) = d.next()? {
+                        match (nf, nv) {
+                            (1, Wire::Varint(x)) => id = zigzag(x),
+                            (2, value) => append_repeated(&mut keys, value)?,
+                            (3, value) => append_repeated(&mut vals, value)?,
+                            _ => {}
+                        }
+                    }
+                    if keys.into_iter().zip(vals).any(|kv| kv == (key, value)) {
                         out.push(id);
                     }
                 }
+                (2, Wire::Bytes(dense)) => {
+                    let (mut ids, mut kv) = (Vec::new(), Vec::new());
+                    let mut d = Pb::new(dense);
+                    while let Some((df, dv)) = d.next()? {
+                        match (df, dv) {
+                            (1, value) => append_repeated(&mut ids, value)?,
+                            (10, value) => append_repeated(&mut kv, value)?,
+                            _ => {}
+                        }
+                    }
+                    // Dense nodes: each one's keys and values in turn, ended by a zero.
+                    let mut id = 0i64;
+                    let mut pos = 0usize;
+                    for step in ids {
+                        id = id.wrapping_add(zigzag(step));
+                        let mut signalled = false;
+                        while let Some(&k) = kv.get(pos) {
+                            pos += 1;
+                            if k == 0 {
+                                break;
+                            }
+                            let Some(&val) = kv.get(pos) else { break };
+                            pos += 1;
+                            if (k, val) == (key, value) {
+                                signalled = true;
+                            }
+                        }
+                        if signalled {
+                            out.push(id);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -370,20 +449,21 @@ fn nodes_in(block: &Block<'_>, each: &mut impl FnMut(i64, i32, i32)) -> Result<b
                     each(id, place(block.lon_offset, lon), place(block.lat_offset, lat));
                 }
                 (2, Wire::Bytes(dense)) => {
-                    let (mut ids, mut lats, mut lons): (&[u8], &[u8], &[u8]) = (&[], &[], &[]);
+                    let (mut ids, mut lats, mut lons) = (Vec::new(), Vec::new(), Vec::new());
                     let mut d = Pb::new(dense);
                     while let Some((f, v)) = d.next()? {
                         match (f, v) {
-                            (1, Wire::Bytes(b)) => ids = b,
-                            (8, Wire::Bytes(b)) => lats = b,
-                            (9, Wire::Bytes(b)) => lons = b,
+                            (1, value) => append_repeated(&mut ids, value)?,
+                            (8, value) => append_repeated(&mut lats, value)?,
+                            (9, value) => append_repeated(&mut lons, value)?,
                             _ => {}
                         }
                     }
-                    let (mut i, mut a, mut o) = (Pb::new(ids), Pb::new(lats), Pb::new(lons));
+                    if lats.len() < ids.len() || lons.len() < ids.len() {
+                        return Err(bad("nodes without places"));
+                    }
                     let (mut id, mut lat, mut lon) = (0i64, 0i64, 0i64);
-                    while let Some(d) = i.varint() {
-                        let (Some(la), Some(lo)) = (a.varint(), o.varint()) else { return Err(bad("nodes without places")) };
+                    for ((d, la), lo) in ids.into_iter().zip(lats).zip(lons) {
                         id = id.wrapping_add(zigzag(d));
                         lat = lat.wrapping_add(zigzag(la));
                         lon = lon.wrapping_add(zigzag(lo));
@@ -397,52 +477,109 @@ fn nodes_in(block: &Block<'_>, each: &mut impl FnMut(i64, i32, i32)) -> Result<b
     Ok(more)
 }
 
-/// A way as read from its block: its rules, name and node ids.
+/// A way's rules without borrowed strings, referencing a [`BlockWays::strings`] table.
+struct WayRules {
+    class: u32,
+    forward: u8,
+    backward: u8,
+    private: u8,
+    drive_kmh: f32,
+    speed_tagged: bool,
+    speed_unread: bool,
+    steps: bool,
+    area: bool,
+}
+
+/// A way as read from its block: its rules, interned name index and node ids.
 struct RawWay {
     id: i64,
-    rules: Rules,
-    name: Option<String>,
+    rules: WayRules,
+    name: Option<u32>,
     refs: Vec<i64>,
+}
+
+/// The ways decoded from one block, sharing deduplicated class and name strings so one PBF string
+/// entry cannot be copied once per way.
+struct BlockWays {
+    ways: Vec<RawWay>,
+    strings: Vec<String>,
+    closed: u64,
+}
+
+/// Interns a borrowed string into a per-block table, copying each distinct text at most once.
+fn intern_local<'a>(text: &'a str, strings: &mut Vec<String>, seen: &mut HashMap<&'a str, u32>) -> u32 {
+    if let Some(&i) = seen.get(text) {
+        return i;
+    }
+    let i = u32::try_from(strings.len()).unwrap_or(u32::MAX);
+    strings.push(text.to_string());
+    seen.insert(text, i);
+    i
 }
 
 /// The ways of a block that are open to any of `modes`, those with none of `inside` left out, and
 /// how many roads were closed to all of them.
-fn ways_of(data: &[u8], modes: u8, inside: Option<&[i64]>) -> Result<(Vec<RawWay>, u64)> {
+fn ways_of(data: &[u8], modes: u8, inside: Option<&[i64]>) -> Result<BlockWays> {
     let block = open(data)?;
-    let mut out = Vec::new();
+    let mut ways = Vec::new();
+    let mut strings = Vec::new();
+    let mut seen: HashMap<&str, u32> = HashMap::new();
     let mut closed = 0;
     for g in &block.groups {
         let mut p = Pb::new(g);
         while let Some((f, v)) = p.next()? {
             let (3, Wire::Bytes(way)) = (f, v) else { continue };
-            let (mut id, mut keys, mut vals, mut refs): (i64, &[u8], &[u8], &[u8]) = (0, &[], &[], &[]);
+            let (mut id, mut keys, mut vals, mut raw_refs) = (0i64, Vec::new(), Vec::new(), Vec::new());
             let mut w = Pb::new(way);
             while let Some((f, v)) = w.next()? {
                 match (f, v) {
                     (1, Wire::Varint(v)) => id = v as i64,
-                    (2, Wire::Bytes(b)) => keys = b,
-                    (3, Wire::Bytes(b)) => vals = b,
-                    (8, Wire::Bytes(b)) => refs = b,
+                    (2, value) => append_repeated(&mut keys, value)?,
+                    (3, value) => append_repeated(&mut vals, value)?,
+                    (8, value) => append_repeated(&mut raw_refs, value)?,
                     _ => {}
                 }
             }
             let string = |i: u64| usize::try_from(i).ok().and_then(|i| block.strings.get(i)).and_then(|s| std::str::from_utf8(s).ok());
-            let tags: Vec<(&str, &str)> =
-                packed(keys)?.into_iter().zip(packed(vals)?).filter_map(|(k, v)| Some((string(k)?, string(v)?))).collect();
+            let tags: Vec<(&str, &str)> = keys.into_iter().zip(vals).filter_map(|(k, v)| Some((string(k)?, string(v)?))).collect();
             let tag = |key: &str| tags.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-            let Some(rules) = rules(tag) else { continue };
-            if (rules.forward | rules.backward) & modes == 0 {
+            let Some(r) = rules(tag) else { continue };
+            if (r.forward | r.backward) & modes == 0 {
                 closed += 1;
                 continue;
             }
-            let refs = super::deltas(refs)?;
+            let mut acc = 0i64;
+            let refs: Vec<i64> = raw_refs
+                .into_iter()
+                .map(|v| {
+                    acc = acc.wrapping_add(zigzag(v));
+                    acc
+                })
+                .collect();
             if inside.is_some_and(|ids| !refs.iter().any(|r| ids.binary_search(r).is_ok())) {
                 continue;
             }
-            out.push(RawWay { id, name: tag("name").map(str::to_string), rules, refs });
+            let class = intern_local(r.class, &mut strings, &mut seen);
+            let name = tag("name").map(|n| intern_local(n, &mut strings, &mut seen));
+            ways.push(RawWay {
+                id,
+                rules: WayRules {
+                    class,
+                    forward: r.forward,
+                    backward: r.backward,
+                    private: r.private,
+                    drive_kmh: r.drive_kmh,
+                    speed_tagged: r.speed_tagged,
+                    speed_unread: r.speed_unread,
+                    steps: r.steps,
+                    area: r.area,
+                },
+                name,
+                refs,
+            });
         }
     }
-    Ok((out, closed))
+    Ok(BlockWays { ways, strings, closed })
 }
 
 /// The compressed data blocks of a file, read in batches.
@@ -454,8 +591,11 @@ struct Blobs<'s, S> {
 }
 
 impl<'s, S: Read + Seek> Blobs<'s, S> {
-    fn new(source: &'s mut S) -> Result<Self> {
+    fn new(source: &'s mut S, expected_size: u64) -> Result<Self> {
         let size = source.seek(SeekFrom::End(0))?;
+        if size != expected_size {
+            return Err(bad("the file changed while reading"));
+        }
         source.seek(SeekFrom::Start(0))?;
         Ok(Self { source, size, at: 0, header: false })
     }
@@ -476,7 +616,7 @@ impl<'s, S: Read + Seek> Blobs<'s, S> {
     fn batch(&mut self) -> Result<Vec<Vec<u8>>> {
         let mut out = Vec::new();
         let mut held = 0;
-        let limit = crate::threads::max().saturating_mul(8);
+        let limit = crate::threads::max().saturating_mul(8).max(1);
         while held < BATCH_BYTES && out.len() < limit && self.at < self.size {
             let len = self.take(4)?;
             let len = <[u8; 4]>::try_from(len.as_slice()).map(u32::from_be_bytes).map_err(|_| bad("a block length"))? as usize;
@@ -522,11 +662,12 @@ impl<'s, S: Read + Seek> Blobs<'s, S> {
 /// to `land` in file order. Later passes can omit inflation of known irrelevant blocks.
 fn pass<S: Read + Seek, T: Send>(
     source: &mut S,
+    expected_size: u64,
     include: impl Fn(usize) -> bool,
     work: impl Fn(&[u8]) -> Result<T> + Sync,
     mut land: impl FnMut(T) -> Result<()>,
 ) -> Result<()> {
-    let mut blobs = Blobs::new(source)?;
+    let mut blobs = Blobs::new(source, expected_size)?;
     let mut index = 0usize;
     loop {
         crate::progress::check()?;
@@ -580,46 +721,82 @@ fn on_threads<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> Result<R> + Sy
     made.into_iter().map(|(_, r)| r).collect()
 }
 
-/// An index of a text, added if new.
-fn intern(text: String, all: &mut Vec<String>, seen: &mut HashMap<String, u32>) -> u32 {
-    if let Some(&i) = seen.get(&text) {
-        return i;
+/// An index of a text, added if new within the retained text budget.
+fn intern(text: &str, all: &mut Vec<String>, seen: &mut HashMap<String, u32>, used: &mut usize, limit: usize) -> Result<u32> {
+    if let Some(&i) = seen.get(text) {
+        return Ok(i);
     }
-    let i = u32::try_from(all.len()).unwrap_or(u32::MAX);
-    all.push(text.clone());
-    seen.insert(text, i);
-    i
+    let next = used.saturating_add(text.len()).saturating_add(INTERNED_OVERHEAD);
+    if next > limit {
+        return Err(too_large());
+    }
+    *used = next;
+    let i = u32::try_from(all.len()).map_err(|_| too_large())?;
+    let owned = text.to_string();
+    all.push(owned.clone());
+    seen.insert(owned, i);
+    Ok(i)
 }
 
 /// A vertex whose node wasn't found.
 const NOWHERE: (i32, i32) = (i32::MIN, i32::MIN);
 
 /// The ways kept so far, their vertices still named by OSM id.
-#[derive(Default)]
 struct Collected {
     out: Streets,
     refs: Vec<i64>,
     class_ids: HashMap<String, u32>,
     name_ids: HashMap<String, u32>,
+    ref_limit: usize,
+    text_bytes: usize,
+    text_limit: usize,
 }
 
 impl Collected {
-    fn add(&mut self, ways: Vec<RawWay>, closed: u64, modes: u8) -> Result<()> {
+    fn new() -> Self {
+        Self::with_limits(max_street_refs(), max_street_text())
+    }
+
+    fn with_limits(ref_limit: usize, text_limit: usize) -> Self {
+        Self {
+            out: Streets::default(),
+            refs: Vec::new(),
+            class_ids: HashMap::new(),
+            name_ids: HashMap::new(),
+            ref_limit,
+            text_bytes: 0,
+            text_limit,
+        }
+    }
+
+    fn add(&mut self, batch: BlockWays, modes: u8) -> Result<()> {
         let out = &mut self.out;
-        out.skipped.closed_ways += closed;
-        for w in ways {
-            if self.refs.len().saturating_add(w.refs.len()) > MAX_STREET_REFS {
+        out.skipped.closed_ways += batch.closed;
+        for w in batch.ways {
+            if w.refs.len() < 2 {
+                out.skipped.short_ways += 1;
+                continue;
+            }
+            if self.refs.len().saturating_add(w.refs.len()) > self.ref_limit {
                 return Err(too_large());
             }
             out.skipped.unread_speeds += u64::from(w.rules.speed_unread);
-            out.skipped.areas += u64::from(w.rules.area && w.rules.forward & WALK & modes != 0);
-            let class = intern(w.rules.class, &mut out.classes, &mut self.class_ids);
+            out.skipped.areas += u64::from(w.rules.area && (w.rules.forward | w.rules.backward) & WALK & modes != 0);
+            let class_str = batch.strings.get(w.rules.class as usize).map_or("", String::as_str);
+            let class = intern(class_str, &mut out.classes, &mut self.class_ids, &mut self.text_bytes, self.text_limit)?;
+            let name = match w.name {
+                Some(idx) => {
+                    let s = batch.strings.get(idx as usize).map_or("", String::as_str);
+                    intern(s, &mut out.names, &mut self.name_ids, &mut self.text_bytes, self.text_limit)?
+                }
+                None => u32::MAX,
+            };
             out.ways.push(StreetWay {
                 id: w.id,
                 first: u32::try_from(self.refs.len()).map_err(|_| too_large())?,
                 count: u32::try_from(w.refs.len()).map_err(|_| too_large())?,
                 class: u16::try_from(class).map_err(|_| bad("too many kinds of road"))?,
-                name: w.name.map_or(u32::MAX, |n| intern(n, &mut out.names, &mut self.name_ids)),
+                name,
                 forward: w.rules.forward & modes,
                 backward: w.rules.backward & modes,
                 private: w.rules.private & modes,
@@ -641,6 +818,7 @@ impl Collected {
         let mut ids = self.refs.clone();
         ids.sort_unstable();
         ids.dedup();
+        ids.shrink_to_fit();
         ids
     }
 
@@ -658,44 +836,71 @@ impl Collected {
         out.nodes = places;
         out.signals = crossings.iter().filter_map(|id| ids.binary_search(id).ok().map(|i| i as u32)).collect();
         out.signals.sort_unstable();
+        out.signals.dedup();
         out.uses = vec![0; out.nodes.len()];
         out.refs.reserve_exact(raw_refs.len());
-        let mut short = 0;
-        let mut missing = 0;
+        let old_ways = std::mem::take(&mut out.ways);
+        let mut kept_ways = Vec::with_capacity(old_ways.len());
+        let mut short = out.skipped.short_ways;
+        let mut missing = 0u64;
         let mut checked = 0usize;
-        let mut stopped = Ok(());
         let (refs, uses) = (&mut out.refs, &mut out.uses);
-        out.ways.retain_mut(|way| {
-            checked += 1;
-            if checked.is_multiple_of(4096) && stopped.is_ok() {
-                stopped = crate::progress::check();
-            }
+        for way in old_ways {
             let raw = raw_refs.get(way.first as usize..way.first as usize + way.count as usize).unwrap_or(&[]);
-            let first = refs.len();
+            let mut produced = 0usize;
+            let mut run_start = refs.len();
+            let finish_run = |kept_ways: &mut Vec<StreetWay>,
+                              refs: &mut Vec<u32>,
+                              uses: &mut [u8],
+                              run_start: &mut usize,
+                              produced: &mut usize|
+             -> Result<()> {
+                let len = refs.len().saturating_sub(*run_start);
+                if len >= 2 {
+                    let first = u32::try_from(*run_start).map_err(|_| too_large())?;
+                    let count = u32::try_from(len).map_err(|_| too_large())?;
+                    let own = refs.get(*run_start..).unwrap_or(&[]);
+                    for (k, i) in own.iter().enumerate() {
+                        if let Some(n) = uses.get_mut(*i as usize) {
+                            *n = n.saturating_add(if k == 0 || k + 1 == own.len() { 2 } else { 1 });
+                        }
+                    }
+                    kept_ways.push(StreetWay { first, count, ..way });
+                    *produced += 1;
+                } else {
+                    refs.truncate(*run_start);
+                }
+                *run_start = refs.len();
+                Ok(())
+            };
             for id in raw {
+                checked += 1;
+                if checked.is_multiple_of(4096) {
+                    crate::progress::check()?;
+                }
                 match ids.binary_search(id).ok().map(|i| i as u32) {
                     // A vertex named twice running is one place.
-                    Some(i) if refs.len() == first || refs.last() != Some(&i) => refs.push(i),
+                    Some(i) if refs.len() == run_start || refs.last() != Some(&i) => refs.push(i),
                     Some(_) => {}
-                    None => missing += 1,
+                    None => {
+                        missing += 1;
+                        // Split the way at each missing vertex instead of bridging the gap.
+                        finish_run(&mut kept_ways, refs, uses, &mut run_start, &mut produced)?;
+                    }
                 }
             }
-            if refs.len() < first + 2 {
-                refs.truncate(first);
+            if raw.is_empty() {
+                checked += 1;
+                if checked.is_multiple_of(4096) {
+                    crate::progress::check()?;
+                }
+            }
+            finish_run(&mut kept_ways, refs, uses, &mut run_start, &mut produced)?;
+            if produced == 0 {
                 short += 1;
-                return false;
             }
-            way.first = first as u32;
-            way.count = (refs.len() - first) as u32;
-            let own = refs.get(first..).unwrap_or(&[]);
-            for (k, i) in own.iter().enumerate() {
-                if let Some(n) = uses.get_mut(*i as usize) {
-                    *n = n.saturating_add(if k == 0 || k + 1 == own.len() { 2 } else { 1 });
-                }
-            }
-            true
-        });
-        stopped?;
+        }
+        out.ways = kept_ways;
         out.skipped.short_ways = short;
         out.skipped.missing_nodes = missing;
         out.refs.shrink_to_fit();
@@ -706,16 +911,38 @@ impl Collected {
 /// Streets from nodes and tagged ways already at hand (a test's, or another source's), read by the
 /// same rules as a file's.
 pub fn streets_of(nodes: &[(i64, Coord)], ways: &[(i64, &[i64], &[(&str, &str)])], modes: u8) -> Result<Streets> {
-    let mut found = Collected::default();
+    let mut found = Collected::new();
+    let mut raw_ways = Vec::new();
+    let mut strings = Vec::new();
+    let mut seen: HashMap<&str, u32> = HashMap::new();
+    let mut closed = 0u64;
     for (id, refs, tags) in ways {
         let tag = |key: &str| tags.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-        let Some(rules) = rules(tag) else { continue };
-        if (rules.forward | rules.backward) & modes == 0 {
-            found.out.skipped.closed_ways += 1;
+        let Some(r) = rules(tag) else { continue };
+        if (r.forward | r.backward) & modes == 0 {
+            closed += 1;
             continue;
         }
-        found.add(vec![RawWay { id: *id, rules, name: tag("name").map(str::to_string), refs: refs.to_vec() }], 0, modes)?;
+        let class = intern_local(r.class, &mut strings, &mut seen);
+        let name = tag("name").map(|n| intern_local(n, &mut strings, &mut seen));
+        raw_ways.push(RawWay {
+            id: *id,
+            rules: WayRules {
+                class,
+                forward: r.forward,
+                backward: r.backward,
+                private: r.private,
+                drive_kmh: r.drive_kmh,
+                speed_tagged: r.speed_tagged,
+                speed_unread: r.speed_unread,
+                steps: r.steps,
+                area: r.area,
+            },
+            name,
+            refs: refs.to_vec(),
+        });
     }
+    found.add(BlockWays { ways: raw_ways, strings, closed }, modes)?;
     let ids = found.node_ids();
     let mut places = vec![NOWHERE; ids.len()];
     for (id, c) in nodes {
@@ -731,8 +958,21 @@ pub fn streets_of(nodes: &[(i64, Coord)], ways: &[(i64, &[i64], &[(&str, &str)])
 
 /// Reads the streets open to any of `modes` ([`WALK`], [`BIKE`], [`DRIVE`]) from a `.osm.pbf` file;
 /// with `within`, only ways that have a vertex in that box (whole, so they may leave it).
+///
+/// `source` is read in two or three passes and must remain unchanged for the duration of the call.
 pub fn read_streets<S: Read + Seek>(source: &mut S, modes: u8, within: Option<Extent>) -> Result<Streets> {
-    let size = usize::try_from(source.seek(SeekFrom::End(0))?).unwrap_or(usize::MAX);
+    read_streets_with_limits(source, modes, within, max_street_refs(), max_street_text())
+}
+
+fn read_streets_with_limits<S: Read + Seek>(
+    source: &mut S,
+    modes: u8,
+    within: Option<Extent>,
+    ref_limit: usize,
+    text_limit: usize,
+) -> Result<Streets> {
+    let file_size = source.seek(SeekFrom::End(0))?;
+    let size = usize::try_from(file_size).unwrap_or(usize::MAX);
     crate::progress::begin(size.saturating_mul(if within.is_some() { 3 } else { 2 }));
     // The extent pass already reads every primitive group. Remember which
     // blocks to inflate on the way and coordinate passes. Mixed blocks need
@@ -747,6 +987,7 @@ pub fn read_streets<S: Read + Seek>(source: &mut S, modes: u8, within: Option<Ex
             let mut ids: Vec<i64> = Vec::new();
             pass(
                 source,
+                file_size,
                 |_| true,
                 |data| {
                     let mut ids = Vec::new();
@@ -764,7 +1005,7 @@ pub fn read_streets<S: Read + Seek>(source: &mut S, modes: u8, within: Option<Ex
                     if kinds.len() < 1 << 20 {
                         kinds.push((nodes, other));
                     }
-                    if ids.len().saturating_add(found.len()) > MAX_STREET_REFS {
+                    if ids.len().saturating_add(found.len()) > ref_limit {
                         return Err(too_large());
                     }
                     ids.extend(found);
@@ -772,22 +1013,25 @@ pub fn read_streets<S: Read + Seek>(source: &mut S, modes: u8, within: Option<Ex
                 },
             )?;
             ids.sort_unstable();
+            ids.dedup();
             Some(ids)
         }
     };
-    let mut found = Collected::default();
+    let mut found = Collected::with_limits(ref_limit, text_limit);
     pass(
         source,
+        file_size,
         |i| kinds.get(i).is_none_or(|&(_, other)| other),
         |data| ways_of(data, modes, inside.as_deref()),
-        |(ways, closed)| found.add(ways, closed, modes),
+        |batch| found.add(batch, modes),
     )?;
     drop(inside);
     let ids = found.node_ids();
     let mut places = vec![NOWHERE; ids.len()];
-    let mut crossings: Vec<i64> = Vec::new();
+    let mut signalled = vec![0u8; ids.len().div_ceil(8)];
     pass(
         source,
+        file_size,
         |i| kinds.get(i).is_none_or(|&(nodes, _)| nodes),
         |data| {
             let mut found = Vec::new();
@@ -812,10 +1056,17 @@ pub fn read_streets<S: Read + Seek>(source: &mut S, modes: u8, within: Option<Ex
                     found.push((at, (x, y)));
                 }
             })?;
-            Ok((found, signals_in(&block)?))
+            let mut signals: Vec<usize> = signals_in(&block)?.into_iter().filter_map(|id| ids.binary_search(&id).ok()).collect();
+            signals.sort_unstable();
+            signals.dedup();
+            Ok((found, signals))
         },
         |(found, signals)| {
-            crossings.extend(signals);
+            for at in signals {
+                if let Some(slot) = signalled.get_mut(at >> 3) {
+                    *slot |= 1 << (at & 7);
+                }
+            }
             for (at, place) in found {
                 if let Some(p) = places.get_mut(at) {
                     *p = place;
@@ -824,6 +1075,11 @@ pub fn read_streets<S: Read + Seek>(source: &mut S, modes: u8, within: Option<Ex
             Ok(())
         },
     )?;
+    let crossings: Vec<i64> = ids
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &id)| ((signalled.get(i >> 3).copied().unwrap_or(0) & (1 << (i & 7))) != 0).then_some(id))
+        .collect();
     found.placed(ids, places, &crossings)
 }
 
