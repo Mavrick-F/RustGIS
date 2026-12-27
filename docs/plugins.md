@@ -1161,11 +1161,11 @@ parameter with the same two members in `plugin.json`:
   and no heights has positions of two numbers.
 - `verticalCrs` is there when a feature given has a height. It is an object with the vertical
   system's `code`, `name`, `unitToMetre` (metres per unit) and `direction` (`"up"`, or `"down"` for
-  depths), with its `projjson` instead of a `code` when it has none; `"ellipsoidal"` for heights
-  above the ellipsoid of the collection's datum (the datum of its `crs`, or WGS 84 when no `crs`
-  is given; the layer's own datum in `host.layers`); or `"unknown"`. Converting to another `crs`
-  leaves heights in a named vertical system as they are, while ellipsoidal heights move onto the
-  target datum's ellipsoid.
+  depths), with its `projjson` instead of a `code` when it has none; `"ellipsoidal"`; or
+  `"unknown"`. Heights in a vertical system are the same whatever `crs` you ask for.
+- `"ellipsoidal"` heights are above the ellipsoid of the datum the coordinates are in: that of the
+  collection's `crs`, or WGS 84 without one. Asking for another `crs` can change them by tens of
+  metres, as it does the coordinates.
 
 `host.addLayer` and the layers a tool returns take the same two members:
 
@@ -1177,8 +1177,7 @@ parameter with the same two members in `plugin.json`:
   member you were given only when your heights are still in that system.
   One exception: when the collection's `crs` is a system that includes a vertical one, such as
   `EPSG:7415`, that says it too. If your heights are in another, say so in `verticalCrs`.
-- `"ellipsoidal"` can't be recorded yet: the heights are kept as in an unknown system, with a
-  `dropped.vertical-crs` notice.
+- `"ellipsoidal"` says the heights are above the ellipsoid of the datum of the `crs` you return.
 
 Without these requests a layer's measures are left out of what a plugin is given. RustGIS versions
 before them ignore all four, so set `minRustgisVersion` to the first version with them.
