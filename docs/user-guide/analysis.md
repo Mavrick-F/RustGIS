@@ -2940,12 +2940,14 @@ output, also stop graph conversion before data can be dropped. Larger models can
 steps or be shared as a web tool.
 
 In a multi-layer step, use `["%1", "Countries"]` to combine the first output with Countries.
-The text list `"%1;Countries"` names two layers literally. The Designer keeps the whole array
-in the tool parameters if a name contains a slash or backslash or ends in a recognized
-data file extension. This also applies to project layers named like files. If an array
-mixes a step reference with such a name or a padded literal such as `" %1 "`, run it as
-steps. The Designer refuses that conversion because a single port cannot combine a
-connection with a saved parameter.
+The text list `"%1;Countries"` names two layers literally. For tools that accept files on an
+input port (such as Merge, in an array or a semicolon-separated text list, or a GeoLibre tool),
+the Designer keeps the parameter on the tool when a name does not match a layer in the active map
+and looks like a file path (contains a slash or backslash, or ends in a recognized data file
+extension). Layers already on the active map stay wired even when named like files. If an array
+mixes a step reference with an unwired file path or a padded literal such as `" %1 "`, run it as
+steps. The Designer refuses that conversion because a single port cannot combine a connection
+with a saved parameter.
 
 The Workflows pane's Models section lists the project's models, and New Model From History turns
 the geoprocessing you've run into one. Models made as steps (`model.new` with `steps`, where `%1`

@@ -336,22 +336,8 @@ pub fn topological_order(g: &ModelGraph) -> Option<Vec<usize>> {
     (order.len() == g.nodes.len()).then_some(order)
 }
 
-/// Lays the nodes out along the flow: each node in the column of its longest path from an
-/// input, the nodes of a column in their current top-to-bottom order.
-pub fn layout(g: &mut ModelGraph) {
-    let order = topological_order(g).unwrap_or_else(|| (0..g.nodes.len()).collect());
-    let index: HashMap<String, usize> = g.nodes.iter().enumerate().map(|(i, n)| (n.id.clone(), i)).collect();
-    let mut depth = vec![0usize; g.nodes.len()];
-    for &i in &order {
-        let Some(id) = g.nodes.get(i).map(|n| n.id.clone()) else { continue };
-        let d = depth.get(i).copied().unwrap_or(0);
-        for e in g.edges.iter().filter(|e| e.from == id) {
-            if let Some(dj) = index.get(&e.to).and_then(|&j| depth.get_mut(j)) {
-                *dj = (*dj).max(d + 1).min(MAX_NODES);
-            }
-        }
-    }
-    // Outputs line up in the column after their result.
+/// Places nodes into columns from `depth`, keeping each column's current top-to-bottom order.
+fn place_columns(g: &mut ModelGraph, depth: &[usize]) {
     let mut columns: Vec<Vec<usize>> = Vec::new();
     for (i, d) in depth.iter().enumerate() {
         if columns.len() <= *d {
@@ -373,6 +359,26 @@ pub fn layout(g: &mut ModelGraph) {
             }
         }
     }
+}
+
+/// Lays the nodes out along the flow: each node in the column of its longest path from an
+/// input, the nodes of a column in their current top-to-bottom order.
+pub fn layout(g: &mut ModelGraph) {
+    let order = topological_order(g).unwrap_or_else(|| (0..g.nodes.len()).collect());
+    let index: HashMap<String, usize> = g.nodes.iter().enumerate().map(|(i, n)| (n.id.clone(), i)).collect();
+    let has_inputs = g.nodes.iter().any(|n| n.kind == ModelNodeKind::Input);
+    let mut depth: Vec<usize> = g.nodes.iter().map(|n| usize::from(has_inputs && n.kind == ModelNodeKind::Tool)).collect();
+    for &i in &order {
+        let Some(id) = g.nodes.get(i).map(|n| n.id.clone()) else { continue };
+        let d = depth.get(i).copied().unwrap_or(0);
+        for e in g.edges.iter().filter(|e| e.from == id) {
+            if let Some(dj) = index.get(&e.to).and_then(|&j| depth.get_mut(j)) {
+                *dj = (*dj).max(d + 1).min(MAX_NODES);
+            }
+        }
+    }
+    // Outputs line up in the column after their result.
+    place_columns(g, &depth);
 }
 
 /// An id not used by any node: `prefix` and the first free number.
@@ -574,8 +580,36 @@ fn literal_reference(value: &Value, many: bool) -> bool {
     }
 }
 
-/// Conversion has no map and must not probe the filesystem. Leave possible
-/// file paths with the tool, since an input node requires a layer or table.
+/// Whether `port` on `node`'s tool accepts file paths when the named layer is not on the map.
+fn port_accepts_files(node: &ModelNode, port: &Port) -> bool {
+    let Some(spec) = tool_of(node) else { return false };
+    if spec.id.starts_with("geolibre:") {
+        return true;
+    }
+    rustgis_analysis::TOOLS.iter().any(|t| std::ptr::eq(t, spec))
+        && spec.params.iter().any(|p| p.name == port.id && p.kind == ParamKind::VectorLayers)
+}
+
+/// Whether `name` already resolves to a project layer or table for `port`,
+/// matching tool execution precedence so project layers named like files stay wired.
+fn project_has_input(session: &Session, node: &ModelNode, port: &Port, name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let Some(spec) = tool_of(node) else { return false };
+    let builtin_vector_layers = rustgis_analysis::TOOLS.iter().any(|t| std::ptr::eq(t, spec))
+        && spec.params.iter().any(|p| p.name == port.id && p.kind == ParamKind::VectorLayers);
+    if builtin_vector_layers {
+        // Built-in VectorLayers reads absent map layers as files before table fallback.
+        session.map().layer_by_name(name).is_some()
+    } else {
+        crate::cmd::gp::project_input(session.map(), &session.project.tables, name, port.kind == PortKind::Raster).is_some()
+    }
+}
+
+/// Conversion must not probe the filesystem. Leave possible file paths with
+/// the tool, since an input node requires a layer or table.
 fn possible_file_path(name: &str) -> bool {
     let name = name.trim();
     name.contains(['/', '\\'])
@@ -584,12 +618,25 @@ fn possible_file_path(name: &str) -> bool {
         || name.rsplit_once('.').is_some_and(|(_, ext)| rustgis_data::formats::by_extension(&ext.to_ascii_lowercase()).is_some())
 }
 
+fn has_file_input(session: Option<&Session>, node: &ModelNode, port: &Port, value: &Value) -> bool {
+    if !port_accepts_files(node, port) {
+        return false;
+    }
+    let is_file = |name: &str| {
+        step_reference(name).is_none() && possible_file_path(name) && !session.is_some_and(|s| project_has_input(s, node, port, name))
+    };
+    match value {
+        Value::String(text) => port_parts(text, port.many).any(is_file),
+        Value::Array(items) if port.many => items.iter().filter_map(Value::as_str).any(is_file),
+        _ => false,
+    }
+}
+
 /// Text lists use semicolons. Array elements are already separate names.
 /// Leave values of other shapes in the tool parameters for normal validation.
-fn step_parts(value: &Value, many: bool) -> Option<impl Iterator<Item = &str>> {
-    if literal_reference(value, many)
-        || (many && value.as_array().is_some_and(|items| items.iter().filter_map(Value::as_str).any(possible_file_path)))
-    {
+fn step_parts<'a>(session: Option<&Session>, node: &ModelNode, port: &Port, value: &'a Value) -> Option<impl Iterator<Item = &'a str>> {
+    let many = port.many;
+    if literal_reference(value, many) || has_file_input(session, node, port, value) {
         return None;
     }
     let text = value.as_str();
@@ -605,9 +652,15 @@ fn step_parts(value: &Value, many: bool) -> Option<impl Iterator<Item = &str>> {
 /// A graph from steps run in order (`%n` for step n's output): an input node for each layer
 /// the steps read, a tool node per step, laid out. Only [`checked_steps_to_graph`] calls it, which
 /// refuses steps past the graph's limits first.
+#[cfg(test)]
 pub(crate) fn steps_to_graph(steps: &[ModelStep]) -> ModelGraph {
+    steps_to_graph_in(None, steps)
+}
+
+fn steps_to_graph_in(session: Option<&Session>, steps: &[ModelStep]) -> ModelGraph {
     let mut g = ModelGraph::default();
     let mut inputs: HashMap<String, String> = HashMap::new();
+    let mut unwired_tools: HashSet<usize> = HashSet::new();
     for (i, st) in steps.iter().enumerate() {
         let id = format!("t{}", i + 1);
         let mut params = match &st.params {
@@ -615,8 +668,14 @@ pub(crate) fn steps_to_graph(steps: &[ModelStep]) -> ModelGraph {
             _ => serde_json::Map::new(),
         };
         let node = ModelNode { id: id.clone(), kind: ModelNodeKind::Tool, tool: Some(st.tool.clone()), ..Default::default() };
+        let mut kept_unwired = false;
+        let mut added_edge = false;
         for port in input_ports(&node) {
-            let Some(parts) = st.params.get(port.id).and_then(|v| step_parts(v, port.many)) else { continue };
+            let Some(value) = st.params.get(port.id) else { continue };
+            let Some(parts) = step_parts(session, &node, &port, value) else {
+                kept_unwired |= is_set(Some(value));
+                continue;
+            };
             for part in parts {
                 let from = match step_reference(part) {
                     Some(n) if (1..=i).contains(&n) => format!("t{n}"),
@@ -636,18 +695,62 @@ pub(crate) fn steps_to_graph(steps: &[ModelStep]) -> ModelGraph {
                     }
                 };
                 g.edges.push(ModelEdge { from, from_port: OUT.into(), to: id.clone(), to_port: port.id.into() });
+                added_edge = true;
             }
             params.remove(port.id);
         }
+        let node_index = g.nodes.len();
+        if kept_unwired || !added_edge {
+            unwired_tools.insert(node_index);
+        }
         g.nodes.push(ModelNode { params: Value::Object(params), ..node });
     }
-    layout(&mut g);
+    if unwired_tools.is_empty() {
+        layout(&mut g);
+    } else {
+        // Keep unwired tools in step order relative to earlier and later steps:
+        // every edge in `steps_to_graph_in` goes strictly forward in `g.nodes`.
+        let index: HashMap<&str, usize> = g.nodes.iter().enumerate().map(|(i, n)| (n.id.as_str(), i)).collect();
+        let has_inputs = g.nodes.iter().any(|n| n.kind == ModelNodeKind::Input);
+        let mut depth: Vec<usize> = g.nodes.iter().map(|n| usize::from(has_inputs && n.kind == ModelNodeKind::Tool)).collect();
+        let mut max_tool_depth = 0usize;
+        let mut floor = 0usize;
+        for i in 0..g.nodes.len() {
+            if g.nodes.get(i).is_some_and(|n| n.kind == ModelNodeKind::Tool) {
+                if unwired_tools.contains(&i) {
+                    floor = floor.max(max_tool_depth);
+                }
+                if let Some(d) = depth.get_mut(i) {
+                    *d = (*d).max(floor).min(MAX_NODES);
+                }
+                max_tool_depth = max_tool_depth.max(depth.get(i).copied().unwrap_or(0));
+            }
+            let Some(id) = g.nodes.get(i).map(|n| n.id.as_str()) else { continue };
+            let d = depth.get(i).copied().unwrap_or(0);
+            for e in g.edges.iter().filter(|e| e.from == id) {
+                if let Some(dj) = index.get(e.to.as_str()).and_then(|&j| depth.get_mut(j)) {
+                    *dj = (*dj).max(d + 1).min(MAX_NODES);
+                }
+            }
+        }
+        place_columns(&mut g, &depth);
+    }
     g
 }
 
 /// Converts steps within the graph's supported limits, returning an error instead of truncating.
 /// Referenced steps must be earlier and have a layer output.
 pub fn checked_steps_to_graph(steps: &[ModelStep]) -> Result<ModelGraph, String> {
+    checked_steps_to_graph_for(None, steps)
+}
+
+/// Converts steps within the graph's supported limits against `session`, keeping
+/// active project layers wired even when their names look like file paths.
+pub fn checked_steps_to_graph_in(session: &Session, steps: &[ModelStep]) -> Result<ModelGraph, String> {
+    checked_steps_to_graph_for(Some(session), steps)
+}
+
+fn checked_steps_to_graph_for(session: Option<&Session>, steps: &[ModelStep]) -> Result<ModelGraph, String> {
     let limit = MAX_NODES / 2;
     if steps.len() > limit {
         return Err(format!(
@@ -664,7 +767,7 @@ pub fn checked_steps_to_graph(steps: &[ModelStep]) -> Result<ModelGraph, String>
         let node = ModelNode { tool: Some(step.tool.clone()), kind: ModelNodeKind::Tool, ..Default::default() };
         for port in input_ports(&node) {
             let Some(value) = step.params.get(port.id) else { continue };
-            let Some(parts) = step_parts(value, port.many) else {
+            let Some(parts) = step_parts(session, &node, &port, value) else {
                 // A port cannot be partly wired. Leaving a real reference in
                 // the parameters would turn it into a literal during graph Run.
                 if port.many
@@ -710,7 +813,7 @@ pub fn checked_steps_to_graph(steps: &[ModelStep]) -> Result<ModelGraph, String>
             }
         }
     }
-    Ok(steps_to_graph(steps))
+    Ok(steps_to_graph_in(session, steps))
 }
 
 /// The graph's tools as steps in run order, edges as layer names (from inputs) and `%n` (from
@@ -1219,7 +1322,7 @@ pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<Script, String> {
             match n.params.get(port.id) {
                 _ if g.edges.iter().any(|e| e.to == n.id && e.to_port == port.id) => {}
                 Some(Value::String(v)) => out.extend(port_parts(v, port.many).filter(|x| !x.is_empty()).map(str::to_string)),
-                Some(Value::Array(a)) => out.extend(a.iter().filter_map(Value::as_str).map(str::to_string)),
+                Some(Value::Array(a)) => out.extend(a.iter().filter_map(Value::as_str).map(str::trim).map(str::to_string)),
                 _ => {}
             }
         }
