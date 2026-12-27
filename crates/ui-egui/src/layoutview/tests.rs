@@ -6914,3 +6914,119 @@ fn an_interval_being_typed_stays_when_its_grid_is_left_alone() {
     let kind = &h.state().session.project.layouts[li].element(frame).unwrap().kind;
     assert_eq!(kind.grid_list().map(|g| g.step).collect::<Vec<_>>(), [500.0]);
 }
+
+/// Clicking and panning inside a map frame framed by a publication border or a neatline reaches
+/// the map frame instead of selecting or dragging the border, while the border stays pickable on
+/// its margin (#5858).
+#[test]
+fn layout_wizard_frame_and_neatline_do_not_block_map_click_or_pan() {
+    let click = |h: &mut egui_kittest::Harness<'_, RustGisApp>, pos: Pos2| {
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.event(Event::PointerMoved(pos));
+        h.step();
+        h.event(button(true));
+        h.step();
+        h.event(button(false));
+        h.run_steps(2);
+    };
+    let drag = |h: &mut egui_kittest::Harness<'_, RustGisApp>, from: Pos2, to: Pos2, modifiers: Modifiers| {
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        h.event(Event::PointerMoved(from));
+        h.step();
+        h.event(button(from, true));
+        h.step();
+        h.event(Event::PointerMoved(to));
+        h.step();
+        h.event(button(to, false));
+        h.run_steps(3);
+    };
+    let center_of = |h: &egui_kittest::Harness<'_, RustGisApp>, li: usize, id: u32| {
+        let ElementKind::MapFrame { center, .. } = h.state().session.project.layouts[li].element(id).unwrap().kind else {
+            panic!("not a map frame");
+        };
+        center
+    };
+    let harness_for = |app: RustGisApp| {
+        let area = Rc::new(Cell::new(Rect::NOTHING));
+        let shown = area.clone();
+        let mut fonts = false;
+        let h = egui_kittest::Harness::builder().with_size(vec2(1000.0, 760.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                shown.set(ui.available_rect_before_wrap());
+                super::show(app, ui);
+            },
+            app,
+        );
+        (h, area)
+    };
+
+    // 1. Publication layout (Layout Wizard defaults): "Frame" sits above "Map Frame".
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.publication", json!({})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let layout = app.session.project.layouts[li].clone();
+    let frame_id = layout.first_frame().unwrap();
+    let border = layout.elements.iter().find(|e| e.name == "Frame").unwrap().clone();
+    let frame = layout.element(frame_id).unwrap().clone();
+    assert!(
+        layout.draw_order(border.id).unwrap().0 > layout.draw_order(frame_id).unwrap().0,
+        "the publication border is drawn over the map frame"
+    );
+    let (mut h, area) = harness_for(app);
+    h.run_steps(3);
+    let (page, s) = page_rect(&h.state().layout, area.get(), &layout);
+    let map_mm = (frame.x + frame.w / 2.0, frame.y + frame.h / 2.0);
+    assert_eq!(layout.hit(map_mm.0, map_mm.1), Some(frame_id));
+    click(&mut h, to_screen(page, s, map_mm));
+    assert_eq!(h.state().layout.selected, Some(frame_id), "click inside map selects map frame");
+
+    let before_center = center_of(&h, li, frame_id);
+    let before_border = (border.x, border.y);
+    h.state_mut().layout.navigate = true;
+    let map_pos = to_screen(page, s, map_mm);
+    drag(&mut h, map_pos, map_pos + vec2(30.0, 20.0), Modifiers::NONE);
+    let after_center = center_of(&h, li, frame_id);
+    assert_ne!(after_center, before_center, "Pan/Zoom Map pans the map frame");
+    let border_now = h.state().session.project.layouts[li].element(border.id).unwrap();
+    assert_eq!((border_now.x, border_now.y), before_border, "the border stays put");
+
+    let margin_mm = (border.x + 1.0, border.y + 1.0);
+    assert_eq!(layout.hit(margin_mm.0, margin_mm.1), Some(border.id), "margin point hits only the border");
+    click(&mut h, to_screen(page, s, margin_mm));
+    assert_eq!(h.state().layout.selected, Some(border.id), "click on margin still selects the border");
+
+    // 2. Letter layout with a Neatline added on top.
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"page": "letter"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    app.run("layout.addElement", json!({"layout": li, "kind": "rectangle"})).unwrap();
+    let layout = app.session.project.layouts[li].clone();
+    let frame_id = layout.first_frame().unwrap();
+    let neat = layout.elements.iter().find(|e| e.name == "Neatline").unwrap().clone();
+    let frame = layout.element(frame_id).unwrap().clone();
+    let (mut h, area) = harness_for(app);
+    h.run_steps(3);
+    let (page, s) = page_rect(&h.state().layout, area.get(), &layout);
+    let map_mm = (frame.x + frame.w / 2.0, frame.y + frame.h / 2.0);
+    assert_eq!(layout.hit(map_mm.0, map_mm.1), Some(frame_id));
+    click(&mut h, to_screen(page, s, map_mm));
+    assert_eq!(h.state().layout.selected, Some(frame_id), "click inside neatline selects map frame");
+
+    let before_center = center_of(&h, li, frame_id);
+    h.state_mut().layout.navigate = true;
+    let map_pos = to_screen(page, s, map_mm);
+    drag(&mut h, map_pos, map_pos + vec2(30.0, 20.0), Modifiers::NONE);
+    assert_ne!(center_of(&h, li, frame_id), before_center, "Pan/Zoom Map pans the map frame under a neatline");
+    let neat_now = h.state().session.project.layouts[li].element(neat.id).unwrap();
+    assert_eq!((neat_now.x, neat_now.y), (neat.x, neat.y), "the neatline stays put");
+
+    let margin_mm = (neat.x + 1.0, neat.y + 1.0);
+    assert_eq!(layout.hit(margin_mm.0, margin_mm.1), Some(neat.id), "neatline margin hits the neatline");
+    click(&mut h, to_screen(page, s, margin_mm));
+    assert_eq!(h.state().layout.selected, Some(neat.id), "click on neatline margin selects the neatline");
+}

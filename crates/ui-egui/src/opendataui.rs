@@ -702,10 +702,7 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) {
         }
         Some((Act::Add(url, Use::Zarr, title), reach)) => {
             // Its variable and steps are picked in the pane.
-            app.ui.zarr.title = Some(title.clone());
-            app.ui.opendata.zarr_open = Some(title);
-            app.ui.zarr.address = url;
-            crate::zarrui::connect_within(app, reach == Reach::Public);
+            open_zarr(app, url, title, reach == Reach::Public);
         }
         Some((Act::Add(url, using, title), reach)) => {
             app.ui.opendata.error = None;
@@ -714,6 +711,17 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) {
             }
         }
         None | Some((Act::Details(_), _)) => {}
+    }
+}
+
+/// Opens a dataset's Zarr store in the pane, or says why it can't be connected to now.
+fn open_zarr(app: &mut RustGisApp, url: String, title: String, public: bool) {
+    match crate::zarrui::connect_within(app, url, Some(title.clone()), public) {
+        Ok(()) => {
+            app.ui.opendata.error = None;
+            app.ui.opendata.zarr_open = Some(title);
+        }
+        Err(e) => app.ui.opendata.error = Some(e),
     }
 }
 
@@ -878,6 +886,20 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use std::io::{Read, Write};
+
+    /// A dataset whose store can't be connected to now isn't opened in the pane, which says why; the
+    /// dataset open there stays (#5772).
+    #[test]
+    fn a_refused_zarr_store_leaves_the_open_dataset() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        open_zarr(&mut app, "https://example.invalid/a.zarr".into(), "A".into(), true);
+        assert_eq!((app.ui.opendata.zarr_open.as_deref(), app.ui.opendata.error.clone()), (Some("A"), None));
+        crate::zarrui::tests::ask_for_a_slice(&mut app);
+        open_zarr(&mut app, "https://example.invalid/b.zarr".into(), "B".into(), true);
+        assert_eq!(app.ui.opendata.zarr_open.as_deref(), Some("A"));
+        assert_eq!(app.ui.zarr.title.as_deref(), Some("A"));
+        assert!(app.ui.opendata.error.as_ref().is_some_and(|e| e.contains("still downloading")));
+    }
 
     /// A GeoLens dataset's 1,500 features, served in two pages.
     fn serve() -> String {

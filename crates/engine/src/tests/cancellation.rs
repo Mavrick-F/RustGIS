@@ -111,6 +111,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("raster.change", json!({"before": dem, "after": "dem_later", "method": "difference"})),
         ("raster.index", json!({"layer": dem, "index": "ndvi", "nir": 1, "red": 1})),
         ("raster.process", json!({"layer": dem, "operation": "resample", "factor": 4})),
+        ("raster.process", json!({"layer": dem, "operation": "clip", "polygon": "Squares"})),
         ("imagery.mosaic", json!({"name": "Valley"})),
         ("raster.rasterize", json!({"layer": "Squares", "field": "name", "cellSize": 0.0005, "path": out("burned.tif")})),
         ("raster.mosaic", json!({"inputs": ["dem_later", out("tile.tif"), dem], "path": out("mosaic.tif")})),
@@ -648,6 +649,8 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     read(&s, "info.chart", &json!({"layer": "Cities", "group": "adm0name", "statistic": "sum", "field": "pop_max", "scope": "view"}));
     // The whole layer, with no rows to mark: it looks at Cancel as it tallies them.
     read(&s, "info.chart", &json!({"layer": "Cities", "group": "adm0name"}));
+    read(&s, "data.profile", &json!({"layer": "Cities"}));
+    read(&s, "data.explore", &json!({"layer": "Cities"}));
     read(&s, "data.similar", &json!({"layer": "Cities", "row": 0, "fields": ["pop_max"], "count": 2}));
     // Network routing builds the graph and searches off the UI thread, checking Cancel throughout.
     let river_ends = s
@@ -860,11 +863,13 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("a5Aggregate", json!({"system": "H3", "input": "Cities", "resolution": 3})),
         ("a5Grid", json!({"system": "H3", "resolution": 3, "area": "Input Layer", "input": "Countries"})),
         ("joinField", json!({"target": "Cities", "joinTable": "ranks", "targetField": "name", "joinField": "name"})),
+        ("setValuesToNull", json!({"input": "Cities", "values": "1"})),
         ("merge", json!({"inputs": ["Countries", "Squares"], "attributes": true})),
         ("polygonToLine", json!({"input": "Countries"})),
         ("featureEnvelopeToPolygon", json!({"input": "Countries"})),
         ("splitLineAtVertices", json!({"input": "Rivers"})),
         ("unsplitLine", json!({"input": "Rivers"})),
+        ("bendLines", json!({"input": "Rivers"})),
         ("exportFeatures", json!({"input": "Cities", "where": "pop_max > 0"})),
         ("checkGeometry", json!({"input": "Countries"})),
         ("repairGeometry", json!({"input": "Countries"})),

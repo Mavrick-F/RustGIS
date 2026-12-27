@@ -454,11 +454,13 @@ impl GpkgSource {
                 return Err(stopped());
             }
             let mut builder = builder.borrow_mut();
-            let (cost, encode) = builder.push_cost(&row.geometry, &row.attrs);
+            let Feature { id, geometry, attrs, zm } = row;
+            let shape = crate::Shape::try_of_feature(geometry, zm).map_err(|_| stopped())?;
+            let (cost, encode) = builder.push_cost(&shape, &attrs);
             if !take(cost.saturating_add(decoder).saturating_add(encode)) {
                 return Err(stopped());
             }
-            builder.push(row.id, row.geometry, row.attrs, allowance.get().saturating_sub(decoder), stopped)?;
+            builder.push(id, shape, attrs, allowance.get().saturating_sub(decoder), stopped)?;
             held.set(builder.held_bytes());
             Ok(())
         };
@@ -527,7 +529,14 @@ fn add(out: &mut Batch, from: Batch) {
             crate::source::unread_dates_by(into, k, n);
         }
     }
-    out.notes.extend(from.notes);
+    for note in from.notes.into_vec() {
+        match note.tally.as_deref() {
+            Some(crate::loss::Tally { counted: crate::loss::Counted::InfiniteZm, count, .. }) => {
+                out.notes.count_infinite_zm(count.unwrap_or(0));
+            }
+            _ => out.notes.push(note),
+        }
+    }
 }
 
 #[cfg(test)]

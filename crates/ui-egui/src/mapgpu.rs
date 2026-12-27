@@ -1552,14 +1552,16 @@ pub(crate) struct SceneBuffers {
     pub reach: f64,
 }
 
-/// A live raster tile layer of a scene: its name, its tiles, its opacity, and the open guard its
+/// A live raster tile layer of a scene: its name, its tiles, its opacity, the open guard its
 /// layer kept, which placing its tiles for each frame runs under (#4005).
-pub type LiveLayer = (String, rustgis_engine::render::rustgis_tiles::Spec, f32, rustgis_engine::data::open_guard::Kept);
+pub type LiveLayer = (String, rustgis_engine::render::rustgis_tiles::Spec, f32, rustgis_engine::data::open_guard::Kept, u32);
 
 /// The live layer a scene's command places for each frame, if it is one ([`DrawCmd::LiveTiles`]).
 fn live_layer(cmd: &DrawCmd) -> Option<LiveLayer> {
     match cmd {
-        DrawCmd::LiveTiles { name, spec, opacity, open_guard, .. } => Some((name.clone(), spec.clone(), *opacity, open_guard.clone())),
+        DrawCmd::LiveTiles { index, name, spec, opacity, open_guard, .. } => {
+            Some((name.clone(), spec.clone(), *opacity, open_guard.clone(), *index))
+        }
         _ => None,
     }
 }
@@ -1571,6 +1573,9 @@ pub(crate) struct LiveFrame {
     pub layers: Vec<Vec<TileQuad>>,
     /// Placement diagnostics, prefixed with their layer's name as in a full scene.
     pub tile_errors: Vec<String>,
+    /// The elevation tiles that drew nothing of the layers whose tiles have all come, as (kind,
+    /// notice) (`render::elevation_gap_notices`).
+    pub elevation: Vec<(String, rustgis_engine::data::loss::Note)>,
 }
 
 impl SceneBuffers {
@@ -1590,7 +1595,7 @@ impl SceneBuffers {
             )
         };
         if revision() != self.live_archive_revision {
-            return Some((LiveFrame { camera, layers: Vec::new(), tile_errors: Vec::new() }, false, true));
+            return Some((LiveFrame { camera, layers: Vec::new(), tile_errors: Vec::new(), elevation: Vec::new() }, false, true));
         }
         let view = rustgis_engine::render::View {
             width: self.size[0],
@@ -1601,14 +1606,18 @@ impl SceneBuffers {
         };
         let (mut pending, mut declined) = (false, false);
         let mut tile_errors = Vec::new();
+        let mut elevation = Vec::new();
         let layers = self
             .live
             .iter()
-            .map(|(name, spec, opacity, guard)| match guard.with(|| rustgis_engine::render::live_tiles(spec, *opacity, &view)) {
+            .map(|(name, spec, opacity, guard, index)| match guard.with(|| rustgis_engine::render::live_tiles(spec, *opacity, &view)) {
                 Some(l) => {
                     pending |= l.pending;
                     if let Some(error) = l.error {
                         tile_errors.push(format!("{name}: {error}"));
+                    }
+                    if !l.pending {
+                        elevation.extend(rustgis_engine::render::elevation_gap_notices(*index as usize, name, &l.elevation));
                     }
                     l.quads
                 }
@@ -1619,9 +1628,9 @@ impl SceneBuffers {
             })
             .collect();
         if revision() != self.live_archive_revision {
-            return Some((LiveFrame { camera, layers: Vec::new(), tile_errors: Vec::new() }, false, true));
+            return Some((LiveFrame { camera, layers: Vec::new(), tile_errors: Vec::new(), elevation: Vec::new() }, false, true));
         }
-        Some((LiveFrame { camera, layers, tile_errors }, pending, declined))
+        Some((LiveFrame { camera, layers, tile_errors, elevation }, pending, declined))
     }
 }
 
@@ -2404,6 +2413,70 @@ mod tests {
         assert!(errors.iter().any(|e| e.contains(&refused)), "{errors:?}");
     }
 
+    /// A live layer's frame says the elevation tiles that drew nothing once they have all come,
+    /// under the kind a drawing of the whole map says them under (#5269).
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
+    fn a_live_layers_frame_says_its_elevation_gaps() {
+        use rustgis_engine::{
+            data::loss::LossCode,
+            map::{TileKind, TileLayer},
+            render,
+        };
+        use std::io::{Read, Write};
+        // No other test's fetcher answers for the server below.
+        let _turn = crate::fetching::turn();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let style = serde_json::json!({"version": 8,
+            "sources": {"dem": {"type": "raster-dem", "maxzoom": 0, "tiles": [format!("{base}/{{z}}/{{x}}/{{y}}.png")]}},
+            "layers": [{"id": "dem", "type": "raster", "source": "dem"}]})
+        .to_string();
+        std::thread::spawn(move || {
+            // The style and its one elevation tile.
+            for mut stream in server.incoming().take(2).flatten() {
+                let (mut request, mut part) = (Vec::new(), [0; 2048]);
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n @ 1..) = stream.read(&mut part) else { break };
+                    request.extend_from_slice(&part[..n]);
+                }
+                let (status, body) =
+                    if request.starts_with(b"GET /style.json ") { ("200 OK", style.as_str()) } else { ("500 Internal Server Error", "") };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let layer = TileLayer::new("Relief", TileKind::Style, format!("{base}/style.json"));
+        let scene = SceneBuffers {
+            draws: Vec::new(),
+            clear: [0.0; 4],
+            size: [128.0, 128.0],
+            ppp: 1.0,
+            has_images: false,
+            has_tiles: false,
+            tilt: None,
+            shown: std::sync::Mutex::new(Camera::world()),
+            camera_rev: std::sync::atomic::AtomicU64::new(0),
+            live: vec![(layer.name.clone(), render::tile_spec(&layer), 1.0, layer.open_guard.clone(), 3)],
+            tiles_live: true,
+            reach: 0.0,
+            live_archive_revision: render::rustgis_tiles::cache::archive_revision([]),
+        };
+        let mut said = Vec::new();
+        for _ in 0..200 {
+            let (frame, pending, _) = scene.live_frame(Camera::world()).unwrap();
+            said = frame.elevation;
+            if !said.is_empty() {
+                assert!(!pending);
+                break;
+            }
+            render::rustgis_tiles::cache::wait(std::time::Duration::from_millis(100));
+        }
+        let [(kind, note)] = said.as_slice() else { panic!("{said:?}") };
+        assert!(kind.ends_with("\x003\0Relief"), "{kind:?}");
+        assert_eq!(note.loss, Some(LossCode::DroppedRasterTiles));
+        assert!(note.text.starts_with("Relief: 1 raster tile in view"), "{}", note.text);
+    }
+
     #[test]
     fn live_archive_pixels_cannot_outlive_their_scenes_credits() {
         use rustgis_engine::{
@@ -2422,7 +2495,7 @@ mod tests {
             tilt: None,
             shown: std::sync::Mutex::new(Camera::world()),
             camera_rev: std::sync::atomic::AtomicU64::new(0),
-            live: vec![(layer.name.clone(), render::tile_spec(&layer), 1.0, layer.open_guard.clone())],
+            live: vec![(layer.name.clone(), render::tile_spec(&layer), 1.0, layer.open_guard.clone(), 0)],
             tiles_live: true,
             reach: 0.0,
             live_archive_revision: revision,

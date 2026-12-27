@@ -1641,17 +1641,24 @@ pub fn clear() {
 }
 
 /// Forgets everything, as [`clear`], when a login the downloads use without a binding of their
-/// own (Earthdata, ArcGIS, Copernicus) ends, or a sign-in may replace it. A read under way that
-/// answers after this is not kept either, as [`login_gone`] does for a service login.
+/// own (Earthdata, ArcGIS, Copernicus, Earth Engine, S3) or an S3 endpoint ends, or a sign-in may replace it. A read
+/// under way that answers after this is not kept either, as [`login_gone`] does for a service
+/// login.
 pub fn sign_out() {
     // Before the clear: an answer that lands between the two is dropped, one before goes with it.
     SIGNED_OUT.fetch_max(crate::mbtiles::next_epoch(), Ordering::SeqCst);
     clear();
 }
 
+/// A sign-out recorded and its clear not yet run: what a read landing between the two sees.
+#[cfg(test)]
+pub(crate) fn record_sign_out() {
+    SIGNED_OUT.fetch_max(crate::mbtiles::next_epoch(), Ordering::SeqCst);
+}
+
 /// Whether a read asked for at `asked_at` (an [`mbtiles::epoch`](crate::mbtiles::epoch)) began
 /// before the latest [`sign_out`].
-fn signed_out_since(asked_at: u64) -> bool {
+pub(crate) fn signed_out_since(asked_at: u64) -> bool {
     asked_at < SIGNED_OUT.load(Ordering::SeqCst)
 }
 
@@ -3641,6 +3648,14 @@ mod native {
             for a in all.iter().filter(|a| crate::address::ip_reach(a.ip()).within(ceiling)) {
                 kept.push(*a);
             }
+            if let Some(first_reach) = kept.first().map(|a| crate::address::ip_reach(a.ip())) {
+                // IPv4 first within each reach group: ureq only tries another address while
+                // connecting, so a dual-stack host whose IPv6 connection opens and then stalls (a
+                // path MTU black hole) would use the whole time limit without ever trying its IPv4
+                // address (#5665). Keeping the first eligible address's reach group first preserves
+                // ReachConnector's reach preference on mixed local/public answers.
+                kept.sort_by_key(|a| (crate::address::ip_reach(a.ip()) != first_reach, !a.is_ipv4()));
+            }
             if kept.is_empty() {
                 let host = uri.host().unwrap_or_default();
                 let msg =
@@ -3692,6 +3707,48 @@ mod native {
                     }
                 }
             }
+        }
+    }
+
+    /// Dual-stack answers put IPv4 before IPv6 within each reach group, keeping the first
+    /// eligible address's reach group first and preserving DNS order within each family (#5665).
+    #[cfg(test)]
+    #[test]
+    fn resolver_orders_ipv4_before_ipv6_within_each_reach_group() {
+        use std::net::IpAddr;
+        use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+        #[derive(Debug)]
+        struct Answer(&'static [&'static str]);
+        impl Resolver for Answer {
+            fn resolve(
+                &self,
+                _: &ureq::http::Uri,
+                _: &ureq::config::Config,
+                _: ureq::unversioned::transport::NextTimeout,
+            ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+                let mut all = self.empty();
+                for address in self.0 {
+                    all.push(address.parse().unwrap());
+                }
+                Ok(all)
+            }
+        }
+        let uri = "http://mixed-dns.example/".parse().unwrap();
+        let config = config_builder(std::time::Duration::from_secs(1)).build();
+        let cases: &[(&[&str], &[&str])] = &[
+            (
+                &["[2001:db8::1]:80", "203.0.113.1:80", "[2001:db8::2]:80", "203.0.113.2:80", "[::1]:80", "127.0.0.1:80"],
+                &["203.0.113.1", "203.0.113.2", "2001:db8::1", "2001:db8::2", "127.0.0.1", "::1"],
+            ),
+            (&["[2001:db8::1]:80", "127.0.0.1:80", "203.0.113.1:80", "[::1]:80"], &["203.0.113.1", "2001:db8::1", "127.0.0.1", "::1"]),
+            (&["[2001:db8::1]:80", "127.0.0.1:80"], &["2001:db8::1", "127.0.0.1"]),
+            (&["[::1]:80", "203.0.113.1:80", "127.0.0.1:80"], &["127.0.0.1", "::1", "203.0.113.1"]),
+        ];
+        for (input, expected) in cases {
+            let kept = CheckedResolver { inner: Answer(input), public_only: false }.resolve(&uri, &config, Default::default()).unwrap();
+            let got: Vec<IpAddr> = kept.iter().map(|a| a.ip()).collect();
+            let expected: Vec<IpAddr> = expected.iter().map(|a| a.parse().unwrap()).collect();
+            assert_eq!(got, expected, "input={input:?}");
         }
     }
 
@@ -3917,6 +3974,25 @@ mod native {
         let got = fetch_answer(&explicit, "http://mixed-fixture.example/style.json", Reach::Local, false, &[]).unwrap();
         assert_eq!(got.bytes, b"tile");
         assert_eq!(got.origin.reach, Reach::Local);
+    }
+
+    /// Putting IPv4 before IPv6 keeps the first DNS reach group first through ReachConnector.
+    #[cfg(test)]
+    #[test]
+    fn mixed_dns_ipv4_preference_keeps_public_reach_first() {
+        let _turn = super::turn();
+        let base = super::tests::serve(vec!["HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntile".into()]);
+        let listener = base.strip_prefix("http://").unwrap().parse().unwrap();
+        let answers = vec![
+            "[2001:db8::1]:80".parse().unwrap(),
+            "127.0.0.1:80".parse().unwrap(),
+            "203.0.113.1:80".parse().unwrap(),
+            "[::1]:80".parse().unwrap(),
+        ];
+        let explicit = fixture_answers(answers, listener, false, false);
+        let got = fetch_answer(&explicit, "http://mixed-ipv4-first.example/style.json", Reach::Local, false, &[]).unwrap();
+        assert_eq!(got.bytes, b"tile");
+        assert_eq!(got.origin.reach, Reach::Public);
     }
 
     /// A public hop narrows both GET and HEAD before redirected local DNS can connect.
@@ -9321,6 +9397,62 @@ Connection: close
         wait(timeout);
         server.join().unwrap();
         assert!(matches!(get(&url, Want::Json), State::Ready(p) if matches!(p.as_ref(), Payload::Json(v) if v["read"] == 1)));
+        clear();
+    }
+
+    /// Starting, replacing or ending a signing S3 login forgets what was read before it (#5701).
+    /// So does an anonymous one with its own endpoint, which says where an address is read from;
+    /// one without reads what no connection reads.
+    #[test]
+    fn what_an_ended_s3_login_read_is_forgotten() {
+        use crate::s3::{Connection, Credentials};
+        let _turn = turn();
+        let login = |name: &str, key: Option<&str>| Connection {
+            name: name.into(),
+            endpoint: None,
+            region: String::new(),
+            buckets: vec!["ended-login".into()],
+            credentials: key.map(|key| Credentials { access_key_id: key.into(), secret_access_key: "secret".into(), session_token: None }),
+        };
+        let url = "s3://ended-login/read.json";
+        let read = || store_from(url, Entry::Ready(Arc::new(Payload::Json(serde_json::json!({}))), 2, None), crate::address::Reach::Local);
+        let (name, binding) = ("ended-login", "00000000000057a1");
+
+        read();
+        crate::s3::connect(login(name, Some("FIRSTKEY"))).unwrap();
+        assert!(peek(url).is_none(), "read before the first login");
+        read();
+        crate::s3::connect(login(name, Some("FIRSTKEY"))).unwrap();
+        assert!(peek(url).is_some(), "the same login again changes nothing");
+        crate::s3::connect(login(name, Some("OTHERKEY"))).unwrap();
+        assert!(peek(url).is_none(), "other keys");
+        read();
+        assert!(crate::s3::disconnect(name));
+        assert!(peek(url).is_none(), "disconnected");
+
+        read();
+        crate::s3::connect_saved(login(name, Some("FIRSTKEY")), binding, "c1").unwrap();
+        assert!(peek(url).is_none(), "read before a saved login");
+        read();
+        crate::s3::connect_saved(login(name, Some("OTHERKEY")), binding, "c1").unwrap();
+        assert!(peek(url).is_none(), "a saved login with other keys");
+        read();
+        crate::s3::connect_saved(login("ended-login-renamed", Some("OTHERKEY")), binding, "c1").unwrap();
+        assert!(peek(url).is_none(), "a saved login under another name");
+        assert!(crate::s3::disconnect("ended-login-renamed"));
+
+        read();
+        crate::s3::connect(login(name, None)).unwrap();
+        assert!(peek(url).is_some(), "an anonymous connection starting");
+        assert!(crate::s3::disconnect(name));
+        assert!(peek(url).is_some(), "an anonymous connection ending");
+
+        let elsewhere = Connection { endpoint: Some("http://127.0.0.1:9".into()), ..login(name, None) };
+        crate::s3::connect(elsewhere).unwrap();
+        assert!(peek(url).is_none(), "an anonymous endpoint starting");
+        read();
+        assert!(crate::s3::disconnect(name));
+        assert!(peek(url).is_none(), "an anonymous endpoint ending");
         clear();
     }
 
