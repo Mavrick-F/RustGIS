@@ -1909,11 +1909,8 @@ impl Layer {
             self.dataset
                 .features
                 .rows()
-                .filter_map(|f| match f.geometry()? {
-                    Geometry::Polygon(p) => Some(p.iter().flatten().map(Vec::len).sum::<usize>()),
-                    Geometry::Line(p) => Some(p.iter().map(Vec::len).sum::<usize>()),
-                    _ => None,
-                })
+                .filter(|f| matches!(f.kind(), Some(rustgis_data::GeometryType::Polygon | rustgis_data::GeometryType::Polyline)))
+                .map(rustgis_data::RowRef::coord_count)
                 .fold(0usize, usize::saturating_add)
         });
         vertices <= merge::room(merge::BYTES_PER_THIN_VERTEX)
@@ -2415,8 +2412,8 @@ impl Layer {
         };
         self.projected = std::sync::Arc::new(projected);
         let drawn = self.projected_cache();
-        let extents = std::sync::Arc::new(drawn.iter().map(|g| g.map_or(Extent::EMPTY, Geometry::extent)).collect());
-        let vertices = drawn.iter().flatten().map(lod::thinnable).sum();
+        let extents = std::sync::Arc::new((0..drawn.len()).map(|row| drawn.extent(row)).collect());
+        let vertices = drawn.thinnable();
         (self.projected_extents, self.projected_vertices) = (extents, vertices);
         if !self.projected_own {
             let copy =
@@ -2642,7 +2639,7 @@ impl Layer {
                     lod::thin_budgeted(shapes, t, budget)
                 };
                 // The saving counts against every vertex the copy holds, points included.
-                let all: usize = shapes.iter().flatten().map(lod::vertices).sum();
+                let all: usize = shapes.vertices();
                 let copy = copy.filter(|c| {
                     let kept: usize = c.iter().flatten().map(lod::vertices).sum();
                     (kept as f64) <= all as f64 * (1.0 - lod::MIN_SAVING)
