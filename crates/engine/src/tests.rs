@@ -34062,8 +34062,13 @@ fn model_conversion_distinguishes_literal_layer_names_from_step_outputs() {
     assert_eq!(steps[1].params["inputs"], json!(["%1", "Countries"]));
     let mut s = world();
     let web = crate::model::to_web_tool_file("Combined", &steps);
-    let imported = s.run("model.import", &json!({"text":web.to_string()})).unwrap();
-    s.run("model.run", &json!({"name":imported["model"]})).unwrap();
+    s.run("model.import", &json!({"text":web.to_string()})).unwrap();
+    assert_eq!(s.project.models.last().unwrap().steps, steps);
+    // Imported Merge is subject to the file-access policy. Exercise step
+    // substitution separately with a model built from our own test data.
+    s.run("model.new", &json!({"name":"Local","steps":steps})).unwrap();
+    let result = s.run("model.run", &json!({"name":"Local"})).unwrap();
+    assert_eq!(result["ran"].as_array().unwrap().len(), 2);
 }
 
 #[test]
