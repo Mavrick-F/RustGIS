@@ -214,8 +214,8 @@ mod tests {
 
     #[test]
     fn clocks_change_on_the_right_sundays() {
-        assert_eq!(Clocks::of("Europe/Helsinki").at(day("20250330"), 9000), 12600);
         let day = |t: &str| Date::parse(t).unwrap();
+        assert_eq!(Clocks::of("Europe/Helsinki").at(day("20250330"), 9000), 12600);
         let us = Clocks::of("America/Chicago");
         assert_eq!(us, Clocks::NorthAmerica);
         // They went forward on 9 March 2025 and back on 2 November 2025.
