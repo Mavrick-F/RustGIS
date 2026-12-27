@@ -77,8 +77,8 @@ pub(super) fn write_features(
             Err(Redo::MultiPoints) => multi_points = Some(true),
             Err(Redo::Mixed) => mixed = true,
             Err(Redo::Renumber) => keep_ids = false,
-            Ok((layout, extent)) => {
-                register(&tx, &layout, extent, pinned, replaced_stamp.take().as_deref())?;
+            Ok((layout, held)) => {
+                register(&tx, &layout, &held, pinned, replaced_stamp.take().as_deref())?;
                 let previous = replaced.take();
                 let declaration_changes = previous.as_ref().map_or_else(Default::default, |previous| match &previous.declarations {
                     Some(before) => changed_declarations(&tx, &layout.table, before),

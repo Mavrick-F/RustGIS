@@ -662,9 +662,13 @@ fn mosaic_coverage(
                 }
             }
             CoverageDatatype::Float => {
-                let Some(samples) = decode_float_coverage_tile(blob, matrix.tile_width, matrix.tile_height, &tiff_limits) else {
-                    broken += 1;
-                    continue;
+                let samples = match decode_float_coverage_tile(blob, matrix.tile_width, matrix.tile_height, &tiff_limits) {
+                    Ok(Some(samples)) => samples,
+                    Ok(None) => {
+                        broken += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 };
                 decoded += 1;
                 for py in py0..py1 {
@@ -1105,17 +1109,21 @@ fn decode_integer_coverage_tile(blob: &[u8], expected_w: u32, expected_h: u32, l
     }
 }
 
-fn decode_float_coverage_tile(blob: &[u8], expected_w: u32, expected_h: u32, limits: &tiff::decoder::Limits) -> Option<Vec<f64>> {
-    let mut dec = tiff::decoder::Decoder::new(Cursor::new(blob)).ok()?.with_limits(limits.clone());
-    let (w, h) = dec.dimensions().ok()?;
+fn decode_float_coverage_tile(blob: &[u8], expected_w: u32, expected_h: u32, limits: &tiff::decoder::Limits) -> Result<Option<Vec<f64>>> {
+    let Ok(dec) = tiff::decoder::Decoder::new(Cursor::new(blob)) else { return Ok(None) };
+    let mut dec = dec.with_limits(limits.clone());
+    let Ok((w, h)) = dec.dimensions() else { return Ok(None) };
     if w != expected_w || h != expected_h {
-        return None;
+        return Ok(None);
     }
-    if !matches!(dec.colortype().ok()?, tiff::ColorType::Gray(_)) {
-        return None;
+    let Ok(colortype) = dec.colortype() else { return Ok(None) };
+    if !matches!(colortype, tiff::ColorType::Gray(_)) {
+        return Ok(None);
     }
-    let expected = (w as usize).checked_mul(h as usize)?;
-    let out: Vec<f64> = match dec.read_image().ok()? {
+    let Some(expected) = (w as usize).checked_mul(h as usize) else { return Ok(None) };
+    super::geotiff::refuse_oversized_webp_chunks(&mut dec, limits.intermediate_buffer_size)?;
+    let Ok(decoded) = dec.read_image() else { return Ok(None) };
+    let out: Vec<f64> = match decoded {
         tiff::decoder::DecodingResult::F32(v) => v.into_iter().map(f64::from).collect(),
         tiff::decoder::DecodingResult::F64(v) => v,
         tiff::decoder::DecodingResult::U16(v) => v.into_iter().map(f64::from).collect(),
@@ -1124,9 +1132,9 @@ fn decode_float_coverage_tile(blob: &[u8], expected_w: u32, expected_h: u32, lim
         tiff::decoder::DecodingResult::I8(v) => v.into_iter().map(f64::from).collect(),
         tiff::decoder::DecodingResult::U32(v) => v.into_iter().map(f64::from).collect(),
         tiff::decoder::DecodingResult::I32(v) => v.into_iter().map(f64::from).collect(),
-        _ => return None,
+        _ => return Ok(None),
     };
-    (out.len() == expected).then_some(out)
+    Ok((out.len() == expected).then_some(out))
 }
 
 fn err(e: rusqlite::Error) -> DataError {
@@ -1684,5 +1692,57 @@ mod tests {
         let r = read_path(&path, Some("f")).unwrap();
         assert_eq!((r.value(0, 0, 0), r.nodata, r.in_physical_units), (Some(1.5), Some(-9999.0), false));
         assert!(r.lost.iter().any(|n| n.loss == Some(LossCode::DroppedValue) && n.text.contains("weren't applied")), "{:?}", r.lost);
+    }
+
+    /// A 16 × 16 grayscale TIFF whose only strip is a WebP image declaring a 65,535 × 65,535
+    /// canvas.
+    fn webp_frame_tile() -> Vec<u8> {
+        let entries: [(u16, u16, u32); 9] = [
+            (256, 3, 16),    // ImageWidth
+            (257, 3, 16),    // ImageLength
+            (258, 3, 8),     // BitsPerSample
+            (259, 3, 50001), // Compression: WebP
+            (262, 3, 1),     // PhotometricInterpretation: BlackIsZero
+            (273, 4, 128),   // StripOffsets
+            (277, 3, 1),     // SamplesPerPixel
+            (278, 3, 16),    // RowsPerStrip: one strip
+            (279, 4, 48),    // StripByteCounts
+        ];
+        let mut file = b"II*\0".to_vec();
+        file.extend(8u32.to_le_bytes());
+        file.extend((entries.len() as u16).to_le_bytes());
+        for (tag, kind, value) in entries {
+            file.extend(tag.to_le_bytes());
+            file.extend(kind.to_le_bytes());
+            file.extend(1u32.to_le_bytes());
+            file.extend(if kind == 3 { u32::from(value as u16) } else { value }.to_le_bytes());
+        }
+        file.extend(0u32.to_le_bytes());
+        file.resize(128, 0);
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8X".to_vec();
+        webp.extend(10u32.to_le_bytes());
+        webp.extend([0u8; 4]);
+        for _ in 0..2 {
+            webp.extend_from_slice(&65_534u32.to_le_bytes()[..3]);
+        }
+        webp.extend(b"VP8 ");
+        webp.extend(10u32.to_le_bytes());
+        webp.extend([0u8; 3]);
+        webp.extend([0x9d, 0x01, 0x2a]);
+        webp.extend(16_383u16.to_le_bytes());
+        webp.extend(16_383u16.to_le_bytes());
+        let riff_size = (webp.len() as u32 - 8).to_le_bytes();
+        webp[4..8].copy_from_slice(&riff_size);
+        assert_eq!(webp.len(), 48);
+        file.extend(webp);
+        file
+    }
+
+    #[test]
+    fn a_float_coverage_tile_with_an_oversized_webp_frame_is_refused_with_its_reason() {
+        let mut limits = tiff::decoder::Limits::default();
+        limits.intermediate_buffer_size = 256 << 20;
+        let e = decode_float_coverage_tile(&webp_frame_tile(), 16, 16, &limits).unwrap_err().to_string();
+        assert!(e.contains("a strip or tile of 65535 × 65535 pixels is too large to read"), "{e}");
     }
 }

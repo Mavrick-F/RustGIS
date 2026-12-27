@@ -179,7 +179,7 @@ fn hold(
         let input = ChunkInput { header: header.reader(), chunk: &chunk };
         let mut decoder = Decoder::new(crate::raster::geotiff::reader(input).map_err(err)?).map_err(err)?.with_limits(limits());
         decoder.seek_to_image(l.ifd).map_err(err)?;
-        let mut lerc = crate::raster::lerc::Table::default();
+        let mut lerc = crate::raster::lerc::Table::from_chunks(&l.offsets, &l.counts);
         while !stop.load(Ordering::Relaxed) {
             check()?;
             let index = next.fetch_add(1, Ordering::Relaxed);

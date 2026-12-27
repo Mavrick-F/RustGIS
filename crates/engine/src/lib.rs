@@ -1701,6 +1701,9 @@ pub struct Session {
     pub(crate) rerun_told: Vec<usize>,
     /// While a plugin command runs again: the errors its earlier runs said, not said again.
     pub(crate) rerun_said: Vec<String>,
+    /// While one command adds several things that each say the same of its parameters
+    /// ([`Session::saying_once`]), what it has said, which isn't said again.
+    pub(crate) said_once: Option<std::collections::HashSet<String>>,
     /// While plugin commands whose downloads are in run again: the downloads they wait for, still
     /// theirs though the commands are out of `plugin_retries` until each has run.
     pub(crate) rerun_requests: Vec<u64>,
@@ -1779,6 +1782,10 @@ pub struct Session {
     /// Full-resolution spectral points read by a script worker, consumed without live file I/O.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) points_ahead: Option<cmd::imagery::PointsAhead>,
+    /// Saved project model snapshots recorded on a worker copy for `model.run` replay (#5877),
+    /// kept separate from `tools_ahead` so tool fallback does not drop model-change guards.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) models_ahead: Option<cmd::workflows::ModelsAhead>,
     /// Trailing `layer.addSql` queries prepared by a script worker past its copy-ahead prefix,
     /// consumed by line number when the live script reaches each line (#4846).
     #[cfg(not(target_arch = "wasm32"))]
@@ -2319,6 +2326,7 @@ impl Session {
             rerun_landed: Vec::new(),
             rerun_told: Vec::new(),
             rerun_said: Vec::new(),
+            said_once: None,
             rerun_requests: Vec::new(),
             retry_tries: 0,
             retry_run: 0,
@@ -2352,6 +2360,8 @@ impl Session {
             zones_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             points_ahead: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            models_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             sql_ahead: std::collections::VecDeque::new(),
             requests_into: None,
@@ -4715,6 +4725,16 @@ impl Session {
         self.notice(text.into(), if error { Severity::Error } else { Severity::Info });
     }
 
+    /// Runs `run` saying each notice that isn't a loss or an error once, however many times it
+    /// is given.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn saying_once<R>(&mut self, run: impl FnOnce(&mut Session) -> R) -> R {
+        let outer = self.said_once.replace(Default::default());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
+        self.said_once = outer;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
     /// A notice about a file or database write that has committed, not a pending delivery or
     /// an in-memory edit. It follows the ordinary redaction, bounds and diagnostics path, but
     /// survives a later enclosing command's rollback.
@@ -5412,6 +5432,14 @@ impl Session {
             return;
         }
         let error = severity == rustgis_data::diagnostics::Severity::Error;
+        // Errors and losses are never left out: they are counted.
+        if !error
+            && loss.is_none()
+            && let Some(said) = &mut self.said_once
+            && !said.insert(text.as_str().to_string())
+        {
+            return;
+        }
         if let Some(held) = &mut self.held_notices {
             // Every one: the queue cuts what it keeps when they are relayed, after it has counted them.
             held.push(Notice {
@@ -5825,7 +5853,8 @@ impl Session {
         if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
             self.mark_unsaved();
         }
-        let kept = self.keep_read_rows(&mut cur);
+        let mut kept = self.keep_read_rows(&mut cur);
+        kept.extend(self.keep_drawn_geometry(&cur));
         let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.redo.push((
             cur,
@@ -5874,7 +5903,8 @@ impl Session {
         if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
             self.mark_unsaved();
         }
-        let kept = self.keep_read_rows(&mut cur);
+        let mut kept = self.keep_read_rows(&mut cur);
+        kept.extend(self.keep_drawn_geometry(&cur));
         let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.undo.push((
             cur,
@@ -6076,6 +6106,30 @@ impl Session {
             l.touch_geometry();
         }
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// After undo or redo swaps the project: the layers that have the geometry they had before the
+    /// swap, the same shapes in the same rows at the same revision in the same coordinate system,
+    /// as when the step changed values alone. Their geometry isn't marked changed, so what drawing
+    /// made of it (projected and simplified copies, boxes) is kept, the newer copies `before`'s
+    /// layer holds taken; what drawing makes of values is keyed by the rows, which the swap
+    /// changed. Rasters and layers read in place ([`Self::keep_read_rows`]) aren't among them.
+    /// Returns their instance ids.
+    fn keep_drawn_geometry(&mut self, before: &Project) -> Vec<u64> {
+        let mut kept = Vec::new();
+        for l in self.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).filter(|l| l.raster.is_none() && !l.is_streamed()) {
+            let id = l.instance_id();
+            if let Some(old) = before.maps.iter().flat_map(|m| &m.layers).find(|o| o.instance_id() == id)
+                && old.raster.is_none()
+                && old.geometry_rev == l.geometry_rev
+                && old.dataset.coord_crs() == l.dataset.coord_crs()
+                && old.dataset.features.shares_geometry(&l.dataset.features)
+            {
+                l.adopt_cache(old);
+                kept.push(id);
+            }
+        }
+        kept
     }
 
     /// After undo or redo swaps the project: a layer read in place whose source reads as it did

@@ -621,6 +621,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_blocking_walk_signs_nothing_in_a_context_marked_unsigned() {
+        let _turn = crate::cache::turn();
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());

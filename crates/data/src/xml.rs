@@ -383,6 +383,14 @@ impl LeftOut {
         self.tracked == 0 && !self.overflowed
     }
 
+    pub(crate) fn tracks(&self, place: &str, name: &str) -> bool {
+        self.counts.get(place).is_some_and(|by_name| by_name.contains_key(name))
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.tracked >= MAX_LEFT_OUT_KINDS
+    }
+
     pub(crate) fn add(&mut self, place: &'static str, name: &str, count: usize) {
         if count == 0 {
             return;

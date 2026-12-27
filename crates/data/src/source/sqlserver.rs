@@ -1443,7 +1443,7 @@ impl SqlServerSource {
                 Some((f, lonlat, part)) => {
                     if Reproject::within(lonlat.as_ref(), req.extent.as_ref()) {
                         super::add_unread_dates(&mut out.unread_dates, &unread);
-                        part_kept += usize::from(super::split::push(&mut sink, f, part, body, held)?);
+                        part_kept += usize::from(super::split::push(&mut sink, f, part, body, held, false)?);
                     }
                 }
             }

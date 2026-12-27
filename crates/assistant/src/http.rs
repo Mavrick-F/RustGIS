@@ -40,15 +40,15 @@ fn send_with(req: &HttpRequest, timeout: std::time::Duration, mut on_chunk: Opti
     } else {
         timeout
     };
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         // Models can think for minutes on a hard request.
         .timeout_global(Some(http_timeout))
         .http_status_as_error(false)
         // An API key is never sent on to another address.
         .max_redirects(0)
         .tls_config(rustgis_engine::data::http::tls_config())
-        .build()
-        .into();
+        .build();
+    let agent = rustgis_engine::data::http::agent(config);
     let ua = concat!("RustGIS/", env!("CARGO_PKG_VERSION"));
     let result = match (req.method, &req.body) {
         ("POST", body) => {
