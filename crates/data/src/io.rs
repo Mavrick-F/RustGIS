@@ -8839,7 +8839,10 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     let mut out = Vec::new();
     // The layers that count toward [`MAX_ZIP_LAYERS`]: a Shapefile another layer is picked over is
     // only named, so it hides no picked layer behind it.
+    #[cfg(not(target_arch = "wasm32"))]
     let held = |out: &[ZipLayerRead]| out.iter().filter(|r| !matches!(r, ZipLayerRead::Unpicked { .. })).count();
+    #[cfg(target_arch = "wasm32")]
+    let held = |out: &[ZipLayerRead]| out.len();
     // Members that couldn't be read are skipped, and said in the first layer's report.
     let mut skipped: Vec<String> = left_inside.into_inner();
     // Shapefiles picked to be read in place but read from the archive, each with why.
