@@ -3456,9 +3456,11 @@ const MODEL_LAYER_LISTS: &str = "model-layer-lists";
 /// Older graph runners join wired names with semicolons. An unavailable tool
 /// may also take a list, so keep the boundary until its ports can be checked.
 fn takes_list(tool: &str, port: &str) -> bool {
-    rustgis_analysis::resolve_published(tool).is_none_or(|resolved| {
-        resolved.spec().params.iter().any(|p| p.name == port && crate::model::port_kind(p.kind).is_some_and(|(_, many)| many))
-    })
+    let Some(resolved) = rustgis_analysis::resolve_published(tool) else {
+        // Command payloads such as a legend's layer order are not tool inputs.
+        return crate::cmd::spec(tool).is_none();
+    };
+    resolved.spec().params.iter().any(|p| p.name == port && crate::model::port_kind(p.kind).is_some_and(|(_, many)| many))
 }
 
 fn wired_lists<'a>(
@@ -6383,6 +6385,7 @@ mod tests {
         };
         let chart = json!({"kind": "chart"});
         let samples: Vec<(&[&str], &str, Value)> = vec![
+            (&["model-layer-lists"], "model.new", json!({"steps":[{"tool":"merge","params":{"inputs":["First;Second"]}}]})),
             (&["ascii-grid-crs"], "layer.addData", json!({"path": "grid.asc", "crs": "EPSG:32630"})),
             (&["geotiff-crs"], "layer.addData", json!({"path": "local.tif", "crs": "EPSG:31255"})),
             (&["scan-exif"], "layer.addData", json!({"path": "photo.jpg", "as": "scan"})),
