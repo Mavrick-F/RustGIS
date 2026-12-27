@@ -795,7 +795,9 @@ fn shared_layer_name(project: &rustgis_engine::project::Project, name: &str) -> 
     project.maps.len() > 1 && project.maps.iter().filter(|m| m.layer_by_name(name).is_some()).nth(1).is_some()
 }
 
-fn selected_layer(app: &RustGisApp, name: &str) -> Option<(u64, u64)> {
+/// A renamed input must still identify exactly one layer on the active map
+/// when Run is requested, when queued work starts and when results land.
+pub(crate) fn selected_layer(app: &RustGisApp, name: &str) -> Option<(u64, u64)> {
     let map = app.session.map();
     let mut matches = map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name));
     let layer = matches.next()?;
@@ -837,7 +839,7 @@ fn run_model(app: &mut RustGisApp) {
         let selected = selected_layer(app, name);
         let changed = match binding {
             Some(confirmed) => selected != Some(*confirmed),
-            None => app.mb.missing_nodes.layers.contains(&node.id) || shared_layer_name(&app.session.project, name),
+            None => selected.is_none() || app.mb.missing_nodes.layers.contains(&node.id) || shared_layer_name(&app.session.project, name),
         };
         if changed {
             let warning = input_recovery(app, name, true);
@@ -3281,15 +3283,48 @@ mod tests {
         }
     }
 
-    #[test]
-    fn renamed_inputs_reject_a_replacement_before_run_and_at_landing() {
+    fn renamed_buffer(duplicate_first: bool) -> RustGisApp {
         let mut app = places_model();
+        // Exercise both first-match orders, independent of sample layer order.
+        app.session.map_mut().layers.sort_by_key(|l| (l.name == "Rivers") != duplicate_first);
         open(&mut app, Some("Places")).unwrap();
         let input = app.mb.graph.nodes[0].id.clone();
         let buffer = app.mb.add(&Add::Tool("buffer"), pos2(220.0, 0.0));
         app.mb.connect(&input, &buffer, "input", false).unwrap();
         keep_result(&mut app.mb, &buffer);
         app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        app
+    }
+
+    #[test]
+    fn renamed_input_rejects_a_same_map_duplicate_before_run() {
+        let mut app = renamed_buffer(true);
+        app.run("layer.rename", json!({"layer":"Rivers","name":"Towns"})).unwrap();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
+        let layers = app.session.map().layers.len();
+        run_model(&mut app);
+        assert!(app.mb.log.iter().any(|(line, _)| line.contains("unique layer")), "{:?}", app.mb.log);
+        assert_eq!(app.session.map().layers.len(), layers);
+    }
+
+    #[test]
+    fn renamed_input_rejects_a_same_map_duplicate_at_landing() {
+        let mut app = renamed_buffer(false);
+        follow_layer_renames(&mut app);
+        app.reads_off_frame = true;
+        run_model(&mut app);
+        assert!(app.mb.waiting);
+        app.session.run("layer.rename", &json!({"layer":"Rivers","name":"Towns"})).unwrap();
+        let layers = app.session.map().layers.len();
+        finish_model_run(&mut app);
+        assert!(app.mb.log.iter().any(|(line, _)| line.contains("model input changed")), "{:?}", app.mb.log);
+        assert_eq!(app.session.map().layers.len(), layers);
+    }
+
+    #[test]
+    fn renamed_inputs_reject_a_replacement_before_run_and_at_landing() {
+        let mut app = renamed_buffer(false);
         follow_layer_renames(&mut app);
         let replace = |app: &mut RustGisApp, source: &str| {
             app.session.run("layer.remove", &json!({"layer":"Towns"})).unwrap();

@@ -732,7 +732,7 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
         return Err(Gone::Map);
     }
     if let Some(Completion::Designer(_, inputs)) = &asked.then
-        && inputs.iter().any(|(name, id)| app.session.map().layer_by_name(name).is_none_or(|layer| layer.instance_id() != *id))
+        && inputs.iter().any(|(name, id)| crate::modeldesigner::selected_layer(app, name) != Some((asked.map, *id)))
     {
         return Err(Gone::ModelInput);
     }
