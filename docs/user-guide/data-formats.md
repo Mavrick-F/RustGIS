@@ -443,7 +443,7 @@ Scripts use `service.import {"url":"…","name":"My OGC Layer"}` and
 | --- | --- | --- |
 | WMS 1.1.1 / 1.3.0 | Named layers offered in Web Mercator or in a coordinate system RustGIS can transform (an EPSG code, CRS:84) | A layer of GetMap images (PNG when the service offers it, else JPEG): one picture of the view, or tiles; see [One picture of the view, or tiles](#one-picture-of-the-view-or-tiles) and [Services in other coordinate systems](#services-in-other-coordinate-systems) |
 | WMTS | Layers whose tile matrix set is Web Mercator's pyramid, or a tile matrix set in a coordinate system RustGIS can transform | A tile layer from the tile template (or KVP GetTile) |
-| WFS 1.1 / 2.0 | Feature types | Their features downloaded as GeoJSON, following next links. Without a next link, WFS 1.x reads only the first response (requested limit: 50,000) and gives an incomplete-read notice when the server's reported `totalFeatures` exceeds the features read or, without a total, when the requested limit is reached. A server may cap this response below the requested limit. WFS 2.0 verifies the hits total and uses offset requests when needed, up to 100,000 features or more on a computer with more memory; unknown totals, repeated offset pages, repeated feature ids across offset pages (ignored, and counted), possible overlap between pages of rows without ids, and interrupted reads produce a notice. If the first offset is rejected with HTTP 400 and the schema identifies one candidate sort field, WFS 2.0 retries from the start in that order. It keeps the original rows unless the first sorted page has usable boundary values and at least as many distinct features. The read stops with a notice if a boundary value is missing or unusable, or if a sort value spans two pages |
+| WFS 1.1 / 2.0 | Feature types | Their features downloaded as GeoJSON, following next links. Without a next link, WFS 1.x reads only the first response (requested limit: 50,000) and gives an incomplete-read notice when the server's reported `totalFeatures` exceeds the features read or, without a total, when the requested limit is reached. A server may cap this response below the requested limit. WFS 2.0 verifies the hits total and uses offset requests when needed, up to 100,000 features or more on a computer with more memory; unknown totals, repeated offset pages, repeated feature ids across offset pages (ignored, and counted), possible overlap between pages of rows without ids, and interrupted reads produce a notice. If the first offset is rejected with HTTP 400 and the schema identifies one candidate sort field, WFS 2.0 retries from the start in that order. It keeps the original rows unless the first sorted page has usable boundary values and at least as many distinct features. The read stops with a notice if a boundary value is missing or unusable, or if a sort value spans two pages. A `sortBy` parameter in the service address is carried into each feature type's requests, KVP `GetFeature` next links and offset pages; if the server refuses it on the first request for a feature type, RustGIS drops it for that layer, carries on without it, and notes that the address's sort wasn't applied (if refused after rows are already read, those rows are kept and the read stops with a notice). When unsorted WFS 2.0 offset pages repeat feature ids and end short of the reported total, RustGIS checks the feature type's schema and makes one ordered second pass from the start to fetch any missing ids, keeping the rows already read and noting why if any are still missing |
 | OGC API Features | Collections | Their items downloaded as GeoJSON, following the service's `next` pages up to 100,000 features, or more on a computer with more memory (see Environments in the analysis guide; a command such as `service.add` waits a minute at most) |
 | OGC API Tiles | Collections' map and vector tiles; a landing page's dataset map tiles | A tile layer in WebMercatorQuad, from the tile template the tileset advertises (its `item` link; `…/tiles/WebMercatorQuad/{z}/{y}/{x}`, the usual path, when that can't be read), keeping the tiles link's query (a token), map tiles in the server's image format, vector tiles drawn layer by layer in colours of their own |
 | WCS 1.0 / 2.0 (a 1.1 service is asked in 1.0) | Coverages, with their bounds | A raster: GetCoverage of the map's view within the coverage's bounds (or its whole extent: `"bbox": "full"`), as a GeoTIFF in the coverage's own projected system when RustGIS reads it, else in EPSG:4326, at most 2048 pixels on a side |
@@ -989,9 +989,9 @@ the same system when adding the file back.
 
 GeoJSON and TopoJSON keep the heights of their vertices: the third number of a position
 is its height, 0 is a height, and a vertex without one has none. A number past the third has no
-meaning there, so it is dropped, with a notice. A GeoPackage, a FlatGeobuf and a GeoParquet keep
-heights and measures, read whole or in place, and Save Edits writes them back to a GeoPackage table
-declared with them. Every other format is read in x and y only. When such a source has Z or M values
+meaning there, so it is dropped, with a notice. A GeoPackage, a FlatGeobuf, a GeoParquet and a
+PostGIS table keep heights and measures, read whole or in place, and Save Edits writes them back to a
+GeoPackage or PostGIS table with a place for them. Every other format is read in x and y only. When such a source has Z or M values
 (heights or measures), adding
 it says they were dropped, and exporting or converting the layer (or exporting a standalone table that
 holds geometry), or sharing it as a web map, web layer or OGC API Features, says what's written
@@ -999,16 +999,14 @@ lacks them. A project keeps the heights and measures its features have, and GeoJ
 from it (an export, copied text, a web layer, OGC API Features, a tool or plugin given its
 features) has each vertex's height as the third number of its position; a vertex without one has
 two (GDAL, and programs that read through it, take such a vertex in a line or polygon with other
-heights as at 0, which an export says). GeoPackage, FlatGeobuf and GeoParquet 2.0 hold both, and a vertex without a value
+heights as at 0, which an export says). GeoPackage, FlatGeobuf, GeoParquet 2.0 and PostGIS hold both, and a vertex without a value
 is NaN there. GeoJSON and GeoParquet 1.1, which exports write unless 2.0 is asked for, have no place
 for measures, and the other formats are written in x and y: the export says how many features had
 values it left out.
-Shapefile, PostGIS, SQL Server, File Geodatabase, GeoJSON, KML
+Shapefile, SQL Server, File Geodatabase, GeoJSON, KML
 (altitudes other than 0), GML and CSV WKT columns are checked; sources read through GDAL or DuckDB
 aren't yet. GPX elevations and LiDAR heights are kept as fields, and a File
-Geodatabase multipatch's heights as `z_min` and `z_max`. Where a source doesn't declare its
-dimensions, only a sample is checked: the first 16 rows with a geometry of an unconstrained PostGIS
-column.
+Geodatabase multipatch's heights as `z_min` and `z_max`.
 
 An ArcGIS layer keeps the heights and measures its service gives, added whole or read by view.
 

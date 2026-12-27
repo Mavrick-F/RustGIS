@@ -9,6 +9,7 @@
 
 use super::remote::{self, Remote};
 use super::{Batch, FeatureSource, Reproject, Request, Sampler, SourceInfo, clamp_limit, stride};
+use crate::file_crs::FileCrs;
 use crate::raster::Crs;
 use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Shape, Value, Zm, wkb};
 use flatgeobuf::geozero::{self, ColumnValue, CoordDimensions, GeomProcessor, GeozeroGeometry, PropertyProcessor, ToWkb, wkb::WkbWriter};
@@ -1465,7 +1466,7 @@ pub fn write(ds: &crate::Dataset) -> Result<Vec<u8>> {
 /// the file saying `crs`.
 pub fn write_in(ds: &crate::Dataset, crs: Crs) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    write_features(&ds.name, ds.geometry_type, &ds.fields, crs, &mut out, &mut |add| ds.features.visit_row_chunks(add))?;
+    write_features(&ds.name, ds.geometry_type, &ds.fields, FileCrs::of(ds, crs), &mut out, &mut |add| ds.features.visit_row_chunks(add))?;
     Ok(out)
 }
 
@@ -1485,10 +1486,11 @@ pub(crate) fn write_features(
     name: &str,
     geometry_type: GeometryType,
     fields: &[Field],
-    crs: Crs,
+    crs: FileCrs,
     out: &mut dyn std::io::Write,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
 ) -> Result<usize> {
+    let crs = &crs;
     let mut holds = Holds::default();
     // Each run that starts again finds one of the three it didn't know of.
     for _ in 0..4 {
@@ -1560,7 +1562,7 @@ fn write_run(
     name: &str,
     geometry_type: GeometryType,
     fields: &[Field],
-    crs: Crs,
+    crs: &FileCrs,
     holds: Holds,
     out: &mut dyn std::io::Write,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
@@ -1576,7 +1578,7 @@ fn write_run(
             return Err(DataError::Unsupported("a table without geometry as FlatGeobuf (export it to CSV instead)".into()));
         }
     };
-    let wkt = crate::raster::wkt::to_wkt(crs);
+    let wkt = crs.wkt();
     let code = i32::from(crs.epsg());
     let options = FgbWriterOptions {
         crs: FgbCrs { org: (code > 0).then_some("EPSG"), code, wkt: wkt.as_deref(), ..Default::default() },
@@ -2193,7 +2195,7 @@ mod write_tests {
         ];
         let mut runs = 0;
         let mut out = Vec::new();
-        write_features("m", GeometryType::Point, &[], Crs::LonLat, &mut out, &mut |add| {
+        write_features("m", GeometryType::Point, &[], Crs::LonLat.into(), &mut out, &mut |add| {
             runs += 1;
             chunks.iter().try_for_each(|c| add(c))
         })
@@ -2205,7 +2207,7 @@ mod write_tests {
         assert_eq!(got, chunks.iter().flatten().filter_map(|f| f.geometry.clone()).collect::<Vec<_>>());
         let line = Feature::new(3, Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]])), vec![]);
         let with_line = [chunks[0].clone(), chunks[1].clone(), vec![line]];
-        let e = write_features("m", GeometryType::Point, &[], Crs::LonLat, &mut Vec::new(), &mut |add| {
+        let e = write_features("m", GeometryType::Point, &[], Crs::LonLat.into(), &mut Vec::new(), &mut |add| {
             with_line.iter().try_for_each(|c| add(c))
         });
         assert!(matches!(&e, Err(DataError::Format(m)) if m.contains("feature 3 of a point layer isn't a point")), "{e:?}");

@@ -244,7 +244,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     read is refused. `"grid"` takes a frame grid's options (`{"step": 5}`,
     `{"type": "measured"}`, `{"edges": ["bottom"]}`; a graticule takes no `crs`, `short` or `mgrs`,
     and a measured grid no `format` or `hemisphere`); the strips inside the frame follow its
-    labels, edges and `labelSize`, and without a graticule the default reference text names none
+    labels, edges and `labelSize`. A measured grid given no `step` keeps the round one the frame
+    draws (one past the widest a grid stores, 10,000,000 units, is picked again when drawn). The
+    reference text names the step drawn ("UTM grid: 1 km", or "Grid: 1 km" in another system),
+    which for a `step` too fine for the frame is the wider one drawn instead, and a system other
+    than the map's with it ("UTM grid (EPSG:32723): 1 km"); the answer's `grid` gives its `type`,
+    `crs` and `step` (and `stepY`, when given). Without a grid drawn (none asked, or a local
+    engineering drawing's measured grid) the reference names none
     (a `{grid}` you type reads `—`). `"scaleBar"` takes a scale bar's options
     (`{"units": "miles", "style": "line"}`), its box growing with a larger `textSize`. A `textSize` or `labelSize` you give is in points
     as written: unlike the defaults, it isn't scaled with the sheet.
@@ -263,9 +269,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     `"legendBox": "always"` keeps it white. A legend in a side column or on a card keeps its box
     (`legendBox` is `true`).
   - **Decimal comma**: `"decimal": ","` prints the graticule, scale bar and colorbar numbers and
-    `{scale}` with a decimal comma and points between thousands (`0,05`, `1:6.300.000`).
+    `{scale}` with a decimal comma and points between thousands (`0,05`, `1:6.300.000`). A legend's
+    Proportional Symbols values, Graduated Colors ranges and sizes by field take the decimal comma
+    only, as the legend writes no thousands separators (`9,5M`, `9999`).
     `layout.page={"decimal": ","}` sets it on any layout; `"."` restores decimal points.
-    This changes generated numbers, not numbers typed into text.
+    This changes generated numbers, not numbers typed into text. A classified raster's legend
+    labels keep their points.
   - **Language**: `"language": "pt"` or `"es"` writes the sheet's own words in Portuguese or
     Spanish: the two headings ("FONTES", "REFERÊNCIA CARTOGRÁFICA"), the reference lines
     ("Projeção: UTM fuso 24S"), the default credit ("Feito com o RustGIS · {date}") and `{date}`
@@ -288,7 +297,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     font (the title and headings bold, as drawn) and wrapped to their box, so none runs past it,
     and each box grows to hold them. `{projection}`, `{datum}` and
     `{grid}` are filled from the map when the layout is made. `{date}` and the other dynamic text
-    tokens stay live. The reference defaults to the projection, datum and graticule (the
+    tokens stay live. The reference defaults to the projection, datum and grid (the
     projection and datum alone with `"grid": "none"`), and the authorship to
     "Made with RustGIS · {date}" (`"author": ""` leaves it out). `headings` renames the two columns.
   - **The locator** (at the frame's top left unless the data is there): `"locator": "globe"` (a
@@ -832,7 +841,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     (white behind a dark text, dark behind a light one, each level by its own colour) unless picked,
     and its **Halo width** is how far it reaches beyond the letters (0 to 10 points, 1 by default).
     Every halo goes under the whole legend, so a wide one covers no text or patch. Patches, the
-    lines to nested marker sizes and web layers' legend pictures take none, and the columns and a
+    codes in them, the lines to nested marker sizes and web layers' legend pictures take none, and the columns and a
     **Fit** don't change. Turned off, the colour and width are kept. PDF and SVG keep it as vector.
   - **Layer names** (`"showLayerNames"`, on by default): off, the name over each layer's classes,
     and over a web layer's legend picture, is left off. A layer drawn in one symbol keeps its name
@@ -865,7 +874,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   - **Class labels** (`"classLabels"`, or the boxes in the Layers section): the legend's own text for a
     class, leaving the layer, the Layers pane and every other legend as they are:
     `layout.update {"element": 3, "classLabels": {"Roads": {"Primary": "Main roads"}}}`.
-    A class is named by the label the layer shows for it, a range or `<all other values>` included;
+    A class is named by the label the layer shows for it, a range or `<all other values>` included
+    (a range or number with its points, as the layer shows it, on a layout with a decimal comma too);
     its text is up to 200 characters. A text for the missing-value row shows when `"showNoData"` is
     on. Each entry replaces that class's text; `null` or `""` shows the layer's label again, a
     layer's `null` all of its own, and `{}` every layer's. A layer or class that isn't there is
@@ -930,15 +940,26 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     `"showCounts"` still writes the count after a title. A class with no title keeps its row as it
     was, and a hidden one shows none. At most 200 characters a title, for 1000 classes; more is
     refused, and so is a layer the map hasn't or a class its layer doesn't list. `null` or `{}`
-    takes off all a class has (a blank or `null` `"title"` takes off the title alone, keeping a
-    file's code and text), a layer's `null` or `{}` all of its classes', and `{}` the whole
+    takes off all a class has (a blank or `null` `"code"` or `"title"` takes off that one alone, and
+    one the command doesn't name stays), a layer's `null` or `{}` all of its classes', and `{}` the whole
     legend's. Sizes drawn one inside another (`"sizes": "nested"`) keep their labels, which is said
-    when the legend is drawn. Titles follow a renamed layer as its class labels do; when a class's
+    when the legend is drawn. Codes and titles follow a renamed layer as its class labels do; when a class's
     own label changes, its title waits for it under the old one, as its class label does. A project
     or layout file with such a legend lists it in its `requires`, and longer titles (past 200
-    characters), codes (past 20) and texts (past 1000) in one are cut on opening, and said. A code
-    or a text a file gives a class (`code`, `text`) is kept and not drawn, which is said on opening
-    it and when the legend is drawn.
+    characters), codes (past 20) and texts (past 1000) in one are cut on opening, and said. A
+    text a file gives a class (`text`) is kept and not drawn, which is said on opening it and when
+    the legend is drawn.
+  - **Class codes** (`"code"` in `"classDetails"`, set by commands): a map unit's code, written in the
+    middle of its class's patch:
+    `layout.update {"element": 3, "patchWidth": 24, "classDetails": {"Geology": {"Qa": {"code": "Qa", "title": "Alluvium"}}}}`.
+    It is black or white, whichever stands out more from the patch over the page's paper
+    or the legend's background (a map under a legend with no background isn't looked at), in the
+    labels' font and size, or smaller to fit inside the patch's outline; a class with a code and no title keeps its
+    label, or its `"classLabels"` text. At most 20 characters. One that would be written at less than
+    half the labels' size is left out: a larger patch (`"patchWidth"`, `"patchHeight"`) makes room for it. So is that
+    of a line or point row, which has no box to write it in (a line's can be given one, with
+    `"shape": "box"` in `"patches"`), and that of sizes drawn one inside another. What is left out is
+    said when the legend is drawn.
   - **Patches** (`"patches"`, or the colour button beside a class in the Layers section): a patch
     of the legend's own for a layer or a class, drawn in place of its symbol's colours while the map
     keeps the symbol, a white outline on white paper say:
@@ -1158,6 +1179,16 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.addElement={"kind":"line","x":20,"y":120,"length":200}` for a level line 200 mm long (`length`
   without `angle` follows `dir`, and is not given with `w` or `h`), or
   `layout.update={"element":7,"angle":-90}` to turn one.
+- **Curved lines and arrows**: a line or arrow can go round the map's content in a smooth curve
+  through 2 to 32 points, given by a command in millimetres from the page's top left:
+  `layout.addElement={"kind":"arrow","points":[[20,60],[45,30],[80,40]]}`. It passes through every
+  point, from the first (its start) to the last (its end), and each arrowhead follows the curve's
+  direction there. The points set its box, so they are not given with `x`, `y`, `w`, `h`, `dir`, `angle`
+  or `length`. Moving the box afterwards takes the curve with it; resizing it stretches the points
+  apart, and the box then closes on the curve through them. `layout.update` with `points` curves an
+  existing line or moves its points, and with `"points":null` makes it straight again, from its first
+  point to its last. A curved line has no **Angle** and no rotation handle. Colour, width, dash and
+  arrowheads work as on a straight one, and every export draws it.
 - **Text clipping**: the layout view and PNG, PDF and SVG exports warn when a text element or
   legend title runs off the page or loses lines to its box, or a text element has more lines than
   its height allows.

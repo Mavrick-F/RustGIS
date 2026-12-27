@@ -1225,7 +1225,11 @@ fn draw_page(
                         size,
                         text_size: *text_size,
                         sizes: *sizes,
-                        patch: Patch { shape: patch_shape.kept(), ..Patch::new(*patch_width, *patch_height) },
+                        patch: Patch {
+                            shape: patch_shape.kept(),
+                            paper: paper_under(layout, e),
+                            ..Patch::new(*patch_width, *patch_height)
+                        },
                         wrap: *wrap_width,
                         face: legend_face(*font, font_name.as_deref()),
                         styles: *styles,
@@ -1235,8 +1239,17 @@ fn draw_page(
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
                     let ink = color.unwrap_or(INK);
                     let rows = (&headings.list[..], Some(class_details));
-                    let (missing, fitted) =
-                        legend_headed(&mut pm, r, map, ((title, subtitle), *columns, *fit, rows), drawn, opts, ink, ppp);
+                    let (missing, fitted) = legend_headed(
+                        &mut pm,
+                        r,
+                        map,
+                        ((title, subtitle), *columns, *fit, rows),
+                        drawn,
+                        opts,
+                        ink,
+                        ppp,
+                        layout.decimal_comma,
+                    );
                     let missing = missing && on_canvas;
                     pending.legends |= missing;
                     // One leaving rows out, for an export to say ([`unfitted_legends`]).
@@ -1416,7 +1429,27 @@ fn draw_page(
             ElementKind::Ellipse { fill, outline, width, dash } => {
                 draw_ellipse(&mut pm, r, (*fill, *outline, *width, dash.as_ref()), ppp, Transform::identity());
             }
-            ElementKind::Line { color, width, dir, head, dash } => {
+            ElementKind::Line { color, width, head, dash, points, .. } if !points.is_empty() => {
+                let at = (r.x().into(), r.y().into(), r.width().into(), r.height().into());
+                let c = rustgis_map::layout::curve_drawn(points, at, ppp * PT_PER_MM, *width, *head);
+                let px = |(x, y): (f64, f64)| (x as f32, y as f32);
+                let stroke_w = ((*width as f32) * ppp as f32).max(0.5);
+                let mut pb = PathBuilder::new();
+                for (i, p) in c.shaft.iter().enumerate() {
+                    let (x, y) = px(*p);
+                    if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+                }
+                if let Some(p) = pb.finish() {
+                    let stroke = Stroke { width: stroke_w, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+                    let stroke = dashed(stroke, dash.as_ref(), ppp, &p);
+                    pm.stroke_path(&p, &paint(*color, 1.0), &stroke, Transform::identity(), None);
+                }
+                let head_len = c.head_len as f32;
+                for (tip, way) in c.heads {
+                    arrow_head(&mut pm, px(tip), px(way), (head_len, (head_len * 0.45).max(stroke_w)), *color);
+                }
+            }
+            ElementKind::Line { color, width, dir, head, dash, .. } => {
                 let [(x0, y0), (x1, y1)] = dir.ends((r.x().into(), r.y().into(), r.width().into(), r.height().into()));
                 let (a, b) = ((x0 as f32, y0 as f32), (x1 as f32, y1 as f32));
                 let stroke_w = ((*width as f32) * ppp as f32).max(0.5);

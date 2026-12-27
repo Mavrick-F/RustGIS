@@ -30,7 +30,7 @@ pub struct Reads {
     /// Add Data asked for while a project is read to open, by its parameters and optional
     /// completion: asked for once the project opens, in it ([`follow_open`]), or said not added if
     /// it doesn't.
-    after_open: Vec<(String, Value, Option<Completion>)>,
+    after_open: Vec<(String, Value, Option<Completion>, Option<std::path::PathBuf>)>,
     /// The start-up view (a shell's projection and extent) for the start-up project being read:
     /// set once it opens, as the start sets it, and dropped without a word if it doesn't.
     start_view: Vec<(String, Value)>,
@@ -423,8 +423,10 @@ fn run_presented(
                 | "style.importQgis"
                 | "raster.georeference"
                 | "edit.calculateGeometry"
+                | "select.all"
+                | "select.switch"
         )
-        || (matches!(command, "edit.convertField" | "edit.addField") && p.get("table").is_none_or(Value::is_null)))
+        || (matches!(command, "edit.convertField" | "edit.addField" | "select.byAttributes") && p.get("table").is_none_or(Value::is_null)))
     .then(|| app.session.layer_id(&p).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
     .flatten();
     let notice_mark = app.session.notice_mark();
@@ -712,6 +714,9 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "map.zoomFull") => tl_raw!("Full Extent"),
         (true, "layout.frameZoom") => tl_raw!("Zoom Frame"),
         (true, "select.byRadius") => tl_raw!("Select by Radius"),
+        (true, "select.byAttributes") => tl_raw!("Select By Attributes"),
+        (true, "select.all") => tl_raw!("Select All"),
+        (true, "select.switch") => tl_raw!("Switch Selection"),
         (true, "style.apply") => tl_raw!("Apply Style"),
         (true, "layer.pasteSymbology") => tl_raw!("Paste Symbology"),
         (true, "style.importQgis") => tl_raw!("Import QGIS Style"),
@@ -1311,10 +1316,15 @@ fn follow_open(app: &mut RustGisApp, was: u64) {
         }
         app.session.clear_history();
     }
-    for (command, p, then) in std::mem::take(&mut app.reads.after_open) {
+    for (command, p, then, folder) in std::mem::take(&mut app.reads.after_open) {
         // Asked for as it was, now in the opened project: Add Data read on its thread, as the
         // interface asks for it, the others by the route `run` gives them. A refusal says why itself.
-        let _ = if command == "layer.addData" { run_presented(app, "layer.addData", p, then, None, None) } else { app.run(&command, p) };
+        let _ = if command == "layer.addData" {
+            let path = p["path"].as_str().unwrap_or_default().to_string();
+            crate::layerchooser::unpacking_in(app, &path, folder, |app| run_presented(app, "layer.addData", p, then, None, None))
+        } else {
+            app.run(&command, p)
+        };
     }
 }
 
@@ -1325,7 +1335,12 @@ pub(crate) fn hold_for_open(app: &mut RustGisApp, command: &str, p: Value) -> Re
 }
 
 fn hold_for_open_with(app: &mut RustGisApp, command: &str, p: Value, then: Option<Completion>) -> Result<Value, String> {
-    app.reads.after_open.push((command.to_string(), p, then));
+    // A package keeps the folder chosen for this request while it waits (#5086).
+    #[cfg(not(target_arch = "wasm32"))]
+    let folder = p["path"].as_str().and_then(|path| app.session.package_folder_chosen(path));
+    #[cfg(target_arch = "wasm32")]
+    let folder = None;
+    app.reads.after_open.push((command.to_string(), p, then, folder));
     Ok(json!({"waiting": app.reads.after_open.len(), "afterOpen": true}))
 }
 
@@ -1360,7 +1375,7 @@ fn drop_after_open(app: &mut RustGisApp) {
         )
     };
     app.session.notify(text.clone(), false);
-    for (_, _, then) in dropped {
+    for (_, _, then, _) in dropped {
         not_run(app, then, text.clone());
     }
 }
@@ -3153,6 +3168,8 @@ mod tests {
                     json!({"layer": dem_id, "points": [[0.5, 0.5], [1.5, 1.5]]})
                 }
                 "raster.spectral" => json!({"layer": dem_id}),
+                "select.all" | "select.switch" => json!({"layer": 1}),
+                "select.byAttributes" => json!({"layer": 1, "where": "site = 1"}),
                 "style.apply" => json!({"layer": polygon_id, "name": "Areas"}),
                 _ => json!({}),
             };
@@ -5310,5 +5327,53 @@ mod tests {
         landed(&mut app, 60);
         let done = app.run("ui.taskRecord", json!({"name": "Full Task"})).unwrap();
         assert_eq!(done["recording"], false);
+    }
+
+    /// Selections that prepare no worker work (unfiltered `select.all` / `select.switch`,
+    /// standalone-table `select.byAttributes`, and invalid SQL) still execute inline immediately
+    /// even while another background read is running.
+    #[test]
+    fn inline_selections_do_not_queue_behind_busy_readjob() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let cities = app.session.map().layer_by_name("Cities").unwrap().id;
+        app.session.active_layer = Some(cities);
+        let mut tbl = rustgis_engine::data::Dataset::new(
+            "stats",
+            rustgis_engine::data::GeometryType::None,
+            vec![rustgis_engine::data::Field::new("n", rustgis_engine::data::FieldType::Integer)],
+        );
+        tbl.push(None, vec![rustgis_engine::data::Value::Int(1)]);
+        app.session.project.add_table(tbl);
+
+        // Start an unrelated background read so the read queue is busy.
+        assert_eq!(
+            run(&mut app, "table.statistics", json!({"layer": "Countries", "field": "name"})).unwrap()["started"],
+            "Column Statistics"
+        );
+        assert!(app.reads.waiting.is_empty());
+
+        // Unfiltered Select All completes immediately without queueing.
+        assert_eq!(app.run("select.all", json!({})).unwrap(), Value::Null);
+        assert!(app.reads.waiting.is_empty());
+        assert!(!app.session.map().layer(cities).unwrap().selection.is_empty());
+
+        // Unfiltered Switch Selection completes immediately without queueing.
+        assert_eq!(app.run("select.switch", json!({})).unwrap(), Value::Null);
+        assert!(app.reads.waiting.is_empty());
+        assert!(app.session.map().layer(cities).unwrap().selection.is_empty());
+
+        // Standalone-table Select By Attributes completes immediately without queueing.
+        assert_eq!(
+            app.run("select.byAttributes", json!({"table": "stats", "where": "n = 1"})).unwrap(),
+            json!({"selected": 1, "matched": 1})
+        );
+        assert!(app.reads.waiting.is_empty());
+
+        // Invalid SQL fails synchronously without queueing.
+        assert!(app.run("select.byAttributes", json!({"layer": "Cities", "where": "missing > 1"})).is_err());
+        assert!(app.reads.waiting.is_empty());
+
+        landed(&mut app, 60);
     }
 }

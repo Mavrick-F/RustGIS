@@ -759,7 +759,9 @@ pub struct Layout {
     pub guides: Guides,
     /// Numbers its surrounds print (graticule, scale bar and colorbar labels, `{scale}`) take a
     /// decimal comma and a point between thousands (`0,05`, `1:6.300.000`), as maps in Portuguese,
-    /// Spanish, French or German do; off, the other way round.
+    /// Spanish, French or German do; off, the other way round. A legend's Graduated Colors,
+    /// Proportional Symbols and size-by numbers, written without thousands separators, take the
+    /// decimal comma only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub decimal_comma: bool,
     /// Its texts' `{date}` reads day first, `04/12/2026`, as Portuguese and Spanish sheets write it
@@ -1376,7 +1378,10 @@ impl Layout {
                 ElementKind::Rectangle { width, .. } | ElementKind::Ellipse { width, .. } => {
                     *width = finite_or(*width, 1.0).clamp(0.0, 50.0)
                 }
-                ElementKind::Line { width, .. } => *width = finite_or(*width, 1.0).clamp(0.1, 50.0),
+                ElementKind::Line { width, points, .. } => {
+                    *width = finite_or(*width, 1.0).clamp(0.1, 50.0);
+                    cut |= clamp_line_points(points);
+                }
                 // A picture's file `picture_source_kept` doesn't keep (only a hand-edited one) is
                 // dropped.
                 ElementKind::Picture { source, .. } if source.as_deref().is_some_and(|s| !picture_source_kept(s)) => *source = None,
@@ -1491,8 +1496,8 @@ pub struct LayoutRepairs {
     /// Elements kept with a value brought into range, a new id, a reference cleared, or a unit
     /// label's line breaks replaced.
     pub elements_adjusted: usize,
-    /// Elements with a name, text, polygon points, section lines, extent indicators, legend
-    /// exclusions, scale bar unit labels or legend labels cut to their limits, or map frame grids
+    /// Elements with a name, text, polygon or curve points, section lines, extent indicators,
+    /// legend exclusions, scale bar unit labels or legend labels cut to their limits, or map frame grids
     /// past the fourth left undrawn (the same element may count as adjusted too).
     pub elements_cut: usize,
     /// Elements removed: beyond the 500 a layout holds, or tied to a map frame it doesn't have.

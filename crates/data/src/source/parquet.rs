@@ -26,6 +26,7 @@ pub use table::{OVER_BUDGET, ParquetTable, TABLE_FORMAT};
 
 use super::remote::{self, Remote};
 use super::{Batch, FeatureSource, READ_AT_ONCE, Reproject, Request, Sampler, SourceInfo, clamp_limit};
+use crate::file_crs::FileCrs;
 use crate::raster::Crs;
 use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Shape, Value, ValueRef, Zm, wkb};
 use bytes::Bytes;
@@ -2789,8 +2790,9 @@ fn is_crs84(crs: &serde_json::Value) -> bool {
             && crs.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.contains("CRS84"))
 }
 
-/// The EPSG code of a GeoParquet `crs` (PROJJSON); absent means OGC:CRS84 (longitude/latitude).
-fn crs_code(crs: Option<&serde_json::Value>) -> Option<u32> {
+/// The top-level EPSG code of a GeoParquet `crs` (PROJJSON), without descending into a compound
+/// system's components; absent means OGC:CRS84 (longitude/latitude) or an uncoded definition.
+fn crs_id_code(crs: Option<&serde_json::Value>) -> Option<u32> {
     let crs = crs?;
     if crs.is_null() {
         return None;
@@ -2811,6 +2813,24 @@ fn crs_code(crs: Option<&serde_json::Value>) -> Option<u32> {
         // OGC:CRS84 is longitude/latitude.
         _ => None,
     }
+}
+
+/// The EPSG code of a GeoParquet `crs` (PROJJSON) for placing coordinates; absent means OGC:CRS84
+/// (longitude/latitude). A compound system without a code of its own uses its horizontal part's
+/// top-level code (never recursing further).
+fn crs_code(crs: Option<&serde_json::Value>) -> Option<u32> {
+    let crs = crs?;
+    if crs.is_null() {
+        return None;
+    }
+    if crs.get("id").is_some() {
+        return crs_id_code(Some(crs));
+    }
+    // Not a compound system in another, which a file could nest.
+    let non_horizontal = |part: &&serde_json::Value| {
+        matches!(part.get("type").and_then(|t| t.as_str()), None | Some("VerticalCRS" | "TemporalCRS" | "CompoundCRS"))
+    };
+    crs_id_code(crs.get("components")?.as_array()?.iter().find(|part| !non_horizontal(part)))
 }
 
 /// The bbox covering's leaf columns: the declared `covering.bbox`, else a `<geometry>_bbox` or
@@ -4329,8 +4349,10 @@ pub fn write(ds: &crate::Dataset) -> Result<Vec<u8>> {
 /// As [`write`], for a dataset whose coordinates are in `crs`, which the geometry column's `crs`
 /// says ([`projjson`]); refused for a system it can't say.
 pub fn write_in(ds: &crate::Dataset, crs: Crs) -> Result<Vec<u8>> {
-    write_features(ds.geometry_type, &ds.fields, crs, Vec::new(), &mut |add| ds.features.visit_rows_by(WRITE_GROUP_ROWS, add))
-        .map(|(bytes, _, _)| bytes)
+    write_features(ds.geometry_type, &ds.fields, FileCrs::of(ds, crs), Vec::new(), &mut |add| {
+        ds.features.visit_rows_by(WRITE_GROUP_ROWS, add)
+    })
+    .map(|(bytes, _, _)| bytes)
 }
 
 /// The GeoParquet `crs` (PROJJSON) of a system other than longitude/latitude, which GeoParquet
@@ -4344,7 +4366,7 @@ pub(crate) fn projjson(crs: Crs) -> Option<serde_json::Value> {
     }
     let text = terrio_crs::SpatialRef::from_epsg(code).ok()?.to_projjson().ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    (crs_code(Some(&value)) == Some(code)).then_some(value)
+    (crs_id_code(Some(&value)) == Some(code)).then_some(value)
 }
 
 /// Why a GeoParquet can't be written in `crs` ([`projjson`] has none for it).
@@ -4536,11 +4558,11 @@ pub fn values_note(ds: &crate::Dataset, target: &str) -> Option<crate::loss::Not
 pub(crate) fn write_features<W: std::io::Write + Send>(
     geometry_type: GeometryType,
     fields: &[Field],
-    crs: Crs,
+    crs: FileCrs,
     out: W,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
 ) -> Result<(W, Vec<usize>, Vec<crate::loss::Note>)> {
-    write_features_on(crate::threads::max(), ParquetLayout::default(), geometry_type, fields, crs, out, feed)
+    write_features_on(crate::threads::max(), ParquetLayout::default(), geometry_type, fields, &crs, out, feed)
 }
 
 /// [`write_features`], laid out as `layout` says.
@@ -4548,11 +4570,11 @@ pub(crate) fn write_features_laid<W: std::io::Write + Send>(
     layout: ParquetLayout,
     geometry_type: GeometryType,
     fields: &[Field],
-    crs: Crs,
+    crs: FileCrs,
     out: W,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
 ) -> Result<(W, Vec<usize>, Vec<crate::loss::Note>)> {
-    write_features_on(crate::threads::max(), layout, geometry_type, fields, crs, out, feed)
+    write_features_on(crate::threads::max(), layout, geometry_type, fields, &crs, out, feed)
 }
 
 /// [`write_features`] with a large row group's columns encoded on at most `threads` threads.
@@ -4561,7 +4583,7 @@ fn write_features_on<W: std::io::Write + Send>(
     layout: ParquetLayout,
     geometry_type: GeometryType,
     fields: &[Field],
-    crs: Crs,
+    crs: &FileCrs,
     out: W,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
 ) -> Result<(W, Vec<usize>, Vec<crate::loss::Note>)> {
@@ -4595,7 +4617,7 @@ pub(crate) fn write_layer<W: std::io::Write + Send>(
 ) -> Result<(W, Vec<usize>, Vec<crate::loss::Note>)> {
     let order =
         if layout.spatial_order() && ds.geometry_type != GeometryType::None { Some(crate::hilbert::order(&ds.features)?) } else { None };
-    write_groups_on(crate::threads::max(), layout, ds.geometry_type, &ds.fields, crs, out, &mut |geometry, add| {
+    write_groups_on(crate::threads::max(), layout, ds.geometry_type, &ds.fields, &FileCrs::of(ds, crs), out, &mut |geometry, add| {
         placing.visit_groups(ds, order.as_deref(), geometry, add)
     })
 }
@@ -4654,7 +4676,7 @@ fn write_groups_on<W: std::io::Write + Send>(
     laid: ParquetLayout,
     geometry_type: GeometryType,
     fields: &[Field],
-    crs: Crs,
+    crs: &FileCrs,
     out: W,
     feed: &mut dyn FnMut(bool, &mut dyn FnMut(&dyn GroupRows) -> Result<()>) -> Result<()>,
 ) -> Result<(W, Vec<usize>, Vec<crate::loss::Note>)> {
@@ -4675,10 +4697,11 @@ fn write_groups_on<W: std::io::Write + Send>(
     }
     let has_geom = geometry_type != GeometryType::None;
     // Before anything is written: a system the file couldn't say would be read as degrees.
-    let crs_json = match crs {
-        Crs::LonLat => None,
+    let crs_json = match (crs.crs(), crs.compound_projjson()) {
         _ if !has_geom => None,
-        other => Some(
+        (_, Some(compound)) => Some(compound.clone()),
+        (Crs::LonLat, None) => None,
+        (other, None) => Some(
             projjson(other).ok_or_else(|| DataError::Unsupported(format!(".parquet in {}: {}", other.label(), projjson_refusal(other))))?,
         ),
     };
@@ -5216,7 +5239,8 @@ mod tests {
         let v2 = ParquetLayout { version: GeoParquetVersion::V2_0, covering: None, spatial_order: None };
         for layout in [ParquetLayout::default(), v2] {
             let write = |threads| {
-                write_features_on(threads, layout, GeometryType::Point, &fields, Crs::LonLat, Vec::new(), &mut |add| add(&rows)).unwrap()
+                write_features_on(threads, layout, GeometryType::Point, &fields, &Crs::LonLat.into(), Vec::new(), &mut |add| add(&rows))
+                    .unwrap()
             };
             let (one, one_unfit, _) = write(1);
             let expected_unfit: Vec<usize> = [6_322, 0, 0, 4_091, 0, 0].into();
@@ -5292,7 +5316,8 @@ mod tests {
             let mut placing = if crs == utm { crate::io::Placing::held() } else { crate::io::Placing::converting(&to, true) };
             let layer = write_layer(&ds, crs, layout, &mut placing, Vec::new()).unwrap().0;
             let geometry_type = GeometryType::Polygon;
-            let from_features = write_features_laid(layout, geometry_type, &fields, crs, Vec::new(), &mut |add| add(&features)).unwrap().0;
+            let from_features =
+                write_features_laid(layout, geometry_type, &fields, crs.into(), Vec::new(), &mut |add| add(&features)).unwrap().0;
             GROUP_BYTES.with(|b| b.set(None));
             assert!(layer == from_features, "{case}: a layer in memory and its features wrote other files (bounded: {bounded})");
             layer
@@ -5319,7 +5344,7 @@ mod tests {
             Feature::new(2, Some(Geometry::Line(vec![vec![]])), Vec::new()),
             Feature::new(3, Some(Geometry::Line(vec![vec![c(1.5, 1.5)]])), Vec::new()),
         ];
-        let (bytes, _, _) = write_features(GeometryType::Polyline, &[], Crs::LonLat, Vec::new(), &mut |add| add(&rows)).unwrap();
+        let (bytes, _, _) = write_features(GeometryType::Polyline, &[], Crs::LonLat.into(), Vec::new(), &mut |add| add(&rows)).unwrap();
         let src = ParquetSource::open_bytes(bytes, "lines").unwrap();
         let (dataset, report) = super::super::read_area(&src, Extent::new(0.0, 0.0, 4.0, 4.0), None, false).unwrap();
         assert_eq!(dataset.features.len(), 1);
@@ -5332,7 +5357,7 @@ mod tests {
         use crate::{Coord, Geometry, loss::LossCode};
         let point = |id, x| Feature::new(id, Some(Geometry::Point(Coord::new(x, x))), Vec::new());
         for unlocated in [false, true] {
-            let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| {
+            let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat.into(), Vec::new(), &mut |add| {
                 add(&[point(1, 1.0)])?;
                 if unlocated {
                     add(&[point(2, 20.0), Feature::new(3, None, Vec::new())])?;
@@ -5357,7 +5382,7 @@ mod tests {
     #[test]
     fn url_area_refuses_an_oversized_match_set() {
         let point = |id, x| Feature::new(id, Some(crate::Geometry::Point(crate::Coord::new(x, x))), Vec::new());
-        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| {
+        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat.into(), Vec::new(), &mut |add| {
             add(&[point(1, 1.0), Feature::new(2, None, Vec::new())])?;
             add(&[point(3, 10.0)])?;
             add(&[point(4, 20.0)])
@@ -5380,7 +5405,7 @@ mod tests {
             .enumerate()
             .map(|(i, x)| Feature::new(i as u64 + 1, Some(Geometry::Point(Coord::new(x, x))), Vec::new()))
             .collect();
-        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| add(&rows)).unwrap();
+        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat.into(), Vec::new(), &mut |add| add(&rows)).unwrap();
         let source: Arc<dyn FeatureSource> = Arc::new(ParquetSource::open_bytes(bytes, "points").unwrap());
         let req = Request { extent: Some(Extent::new(0.5, 0.5, 2.5, 2.5)), limit: 1, own: None };
         let error = source.read_complete_extent(&req).unwrap_err().to_string();
@@ -5395,7 +5420,7 @@ mod tests {
         use crate::{Coord, Geometry};
         let fields = [Field::new("text", FieldType::Text)];
         let row = |id, x| Feature::new(id, Some(Geometry::Point(Coord::new(x, x))), vec![Value::Text("x".repeat(56 << 10))]);
-        let (bytes, _, _) = write_features(GeometryType::Point, &fields, Crs::LonLat, Vec::new(), &mut |add| {
+        let (bytes, _, _) = write_features(GeometryType::Point, &fields, Crs::LonLat.into(), Vec::new(), &mut |add| {
             add(&[row(1, 1.0)])?;
             add(&[row(2, 2.0)])
         })
@@ -5413,7 +5438,7 @@ mod tests {
         let point = |id, x| Feature::new(id, Some(Geometry::Point(Coord::new(x, x))), Vec::new());
         let missing = Feature::new(3, None, Vec::new());
         let empty = Feature::new(5, Some(Geometry::MultiPoint(Vec::new())), Vec::new());
-        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| {
+        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat.into(), Vec::new(), &mut |add| {
             add(&[point(1, 1.0)])?;
             add(&[point(2, 10.0), missing.clone()])?;
             add(&[point(4, 20.0), empty.clone()])?;
@@ -5439,7 +5464,7 @@ mod tests {
         let rows: Vec<_> = (1..=64)
             .map(|id| Feature::new(id, Some(Geometry::Point(Coord::new(id as f64 / 64.0, 1.0))), vec![Value::Int(7); fields.len()]))
             .collect();
-        let (bytes, _, _) = write_features(GeometryType::Point, &fields, Crs::LonLat, Vec::new(), &mut |add| add(&rows)).unwrap();
+        let (bytes, _, _) = write_features(GeometryType::Point, &fields, Crs::LonLat.into(), Vec::new(), &mut |add| add(&rows)).unwrap();
         let budget = (rows.len() * fields.len() * std::mem::size_of::<Value>() + (32 << 10)) as u64;
         let source = ParquetSource::open_bytes(bytes, "wide").unwrap().with_decoded_bytes(budget);
         let read = |west| source.read_complete_extent(&Request { extent: Some(Extent::new(west, 0.5, 1.0, 1.5)), ..Request::all() });
@@ -6660,7 +6685,7 @@ mod tests {
     #[test]
     fn native_statistics_are_preferred_to_a_covering() {
         let feature = |id, x| Feature::new(id, point(x, x), Vec::new());
-        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| {
+        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat.into(), Vec::new(), &mut |add| {
             add(&[feature(1, 1.0)])?;
             add(&[feature(2, 20.0), feature(3, 2.0)])
         })
@@ -6809,7 +6834,7 @@ mod tests {
         let polygon = Feature::new(7, Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
         let v2 = |covering| ParquetLayout { version: GeoParquetVersion::V2_0, covering, spatial_order: None };
         for (crs, layout) in [(Crs::LonLat, v2(None)), (utm, v2(None)), (Crs::LonLat, v2(Some(true)))] {
-            let (bytes, _, _) = write_features_laid(layout, GeometryType::Point, &[], crs, Vec::new(), &mut |add| {
+            let (bytes, _, _) = write_features_laid(layout, GeometryType::Point, &[], crs.into(), Vec::new(), &mut |add| {
                 add(&[point(1, 1.0), point(2, 2.0)])?;
                 add(&[line.clone(), empty.clone(), Feature::new(5, None, Vec::new()), polygon.clone()])?;
                 add(&[Feature::new(6, None, Vec::new())])

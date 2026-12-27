@@ -22,8 +22,8 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
     let mut out = Dataset::new(name, first.geometry_type, vec![]);
     out.crs = first.crs;
     out.crs_incomplete = layers.iter().any(|ds| ds.crs_incomplete);
-    // Polygons on the left of their rings where every input's source says so (#1354).
-    out.polygon_on_left = layers.iter().all(|ds| ds.polygon_on_left);
+    // Polygons on the left of their rings where the source of every input that adds rows says so (#1354).
+    out.polygon_on_left = names.iter().zip(&layers).filter(|(name, _)| !inputs.is_empty_selection(name)).all(|(_, ds)| ds.polygon_on_left);
     let mut pace = crate::control::Pace::default();
     let side_loss = if out.polygon_on_left { None } else { ring_side_loss(&names, &layers, inputs, &mut pace)? };
     let mut original_fields: Vec<Field> = Vec::new();
@@ -56,8 +56,15 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
         inputs.selection(name)
     };
     let n = layers.iter().enumerate().try_fold(0usize, |n, (i, ds)| {
+        let name = names.get(i).copied().unwrap_or("");
         let selection = selected(i);
-        let count = if selection.is_empty() { ds.features.len() } else { selection.iter().filter(|row| **row < ds.features.len()).count() };
+        let count = if inputs.is_empty_selection(name) {
+            0
+        } else if selection.is_empty() {
+            ds.features.len()
+        } else {
+            selection.iter().filter(|row| **row < ds.features.len()).count()
+        };
         n.checked_add(count).ok_or("Merge has too many features")
     })?;
     let no_memory = |e: TryReserveError| format!("Merge: not enough memory for {n} features: {e}");
@@ -65,6 +72,10 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
     // measures (#726): a layer without a geometry to give takes nothing from the others.
     let (mut z, mut m) = (true, true);
     for (i, ds) in layers.iter().enumerate() {
+        let name = names.get(i).copied().unwrap_or("");
+        if inputs.is_empty_selection(name) {
+            continue;
+        }
         let selection = selected(i);
         let all = 0..if selection.is_empty() { ds.features.len() } else { 0 };
         let (mut shaped, mut has_z, mut has_m) = (false, false, false);
@@ -72,7 +83,7 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
             if pace.stop(1) {
                 return Err(crate::control::Cancelled.into());
             }
-            shaped |= row.geometry().is_some();
+            shaped |= row.has_geometry();
             has_z |= row.zm().and_then(Zm::z).is_some();
             has_m |= row.zm().and_then(Zm::m).is_some();
             if has_z && has_m {
@@ -90,12 +101,16 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
     out.features.try_reserve_rows(n).map_err(no_memory)?;
     for (i, ds) in layers.iter().enumerate() {
         let mapping = mappings.get(i).ok_or("Merge field mapping is missing")?;
+        let name = names.get(i).copied().unwrap_or("");
+        if inputs.is_empty_selection(name) {
+            continue;
+        }
         let selection = selected(i);
         let all = 0..if selection.is_empty() { ds.features.len() } else { 0 };
         for row in selection.iter().copied().chain(all) {
             let Some(feature) = ds.features.row(row) else { continue };
             crate::control::check()?;
-            if feature.geometry().is_some_and(|g| g.kind() != first.geometry_type) {
+            if feature.kind().is_some_and(|k| k != first.geometry_type) {
                 return Err(format!("{}: a feature does not match the layer geometry type", ds.name));
             }
             let mut attrs = Vec::new();
@@ -142,33 +157,55 @@ fn ring_side_loss(
     inputs: &dyn Inputs,
     pace: &mut crate::control::Pace,
 ) -> Result<Option<rustgis_data::loss::LossMessage>, String> {
-    let (mut rings, mut left) = (0usize, Vec::new());
-    for (name, ds) in names.iter().zip(layers).filter(|(_, ds)| ds.polygon_on_left) {
+    let (mut rings, mut unchecked, mut left) = (0usize, 0usize, Vec::new());
+    // Reused from ring to ring: one longitude/latitude copy of a ring, at most.
+    let mut buf: Vec<Coord> = Vec::new();
+    for (name, ds) in names.iter().zip(layers) {
+        // A local engineering drawing has no poles to go around.
+        if !ds.ring_side_scan_applies() || inputs.is_empty_selection(name) {
+            continue;
+        }
         // The rows Merge copies: the selected ones, or all where none is.
         let selection = inputs.selection(name);
         let all = 0..if selection.is_empty() { ds.features.len() } else { 0 };
-        let mut changing = 0usize;
-        for i in selection.iter().copied().chain(all) {
-            let Some(Geometry::Polygon(polys)) = ds.features.geometry(i) else { continue };
-            for (n, ring) in polys.iter().flat_map(|rings| rings.iter().enumerate()) {
-                if pace.stop(ring.len().saturating_add(crate::control::PACE_WORK / 1024)) {
-                    return Err(crate::control::Cancelled.into());
-                }
-                changing += usize::from(rustgis_geom::loop_changes_side(ring, n > 0));
+        let scan =
+            ds.ring_side_scan(selection.iter().copied().chain(all), rustgis_data::RingSideRule::PerRing, &mut buf, |work| pace.stop(work));
+        match scan.stop {
+            None => {}
+            Some(rustgis_data::RingSideStop::Cancelled) => return Err(crate::control::Cancelled.into()),
+            Some(rustgis_data::RingSideStop::OutOfMemory(e)) => {
+                return Err(format!("Merge: not enough memory to check the rings of {name}: {e}"));
+            }
+            Some(rustgis_data::RingSideStop::Unconverted { held, why }) => {
+                return Err(format!("{}: its system ({}) can't be converted: {why}", ds.name, held.label()));
             }
         }
-        if changing > 0 {
-            rings += changing;
+        if scan.changing > 0 || scan.unchecked > 0 {
+            rings += scan.changing;
+            unchecked += scan.unchecked;
             left.push(*name);
         }
     }
-    Ok((rings > 0).then(|| rustgis_data::loss::LossMessage {
-        code: rustgis_data::loss::LossCode::DroppedRingSide,
-        text: format!(
-            "Merge: the sources of {} say their polygons lie on the left of their rings and the other inputs' don't, so the merged layer reads their {rings} ring(s) going around a pole as their smaller side",
-            left.join(", ")
-        ),
-    }))
+    if rings == 0 && unchecked == 0 {
+        return Ok(None);
+    }
+    let names = left.join(", ");
+    let text = if rings > 0 {
+        let least = if unchecked > 0 { "at least " } else { "" };
+        let apart = if unchecked > 0 {
+            format!("; {unchecked} ring(s) couldn't be checked: a place of theirs can't be converted to longitude/latitude")
+        } else {
+            String::new()
+        };
+        format!(
+            "Merge: the sources of {names} say their polygons lie on the left of their rings and the other inputs' don't, so the merged layer reads their {least}{rings} ring(s) going around a pole as their smaller side{apart}"
+        )
+    } else {
+        format!(
+            "Merge: the sources of {names} say their polygons lie on the left of their rings and the other inputs' don't, so whether their rings read as their smaller side is unknown: {unchecked} ring(s) have a place that can't be converted to longitude/latitude"
+        )
+    };
+    Ok(Some(rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedRingSide, text }))
 }
 
 enum CloneGeometryError {
@@ -231,12 +268,14 @@ mod tests {
     use super::*;
     use crate::control::Control;
     use rustgis_data::FieldType;
+    use rustgis_data::raster::Crs;
     use std::collections::HashMap;
 
     #[derive(Default)]
     struct MergeInputs {
         data: HashMap<String, Dataset>,
         selected: HashMap<String, Vec<usize>>,
+        empty: std::collections::HashSet<String>,
     }
 
     impl Inputs for MergeInputs {
@@ -246,6 +285,10 @@ mod tests {
 
         fn selection(&self, layer: &str) -> &[usize] {
             self.selected.get(layer).map(Vec::as_slice).unwrap_or(&[])
+        }
+
+        fn is_empty_selection(&self, layer: &str) -> bool {
+            self.empty.contains(layer)
         }
     }
 
@@ -280,6 +323,42 @@ mod tests {
         control.cancel();
         let _installed = crate::control::install(Some(control));
         assert_eq!(scan().unwrap_err(), crate::control::CANCELLED);
+    }
+
+    /// A layer held in a projected system is looked at in longitude/latitude too: the ring around
+    /// the pole held in a polar projection still reads back as its smaller side. A local
+    /// engineering drawing has no poles to go around.
+    #[test]
+    fn the_scan_for_the_side_on_the_left_looks_at_projected_layers_in_lonlat() {
+        let ring: Vec<Coord> = [0.0, -90.0, 180.0, 90.0, 0.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+        let mut polar = Dataset::new("caps", GeometryType::Polygon, vec![]);
+        polar.push(Some(Geometry::Polygon(vec![vec![ring.clone()]])), vec![]);
+        polar.polygon_on_left = true;
+        polar.hold_in(Crs::Epsg(3413)).unwrap();
+        let inputs = MergeInputs::default();
+        let loss = ring_side_loss(&["caps"], &[&polar], &inputs, &mut crate::control::Pace::default()).unwrap();
+        assert!(loss.is_some_and(|l| l.text.contains("1 ring(s)")), "the ring around the pole loses its side");
+        // A local engineering drawing has no poles.
+        let mut drawing = Dataset::new("drawing", GeometryType::Polygon, vec![]);
+        drawing.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        drawing.polygon_on_left = true;
+        drawing.held_in = Crs::Engineering;
+        let unchanged = ring_side_loss(&["drawing"], &[&drawing], &inputs, &mut crate::control::Pace::default()).unwrap();
+        assert!(unchanged.is_none());
+    }
+
+    /// A layer held in a system that can't be converted is refused, not scanned as if its
+    /// coordinates were longitude/latitude.
+    #[test]
+    fn the_scan_for_the_side_on_the_left_refuses_a_system_it_cant_convert() {
+        let ring: Vec<Coord> = [0.0, -90.0, 180.0, 90.0, 0.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+        let mut odd = Dataset::new("odd", GeometryType::Polygon, vec![]);
+        odd.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        odd.polygon_on_left = true;
+        odd.held_in = Crs::Epsg(65535);
+        let inputs = MergeInputs::default();
+        let err = ring_side_loss(&["odd"], &[&odd], &inputs, &mut crate::control::Pace::default()).unwrap_err();
+        assert!(err.contains("its system (EPSG:65535) can't be converted"), "{err}");
     }
 
     #[test]
@@ -380,5 +459,66 @@ mod tests {
         assert!(err.contains("cancelled"), "{err}");
         assert_eq!(cancel_schema.looked(), 1);
         assert_eq!(cancel_schema.progress(), None);
+    }
+
+    #[test]
+    fn merge_zm_skips_empty_selection_input() {
+        let mut a = Dataset::new("A", GeometryType::Point, vec![]);
+        let zm = Zm::new(Some(vec![12.5]), Some(vec![3.25])).unwrap();
+        a.push_next_shape(Some(Shape::with_zm(Geometry::Point(Coord::new(0.0, 0.0)), zm).unwrap()), vec![]);
+        let mut b = Dataset::new("B", GeometryType::Point, vec![]);
+        b.push_next(Some(Geometry::Point(Coord::new(30.0, 0.0))), vec![]);
+
+        let mut inputs = MergeInputs {
+            data: HashMap::from([("A".to_string(), a), ("B".to_string(), b)]),
+            selected: HashMap::new(),
+            empty: std::collections::HashSet::from(["B".to_string()]),
+        };
+        let params = serde_json::json!({"inputs": ["A", "B"], "attributes": false});
+        let res = crate::run("merge", &inputs, &params).unwrap();
+        let Output::Layer(out) = res.output else { panic!("expected layer") };
+        assert_eq!(out.features.len(), 1);
+        assert_eq!(out.features.zm(0).and_then(Zm::z), Some(&[12.5][..]));
+        assert_eq!(out.features.zm(0).and_then(Zm::m), Some(&[3.25][..]));
+        assert!(res.losses.iter().all(|l| l.code != rustgis_data::loss::LossCode::DroppedZm));
+
+        inputs.empty.clear();
+        let res_both = crate::run("merge", &inputs, &params).unwrap();
+        let Output::Layer(out_both) = res_both.output else { panic!("expected layer") };
+        assert_eq!(out_both.features.len(), 2);
+        assert_eq!(out_both.features.zm(0), None);
+        assert!(res_both.losses.iter().any(|l| l.code == rustgis_data::loss::LossCode::DroppedZm));
+    }
+
+    /// A ring with a place that can't be given in longitude/latitude is counted apart, and the
+    /// note says the count is at least the rings that could be checked (#5990).
+    #[test]
+    fn a_ring_that_cant_be_checked_is_counted_apart() {
+        let cap: Vec<Coord> = [0.0, -90.0, 180.0, 90.0, 0.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+        let bad: Vec<Coord> =
+            [(10.0, 10.0), (1000.0, 10.0), (1000.0, 1000.0), (10.0, 10.0)].iter().map(|(x, y)| Coord::new(*x, *y)).collect();
+        let mut ds = Dataset::new("caps", GeometryType::Polygon, vec![]);
+        ds.push(Some(Geometry::Polygon(vec![vec![cap, bad.clone()]])), vec![]);
+        ds.polygon_on_left = true;
+        ds.held_in = Crs::Epsg(4269);
+        let inputs = MergeInputs::default();
+        let loss = ring_side_loss(&["caps"], &[&ds], &inputs, &mut crate::control::Pace::default()).unwrap().unwrap();
+        assert!(loss.text.contains("at least 1 ring(s)"), "{}", loss.text);
+        assert!(loss.text.contains("1 ring(s) couldn't be checked"), "{}", loss.text);
+        // No ring could be checked at all: the note still says so instead of staying silent.
+        let mut only = Dataset::new("odd", GeometryType::Polygon, vec![]);
+        only.push(Some(Geometry::Polygon(vec![vec![bad]])), vec![]);
+        only.polygon_on_left = true;
+        only.held_in = Crs::Epsg(4269);
+        let loss = ring_side_loss(&["odd"], &[&only], &inputs, &mut crate::control::Pace::default()).unwrap().unwrap();
+        assert!(loss.text.contains("whether their rings read as their smaller side is unknown: 1 ring(s)"), "{}", loss.text);
+        // A layer with no rings (or a selection with none) in an unconvertible system has nothing
+        // to report and does not fail the merge.
+        let mut empty = Dataset::new("empty", GeometryType::Polygon, vec![]);
+        empty.push(None, vec![]);
+        empty.push(Some(Geometry::Polygon(vec![])), vec![]);
+        empty.polygon_on_left = true;
+        empty.held_in = Crs::Epsg(65535);
+        assert!(ring_side_loss(&["empty"], &[&empty], &inputs, &mut crate::control::Pace::default()).unwrap().is_none());
     }
 }
