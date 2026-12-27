@@ -672,6 +672,7 @@ impl Search {
         }
         let candidate = Label { time, until, heading, home };
         let dominates = |a: Label, b: Label| a.time <= b.time && a.until >= b.until && (a.home == b.home || b.home == NONE);
+        let max_added = self.labels.len().saturating_mul(4).max(4096);
         let Some(first) = self.labels.get_mut(slot as usize) else { return Ok(()) };
         if dominates(*first, candidate) {
             return Ok(());
@@ -686,7 +687,7 @@ impl Search {
             if others.iter().any(|&l| dominates(l, candidate)) {
                 return Ok(());
             }
-            if self.added >= self.labels.len().saturating_mul(4).max(4096) {
+            if self.added >= max_added {
                 return Err(too_large());
             }
             self.added += 1;

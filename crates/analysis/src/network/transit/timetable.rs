@@ -86,7 +86,7 @@ impl Timetable {
         let mut running = 0;
         // Seven-day calls, plus a departure window of six hours and up to 24 hours of travel.
         // Frequencies can shift an entire week-long trip by up to a further week.
-        let mut left = rustgis_data::memory::planned(100_000, 150_000_000, 64);
+        let mut left = if cfg!(target_arch = "wasm32") { 12_000_000 } else { rustgis_data::memory::planned(100_000, 150_000_000, 64) };
         let mut reserve = |calls: usize, runs: usize| -> Result<()> {
             left = left
                 .checked_sub((calls + 4).saturating_mul(runs))
