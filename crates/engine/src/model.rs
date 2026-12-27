@@ -552,6 +552,19 @@ pub(crate) fn step_reference(part: &str) -> Option<usize> {
     part.strip_prefix('%').and_then(|n| n.parse().ok())
 }
 
+/// Text lists use semicolons. Array elements are already separate names.
+/// Leave values of other shapes in the tool parameters for normal validation.
+fn step_parts(value: &Value, many: bool) -> Option<impl Iterator<Item = &str>> {
+    let text = value.as_str();
+    let list = value
+        .as_array()
+        .filter(|items| many && !items.is_empty() && items.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())));
+    if text.is_none() && list.is_none() {
+        return None;
+    }
+    Some(text.into_iter().flat_map(move |v| port_parts(v, many)).chain(list.into_iter().flatten().filter_map(Value::as_str).map(str::trim)))
+}
+
 /// A graph from steps run in order (`%n` for step n's output): an input node for each layer
 /// the steps read, a tool node per step, laid out. Only [`checked_steps_to_graph`] calls it, which
 /// refuses steps past the graph's limits first.
@@ -566,8 +579,8 @@ pub(crate) fn steps_to_graph(steps: &[ModelStep]) -> ModelGraph {
         };
         let node = ModelNode { id: id.clone(), kind: ModelNodeKind::Tool, tool: Some(st.tool.clone()), ..Default::default() };
         for port in input_ports(&node) {
-            let Some(v) = params.get(port.id).and_then(Value::as_str).map(str::to_string) else { continue };
-            for part in port_parts(&v, port.many) {
+            let Some(parts) = st.params.get(port.id).and_then(|v| step_parts(v, port.many)) else { continue };
+            for part in parts {
                 let from = match step_reference(part) {
                     Some(n) if (1..=i).contains(&n) => format!("t{n}"),
                     Some(_) => continue,
@@ -613,8 +626,8 @@ pub fn checked_steps_to_graph(steps: &[ModelStep]) -> Result<ModelGraph, String>
         }
         let node = ModelNode { tool: Some(step.tool.clone()), kind: ModelNodeKind::Tool, ..Default::default() };
         for port in input_ports(&node) {
-            let Some(value) = step.params.get(port.id).and_then(Value::as_str) else { continue };
-            for part in port_parts(value, port.many) {
+            let Some(parts) = step.params.get(port.id).and_then(|v| step_parts(v, port.many)) else { continue };
+            for part in parts {
                 match step_reference(part) {
                     Some(n) if !(1..=index).contains(&n) => {
                         return Err(format!(
@@ -676,7 +689,9 @@ pub fn graph_to_steps(g: &ModelGraph) -> Vec<ModelStep> {
                 })
                 .collect();
             if !from.is_empty() {
-                params.insert(port.id.into(), json!(from.join(";")));
+                // Keep legacy text lists unless a literal name would split.
+                let list = port.many && from.iter().any(|name| name.contains(';'));
+                params.insert(port.id.into(), if list { json!(from) } else { json!(from.join(";")) });
             }
         }
         steps.push(ModelStep { tool: n.tool.clone().unwrap_or_default(), params: Value::Object(params) });
@@ -1384,12 +1399,10 @@ pub(crate) fn check_file(v: &Value) -> Result<(), String> {
                     )
                 })?;
                 if by_id.get(edge.to.as_str()).is_some_and(|n| n.kind == ModelNodeKind::Tool)
-                    && (layer.trim() != layer
-                        || to_port.as_ref().is_some_and(|port| port.many && layer.contains(';'))
-                        || layer.strip_prefix('%').and_then(|n| n.parse::<usize>().ok()).is_some())
+                    && (layer.trim() != layer || layer.strip_prefix('%').and_then(|n| n.parse::<usize>().ok()).is_some())
                 {
                     return Err(format!(
-                        "model connection {} has an input layer name that cannot be represented in steps. Rename the layer to avoid surrounding whitespace, numeric %n references, or semicolons on multi-input ports before importing this model.",
+                        "model connection {} has an input layer name that cannot be represented in steps. Rename the layer to avoid surrounding whitespace or numeric %n references before importing this model.",
                         index + 1
                     ));
                 }

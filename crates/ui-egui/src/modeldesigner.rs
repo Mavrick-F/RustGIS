@@ -63,7 +63,7 @@ struct CanvasEdit {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum RenamedInput {
-    Automatic,
+    Automatic(u64),
     NeedsSelection,
     Selected(u64, u64),
 }
@@ -78,6 +78,19 @@ struct MissingInputs {
 }
 
 impl MissingInputs {
+    /// A name change can carry an existing choice only along the same live layer.
+    fn followed_layer(&self, node: &str, moved: Option<u64>) -> RenamedInput {
+        let Some(id) = moved else { return RenamedInput::NeedsSelection };
+        if self.layers.contains(node) {
+            return RenamedInput::NeedsSelection;
+        }
+        match self.renamed.get(node) {
+            None => RenamedInput::Automatic(id),
+            Some(RenamedInput::Automatic(old) | RenamedInput::Selected(_, old)) if *old == id => RenamedInput::Automatic(id),
+            _ => RenamedInput::NeedsSelection,
+        }
+    }
+
     fn forget(&mut self, id: &str) {
         self.layers.remove(id);
         self.tables.remove(id);
@@ -530,6 +543,7 @@ fn follow_layer_renames(app: &mut RustGisApp) {
     let sources = name_counts(&previous);
     let counts = name_counts(&mb.layer_names);
     let mut candidates = HashMap::new();
+    let mut moved = HashMap::new();
     // An outside Save can look exactly like a rename in two snapshots.
     // Only follow the engine's edits to the graph this canvas opened or saved.
     let current = mb
@@ -560,6 +574,9 @@ fn follow_layer_renames(app: &mut RustGisApp) {
                             })
                     });
                 ambiguous.extend(model::table_conflicts_on_rename(project, &old, new, collision).map(str::to_ascii_lowercase));
+                if sources.get(&old) == Some(&1) {
+                    moved.insert(old.clone(), id);
+                }
                 candidates.entry(old).or_insert_with(Vec::new).push(new.clone());
             }
             None => {
@@ -596,7 +613,7 @@ fn follow_layer_renames(app: &mut RustGisApp) {
             affected_names.insert(old.clone());
             affected_names.extend(names.iter().map(|name| name.to_ascii_lowercase()));
         }
-        ambiguous.extend(apply_input_renames(mb, current, &affected_names, &changes, &vanished, &missing));
+        ambiguous.extend(apply_input_renames(mb, current, &affected_names, &changes, &vanished, &missing, &moved));
         if !ambiguous.is_empty() {
             // Count a name once across the canvas and its history.
             let mut affected = [&mb.graph]
@@ -650,6 +667,7 @@ fn apply_input_renames(
     changes: &HashMap<String, &String>,
     vanished: &HashSet<String>,
     missing: &HashMap<String, Option<u64>>,
+    moved: &HashMap<String, u64>,
 ) -> HashSet<String> {
     let mut confirmed = HashMap::new();
     if let Some(current) = current {
@@ -700,11 +718,9 @@ fn apply_input_renames(
             if let Some(new) = new {
                 // The saved name can follow a rename even when the original
                 // layer disappeared before the next frame. Require a new pick.
-                let binding = if vanished.contains(&key) || lost.renamed.get(&node.id) == Some(&RenamedInput::NeedsSelection) {
-                    RenamedInput::NeedsSelection
-                } else {
-                    RenamedInput::Automatic
-                };
+                let moved_id =
+                    moved.get(&key).copied().filter(|id| mb.layer_names.get(id).is_some_and(|name| name.eq_ignore_ascii_case(new)));
+                let binding = lost.followed_layer(&node.id, moved_id);
                 lost.forget(&node.id);
                 lost.renamed.insert(node.id.clone(), binding);
                 layer.clone_from(new);
@@ -858,8 +874,10 @@ fn run_model(app: &mut RustGisApp) {
         let changed = match binding {
             RenamedInput::Selected(map, layer) => selected != Some((*map, *layer)),
             RenamedInput::NeedsSelection => true,
-            RenamedInput::Automatic => {
-                selected.is_none() || app.mb.missing_nodes.layers.contains(&node.id) || shared_layer_name(&app.session.project, name)
+            RenamedInput::Automatic(id) => {
+                selected.map(|(_, layer)| layer) != Some(*id)
+                    || app.mb.missing_nodes.layers.contains(&node.id)
+                    || shared_layer_name(&app.session.project, name)
             }
         };
         if changed {
@@ -1999,6 +2017,10 @@ fn pick_input(app: &mut RustGisApp, i: usize, name: String) {
     let missing = &app.mb.missing_nodes;
     let renamed = missing.renamed.contains_key(&node.id) && node.layer.as_deref().is_some_and(|old| old.trim().eq_ignore_ascii_case(&name));
     let mut confirmation = None;
+    if app.session.map().layers.iter().filter(|l| l.name.eq_ignore_ascii_case(&name)).nth(1).is_some() {
+        app.mb.log(input_recovery(app, &name, renamed), LogKind::Error);
+        return;
+    }
     if renamed || node.layer.as_ref() == Some(&name) {
         // Reselecting a unique layer can settle a previously missing binding.
         if !(renamed || missing.tables.contains(&node.id) || missing.layers.contains(&node.id)) {
@@ -2736,7 +2758,7 @@ mod tests {
         app.mb.log.clear();
         pick_input(&mut app, 0, "Towns".into());
         assert!(app.mb.log.iter().any(|(line, _)| line.contains("standalone table")));
-        assert_eq!(app.mb.missing_nodes.renamed.get(&app.mb.graph.nodes[0].id), Some(&RenamedInput::Automatic));
+        assert!(matches!(app.mb.missing_nodes.renamed.get(&app.mb.graph.nodes[0].id), Some(RenamedInput::Automatic(_))));
         app.run("table.remove", json!({"table":9001})).unwrap();
         follow_layer_renames(&mut app);
         pick_input(&mut app, 0, "Towns".into());
@@ -3316,6 +3338,43 @@ mod tests {
         keep_result(&mut app.mb, &buffer);
         app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
         app
+    }
+
+    #[test]
+    fn picking_a_different_duplicate_keeps_the_current_input() {
+        let mut app = places_model();
+        open(&mut app, Some("Places")).unwrap();
+        for name in ["Rivers", "Countries"] {
+            app.run("layer.rename", json!({"layer":name,"name":"Towns"})).unwrap();
+        }
+        pick_input(&mut app, 0, "Towns".into());
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+        assert!(app.mb.log.iter().any(|(line, _)| line.contains("unique layer")));
+    }
+
+    #[test]
+    fn a_renamed_input_remembers_a_loss_from_an_earlier_refresh() {
+        let mut app = renamed_buffer(false);
+        follow_layer_renames(&mut app);
+        app.run("layer.remove", json!({"layer":"Towns"})).unwrap();
+        follow_layer_renames(&mut app);
+        app.run("layer.rename", json!({"layer":"Rivers","name":"Towns"})).unwrap();
+        app.run("layer.rename", json!({"layer":"Towns","name":"Streams"})).unwrap();
+        follow_layer_renames(&mut app);
+        run_model(&mut app);
+        assert!(app.mb.log.iter().any(|(line, _)| line.contains("selected layer changed")), "{:?}", app.mb.log);
+    }
+
+    #[test]
+    fn a_surviving_namesake_cannot_take_over_a_renamed_input() {
+        let mut app = renamed_buffer(false);
+        follow_layer_renames(&mut app);
+        let id = app.session.map().layer_by_name("Towns").unwrap().id;
+        app.run("layer.rename", json!({"layer":"Rivers","name":"Towns"})).unwrap();
+        app.run("layer.rename", json!({"layer":id,"name":"Places"})).unwrap();
+        follow_layer_renames(&mut app);
+        run_model(&mut app);
+        assert!(app.mb.log.iter().any(|(line, _)| line.contains("selected layer changed")), "{:?}", app.mb.log);
     }
 
     #[test]

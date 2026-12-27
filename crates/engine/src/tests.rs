@@ -34042,6 +34042,27 @@ fn layer_rename_keeps_a_semicolon_name_literal_on_a_many_port() {
 }
 
 #[test]
+fn layer_rename_many_port_round_trips_literal_names_in_steps_and_files() {
+    let mut s = world();
+    let graph = json!({
+        "nodes":[{"id":"i","kind":"input","layer":"First;Second"},
+                 {"id":"m","kind":"tool","tool":"merge"}],
+        "edges":[{"from":"i","fromPort":"out","to":"m","toPort":"inputs"}]
+    });
+    s.run("model.new", &json!({"name":"Combine","graph":graph})).unwrap();
+    let steps = &s.project.models.last().unwrap().steps;
+    assert_eq!(steps[0].params["inputs"], json!(["First;Second"]));
+    let web = crate::model::to_web_tool_file("Combine", steps);
+    s.run("model.import", &json!({"text":web.to_string()})).unwrap();
+    let restored = crate::model::checked_steps_to_graph(&s.project.models.last().unwrap().steps).unwrap();
+    assert_eq!(restored.edges.len(), 1);
+    assert!(restored.nodes.iter().any(|n| n.layer.as_deref() == Some("First;Second")));
+    let file = s.run("model.export", &json!({"name":"Combine"})).unwrap();
+    s.run("model.import", &json!({"text":file["text"]})).unwrap();
+    assert_eq!(s.project.models.last().unwrap().steps[0].params["inputs"], json!(["First;Second"]));
+}
+
+#[test]
 fn model_revision_tracks_saves_and_undo_without_changing_project_files() {
     let mut s = world();
     let graph = json!({"nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":"Cities"}],"edges":[]});
