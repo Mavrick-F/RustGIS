@@ -253,11 +253,13 @@ fn missing_nodes_do_not_shift_crossings_or_duplicate_junctions() {
                 }],
                 strings: vec![r.class.to_string()],
                 closed: 0,
+                dropped_tags: 0,
+                text_bytes: 0,
             },
             WALK,
         )
         .unwrap();
-    let ids = found.node_ids();
+    let ids = found.node_ids().unwrap();
     let s = found.placed(ids, vec![NOWHERE, (2, 2), NOWHERE, (4, 4), NOWHERE], &[1, 3, 4, 5]).unwrap();
     assert_eq!(s.nodes, [(2, 2), (4, 4)]);
     assert_eq!(s.refs, [0, 1]);
@@ -339,9 +341,23 @@ fn shared_block_names_stay_deduplicated_and_text_budget_is_enforced() {
     let err = read_streets_with_limits(&mut std::io::Cursor::new(&bytes), WALK, None, 1_000, big_name.len() + 64);
     assert!(err.is_err());
 
-    // Compressible blocks whose decoded refs exceed ref_limit inside one batch are refused early.
-    let err = read_streets_with_limits(&mut std::io::Cursor::new(&bytes), WALK, None, 10, 1 << 20);
-    assert!(err.is_err());
+    // Early ref_limit and in-flight text_limit guards refuse inside ways_of before decoding all
+    // 100 ways (200 refs) or landing the batch.
+    let mut cursor = std::io::Cursor::new(&bytes);
+    let mut blobs = Blobs::new(&mut cursor, bytes.len() as u64).unwrap();
+    let raw_blobs = blobs.batch().unwrap();
+    let way_block = super::super::inflate(raw_blobs.last().unwrap()).unwrap();
+
+    let used_refs = AtomicUsize::new(0);
+    let in_flight_text = AtomicUsize::new(0);
+    assert!(ways_of(&way_block, WALK, None, &used_refs, 10, &in_flight_text, 1 << 20).is_err());
+    assert!(used_refs.load(Ordering::Relaxed) <= 12, "ways_of should stop right after passing ref_limit");
+    assert_eq!(in_flight_text.load(Ordering::Relaxed), 0, "failed ways_of must release in-flight text");
+
+    let used_refs = AtomicUsize::new(0);
+    let in_flight_text = AtomicUsize::new(0);
+    assert!(ways_of(&way_block, WALK, None, &used_refs, 1_000, &in_flight_text, 1_024).is_err());
+    assert_eq!(in_flight_text.load(Ordering::Relaxed), 0, "failed ways_of must release in-flight text");
 }
 
 #[test]
@@ -353,16 +369,79 @@ fn non_numeric_maxspeed_none_is_reported_accurately() {
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].loss, Some(LossCode::DroppedValue));
     assert!(notes[0].contains("had no numeric speed limit"), "{}", notes[0].as_str());
+
+    // A walking-only read does not report maxspeed losses on ways whose driving speed is unused.
+    let walk_ways: &[(i64, &[i64], &[(&str, &str)])] = &[(10, &[1, 2], &[("highway", "residential"), ("maxspeed", "signals")])];
+    let walk = read(&file(NODES, walk_ways, 10), WALK, None).unwrap();
+    assert_eq!(walk.skipped.unread_speeds, 0);
+    assert!(walk.notes().is_empty());
+}
+
+#[test]
+fn undecodable_and_mismatched_way_tags_are_reported() {
+    let make_block = |strings: &[&[u8]], keys: &[u64], vals: &[u64]| -> Vec<u8> {
+        let mut table = Vec::new();
+        for s in strings {
+            pbf::field_bytes(1, s, &mut table);
+        }
+        let mut way = Vec::new();
+        pbf::field_varint(1, 10, &mut way);
+        pbf::field_bytes(2, &pbf::packed_of(keys), &mut way);
+        pbf::field_bytes(3, &pbf::packed_of(vals), &mut way);
+        pbf::field_bytes(8, &pbf::delta(&[1, 2]), &mut way);
+        let (mut group, mut block) = (Vec::new(), Vec::new());
+        pbf::field_bytes(3, &way, &mut group);
+        pbf::field_bytes(1, &table, &mut block);
+        pbf::field_bytes(2, &group, &mut block);
+        let mut bytes = file(NODES, &[], 10);
+        pbf::blob("OSMData", &block, true, &mut bytes);
+        bytes
+    };
+
+    // Non-UTF-8 street name is counted and reported with a LossCode.
+    let bad_utf8 = make_block(&[b"", b"highway", b"path", b"name", b"\xff\xfe"], &[1, 3], &[2, 4]);
+    let s = read(&bad_utf8, WALK, None).unwrap();
+    assert_eq!(s.skipped.dropped_tags, 1);
+    assert!(s.notes().iter().any(|n| n.loss == Some(LossCode::DroppedValue) && n.contains("1 OSM way tag")));
+
+    // Mismatched key/value counts are counted and reported with a LossCode.
+    let mismatched = make_block(&[b"", b"highway", b"path", b"name"], &[1, 3], &[2]);
+    let s = read(&mismatched, WALK, None).unwrap();
+    assert_eq!(s.skipped.dropped_tags, 1);
+    assert!(s.notes().iter().any(|n| n.loss == Some(LossCode::DroppedValue) && n.contains("1 OSM way tag")));
 }
 
 #[test]
 fn worker_threads_observe_cancellation_within_a_batch() {
-    let ways: Vec<(i64, &[i64], &[(&str, &str)])> = (10..42).map(|id| (id, &[1, 2][..], &[("highway", "path")][..])).collect();
-    let bytes = file(NODES, &ways, 1);
-    let probe = std::sync::Arc::new(crate::progress::tests::Counted { after: Some(0), ..Default::default() });
-    let _guard = crate::progress::install(Some(probe));
-    let err = read(&bytes, WALK, None).unwrap_err();
+    struct FlipProbe(AtomicBool);
+    impl crate::progress::Probe for FlipProbe {
+        fn cancelled(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+
+    let main_id = std::thread::current().id();
+    let probe = std::sync::Arc::new(FlipProbe(AtomicBool::new(false)));
+    let _guard = crate::progress::install(Some(probe.clone()));
+    let spawned_without_probe = AtomicBool::new(false);
+    let items: Vec<usize> = (0..64).collect();
+    let err = on_threads(&items, |&i| {
+        if i == 0 {
+            probe.0.store(true, Ordering::Release);
+        }
+        if std::thread::current().id() != main_id && crate::progress::current().is_none() {
+            spawned_without_probe.store(true, Ordering::Relaxed);
+        }
+        if probe.0.load(Ordering::Acquire) {
+            crate::progress::check()?;
+        }
+        Ok(i)
+    })
+    .unwrap_err();
     assert!(matches!(err, DataError::Cancelled));
+    assert!(!spawned_without_probe.load(Ordering::Relaxed));
 }
 
 #[test]
@@ -410,11 +489,13 @@ fn placement_stops_immediately_on_cancel() {
                 }],
                 strings: vec![r.class.to_string()],
                 closed: 0,
+                dropped_tags: 0,
+                text_bytes: 0,
             },
             WALK,
         )
         .unwrap();
-    let ids = found.node_ids();
+    let ids = found.node_ids().unwrap();
     let places = vec![(0, 0); ids.len()];
     let probe = std::sync::Arc::new(crate::progress::tests::Counted { after: Some(0), ..Default::default() });
     let _guard = crate::progress::install(Some(probe));

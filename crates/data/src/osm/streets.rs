@@ -94,6 +94,8 @@ pub struct StreetsSkipped {
     pub unread_speeds: u64,
     /// Walkable squares, of which only the outline can be walked.
     pub areas: u64,
+    /// Way tag pairs that couldn't be decoded (bad string index, non-UTF-8 text, or mismatched key/value counts).
+    pub dropped_tags: u64,
 }
 
 impl StreetsSkipped {
@@ -125,6 +127,11 @@ impl StreetsSkipped {
             let n = self.areas;
             let (what, pron) = if n == 1 { ("area", "its") } else { ("areas", "their") };
             out.push(Note::loss(LossCode::DroppedGeometry, format!("{n} walkable {what} can only be walked along {pron} outline")));
+        }
+        if self.dropped_tags > 0 {
+            let n = self.dropped_tags;
+            let (what, verb) = if n == 1 { ("tag", "was") } else { ("tags", "were") };
+            out.push(Note::loss(LossCode::DroppedValue, format!("{n} OSM way {what} couldn't be decoded and {verb} left out")));
         }
         out
     }
@@ -507,86 +514,130 @@ struct BlockWays {
     ways: Vec<RawWay>,
     strings: Vec<String>,
     closed: u64,
+    dropped_tags: u64,
+    text_bytes: usize,
 }
 
-/// Interns a borrowed string into a per-block table, copying each distinct text at most once.
-fn intern_local<'a>(text: &'a str, strings: &mut Vec<String>, seen: &mut HashMap<&'a str, u32>) -> u32 {
+/// Interns a borrowed string into a per-block table, copying each distinct text at most once and
+/// charging it against the shared in-flight batch text budget.
+fn intern_local<'a>(
+    text: &'a str,
+    strings: &mut Vec<String>,
+    seen: &mut HashMap<&'a str, u32>,
+    in_flight_text: Option<(&AtomicUsize, usize)>,
+    block_text_bytes: &mut usize,
+) -> Result<u32> {
     if let Some(&i) = seen.get(text) {
-        return i;
+        return Ok(i);
     }
+    let cost = text.len().saturating_add(INTERNED_OVERHEAD);
+    if let Some((used, limit)) = in_flight_text
+        && used.fetch_add(cost, Ordering::Relaxed).saturating_add(cost) > limit
+    {
+        used.fetch_sub(cost, Ordering::Relaxed);
+        return Err(too_large());
+    }
+    *block_text_bytes = block_text_bytes.saturating_add(cost);
     let i = u32::try_from(strings.len()).unwrap_or(u32::MAX);
     strings.push(text.to_string());
     seen.insert(text, i);
-    i
+    Ok(i)
 }
 
 /// The ways of a block that are open to any of `modes`, those with none of `inside` left out, and
-/// how many roads were closed to all of them. `used_refs` enforces `ref_limit` across concurrent
-/// workers in the current batch so a compressible batch cannot exceed the budget before landing.
-fn ways_of(data: &[u8], modes: u8, inside: Option<&[i64]>, used_refs: &AtomicUsize, ref_limit: usize) -> Result<BlockWays> {
+/// how many roads were closed to all of them. `used_refs` enforces the file-wide `ref_limit` and
+/// `in_flight_text` bounds decoded strings across concurrent workers before batches land.
+fn ways_of(
+    data: &[u8],
+    modes: u8,
+    inside: Option<&[i64]>,
+    used_refs: &AtomicUsize,
+    ref_limit: usize,
+    in_flight_text: &AtomicUsize,
+    text_limit: usize,
+) -> Result<BlockWays> {
     let block = open(data)?;
     let mut ways = Vec::new();
     let mut strings = Vec::new();
     let mut seen: HashMap<&str, u32> = HashMap::new();
     let mut closed = 0;
-    for g in &block.groups {
-        let mut p = Pb::new(g);
-        while let Some((f, v)) = p.next()? {
-            let (3, Wire::Bytes(way)) = (f, v) else { continue };
-            let (mut id, mut keys, mut vals, mut raw_refs) = (0i64, Vec::new(), Vec::new(), Vec::new());
-            let mut w = Pb::new(way);
-            while let Some((f, v)) = w.next()? {
-                match (f, v) {
-                    (1, Wire::Varint(v)) => id = v as i64,
-                    (2, value) => append_repeated(&mut keys, value)?,
-                    (3, value) => append_repeated(&mut vals, value)?,
-                    (8, value) => append_repeated(&mut raw_refs, value)?,
-                    _ => {}
+    let mut dropped_tags = 0u64;
+    let mut text_bytes = 0usize;
+    let decode = || -> Result<BlockWays> {
+        for g in &block.groups {
+            let mut p = Pb::new(g);
+            while let Some((f, v)) = p.next()? {
+                let (3, Wire::Bytes(way)) = (f, v) else { continue };
+                let (mut id, mut keys, mut vals, mut raw_refs) = (0i64, Vec::new(), Vec::new(), Vec::new());
+                let mut w = Pb::new(way);
+                while let Some((f, v)) = w.next()? {
+                    match (f, v) {
+                        (1, Wire::Varint(v)) => id = v as i64,
+                        (2, value) => append_repeated(&mut keys, value)?,
+                        (3, value) => append_repeated(&mut vals, value)?,
+                        (8, value) => append_repeated(&mut raw_refs, value)?,
+                        _ => {}
+                    }
                 }
+                let string = |i: u64| usize::try_from(i).ok().and_then(|i| block.strings.get(i)).and_then(|s| std::str::from_utf8(s).ok());
+                dropped_tags = dropped_tags.saturating_add(keys.len().abs_diff(vals.len()) as u64);
+                let mut tags: Vec<(&str, &str)> = Vec::with_capacity(keys.len().min(vals.len()));
+                for (k, v) in keys.into_iter().zip(vals) {
+                    match (string(k), string(v)) {
+                        (Some(k), Some(v)) => tags.push((k, v)),
+                        _ => dropped_tags = dropped_tags.saturating_add(1),
+                    }
+                }
+                let tag = |key: &str| tags.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+                let Some(r) = rules(tag) else { continue };
+                if (r.forward | r.backward) & modes == 0 {
+                    closed += 1;
+                    continue;
+                }
+                let mut acc = 0i64;
+                let refs: Vec<i64> = raw_refs
+                    .into_iter()
+                    .map(|v| {
+                        acc = acc.wrapping_add(zigzag(v));
+                        acc
+                    })
+                    .collect();
+                if inside.is_some_and(|ids| !refs.iter().any(|r| ids.binary_search(r).is_ok())) {
+                    continue;
+                }
+                if refs.len() >= 2 && used_refs.fetch_add(refs.len(), Ordering::Relaxed).saturating_add(refs.len()) > ref_limit {
+                    return Err(too_large());
+                }
+                let class = intern_local(r.class, &mut strings, &mut seen, Some((in_flight_text, text_limit)), &mut text_bytes)?;
+                let name = match tag("name") {
+                    Some(n) => Some(intern_local(n, &mut strings, &mut seen, Some((in_flight_text, text_limit)), &mut text_bytes)?),
+                    None => None,
+                };
+                ways.push(RawWay {
+                    id,
+                    rules: WayRules {
+                        class,
+                        forward: r.forward,
+                        backward: r.backward,
+                        private: r.private,
+                        drive_kmh: r.drive_kmh,
+                        speed_tagged: r.speed_tagged,
+                        speed_unread: r.speed_unread,
+                        steps: r.steps,
+                        area: r.area,
+                    },
+                    name,
+                    refs,
+                });
             }
-            let string = |i: u64| usize::try_from(i).ok().and_then(|i| block.strings.get(i)).and_then(|s| std::str::from_utf8(s).ok());
-            let tags: Vec<(&str, &str)> = keys.into_iter().zip(vals).filter_map(|(k, v)| Some((string(k)?, string(v)?))).collect();
-            let tag = |key: &str| tags.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-            let Some(r) = rules(tag) else { continue };
-            if (r.forward | r.backward) & modes == 0 {
-                closed += 1;
-                continue;
-            }
-            let mut acc = 0i64;
-            let refs: Vec<i64> = raw_refs
-                .into_iter()
-                .map(|v| {
-                    acc = acc.wrapping_add(zigzag(v));
-                    acc
-                })
-                .collect();
-            if inside.is_some_and(|ids| !refs.iter().any(|r| ids.binary_search(r).is_ok())) {
-                continue;
-            }
-            if refs.len() >= 2 && used_refs.fetch_add(refs.len(), Ordering::Relaxed).saturating_add(refs.len()) > ref_limit {
-                return Err(too_large());
-            }
-            let class = intern_local(r.class, &mut strings, &mut seen);
-            let name = tag("name").map(|n| intern_local(n, &mut strings, &mut seen));
-            ways.push(RawWay {
-                id,
-                rules: WayRules {
-                    class,
-                    forward: r.forward,
-                    backward: r.backward,
-                    private: r.private,
-                    drive_kmh: r.drive_kmh,
-                    speed_tagged: r.speed_tagged,
-                    speed_unread: r.speed_unread,
-                    steps: r.steps,
-                    area: r.area,
-                },
-                name,
-                refs,
-            });
         }
+        Ok(BlockWays { ways, strings, closed, dropped_tags, text_bytes })
+    };
+    let result = decode();
+    if result.is_err() && text_bytes > 0 {
+        in_flight_text.fetch_sub(text_bytes, Ordering::Relaxed);
     }
-    Ok(BlockWays { ways, strings, closed })
+    result
 }
 
 /// The compressed data blocks of a file, read in batches.
@@ -702,7 +753,10 @@ fn pass<S: Read + Seek, T: Send>(
 /// system refuses leaves its items to the others. Carries the calling thread's cancellation probe
 /// to each worker so Cancel stops decoding inside the current batch.
 fn on_threads<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
-    let threads = crate::threads::for_items(items.len());
+    // Each extra worker holds an inflated PBF block (up to MAX_BLOB) plus its decoded items, so
+    // keep concurrent workers within memory::thread_scratch().
+    let by_scratch = 1usize.saturating_add(crate::memory::thread_scratch() / MAX_BLOB);
+    let threads = crate::threads::for_items(items.len()).min(by_scratch);
     if threads <= 1 {
         let mut out = Vec::with_capacity(items.len());
         for item in items {
@@ -802,6 +856,7 @@ impl Collected {
     fn add(&mut self, batch: BlockWays, modes: u8) -> Result<()> {
         let out = &mut self.out;
         out.skipped.closed_ways += batch.closed;
+        out.skipped.dropped_tags += batch.dropped_tags;
         for w in batch.ways {
             if w.refs.len() < 2 {
                 out.skipped.short_ways += 1;
@@ -810,7 +865,7 @@ impl Collected {
             if self.refs.len().saturating_add(w.refs.len()) > self.ref_limit {
                 return Err(too_large());
             }
-            out.skipped.unread_speeds += u64::from(w.rules.speed_unread);
+            out.skipped.unread_speeds += u64::from(w.rules.speed_unread && (modes & DRIVE) != 0);
             out.skipped.areas += u64::from(w.rules.area && (w.rules.forward | w.rules.backward) & WALK & modes != 0);
             let class_str = batch.strings.get(w.rules.class as usize).map_or("", String::as_str);
             let class = intern(class_str, &mut out.classes, &mut self.class_ids, &mut self.text_bytes, self.text_limit)?;
@@ -841,15 +896,19 @@ impl Collected {
     }
 
     /// The ids of the nodes the ways use, in order.
-    fn node_ids(&mut self) -> Vec<i64> {
+    fn node_ids(&mut self) -> Result<Vec<i64>> {
         // The ways have all been read. Their class and name indices are final.
         self.class_ids = HashMap::new();
         self.name_ids = HashMap::new();
+        crate::progress::check()?;
         let mut ids = self.refs.clone();
+        // Standard unstable sort has no per-item hook for Cancel; check Cancel immediately before
+        // and after sorting.
         ids.sort_unstable();
+        crate::progress::check()?;
         ids.dedup();
         ids.shrink_to_fit();
-        ids
+        Ok(ids)
     }
 
     /// The streets, given the places of the nodes `ids` ([`NOWHERE`] where there is none).
@@ -946,6 +1005,7 @@ pub fn streets_of(nodes: &[(i64, Coord)], ways: &[(i64, &[i64], &[(&str, &str)])
     let mut strings = Vec::new();
     let mut seen: HashMap<&str, u32> = HashMap::new();
     let mut closed = 0u64;
+    let mut block_text_bytes = 0usize;
     for (id, refs, tags) in ways {
         let tag = |key: &str| tags.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
         let Some(r) = rules(tag) else { continue };
@@ -953,8 +1013,11 @@ pub fn streets_of(nodes: &[(i64, Coord)], ways: &[(i64, &[i64], &[(&str, &str)])
             closed += 1;
             continue;
         }
-        let class = intern_local(r.class, &mut strings, &mut seen);
-        let name = tag("name").map(|n| intern_local(n, &mut strings, &mut seen));
+        let class = intern_local(r.class, &mut strings, &mut seen, None, &mut block_text_bytes)?;
+        let name = match tag("name") {
+            Some(n) => Some(intern_local(n, &mut strings, &mut seen, None, &mut block_text_bytes)?),
+            None => None,
+        };
         raw_ways.push(RawWay {
             id: *id,
             rules: WayRules {
@@ -972,8 +1035,8 @@ pub fn streets_of(nodes: &[(i64, Coord)], ways: &[(i64, &[i64], &[(&str, &str)])
             refs: refs.to_vec(),
         });
     }
-    found.add(BlockWays { ways: raw_ways, strings, closed }, modes)?;
-    let ids = found.node_ids();
+    found.add(BlockWays { ways: raw_ways, strings, closed, dropped_tags: 0, text_bytes: 0 }, modes)?;
+    let ids = found.node_ids()?;
     let mut places = vec![NOWHERE; ids.len()];
     for (id, c) in nodes {
         if let Ok(at) = ids.binary_search(id)
@@ -1023,14 +1086,22 @@ fn read_streets_with_limits<S: Read + Seek>(
                 |data| {
                     let mut ids = Vec::new();
                     let mut nodes = false;
+                    let mut overflow = false;
                     let other = each_node(data, |id, x, y| {
                         nodes = true;
+                        if overflow {
+                            return;
+                        }
                         let (x, y) = (f64::from(x) * 1e-7, f64::from(y) * 1e-7);
                         if x >= e.min_x && x <= e.max_x && y >= e.min_y && y <= e.max_y {
-                            ids.push(id);
+                            if used_inside.fetch_add(1, Ordering::Relaxed) >= ref_limit {
+                                overflow = true;
+                            } else {
+                                ids.push(id);
+                            }
                         }
                     })?;
-                    if used_inside.fetch_add(ids.len(), Ordering::Relaxed).saturating_add(ids.len()) > ref_limit {
+                    if overflow {
                         return Err(too_large());
                     }
                     Ok((ids, nodes, other))
@@ -1046,22 +1117,34 @@ fn read_streets_with_limits<S: Read + Seek>(
                     Ok(())
                 },
             )?;
+            crate::progress::check()?;
+            // Standard unstable sort has no per-item hook for Cancel; check Cancel immediately
+            // before and after sorting.
             ids.sort_unstable();
+            crate::progress::check()?;
             ids.dedup();
             Some(ids)
         }
     };
     let mut found = Collected::with_limits(ref_limit, text_limit);
     let used_refs = AtomicUsize::new(0);
+    let in_flight_text = AtomicUsize::new(0);
     pass(
         source,
         file_size,
         |i| kinds.get(i).is_none_or(|&(_, other)| other),
-        |data| ways_of(data, modes, inside.as_deref(), &used_refs, ref_limit),
-        |batch| found.add(batch, modes),
+        |data| ways_of(data, modes, inside.as_deref(), &used_refs, ref_limit, &in_flight_text, text_limit),
+        |batch| {
+            let text_bytes = batch.text_bytes;
+            let res = found.add(batch, modes);
+            if text_bytes > 0 {
+                in_flight_text.fetch_sub(text_bytes, Ordering::Relaxed);
+            }
+            res
+        },
     )?;
     drop(inside);
-    let ids = found.node_ids();
+    let ids = found.node_ids()?;
     let mut places = vec![NOWHERE; ids.len()];
     let mut signalled = vec![0u8; ids.len().div_ceil(8)];
     pass(
