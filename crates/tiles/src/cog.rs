@@ -1121,6 +1121,7 @@ fn with_info_from(url: &str, ceiling: crate::address::Reach, source: HeaderSourc
         Next::Load => {}
     }
     let key = url.to_string();
+    let asked_at = crate::mbtiles::epoch();
     load(
         url.to_string(),
         started_reach,
@@ -1138,6 +1139,12 @@ fn with_info_from(url: &str, ceiling: crate::address::Reach, source: HeaderSourc
                 let mut i = infos().lock().unwrap_or_else(|e| e.into_inner());
                 if !started_reach.within(crate::cache::ceiling_for(&key)) {
                     r = Err(REACH_CHANGED.into());
+                    transient = true;
+                }
+                // Read with a login that has ended since. Checked under the lock: the sign-out
+                // is recorded before its clear takes it.
+                if crate::cache::signed_out_since(asked_at) {
+                    r = Err(crate::cache::DROPPED.into());
                     transient = true;
                 }
                 // Delay retirement until the replacement's validator is known. A reach-only
@@ -3759,6 +3766,25 @@ fn strip_request_answered(strip_read: &Arc<StripRead>, k: usize, r: Result<Vec<u
 
 #[cfg(test)]
 mod tests {
+    /// A header read under way at a sign-out was asked for with the login that ended: what it
+    /// answers, a refusal too, isn't kept (#5701).
+    #[test]
+    fn a_header_read_across_a_sign_out_is_not_kept() {
+        let _turn = crate::cache::turn();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hold = held.clone();
+        crate::cache::set_fetcher(move |_, done| hold.lock().unwrap().push(done));
+        let url = "https://signed-out-cog.invalid/image.tif";
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::with_info(url, Box::new(move |r| tx.send(r.map(|_| ())).unwrap()));
+        crate::cache::sign_out();
+        for done in std::mem::take(&mut *held.lock().unwrap()) {
+            done(Err("http status: 403".into()));
+        }
+        assert_eq!(rx.recv().unwrap(), Err(crate::cache::DROPPED.to_string()));
+        assert!(!super::infos().lock().unwrap().contains_key(url), "the old login's answer was kept");
+    }
+
     fn tagged_fixture(url: &str) -> Arc<Info> {
         let file = cog::example(32, 16);
         crate::cache::set_fetcher_with_origin(move |address, ceiling, done, _| {

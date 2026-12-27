@@ -245,6 +245,13 @@ impl DiagramSettings {
     /// features resolve them once rather than per feature.
     pub fn values_at(&self, ds: &Dataset, row: usize, fields: &[Option<usize>]) -> Option<(Vec<(f64, Rgba)>, f64)> {
         let mut out: Vec<(f64, Rgba)> = Vec::with_capacity(self.categories.len());
+        self.values_into(ds, row, fields, &mut out).map(|total| (out, total))
+    }
+
+    /// [`Self::values_at`] into `out`, emptied first, returning the total: a buffer kept from row
+    /// to row rather than one made for each.
+    pub fn values_into(&self, ds: &Dataset, row: usize, fields: &[Option<usize>], out: &mut Vec<(f64, Rgba)>) -> Option<f64> {
+        out.clear();
         let mut total = 0.0;
         for (c, fi) in self.categories.iter().zip(fields) {
             let Some(v) = fi.and_then(|fi| ds.value(row, fi).as_f64()).filter(|v| v.is_finite() && *v > 0.0) else {
@@ -253,7 +260,7 @@ impl DiagramSettings {
             total += v;
             out.push((v, c.colour));
         }
-        (total > 0.0 && total.is_finite()).then_some((out, total))
+        (total > 0.0 && total.is_finite()).then_some(total)
     }
 
     /// The legend rows of its categories: one per category, in draw order, its field the label.

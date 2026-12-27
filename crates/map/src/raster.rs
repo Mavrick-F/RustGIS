@@ -163,9 +163,9 @@ pub struct RasterLayer {
     /// another read starts.
     #[serde(skip)]
     background: bool,
-    /// The files its read off the window is reading, as the session log lists them: filled by the
-    /// reader's thread, and only when the read began while the command that began it was
-    /// captured ([`rustgis_data::provenance::active`]).
+    /// The files its read off the window is reading (a whole read, or a tiled file's in place), as
+    /// the session log lists them: filled by the reader's thread, and only when the read began
+    /// while the command that began it was captured ([`rustgis_data::provenance::active`]).
     #[serde(skip)]
     read_inputs: Option<ReadInputs>,
     /// What that read observed once it landed (with its unique read id), or why it didn't, until
@@ -231,7 +231,9 @@ pub struct RowsOf {
     pub bbox: [f64; 4],
 }
 
-/// Called once with a cloud-optimised GeoTIFF's overview, or why it couldn't be read.
+/// Called once with a cloud-optimised GeoTIFF's overview, or why it couldn't be read. A reader
+/// with a thread of its own calls it while still capturing the files it read there, when its
+/// caller was capturing ([`rustgis_data::provenance::current`]).
 pub type InPlaceRead = Box<dyn FnOnce(Result<Raster, String>) + Send>;
 
 /// Completes an in-place overview read, with `true` when it fell back to the whole-file reader.
@@ -383,15 +385,18 @@ fn read_in_place_now(path: &str, scaled: bool) -> Option<Raster> {
         let reader = in_place_reader().lock().unwrap_or_else(|e| e.into_inner()).clone()?;
         let still = remote::current_still();
         let (tx, rx) = std::sync::mpsc::channel();
-        reader(path, Box::new(move |r| tx.send(r).unwrap_or_default()));
+        // With what the reader's thread observed, for the session log (#5265).
+        reader(path, Box::new(move |r| tx.send((r, rustgis_data::provenance::current())).unwrap_or_default()));
         // Waited for as `wait_for_read` waits: given up as soon as the read is asked to stop (a
         // Cancel, a project replaced).
         let deadline = Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
         loop {
             remote::check_still(&still).ok()?;
             match rx.recv_timeout(std::time::Duration::from_millis(10)) {
-                Ok(r) => {
+                Ok((r, seen)) => {
                     return r.ok().map(|mut r| {
+                        // Only for pixels given: an error may be answered on this thread.
+                        rustgis_data::provenance::record(seen);
                         physical_units(&mut r, scaled);
                         r
                     });
@@ -1130,6 +1135,12 @@ impl RasterLayer {
             return Err(format!("{address}: can't be read in place here"));
         };
         let fetch = self.fetch_address().map_or(address, std::borrow::Cow::into_owned);
+        // A tiled file on this computer keeps what its read observes for the session log, as a
+        // file read whole off the window does (#5265).
+        #[cfg(not(target_arch = "wasm32"))]
+        let inputs = (self.tiled && rustgis_data::provenance::active()).then(ReadInputs::new);
+        #[cfg(not(target_arch = "wasm32"))]
+        let sink = inputs.as_ref().map(|r| r.files.clone());
         #[cfg(not(target_arch = "wasm32"))]
         if whole && self.tiled && self.embedded.is_none() {
             let (path, scaled, undef_kept) = (fetch.clone(), self.scaled, self.undef_kept);
@@ -1142,26 +1153,46 @@ impl RasterLayer {
                     let context = WholeContext::current();
                     reader(
                         &fetch,
-                        Box::new(move |result| match result {
-                            Err(_) if WholeRead::stopped(&(context.probe.clone(), context.still.clone())).is_none() => {
-                                // A file found tiled has no subdataset, coordinate system or
-                                // placement of its own ([`reads_in_place_here`]).
-                                falling.store(true, Ordering::Relaxed);
-                                let whole: OverviewRead = Box::new(move |read| done(read.map(|(r, _)| (r, true))));
-                                queue_whole_read(context, path, None, None, None, None, undef_kept, scaled, None, whole);
+                        Box::new(move |result| {
+                            keep_observed(&sink, &result);
+                            match result {
+                                Err(_) if WholeRead::stopped(&(context.probe.clone(), context.still.clone())).is_none() => {
+                                    // A file found tiled has no subdataset, coordinate system or
+                                    // placement of its own ([`reads_in_place_here`]).
+                                    falling.store(true, Ordering::Relaxed);
+                                    let whole: OverviewRead = Box::new(move |read| done(read.map(|(r, _)| (r, true))));
+                                    queue_whole_read(context, path, None, None, None, None, undef_kept, scaled, sink, whole);
+                                }
+                                other => done(other.map(|raster| (raster, false))),
                             }
-                            other => done(other.map(|raster| (raster, false))),
                         }),
                     )
                 },
                 None,
             );
             self.whole_fallback = Some(fell_back);
+            self.read_inputs = inputs;
             return Ok(());
         }
         #[cfg(target_arch = "wasm32")]
         let _ = whole;
-        self.start_overview(|done| reader(&fetch, Box::new(|result| done(result.map(|raster| (raster, false))))), None);
+        self.start_overview(
+            |done| {
+                reader(
+                    &fetch,
+                    Box::new(move |result| {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        keep_observed(&sink, &result);
+                        done(result.map(|raster| (raster, false)))
+                    }),
+                )
+            },
+            None,
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.read_inputs = inputs;
+        }
         Ok(())
     }
 
@@ -1358,7 +1389,19 @@ impl RasterLayer {
             let read = self.begin_in_place_read_or_whole(!wait);
             #[cfg(not(target_arch = "wasm32"))]
             let read = match read {
-                Ok(()) if wait => self.wait_for_read(Instant::now() + rustgis_data::raster::IN_PLACE_WAIT),
+                // Waited for: what the reader's thread observed is this command's own (#5265),
+                // not an open's to add later. Taken first, so landing leaves `landed_inputs` be.
+                Ok(()) if wait => {
+                    let observed = self.read_inputs.take();
+                    let waited = self.wait_for_read(Instant::now() + rustgis_data::raster::IN_PLACE_WAIT);
+                    if waited.is_ok()
+                        && let Some(observed) = observed
+                    {
+                        let files = std::mem::take(&mut *observed.files.lock().unwrap_or_else(|e| e.into_inner()));
+                        rustgis_data::provenance::record(files);
+                    }
+                    waited
+                }
                 other => other,
             };
             #[cfg(target_arch = "wasm32")]
@@ -2731,6 +2774,18 @@ fn read_held(
         (None, Some(mapping)) => r.with_scan_mapping(mapping),
         (placement, _) => placed(r, placement),
     })
+}
+
+/// Keeps in `sink` what the in-place reader's thread observed, for a read that gave its pixels.
+/// Only then: a reader that can't start answers with an error on the caller's own thread, whose
+/// capture holds the whole command's inputs.
+#[cfg(not(target_arch = "wasm32"))]
+fn keep_observed(sink: &Option<Arc<Mutex<Vec<rustgis_data::provenance::Fingerprint>>>>, read: &Result<Raster, String>) {
+    if read.is_ok()
+        && let Some(sink) = sink
+    {
+        *sink.lock().unwrap_or_else(|e| e.into_inner()) = rustgis_data::provenance::current();
+    }
 }
 
 /// Reads a layer's file whole, as [`RasterLayer::reload`] reads it, off the window

@@ -16,6 +16,8 @@ struct Pending {
     map: u64,
     /// The layer (its live identity) its parameters name, for its failure.
     layer: Option<u64>,
+    /// The recording it was asked in: its step goes to no other.
+    recording: Option<u64>,
     ahead: Option<reads::ReadAhead>,
     slot: crate::Slot<Result<reads::Read, String>>,
     control: Arc<Control>,
@@ -32,6 +34,13 @@ impl Drop for Pending {
 }
 pub(crate) fn busy(app: &RustGisApp) -> bool {
     !app.surface_reads.pending.is_empty()
+}
+/// The name of a surface edit asked in the active recording and still to land. One cancelled
+/// won't add its step, nor does a paste of this session's clipboard.
+pub(crate) fn recorded_running_name(app: &RustGisApp) -> Option<&'static str> {
+    let current = app.current_recording_gen()?;
+    let records = |p: &Pending| p.recording == Some(current) && !p.control.is_cancelled() && app.records_command(p.command, &p.params);
+    app.surface_reads.pending.iter().any(records).then_some("Read Surface Elevation")
 }
 pub(crate) fn start(app: &mut RustGisApp, command: &'static str, params: Value) -> Result<Value, String> {
     start_inner(app, command, params, None)
@@ -74,6 +83,7 @@ fn start_inner(
             command,
             params,
             layer,
+            recording: app.current_recording_gen(),
             opened: app.session.opened,
             map: app.session.map().instance_id(),
             ahead: Some(ahead),
@@ -129,7 +139,9 @@ pub(crate) fn follow(app: &mut RustGisApp) -> bool {
     let mark = app.session.notice_mark();
     let result = match answer {
         Ok(read) => {
+            let outer = app.ui.landing_read_recording.replace(pending.recording);
             let result = app.run_read(pending.command, pending.params.clone(), read, None, None, pending.layer);
+            app.ui.landing_read_recording = outer;
             if result.is_ok() {
                 app.map.invalidate();
             }
@@ -163,8 +175,8 @@ mod tests {
     use super::*;
     use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, cogwrite};
 
-    #[test]
-    fn cancelling_front_surface_edit_keeps_the_next_edit() {
+    /// A points layer "Survey" that takes its elevations from a DEM read in place.
+    fn survey() -> (RustGisApp, u32, tempfile::NamedTempFile) {
         let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
         let mut full = Raster::new(
             "DEM",
@@ -187,7 +199,42 @@ mod tests {
         s.run("layer.template", &json!({"template":"points","name":"Survey"})).unwrap();
         let target = s.active_layer.unwrap();
         s.run("edit.elevation", &json!({"mode":"surface","surface":"DEM"})).unwrap();
-        let mut app = RustGisApp::new(s);
+        (RustGisApp::new(s), target, file)
+    }
+
+    /// An edit asked before Record Task starts leaves no step in the recording it lands in; one
+    /// asked in it does.
+    #[test]
+    fn a_surface_edit_asked_before_a_recording_leaves_no_step_in_it() {
+        let (mut app, target, _file) = survey();
+        let add = |x: f64| json!({"layer": "Survey", "x": x, "y": 45.995});
+        start(&mut app, "edit.addPoint", add(10.005)).unwrap();
+        app.run("ui.taskRecord", json!({})).unwrap();
+        start(&mut app, "edit.addPoint", add(10.015)).unwrap();
+        // Stop Recording waits for the second, by this name.
+        assert_eq!(recorded_running_name(&app), Some("Read Surface Elevation"));
+        assert!(follow(&mut app), "the second is still to land");
+        assert!(app.ws.recording.as_ref().unwrap().is_empty(), "the first was asked before");
+        assert!(!follow(&mut app));
+        assert_eq!(app.session.map().layer(target).unwrap().dataset.features.len(), 2);
+        let steps = app.ws.recording.as_ref().unwrap();
+        assert_eq!(steps.iter().map(|s| s.params["x"].as_f64()).collect::<Vec<_>>(), [Some(10.015)]);
+        // Not for one cancelled, which adds no step.
+        start(&mut app, "edit.addPoint", add(10.005)).unwrap();
+        app.surface_reads.pending[0].control.cancel();
+        assert_eq!(recorded_running_name(&app), None);
+        // Nor for a paste of the session's clipboard, which adds none either.
+        app.surface_reads.pending.clear();
+        start(&mut app, "edit.addPoint", add(10.005)).unwrap();
+        assert!(recorded_running_name(&app).is_some());
+        app.surface_reads.pending[0].command = "edit.paste";
+        app.surface_reads.pending[0].params = json!({"layer": "Survey"});
+        assert_eq!(recorded_running_name(&app), None);
+    }
+
+    #[test]
+    fn cancelling_front_surface_edit_keeps_the_next_edit() {
+        let (mut app, target, _file) = survey();
         let first = crate::Slot::default();
         let second = crate::Slot::default();
         start_with_reply(&mut app, "edit.addPoint", json!({"layer":"Survey","x":10.005,"y":45.995}), first.clone()).unwrap();

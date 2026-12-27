@@ -483,6 +483,11 @@ impl Session {
         let mut p = Project::from_peer_raw(text)?;
         let exchange = self.exchange.as_ref().filter(|e| peer == Peer::Bridge && e.generation == self.opened);
         let raw = exchange.map(|e| e.incoming(&p));
+        // As a saved project's opening does, after the census of what came in.
+        if !crate::project::requires(text, "project", crate::project::PARQUET_GEOMETRY_COLUMN)? {
+            let areas = p.offline_areas.iter_mut().flat_map(|a| &mut a.data.layers);
+            crate::project::clear_legacy_parquet_tables(p.maps.iter_mut().flat_map(|m| &mut m.layers).chain(areas));
+        }
         // Normalization may open a database with a typed process-local password. Keep every
         // incoming database source closed until last/live/raw/normalized selection agrees.
         for map in p.maps.iter_mut().chain(p.offline_areas.iter_mut().map(|a| &mut a.data)) {

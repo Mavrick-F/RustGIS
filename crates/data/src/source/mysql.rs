@@ -1430,7 +1430,7 @@ impl MysqlSource {
                         let body = cell_wkb(at(&row, 1));
                         let held = super::split::check_server_wkb(&sink, body)?;
                         if let Some((f, part)) = self.kept(&row, &req, &mut out) {
-                            part_kept += usize::from(super::split::push(&mut sink, f, part, body, held)?);
+                            part_kept += usize::from(super::split::push(&mut sink, f, part, body, held, false)?);
                         }
                         crate::progress::step(1)
                     })();

@@ -1,10 +1,50 @@
 use super::*;
 
 // The session and the sign-in's progress are shared by the process's tests: the tests that
-// change them take turns, with those of `ee_maps` ([`turn`]).
+// change them take turns, with those of `ee_maps` ([`turn`]). A sign-in empties the cache, so
+// they take its turn too, first as `ee_maps` does.
 #[cfg(not(target_arch = "wasm32"))]
-fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-    turn()
+fn one_at_a_time() -> (crate::cache::Turn, std::sync::MutexGuard<'static, ()>) {
+    (crate::cache::turn(), turn())
+}
+
+/// Reads `url` into the cache, as a tile read with the session kept would be.
+#[cfg(not(target_arch = "wasm32"))]
+fn cached(url: &str) {
+    crate::cache::set_fetcher(|_, done| done(Ok(b"{}".to_vec())));
+    let _ = crate::cache::get(url, crate::cache::Want::Json);
+    assert!(crate::cache::peek(url).is_some(), "{url} wasn't read");
+}
+
+/// A sign-in forgets what was read before it, which may be another account's: in the browser
+/// and with a key file. A renewal of the same sign-in keeps it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_sign_in_forgets_what_was_read_and_a_renewal_keeps_it() {
+    let _turn = one_at_a_time();
+    let url = "https://ee-sign-in.test/tile.json";
+    let grant = |expires_at| Grant { access_token: "a".into(), refresh_token: Some("1//r".into()), expires_at, username: String::new() };
+    let client = "42-x.apps.googleusercontent.com";
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    cached(url);
+    keep("my-ee-project", client, None, grant(now_secs() + 10), &cancel).unwrap();
+    let after_browser = crate::cache::peek(url).is_some();
+    cached(url);
+    let fresh = authorization_fresh_using(|_, _| Ok(br#"{"access_token":"b","expires_in":3599}"#.to_vec()));
+    let after_renewal = crate::cache::peek(url).is_some();
+    sign_in_service(
+        "my-ee-project",
+        std::path::Path::new("k.json"),
+        &begin_service_sign_in("my-ee-project"),
+        Ok((SA.into(), grant(i64::MAX))),
+    )
+    .unwrap();
+    let after_key = crate::cache::peek(url).is_some();
+    let _ = sign_out();
+    assert_eq!(fresh.as_deref(), Some("Bearer b"));
+    assert!(!after_browser, "a browser sign-in kept what was read before it");
+    assert!(after_renewal, "a renewal forgot what its own sign-in read");
+    assert!(!after_key, "a key file's sign-in kept what was read before it");
 }
 
 /// The sign-in page asks Google for the read-only Earth Engine scope alone, with the PKCE
@@ -442,7 +482,7 @@ fn a_service_account_s_sign_in_renews_with_its_key_and_a_sign_out_forgets_it() {
         Ok(answer("sa-1"))
     })
     .unwrap();
-    let info = sign_in_service("my-ee-project", &path, email, grant);
+    let info = sign_in_service("my-ee-project", &path, &begin_service_sign_in("my-ee-project"), Ok((email, grant))).unwrap();
     assert_eq!((info.account.as_deref(), info.renews, info.expired), (Some(SA), true, false));
     assert_eq!(authorization().as_deref(), Some("Bearer sa-1"));
     assert!(refused(Some("Bearer sa-1")));
@@ -476,7 +516,7 @@ fn a_renewal_with_another_account_s_key_sends_nothing() {
     let path = written("swapped", &key_file(TOKEN));
     let soon = now_secs() + 30;
     let grant = Grant { access_token: "sa-1".into(), refresh_token: None, expires_at: soon, username: String::new() };
-    sign_in_service("my-ee-project", &path, SA.into(), grant);
+    sign_in_service("my-ee-project", &path, &begin_service_sign_in("my-ee-project"), Ok((SA.into(), grant))).unwrap();
     let mut other: Value = serde_json::from_str(&key_file(TOKEN)).unwrap();
     other["client_email"] = "someone-else@my-ee-project.iam.gserviceaccount.com".into();
     std::fs::write(&path, other.to_string()).unwrap();
@@ -505,7 +545,8 @@ fn a_service_account_s_sign_out_says_its_own_outcome() {
     revoke_with("42-x.apps.googleusercontent.com", &r, |_, _| Ok((200, Vec::new())));
     assert_eq!(revoked(), Some(Revoked::Done));
     let grant = Grant { access_token: "sa-1".into(), refresh_token: None, expires_at: i64::MAX, username: String::new() };
-    sign_in_service("my-ee-project", std::path::Path::new("k.json"), SA.into(), grant);
+    sign_in_service("my-ee-project", std::path::Path::new("k.json"), &begin_service_sign_in("my-ee-project"), Ok((SA.into(), grant)))
+        .unwrap();
     let while_signed_in = revoked();
     let out = sign_out_client();
     not_revoked();
@@ -518,7 +559,7 @@ fn a_service_account_s_sign_out_says_its_own_outcome() {
 #[cfg(not(target_arch = "wasm32"))]
 fn expiring(path: &std::path::Path, token: &str) {
     let grant = Grant { access_token: token.into(), refresh_token: None, expires_at: now_secs() + 30, username: String::new() };
-    sign_in_service("my-ee-project", path, SA.into(), grant);
+    sign_in_service("my-ee-project", path, &begin_service_sign_in("my-ee-project"), Ok((SA.into(), grant))).unwrap();
 }
 
 /// A renewal made for one sign-in never lands in a later one, even with the same key file and

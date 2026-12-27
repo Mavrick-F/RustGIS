@@ -928,7 +928,7 @@ fn reload_reconverts_original_gdal_folder_and_accepts_its_declared_empty_table()
         let mark = s.notice_mark();
         s.run("share.exportLayer", &json!({"layer": id, "path": output})).unwrap();
         assert_eq!(
-            s.notices_since(mark).iter().filter(|n| n.text.contains("its geometry has no Z or M values")).count(),
+            s.notices_since(mark).iter().filter(|n| n.text.contains("its geometry lacks the Z or M values")).count(),
             usize::from(z),
             "{:?}",
             s.notices_since(mark)
@@ -2337,4 +2337,223 @@ fn a_conversion_of_an_address_that_cannot_be_made_again_is_said_once() {
         let said: Vec<_> = notices.iter().filter(|n| n.text.contains("Survey")).map(|n| n.loss()).collect();
         assert_eq!(said, [Some(rustgis_engine::data::loss::LossCode::DroppedUnreadableLayer)], "{notices:?}");
     }
+}
+
+/// When a linked file has fewer features than when the project was saved (on reopen) or before
+/// reloading (`layer.reloadData`), RustGIS emits a plain informational notice (`loss: None`, so
+/// `--strict` passes). Equal counts, growth, and older projects without `saved_count` stay silent
+/// (#5509).
+#[test]
+fn linked_file_with_fewer_features_notifies_on_reopen_and_reload() {
+    let f = Fixture::new("linked-fewer-features");
+    let geojson = f.file("pts.geojson");
+    let project = f.file("p.rgis");
+    let write_geojson_at = |path: &std::path::Path, n: usize| {
+        let features: Vec<serde_json::Value> = (0..n)
+            .map(|i| {
+                json!({
+                    "type": "Feature",
+                    "properties": {"id": i as i64},
+                    "geometry": {"type": "Point", "coordinates": [i as f64, 1.0]}
+                })
+            })
+            .collect();
+        std::fs::write(path, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
+    };
+    let write_geojson = |n: usize| write_geojson_at(&geojson, n);
+    fn count_notices(s: &Session, mark: u64) -> Vec<&rustgis_engine::Notice> {
+        s.notices_since(mark).iter().filter(|n| n.text.contains("feature,") || n.text.contains("features,")).collect()
+    }
+    fn assert_no_extra_notices(s: &Session, mark: u64) {
+        let extra: Vec<_> =
+            s.notices_since(mark).iter().filter(|n| !n.text.starts_with("Opened ") && !n.text.contains(": data reloaded from ")).collect();
+        assert!(extra.is_empty(), "unexpected notices: {extra:?}");
+    }
+
+    // 1. GeoJSON linked reopen drop (5 -> 4).
+    write_geojson(5);
+    let mut s = session();
+    let id = add_stream(&mut s, &geojson, None);
+    assert_eq!(s.map().layer(id).unwrap().feature_count(), Some(5));
+    s.run("project.saveAs", &json!({"path": project})).unwrap();
+    drop(s);
+
+    write_geojson(4);
+    let mut s = session();
+    let mark = s.notice_mark();
+    s.run("project.open", &json!({"path": project})).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().feature_count(), Some(4));
+    let said = count_notices(&s, mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(!said[0].error && said[0].loss().is_none(), "{said:?}");
+    assert!(said[0].text.contains("pts: 4 features, 5 when the project was saved"), "{}", said[0].text);
+
+    // Syncing the view must not repeat the notice.
+    let view = rustgis_engine::geom::Extent::new(-1.0, 0.0, 10.0, 2.0);
+    s.map_mut().layer_mut(id).unwrap().sync_source(&view, true);
+    assert!(s.map_mut().layer_mut(id).unwrap().source.as_mut().unwrap().take_read_notes().is_empty());
+
+    // Reloading unchanged count (4 -> 4) stays silent.
+    let mark = s.notice_mark();
+    s.run("layer.reloadData", &json!({"layer": id})).unwrap();
+    assert_no_extra_notices(&s, mark);
+
+    // 2. Live reloadData drop singular (4 -> 1) and growth (1 -> 6).
+    write_geojson(1);
+    let mark = s.notice_mark();
+    s.run("layer.reloadData", &json!({"layer": id})).unwrap();
+    let said = count_notices(&s, mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(!said[0].error && said[0].loss().is_none(), "{said:?}");
+    assert!(said[0].text.contains("pts: 1 feature, 4 before reloading"), "{}", said[0].text);
+
+    write_geojson(6);
+    let mark = s.notice_mark();
+    s.run("layer.reloadData", &json!({"layer": id})).unwrap();
+    assert_no_extra_notices(&s, mark);
+
+    // 2b. Repair Data Source drop (6 -> 2) reports "before".
+    let repaired_geojson = f.file("pts_repaired.geojson");
+    write_geojson_at(&repaired_geojson, 2);
+    let mark = s.notice_mark();
+    s.run("layer.repairSource", &json!({"layer": id, "path": repaired_geojson})).unwrap();
+    let said = count_notices(&s, mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(!said[0].error && said[0].loss().is_none(), "{said:?}");
+    assert!(said[0].text.contains("pts: 2 features, 6 before"), "{}", said[0].text);
+    assert!(!said[0].text.contains("before reloading"), "{}", said[0].text);
+
+    // Restore original path (6 features) before testing resave baseline.
+    let mark = s.notice_mark();
+    s.run("layer.repairSource", &json!({"layer": id, "path": geojson})).unwrap();
+    assert_no_extra_notices(&s, mark);
+
+    // 3. Resave updates baseline; older project without saved_count stays silent.
+    let updated = f.file("updated.rgis");
+    s.run("project.saveAs", &json!({"path": updated})).unwrap();
+    drop(s);
+
+    let mut s = session();
+    let mark = s.notice_mark();
+    s.run("project.open", &json!({"path": updated})).unwrap();
+    assert_no_extra_notices(&s, mark);
+    drop(s);
+
+    let mut legacy: serde_json::Value = serde_json::from_slice(&std::fs::read(&updated).unwrap()).unwrap();
+    if let Some(obj) = legacy.pointer_mut("/maps/0/layers/0/source").and_then(serde_json::Value::as_object_mut) {
+        obj.remove("saved_count");
+    }
+    let legacy_path = f.file("legacy.rgis");
+    std::fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    write_geojson(4);
+    let mut s = session();
+    let mark = s.notice_mark();
+    s.run("project.open", &json!({"path": legacy_path})).unwrap();
+    assert_no_extra_notices(&s, mark);
+    drop(s);
+
+    // 4. Missing file on reopen -> reloadData falls back to saved_count (5).
+    std::fs::remove_file(&geojson).unwrap();
+    let mut s = session();
+    s.run("project.open", &json!({"path": project})).unwrap();
+    write_geojson(3);
+    let mark = s.notice_mark();
+    s.run("layer.reloadData", &json!({"layer": id})).unwrap();
+    let said = count_notices(&s, mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(!said[0].error && said[0].loss().is_none(), "{said:?}");
+    assert!(said[0].text.contains("pts: 3 features, 5 when the project was saved"), "{}", said[0].text);
+    drop(s);
+
+    // 4b. Schema-refused GeoJSON on reopen keeps saved_count (5) for a subsequent repair.
+    let bad_features: Vec<serde_json::Value> = (0..10)
+        .map(|i| {
+            json!({
+                "type": "Feature",
+                "properties": {"id": format!("bad-{i}")},
+                "geometry": {"type": "Point", "coordinates": [i as f64, 1.0]}
+            })
+        })
+        .collect();
+    std::fs::write(&geojson, json!({"type": "FeatureCollection", "features": bad_features}).to_string()).unwrap();
+
+    // Growing replacement (6 >= 5) must stay silent rather than comparing against refused 10.
+    let mut s = session();
+    let mark = s.notice_mark();
+    s.run("project.open", &json!({"path": project})).unwrap();
+    assert!(s.map().layer(id).unwrap().source.as_ref().unwrap().is_schema_refused());
+    assert!(count_notices(&s, mark).is_empty());
+    let compat_six = f.file("pts_six.geojson");
+    write_geojson_at(&compat_six, 6);
+    let mark = s.notice_mark();
+    s.run("layer.repairSource", &json!({"layer": id, "path": compat_six})).unwrap();
+    assert_no_extra_notices(&s, mark);
+    drop(s);
+
+    // Shrinking replacement (3 < 5) must report against saved_count (5), not refused 10.
+    let mut s = session();
+    s.run("project.open", &json!({"path": project})).unwrap();
+    assert!(s.map().layer(id).unwrap().source.as_ref().unwrap().is_schema_refused());
+    let compat_three = f.file("pts_three.geojson");
+    write_geojson_at(&compat_three, 3);
+    let mark = s.notice_mark();
+    s.run("layer.repairSource", &json!({"layer": id, "path": compat_three})).unwrap();
+    let said = count_notices(&s, mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(!said[0].error && said[0].loss().is_none(), "{said:?}");
+    assert!(said[0].text.contains("pts: 3 features, 5 when the project was saved"), "{}", said[0].text);
+    drop(s);
+
+    // 5a. Linked GeoPackage twin (5 -> 3 on reopen).
+    let gpkg = f.file("linked.gpkg");
+    let gpkg_proj = f.file("linked_gpkg.rgis");
+    let make_pts = |n: usize| {
+        let mut ds = Dataset::new("Pts", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+        for i in 0..n {
+            ds.push(Some(Geometry::Point(Coord::new(i as f64, 1.0))), vec![Value::Int(i as i64)]);
+        }
+        ds
+    };
+    io::write_path(&make_pts(5), &gpkg).unwrap();
+    let mut s = session();
+    let gid = add_stream(&mut s, &gpkg, Some("Pts"));
+    assert_eq!(s.map().layer(gid).unwrap().feature_count(), Some(5));
+    s.run("project.saveAs", &json!({"path": gpkg_proj})).unwrap();
+    drop(s);
+
+    replace_points(&gpkg, &make_pts(3));
+    let mut s = session();
+    let mark = s.notice_mark();
+    s.run("project.open", &json!({"path": gpkg_proj})).unwrap();
+    let said = count_notices(&s, mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(!said[0].error && said[0].loss().is_none(), "{said:?}");
+    assert!(said[0].text.contains("3 features, 5 when the project was saved"), "{}", said[0].text);
+    drop(s);
+
+    // 5b. Editable local GeoPackage twin (5 -> 3 on reloadData, plus pending insert/delete checks).
+    let egpkg = f.file("editable.gpkg");
+    io::write_path(&make_pts(5), &egpkg).unwrap();
+    let mut s = session();
+    let eid = s.run("gpkg.addLayer", &json!({"path": egpkg, "table": "Pts"})).unwrap()["layer"].as_u64().unwrap() as u32;
+
+    // Pending inserts against an unchanged 5-row file must not report a false drop.
+    s.run("edit.addFeature", &json!({"layer": eid, "geometry": {"type": "Point", "coordinates": [10.0, 1.0]}, "attributes": {"id": 10}}))
+        .unwrap();
+    s.run("edit.addFeature", &json!({"layer": eid, "geometry": {"type": "Point", "coordinates": [11.0, 1.0]}, "attributes": {"id": 11}}))
+        .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.reloadData", &json!({"layer": eid, "discardEdits": true})).unwrap();
+    assert_no_extra_notices(&s, mark);
+
+    // Pending deletes must not hide an external file drop (5 -> 3).
+    s.run("select.rows", &json!({"layer": eid, "rows": [0, 1, 2]})).unwrap();
+    s.run("edit.delete", &json!({})).unwrap();
+    replace_points(&egpkg, &make_pts(3));
+    let mark = s.notice_mark();
+    s.run("layer.reloadData", &json!({"layer": eid, "discardEdits": true})).unwrap();
+    let said = count_notices(&s, mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(!said[0].error && said[0].loss().is_none(), "{said:?}");
+    assert!(said[0].text.contains("3 features, 5 before reloading"), "{}", said[0].text);
 }

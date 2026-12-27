@@ -542,14 +542,17 @@ pub(crate) fn draw(
                     0
                 };
                 let open_guard = t.open_guard.clone();
-                g.cmds.push(DrawCmd::LiveTiles { name: t.name.clone(), spec: s, opacity: t.opacity, archive_revision, open_guard });
+                let (name, at) = (t.name.clone(), u32::try_from(index).unwrap_or(u32::MAX));
+                g.cmds.push(DrawCmd::LiveTiles { index: at, name, spec: s, opacity: t.opacity, archive_revision, open_guard });
                 let d = rustgis_tiles::Drawn {
                     labels: Vec::new(),
                     attribution: p.attribution,
                     pending: p.pending,
                     error: p.error,
                     absent: p.absent,
-                    elevation: p.elevation,
+                    // Not counted while tiles are on their way: each kind is said once, and the
+                    // layer's frames count them when they have come.
+                    elevation: if p.pending { Default::default() } else { p.elevation },
                 };
                 collect(d, index, t, &mut out);
                 continue;
@@ -1085,6 +1088,8 @@ pub(crate) mod tests {
 
     /// Requests that are never answered: their tiles stay on their way.
     static PARKED: std::sync::Mutex<Vec<rustgis_tiles::cache::Done>> = std::sync::Mutex::new(Vec::new());
+    /// The unanswered half of `live-relief-gap.test/part/`, its own test's to let go.
+    static PART: std::sync::Mutex<Vec<rustgis_tiles::cache::Done>> = std::sync::Mutex::new(Vec::new());
     /// Fetches under `stuck.test/`, left unanswered until a test lets them go: another's fetch
     /// still under way.
     static STUCK: std::sync::Mutex<Vec<rustgis_tiles::cache::Done>> = std::sync::Mutex::new(Vec::new());
@@ -1161,8 +1166,16 @@ pub(crate) mod tests {
                             "tiles": [format!("https://live-relief-gap.test/{case}{{z}}/{{x}}/{{y}}.png")]}},
                         "layers": layers});
                     done(Ok(doc.to_string().into_bytes()));
+                } else if rest == "part-style.json" {
+                    let doc = serde_json::json!({"version": 8,
+                        "sources": {"dem": {"type": "raster-dem", "minzoom": 1, "maxzoom": 1,
+                            "tiles": ["https://live-relief-gap.test/part/{z}/{x}/{y}.png"]}},
+                        "layers": [{"id": "raster-dem-as-raster", "type": "raster", "source": "dem"}]});
+                    done(Ok(doc.to_string().into_bytes()));
                 } else if rest.starts_with("gone/") {
                     done(Err("http status: 404".into()));
+                } else if rest.starts_with("part/1/1/") {
+                    PART.lock().unwrap().push(done);
                 } else {
                     done(Err("http status: 500".into()));
                 }
@@ -2170,6 +2183,54 @@ pub(crate) mod tests {
         }
         assert_eq!(full.tile_errors, [format!("Broken style: {note}")]);
         assert!(!live.quads.is_empty(), "the valid raster layer still draws");
+    }
+
+    /// The GPU map's scene leaves a live layer's elevation tiles uncounted while some are still
+    /// on their way: the kind is said once, so a count made then would stay (#5269).
+    #[test]
+    fn a_live_layers_scene_counts_no_elevation_gaps_while_tiles_are_on_their_way() {
+        /// Dropping the callbacks ends their requests, so other tests don't wait them out.
+        struct Release;
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let held = std::mem::take(&mut *PART.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                drop(held);
+            }
+        }
+        serve();
+        let _release = Release;
+        let half = rustgis_tiles::template::HALF_WORLD;
+        let view = View {
+            width: 1024.0,
+            height: 1024.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: Coord::new(0.0, 0.0), res: 2.0 * half / 1024.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let mut m = Map::new("Map");
+        m.graticule = false;
+        m.tiles.push(TileLayer::new("Relief", TileKind::Style, "https://live-relief-gap.test/part-style.json"));
+        let s = super::spec(&m.tiles[0]);
+        let mut failed = 0;
+        for _ in 0..100 {
+            if let Some(live) = super::live(&s, 1.0, &view) {
+                failed = live.elevation.raster.failed;
+                assert!(live.pending, "half the tiles are never answered");
+            }
+            if failed == 2 {
+                break;
+            }
+            // test-wait: the mock fetch completes on the tile cache's worker
+            rustgis_tiles::cache::wait(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(failed, 2);
+        let _ = crate::take_approximations(&[]);
+        let Some(crate::RenderOutput::Gpu(scene)) = crate::render_backend(&mut m, &view, crate::Backend::GpuLive) else {
+            panic!("gpu scene")
+        };
+        assert!(scene.cmds.iter().any(|c| matches!(c, crate::gpu_scene::DrawCmd::LiveTiles { .. })));
+        let said = crate::take_approximations(&[]);
+        assert!(!said.iter().any(|(_, n)| n.text.contains("couldn't be read")), "{said:?}");
     }
 
     /// A live raster layer over a raster-dem source retains its failed elevation tile, without

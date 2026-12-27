@@ -70,7 +70,10 @@ impl Project {
         if !required.contains(&super::POLYGON_ON_LEFT) && self.tables.iter().any(|t| t.dataset.polygon_on_left) {
             required.push(super::POLYGON_ON_LEFT);
         }
-        if !required.contains(&super::FEATURE_HEIGHTS) && self.tables.iter().any(|t| t.dataset.saves_zm()) {
+        if !required.contains(&super::FEATURE_HEIGHTS)
+            && (self.tables.iter().any(|t| t.dataset.saves_zm())
+                || self.offline_areas.iter().flat_map(|a| &a.conflicts).any(|c| c.z.is_some() || c.m.is_some()))
+        {
             required.push(super::FEATURE_HEIGHTS);
         }
         if !required.contains(&super::DBF_ENCODING) && self.tables.iter().any(|t| t.dataset.dbf_encoding.is_some()) {

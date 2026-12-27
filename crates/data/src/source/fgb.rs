@@ -297,13 +297,16 @@ impl FgbSource {
             })
             .unwrap_or(Extent::EMPTY);
         let count = h.features_count();
+        // An index can't be written without the count, so 0 is no features there. A file without
+        // one may say 0 for a count its writer didn't know: it may have features, and Z values.
+        let known_count = (count > 0 || h.index_node_size() > 0).then_some(count);
         let mut info = SourceInfo {
             name: h.name().filter(|n| !n.trim().is_empty()).unwrap_or(name).to_string(),
             format: "FlatGeobuf",
             geometry_type,
             fields,
             extent,
-            count: (count > 0).then_some(count),
+            count: known_count,
             crs: reproject.info_crs(),
             // The crate's index search assumes the default node size; other files are scanned.
             indexed: h.index_node_size() == flatgeobuf::packed_r_tree::PackedRTree::DEFAULT_NODE_SIZE && count > 0,
@@ -315,7 +318,7 @@ impl FgbSource {
             ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
         );
         if h.has_z() || h.has_m() {
-            info.drop_zm((count > 0).then_some(count));
+            info.drop_zm(known_count);
         }
         let src = FgbSource {
             guard: crate::open_guard::Kept::now(),
@@ -545,7 +548,7 @@ impl FgbSource {
                 _ => None,
             };
             let held = body.as_ref().map_or(0, Vec::capacity);
-            part_kept += usize::from(super::split::push(rows, feature, part, body.as_deref(), held)?);
+            part_kept += usize::from(super::split::push(rows, feature, part, body.as_deref(), held, false)?);
         }
         rows.finish()?;
         out.notes.extend(super::unlocated_area_note(unlocated));
@@ -1681,6 +1684,27 @@ mod geometry_fits_tests {
         }
     }
 
+    /// An indexed file whose header says 0 features has none, and is said to: 0, not an unknown
+    /// count, and no Z values dropped (#5798). Without an index a 0 may be a count its writer
+    /// didn't know.
+    #[test]
+    fn an_empty_indexed_file_reports_no_features() {
+        for index in [true, false] {
+            let options = flatgeobuf::FgbWriterOptions { write_index: index, has_z: true, ..Default::default() };
+            let writer = flatgeobuf::FgbWriter::create_with_options("empty", GeometryKind::Point, options).unwrap();
+            let mut bytes = Vec::new();
+            writer.write(&mut bytes).unwrap();
+            // An indexed file with data after its header isn't empty: it is refused, not read as such.
+            let more = [&bytes[..], &[8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]].concat();
+            let read = super::super::open_bytes("more.fgb", more, None).and_then(|s| super::super::materialize(s.as_ref()));
+            assert!(!index || read.is_err());
+            let source = super::super::open_bytes("empty.fgb", bytes, None).unwrap();
+            assert_eq!(source.info().count, index.then_some(0), "index: {index}");
+            assert_eq!(source.info().notes.is_empty(), index, "{:?}", source.info().notes);
+            assert!(super::super::materialize(source.as_ref()).unwrap().0.features.is_empty());
+        }
+    }
+
     /// A collection of a point and a polygon keeps its point, which every read of the file says
     /// with the count (#4837), unless a sample leaves that feature out; one of two points keeps
     /// both, and nothing is said.
@@ -1960,7 +1984,9 @@ mod write_tests {
         let kept = loaded.features.held_bytes() as u64;
         assert!(kept < budget / 2, "the layer keeps {kept} bytes");
         let refused = super::super::materialize_up_to(source.as_ref(), kept - 1, "wide budget").map(|_| ()).map_err(|e| e.to_string());
-        assert_eq!(refused, Err(crate::DataError::Format("wide budget".into()).to_string()));
+        // Its own refusal, then what reading it whole needs (#4678 B7).
+        let said = crate::DataError::Format("wide budget Read whole, it needs ".into()).to_string();
+        assert!(refused.as_ref().is_err_and(|e| e.starts_with(&said)), "{refused:?}");
     }
 
     /// A point layer with points and multipoints (as a GeoJSON file gives) is written whole,

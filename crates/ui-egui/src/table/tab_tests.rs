@@ -484,6 +484,49 @@ fn tab_elsewhere_still_moves_the_focus() {
     assert_eq!(editing(&h, key), None);
 }
 
+/// A command's shortcut isn't the box's: it still runs while the box is on its way.
+#[test]
+fn a_shortcut_still_runs_while_the_next_cell_is_scrolled_to() {
+    let (mut h, key) = tab_to_a_row_out_of_sight(false);
+    h.state_mut().ui.keymap.assign(crate::keymap::Chord::parse("Ctrl+K").unwrap(), "ui.theme", serde_json::Value::Null);
+    let dark = h.state().ui.dark;
+    h.input_mut().events.push(pressed(Key::K, Modifiers::COMMAND));
+    h.run_steps(8);
+    assert_ne!(h.state().ui.dark, dark);
+    assert_eq!(editing(&h, key), cell(0, 1, "note Alpha"));
+}
+
+/// Another box given the keyboard while the cell's waits keeps what is typed in it.
+#[test]
+fn typing_in_the_filter_box_is_not_taken_for_a_box_still_waiting() {
+    let (mut h, key) = tab_to_a_row_out_of_sight(false);
+    h.step();
+    h.state_mut().table.views.entry(key).or_default().filter = "zz".into();
+    h.run_steps(2);
+    h.get_all_by_role(egui::accesskit::Role::TextInput).find(|n| n.value().as_deref() == Some("zz")).expect("the filter box").focus();
+    h.step();
+    h.input_mut().events.push(Event::Text("q".into()));
+    h.run_steps(2);
+    let filter = &h.state().table.views.get(&key).unwrap().filter;
+    assert!(filter.contains('q'), "{filter}");
+}
+
+/// Typed a frame after Tab at the end of a row, with no next cell: said too.
+#[test]
+fn text_typed_a_frame_after_the_last_tab_of_a_row_is_said() {
+    let (mut h, key) = shown(data(4), false);
+    let mark = h.state().session.notice_mark();
+    edit(&mut h, key, 0, 2);
+    h.input_mut().events.push(pressed(Key::Tab, Modifiers::NONE));
+    h.step();
+    h.input_mut().events.push(Event::Text("late".into()));
+    h.run_steps(8);
+    assert_eq!(editing(&h, key), None);
+    let said = h.state().session.notices_since(mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].text.contains("“late” wasn't written"), "{}", said[0].text);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod saved_in_the_background {
     use super::*;
@@ -570,6 +613,36 @@ mod saved_in_the_background {
         assert_eq!(values(&h, key, 0), ["Alpha", "moved along", "1000"]);
     }
 
+    /// Typed while the re-sorted row is being scrolled to: it goes into the box once drawn.
+    #[test]
+    fn typing_while_a_background_re_sort_is_scrolled_to_goes_into_the_box() {
+        for frames in 0..2 {
+            let (mut h, key) = shown(data(60), true);
+            let ViewKey::Table(id) = key else { panic!() };
+            h.state_mut().table.sort = vec![(2, true)];
+            h.state_mut().reads_off_frame = true;
+            h.run_steps(2);
+            queue_failing(&mut h, id);
+            queue(&mut h, "edit.setValue", json!({"table": id, "row": 0, "field": "Rank", "value": "1000"}));
+            edit_now(&mut h, key, 0, 0);
+            h.input_mut().events.push(pressed(Key::Tab, Modifiers::NONE));
+            h.run_steps(3);
+            let waiting = |h: &Window| h.state().table.editing.as_ref().is_some_and(|e| e.focus && e.early.is_some());
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !waiting(&h) {
+                assert!(std::time::Instant::now() < end, "the row never moved");
+                std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: polling for background write completion
+                h.step();
+            }
+            for _ in 0..frames {
+                h.step();
+            }
+            h.input_mut().events.push(Event::Text("late".into()));
+            land(&mut h);
+            assert_eq!(editing(&h, key).map(|e| e.2), Some("late".into()), "frames: {frames}");
+        }
+    }
+
     /// While a Delete is still to land, row numbers would name other records: the value isn't
     /// written, and Tab stays on the cell with it.
     #[test]
@@ -591,5 +664,260 @@ mod saved_in_the_background {
         land(&mut h);
         let ds = dataset(&h, key);
         assert_eq!((0..ds.features.len()).map(|r| ds.value(r, 0).to_string()).collect::<Vec<_>>(), ["Alpha", "Charlie", "Delta"]);
+    }
+}
+
+/// Sixty places sorted by Rank, and Shift+Tab pressed in the first one's Rank after typing that
+/// moves its row to the end, out of sight: the next cell's box is some frames off.
+fn tab_to_a_row_out_of_sight(window: bool) -> (Window, ViewKey) {
+    let (mut h, key) = shown(data(60), false);
+    if window {
+        h.state_mut().run("ui.table.window", json!({"detached": true})).unwrap();
+        h.run_steps(6);
+    }
+    h.state_mut().table.sort = vec![(2, true)];
+    h.run_steps(2);
+    edit(&mut h, key, 0, 2);
+    type_text(&mut h, "000");
+    h.input_mut().events.push(pressed(Key::Tab, Modifiers::SHIFT));
+    h.step();
+    (h, key)
+}
+
+/// What is typed while the next cell's row is being scrolled to goes into it, whichever frame it
+/// arrives in: a commit of an input method too.
+#[test]
+fn what_is_typed_while_the_next_cell_is_scrolled_to_goes_into_it() {
+    for window in [false, true] {
+        for frames in 0..3 {
+            let (mut h, key) = tab_to_a_row_out_of_sight(window);
+            let mut events = vec![Event::Text("Vi".into()), Event::Ime(egui::ImeEvent::Commit("ệt".into()))];
+            for _ in 0..frames {
+                h.step();
+            }
+            h.input_mut().events.append(&mut events);
+            h.run_steps(8);
+            assert_eq!(editing(&h, key), cell(0, 1, "Việt"), "window: {window}, frames: {frames}");
+        }
+    }
+}
+
+/// A frame each while it is scrolled to: the typing keeps its order.
+#[test]
+fn typing_over_several_frames_before_the_box_shows_keeps_its_order() {
+    for window in [false, true] {
+        let (mut h, key) = tab_to_a_row_out_of_sight(window);
+        for text in ["a", "b", "c", "d"] {
+            h.input_mut().events.push(Event::Text(text.into()));
+            h.step();
+        }
+        h.run_steps(8);
+        assert_eq!(editing(&h, key), cell(0, 1, "abcd"), "window: {window}");
+    }
+}
+
+/// Keys typed then are the cell's, not the app's or the table's: Enter keeps its value, Escape
+/// leaves it, Tab goes on.
+#[test]
+fn keys_typed_while_the_next_cell_is_scrolled_to_are_its_own() {
+    for window in [false, true] {
+        for frames in 0..3 {
+            let at = format!("window: {window}, frames: {frames}");
+            let after = |events: Vec<Event>| {
+                let (mut h, key) = tab_to_a_row_out_of_sight(window);
+                for _ in 0..frames {
+                    h.step();
+                }
+                h.input_mut().events.extend(events);
+                h.run_steps(12);
+                (editing(&h, key), values(&h, key, 0))
+            };
+            let text = Event::Text("new".into());
+            let (now, saved) = after(vec![text.clone(), pressed(Key::Enter, Modifiers::NONE)]);
+            assert_eq!((now, saved[1].as_str()), (None, "new"), "{at}");
+            let (now, saved) = after(vec![pressed(Key::Escape, Modifiers::NONE)]);
+            assert_eq!((now, saved[1].as_str()), (None, "note Alpha"), "{at}");
+            let (now, saved) = after(vec![text, pressed(Key::Tab, Modifiers::NONE)]);
+            assert_eq!((now, saved[1].as_str()), (cell(0, 2, "1000"), "new"), "{at}");
+            // Select All is the box's, not the map's features.
+            let (now, _) = after(vec![pressed(Key::A, Modifiers::COMMAND), Event::Text("all".into())]);
+            assert_eq!(now, cell(0, 1, "all"), "{at}");
+        }
+    }
+}
+
+/// A row that moves again before its box is drawn is scrolled to where it went.
+#[test]
+fn a_row_re_sorted_again_before_its_box_shows_is_followed() {
+    let (mut h, key) = tab_to_a_row_out_of_sight(false);
+    h.step();
+    assert!(h.state().table.editing.as_ref().is_some_and(|e| e.early.is_some()), "still waiting");
+    h.state_mut().table.sort = vec![(2, false)];
+    h.step();
+    h.input_mut().events.push(Event::Text("here".into()));
+    h.run_steps(8);
+    assert_eq!(editing(&h, key), cell(0, 1, "here"));
+}
+
+/// A box that never shows (its row filtered away) keeps the keyboard only a few frames. What was
+/// kept for it is said then, not replayed after the keys the app has had since.
+#[test]
+fn a_box_that_never_shows_gives_the_keyboard_back() {
+    let (mut h, key) = tab_to_a_row_out_of_sight(false);
+    h.step();
+    h.state_mut().table.views.entry(key).or_default().filter = "nothing has this".into();
+    let mark = h.state().session.notice_mark();
+    h.input_mut().events.push(Event::Text("early".into()));
+    h.run_steps(usize::from(super::WAIT_FRAMES) + 2);
+    h.input_mut().events.push(Event::Text("free".into()));
+    h.step();
+    assert!(h.state().table.editing.is_none(), "it waits no more");
+    let said = h.state().session.notices_since(mark);
+    assert_eq!(said.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["“early” wasn't written: its box didn't show in time."]);
+    // Its row shown again, the keyboard stays with the box it is in.
+    let filter_box = h.get_all_by_role(egui::accesskit::Role::TextInput).find(|n| n.value().as_deref() == Some("nothing has this"));
+    filter_box.expect("the filter box").focus();
+    h.run_steps(2);
+    let focused = h.ctx.memory(|m| m.focused());
+    h.state_mut().table.views.entry(key).or_default().filter.clear();
+    h.state_mut().table.reveal = true;
+    h.run_steps(8);
+    assert!(focused.is_some());
+    assert_eq!(h.ctx.memory(|m| m.focused()), focused);
+    assert_eq!(values(&h, key, 0), ["Alpha", "note Alpha", "1000"]);
+}
+
+/// A box moved with its row that never shows again keeps its draft, as one scrolled out of view.
+#[test]
+fn a_draft_whose_box_never_shows_again_is_kept() {
+    let (mut h, key) = shown(data(60), false);
+    h.state_mut().table.sort = vec![(2, true)];
+    h.run_steps(2);
+    h.get_by_label("note Alpha").click();
+    h.run_steps(3);
+    edit(&mut h, key, 0, 1);
+    h.state_mut().table.editing.as_mut().unwrap().text = "draft".into();
+    h.state_mut().table.sort = vec![(2, false)];
+    h.step();
+    assert!(h.state().table.editing.as_ref().is_some_and(|e| e.early.is_some()), "waiting");
+    h.state_mut().table.views.entry(key).or_default().filter = "nothing has this".into();
+    h.run_steps(usize::from(super::WAIT_FRAMES) + 2);
+    assert_eq!(editing(&h, key), None);
+    assert_eq!(values(&h, key, 0)[1], "draft");
+}
+
+/// A box re-armed by a re-sort waits afresh, however long earlier waits were.
+#[test]
+fn a_re_sort_starts_the_wait_of_its_box_again() {
+    let (mut h, key) = shown(data(60), false);
+    h.state_mut().table.sort = vec![(2, true)];
+    h.run_steps(2);
+    // Clicked, so it is the current cell, which a re-sort is followed by.
+    h.get_by_label("note Alpha").click();
+    h.run_steps(3);
+    edit(&mut h, key, 0, 1);
+    h.state_mut().table.editing.as_mut().unwrap().waited = super::WAIT_FRAMES;
+    h.state_mut().table.sort = vec![(2, false)];
+    h.step();
+    // Enter too: not held for the box, it would be the table's.
+    h.input_mut().events.extend([Event::Text("again".into()), pressed(Key::Enter, Modifiers::NONE)]);
+    h.run_steps(8);
+    assert_eq!(editing(&h, key), None);
+    assert_eq!(values(&h, key, 0)[1], "note Alphaagain");
+}
+
+/// A Tab held for a box doesn't also move the keyboard to another control, which would leave
+/// what follows it to the app.
+#[test]
+fn a_tab_held_for_a_box_does_not_give_the_keyboard_away() {
+    let (mut h, key) = shown(data(60), false);
+    // A box for a row out of sight, with no widget focused, as one waits to be scrolled to.
+    edit(&mut h, key, 50, 0);
+    let e = h.state_mut().table.editing.as_mut().unwrap();
+    (e.focus, e.early) = (true, Some(super::Early::All));
+    h.ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+    h.run_steps(2);
+    h.input_mut().events.push(pressed(Key::Tab, Modifiers::NONE));
+    h.step();
+    assert_eq!(h.ctx.memory(|m| m.focused()), None);
+    assert_eq!(h.state().table.editing.as_ref().map(|e| e.typed.len()), Some(1));
+}
+
+/// A double-click on another cell before the box is drawn says what was typed for it, and nothing
+/// when nothing was.
+#[test]
+fn text_for_a_box_replaced_before_it_shows_is_said() {
+    for (standalone, typed) in [(false, "typed"), (true, "typed"), (false, ""), (true, "")] {
+        let (mut h, key) = shown(data(60), standalone);
+        edit(&mut h, key, 0, 0);
+        press(&mut h, Key::Escape);
+        // A box for a row out of sight, as Tab leaves one until it is scrolled to.
+        edit(&mut h, key, 50, 0);
+        let e = h.state_mut().table.editing.as_mut().unwrap();
+        (e.focus, e.early, e.typed) = (true, Some(super::Early::All), vec![Event::Text(typed.into())]);
+        let mark = h.state().session.notice_mark();
+        let at = h.get_by_label("Bravo").rect().center();
+        for down in [true, false, true, false] {
+            h.input_mut().events.push(Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: down,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        h.run_steps(6);
+        assert_eq!(editing(&h, key), cell(1, 0, "Bravo"));
+        let said = h.state().session.notices_since(mark);
+        let expected = (!typed.is_empty()).then(|| format!("“{typed}” wasn't written: another cell was opened first."));
+        assert_eq!(said.iter().map(|n| n.text.clone()).collect::<Vec<_>>(), Vec::from_iter(expected));
+    }
+}
+
+/// Escape with a menu open closes the menu, not the box still on its way.
+#[test]
+fn escape_closes_an_open_menu_rather_than_the_waiting_box() {
+    let (mut h, key) = tab_to_a_row_out_of_sight(false);
+    h.step();
+    egui::Popup::open_id(&h.ctx, egui::Id::unique("a menu"));
+    h.input_mut().events.push(pressed(Key::Escape, Modifiers::NONE));
+    h.run_steps(8);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert_eq!(editing(&h, key), cell(0, 1, "note Alpha"));
+}
+
+/// A box waiting when the table closes says what was typed for it.
+#[test]
+fn text_for_a_box_closed_before_it_shows_is_said() {
+    let (mut h, _) = tab_to_a_row_out_of_sight(false);
+    let mark = h.state().session.notice_mark();
+    h.input_mut().events.push(Event::Text("kept".into()));
+    h.step();
+    h.state_mut().session.table_layer = None;
+    h.run_steps(4);
+    let said = h.state().session.notices_since(mark);
+    assert_eq!(said.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["“kept” wasn't written: its cell closed before its box showed."]);
+}
+
+/// A large paste with no next cell to go into is quoted only at its start, with its length.
+#[test]
+fn a_long_paste_with_no_next_cell_is_quoted_short() {
+    for (length, quoted) in [(0, None), (60, None), (61, Some(61)), (100_000, Some(100_000))] {
+        let (mut h, key) = shown(data(4), false);
+        let mark = h.state().session.notice_mark();
+        edit(&mut h, key, 0, 2);
+        send(&mut h, vec![pressed(Key::Tab, Modifiers::NONE), Event::Paste("ữ".repeat(length))], true);
+        let said = h.state().session.notices_since(mark);
+        assert_eq!(said.len(), usize::from(length > 0), "{length}");
+        let Some(said) = said.first() else { continue };
+        let start = "ữ".repeat(length.min(60));
+        let expected = match quoted {
+            None => format!("“{start}” wasn't written: no next cell opened after Tab."),
+            Some(n) => format!("“{start}…” ({n} characters) wasn't written: no next cell opened after Tab."),
+        };
+        assert_eq!(said.text, expected);
     }
 }
