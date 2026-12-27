@@ -5579,14 +5579,20 @@ fn simulate_here(input: &SimulateInput) -> Result<Simulated, String> {
         if i & 1023 == 0 {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
-        match polygons.features.geometry(r) {
-            Some(g) => unusable += usize::from(matches!(g, Geometry::Polygon(_)) && !network::usable_polygon_extent(g.extent())),
-            None => unplaced += usize::from(l.dataset.features.geometry(r).is_some()),
+        match polygons.features.row(r).filter(|f| f.has_geometry()) {
+            Some(f) => {
+                unusable +=
+                    usize::from(f.kind() == Some(rustgis_data::GeometryType::Polygon) && !network::usable_polygon_extent(f.extent()))
+            }
+            None => unplaced += usize::from(l.dataset.features.has_geometry(r)),
         }
     }
     // Whether `random_points` makes points in row `r`: only in a polygon with an extent it can use.
     let takes_points = |r: usize| {
-        polygons.features.geometry(r).is_some_and(|g| matches!(g, Geometry::Polygon(_)) && network::usable_polygon_extent(g.extent()))
+        polygons
+            .features
+            .row(r)
+            .is_some_and(|f| f.kind() == Some(rustgis_data::GeometryType::Polygon) && network::usable_polygon_extent(f.extent()))
     };
     // Rows that points were asked for in and that hold no polygon, and polygons whose random tries
     // ran out, with the points made and tried for in them.
@@ -5604,7 +5610,7 @@ fn simulate_here(input: &SimulateInput) -> Result<Simulated, String> {
             // A point or line, which a layer of polygons can hold.
             Some(_) => no_polygon += 1,
             // No geometry of its own: a polygon left out for its place is counted above.
-            None => no_polygon += usize::from(l.dataset.features.geometry(r).is_none()),
+            None => no_polygon += usize::from(!l.dataset.features.has_geometry(r)),
         }
     };
     let pts: Vec<(usize, Coord)> = match input.field {

@@ -2395,7 +2395,7 @@ pub(crate) fn say_unread_label_fields(s: &mut Session, id: u32, was_on: bool) {
 /// Adds a dataset to the active map, selects it and returns its id.
 pub fn add_dataset(s: &mut Session, mut ds: rustgis_data::Dataset) -> u32 {
     // A local engineering drawing and a layer with a place on the globe never share a map (#1971).
-    let has_geometry = ds.geometry_type != rustgis_data::GeometryType::None || ds.features.rows().any(|f| f.geometry().is_some());
+    let has_geometry = ds.geometry_type != rustgis_data::GeometryType::None || ds.features.rows().any(|f| f.has_geometry());
     let moved = has_geometry && super::navigate::map_for_system(s, ds.coord_crs(), &ds.name);
     // Unique layer names keep name-based parameters unambiguous.
     let base = ds.name.clone();
@@ -2483,7 +2483,7 @@ fn install_photos(
             return Err(format!("a photo layer holds up to {} photos; none could be added", photo::MAX_PHOTOS));
         }
     }
-    let own = ds.features.rows().take(added).filter_map(|f| f.geometry()).fold(rustgis_geom::Extent::EMPTY, |e, g| e.union(&g.extent()));
+    let own = ds.features.rows().take(added).filter(|f| f.has_geometry()).fold(rustgis_geom::Extent::EMPTY, |e, f| e.union(&f.extent()));
     let extent = ds.extent_to_lonlat(&own);
     let id = match existing {
         Some(id) => {
@@ -3446,13 +3446,14 @@ pub(crate) fn scaled_ignored(s: &mut Session, p: &Value, why: &'static str) {
 /// Says `"scaled"` was ignored after reading a GeoPackage: a `2d-gridded-coverage`'s scale and
 /// offset are always applied (so `"scaled": false` is ignored), a `tiles` image pyramid has raster
 /// bands without scale or offset (so `"scaled"` has no effect and nothing is lost), and a
-/// GeoPackage that gave only feature layers has no raster bands to scale.
-fn gpkg_scaled_ignored(s: &mut Session, p: &Value, added_raster: bool, added_coverage: bool) {
+/// GeoPackage with no raster table to add has no raster bands to scale. Raster tables that could
+/// not be read have their own notice.
+fn gpkg_scaled_ignored(s: &mut Session, p: &Value, has_rasters: bool, added_coverage: bool) {
     if added_coverage {
         if !scaled(p) {
             scaled_ignored(s, p, SCALED_GPKG);
         }
-    } else if !added_raster {
+    } else if !has_rasters {
         scaled_ignored(s, p, SCALED_NO_BANDS);
     }
 }
@@ -3895,6 +3896,8 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
             let (full, reads) = read?;
             // City models and OSM keep the file-wide report on their first layer. A feature-service
             // PBF has only one layer, so this flag does not transfer any report for it.
+            // The browser sets it for every file but a zip: `add_picked` passes over a reader that
+            // tells each layer's losses apart, as the KML, GPX and GeoRSS ones do.
             #[cfg(not(target_arch = "wasm32"))]
             let whole = is_city_model_path(path) || path.to_ascii_lowercase().ends_with(".pbf");
             #[cfg(target_arch = "wasm32")]
@@ -4063,8 +4066,8 @@ fn add_kml_read(s: &mut Session, p: &Value, (full, layers, overlays, _): KmlFile
             read
         })
         .collect();
-    // The first layer's notices are the document's: kept with a layer picked, as read whole.
-    add_picked(s, p, &full, reads, true, overlays, None)
+    // Each layer has what is said of it alone, as read whole: nothing to carry over.
+    add_picked(s, p, &full, reads, false, overlays, None)
 }
 
 /// Says a document's ground overlays aren't added: with a layer picked, or as they couldn't be read.
@@ -5328,8 +5331,7 @@ pub(crate) fn add_layers(
     if dxf {
         return add_reads(s, p, file_name, reads, overlays, zoom);
     }
-    // A KML's first layer holds what the document says too, kept with a later layer picked.
-    let whole = kml || rustgis_data::io::is_city_model(file_name, bytes) || rustgis_data::osm::looks_like_osm_pbf(bytes);
+    let whole = rustgis_data::io::is_city_model(file_name, bytes) || rustgis_data::osm::looks_like_osm_pbf(bytes);
     add_picked(s, p, file_name, reads, whole, overlays, zoom)
 }
 
@@ -5352,12 +5354,14 @@ fn add_picked(
         // A city model's first layer holds what the file as a whole says, after its own one
         // notice: that its heights were dropped (it has no other). OSM has no such height notice.
         // In a zip, a model is the one member that gives several layers, and it says so for its own layers only.
+        // A reader that tells each layer's losses apart (`alone`) needs nothing carried over.
         let same = |a: &rustgis_data::io::LayerRead, b: &rustgis_data::io::LayerRead| a.dataset.source == b.dataset.source;
         let file_wide: Vec<(Option<String>, rustgis_data::ReadReport)> = reads
             .iter()
             .enumerate()
             .filter(|(i, r)| {
                 !pick(&r.dataset.name)
+                    && r.report.alone.is_none()
                     && !reads.iter().take(*i).any(|o| same(o, r))
                     && (whole || (lower.ends_with(".zip") && reads.iter().skip(i + 1).any(|o| same(o, r))))
             })
@@ -5389,6 +5393,17 @@ fn add_picked(
         reads.retain(|r| pick(&r.dataset.name));
         if reads.is_empty() {
             return Err(format!("{file_name}: no layer '{want}' (layers: {})", names.join(", ")));
+        }
+        for kept in &mut reads {
+            // The first layer's report has the whole file's losses: say only the picked one's.
+            let Some(alone) = kept.report.alone.take() else { continue };
+            kept.report.skipped = alone.skipped;
+            let said = std::mem::replace(&mut kept.report.messages, alone.messages);
+            // On a zip's first layer, what the zip says of itself stays.
+            if lower.ends_with(".zip") {
+                let prefix = format!("{file_name}: ");
+                kept.report.messages.extend(said.iter().filter(|n| n.text.starts_with(&prefix)).cloned());
+            }
         }
         if let Some(kept) = reads.first_mut() {
             kept.report.messages.extend(zip_wide);
@@ -6899,9 +6914,8 @@ fn add_source_prepared(
         tables_added += 1;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let (added_raster, added_coverage) = if has_rasters {
+    let added_coverage = if has_rasters {
         let mut raster_failures: Vec<String> = Vec::new();
-        let mut added_raster = false;
         let mut added_coverage = false;
         let mut add_one_raster = |s: &mut Session,
                                   table_name: String,
@@ -6934,7 +6948,6 @@ fn add_source_prepared(
                         moved |= s.project.active_map != before;
                     }
                     tables_added += 1;
-                    added_raster = true;
                     if data_type == RasterDataType::GriddedCoverage {
                         added_coverage = true;
                     }
@@ -6972,14 +6985,14 @@ fn add_source_prepared(
             s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedFeature, format!("{label}: {reason}")));
         }
         gpkg_raster_crs_ignored(s, p, &label);
-        (added_raster, added_coverage)
+        added_coverage
     } else {
-        (false, false)
+        false
     };
     #[cfg(target_arch = "wasm32")]
-    let (added_raster, added_coverage) = (false, false);
+    let added_coverage = false;
     if is_gpkg {
-        gpkg_scaled_ignored(s, p, added_raster, added_coverage);
+        gpkg_scaled_ignored(s, p, has_rasters, added_coverage);
     }
     // A local engineering drawing's tables and the others land on maps of their own (#1971): the
     // ids are each map's, so those on the map in view are the layers, the rest named by map.

@@ -1574,6 +1574,8 @@ pub struct UiState {
     pub start_with: StartWith,
     /// Whether a file holding several layers asks which to add (#934), or adds them all.
     pub ask_layers: bool,
+    /// Whether adding an ArcGIS package asks for the folder to unpack it in (#5086).
+    pub ask_packages_folder: bool,
     /// Whether datum grids a coordinate system needs are downloaded from PROJ's grid server
     /// (#2032 A4): off unless turned on, as it reaches a server.
     pub download_grids: bool,
@@ -1589,6 +1591,9 @@ pub struct UiState {
     pub forwarded_shortcuts: Vec<(egui::KeyboardShortcut, &'static str)>,
     /// Files whose layers are being listed or chosen, the first one shown.
     pub choosing: Vec<layerchooser::Chooser>,
+    /// Folders asked for to unpack a package in, until the system's dialog answers (#5086).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) folder_asks: Vec<layerchooser::FolderAsk>,
     /// The project last opened or saved on this computer, for Start With › Last Project.
     pub last_project: Option<String>,
     /// The projects last opened or saved on this computer, newest first, for the Project › Start
@@ -1991,11 +1996,14 @@ impl Default for UiState {
             worldview_fetch: None,
             start_with: StartWith::Sample,
             ask_layers: true,
+            ask_packages_folder: false,
             download_grids: false,
             sharp_tiles: true,
             reserved_shortcuts: Vec::new(),
             forwarded_shortcuts: Vec::new(),
             choosing: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            folder_asks: Vec::new(),
             last_project: None,
             recent_projects: Vec::new(),
             start_projection: String::new(),
@@ -2740,6 +2748,8 @@ impl RustGisApp {
         // A time slider move doesn't wait for a Zarr step to be read (#1291 step 3).
         s.zarr_off_frame = cfg!(not(target_arch = "wasm32"));
         s.vector_area_off_frame = true;
+        // It draws the map, so an export leaves the map's label lock alone (#5115).
+        s.live_view = true;
         // This front end has the Download Datum Grids setting, so a note about a missing grid can
         // point to it.
         s.offers_grid_downloads = true;
@@ -2947,6 +2957,8 @@ impl RustGisApp {
             .map(|v| backstage::projects_from_pref(&v))
             .unwrap_or_default();
         self.ui.ask_layers = self.services.load_pref.as_ref().and_then(|load| load("ask_file_layers")).is_none_or(|v| v != "off");
+        self.ui.ask_packages_folder =
+            self.services.load_pref.as_ref().and_then(|load| load("ask_packages_folder")).is_some_and(|v| v == "on");
         self.ui.download_grids = self.services.load_pref.as_ref().and_then(|load| load("download_datum_grids")).is_some_and(|v| v == "on");
         rustgis_engine::grids::set_enabled(self.ui.download_grids);
         self.ui.sharp_tiles = self.services.load_pref.as_ref().and_then(|load| load("sharp_tiles")).is_none_or(|v| v != "off");
@@ -4692,6 +4704,7 @@ impl RustGisApp {
                 }
                 "last_project" => self.ui.last_project = load(self, key).filter(|p| !p.trim().is_empty()),
                 "ask_file_layers" => self.ui.ask_layers = load(self, key).is_none_or(|v| v != "off"),
+                "ask_packages_folder" => self.ui.ask_packages_folder = load(self, key).is_some_and(|v| v == "on"),
                 "download_datum_grids" => {
                     self.ui.download_grids = load(self, key).is_some_and(|v| v == "on");
                     self.datum_grids_changed();
@@ -5398,6 +5411,19 @@ impl RustGisApp {
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         let started = self.holds.start();
         let out = panes::without_drag_previews(self, !matches!(id, "edit.undo" | "edit.redo"), |app| app.run_inner(id, params));
+        if id == "labels.lock" && out.is_ok() {
+            // Pressed by hand, Lock takes the view as it is: initialise a newly opened project's
+            // waits first so only this map's is forgotten, and keep its camera as pressed (#5115).
+            mapview::follow_opened(self);
+            let map = self.session.map();
+            let (map_id, camera, locked) = (map.instance_id(), map.camera, map.label_display.locked);
+            self.map.forget_lock_wait(map_id);
+            if locked {
+                self.map.note_lock_pressed(map_id, self.session.revision, camera);
+            } else {
+                self.map.clear_lock_pressed();
+            }
+        }
         if let Some(text) = self.holds.finish(started, || i18n::fmt_raw("command {id}", &[("id", id)])) {
             self.say_hold(&text);
         }
@@ -5658,6 +5684,17 @@ impl RustGisApp {
             // Selecting by radius measures every drawn feature: on a thread of its own (#3241).
             if id == "select.byRadius" {
                 return readjob::run(self, "select.byRadius", params);
+            }
+            // Attribute selection and filtered Select All / Switch Selection evaluate expressions
+            // per row: on a thread of their own when needed, inline when unfiltered or on a
+            // standalone table / invalid clause (#5847).
+            if let Some(command) = ["select.byAttributes", "select.all", "select.switch"].into_iter().find(|c| *c == id) {
+                if params.is_null() {
+                    params = json!({});
+                }
+                if rustgis_engine::cmd::select::reads_ahead(&self.session, command, &params) {
+                    return readjob::run(self, command, params);
+                }
             }
             // Reading a style's file and its images' files: on a thread of its own, with Cancel.
             if id == "style.importQgis" {
@@ -7166,8 +7203,14 @@ impl RustGisApp {
             "ui.addFile" => {
                 let path = p.get("path").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).ok_or("path is required")?;
                 // The file `layer.addData` will read (#3390), so the layers listed are that file's.
+                // Data asked for while a project opens goes to that one, so its path is kept as
+                // given and resolved once it has (#5992).
                 let given = json!({"path": path});
-                let path = self.session.command_paths("layer.addData", &given)["path"].as_str().unwrap_or(path).to_string();
+                let path = if reading_a_project(self) && layerchooser::waits_for_the_open(path) {
+                    path.to_string()
+                } else {
+                    self.session.command_paths("layer.addData", &given)["path"].as_str().unwrap_or(path).to_string()
+                };
                 return layerchooser::add_file(self, &path);
             }
             // Whether a file holding several layers asks which to add.
@@ -7181,6 +7224,18 @@ impl RustGisApp {
                     save("ask_file_layers", if self.ui.ask_layers { "on" } else { "off" });
                 }
                 return Ok(json!({"on": self.ui.ask_layers}));
+            }
+            // Whether adding an ArcGIS package asks for the folder to unpack it in (#5086).
+            "ui.askPackagesFolder" => {
+                // Without `on` it toggles; a value that isn't true or false is refused.
+                self.ui.ask_packages_folder = match p.get("on") {
+                    None | Some(Value::Null) => !self.ui.ask_packages_folder,
+                    Some(v) => v.as_bool().ok_or("on must be true or false")?,
+                };
+                if let Some(save) = &self.services.save_pref {
+                    save("ask_packages_folder", if self.ui.ask_packages_folder { "on" } else { "off" });
+                }
+                return Ok(json!({"on": self.ui.ask_packages_folder}));
             }
             // Whether datum grids are downloaded from PROJ's grid server (#2032 A4).
             "ui.datumGrids" => {

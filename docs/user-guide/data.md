@@ -79,6 +79,10 @@ explanation; materialize these columns or select a feature table explicitly. A f
 attribute or tile tables is refused with the count. Selecting a feature table explicitly adds only
 that table.
 
+One layer of a GPX, KML, KMZ or GeoRSS file picked with `"layer"` brings the notices of what that
+layer lost, and of what no layer holds, such as a feed's items with no place. What the other layers
+lost isn't said.
+
 On the desktop, **Home › Add › Add Data › Add Folder…** connects a folder to the Browser; the web
 app does not offer folder connections.
 On the desktop, a file Add Data reads whole (a GeoTIFF or another raster, one GDAL converts, a
@@ -147,6 +151,15 @@ its path in the package (`p30/stations.txt`). A CityGML model named `.xml` is to
 by its path (`p30/city.xml`). The browser has no folder to unpack to,
 and can't open a `.gdb` folder either: open the package in the desktop app, or convert its data
 to a format the browser reads (such as a GeoPackage) and add that.
+
+To choose the folder instead, turn **Ask Where to Unpack Packages** on in the Add Data menu of the
+desktop app. It then asks for a folder each time you open a package with Add Data, Open Project, the
+Browser pane, a saved data source or a drop, and unpacks it to a folder of its own inside the one
+chosen. The folder is for that one add. Choose a folder only you can change: a package already
+unpacked there is used as it is. It doesn't ask while `RUSTGIS_PACKAGES_DIR` is set, or for a file
+named on the command line, a script, a model or the Assistant: those use the packages folder.
+Listing its datasets with **List Datasets** in Repair Data Source doesn't ask either, and unpacks it
+to the packages folder.
 
 **Home › Add › Add Data › Delimited Text…** asks for a CSV or a spreadsheet first, then lists its columns to pick the x and y (or WKT)
 ones from, with the coordinate system (such as `EPSG:2263`) and the separator (changing it reads
@@ -676,9 +689,11 @@ the rows stay saved. Saving that layer again is refused, since it would write th
 twice (its new rows as more new rows); Redo, or Discard PostGIS Edits, brings the layer back in step.
 
 Only what you changed is written: the columns whose values differ, and the geometry when it moved
-(converted back to the table's coordinate system and single or multi type). RustGIS keeps x and y
-only, so where the table holds heights or measures (Z or M), in a column declared with them or in
-the row's own geometry, an edited or new geometry would lose them or be given made-up ones: the
+(converted back to the table's coordinate system and single or multi type) or its heights or
+measures (Z or M) changed. A column with a place for only one of the two, or for neither, gets
+what it has a place for, and the save says how many features had some left out. A feature whose heights
+and measures were taken away, but not moved, keeps those the table has, and the save counts it. Where the column needs them, or the row's own geometry has them, an
+edited or new geometry without any would lose them or be given made-up ones: the
 save is refused and nothing is written. So is an edited geometry of a row loaded with only some of
 its parts, such as a collection of a point and a polygon, which the save would reduce to the parts
 loaded. Undo the shape edits to save the rest, or export the layer to a new table (`pg.exportLayer`) or file. A new row
@@ -724,8 +739,10 @@ rustgis-cli run --data permits.geojson \
   with progress and Cancel; building the index is one step that doesn't look at Cancel, followed
   by a check before commit.
 - The layer's coordinates are written as the layer holds them, so its system needs an EPSG code
-  (it is refused otherwise: reproject the layer first). The table holds x and y only, so a layer
-  that has or had heights or measures says they weren't written. The layer's definition query applies,
+  (it is refused otherwise: reproject the layer first). Heights and measures are
+  written too: the column is declared with them (`MultiLineStringZ`) when every shape has them, and is
+  a generic `geometry` column when only some do. A vertex without a height is NaN there, never 0;
+  PostGIS can't convert such a shape to another system until it has one. The layer's definition query applies,
   and the notice says how many features it left out. A layer read in place is read whole first,
   and refused when that wouldn't fit the memory planned for it: filter or clip it first.
 - A table name already taken is refused. With `"replace": true`, a table of that name that holds

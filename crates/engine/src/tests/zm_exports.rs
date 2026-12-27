@@ -788,6 +788,48 @@ fn a_triggers_height_written_over_is_said_of_a_row_moved_after() {
     assert_eq!((features.geometry(1), heights_of(&s, id, 1)), (Some(&Geometry::Point(Coord::new(3.0, 1.0))), Some(vec![8.0])));
 }
 
+/// A save's update a trigger has ignored wrote over no height a trigger gave, so one another
+/// trigger then takes away isn't laid to the save (#5955).
+#[test]
+fn an_ignored_update_isnt_said_to_write_over_a_triggers_height() {
+    let point = |z: f64| stored(false, &[[1.0, 1.0]], Some(&[z]));
+    let trigger = "CREATE TRIGGER own AFTER UPDATE OF name ON t WHEN NEW.{key} = 1 BEGIN
+        UPDATE t SET {geom} = (SELECT blob FROM aside WHERE id = 1) WHERE {key} = 2; END;
+        CREATE TRIGGER ignore BEFORE UPDATE OF {geom} ON t WHEN NEW.{key} = 2 AND NEW.{geom} NOT IN (SELECT blob FROM aside)
+        BEGIN SELECT RAISE(IGNORE); END;
+        CREATE TRIGGER strip AFTER UPDATE OF name ON t WHEN NEW.{key} = 3 BEGIN
+        UPDATE t SET {geom} = (SELECT blob FROM aside WHERE id = 2) WHERE {key} = 2; END;";
+    let flat = stored(false, &[[1.0, 1.0]], None);
+    let (rows, aside) = ([point(5.0), point(6.0), point(9.0)], [point(7.0), flat]);
+    let (s, id, said) = saved_past_triggers("trigger-update-ignored", ("POINT", 0), &rows, &aside, trigger, |s, id| {
+        rename(s, 0, "b");
+        raise(s, id, 1, &[8.0]);
+        rename(s, 2, "c");
+    });
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].ends_with("saved: 1 had their geometry changed"), "{said:?}");
+    assert_eq!(heights_of(&s, id, 1), None);
+}
+
+/// Only a height the save's own write replaced is laid to it: a trigger that puts that one back and
+/// changes a vertex the save left as it was is said to change the row (#5955).
+#[test]
+fn a_height_changed_where_the_save_left_it_isnt_said_written_over() {
+    let line = |z: [f64; 2]| stored(true, &[[1.0, 1.0], [2.0, 2.0]], Some(&z));
+    let trigger = "CREATE TRIGGER own AFTER UPDATE OF name ON t WHEN NEW.{key} = 1 BEGIN
+        UPDATE t SET {geom} = (SELECT blob FROM aside WHERE id = 1) WHERE {key} = 2; END;
+        CREATE TRIGGER back AFTER UPDATE OF {geom} ON t WHEN NEW.{key} = 2 AND NEW.{geom} NOT IN (SELECT blob FROM aside)
+        BEGIN UPDATE t SET {geom} = (SELECT blob FROM aside WHERE id = 2) WHERE {key} = 2; END;";
+    let (rows, aside) = ([line([1.0, 2.0]), line([5.0, 6.0])], [line([7.0, 6.0]), line([7.0, 9.0])]);
+    let (s, id, said) = saved_past_triggers("trigger-other-vertex", ("LINESTRING", 1), &rows, &aside, trigger, |s, id| {
+        rename(s, 0, "b");
+        raise(s, id, 1, &[8.0, 6.0]);
+    });
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].ends_with("saved: 1 had their geometry changed"), "{said:?}");
+    assert_eq!(heights_of(&s, id, 1), Some(vec![7.0, 9.0]));
+}
+
 /// A trigger that strips the heights of a row the save writes next doesn't lift the refusal of an
 /// edited shape without them.
 #[test]
@@ -1013,6 +1055,47 @@ fn user_deleted_row_with_heights_is_not_counted_as_trigger_removed() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A layer made from selected features has their heights and measures, row for row in the order they
+/// were selected, whether ascending (shared parts) or out of order (row-by-row copy), and from a
+/// streamed layer's view rows as well.
+#[test]
+fn a_layer_made_from_a_selection_keeps_heights_and_measures() {
+    let mut s = session();
+    let of = |ds: &Dataset| ds.features.rows().map(|r| (r.geometry().cloned(), r.zm().cloned())).collect::<Vec<_>>();
+    let all = of(&s.map().layers[0].dataset);
+    // `feature_heights.rgis` holds one feature with Z and M, one with neither, and one with Z alone.
+    assert_eq!(all.iter().filter(|(_, zm)| zm.as_ref().is_some_and(|zm| zm.z().is_some() && zm.m().is_some())).count(), 1);
+    assert_eq!(all.iter().filter(|(_, zm)| zm.as_ref().is_some_and(|zm| zm.z().is_some() && zm.m().is_none())).count(), 1);
+    assert_eq!(all.iter().filter(|(_, zm)| zm.is_none()).count(), 1);
+    let id = s.map().layers[0].id;
+    for order in [(0..all.len()).collect::<Vec<_>>(), (0..all.len()).rev().collect::<Vec<_>>()] {
+        s.map_mut().layer_mut(id).unwrap().selection = order.clone();
+        let made = s.run("select.layerFromSelection", &json!({"layer": id})).unwrap()["layer"].as_u64().unwrap() as u32;
+        let made = &s.map().layer(made).unwrap().dataset;
+        let expected: Vec<_> = order.iter().map(|&i| all[i].clone()).collect();
+        assert_eq!(of(made), expected);
+        assert_eq!(made.features.rows().map(|r| r.id()).collect::<Vec<_>>(), (1..=made.features.len() as u64).collect::<Vec<_>>());
+    }
+    // From rows loaded for the view of a streamed GeoPackage layer as well.
+    let dir = dir("selection-streamed");
+    s.active_layer = Some(id);
+    let path = dir.join("wells.gpkg").to_string_lossy().into_owned();
+    s.run("share.exportLayer", &json!({"path": path})).unwrap();
+    let (_, said) = run(&mut s, "layer.addData", &json!({"path": path, "stream": true}));
+    assert!(said.is_empty(), "{said:?}");
+    let streamed_id = s.map().layers.iter().max_by_key(|l| l.id).unwrap().id;
+    assert!(s.map().layer(streamed_id).unwrap().is_streamed());
+    s.map_mut().sync_sources(&rustgis_geom::Extent::new(-180.0, -90.0, 180.0, 90.0), 1000.0, true);
+    let streamed_all = of(&s.map().layer(streamed_id).unwrap().dataset);
+    assert_eq!(streamed_all, all);
+    s.map_mut().layer_mut(streamed_id).unwrap().selection = (0..all.len()).rev().collect();
+    let made = s.run("select.layerFromSelection", &json!({"layer": streamed_id})).unwrap()["layer"].as_u64().unwrap() as u32;
+    let made = &s.map().layer(made).unwrap().dataset;
+    assert_eq!(of(made), all.into_iter().rev().collect::<Vec<_>>());
+    assert_eq!(made.features.rows().map(|r| r.id()).collect::<Vec<_>>(), (1..=made.features.len() as u64).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Exported to a GeoPackage and added again, whole or in place, the features have what they had; a
 /// GeoJSON file made from the layer read in place says the measures it leaves out, as one made from
 /// the rows does.
@@ -1051,22 +1134,28 @@ fn a_layer_added_records_its_vertical_system_whole_or_in_place() {
     let dir = dir("vertical");
     let nap = CrsBlock::of_epsg(5709);
     assert!(nap.is_some());
+    let grid = rustgis_data::raster::wkt::to_wkt(rustgis_data::raster::Crs::from_epsg(28992).unwrap()).unwrap();
+    let local = format!(r#"COMPD_CS["RD New + site height",{grid},VERT_CS["site height",VERT_DATUM["Site datum",2005],UNIT["metre",1]]]"#);
     let mut ds = Dataset::new("t", GeometryType::Point, vec![]);
     let at = Geometry::Point(Coord::new(155_000.0, 463_000.0));
     ds.push(Some(at.clone()), vec![]);
     ds.features.set_shape(0, Some(Shape::with_zm(at, Zm::new(Some(vec![5.0]), None).unwrap()).unwrap()), &mut ZmDrops::default());
     let mut s = Session::new(Project::default());
-    for (name, code, definition, wanted) in
-        [("defined", 7415, true, nap.clone()), ("coded", 7415, false, nap.clone()), ("flat", 28992, true, Some(CrsBlock::unknown()))]
-    {
+    for (name, code, definition, wanted) in [
+        ("defined", 7415, None, nap.clone()),
+        ("coded", 7415, Some("undefined"), nap.clone()),
+        // Not taken as the vertical system its code has.
+        ("unreadable", 7415, Some(local.as_str()), Some(CrsBlock::unknown())),
+        ("flat", 28992, None, Some(CrsBlock::unknown())),
+    ] {
         let crs = rustgis_data::raster::Crs::from_epsg(code).unwrap();
         ds.crs = Some(crs);
         ds.held_in = crs;
         let path = dir.join(format!("{name}.gpkg"));
         rustgis_data::io::write_path_in(&ds, &path, crs).unwrap();
-        if !definition {
+        if let Some(definition) = definition {
             let c = rusqlite::Connection::open(&path).unwrap();
-            c.execute("UPDATE gpkg_spatial_ref_sys SET definition = 'undefined' WHERE srs_id = ?1", [code]).unwrap();
+            c.execute("UPDATE gpkg_spatial_ref_sys SET definition = ?1 WHERE srs_id = ?2", rusqlite::params![definition, code]).unwrap();
         }
         for stream in [false, true] {
             let (_, said) = run(&mut s, "layer.addData", &json!({"path": path, "stream": stream}));
@@ -1082,12 +1171,13 @@ fn a_layer_added_records_its_vertical_system_whole_or_in_place() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A layer whose file is replaced by one with heights in another vertical system records that one
+/// A layer whose table is replaced by one with heights in another vertical system records that one
 /// when it is read again: Reload Data on a layer read in place, and Reload Data and Discard Edits on
 /// one loaded to edit. A layer read whole keeps what it was read with (#726).
 #[test]
 fn heights_read_again_have_the_vertical_system_of_their_file() {
     use rustgis_data::crs_block::CrsBlock;
+    use rustgis_data::io::{GpkgMode, GpkgTable};
     let dir = dir("replaced");
     let path = dir.join("t.gpkg");
     let write = |code: u32| {
@@ -1098,8 +1188,13 @@ fn heights_read_again_have_the_vertical_system_of_their_file() {
         ds.features.set_shape(0, Some(Shape::with_zm(at, Zm::new(Some(vec![5.0]), None).unwrap()).unwrap()), &mut ZmDrops::default());
         ds.crs = Some(crs);
         ds.held_in = crs;
-        let _ = std::fs::remove_file(&path);
-        rustgis_data::io::write_path_in(&ds, &path, crs).unwrap();
+        // In the file as it is: the layer has it open, so Windows wouldn't let it be deleted.
+        if path.exists() {
+            let table = GpkgTable { mode: GpkgMode::ReplaceTable, name: Some("t".into()) };
+            rustgis_data::io::write_path_to(&ds, &path, crs, &table).unwrap();
+        } else {
+            rustgis_data::io::write_path_in(&ds, &path, crs).unwrap();
+        }
     };
     let nap = CrsBlock::of_epsg(5709);
     assert!(nap.is_some());
