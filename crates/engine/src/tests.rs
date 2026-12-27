@@ -34042,6 +34042,22 @@ fn layer_rename_keeps_a_semicolon_name_literal_on_a_many_port() {
 }
 
 #[test]
+fn a_step_output_with_a_semicolon_is_one_merge_input() {
+    let mut s = world();
+    s.run(
+        "model.new",
+        &json!({"name":"Combine","steps":[
+            {"tool":"buffer","params":{"input":"Cities","distance":10,"output":"First;Second"}},
+            {"tool":"merge","params":{"inputs":"%1","output":"Combined"}}
+        ]}),
+    )
+    .unwrap();
+    s.run("model.run", &json!({"name":"Combine"})).unwrap();
+    let source = s.map().layer_by_name("First;Second").unwrap();
+    assert_eq!(s.map().layer_by_name("Combined").unwrap().dataset.features.len(), source.dataset.features.len());
+}
+
+#[test]
 fn model_conversion_distinguishes_literal_layer_names_from_step_outputs() {
     let convert = |inputs: Value| {
         let steps = [

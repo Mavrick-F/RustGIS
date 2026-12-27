@@ -717,9 +717,9 @@ pub fn graph_to_steps(g: &ModelGraph) -> Vec<ModelStep> {
                 })
                 .collect();
             if !from.is_empty() {
-                // The step runner substitutes only whole strings. Joining a
-                // reference with a second name would make it a literal.
-                let list = port.many && from.iter().any(|name| name.contains(';') || (from.len() > 1 && step_reference(name).is_some()));
+                // A reference needs its own element even alone: the output
+                // name substituted at run time can contain a semicolon.
+                let list = port.many && from.iter().any(|name| name.contains(';') || step_reference(name).is_some());
                 params.insert(port.id.into(), if list { json!(from) } else { json!(from.join(";")) });
             }
         }
@@ -752,6 +752,13 @@ pub struct GraphDropped {
     pub params: usize,
 }
 
+/// The ID used to match inline graph connections, also when checking
+/// which capabilities a saved command requires.
+pub(crate) fn inline_node_id(id: &str) -> &str {
+    let id = id.trim();
+    id.char_indices().nth(MAX_NODE_ID).and_then(|(end, _)| id.get(..end)).unwrap_or(id)
+}
+
 /// Reads a graph as [`graph_from_json`] does, and counts the nodes and connections it left out
 /// and the nodes it changed, so a command can say so. Errors when `nodes` is missing or either list is too long.
 pub fn graph_from_json_counted(v: &Value) -> Result<(ModelGraph, GraphDropped), String> {
@@ -781,7 +788,7 @@ pub fn graph_from_json_counted(v: &Value) -> Result<(ModelGraph, GraphDropped), 
             }
             continue;
         };
-        let id: String = node.id.trim().chars().take(MAX_NODE_ID).collect();
+        let id = inline_node_id(&node.id).to_owned();
         if id.is_empty() || g.nodes.iter().any(|m| m.id == id) {
             dropped.nodes += 1;
             if !id.is_empty() {

@@ -3469,11 +3469,16 @@ fn wired_lists<'a>(
     edges: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
 ) -> bool {
     let names: std::collections::HashSet<_> = inputs.filter(|(_, name)| name.contains(';')).map(|(id, _)| id).collect();
-    if names.is_empty() {
-        return false;
+    // A tool can derive its output name from a layer (Buffer), an explicit
+    // output parameter or data only known at run time. Treat any tool result
+    // entering a list port as one name, regardless of the length of the chain.
+    let mut by_id = HashMap::new();
+    for (id, tool) in tools {
+        by_id.entry(id).or_insert(tool);
     }
-    let tools: HashMap<_, _> = tools.collect();
-    edges.filter(|(from, _, _)| names.contains(from)).any(|(_, to, port)| tools.get(to).is_some_and(|tool| takes_list(tool, port)))
+    edges
+        .filter(|(from, _, _)| names.contains(from) || by_id.contains_key(from))
+        .any(|(_, to, port)| by_id.get(to).is_some_and(|tool| takes_list(tool, port)))
 }
 
 fn graph_needs_layer_lists(graph: &ModelGraph) -> bool {
@@ -3495,16 +3500,20 @@ fn command_needs_layer_lists(id: &str, params: &Value) -> bool {
         let Some(graph) = params.get("graph") else { return false };
         let Some(nodes) = graph.get("nodes").and_then(Value::as_array).filter(|n| n.len() <= crate::model::MAX_NODES) else { return false };
         let Some(edges) = graph.get("edges").and_then(Value::as_array).filter(|e| e.len() <= crate::model::MAX_EDGES) else { return false };
+        // An edge can use either the original ID or the normalized one.
+        fn id(v: &Value) -> Option<&str> {
+            v.as_str().map(crate::model::inline_node_id)
+        }
         return wired_lists(
             nodes
                 .iter()
                 .filter(|n| n.get("kind").and_then(Value::as_str) == Some("input"))
-                .filter_map(|n| Some((n.get("id")?.as_str()?, n.get("layer")?.as_str()?))),
+                .filter_map(|n| Some((id(n.get("id")?)?, n.get("layer")?.as_str()?))),
             nodes
                 .iter()
                 .filter(|n| n.get("kind").and_then(Value::as_str) == Some("tool"))
-                .filter_map(|n| Some((n.get("id")?.as_str()?, n.get("tool")?.as_str()?))),
-            edges.iter().filter_map(|e| Some((e.get("from")?.as_str()?, e.get("to")?.as_str()?, e.get("toPort")?.as_str()?))),
+                .filter_map(|n| Some((id(n.get("id")?)?, n.get("tool")?.as_str()?))),
+            edges.iter().filter_map(|e| Some((id(e.get("from")?)?, id(e.get("to")?)?, e.get("toPort")?.as_str()?))),
         );
     }
     false
@@ -3512,8 +3521,11 @@ fn command_needs_layer_lists(id: &str, params: &Value) -> bool {
 
 fn step_needs_layer_lists(id: &str, params: &Value) -> bool {
     params.as_object().is_some_and(|p| {
-        p.iter()
-            .any(|(key, value)| value.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string)) && takes_list(id, key))
+        p.iter().any(|(key, value)| {
+            let output = value.as_str().and_then(crate::model::step_reference).is_some();
+            let list = value.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string));
+            (output || list) && takes_list(id, key)
+        })
     })
 }
 
@@ -5987,6 +5999,32 @@ mod tests {
         }
         assert!(model_capabilities(&[], Some(&graph)).is_empty());
         assert!(!requires("model-layer-lists", "merge", json!({"inputs":"First;Third"})));
+    }
+
+    #[test]
+    fn list_capability_follows_tool_outputs_and_inline_node_ids() {
+        let steps = [
+            ModelStep { tool: "buffer".into(), params: json!({"input":"First;Second","distance":10}) },
+            ModelStep { tool: "merge".into(), params: json!({"inputs":"%1"}) },
+        ];
+        let graph = crate::model::checked_steps_to_graph(&steps).unwrap();
+        assert_eq!(model_capabilities(&steps, None), ["model-layer-lists"]);
+        assert_eq!(model_capabilities(&[], Some(&graph)), ["model-layer-lists"]);
+        assert_eq!(crate::model::graph_to_steps(&graph)[1].params["inputs"], json!(["%1"]));
+        assert!(requires("model-layer-lists", "model.new", json!({"steps":steps})));
+        assert!(requires("model-layer-lists", "model.run", json!({"graph":graph})));
+        assert!(model_capabilities(&steps[..1], None).is_empty());
+
+        for (source, target) in [("i", "m"), (" i ", " m ")] {
+            let inline = json!({
+                "nodes":[{"id":" i ","kind":"input","layer":"First;Second"},{"id":" m ","kind":"tool","tool":"merge"}],
+                "edges":[{"from":source,"fromPort":"out","to":target,"toPort":"inputs"}]
+            });
+            let normalized = crate::model::graph_from_json(&inline).unwrap();
+            assert_eq!(normalized.edges.len(), 1);
+            assert_eq!(model_capabilities(&[], Some(&normalized)), ["model-layer-lists"]);
+            assert!(requires("model-layer-lists", "model.run", json!({"graph":inline})));
+        }
     }
 
     /// A grid system other than A5 on A5's tools requires `dggs-system` wherever a run is saved;

@@ -2440,6 +2440,18 @@ fn run_step_list(s: &mut Session, model: &Model, ignored: &mut Vec<String>) -> C
     let mut ran = Vec::new();
     for (i, st) in model.steps.iter().enumerate() {
         let mut params = st.params.clone();
+        // Older steps can supply a single output reference as text. Its
+        // substituted layer name must stay one element even if it contains ';'.
+        if let Some(tool) = rustgis_analysis::resolve_published(&st.tool) {
+            for port in tool.spec().params {
+                if crate::model::port_kind(port.kind).is_some_and(|(_, many)| many)
+                    && let Some(value) = params.get_mut(port.name)
+                    && value.as_str().and_then(crate::model::step_reference).is_some()
+                {
+                    *value = Value::Array(vec![value.take()]);
+                }
+            }
+        }
         wire(&mut params, &outputs, i, 0)?;
         let before = s.project.gp_history.len();
         let r =
