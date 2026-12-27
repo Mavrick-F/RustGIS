@@ -2966,7 +2966,7 @@ mod tests {
         let mut app = renamed_buffer(false);
         let ctx = egui::Context::default();
         let frame = |app: &mut RustGisApp| {
-            let _ = ctx.run_ui(Default::default(), |ui| show(app, ui));
+            ctx.run_ui(Default::default(), |ui| show(app, ui)).textures_delta.clear();
         };
         frame(&mut app);
         app.run("layer.remove", json!({"layer":"Towns"})).unwrap();
