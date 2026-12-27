@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rustgis_geom::{Coord, Extent};
 
@@ -54,6 +55,8 @@ pub const DRIVE: u8 = 4;
 /// One way of the network.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreetWay {
+    /// The OSM id of the way. A way split at a missing vertex appears once per piece, all with
+    /// this id.
     pub id: i64,
     /// Its vertices: `count` places in [`Streets::refs`] from `first`.
     first: u32,
@@ -115,7 +118,7 @@ impl StreetsSkipped {
             let what = if n == 1 { "value" } else { "values" };
             out.push(Note::loss(
                 LossCode::DroppedValue,
-                format!("{n} maxspeed {what} couldn't be read; the road class's usual speed was used"),
+                format!("{n} maxspeed {what} had no numeric speed limit; the road class's usual speed was used"),
             ));
         }
         if self.areas > 0 {
@@ -518,8 +521,9 @@ fn intern_local<'a>(text: &'a str, strings: &mut Vec<String>, seen: &mut HashMap
 }
 
 /// The ways of a block that are open to any of `modes`, those with none of `inside` left out, and
-/// how many roads were closed to all of them.
-fn ways_of(data: &[u8], modes: u8, inside: Option<&[i64]>) -> Result<BlockWays> {
+/// how many roads were closed to all of them. `used_refs` enforces `ref_limit` across concurrent
+/// workers in the current batch so a compressible batch cannot exceed the budget before landing.
+fn ways_of(data: &[u8], modes: u8, inside: Option<&[i64]>, used_refs: &AtomicUsize, ref_limit: usize) -> Result<BlockWays> {
     let block = open(data)?;
     let mut ways = Vec::new();
     let mut strings = Vec::new();
@@ -558,6 +562,9 @@ fn ways_of(data: &[u8], modes: u8, inside: Option<&[i64]>) -> Result<BlockWays> 
                 .collect();
             if inside.is_some_and(|ids| !refs.iter().any(|r| ids.binary_search(r).is_ok())) {
                 continue;
+            }
+            if refs.len() >= 2 && used_refs.fetch_add(refs.len(), Ordering::Relaxed).saturating_add(refs.len()) > ref_limit {
+                return Err(too_large());
             }
             let class = intern_local(r.class, &mut strings, &mut seen);
             let name = tag("name").map(|n| intern_local(n, &mut strings, &mut seen));
@@ -612,11 +619,12 @@ impl<'s, S: Read + Seek> Blobs<'s, S> {
     }
 
     /// Limit decoded results as well as compressed bytes. A small blob can contain
-    /// thousands of ways. Queue several blocks per worker to balance uneven work.
+    /// thousands of ways. Queue a bounded number of blocks per worker to balance uneven work
+    /// without letting one batch decode unbounded memory.
     fn batch(&mut self) -> Result<Vec<Vec<u8>>> {
         let mut out = Vec::new();
         let mut held = 0;
-        let limit = crate::threads::max().saturating_mul(8).max(1);
+        let limit = crate::threads::max().saturating_mul(2).clamp(1, 32);
         while held < BATCH_BYTES && out.len() < limit && self.at < self.size {
             let len = self.take(4)?;
             let len = <[u8; 4]>::try_from(len.as_slice()).map(u32::from_be_bytes).map_err(|_| bad("a block length"))? as usize;
@@ -691,19 +699,40 @@ fn pass<S: Read + Seek, T: Send>(
 }
 
 /// `work` on each item, on as many threads as the user allows, in the items' order. A thread the
-/// system refuses leaves its items to the others.
+/// system refuses leaves its items to the others. Carries the calling thread's cancellation probe
+/// to each worker so Cancel stops decoding inside the current batch.
 fn on_threads<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
     let threads = crate::threads::for_items(items.len());
     if threads <= 1 {
-        return items.iter().map(work).collect();
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            crate::progress::check()?;
+            out.push(work(item)?);
+        }
+        return Ok(out);
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    let probe = crate::progress::current();
+    let next = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
     let run = || {
+        let _guard = crate::progress::install(probe.clone());
         let mut made = Vec::new();
         loop {
-            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if stopped.load(Ordering::Relaxed) {
+                return made;
+            }
+            if let Err(err) = crate::progress::check() {
+                stopped.store(true, Ordering::Relaxed);
+                made.push((usize::MAX, Err(err)));
+                return made;
+            }
+            let i = next.fetch_add(1, Ordering::Relaxed);
             let Some(item) = items.get(i) else { return made };
-            made.push((i, work(item)));
+            let res = work(item);
+            if res.is_err() {
+                stopped.store(true, Ordering::Relaxed);
+            }
+            made.push((i, res));
         }
     };
     let mut made = std::thread::scope(|scope| {
@@ -721,12 +750,13 @@ fn on_threads<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> Result<R> + Sy
     made.into_iter().map(|(_, r)| r).collect()
 }
 
-/// An index of a text, added if new within the retained text budget.
+/// An index of a text, added if new within the retained text budget. Charges both the retained
+/// vector copy and the lookup-map key copy while reading.
 fn intern(text: &str, all: &mut Vec<String>, seen: &mut HashMap<String, u32>, used: &mut usize, limit: usize) -> Result<u32> {
     if let Some(&i) = seen.get(text) {
         return Ok(i);
     }
-    let next = used.saturating_add(text.len()).saturating_add(INTERNED_OVERHEAD);
+    let next = used.saturating_add(text.len().saturating_mul(2)).saturating_add(INTERNED_OVERHEAD);
     if next > limit {
         return Err(too_large());
     }
@@ -846,7 +876,7 @@ impl Collected {
         let mut checked = 0usize;
         let (refs, uses) = (&mut out.refs, &mut out.uses);
         for way in old_ways {
-            let raw = raw_refs.get(way.first as usize..way.first as usize + way.count as usize).unwrap_or(&[]);
+            let raw = raw_refs.get(way.first as usize..(way.first as usize).saturating_add(way.count as usize)).unwrap_or(&[]);
             let mut produced = 0usize;
             let mut run_start = refs.len();
             let finish_run = |kept_ways: &mut Vec<StreetWay>,
@@ -985,6 +1015,7 @@ fn read_streets_with_limits<S: Read + Seek>(
                 return Err(DataError::Format("the area to read streets in is empty".into()));
             }
             let mut ids: Vec<i64> = Vec::new();
+            let used_inside = AtomicUsize::new(0);
             pass(
                 source,
                 file_size,
@@ -999,6 +1030,9 @@ fn read_streets_with_limits<S: Read + Seek>(
                             ids.push(id);
                         }
                     })?;
+                    if used_inside.fetch_add(ids.len(), Ordering::Relaxed).saturating_add(ids.len()) > ref_limit {
+                        return Err(too_large());
+                    }
                     Ok((ids, nodes, other))
                 },
                 |(found, nodes, other)| {
@@ -1018,11 +1052,12 @@ fn read_streets_with_limits<S: Read + Seek>(
         }
     };
     let mut found = Collected::with_limits(ref_limit, text_limit);
+    let used_refs = AtomicUsize::new(0);
     pass(
         source,
         file_size,
         |i| kinds.get(i).is_none_or(|&(_, other)| other),
-        |data| ways_of(data, modes, inside.as_deref()),
+        |data| ways_of(data, modes, inside.as_deref(), &used_refs, ref_limit),
         |batch| found.add(batch, modes),
     )?;
     drop(inside);

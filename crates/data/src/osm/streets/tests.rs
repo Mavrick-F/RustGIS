@@ -335,9 +335,34 @@ fn shared_block_names_stay_deduplicated_and_text_budget_is_enforced() {
     assert_eq!(s.ways.len(), 100);
     assert_eq!(s.names.len(), 1);
 
-    // Distinct names past the configured text budget are refused with too_large().
-    let err = read_streets_with_limits(&mut std::io::Cursor::new(&bytes), WALK, None, 1_000, 1_024);
+    // Distinct names past the configured text budget (charging both retained copies) are refused.
+    let err = read_streets_with_limits(&mut std::io::Cursor::new(&bytes), WALK, None, 1_000, big_name.len() + 64);
     assert!(err.is_err());
+
+    // Compressible blocks whose decoded refs exceed ref_limit inside one batch are refused early.
+    let err = read_streets_with_limits(&mut std::io::Cursor::new(&bytes), WALK, None, 10, 1 << 20);
+    assert!(err.is_err());
+}
+
+#[test]
+fn non_numeric_maxspeed_none_is_reported_accurately() {
+    let ways: &[(i64, &[i64], &[(&str, &str)])] = &[(10, &[1, 2], &[("highway", "motorway"), ("maxspeed", "none")])];
+    let s = read(&file(NODES, ways, 10), DRIVE, None).unwrap();
+    assert_eq!((s.skipped.unread_speeds, s.ways[0].speed_tagged), (1, false));
+    let notes = s.notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].loss, Some(LossCode::DroppedValue));
+    assert!(notes[0].contains("had no numeric speed limit"), "{}", notes[0].as_str());
+}
+
+#[test]
+fn worker_threads_observe_cancellation_within_a_batch() {
+    let ways: Vec<(i64, &[i64], &[(&str, &str)])> = (10..42).map(|id| (id, &[1, 2][..], &[("highway", "path")][..])).collect();
+    let bytes = file(NODES, &ways, 1);
+    let probe = std::sync::Arc::new(crate::progress::tests::Counted { after: Some(0), ..Default::default() });
+    let _guard = crate::progress::install(Some(probe));
+    let err = read(&bytes, WALK, None).unwrap_err();
+    assert!(matches!(err, DataError::Cancelled));
 }
 
 #[test]
