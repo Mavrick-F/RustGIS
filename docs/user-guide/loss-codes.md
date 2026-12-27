@@ -20,7 +20,7 @@ Dropped means data was left out and is not in the result.
 
 Unsupported symbols or drawing settings were left out of the ArcGIS Pro import.
 
-**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgis`.
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
 
 **What to do:** Check the named item in the source document and simplify it before importing again.
 
@@ -28,7 +28,7 @@ Unsupported symbols or drawing settings were left out of the ArcGIS Pro import.
 
 Expressions outside the supported field and concatenation syntax were left out of the ArcGIS Pro import.
 
-**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgis`.
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
 
 **What to do:** Check the named item in the source document and simplify it before importing again.
 
@@ -36,7 +36,7 @@ Expressions outside the supported field and concatenation syntax were left out o
 
 Layer pop-ups were left out of the ArcGIS Pro import.
 
-**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgis`.
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
 
 **What to do:** Check the named item in the source document and simplify it before importing again.
 
@@ -44,7 +44,7 @@ Layer pop-ups were left out of the ArcGIS Pro import.
 
 Unsupported layers or data connections were left out of the ArcGIS Pro import.
 
-**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgis`.
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
 
 **What to do:** Check the named item in the source document and simplify it before importing again.
 
@@ -52,7 +52,7 @@ Unsupported layers or data connections were left out of the ArcGIS Pro import.
 
 Unsupported properties or objects were left out of the ArcGIS Pro import.
 
-**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgis`.
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
 
 **What to do:** Check the named item in the source document and simplify it before importing again.
 
@@ -924,7 +924,7 @@ A map frame shaped by a layer's polygons was drawn as its rectangle, because the
 
 The ArcGIS Pro symbol was drawn with the nearest available shape, size or colour.
 
-**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgis`.
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
 
 **What to do:** Check the layer in Symbology and adjust its appearance.
 
