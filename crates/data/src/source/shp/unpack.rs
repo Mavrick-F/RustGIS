@@ -6,7 +6,7 @@
 //! releases the lock and deletes the folder. What an ended process left is removed at the next
 //! start or unpack, under the cache folder's lock; a folder whose owner still runs is left alone.
 
-use super::cache::{Flock, directory_lock, index_dir, index_fallback_dir, lease_file, try_directory_lock};
+use super::cache::{Directory, Flock, index_dir, index_fallback_dir, lease_file, try_directory_lock};
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -109,14 +109,16 @@ fn planned(name: &str) -> u64 {
 
 /// Removes the folders in `root` whose owner ended: its lock free, or missing (an owner that
 /// ended making it), whatever its marker holds. The caller holds the folder's lock, so no
-/// creator is between making a folder and locking it.
-fn sweep_locked(root: &Path) -> Swept {
+/// creator is between making a folder and locking it. Cancel stops it between folders: what is
+/// left goes at the next sweep.
+fn sweep_locked(root: &Path) -> Result<Swept, crate::DataError> {
     let mut swept = Swept { removed: 0, held: 0, coming: 0, complete: true };
-    let Ok(entries) = std::fs::read_dir(root) else { return swept };
+    let Ok(entries) = std::fs::read_dir(root) else { return Ok(swept) };
     // Never follow a link.
     let mut folders =
         entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(DIR_PREFIX) && e.file_type().is_ok_and(|t| t.is_dir()));
     for entry in folders.by_ref().take(SWEEP_CAP) {
+        crate::progress::check()?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
         let ended = match lease_file(&path.join(OWNER_LOCK), false) {
@@ -135,7 +137,7 @@ fn sweep_locked(root: &Path) -> Swept {
         swept.coming = swept.coming.saturating_add(planned.saturating_sub(on_disk));
     }
     swept.complete = folders.next().is_none();
-    swept
+    Ok(swept)
 }
 
 /// Removes the unpacked copies an ended RustGIS left behind, never those of one still running.
@@ -152,11 +154,25 @@ pub(crate) fn cleanup_abandoned_in(root: &Path) -> io::Result<usize> {
     if !root.exists() {
         return Ok(0);
     }
-    Ok(try_directory_lock(root)?.map_or(0, |directory| sweep_locked(&directory.root).removed))
+    let Some(directory) = try_directory_lock(root)? else { return Ok(0) };
+    Ok(sweep_locked(&directory.root).map_err(|e| io::Error::other(e.to_string()))?.removed)
 }
 
 fn size_text(bytes: u64) -> String {
     if bytes >= 1 << 30 { format!("{:.1} GiB", bytes as f64 / f64::from(1u32 << 30)) } else { format!("{} MiB", bytes.div_ceil(1 << 20)) }
+}
+
+/// The folder's lock, waited for while another RustGIS holds it, looking at Cancel as it waits.
+fn wait_for_directory(root: &Path) -> Result<Directory, UnpackError> {
+    loop {
+        match try_directory_lock(root) {
+            Ok(Some(directory)) => return Ok(directory),
+            Ok(None) => {}
+            Err(e) => return Err(UnpackError::Fallback(format!("{} can't be used ({e})", root.display()))),
+        }
+        crate::progress::check().map_err(|_| UnpackError::Cancelled)?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// A new private, locked folder with room for `need` bytes on its disk and within the limit,
@@ -165,9 +181,9 @@ fn size_text(bytes: u64) -> String {
 fn create_workspace(need: u64) -> Result<Arc<UnpackWorkspace>, UnpackError> {
     let fallback = UnpackError::Fallback;
     let root = unpack_dir().ok_or_else(|| fallback("the index cache folder is the system's temporary folder".to_string()))?;
-    let directory = directory_lock(&root).map_err(|e| fallback(format!("{} can't be used ({e})", root.display())))?;
+    let directory = wait_for_directory(&root)?;
     let at = directory.root.display();
-    let swept = sweep_locked(&directory.root);
+    let swept = sweep_locked(&directory.root).map_err(|_| UnpackError::Cancelled)?;
     // What the folders past the count hold is unknown: none is made beside them.
     if !swept.complete {
         return Err(fallback(format!("{at} holds more than {SWEEP_CAP} unpacked copies to count")));

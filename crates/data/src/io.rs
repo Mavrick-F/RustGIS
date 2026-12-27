@@ -8386,6 +8386,19 @@ fn read_zip_budget(file_name: &str, bytes: &[u8], crs: Option<Crs>, budget: &mut
 pub enum ZipLayerRead {
     Whole(Box<LayerRead>),
     Streamed(Box<ZipStreamedLayer>),
+    /// A Shapefile that would be unpacked but isn't the layer picked
+    /// ([`ZipStreamOptions::pick`]): its members checked, never unpacked or read. Its name, and
+    /// what the zip says of itself when this is its first layer.
+    Unpicked {
+        name: String,
+        notes: crate::loss::Notes,
+    },
+}
+
+/// Whether a layer named `name` is the one `want` picks: by its full name or its last word
+/// ("tracks" for "walk tracks"), whatever the case.
+pub fn picks_layer(name: &str, want: &str) -> bool {
+    name.eq_ignore_ascii_case(want) || name.rsplit(' ').next().is_some_and(|w| w.eq_ignore_ascii_case(want))
 }
 
 /// A zipped Shapefile unpacked into a private folder and opened there in place
@@ -8405,13 +8418,15 @@ pub struct ZipStreamedLayer {
 /// [`crate::source::shp::UNPACK_ABOVE`] (below it, reading from the archive is faster).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug)]
-pub struct ZipStreamOptions {
+pub struct ZipStreamOptions<'a> {
     pub stream: Option<bool>,
     pub stream_above: u64,
+    /// The one layer wanted ([`picks_layer`]): no other Shapefile is unpacked.
+    pub pick: Option<&'a str>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl ZipStreamOptions {
+impl ZipStreamOptions<'_> {
     /// Whether a Shapefile of these members' sizes is unpacked; its `.shx` counts its records.
     fn unpacks(self, shp: u64, dbf: u64, shx: Option<u64>) -> bool {
         self.stream.unwrap_or_else(|| {
@@ -8437,7 +8452,7 @@ impl ZipLayerRead {
         match self {
             Self::Whole(layer) => Some(*layer),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Streamed(_) => None,
+            Self::Streamed(_) | Self::Unpicked { .. } => None,
         }
     }
 
@@ -8445,7 +8460,7 @@ impl ZipLayerRead {
         match self {
             Self::Whole(layer) => layer.dataset.dbf_encoding.is_some(),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Streamed(_) => true,
+            Self::Streamed(_) | Self::Unpicked { .. } => true,
         }
     }
 
@@ -8454,6 +8469,8 @@ impl ZipLayerRead {
             Self::Whole(layer) => &mut layer.report.messages,
             #[cfg(not(target_arch = "wasm32"))]
             Self::Streamed(streamed) => &mut streamed.extra_notes,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Unpicked { notes, .. } => notes,
         }
     }
 }
@@ -8464,7 +8481,7 @@ struct ZipInPlace<'a> {
     zip_path: &'a Path,
     zip_stamp: Option<crate::source::shp::Stamp>,
     zip_fingerprints: Vec<crate::provenance::Fingerprint>,
-    stream_opts: ZipStreamOptions,
+    stream_opts: ZipStreamOptions<'a>,
     /// Reopening a saved layer ([`open_zip_shapefile_member_in_place`]): only the `.shp` member
     /// `only` and its sidecars when given, which must unpack.
     reopening: bool,
@@ -8525,7 +8542,7 @@ pub fn read_zip_layers_file_in_place(
     file: &std::fs::File,
     opts: &CsvOptions,
     encoding: Option<&str>,
-    stream_opts: ZipStreamOptions,
+    stream_opts: ZipStreamOptions<'_>,
 ) -> Result<Vec<ZipLayerRead>> {
     read_zip_in_place(zip_path, file, opts, encoding, stream_opts, false, None)
 }
@@ -8537,7 +8554,7 @@ fn read_zip_in_place(
     file: &std::fs::File,
     opts: &CsvOptions,
     encoding: Option<&str>,
-    stream_opts: ZipStreamOptions,
+    stream_opts: ZipStreamOptions<'_>,
     reopening: bool,
     only: Option<&str>,
 ) -> Result<Vec<ZipLayerRead>> {
@@ -8577,13 +8594,13 @@ pub(crate) fn open_zip_shapefile_member_in_place(
     crate::open_guard::check(zip_path)?;
     let file = std::fs::File::open(zip_path)?;
     let opts = CsvOptions { crs, ..Default::default() };
-    let stream_opts = ZipStreamOptions { stream: Some(true), stream_above: 0 };
+    let stream_opts = ZipStreamOptions { stream: Some(true), stream_above: 0, pick: None };
     let reads = read_zip_in_place(zip_path, &file, &opts, override_name, stream_opts, true, Some(member))?;
     reads
         .into_iter()
         .find_map(|read| match read {
             ZipLayerRead::Streamed(layer) => Some(layer.source),
-            ZipLayerRead::Whole(_) => None,
+            ZipLayerRead::Whole(_) | ZipLayerRead::Unpicked { .. } => None,
         })
         .ok_or_else(|| DataError::Format(format!("{}: no Shapefile '{}' in the archive", zip_path.display(), name_said(member))))
 }
@@ -8705,13 +8722,14 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     let geotiffs = std::cell::RefCell::new(Vec::new());
     let rasters = std::cell::RefCell::new(Vec::new());
     let ctl_dats = std::cell::RefCell::new(std::collections::BTreeMap::<String, Vec<String>>::new());
-    // Reopening one Shapefile of the zip: only its members.
+    // Reopening one Shapefile of the zip: only its parts, not another file of the same name.
     #[cfg(not(target_arch = "wasm32"))]
     let only = in_place.and_then(|c| c.only).map(stem);
     #[cfg(target_arch = "wasm32")]
     let only: Option<String> = None;
     let wanted = |n: &str| {
-        if crate::progress::check().is_err() || only.as_ref().is_some_and(|o| stem(n) != *o) {
+        let other = |o: &String| stem(n) != *o || !matches!(ext_of(n).as_str(), "shp" | "shx" | "dbf" | "prj" | "cpg" | "cst");
+        if crate::progress::check().is_err() || only.as_ref().is_some_and(other) {
             return false;
         }
         if !is_resource_fork(n) && n.split('/').any(|part| part.to_ascii_lowercase().ends_with(".gdb")) {
@@ -8889,6 +8907,19 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             &mut over_limit,
             &mut deferred_checks,
         ) {
+            continue;
+        }
+        // One another layer is picked over is checked, as a member the read leaves unused is, and
+        // never unpacked or read.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ctx) = in_place
+            && ctx.stream_opts.pick.is_some_and(|want| !picks_layer(&name, want))
+            && ctx.stream_opts.unpacks(shp.size, dbf.size, shx.as_ref().map(|e| e.size))
+        {
+            for part in [Some(&shp), Some(&dbf), shx.as_ref(), prj_entry.as_ref(), cpg_entry.as_ref()].into_iter().flatten() {
+                check(part)?;
+            }
+            out.push(ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() });
             continue;
         }
         // One picked to be read in place is unpacked into a private folder and opened there; one
