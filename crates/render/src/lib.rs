@@ -5162,7 +5162,7 @@ fn upright_markers_with(map: &mut Map, view: &View, margin: f64, env: &Env) -> V
                 }
             } else {
                 let lonlat = clip.and_then(|_| {
-                    let own = layer.dataset.features.geometry(row)?.extent();
+                    let own = layer.dataset.features.row(row).filter(|f| f.has_geometry())?.extent();
                     Some(to_lonlat.as_ref().map_or(rustgis_geom::Extent::EMPTY, |t| t.feature_extent(&own)))
                 });
                 #[expect(
@@ -12108,7 +12108,10 @@ fn guides_of(
     let Ok(to) = layer.dataset.drawn_conversion() else { return guides };
     let reach = layer.dataset.extent_from_lonlat(&view_lonlat(map, ctx.view)).padded(0.05, 0.0);
     for (row, r) in features.rows().enumerate() {
-        let Some(g) = r.geometry().filter(|g| g.extent().intersects(&reach)) else { continue };
+        if !r.extent().intersects(&reach) {
+            continue;
+        }
+        let Some(g) = r.geometry() else { continue };
         let Some(g) = rustgis_data::Dataset::converted_to_lonlat(&to, g) else { continue };
         let Geometry::Line(parts) = &*g else { continue };
         add(row, parts.iter().flat_map(|part| screen_pieces(ctx, flat, part)).collect());
