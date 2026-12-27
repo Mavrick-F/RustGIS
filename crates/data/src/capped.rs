@@ -612,9 +612,9 @@ mod tests {
         for cog in [false, true] {
             let make = |limit: &Limit| {
                 if cog {
-                    cogwrite::write_with_info_within(&r, 0, limit).map(|(bytes, _)| bytes)
+                    cogwrite::write_with_info_within(&r, 0, cogwrite::Compress::Deflate, limit).map(|(bytes, _)| bytes)
                 } else {
-                    geotiff::write_within(&r, 0, limit)
+                    geotiff::write_within(&r, 0, cogwrite::Compress::Deflate, limit)
                 }
             };
             let unlimited = make(&Limit::none()).unwrap();

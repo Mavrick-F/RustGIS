@@ -1,6 +1,6 @@
 //! GeoTIFFs and COGs read by GDAL: reading a file back with our own reader can't show a cell, a
 //! system or a no-data value that only RustGIS finds.
-use super::cogwrite::{self, ExportOptions, Flavour, PixelType};
+use super::cogwrite::{self, Compress, ExportOptions, Flavour, PixelType};
 use super::{ColorHint, Crs, GeoTransform, Raster, geotiff};
 use serde_json::Value as Json;
 use std::path::Path;
@@ -95,6 +95,13 @@ fn differences(file: &Path, of: &Raster, corner: [f64; 2], written: &[usize], da
 /// Writes `of` as a GeoTIFF and a COG, and gives what GDAL finds different in each. `every` writes
 /// all the bands of a raster that isn't a colour one, which only a GeoTIFF holds.
 fn written(of: &Raster, corner: [f64; 2], every: bool, options: ExportOptions) -> Vec<String> {
+    [Compress::Deflate, Compress::None]
+        .into_iter()
+        .flat_map(|compress| written_as(of, corner, every, ExportOptions { compress, ..options }))
+        .collect()
+}
+
+fn written_as(of: &Raster, corner: [f64; 2], every: bool, options: ExportOptions) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let tif = if every { geotiff::write_all_as(of, options) } else { geotiff::write_as(of, 0, options) };
     let mut files = vec![("tif", tif.unwrap())];
@@ -112,7 +119,11 @@ fn written(of: &Raster, corner: [f64; 2], every: bool, options: ExportOptions) -
         let path = dir.path().join(format!("{kind}.tif"));
         std::fs::write(&path, bytes).unwrap();
         let found = differences(&path, of, corner, &summary.bands, summary.data_type, options.nodata.or(of.nodata));
-        wrong.extend(found.into_iter().map(|w| format!("{kind}, {:?} {} in {:?}: {w}", of.color, summary.data_type.name(), of.crs)));
+        wrong.extend(
+            found
+                .into_iter()
+                .map(|w| format!("{kind} ({:?}), {:?} {} in {:?}: {w}", options.compress, of.color, summary.data_type.name(), of.crs)),
+        );
     }
     wrong
 }
@@ -142,7 +153,7 @@ fn gdal_reads_every_pixel_type_we_write() {
         for (band, name) in r.bands.iter_mut().zip(["Near & <infrared>", "Größe"]) {
             band.name = name.into();
         }
-        let options = ExportOptions { data_type: Some(data_type), nodata: Some(nodata) };
+        let options = ExportOptions { data_type: Some(data_type), nodata: Some(nodata), ..Default::default() };
         wrong.extend(written(&r, utm.1, false, options));
         wrong.extend(written(&r, utm.1, true, options));
     }

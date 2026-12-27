@@ -245,11 +245,49 @@ pub(super) fn rescale_alpha(v: f64, src: f32, dst: f32) -> (f64, bool) {
     (unit.clamp(0.0, 1.0) * f64::from(dst), !(0.0..=1.0).contains(&unit))
 }
 
-/// Explicit pixel-type and NoData choices when exporting a GeoTIFF or COG.
+/// How the pixels of a GeoTIFF or COG are packed. The pixels are the same either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Compress {
+    /// Deflate after a predictor (see the module's notes): the smaller file.
+    #[default]
+    Deflate,
+    /// As they are: a larger file, written sooner.
+    None,
+}
+
+impl Compress {
+    /// The id a command takes: `deflate` or `none`.
+    pub fn parse(id: &str) -> Option<Self> {
+        match id {
+            "deflate" => Some(Self::Deflate),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    /// The TIFF Compression tag's value.
+    fn tag(self) -> u16 {
+        match self {
+            Self::Deflate => 8,
+            Self::None => 1,
+        }
+    }
+
+    /// The predictor of pieces that would take `predictor` ahead of Deflate: none without it.
+    fn predictor(self, predictor: u16) -> u16 {
+        match self {
+            Self::Deflate => predictor,
+            Self::None => 1,
+        }
+    }
+}
+
+/// Explicit pixel-type, NoData and compression choices when exporting a GeoTIFF or COG.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExportOptions {
     pub data_type: Option<PixelType>,
     pub nodata: Option<f64>,
+    pub compress: Compress,
 }
 
 /// What fitting a raster's values and NoData to an export pixel type did.
@@ -1219,7 +1257,7 @@ fn table(tag: u16, n: usize, big: bool, counts: bool) -> Entry {
 
 /// The directory of image `i` (0 is the full one), entries in tag order. Georeferencing is on the
 /// full image only, as GDAL writes it.
-fn entries(r: &Raster, plan: &Plan, lv: &Level, first: bool, geo: &GeoKeys, big: bool) -> Vec<Entry> {
+fn entries(r: &Raster, plan: &Plan, compress: Compress, lv: &Level, first: bool, geo: &GeoKeys, big: bool) -> Vec<Entry> {
     let spp = plan.bands.len();
     let (bits, format) = plan.sample.tiff_type();
     let mut e = Vec::new();
@@ -1229,7 +1267,7 @@ fn entries(r: &Raster, plan: &Plan, lv: &Level, first: bool, geo: &GeoKeys, big:
     e.push(long(256, lv.w));
     e.push(long(257, lv.h));
     e.push(shorts(258, &vec![bits; spp]));
-    e.push(shorts(259, &[8]));
+    e.push(shorts(259, &[compress.tag()]));
     e.push(shorts(
         262,
         &[if plan.palette.is_some() {
@@ -1244,7 +1282,7 @@ fn entries(r: &Raster, plan: &Plan, lv: &Level, first: bool, geo: &GeoKeys, big:
     ));
     e.push(shorts(277, &[spp as u16]));
     e.push(shorts(284, &[1]));
-    e.push(shorts(317, &[predictor(plan)]));
+    e.push(shorts(317, &[compress.predictor(predictor(plan))]));
     if let Some(colors) = &plan.palette {
         // Reds, then greens, then blues, 256 of each, as 16-bit intensities.
         let map: Vec<u16> = (0..3).flat_map(|c| (0..256).map(move |i| colors.get(i).map_or(0, |rgba| u16::from(rgba[c]) * 257))).collect();
@@ -1396,6 +1434,11 @@ fn build_head(levels: &[Vec<Entry>], big: bool) -> Head {
 /// Writes a raster as a cloud-optimised GeoTIFF into `out` (which must be empty: offsets are from
 /// its start). `band` (0-based) is the band of a raster that isn't a colour one.
 pub fn write_to<W: Write + Seek>(r: &Raster, band: usize, flavour: Flavour, out: &mut W) -> Result<CogInfo> {
+    write_to_packed(r, band, Compress::Deflate, flavour, out)
+}
+
+/// [`write_to`], its tiles packed as `compress` says.
+pub fn write_to_packed<W: Write + Seek>(r: &Raster, band: usize, compress: Compress, flavour: Flavour, out: &mut W) -> Result<CogInfo> {
     // A scan's place is only where it was laid on the view: not coordinates to write into a file.
     r.require_coordinates().map_err(missing_georeferencing)?;
     let gt = r.transform;
@@ -1403,10 +1446,10 @@ pub fn write_to<W: Write + Seek>(r: &Raster, band: usize, flavour: Flavour, out:
         return Err(err("only north-up rasters can be exported for now"));
     }
     let plan = plan(r, band)?;
-    write_plan_to(r, &plan, flavour, out)
+    write_plan_to(r, &plan, compress, flavour, out)
 }
 
-/// [`write_to`] with an explicit pixel type and/or NoData value, returning the file info and the
+/// [`write_to`] with an explicit pixel type, NoData value and/or compression, returning the file info and the
 /// conversion summary.
 pub fn write_to_as<W: Write + Seek>(
     r: &Raster,
@@ -1421,11 +1464,11 @@ pub fn write_to_as<W: Write + Seek>(
         return Err(err("only north-up rasters can be exported for now"));
     }
     let (plan, summary) = plan_with(r, band, options)?;
-    let info = write_plan_to(r, &plan, flavour, out)?;
+    let info = write_plan_to(r, &plan, options.compress, flavour, out)?;
     Ok((info, summary))
 }
 
-fn write_plan_to<W: Write + Seek>(r: &Raster, plan: &Plan, flavour: Flavour, out: &mut W) -> Result<CogInfo> {
+fn write_plan_to<W: Write + Seek>(r: &Raster, plan: &Plan, compress: Compress, flavour: Flavour, out: &mut W) -> Result<CogInfo> {
     let geo = geo_keys(r)?;
     let spp = plan.bands.len();
     let bps = plan.sample.bytes();
@@ -1452,7 +1495,7 @@ fn write_plan_to<W: Write + Seek>(r: &Raster, plan: &Plan, flavour: Flavour, out
         Flavour::Big => true,
     };
 
-    let ifds: Vec<Vec<Entry>> = levels.iter().enumerate().map(|(i, lv)| entries(r, plan, lv, i == 0, &geo, big)).collect();
+    let ifds: Vec<Vec<Entry>> = levels.iter().enumerate().map(|(i, lv)| entries(r, plan, compress, lv, i == 0, &geo, big)).collect();
     let head = build_head(&ifds, big);
     out.seek(SeekFrom::Start(0))?;
     out.write_all(&head.bytes)?;
@@ -1476,6 +1519,9 @@ fn write_plan_to<W: Write + Seek>(r: &Raster, plan: &Plan, flavour: Flavour, out
             let (i, tx, ty) = order.get(k).copied().ok_or_else(|| err("a tile past the image"))?;
             let lv = levels.get(i).ok_or_else(|| err("a tile past the image"))?;
             let mut raw = tile_samples(r, plan, lv, tx, ty);
+            if compress == Compress::None {
+                return Ok(raw);
+            }
             predict(&mut raw, plan, row);
             Ok(super::deflate::compress_zlib(&raw, layout, def))
         },
@@ -1538,6 +1584,7 @@ pub(super) struct Strips {
     pub extra: Vec<u16>,
     /// Classes: no predictor, and the default Deflate effort (see the module's notes).
     pub classes: bool,
+    pub compress: Compress,
     pub tags: Vec<Entry>,
 }
 
@@ -1577,7 +1624,7 @@ fn row_scratch_fits(line: usize, per_strip: usize, plan: Option<u64>) -> Result<
 /// Writes an untiled TIFF of one image into `out` (which must be empty: offsets are from its
 /// start): its directory and tags, then its strips, each made by `rows` (which appends the
 /// samples of a range of rows, interleaved and little-endian), run through the predictor and
-/// compressed with Deflate, on several threads on the desktop ([`in_order`]). Classic TIFF when
+/// compressed with Deflate (or left as they are, as `img.compress` says), on several threads on the desktop ([`in_order`]). Classic TIFF when
 /// the file can't pass 4 GiB, BigTIFF otherwise. It counts the strips as its progress, and a
 /// cancelled run stops it within the few strips being made. An image whose one row is too wide for
 /// the memory a job may plan for is refused before anything is written ([`row_scratch_fits`]).
@@ -1593,7 +1640,7 @@ pub(super) fn write_strips<W: Write + Seek>(
     let line = img.w as usize * spp * img.sample.bytes();
     let per_strip = (STRIP_BYTES / (line as u64).max(1)).clamp(1, u64::from(img.h.max(1))) as u32;
     let strips = img.h.div_ceil(per_strip) as usize;
-    let predictor = predictor_of(img.sample, img.classes);
+    let predictor = img.compress.predictor(predictor_of(img.sample, img.classes));
     // Before the head goes out, so a refused write leaves `out` as it was. Never below one thread's
     // scratch, which `in_order` grants anyway: a process holding most of the memory still writes
     // ordinary strips.
@@ -1615,7 +1662,7 @@ pub(super) fn write_strips<W: Write + Seek>(
         long(256, img.w),
         long(257, img.h),
         shorts(258, &vec![bits; spp]),
-        shorts(259, &[8]),
+        shorts(259, &[img.compress.tag()]),
         shorts(262, &[img.photometric]),
         table(273, strips, big, false),
         shorts(277, &[img.spp]),
@@ -1647,6 +1694,9 @@ pub(super) fn write_strips<W: Write + Seek>(
             let y = k * per_strip;
             raw.clear();
             rows(y..(y + per_strip).min(h), raw)?;
+            if img.compress == Compress::None {
+                return Ok(std::mem::take(raw));
+            }
             predict_rows(raw, line, spp, img.sample, predictor, row);
             Ok(super::deflate::compress_zlib(raw, layout, def))
         },
@@ -1842,13 +1892,14 @@ pub fn write(r: &Raster, band: usize) -> Result<Vec<u8>> {
 
 /// [`write`], also saying how the file is laid out, as [`write_file`] does.
 pub fn write_with_info(r: &Raster, band: usize) -> Result<(Vec<u8>, CogInfo)> {
-    write_with_info_within(r, band, &Limit::none())
+    write_with_info_within(r, band, Compress::Deflate, &Limit::none())
 }
 
-/// [`write_with_info`] within `limit`: refused as soon as the file would pass it.
-pub fn write_with_info_within(r: &Raster, band: usize, limit: &Limit) -> Result<(Vec<u8>, CogInfo)> {
+/// [`write_with_info`] packed as `compress` says, within `limit`: refused as soon as the file would
+/// pass it.
+pub fn write_with_info_within(r: &Raster, band: usize, compress: Compress, limit: &Limit) -> Result<(Vec<u8>, CogInfo)> {
     let mut out = limit.buffer();
-    let info = write_to(r, band, Flavour::Auto, &mut out);
+    let info = write_to_packed(r, band, compress, Flavour::Auto, &mut out);
     limit.whole(info.map(|info| (out.into_inner(), info)))
 }
 
@@ -1873,7 +1924,12 @@ pub fn write_with_info_as_within(
 /// Writes a cloud-optimised GeoTIFF to `path` through a temporary file beside it, synced and
 /// renamed into place, so an interrupted write never truncates an existing file.
 pub fn write_file(r: &Raster, band: usize, path: &Path) -> Result<CogInfo> {
-    write_file_with(path, |w| write_to(r, band, Flavour::Auto, w))
+    write_file_packed(r, band, Compress::Deflate, path)
+}
+
+/// [`write_file`], its tiles packed as `compress` says.
+pub fn write_file_packed(r: &Raster, band: usize, compress: Compress, path: &Path) -> Result<CogInfo> {
+    write_file_with(path, |w| write_to_packed(r, band, compress, Flavour::Auto, w))
 }
 
 /// [`write_file`] with explicit pixel-type / NoData options.
@@ -2054,7 +2110,7 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
             .iter()
             .enumerate()
             .map(|(i, lv)| {
-                let mut e = entries(template, &plan, lv, i == 0, &geo, big);
+                let mut e = entries(template, &plan, Compress::Deflate, lv, i == 0, &geo, big);
                 if i == 0 {
                     // What marks a pixel with none: the template's value, else NaN (its own
                     // pixels, which `entries` looks at, aren't the stream's); with alpha, alpha.
@@ -2626,6 +2682,7 @@ mod tests {
                             photometric: 1,
                             extra: Vec::new(),
                             classes: false,
+                            compress: Compress::Deflate,
                             tags: Vec::new(),
                         },
                         out,
@@ -3526,7 +3583,17 @@ mod tests {
         use std::sync::atomic::Ordering;
         let probe = std::sync::Arc::new(Counted::default());
         let _g = install(Some(probe.clone()));
-        let img = Strips { w: 4, h: 3, spp: 1, sample: Sample::UInt8, photometric: 1, extra: Vec::new(), classes: false, tags: Vec::new() };
+        let img = Strips {
+            w: 4,
+            h: 3,
+            spp: 1,
+            sample: Sample::UInt8,
+            photometric: 1,
+            extra: Vec::new(),
+            classes: false,
+            compress: Compress::Deflate,
+            tags: Vec::new(),
+        };
         let res = write_strips(img, &mut Cursor::new(Vec::new()), |rows, buf| {
             if rows.end == 3 {
                 probe.cancel.store(true, Ordering::Relaxed);
@@ -3552,7 +3619,8 @@ mod tests {
             data[i] = v;
         }
         let r = utm(w, h, vec![data], ColorHint::Gray, "Float32", None);
-        let (bytes, summary) = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::UInt8), nodata: None }).unwrap();
+        let (bytes, summary) =
+            write_as(&r, 0, ExportOptions { data_type: Some(PixelType::UInt8), nodata: None, ..Default::default() }).unwrap();
         assert_eq!(summary.written_nodata, Some(254.0));
         let level = geotiff::read_limited(geotiff::reader(Cursor::new(&bytes)).unwrap(), "o", 257, None).unwrap();
         assert_eq!((level.width, level.nodata, level.value(0, 50, 0)), (257, Some(254.0), Some(255.0)));
@@ -3563,7 +3631,8 @@ mod tests {
         }
         data[0] = 0.0;
         let r = utm(w, h, vec![data], ColorHint::Gray, "Float32", Some(0.0));
-        let (bytes, summary) = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::Float32), nodata: None }).unwrap();
+        let (bytes, summary) =
+            write_as(&r, 0, ExportOptions { data_type: Some(PixelType::Float32), nodata: None, ..Default::default() }).unwrap();
         assert_eq!(summary.written_nodata, Some(0.0));
         let level = geotiff::read_limited(geotiff::reader(Cursor::new(&bytes)).unwrap(), "o", 257, None).unwrap();
         assert_eq!(level.value(0, 50, 0), Some(0.0f32.next_up()));
@@ -3581,7 +3650,8 @@ mod tests {
             "Float32",
             Some(0.0),
         );
-        let (_, summary) = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::UInt8), nodata: None }).unwrap();
+        let (_, summary) =
+            write_as(&r, 0, ExportOptions { data_type: Some(PixelType::UInt8), nodata: None, ..Default::default() }).unwrap();
         assert_eq!((summary.rounded_cells, summary.clipped_cells, summary.nodata_as_colour), (0, 0, 1));
     }
 
@@ -3591,26 +3661,113 @@ mod tests {
     fn typed_cog_palette_indexes_and_float64_nodata_fit() {
         let colors = vec![[0, 0, 0, 255]; 301];
         let r = utm(2, 1, vec![vec![300.0, 255.0]], ColorHint::Palette(colors), "UInt16", None);
-        let e = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::UInt8), nodata: None }).unwrap_err();
+        let e = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::UInt8), nodata: None, ..Default::default() }).unwrap_err();
         assert!(e.to_string().contains("whole numbers from 0 to 255"), "{e}");
         // Not measured yet: its cells are looked at.
         let colors = vec![[0, 0, 0, 255]; 301];
         let u =
             Raster::unmeasured("u", 2, 1, vec![vec![11.0, 300.0]], r.transform, r.crs, None, ColorHint::Palette(colors), "UInt8").unwrap();
-        let e = write_as(&u, 0, ExportOptions { data_type: Some(PixelType::UInt8), nodata: None }).unwrap_err();
+        let e = write_as(&u, 0, ExportOptions { data_type: Some(PixelType::UInt8), nodata: None, ..Default::default() }).unwrap_err();
         assert!(e.to_string().contains("whole numbers from 0 to 255"), "{e}");
         // Grey, alpha and a further band: alpha can't mark that band's empty cells, so refused.
         let ga = utm(2, 1, vec![vec![1.0, 2.0], vec![255.0, 255.0], vec![f32::NAN, 3.0]], ColorHint::GrayAlpha, "UInt8", None);
-        let e = geotiff::write_all_as(&ga, ExportOptions { data_type: Some(PixelType::Float32), nodata: None }).unwrap_err();
+        let e = geotiff::write_all_as(&ga, ExportOptions { data_type: Some(PixelType::Float32), nodata: None, ..Default::default() })
+            .unwrap_err();
         assert!(e.to_string().contains("further bands"), "{e}");
         // NoData 1e300 doesn't fit Float32, and the values tried instead are all used.
         let r = utm(5, 1, vec![vec![-3.4e38, -9999.0, -1e38, 0.0, f32::NAN]], ColorHint::Gray, "Float32", Some(1e300));
-        let (_, summary) = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::Float32), nodata: None }).unwrap();
+        let (_, summary) =
+            write_as(&r, 0, ExportOptions { data_type: Some(PixelType::Float32), nodata: None, ..Default::default() }).unwrap();
         assert_eq!((summary.written_nodata, summary.nodata_fitted, summary.empty_cells), (None, true, true));
         // An explicit Int32 noData a valid cell reads back as is counted.
         let r = utm(2, 1, vec![vec![16_777_216.0, f32::NAN]], ColorHint::Gray, "Float32", None);
-        let (_, summary) = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::Int32), nodata: Some(16_777_217.0) }).unwrap();
+        let (_, summary) =
+            write_as(&r, 0, ExportOptions { data_type: Some(PixelType::Int32), nodata: Some(16_777_217.0), ..Default::default() }).unwrap();
         assert_eq!(summary.nodata_collisions, 1);
+    }
+
+    /// A file with no compression holds what the Deflate one does (values, empty cells, NoData,
+    /// overviews and the other tags), its pieces their plain size; its size limits are kept.
+    #[test]
+    fn an_uncompressed_file_holds_what_the_deflate_one_does() {
+        // Every directory's size, compression, predictor, stored bytes and pixels.
+        type Image = ((u32, u32), u32, u32, u64, Vec<f64>);
+        let images = |bytes: &[u8]| -> Vec<Image> {
+            let mut dec = Decoder::new(Cursor::new(bytes)).unwrap().with_limits(tiff::decoder::Limits::unlimited());
+            let mut found = Vec::new();
+            loop {
+                let counts = dec
+                    .find_tag(Tag::TileByteCounts)
+                    .unwrap()
+                    .or(dec.find_tag(Tag::StripByteCounts).unwrap())
+                    .and_then(|v| v.into_u64_vec().ok())
+                    .unwrap();
+                let cells = match dec.read_image().unwrap() {
+                    DecodingResult::U8(v) => v.into_iter().map(f64::from).collect(),
+                    DecodingResult::I16(v) => v.into_iter().map(f64::from).collect(),
+                    DecodingResult::F32(v) => v.into_iter().map(f64::from).collect(),
+                    other => panic!("not expected: {other:?}"),
+                };
+                let (compression, predictor) = (dec.get_tag_u32(Tag::Compression).unwrap(), dec.get_tag_u32(Tag::Predictor).unwrap());
+                found.push((dec.dimensions().unwrap(), compression, predictor, counts.iter().sum(), cells));
+                if !dec.more_images() {
+                    return found;
+                }
+                dec.next_image().unwrap();
+            }
+        };
+        let (w, h) = (700u32, 530u32);
+        let n = (w * h) as usize;
+        let smooth: Vec<f32> = (0..n).map(|i| if i % 97 == 0 { f32::NAN } else { (i as f32 * 0.01).sin() * 100.0 }).collect();
+        let bytes: Vec<f32> = (0..n).map(|i| (i % 251) as f32).collect();
+        let classes: Vec<f32> = (0..n).map(|i| (i / 40 % 5) as f32).collect();
+        let rgb = vec![bytes.clone(), classes.clone(), bytes.clone()];
+        let cases = [
+            (utm(w, h, vec![smooth.clone()], ColorHint::Gray, "Float32", None), None, 4),
+            (utm(w, h, vec![smooth], ColorHint::Gray, "Float32", Some(-9999.0)), Some(PixelType::Int16), 2),
+            (utm(w, h, vec![bytes], ColorHint::Gray, "UInt8", None), None, 1),
+            (utm(w, h, vec![classes], ColorHint::Gray, "UInt8", Some(0.0)), None, 1),
+            (utm(w, h, rgb, ColorHint::Rgb { alpha: false }, "UInt8", None), None, 3),
+        ];
+        for (r, data_type, pixel) in &cases {
+            for cog in [true, false] {
+                let made = |compress: Compress, limit: &Limit| -> Result<Vec<u8>> {
+                    let options = data_type.map(|dt| ExportOptions { data_type: Some(dt), nodata: None, compress });
+                    match (options, cog) {
+                        (Some(o), true) => write_with_info_as_within(r, 0, o, limit).map(|(b, ..)| b),
+                        (Some(o), false) => geotiff::write_as_within(r, 0, o, limit).map(|(b, _)| b),
+                        (None, true) => write_with_info_within(r, 0, compress, limit).map(|(b, _)| b),
+                        (None, false) => geotiff::write_within(r, 0, compress, limit),
+                    }
+                };
+                let plain = made(Compress::None, &Limit::none()).unwrap();
+                let packed = made(Compress::Deflate, &Limit::none()).unwrap();
+                assert!(packed.len() < plain.len(), "{data_type:?} {cog}");
+                let (a, b) = (images(&plain), images(&packed));
+                assert_eq!((a.len(), b.len()), if cog { (2, 2) } else { (1, 1) });
+                for (a, b) in a.iter().zip(&b) {
+                    let stored = if cog { u64::from(a.0.0.div_ceil(TILE) * a.0.1.div_ceil(TILE) * TILE * TILE) } else { n as u64 };
+                    assert_eq!((a.0, a.1, a.2, a.3), (b.0, 1, 1, stored * pixel), "{data_type:?} {cog}");
+                    assert_eq!(b.1, 8);
+                    assert!(a.4.iter().zip(&b.4).all(|(x, y)| x.to_bits() == y.to_bits()), "{data_type:?} {cog}");
+                }
+                // RustGIS reads both alike.
+                let (a, b) = (geotiff::read(Cursor::new(&plain[..]), "a").unwrap(), geotiff::read(Cursor::new(&packed[..]), "a").unwrap());
+                assert_eq!((a.nodata, &a.transform, a.crs, &a.data_type), (b.nodata, &b.transform, b.crs, &b.data_type));
+                // Held to its limit: refused a byte short of its size, written at it.
+                let limit = Limit::new(plain.len() - 1);
+                assert!(made(Compress::None, &limit).is_err() && limit.passed(), "{data_type:?} {cog}");
+                assert_eq!(made(Compress::None, &Limit::new(plain.len())).unwrap(), plain);
+            }
+        }
+        // A BigTIFF holds the same tiles.
+        let (r, ..) = &cases[0];
+        let mut big = Cursor::new(Vec::new());
+        assert!(write_to_packed(r, 0, Compress::None, Flavour::Big, &mut big).unwrap().big);
+        let small = write_with_info_within(r, 0, Compress::None, &Limit::none()).unwrap().0;
+        for (a, b) in images(&big.into_inner()).iter().zip(&images(&small)) {
+            assert!(a.0 == b.0 && a.3 == b.3 && a.4.iter().zip(&b.4).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
     }
 
     /// Every export pixel type (UInt8, Int16, UInt16, Int32, Float32, Float64) round-trips through
@@ -3669,7 +3826,7 @@ mod tests {
         ];
         for (dt, data, nodata, want_predictor) in cases {
             let r = utm(w, h, vec![data.clone()], ColorHint::Gray, "Float32", nodata);
-            let (bytes, summary) = write_as(&r, 0, ExportOptions { data_type: Some(dt), nodata: None }).unwrap();
+            let (bytes, summary) = write_as(&r, 0, ExportOptions { data_type: Some(dt), nodata: None, ..Default::default() }).unwrap();
             assert_eq!(summary.data_type, dt);
             assert_eq!((summary.rounded_cells, summary.clipped_cells, summary.nodata_fitted), (0, 0, false), "{dt:?}");
             let mut dec = Decoder::new(Cursor::new(bytes.as_slice())).unwrap();

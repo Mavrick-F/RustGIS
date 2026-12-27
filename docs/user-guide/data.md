@@ -1989,7 +1989,8 @@ floating-point one for decimal values, differences along the row for whole numbe
 classes. Overviews are averaged, except for a single band of classes (a palette raster's, a band
 with class names, or a band written as 8- or 16-bit whole numbers with a few distinct values), whose
 overviews take a pixel so that no class is invented; colour and grey-with-alpha files are always
-averaged. A palette keeps its colour table, though not the table's transparency, which a TIFF colour
+averaged. `"compress": "none"` leaves the pixels of either file as they are, with no predictor: a larger
+file, written sooner, with the same values. A palette keeps its colour table, though not the table's transparency, which a TIFF colour
 table can't hold (GDAL drops it too). Either file is classic TIFF when it would fit in 4 GiB even
 uncompressed and BigTIFF when it might not.
 Exported to a file, a cloud-optimised one is written tile by tile, never held whole in memory (the

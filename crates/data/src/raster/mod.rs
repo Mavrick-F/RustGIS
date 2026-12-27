@@ -49,7 +49,7 @@ pub mod zarr;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use cogwrite::{ExportOptions, ExportSummary, PixelType};
+pub use cogwrite::{Compress, ExportOptions, ExportSummary, PixelType};
 pub use crs::{Crs, Transformer};
 use image::metadata::Orientation;
 pub use image_grid::ImageGrid;

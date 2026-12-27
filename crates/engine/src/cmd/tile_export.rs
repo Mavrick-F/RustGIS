@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+use rustgis_data::raster::{ColorHint, Compress, Crs, GeoTransform, Raster};
 use rustgis_geom::{Coord, Extent};
 use rustgis_map::tiles::{TileKind, TileLayer};
 use rustgis_render::rustgis_tiles::{self, Frame, cache, source, style, template::HALF_WORLD};
@@ -97,6 +97,7 @@ pub(crate) fn export_work(s: &Session, p: &Value, i: usize) -> Result<Work, Stri
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or("cog must be true or false")?,
     };
+    let compress = super::raster::compress_param(p)?;
     if t.kind == TileKind::Cog {
         return Err(format!("{}: a cloud-optimised GeoTIFF is already a raster: add it as a layer (Add Data) and export that", t.name));
     }
@@ -134,7 +135,7 @@ pub(crate) fn export_work(s: &Session, p: &Value, i: usize) -> Result<Work, Stri
     let guard = t.open_guard.clone();
     Ok(Box::new(move || {
         let export = rustgis_data::open_guard::current();
-        guard.with(|| write(&t, &path, area, zoom, shown, cog, export))
+        guard.with(|| write(&t, &path, area, zoom, shown, (cog, compress), export))
     }))
 }
 
@@ -331,7 +332,7 @@ fn write(
     area: Extent,
     zoom: Option<u8>,
     shown: Option<f64>,
-    cog: bool,
+    (cog, compress): (bool, Compress),
     export: Option<rustgis_data::open_guard::Guard>,
 ) -> Result<Wrote, String> {
     let name = t.name.as_str();
@@ -433,7 +434,7 @@ fn write(
         Raster::new(name, w, h, bands, transform, Crs::WebMercator, None, color, "UInt8").map_err(|e| format!("{name}: {e}"))?;
     raster.copyright = (!credits.is_empty()).then(|| credits.join(" | "));
     // Written under the open guard of the export, not the one the layer kept for its tiles.
-    let mut wrote = rustgis_data::open_guard::with_guard(export, || super::raster::write_geotiff(&raster, 0, cog, path))?;
+    let mut wrote = rustgis_data::open_guard::with_guard(export, || super::raster::write_geotiff(&raster, 0, cog, compress, path))?;
     // What it holds, after what Export Raster says of every raster.
     let mut said = format!("{path}: {name} at zoom {z}, {w} × {h} pixels in Web Mercator (EPSG:3857), from {n} tile(s)");
     if z > g.max_zoom {

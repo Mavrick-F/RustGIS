@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rustgis_data::capped::Limit;
-use rustgis_data::raster::{self, Raster};
+use rustgis_data::raster::{self, Compress, Raster};
 use rustgis_geom::Extent;
 use rustgis_map::curve::{self, Channel, ToneCurve};
 use rustgis_map::raster::{
@@ -208,7 +208,7 @@ pub fn commands() -> Vec<C> {
             super::exports::write_here(s, p, "share.exportRaster")
         })
         .export("Export Raster", export_work).view().when(need_exportable).inputs(export_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
-            r#"{"layer"?, "path": "*.tif", "band"?: a whole band number from 1 | "all" (rasters that aren't colour ones: one band, the first by default, or "all" for every band in one file, with their names and the layer's no-data value, not with "cog"; a colour raster writes its colour bands), "cog"?: bool (a cloud-optimised GeoTIFF: 512 px tiles, Deflate, overviews; default false, an untiled GeoTIFF), "dataType"?: "UInt8"|"Int16"|"UInt16"|"Int32"|"Float32"|"Float64" (pixel type of the exported GeoTIFF or COG; integer types round to the nearest whole number, clip to the type's range, report the counts and fit NoData to the type; left out, the writer keeps its default type), "noData"?: number (NoData value to write into the file; must fit the exported pixel type; left out, the layer's NoData is kept when it fits and no valid cell uses it, or an unused value is chosen), "tiles"?: "a tile layer's name, or its index (0 = top): its raster tiles (XYZ, WMTS, WMS, a raster archive) put together as an RGBA GeoTIFF in Web Mercator; by default the tile layer picked in the Layers pane, when no layer is given or active", "bbox"?: "[west, south, east, north] in degrees, for a tile layer (default: the view's)", "zoom"?: "0..30, the tiles' zoom (default: about the zoom the view shows at one pixel a point, as on a standard-density screen); at most 1024 tiles and 8192 pixels a side"}"#,
+            r#"{"layer"?, "path": "*.tif", "band"?: a whole band number from 1 | "all" (rasters that aren't colour ones: one band, the first by default, or "all" for every band in one file, with their names and the layer's no-data value, not with "cog"; a colour raster writes its colour bands), "cog"?: bool (a cloud-optimised GeoTIFF: 512 px tiles, overviews; default false, an untiled GeoTIFF), "dataType"?: "UInt8"|"Int16"|"UInt16"|"Int32"|"Float32"|"Float64" (pixel type of the exported GeoTIFF or COG; integer types round to the nearest whole number, clip to the type's range, report the counts and fit NoData to the type; left out, the writer keeps its default type), "noData"?: number (NoData value to write into the file; must fit the exported pixel type; left out, the layer's NoData is kept when it fits and no valid cell uses it, or an unused value is chosen), "compress"?: "deflate" (default) | "none" (the pixels as they are: a larger file, written sooner), "tiles"?: "a tile layer's name, or its index (0 = top): its raster tiles (XYZ, WMTS, WMS, a raster archive) put together as an RGBA GeoTIFF in Web Mercator; by default the tile layer picked in the Layers pane, when no layer is given or active", "bbox"?: "[west, south, east, north] in degrees, for a tile layer (default: the view's)", "zoom"?: "0..30, the tiles' zoom (default: about the zoom the view shows at one pixel a point, as on a standard-density screen); at most 1024 tiles and 8192 pixels a side"}"#,
         ),
     ]
 }
@@ -4638,7 +4638,16 @@ fn export_options(p: &Value) -> Result<Option<raster::ExportOptions>, String> {
     {
         return Err(dt.nodata_refusal(nd));
     }
-    Ok((data_type.is_some() || nodata.is_some()).then_some(raster::ExportOptions { data_type, nodata }))
+    let compress = compress_param(p)?;
+    Ok((data_type.is_some() || nodata.is_some()).then_some(raster::ExportOptions { data_type, nodata, compress }))
+}
+
+/// How a command's `compress` packs the GeoTIFF it writes: Deflate unless it says `none`.
+pub(super) fn compress_param(p: &Value) -> Result<Compress, String> {
+    match p.get("compress") {
+        None | Some(Value::Null) => Ok(Compress::Deflate),
+        Some(v) => v.as_str().and_then(Compress::parse).ok_or_else(|| format!("compress {v}: choose \"deflate\" or \"none\"")),
+    }
 }
 
 /// GeoTIFF bytes of a raster layer (band is 1-based; RGB rasters keep their colour bands; `cog`
@@ -4647,7 +4656,7 @@ pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), St
     let (id, r) = get(s, p, "encoding the held grid for export")?;
     let file_name = format!("{}.tif", r.name);
     let cog = b(p, "cog") == Some(true);
-    let options = export_options(p)?;
+    let (options, compress) = (export_options(p)?, compress_param(p)?);
     let (bi, every) = export_band(p, &r, cog)?;
     let (bytes, summary) = match options {
         Some(opts) => {
@@ -4666,17 +4675,21 @@ pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), St
             }
         }
         None => {
-            let bytes = match written_export(s, id, &r, bi, cog).filter(|_| !every) {
+            let bytes = match written_export(s, id, &r, bi, cog).filter(|_| !every && compress == Compress::Deflate) {
                 Some(bytes) => bytes.to_vec(),
                 // Every band is held to the room a download has, as `export_pixels`' is (no limit where files are written).
                 None if every => {
                     let name = format!("{}.tif", r.name);
                     super::exports::held_to(s.download_room()?.map(|room| (room, name.as_str())), |limit| {
-                        raster::geotiff::write_all_within(&r, limit).map_err(|e| super::exports::data_error(&e, &name))
+                        raster::geotiff::write_all_within(&r, compress, limit).map_err(|e| super::exports::data_error(&e, &name))
                     })?
                 }
-                None => if cog { raster::cogwrite::write(&r, bi) } else { raster::geotiff::write(&r, bi) }
-                    .map_err(|e| super::exports::data_error(&e, &file_name))?,
+                None => if cog {
+                    raster::cogwrite::write_with_info_within(&r, bi, compress, &Limit::none()).map(|(bytes, _)| bytes)
+                } else {
+                    raster::geotiff::write_within(&r, bi, compress, &Limit::none())
+                }
+                .map_err(|e| super::exports::data_error(&e, &file_name))?,
             };
             (bytes, None)
         }
@@ -4714,7 +4727,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
     {
         return Err(why.replace("a raster layer", "a raster or tile layer"));
     }
-    let options = export_options(p)?;
+    let (options, compress) = (export_options(p)?, compress_param(p)?);
     // An overview still being read, a preview's or a web address's, is waited for on the worker.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(layer) = s.layer_id(p).ok().and_then(|id| s.map().layer(id)).and_then(|l| l.raster.as_ref())
@@ -4731,14 +4744,14 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
             let pixels = layer.wait_for_overview()?;
             let raster = pixels.preview_ok("the export reports the reduced resolution of the file it writes");
             let (bi, every) = export_band(&params, raster, cog)?;
-            export_pixels(raster, bi, every, cog, options, &path, download)
+            export_pixels(raster, bi, every, cog, options, compress, &path, download)
         }));
     }
     let (id, r) = get(s, p, "the export reports the reduced resolution of the file it writes")?;
     let cog = b(p, "cog") == Some(true);
     let (bi, every) = export_band(p, &r, cog)?;
     let download = s.download_room()?;
-    if let Some(bytes) = written_export(s, id, &r, bi, cog).filter(|_| !every && options.is_none()) {
+    if let Some(bytes) = written_export(s, id, &r, bi, cog).filter(|_| !every && options.is_none() && compress == Compress::Deflate) {
         return Ok(Box::new(move || {
             // One write of bytes the layer holds, with no look at Cancel inside it: looked at before.
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -4747,7 +4760,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
             Ok(super::exports::Wrote { download: held, ..wrote })
         }));
     }
-    Ok(Box::new(move || export_pixels(&r, bi, every, cog, options, &path, download)))
+    Ok(Box::new(move || export_pixels(&r, bi, every, cog, options, compress, &path, download)))
 }
 
 fn export_pixels(
@@ -4756,6 +4769,7 @@ fn export_pixels(
     every: bool,
     cog: bool,
     options: Option<raster::ExportOptions>,
+    compress: Compress,
     path: &str,
     room: Option<super::exports::Room>,
 ) -> Result<super::exports::Wrote, String> {
@@ -4774,12 +4788,12 @@ fn export_pixels(
                 let (bytes, summary) = room.encode(path, |limit| raster::geotiff::write_as_within(r, bi, opts, limit))?;
                 (bytes, None, Some(summary))
             }
-            None if every => (room.encode(path, |limit| raster::geotiff::write_all_within(r, limit))?, None, None),
+            None if every => (room.encode(path, |limit| raster::geotiff::write_all_within(r, compress, limit))?, None, None),
             None if cog => {
-                let (bytes, info) = room.encode(path, |limit| raster::cogwrite::write_with_info_within(r, bi, limit))?;
+                let (bytes, info) = room.encode(path, |limit| raster::cogwrite::write_with_info_within(r, bi, compress, limit))?;
                 (bytes, Some(info), None)
             }
-            None => (room.encode(path, |limit| raster::geotiff::write_within(r, bi, limit))?, None, None),
+            None => (room.encode(path, |limit| raster::geotiff::write_within(r, bi, compress, limit))?, None, None),
         };
         let wrote = wrote_geotiff(r, bi, every, path, cog_info, hint, summary.as_ref())?;
         Ok(super::exports::Wrote { download: Some(Arc::new(bytes)), ..wrote })
@@ -4790,7 +4804,7 @@ fn export_pixels(
                 let (bytes, summary) = every_band_bytes_as(r, opts, path, most)?;
                 (bytes, Some(summary))
             }
-            None => (every_band_bytes(r, path, most)?, None),
+            None => (every_band_bytes(r, compress, path, most)?, None),
         };
         rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
         wrote_geotiff(r, bi, true, path, None, hint, summary.as_ref())
@@ -4806,7 +4820,7 @@ fn export_pixels(
         };
         wrote_geotiff(r, bi, false, path, cog_info, hint, Some(&summary))
     } else {
-        write_geotiff(r, bi, cog, path)
+        write_geotiff(r, bi, cog, compress, path)
     }
 }
 
@@ -4814,9 +4828,9 @@ fn export_pixels(
 /// memory plans for: [`rustgis_data::memory::planned`]): about the layer's own size again, as the
 /// single-band file `write_geotiff` buffers is, so a raster too large for it is refused, not
 /// left to run the computer out of memory. Cancel is looked at as each strip is encoded.
-pub(crate) fn every_band_bytes(r: &Raster, path: &str, most: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn every_band_bytes(r: &Raster, compress: Compress, path: &str, most: usize) -> Result<Vec<u8>, String> {
     let limit = Limit::new(most);
-    raster::geotiff::write_all_within(r, &limit).map_err(|why| {
+    raster::geotiff::write_all_within(r, compress, &limit).map_err(|why| {
         if limit.passed() {
             format!(
                 "{path}: the file of every band would take more than the {} MiB there is memory for; export one band (give \"band\") or a smaller raster",
@@ -4859,8 +4873,8 @@ fn written_export(s: &Session, id: u32, r: &Raster, bi: usize, cog: bool) -> Opt
 }
 
 /// Writes raster `r` (band `bi`, or its colour bands) to `path`, and says what the file holds.
-pub(super) fn write_geotiff(r: &Raster, bi: usize, cog: bool, path: &str) -> Result<super::exports::Wrote, String> {
-    write_geotiff_with_guidance(r, bi, cog, path, hint_for(cog))
+pub(super) fn write_geotiff(r: &Raster, bi: usize, cog: bool, compress: Compress, path: &str) -> Result<super::exports::Wrote, String> {
+    write_geotiff_with_guidance(r, bi, cog, compress, path, hint_for(cog))
 }
 
 /// Builds the band instruction before combining the note with any caller-supplied path or name.
@@ -4868,14 +4882,15 @@ pub(super) fn write_geotiff_with_guidance(
     r: &Raster,
     bi: usize,
     cog: bool,
+    compress: Compress,
     path: &str,
     band_hint: &str,
 ) -> Result<super::exports::Wrote, String> {
     let cog = if cog {
         // Tiles go to the file as they are made: the whole file is never held in memory.
-        Some(raster::cogwrite::write_file(r, bi, Path::new(path)).map_err(|e| super::exports::data_error(&e, path))?)
+        Some(raster::cogwrite::write_file_packed(r, bi, compress, Path::new(path)).map_err(|e| super::exports::data_error(&e, path))?)
     } else {
-        let bytes = raster::geotiff::write(r, bi).map_err(|e| super::exports::data_error(&e, path))?;
+        let bytes = raster::geotiff::write_within(r, bi, compress, &Limit::none()).map_err(|e| super::exports::data_error(&e, path))?;
         rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
         None
     };
@@ -5093,8 +5108,8 @@ fn wrote_geotiff(
 
 /// Writes a tool's raster file, a Cloud Optimized GeoTIFF, and reports the same export notes as
 /// `share.exportRaster`.
-pub(super) fn write_and_report(s: &mut Session, r: &Raster, bi: usize, path: &str) -> Result<Value, String> {
-    let wrote = write_geotiff_with_guidance(r, bi, true, path, RESULT_BAND)?;
+pub(super) fn write_and_report(s: &mut Session, r: &Raster, bi: usize, compress: Compress, path: &str) -> Result<Value, String> {
+    let wrote = write_geotiff_with_guidance(r, bi, true, compress, path, RESULT_BAND)?;
     for note in wrote.notes {
         s.say_written(note);
     }
