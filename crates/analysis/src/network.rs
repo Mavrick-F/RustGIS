@@ -148,8 +148,13 @@ pub(crate) fn way_of(v: rustgis_data::ValueRef<'_>) -> Option<u8> {
             BOTH
         });
     }
-    // No value at all: nothing says it is one-way.
-    let text = v.as_str().unwrap_or("");
+    // Only null and text can mean "no value" or a word code; non-finite floats and other types
+    // (such as dates) are not understood and return None so callers report them.
+    let text = match v {
+        rustgis_data::ValueRef::Null => "",
+        rustgis_data::ValueRef::Text(t) => t,
+        _ => return None,
+    };
     Some(match text.trim().to_ascii_lowercase().as_str() {
         "" | "no" | "false" | "b" | "both" => BOTH,
         "yes" | "true" | "ft" | "f" => 1,
@@ -162,6 +167,9 @@ pub(crate) fn way_of(v: rustgis_data::ValueRef<'_>) -> Option<u8> {
 impl Travel {
     /// What each metre of row `r` costs, or `None` when the line is closed.
     fn weight(&self, ds: &Dataset, r: usize) -> Option<f64> {
+        if self.ways(ds, r) == 0 {
+            return None;
+        }
         // A cost multiplies each edge's length; no value means 1, and zero or less closes the
         // line (impassable).
         let cost = match self.cost.map(|fi| ds.value(r, fi).as_f64()) {
@@ -175,6 +183,9 @@ impl Travel {
             Some(Some(_)) => return None,
             _ => speed.usual,
         };
+        if !kmh.is_finite() || kmh <= 0.0 {
+            return None;
+        }
         // Minutes for a metre.
         Some(cost * 0.06 / kmh)
     }
@@ -1148,6 +1159,8 @@ impl Network {
             // Require headroom well below `f64::MAX` after accounting for both placed-end pieces
             // so neither off-geodesic placement pieces nor path-order floating-point rounding can
             // overflow `f64::MAX` while OD early-stop assumes every same-component path is finite.
+            // `components` are undirected, so with one-way edges a same-component destination may
+            // be unreachable and never settle; disable that early-stop assumption when directed.
             finite_total_cost: !one_way
                 && total_edge_cost.is_finite()
                 && max_edge_cost.is_finite()

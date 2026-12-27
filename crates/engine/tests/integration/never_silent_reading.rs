@@ -863,6 +863,26 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
         ),
     ]);
 
+    // MapInfo: a Transform clause, in the header.
+    let transform = |clause: &str| mif("Point 71 42\n").replace("Columns", &format!("Transform {clause}\nColumns"));
+    for (name, lossy, expect) in [
+        (
+            "MapInfo: a Transform clause that isn't four numbers",
+            "-1",
+            Expect::Classified(LossCode::AssumedCrs, "the Transform clause isn't four numbers"),
+        ),
+        (
+            "MapInfo: a Transform clause past the largest number",
+            "1e308,1,0,0",
+            Expect::Classified(LossCode::DroppedGeometry, "the Transform clause gives coordinates too large to hold"),
+        ),
+    ] {
+        let mut c = case(name, "a.mif", transform("-1,0,0,0"), transform(lossy), expect);
+        for beside in &mut c.beside {
+            beside.push(("a.mid", b"1\n".to_vec()));
+        }
+        out.push(c);
+    }
     // MapInfo: the .mid beside each .mif holds one row per object.
     let mut mapinfo = |name, clean: &str, lossy: &str, mid: &str, expect| {
         let mut c = case(name, "a.mif", mif(clean), mif(lossy), expect);
@@ -878,6 +898,20 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
         "Arc 0 0 2 2 0 90\n",
         "1\n",
         Imported("1 MapInfo arc object was kept as a row without geometry"),
+    );
+    mapinfo(
+        "MapInfo: a collection of two kinds",
+        "Collection 2\nPline 2\n0 0\n1 1\nPline 2\n2 2\n3 3\n",
+        "Collection 2\nPline 2\n0 0\n1 1\nMultipoint 1\n2 2\n",
+        "1\n",
+        Imported("1 MapInfo collection kept only its first kind of geometry"),
+    );
+    mapinfo(
+        "MapInfo: a collection whose parts are all too short",
+        "Collection 2\nPline 2\n0 0\n1 1\nPline 2\n2 2\n3 3\n",
+        "Collection 2\nPline 1\n0 0\nRegion 1\n2\n0 0\n1 1\n",
+        "1\n",
+        Imported("1 MapInfo object was kept as a row without geometry because all its parts or rings were too short"),
     );
     mapinfo(
         "MapInfo: a line part of one point",
@@ -961,6 +995,13 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             Imported("Z or M"),
         ),
         case("GeoPackage: a row without geometry", "a.gpkg", gpkg_rows(fixture_dir, false), gpkg_rows(fixture_dir, true), Expect::Kept),
+        case(
+            "GeoPackage: a feature view that can't be read",
+            "a.gpkg",
+            gpkg_view(fixture_dir, false),
+            gpkg_view(fixture_dir, true),
+            Expect::Classified(LossCode::DroppedFeature, "Requirement 150"),
+        ),
         case(
             "GeoPackage: the undefined Cartesian system",
             "a.gpkg",
@@ -1147,6 +1188,26 @@ fn gpkg_rows(dir: &std::path::Path, unplaced: bool) -> Vec<u8> {
     std::fs::create_dir_all(dir).unwrap();
     let path = dir.join(if unplaced { "unplaced.gpkg" } else { "placed.gpkg" });
     rustgis_engine::data::source::gpkg::write(&rows(unplaced), &path).unwrap();
+    std::fs::read(path).unwrap()
+}
+
+/// [`rows`] as a GeoPackage; with `bad_view`, also a view of them whose first column has one value
+/// in every row, so it can't key the features. The view sorts before the table, so that an upload,
+/// which takes one table, passes it over too.
+fn gpkg_view(dir: &std::path::Path, bad_view: bool) -> Vec<u8> {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(if bad_view { "bad-view.gpkg" } else { "no-view.gpkg" });
+    rustgis_engine::data::source::gpkg::write(&rows(true), &path).unwrap();
+    if bad_view {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE VIEW Bad AS SELECT 1 AS id, geom FROM a;
+             INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id) VALUES ('Bad', 'features', 'Bad', 4326);
+             INSERT INTO gpkg_geometry_columns VALUES ('Bad', 'geom', 'POINT', 4326, 0, 0);",
+        )
+        .unwrap();
+        c.close().unwrap();
+    }
     std::fs::read(path).unwrap()
 }
 

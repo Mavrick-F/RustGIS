@@ -170,6 +170,7 @@ applied),
 at most an "ignores 'breaks'" notice (#4074); a Classify layer saved with manual breaks needs
 nothing, as an older reader draws and keeps it as saved),
 `scan-fit` (a scan fitted in its own layer by `raster.georeference` with `keepSource`: the layer's `georef`, the points and parameters the pixels are made from again on open, which an older reader would draw unfitted),
+`scan-turn` (a scan turned about the centre of its box by `raster.moveScan` with `turn`: the layer's `turn`, the degrees clockwise its pixels are made from the file again on open, which an older reader would draw unturned in the box),
 `scan-exif` (a placed JPEG's file grid, stored as `scan_exif`, or a saved import that may
 apply JPEG orientation). A box over the original JPEG records a turn or mirror. Reopening checks
 the tag and computes the sampling step anew. A placement embedded as a GeoTIFF keeps the original
@@ -237,7 +238,9 @@ needs nothing.
 The `model-layer-lists` capability protects array inputs on multi-layer step ports, wired
 names containing a semicolon and tool results feeding multi-layer ports. A result can inherit
 a semicolon from its source or get one at run time. Older runners split one such name into
-several layers. A text list of ordinary names still needs no capability.
+several layers. The same capability protects a literal such as `" %1 "` on a single-layer
+port because older converters trim it and connect the first step instead. A text list of
+ordinary names still needs no capability.
 
 Every capability a saved command can need, except `table-export-order` (no tool node runs
 `share.exportTable`), also reads a `model.run` whose `graph` is given inline, in a saved task step,

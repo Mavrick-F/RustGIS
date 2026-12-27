@@ -5594,36 +5594,51 @@ fn add_picked_zip(
         s.say(note);
     }
     // One order on each map, as one read stacks its layers ([`add_reads`]): of the layers added on
-    // top, outside any group, points above lines above polygons ([`stack_rank`]).
+    // top, points above lines above polygons ([`stack_rank`]), a group (a city model's) moving as
+    // one, by the lowest of its layers, so it covers none added loose.
     for (m, map) in s.project.maps.iter_mut().enumerate() {
-        let fresh: Vec<u32> =
-            map.layers.iter().take_while(|l| !before.contains(&(m, l.id)) && map.groups_of(l.id).is_empty()).map(|l| l.id).collect();
-        let mut order: Vec<(u8, u32)> = fresh.iter().filter_map(|&id| Some((stack_rank(map.layer(id)?.geometry_type()), id))).collect();
-        order.sort_by_key(|&(rank, _)| std::cmp::Reverse(rank));
-        for (to, (_, id)) in order.into_iter().enumerate() {
-            if let Some(from) = map.layer_index(id)
-                && from != to
-            {
-                let _ = map.move_layer(from, to);
+        let fresh = map.layers.iter().take_while(|l| !before.contains(&(m, l.id))).count();
+        let group = |id: u32| map.groups_of(id).first().map(|g| g.id);
+        let units: Vec<Option<u32>> = map.layers.iter().take(fresh).map(|l| group(l.id)).collect();
+        let mut lowest = std::collections::HashMap::new();
+        for (l, unit) in map.layers.iter().zip(&units) {
+            if let Some(g) = unit {
+                let rank = stack_rank(l.geometry_type());
+                lowest.entry(*g).and_modify(|r: &mut u8| *r = (*r).min(rank)).or_insert(rank);
             }
+        }
+        let keys: std::collections::HashMap<u32, (u8, Option<u32>)> = map
+            .layers
+            .iter()
+            .zip(&units)
+            .map(|(l, unit)| {
+                let rank = unit.and_then(|g| lowest.get(&g).copied()).unwrap_or_else(|| stack_rank(l.geometry_type()));
+                (l.id, (rank, *unit))
+            })
+            .collect();
+        // Stable, and by group within a rank, so a group's layers stay next to each other.
+        if let Some(top) = map.layers.get_mut(..fresh) {
+            top.sort_by_key(|l| keys.get(&l.id).map(|&(rank, unit)| (std::cmp::Reverse(rank), unit)));
         }
     }
     // One result for them all, as one read gives: the layers on the map in view are `layers`, the
     // rest named by map; streamed when a layer added is.
     let here = s.project.active_map;
     let (mut layers, mut elsewhere, mut tables, mut features) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
+    let mut groups = Vec::new();
     for (r, m) in &results {
         let ids: Vec<Value> = match r.get("layers") {
             Some(Value::Array(a)) => a.clone(),
             _ => r.get("layer").cloned().into_iter().collect(),
         };
+        let list = |key: &str| r.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
         if *m == here {
             layers.extend(ids);
+            groups.extend(list("groups"));
         } else {
             let map = s.project.maps.get(*m).map(|m| m.name.as_str());
             elsewhere.extend(ids.into_iter().map(|id| json!({"map": map, "layer": id})));
         }
-        let list = |key: &str| r.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
         elsewhere.extend(list("onOtherMaps"));
         tables.extend(list("tables"));
         features = features.saturating_add(r.get("features").and_then(Value::as_u64).unwrap_or(0));
@@ -5632,6 +5647,10 @@ fn add_picked_zip(
     let mut out = json!({"layers": layers, "tables": tables, "features": features, "streamed": streamed});
     if !elsewhere.is_empty() {
         out["onOtherMaps"] = Value::Array(elsewhere);
+    }
+    if let Some(first) = groups.first() {
+        out["group"] = first.clone();
+        out["groups"] = Value::Array(groups);
     }
     if let Some(first) = layers.first() {
         out["layer"] = first.clone();
@@ -6443,7 +6462,7 @@ struct GpkgAhead {
     /// The feature tables opened ahead on the read thread, with their whole read when Add Data
     /// copies them into the project, by table name (#4901). Carrying the opened source avoids
     /// reopening and rescanning the table (such as mandatory Z/M count scans) on the window thread.
-    features: Vec<(String, OpenedRead)>,
+    features: Vec<(String, rustgis_data::Result<OpenedRead>)>,
 }
 
 /// The feature tables Add Data adds from a GeoPackage on disk, as [`add_source_read`] picks them:
@@ -6570,10 +6589,18 @@ fn gpkg_tables_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
             if rustgis_data::progress::check().is_err() {
                 break;
             }
-            let Ok(mut src) = rustgis_data::source::open_path(Path::new(&path), Some(&table)) else { continue };
+            // A failure is carried too: opening again on the window thread would repeat its work
+            // (a view's keys read to the end).
+            let mut src = match rustgis_data::source::open_path(Path::new(&path), Some(&table)) {
+                Ok(src) => src,
+                Err(e) => {
+                    features.push((table, Err(e)));
+                    continue;
+                }
+            };
             let whole = copied_read(src.as_mut(), None, &q, Some(&path));
             let cancelled = matches!(whole, Some(Err(rustgis_data::DataError::Cancelled)));
-            features.push((table, (src, whole)));
+            features.push((table, Ok((src, whole))));
             if cancelled {
                 break;
             }
@@ -6934,23 +6961,33 @@ fn add_source_prepared(
     let mut tables_added = 0usize;
     let fields = chosen_fields(p)?;
     let columns = chosen_columns(p)?;
+    // The tables of a whole GeoPackage that couldn't be opened, which the others are added without.
+    let mut table_failures: Vec<String> = Vec::new();
+    let skips_unopened = is_gpkg && selected.is_none();
     for table in tables {
         let mut table_whole = whole.take();
         // A GeoPackage feature table opened (and copied, if applicable) ahead on the read thread.
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut failed_ahead = None;
         #[cfg(not(target_arch = "wasm32"))]
         if opened.is_none()
             && let Some(t) = &table
             && let Some(i) = gpkg_features.iter().position(|(name, _)| name.eq_ignore_ascii_case(t))
         {
-            let (src, read) = gpkg_features.swap_remove(i).1;
-            opened = Some(src);
-            if table_whole.is_none() {
-                table_whole = read;
+            match gpkg_features.swap_remove(i).1 {
+                Ok((src, read)) => {
+                    opened = Some(src);
+                    if table_whole.is_none() {
+                        table_whole = read;
+                    }
+                }
+                Err(e) => failed_ahead = Some(e),
             }
         }
-        let mut src = match opened.take() {
-            Some(src) => src,
-            None => match &origin {
+        let src = match (opened.take(), failed_ahead) {
+            (Some(src), _) => Ok(src),
+            (None, Some(e)) => Err(e),
+            (None, None) => match &origin {
                 Origin::Path(path) => source::open_path_with_crs(Path::new(path), table.as_deref(), &[], lidar_crs.or(parquet_crs)),
                 Origin::Bytes(name, bytes) => {
                     source::open_shared_with_crs(name, bytes.clone(), table.as_deref(), lidar_crs.or(parquet_crs))
@@ -6958,13 +6995,22 @@ fn add_source_prepared(
                 Origin::Postgis(_) | Origin::Mysql(_) | Origin::Sqlserver(_) => {
                     Err(rustgis_data::DataError::Format("the table isn't open".into()))
                 }
+            },
+        };
+        let mut src = match src {
+            Ok(src) => src,
+            Err(e) if skips_unopened && !matches!(e, rustgis_data::DataError::Cancelled) => {
+                table_failures.push(format!("'{}' ({e})", table.as_deref().unwrap_or_default()));
+                continue;
             }
-            .map_err(|e| match (&parquet_crs_given, &attribute_note) {
-                // Opened without the system given, which can't be read: both are said.
-                (Err(crs), _) => format!("{crs}; {}", err(e)),
-                (Ok(_), Some(note)) => format!("{}; {note}", err(e)),
-                (Ok(_), None) => err(e),
-            })?,
+            Err(e) => {
+                return Err(match (&parquet_crs_given, &attribute_note) {
+                    // Opened without the system given, which can't be read: both are said.
+                    (Err(crs), _) => format!("{crs}; {}", err(e)),
+                    (Ok(_), Some(note)) => format!("{}; {note}", err(e)),
+                    (Ok(_), None) => err(e),
+                });
+            }
         };
         // A read made ahead without the system given is made again in it.
         if read_in_given(src.as_mut(), parquet_crs).map_err(err)? {
@@ -7018,7 +7064,14 @@ fn add_source_prepared(
             _ => info.name.clone(),
         };
         if stream {
-            let saved_table = if is_parquet { src.geometry_column().map(str::to_string) } else { table.clone() };
+            // A table taken because a view before it was passed over is saved by name: a later read
+            // of the same request, the view's values changed, could take another.
+            let passed_over = info.notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedFeature));
+            let saved_table = if is_parquet {
+                src.geometry_column().map(str::to_string)
+            } else {
+                table.clone().or_else(|| (info.format == "GeoPackage" && passed_over).then(|| info.name.clone()))
+            };
             let mut layer = match &origin {
                 Origin::Path(path) => {
                     let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
@@ -7133,6 +7186,23 @@ fn add_source_prepared(
             }
         }
         tables_added += 1;
+    }
+    if !table_failures.is_empty() {
+        // One notice for them all, naming the first few.
+        const NAMED: usize = 5;
+        let count = table_failures.len();
+        let more = if count > NAMED { format!("; and {} more", count - NAMED) } else { String::new() };
+        let reason = format!(
+            "{count} feature table(s) not added: {}{more}",
+            table_failures.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join("; ")
+        );
+        if ids.is_empty() && !has_rasters {
+            return Err(match &attribute_note {
+                Some(note) => format!("{label}: {reason}; {note}"),
+                None => format!("{label}: {reason}"),
+            });
+        }
+        s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedFeature, format!("{label}: {reason}")));
     }
     #[cfg(not(target_arch = "wasm32"))]
     let added_coverage = if has_rasters {
@@ -18600,6 +18670,43 @@ mod geodatabase_tests {
             assert!(s.map().layer_by_name("m Road").is_some() && s.map().layer_by_name("m Bridge").is_none());
             let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
             assert!(said.iter().any(|t| t.contains("unknown types")), "{said:?}");
+        });
+    }
+
+    /// A city model's group beside a Shapefile unpacked from the same zip is in the result, and the
+    /// Shapefile's points stack above its polygons, as when the zip is read whole (#6016).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_zip_with_one_unpacked_stacks_points_over_a_models_group_and_names_it() {
+        use rustgis_data::GeometryType::{Point, Polygon};
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-zip-group-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let object =
+            |ty: &str| serde_json::json!({"type": ty, "geometry": [{"type": "MultiSurface", "lod": "1", "boundaries": [[[0, 1, 2]]]}]});
+        let model = serde_json::json!({
+            "type": "CityJSON",
+            "version": "2.0",
+            "metadata": {"referenceSystem": "https://www.opengis.net/def/crs/EPSG/0/7415"},
+            "transform": {"scale": [1.0, 1.0, 1.0], "translate": [0.0, 0.0, 0.0]},
+            "vertices": [[85000, 447000, 0], [85100, 447000, 0], [85100, 447100, 0]],
+            "CityObjects": {"a": object("Bridge"), "b": object("Road")},
+        });
+        let zip = padded_zip(&dir.0, "both.zip", &[("pts", Point, None)], vec![("d/m.city.json".into(), model.to_string().into_bytes())])
+            .unwrap();
+        let file = std::fs::File::open(&zip).unwrap();
+        let opts = rustgis_data::io::ZipStreamOptions { stream: Some(true), stream_above: rustgis_map::source::STREAM_ABOVE };
+        rustgis_data::source::shp::with_index_dir(dir.0.join("idx"), || {
+            let reads =
+                rustgis_data::io::read_zip_layers_file_in_place(&zip, &file, &rustgis_data::io::CsvOptions::default(), None, opts).unwrap();
+            let mut s = crate::Session::new(crate::Project::default());
+            let added = super::add_picked_zip(&mut s, &serde_json::json!({}), "both.zip", reads, Some(false)).unwrap();
+            let map = s.map();
+            assert_eq!(map.layers.iter().map(|l| l.geometry_type()).collect::<Vec<_>>(), [Point, Polygon, Polygon]);
+            assert_eq!(map.groups.len(), 1);
+            let group = &map.groups[0];
+            assert_eq!(group.children, map.layers[1..].iter().map(|l| l.id).collect::<Vec<_>>());
+            assert_eq!((&added["group"], &added["groups"]), (&serde_json::json!(group.id), &serde_json::json!([group.id])), "{added}");
         });
     }
 

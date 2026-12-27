@@ -994,6 +994,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("raster-scaled", command_scales_tiles),
     ("scan-exif", command_imports_jpeg),
     ("scan-fit", command_keeps_scan_fit),
+    ("scan-turn", command_turns_scan),
     ("tile-style-file", command_adds_style_file),
     ("layout-page-color", command_colours_the_page),
     ("layout-day-first-date", command_dates_day_first),
@@ -1435,6 +1436,19 @@ fn command_keeps_scan_fit(id: &str, params: &Value) -> bool {
     match id {
         "raster.georeference" => params.get("keepSource").and_then(Value::as_bool) == Some(true),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_keeps_scan_fit)),
+        _ => false,
+    }
+}
+
+/// A saved `raster.moveScan` that turns its scan (#5932): an older reader has no such parameter, so the step would lay
+/// the scan over its box unturned where it runs.
+fn command_turns_scan(id: &str, params: &Value) -> bool {
+    match id {
+        // A turn of nothing (0, a whole number of turns) turns nothing: an older reader lays it the same.
+        "raster.moveScan" => {
+            params.get("turn").is_some_and(|t| !t.is_null() && t.as_f64().is_none_or(|d| rustgis_map::raster::turn_degrees(d) != 0.0))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_turns_scan)),
         _ => false,
     }
 }
@@ -3512,12 +3526,12 @@ const MODEL_LAYER_LISTS: &str = "model-layer-lists";
 
 /// Older graph runners join wired names with semicolons. An unavailable tool
 /// may also take a list, so keep the boundary until its ports can be checked.
-fn takes_list(tool: &str, port: &str) -> bool {
+fn layer_port(tool: &str, port: &str, require_many: bool) -> bool {
     let Some(resolved) = rustgis_analysis::resolve_published(tool) else {
         // Command payloads such as a legend's layer order are not tool inputs.
         return crate::cmd::spec(tool).is_none();
     };
-    resolved.spec().params.iter().any(|p| p.name == port && crate::model::port_kind(p.kind).is_some_and(|(_, many)| many))
+    resolved.spec().params.iter().any(|p| p.name == port && crate::model::port_kind(p.kind).is_some_and(|(_, many)| !require_many || many))
 }
 
 fn wired_lists<'a>(
@@ -3535,7 +3549,7 @@ fn wired_lists<'a>(
     }
     edges
         .filter(|(from, _, _)| names.contains(from) || by_id.contains_key(from))
-        .any(|(_, to, port)| by_id.get(to).is_some_and(|tool| takes_list(tool, port)))
+        .any(|(_, to, port)| by_id.get(to).is_some_and(|tool| layer_port(tool, port, true)))
 }
 
 fn graph_needs_layer_lists(graph: &ModelGraph) -> bool {
@@ -3568,7 +3582,10 @@ fn step_needs_layer_lists(id: &str, params: &Value) -> bool {
             // a reference all differ from older readers on multi-layer ports.
             let text_ref = value.as_str().is_some_and(|s| s.split(';').any(|part| crate::model::step_reference(part.trim()).is_some()));
             let list = value.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string));
-            (text_ref || list) && takes_list(id, key)
+            // A single-layer port also used to trim before recognizing a
+            // reference. Only a padded literal changes meaning there.
+            let padded = value.as_str().is_some_and(|s| s != s.trim() && crate::model::step_reference(s.trim()).is_some());
+            (text_ref || list) && layer_port(id, key, !padded)
         })
     })
 }
@@ -4022,6 +4039,12 @@ fn scan_fit(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.georef.is_some())
 }
 
+/// An older reader would draw the scan unturned, in its box, and save it so (#5932).
+fn scan_turn(layer: &Layer) -> bool {
+    // A turn of nothing (0, a whole number of turns) is no turn, as `command_turns_scan` reads it.
+    layer.raster.as_ref().is_some_and(|r| r.turn.is_some_and(|t| rustgis_map::raster::turn_degrees(t) != 0.0))
+}
+
 /// An older reader would draw the stored JPEG pixels in a box chosen for the turned ones.
 fn scan_exif(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.scan_exif.is_some())
@@ -4343,6 +4366,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (earth_engine_source(layer), "earth-engine-source"),
         (scan_exif(layer), "scan-exif"),
         (scan_fit(layer), "scan-fit"),
+        (scan_turn(layer), "scan-turn"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
         (layer.renderer.has_off(), super::CLASSES_OFF),
         (layer.keeps_fill_levels(), super::FILL_LEVELS),
@@ -4403,6 +4427,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut scaled = false;
     let mut oriented = false;
     let mut fitted = false;
+    let mut turned = false;
     let mut exclusions = false;
     let mut snap_modes = false;
     let mut classes_off = false;
@@ -4556,6 +4581,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
         oriented |= map.layers.iter().any(scan_exif);
         fitted |= map.layers.iter().any(scan_fit);
+        turned |= map.layers.iter().any(scan_turn);
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
         classes_off |= map.layers.iter().any(|layer| layer.renderer.has_off());
         fill_levels |= map.layers.iter().any(Layer::keeps_fill_levels);
@@ -4612,6 +4638,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (scaled, "raster-scaled"),
         (oriented, "scan-exif"),
         (fitted, "scan-fit"),
+        (turned, "scan-turn"),
         (class_order, UNIQUE_KEEP_ORDER),
         (classes_off, super::CLASSES_OFF),
         (fill_levels, super::FILL_LEVELS),
@@ -6102,7 +6129,12 @@ mod tests {
         });
         assert!(requires("model-layer-lists", "model.run", json!({"graph": duplicate_id})));
 
-        // Text lists containing a step reference (or padded reference) now stay literal on list ports.
+        // A padded reference stays literal even on a single-layer port.
+        for (key, value, expected) in [("input", " %1 ", true), ("input", "%1", false), ("output", " %1 ", false)] {
+            let step = [ModelStep { tool: "buffer".into(), params: json!({(key): value}) }];
+            assert_eq!(model_capabilities(&step, None).contains(&"model-layer-lists"), expected);
+            assert_eq!(requires("model-layer-lists", "model.new", json!({"steps":step})), expected);
+        }
         for literal in ["%1;Countries", " %1 "] {
             let step = [ModelStep { tool: "merge".into(), params: json!({"inputs": literal}) }];
             assert_eq!(model_capabilities(&step, None), ["model-layer-lists"], "{literal}");
@@ -6514,6 +6546,9 @@ mod tests {
             (&["scan-exif"], "layer.addUrl", json!({"url": "https://x.org/photo.PNG?v=3"})),
             (&["scan-exif"], "layer.addDownload", json!({"url": "https://x.org/photo.png", "id": 1})),
             (&["scan-fit"], "raster.georeference", json!({"layer": "plate", "transform": "affine", "points": [], "keepSource": true})),
+            (&["scan-turn"], "raster.moveScan", json!({"layer": "plate", "extent": [1, 2, 3, 4], "turn": 30})),
+            (&[], "raster.moveScan", json!({"layer": "plate", "extent": [1, 2, 3, 4]})),
+            (&[], "raster.moveScan", json!({"layer": "plate", "extent": [1, 2, 3, 4], "turn": 360})),
             (&[], "raster.georeference", json!({"layer": "plate", "transform": "affine", "points": []})),
             (&[], "layer.addData", json!({"path": "roads.kml", "layer": "roads"})),
             (&[], "layer.addDataText", json!({"fileName": "points.kml", "text": "<kml><Placemark/></kml>"})),
@@ -9742,6 +9777,21 @@ mod tests {
         let legacy = serde_json::to_value(&p).unwrap();
         assert!(legacy.get("requires").is_none());
         assert!(legacy["maps"][0]["layers"][0]["raster"].get("scan_exif").is_none());
+    }
+
+    #[test]
+    fn a_turned_scan_requires_scan_turn_and_an_unturned_one_nothing() {
+        let mut p = Project::from_json(include_str!("../../../schema/fixtures/scan_turn.rgis")).unwrap();
+        let layer = &p.map().layers[0];
+        assert_eq!(layer.raster.as_ref().unwrap().turn, Some(30.0));
+        let saved = serde_json::to_value(&p).unwrap();
+        assert_eq!(saved["requires"], json!(["scan-turn"]));
+        assert_eq!(json_bytes(&map_file_bytes(p.map()).unwrap())["requires"], saved["requires"]);
+        assert_eq!(json_bytes(&layer_file_bytes(layer).unwrap())["requires"], saved["requires"]);
+        p.maps[0].layers[0].raster.as_mut().unwrap().turn = None;
+        let plain = serde_json::to_value(&p).unwrap();
+        assert!(plain.get("requires").is_none());
+        assert!(plain["maps"][0]["layers"][0]["raster"].get("turn").is_none());
     }
 
     /// A Zarr window following the time slider (#1720) is required by name in a project, a map

@@ -639,13 +639,32 @@ fn areas(
     };
     let limit = limits.last().copied().unwrap_or(0.0);
     let graph = &net.graph;
-    // Budget the single piece vector (transferred into Surface without copying) plus Vec growth headroom.
-    const PIECE_BYTES: u64 = (std::mem::size_of::<(Coord, f64, Coord, f64)>() * 5 / 4) as u64;
-    let max_pieces = rustgis_data::memory::planned(1_000_000, usize::MAX, PIECE_BYTES).max(1);
+    // One job-wide memory budget covering piece storage (including growth peaks), one Surface
+    // contour pass, and cumulative output polygons retained across all breaks.
+    let job_budget = rustgis_data::memory::planned(256 << 20, usize::MAX, 1);
+    const PIECE_SIZE: usize = std::mem::size_of::<(Coord, f64, Coord, f64)>();
+    let piece_budget = (job_budget / 2).max(PIECE_SIZE);
+    let grow_pieces = |pieces: &mut Vec<(Coord, f64, Coord, f64)>| -> Result<(), String> {
+        if pieces.len() < pieces.capacity() {
+            return Ok(());
+        }
+        let cur = pieces.capacity();
+        // Account for both the existing buffer and its grown replacement during reallocation.
+        let max_next = (piece_budget / PIECE_SIZE).saturating_sub(cur);
+        if max_next <= cur {
+            return Err(format!(
+                "{TOOL}: too many reached segments to build polygons in available memory; use smaller breaks or output Lines"
+            ));
+        }
+        let target = cur.max(1024).saturating_mul(2).min(max_next);
+        pieces.try_reserve_exact(target.saturating_sub(pieces.len())).map_err(|_| {
+            format!("{TOOL}: too many reached segments to build polygons in available memory; use smaller breaks or output Lines")
+        })
+    };
     // Each reached piece and the cost at its ends, from the end it is reached by.
     let mut pieces: Vec<(Coord, f64, Coord, f64)> = Vec::new();
     let mut stops: Vec<(Coord, f64)> = Vec::new();
-    let mut skipped_pieces = 0usize;
+    let mut skipped_segments = 0usize;
     let mut area = Extent::EMPTY;
     crate::control::begin(graph.segments());
     let mut pace = crate::control::Pace::default();
@@ -661,6 +680,7 @@ fn areas(
         stops.push((sg.from, search.cost(sg.a)));
         stops.extend(on.get(&i).into_iter().flatten().map(|&(_, at, _)| (at, 0.0)));
         stops.push((sg.to, search.cost(sg.b)));
+        let mut seg_skipped = false;
         for w in stops.windows(2) {
             let &[(a, ca), (b, cb)] = w else { continue };
             let reach_ahead = sg.ahead && ca <= limit;
@@ -671,15 +691,11 @@ fn areas(
             let c = rustgis_geom::wgs84_distance_m(a, b) * sg.weight;
             // A line across the antimeridian has no one place on the grid.
             if !c.is_finite() || (a.x - b.x).abs() > 180.0 {
-                skipped_pieces += 1;
+                seg_skipped = true;
                 continue;
             }
             if reach_ahead {
-                if pieces.len() >= max_pieces {
-                    return Err(format!(
-                        "{TOOL}: too many reached segments to build polygons in available memory; use smaller breaks or output Lines"
-                    ));
-                }
+                grow_pieces(&mut pieces)?;
                 let (end, end_cost) =
                     if ca + c <= limit || c <= 0.0 { (b, ca + c) } else { (along(a, b, ((limit - ca) / c).clamp(0.0, 1.0)), limit) };
                 area.expand(a);
@@ -687,11 +703,7 @@ fn areas(
                 pieces.push((a, ca, end, end_cost));
             }
             if reach_back {
-                if pieces.len() >= max_pieces {
-                    return Err(format!(
-                        "{TOOL}: too many reached segments to build polygons in available memory; use smaller breaks or output Lines"
-                    ));
-                }
+                grow_pieces(&mut pieces)?;
                 let (start, start_cost) =
                     if cb + c <= limit || c <= 0.0 { (a, cb + c) } else { (along(b, a, ((limit - cb) / c).clamp(0.0, 1.0)), limit) };
                 area.expand(start);
@@ -699,19 +711,20 @@ fn areas(
                 pieces.push((start, start_cost, b, cb));
             }
         }
+        skipped_segments += usize::from(seg_skipped);
     }
     crate::control::finish();
-    if skipped_pieces > 0 {
+    if skipped_segments > 0 {
         net.losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedGeometry,
             text: format!(
-                "{TOOL}: {skipped_pieces} reached segment(s) of '{}' cross the antimeridian or have no finite cost, and were left out of the polygon area",
+                "{TOOL}: {skipped_segments} reached segment(s) of '{}' cross the antimeridian or have no finite cost, and were left out of the polygon area",
                 net.ds.name
             ),
         });
     }
     if pieces.is_empty() {
-        if skipped_pieces > 0 {
+        if skipped_segments > 0 {
             return Err(format!(
                 "{TOOL}: every reached segment of '{}' crosses the antimeridian or has no finite cost, so no polygon could be built",
                 net.ds.name
@@ -719,8 +732,14 @@ fn areas(
         }
         return Err(format!("{TOOL}: nothing is reached within {} of the facilities", breaks.last().copied().unwrap_or(0.0)));
     }
+    let pieces_bytes = pieces.capacity().saturating_mul(PIECE_SIZE);
+    let grid_budget = job_budget.saturating_sub(pieces_bytes);
+    // Reserve up to three quarters of remaining budget for one grid pass so room stays for output polygons.
+    let cell_bytes = crate::network::reach::CELL_BYTES as usize;
+    let max_cells = ((grid_budget / 4).saturating_mul(3) / cell_bytes).min(crate::network::reach::max_surface_cells()).max(1);
     let requested_cell_m = trim / 4.0;
-    let mut surface = crate::network::reach::Surface::new(area, requested_cell_m, 0.0, trim).map_err(|e| format!("{TOOL}: {e}"))?;
+    let mut surface = crate::network::reach::Surface::new_with_max_cells(area, requested_cell_m, 0.0, trim, max_cells)
+        .map_err(|e| format!("{TOOL}: {e}"))?;
     if surface.cell_m() > trim {
         return Err(format!(
             "{TOOL}: the reached area is too wide for a {trim} m trim distance (grid spacing would be {:.1} m); use a larger Trim Distance or smaller breaks",
@@ -736,9 +755,9 @@ fn areas(
             ),
         });
     }
+    let surface_work_bytes = surface.size().0.saturating_mul(surface.size().1).saturating_mul(cell_bytes);
     surface.set_lines(pieces);
     let cell = surface.cell_m();
-    let made = limits.iter().map(|l| surface.within(*l)).collect::<rustgis_data::Result<Vec<_>>>().map_err(|e| format!("{TOOL}: {e}"))?;
     let ds = net.ds;
     let mut out = Dataset::new(
         out_name(p, format!("{}_ServiceArea", ds.name)),
@@ -746,7 +765,27 @@ fn areas(
         ["from_break", "to_break"].map(|n| Field::new(n, FieldType::Double)).into_iter().collect(),
     );
     let to_own = Crs::LonLat.to(ds.coord_crs())?;
-    for (polygons, &to) in made.into_iter().zip(breaks).rev() {
+    let mut retained_bytes = 0usize;
+    let polygon_bytes = |parts: &[Vec<Vec<Coord>>], cap: usize| -> usize {
+        cap.saturating_mul(std::mem::size_of::<Vec<Vec<Coord>>>()).saturating_add(
+            parts
+                .iter()
+                .map(|poly| {
+                    poly.capacity()
+                        .saturating_mul(std::mem::size_of::<Vec<Coord>>())
+                        .saturating_add(poly.iter().map(|ring| ring.capacity().saturating_mul(std::mem::size_of::<Coord>())).sum::<usize>())
+                })
+                .sum::<usize>(),
+        )
+    };
+    // Build breaks largest-first directly into `out` so intermediate polygons are never kept across breaks.
+    for (&limit_val, &to) in limits.iter().zip(breaks).rev() {
+        if pieces_bytes.saturating_add(retained_bytes).saturating_add(surface_work_bytes) > job_budget {
+            return Err(format!(
+                "{TOOL}: service area polygons exceed available memory across breaks; use fewer breaks or a larger Trim Distance"
+            ));
+        }
+        let polygons = surface.within(limit_val).map_err(|e| format!("{TOOL}: {e}"))?;
         let held: Option<Vec<Vec<Vec<Coord>>>> = polygons
             .into_iter()
             .map(|polygon| polygon.into_iter().map(|ring| ring.into_iter().map(|c| to_own.point(c)).collect()).collect())
@@ -754,6 +793,12 @@ fn areas(
         let held =
             held.ok_or_else(|| format!("{TOOL}: the area can't be held in {}, the system of '{}'", ds.coord_crs().label(), ds.name))?;
         if !held.is_empty() {
+            retained_bytes = retained_bytes.saturating_add(polygon_bytes(&held, held.capacity()));
+            if pieces_bytes.saturating_add(retained_bytes) > job_budget {
+                return Err(format!(
+                    "{TOOL}: service area polygons exceed available memory across breaks; use fewer breaks or a larger Trim Distance"
+                ));
+            }
             out.push(Some(Geometry::Polygon(held)), vec![Value::Float(0.0), Value::Float(to)]);
         }
     }
@@ -1266,6 +1311,9 @@ mod tests {
         }
         assert_eq!((way(Value::Int(1)), way(Value::Int(-1)), way(Value::Null)), (Some(1), Some(2), Some(3)));
         assert_eq!(way(Value::Text("sometimes".into())), None);
+        assert_eq!(way(Value::Float(f64::NAN)), None);
+        assert_eq!(way(Value::Float(f64::INFINITY)), None);
+        assert_eq!(way(Value::Date(rustgis_data::Date::from_ymd(2026, 1, 1).unwrap())), None);
         let mut ds = block();
         ds.push(Some(Geometry::Line(vec![vec![c(0., 0.), c(0., -0.01)]])), vec![Value::Text("sometimes".into()), Value::Null]);
         let r = crate::run(
@@ -1280,7 +1328,7 @@ mod tests {
         assert!(!r.losses.iter().any(|l| l.code == rustgis_data::loss::LossCode::ApproximatedTravelTime));
         assert!(!r.messages.iter().any(|m| m.contains("closed by their one-way value")));
 
-        // Lines closed by `N` are counted in a note; clean input has no such note.
+        // Lines closed by `N` are counted in a note and excluded from snapping so a parallel open line is used instead.
         let mut closed_ds = block();
         closed_ds.push(Some(Geometry::Line(vec![vec![c(0., 0.), c(0., -0.01)]])), vec![Value::Text("N".into()), Value::Null]);
         let r = crate::run(
@@ -1294,6 +1342,18 @@ mod tests {
             "expected one-way closed note, got {:?}",
             r.messages
         );
+
+        let mut parallel = Dataset::new("streets", GeometryType::Polyline, vec![Field::new("oneway", FieldType::Text)]);
+        parallel.push(Some(Geometry::Line(vec![vec![c(0., 0.), c(0.01, 0.)]])), vec![Value::Text("N".into())]);
+        parallel.push(Some(Geometry::Line(vec![vec![c(0., 0.0001), c(0.01, 0.0001)]])), vec![Value::Text("no".into())]);
+        let r = crate::run(
+            "serviceArea",
+            &map(vec![parallel, points("at", &[Some(c(0., 0.))])]),
+            &json!({"network": "streets", "facilities": "at", "breaks": "500", "units": "Meters", "onewayField": "oneway"}),
+        )
+        .unwrap();
+        assert_eq!(dataset(&r).features.len(), 1, "must snap to open parallel line instead of N-closed line");
+        assert!(dataset(&r).features.iter().map(length).sum::<f64>() > 400.0);
     }
 
     #[test]
@@ -1313,8 +1373,16 @@ mod tests {
             &json!({"network": "streets", "facilities": "a", "breaks": "500", "units": "Meters", "onewayField": "oneway"}),
         )
         .unwrap();
-        let reached_rows: HashSet<usize> = (0..dataset(&sa).features.len()).collect();
-        assert_eq!(reached_rows.len(), 2, "must reach both A->B and A<->C from A");
+        let sa_ds = dataset(&sa);
+        let way_col = sa_ds.field_index("oneway").unwrap();
+        let mut reached_ways: Vec<&str> = (0..sa_ds.features.len()).filter_map(|r| sa_ds.value(r, way_col).as_str()).collect();
+        reached_ways.sort_unstable();
+        assert_eq!(reached_ways, vec!["no", "yes"], "must reach both A->B (yes) and A<->C (no) from A");
+
+        // Invalid fallback speed on Travel::time closes lines instead of producing negative weights.
+        let bad_speed = Travel { cost: None, time: Some(Speed { field: None, usual: -5.0 }), oneway: None };
+        let rows: Vec<usize> = (0..ds.features.len()).collect();
+        assert!(crate::network::shortest_route_held(&ds, &rows, c(0., 0.), c(0.01, 0.), bad_speed, Joins::default(), 100.0).is_err());
 
         // Destination at B snaps to row 0 (one-way A -> B) with zero distance to B, and must be reachable from D via D <-> B.
         // Coincident interior points on reverse-only row 3 must also reach each other at zero cost.

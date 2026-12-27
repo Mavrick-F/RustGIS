@@ -14,7 +14,7 @@ const CELLS_FLOOR: usize = 4_000_000;
 const CELLS_CEILING: usize = 64_000_000;
 /// Estimated peak bytes per cell across the `f32` distance grid, marching-squares contour map,
 /// start-key list, and traced ring coordinates.
-const CELL_BYTES: u64 = 24;
+pub(crate) const CELL_BYTES: u64 = 24;
 /// Metres in a degree of latitude, about: cells are square on the ground to a fraction of a percent.
 const DEGREE_M: f64 = 111_195.0;
 
@@ -273,19 +273,40 @@ impl Surface {
         }
         drop(next);
         drop(outside);
-        // Each hole belongs to the smallest ring around it.
-        let boxes: Vec<(Extent, f64)> = outer.iter().filter_map(|p| p.first()).map(|r| (extent(r), signed_area(r))).collect();
-        for hole in holes {
-            crate::control::check()?;
-            let Some(&p) = hole.first() else { continue };
-            let around = boxes
-                .iter()
-                .enumerate()
-                .filter(|(k, (e, _))| e.contains(p) && outer.get(*k).and_then(|o| o.first()).is_some_and(|r| holds(r, p)))
-                .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
-                .map(|(k, _)| k);
-            if let Some(polygon) = around.and_then(|k| outer.get_mut(k)) {
-                polygon.push(hole);
+        // Each hole belongs to the smallest outer ring around it. Sort outer boxes by `min_x` with
+        // a running prefix `max_x` so disjoint rings are skipped in O(log n) instead of O(n).
+        if !holes.is_empty() && !outer.is_empty() {
+            let mut boxes: Vec<(Extent, f64, usize)> =
+                outer.iter().enumerate().filter_map(|(k, p)| p.first().map(|r| (extent(r), signed_area(r), k))).collect();
+            boxes.sort_by(|a, b| a.0.min_x.total_cmp(&b.0.min_x));
+            let mut prefix_max_x = Vec::with_capacity(boxes.len());
+            let mut max_x = f64::NEG_INFINITY;
+            for (e, _, _) in &boxes {
+                max_x = max_x.max(e.max_x);
+                prefix_max_x.push(max_x);
+            }
+            for hole in holes {
+                crate::control::check()?;
+                let Some(&p) = hole.first() else { continue };
+                let end = boxes.partition_point(|(e, _, _)| e.min_x <= p.x);
+                let mut around: Option<(usize, f64)> = None;
+                for idx in (0..end).rev() {
+                    if prefix_max_x.get(idx).is_some_and(|&mx| mx < p.x) {
+                        break;
+                    }
+                    let Some(&(e, area, k)) = boxes.get(idx) else { continue };
+                    if e.contains(p)
+                        && around.is_none_or(|(_, best)| area < best)
+                        && outer.get(k).and_then(|o| o.first()).is_some_and(|r| holds(r, p))
+                    {
+                        around = Some((k, area));
+                    }
+                }
+                if let Some((k, _)) = around
+                    && let Some(polygon) = outer.get_mut(k)
+                {
+                    polygon.push(hole);
+                }
             }
         }
         Ok(outer)

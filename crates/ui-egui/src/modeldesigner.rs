@@ -432,7 +432,7 @@ pub fn open(app: &mut RustGisApp, name: Option<&str>) -> Result<(), String> {
         };
         // A model that can't be shown is refused before the user is asked to discard changes.
         if m.graph.is_none() {
-            model::checked_steps_to_graph(&m.steps)?;
+            model::checked_steps_to_graph_in(&app.session, &m.steps)?;
         }
         if app.mb.open && app.mb.dirty() && !app.mb.saved_as.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(n)) {
             app.mb.confirm = Some(Pending::Open(n.to_string()));
@@ -469,10 +469,10 @@ fn untitled(app: &RustGisApp) -> String {
 
 /// Compare the same inputs the Designer would show on reopening, without
 /// copying an existing graph or truncating a steps-only model.
-fn saved_graph(saved: &Model) -> Result<Cow<'_, ModelGraph>, String> {
+fn saved_graph<'a>(session: &rustgis_engine::Session, saved: &'a Model) -> Result<Cow<'a, ModelGraph>, String> {
     match &saved.graph {
         Some(graph) => Ok(Cow::Borrowed(graph)),
-        None => model::checked_steps_to_graph(&saved.steps).map(Cow::Owned),
+        None => model::checked_steps_to_graph_in(session, &saved.steps).map(Cow::Owned),
     }
 }
 
@@ -481,7 +481,7 @@ fn load_saved(app: &mut RustGisApp, name: &str) -> Result<(), String> {
     let Some(m) = app.session.project.models.iter().find(|m| m.name.eq_ignore_ascii_case(name)) else {
         return Err(crate::i18n::fmt("no model '{name}'", &[("name", name)]));
     };
-    let graph = saved_graph(m)?.into_owned();
+    let graph = saved_graph(&app.session, m)?.into_owned();
     let imported = !app.session.item_trusted("model", &m.name);
     let n = m.name.clone();
     app.mb.load(&n, Some(n.clone()), graph, imported);
@@ -522,6 +522,14 @@ fn follow_layer_renames(app: &mut RustGisApp) {
         return;
     }
     let mut previous = std::mem::replace(&mut mb.layer_names, live);
+    // Count returning identities before adding them to the rename baseline.
+    // Even a return under the same name clears the missing marker on Undo.
+    let restored = mb
+        .layer_names
+        .iter()
+        .filter(|(id, _)| !previous.contains_key(id))
+        .map(|(_, name)| name.to_ascii_lowercase())
+        .collect::<HashSet<_>>();
     let mut missing = std::mem::take(&mut mb.missing_inputs);
     // A project Undo can bring a known identity back under an earlier name.
     missing.retain(|name, id| {
@@ -552,12 +560,6 @@ fn follow_layer_renames(app: &mut RustGisApp) {
         .filter(|name| mb.saved_revisions.get(&project.model_revision(name)) == Some(&InputRevision::SameInputs))
         .and_then(|name| project.models.iter().find(|m| m.name.eq_ignore_ascii_case(name)))
         .and_then(|m| m.graph.as_ref());
-    let restored = mb
-        .layer_names
-        .iter()
-        .filter(|(id, _)| !previous.contains_key(id))
-        .map(|(_, name)| name.to_ascii_lowercase())
-        .collect::<HashSet<_>>();
     let mut vanished = HashSet::new();
     let mut ambiguous = HashSet::new();
     for (&id, old) in &previous {
@@ -752,7 +754,7 @@ fn save(app: &mut RustGisApp) -> bool {
         && !app.mb.saved_revisions.contains_key(&app.session.project.model_revision(saved))
         && let Some(model) = app.session.project.models.iter().find(|m| m.name.eq_ignore_ascii_case(saved))
     {
-        let warning = match saved_graph(model) {
+        let warning = match saved_graph(&app.session, model) {
             Ok(graph) if input_choices(&graph).eq(input_choices(&app.mb.graph)) => None,
             Ok(_) => Some(crate::i18n::fmt(
                 "Saved inputs changed outside this canvas. Close and reopen '{name}' to review them before saving.",
@@ -2957,6 +2959,23 @@ mod tests {
         let notices = app.session.notices_since(mark);
         assert_eq!(notices.len(), 1);
         assert!(notices[0].text.contains("2 model input names"));
+    }
+
+    #[test]
+    fn undoing_removal_lets_the_designer_run_with_the_restored_layer() {
+        let mut app = renamed_buffer(false);
+        let ctx = egui::Context::default();
+        let frame = |app: &mut RustGisApp| {
+            ctx.run_ui(Default::default(), |ui| show(app, ui)).textures_delta.clear();
+        };
+        frame(&mut app);
+        app.run("layer.remove", json!({"layer":"Towns"})).unwrap();
+        frame(&mut app);
+        app.session.run("edit.undo", &Value::Null).unwrap();
+        frame(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
+        run_model(&mut app);
+        assert!(app.mb.log.iter().any(|(line, _)| line.starts_with("Run finished.")), "{:?}", app.mb.log);
     }
 
     #[test]
