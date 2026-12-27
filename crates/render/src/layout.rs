@@ -30,6 +30,7 @@ mod frame;
 mod grid;
 mod legend;
 mod losses;
+mod marked;
 mod north;
 mod picture;
 mod profile;
@@ -51,6 +52,8 @@ pub use frame::*;
 pub use grid::*;
 pub use legend::*;
 pub use losses::*;
+pub use marked::filled_parts;
+pub(crate) use marked::*;
 use north::*;
 pub use picture::*;
 pub use profile::*;
@@ -1222,7 +1225,11 @@ fn draw_page(
                         size,
                         text_size: *text_size,
                         sizes: *sizes,
-                        patch: Patch { shape: patch_shape.kept(), ..Patch::new(*patch_width, *patch_height) },
+                        patch: Patch {
+                            shape: patch_shape.kept(),
+                            paper: paper_under(layout, e),
+                            ..Patch::new(*patch_width, *patch_height)
+                        },
                         wrap: *wrap_width,
                         face: legend_face(*font, font_name.as_deref()),
                         styles: *styles,
@@ -1232,8 +1239,17 @@ fn draw_page(
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
                     let ink = color.unwrap_or(INK);
                     let rows = (&headings.list[..], Some(class_details));
-                    let (missing, fitted) =
-                        legend_headed(&mut pm, r, map, ((title, subtitle), *columns, *fit, rows), drawn, opts, ink, ppp);
+                    let (missing, fitted) = legend_headed(
+                        &mut pm,
+                        r,
+                        map,
+                        ((title, subtitle), *columns, *fit, rows),
+                        drawn,
+                        opts,
+                        ink,
+                        ppp,
+                        layout.decimal_comma,
+                    );
                     let missing = missing && on_canvas;
                     pending.legends |= missing;
                     // One leaving rows out, for an export to say ([`unfitted_legends`]).
@@ -1292,26 +1308,29 @@ fn draw_page(
                 halo,
                 outline,
                 fill,
+                markup,
             } => {
                 let first = layout.first_frame().and_then(frame);
                 let style = text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing)
                     .with_block(*valign, *line_spacing)
                     .justified(*justify);
-                // Its tokens filled in, then its case, then its wrap, and the lines it spreads
-                // ([`drawn_lines`]).
-                let s = expand(t, layout, info, first.and_then(|f| maps.get(f.1).map(|m| (m, f.2))));
-                let (s, spread) = drawn_lines(s, *case, *wrap, e.w, *size, style);
+                // Its marks read (#5198), its tokens filled in, then its case, then its wrap, and
+                // the lines it spreads ([`drawn_text`]).
+                let filled = |t: &str| expand(t, layout, info, first.and_then(|f| maps.get(f.1).map(|m| (m, f.2))));
+                let drawn = drawn_text(t, *markup, filled, *case, *wrap, e.w, *size, style);
+                let words = drawn.words();
                 let look = TextLook { halo: *halo, outline: *outline, fill: *fill };
                 if *rotation == 0.0 {
-                    text_block(&mut pm, r, &s, &spread, *size as f32, *color, look, style, ppp);
-                } else if let Some(area) = text_area(r, &s, &spread, *size as f32, style, ppp) {
+                    text_block(&mut pm, r, words, *size as f32, *color, look, style, ppp);
+                } else if let Some(area) = text_area(r, words, *size as f32, style, ppp) {
                     // Room for its halo and its outline, which may reach farther than the margin
                     // round its letters.
-                    let halo_reach = halo.drawn(*color).map_or(0.0, |(_, w)| text::halo_reach(w as f32));
+                    let ink = marked::halo_ink(*color, drawn.looks.iter().flatten().map(|(_, look)| look.color));
+                    let halo_reach = halo.drawn(ink).map_or(0.0, |(_, w)| text::halo_reach(w as f32));
                     let reach = halo_reach.max(look.outline_width() / 2.0) * 1.33 * ppp as f32;
                     let area = area.outset(reach, reach).unwrap_or(area);
                     draw_turned_box(&mut pm, r, *rotation as f32, area, |c, r, k| {
-                        text_block(c, r, &s, &spread, *size as f32, *color, look, style, ppp * k)
+                        text_block(c, r, words, *size as f32, *color, look, style, ppp * k)
                     });
                 }
             }
@@ -1410,7 +1429,27 @@ fn draw_page(
             ElementKind::Ellipse { fill, outline, width, dash } => {
                 draw_ellipse(&mut pm, r, (*fill, *outline, *width, dash.as_ref()), ppp, Transform::identity());
             }
-            ElementKind::Line { color, width, dir, head, dash } => {
+            ElementKind::Line { color, width, head, dash, points, .. } if !points.is_empty() => {
+                let at = (r.x().into(), r.y().into(), r.width().into(), r.height().into());
+                let c = rustgis_map::layout::curve_drawn(points, at, ppp * PT_PER_MM, *width, *head);
+                let px = |(x, y): (f64, f64)| (x as f32, y as f32);
+                let stroke_w = ((*width as f32) * ppp as f32).max(0.5);
+                let mut pb = PathBuilder::new();
+                for (i, p) in c.shaft.iter().enumerate() {
+                    let (x, y) = px(*p);
+                    if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+                }
+                if let Some(p) = pb.finish() {
+                    let stroke = Stroke { width: stroke_w, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+                    let stroke = dashed(stroke, dash.as_ref(), ppp, &p);
+                    pm.stroke_path(&p, &paint(*color, 1.0), &stroke, Transform::identity(), None);
+                }
+                let head_len = c.head_len as f32;
+                for (tip, way) in c.heads {
+                    arrow_head(&mut pm, px(tip), px(way), (head_len, (head_len * 0.45).max(stroke_w)), *color);
+                }
+            }
+            ElementKind::Line { color, width, dir, head, dash, .. } => {
                 let [(x0, y0), (x1, y1)] = dir.ends((r.x().into(), r.y().into(), r.width().into(), r.height().into()));
                 let (a, b) = ((x0 as f32, y0 as f32), (x1 as f32, y1 as f32));
                 let stroke_w = ((*width as f32) * ppp as f32).max(0.5);

@@ -3,9 +3,11 @@
 //! be out at once; its tab closes in the right pane meanwhile, and comes back where it was.
 //!
 //! The panes that follow the map's tools or a choice made elsewhere in the main window (Annotate,
-//! Editing, Directions, Workflows, Web Data, a plugin's panel…) stay in the right pane.
+//! Editing, Directions, Workflows, Web Data…) stay in the right pane. A plugin's panel goes: its
+//! one window holds the panel last opened, and a pick made from it waits on the main map (#5475).
 
 use egui::Ui;
+use rustgis_engine::plugins::panel::MAX_TITLE;
 use serde_json::Value;
 
 use crate::detach::{self, Detached, Part};
@@ -14,7 +16,7 @@ use crate::theme::Tokens;
 use crate::{RightPane, RustGisApp};
 
 /// How many panes go to windows of their own.
-pub(crate) const COUNT: usize = 18;
+pub(crate) const COUNT: usize = 19;
 
 /// The panes that go to windows of their own, each with its name in the user's settings
 /// (`detach::PREF`). The name less `pane.` is what `ui.pane.window`'s `"pane"` takes.
@@ -37,6 +39,7 @@ pub(crate) const PANES: [(RightPane, &str); COUNT] = [
     (RightPane::Profile, "pane.Profile"),
     (RightPane::Diagnostics, "pane.Diagnostics"),
     (RightPane::DiagnosticLog, "pane.DiagnosticLog"),
+    (RightPane::Plugin, "pane.Plugin"),
 ];
 
 /// Where `pane` is in [`PANES`], if it goes to a window of its own.
@@ -65,6 +68,16 @@ impl<const I: usize> Part for PaneWindow<I> {
         tl!(crate::panes::right_title(PANES[I].0).0)
     }
 
+    /// A plugin's panel is named by its title, as its tab is.
+    fn window_title(app: &RustGisApp) -> String {
+        if PANES[I].0 != RightPane::Plugin {
+            return Self::title().to_string();
+        }
+        // The plugin's words, or its translation's: a system takes no NUL in a window's title.
+        let title = crate::pluginpanel::title(app);
+        title.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_TITLE).collect()
+    }
+
     fn state(app: &mut RustGisApp) -> &mut Detached {
         &mut app.ui.pane_windows[I]
     }
@@ -75,17 +88,36 @@ impl<const I: usize> Part for PaneWindow<I> {
 
     /// Only in the desktop interface (the touch one has no right pane's tabs), not under the File
     /// menu's backstage, as the right pane, and not once the pane is closed or its extension off:
-    /// a pane closed is never drawn again, so it loads or asks nothing.
+    /// a pane closed is never drawn again, so it loads or asks nothing. A plugin's panel out in
+    /// the settings waits for a panel to be opened: which one was open isn't kept.
     fn shown(app: &RustGisApp) -> bool {
         let pane = PANES[I].0;
         app.chrome.is_none()
             && !app.ui.backstage
             && !app.ui.pane_windows[I].closing
+            && (pane != RightPane::Plugin || app.ui.plugin_panel.plugin.is_some())
             && app.session.extensions().blocks(crate::panes::right_title(pane).1).is_none()
     }
 
     fn project(app: &RustGisApp) -> Option<u64> {
         Some(app.session.opened)
+    }
+
+    /// Esc ends a pick the plugin's panel waits for, as it does in the main window, unless a popup
+    /// is open to take it. The key is left for the panel: egui has already taken the focus from a
+    /// box being typed in, which reads this Esc to discard what was typed.
+    fn own_keys(app: &mut RustGisApp, ctx: &egui::Context) {
+        if PANES[I].0 == RightPane::Plugin && !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            app.ui.plugin_panel.end_pick_once_drawn();
+        }
+    }
+
+    /// The pick Esc ended: only now, so the panel was drawn as it was when the key went down, and a
+    /// box in it is still the one that lost the focus.
+    fn over(app: &mut RustGisApp, ctx: &egui::Context) {
+        if PANES[I].0 == RightPane::Plugin && crate::pluginpanel::end_pick(app) {
+            ctx.request_repaint();
+        }
     }
 
     fn body(app: &mut RustGisApp, ui: &mut Ui) {
@@ -138,13 +170,14 @@ macro_rules! for_pane {
             14 => $($f)::+::<PaneWindow<14>>($($a),*),
             15 => $($f)::+::<PaneWindow<15>>($($a),*),
             16 => $($f)::+::<PaneWindow<16>>($($a),*),
-            _ => $($f)::+::<PaneWindow<17>>($($a),*),
+            17 => $($f)::+::<PaneWindow<17>>($($a),*),
+            _ => $($f)::+::<PaneWindow<18>>($($a),*),
         }
     };
 }
 
 // Every pane has its arm above.
-const _: () = assert!(COUNT == 18);
+const _: () = assert!(COUNT == 19);
 
 /// Whether `viewport` is the system window of a pane that is out and drawn: a colour drag held in
 /// one that went back ends (#4084).
@@ -180,6 +213,10 @@ pub(crate) fn command(app: &mut RustGisApp, params: &Value) -> Result<(), String
         let names: Vec<&str> = PANES.iter().filter_map(|(_, key)| key.strip_prefix("pane.")).collect();
         return Err(crate::i18n::fmt("\"pane\" is one of {names}", &[("names", &names.join(", "))]));
     };
+    // With no plugin's panel to show, a window would open with nothing in it, or not at all.
+    if PANES[i].0 == RightPane::Plugin && app.ui.plugin_panel.plugin.is_none() && for_pane!(i, detach::target, app, params)? {
+        return Err(tl!("No plugin panel is open.").to_string());
+    }
     for_pane!(i, detach::command, app, params)
 }
 
@@ -196,6 +233,10 @@ pub(crate) fn close(app: &mut RustGisApp, pane: RightPane) -> bool {
         app.ui.right = app.ui.right_open.iter().copied().find(|p| !app.ui.pane_out(*p));
     }
     for_pane!(i, detach::attach, app);
+    // Out until the panes' windows are drawn: the closed panel's pick takes no click meanwhile.
+    if out && pane == RightPane::Plugin {
+        crate::pluginpanel::cancel_pick(app);
+    }
     out
 }
 

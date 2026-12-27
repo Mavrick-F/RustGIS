@@ -50,7 +50,7 @@ impl Grid {
     fn new(rows: &Features) -> Grid {
         // A row's box, empty for a row without a shape or a place (`Geometry::extent` leaves out a
         // coordinate that isn't a number, so every other box is finite).
-        let box_of = |i: usize| rows.geometry(i).map_or(Extent::EMPTY, |g| g.extent());
+        let box_of = |i: usize| rows.row(i).map_or(Extent::EMPTY, rustgis_data::RowRef::extent);
         let (mut total, mut shaped) = (Extent::EMPTY, 0usize);
         for i in 0..rows.len() {
             let e = box_of(i);

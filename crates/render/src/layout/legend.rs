@@ -1165,18 +1165,20 @@ pub(super) struct Patch {
     pub(super) height: f32,
     /// The shape of a polygon, raster class or geometry-less row's (#3835).
     pub(super) shape: rustgis_map::layout::LegendPatchShape,
+    /// What the page shows behind it, which a code in it is read against (#5196).
+    pub(super) paper: Rgba,
 }
 
 impl Default for Patch {
     fn default() -> Self {
-        Patch { width: LEGEND_SWATCH, height: LEGEND_PATCH_HEIGHT, shape: Default::default() }
+        Patch { width: LEGEND_SWATCH, height: LEGEND_PATCH_HEIGHT, shape: Default::default(), paper: Rgba::rgb(0xFF, 0xFF, 0xFF) }
     }
 }
 
 impl Patch {
     /// The patch a legend saves `width` and `height` for.
     pub(super) fn new(width: f64, height: f64) -> Self {
-        Patch { width: width as f32, height: height as f32, shape: Default::default() }
+        Patch { width: width as f32, height: height as f32, ..Patch::default() }
     }
 
     /// The height of a line or polygon row, in a legend `size` times the default: its patch and
@@ -1633,7 +1635,7 @@ pub(super) fn legend_rows_missing<'a>(
 /// under them shows, each as `"<heading>": layer '<name>'` or `"<heading>": class '<label>' of
 /// '<layer>'`.
 ///
-/// Under `details` (#5196), a class's row bears its title in place of its label.
+/// Under `details` (#5196), a class's row bears its title in place of its label, and its code.
 pub(super) fn legend_rows_headed<'a>(
     map: &'a Map,
     drawn: Option<&[(u32, Vec<LegendEntry>)]>,
@@ -1812,6 +1814,7 @@ pub(super) fn legend_rows_headed<'a>(
             let eclipsed_label = title.is_some() && class_label.is_some();
             if let Some(text) = title.or(class_label) {
                 en.label.clone_from(text);
+                en.numbers_from = None;
             }
             // After the text the row shows, whoever's it is.
             if let Some(n) = en.count {
@@ -2045,7 +2048,19 @@ pub(super) fn legend_missing(
     ink: Rgba,
     ppp: f64,
 ) -> (bool, Option<Fitted>) {
-    legend_headed(pm, r, map, ((title, subtitle), columns, fit, (&[], None)), drawn, opts, ink, ppp)
+    legend_headed(pm, r, map, ((title, subtitle), columns, fit, (&[], None)), drawn, opts, ink, ppp, false)
+}
+
+/// Writes with a decimal comma the numbers RustGIS put in the class and size rows' labels, once
+/// everything that names a class by its label has.
+fn decimal_commas(rows: &mut [LegendRow]) {
+    for row in rows {
+        match row {
+            LegendRow::Class(_, en, _) => en.decimal_comma(),
+            LegendRow::Sizes(_, block) => block.iter_mut().for_each(|(en, _)| en.decimal_comma()),
+            _ => {}
+        }
+    }
 }
 
 /// The legend of a frame's map: its title, and its rows ([`legend_rows_headed`]) under it in
@@ -2059,8 +2074,9 @@ pub(super) fn legend_missing(
 /// heights and texts once a size. Under its `headings` (#5196), each is drawn over its block of
 /// rows, and a block isn't split across columns unless it is taller than one.
 ///
-/// Whether a picture of its rows was still on its way, and what they were drawn at ([`Fitted`]),
-/// which an export says when they don't fit ([`unfitted_legends`]).
+/// With `comma`, the page's decimal comma ([`Layout::decimal_comma`]), the numbers RustGIS writes in
+/// its rows' labels take it. Whether a picture of its rows was still on its way, and what they were
+/// drawn at ([`Fitted`]), which an export says when they don't fit ([`unfitted_legends`]).
 pub(super) fn legend_headed(
     pm: &mut Canvas,
     r: Rect,
@@ -2070,6 +2086,7 @@ pub(super) fn legend_headed(
     opts: LegendOptions,
     ink: Rgba,
     ppp: f64,
+    comma: bool,
 ) -> (bool, Option<Fitted>) {
     let ppp = ppp as f32;
     let mut y = r.y();
@@ -2100,7 +2117,10 @@ pub(super) fn legend_headed(
         head.push((subtitle.to_string(), (r.x(), y + line / 2.0), pt, ink, opts.face));
         y += line;
     }
-    let (rows, missing, _) = legend_rows_headed(map, drawn, &opts, rows);
+    let (mut rows, missing, _) = legend_rows_headed(map, drawn, &opts, rows);
+    if comma {
+        decimal_commas(&mut rows);
+    }
     let sides = symbol_sides(&rows, opts.scale);
     let room_h = (r.bottom() - y) / ppp;
     // As set; or the columns and size a fit picks, its rows measured at that size already and laid
@@ -2356,14 +2376,31 @@ pub(super) fn legend_column(
                         // Its room: its indent and what lies left of the column, and the gap before its label.
                         (ppp, across, (lead + swatch_in, label_in - swatch_in)),
                     );
-                    undrawn.count(
-                        given
-                            .detail
-                            .filter(|d| d.has_texts())
-                            .map(|_| details::Unwritten::Texts)
-                            .into_iter()
-                            .chain(given.eclipsed_label.then_some(details::Unwritten::Label)),
-                    );
+                    if let Some(code) = given.detail.map(|d| d.code.trim()).filter(|c| !c.is_empty()) {
+                        // A line or a marker has no box to write it in.
+                        if matches!(gt, GeometryType::Point | GeometryType::Polyline) {
+                            undrawn.count([details::Unwritten::NoBox]);
+                        } else {
+                            let cell = (r.x() + swatch_in, top, sw, own);
+                            let face = level_face(label, opts.face, false);
+                            let px = LEGEND_LABEL_PT * size * label.factor() * 1.33 * ppp;
+                            let k = l.size_factor(opts.scale);
+                            let edge = if s.stroke.a() > 0 { s.stroke_width.max(0.0) * ppp * k } else { 0.0 };
+                            if let Some((x, y, px)) = swatch::swatch_box(cell, across)
+                                .and_then(|area| details::code_at(code, (area, across.shape, edge), px, face))
+                            {
+                                let at = (ppp, across, k, edge);
+                                let behind = (map.layer_opacity(l), opts.patch.paper);
+                                let under = details::under_code(l, (&s, fills), (sw, own), at, behind);
+                                let ink = rustgis_map::layout::chart_ink_on(under, opts.patch.paper);
+                                legend_line(pm, code, (x, y), px, ink, face, text);
+                            } else {
+                                undrawn.count([details::Unwritten::Cramped]);
+                            }
+                        }
+                    }
+                    undrawn.count(given.detail.filter(|d| d.has_text()).map(|_| details::Unwritten::Text));
+                    undrawn.count(given.eclipsed_label.then_some(details::Unwritten::Label));
                 }
                 let at = (r.x() + sw + label_in, top + own / 2.0);
                 let pt = LEGEND_LABEL_PT * size * label.factor() * 1.33 * ppp;

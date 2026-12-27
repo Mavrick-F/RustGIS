@@ -80,7 +80,19 @@ pub(crate) struct Sidecars {
     file: PathBuf,
     /// Whether a part written for the first time is named in upper case: the `.shp`'s extension is.
     upper: bool,
+    /// Whether another `.shp` of the name in another case is there ([`taken_rank`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    paired: bool,
     parts: Vec<Part>,
+}
+
+/// Where a part spelled with extension `e` comes in the order its spellings are taken in: beside
+/// another `.shp` of the name in another case (`paired`), those spelled in this one's case first
+/// (in upper case beside an upper-case `.shp`, `upper`); then the lower-case spelling, then the
+/// others in byte order.
+fn taken_rank(ext: &str, e: &[u8], paired: bool, upper: bool) -> (bool, bool, Vec<u8>) {
+    let unlike = paired && (if upper { !upper_extension(e) } else { e != ext.as_bytes() });
+    (unlike, e != ext.as_bytes(), e.to_vec())
 }
 
 /// What tells two entries for one file apart from two files: device and inode on Unix, else the
@@ -207,8 +219,7 @@ impl Sidecars {
             .map(|(ext, mut entries)| {
                 entries.sort_by_key(|p| {
                     let e = p.extension().map(|e| e.as_encoded_bytes().to_vec()).unwrap_or_default();
-                    let unlike = paired && (if upper { !upper_extension(&e) } else { e != ext.as_bytes() });
-                    (unlike, e != ext.as_bytes(), e.clone(), p.as_os_str().as_encoded_bytes().to_vec())
+                    (taken_rank(ext, &e, paired, upper), p.as_os_str().as_encoded_bytes().to_vec())
                 });
                 let found = entries
                     .into_iter()
@@ -220,7 +231,16 @@ impl Sidecars {
                 Part { ext, found }
             })
             .collect();
-        (Sidecars { upper, file, parts }, past)
+        (
+            Sidecars {
+                upper,
+                file,
+                #[cfg(not(target_arch = "wasm32"))]
+                paired,
+                parts,
+            },
+            past,
+        )
     }
 
     fn part(&self, ext: &str) -> Option<&Part> {
@@ -235,6 +255,16 @@ impl Sidecars {
     /// Every entry for `ext`, in the order they are taken in (none when it isn't a Shapefile's).
     pub(crate) fn spellings(&self, ext: &str) -> Vec<&Path> {
         self.part(ext).map(|p| p.found.iter().map(|(p, _)| p.as_path()).collect()).unwrap_or_default()
+    }
+
+    /// Every ASCII spelling of the part `ext` beside the `.shp`, there or not, in the order its
+    /// entries are taken in: for a check that looks at each by name instead of listing the folder
+    /// (the in-place reader's, which the browser doesn't have).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn spellings_in_order(&self, ext: &str) -> Vec<PathBuf> {
+        let mut spellings = case_spellings(ext);
+        spellings.sort_by_key(|e| taken_rank(ext, e.as_bytes(), self.paired, self.upper));
+        spellings.into_iter().map(|e| self.file.with_extension(e)).collect()
     }
 
     /// The part `ext`: the first of its spellings that is a file.
@@ -351,9 +381,22 @@ fn probe(path: &Path, ext: &str, upper: bool, seen: &mut Vec<Identity>, part: &m
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many folders [`list`] has listed on this thread (tests only).
+#[cfg(test)]
+pub(crate) fn listings() -> usize {
+    LISTINGS.with(std::cell::Cell::get)
+}
+
 /// The names in `path`'s folder whose stem is `path`'s in any ASCII case; an error when the
 /// folder holds more than `limit` entries, which it stops at (`true`), or can't be listed (`false`).
 fn list(path: &Path, limit: usize) -> Result<Vec<std::ffi::OsString>, bool> {
+    #[cfg(test)]
+    LISTINGS.with(|n| n.set(n.get() + 1));
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let stem = path.file_stem().ok_or(false)?.as_encoded_bytes();
     let mut entries = Vec::new();
@@ -372,6 +415,91 @@ fn list(path: &Path, limit: usize) -> Result<Vec<std::ffi::OsString>, bool> {
     Ok(entries)
 }
 
+/// What a read says of a `.shx` that can't be followed (`why`), in place and whole alike: the
+/// shapes are paired with the rows in the order the `.shp` holds them.
+pub(crate) fn record_order_note(why: &str) -> crate::loss::Note {
+    crate::loss::Note::loss(
+        crate::loss::LossCode::AssumedShapefileOrder,
+        format!("the .shx {why}, so shapes are paired with the .dbf's rows in the order the .shp holds them"),
+    )
+}
+
+/// The `.shx` of a Shapefile, as every reader of one takes it ([`shx_at`]).
+pub(crate) enum ShxFound {
+    /// None beside the `.shp`.
+    None,
+    /// A file to follow, at this path.
+    File(PathBuf),
+    /// One there that can't be followed (a folder, a link to nothing), and why: a reader says so
+    /// ([`record_order_note`]) and reads the shapes in file order.
+    FileOrder(String),
+}
+
+/// The `.shx` beside the `.shp` at `shp`, in any case its folder spells it: a file to follow, or
+/// one there that isn't a file, said and read in file order. One the open guard refuses is an
+/// error. Every Shapefile reader takes its `.shx` through this, or through [`shx_kind`] of
+/// [`shx_entry`] where its folder is listed already, so they pair shapes with rows alike.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn shx_at(shp: &Path) -> crate::Result<ShxFound> {
+    shx_kind(shx_entry(&Sidecars::shapefile(shp)))
+}
+
+/// What the entry [`shx_entry`] found is, as [`shx_at`] takes it.
+pub(crate) fn shx_kind(at: Option<PathBuf>) -> crate::Result<ShxFound> {
+    let Some(at) = at else { return Ok(ShxFound::None) };
+    crate::open_guard::check(&at)?;
+    Ok(match std::fs::metadata(&at) {
+        Ok(m) if m.is_file() => ShxFound::File(at),
+        Ok(_) => ShxFound::FileOrder("isn't a file".into()),
+        Err(e) => ShxFound::FileOrder(format!("can't be read ({e})")),
+    })
+}
+
+/// The entry [`shx_at`] takes: the `.shx` file, else one there that isn't a file (a folder, a link
+/// to nothing), else any other entry under a spelling of it.
+pub(crate) fn shx_entry(files: &Sidecars) -> Option<PathBuf> {
+    files.existing("shx").or_else(|| files.unreadable("shx")).or_else(|| files.spellings("shx").into_iter().next()).map(Path::to_path_buf)
+}
+
+/// Opens the `.shx` file [`shx_at`] found, as a regular file without waiting on what isn't one (a
+/// pipe put there since it was looked at), and records it as read: one that can't be opened, for
+/// its rights or otherwise, or isn't a file once opened, gives why, to say and read in file order.
+/// One the open guard refuses is an error, and so is Cancel while it waits on a lease.
+pub(crate) fn open_shx(at: &Path) -> crate::Result<std::result::Result<std::fs::File, String>> {
+    crate::open_guard::check(at)?;
+    match crate::dbf::open_regular_file(at).map_err(crate::DataError::from) {
+        Ok(Some(file)) => {
+            crate::provenance::opened(at, &file);
+            Ok(Ok(file))
+        }
+        Ok(None) => Ok(Err("isn't a file".into())),
+        Err(crate::DataError::Io(e)) if crate::open_guard::refusal(&e) => Err(crate::DataError::Io(e)),
+        Err(crate::DataError::Io(e)) => Ok(Err(format!("can't be read ({e})"))),
+        Err(e) => Err(e),
+    }
+}
+
+/// A `.shx` held whole (read, or inflated from a zip), when it can be followed; else why not, its
+/// shapes then read in file order.
+pub(crate) fn followable_shx(shx: Vec<u8>) -> std::result::Result<Vec<u8>, String> {
+    shx_records(&shx, shx.len() as u64).map(|_| shx)
+}
+
+/// How many records a `.shx` of `size` bytes beginning `header` lists, checked as both readers
+/// check one (its file code, and a length its file holds); else why it can't be followed.
+pub(crate) fn shx_records(header: &[u8], size: u64) -> std::result::Result<u32, String> {
+    let be_i32 = |at: usize| header.get(at..at + 4).and_then(|w| w.try_into().ok()).map(i32::from_be_bytes);
+    if header.len() < 100 || be_i32(0) != Some(9994) {
+        return Err("isn't one".into());
+    }
+    let bytes = be_i32(24)
+        .and_then(|w| u64::try_from(w).ok())
+        .map(|w| w * 2)
+        .filter(|b| (100..=size).contains(b))
+        .ok_or_else(|| format!("gives a length its {size} bytes don't hold"))?;
+    u32::try_from((bytes - 100) / 8).map_err(|_| "lists more records than a .shp holds".into())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -382,6 +510,29 @@ pub(crate) mod tests {
         let ignores = dir.join("PROBE.TXT").exists();
         std::fs::remove_file(dir.join("probe.txt")).unwrap();
         ignores
+    }
+
+    /// A named pipe at the `.shx` (put there after it was found) is never opened, whose open
+    /// would wait for a writer that Cancel can't stop: it isn't a file, read in file order; a
+    /// regular one opens.
+    #[cfg(unix)]
+    #[test]
+    fn a_shx_that_is_a_pipe_is_no_file_without_waiting_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("roads.shx");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = done.send(open_shx(&fifo).map(|opened| opened.map(|_| ())).map_err(|e| e.to_string()));
+            })
+            .unwrap();
+        // An open that waited on the pipe would never finish: the deadline makes that a failure, not a hang.
+        let opened = finished.recv_timeout(std::time::Duration::from_secs(60)).expect("opening a named pipe must not wait on it");
+        assert_eq!(opened, Ok(Err("isn't a file".to_string())));
+        let file = dir.path().join("parcels.shx");
+        std::fs::write(&file, [0u8; 100]).unwrap();
+        assert!(matches!(open_shx(&file), Ok(Ok(_))));
     }
 
     #[test]

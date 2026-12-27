@@ -1161,6 +1161,20 @@ impl LayerPixels {
         }
     }
 
+    /// Updates metadata and gives the raster an allocation of its own, so what is keyed by its address (tiles, textures) is
+    /// made again. The bands are shared, not copied ([`Bands`]): they move when nothing else holds the raster, and the new
+    /// raster shares them with the one something else (an Undo step) holds until one of them writes a cell.
+    pub fn updated_anew<T>(self, _reason: &'static str, update: impl FnOnce(&mut Raster) -> T) -> (Self, T) {
+        let Self(PixelResolution::Whole(held) | PixelResolution::Preview(RasterPreview(held))) = self;
+        // A weak handle keeps the old allocation (and so its address) until the new one exists, when nothing else held it.
+        let old_allocation = Arc::downgrade(&held);
+        let mut raster = Arc::try_unwrap(held).unwrap_or_else(|shared| (*shared).clone());
+        let result = update(&mut raster);
+        let anew = Self::new(Arc::new(raster));
+        drop(old_allocation);
+        (anew, result)
+    }
+
     /// Updates metadata on either resolution, preserving sharing until the edit needs a copy.
     pub fn update<T>(&mut self, _reason: &'static str, update: impl FnOnce(&mut Raster) -> T) -> T {
         let raster = match &mut self.0 {
@@ -1175,6 +1189,68 @@ impl LayerPixels {
     }
 }
 
+/// A raster's bands, shared between copies of the raster until one is written (copy on write): a copy that changes only
+/// what describes the pixels (where the scan lies, its name) costs no pixels. Reads see a `Vec<Band>`; the first write
+/// through `DerefMut` copies the bands when another copy still holds them.
+#[derive(Clone, Default)]
+pub struct Bands(Arc<Vec<Band>>);
+
+impl Bands {
+    /// The identity of the allocation the cells live in, equal for copies that share them: what memory accounting counts once.
+    pub fn allocation(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+}
+
+impl std::ops::Deref for Bands {
+    type Target = Vec<Band>;
+    fn deref(&self) -> &Vec<Band> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Bands {
+    fn deref_mut(&mut self) -> &mut Vec<Band> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<Band>> for Bands {
+    fn from(bands: Vec<Band>) -> Self {
+        Self(Arc::new(bands))
+    }
+}
+
+impl FromIterator<Band> for Bands {
+    fn from_iter<I: IntoIterator<Item = Band>>(iter: I) -> Self {
+        Self(Arc::new(iter.into_iter().collect()))
+    }
+}
+
+impl<'a> IntoIterator for &'a Bands {
+    type Item = &'a Band;
+    type IntoIter = std::slice::Iter<'a, Band>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Bands {
+    type Item = &'a mut Band;
+    type IntoIter = std::slice::IterMut<'a, Band>;
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::make_mut(&mut self.0).iter_mut()
+    }
+}
+
+impl IntoIterator for Bands {
+    type Item = Band;
+    type IntoIter = std::vec::IntoIter<Band>;
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::try_unwrap(self.0).unwrap_or_else(|shared| (*shared).clone()).into_iter()
+    }
+}
+
 /// A raster on a grid: georeferenced, unless `georeferenced` is false (a scan, whose transform
 /// is only a stand-in).
 #[derive(Clone)]
@@ -1182,7 +1258,7 @@ pub struct Raster {
     pub name: String,
     pub width: u32,
     pub height: u32,
-    pub bands: Vec<Band>,
+    pub bands: Bands,
     pub transform: GeoTransform,
     pub crs: Crs,
     pub nodata: Option<f64>,
@@ -4099,6 +4175,49 @@ fn extent_of(transform: &GeoTransform, transformer: &Transformer, width: u32, he
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// #5876: `updated_anew` gives the pixels an allocation of their own, whether something else holds them or not, and
+    /// leaves what held them as it was.
+    #[test]
+    fn updated_anew_makes_a_new_allocation_and_leaves_the_old_pixels() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let raster = Raster::new("t", 2, 2, vec![vec![1.0, 2.0, 3.0, 4.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        for held_elsewhere in [false, true] {
+            let pixels = LayerPixels::new(Arc::new(raster.clone()));
+            let other = held_elsewhere.then(|| pixels.clone());
+            let before = Arc::as_ptr(pixels.preview_ok("test"));
+            let cells = pixels.preview_ok("test").bands[0].data.as_ptr();
+            let (anew, answer) = pixels.updated_anew("test", |r| {
+                r.transform.origin_x = 5.0;
+                7
+            });
+            let now = anew.preview_ok("test");
+            assert_eq!(answer, 7);
+            assert_ne!(Arc::as_ptr(now), before, "held elsewhere: {held_elsewhere}");
+            assert_eq!(now.transform.origin_x, 5.0);
+            assert_eq!(now.bands[0].data, [1.0, 2.0, 3.0, 4.0]);
+            assert_eq!(now.bands[0].data.as_ptr(), cells, "no cell was copied (held elsewhere: {held_elsewhere})");
+            if let Some(other) = other {
+                assert_eq!(other.preview_ok("test").transform.origin_x, 0.0, "what held the old pixels still sees them");
+            }
+        }
+    }
+
+    /// #5876: a copy of a raster shares its bands until one of them is written, and the write leaves the other as it was.
+    #[test]
+    fn a_copy_of_a_raster_shares_its_bands_until_one_is_written() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let one = Raster::new("t", 2, 2, vec![vec![1.0, 2.0, 3.0, 4.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut two = one.clone();
+        assert_eq!(one.bands[0].data.as_ptr(), two.bands[0].data.as_ptr(), "shared");
+        two.bands[0].data[0] = 9.0;
+        assert_eq!(one.bands[0].data[0], 1.0, "the other copy is as it was");
+        assert_eq!(two.bands[0].data[0], 9.0);
+        assert_ne!(one.bands[0].data.as_ptr(), two.bands[0].data.as_ptr(), "the write copied");
+        let mut three = one.clone();
+        three.bands.push(one.bands[0].clone());
+        assert_eq!((one.bands.len(), three.bands.len()), (1, 2));
+    }
 
     /// A PNG overlay drawn within a budget gives its decoder only a share of it: a large colour
     /// profile (small compressed) past that share isn't kept beside the pixels, which still decode.

@@ -641,16 +641,31 @@ impl<'a> Bridge<'a> {
             }
         }
         // GeoJSON doesn't say the polygons lie on the left of their rings (#1354): a layer the
-        // plugin returns reads its rings around a pole as their smaller side. Counted as held,
-        // before a system asked for moves them.
+        // plugin returns reads its rings around a pole as their smaller side. Counted from the
+        // layer, before a system asked for moves them.
         if l.dataset.polygon_on_left {
-            let rings: usize = slice.iter().filter_map(|&i| l.dataset.features.geometry(i)).map(|g| g.pole_loop_rings()).sum();
-            if rings > 0 {
+            let scan = rustgis_plugins::tools::rings_losing_side(&l.dataset, slice.iter().copied())?;
+            if scan.changing > 0 {
+                let least = if scan.unchecked > 0 { "at least " } else { "" };
+                let apart = if scan.unchecked > 0 {
+                    format!("; {} ring(s) couldn't be checked: a place of theirs can't be converted to longitude/latitude", scan.unchecked)
+                } else {
+                    String::new()
+                };
                 self.s.notify_loss(
                     rustgis_data::loss::LossCode::DroppedRingSide,
                     format!(
-                        "host.features: the source of {} says its polygons lie on the left of their rings, which GeoJSON doesn't carry: {rings} ring(s) going around a pole read as their smaller side in a layer the plugin adds from them",
-                        l.name
+                        "host.features: the source of {} says its polygons lie on the left of their rings, which GeoJSON doesn't carry: {least}{} ring(s) going around a pole read as their smaller side in a layer the plugin adds from them{apart}",
+                        l.name, scan.changing
+                    )
+                    .into(),
+                );
+            } else if scan.unchecked > 0 {
+                self.s.notify_loss(
+                    rustgis_data::loss::LossCode::DroppedRingSide,
+                    format!(
+                        "host.features: the rings of {} couldn't be checked: {} ring(s) have a place that can't be converted to longitude/latitude, so whether they read as their smaller side is unknown",
+                        l.name, scan.unchecked
                     )
                     .into(),
                 );
@@ -667,6 +682,9 @@ impl<'a> Bridge<'a> {
         // Not a command: counted as the commands it runs are ([`Session::shared_step`]).
         self.s.shared_steps.edited = true;
         let id = super::layer::add_dataset(self.s, ds);
+        for note in report.messages.prefixed(&name) {
+            self.s.say(note);
+        }
         Ok(json!({"layer": id, "skipped": report.skipped}))
     }
 
@@ -1442,6 +1460,81 @@ mod tests {
         assert_ne!(edited.layers, undone.layers);
     }
 
+    /// Heights reach a plugin as the third number of each position, and a layer it adds from them
+    /// has them: a height of 0, and vertices at the same x and y with heights of their own (#726).
+    /// A number past the height is said dropped.
+    #[test]
+    fn heights_go_to_a_plugin_and_come_back() {
+        let pkg = rustgis_plugins::Package::from_zip(&rustgis_plugins::testing::package("eng-heights", &["edit"])).unwrap();
+        rustgis_plugins::load(pkg, "test").unwrap();
+        let plugin = rustgis_plugins::get("eng-heights").unwrap();
+        let mut s = Session::new(crate::Project::default());
+        let fc = |ring: Value| json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[ring]}}]});
+        let z = |s: &Session, layer: usize| s.map().layers[layer].dataset.features.zm(0).and_then(rustgis_data::Zm::z).map(<[f64]>::to_vec);
+        let lost = |s: &Session, mark| {
+            let coded = |n: &&crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::DroppedZm);
+            s.notices_since(mark).iter().filter(coded).map(|n| n.text.clone()).collect::<Vec<_>>()
+        };
+        let mark = s.notice_mark();
+        let ring = json!([[0, 0, 0], [4, 0, 0], [4, 4, 0], [4, 4, 10], [0, 0, 0]]);
+        let mut bridge = Bridge::new(&mut s, plugin.clone(), fetch::Calls::for_plugin("eng-heights"));
+        bridge.call("host.addLayer", &json!({"name": "Face", "geojson": fc(ring)})).unwrap();
+        for crs in [json!(null), json!("EPSG:32631")] {
+            let got = bridge.call("host.features", &json!({"layer": "Face", "crs": crs})).unwrap();
+            let heights: Vec<_> =
+                got["features"][0]["geometry"]["coordinates"][0].as_array().unwrap().iter().map(|p| p[2].clone()).collect();
+            assert_eq!(heights, [json!(0.0), json!(0.0), json!(0.0), json!(10.0), json!(0.0)], "{crs}");
+            bridge.call("host.addLayer", &json!({"name": "Back", "geojson": got})).unwrap();
+        }
+        assert_eq!(s.map().layers.len(), 3);
+        for layer in 0..3 {
+            assert_eq!(z(&s, layer), Some(vec![0.0, 0.0, 0.0, 10.0, 0.0]), "layer {layer}");
+        }
+        assert_eq!(lost(&s, mark), Vec::<String>::new());
+
+        // A GeoPackage's LineStringZ and PolygonZ, through a plugin, saved with the project, opened
+        // and exported to a GeoPackage again.
+        let dir = std::env::temp_dir().join(format!("rustgis-plugin-heights-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| dir.join(name);
+        use rustgis_data::{Coord, Geometry, GeometryType};
+        let at = |x: f64, y: f64| Coord::new(x, y);
+        let borehole = vec![at(175.0, -41.0); 3];
+        let face = vec![at(0.0, 0.0), at(4.0, 0.0), at(4.0, 4.0), at(4.0, 4.0), at(0.0, 0.0)];
+        for (name, kind, geometry, heights) in [
+            ("borehole", GeometryType::Polyline, Geometry::Line(vec![borehole]), vec![0.0, -12.5, -40.0]),
+            ("wall", GeometryType::Polygon, Geometry::Polygon(vec![vec![face]]), vec![0.0, 0.0, 0.0, 10.0, 0.0]),
+        ] {
+            let mut ds = rustgis_data::Dataset::new(name, kind, vec![]);
+            ds.push(Some(geometry.clone()), vec![]);
+            let shape = rustgis_data::Shape::with_zm(geometry, rustgis_data::Zm::new(Some(heights.clone()), None).unwrap()).unwrap();
+            ds.features.set_shape(0, Some(shape), &mut rustgis_data::ZmDrops::default());
+            rustgis_data::io::write_path(&ds, &file(&format!("{name}.gpkg"))).unwrap();
+            s.run("layer.addData", &json!({"path": file(&format!("{name}.gpkg"))})).unwrap();
+            let through = format!("{name} through");
+            let mut bridge = Bridge::new(&mut s, plugin.clone(), fetch::Calls::for_plugin("eng-heights"));
+            let got = bridge.call("host.features", &json!({"layer": name})).unwrap();
+            bridge.call("host.addLayer", &json!({"name": through, "geojson": got})).unwrap();
+            let project = file(&format!("{name}.rgis"));
+            s.run("project.saveAs", &json!({"path": project})).unwrap();
+            let mut opened = Session::new(crate::Project::default());
+            opened.run("project.open", &json!({"path": project})).unwrap();
+            let out = file(&format!("{name}-out.gpkg"));
+            opened.run("share.exportLayer", &json!({"layer": through, "path": out})).unwrap();
+            assert_eq!(lost(&opened, 0), Vec::<String>::new());
+            let back = rustgis_data::io::read_path(&out).unwrap().0;
+            assert_eq!(back.features.zm(0).and_then(rustgis_data::Zm::z), Some(heights.as_slice()), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lost(&s, mark), Vec::<String>::new());
+        let ring = json!([[0, 0, 1, 9], [4, 0, 1, 9], [4, 4, 1, 9], [0, 0, 1, 9]]);
+        Bridge::new(&mut s, plugin, fetch::Calls::for_plugin("eng-heights"))
+            .call("host.addLayer", &json!({"name": "Measured", "geojson": fc(ring)}))
+            .unwrap();
+        let said = lost(&s, mark);
+        assert!(said.len() == 1 && said[0].contains("Measured: 1 feature had a position with more numbers"), "{said:?}");
+    }
+
     /// One notice counts each layer's changed names once, even when A is read twice.
     #[test]
     fn geojson_input_renames_are_reported_by_host_features() {
@@ -1515,13 +1608,93 @@ mod tests {
             crate::cmd::layer::add_dataset(&mut s, ds);
         }
         let dropped = |n: &&crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::DroppedRingSide);
+        // Eastward the left is already the smaller side; held in a polar projection, the westward
+        // ring still loses its side.
+        for (name, lon, held) in [("East", [0.0, 90.0, 180.0, -90.0, 0.0], None), ("Polar", [0.0, -90.0, 180.0, 90.0, 0.0], Some(3413))] {
+            let ring = lon.iter().map(|x| rustgis_geom::Coord::new(*x, 80.0)).collect();
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring]])), vec![]);
+            ds.polygon_on_left = true;
+            if let Some(epsg) = held {
+                ds.hold_in(rustgis_data::raster::Crs::Epsg(epsg)).unwrap();
+            }
+            crate::cmd::layer::add_dataset(&mut s, ds);
+        }
+        // A missing place in a layer held in a geographic system other than longitude/latitude
+        // can't be checked: the side is unknown, and the notice still carries the loss code.
+        let mut ring: Vec<rustgis_geom::Coord> =
+            [(10.0, 10.0), (f64::NAN, 10.0), (10.0, 20.0)].iter().map(|(x, y)| rustgis_geom::Coord::new(*x, *y)).collect();
+        ring.push(rustgis_geom::Coord::new(10.0, 10.0));
+        let mut ds = Dataset::new("Unchecked", GeometryType::Polygon, vec![]);
+        ds.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring]])), vec![]);
+        ds.polygon_on_left = true;
+        ds.hold_in(rustgis_data::raster::Crs::Epsg(4269)).unwrap();
+        crate::cmd::layer::add_dataset(&mut s, ds);
         let mark = s.notice_mark();
-        Between { s: &mut s, plugin: plugin.clone() }.call("host.features", &json!({"layer": "Plain"})).unwrap();
+        for name in ["Plain", "East"] {
+            Between { s: &mut s, plugin: plugin.clone() }.call("host.features", &json!({"layer": name})).unwrap();
+        }
         assert_eq!(s.notices_since(mark).iter().filter(dropped).count(), 0);
+        Between { s: &mut s, plugin: plugin.clone() }.call("host.features", &json!({"layer": "Polar"})).unwrap();
+        assert_eq!(s.notices_since(mark).iter().filter(dropped).count(), 1);
+        let mark = s.notice_mark();
+        Between { s: &mut s, plugin: plugin.clone() }.call("host.features", &json!({"layer": "Unchecked"})).unwrap();
+        let notes: Vec<_> = s.notices_since(mark).iter().filter(dropped).collect();
+        assert!(notes.len() == 1 && notes[0].text.contains("Unchecked") && notes[0].text.contains("unknown"), "{notes:?}");
+        let mark = s.notice_mark();
         Between { s: &mut s, plugin }.call("host.features", &json!({"layer": "Left"})).unwrap();
         let notes: Vec<_> = s.notices_since(mark).iter().filter(dropped).collect();
         assert!(notes.len() == 1 && notes[0].text.contains("Left") && notes[0].text.contains("1 ring(s)"), "{notes:?}");
         rustgis_plugins::unload("eng-left");
+    }
+
+    /// A plugin tool given a layer whose polygons lie on the left of their rings says so as
+    /// `host.features` does, counting the rows the tool was given: the selected ones (#5280).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_plugin_tool_given_polygons_on_the_left_is_told_the_side_is_dropped() {
+        use rustgis_data::{Dataset, GeometryType};
+        // Another test loading a plugin meanwhile takes the published tools down until they are
+        // listed again, and `gp.run` then finds none.
+        if crate::tests::isolate_process_test("cmd::plugins::tests::a_plugin_tool_given_polygons_on_the_left_is_told_the_side_is_dropped") {
+            return;
+        }
+        let pkg = rustgis_plugins::Package::from_zip(&rustgis_plugins::testing::package("eng-left-tool", &["edit"])).unwrap();
+        rustgis_plugins::load(pkg, "test").unwrap();
+        let mut s = Session::new(crate::Project::default());
+        // Westward, the left of an 80° N ring is the far side; eastward it is the cap, the smaller
+        // side whichever way it is read, so nothing is lost.
+        let (west, east) = ([0.0, -90.0, 180.0, 90.0, 0.0], [0.0, 90.0, 180.0, -90.0, 0.0]);
+        for (name, left, lon, held) in
+            [("Plain", false, west, None), ("Left", true, west, None), ("East", true, east, None), ("Polar", true, west, Some(3413))]
+        {
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            for _ in 0..2 {
+                let ring = lon.iter().map(|x| rustgis_geom::Coord::new(*x, 80.0)).collect();
+                ds.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring]])), vec![]);
+            }
+            ds.polygon_on_left = left;
+            if let Some(epsg) = held {
+                ds.hold_in(rustgis_data::raster::Crs::Epsg(epsg)).unwrap();
+            }
+            crate::cmd::layer::add_dataset(&mut s, ds);
+        }
+        let said = |s: &mut Session, layer: &str| {
+            let mark = s.notice_mark();
+            s.run("gp.run", &json!({"tool": "plugin:eng-left-tool/m", "params": {"input": layer}})).unwrap();
+            let dropped = |n: &&crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::DroppedRingSide);
+            s.notices_since(mark).iter().filter(dropped).map(|n| n.text.clone()).collect::<Vec<_>>()
+        };
+        assert!(said(&mut s, "Plain").is_empty());
+        assert!(said(&mut s, "East").is_empty());
+        let polar = said(&mut s, "Polar");
+        assert!(polar.len() == 1 && polar[0].contains("2 ring(s)"), "{polar:?}");
+        let notes = said(&mut s, "Left");
+        assert!(notes.len() == 1 && notes[0].contains("Left") && notes[0].contains("2 ring(s)"), "{notes:?}");
+        s.run("select.byAttributes", &json!({"layer": "Left", "where": "$id = 1"})).unwrap();
+        let notes = said(&mut s, "Left");
+        assert!(notes.len() == 1 && notes[0].contains("1 ring(s)"), "{notes:?}");
+        rustgis_plugins::unload("eng-left-tool");
     }
 
     /// A plugin's local engineering drawing (#1971) is added to a map of its own and read back in

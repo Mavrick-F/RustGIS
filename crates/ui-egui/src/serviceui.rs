@@ -748,8 +748,8 @@ pub(crate) fn go_on(app: &mut RustGisApp, mut landed: Landed, left: usize, reach
                 };
                 app.ui.service_pages.push(PageRead { landed, pages, left, reach, slot, asked: web_time::Instant::now() });
             }
-            Step::Done(bytes, note) => {
-                noted(app, &landed, note);
+            Step::Done(bytes, notes) => {
+                noted(app, &landed, notes);
                 app.add_landed(landed, bytes);
             }
         }
@@ -757,10 +757,14 @@ pub(crate) fn go_on(app: &mut RustGisApp, mut landed: Landed, left: usize, reach
 }
 
 /// Says what was left unread of a service layer's features, by its name.
-fn noted(app: &mut RustGisApp, landed: &Landed, note: Option<rustgis_engine::data::loss::Note>) {
-    if let Some(note) = note {
-        let name = landed.params.get("name").and_then(Value::as_str).filter(|n| !n.is_empty());
-        let shown = name.map(str::to_string).unwrap_or_else(|| rustgis_engine::sources::address_in_message(&landed.url));
+fn noted(app: &mut RustGisApp, landed: &Landed, notes: impl IntoIterator<Item = rustgis_engine::data::loss::Note>) {
+    let mut notes = notes.into_iter().peekable();
+    if notes.peek().is_none() {
+        return;
+    }
+    let name = landed.params.get("name").and_then(Value::as_str).filter(|n| !n.is_empty());
+    let shown = name.map(str::to_string).unwrap_or_else(|| rustgis_engine::sources::address_in_message(&landed.url));
+    for note in notes {
         // Coded as the command route codes it, so `--strict` and MCP see it there too (#4599).
         app.session.say(note.map_text(|note| i18n::fmt("{name}: {note}", &[("name", &shown), ("note", &note)])));
     }

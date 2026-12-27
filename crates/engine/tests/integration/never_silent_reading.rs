@@ -255,11 +255,11 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
     let mut out = vec![
         // GeoJSON.
         case(
-            "GeoJSON: a height",
+            "GeoJSON: a number past the height",
             "a.geojson",
             geojson(&[point]),
-            geojson(&[r#"{"type":"Point","coordinates":[1,2,3]}"#]),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+            geojson(&[r#"{"type":"Point","coordinates":[1,2,3,4]}"#]),
+            Expect::Classified(LossCode::DroppedZm, "more numbers than x, y and a height"),
         ),
         // A measure without a height: GeoJSON positions have no XYM, so the Z is null.
         case(
@@ -267,14 +267,14 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             "a.geojson",
             geojson(&[point]),
             geojson(&[r#"{"type":"Point","coordinates":[1,2,null,4]}"#]),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+            Expect::Classified(LossCode::DroppedZm, "more numbers than x, y and a height"),
         ),
         case(
             "GeoJSON: a measure on a line's later vertex",
             "a.geojson",
             geojson(&[r#"{"type":"LineString","coordinates":[[0,0],[1,1]]}"#]),
             geojson(&[r#"{"type":"LineString","coordinates":[[0,0],[1,1,null,7]]}"#]),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+            Expect::Classified(LossCode::DroppedZm, "more numbers than x, y and a height"),
         ),
         case(
             "GeoJSON: an unreadable geometry",
@@ -295,25 +295,25 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
         ),
         // TopoJSON.
         case(
-            "TopoJSON: a height",
+            "TopoJSON: a number past the height",
             "a.topojson",
             topo_line("[[0,0],[1,1]]"),
-            topo_line("[[0,0,5],[1,1,6]]"),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+            topo_line("[[0,0,5,7],[1,1,6,8]]"),
+            Expect::Classified(LossCode::DroppedZm, "more numbers than x, y and a height"),
         ),
         case(
             "TopoJSON: a measure",
             "a.topojson",
             topo_line("[[0,0],[1,1]]"),
             topo_line("[[0,0,null,7],[1,1,null,8]]"),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+            Expect::Classified(LossCode::DroppedZm, "more numbers than x, y and a height"),
         ),
         case(
             "TopoJSON: a measure on one position",
             "a.topojson",
             topo_line("[[0,0],[1,1]]"),
             topo_line("[[0,0],[1,1,null,8]]"),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+            Expect::Classified(LossCode::DroppedZm, "more numbers than x, y and a height"),
         ),
         case(
             "TopoJSON: an arc index the file doesn't hold",
@@ -498,14 +498,14 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             "a.feature.pbf",
             include_bytes!("../../testdata/reading-losses/feature-xy.pbf"),
             include_bytes!("../../testdata/reading-losses/feature-xyz.pbf"),
-            Imported("1 feature had Z or M values"),
+            Expect::Kept,
         ),
         case(
             "feature-service PBF: a measure",
             "a.feature.pbf",
             include_bytes!("../../testdata/reading-losses/feature-xy.pbf"),
             include_bytes!("../../testdata/reading-losses/feature-xym.pbf"),
-            Imported("1 feature had Z or M values"),
+            Expect::Kept,
         ),
         // OSM PBF: keep the outer polygon while one inner member is lost.
         case(
@@ -682,6 +682,20 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             georss(&["<georss:point>45 -71</georss:point>"]),
             georss(&["<georss:point>45 -71</georss:point><georss:elev>313</georss:elev>"]),
             Expect::Classified(LossCode::DroppedElement, "elev on 1 item"),
+        ),
+        case(
+            "GeoRSS: an item's second place",
+            "a.rss",
+            georss(&["<georss:point>45 -71</georss:point>"]),
+            georss(&["<georss:point>45 -71</georss:point><georss:point>46 -72</georss:point>"]),
+            Expect::Classified(LossCode::DroppedElement, "second point on 1 item"),
+        ),
+        case(
+            "GeoRSS: a category's vocabulary",
+            "a.rss",
+            georss(&["<georss:point>45 -71</georss:point><category>quake</category>"]),
+            georss(&["<georss:point>45 -71</georss:point><category domain=\"https://example.com/kinds\">quake</category>"]),
+            Expect::Classified(LossCode::DroppedElement, "category domain on 1 item"),
         ),
         // DXF.
         case(
@@ -924,26 +938,20 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
     out.extend([
         case("CityJSON: varying line heights", "a.city.json", cityjson(0), cityjson(5), Expect::Classified(LossCode::DroppedZm, "Z or M")),
         case("CityGML: varying line heights", "a.gml", citygml(0), citygml(5), Expect::Classified(LossCode::DroppedZm, "Z or M")),
-        case(
-            "GeoPackage: a height",
-            "a.gpkg",
-            gpkg(fixture_dir, false),
-            gpkg(fixture_dir, true),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
-        ),
+        case("GeoPackage: a height", "a.gpkg", gpkg(fixture_dir, false), gpkg(fixture_dir, true), Expect::Kept),
         case(
             "FlatGeobuf: a height",
             "a.fgb",
             include_bytes!("../../testdata/reading-losses/xy.fgb"),
             include_bytes!("../../testdata/reading-losses/xyz.fgb"),
-            Imported("Z or M"),
+            Expect::Kept,
         ),
         case(
             "GeoParquet: a height",
             "a.parquet",
             include_bytes!("../../testdata/reading-losses/xy.parquet"),
             include_bytes!("../../testdata/reading-losses/xyz.parquet"),
-            Imported("Z or M"),
+            Expect::Kept,
         ),
         case(
             "FileGDB: a height",
@@ -959,6 +967,13 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             gpkg_in(fixture_dir, 4326),
             gpkg_in(fixture_dir, -1),
             Expect::Classified(LossCode::AssumedEngineeringCrs, "local engineering system in metres"),
+        ),
+        case(
+            "GeoParquet: a vertical system it can't read",
+            "a.parquet",
+            parquet_compound(false),
+            parquet_compound(true),
+            Expect::Classified(LossCode::DroppedVerticalCrs, "vertical system for heights can't be read"),
         ),
         case("GeoParquet: a row without geometry", "a.parquet", parquet_rows(false), parquet_rows(true), Expect::Kept),
     ]);
@@ -1031,6 +1046,30 @@ fn citygml(z: i32) -> String {
         <gml:posList>1 2 0 3 4 {z}</gml:posList></gml:LineString></gml:curveMember></gml:MultiCurve>
         </bldg:lod1MultiCurve></bldg:Building></core:cityObjectMember></core:CityModel>"#
     )
+}
+
+/// What [`gpkg`] holds with a height.
+pub(super) fn raised() -> rustgis_engine::data::Dataset {
+    use rustgis_engine::data::{Coord, Dataset, Geometry, GeometryType, Shape, Zm, ZmDrops};
+    let mut ds = Dataset::new("points", GeometryType::Point, Vec::new());
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), Vec::new());
+    let shape = Shape::with_zm(Geometry::Point(Coord::new(1.0, 2.0)), Zm::new(Some(vec![3.0]), None).unwrap()).unwrap();
+    ds.features.set_shape(0, Some(shape), &mut ZmDrops::default());
+    ds
+}
+
+/// The FlatGeobuf case GDAL wrote says nothing as its height is kept, value for value.
+#[test]
+fn the_flatgeobuf_case_keeps_its_height() {
+    let root = std::env::temp_dir().join(format!("rustgis-fgb-height-{}", std::process::id()));
+    let all = cases(&root.join("fixtures"));
+    let case = all.iter().find(|c| c.name == "FlatGeobuf: a height").unwrap();
+    let mut kept = None;
+    read_keeping(&root.join("case"), case.file, &case.lossy, &case.beside[1], &mut kept).unwrap().unwrap();
+    let held =
+        |ds: &rustgis_engine::data::Dataset| ds.features.rows().map(|r| (r.geometry().cloned(), r.zm().cloned())).collect::<Vec<_>>();
+    assert_eq!(held(&kept.unwrap()), held(&raised()));
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// An independently encoded ISO WKB point in a minimal GeoPackage. Do not use the 2D
@@ -1109,6 +1148,23 @@ fn gpkg_rows(dir: &std::path::Path, unplaced: bool) -> Vec<u8> {
     let path = dir.join(if unplaced { "unplaced.gpkg" } else { "placed.gpkg" });
     rustgis_engine::data::source::gpkg::write(&rows(unplaced), &path).unwrap();
     std::fs::read(path).unwrap()
+}
+
+/// A point in EPSG:7415, a compound system, as a GeoParquet file written by RustGIS; with
+/// `unreadable`, its vertical part has no `coordinate_system`, so no unit.
+fn parquet_compound(unreadable: bool) -> Vec<u8> {
+    use rustgis_engine::data::{Coord, Dataset, Geometry, GeometryType, raster::Crs};
+    let mut ds = Dataset::new("a", GeometryType::Point, Vec::new());
+    ds.push(Some(Geometry::Point(Coord::new(155_000.0, 463_000.0))), Vec::new());
+    let mut bytes = rustgis_engine::data::source::parquet::write_in(&ds, Crs::Epsg(7415)).unwrap();
+    if unreadable {
+        // The vertical part comes after the horizontal one, and the metadata after the data. As
+        // long as before, so nothing else in the file moves.
+        let key = b"\"coordinate_system\"";
+        let at = bytes.windows(key.len()).rposition(|w| w == key).unwrap();
+        bytes[at..at + key.len()].copy_from_slice(b"\"coordinate_nothin\"");
+    }
+    bytes
 }
 
 /// [`rows`] as a GeoParquet file written by RustGIS.
@@ -1213,17 +1269,24 @@ fn check_dxf_vertex(ds: &rustgis_engine::data::Dataset, lossy: bool) -> std::io:
     Ok(())
 }
 
-/// The PBF variants differ only in the discarded dimension; fractional XY and attributes survive.
-fn check_feature_pbf(ds: &rustgis_engine::data::Dataset, lossy: bool) -> std::io::Result<()> {
-    use rustgis_engine::data::{Field, FieldType, Geometry, GeometryType, Value};
+/// The PBF variants differ only in the height or measure `content` has, which is kept as `zm`.
+fn check_feature_pbf(ds: &rustgis_engine::data::Dataset, content: &[u8]) -> std::io::Result<()> {
+    use rustgis_engine::data::{Field, FieldType, Geometry, GeometryType, Value, Zm};
     use rustgis_engine::geom::Coord;
+    let (xyz, xym) = (
+        include_bytes!("../../testdata/reading-losses/feature-xyz.pbf") as &[u8],
+        include_bytes!("../../testdata/reading-losses/feature-xym.pbf") as &[u8],
+    );
+    let list = |of: &[u8]| (content == of).then(|| vec![37.0]);
+    let zm = Zm::new(list(xyz), list(xym)).ok();
     if ds.geometry_type != GeometryType::Point
         || ds.fields != [Field::new("id", FieldType::Integer), Field::new("name", FieldType::Text)]
         || ds.features.len() != 1
+        || ds.features.zm(0) != zm.as_ref()
         || ds.features[0].id != 1
         || ds.features[0].geometry != Some(Geometry::Point(Coord::new(11.5, 17.5)))
         || ds.features[0].attrs != [Value::Int(7), Value::Text("Place".into())]
-        || ds.zm_dropped != lossy
+        || ds.zm_dropped
     {
         return Err(std::io::Error::other(format!("feature-service PBF retained unexpected data: {ds:?}")));
     }
@@ -1371,15 +1434,10 @@ pub(super) fn read_keeping(
         }
     }
     let feature_pbf = file == "a.feature.pbf";
-    let pbf_lossy = content != include_bytes!("../../testdata/reading-losses/feature-xy.pbf");
-    let pbf_messages = if pbf_lossy { vec![rustgis_engine::data::zm_note(Some(1))] } else { vec![] };
     if feature_pbf {
         let (native, report) = rustgis_engine::data::esripbf::read(content, "a").map_err(std::io::Error::other)?;
-        check_feature_pbf(&native, pbf_lossy)?;
-        // Coded `dropped.zm`, as the notice the command gives.
-        let coded: Vec<rustgis_engine::data::loss::Note> =
-            pbf_messages.iter().map(|text| rustgis_engine::data::loss::Note::loss(LossCode::DroppedZm, text.clone())).collect();
-        if report.skipped != 0 || report.messages != coded {
+        check_feature_pbf(&native, content)?;
+        if report.skipped != 0 || !report.messages.is_empty() {
             return Err(std::io::Error::other(format!("feature-service PBF has the wrong native report: {report:?}")));
         }
     }
@@ -1484,12 +1542,9 @@ pub(super) fn read_keeping(
         if s.map().layers.len() != 1 || !s.project.tables.is_empty() {
             return Err(std::io::Error::other("feature-service PBF didn't add exactly one layer"));
         }
-        check_feature_pbf(&s.map().layers[0].dataset, pbf_lossy)?;
+        check_feature_pbf(&s.map().layers[0].dataset, content)?;
         let notices = s.notices_since(mark);
-        // Require the exact loss count and subject, and no additional notice.
-        if notices.iter().map(|n| n.text.clone()).collect::<Vec<_>>() != pbf_messages
-            || notices.iter().any(|n| n.loss() != Some(LossCode::DroppedZm))
-        {
+        if !notices.is_empty() {
             return Err(std::io::Error::other(format!("feature-service PBF has the wrong command notices: {notices:?}")));
         }
     }

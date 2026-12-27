@@ -38,6 +38,10 @@ pub(crate) trait Part {
     const PANE: Pane;
     /// The window's title.
     fn title() -> &'static str;
+    /// The window's title as it is now, for a part whose title follows what it shows.
+    fn window_title(_app: &RustGisApp) -> String {
+        Self::title().to_string()
+    }
     fn state(app: &mut RustGisApp) -> &mut Detached;
     fn state_ref(app: &RustGisApp) -> &Detached;
     /// Whether the window has something to show while the part is out: without it, the window
@@ -281,7 +285,7 @@ fn window<P: Part>(app: &mut RustGisApp, ctx: &egui::Context) {
     // Asked for once, where it was last: a size that followed the main window's would resize the
     // part's with it.
     let (pos, size) = place::<P>(app, main);
-    let mut builder = ViewportBuilder::default().with_title(P::title()).with_inner_size(size).with_min_inner_size(P::MIN_SIZE);
+    let mut builder = ViewportBuilder::default().with_title(P::window_title(app)).with_inner_size(size).with_min_inner_size(P::MIN_SIZE);
     if let Some(pos) = pos {
         builder = builder.with_position(pos);
     }
@@ -345,7 +349,7 @@ fn window<P: Part>(app: &mut RustGisApp, ctx: &egui::Context) {
 
 /// Brings window `to` forward, and asks the system to draw the user's attention to it too, which
 /// is what a window that can't raise itself (Wayland) gets.
-fn come_forward(ctx: &egui::Context, to: ViewportId) {
+pub(crate) fn come_forward(ctx: &egui::Context, to: ViewportId) {
     ctx.send_viewport_cmd_to(to, ViewportCommand::Focus);
     ctx.send_viewport_cmd_to(to, ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
 }
@@ -356,7 +360,7 @@ fn come_forward(ctx: &egui::Context, to: ViewportId) {
 fn inside_the_app<P: Part>(app: &mut RustGisApp, ctx: &egui::Context, area: Rect, forward: bool) {
     let size = Vec2::from(P::SIZE).min(area.size() - egui::vec2(24.0, 24.0)).max(Vec2::ZERO);
     let mut open = true;
-    let shown = egui::Window::new(P::title())
+    let shown = egui::Window::new(P::window_title(app))
         .id(egui::Id::unique(("detached_window", P::KEY)))
         .open(&mut open)
         .collapsible(false)

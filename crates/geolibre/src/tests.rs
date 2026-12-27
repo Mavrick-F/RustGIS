@@ -73,8 +73,29 @@ impl Inputs for Fixture {
 struct TakenNames<'a>(&'a Fixture, &'a [&'a str]);
 
 impl Inputs for TakenNames<'_> {
+    fn table_names(&self) -> Vec<String> {
+        self.1.iter().map(|n| n.to_string()).collect()
+    }
     fn dataset(&self, layer: &str) -> Option<&Dataset> {
         self.0.dataset(layer).or_else(|| self.1.contains(&layer).then_some(&self.0.points))
+    }
+    fn selection(&self, _: &str) -> &[usize] {
+        &[]
+    }
+    fn raster(&self, layer: &str) -> Option<RasterInput<'_>> {
+        self.0.raster(layer)
+    }
+}
+
+/// The fixture with one standalone table that isn't given as a dataset.
+struct TableOnly<'a>(&'a Fixture, &'a str);
+
+impl Inputs for TableOnly<'_> {
+    fn table_names(&self) -> Vec<String> {
+        vec![self.1.to_string()]
+    }
+    fn dataset(&self, layer: &str) -> Option<&Dataset> {
+        self.0.dataset(layer)
     }
     fn selection(&self, _: &str) -> &[usize] {
         &[]
@@ -243,6 +264,7 @@ fn outputs_are_named_by_the_output_field() {
     let fg = TakenNames(&f, &["Taken streams", "Taken basins"]);
     let params = rustgis_analysis::resolve_params(&spec2, &json!({"dem": "dem", "output": "Taken"})).unwrap();
     let both = prepare_with(&spec2, &meta2, &fg, &params).unwrap();
+    assert_eq!(both.tables, ["Taken streams", "Taken basins"], "the job keeps the tables' names for its report");
     assert_eq!(both.outputs.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), ["Taken streams 2", "Taken basins 2"]);
     let numbered_notes: Vec<&Note> = both.notes.iter().filter(|n| n.contains("numbered")).collect();
     assert!(matches!(numbered_notes[..], [n] if n.contains("2 output name(s)")), "{:?}", both.notes);
@@ -254,6 +276,11 @@ fn outputs_are_named_by_the_output_field() {
     let near = prepare_with(&spec2, &meta2, &fl, &params).unwrap();
     let first = &near.outputs[0].1;
     assert!(first.ends_with("x streams 2") && first.chars().count() == MAX_OUTPUT_NAME, "{first}");
+    // A table the run can't read as an input (its geometry in another system) is no less taken (#5183).
+    let other = TableOnly(&f, "Kept streams");
+    let params = rustgis_analysis::resolve_params(&spec2, &json!({"dem": "dem", "output": "Kept"})).unwrap();
+    let kept = prepare_with(&spec2, &meta2, &other, &params).unwrap();
+    assert_eq!(kept.outputs.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), ["Kept streams 2", "Kept basins"]);
     assert_eq!(numbered("a", "", |n| ["a", "a 2"].contains(&n)), "a 3");
     assert_eq!(numbered(&"y".repeat(200), "", |n| n.chars().all(|c| c == 'y')).chars().count(), MAX_OUTPUT_NAME);
 
@@ -708,6 +735,7 @@ fn staging_refuses_a_missing_preview_source_instead_of_writing_its_placeholder()
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     let error = stage(&inputs, "preview", Data::Raster, Crs::LonLat, &tf, &mut job, &mut Default::default()).unwrap_err();
@@ -752,6 +780,7 @@ fn staging_refuses_a_raster_mosaic_after_its_list_is_gone() {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     let error = stage(&inputs, "mosaic", Data::Raster, Crs::LonLat, &tf, &mut job, &mut Default::default()).unwrap_err();
@@ -827,6 +856,7 @@ fn staging_refuses_a_raster_where_features_are_taken_or_its_pixels_are_missing()
             own: None,
             first: None,
             notes: Vec::new(),
+            tables: Vec::new(),
             staging: None,
         };
         let staged = stage(&inputs, layer, data, Crs::LonLat, &tf, &mut job, &mut Default::default());
@@ -1057,6 +1087,110 @@ fn geojson_input_renames_reach_the_geolibre_result() {
     }
 }
 
+/// Polygons said to lie on the left of their rings reach a tool as GeoJSON, which can't say so: a
+/// ring around a pole is said, once though the layer is given under two names (#5280).
+#[test]
+fn a_geolibre_input_says_which_side_of_its_rings_is_lost() {
+    let manifest = json!({
+        "id":"test_inputs", "display_name":"Test inputs", "category":"Vector", "summary":"",
+        "params":[{"name":"input","io_role":"input","data_kind":"vector","required":true,
+                   "schema":{"kind":"input","cardinality":"multiple"}}]
+    });
+    let (spec, meta) = spec_of(&manifest).unwrap();
+    let mut f = Fixture::new();
+    // Westward, the left of an 80° N ring is the far side; eastward it is the cap, the smaller side
+    // whichever way it is read, so nothing is lost. A layer held in a polar projection is staged on
+    // that plane, where the inside of the westward ring is the cap around the pole, not the far side
+    // the source meant: it loses the side too.
+    let (west, east) = ([0.0, -90.0, 180.0, 90.0, 0.0], [0.0, 90.0, 180.0, -90.0, 0.0]);
+    let cases = [(false, west, None, 0), (true, west, None, 1), (true, east, None, 0), (true, west, Some(Crs::Epsg(3413)), 1)];
+    for (left, lons, held, said) in cases {
+        f.points = Dataset::new("pts", rustgis_data::GeometryType::Polygon, vec![]);
+        let ring = lons.iter().map(|x| Coord::new(*x, 80.0)).collect();
+        f.points.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        f.points.polygon_on_left = left;
+        if let Some(crs) = held {
+            f.points.hold_in(crs).unwrap();
+        }
+        let job = prepare_with(&spec, &meta, &TakenNames(&f, &["PTS"]), &json!({"input":"pts;PTS"})).unwrap();
+        let result = finish(&job, &mut [], &[], None);
+        let sides: Vec<_> = result.losses.iter().filter(|m| m.code == LossCode::DroppedRingSide).collect();
+        assert_eq!(sides.len(), said, "{lons:?} {held:?}: {sides:?}");
+        assert!(sides.iter().all(|m| m.text.contains("of pts says") && m.text.contains("1 ring(s)")), "{sides:?}");
+    }
+}
+
+/// The look for rings that lose their side stops at Cancel (#5280).
+#[test]
+fn counting_left_rings_stops_at_cancel() {
+    struct Cancelled;
+    impl rustgis_data::progress::Probe for Cancelled {
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+        fn cancelled(&self) -> bool {
+            true
+        }
+    }
+    let mut ds = Dataset::new("pts", rustgis_data::GeometryType::Polygon, vec![]);
+    let ring = [0.0, -90.0, 180.0, 90.0, 0.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+    ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+    ds.polygon_on_left = true;
+    let _probe = rustgis_data::progress::install(Some(std::sync::Arc::new(Cancelled)));
+    let mut fields = InputFields::default();
+    assert_eq!(fields.count_left_rings("pts", &ds, &[]), Err("pts: cancelled".into()));
+    assert!(fields.left_rings.is_empty());
+}
+
+/// The look for rings that lose their side refuses a layer whose system can't be converted, and
+/// counts apart a ring it can't check (#5990).
+#[test]
+fn counting_left_rings_names_a_system_it_cant_convert_and_unchecked_rings() {
+    let cap: Vec<Coord> = [0.0, -90.0, 180.0, 90.0, 0.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+    let mut odd = Dataset::new("odd", rustgis_data::GeometryType::Polygon, vec![]);
+    odd.push(Some(Geometry::Polygon(vec![vec![cap.clone()]])), vec![]);
+    odd.polygon_on_left = true;
+    odd.held_in = Crs::Epsg(65535);
+    let mut fields = InputFields::default();
+    let err = fields.count_left_rings("odd", &odd, &[]).unwrap_err();
+    assert!(err.contains("its system (EPSG:65535) can't be converted"), "{err}");
+    assert!(fields.left_rings.is_empty() && fields.unchecked_rings.is_empty());
+    // A place past 90° in a geographic system can't be given in longitude/latitude: the ring is
+    // counted apart, and the note says the figure is at least what could be checked.
+    let bad: Vec<Coord> = [(10.0, 10.0), (1000.0, 10.0), (1000.0, 1000.0), (10.0, 10.0)].iter().map(|(x, y)| Coord::new(*x, *y)).collect();
+    let mut ds = Dataset::new("caps", rustgis_data::GeometryType::Polygon, vec![]);
+    ds.push(Some(Geometry::Polygon(vec![vec![cap, bad.clone()]])), vec![]);
+    ds.polygon_on_left = true;
+    ds.held_in = Crs::Epsg(4269);
+    fields.count_left_rings("caps", &ds, &[]).unwrap();
+    assert_eq!(fields.left_rings, vec![("caps".to_string(), 1)]);
+    assert_eq!(fields.unchecked_rings, vec![("caps".to_string(), 1)]);
+    let note = fields.ring_side_note("Buffer").unwrap();
+    assert!(note.loss == Some(LossCode::DroppedRingSide), "{note:?}");
+    assert!(note.text.contains("at least 1 ring(s)") && note.text.contains("1 ring(s) of caps couldn't be checked"), "{}", note.text);
+    // No ring of a layer could be checked: the note says the side is unknown and carries the code
+    // too.
+    let mut only = Dataset::new("loose", rustgis_data::GeometryType::Polygon, vec![]);
+    only.push(Some(Geometry::Polygon(vec![vec![bad]])), vec![]);
+    only.polygon_on_left = true;
+    only.held_in = Crs::Epsg(4269);
+    let mut fields = InputFields::default();
+    fields.count_left_rings("loose", &only, &[]).unwrap();
+    assert!(fields.left_rings.is_empty());
+    assert_eq!(fields.unchecked_rings, vec![("loose".to_string(), 1)]);
+    let note = fields.ring_side_note("Buffer").unwrap();
+    assert!(note.loss == Some(LossCode::DroppedRingSide), "{note:?}");
+    assert!(note.text.contains("the rings of loose couldn't be checked") && note.text.contains("unknown"), "{}", note.text);
+    // A layer with no rings in an unconvertible system has nothing to check and does not fail.
+    let mut empty = Dataset::new("empty", rustgis_data::GeometryType::Polygon, vec![]);
+    empty.push(None, vec![]);
+    empty.push(Some(Geometry::Polygon(vec![])), vec![]);
+    empty.polygon_on_left = true;
+    empty.held_in = Crs::Epsg(65535);
+    let mut fields = InputFields::default();
+    fields.count_left_rings("empty", &empty, &[]).unwrap();
+    assert!(fields.ring_side_note("Buffer").is_none());
+}
+
 /// The browser's path, with no runner: prepare a run, then finish it from files a runner
 /// would have written.
 #[test]
@@ -1184,6 +1318,7 @@ fn pca_numbered_rasters_all_come_back_in_numeric_order() {
             own: None,
             first: None,
             notes: Vec::new(),
+            tables: Vec::new(),
             staging: None,
         };
         let mut files = returned
@@ -1222,6 +1357,7 @@ fn pca_numbered_rasters_all_come_back_in_numeric_order() {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     let result = finish(&job, &mut files, &[], None);
@@ -1279,6 +1415,284 @@ fn pca_numbered_rasters_all_come_back_in_numeric_order() {
     );
 }
 
+/// Principal Component Analysis or its inverse, as the runner's manifest declares them: wbcore
+/// guesses `pca_report` a JSON file input from the word "JSON" in its description.
+fn pca_manifest(id: &str) -> Value {
+    let mut params = vec![
+        json!({"name": "inputs", "io_role": "input", "data_kind": "raster", "required": true, "schema": {"cardinality": "multiple"}}),
+        json!({"name": "output", "io_role": "output", "data_kind": "raster", "schema": {"kind": "output"}}),
+    ];
+    if id == "inverse_pca" {
+        params.push(json!({"name": "pca_report", "io_role": "input", "data_kind": "json", "required": true,
+            "description": "JSON report string from PCA.",
+            "schema": {"kind": "input", "mode": "existing", "dataset": {"kind": "json"}, "cardinality": "single"}}));
+    }
+    let name = if id == "inverse_pca" { "Inverse PCA" } else { "Principal Component Analysis" };
+    json!({"id": id, "display_name": name, "category": "Raster", "params": params})
+}
+
+/// A three-band report whose matrices are not symmetric, so a transposed table shows.
+fn three_band_report() -> Value {
+    json!({
+        "num_images": 3, "num_components": 2, "standardized": false,
+        "eigenvalues": [3.0, 2.0, 1.0],
+        "explained_variances": [50.0, 33.25, 16.75],
+        "cumulative_variances": [50.0, 83.25, 100.0],
+        "eigenvectors": [[0.6, 0.8, 0.0], [-0.8, 0.6, 0.0], [0.0, 0.0, 1.0]],
+        "factor_loadings": [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]],
+    })
+}
+
+/// A finished PCA run named `PC` whose runner printed `report`.
+fn finish_pca(inputs: &dyn Inputs, report: &str) -> ToolResult {
+    let (spec, meta) = spec_of(&pca_manifest("principal_component_analysis")).unwrap();
+    let job = prepare_with(&spec, &meta, inputs, &json!({"inputs": "dem;dem;dem", "output": "PC"})).unwrap();
+    let line = json!({"report": report}).to_string();
+    finish(&job, &mut [], &[line], None)
+}
+
+fn tables(result: &ToolResult) -> Vec<&Dataset> {
+    let Output::Layers(layers) = &result.output else { panic!("layers") };
+    layers.iter().filter_map(|l| if let OutputLayer::Table(t) = l { Some(t) } else { None }).collect()
+}
+
+/// The fixture's rasters and one standalone table, its first row selected.
+struct WithTable<'a>(&'a Fixture, &'a Dataset);
+
+impl Inputs for WithTable<'_> {
+    fn dataset(&self, layer: &str) -> Option<&Dataset> {
+        (layer == self.1.name).then_some(self.1)
+    }
+    fn selection(&self, _: &str) -> &[usize] {
+        &[0]
+    }
+    fn raster(&self, layer: &str) -> Option<RasterInput<'_>> {
+        self.0.raster(layer)
+    }
+}
+
+/// PCA's report comes back as a table, which Inverse PCA's `pca_report` takes by name (#5394):
+/// as a message it was replaced by diagnostics redaction, so nothing could be given to it.
+#[test]
+fn pca_report_comes_back_as_a_table_inverse_pca_reads() {
+    let f = Fixture::new();
+    let result = finish_pca(&f, &three_band_report().to_string());
+    let made = tables(&result);
+    assert_eq!(made.len(), 1, "one table: {:?}", result.messages);
+    let table = made[0];
+    assert_eq!(table.name, "PC report");
+    assert_eq!(
+        table.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        [
+            "component",
+            "eigenvalue",
+            "explained_variance_percent",
+            "cumulative_variance_percent",
+            "eigenvector_band1",
+            "eigenvector_band2",
+            "eigenvector_band3",
+            "loading_band1",
+            "loading_band2",
+            "loading_band3",
+        ]
+    );
+    let rows: Vec<Vec<f64>> =
+        (0..table.features.len()).map(|r| (0..table.fields.len()).map(|c| table.value(r, c).as_f64().unwrap()).collect()).collect();
+    assert_eq!(
+        rows,
+        [
+            [1.0, 3.0, 50.0, 50.0, 0.6, 0.8, 0.0, 1.0, 4.0, 7.0],
+            [2.0, 2.0, 33.25, 83.25, -0.8, 0.6, 0.0, 2.0, 5.0, 8.0],
+            [3.0, 1.0, 16.75, 100.0, 0.0, 0.0, 1.0, 3.0, 6.0, 9.0],
+        ]
+    );
+    let said = "Principal Component Analysis: the report is in the table 'PC report'. To reverse the components, give Inverse PCA that name in 'pca_report'";
+    assert_eq!(result.messages, [said]);
+    assert_eq!(rustgis_data::diagnostics::redact(said), said);
+    assert!(result.losses.is_empty(), "{:?}", result.losses);
+
+    // A second run doesn't take the first report's place.
+    let again = finish_pca(&WithTable(&f, table), &three_band_report().to_string());
+    assert_eq!(tables(&again)[0].name, "PC report 2");
+    assert!(again.messages.iter().any(|m| m.contains("'PC report' is now 'PC report 2'")), "{:?}", again.messages);
+
+    let (spec, meta) = spec_of(&pca_manifest("inverse_pca")).unwrap();
+    let param = spec.params.iter().find(|p| p.name == "pca_report").unwrap();
+    assert_eq!(param.kind, ParamKind::Text, "text the runner parses, not a file or layer to stage");
+    let help = param.help;
+    assert_eq!(help, "JSON report string from PCA. Or the name of the report table Principal Component Analysis added.");
+    let inverse = |table: &Dataset, report: &str| {
+        prepare_with(&spec, &meta, &WithTable(&f, table), &json!({"inputs": "dem;dem;dem", "pca_report": report}))
+    };
+    let passed = |report: &str| {
+        let args = inverse(table, report).unwrap().argv("/work");
+        args.iter().find_map(|a| a.strip_prefix("--pca_report=")).unwrap().to_string()
+    };
+    // Every row is read, whatever is selected.
+    let from_table: Value = serde_json::from_str(&passed("PC report")).unwrap();
+    assert_eq!(from_table, json!({"eigenvectors": three_band_report()["eigenvectors"]}));
+    let text = r#" {"eigenvectors": [[1, 0], [0, 1]]}"#;
+    assert_eq!(passed(text), text);
+
+    assert_eq!(
+        inverse(table, "PC repot").unwrap_err(),
+        "Inverse PCA: there is no table named 'PC repot': give the report table Principal Component Analysis added, or its JSON report"
+    );
+    assert_eq!(inverse(&f.points, "pts").unwrap_err(), "Inverse PCA: 'pts' isn't a PCA report table: it has no 'eigenvector_band1' column");
+    let edited = |order: &[usize]| {
+        let mut edited = Dataset::new("edited", rustgis_data::GeometryType::None, table.fields.clone());
+        for &r in order {
+            edited.push(None, rows[r].iter().map(|&v| rustgis_data::Value::Float(v)).collect());
+        }
+        inverse(&edited, "edited").unwrap_err()
+    };
+    assert_eq!(
+        edited(&[0, 1]),
+        "Inverse PCA: 'edited' isn't a whole PCA report table: it needs one row for each of its 3 eigenvector columns"
+    );
+    assert_eq!(
+        edited(&[0, 2, 1]),
+        "Inverse PCA: 'edited' isn't a whole PCA report table: row 2 needs component 2 and a number in every eigenvector column"
+    );
+}
+
+/// A report that can't be made into a table is said as a loss and kept as the message it was, and
+/// a value the tool wrote as NaN (null in the report) is counted.
+#[test]
+fn a_pca_report_that_makes_no_table_or_loses_values_is_said() {
+    let f = Fixture::new();
+    let mut ragged = three_band_report();
+    ragged["eigenvectors"] = json!([[0.6, 0.8, 0.0], [-0.8, 0.6], [0.0, 0.0, 1.0]]);
+    let mut short = three_band_report();
+    short["cumulative_variances"] = json!([50.0]);
+    let too_wide = json!({"eigenvalues": vec![1.0; 513]});
+    let mut unlisted = three_band_report();
+    unlisted["eigenvalues"] = json!("3, 2, 1");
+    for (report, why) in [
+        (ragged.to_string(), "the report's 'eigenvectors' doesn't match its 3 bands"),
+        (short.to_string(), "the report's 'cumulative_variances' doesn't match its 3 bands"),
+        (too_wide.to_string(), "the report has 513 bands, and a table is made for 1 to 512"),
+        ("not a report".to_string(), "the report isn't a JSON object"),
+        (json!({"eigenvectors": []}).to_string(), "the report has no 'eigenvalues' list"),
+        (unlisted.to_string(), "the report has no 'eigenvalues' list"),
+    ] {
+        let result = finish_pca(&f, &report);
+        assert!(tables(&result).is_empty(), "{why}");
+        let losses: Vec<_> = result.losses.iter().map(|l| (l.code, l.text.as_str())).collect();
+        let said = format!("Principal Component Analysis: no report table was made for Inverse PCA: {why}");
+        assert_eq!(losses, [(LossCode::DroppedValue, said.as_str())]);
+        assert!(result.messages.iter().any(|m| m.starts_with("Report: ")), "{:?}", result.messages);
+    }
+
+    let mut nan = three_band_report();
+    nan["eigenvalues"] = json!([3.0, null, 1.0]);
+    let result = finish_pca(&f, &nan.to_string());
+    assert!(tables(&result)[0].value(1, 1).is_null());
+    let losses: Vec<_> = result.losses.iter().map(|l| (l.code, l.text.as_str())).collect();
+    assert_eq!(
+        losses,
+        [(LossCode::DroppedValue, "PC report: 1 value the tool wrote as NaN or infinite in a column of numbers, read as empty")]
+    );
+}
+
+/// A report table is found under a name that starts like JSON, one with a gap in its eigenvector
+/// columns is refused, and a report Inverse PCA can't take is not offered to it (#5394).
+#[test]
+fn a_pca_report_table_is_read_whole_or_not_offered() {
+    let f = Fixture::new();
+    let result = finish_pca(&f, &three_band_report().to_string());
+    let table = tables(&result)[0];
+    let (spec, meta) = spec_of(&pca_manifest("inverse_pca")).unwrap();
+    let inverse =
+        |table: &Dataset| prepare_with(&spec, &meta, &WithTable(&f, table), &json!({"inputs": "dem;dem;dem", "pca_report": table.name}));
+
+    let mut braced = table.clone();
+    braced.name = "{PC} report".into();
+    let args = inverse(&braced).unwrap().argv("/work");
+    let passed = args.iter().find_map(|a| a.strip_prefix("--pca_report=")).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(passed).unwrap(), json!({"eigenvectors": three_band_report()["eigenvectors"]}));
+
+    // A report's JSON is never looked up, even where a table is named the same.
+    let text = r#"{"eigenvectors": [[1]]}"#;
+    let mut named_as_json = table.clone();
+    named_as_json.name = text.into();
+    let args = inverse(&named_as_json).unwrap().argv("/work");
+    assert_eq!(args.iter().find_map(|a| a.strip_prefix("--pca_report=")), Some(text));
+
+    // Without `eigenvector_band2`, one row would read as a whole report of one band.
+    let kept: Vec<usize> = (0..table.fields.len()).filter(|&c| table.fields[c].name != "eigenvector_band2").collect();
+    let mut gapped = Dataset::new("gapped", rustgis_data::GeometryType::None, kept.iter().map(|&c| table.fields[c].clone()).collect());
+    gapped.push(None, kept.iter().map(|&c| rustgis_data::Value::Float(table.value(0, c).as_f64().unwrap())).collect());
+    assert_eq!(inverse(&gapped).unwrap_err(), "Inverse PCA: 'gapped' isn't a whole PCA report table: its eigenvector columns skip a band");
+
+    let mut nan = three_band_report();
+    nan["eigenvectors"][1][2] = Value::Null;
+    let result = finish_pca(&f, &nan.to_string());
+    assert_eq!(tables(&result).len(), 1);
+    assert_eq!(
+        result.messages,
+        [
+            "Principal Component Analysis: the report is in the table 'PC report'. Inverse PCA can't use it: some of its eigenvector values are empty"
+        ]
+    );
+
+    // A report already structured as a JSON object (not a JSON-encoded string) is also made into a table.
+    let (pca_spec, pca_meta) = spec_of(&pca_manifest("principal_component_analysis")).unwrap();
+    let pca_job = prepare_with(&pca_spec, &pca_meta, &f, &json!({"inputs": "dem;dem;dem", "output": "PC"})).unwrap();
+    let object_line = json!({"report": three_band_report()}).to_string();
+    let object_result = finish(&pca_job, &mut [], &[object_line], None);
+    assert_eq!(tables(&object_result).len(), 1);
+    assert_eq!(tables(&object_result)[0].features.len(), 3);
+
+    // Oversized reports (both from a wide 200-band table and pasted JSON text) are refused before
+    // native spawn, and PCA completion notes the size limit instead of offering Inverse PCA.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let wide_n = 200;
+        let mut wide_fields = vec![rustgis_data::Field::new("component", rustgis_data::FieldType::Integer)];
+        wide_fields
+            .extend((1..=wide_n).map(|b| rustgis_data::Field::new(format!("{EIGENVECTOR_COLUMN}{b}"), rustgis_data::FieldType::Double)));
+        let mut wide = Dataset::new("wide", rustgis_data::GeometryType::None, wide_fields);
+        for r in 0..wide_n {
+            let mut row = Vec::with_capacity(wide_n + 1);
+            row.push(rustgis_data::Value::Int(r as i64 + 1));
+            row.extend((0..wide_n).map(|c| rustgis_data::Value::Float(if r == c { 1.0 } else { 0.123456789 })));
+            wide.push(None, row);
+        }
+        let table_err = inverse(&wide).unwrap_err();
+        assert!(
+            table_err.contains(&format!("past the {MAX_PCA_REPORT_ARG}-byte argument limit")),
+            "expected arg-limit refusal for 200-band table, got: {table_err}"
+        );
+        let oversized_json = format!(r#"{{"eigenvectors":[[{}]]}}"#, "0.1,".repeat(MAX_PCA_REPORT_ARG / 4 + 10) + "0.1");
+        let json_err = prepare_with(&spec, &meta, &f, &json!({"inputs": "dem;dem;dem", "pca_report": oversized_json})).unwrap_err();
+        assert!(
+            json_err.contains(&format!("past the {MAX_PCA_REPORT_ARG}-byte argument limit")),
+            "expected arg-limit refusal for oversized JSON report, got: {json_err}"
+        );
+
+        let wide_vec: Vec<f64> = (0..wide_n).map(|_| 0.123456789).collect();
+        let wide_mat: Vec<Vec<f64>> = (0..wide_n).map(|_| wide_vec.clone()).collect();
+        let wide_report = json!({
+            "eigenvalues": vec![1.0; wide_n],
+            "explained_variances": vec![0.5; wide_n],
+            "cumulative_variances": vec![100.0; wide_n],
+            "eigenvectors": wide_mat,
+            "factor_loadings": wide_mat,
+        });
+        let wide_result = finish_pca(&f, &wide_report.to_string());
+        assert_eq!(tables(&wide_result).len(), 1);
+        assert!(
+            wide_result.messages.iter().any(|m| {
+                m.contains("Inverse PCA can't use it: its eigenvectors are")
+                    && m.contains(&format!("past the {MAX_PCA_REPORT_ARG}-byte argument limit"))
+            }),
+            "expected size-limit warning in PCA completion message, got: {:?}",
+            wide_result.messages
+        );
+    }
+}
+
 /// Panchromatic Sharpening's default output, one `UInt32` band of packed colour `0xAABBGGRR`,
 /// comes back as red, green, blue and alpha byte bands, exact: held as one band of 32-bit floats,
 /// its red byte was lost and it drew grey (#2594). A band of IDs or counts stays as written.
@@ -1294,6 +1708,7 @@ fn packed_colour_outputs_come_back_as_rgb_bands() {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     let returned = |tiff: &[u8]| {
@@ -1455,6 +1870,7 @@ fn a_json_read_from_a_tif_is_named_as_written() {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     let city = br#"{"type":"CityJSON","version":"2.0","CityObjects":{},"vertices":[]}"#;
@@ -1479,6 +1895,7 @@ fn a_vector_written_into_a_tif_comes_back_as_a_vector() {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     // As GeoLibre writes it, in longitude/latitude (here after a line break).
@@ -1617,6 +2034,7 @@ fn a_vector_output_with_no_features_is_said_and_not_added_as_a_table() {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     let said = ["Polygonize: the output 'PR' has no features, so no layer is added"];
@@ -1866,6 +2284,7 @@ fn reproject_job(epsg: Value) -> Job {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     }
 }
@@ -1985,6 +2404,7 @@ fn features_passed_without_geometry_keep_their_code_to_the_result() {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     stage(&f, "pts", Data::Vector, crs, &tf, &mut job, &mut Default::default()).unwrap();
@@ -2033,6 +2453,7 @@ fn unchanged_raster_outputs_move_without_copying() {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     // Unchanged GeoTIFF: reuses the exact same heap allocation and empties the source slot.
@@ -2076,6 +2497,7 @@ fn unchanged_raster_outputs_move_without_copying() {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     let asc = b"ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n3 4\n".to_vec();
@@ -2161,6 +2583,7 @@ fn polygons_job(file: &str) -> Job {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     }
 }
@@ -2617,6 +3040,7 @@ fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
         own: None,
         first: None,
         notes: vec![Note::plain("pts: 1 feature left out")],
+        tables: Vec::new(),
         staging: Some(Note::plain("staged")),
     };
     assert_eq!(finish(&job, &mut [], &[], None).messages, ["staged", "pts: 1 feature left out"]);
@@ -2903,6 +3327,7 @@ fn a_report_of_tables_of_different_widths_keeps_every_column() {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     // As the runner's `report_csv` writes it (1.8.3): fourteen model rows, then the terms, the
@@ -2918,6 +3343,12 @@ b,-1.42175201,0.12489157,-11.384000,4.1e-15,1.024146\n";
     for report in [format!("{model}{terms}"), format!("{model}{}", terms.replace("NaN", "")).replace('\n', "\r\n")] {
         check_glr_report(&job, &report);
     }
+    // With a table of the term block's name in the project, the block doesn't take it (#5183).
+    let held = Job { tables: vec!["glr report term".into()], ..job };
+    let r = finish(&held, &mut [("report.csv".into(), format!("{model}{terms}").into_bytes())], &[], None);
+    let Output::Layers(layers) = r.output else { panic!("expected tables") };
+    let [_, OutputLayer::Table(terms)] = layers.as_slice() else { panic!("{layers:?}") };
+    assert_eq!(terms.name, "glr report 2");
 }
 
 fn check_glr_report(job: &Job, report: &str) {
@@ -2989,8 +3420,8 @@ fn csv_blocks_split_only_where_the_width_changes_for_good() {
     let quoted_header = b"a,b\n1,2\n\"t\",\"x\",\"y\"\nq,3,4\n";
     assert_eq!(csv_blocks(quoted_header).unwrap(), [0..8, 8..quoted_header.len()]);
     // A later block whose first cell is empty, or names a table already added, is numbered.
-    assert_eq!(block_name("r", b",x,y\n", &(0..5), &["r".into()]), "r 2");
-    assert_eq!(block_name("r", b"t,x\n", &(0..4), &["r".into(), "r t".into()]), "r 3");
+    assert_eq!(block_name("r", b",x,y\n", &(0..5), &["r".into()], &[]), "r 2");
+    assert_eq!(block_name("r", b"t,x\n", &(0..4), &["r".into(), "r t".into()], &[]), "r 3");
     // A file of one width (a table output) reads as before: one table, nothing said.
     let job = Job {
         tool: "t".into(),
@@ -3002,6 +3433,7 @@ fn csv_blocks_split_only_where_the_width_changes_for_good() {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     let r = finish(&job, &mut [("out.csv".into(), ragged.to_vec())], &[], None);
@@ -3036,6 +3468,7 @@ fn non_finite_cells_are_emptied_only_in_columns_of_numbers() {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     let r = finish(&job, &mut [("out.csv".into(), latin1)], &[], None);
@@ -3080,6 +3513,7 @@ fn the_passes_over_a_staged_csv_stop_for_cancel() {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     let run = |asked: usize| {
@@ -3115,6 +3549,7 @@ fn a_split_report_says_its_emptied_values_once_and_lists_only_tables_read() {
         own: None,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     };
     let report = "a,b\nx,NaN\ny,2\nterm,c,d\nz,inf,1\nw,NaN,2\n";
@@ -3325,6 +3760,7 @@ fn parquet_job(own: Option<Crs>) -> Job {
         own,
         first: None,
         notes: Vec::new(),
+        tables: Vec::new(),
         staging: None,
     }
 }
@@ -4064,3 +4500,20 @@ const WKT_ALBERS: &str = r#"PROJCS["Albers_custom",GEOGCS["GCS_WGS_1984",DATUM["
 
 /// A custom Albers on the International 1924 ellipsoid with no TOWGS84 shift (ballpark identity).
 const WKT_ALBERS_INTL_NO_SHIFT: &str = r#"PROJCS["Albers_intl",GEOGCS["GCS_Unknown",DATUM["D_Unknown",SPHEROID["International_1924",6378388.0,297.0]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Albers"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",-54.0],PARAMETER["Standard_Parallel_1",-2.0],PARAMETER["Standard_Parallel_2",-22.0],PARAMETER["Latitude_Of_Origin",-12.0],UNIT["Meter",1.0]]"#;
+
+/// A split report's later table takes a number where the project already has a table of its name,
+/// which it would replace (#5183), and a quoted header cell is read whole.
+#[test]
+fn a_report_table_keeps_off_the_projects_tables() {
+    let name = |bytes: &[u8], tables: &[&str]| {
+        let tables: Vec<String> = tables.iter().map(|t| t.to_string()).collect();
+        block_name("r", bytes, &(0..bytes.len()), &["r".into()], &tables)
+    };
+    assert_eq!(name(b"term,x\n", &[]), "r term");
+    assert_eq!(name(b"term,x\n", &["R Term"]), "r 2");
+    let given = ["r".into(), "r Term".into()];
+    assert_eq!(block_name("r", b"term,x\n", &(0..7), &given, &[]), "r 3", "two blocks differing only in case");
+    assert_eq!(name(b"term,x\n", &["r term", "r 2"]), "r 3");
+    assert_eq!(name(b"\"term, label\",x\r\n", &[]), "r term, label");
+    assert_eq!(name(b"\"a \"\"b\"\"\",x\n", &[]), "r a \"b\"");
+}

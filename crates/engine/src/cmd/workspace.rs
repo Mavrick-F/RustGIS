@@ -203,7 +203,7 @@ pub fn commands() -> Vec<C> {
             r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "points": [[lon, lat], [lon, lat]] (the line crossed), "at"?: 0..1 along it, "width"?: metres}"#,
         ),
         C::new("profile.alongLine", "Profile Along a Line", "View › Profile Viewing", |s, p| {
-            let (lines, _) = selected_lines(s, p, false, Some(1))?;
+            let SelectedLines { lines, .. } = resolve_profile_lines(s, p, false)?;
             let first = lines.into_iter().next().ok_or("no line")?;
             profile(s, p, &first, "Profile Along a Line")
         }).read_ahead("Profile Along a Line", true, |s, p, _| Ok(profile_ahead(s, "profile.alongLine", p).into()))
@@ -212,15 +212,18 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "lines": line layer, "row"?: number (the first selected when omitted)}"#),
         C::new("profile.alongSelected", "Profile Along Selected Lines", "View › Profile Viewing", |s, p| {
             let (samples, clamped_samples) = profile_samples(p)?;
-            let (lines, unplaced) = selected_lines(s, p, true, None)?;
-            // The lines past the first 50 get no profile, and that is said (#1896).
-            if lines.len() > MAX_PROFILED_LINES {
-                s.notify(format!("Profile Along Selected Lines: the first {MAX_PROFILED_LINES} of the {} lines are profiled", lines.len()), false);
-            }
+            let SelectedLines { lines, total_usable, unplaced, .. } = resolve_profile_lines(s, p, true)?;
             let profiled: Vec<&[Coord]> = lines.iter().take(MAX_PROFILED_LINES).map(Vec::as_slice).collect();
             // The ground under all of them read once, and said once.
             let r = ground(s, p, &profiled, "Profile Along Selected Lines")?;
             let read: Vec<(Value, (usize, usize))> = profiled.iter().map(|l| profile_on(&r, samples, l)).collect::<Result<_, _>>()?;
+            // The lines past the first 50 get no profile, and that is said (#1896).
+            if total_usable > MAX_PROFILED_LINES {
+                s.notify_loss(
+                    rustgis_data::loss::LossCode::DroppedOverLimit,
+                    format!("Profile Along Selected Lines: the first {MAX_PROFILED_LINES} of the {total_usable} lines are profiled").into(),
+                );
+            }
             say_profile_samples(s, "Profile Along Selected Lines", clamped_samples);
             let of_all = read.iter().fold((0, 0), |(none, of), (_, n)| (none + n.0, of + n.1));
             let along = if read.len() == 1 { "the line" } else { "the lines" };
@@ -240,6 +243,7 @@ pub fn commands() -> Vec<C> {
             .view()
             .params(r#"{"layer"?: name|id (every visible feature layer when omitted)}"#),
         C::new("info.chart", "Chart a Layer", "Home › Inspect", super::info_chart::run)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Chart a Layer", false, |s, p, _| Ok(super::info_chart::chart_ahead(s, p).into()))
             .roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
@@ -284,13 +288,15 @@ pub fn commands() -> Vec<C> {
         C::new("offline.bringBack", "Bring Back Edits", "Data › Offline", super::field::bring_back)
             .roles(&[])
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
-            .params(r#"{"path"?: "*.rgisfield", "data"?: base64 of one, "legacyArea"?: "native User only: explicitly verified home offline area for an entirely ID-less legacy return; cannot override any present or incomplete identity"}"#),
+            .params(r#"{"path"?: "*.rgisfield", "data"?: base64 of one, "legacyArea"?: "native User only: explicitly verified home offline area for an entirely ID-less legacy return; cannot override any present or incomplete identity"}"#)
+            // Writes layer by layer, so one refused at a later layer has written those before.
+            .atomic(),
         C::new("offline.keepRows", "Keep Field Package Rows", "Data › Offline", super::field_changes::keep_rows)
             .read_ahead("Keep Field Package Rows", false, |s, _, _| Ok(super::field_changes::keep_ahead(s).into()))
             .roles(&[])
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view(),
-        C::new("offline.sync", "Sync", "Data › Offline", offline_sync).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"name": offline area}"#),
+        C::new("offline.sync", "Sync", "Data › Offline", offline_sync).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"name": offline area}"#).atomic(),
         C::new("offline.remove", "Remove", "Data › Offline", |s, p| {
             let n = ps(p, "name").ok_or("name is required")?;
             let ai = s.project.offline_areas.iter().position(|a| a.name.eq_ignore_ascii_case(n)).ok_or_else(|| format!("no offline area '{n}'"))?;
@@ -618,23 +624,7 @@ fn cross_section_path(p: &Value) -> Result<[Coord; 2], String> {
 fn profile_ahead(s: &Session, command: &str, p: &Value) -> Option<super::reads::ReadWork> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let layer = super::given_layer(s.map(), p, "layer")?.ok()?;
-        let input = super::workflows::Input::of_layer(layer).ok()?;
-        input.file()?;
-        // Each line as the command itself reads it, named as it says what it read.
-        let (name, paths): (&'static str, Vec<Vec<Coord>>) = match command {
-            "profile.create" => ("Create Profile", vec![points(p).ok()?]),
-            "profile.autoComplete" => ("Auto-complete Profile", vec![auto_complete_path(s, p).ok()?.to_vec()]),
-            "profile.crossSection" => ("Cross Section", vec![cross_section_path(p).ok()?.to_vec()]),
-            "profile.alongLine" => ("Profile Along a Line", selected_lines(s, p, false, Some(1)).ok()?.0),
-            "profile.alongSelected" => ("Profile Along Selected Lines", selected_lines(s, p, true, Some(MAX_PROFILED_LINES)).ok()?.0),
-            _ => return None,
-        };
-        let paths: Vec<&[Coord]> = paths.iter().map(Vec::as_slice).collect();
-        if paths.is_empty() || paths.iter().any(|path| path.iter().any(|c| !c.is_finite())) {
-            return None;
-        }
-        super::workflows::ground_ahead(input, super::workflows::Along::of(&paths), name)
+        profile_ahead_inner(s, command, p, true)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -643,10 +633,70 @@ fn profile_ahead(s: &Session, command: &str, p: &Value) -> Option<super::reads::
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn profile_ahead_inner(s: &Session, command: &str, p: &Value, pin_lines: bool) -> Option<super::reads::ReadWork> {
+    let layer = super::given_layer(s.map(), p, "layer")?.ok()?;
+    let input = super::workflows::Input::of_layer(layer).ok()?;
+    input.file()?;
+    // Each line as the command itself reads it, named as it says what it read.
+    let (name, paths): (&'static str, Vec<Vec<Coord>>) = match command {
+        "profile.create" => ("Create Profile", vec![points(p).ok()?]),
+        "profile.autoComplete" => ("Auto-complete Profile", vec![auto_complete_path(s, p).ok()?.to_vec()]),
+        "profile.crossSection" => ("Cross Section", vec![cross_section_path(p).ok()?.to_vec()]),
+        "profile.alongLine" | "profile.alongSelected" => {
+            let all = command == "profile.alongSelected";
+            let name = if all { "Profile Along Selected Lines" } else { "Profile Along a Line" };
+            let cap = if all { MAX_PROFILED_LINES } else { 1 };
+            if pin_lines {
+                let _ = rustgis_data::raster::crs::take_approximated();
+            }
+            let picked = selected_lines(s, p, all, cap, true).ok()?;
+            let converted = if pin_lines { rustgis_data::raster::crs::take_approximated() } else { Vec::new() };
+            let paths: Vec<&[Coord]> = picked.lines.iter().map(Vec::as_slice).collect();
+            if paths.is_empty() || paths.iter().any(|path| path.iter().any(|c| !c.is_finite())) {
+                return None;
+            }
+            let work = super::workflows::ground_ahead(input, super::workflows::Along::of(&paths), name)?;
+            if !pin_lines {
+                return Some(work);
+            }
+            if all
+                && let Some(n) = profile_lines(p).ok()
+                && let Some(l) = s.map().layer_by_name(n).filter(|l| l.geometry_type() == GeometryType::Polyline)
+                && let Some(remaining) = l.selection.get(picked.next_index..)
+                && !remaining.is_empty()
+            {
+                let mut tail = Vec::new();
+                tail.try_reserve_exact(remaining.len()).ok()?;
+                tail.extend_from_slice(remaining);
+                let features = l.dataset.features.clone();
+                let to = l.dataset.lonlat_conversion().ok()?;
+                return Some(work.with_beside(move || {
+                    count_remaining_lines(picked.lines, picked.total_usable, picked.unplaced, converted, &features, &to, &tail)
+                }));
+            }
+            return Some(work.with_beside(move || {
+                Ok::<_, String>(PinnedLines {
+                    lines: picked.lines,
+                    total_usable: picked.total_usable,
+                    unplaced: picked.unplaced,
+                    converted,
+                })
+            }));
+        }
+        _ => return None,
+    };
+    let paths: Vec<&[Coord]> = paths.iter().map(Vec::as_slice).collect();
+    if paths.is_empty() || paths.iter().any(|path| path.iter().any(|c| !c.is_finite())) {
+        return None;
+    }
+    super::workflows::ground_ahead(input, super::workflows::Along::of(&paths), name)
+}
+
 /// Whether the desktop app reads a file before profile `command` runs with `p` ([`profile_ahead`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn profile_reads_ahead(s: &Session, command: &str, p: &Value) -> bool {
-    profile_ahead(s, command, p).is_some()
+    profile_ahead_inner(s, command, p, false).is_some()
 }
 
 /// The elevation raster `layer` names under `paths`, as [`super::workflows::ground_along`] reads it
@@ -744,43 +794,133 @@ fn profile_on(r: &rustgis_data::raster::Raster, samples: usize, path: &[Coord]) 
     Ok((out, (prof.len() - zs.len(), prof.len())))
 }
 
+struct SelectedLines {
+    lines: Vec<Vec<Coord>>,
+    total_usable: usize,
+    unplaced: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    next_index: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PinnedLines {
+    lines: Vec<Vec<Coord>>,
+    total_usable: usize,
+    unplaced: usize,
+    converted: Vec<(String, String)>,
+}
+
+fn resolve_profile_lines(s: &mut Session, p: &Value, all: bool) -> Result<SelectedLines, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pinned) = super::reads::take_beside::<Result<PinnedLines, String>>(s) {
+        let PinnedLines { lines, total_usable, unplaced, converted } = pinned?;
+        s.crs_converted_elsewhere.extend(converted);
+        return Ok(SelectedLines { lines, total_usable, unplaced, next_index: 0 });
+    }
+    selected_lines(s, p, all, if all { MAX_PROFILED_LINES } else { 1 }, !all)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn count_remaining_lines(
+    lines: Vec<Vec<Coord>>,
+    mut total_usable: usize,
+    mut unplaced: usize,
+    mut converted: Vec<(String, String)>,
+    features: &rustgis_data::Features,
+    to: &rustgis_data::raster::Reprojection,
+    tail: &[usize],
+) -> Result<PinnedLines, String> {
+    let _ = rustgis_data::raster::crs::take_approximated();
+    let res = rustgis_data::raster::crs::on_worker(|| {
+        for (i, r) in tail.iter().enumerate() {
+            if i % 1024 == 0 {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            }
+            let Some(f) = features.row(*r) else { continue };
+            let Some(g) = f.geometry().filter(|g| matches!(g, Geometry::Line(_))) else { continue };
+            let Some(g) = rustgis_data::Dataset::converted_to_lonlat(to, g) else {
+                unplaced += 1;
+                continue;
+            };
+            if let Geometry::Line(parts) = &*g
+                && parts.iter().flatten().take(2).count() >= 2
+            {
+                total_usable += 1;
+            }
+        }
+        Ok::<_, String>(())
+    });
+    converted.extend(rustgis_data::raster::crs::take_approximated());
+    res?;
+    Ok(PinnedLines { lines, total_usable, unplaced, converted })
+}
+
 /// The chosen lines of the line layer `lines` names, in longitude/latitude, and how many of them
-/// were left out as a place of theirs can't be given there. Refused when none is left. When `limit`
-/// is given, stops once that many usable lines have been collected.
-fn selected_lines(s: &Session, p: &Value, all: bool, limit: Option<usize>) -> Result<(Vec<Vec<Coord>>, usize), String> {
+/// were left out as a place of theirs can't be given there. Refused when none is left. Collects at
+/// most `cap` line geometries; when `stop_at_cap` is true, stops once `cap` usable lines have been
+/// collected (leaving the tail for [`count_remaining_lines`] during read-ahead).
+fn selected_lines(s: &Session, p: &Value, all: bool, cap: usize, stop_at_cap: bool) -> Result<SelectedLines, String> {
     let n = profile_lines(p)?;
     let l =
         s.map().layer_by_name(n).filter(|l| l.geometry_type() == GeometryType::Polyline).ok_or_else(|| format!("no line layer '{n}'"))?;
-    let rows: Vec<usize> = match p.get("row").and_then(Value::as_u64) {
-        Some(r) if !all => vec![r as usize],
+    let one_row;
+    let rows: &[usize] = match p.get("row").and_then(Value::as_u64) {
+        Some(r) if !all => match usize::try_from(r) {
+            Ok(idx) => {
+                one_row = [idx];
+                &one_row
+            }
+            Err(_) => &[],
+        },
         _ if l.selection.is_empty() => return Err(format!("select lines in {n} first")),
-        _ if all => l.selection.clone(),
-        _ => l.selection.iter().take(1).copied().collect(),
+        _ if all => &l.selection,
+        _ => l.selection.first().map(std::slice::from_ref).unwrap_or(&[]),
     };
     // Sampled in longitude/latitude, whatever system the layer holds its coordinates in.
     let mut out: Vec<Vec<Coord>> = Vec::new();
+    let mut total_usable = 0usize;
     let mut unplaced = 0usize;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut next_index = 0usize;
     let to = l.dataset.lonlat_conversion().map_err(|e| format!("{n}: {e}"))?;
-    for f in rows.iter().filter_map(|r| l.dataset.features.row(*r)) {
-        if limit.is_some_and(|max| out.len() >= max) {
+    for (idx, r) in rows.iter().enumerate() {
+        if stop_at_cap && out.len() >= cap {
             break;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            next_index = idx + 1;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = idx;
+        let Some(f) = l.dataset.features.row(*r) else { continue };
         let Some(g) = f.geometry().filter(|g| matches!(g, Geometry::Line(_))) else { continue };
         let Some(g) = rustgis_data::Dataset::converted_to_lonlat(&to, g) else {
             unplaced += 1;
             continue;
         };
         if let Geometry::Line(parts) = &*g {
-            let v: Vec<Coord> = parts.iter().flatten().copied().collect();
-            if v.len() >= 2 {
-                out.push(v);
+            if out.len() < cap {
+                let v: Vec<Coord> = parts.iter().flatten().copied().collect();
+                if v.len() >= 2 {
+                    out.push(v);
+                    total_usable += 1;
+                }
+            } else if parts.iter().flatten().take(2).count() >= 2 {
+                total_usable += 1;
             }
         }
     }
     match (out.is_empty(), unplaced) {
         (true, 0) => Err("no usable lines".into()),
         (true, u) => Err(format!("no usable lines: {u} have a place that can't be given in longitude/latitude")),
-        (false, _) => Ok((out, unplaced)),
+        (false, _) => Ok(SelectedLines {
+            lines: out,
+            total_usable,
+            unplaced,
+            #[cfg(not(target_arch = "wasm32"))]
+            next_index,
+        }),
     }
 }
 
@@ -919,8 +1059,7 @@ pub fn diagnostics(s: &Session) -> Value {
         for l in &m.layers {
             layers += 1;
             features += l.dataset.features.len();
-            vertices =
-                vertices.saturating_add(l.dataset.features.rows().filter_map(|f| f.geometry()).map(|g| g.coord_count()).sum::<usize>());
+            vertices = vertices.saturating_add(l.dataset.features.rows().map(rustgis_data::RowRef::coord_count).sum::<usize>());
             pixels = pixels.saturating_add(
                 l.raster
                     .as_ref()
@@ -966,7 +1105,7 @@ pub fn infographic_of(s: &Session, only: Option<&str>) -> Value {
             .visible_rows()
             .iter()
             .enumerate()
-            .filter(|(r, v)| **v && l.dataset.features.geometry(*r).is_some_and(|g| g.extent().intersects(&own)))
+            .filter(|(r, v)| **v && l.dataset.features.row(*r).is_some_and(|f| f.extent().intersects(&own)))
             .map(|(r, _)| r)
             .collect();
         let numbers: Vec<Value> = l
@@ -1016,7 +1155,7 @@ fn snapshot(m: &mut rustgis_map::Map, e: &Extent) -> Result<rustgis_map::Map, St
         // The rows in the extent as columns, sharing the parts the extent takes whole (#4678).
         let mut inside = Vec::new();
         for (r, f) in l.dataset.features.rows().enumerate() {
-            if f.geometry().is_some_and(|g| g.extent().intersects(&own)) {
+            if f.has_geometry() && f.extent().intersects(&own) {
                 inside.try_reserve(1).map_err(|e| area_no_memory(&l.name, e))?;
                 inside.push(r);
             }
@@ -1198,22 +1337,27 @@ fn by_name(from: &[rustgis_data::Field], to: &[rustgis_data::Field]) -> Vec<Opti
     from.iter().map(|f| to.iter().position(|t| t.name.eq_ignore_ascii_case(&f.name))).collect()
 }
 
-/// Whether rows `a` and `b` hold the same place and the same value in each of `a`'s fields, `map[i]`
+/// Whether rows `a` and `b` hold the same place, the same heights and measures, and the same value in each of `a`'s fields, `map[i]`
 /// being `a`'s field `i` in `b`. A field of `a` that `b` hasn't is passed over, or, when `strict`,
 /// the same only while Null.
 fn same_on(a: rustgis_data::RowRef<'_>, b: rustgis_data::RowRef<'_>, map: &[Option<usize>], strict: bool) -> bool {
-    a.geometry() == b.geometry()
+    same_shape(a, b)
         && a.values().enumerate().all(|(i, v)| match map.get(i).copied().flatten() {
             Some(j) => b.value(j) == v,
             None => !strict || v == rustgis_data::Value::Null,
         })
 }
 
+/// Whether rows `a` and `b` hold the same place with the same heights and measures.
+fn same_shape(a: rustgis_data::RowRef<'_>, b: rustgis_data::RowRef<'_>) -> bool {
+    a.geometry() == b.geometry() && a.zm() == b.zm()
+}
+
 /// Copies edits made to an offline area (in its offline map, if open) back to its source map by
-/// feature id: changed and new features update the source, deleted ones are removed from it.
-/// A feature changed in the source too since the last sync takes the area's version (or its
-/// deletion), and is reported with a warning, as is an offline edit to a feature since deleted
-/// from the source.
+/// feature id: the values and shapes changed there and new features update the source, deleted ones
+/// are removed from it. A value or shape changed in the source too since the last sync takes the
+/// area's version (or its deletion), and is reported with a warning, as is an offline edit to a
+/// feature since deleted from the source.
 /// Then the area is refreshed from the source.
 fn offline_sync(s: &mut Session, p: &Value) -> CmdResult {
     let n = ps(p, "name").ok_or("name is required")?;
@@ -1244,25 +1388,28 @@ pub(crate) fn sync_error(layer: &str, e: String) -> String {
 /// Each conflict's losing version is kept on the area ([`keep_conflicts`]), named by `package`, the
 /// field package that brought `edited` (empty for a sync).
 pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, package: &str) -> CmdResult {
-    // The features whose heights and measures a shape from the area replaced: the area's copy
-    // is in x and y. Said however the sync ends: run by a plugin, one that fails on a later
-    // layer keeps what it wrote to the layers before.
+    // The features that lost their heights and measures to a shape from the area without any, and
+    // the versions that lost. A sync that fails is undone whole, so it has none to say or keep.
     let mut drops = rustgis_data::ZmDrops::default();
+    let mut lost = Vec::new();
     let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
-    let done = sync_area_counting(s, ai, edited, package, &mut drops);
+    let done = sync_area_counting(s, ai, edited, package, &mut drops, &mut lost)?;
+    keep_conflicts(s, ai, lost);
     if let Some(said) = drops.note(&format!("Offline area '{name}'")) {
         s.say(said);
     }
-    done
+    Ok(done)
 }
 
-/// [`sync_area`], counting into `drops` the features whose heights and measures it dropped.
+/// [`sync_area`], counting into `drops` the features whose heights and measures it dropped, and
+/// adding to `lost` the versions it replaced or left out.
 fn sync_area_counting(
     s: &mut Session,
     ai: usize,
     edited: &rustgis_map::Map,
     package: &str,
     drops: &mut rustgis_data::ZmDrops,
+    lost: &mut Vec<AreaConflict>,
 ) -> CmdResult {
     let area = s.project.offline_areas.get(ai).cloned().ok_or("no such area")?;
     let offline_map = offline_map_index(&s.project, &area);
@@ -1284,8 +1431,6 @@ fn sync_area_counting(
     // deletion) replaced, and features changed offline whose edits a deletion in the source
     // dropped, as "layer #id".
     let (mut conflicts, mut dropped) = (Vec::new(), Vec::new());
-    // The versions that lost, kept on the area.
-    let mut lost = Vec::new();
     let tag = |layer: &str, id: u64| format!("{layer} #{id}");
     if let Some(src) = s.project.maps.get_mut(si) {
         for ol in &edited.layers {
@@ -1293,6 +1438,7 @@ fn sync_area_counting(
             // Layers removed from either side since the download are left alone.
             let Some(sl) = src.layers.iter_mut().find(|l| l.id == ol.id && !l.is_raster()) else { continue };
             let (lname, sl_id) = (sl.name.clone(), sl.id);
+            let lost_before = lost.len();
             // Compared and merged in longitude/latitude, as a package returns its features, whatever
             // system the source, its last synced copy or the package hold them in; the source is
             // written back in its own, its unchanged places as stored (`results_from_lonlat`).
@@ -1363,17 +1509,19 @@ fn sync_area_counting(
                 None => base.get(&fid).is_some_and(|b| same_on(now, *b, &to_base, true)),
             };
             // Changed in the source since the last sync, in the fields it shares with the area: a
-            // field the last synced copy lacks (added on both sides since) counts as Null there.
-            let changed_at_home = |x: rustgis_data::RowRef<'_>| {
+            // field the last synced copy lacks (added on both sides since) counts as Null there. Its
+            // shape, heights and measures included, is asked for apart: the area's version doesn't
+            // always replace it.
+            let values_changed_at_home = |x: rustgis_data::RowRef<'_>| {
                 base.get(&x.id()).is_some_and(|b| {
-                    b.geometry() != x.geometry()
-                        || to_source.iter().enumerate().any(|(i, j)| {
-                            j.is_some_and(|j| {
-                                to_base.get(i).copied().flatten().map_or(rustgis_data::ValueRef::Null, |k| b.value(k)) != x.value(j)
-                            })
+                    to_source.iter().enumerate().any(|(i, j)| {
+                        j.is_some_and(|j| {
+                            to_base.get(i).copied().flatten().map_or(rustgis_data::ValueRef::Null, |k| b.value(k)) != x.value(j)
                         })
+                    })
                 })
             };
+            let shape_changed_at_home = |x: rustgis_data::RowRef<'_>| base.get(&x.id()).is_some_and(|b| !same_shape(*b, x));
             // The source's fields the area hasn't (added there since): a deletion offline loses their
             // values too.
             let source_only: Vec<usize> = (0..sl.dataset.fields.len()).filter(|j| !to_source.contains(&Some(*j))).collect();
@@ -1392,9 +1540,7 @@ fn sync_area_counting(
                         .features
                         .rows()
                         .zip(lonlat.features.rows())
-                        .find(|(o, l)| {
-                            o.geometry().is_some() && l.geometry().is_none() && (had.contains(&o.id()) || now_ids.contains(&o.id()))
-                        })
+                        .find(|(o, l)| o.has_geometry() && !l.has_geometry() && (had.contains(&o.id()) || now_ids.contains(&o.id())))
                         .map(|(o, _)| o.id())
                 {
                     return Err(sync_error(
@@ -1421,20 +1567,16 @@ fn sync_area_counting(
                 let keep = !had.contains(&x.id()) || now_ids.contains(&x.id());
                 // Deleted offline but changed in the source meanwhile, a value in a field only the
                 // source has included.
-                if !keep && (changed_at_home(x) || source_only.iter().any(|&j| x.value(j) != rustgis_data::Value::Null)) {
+                if !keep
+                    && (values_changed_at_home(x)
+                        || shape_changed_at_home(x)
+                        || source_only.iter().any(|&j| x.value(j) != rustgis_data::Value::Null))
+                {
                     conflicts.push(tag(&lname, x.id()));
                     // The map's feature lost: every value it held, and its shape.
                     let values =
                         home_fields.iter().zip(x.values()).filter(|(_, v)| !v.is_null()).map(|(f, v)| (f.name.clone(), v.to_value()));
-                    lost.push(conflict(
-                        package,
-                        sl_id,
-                        &lname,
-                        x.id(),
-                        ConflictKind::Deleted,
-                        values.collect(),
-                        Some(x.geometry().cloned()),
-                    ));
+                    lost.push(conflict(package, sl_id, &lname, x.id(), ConflictKind::Deleted, values.collect(), Some(x.shape())));
                 }
                 keep
             });
@@ -1459,32 +1601,51 @@ fn sync_area_counting(
                     let differs = row.and_then(|r| sl.dataset.features.row(r)).map(|x| !same_on(f, x, &to_source, false));
                     match (row, differs) {
                         (Some(r), Some(true)) if changed_offline => {
-                            if let Some(x) = sl.dataset.features.row(r).filter(|x| changed_at_home(*x)) {
-                                conflicts.push(tag(&lname, fid));
-                                // The map's values the area's version replaces, and its shape when that
-                                // changes too.
-                                let values = to_source
+                            // Only a shape that differs is written, and not one the area left as it
+                            // was given it: where the feature is, and its heights, are then the
+                            // map's own, changed there since.
+                            let writes_shape = base.get(&fid).is_none_or(|b| !same_shape(*b, f))
+                                && sl.dataset.features.row(r).is_some_and(|x| !same_shape(x, f));
+                            // Likewise for values: only those changed offline are written, each with
+                            // whether the map changed it too (which makes it a conflict).
+                            let given = base.get(&fid);
+                            let writes: Vec<(usize, usize, bool)> = to_source
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, j)| {
+                                    let (j, x) = ((*j)?, sl.dataset.features.row(r)?);
+                                    let was = given
+                                        .and_then(|b| to_base.get(i).copied().flatten().map(|k| b.value(k)))
+                                        .unwrap_or(rustgis_data::ValueRef::Null);
+                                    (f.value(i) != was && x.value(j) != f.value(i)).then(|| (i, j, x.value(j) != was))
+                                })
+                                .collect();
+                            if let Some(x) = sl.dataset.features.row(r) {
+                                // The map's own changes the area's version replaces. A value or shape
+                                // the map left as it was synced isn't lost: the area changed it.
+                                let values: Vec<_> = writes
                                     .iter()
-                                    .enumerate()
-                                    .filter_map(|(i, j)| j.map(|j| (j, f.value(i))))
-                                    .filter(|(j, new)| x.value(*j) != *new)
-                                    .filter_map(|(j, _)| sl.dataset.fields.get(j).map(|h| (h.name.clone(), x.value(j).to_value())))
+                                    .filter(|(.., at_home)| *at_home)
+                                    .filter_map(|(_, j, _)| sl.dataset.fields.get(*j).map(|h| (h.name.clone(), x.value(*j).to_value())))
                                     .collect();
-                                let shape = (x.geometry() != f.geometry()).then(|| x.geometry().cloned());
-                                lost.push(conflict(package, sl_id, &lname, fid, ConflictKind::Replaced, values, shape));
-                            }
-                            // Only a shape that differs is written: a feature whose values alone
-                            // changed in the area keeps its shape, heights and measures and all.
-                            if sl.dataset.features.geometry(r) != f.geometry() {
-                                sl.dataset.features.set_geometry(r, f.geometry().cloned(), drops);
-                            }
-                            for (i, j) in to_source.iter().enumerate() {
-                                if let Some(j) = *j {
-                                    sl.dataset.features.set_value(r, j, f.value(i).to_value());
+                                let shape = (writes_shape && shape_changed_at_home(x)).then(|| x.shape());
+                                if !values.is_empty() || shape.is_some() {
+                                    conflicts.push(tag(&lname, fid));
+                                    lost.push(conflict(package, sl_id, &lname, fid, ConflictKind::Replaced, values, shape));
                                 }
                             }
-                            written.insert(fid);
-                            updated += 1;
+                            if writes_shape {
+                                sl.dataset.features.set_shape(r, f.shape(), drops);
+                            }
+                            for &(i, j, _) in &writes {
+                                sl.dataset.features.set_value(r, j, f.value(i).to_value());
+                            }
+                            // Counted only when the sync changes the map: a value or shape it already
+                            // has isn't written.
+                            if writes_shape || !writes.is_empty() {
+                                written.insert(fid);
+                                updated += 1;
+                            }
                         }
                         // Changed offline but deleted from the source meanwhile: left deleted, and
                         // reported.
@@ -1505,7 +1666,7 @@ fn sync_area_counting(
                                 })
                                 .map(|(_, (h, v))| (h.name.clone(), v.to_value()))
                                 .collect();
-                            let shape = was.is_none_or(|b| b.geometry() != f.geometry()).then(|| f.geometry().cloned());
+                            let shape = was.is_none_or(|b| !same_shape(*b, f)).then(|| f.shape());
                             lost.push(conflict(package, sl_id, &lname, fid, ConflictKind::Dropped, values, shape));
                         }
                         _ => {}
@@ -1524,7 +1685,7 @@ fn sync_area_counting(
                         }
                     }
                     at.insert(id, sl.dataset.features.len());
-                    sl.dataset.features.push_parts(id, f.geometry().cloned(), attrs);
+                    sl.dataset.features.push_row(rustgis_data::Feature::with_shape(id, f.shape(), attrs));
                     written.insert(id);
                     added += 1;
                 }
@@ -1533,14 +1694,17 @@ fn sync_area_counting(
                 // Its own coordinates back while the merge is converted (and kept, should that fail):
                 // the features it left as they were stay as stored, only those it wrote are converted.
                 let merged = std::mem::replace(&mut sl.dataset, own);
-                sl.dataset = sl.dataset.merged_from_lonlat(merged, &written).map_err(|e| sync_error(&ol.name, e))?;
+                sl.dataset = sl.dataset.merged_from_lonlat(merged, &written).map_err(|e| {
+                    // The layer is as it was, so nothing in it lost.
+                    lost.truncate(lost_before);
+                    sync_error(&ol.name, e)
+                })?;
             }
             sl.selection.clear();
             sl.touch_geometry();
         }
     }
     renew_area(s, ai, si, offline_map, next_generation)?;
-    keep_conflicts(s, ai, lost);
     // Never silent: say which features lost an edit, so they can be checked (Undo puts the
     // source's versions back, and Data › Offline › Conflicts shows the versions that lost).
     let listed = |ids: &[String]| {
@@ -1586,8 +1750,8 @@ fn area_index(s: &Session, p: &Value) -> Result<usize, String> {
 }
 
 /// Conflict `c`, the `i`th of its area, as `offline.conflicts` lists it: its values as JSON, and
-/// the shape that lost as GeoJSON (null for none, or for one with a coordinate that isn't a number)
-/// when the shape lost.
+/// the shape that lost as GeoJSON with its heights (null for none, or for one with a coordinate that
+/// isn't a number) when the shape lost, its vertices' measures beside it as `m`.
 fn conflict_json(i: usize, c: &AreaConflict) -> Value {
     let values: serde_json::Map<String, Value> = c.values.iter().map(|(n, v)| (n.clone(), v.to_json())).collect();
     let mut out = json!({
@@ -1604,8 +1768,13 @@ fn conflict_json(i: usize, c: &AreaConflict) -> Value {
         && let Some(o) = out.as_object_mut()
     {
         // A shape with a coordinate that isn't a number has no GeoJSON: null, counted by the caller.
-        let shape = c.geometry.as_ref().filter(|g| g.is_finite()).map_or(Value::Null, rustgis_data::io::geometry_to_geojson);
+        let lost = c.lost_shape().ok().flatten().filter(|s| s.geometry().is_finite());
+        let shape = lost.as_ref().map_or(Value::Null, |s| rustgis_data::io::geometry_to_geojson_with(s.geometry(), s.zm()));
         o.insert("geometry".into(), shape);
+        // GeoJSON has no place for measures: a list beside it, `null` for a vertex without one.
+        if let Some(m) = &c.m {
+            o.insert("m".into(), json!(m));
+        }
     }
     out
 }
@@ -1620,8 +1789,14 @@ pub(crate) fn conflict(
     feature: u64,
     kind: ConflictKind,
     values: Vec<(String, rustgis_data::Value)>,
-    shape: Option<Option<rustgis_data::Geometry>>,
+    shape: Option<Option<rustgis_data::Shape>>,
 ) -> AreaConflict {
+    let lost = shape.is_some();
+    let (geometry, zm) = shape.flatten().map_or((None, None), |shape| {
+        let (geometry, zm) = shape.into_parts();
+        (Some(geometry), zm)
+    });
+    let (z, m) = rustgis_data::PerVertex::lists(zm.as_ref());
     AreaConflict {
         at: now(),
         package: package.to_string(),
@@ -1630,8 +1805,10 @@ pub(crate) fn conflict(
         feature,
         kind,
         values,
-        shape: shape.is_some(),
-        geometry: shape.flatten(),
+        shape: lost,
+        geometry,
+        z: z.map(rustgis_data::PerVertex::into_owned),
+        m: m.map(rustgis_data::PerVertex::into_owned),
     }
 }
 
@@ -1639,9 +1816,7 @@ pub(crate) fn conflict(
 /// on the area after those kept before, so they can be looked at after the notice has gone (the
 /// command's Undo takes them away again, with its changes).
 pub(crate) fn keep_conflicts(s: &mut Session, ai: usize, found: Vec<AreaConflict>) {
-    if !found.is_empty()
-        && let Some(a) = s.project.offline_areas.get_mut(ai)
-    {
+    if let Some(a) = s.project.offline_areas.get_mut(ai) {
         a.conflicts.extend(found.into_iter().map(std::sync::Arc::new));
     }
 }

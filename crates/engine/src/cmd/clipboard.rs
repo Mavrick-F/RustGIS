@@ -48,6 +48,7 @@ pub fn commands() -> Vec<C> {
             .key("Mod+X")
             .when(super::design::need_editable_selection),
         C::new("edit.paste", "Paste", "Edit › Clipboard", paste)
+            .scoped_read(crate::ScopedRead::Surface)
             .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
             .inputs(paste_inputs)
             .roles(&[])
@@ -144,11 +145,16 @@ fn copy(s: &mut Session) -> CmdResult {
     let n = data.features.len();
     let (text, unplaced, changing) = copied_text(&data)?;
     let renamed = rustgis_data::io::geojson_names_note(&data, "Copied text");
+    // The clipboard keeps the measures its text has no place for.
+    let without_zm = rustgis_data::zm_left_out_note([&data], "Copied text", rustgis_data::ZmHeld::Heights);
     let layer = l.name.clone();
     s.copied_text = Some((text_mark(&text), data.polygon_on_left));
     s.clipboard = Some(Clipboard { data });
     s.notify(format!("Copied {n} features from {layer}"), false);
     if let Some(note) = renamed {
+        s.say(note);
+    }
+    if let Some(note) = without_zm {
         s.say(note);
     }
     if let Some(note) = rustgis_data::unplaced_note("Copied text", &layer, unplaced) {
@@ -247,7 +253,7 @@ fn held_source(s: &Session, p: &Value) -> Result<(u32, Dataset, rustgis_data::lo
     let mut drops = rustgis_data::ZmDrops::default();
     if !steps.is_empty() {
         for r in 0..src.features.len() {
-            let fits = src.features.row(r).and_then(|x| x.geometry()).is_some_and(|g| want == GeometryType::None || g.kind() == want);
+            let fits = src.features.row(r).and_then(rustgis_data::RowRef::kind).is_some_and(|k| want == GeometryType::None || k == want);
             let Some(Some(shape)) = fits.then(|| src.features.set_shape(r, None, &mut drops)).flatten() else {
                 placed.push(true);
                 continue;
@@ -299,7 +305,7 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     // Ids for every feature the layer takes (one of another shape is left out below), above every id
     // it has or keeps new rows above, refused before anything changes when they would run past the
     // largest id.
-    let taking = src.features.rows().filter(|r| !r.geometry().is_some_and(|g| want != GeometryType::None && g.kind() != want)).count();
+    let taking = src.features.rows().filter(|r| !r.kind().is_some_and(|k| want != GeometryType::None && k != want)).count();
     let mut next = l
         .dataset
         .features

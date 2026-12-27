@@ -111,6 +111,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("raster.change", json!({"before": dem, "after": "dem_later", "method": "difference"})),
         ("raster.index", json!({"layer": dem, "index": "ndvi", "nir": 1, "red": 1})),
         ("raster.process", json!({"layer": dem, "operation": "resample", "factor": 4})),
+        ("raster.process", json!({"layer": dem, "operation": "clip", "polygon": "Squares"})),
         ("imagery.mosaic", json!({"name": "Valley"})),
         ("raster.rasterize", json!({"layer": "Squares", "field": "name", "cellSize": 0.0005, "path": out("burned.tif")})),
         ("raster.mosaic", json!({"inputs": ["dem_later", out("tile.tif"), dem], "path": out("mosaic.tif")})),
@@ -648,6 +649,8 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     read(&s, "info.chart", &json!({"layer": "Cities", "group": "adm0name", "statistic": "sum", "field": "pop_max", "scope": "view"}));
     // The whole layer, with no rows to mark: it looks at Cancel as it tallies them.
     read(&s, "info.chart", &json!({"layer": "Cities", "group": "adm0name"}));
+    read(&s, "data.profile", &json!({"layer": "Cities"}));
+    read(&s, "data.explore", &json!({"layer": "Cities"}));
     read(&s, "data.similar", &json!({"layer": "Cities", "row": 0, "fields": ["pop_max"], "count": 2}));
     // Network routing builds the graph and searches off the UI thread, checking Cancel throughout.
     let river_ends = s
@@ -718,6 +721,24 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     read(&s, "layer.sizeBy", &json!({"layer": "Cities", "field": "pop_max"}));
     // Selecting by radius measures the drawn features of every selectable layer on that queue too.
     read(&s, "select.byRadius", &json!({"lon": 10.0, "lat": 45.0, "radius": 100_000}));
+    // Attribute selection and filtered Select All / Switch Selection evaluate queries and display
+    // filters off the window thread too (#5847).
+    {
+        let mut filtered = Session::new(s.project.clone());
+        let id = filtered.map().layer_by_name("Cities").unwrap().id;
+        let l = filtered.map_mut().layer_mut(id).unwrap();
+        l.definition_query = Some("pop_max >= 0".into());
+        l.display_filters = vec![rustgis_map::effects::DisplayFilter {
+            name: "Populous".into(),
+            min_scale: None,
+            max_scale: None,
+            where_: "pop_max >= 0".into(),
+        }];
+        l.selection = vec![0];
+        read(&filtered, "select.all", &json!({"layer": "Cities"}));
+        read(&filtered, "select.switch", &json!({"layer": "Cities"}));
+        read(&filtered, "select.byAttributes", &json!({"layer": "Cities", "where": "pop_max >= 0", "mode": "add"}));
+    }
     // A QGIS style's raster image marker: the image is read on that queue, Cancel looked at before it
     // (the style file's one read and its XML's one parse don't look; #2620).
     image::RgbImage::from_pixel(4, 4, image::Rgb([200, 30, 30])).save(out("pin.png")).unwrap();
@@ -855,11 +876,13 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("a5Aggregate", json!({"system": "H3", "input": "Cities", "resolution": 3})),
         ("a5Grid", json!({"system": "H3", "resolution": 3, "area": "Input Layer", "input": "Countries"})),
         ("joinField", json!({"target": "Cities", "joinTable": "ranks", "targetField": "name", "joinField": "name"})),
+        ("setValuesToNull", json!({"input": "Cities", "values": "1"})),
         ("merge", json!({"inputs": ["Countries", "Squares"], "attributes": true})),
         ("polygonToLine", json!({"input": "Countries"})),
         ("featureEnvelopeToPolygon", json!({"input": "Countries"})),
         ("splitLineAtVertices", json!({"input": "Rivers"})),
         ("unsplitLine", json!({"input": "Rivers"})),
+        ("bendLines", json!({"input": "Rivers"})),
         ("exportFeatures", json!({"input": "Cities", "where": "pop_max > 0"})),
         ("checkGeometry", json!({"input": "Countries"})),
         ("repairGeometry", json!({"input": "Countries"})),

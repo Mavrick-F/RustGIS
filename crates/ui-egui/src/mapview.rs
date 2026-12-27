@@ -40,6 +40,25 @@ struct Key {
     map: u64,
 }
 
+/// Where `labels.lock` turned Lock on: the map, the revision after it, and its camera then.
+#[derive(Clone, Copy)]
+struct LockPressed {
+    map: u64,
+    rev: u64,
+    camera: Camera,
+}
+
+/// Quantises `cam` for frame cache keys and pressed-view matching.
+fn quantised_camera(cam: Camera) -> (i64, i64, i64, i64, i64) {
+    (
+        (cam.center.x * 100.0) as i64,
+        (cam.center.y * 100.0) as i64,
+        (cam.res * 1000.0) as i64,
+        (cam.bearing * 1000.0) as i64,
+        (cam.pitch * 1000.0) as i64,
+    )
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum DragKind {
     Pan,
@@ -91,6 +110,39 @@ enum DragKind {
         /// The scan it was grabbed on ([`crate::analysispane::georef_drag_target`]): another by the release ends the drag.
         target: Option<(u64, u64, bool, usize)>,
     },
+    /// Moving or scaling the scan Move Scan is on for (#5876): what was grabbed, the box it lay over and the place pressed,
+    /// and the scan ([`crate::analysispane::georef_drag_target`]), which another by the release ends the drag of. It ends on
+    /// release, which lays the scan over the box the drag made.
+    MoveScan {
+        grab: crate::georefscan::Grab,
+        /// The box it lay over, and where its corners were on the screen, when the press landed at `from`.
+        start: [f64; 4],
+        quad: [Pos2; 4],
+        from: Pos2,
+        /// The view it was grabbed in: the corners are on its screen, so another view (a wheel zoom, the arrow keys) drops the drag.
+        view: (rustgis_engine::map::Camera, Rect),
+        layer: u32,
+        target: Option<(u64, u64, bool, usize)>,
+    },
+}
+
+/// The corners of the box a scan lies over, on the screen: none when one can't be placed (off the globe's near side).
+fn scan_quad(app: &RustGisApp, rect: Rect, bbox: [f64; 4]) -> Option<[Pos2; 4]> {
+    let c = crate::georefscan::corners(bbox);
+    Some([
+        lonlat_to_screen(app, rect, c[0])?,
+        lonlat_to_screen(app, rect, c[1])?,
+        lonlat_to_screen(app, rect, c[2])?,
+        lonlat_to_screen(app, rect, c[3])?,
+    ])
+}
+
+/// What a press at `at` grabs of the scan Move Scan is on for (#5876): the scan, what of it, the box it lies over and where
+/// its corners are on the screen.
+fn scan_grab(app: &RustGisApp, rect: Rect, at: Pos2) -> Option<(u32, crate::georefscan::Grab, [f64; 4], [Pos2; 4])> {
+    let (layer, bbox) = crate::analysispane::georef_move_active(app)?;
+    let quad = scan_quad(app, rect, bbox)?;
+    Some((layer, crate::georefscan::grab_at(quad, at)?, bbox, quad))
 }
 
 /// Graphic shapes drawn by dragging rather than clicking.
@@ -126,6 +178,8 @@ pub struct Popup {
     since: web_time::Instant,
     pixel_read: Option<crate::Slot<Result<rustgis_engine::cmd::reads::Read, String>>>,
     pixel_control: std::sync::Arc<rustgis_engine::analysis::control::Control>,
+    /// The area it was last drawn in: another result is another area.
+    area: Option<egui::Id>,
 }
 
 /// Non-owning identity of a layer shown in an open Identify popup: `rows` is a `Weak` handle so
@@ -208,6 +262,7 @@ impl Popup {
             since: web_time::Instant::now(),
             pixel_read: None,
             pixel_control: rustgis_engine::analysis::control::Control::stoppable(),
+            area: None,
         }
     }
 
@@ -606,6 +661,23 @@ pub struct MapView {
     /// Per-map tile-label lock notice state (#4607, #5115), keyed by `Map::instance_id()` and
     /// pruned to live maps ([`say_locked_tile_labels_for`]).
     lock_tiles: std::collections::HashMap<u64, LockTilesState>,
+    /// Maps that were locked as their project opened (`Map::instance_id`), and since when (s) each
+    /// has held the lock back for the rows of its labelled layers ([`lock_waits_for_rows`]).
+    lock_waits: std::collections::HashMap<u64, Option<f64>>,
+    /// A frame was shown that may not take the lock (drawn while the map moves, or before its rows
+    /// are in): the first frame that may is drawn though nothing else changed.
+    lock_owed: bool,
+    split_lock_owed: bool,
+    /// The main map is moving or playing an animation: kept apart from its row wait so a linked
+    /// split map defers only for motion that can move it.
+    lock_moving: bool,
+    /// Frames drawn now may not take a lock: the map moves or waits for rows.
+    lock_deferred: bool,
+    /// Where the frame on screen placed its labels while Lock was off, and what it was a frame of:
+    /// Lock pressed on that view keeps them ([`lock_pressed_view`]).
+    lock_candidate: Option<(Key, rustgis_engine::map::LabelDisplay, rustgis_engine::render::LockCandidate)>,
+    /// Where `labels.lock` last turned Lock on ([`lock_pressed_view`]).
+    lock_pressed: Option<LockPressed>,
     /// The change (revision, camera and size) whose frame waits for streamed reads still on their
     /// way, and since when ([`STREAM_WAIT_S`]).
     stream_wait: Option<(StreamWait, f64)>,
@@ -741,6 +813,13 @@ impl Default for MapView {
             motion_frame: Default::default(),
             motion_dropped: false,
             lock_tiles: std::collections::HashMap::new(),
+            lock_waits: Default::default(),
+            lock_owed: false,
+            split_lock_owed: false,
+            lock_moving: false,
+            lock_deferred: false,
+            lock_candidate: None,
+            lock_pressed: None,
             stream_wait: None,
             stream_waiting: false,
             change_waiting: false,
@@ -781,6 +860,22 @@ impl MapView {
         }
     }
 
+    /// Lets go of the wait a map opened with Lock on had for its rows.
+    pub(crate) fn forget_lock_wait(&mut self, map: u64) {
+        self.lock_waits.remove(&map);
+    }
+
+    /// Records where `labels.lock` turned Lock on, so [`lock_pressed_view`] keeps that view's
+    /// labels even if navigation moves the camera before the next paint.
+    pub(crate) fn note_lock_pressed(&mut self, map: u64, rev: u64, camera: Camera) {
+        self.lock_pressed = Some(LockPressed { map, rev, camera });
+    }
+
+    /// Drops any recorded `labels.lock` press.
+    pub(crate) fn clear_lock_pressed(&mut self) {
+        self.lock_pressed = None;
+    }
+
     /// Retire old drawings before any of them can report errors for a replacement project.
     fn follow_project(&mut self, opened: u64) {
         if self.project.is_some_and(|p| p != opened) {
@@ -802,6 +897,13 @@ impl MapView {
             self.attribution.clear();
             self.tile_errors.clear();
             self.lock_tiles.clear();
+            self.lock_waits.clear();
+            self.lock_owed = false;
+            self.split_lock_owed = false;
+            self.lock_moving = false;
+            self.lock_deferred = false;
+            self.lock_candidate = None;
+            self.lock_pressed = None;
             self.drape = Default::default();
             // With their relays: what the old project's frames approximated on workers isn't the
             // new one's. The drape's mesh builds still take turns with the old project's.
@@ -1253,7 +1355,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     // Read before the cache was cleared (a sign-out), a picture goes with it: checked on every
     // frame, whatever is shown (a view with no map frame, a catalog or a layout included).
     app.map.pictures.forget_if_cleared(rustgis_engine::render::rustgis_tiles::cache::clears());
-    app.map.follow_project(app.session.opened);
+    follow_opened(app);
     let t = Tokens::get(ui.ctx());
     crate::modeldesigner::follow_view(app);
     // A shell with its own interface (the touch interface) switches views itself.
@@ -1266,17 +1368,20 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     // A shape held while the map isn't shown never sees its release: it is let go.
     if app.mb.shown() {
         app.map.cancel_graphic_drags();
+        refresh_lock_motion(app, ui.ctx(), false, false);
         crate::modeldesigner::show(app, ui);
         return;
     }
     // A layout in a window of its own leaves the view to the map.
     if app.session.active_layout.is_some() && !crate::layoutview::detached(app) {
         app.map.cancel_graphic_drags();
+        refresh_lock_motion(app, ui.ctx(), false, false);
         crate::layoutview::show(app, ui);
         return;
     }
     if app.ws.catalog_view {
         app.map.cancel_graphic_drags();
+        refresh_lock_motion(app, ui.ctx(), false, false);
         egui::Frame::NONE.inner_margin(egui::Margin::same(16)).show(ui, |ui| crate::workspacepanes::catalog_view(app, ui, &t));
         return;
     }
@@ -1375,10 +1480,22 @@ fn paint_split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect,
     }
     let ppp = ui.ctx().pixels_per_point();
     let revision = app.session.revision;
+    let time = ui.input(|i| i.time);
+    let Some((camera, globe)) = app.session.project.maps.get(other).map(|m| (m.camera, m.projection.is_globe())) else { return };
+    let view = View { width: w, height: h, pixels_per_point: ppp as f64, camera, sky: true };
+    // The split map is read-only and follows the main map only when views are linked and it is
+    // flat (`Session::sync_linked_views` skips globe maps); main-map row waits never defer it.
+    let linked_moving = app.session.project.link_views && !globe && app.map.lock_moving;
+    let defer = lock_waits_for_rows(app, ui.ctx(), other, &view, time) || linked_moving;
+    if app.map.split_lock_owed && !defer {
+        // Its frame was not one a lock is taken from: draw it again.
+        app.map.split = None;
+        app.map.split_gpu = None;
+        app.map.split_lock_owed = false;
+    }
     let Some(m) = app.session.project.maps.get_mut(other) else { return };
     let saved_paper = m.paper;
     m.paper = theme_paper(m, t).or(saved_paper);
-    let view = View { width: w, height: h, pixels_per_point: ppp as f64, camera: m.camera, sky: true };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, c32(m.palette().0));
     let key = [
@@ -1415,7 +1532,7 @@ fn paint_split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect,
         }
         if let (Some(r), Some(rs)) = (&app.map.gpu_renderer, &app.map.render_state)
             && let Some(rustgis_engine::render::RenderOutput::Gpu(scene)) =
-                rustgis_engine::render::render_backend(m, &view, rustgis_engine::render::Backend::Gpu)
+                keeping_unlocked(m, defer, |m| rustgis_engine::render::render_backend(m, &view, rustgis_engine::render::Backend::Gpu))
         {
             if scene.tiles_pending {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
@@ -1423,6 +1540,7 @@ fn paint_split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect,
             // None = the scene exceeds the device's limits: the CPU path below renders it.
             if let Some(bufs) = crate::mapgpu::SceneBuffers::from_scene(&rs.device, &rs.queue, r, &scene, m.camera, [w, h], ppp) {
                 app.map.split_gpu = Some((key, std::sync::Arc::new(bufs), scene.labels));
+                app.map.split_lock_owed = defer && wants_lock(m);
                 rendered_gpu = true;
             }
         }
@@ -1430,8 +1548,9 @@ fn paint_split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect,
     if !rendered_gpu {
         app.map.split_gpu = None;
         if app.map.split.as_ref().is_none_or(|(k, _, _)| *k != key)
-            && let Some(r) = rustgis_engine::render::render(m, &view)
+            && let Some(r) = keeping_unlocked(m, defer, |m| rustgis_engine::render::render(m, &view))
         {
+            app.map.split_lock_owed = defer && wants_lock(m);
             if r.tiles_pending {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
@@ -1448,7 +1567,7 @@ fn paint_split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect,
     let took_lock = unlocked && m.label_lock.is_some();
     m.paper = saved_paper;
     if took_lock {
-        say_locked_loading_labels_for(&mut app.session, other, &view.camera);
+        say_locked_loading_labels_for(&mut app.session, other, &view.camera, Some(view.height));
     }
     say_locked_tile_labels_for(app, other, LockTilesFrame::Split(key.map(f64::to_bits)));
     if let (Some((_, bufs, labels)), Some(gr)) = (&app.map.split_gpu, &app.map.gpu_renderer) {
@@ -1500,6 +1619,7 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     let (w, h) = (rect.width() as f64, rect.height() as f64);
     if w < 4.0 || h < 4.0 {
+        refresh_lock_motion(app, ui.ctx(), false, false);
         return;
     }
     app.session.view_size = (w, h);
@@ -1557,12 +1677,18 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // perspective, so a short pause in a gesture doesn't stop to draw it.
     let settle = if !globe_view && cam.pitch != 0.0 { 0.4 } else { 0.18 };
     let moving = dragging || time - app.map.last_interaction < settle;
+    let turned_view = View { width: w, height: h, pixels_per_point: ppp as f64, camera: cam, sky: true };
+    follow_opened(app);
+    // Lock keeps what a map at rest shows: no frame drawn while it moves takes one (#5115). Nor
+    // does a frame of a project just opened whose rows are still on their way.
+    let active = app.session.project.active_map;
+    let waiting = lock_waits_for_rows(app, ui.ctx(), active, &turned_view, time);
+    refresh_lock_motion(app, ui.ctx(), moving, waiting);
     // The GPU backend draws effect-free flat maps, turned and tilted ones too unless they need
     // pictures drawn on the CPU (tiles, rasters…). Vector scenes re-project in the vertex
     // shader; image scenes shift and scale as cached pictures while navigating.
     // A decline holds at its revision and zoom level (what it shows depends on both).
     let rev = declined_at(app.session.revision, &cam);
-    let turned_view = View { width: w, height: h, pixels_per_point: ppp as f64, camera: cam, sky: true };
     let gpu_ok = app.map.gpu_enabled
         && app.map.render_state.is_some()
         && !globe_view
@@ -1583,13 +1709,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     let render_ppp = if draft { (ppp * 0.6).max(0.5) } else { ppp };
     let key = Key {
         rev: app.session.revision,
-        cam: (
-            (cam.center.x * 100.0) as i64,
-            (cam.center.y * 100.0) as i64,
-            (cam.res * 1000.0) as i64,
-            (cam.bearing * 1000.0) as i64,
-            (cam.pitch * 1000.0) as i64,
-        ),
+        cam: quantised_camera(cam),
         size: [(w as f32 * ppp).round() as usize, (h as f32 * ppp).round() as usize],
         draft,
         tiles: 0,
@@ -1598,6 +1718,16 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         shown: shown_layers(&app.session),
         map: app.session.map().instance_id(),
     };
+    lock_pressed_view(app, key, h);
+    if !wants_lock(app.session.map()) {
+        app.map.lock_owed = false;
+    } else if app.map.lock_owed && !app.map.lock_deferred {
+        // The frame on screen was not one a lock is taken from: draw this view again.
+        if let Some(k) = app.map.key.as_mut() {
+            k.draft = true;
+        }
+        app.map.lock_owed = false;
+    }
     // Tiles arriving draw the map again, at most a few times a second.
     static WAKER: std::sync::Once = std::sync::Once::new();
     WAKER.call_once(|| {
@@ -1842,8 +1972,10 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                         show_frame(app, ui.ctx(), r, &done.view, (w, h), k, time, globe_view);
                         // A globe draft (the browser's, with tile pictures still to draw) keeps the
                         // labels already on screen, so its own aren't shown: the next frame's are.
-                        if !(globe_view && k.draft) {
-                            take_lock(app, k, &done.map, &done.view.camera);
+                        if app.map.lock_deferred {
+                            owe_lock(app, ui.ctx());
+                        } else if !(globe_view && k.draft) {
+                            take_lock(app, k, &done.map, &done.view.camera, Some(done.view.height));
                         }
                         // Over terrain the settled frame's mesh is finer than the drape's
                         // (#1523): the relief's outline would jump, so it fades in over it.
@@ -1853,7 +1985,11 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                     }
                     rustgis_engine::render::RenderOutput::Gpu(scene) => {
                         if show_gpu_frame(app, scene, uploaded(done.prepared), &done.view, k, time) {
-                            take_lock(app, k, &done.map, &done.view.camera);
+                            if app.map.lock_deferred {
+                                owe_lock(app, ui.ctx());
+                            } else {
+                                take_lock(app, k, &done.map, &done.view.camera, Some(done.view.height));
+                            }
                             // The GPU scene is now on screen: stop any drape worker started while
                             // trying the GPU off the UI thread.
                             app.map.tilt_drape.clear();
@@ -1952,18 +2088,8 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 app.map.preview_attempt = Some(key);
                 let preview_ppp = f64::from(ppp.min(0.75)).min((524_288.0 / (w * h)).sqrt());
                 let view = View { width: w, height: h, pixels_per_point: preview_ppp, camera: cam, sky: true };
-                // A coarse preview must not take a label lock before the exact settled frame
-                // arrives (#5115), the way globe drafts skip `take_lock`. If a lock is already
-                // held, keep `locked` on so the preview draws with it.
-                let map = app.session.map_mut();
-                let skip_lock = map.label_lock.is_none() && map.label_display.locked;
-                if skip_lock {
-                    map.label_display.locked = false;
-                }
-                let rendered = rustgis_engine::render::render(map, &view);
-                if skip_lock {
-                    map.label_display.locked = true;
-                }
+                // A coarse preview never takes a label lock before the exact settled frame arrives.
+                let rendered = keeping_unlocked(app.session.map_mut(), true, |map| rustgis_engine::render::render(map, &view));
                 if let Some(r) = rendered {
                     app.map.gpu_frame = None;
                     // With the reads the preview took in as it drew (`Layer::sync_source`).
@@ -2020,7 +2146,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                         }
                         app.map.gpu_frame = None;
                         show_frame(app, ui.ctx(), r, &done.view, (w, h), k, time, false);
-                        take_lock(app, k, &done.map, &done.view.camera);
+                        owe_lock(app, ui.ctx());
                     }
                     rustgis_engine::render::RenderOutput::Gpu(scene) => {
                         // The map came back (panned away and back) inside the scene on screen
@@ -2032,7 +2158,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                         // A scene over the device's limits: drawn on the CPU, on the worker too.
                         if !keep {
                             if show_gpu_frame(app, scene, uploaded(done.prepared), &done.view, k, time) {
-                                take_lock(app, k, &done.map, &done.view.camera);
+                                owe_lock(app, ui.ctx());
                             } else {
                                 app.map.motion_frame.start(ui.ctx(), Key { draft: true, ..k }, done.map, done.view);
                             }
@@ -2235,7 +2361,9 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             let out = match (&app.map.gpu_renderer, &app.map.render_state) {
                 (Some(_), Some(_)) => {
                     let (out, s) = drawing(interacting, || {
-                        rustgis_engine::render::render_backend(app.session.map_mut(), &view, rustgis_engine::render::Backend::GpuLive)
+                        keeping_unlocked(app.session.map_mut(), app.map.lock_deferred, |map| {
+                            rustgis_engine::render::render_backend(map, &view, rustgis_engine::render::Backend::GpuLive)
+                        })
                     });
                     lacks = s;
                     out
@@ -2270,7 +2398,9 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             }
             app.map.gpu_frame = None;
             let view = View { width: vw, height: vh, pixels_per_point: vppp as f64, camera: cam, sky: true };
-            let (r, s) = drawing(interacting, || rustgis_engine::render::render(app.session.map_mut(), &view));
+            let (r, s) = drawing(interacting, || {
+                keeping_unlocked(app.session.map_mut(), app.map.lock_deferred, |map| rustgis_engine::render::render(map, &view))
+            });
             lacks = s;
             if let Some(r) = r {
                 // Mid-motion the frame stands in for the real one, which follows once it settles.
@@ -2280,7 +2410,10 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         }
         if unlocked && app.session.map().label_lock.is_some() {
             let active = app.session.project.active_map;
-            say_locked_loading_labels_for(&mut app.session, active, &view.camera);
+            say_locked_loading_labels_for(&mut app.session, active, &view.camera, Some(vh));
+        }
+        if app.map.lock_deferred {
+            owe_lock(app, ui.ctx());
         }
         app.map.filling = lacks == Some(Unfinished::Next);
         app.map.render_ms = t0.elapsed().as_millis() as u64;
@@ -2293,6 +2426,9 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             && let Some(k) = app.map.key.as_mut()
         {
             k.shown = shown_layers(&app.session);
+            if let Some((of, ..)) = app.map.lock_candidate.as_mut() {
+                of.shown = k.shown;
+            }
         }
         let view = View { width: vw, height: vh, pixels_per_point: vppp as f64, camera: cam, sky: true };
         app.map.motion_cost = full_cost(t0.elapsed().as_secs_f64() * 1000.0, &view, (w, h), ppp);
@@ -2386,6 +2522,12 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             Some((mut f, pending, declined)) => {
                 for error in f.tile_errors.drain(..) {
                     say_tile_error(&mut app.map.tile_errors, &mut app.session, error);
+                }
+                // Only from a frame of this view of the map as it is: a scene standing in for a
+                // changed map, or placed for the camera or size it was drawn for, would count
+                // other layers or tiles, and the kind is said once.
+                if app.map.key.is_some_and(|k| (k.rev, k.map) == (key.rev, key.map)) && f.camera == cam && gf.size == [w, h] {
+                    say_once(&mut app.map.tile_errors, &mut app.session, f.elevation.drain(..));
                 }
                 // A layer no longer drawn live (its style turned out to draw more than raster
                 // tiles): the map is drawn again, as tiles arriving would draw it.
@@ -2594,6 +2736,15 @@ fn show_gpu_frame(
     };
     app.map.live_rev = bufs.tiles_live.then_some(key.rev);
     app.map.gpu_frame = Some(std::sync::Arc::new(bufs));
+    apply_gpu_frame(app, scene, view, key, time);
+    true
+}
+
+/// Installs the labels, credits and key of a GPU frame once its buffers are ready, clearing any
+/// CPU [`MapView::lock_candidate`] from the frame it replaced (#5115).
+fn apply_gpu_frame(app: &mut RustGisApp, scene: rustgis_engine::render::gpu_scene::GpuScene, view: &View, key: Key, time: f64) {
+    let cam = view.camera;
+    app.map.lock_candidate = None;
     app.map.labels = scene.labels;
     app.map.labels.splice(0..0, scene.unplaced);
     app.map.label_lonlat.clear();
@@ -2613,7 +2764,6 @@ fn show_gpu_frame(
     app.map.tex_camera = cam;
     app.map.tex_size = (view.width, view.height);
     app.map.key = Some(key);
-    true
 }
 
 /// Shows a frame the CPU drew for `view` (of a `w × h` map view) as the map's texture, with its
@@ -2621,7 +2771,7 @@ fn show_gpu_frame(
 fn show_frame(
     app: &mut RustGisApp,
     ctx: &egui::Context,
-    r: Rendered,
+    mut r: Rendered,
     view: &View,
     (w, h): (f64, f64),
     key: Key,
@@ -2629,6 +2779,9 @@ fn show_frame(
     globe_view: bool,
 ) {
     let cam = view.camera;
+    let display = app.session.map().label_display;
+    app.map.lock_candidate =
+        r.take_lock_candidate().filter(|_| !key.draft && !app.map.lock_deferred && !display.locked).map(|c| (key, display, c));
     let size = [r.pixmap.width() as usize, r.pixmap.height() as usize];
     let img = egui::ColorImage::from_rgba_premultiplied(size, r.pixmap.data());
     match &mut app.map.texture {
@@ -2696,9 +2849,20 @@ pub(crate) fn say_tile_error(said: &mut std::collections::HashSet<String>, sessi
 /// seen: read after each frame it shows, with what its workers' frames handed over.
 fn say_approximations(app: &mut RustGisApp) {
     let relays = [&app.map.tilt_settle.relay, &app.map.motion_frame.relay, &app.map.tilt_drape.relay];
-    for (kind, e) in rustgis_engine::render::take_approximations(&relays) {
-        if app.map.tile_errors.insert(rustgis_engine::render::notice_key(&kind)) {
-            app.session.say_warning(e);
+    let said = rustgis_engine::render::take_approximations(&relays);
+    say_once(&mut app.map.tile_errors, &mut app.session, said);
+}
+
+/// Says each notice of a kind not said in this project yet; `said` is the map view's
+/// [`MapView::tile_errors`].
+fn say_once(
+    said: &mut std::collections::HashSet<String>,
+    session: &mut rustgis_engine::Session,
+    notices: impl IntoIterator<Item = (String, rustgis_engine::data::loss::Note)>,
+) {
+    for (kind, e) in notices {
+        if said.insert(rustgis_engine::render::notice_key(&kind)) {
+            session.say_warning(e);
         }
     }
 }
@@ -3650,8 +3814,13 @@ fn radius_panel(app: &mut RustGisApp, ui: &Ui, rect: Rect) {
 /// Clicks on the radius entry belong to its own area.
 fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect: Rect) {
     let tool = app.session.tool;
-    // While a shortcut is being captured, Escape cancels the capture, not the sketch.
-    if !app.ui.shortcut_editor.capturing() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    // While a shortcut is being captured, Escape cancels the capture, not the sketch. In a text box
+    // it is the box's (#5376), unless a drag is under way, which would otherwise select on release.
+    let dragging = app.map.drag.is_some_and(|(_, kind)| matches!(kind, DragKind::SelectLasso | DragKind::SelectRadius));
+    if !app.ui.shortcut_editor.capturing()
+        && (dragging || !crate::widgets::text_box_has_escape(ui.ctx()))
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+    {
         app.map.cancel_sketch();
         return;
     }
@@ -4135,10 +4304,26 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             app.map.camera_moved = true;
             app.map.last_interaction = time;
         }
+        // The view moves under the pointer: no mark is hovered (#5794).
+        if crate::analysispane::georef_set_hover(app, None) {
+            ui.ctx().request_repaint();
+        }
         cancel_changed_selection(app, rect);
         return;
     }
     cancel_changed_selection(app, rect);
+    // Move Scan ends with what it needs (#5876); its drag ends with the button (below), Esc, egui no longer holding it, or another
+    // scan's pixels (an Undo, another layer).
+    crate::analysispane::georef_move_settle(app);
+    if let Some((_, DragKind::MoveScan { target, layer, view, .. })) = app.map.drag
+        && (ui.input(|i| i.key_pressed(egui::Key::Escape))
+            || view != (app.session.map().camera, rect)
+            || !(resp.dragged() || resp.drag_started() || resp.drag_stopped())
+            || target != crate::analysispane::georef_drag_target(app)
+            || crate::analysispane::georef_move_active(app).is_none_or(|(id, _)| id != layer))
+    {
+        app.map.drag = None;
+    }
     // A mark's drag ends with the button (below). Esc, or egui no longer holding the drag (another tool took it), drops it.
     if let Some((_, DragKind::GeorefMark { target, .. })) = app.map.drag
         && (ui.input(|i| i.key_pressed(egui::Key::Escape))
@@ -4146,6 +4331,27 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             || target != crate::analysispane::georef_drag_target(app))
     {
         app.map.drag = None;
+    }
+    // The mark under the pointer is the row the Georeference table shows hovered (#5794); none while anything is dragged.
+    let over = if app.map.drag.is_none() { resp.hover_pos() } else { None };
+    let hit = over.and_then(|at| crate::analysispane::georef_mark_at(app, at, |c| lonlat_to_screen(app, rect, c)));
+    if crate::analysispane::georef_set_hover(app, hit) {
+        // The table drew before the map this frame: one more frame shows the row.
+        ui.ctx().request_repaint();
+    }
+    if matches!(app.map.drag, Some((_, DragKind::MoveScan { .. }))) {
+        ui.ctx().request_repaint();
+    }
+    // The pointer over the scan Move Scan is on for shows what a press would grab (#5876).
+    if app.map.drag.is_none()
+        && let Some(at) = resp.hover_pos()
+        && let Some((_, grab, _, _)) = scan_grab(app, rect, at)
+    {
+        ui.ctx().set_cursor_icon(match grab {
+            crate::georefscan::Grab::Body => egui::CursorIcon::Grab,
+            crate::georefscan::Grab::Corner(0 | 2) => egui::CursorIcon::ResizeNeSw,
+            crate::georefscan::Grab::Corner(_) => egui::CursorIcon::ResizeNwSe,
+        });
     }
     if selection_tool(tool) && !middle && !app.map.drag.is_some_and(|(_, k)| matches!(k, DragKind::Pan | DragKind::Turn)) {
         selection_interact(app, ui, resp, rect);
@@ -4203,6 +4409,22 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             .flatten()
         {
             DragKind::GeorefMark { row, map, target: crate::analysispane::georef_drag_target(app) }
+        // The scan Move Scan is on for, pressed on (a mark above is grabbed first), is moved or scaled: with the primary button
+        // only, as another button's drag (Back, Forward) lays nothing.
+        } else if let Some((layer, grab, start, quad)) =
+            (plain_grab && resp.drag_started_by(egui::PointerButton::Primary) && !touch && !crate::pluginpanel::picks_box(app))
+                .then(|| scan_grab(app, rect, origin))
+                .flatten()
+        {
+            DragKind::MoveScan {
+                grab,
+                start,
+                quad,
+                from: origin,
+                view: (app.session.map().camera, rect),
+                layer,
+                target: crate::analysispane::georef_drag_target(app),
+            }
         } else if middle {
             crate::boxedit::cancel(app);
             crate::circleedit::cancel(app);
@@ -4447,6 +4669,27 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         return;
     }
     if resp.drag_stopped()
+        && let Some((_, DragKind::MoveScan { grab, start, quad, from, layer, .. })) = app.map.drag
+    {
+        app.map.drag = None;
+        let at = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
+        // egui ends a drag on Esc with the button still down: that is a cancel, not a drop.
+        let released = resp.drag_stopped_by(egui::PointerButton::Primary) && !ui.input(|i| i.pointer.primary_down());
+        if let Some(now) = at.filter(|_| released)
+            && let Some(made) = crate::georefscan::dragged_quad(grab, quad, from, now)
+        {
+            match crate::georefscan::box_of(made, |p| screen_to_lonlat(app, rect, p)) {
+                Some(bbox) if bbox != start => crate::analysispane::georef_move_scan_to(app, layer, bbox),
+                Some(_) => {}
+                None => {
+                    app.workflow.error =
+                        Some(tl!("The scan can't be laid there: its box would be off the map or past its latitude limit").to_string())
+                }
+            }
+        }
+        return;
+    }
+    if resp.drag_stopped()
         && let Some((_, DragKind::GeorefMark { row, map, .. })) = app.map.drag
     {
         app.map.drag = None;
@@ -4624,6 +4867,15 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             app.map.split_mode = false;
             let _ = app.run("edit.split", json!({"lon": c.x, "lat": c.y}));
             return;
+        }
+        // A click on a mark of the Georeference table's rows selects its row (#5794), as a drag of it moves it.
+        if matches!(tool, Tool::Explore | Tool::Select) && !middle && !shift && !ctrl {
+            let hit = crate::analysispane::georef_mark_at(app, p, |c| lonlat_to_screen(app, rect, c));
+            if crate::analysispane::georef_click_mark(app, hit) {
+                // The table drew before this click: one more frame shows the selected row.
+                ui.ctx().request_repaint();
+                return;
+            }
         }
         // A click anywhere on a text graphic's text selects it, not only on its anchor; on the
         // one already selected, it brings back the Format pane closed over it (#516). Shift and
@@ -5069,6 +5321,16 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
     crate::workspacepanes::paint_cursor(app, p, t, |c| lonlat_to_screen(app, rect, c));
     // The Georeference table's rows, each under its own number.
     crate::georefmarks::paint(app, p, |c| lonlat_to_screen(app, rect, c));
+    // The scan Move Scan is on for: the box it lies over, and the one a drag of it makes while the button is down (#5876).
+    if let Some((_, bbox)) = crate::analysispane::georef_move_active(app) {
+        let made = match (app.map.drag, p.ctx().input(|i| i.pointer.latest_pos())) {
+            (Some((_, DragKind::MoveScan { grab, quad, from, .. })), Some(at)) => crate::georefscan::dragged_quad(grab, quad, from, at),
+            _ => None,
+        };
+        if let Some(quad) = made.or_else(|| scan_quad(app, rect, bbox)) {
+            crate::georefscan::paint(p, quad, made.is_some());
+        }
+    }
     // The point being dragged follows the pointer, in its own color.
     if let (Some((_, DragKind::GeorefMark { map, .. })), Some(at)) = (app.map.drag, p.ctx().input(|i| i.pointer.latest_pos())) {
         p.circle_stroke(at, 8.0, Stroke::new(2.0, if map { crate::georefmarks::MAP } else { crate::georefmarks::IMAGE }));
@@ -5854,7 +6116,26 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     // the next popup mustn't start from the last one's.
     let key = (&layer, &title, attrs.len());
     let mut drawn = None;
-    egui::Area::new(egui::Id::unique(("identify_popup", key))).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+    // In the windows' layer, not above it, so a dialog covers it, whichever opened first (#5850).
+    let area = egui::Id::unique(("identify_popup", key));
+    let last = app.map.popup.as_mut().and_then(|p| p.area.replace(area));
+    if let Some(which) = app.dialogs.open {
+        let layer = |id| egui::LayerId::new(egui::Order::Middle, id);
+        // A new area goes on top of egui's windows. The dialog is raised over it unless it takes
+        // the place of one the user had brought over the dialog.
+        let new = !ui.ctx().memory(|m| m.areas().visible_last_frame(&layer(area)));
+        let was_over = last.filter(|last| *last != area).is_some_and(|last| {
+            let dialog = crate::dialogs::window_layer(which);
+            ui.ctx().memory(|m| {
+                let at = |l| m.layer_ids().position(|x| x == l);
+                at(layer(last)) > at(dialog)
+            })
+        });
+        if new && !was_over {
+            app.dialogs.raise_in = 2;
+        }
+    }
+    egui::Area::new(area).fixed_pos(pos).order(egui::Order::Middle).show(ui.ctx(), |ui| {
         let frame = egui::Frame::NONE
             .fill(t.menu)
             .stroke(Stroke::new(1.0, t.border_strong))
@@ -6220,13 +6501,14 @@ fn model_tab_name(app: &RustGisApp) -> Option<String> {
 /// A view tab's width: its name, icon, padding and close button, but no wider than `most`, the
 /// strip, so a map too narrow for the whole name still shows the tab (its name cut short).
 fn view_tab_w(ui: &Ui, name: &str, most: f32) -> f32 {
-    (crate::widgets::text_w(ui, name, regular(12.0)) + 46.0 + TAB_CLOSE_W).min(most)
+    // Measured as it is painted: joined letters are not as wide as the name's own.
+    (crate::widgets::text_w(ui, &crate::i18n::shaped(name), regular(12.0)) + 46.0 + TAB_CLOSE_W).min(most)
 }
 
 /// A view tab's name after its icon, cut short with an ellipsis where the tab is too narrow for it.
 fn paint_tab_name(ui: &Ui, tr: Rect, name: &str, is: bool, t: &Tokens) {
     let (font, color) = if is { (semibold(12.0), t.text) } else { (regular(12.0), t.text_dim) };
-    let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), font, color);
+    let mut job = egui::text::LayoutJob::simple_singleline(crate::i18n::shaped(name), font, color);
     // From after the icon to a gap before the close button: a little more than the name measured
     // in the regular face, as the tab in view draws it in semibold.
     job.wrap = egui::text::TextWrapping::truncate_at_width((tr.width() - 28.0 - TAB_CLOSE_W - 6.0).max(0.0));
@@ -6716,12 +6998,134 @@ pub(crate) fn awaits_rows(map: &rustgis_engine::map::Map, view: &View) -> bool {
         .any(|l| l.source.as_ref().is_some_and(|s| s.is_pending() && s.chunk_source().is_none()))
 }
 
+/// Follows the project on screen ([`MapView::follow_project`]): one just opened with maps that are
+/// locked holds their locks back a while for their rows ([`lock_waits_for_rows`]).
+pub(crate) fn follow_opened(app: &mut RustGisApp) {
+    let opened = app.session.opened;
+    if app.map.project != Some(opened) {
+        app.map.follow_project(opened);
+        let maps = &app.session.project.maps;
+        app.map.lock_waits.extend(maps.iter().filter(|m| wants_lock(m)).map(|m| (m.instance_id(), None)));
+    }
+}
+
+/// How long (s) a project opened with Lock on holds the lock back for its labelled layers' rows.
+const LOCK_OPEN_WAIT_S: f64 = 5.0;
+
+/// Whether `map` is to take a label lock with the next frame that may.
+fn wants_lock(map: &rustgis_engine::map::Map) -> bool {
+    map.label_display.locked && !map.label_display.paused && map.label_lock.is_none()
+}
+
+/// Draws `map` with `draw`, taking no label lock where `defer`: the frame places its labels as an
+/// unlocked one does. A lock already held is drawn with.
+fn keeping_unlocked<T>(map: &mut rustgis_engine::map::Map, defer: bool, draw: impl FnOnce(&mut rustgis_engine::map::Map) -> T) -> T {
+    struct Restore<'a> {
+        map: &'a mut rustgis_engine::map::Map,
+        restore: bool,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            if self.restore {
+                self.map.label_display.locked = true;
+            }
+        }
+    }
+    let skip = defer && map.label_display.locked && map.label_lock.is_none();
+    if skip {
+        map.label_display.locked = false;
+    }
+    let guard = Restore { map, restore: skip };
+    draw(guard.map)
+}
+
+/// A frame was shown that no lock could be taken from: see [`MapView::lock_owed`].
+fn owe_lock(app: &mut RustGisApp, ctx: &egui::Context) {
+    if wants_lock(app.session.map()) {
+        app.map.lock_owed = true;
+        // Past the longest pause a moving map waits before its exact frame.
+        ctx.request_repaint_after(std::time::Duration::from_millis(450));
+    }
+}
+
+/// Updates [`MapView::lock_moving`] and [`MapView::lock_deferred`], waking a split map that
+/// deferred its lock while the main map moved once motion stops (#5115).
+fn refresh_lock_motion(app: &mut RustGisApp, ctx: &egui::Context, moving: bool, waiting: bool) {
+    let was_moving = app.map.lock_moving;
+    app.map.lock_moving = moving || app.ws.playing.is_some();
+    app.map.lock_deferred = app.map.lock_moving || waiting;
+    if was_moving && !app.map.lock_moving && app.map.split_lock_owed {
+        ctx.request_repaint();
+    }
+}
+
+/// Whether map `index`, locked as its project opened, still holds the lock back: for at most
+/// [`LOCK_OPEN_WAIT_S`] from its first frame, while rows of a labelled layer drawn are on their way
+/// and none of their reads has failed (#5115). Lock pressed by hand doesn't wait.
+fn lock_waits_for_rows(app: &mut RustGisApp, ctx: &egui::Context, index: usize, view: &View, time: f64) -> bool {
+    if app.map.lock_waits.is_empty() {
+        return false;
+    }
+    let Some(map) = app.session.project.maps.get_mut(index) else { return false };
+    let id = map.instance_id();
+    let Some(since) = app.map.lock_waits.get(&id).copied() else { return false };
+    let since = since.unwrap_or(time);
+    let left = since + LOCK_OPEN_WAIT_S - time;
+    let waiting = wants_lock(map) && left > 0.0 && {
+        // Starts the reads the view lacks, and takes in those that landed.
+        rustgis_engine::render::sync_view(map, view);
+        let mut pending = false;
+        let mut failed = false;
+        for (_, source) in rustgis_engine::cmd::labels::labelled_sources(map, &view.camera, Some(view.height)) {
+            pending |= source.is_pending();
+            failed |= source.error.is_some() || source.has_failed_window();
+        }
+        pending && !failed
+    };
+    if waiting {
+        app.map.lock_waits.insert(id, Some(since));
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(left + 0.01));
+    } else {
+        app.map.lock_waits.remove(&id);
+    }
+    waiting
+}
+
+/// Lock pressed on the view a frame on screen shows keeps that frame's labels where they are, even
+/// if navigation moves the camera before the next paint (#5115). Only while nothing but Lock
+/// changed since it was drawn: one revision on, the same map, pressed camera, size, layers and
+/// rows taken in.
+fn lock_pressed_view(app: &mut RustGisApp, key: Key, view_height: f64) {
+    if !wants_lock(app.session.map()) {
+        return;
+    }
+    let Some(pressed) = app.map.lock_pressed.filter(|p| p.map == key.map && p.rev == key.rev) else {
+        return;
+    };
+    let display = app.session.map().label_display;
+    let matches = app.map.lock_candidate.as_ref().is_some_and(|(of, was, _)| {
+        of.rev.wrapping_add(1) == key.rev
+            && (of.map, of.cam, of.size, of.shown) == (key.map, quantised_camera(pressed.camera), key.size, key.shown)
+            && !was.locked
+            && rustgis_engine::map::LabelDisplay { locked: true, ..*was } == display
+    });
+    if !matches {
+        return;
+    }
+    let Some((_, _, candidate)) = app.map.lock_candidate.take() else { return };
+    app.map.lock_pressed = None;
+    let map = app.session.map_mut();
+    map.label_lock = Some(candidate.keys);
+    map.label_lock_line_anchors.clear();
+    let active = app.session.project.active_map;
+    say_locked_loading_labels_for(&mut app.session, active, &pressed.camera, Some(view_height));
+}
+
 /// Takes the label lock a worker's copy of the map (`drawn`, the frame keyed `key`, drawn at
 /// `camera`) took (#4607: the first frame drawn while labels are locked takes it), once that frame
 /// is shown: only a frame shown, so the places locked are those the user sees, as when the frame
 /// is drawn on the live map. The callers decide what is shown: a settled frame of the view and
-/// size on screen, and a motion frame landing while the map moves, which is shown shifted to where
-/// the map has moved (as one drawn on the live map would be). A frame never shown (drained,
+/// size on screen. A frame drawn while the map moves brings none (#5115). A frame never shown (drained,
 /// dropped, stopped part-way, a settled frame drawn for a view or size the user has left, one
 /// refused for a linked archive since reloaded, a globe draft whose labels aren't shown) gives
 /// its caches only, and a later frame shown takes the lock. Only while nothing changed since the
@@ -6731,7 +7135,7 @@ pub(crate) fn awaits_rows(map: &rustgis_engine::map::Map, view: &View) -> bool {
 /// to be read again after a failed read, aren't waited for: features they bring have no label
 /// while the lock holds, and a notice says so. The tile labels a lock hides are named by
 /// [`say_locked_tile_labels`].
-fn take_lock(app: &mut RustGisApp, key: Key, drawn: &rustgis_engine::map::Map, camera: &Camera) {
+fn take_lock(app: &mut RustGisApp, key: Key, drawn: &rustgis_engine::map::Map, camera: &Camera, view_height: Option<f64>) {
     // The cheap checks first: `shown_layers` hashes every layer.
     if !app.session.map().takes_label_lock_from(drawn) {
         return;
@@ -6742,21 +7146,26 @@ fn take_lock(app: &mut RustGisApp, key: Key, drawn: &rustgis_engine::map::Map, c
     if !app.session.map_mut().adopt_label_lock(drawn) {
         return;
     }
-    say_locked_loading_labels(&mut app.session, drawn, camera);
+    say_locked_loading_labels(&mut app.session, drawn, camera, view_height);
     // The tile labels it hides are named once the frame is painted (`say_locked_tile_labels`).
 }
 
 /// Reports `LossCode::DroppedLockedLabel` when a frame takes a label lock while any labelled
 /// layer drawn at `camera`'s scale lacks rows: on their way, a failed read or left out of a sample
 /// (#4607, #5115).
-fn say_locked_loading_labels(session: &mut rustgis_engine::Session, drawn: &rustgis_engine::map::Map, camera: &Camera) {
-    say_locked_loading(session, &labels_still_loading(drawn, camera));
+fn say_locked_loading_labels(
+    session: &mut rustgis_engine::Session,
+    drawn: &rustgis_engine::map::Map,
+    camera: &Camera,
+    view_height: Option<f64>,
+) {
+    say_locked_loading(session, &rustgis_engine::cmd::labels::labels_still_loading(drawn, camera, view_height));
 }
 
 /// [`say_locked_loading_labels`] for a live map in `session.project.maps`.
-fn say_locked_loading_labels_for(session: &mut rustgis_engine::Session, map_index: usize, camera: &Camera) {
+fn say_locked_loading_labels_for(session: &mut rustgis_engine::Session, map_index: usize, camera: &Camera, view_height: Option<f64>) {
     let Some(map) = session.project.maps.get(map_index) else { return };
-    let loading = labels_still_loading(map, camera);
+    let loading = rustgis_engine::cmd::labels::labels_still_loading(map, camera, view_height);
     say_locked_loading(session, &loading);
 }
 
@@ -6823,28 +7232,6 @@ fn say_locked_tile_labels_for(app: &mut RustGisApp, map_index: usize, frame: Loc
         &[("count", &new.len().to_string()), ("layers", &names)],
     );
     app.session.say(Note::loss(LossCode::DroppedLockedTileLabel, text));
-}
-
-/// The labelled layers of `drawn`, drawn at `camera`'s scale, that lacked rows: the rows read for
-/// the view still on their way, their read failed, or a sample of the view. A lock taken from it has
-/// no label for the rows they bring later. (A layer drawn from its whole file is never a sample
-/// while its labels are drawn.) Judged on the copy as it was drawn, not the live map, which may
-/// have moved on.
-/// (A label class's own range isn't judged: at worst the notice names a layer that lost none.)
-fn labels_still_loading(drawn: &rustgis_engine::map::Map, camera: &Camera) -> Vec<String> {
-    let scale = drawn.ground_res_at(camera) / rustgis_engine::geom::PIXEL_M;
-    drawn
-        .layers
-        .iter()
-        .filter(|l| drawn.draws_at(l, scale))
-        .filter(|l| l.labels.enabled && (l.labels.default.visible || l.labels.classes.iter().any(|c| c.visible)))
-        .filter(|l| {
-            l.source.as_ref().is_some_and(|s| {
-                s.chunk_source().is_none() && (s.is_pending() || s.error.is_some() || s.has_failed_window() || s.sampled().is_some())
-            })
-        })
-        .map(|l| l.name.clone())
-        .collect()
 }
 
 /// Whether the view's read of a layer drawn from its whole file failed, for its next draw to clear
@@ -8923,6 +9310,190 @@ mod tests {
         h.state().session.map().layer_by_name("Points").unwrap().selection.clone()
     }
 
+    /// #5850: a dialog opened after the feature pop-up is drawn over it.
+    #[test]
+    fn a_dialog_opened_after_the_pop_up_covers_it() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = selection_harness();
+        let dialog = egui::Id::unique(("dialog", "goToXY"));
+        // Twice over, as a dialog opened before keeps its place among egui's windows.
+        for round in 0..2 {
+            h.state_mut().run("ui.identify", json!({"lon": 2.0, "lat": 2.0})).unwrap();
+            for _ in 0..4 {
+                h.step();
+            }
+            let close = h.get_by_label("×").rect().center();
+            let pop_up = h.ctx.layer_id_at(close).expect("the pop-up");
+            h.state_mut().dialogs.open = Some("goToXY");
+            for _ in 0..4 {
+                h.step();
+            }
+            let areas = |id| h.ctx.memory(|m| m.area_rect(id)).expect("shown");
+            let both = areas(pop_up.id).intersect(areas(dialog));
+            assert!(both.is_positive(), "round {round}: they overlap");
+            assert_eq!(h.ctx.layer_id_at(both.center()).map(|l| l.id), Some(dialog), "round {round}");
+            h.state_mut().dialogs.open = None;
+            h.state_mut().map.popup = None;
+            for _ in 0..4 {
+                h.step();
+            }
+        }
+    }
+
+    /// #5850, the other way round: a pop-up opened beside a dialog goes under it, and a click
+    /// on the pop-up still brings it forward.
+    #[test]
+    fn a_pop_up_opened_while_a_dialog_is_up_goes_under_it() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = selection_harness();
+        let dialog = egui::Id::unique(("dialog", "goToXY"));
+        h.state_mut().dialogs.open = Some("goToXY");
+        for _ in 0..4 {
+            h.step();
+        }
+        h.state_mut().run("ui.identify", json!({"lon": 2.0, "lat": 2.0})).unwrap();
+        for _ in 0..6 {
+            h.step();
+        }
+        let close = h.get_all_by_label("×").map(|n| n.rect().center()).collect::<Vec<_>>();
+        let areas = |h: &egui_kittest::Harness<'_, RustGisApp>, id| h.ctx.memory(|m| m.area_rect(id)).expect("shown");
+        let pop_up = close
+            .iter()
+            .filter_map(|at| h.ctx.layer_id_at(*at))
+            .find(|l| l.id != dialog)
+            .expect("the pop-up's close button clear of the dialog");
+        let both = areas(&h, pop_up.id).intersect(areas(&h, dialog));
+        assert!(both.is_positive(), "they overlap");
+        assert_eq!(h.ctx.layer_id_at(both.center()).map(|l| l.id), Some(dialog));
+        // A click on a part of the pop-up the dialog doesn't cover.
+        let rect = areas(&h, pop_up.id);
+        let clear = pos2(rect.center().x, rect.max.y - 4.0);
+        assert!(!areas(&h, dialog).contains(clear), "{clear:?}");
+        selection_pointer(&mut h, clear, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, clear, Some(false), egui::Modifiers::NONE);
+        h.step();
+        assert_eq!(h.ctx.layer_id_at(both.center()), Some(pop_up), "clicked, it comes forward and stays");
+    }
+
+    /// #5376: Escape in a text box is the box's: the outline being drawn on the map stays.
+    #[test]
+    fn escape_in_a_text_box_leaves_the_outline_being_drawn() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool": "selectPolygon"})).unwrap();
+        h.step();
+        for point in [[0., 0.], [3., 0.], [3., 3.]] {
+            selection_click(&mut h, point);
+        }
+        assert_eq!(h.state().map.sketch_len(), 3);
+        h.get_by_role_and_label(Role::TextInput, "Search the map").focus();
+        h.step();
+        h.event(egui::Event::Text("par".into()));
+        h.step();
+        h.key_press(egui::Key::Escape);
+        h.step();
+        assert_eq!(h.state().map.sketch_len(), 3, "the box's Escape");
+        h.step();
+        h.key_press(egui::Key::Escape);
+        h.step();
+        assert_eq!(h.state().map.sketch_len(), 0, "outside the box, Escape still drops the outline");
+
+        // A click on the map takes the focus from the box, so Escape is the map's again.
+        // That Escape also went back to Pan.
+        h.step();
+        h.state_mut().run("tool.set", json!({"tool": "selectPolygon"})).unwrap();
+        h.step();
+        selection_click(&mut h, [0., 0.]);
+        assert_eq!(h.state().map.sketch_len(), 1);
+        h.get_by_role_and_label(Role::TextInput, "Search the map").focus();
+        h.step();
+        selection_click(&mut h, [3., 0.]);
+        assert_eq!(h.state().map.sketch_len(), 2);
+        h.key_press(egui::Key::Escape);
+        h.step();
+        assert_eq!(h.state().map.sketch_len(), 0, "after a click on the map");
+    }
+
+    /// A drag under way keeps its Escape, whatever has the focus: letting go must select nothing.
+    #[test]
+    fn escape_drops_a_selection_drag_while_a_text_box_has_the_focus() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool": "selectLasso"})).unwrap();
+        h.step();
+        let from = selection_screen(&h, [0., 0.]);
+        selection_pointer(&mut h, from, Some(true), egui::Modifiers::NONE);
+        for point in [[3., 0.], [3., 3.], [0., 3.]] {
+            let at = selection_screen(&h, point);
+            selection_pointer(&mut h, at, None, egui::Modifiers::NONE);
+        }
+        assert!(h.state().map.drag.is_some());
+        h.get_by_role_and_label(Role::TextInput, "Search the map").focus();
+        h.step();
+        h.key_press(egui::Key::Escape);
+        h.step();
+        assert!(h.state().map.drag.is_none(), "Escape drops the drag");
+        let at = selection_screen(&h, [0., 3.]);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+        h.step();
+        assert!(selection_rows(&h).is_empty(), "{:?}", selection_rows(&h));
+    }
+
+    /// The dialogs with windows of their own are raised over a new pop-up too (#5850).
+    #[test]
+    fn a_pop_up_goes_under_the_dialogs_with_windows_of_their_own() {
+        for (which, window) in [("calculateGeometry", "geometry_calculator_compact"), ("publicationWizard", "publication_wizard")] {
+            let mut h = selection_harness();
+            let window = egui::Id::unique(window);
+            h.state_mut().run("ui.dialog", json!({"name": which})).unwrap();
+            for _ in 0..4 {
+                h.step();
+            }
+            assert_eq!(h.state().dialogs.open, Some(which), "{which} stays open");
+            h.state_mut().run("ui.identify", json!({"lon": 2.0, "lat": 2.0})).unwrap();
+            for _ in 0..6 {
+                h.step();
+            }
+            let layers: Vec<_> = h.ctx.memory(|m| m.layer_ids().collect());
+            let at = |id: egui::Id| layers.iter().position(|l| l.id == id);
+            let pop_up = layers.iter().rposition(|l| l.id == egui::Id::unique(("identify_popup", ("Points", "<Null>", 2usize))));
+            let dialog = at(window).unwrap_or_else(|| panic!("{which}: no window"));
+            assert!(pop_up.expect("the pop-up") < dialog, "{which}: {layers:?}");
+        }
+    }
+
+    /// Stepping to another result makes another area of the same pop-up: it stays on the side of
+    /// the dialog the pop-up was on.
+    #[test]
+    fn a_pop_up_keeps_its_side_of_a_dialog_from_result_to_result() {
+        let mut h = selection_harness();
+        let dialog = egui::LayerId::new(egui::Order::Middle, egui::Id::unique(("dialog", "goToXY")));
+        h.state_mut().dialogs.open = Some("goToXY");
+        let result = |name: &str| json!({"layer": name, "attributes": {"name": name}});
+        let info = json!({"results": [result("One"), result("Two"), result("Three")]});
+        let (map, opened) = (h.state().session.project.active_map, h.state().session.opened);
+        h.state_mut().map.popup = Some(Popup::new(info, Coord::new(2.0, 2.0), map, opened));
+        // Whether the pop-up, showing result `index`, is over the dialog.
+        let over = |h: &mut egui_kittest::Harness<'_, RustGisApp>, index: usize, layer: &str| {
+            h.state_mut().map.popup.as_mut().unwrap().index = index;
+            for _ in 0..5 {
+                h.step();
+            }
+            let layers: Vec<_> = h.ctx.memory(|m| m.layer_ids().collect());
+            let shown = h.state().map.popup.as_ref().unwrap().area.expect("drawn");
+            let at = |id| layers.iter().position(|l| l.id == id).unwrap_or_else(|| panic!("{layer}: {layers:?}"));
+            at(shown) > at(dialog.id)
+        };
+        assert!(!over(&mut h, 0, "One"), "opened beside the dialog");
+        assert!(!over(&mut h, 1, "Two"), "still under it");
+        let shown = h.state().map.popup.as_ref().unwrap().area.unwrap();
+        h.ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, shown));
+        h.step();
+        assert!(over(&mut h, 2, "Three"), "brought forward, it stays there");
+    }
+
     #[test]
     fn annotation_points_draw_select_reclassify_and_round_trip() {
         use egui_kittest::kittest::Queryable;
@@ -9052,6 +9623,232 @@ mod tests {
         app.run("edit.enable", json!({"on":false})).unwrap();
         assert!(app.map.sketch.is_empty());
         assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("Editing was turned off")));
+    }
+
+    /// #5794: the pointer over a mark of the Georeference table emphasises its row, a click on it selects the row (and stays
+    /// when the pointer leaves, or a click lands on nothing), and a click on another mark takes the selection.
+    #[test]
+    fn hovering_and_clicking_a_georeference_mark_emphasises_its_row() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut h = selection_harness();
+        let gt = GeoTransform { origin_x: -1.0, origin_y: 5.0, pixel_width: 0.1, pixel_height: -0.1 };
+        let r = Raster::new("scan", 60, 60, vec![vec![0.0; 3600]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = h.state_mut().session.map_mut().add_raster("scan", rustgis_engine::map::RasterLayer::from_path(r, "x.tif"));
+        h.state_mut().run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        h.state_mut().workflow.georef.push((true, ["20".into(), "30".into(), "1".into(), "2".into()]));
+        h.state_mut().workflow.georef.push((true, ["40".into(), "30".into(), "3".into(), "2".into()]));
+        for _ in 0..6 {
+            h.step();
+        }
+        let rect = h.state().map.view_rect.unwrap().0;
+        let screen = |h: &egui_kittest::Harness<'_, RustGisApp>, c| lonlat_to_screen(h.state(), rect, c).unwrap();
+        let (first, second) = (screen(&h, Coord::new(1.05, 1.95)), screen(&h, Coord::new(3.05, 1.95)));
+        let nothing = screen(&h, Coord::new(2.05, 3.9));
+        let primary = egui::PointerButton::Primary;
+        let emphasis = |h: &egui_kittest::Harness<'_, RustGisApp>| crate::analysispane::georef_emphasis(h.state());
+        assert!(emphasis(&h).is_empty());
+        h.event(egui::Event::PointerMoved(first));
+        h.step();
+        assert_eq!(emphasis(&h), [0], "the pointer over a mark");
+        h.event(egui::Event::PointerMoved(nothing));
+        h.step();
+        assert!(emphasis(&h).is_empty(), "and off it");
+        let click = |h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2| {
+            h.event(egui::Event::PointerMoved(at));
+            h.event(egui::Event::PointerButton { pos: at, button: primary, pressed: true, modifiers: egui::Modifiers::NONE });
+            h.step();
+            h.event(egui::Event::PointerButton { pos: at, button: primary, pressed: false, modifiers: egui::Modifiers::NONE });
+            h.step();
+        };
+        click(&mut h, first);
+        h.event(egui::Event::PointerMoved(nothing));
+        h.step();
+        assert_eq!(emphasis(&h), [0], "a click on a mark selects its row, and it stays when the pointer leaves");
+        click(&mut h, nothing);
+        assert_eq!(emphasis(&h), [0], "a click on the empty map keeps it");
+        click(&mut h, second);
+        h.event(egui::Event::PointerMoved(nothing));
+        h.step();
+        assert_eq!(emphasis(&h), [1], "another mark takes it");
+        // A right-button drag turns or pans the map: the hover ring of the mark it started on goes (the selection stays).
+        h.event(egui::Event::PointerMoved(first));
+        h.step();
+        assert_eq!(emphasis(&h), [0, 1]);
+        let secondary = egui::PointerButton::Secondary;
+        h.event(egui::Event::PointerButton { pos: first, button: secondary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerMoved(first + vec2(30., -10.)));
+        h.step();
+        h.event(egui::Event::PointerMoved(first + vec2(60., -20.)));
+        h.step();
+        assert_eq!(emphasis(&h), [1], "no hover ring while the map is dragged");
+    }
+
+    /// #5876: with Move Scan on, a drag on the scan moves it, a drag on a corner scales it from the opposite one, Esc drops a drag
+    /// and Undo takes a move back; a drag off the scan pans the map as before. Each move is one `raster.moveScan`.
+    #[test]
+    fn move_scan_drags_the_scan_and_its_corners() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut h = selection_harness();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.025, pixel_height: -0.05 };
+        let mut r = Raster::new("page", 40, 20, vec![vec![0.0; 800]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        r.georeferenced = false;
+        r.place([0.0, 0.0, 4.0, 2.0]).unwrap();
+        let mut layer = rustgis_engine::map::RasterLayer::from_path(r, "page.tif");
+        layer.placement = Some([0.0, 0.0, 4.0, 2.0]);
+        let id = h.state_mut().session.map_mut().add_raster("page", layer);
+        // The Explore tool pans with a drag (the harness starts on a selection tool); choosing a tool ends Move Scan.
+        h.state_mut().run("tool.set", json!({"tool": "explore"})).unwrap();
+        h.state_mut().run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        crate::analysispane::georef_toggle_move(h.state_mut());
+        for _ in 0..6 {
+            h.step();
+        }
+        let rect = h.state().map.view_rect.unwrap().0;
+        let screen = |h: &egui_kittest::Harness<'_, RustGisApp>, c| lonlat_to_screen(h.state(), rect, c).unwrap();
+        let placement = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.state().session.map().layer(id).unwrap().raster.as_ref().unwrap().placement.unwrap()
+        };
+        let primary = egui::PointerButton::Primary;
+        let press = |h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2| {
+            h.event(egui::Event::PointerMoved(at));
+            h.event(egui::Event::PointerButton { pos: at, button: primary, pressed: true, modifiers: egui::Modifiers::NONE });
+            h.step();
+        };
+        let release = |h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2| {
+            h.event(egui::Event::PointerMoved(at));
+            h.step();
+            h.event(egui::Event::PointerButton { pos: at, button: primary, pressed: false, modifiers: egui::Modifiers::NONE });
+            h.step();
+        };
+        let drag = |h: &mut egui_kittest::Harness<'_, RustGisApp>, from: egui::Pos2, to: egui::Pos2| {
+            press(h, from);
+            h.event(egui::Event::PointerMoved(from + (to - from) * 0.5));
+            h.step();
+            release(h, to);
+        };
+        let start = placement(&h);
+        assert_eq!(start, [0.0, 0.0, 4.0, 2.0]);
+
+        // The scan, grabbed by its middle, follows the pointer on the screen: each corner moves by what the pointer did.
+        let corners_on_screen = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            let b = placement(h);
+            crate::georefscan::corners(b).map(|c| screen(h, c))
+        };
+        let before = corners_on_screen(&h);
+        let (from, to) = (screen(&h, Coord::new(2.0, 1.0)), screen(&h, Coord::new(2.0, 1.0)) + vec2(60.0, -30.0));
+        drag(&mut h, from, to);
+        let moved = placement(&h);
+        assert!(h.state().map.drag.is_none());
+        for (was, now) in before.iter().zip(corners_on_screen(&h)) {
+            assert!((now - (*was + (to - from))).length() < 1.0, "{was:?} -> {now:?}");
+        }
+        assert_eq!(h.state().workflow.error, None);
+
+        // Its north-east corner, pulled out, scales it from the south-west corner, which stays, and keeps its look.
+        let at = corners_on_screen(&h);
+        drag(&mut h, at[2], at[2] + vec2(40.0, -20.0));
+        let scaled = placement(&h);
+        let now = corners_on_screen(&h);
+        assert!((now[0] - at[0]).length() < 1.0, "the opposite corner stays: {:?} {:?}", at[0], now[0]);
+        let (was, is) = ((at[2] - at[0]), (now[2] - now[0]));
+        assert!(is.length() > was.length(), "{scaled:?}");
+        assert!((is.x / is.y - was.x / was.y).abs() < 1e-3, "the shape is kept on the screen");
+
+        // One Undo step per drag.
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(placement(&h), moved);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(placement(&h), start);
+
+        // The view changing under a drag (a wheel zoom) drops it: its corners were on another screen.
+        let from = screen(&h, Coord::new(2.0, 1.0));
+        press(&mut h, from);
+        h.event(egui::Event::PointerMoved(from + vec2(10.0, 0.0)));
+        h.step();
+        assert!(matches!(h.state().map.drag, Some((_, DragKind::MoveScan { .. }))));
+        h.state_mut().session.map_mut().camera.res *= 0.5;
+        h.step();
+        assert!(h.state().map.drag.is_none(), "the view changed");
+        release(&mut h, from + vec2(10.0, 0.0));
+        assert_eq!(placement(&h), start, "nothing was laid anywhere");
+        assert!(crate::analysispane::georef_move_active(h.state()).is_some(), "the mode stays");
+        h.state_mut().session.map_mut().camera.res *= 2.0;
+        h.step();
+
+        // Esc drops a drag under way: nothing is written when the button comes up.
+        let from = screen(&h, Coord::new(2.0, 1.0));
+        press(&mut h, from);
+        h.event(egui::Event::PointerMoved(from + vec2(50.0, 0.0)));
+        h.step();
+        assert!(matches!(h.state().map.drag, Some((_, DragKind::MoveScan { .. }))));
+        h.event(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        assert!(h.state().map.drag.is_none(), "Esc drops the drag");
+        release(&mut h, from + vec2(50.0, 0.0));
+        assert_eq!(placement(&h), start);
+        // Esc is the Explore tool's key too, so it ends Move Scan with the drag.
+        assert!(crate::analysispane::georef_move_active(h.state()).is_none());
+        crate::analysispane::georef_toggle_move(h.state_mut());
+        h.step();
+
+        // A drag off the scan pans the map and leaves the scan where it is.
+        let center = h.state().session.map().camera.center;
+        let off = screen(&h, Coord::new(-0.6, 3.5));
+        drag(&mut h, off, off + vec2(40.0, 0.0));
+        assert_ne!(h.state().session.map().camera.center, center, "the map pans");
+        assert_eq!(placement(&h), start);
+
+        // Turned off, a drag on the scan pans as well.
+        crate::analysispane::georef_toggle_move(h.state_mut());
+        assert!(crate::analysispane::georef_move_active(h.state()).is_none());
+        let center = h.state().session.map().camera.center;
+        let on = screen(&h, Coord::new(2.0, 1.0));
+        drag(&mut h, on, on + vec2(40.0, 0.0));
+        assert_ne!(h.state().session.map().camera.center, center);
+        assert_eq!(placement(&h), start);
+    }
+
+    /// #5876: only the primary button moves the scan: a drag with another button (Back, Forward) pans as before and never
+    /// lays the scan anywhere.
+    #[test]
+    fn move_scan_ignores_a_drag_of_another_button() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut h = selection_harness();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.025, pixel_height: -0.05 };
+        let mut r = Raster::new("page", 40, 20, vec![vec![0.0; 800]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        r.georeferenced = false;
+        r.place([0.0, 0.0, 4.0, 2.0]).unwrap();
+        let mut layer = rustgis_engine::map::RasterLayer::from_path(r, "page.tif");
+        layer.placement = Some([0.0, 0.0, 4.0, 2.0]);
+        let id = h.state_mut().session.map_mut().add_raster("page", layer);
+        h.state_mut().run("tool.set", json!({"tool": "explore"})).unwrap();
+        h.state_mut().run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        crate::analysispane::georef_toggle_move(h.state_mut());
+        for _ in 0..6 {
+            h.step();
+        }
+        let rect = h.state().map.view_rect.unwrap().0;
+        let from = lonlat_to_screen(h.state(), rect, Coord::new(2.0, 1.0)).unwrap();
+        let back = egui::PointerButton::Extra1;
+        h.event(egui::Event::PointerMoved(from));
+        h.event(egui::Event::PointerButton { pos: from, button: back, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerMoved(from + vec2(30.0, 0.0)));
+        h.step();
+        h.event(egui::Event::PointerMoved(from + vec2(60.0, 0.0)));
+        h.step();
+        assert!(!matches!(h.state().map.drag, Some((_, DragKind::MoveScan { .. }))), "not a scan drag");
+        h.event(egui::Event::PointerButton { pos: from + vec2(60.0, 0.0), button: back, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.step();
+        let placed = h.state().session.map().layer(id).unwrap().raster.as_ref().unwrap().placement.unwrap();
+        assert_eq!(placed, [0.0, 0.0, 4.0, 2.0], "nothing was laid anywhere");
     }
 
     /// #5493: an image mark of the Georeference table, grabbed and let go on another place of the scan, moves its row to
@@ -10369,8 +11166,8 @@ mod tests {
     /// #4607: Labeling > Lock on a flat, north-up map without tile layers: its first frame is
     /// drawn on a worker's copy of the map (#1750), which took the lock and was dropped, so the
     /// live map never held it and every pan placed the labels again. The landing takes it back
-    /// where a worker's frame is shown (settled, or landing while the map moves), never from one
-    /// it doesn't show (drained as a gesture starts or once the map rests, drawn for a view or size
+    /// where a settled frame is shown, never from one drawn while the map moves (#5115) or one it
+    /// doesn't show (drained as a gesture starts or once the map rests, drawn for a view or size
     /// the user has left), and not from a copy drawn before a later change.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -10419,6 +11216,8 @@ mod tests {
             h.step();
             land(h);
             assert!(!h.state().map.motion_frame.busy() && !h.state().map.motion_dropped);
+            // No frame of the view is kept: Lock takes a frame drawn after it is pressed.
+            h.state_mut().map.lock_candidate = None;
             h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
         };
 
@@ -10444,8 +11243,11 @@ mod tests {
         let moving = h.state().map.motion_frame.key();
         h.step();
         assert_eq!(h.state().map.key, moving, "the motion frame landed while the map moves");
-        assert!(lock_of(&h).is_some(), "the lock of a motion frame landing mid-motion is the live map's");
+        assert!(lock_of(&h).is_none(), "a motion frame landing mid-motion brought a lock");
         h.state_mut().map.last_interaction = -10.0;
+        h.step();
+        land(&mut h);
+        assert!(lock_of(&h).is_some(), "the first frame at rest takes the lock");
 
         // C: a motion frame drained once the map rests isn't shown: the settle job started in that
         // pass, copied without the lock, is the frame shown next, and the lock is its own.
@@ -10492,6 +11294,7 @@ mod tests {
         assert!(lock_of(&h).is_none(), "Lock off empties the lock");
         h.step();
         land(&mut h);
+        h.state_mut().map.lock_candidate = None;
         h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
         h.step();
         let job = h.state().map.tilt_settle.key().expect("Lock's frame is drawn on the worker");
@@ -10532,6 +11335,8 @@ mod tests {
             h.step();
             land(&mut h);
             let mark = h.state().session.notice_mark();
+            // No frame of the view is kept: Lock takes a frame drawn after it is pressed.
+            h.state_mut().map.lock_candidate = None;
             h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
             h.step();
             assert_eq!(
@@ -10738,6 +11543,8 @@ mod tests {
         let mut h = app_harness(app);
         h.step();
         land(&mut h);
+        // No frame of the view is kept: Lock takes a frame drawn after it is pressed.
+        h.state_mut().map.lock_candidate = None;
         h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
         h.step();
         let job = h.state().map.tilt_settle.key().expect("Lock's frame is drawn on the worker");
@@ -10772,6 +11579,8 @@ mod tests {
         let mut h = app_harness(app);
         h.step();
         land(&mut h);
+        // No frame of the view is kept: Lock takes a frame drawn after it is pressed.
+        h.state_mut().map.lock_candidate = None;
         h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
         h.step();
         let job = h.state().map.tilt_settle.key().expect("Lock's frame is drawn on the worker");
@@ -11133,6 +11942,435 @@ mod tests {
         (app, state, stepper, mark)
     }
 
+    /// Steps frames until the live map holds a lock, within `seconds` of the map's clock.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn locks_within(app: &mut RustGisApp, stepper: &mut Stepper, seconds: f64) -> bool {
+        let end = stepper.time + seconds;
+        while stepper.time < end {
+            if app.map.tilt_settle.busy() {
+                app.map.tilt_settle.wait_for_result().expect("the worker's frame");
+            }
+            stepper.step(app, 0.05);
+            if app.session.map().label_lock.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A settled [`held_map`] with labels on "Sites".
+    #[cfg(not(target_arch = "wasm32"))]
+    fn labelled_held_map() -> (RustGisApp, std::sync::Arc<HeldState>, Stepper) {
+        let (mut app, state) = held_map(false);
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        let mut stepper = Stepper::new();
+        stepper.settled(&mut app);
+        (app, state, stepper)
+    }
+
+    /// #5115: a frame drawn while the map moves takes no lock, on the worker or on the live map;
+    /// the first frame of the map at rest does, though nothing else changed since.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_moving_map_takes_no_lock() {
+        let _turn = crate::fetching::turn();
+        for inline in [false, true] {
+            let (mut app, _state, mut stepper) = labelled_held_map();
+            app.map.inline_frames = inline;
+            app.session.map_mut().camera.res *= 3.0;
+            app.run("labels.lock", json!({"on": true})).expect("lock");
+            app.map.last_interaction = stepper.time + 0.05;
+            stepper.step(&mut app, 0.05);
+            if !inline {
+                assert!(app.map.motion_frame.busy(), "the gap is drawn on the worker");
+                app.map.motion_frame.wait_for_result().expect("the motion frame");
+                app.map.last_interaction = stepper.time + 0.01;
+                stepper.step(&mut app, 0.01);
+            }
+            assert!(app.session.map().label_lock.is_none(), "inline {inline}: a moving frame's lock");
+            stepper.settled(&mut app);
+            assert!(app.session.map().label_lock.is_some(), "inline {inline}: the settled frame takes it");
+        }
+    }
+
+    /// #5115: Lock keeps the labels of the view it was pressed on, even if navigation moves the
+    /// camera before the next paint; not where the camera or another command changed before Lock
+    /// was pressed, or another command ran after.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lock_keeps_the_view_it_was_pressed_on() {
+        let _turn = crate::fetching::turn();
+        // Lock pressed, then a pan in the same frame before paint keeps the displayed frame's places.
+        let (mut app, _state, mut stepper) = labelled_held_map();
+        let expected = app.map.lock_candidate.as_ref().expect("candidate from settled frame").2.keys.clone();
+        assert!(!expected.is_empty());
+        app.run("labels.lock", json!({"on": true})).expect("lock");
+        stepper.time += 0.01;
+        let input = egui::RawInput {
+            time: Some(stepper.time),
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let before_center = app.session.map().camera.center;
+        let mut output = stepper.ctx.run_ui(input, |ui| {
+            ui.set_max_size(vec2(300.0, 200.0));
+            main_view(&mut app, ui, &Tokens::light());
+        });
+        output.textures_delta.clear();
+        assert_ne!(app.session.map().camera.center, before_center, "arrow key panned before paint_map");
+        assert_eq!(app.session.map().label_lock.as_ref(), Some(&expected), "kept the pressed view's places across the pan");
+        stepper.settled(&mut app);
+        assert_eq!(app.session.map().label_lock.as_ref(), Some(&expected), "kept once settled");
+
+        // A pan BEFORE Lock is pressed still refuses the displayed frame's candidate.
+        let (mut app, _state, mut stepper) = labelled_held_map();
+        app.session.map_mut().camera.res *= 1.5;
+        app.run("labels.lock", json!({"on": true})).expect("lock");
+        stepper.step(&mut app, 0.01);
+        assert!(app.session.map().label_lock.is_none(), "a pan before Lock refuses the old view's candidate");
+        stepper.settled(&mut app);
+        assert!(app.session.map().label_lock.is_some(), "settled frame at new camera takes the lock");
+
+        // Another command after Lock also refuses the displayed frame's candidate.
+        let (mut app, _state, mut stepper) = labelled_held_map();
+        app.run("labels.lock", json!({"on": true})).expect("lock");
+        only(&mut app, "k = 1");
+        stepper.step(&mut app, 0.01);
+        assert!(app.session.map().label_lock.is_none(), "another command: the old view's lock");
+        stepper.settled(&mut app);
+        assert!(app.session.map().label_lock.is_some(), "another command");
+
+        // Notice for loading layers is judged at the pressed camera, even if zoomed out before paint.
+        let (mut app, state) = held_map(false);
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        let drawn = app.session.map().camera;
+        let scale = app.session.map().ground_res_at(&drawn) / rustgis_engine::geom::PIXEL_M;
+        let id = app.session.map().layer_by_name("Sites").expect("Sites").id;
+        app.session.map_mut().layer_mut(id).expect("Sites").min_scale = Some(scale * 2.5);
+        let mut stepper = Stepper::new();
+        stepper.settled(&mut app);
+        app.session.map_mut().layer_mut(id).expect("Sites").source.as_mut().expect("streamed").error = Some("lost".into());
+        let mark = app.session.notice_mark();
+        app.run("labels.lock", json!({"on": true})).expect("lock");
+        app.session.map_mut().camera.res *= 5.0;
+        stepper.step(&mut app, 0.01);
+        assert!(app.session.map().label_lock.is_some(), "took the pressed view's candidate");
+        let said = locked_without(&app, mark);
+        assert!(said.len() == 1 && said[0].contains("Sites"), "notice used pressed camera: {said:?}");
+        state.hold(false);
+
+        // Stale `lock_pressed` records (wrong map or wrong revision) are never used.
+        for wrong_map in [true, false] {
+            let (mut app, _state, mut stepper) = labelled_held_map();
+            let pressed_camera = app.session.map().camera;
+            let map_id = app.session.map().instance_id();
+            app.session.run("labels.lock", &json!({"on": true})).expect("lock");
+            let rev = app.session.revision;
+            app.map.lock_pressed = Some(LockPressed {
+                map: if wrong_map { map_id.wrapping_add(1) } else { map_id },
+                rev: if wrong_map { rev } else { rev.wrapping_sub(1) },
+                camera: pressed_camera,
+            });
+            app.session.map_mut().camera.res *= 1.5;
+            stepper.step(&mut app, 0.01);
+            assert!(app.session.map().label_lock.is_none(), "wrong_map {wrong_map}: stale record used");
+            stepper.settled(&mut app);
+            assert!(app.session.map().label_lock.is_some(), "wrong_map {wrong_map}: settled frame takes lock");
+        }
+    }
+
+    /// #5115 (point 1): `keeping_unlocked` restores `label_display.locked` even when `draw` panics.
+    #[test]
+    fn keeping_unlocked_restores_locked_after_panic() {
+        let mut map = rustgis_engine::map::Map::new("Map");
+        map.label_display.locked = true;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            keeping_unlocked(&mut map, true, |m| {
+                assert!(!m.label_display.locked, "unlocked inside draw");
+                panic!("boom");
+            });
+        }));
+        assert!(caught.is_err());
+        assert!(map.label_display.locked, "locked restored after panic");
+    }
+
+    /// #5115 (point 5): running `labels.lock` on a newly opened project before any draw forgets
+    /// only this map's wait and keeps the other locked map's wait.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lock_before_first_draw_forgets_only_this_maps_wait() {
+        let _turn = crate::fetching::turn();
+        let (mut app, state) = held_map(false);
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        let first_id = app.session.map().instance_id();
+        app.session.map_mut().label_display.locked = true;
+        state.hold(true);
+        app.run("map.new", json!({"name": "Second"})).expect("second map");
+        let second_id = app.session.map().instance_id();
+        assert_ne!(first_id, second_id);
+        // Simulate a newly opened project before its first draw.
+        app.session.opened = app.session.opened.wrapping_add(1);
+        assert_ne!(app.map.project, Some(app.session.opened));
+
+        app.run("labels.lock", json!({"on": true})).expect("lock second map");
+        follow_opened(&mut app);
+        assert!(!app.map.lock_waits.contains_key(&second_id), "pressed map must not wait");
+        assert!(app.map.lock_waits.contains_key(&first_id), "other locked map keeps its wait");
+        state.hold(false);
+    }
+
+    /// #5115 (point 6): while the main map waits for its rows, a ready split map at rest still
+    /// takes its label lock.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn split_map_takes_lock_while_main_map_waits_for_rows() {
+        let _turn = crate::fetching::turn();
+        let (mut app, state) = held_map(false);
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        let main_idx = app.session.project.active_map;
+        app.session.project.maps[main_idx].label_display.locked = true;
+        state.hold(true);
+
+        // Add a second map with an in-memory labelled layer (ready immediately), locked at open.
+        app.run("map.new", json!({"name": "Split"})).expect("split map");
+        let split_idx = app.session.project.active_map;
+        let sample = RustGisApp::with_sample();
+        let mut cities = sample.session.map().layer_by_name("Cities").expect("Cities").clone();
+        cities.labels.enabled = true;
+        app.session.project.maps[split_idx].layers.push(cities);
+        app.session.project.maps[split_idx].label_display.locked = true;
+        app.session.project.active_map = main_idx;
+        app.session.opened = app.session.opened.wrapping_add(1);
+
+        // Paint the main map first: it waits for its held rows, setting `lock_deferred`.
+        let mut stepper = Stepper::new();
+        stepper.step(&mut app, 0.05);
+        assert!(app.session.project.maps[main_idx].label_lock.is_none(), "main map waits for rows");
+        assert!(app.map.lock_deferred, "main map deferred its lock while waiting for rows");
+
+        // Paint the split map while the main map is still waiting for rows and at rest.
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { time: Some(stepper.time), max_texture_side: Some(4096), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            split_view(&mut app, ui, split_idx, Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)), &Tokens::light());
+        });
+        output.textures_delta.clear();
+        let split_locked = app.session.project.maps[split_idx].label_lock.is_some();
+        let main_still_unlocked = app.session.project.maps[main_idx].label_lock.is_none();
+        state.hold(false);
+        assert!(split_locked, "ready split map took its lock while main map waited for rows");
+        assert!(main_still_unlocked, "main map still waiting for rows");
+
+        // Linked vs unlinked motion: main-map motion defers a flat linked split map, not an unlinked one.
+        for linked in [false, true] {
+            app.session.project.link_views = linked;
+            app.session.project.maps[split_idx].label_lock = None;
+            app.map.split = None;
+            app.map.lock_moving = true;
+            let input = egui::RawInput { time: Some(stepper.time), max_texture_side: Some(4096), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                split_view(&mut app, ui, split_idx, Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)), &Tokens::light());
+            });
+            output.textures_delta.clear();
+            assert_eq!(app.session.project.maps[split_idx].label_lock.is_some(), !linked, "linked {linked}: split map motion deferral");
+        }
+    }
+
+    /// #5115: when the main map is hidden behind Catalog, Model Designer or a layout, `show` still
+    /// refreshes `lock_moving` and `lock_deferred` from `app.ws.playing`, waking a linked flat
+    /// split map so it takes its owed lock.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hidden_main_map_refreshes_lock_motion_for_split_map() {
+        let mut app = RustGisApp::with_sample();
+        app.map.gpu_enabled = false;
+        app.map.inline_frames = true;
+        let main_idx = app.session.project.active_map;
+        app.run("map.new", json!({"name": "Split"})).expect("split map");
+        let split_idx = app.session.project.active_map;
+        let mut cities = app.session.project.maps[main_idx].layer_by_name("Cities").expect("Cities").clone();
+        cities.labels.enabled = true;
+        app.session.project.maps[split_idx].layers.push(cities);
+        app.session.project.maps[split_idx].label_display.locked = true;
+        app.session.project.active_map = main_idx;
+        app.session.project.link_views = true;
+
+        let ctx = egui::Context::default();
+        let draw_split = |app: &mut RustGisApp, time: f64| {
+            let input = egui::RawInput { time: Some(time), max_texture_side: Some(4096), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                split_view(app, ui, split_idx, Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)), &Tokens::light());
+            });
+            output.textures_delta.clear();
+        };
+
+        // Main map was moving: linked flat split map defers its lock and owes one.
+        app.map.lock_moving = true;
+        app.map.lock_deferred = true;
+        draw_split(&mut app, 1.0);
+        assert!(app.session.project.maps[split_idx].label_lock.is_none(), "split map deferred while main map moving");
+        assert!(app.map.split_lock_owed, "split map owes a lock");
+
+        // Open Catalog view and draw `show`: motion clears and a repaint is requested for the split map.
+        app.ws.catalog_view = true;
+        let input = egui::RawInput { time: Some(2.0), max_texture_side: Some(4096), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| show(&mut app, ui));
+        output.textures_delta.clear();
+        assert!(!app.map.lock_moving, "Catalog view cleared stale lock_moving");
+        assert!(!app.map.lock_deferred, "Catalog view cleared stale lock_deferred");
+        assert!(
+            output.viewport_output.values().any(|v| v.repaint_delay.is_zero()),
+            "repaint requested when stale motion stopped with split_lock_owed"
+        );
+
+        // Next split draw takes its owed lock.
+        draw_split(&mut app, 2.1);
+        assert!(app.session.project.maps[split_idx].label_lock.is_some(), "split map took its owed lock");
+        assert!(!app.map.split_lock_owed, "owed flag cleared");
+
+        // While animation playback is active, Catalog view still keeps lock_moving/lock_deferred true.
+        app.session.project.maps[split_idx].label_lock = None;
+        app.map.split = None;
+        app.map.lock_moving = false;
+        app.map.lock_deferred = false;
+        app.ws.playing = Some((0.0, 0));
+        let input = egui::RawInput { time: Some(3.0), max_texture_side: Some(4096), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| show(&mut app, ui));
+        output.textures_delta.clear();
+        assert!(app.map.lock_moving, "playing keeps lock_moving true");
+        assert!(app.map.lock_deferred, "playing keeps lock_deferred true");
+        draw_split(&mut app, 3.1);
+        assert!(app.session.project.maps[split_idx].label_lock.is_none(), "split map stays deferred while playing");
+
+        // Docked layout and Model Designer early returns clear stale motion too.
+        app.ws.playing = None;
+        app.ws.catalog_view = false;
+        app.run("layout.new", json!({})).expect("layout");
+        app.map.lock_moving = true;
+        app.map.lock_deferred = true;
+        let input = egui::RawInput { time: Some(4.0), max_texture_side: Some(4096), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| show(&mut app, ui));
+        output.textures_delta.clear();
+        assert!(!app.map.lock_moving && !app.map.lock_deferred, "docked layout cleared stale motion");
+
+        app.mb.open = true;
+        app.mb.active = true;
+        app.map.lock_moving = true;
+        app.map.lock_deferred = true;
+        let input = egui::RawInput { time: Some(5.0), max_texture_side: Some(4096), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| show(&mut app, ui));
+        output.textures_delta.clear();
+        assert!(!app.map.lock_moving && !app.map.lock_deferred, "Model Designer cleared stale motion");
+    }
+
+    /// #5115: showing a GPU frame clears any CPU `lock_candidate` from the frame it replaced,
+    /// while a declined GPU frame (`show_gpu_frame` returning false) leaves it intact.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_frame_clears_cpu_lock_candidate() {
+        let _turn = crate::fetching::turn();
+        let (mut app, _state, stepper) = labelled_held_map();
+        assert!(app.map.lock_candidate.is_some(), "CPU settled frame left a lock candidate");
+        let cam = app.session.map().camera;
+        let view = View { width: 300.0, height: 200.0, pixels_per_point: 1.0, camera: cam, sky: true };
+        let key = app.map.key.expect("CPU frame key");
+
+        let gpu_scene = |app: &mut RustGisApp| {
+            let Some(rustgis_engine::render::RenderOutput::Gpu(scene)) =
+                rustgis_engine::render::render_backend(app.session.map_mut(), &view, rustgis_engine::render::Backend::Gpu)
+            else {
+                panic!("expected GPU scene for flat blank map");
+            };
+            scene
+        };
+
+        // Declined GPU frame (no render state): candidate survives.
+        app.map.gpu_enabled = true;
+        let scene = gpu_scene(&mut app);
+        assert!(!show_gpu_frame(&mut app, scene, None, &view, key, stepper.time + 0.1));
+        assert!(app.map.lock_candidate.is_some(), "declined GPU frame must keep CPU candidate");
+
+        // Shown GPU frame: candidate is cleared (falling back to `apply_gpu_frame` on headless
+        // runners without a wgpu adapter).
+        let setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew::without_display_handle());
+        let instance = pollster::block_on(setup.new_instance());
+        let scene = gpu_scene(&mut app);
+        match pollster::block_on(egui_wgpu::RenderState::create(
+            &egui_wgpu::WgpuConfiguration { wgpu_setup: setup, ..Default::default() },
+            &instance,
+            None,
+            egui_wgpu::RendererOptions::PREDICTABLE,
+        )) {
+            Ok(rs) => {
+                app.set_render_state(Some(rs));
+                assert!(show_gpu_frame(&mut app, scene, None, &view, key, stepper.time + 0.2), "GPU frame shown");
+            }
+            Err(_) => {
+                apply_gpu_frame(&mut app, scene, &view, key, stepper.time + 0.2);
+            }
+        }
+        assert!(app.map.lock_candidate.is_none(), "GPU frame must clear CPU lock candidate");
+    }
+
+    /// A [`held_map`] as a project saved with Lock on opens: its rows not read yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opened_locked() -> (RustGisApp, std::sync::Arc<HeldState>, Stepper, u64) {
+        let (mut app, state) = held_map(false);
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        app.session.map_mut().label_display.locked = true;
+        state.hold(true);
+        let mark = app.session.notice_mark();
+        (app, state, Stepper::new(), mark)
+    }
+
+    /// #5115: a project opened with Lock on takes its lock once its rows are in, or after a short
+    /// wait, naming what it leaves out; a failed read ends the wait and Lock pressed by hand has
+    /// none. The map is drawn meanwhile.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_opened_locked_project_waits_a_while_for_its_rows() {
+        let _turn = crate::fetching::turn();
+        let (mut app, state, mut stepper, mark) = opened_locked();
+        assert!(!locks_within(&mut app, &mut stepper, LOCK_OPEN_WAIT_S - 1.0), "locked without the rows");
+        assert!(app.map.texture.is_some(), "drawn meanwhile");
+        state.hold(false);
+        take_in_reads(&mut app);
+        stepper.settled(&mut app);
+        let lock = app.session.map().label_lock.clone().expect("locked once the rows are in");
+        assert!(!lock.is_empty());
+        assert_eq!(locked_without(&app, mark), Vec::<String>::new());
+
+        let (mut app, state, mut stepper, mark) = opened_locked();
+        assert!(!locks_within(&mut app, &mut stepper, LOCK_OPEN_WAIT_S - 1.0), "locked without the rows");
+        assert!(locks_within(&mut app, &mut stepper, 2.0), "the wait ran out");
+        let said = locked_without(&app, mark);
+        assert!(said.len() == 1 && said[0].contains("Sites"), "{said:?}");
+        state.hold(false);
+
+        let (mut app, state, mut stepper, mark) = opened_locked();
+        assert!(!locks_within(&mut app, &mut stepper, 1.0), "locked without the rows");
+        state.fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        state.hold(false);
+        take_in_reads(&mut app);
+        assert!(locks_within(&mut app, &mut stepper, 2.0), "a failed read is not waited for");
+        let said = locked_without(&app, mark);
+        assert!(said.len() == 1 && said[0].contains("Sites"), "{said:?}");
+
+        let (mut app, state, mut stepper, mark) = opened_locked();
+        assert!(!locks_within(&mut app, &mut stepper, 1.0), "locked without the rows");
+        app.run("labels.lock", json!({"on": true})).expect("lock");
+        assert!(locks_within(&mut app, &mut stepper, 2.0), "Lock pressed by hand waited");
+        let said = locked_without(&app, mark);
+        assert!(said.len() == 1 && said[0].contains("Sites"), "{said:?}");
+        state.hold(false);
+    }
+
     /// #4607: a lock is taken from a worker's frame only while what is drawn is what the copy held:
     /// rows taken in since have no label in it, so the next frame takes it. Rows still on their way
     /// (or to be read again after a failed read) aren't waited for: the lock is taken, and a notice
@@ -11242,8 +12480,28 @@ mod tests {
         let source = layer.source.as_mut().expect("streamed");
         source.error = Some("the server went away".into());
         let map = app.session.map();
-        assert_eq!(labels_still_loading(map, &drawn), ["Sites"]);
-        assert_eq!(labels_still_loading(map, &zoomed_out), Vec::<String>::new(), "not drawn at that scale");
+        assert_eq!(rustgis_engine::cmd::labels::labels_still_loading(map, &drawn, Some(200.0)), ["Sites"]);
+        assert_eq!(
+            rustgis_engine::cmd::labels::labels_still_loading(map, &zoomed_out, Some(200.0)),
+            Vec::<String>::new(),
+            "not drawn at that scale"
+        );
+        // Label class outside its scale or viewing-distance range: none.
+        app.session.map_mut().layer_mut(id).expect("Sites").labels.default.min_scale = Some(scale * 0.5);
+        assert_eq!(
+            rustgis_engine::cmd::labels::labels_still_loading(app.session.map(), &drawn, Some(200.0)),
+            Vec::<String>::new(),
+            "label class outside scale range"
+        );
+        app.session.map_mut().layer_mut(id).expect("Sites").labels.default.min_scale = None;
+        let dist = rustgis_engine::render::viewing_distance(app.session.map().ground_res_at(&drawn), 200.0);
+        app.session.map_mut().layer_mut(id).expect("Sites").labels.default.farthest = Some(dist * 0.5);
+        assert_eq!(
+            rustgis_engine::cmd::labels::labels_still_loading(app.session.map(), &drawn, Some(200.0)),
+            Vec::<String>::new(),
+            "label class outside viewing distance"
+        );
+        app.session.map_mut().layer_mut(id).expect("Sites").labels.default.farthest = None;
         // Nothing loading or failed: none.
         let set_error = |app: &mut RustGisApp, error: Option<&str>| {
             let layer = app.session.map_mut().layer_mut(id).expect("Sites");
@@ -11251,13 +12509,13 @@ mod tests {
         };
         set_error(&mut app, None);
         for camera in [drawn, zoomed_out] {
-            assert_eq!(labels_still_loading(app.session.map(), &camera), Vec::<String>::new());
+            assert_eq!(rustgis_engine::cmd::labels::labels_still_loading(app.session.map(), &camera, Some(200.0)), Vec::<String>::new());
         }
         // Without labels: none.
         set_error(&mut app, Some("the server went away"));
         app.run("labels.enable", json!({"layer": "Sites", "on": false})).expect("labels off");
         for camera in [drawn, zoomed_out] {
-            assert_eq!(labels_still_loading(app.session.map(), &camera), Vec::<String>::new());
+            assert_eq!(rustgis_engine::cmd::labels::labels_still_loading(app.session.map(), &camera, Some(200.0)), Vec::<String>::new());
         }
     }
 
@@ -11285,6 +12543,8 @@ mod tests {
         // Slow frame: `keep_frame` is false, so a coarse preview runs while the worker draws the
         // exact frame for Lock.
         h.state_mut().map.render_ms = KEEP_FRAME_MS + 1;
+        // No frame of the view is kept: Lock takes a frame drawn after it is pressed.
+        h.state_mut().map.lock_candidate = None;
         h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
         h.step();
         assert!(h.state().map.tilt_settle.busy(), "the exact frame is on the worker");
@@ -11619,6 +12879,111 @@ mod tests {
         assert!(landed == drawn, "the worker's resized frame differs from the one drawn here");
     }
 
+    /// Each change to a tilted map's terrain water (set, glint, shore, level, another layer, off,
+    /// Undo and Redo, and a project opened with water) is drawn off the UI thread, the frame on
+    /// screen standing in, and the frame that lands is of the map as it now is: never a picture of
+    /// the water before the change.
+    #[test]
+    fn a_change_to_terrain_water_settles_off_frame() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let ctx = egui::Context::default();
+        let time = std::cell::Cell::new(10.0);
+        // The map's picture when a frame drew one.
+        let frame = |app: &mut RustGisApp| {
+            time.set(time.get() + 1.0);
+            let input = egui::RawInput { time: Some(time.get()), ..Default::default() };
+            let before = app.map.last_render;
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_max_size(vec2(300.0, 200.0));
+                main_view(app, ui, &Tokens::light());
+            });
+            let id = app.map.texture.as_ref().map(|t| t.id());
+            let image = id.and_then(|id| output.textures_delta.set.get(&id)).and_then(|deltas| {
+                let egui::ImageData::Color(image) = &deltas.last()?.image;
+                Some(image.pixels().to_vec())
+            });
+            output.textures_delta.clear();
+            (app.map.last_render != before).then_some(image).flatten()
+        };
+        // A frame the change is drawn in on the worker, and the frame it lands in.
+        let settle = |app: &mut RustGisApp, what: &str| {
+            let shown = app.map.key;
+            assert_eq!(frame(app), None, "{what}: the map was drawn on the UI thread");
+            assert_eq!(app.map.key, shown, "{what}: the frame on screen was replaced");
+            assert!(app.map.tilt_settle.busy(), "{what}: not drawn on the worker");
+            app.map.tilt_settle.wait_for_result().expect(what);
+            let landed = frame(app).expect("the worker's frame");
+            assert_eq!(app.map.key.map(|k| (k.rev, k.draft)), Some((app.session.revision, false)), "{what}: a stale frame");
+            landed
+        };
+        let mut app = RustGisApp::with_sample();
+        app.map.hide_overlays = true;
+        app.map.inline_frames = false;
+        app.session.map_mut().basemap = rustgis_engine::map::Basemap::Blank;
+        // A hill, and two lakes high on it, as two layers: in files, to be opened again. Each lake's
+        // levels lie above part of the ground inside it, so its water shows.
+        let dir = tempfile::tempdir().unwrap();
+        let n = 64usize;
+        let heights: Vec<f32> = (0..n * n)
+            .map(|i| {
+                let (x, y) = ((i % n) as f32 / n as f32 - 0.5, (i / n) as f32 / n as f32 - 0.5);
+                3000.0 * (-(x * x + y * y) * 20.0).exp()
+            })
+            .collect();
+        let gt = GeoTransform { origin_x: 9.0, origin_y: 49.0, pixel_width: 2.0 / n as f64, pixel_height: -2.0 / n as f64 };
+        let dem = Raster::new("dem", n as u32, n as u32, vec![heights], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        std::fs::write(dir.path().join("dem.tif"), rustgis_engine::data::raster::geotiff::write(&dem, 0).unwrap()).unwrap();
+        for (name, x0, level, deep) in [("tarns", 9.8, 2500.0, 2700.0), ("ponds", 10.0, 2700.0, 2500.0)] {
+            let ring = json!([[[x0, 47.8], [x0 + 0.3, 47.8], [x0 + 0.3, 48.1], [x0, 48.1], [x0, 47.8]]]);
+            let fc = json!({"type": "FeatureCollection", "features": [
+                {"type": "Feature", "properties": {"level": level, "deep": deep}, "geometry": {"type": "Polygon", "coordinates": ring}}]});
+            std::fs::write(dir.path().join(format!("{name}.geojson")), fc.to_string()).unwrap();
+        }
+        for name in ["dem.tif", "tarns.geojson", "ponds.geojson"] {
+            let path = dir.path().join(name);
+            app.run("layer.addData", json!({"path": path.to_string_lossy(), "stream": false})).expect(name);
+        }
+        app.run("map.terrain", json!({"layer": "dem", "exaggeration": 2})).expect("terrain");
+        app.session.map_mut().camera =
+            Camera { center: rustgis_engine::geom::lonlat_to_merc(Coord::new(10.0, 47.4)), res: 600.0, bearing: 0.0, pitch: 60.0 };
+        app.run("map.setPitch", json!({"pitch": 60})).expect("tilt");
+        // The first frame, drawn on the worker as well.
+        let mut before = settle(&mut app, "the first frame");
+        let water = |w: Value| json!({"water": w});
+        let changes: [(&str, &str, Value); 6] = [
+            ("set", "map.terrain", water(json!({"layer": "tarns", "level": "level"}))),
+            ("glint", "map.terrain", water(json!({"layer": "tarns", "level": "level", "glint": 0.9}))),
+            ("shore", "map.terrain", water(json!({"layer": "tarns", "level": "level", "glint": 0.9, "shore": 0.9}))),
+            ("level", "map.terrain", water(json!({"layer": "tarns", "level": "deep", "glint": 0.9, "shore": 0.9}))),
+            ("layer", "map.terrain", water(json!({"layer": "ponds", "level": "deep", "glint": 0.9, "shore": 0.9}))),
+            ("off", "map.terrain", water(json!(false))),
+        ];
+        let mut pictures = vec![before.clone()];
+        for (what, command, params) in changes {
+            app.run(command, params).expect(what);
+            let landed = settle(&mut app, what);
+            assert!(landed != before, "{what}: the water looks as it did");
+            pictures.push(landed.clone());
+            before = landed;
+        }
+        // Undo takes the water back to the other layer's, Redo off again: the pictures from then.
+        app.run("edit.undo", json!({})).expect("undo");
+        assert!(settle(&mut app, "undo") == pictures[5], "undo: not the water before it was turned off");
+        app.run("edit.redo", json!({})).expect("redo");
+        assert!(settle(&mut app, "redo") == pictures[6], "redo: not the map with the water off");
+        // A project opened with water retires the frame before it and draws its own on the worker.
+        app.run("edit.undo", json!({})).expect("undo again");
+        let with_water = settle(&mut app, "undo again");
+        let (saved, _) = app.session.project.saved_text(None).expect("saved");
+        app.run("project.openText", json!({"text": saved})).expect("open");
+        assert_eq!(frame(&mut app), None, "open: the map was drawn on the UI thread");
+        assert!(app.map.tilt_settle.busy(), "open: not drawn on the worker");
+        app.map.tilt_settle.wait_for_result().expect("open");
+        let opened = frame(&mut app).expect("the opened project's frame");
+        assert_eq!(app.map.key.map(|k| (k.rev, k.draft)), Some((app.session.revision, false)), "open: a stale frame");
+        assert!(opened == with_water, "open: the water differs from the project saved");
+    }
+
     /// Frames of a map on the CPU, one at a time.
     struct Stepper {
         ctx: egui::Context,
@@ -11787,6 +13152,7 @@ mod tests {
             indexed: false,
             notes: Default::default(),
             zm_dropped: false,
+            crs_block: None,
         };
         let state = std::sync::Arc::new(HeldState::default());
         let source = Held { info, rows: ds.features.to_vec(), state: state.clone(), whole };

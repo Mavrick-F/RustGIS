@@ -70,7 +70,10 @@ impl Project {
         if !required.contains(&super::POLYGON_ON_LEFT) && self.tables.iter().any(|t| t.dataset.polygon_on_left) {
             required.push(super::POLYGON_ON_LEFT);
         }
-        if !required.contains(&super::FEATURE_HEIGHTS) && self.tables.iter().any(|t| t.dataset.saves_zm()) {
+        if !required.contains(&super::FEATURE_HEIGHTS)
+            && (self.tables.iter().any(|t| t.dataset.saves_zm())
+                || self.offline_areas.iter().flat_map(|a| &a.conflicts).any(|c| c.z.is_some() || c.m.is_some()))
+        {
             required.push(super::FEATURE_HEIGHTS);
         }
         if !required.contains(&super::DBF_ENCODING) && self.tables.iter().any(|t| t.dataset.dbf_encoding.is_some()) {
@@ -882,6 +885,8 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-element-wrap", command_uses_element_wrap),
     ("layout-text-block", command_uses_text_block),
     ("layout-text-justify", command_justifies_text),
+    ("layout-text-markup", command_marks_text),
+    ("layout-curved-lines", command_curves_line),
     ("layout-chart-data", command_uses_chart_data),
     ("layout-chart-look", command_uses_chart_look),
     ("layout-chart-classes", command_uses_chart_classes),
@@ -1911,14 +1916,14 @@ fn legend_has_headings(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_has_headings()
 }
 
-/// A layout command that gives a legend's class a title (#5196): an older reader ignores
-/// `classDetails`, and a legend saved with them, writing the labels alone. `null`, a blank title and
+/// A layout command that gives a legend's class a code or a title (#5196): an older reader ignores
+/// `classDetails`, and a legend saved with them, writing the labels alone. `null`, a blank one and
 /// an empty object only take them off.
 fn command_uses_legend_class_titles(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" | "layout.update" => params.get("classDetails").and_then(Value::as_object).is_some_and(|layers| {
             let mut classes = layers.values().filter_map(Value::as_object).flat_map(|c| c.values());
-            classes.any(|d| d.get("title").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty()))
+            classes.any(|d| ["code", "title"].iter().any(|k| d.get(k).and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())))
         }),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"class_details\""], legend_details_classes),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_class_titles)),
@@ -2531,6 +2536,51 @@ fn command_justifies_text(id: &str, params: &Value) -> bool {
                 .is_some_and(|l| l.elements.iter().any(justifies))
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_justifies_text)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a text whose inline marks are read (#5198): an older reader would
+/// ignore `markup`, draw the marks as typed, and save it again without it.
+fn marks(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.text_reads_markup()
+}
+
+/// Whether a layout element is a line curved through points (#5199): an older reader would ignore
+/// `points`, draw it straight, and save it again without them.
+fn curves(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.line_curves()
+}
+
+/// A layout command that curves a line through points (#5199), which an older reader's `layout.update`
+/// ignores. A map frame's `points` come with its `shape`, and `null` leaves a straight line.
+fn command_curves_line(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => {
+            params.get("shape").is_none_or(Value::is_null) && params.get("points").and_then(Value::as_array).is_some_and(|p| !p.is_empty())
+        }
+        // As in [`command_marks_text`], an element written as a list names none of its fields.
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_if(id, params, |text| text.contains("\"points\"") || text.contains("\"Line\""))
+                .is_some_and(|l| l.elements.iter().any(curves))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_curves_line)),
+        _ => false,
+    }
+}
+
+/// A layout command that has a text's marks read (#5198): `markup` on, as the command reads it,
+/// which an older reader ignores and draws the marks as typed. `"markup": false` and `null` keep a
+/// text as an older reader draws it.
+fn command_marks_text(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("markup").and_then(crate::cmd::bool_value) == Some(true),
+        // A text written as a list names none of its fields, as in [`command_justifies_text`].
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_if(id, params, |text| text.contains("\"markup\"") || may_hold_listed_text(text))
+                .is_some_and(|l| l.elements.iter().any(marks))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_marks_text)),
         _ => false,
     }
 }
@@ -4789,6 +4839,8 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(wraps), "layout-element-wrap"),
         (elements().any(text_blocks), "layout-text-block"),
         (elements().any(justifies), "layout-text-justify"),
+        (elements().any(marks), "layout-text-markup"),
+        (elements().any(curves), "layout-curved-lines"),
         (elements().any(charts_data), "layout-chart-data"),
         (elements().any(charts_look), "layout-chart-look"),
         (elements().any(charts_classes), "layout-chart-classes"),
@@ -6459,6 +6511,8 @@ mod tests {
             (&["layout-element-wrap"], "layout.addElement", json!({"kind": "text", "wrap": true})),
             (&["layout-text-block"], "layout.update", json!({"element": 1, "lineSpacing": 1.5})),
             (&["layout-text-justify"], "layout.update", json!({"element": 1, "align": "justify"})),
+            (&["layout-text-markup"], "layout.update", json!({"element": 1, "markup": true})),
+            (&["layout-curved-lines"], "layout.update", json!({"element": 1, "points": [[10, 10], [30, 20]]})),
             (&["layout-chart-data"], "layout.addElement", json!({"kind": "chart", "group": "Region"})),
             (&["layout-chart-look"], "layout.update", json!({"element": 1, "values": true})),
             (&["layout-chart-classes"], "layout.update", json!({"element": 1, "classes": true})),
@@ -8352,6 +8406,94 @@ mod tests {
                 let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
                 let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
                 assert_eq!(requires.contains(&json!("layout-text-justify")), required, "{id} {params}");
+            }
+        }
+    }
+
+    /// A line curved through points is required where it is saved (#5199), so an older reader refuses
+    /// the project instead of drawing it straight and saving it again without them; so is a saved
+    /// command that gives a line points. A map frame's points and a straight line need nothing.
+    #[test]
+    fn curved_line_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::ElementKind;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_curved_lines.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-curved-lines"]));
+        let reread = Project::from_json(&saved.to_string()).unwrap();
+        assert!(reread.layouts[0].elements[1].kind.line_curves() && !reread.layouts[0].elements[2].kind.line_curves());
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::Line { points, .. } = &mut e.kind {
+                points.clear();
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none() && !base["layouts"].to_string().contains("points"), "a straight line needs nothing");
+        let points = json!([[10, 10], [30, 20]]);
+        for (id, params, required) in [
+            ("layout.addElement", json!({"kind": "arrow", "points": points}), true),
+            ("layout.update", json!({"element": 2, "points": points}), true),
+            ("layout.update", json!({"element": 2, "points": null}), false),
+            ("layout.update", json!({"element": 1, "shape": "polygon", "points": [[0, 0], [1, 0], [1, 1]]}), false),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": base["layouts"][0].to_string()}), false),
+        ] {
+            let script = format!("{id}= {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Line", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Line", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
+                assert_eq!(requires.contains(&json!("layout-curved-lines")), required, "{id} {params}");
+            }
+        }
+    }
+
+    /// A text whose marks are read is required where it is saved (#5198), so an older reader
+    /// refuses the project instead of drawing its marks as typed and saving it again without them;
+    /// so is a saved command that has them read. Off, null or a value refused need nothing.
+    #[test]
+    fn text_markup_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::ElementKind;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_text_markup.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-text-markup"]));
+        let reread = Project::from_json(&saved.to_string()).unwrap();
+        assert!(reread.layouts[0].elements[1].kind.text_reads_markup());
+        assert!(!reread.layouts[0].elements[2].kind.text_reads_markup());
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::Text { text, size, color, bold, .. } = &e.kind {
+                e.kind = ElementKind::text(text.clone(), *size, *color, *bold);
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none() && !base["layouts"].to_string().contains("markup"), "a plain text needs nothing");
+        for (id, params, required) in [
+            ("layout.addElement", json!({"kind": "text", "markup": true}), true),
+            ("layout.addElement", json!({"kind": "dynamicText", "markup": "true"}), true),
+            ("layout.update", json!({"element": 2, "markup": true}), true),
+            ("layout.update", json!({"element": 2, "markup": false}), false),
+            ("layout.update", json!({"element": 2, "markup": null}), false),
+            ("layout.update", json!({"element": 2, "markup": "marks"}), false),
+            ("layout.update", json!({"element": 2, "text": "**a**"}), false),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("report.existingTemplate", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": base["layouts"][0].to_string()}), false),
+        ] {
+            let script = format!("{id}= {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Text", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
+                assert_eq!(requires.contains(&json!("layout-text-markup")), required, "{id} {params}");
             }
         }
     }

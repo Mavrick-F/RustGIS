@@ -602,9 +602,9 @@ fn extent_of(t: &TileLayer) -> Result<Option<rustgis_geom::Extent>, String> {
     use rustgis_render::rustgis_tiles::{mbtiles, pmtiles};
     let bounds = match (t.bounds, t.kind) {
         (Some(bounds), _) => Some(bounds),
-        (None, TileKind::PmTiles) => pmtiles::info(&t.url)?.map(|i| i.bounds),
+        (None, TileKind::PmTiles) => pmtiles::info(&crate::service_logins::fetch_url(t.anonymous, &t.url))?.map(|i| i.bounds),
         (None, TileKind::MbTiles) => mbtiles::info_ready(&t.url, web_time::Duration::ZERO)?.map(|i| i.bounds),
-        (None, TileKind::Cog) => cog::info(&t.url)?.map(|i| i.bounds),
+        (None, TileKind::Cog) => cog::info(&crate::service_logins::fetch_url(t.anonymous, &t.url))?.map(|i| i.bounds),
         // A raster TileJSON address (#3760): its document's `bounds`.
         (None, TileKind::Raster) if coverage_in_tilejson(t) => {
             // Read as the layer's own addresses are: an anonymous layer's document is an anonymous
@@ -1373,11 +1373,12 @@ fn set(s: &mut Session, p: &Value) -> CmdResult {
     };
     let new_url = match look {
         Some(look) => {
+            let fetch = crate::service_logins::fetch_url(t.anonymous, &t.url);
             let old = cog::split(&t.url).1;
             let dated = t.time_url.is_some() || t.time_urls.iter().any(|(_, u)| cog::split(u).0 != cog::split(&t.url).0);
-            let new = in_new_units(&t.url, dated, p, &old, look(old.clone()))?;
+            let new = in_new_units(&fetch, dated, p, &old, look(old.clone()))?;
             // Bands the file hasn't (when its header is in): said, not shown as its own look.
-            if let Ok(Some(info)) = cog::info(&t.url)
+            if let Ok(Some(info)) = cog::info(&fetch)
                 && let Some(b) = new.bands.iter().find(|b| **b >= info.layout.bands)
             {
                 return Err(format!("the GeoTIFF has {} bands, not {}", info.layout.bands, b.saturating_add(1)));

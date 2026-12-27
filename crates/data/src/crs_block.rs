@@ -1,7 +1,7 @@
 //! A dataset's coordinate system block (`crs_block`, #1853 piece 7): what a dataset's
 //! coordinate system says beyond the horizontal one it holds its geometry in
-//! ([`crate::Dataset::held_in`]). It records the vertical system its heights are in, or that it
-//! has heights in a vertical system the file didn't give.
+//! ([`crate::Dataset::held_in`]). It records the vertical system its heights are in, that they are
+//! above the ellipsoid, or that it has heights in a vertical system the file didn't give.
 //!
 //! The horizontal system is never written here, so the block can't contradict `held_in`: a
 //! compound system (`EPSG:25832+5783`) is `held_in` with this block's vertical part. The vertical
@@ -26,7 +26,8 @@ impl Serialize for CrsBlock {
         use serde::ser::SerializeStruct;
         let mut st = s.serialize_struct("SavedCrsBlock", 1)?;
         match &self.0.vertical {
-            Vertical::Unknown => st.serialize_field("vertical", &UnknownWord::Unknown)?,
+            Vertical::Unknown => st.serialize_field("vertical", &VerticalWord::Unknown)?,
+            Vertical::Ellipsoidal => st.serialize_field("vertical", &VerticalWord::Ellipsoidal)?,
             Vertical::System(map) => st.serialize_field("vertical", map)?,
             Vertical::Unusable(saved) => st.serialize_field("vertical", saved)?,
         }
@@ -60,10 +61,12 @@ struct Inner {
 enum Vertical {
     /// The dataset has heights, in a vertical system the file didn't give.
     Unknown,
+    /// The heights are above the ellipsoid of the dataset's own datum.
+    Ellipsoidal,
     /// A PROJJSON `VerticalCRS`, kept as it was read.
     System(serde_json::Map<String, serde_json::Value>),
     /// A vertical system this version can't use (from a newer RustGIS, a hand edit), or a word
-    /// other than `unknown`: taken as unknown, and saved again as it was read.
+    /// other than `unknown` and `ellipsoidal`: taken as unknown, and saved again as it was read.
     Unusable(SavedVertical),
 }
 
@@ -84,6 +87,17 @@ impl CrsBlock {
         Self::of(Vertical::Unknown, false)
     }
 
+    /// Heights above the ellipsoid of the dataset's own datum, as GPS gives them: they have no
+    /// vertical system of their own.
+    pub fn ellipsoidal() -> Self {
+        Self::of(Vertical::Ellipsoidal, false)
+    }
+
+    /// Whether its heights are above the ellipsoid ([`CrsBlock::ellipsoidal`]).
+    pub fn is_ellipsoidal(&self) -> bool {
+        self.0.vertical == Vertical::Ellipsoidal
+    }
+
     /// Heights in the vertical system `projjson` gives: a PROJJSON `VerticalCRS` terrio-crs reads,
     /// with a readable unit. Refused, saying why, otherwise.
     pub fn vertical(projjson: &str) -> Result<Self, String> {
@@ -91,22 +105,111 @@ impl CrsBlock {
             return Err(too_long());
         }
         let value: serde_json::Value = serde_json::from_str(projjson).map_err(|e| format!("not PROJJSON: {e}"))?;
-        let serde_json::Value::Object(map) = value else { return Err("not a PROJJSON object".into()) };
+        let serde_json::Value::Object(mut map) = value else { return Err("not a PROJJSON object".into()) };
+        // Of a document of its own: here it is part of a project, as it is part of a compound system.
+        map.remove("$schema");
         check(&map, projjson)?;
         Ok(Self::of(Vertical::System(map), false))
+    }
+
+    /// Heights in the vertical system EPSG's `code` is, or, for a compound system (`EPSG:7415`),
+    /// has as its vertical part. `None` for a system without one.
+    pub fn of_epsg(code: u32) -> Option<Self> {
+        let vertical = |code| terrio_crs::SpatialRef::from_epsg(code).ok()?.to_projjson().ok().and_then(|text| Self::vertical(&text).ok());
+        vertical(code).or_else(|| vertical(terrio_crs::SpatialRef::from_epsg(code).ok()?.compound_parts()?.1))
+    }
+
+    /// The vertical part of the system a PROJJSON `crs` gives: `None` when it has none, and why when
+    /// it can't be recorded. A bound system is read as its source, and a system given only by its
+    /// EPSG code as the registry has it.
+    pub(crate) fn of_projjson(crs: &serde_json::Value) -> Option<Result<Self, String>> {
+        /// Bound systems around a system, at most: a file's text can nest them without end.
+        const DEPTH: usize = 8;
+        fn unbound(mut crs: &serde_json::Value) -> &serde_json::Value {
+            for _ in 0..DEPTH {
+                match crs.get("source_crs").filter(|_| crs.get("type").and_then(|t| t.as_str()) == Some("BoundCRS")) {
+                    Some(source) => crs = source,
+                    None => break,
+                }
+            }
+            crs
+        }
+        let crs = unbound(crs);
+        let Some(parts) = crs.get("components").and_then(|c| c.as_array()) else {
+            let id =
+                crs.get("id").filter(|id| id.get("authority").and_then(|a| a.as_str()).is_some_and(|a| a.eq_ignore_ascii_case("EPSG")))?;
+            let code = id.get("code").and_then(|c| c.as_u64().or_else(|| c.as_str().and_then(|s| s.parse().ok())))?;
+            return Self::of_epsg(u32::try_from(code).ok()?).map(Ok);
+        };
+        let vertical = parts.iter().map(unbound).find(|part| part.get("type").and_then(|t| t.as_str()) == Some("VerticalCRS"))?;
+        Some(serde_json::to_string(vertical).map_err(|e| e.to_string()).and_then(|text| Self::vertical(&text)))
+    }
+
+    /// The block of a dataset whose rows are read again, or replaced by others, from its source:
+    /// what the `read` found, as it is of the rows read, not what the dataset `held`. A value of a
+    /// newer RustGIS this version can't use is kept unless the read found a system it can.
+    pub fn read_again(held: Option<&Self>, read: Option<Self>) -> Option<Self> {
+        match held {
+            Some(held) if matches!(held.0.vertical, Vertical::Unusable(_)) && read.as_ref().is_none_or(Self::is_unknown) => {
+                Some(held.clone())
+            }
+            _ => read,
+        }
+    }
+
+    /// The vertical system's EPSG code, when its definition gives one.
+    pub(crate) fn epsg(&self) -> Option<u32> {
+        let Vertical::System(map) = &self.0.vertical else { return None };
+        code(map).filter(|(authority, _)| authority == "EPSG").and_then(|(_, code)| code.parse().ok())
+    }
+
+    /// The vertical system's name (`NAVD88 height`), when one is known.
+    pub fn name(&self) -> Option<&str> {
+        match &self.0.vertical {
+            Vertical::System(map) => map.get("name").and_then(serde_json::Value::as_str),
+            Vertical::Unknown | Vertical::Ellipsoidal | Vertical::Unusable(_) => None,
+        }
     }
 
     /// Whether the dataset has heights in a vertical system the file didn't give, or one this
     /// version can't use.
     pub fn is_unknown(&self) -> bool {
-        !matches!(self.0.vertical, Vertical::System(_))
+        matches!(self.0.vertical, Vertical::Unknown | Vertical::Unusable(_))
+    }
+
+    /// Whether it gives its vertical system's code, which tells it from another of the same definition.
+    pub fn has_code(&self) -> bool {
+        matches!(&self.0.vertical, Vertical::System(map) if code(map).is_some())
+    }
+
+    /// Whether the two give the same vertical system: both unknown, both above the ellipsoid (of one
+    /// datum only when the two datasets are held in one: compare `held_in` too), one this version
+    /// can't use saved alike in both, or known by one code (`EPSG:5703`) however each file's program
+    /// wrote it out, or, when one gives no code, by one definition.
+    pub fn same_system(&self, other: &Self) -> bool {
+        let (Vertical::System(a), Vertical::System(b)) = (&self.0.vertical, &other.0.vertical) else {
+            return self == other;
+        };
+        match (code(a), code(b)) {
+            (Some(a), Some(b)) => a == b,
+            // `$schema` names the version of PROJJSON it is written in, for a document of its own,
+            // and a code one of them gives is of the same definition, as is one inside it.
+            _ => {
+                let definition = |map: &serde_json::Map<String, serde_json::Value>| {
+                    let mut map = map.clone();
+                    map.retain(|k, _| k != "$schema" && k != "id");
+                    map
+                };
+                same_members(&definition(a), &definition(b))
+            }
+        }
     }
 
     /// The vertical system as PROJJSON text, when one is known.
     pub fn projjson(&self) -> Option<String> {
         match &self.0.vertical {
             Vertical::System(map) => serde_json::to_string(map).ok(),
-            Vertical::Unknown | Vertical::Unusable(_) => None,
+            Vertical::Unknown | Vertical::Ellipsoidal | Vertical::Unusable(_) => None,
         }
     }
 
@@ -128,6 +231,14 @@ impl CrsBlock {
             std::sync::Arc::make_mut(&mut self.0).unread = false;
         }
     }
+}
+
+/// The authority and code a system's definition gives (`EPSG`, `5703`).
+fn code(map: &serde_json::Map<String, serde_json::Value>) -> Option<(String, String)> {
+    let id = map.get("id")?;
+    let code = id.get("code")?;
+    let code = code.as_str().map_or_else(|| code.to_string(), str::to_string);
+    Some((id.get("authority")?.as_str()?.to_ascii_uppercase(), code))
 }
 
 fn too_long() -> String {
@@ -158,7 +269,7 @@ struct SavedCrsBlock {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 enum SavedVertical {
-    Unknown(UnknownWord),
+    Known(VerticalWord),
     /// A PROJJSON `VerticalCRS` (PROJJSON v0.7).
     System(serde_json::Map<String, serde_json::Value>),
     /// A word a later release may give, kept as it is.
@@ -168,9 +279,11 @@ enum SavedVertical {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
-enum UnknownWord {
+enum VerticalWord {
     /// Heights in a vertical system the file didn't give.
     Unknown,
+    /// Heights above the ellipsoid of the dataset's own datum.
+    Ellipsoidal,
 }
 
 impl From<SavedCrsBlock> for CrsBlock {
@@ -179,7 +292,8 @@ impl From<SavedCrsBlock> for CrsBlock {
     /// layer's copies), and marked [`CrsBlock::unread`] for the read to say.
     fn from(saved: SavedCrsBlock) -> Self {
         match saved.vertical {
-            SavedVertical::Unknown(UnknownWord::Unknown) => Self::unknown(),
+            SavedVertical::Known(VerticalWord::Unknown) => Self::unknown(),
+            SavedVertical::Known(VerticalWord::Ellipsoidal) => Self::ellipsoidal(),
             SavedVertical::System(map) => {
                 let text = serde_json::to_string(&map).ok().filter(|text| text.len() <= MAX_PROJJSON_BYTES);
                 if text.is_some_and(|text| check(&map, &text).is_ok()) {
@@ -191,6 +305,22 @@ impl From<SavedCrsBlock> for CrsBlock {
             word @ SavedVertical::Word(_) => Self::of(Vertical::Unusable(word), true),
         }
     }
+}
+
+/// Whether two definitions say the same, a code (`id`) that only one of them gives aside. As deep as
+/// what reads them allows.
+fn same_definition(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => same_members(a, b),
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_definition(a, b)),
+        _ => a == b,
+    }
+}
+
+fn same_members(a: &serde_json::Map<String, serde_json::Value>, b: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let both = |(k, v): (&String, &serde_json::Value)| b.get(k).map_or(k == "id", |w| same_definition(v, w));
+    a.iter().all(both) && b.keys().all(|k| k == "id" || a.contains_key(k))
 }
 
 #[cfg(test)]
@@ -215,10 +345,94 @@ mod tests {
         assert!(!back.unread());
     }
 
+    /// The same system by its code, written with other keys or a code in quotes; without a code, by
+    /// its definition, whatever PROJJSON version it names.
+    #[test]
+    fn a_system_written_two_ways_is_the_same() {
+        let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&navd88_ftus()).unwrap();
+        let block = |edit: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
+            let mut map = map.clone();
+            edit(&mut map);
+            CrsBlock::vertical(&serde_json::Value::Object(map).to_string()).unwrap()
+        };
+        let own = block(&|_| ());
+        let other_name = |map: &mut serde_json::Map<String, serde_json::Value>| map.insert("name".into(), "NAVD88 (feet)".into());
+        let coded = block(&|map| {
+            other_name(map);
+            map.insert("id".into(), serde_json::json!({"authority": "EPSG", "code": "6360"}));
+        });
+        assert!(own != coded && own.same_system(&coded));
+        let uncoded = block(&|map| drop(map.remove("id")));
+        let undated = block(&|map| drop((map.remove("id"), map.remove("$schema"))));
+        let renamed = block(&|map| drop((map.remove("id"), other_name(map))));
+        assert!(uncoded.same_system(&undated) && !uncoded.same_system(&renamed));
+        // DuckDB writes the parts without codes too; two that give other ones aren't the same.
+        let datum = |id: Option<u32>| {
+            block(&|map| {
+                map.remove("id");
+                let datum = map["datum"].as_object_mut().unwrap();
+                assert!(datum.remove("id").is_some());
+                datum.extend(id.map(|code| ("id".into(), serde_json::json!({"authority": "EPSG", "code": code}))));
+            })
+        };
+        assert!(own.same_system(&datum(None)) && datum(None).same_system(&own));
+        assert!(!own.same_system(&datum(Some(1))) && datum(Some(1)).same_system(&datum(None)));
+        // One with its code and one without.
+        assert!(own.same_system(&uncoded) && uncoded.same_system(&own) && !own.same_system(&renamed));
+        let depth = terrio_crs::SpatialRef::from_epsg(5715).and_then(|s| s.to_projjson()).unwrap();
+        assert!(!own.same_system(&CrsBlock::vertical(&depth).unwrap()));
+        assert!(CrsBlock::unknown().same_system(&CrsBlock::unknown()));
+        assert!(!own.same_system(&CrsBlock::unknown()) && !CrsBlock::unknown().same_system(&own));
+        // Two this version can't use may be two systems, and neither is just unknown.
+        let newer =
+            |name: &str| serde_json::from_value::<CrsBlock>(serde_json::json!({"vertical": {"type": "Newer", "name": name}})).unwrap();
+        assert!(newer("a").same_system(&newer("a")) && !newer("a").same_system(&newer("b")));
+        assert!(!newer("a").same_system(&CrsBlock::unknown()) && !newer("a").same_system(&own));
+    }
+
     #[test]
     fn depths_say_they_point_down() {
         let msl_depth = terrio_crs::SpatialRef::from_epsg(5715).and_then(|s| s.to_projjson()).unwrap();
         assert!(CrsBlock::vertical(&msl_depth).unwrap().vertical_axis().unwrap().down);
+    }
+
+    #[test]
+    fn a_system_gives_its_vertical_part() {
+        // Amersfoort / RD New + NAP height, by its code alone, as a compound system and bound.
+        let nap = CrsBlock::of_epsg(5709).unwrap();
+        assert_eq!((nap.name(), CrsBlock::of_epsg(7415).as_ref()), (Some("NAP height"), Some(&nap)));
+        assert!(CrsBlock::of_epsg(28992).is_none() && CrsBlock::of_epsg(4326).is_none() && CrsBlock::of_epsg(0).is_none());
+        let compound = terrio_crs::SpatialRef::compound(28992, 5709).and_then(|s| s.to_projjson()).unwrap();
+        let mut compound: serde_json::Value = serde_json::from_str(&compound).unwrap();
+        assert_eq!(CrsBlock::of_projjson(&compound), Some(Ok(nap.clone())));
+        let by_code = serde_json::json!({"id": {"authority": "EPSG", "code": 7415}});
+        assert_eq!(CrsBlock::of_projjson(&by_code), Some(Ok(nap.clone())));
+        let mut bound = serde_json::json!({"type": "BoundCRS", "source_crs": compound.clone()});
+        assert_eq!(CrsBlock::of_projjson(&bound), Some(Ok(nap)));
+        // No vertical part, one that can't be read, and more bound systems than are taken off.
+        assert_eq!(CrsBlock::of_projjson(&compound["components"][0]), None);
+        assert_eq!(CrsBlock::of_projjson(&serde_json::json!(null)), None);
+        compound["components"][1] = serde_json::json!({"type": "VerticalCRS", "name": "x"});
+        assert!(matches!(CrsBlock::of_projjson(&compound), Some(Err(_))));
+        for _ in 0..20 {
+            bound = serde_json::json!({"type": "BoundCRS", "source_crs": bound});
+        }
+        assert_eq!(CrsBlock::of_projjson(&bound), None);
+    }
+
+    #[test]
+    fn a_read_again_gives_its_own_vertical_system() {
+        let (nap, navd88) = (CrsBlock::of_epsg(5709), CrsBlock::of_epsg(5703));
+        assert!(nap.is_some() && navd88.is_some());
+        let newer: CrsBlock = serde_json::from_value(serde_json::json!({"vertical": "newer"})).unwrap();
+        for read in [navd88.clone(), Some(CrsBlock::unknown()), None] {
+            assert_eq!(CrsBlock::read_again(nap.as_ref(), read.clone()), read);
+            assert_eq!(CrsBlock::read_again(None, read.clone()), read);
+        }
+        assert_eq!(CrsBlock::read_again(Some(&newer), navd88.clone()), navd88);
+        for read in [Some(CrsBlock::unknown()), None] {
+            assert_eq!(CrsBlock::read_again(Some(&newer), read), Some(newer.clone()));
+        }
     }
 
     #[test]
@@ -228,6 +442,19 @@ mod tests {
         let back: CrsBlock = serde_json::from_value(saved).unwrap();
         assert!(back.is_unknown() && !back.unread());
         assert_eq!(back.projjson(), None);
+    }
+
+    /// Heights above the ellipsoid are a word of their own, neither unknown nor a vertical system.
+    #[test]
+    fn heights_above_the_ellipsoid_are_saved_as_a_word() {
+        let block = CrsBlock::ellipsoidal();
+        let saved = serde_json::to_value(&block).unwrap();
+        assert_eq!(saved, serde_json::json!({"vertical": "ellipsoidal"}));
+        let back: CrsBlock = serde_json::from_value(saved).unwrap();
+        assert!(back == block && back.is_ellipsoidal() && !back.is_unknown() && !back.unread());
+        assert_eq!((back.name(), back.projjson(), back.vertical_axis()), (None, None, None));
+        assert!(back.same_system(&block) && !back.same_system(&CrsBlock::unknown()));
+        assert!(!CrsBlock::unknown().is_ellipsoidal() && !CrsBlock::of_epsg(5709).unwrap().is_ellipsoidal());
     }
 
     #[test]

@@ -118,6 +118,8 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-element-wrap",
     "layout-text-block",
     "layout-text-justify",
+    "layout-text-markup",
+    "layout-curved-lines",
     "layout-chart-data",
     "layout-chart-look",
     "layout-chart-classes",
@@ -705,7 +707,7 @@ pub struct Project {
     /// `read_notices` and never saved.
     #[serde(skip)]
     pub(crate) styles_unread: usize,
-    /// Legends a read found with a class's code or text ([`CLASS_TEXTS_UNDRAWN`]), consumed by
+    /// Legends a read found with a class's text ([`CLASS_TEXTS_UNDRAWN`]), consumed by
     /// the session with `read_notices` and never saved.
     #[serde(skip)]
     pub(crate) class_texts_undrawn: usize,
@@ -1199,7 +1201,8 @@ pub struct OfflineArea {
 /// A feature a sync or a Bring Back of an offline area changed in one place and found changed in
 /// the other too, with the version that lost (#2468).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(try_from = "SavedConflict")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(!try_from))]
 pub struct AreaConflict {
     /// When it was found, in seconds since 1970, as [`OfflineArea::synced`].
     pub at: f64,
@@ -1222,6 +1225,58 @@ pub struct AreaConflict {
     pub shape: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geometry: Option<rustgis_data::Geometry>,
+    /// The height (Z) of each vertex of [`AreaConflict::geometry`], as a feature's `z`: absent when
+    /// it has none. A project that has one requires `feature-heights`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<Vec<Option<f64>>>"))]
+    pub z: Option<rustgis_data::PerVertex<'static>>,
+    /// The measure (M) of each vertex, as `z` gives the heights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<Vec<Option<f64>>>"))]
+    pub m: Option<rustgis_data::PerVertex<'static>>,
+}
+
+impl AreaConflict {
+    /// The shape that lost, with the heights and measures of its vertices.
+    pub fn lost_shape(&self) -> Result<Option<rustgis_data::Shape>, String> {
+        rustgis_data::PerVertex::shape(self.geometry.clone(), self.z.clone(), self.m.clone())
+    }
+}
+
+/// An [`AreaConflict`] as read, before its heights are known to be its shape's.
+#[derive(Deserialize)]
+struct SavedConflict {
+    at: f64,
+    #[serde(default)]
+    package: String,
+    layer: u32,
+    layer_name: String,
+    feature: u64,
+    kind: ConflictKind,
+    #[serde(default)]
+    values: Vec<(String, rustgis_data::Value)>,
+    #[serde(default)]
+    shape: bool,
+    #[serde(default)]
+    geometry: Option<rustgis_data::Geometry>,
+    #[serde(default)]
+    z: Option<rustgis_data::PerVertex<'static>>,
+    #[serde(default)]
+    m: Option<rustgis_data::PerVertex<'static>>,
+}
+
+impl TryFrom<SavedConflict> for AreaConflict {
+    type Error = String;
+
+    /// Refuses heights or measures that aren't one for each vertex of the shape, as a feature's are.
+    fn try_from(saved: SavedConflict) -> Result<AreaConflict, String> {
+        let SavedConflict { at, package, layer, layer_name, feature, kind, values, shape, geometry, z, m } = saved;
+        let conflict = AreaConflict { at, package, layer, layer_name, feature, kind, values, shape, geometry, z, m };
+        if conflict.z.is_some() || conflict.m.is_some() {
+            conflict.lost_shape().map_err(|e| format!("a conflict kept for feature {feature}: {e}"))?;
+        }
+        Ok(conflict)
+    }
 }
 
 /// What happened to a feature changed in both places, and so which version an
@@ -1691,6 +1746,19 @@ pub(crate) fn kept_as_written(text: &str, reads_format_2: bool) -> bool {
 /// A change an older reader would lose names a capability in `requires` (see [`CAPABILITIES`]).
 pub(crate) fn check_format(text: &str, kind: &str) -> Result<(), String> {
     text_requires(text, kind).map(|_| ())
+}
+
+/// Clears `source.table` on GeoParquet layers. A caller does this only for a file whose `requires`
+/// lacks [`PARQUET_GEOMETRY_COLUMN`]: saved before it, a file could hold an unused value there
+/// while the main column was read.
+pub(crate) fn clear_legacy_parquet_tables<'a>(layers: impl IntoIterator<Item = &'a mut rustgis_map::Layer>) {
+    for layer in layers {
+        if let Some(source) = &mut layer.source
+            && source.path.as_deref().or(source.file_name.as_deref()).is_some_and(crate::cmd::layer::is_parquet_name)
+        {
+            source.table = None;
+        }
+    }
 }
 
 /// Whether a document this version reads lists `capability` in its `requires`.
@@ -2743,15 +2811,8 @@ impl Project {
         // instead of switching geometry or failing to open, while leaving raw capability inspection
         // (`normalize = false`) intact.
         if normalize && !has_parquet_geometry_column {
-            for map in &mut p.maps {
-                for layer in &mut map.layers {
-                    if let Some(source) = &mut layer.source
-                        && source.path.as_deref().or(source.file_name.as_deref()).is_some_and(crate::cmd::layer::is_parquet_name)
-                    {
-                        source.table = None;
-                    }
-                }
-            }
+            let areas = p.offline_areas.iter_mut().flat_map(|area| &mut area.data.layers);
+            clear_legacy_parquet_tables(p.maps.iter_mut().flat_map(|map| &mut map.layers).chain(areas));
         }
         let mut area_ids = std::collections::HashSet::new();
         let mut offline_map_ids = std::collections::HashSet::new();
@@ -4277,9 +4338,9 @@ pub(crate) fn shared_files_lost<'a>(maps: impl Iterator<Item = &'a mut Map>) -> 
 pub(crate) const STYLES_UNREAD: &str =
     "{n} legend(s) whose title, layer-name or label weight, colour or size couldn't be read were left unset";
 
-/// The loss said for legends a read found with a class's code or text (#5196), counted.
+/// The loss said for legends a read found with a class's text (#5196), counted.
 pub(crate) const CLASS_TEXTS_UNDRAWN: &str =
-    "{n} legend(s) give classes a code or a text (classDetails), which are kept but not drawn: a legend draws their titles alone";
+    "{n} legend(s) give classes a text (classDetails), which is kept but not drawn: a legend draws their codes and titles alone";
 
 /// The loss said for layout elements whose halo a read couldn't take in full (#3722): how many,
 /// and in which of `layouts`, each given with its count. `None` when there are none.
@@ -4346,7 +4407,7 @@ pub(crate) fn layout_notices(
     );
     say(
         LossCode::ChangedCut,
-        "{name}: {n} layout element(s) with a name, text, polygon points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits, or with map frame grids past the fourth left undrawn, {when} (in {places})",
+        "{name}: {n} layout element(s) with a name, text, polygon or curve points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits, or with map frame grids past the fourth left undrawn, {when} (in {places})",
         |r| r.elements_cut,
     );
     say(LossCode::DroppedOverLimit, "{name}: {n} layout element(s) beyond the 500 a layout holds removed {when} (in {places})", |r| {

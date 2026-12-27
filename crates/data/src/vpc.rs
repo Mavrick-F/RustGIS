@@ -482,7 +482,7 @@ fn tiles(text: &[u8], name: &str, folder: &Path) -> Result<(Vec<Tile>, Vec<LeftO
     let doc: parse::Lenient<parse::Doc> = serde_json::from_slice(text).map_err(|e| bad(name, format!("not a readable .vpc ({e})")))?;
     let features = doc.0.features.ok_or_else(|| bad(name, "not a virtual point cloud (it has no list of features)"))?;
     if features.count > MAX_TILES {
-        return Err(bad(name, format!("it lists {} tiles, more than the {MAX_TILES} read at once", features.count)));
+        return Err(bad(name, format!("it lists {} tiles, more than the {MAX_TILES} {}", features.count, crate::source::READ_AT_ONCE)));
     }
     let (mut found, mut left) = (Vec::new(), Vec::new());
     // A list gives every tile the same system, as a rule: each definition is read once.

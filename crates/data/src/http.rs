@@ -8,6 +8,8 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ureq::tls::{RootCerts, TlsConfig};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 /// The TLS settings every native `ureq` agent takes: platform verification, except on a Linux or
 /// BSD system with no CA certificates at all (a slim container; a store it can't read still
@@ -78,6 +80,30 @@ pub fn error_text(e: &ureq::Error, host: &str) -> String {
     }
 }
 
+/// The agent of a native client with `config`, trying a host's IPv4 addresses before its IPv6
+/// ones (#5899). ureq tries another address only while connecting, so an IPv6 connection that opens
+/// and then stalls (a path MTU black hole) would use up the time limit without IPv4 being tried.
+pub fn agent(config: ureq::config::Config) -> ureq::Agent {
+    ureq::Agent::with_parts(config, DefaultConnector::default(), Ipv4First(DefaultResolver::default()))
+}
+
+/// A resolver whose answers put IPv4 first, each family in the order given.
+#[derive(Debug)]
+struct Ipv4First<R>(R);
+
+impl<R: Resolver> Resolver for Ipv4First<R> {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let mut found = self.0.resolve(uri, config, timeout)?;
+        found.sort_by_key(|a| !a.is_ipv4());
+        Ok(found)
+    }
+}
+
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 fn system_roots() -> RootCerts {
     roots(std::env::var_os("SSL_CERT_FILE"), std::env::var_os("SSL_CERT_DIR"), || {
@@ -117,7 +143,28 @@ fn roots(file: Option<std::ffi::OsString>, dirs: Option<std::ffi::OsString>, no_
 
 #[cfg(test)]
 mod tests {
-    use super::{RootCerts, error_text, handshake_refused, roots};
+    use super::{Ipv4First, NextTimeout, ResolvedSocketAddrs, Resolver, RootCerts, error_text, handshake_refused, roots};
+
+    /// A dual-stack answer is tried IPv4 first, each family keeping the order it came in (#5899).
+    #[test]
+    fn ipv4_addresses_are_tried_first() {
+        #[derive(Debug)]
+        struct Answer;
+        impl Resolver for Answer {
+            fn resolve(&self, _: &ureq::http::Uri, _: &ureq::config::Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+                let mut all = self.empty();
+                for address in ["[2001:db8::1]:443", "203.0.113.1:443", "[2001:db8::2]:443", "203.0.113.2:443"] {
+                    all.push(address.parse().unwrap());
+                }
+                Ok(all)
+            }
+        }
+        let uri = "https://dual-stack.example/".parse().unwrap();
+        let config = ureq::Agent::config_builder().build();
+        let found = Ipv4First(Answer).resolve(&uri, &config, Default::default()).unwrap();
+        let found: Vec<String> = found.iter().map(ToString::to_string).collect();
+        assert_eq!(found, ["203.0.113.1:443", "203.0.113.2:443", "[2001:db8::1]:443", "[2001:db8::2]:443"]);
+    }
 
     /// The error ureq gives when the server answers the handshake with `alert`.
     fn alerted(alert: rustls::AlertDescription) -> ureq::Error {

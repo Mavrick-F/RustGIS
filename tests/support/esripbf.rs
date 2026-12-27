@@ -132,7 +132,7 @@ pub fn page(ids: &[u64], more: bool, oid: &str) -> Vec<u8> {
     answer(&parts)
 }
 
-/// A [`page`] whose points have Z values (100), which the reader drops and says.
+/// A [`page`] whose points have Z values (100).
 pub fn page_with_z(ids: &[u64], more: bool, oid: &str) -> Vec<u8> {
     let mut parts = vec![number(7, POINT), number(10, 1), lonlat(), transform(false, 1.0, 0.0, 0.0), field(oid, OID)];
     if more {

@@ -44,6 +44,23 @@ impl LidarSource {
         Self::from_read(crate::lidar::read_sample(std::io::Cursor::new(bytes), name, crs)?)
     }
 
+    /// Opens a local cloud keeping the points `filter` keeps: the sample is spread over those
+    /// ([`crate::lidar::read_sample_filtered`]).
+    pub fn open_path_filtered(path: &Path, name: &str, crs: Option<Crs>, filter: &crate::lidar_filter::PointFilter) -> Result<LidarSource> {
+        let f = std::io::BufReader::new(crate::provenance::open(path)?);
+        Self::from_read(crate::lidar::read_sample_filtered(f, name, crs, filter)?)
+    }
+
+    /// Opens an uploaded cloud keeping the points `filter` keeps.
+    pub fn open_bytes_filtered(
+        bytes: &[u8],
+        name: &str,
+        crs: Option<Crs>,
+        filter: &crate::lidar_filter::PointFilter,
+    ) -> Result<LidarSource> {
+        Self::from_read(crate::lidar::read_sample_filtered(std::io::Cursor::new(bytes), name, crs, filter)?)
+    }
+
     /// Opens the tiles a virtual point cloud lists as one cloud ([`crate::vpc`]), with the colour
     /// fields when `colours` (a saved layer that had them) though no tile has colours now.
     pub fn open_vpc(path: &Path, name: &str, crs: Option<Crs>, colours: bool) -> Result<LidarSource> {
@@ -61,7 +78,7 @@ impl LidarSource {
                 e.expand(*c);
                 e
             }),
-            None => features.rows().filter_map(|f| f.geometry()).fold(Extent::EMPTY, |e, g| e.union(&g.extent())),
+            None => features.rows().filter(|f| f.has_geometry()).fold(Extent::EMPTY, |e, f| e.union(&f.extent())),
         };
         // The reader's messages start with the layer's name, which the source's notes add.
         let prefix = format!("{name}: ");
@@ -77,6 +94,7 @@ impl LidarSource {
             indexed: false,
             notes,
             zm_dropped: false,
+            crs_block: None,
         };
         Ok(LidarSource { info, features: features.into_vec(), skipped: report.skipped, crs, places })
     }
@@ -92,7 +110,8 @@ impl FeatureSource for LidarSource {
         self.crs
     }
 
-    /// Point ids are zero-based file offsets. They are dense when the reader retained every point.
+    /// Point ids are zero-based places among the points the reader took: file offsets when it
+    /// retained every point, and then dense; for a filtered cloud, places among those the filter kept.
     fn window_row_order(&self, _: &Batch) -> Option<super::WindowRowOrder> {
         (self.info.count == Some(self.features.len() as u64)).then_some(super::WindowRowOrder::IdsStartingAt(0))
     }

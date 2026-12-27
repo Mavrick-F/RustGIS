@@ -1529,7 +1529,11 @@ fn describe_tool(a: &Value) -> Result<Value, String> {
             json!({"name": p.name, "label": p.label, "kind": kind, "required": p.required, "default": p.default, "help": clip(p.help, 300)})
         })
         .collect();
-    Ok(json!({"id": t.id, "name": t.name, "toolbox": t.toolbox, "summary": t.summary, "params": params}))
+    let mut described = json!({"id": t.id, "name": t.name, "toolbox": t.toolbox, "summary": t.summary, "params": params});
+    if let Some(heights) = t.heights() {
+        described["heights"] = json!(heights.help());
+    }
+    Ok(described)
 }
 
 /// The rows `read_features` reads: a vector layer's or a standalone table's.
@@ -1695,7 +1699,7 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
             o.insert("_id".into(), json!(f.id()));
             // Where it is (its extent's centre, in longitude/latitude), for zooming or going to it.
             // Left out where it isn't a place (`point` gives only finite ones).
-            if let Some(c) = f.geometry().zip(lonlat.as_ref()).and_then(|(g, lonlat)| lonlat.point(g.extent().center())) {
+            if let Some(c) = f.has_geometry().then(|| f.extent()).zip(lonlat.as_ref()).and_then(|(e, lonlat)| lonlat.point(e.center())) {
                 o.insert("_lon".into(), json!((c.x * 1e5).round() / 1e5));
                 o.insert("_lat".into(), json!((c.y * 1e5).round() / 1e5));
             }

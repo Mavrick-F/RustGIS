@@ -314,7 +314,8 @@ fn display_filters_keeps_its_menu_open_on_a_click_in_its_list() {
         }
         h.run();
         assert!(egui::Popup::is_any_open(&h.ctx), "a click in the list keeps the menu open (held: {held})");
-        assert_eq!(h.state().forms.expression, "perimeter()", "held: {held}");
+        let typed = h.get_by_role_and_label(Role::TextInput, "Below 1:5,000,000 show everything; beyond it only what matches:");
+        assert_eq!(typed.value().as_deref(), Some("perimeter()"), "held: {held}");
         // A click on the map, outside the menu, still closes it.
         let away = egui::pos2(1750.0, 1100.0);
         h.event(egui::Event::PointerMoved(away));

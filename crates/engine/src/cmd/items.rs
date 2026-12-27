@@ -170,6 +170,7 @@ pub fn commands() -> Vec<C> {
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
+        .scoped_read(crate::ScopedRead::AmbiguousAreas)
         .read_ahead("Apply Style", true, |s, p, _| Ok(super::design::areas_ahead(s, "style.apply", p).into()))
         .params(r#"{"layer"?, "name": style}"#),
         C::new("style.remove", "Delete Style", "Browser", |s, p| {
@@ -625,7 +626,7 @@ const MAX_IMPORTED_MAPS: usize = 100;
 /// Adds maps from a map file, project or package.
 fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     let text = read_text(p)?;
-    crate::project::check_format(&text, "map file, project or package")?;
+    let names_columns = crate::project::requires(&text, "map file, project or package", crate::project::PARQUET_GEOMETRY_COLUMN)?;
     let dir = ps(p, "path").and_then(|path| std::path::absolute(path).ok()).and_then(|p| p.parent().map(Path::to_path_buf));
     super::connections::clear_active();
     // What they name is held within this before anything they name is read: a map file's before
@@ -640,6 +641,9 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             if crate::project::ensure_map_imports_complete(&m).is_err() {
                 super::connections::restore_active(s);
                 return Err("a map file cannot contain runtime GeoLibre download reservations".into());
+            }
+            if !names_columns {
+                crate::project::clear_legacy_parquet_tables(&mut m.layers);
             }
             if let Some(d) = dir.as_deref().and_then(Path::to_str) {
                 crate::project::resolve_file_paths(d, m.file_paths_mut());
@@ -1431,7 +1435,15 @@ fn package_gp(s: &mut Session, out: Output<'_>) -> Result<Vec<u8>, String> {
         }
     }
     let archive = parts.zip()?;
+    let without_zm = rustgis_data::zm_left_out_note(
+        gp_result_layers(s).into_iter().map(|(_, l)| &l.dataset),
+        "Geoprocessing package",
+        rustgis_data::ZmHeld::Heights,
+    );
     if let Some(note) = renames.geojson_note("Geoprocessing package") {
+        s.say(note);
+    }
+    if let Some(note) = without_zm {
         s.say(note);
     }
     if let Some(said) = rustgis_data::unplaced_note("Geoprocessing package", &unplaced.1.join(", "), unplaced.0) {

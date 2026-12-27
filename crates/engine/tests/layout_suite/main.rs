@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 mod layout_bivariate;
 mod layout_colorbar;
+mod layout_curved_lines;
 mod layout_definition_query;
 mod layout_extents;
 mod layout_files;
@@ -48,5 +49,6 @@ mod layout_table;
 mod layout_text_halo;
 mod layout_text_hatch;
 mod layout_text_justify;
+mod layout_text_markup;
 mod layout_text_outline;
 mod layout_typed_values;

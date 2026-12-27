@@ -12,6 +12,7 @@ mod grid_halo;
 mod grid_labels_outside;
 mod grid_step_y;
 mod legend_breaks;
+mod legend_decimal;
 mod legend_details;
 mod legend_effects;
 mod legend_flush;
@@ -28,6 +29,7 @@ mod legend_patch;
 mod legend_patch_shape;
 mod legend_row;
 mod legend_wrap;
+mod line_curve;
 mod map_graticule;
 mod multi_grid;
 mod scale_bar_labels;
@@ -35,6 +37,7 @@ mod statistic_passes;
 mod text_halo;
 mod text_hatch;
 mod text_justify;
+mod text_markup;
 mod text_outline;
 
 thread_local! {
@@ -4387,7 +4390,7 @@ fn styled_line(style: TextStyle) -> Pixmap {
     pm.fill(tiny_skia::Color::WHITE);
     let r = Rect::from_xywh(0.0, 0.0, 400.0, 60.0).unwrap();
     crate::canvas::with_canvas(&mut pm, |c| {
-        text_block(c, r, "Oceano Atlântico", &[], 20.0, Rgba::rgb(0, 0, 0), Default::default(), style, 1.0)
+        text_block(c, r, Words::plain("Oceano Atlântico"), 20.0, Rgba::rgb(0, 0, 0), Default::default(), style, 1.0)
     });
     pm
 }
@@ -4433,7 +4436,7 @@ fn dashed_lines_and_outlines_have_gaps() {
     let png = |kind: ElementKind| render(&shape_page(kind), &mut [], 96.0, &PageInfo::default()).unwrap();
     // 96 dpi: 1 mm is 3.78 px. The line runs along y = 25 mm from x = 10 to 90 mm.
     let px = |mm: f64| (mm * 96.0 / 25.4).round() as u32;
-    let line = |dash, head| ElementKind::Line { color: black, width: 2.0, dir: LineDir::Horizontal, head, dash };
+    let line = |dash, head| ElementKind::Line { color: black, width: 2.0, dir: LineDir::Horizontal, head, dash, points: Vec::new() };
     let along = |pm: &Pixmap| gaps(pm, (px(11.0)..px(80.0)).map(|x| (x, px(25.0))));
     assert_eq!(along(&png(line(None, LineHead::None))), 0, "solid");
     // 69 mm is about 261 points (PT_PER_MM): a 12-point round each, so some 22 gaps.
@@ -5019,7 +5022,7 @@ fn a_turned_texts_picture_covers_its_lines() {
         justify: false,
     };
     let px = 14.0 * 1.33;
-    let area = |align| text_area(r, "Fonte: IBGE", &[], 14.0, TextStyle { align, ..plain }, 1.0).unwrap();
+    let area = |align| text_area(r, Words::plain("Fonte: IBGE"), 14.0, TextStyle { align, ..plain }, 1.0).unwrap();
     let left = area(TextAlign::Left);
     assert!(left.width() < 200.0 && left.height() < 4.0 * px, "{left:?}");
     assert!(left.left() < 0.0 && left.top() < 0.0, "a line's height of room: {left:?}");
@@ -5030,16 +5033,17 @@ fn a_turned_texts_picture_covers_its_lines() {
     // Two lines, twice the pitch; nothing when there is no line.
     let two = text_area(
         r,
-        "Fonte: IBGE
+        Words::plain(
+            "Fonte: IBGE
 Elaboração: RustGIS",
-        &[],
+        ),
         14.0,
         plain,
         1.0,
     )
     .unwrap();
     assert!((two.height() - left.height() - px * 1.25).abs() < 0.01);
-    assert!(text_area(r, "", &[], 14.0, plain, 1.0).is_none());
+    assert!(text_area(r, Words::plain(""), 14.0, plain, 1.0).is_none());
 }
 
 /// A turned box past the page's budget is still drawn turned, at a lower resolution, not
@@ -5132,8 +5136,7 @@ fn text_takes_italic_alignment_and_letter_spacing() {
             text_block(
                 c,
                 r,
-                "l",
-                &[],
+                Words::plain("l"),
                 60.0,
                 Rgba::rgb(0, 0, 0),
                 Default::default(),
@@ -5156,7 +5159,7 @@ fn text_takes_italic_alignment_and_letter_spacing() {
         pm.fill(tiny_skia::Color::WHITE);
         let r = Rect::from_xywh(0.0, 0.0, 300.0, 60.0).unwrap();
         crate::canvas::with_canvas(&mut pm, |c| {
-            text_block(c, r, "Oceano Atlântico", &[], 20.0, Rgba::rgb(0, 0, 0), Default::default(), style, 1.0)
+            text_block(c, r, Words::plain("Oceano Atlântico"), 20.0, Rgba::rgb(0, 0, 0), Default::default(), style, 1.0)
         });
         let (l, r, ..) = text_ink(&pm);
         assert!((296..=300).contains(&r) && l < r, "inked {l}..{r} in a 300 px box");
@@ -5169,8 +5172,7 @@ fn text_takes_italic_alignment_and_letter_spacing() {
         text_block(
             c,
             r,
-            "MMMM",
-            &[],
+            Words::plain("MMMM"),
             2.0,
             Rgba::rgb(0, 0, 0),
             Default::default(),
@@ -6866,7 +6868,7 @@ fn arrowheads_are_drawn_at_the_ends_they_point_to() {
     l.add(
         "Arrow",
         (10.0, 7.0, 80.0, 6.0),
-        ElementKind::Line { color: blue, width: 1.0, dir: LineDir::Horizontal, head: LineHead::End, dash: None },
+        ElementKind::Line { color: blue, width: 1.0, dir: LineDir::Horizontal, head: LineHead::End, dash: None, points: Vec::new() },
     );
     let pm = render(&l, &mut [], 254.0, &PageInfo::default()).unwrap();
     let inked = |x: u32, y: u32| pm.pixel(x, y).is_some_and(|p| p.red() < 128 && p.blue() > 128);
@@ -6889,7 +6891,14 @@ fn ellipses_and_lines_draw_inside_their_boxes() {
     l.add(
         "Line",
         (50.0, 10.0, 40.0, 30.0),
-        ElementKind::Line { color: Rgba::rgb(0, 0, 255), width: 2.0, dir: LineDir::Rising, head: LineHead::None, dash: None },
+        ElementKind::Line {
+            color: Rgba::rgb(0, 0, 255),
+            width: 2.0,
+            dir: LineDir::Rising,
+            head: LineHead::None,
+            dash: None,
+            points: Vec::new(),
+        },
     );
     let pm = render(&l, &mut [], 254.0, &PageInfo::default()).unwrap();
     let is = |x: u32, y: u32, want: (u8, u8, u8)| pm.pixel(x, y).is_some_and(|p| (p.red(), p.green(), p.blue()) == want);
@@ -7081,6 +7090,52 @@ fn measured_grids_draw_eastings_and_northings() {
     measured_lines(&utm, &tr, &[], false, &mut none);
     assert!(none.is_empty());
     assert_eq!((nice_step(2000.0, 1.0), nice_step(7000.0, 1.0), nice_step(1.0, 1.0)), (500.0, 1000.0, 1.0));
+}
+
+/// Past 84° N and 80° S, where MGRS leaves UTM, a measured grid labelled as MGRS is in that
+/// pole's UPS grid, and names the squares as MGRS does there, with no zone number.
+#[test]
+fn mgrs_labels_name_the_polar_squares() {
+    use rustgis_map::layout::{Grid, GridKind};
+    let mut map = Map::new("m");
+    map.projection = rustgis_map::Projection::Custom("EPSG:32661".into());
+    let mut south = Map::new("s");
+    south.projection = rustgis_map::Projection::Custom("EPSG:32761".into());
+    let g = Grid { kind: GridKind::Measured, mgrs: true, ..Grid::default() };
+    for (map, center, epsg, halves) in
+        [(&map, Coord::new(10.0, 87.0), 32661, ['Y', 'Z']), (&south, Coord::new(-30.0, -86.0), 32761, ['A', 'B'])]
+    {
+        let crs = measured_crs(&g, map, center).unwrap();
+        assert_eq!(crs.epsg(), epsg);
+        let tr = crs.transformer().unwrap();
+        let view = View {
+            width: 80.0 * PT_PER_MM,
+            height: 80.0 * PT_PER_MM,
+            pixels_per_point: 1.0,
+            camera: frame_camera(map, center, 4_000_000.0, 0.0, 0.0),
+            sky: false,
+        };
+        let squares = mgrs_squares(map, &view, None, 0, &tr, |_| (30.0, 12.0));
+        assert!(squares.len() >= 2, "{squares:?}");
+        for (text, x, y) in &squares {
+            let at = map.to_lonlat(view.camera.to_map(f64::from(*x), f64::from(*y), view.width, view.height)).unwrap();
+            assert_eq!(&rustgis_geom::to_mgrs(at, 0).unwrap().to_string(), text);
+            assert!(text.starts_with(halves), "{text}");
+        }
+        // The frame's drawn grid names them too: a system typed or the map's zone still wins.
+        let named = Grid { crs: Some("EPSG:32633".into()), ..g.clone() };
+        assert_eq!(measured_crs(&named, map, center).map(|c| c.epsg()), Some(32633));
+    }
+    // UPS from 84° N on and south of 80° S, UTM up to those; a map in a UTM zone keeps it.
+    let web = Map::new("w");
+    let at = |m: &Map, lat: f64| measured_crs(&g, m, Coord::new(10.0, lat)).map(|c| c.epsg());
+    assert_eq!([84.0, 83.9, -80.0, -80.1].map(|lat| at(&web, lat)), [Some(32661), Some(32633), Some(32732), Some(32761)]);
+    let mut utm = Map::new("u");
+    utm.projection = rustgis_map::Projection::Custom("EPSG:32633".into());
+    assert_eq!(at(&utm, 87.0), Some(32633));
+    // Without MGRS labels a measured grid stays in a UTM zone, as before.
+    let plain = Grid { mgrs: false, ..g };
+    assert_eq!(measured_crs(&plain, &web, Coord::new(10.0, 85.0)).map(|c| c.epsg()), Some(32632));
 }
 
 /// A measured grid labelled as MGRS names each 100 km square that shows, by its grid zone

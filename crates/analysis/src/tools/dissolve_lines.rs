@@ -18,8 +18,9 @@ const PER_SEG_SCRATCH: usize = std::mem::size_of::<UniqSeg>() + 192;
 /// Work units charged to [`crate::control::Pace`] per segment or candidate check inside a group.
 const SEG_PACE_WORK: usize = crate::control::PACE_WORK / 4096;
 
-/// Most segment pairs one group's overlap search compares. Past it (segments whose extents all
-/// meet, too many for the extent grid) the group is refused rather than compared pair by pair.
+/// Most segment pairs one group's overlap search compares, counted as the extent index's
+/// candidates. Past it (segments whose extents all meet) the group is refused rather than
+/// compared pair by pair.
 const MAX_PAIR_CHECKS: u64 = 1 << 28;
 
 /// One unique canonical segment kept from a group's input lines.

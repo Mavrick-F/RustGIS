@@ -78,6 +78,6 @@ pub fn arcgis_page(ids: &[u32], more: bool) -> String {
 /// read in pages. The object id field is named only among its fields, as a MapServer layer's is.
 pub fn arcgis_layer(max: u32, pages: bool) -> String {
     json!({"currentVersion":11.5, "maxRecordCount":max, "advancedQueryCapabilities":{"supportsPagination":pages},
-        "fields":[{"name":"OBJECTID", "type":"esriFieldTypeOID"}]})
+        "hasZ":false, "hasM":false, "fields":[{"name":"OBJECTID", "type":"esriFieldTypeOID"}]})
     .to_string()
 }

@@ -392,6 +392,12 @@ pub enum ElementKind {
         /// bytes.
         #[serde(default, skip_serializing_if = "is_solid_fill")]
         fill: TextFill,
+        /// Its inline marks are read (#5198): `**bold**`, `*italic*` and
+        /// `{color=#A8431F}…{/color}` ([`read_markup`]) draw their part in that look, the marks
+        /// themselves left out; off, they are drawn as typed. Left out when off, so layouts saved
+        /// before keep their bytes.
+        #[serde(default, skip_serializing_if = "is_false")]
+        markup: bool,
     },
     Picture {
         /// Base64 PNG or JPEG.
@@ -581,7 +587,7 @@ pub enum ElementKind {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::symbology::de_dash")]
         dash: Option<Dash>,
     },
-    /// A straight line across the element's box, `width` points wide.
+    /// A line across the element's box, `width` points wide: straight, or a curve through `points`.
     Line {
         color: Rgba,
         width: f64,
@@ -595,6 +601,11 @@ pub enum ElementKind {
         /// when solid, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::symbology::de_dash")]
         dash: Option<Dash>,
+        /// The points a curve goes through from its start to its end (#5199), 0..1 across the
+        /// element's box, so it moves and is resized with it ([`curve_drawn`]). Empty, and left out,
+        /// for a straight line, which runs as `dir` says.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        points: Vec<(f64, f64)>,
     },
     /// A raster's profile along a section line of a map frame, beside the frame (#2863 part 2).
     Profile(Profile),
@@ -831,6 +842,7 @@ impl ElementKind {
             halo: TextHalo::default(),
             outline: None,
             fill: TextFill::Solid,
+            markup: false,
         }
     }
 
@@ -886,6 +898,18 @@ impl ElementKind {
         matches!(self, ElementKind::Text { justify: true, .. })
     }
 
+    /// Whether this is a line or an arrow curved through points (#5199): what a layout file needs a
+    /// newer reader for.
+    pub fn line_curves(&self) -> bool {
+        matches!(self, ElementKind::Line { points, .. } if !points.is_empty())
+    }
+
+    /// Whether this is a text whose inline marks are read (#5198): what a layout file needs a
+    /// newer reader for.
+    pub fn text_reads_markup(&self) -> bool {
+        matches!(self, ElementKind::Text { markup: true, .. })
+    }
+
     /// Whether this is a legend whose fit is not manual, whose layer names are left off, or whose
     /// columns are more than [`LEGEND_COLUMNS_BEFORE_FIT`], once brought into range as
     /// [`Layout::clamp`] does: what a layout file needs a newer reader for.
@@ -920,9 +944,9 @@ impl ElementKind {
         matches!(self, ElementKind::Legend { class_details, .. } if class_details.any(|d| !d.is_blank()))
     }
 
-    /// Whether this is a legend that gives a class a code or a text (#5196).
+    /// Whether this is a legend that gives a class a text (#5196).
     pub fn legend_has_class_texts(&self) -> bool {
-        matches!(self, ElementKind::Legend { class_details, .. } if class_details.any(ClassDetail::has_texts))
+        matches!(self, ElementKind::Legend { class_details, .. } if class_details.any(ClassDetail::has_text))
     }
 
     /// Whether this is a legend that gives a layer or class a patch of its own (#3735).
@@ -1094,7 +1118,8 @@ impl ElementKind {
     /// text's `outline` (none) and `fill` (solid, #3459), a table's `sort` (none), a north arrow's `svg` (its
     /// own drawing, the built-in arrow back), and a profile's
     /// `fill` (none), `min` and `max` (its samples' own), a bivariate key's `xClasses` and `yClasses`
-    /// (the order its classes are found in, #5197), and the weight, colour and size of each of
+    /// (the order its classes are found in, #5197), a curved line's `points` (straight, #5199),
+    /// and the weight, colour and size of each of
     /// a legend's levels (#3676).
     pub fn null_resets(&self, key: &str) -> bool {
         (self.takes_ink() && key == "color")
@@ -1115,6 +1140,7 @@ impl ElementKind {
             ) && matches!(key, "haloColor" | "haloWidth"))
             || (matches!(self, ElementKind::Text { .. }) && matches!(key, "outline" | "fill"))
             || (matches!(self, ElementKind::Table { .. }) && key == "sort")
+            || (self.line_curves() && key == "points")
             || (matches!(self, ElementKind::NorthArrow { .. }) && key == "svg")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
             || (matches!(self, ElementKind::Bivariate(_)) && matches!(key, "xClasses" | "yClasses"))
@@ -1465,7 +1491,7 @@ impl ElementKind {
         }
         let styler = layer.styler_with(env.clone());
         let colour = |row: usize| {
-            let g = ds.features.geometry(row).map_or(ds.geometry_type, rustgis_data::Geometry::kind);
+            let g = ds.features.row(row).and_then(rustgis_data::RowRef::kind).unwrap_or(ds.geometry_type);
             styler.symbol(row).shown_colour(g)
         };
         self.chart_data_with(ds, kept, Some(&colour))

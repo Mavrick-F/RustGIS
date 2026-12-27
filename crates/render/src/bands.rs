@@ -72,6 +72,8 @@ pub(crate) enum PixelOp {
     SmallPolygon { b: [f32; 4], width: f32, fill: Rgba, stroke: Rgba, share: f32 },
     /// [`crate::blend_over`]: a marker sprite with its top left at (`x`, `y`).
     Sprite { pixmap: Arc<Pixmap>, x: i64, y: i64 },
+    /// [`crate::chart_pixels`]: a small pie or bar chart.
+    Chart(crate::chart_pixels::Chart),
 }
 
 impl PixelOp {
@@ -84,6 +86,7 @@ impl PixelOp {
                 PixelOp::SmallPolygon { b: [b[0] + fx, b[1] + fy, b[2] + fx, b[3] + fy], width, fill, stroke, share }
             }
             PixelOp::Sprite { pixmap, x, y } => PixelOp::Sprite { pixmap, x: x + i64::from(dx), y: y + i64::from(dy) },
+            PixelOp::Chart(c) => PixelOp::Chart(c.moved(fx, fy)),
         }
     }
 
@@ -96,6 +99,7 @@ impl PixelOp {
                 crate::small_polygon_pixels(pm, top, *b, *width, *fill, *stroke, *share)
             }
             PixelOp::Sprite { pixmap, x, y } => crate::blend_over(pm, pixmap, *x, y - i64::from(top)),
+            PixelOp::Chart(c) => c.apply(pm, top),
         }
     }
 
@@ -106,6 +110,10 @@ impl PixelOp {
             PixelOp::SmallPolygon { b, width, .. } => ((b[1] - width - 2.0, b[3] + width + 2.0), b[2] - b[0] + 2.0 * width + 4.0),
             PixelOp::Sprite { pixmap, y, .. } => {
                 ((*y as f32 - 1.0, (*y + i64::from(pixmap.height())) as f32 + 1.0), pixmap.width() as f32 + 2.0)
+            }
+            PixelOp::Chart(c) => {
+                let [l, t, r, b] = c.reach();
+                ((t - 1.0, b + 1.0), r - l + 2.0)
             }
         }
     }

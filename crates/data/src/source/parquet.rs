@@ -19,13 +19,16 @@ mod nested;
 #[cfg(not(target_arch = "wasm32"))]
 mod rewrite;
 mod table;
+#[cfg(test)]
+mod zm_tests;
 
 pub use table::{OVER_BUDGET, ParquetTable, TABLE_FORMAT};
 
 use super::remote::{self, Remote};
-use super::{Batch, FeatureSource, Reproject, Request, Sampler, SourceInfo, clamp_limit};
+use super::{Batch, FeatureSource, READ_AT_ONCE, Reproject, Request, Sampler, SourceInfo, clamp_limit};
+use crate::file_crs::FileCrs;
 use crate::raster::Crs;
-use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, ValueRef, wkb};
+use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Shape, Value, ValueRef, Zm, wkb};
 use bytes::Bytes;
 use parquet::basic::{ConvertedType, Encoding, LogicalType, Type as Physical};
 use parquet::column::reader::{ColumnReader, ColumnReaderImpl};
@@ -35,6 +38,7 @@ use parquet::file::reader::{FileReader, RowGroupReader, SerializedFileReader};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::ColumnDescPtr;
 use rustgis_geom::Extent;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -57,9 +61,6 @@ pub const MAX_COLUMNS: usize = 64;
 
 /// What the notice of top-level columns not read as fields says of one, then of several.
 const LEFT_OUT: [&str; 2] = ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"];
-
-/// The notice of a file whose first geometries couldn't be looked at for Z or M values.
-const UNTOLD_ZM: &str = "couldn't tell whether it has Z or M values, which RustGIS doesn't keep";
 
 /// The least [`max_decoded_bytes`] allows, and its limit in the browser.
 const DECODED_FLOOR: usize = if cfg!(target_arch = "wasm32") { 128 << 20 } else { 512 << 20 };
@@ -463,8 +464,8 @@ impl ParquetSource {
     /// gives no notices: something its geometry column declares isn't kept or is only assumed, or
     /// its system is another one.
     pub(super) fn refusal(&self) -> Option<String> {
-        use crate::loss::LossCode::{ApproximatedCurve, AssumedCrs, DroppedZm};
-        let lost = self.info.notes.iter().filter(|n| matches!(n.loss, Some(AssumedCrs | DroppedZm)) || **n == UNTOLD_ZM);
+        use crate::loss::LossCode::{ApproximatedCurve, AssumedCrs};
+        let lost = self.info.notes.iter().filter(|n| n.loss == Some(AssumedCrs));
         // Curved edges are looked at in the rows an exact read takes.
         let declared = self.info.notes.iter().take(self.declared_notes).filter(|n| n.loss != Some(ApproximatedCurve));
         if let Some(note) = declared.chain(lost).next() {
@@ -564,7 +565,7 @@ fn remote_reader(file: &Arc<Remote>) -> Result<Arc<RemoteFile>> {
 
 impl ParquetSource {
     /// Opens a GeoParquet from its geometry column's native type and its `geo` metadata (column,
-    /// types, bbox and coordinate system), noting Z or M values (which reading drops). Its
+    /// types, bbox and coordinate system), whose heights and measures a read keeps. Its
     /// coordinates are read in `given` when there is one, whatever the file declares
     /// ([`declared::Column::find_chosen`]).
     fn new_in(reader: Arc<dyn FileReader>, name: &str, remote: Option<Arc<Remote>>, given: Option<Crs>) -> Result<Self> {
@@ -658,6 +659,7 @@ impl ParquetSource {
             match v.as_slice() {
                 [a, b, c, d] => Some(Extent::new(*a, *b, *c, *d)),
                 [a, b, _, c, d, _] => Some(Extent::new(*a, *b, *c, *d)),
+                [a, b, _, _, c, d, _, _] => Some(Extent::new(*a, *b, *c, *d)),
                 _ => None,
             }
         });
@@ -669,20 +671,6 @@ impl ParquetSource {
                 .map(|e| reproject.extent_to_lonlat(&e))
                 .unwrap_or(Extent::EMPTY),
         };
-        // Types such as "Point Z" (every geometry has Z or M values when every type does), or a bbox
-        // with Z bounds. Without types (any geometry), the first rows are looked at below.
-        let types: Vec<&str> = col_meta
-            .and_then(|c| c.get("geometry_types"))
-            .and_then(|t| t.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str())
-            .collect();
-        let has_zm = |v: &&str| v.ends_with(" Z") || v.ends_with(" M") || v.ends_with(" ZM");
-        let all_zm = !types.is_empty() && types.iter().all(has_zm);
-        let zm = types.iter().any(has_zm)
-            || column.native_zm(md)
-            || col_meta.and_then(|c| c.get("bbox")).and_then(|b| b.as_array()).is_some_and(|b| b.len() == 6);
         let count = u64::try_from(md.file_metadata().num_rows()).ok();
         let mut info = SourceInfo {
             name: name.to_string(),
@@ -695,22 +683,12 @@ impl ParquetSource {
             indexed: covering.is_some() || native_extent.is_some(),
             notes: column.notes.clone(),
             zm_dropped: false,
+            crs_block: reproject.vertical(),
         };
         info.note_columns(&left_out, LEFT_OUT);
         if let Some(note) = rounded_decimals_note(md, &info.fields, &field_cols) {
             info.notes.push(note);
         }
-        // An empty file loses nothing.
-        if zm && count != Some(0) {
-            info.drop_zm(if all_zm { count } else { None });
-        }
-        // Types without Z are looked at too, as some writers give them for rows that have it: but not
-        // of a file read by its address, of which nothing is fetched for it.
-        // `untyped`: neither the `geo` metadata nor every row group's statistics give the geometry types.
-        // Statistics' types are trusted for Z and M, as a conformant writer lists a Z type (1001
-        // for a point with Z) when its rows have Z.
-        let untyped = types.is_empty() && !column.native_typed(md);
-        let look = !zm && (untyped || remote.is_none());
         let mut src = ParquetSource {
             path: None,
             info,
@@ -741,13 +719,6 @@ impl ParquetSource {
             #[cfg(not(target_arch = "wasm32"))]
             _workspace: None,
         };
-        if look {
-            match src.peek_zm() {
-                Some(true) => src.info.drop_zm(None),
-                None if untyped => src.info.notes.push(UNTOLD_ZM),
-                Some(false) | None => {}
-            }
-        }
         if src.info.geometry_type == GeometryType::None {
             src.info.geometry_type = super::peek_kind(&src);
         }
@@ -771,12 +742,6 @@ impl ParquetSource {
             }
         }
         Ok(src)
-    }
-
-    /// Whether any of the first 16 geometries has Z or M values; `None` when they can't be read
-    /// here.
-    fn peek_zm(&self) -> Option<bool> {
-        Some(self.peek()?.iter().any(|b| wkb::has_zm(b)))
     }
 
     /// The box of the first 16 geometries' coordinates, as the file holds them, without those too
@@ -1405,10 +1370,14 @@ impl ParquetSource {
             .fold(0u64, u64::saturating_add)
             .try_into()
             .unwrap_or(usize::MAX);
+        let mut notes = crate::loss::Notes::default();
         // Features that kept only some of their parts: counted in a complete read, which keeps every
         // one, and by id for a sample, which may leave some out again.
         let mut part_kept = 0usize;
         let mut in_part = std::collections::HashSet::new();
+        // Features read with an infinite height or measure, likewise.
+        let mut infinite_kept = 0u64;
+        let mut had_infinite = std::collections::HashSet::new();
         let mut starts = Vec::with_capacity(md.num_row_groups());
         let mut first_row = 0u64;
         // From the declared row counts, not the capped ones, so ids stay put whatever is read.
@@ -1480,10 +1449,6 @@ impl ParquetSource {
                 budget.over_read_budget = Some(&area_too_large);
             }
             let geoms = read_bytes(rg.as_ref(), self.geom_col, take, &budget).map_err(|e| budget.page_refusal(e))?;
-            // A catalog's reader gives no notices, so a value dropped from a row is refused.
-            if self.exact && geoms.iter().flatten().any(|b| wkb::has_zm(b)) {
-                return Err(DataError::Format(format!("GeoParquet: row group {g} has Z or M values, which RustGIS doesn't keep")));
-            }
             if self.exact {
                 let curved = self.info.notes.iter().find(|n| n.loss == Some(crate::loss::LossCode::ApproximatedCurve));
                 for geometry in geoms.iter().flatten().filter_map(|b| wkb::decode(b)) {
@@ -1538,7 +1503,8 @@ impl ParquetSource {
                         }
                     }
                     let area = complete_extent && !keep_unlocated;
-                    let geometry = match geoms.get(k).and_then(|b| b.as_deref()) {
+                    let stored = geoms.get(k).and_then(|b| b.as_deref());
+                    let geometry = match stored {
                         Some(bytes) => {
                             let decoded = if area { wkb::decode_with_empty(bytes) } else { wkb::decode(bytes).map(Some) };
                             match decoded {
@@ -1573,13 +1539,15 @@ impl ParquetSource {
                     let attrs = query_attrs.as_ref().map_or_else(Vec::new, |attrs| {
                         attrs.iter().enumerate().map(|(field, col)| col.value(k, field, &mut unread, &mut rounded)).collect()
                     });
-                    let feature = Feature::new(id, geometry.map(|p| p.geometry), attrs);
+                    let (geometry, infinite) = shape(geometry.map(|p| p.geometry), stored)?;
+                    let feature = Feature::with_shape(id, geometry, attrs);
                     if filter.is_some_and(|query| !query.matches(&feature)) || !sample.wants() {
                         continue;
                     }
                     if complete_extent && sample.items.len() == limit {
                         return Err(DataError::Format(format!(
-                            "GeoParquet: the requested area exceeds the {limit} feature read limit; use a smaller {smaller}"
+                            "GeoParquet: the requested area exceeds the {limit} {}; use a smaller {smaller}",
+                            super::FEATURE_READ_LIMIT
                         )));
                     }
                     super::add_unread_dates(&mut unread_dates, &unread);
@@ -1597,6 +1565,13 @@ impl ParquetSource {
                             part_kept += 1;
                         } else {
                             in_part.insert(feature.id);
+                        }
+                    }
+                    if infinite {
+                        if complete_extent {
+                            infinite_kept += 1;
+                        } else {
+                            had_infinite.insert(feature.id);
                         }
                     }
                     sample.keep(feature);
@@ -1671,7 +1646,8 @@ impl ParquetSource {
                     crate::progress::step(1)?;
                 }
                 // Null geometry is valid; malformed non-null WKB is skipped and counted.
-                let geometry = match geoms.get(k).and_then(|b| b.as_deref()) {
+                let stored = geoms.get(k).and_then(|b| b.as_deref());
+                let geometry = match stored {
                     Some(bytes) => {
                         let Some(geometry) = wkb::decode(bytes).and_then(|g| self.reproject.place(g, req)) else {
                             skipped += 1;
@@ -1685,20 +1661,22 @@ impl ParquetSource {
                 if !matches_extent {
                     continue;
                 }
-                let geometry = geometry.map(|p| p.geometry);
+                let (geometry, infinite) = shape(geometry.map(|p| p.geometry), stored)?;
                 let values =
                     attrs.iter().enumerate().map(|(field, col)| col.value(k, field, &mut unread_dates, &mut rounded_dates)).collect();
-                let feature = Feature::new(base.saturating_add(r as u64 + 1), geometry, values);
+                let feature = Feature::with_shape(base.saturating_add(r as u64 + 1), geometry, values);
                 let (added, before) = (super::memory::feature_bytes(&feature) as u64, sample.items.len());
                 if drops(k, &feature) {
                     in_part.insert(feature.id);
+                }
+                if infinite {
+                    had_infinite.insert(feature.id);
                 }
                 sample.keep(feature);
                 charge(&sample.items, added, sample.items.len() <= before, g)?;
             }
         }
         let matched = (if late { sample.seen() } else { matched }).saturating_mul(thinned as u64);
-        let mut notes = crate::loss::Notes::default();
         notes.extend(super::unlocated_area_note(unlocated));
         if !passed_over.is_empty() {
             let groups = match passed_over.len() {
@@ -1711,6 +1689,7 @@ impl ParquetSource {
         }
         part_kept += sample.items.iter().filter(|f| in_part.contains(&f.id)).count();
         notes.extend(super::part_kept_note(part_kept));
+        notes.count_infinite_zm(infinite_kept + sample.items.iter().filter(|f| had_infinite.contains(&f.id)).count() as u64);
         let complete = sample.complete() && thinned == 1;
         let features = match pieces {
             Some((_, visit)) if complete_extent => {
@@ -1870,7 +1849,8 @@ impl ParquetSource {
                 let mut found = Vec::new();
                 for (k, (r, _)) in take.iter().enumerate().filter(|(_, t)| **t).enumerate() {
                     crate::progress::step(1)?;
-                    let geometry = match geoms.get(k).and_then(|b| b.as_deref()) {
+                    let stored = geoms.get(k).and_then(|b| b.as_deref());
+                    let geometry = match stored {
                         Some(bytes) => {
                             let Some(geometry) = wkb::decode(bytes).and_then(|geom| self.reproject.place(geom, &req)) else {
                                 out.skipped += 1;
@@ -1887,7 +1867,9 @@ impl ParquetSource {
                     if let Some(c) = chosen.get_mut(r) {
                         *c = true;
                     }
-                    found.push((r, geometry.map(|p| p.geometry)));
+                    let (geometry, infinite) = shape(geometry.map(|p| p.geometry), stored)?;
+                    out.notes.count_infinite_zm(infinite.into());
+                    found.push((r, geometry));
                 }
                 if found.is_empty() {
                     continue;
@@ -1909,7 +1891,7 @@ impl ParquetSource {
                         .map(|(field, col)| col.value(n, field, &mut out.unread_dates, &mut out.rounded_dates))
                         .collect();
                     out.matched += 1;
-                    sink.push(Feature::new(start.saturating_add(r as u64 + 1), geometry, values), || 0)?;
+                    sink.push(Feature::with_shape(start.saturating_add(r as u64 + 1), geometry, values), || 0)?;
                 }
                 continue;
             }
@@ -1929,7 +1911,7 @@ impl ParquetSource {
                 let (mut part, mut lossy) = (false, None);
                 let geometry = if let Some(encoded) = geoms.get_mut(k).and_then(Option::take) {
                     if let Some(check) = workspace {
-                        check(decoder.saturating_add(wkb::decode_workspace(&encoded)))?;
+                        check(decoder.saturating_add(wkb::shape_workspace(&encoded)))?;
                         decoder = decoder.saturating_sub(block(encoded.capacity()));
                     }
                     let decoded = wkb::decode(&encoded).and_then(|geom| self.reproject.place(geom, &req));
@@ -1938,8 +1920,6 @@ impl ParquetSource {
                     if let Some(g) = &decoded {
                         self.stored.count(&encoded, &g.geometry);
                     }
-                    // Kept only for a read that takes the other types too.
-                    lossy = (part && sink.split().is_some()).then_some(encoded);
                     let Some(placed) = decoded else {
                         out.skipped += 1;
                         continue;
@@ -1948,7 +1928,11 @@ impl ParquetSource {
                         continue;
                     }
                     // A read of some fields keeps none.
-                    only.is_none().then_some(placed.geometry)
+                    let (kept, infinite) = shape(only.is_none().then_some(placed.geometry), Some(&encoded))?;
+                    out.notes.count_infinite_zm(infinite.into());
+                    // Kept only for a read that takes the other types too.
+                    lossy = (part && sink.split().is_some()).then_some(encoded);
+                    kept
                 } else {
                     None
                 };
@@ -1966,16 +1950,25 @@ impl ParquetSource {
                     }
                     values.push(cell);
                 }
-                let feature = Feature::new(start.saturating_add(r as u64 + 1), geometry, values);
+                let feature = Feature::with_shape(start.saturating_add(r as u64 + 1), geometry, values);
                 out.matched += 1;
                 let decoder = decoder.saturating_add(lossy.as_ref().map_or(0, |b| block(b.capacity())));
-                part_kept += usize::from(super::split::push(&mut sink, feature, part, lossy.as_deref(), decoder)?);
+                part_kept += usize::from(super::split::push(&mut sink, feature, part, lossy.as_deref(), decoder, true)?);
             }
         }
         sink.finish()?;
         out.notes.extend(super::split::lost_note(&sink, part_kept));
         Ok(out)
     }
+}
+
+/// `geometry`, as a read placed it, with the heights and measures `stored`, the WKB it was read
+/// from, gives its vertices, and whether it had an infinite one, read as missing.
+fn shape(geometry: Option<crate::Geometry>, stored: Option<&[u8]>) -> Result<(Option<Shape>, bool)> {
+    let Some(geometry) = geometry else { return Ok((None, false)) };
+    let Some(stored) = stored else { return Ok((Some(Shape::flat(geometry)), false)) };
+    let (shape, infinite) = wkb::shape(geometry, stored)?;
+    Ok((Some(shape), infinite))
 }
 
 /// A whole traversal keeps the encoded geometries and decoded fields of one row group
@@ -2797,8 +2790,9 @@ fn is_crs84(crs: &serde_json::Value) -> bool {
             && crs.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.contains("CRS84"))
 }
 
-/// The EPSG code of a GeoParquet `crs` (PROJJSON); absent means OGC:CRS84 (longitude/latitude).
-fn crs_code(crs: Option<&serde_json::Value>) -> Option<u32> {
+/// The top-level EPSG code of a GeoParquet `crs` (PROJJSON), without descending into a compound
+/// system's components; absent means OGC:CRS84 (longitude/latitude) or an uncoded definition.
+fn crs_id_code(crs: Option<&serde_json::Value>) -> Option<u32> {
     let crs = crs?;
     if crs.is_null() {
         return None;
@@ -2819,6 +2813,24 @@ fn crs_code(crs: Option<&serde_json::Value>) -> Option<u32> {
         // OGC:CRS84 is longitude/latitude.
         _ => None,
     }
+}
+
+/// The EPSG code of a GeoParquet `crs` (PROJJSON) for placing coordinates; absent means OGC:CRS84
+/// (longitude/latitude). A compound system without a code of its own uses its horizontal part's
+/// top-level code (never recursing further).
+fn crs_code(crs: Option<&serde_json::Value>) -> Option<u32> {
+    let crs = crs?;
+    if crs.is_null() {
+        return None;
+    }
+    if crs.get("id").is_some() {
+        return crs_id_code(Some(crs));
+    }
+    // Not a compound system in another, which a file could nest.
+    let non_horizontal = |part: &&serde_json::Value| {
+        matches!(part.get("type").and_then(|t| t.as_str()), None | Some("VerticalCRS" | "TemporalCRS" | "CompoundCRS"))
+    };
+    crs_id_code(crs.get("components")?.as_array()?.iter().find(|part| !non_horizontal(part)))
 }
 
 /// The bbox covering's leaf columns: the declared `covering.bbox`, else a `<geometry>_bbox` or
@@ -4004,7 +4016,7 @@ fn read_vectors_with(file: &Arc<Remote>, extent: &Extent, column: &str, limits: 
     let types = |g: usize| md.row_group(g).columns().get(geom).and_then(|c| c.geo_statistics()).and_then(|s| s.geospatial_types());
     if let Some(t) = (0..md.num_row_groups()).filter_map(types).flatten().find(|&&t| t != 1) {
         let what = if t % 1000 == 1 {
-            "points with Z or M values, which RustGIS doesn't keep"
+            "points with Z or M values, which aren't read here"
         } else {
             "geometries that aren't single points, which aren't read here"
         };
@@ -4082,10 +4094,10 @@ fn read_vectors_with(file: &Arc<Remote>, extent: &Extent, column: &str, limits: 
         return Err(DataError::Format(format!("GeoParquet: {others} of its geometries aren't single points, which aren't read here")));
     }
     if zm > 0 {
-        return Err(DataError::Format(format!("GeoParquet: {zm} of its points have Z or M values, which RustGIS doesn't keep")));
+        return Err(DataError::Format(format!("GeoParquet: {zm} of its points have Z or M values, which aren't read here")));
     }
     if hit > max_groups || total > max_points {
-        return Err(DataError::Format(format!("the area holds {total} points in {hit} row groups, more than are read at once: zoom in")));
+        return Err(DataError::Format(format!("the area holds {total} points in {hit} row groups, more than are {READ_AT_ONCE}: zoom in")));
     }
     let used: Vec<usize> = found.iter().map(|(g, _)| *g).collect();
     if !want_chunks(file, md, &used, &[vec_col])? {
@@ -4111,7 +4123,7 @@ fn read_vectors_with(file: &Arc<Remote>, extent: &Extent, column: &str, limits: 
             if v.len() == out.dims && out.dims > 0 {
                 if out.values.len().saturating_add(v.len()) > MAX_VECTOR_VALUES {
                     return Err(DataError::Format(format!(
-                        "the area's vectors hold more than {MAX_VECTOR_VALUES} values, more than are read at once: zoom in"
+                        "the area's vectors hold more than {MAX_VECTOR_VALUES} values, more than are {READ_AT_ONCE}: zoom in"
                     )));
                 }
                 out.points.push(*p);
@@ -4197,8 +4209,8 @@ fn write_group_bytes() -> usize {
 }
 
 /// What a row comes to in a row group being written, about: 16 bytes a coordinate of `geometry`
-/// (the row's geometry as the file takes it), the text of its `text` columns ([`text_columns`])
-/// and 8 bytes for each of its `width` values. From what the row holds, not how, so a layer in
+/// (the row's geometry as the file takes it) and 8 for each height and measure, the text of its
+/// `text` columns ([`text_columns`]) and 8 bytes for each of its `width` values. From what the row holds, not how, so a layer in
 /// memory and its rows as features are cut into the same groups. WKB's headers (9 bytes a
 /// geometry or part, 4 a ring) are left out: beside 16 bytes a coordinate they count only for
 /// geometries of a few coordinates, which come nowhere near the bound.
@@ -4208,7 +4220,8 @@ pub(crate) fn group_row_bytes(row: crate::RowRef<'_>, geometry: Option<&crate::G
         _ => n,
     });
     let coords = geometry.map_or(0, crate::Geometry::coord_count);
-    coords.saturating_mul(16).saturating_add(text).saturating_add(width.saturating_mul(8))
+    let values = row.zm().map_or(0, |zm| usize::from(zm.z().is_some()) + usize::from(zm.m().is_some()));
+    coords.saturating_mul(16 + 8 * values).saturating_add(text).saturating_add(width.saturating_mul(8))
 }
 
 /// The columns of `fields` holding text, which [`group_row_bytes`] reads.
@@ -4258,6 +4271,14 @@ pub struct ParquetLayout {
 }
 
 impl ParquetLayout {
+    /// What the file holds of heights and measures: 1.1 has no place for measures.
+    pub fn zm_held(&self) -> crate::ZmHeld {
+        match self.version {
+            GeoParquetVersion::V1_1 => crate::ZmHeld::HeightsOrNan,
+            GeoParquetVersion::V2_0 => crate::ZmHeld::Both,
+        }
+    }
+
     /// Whether the file keeps a bbox covering column.
     pub fn covering(&self) -> bool {
         self.covering.unwrap_or(self.version == GeoParquetVersion::V1_1)
@@ -4278,7 +4299,7 @@ fn free_name(fields: &[Field], base: &str) -> String {
     (1..).map(|i| format!("{base}_{i}")).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
 }
 
-/// The ISO WKB code of a geometry's type as written (see [`wkb_type_name`]), without Z or M.
+/// The ISO WKB code of a geometry's type as written, without Z or M.
 fn wkb_type_code(g: &crate::Geometry) -> i32 {
     match g {
         crate::Geometry::Point(_) => 1,
@@ -4288,9 +4309,22 @@ fn wkb_type_code(g: &crate::Geometry) -> i32 {
     }
 }
 
-/// The GeoParquet name of a geometry's type, as WKB encodes it.
-fn wkb_type_name(g: &crate::Geometry) -> &'static str {
-    type_name(wkb_type_code(g))
+/// [`wkb_type_code`] of a geometry written with the heights and measures `zm`: a thousand more with
+/// heights, two thousand with measures, three with both.
+fn wkb_type_code_with(g: &crate::Geometry, zm: Option<&Zm>) -> i32 {
+    let (z, m) = zm.map_or((false, false), |zm| (zm.z().is_some(), zm.m().is_some()));
+    wkb_type_code(g) + 1000 * (i32::from(z) + 2 * i32::from(m))
+}
+
+/// The GeoParquet name of the ISO WKB type `code`, one [`wkb_type_code_with`] gives.
+fn type_name_with(code: i32) -> String {
+    let dims = match code / 1000 {
+        1 => " Z",
+        2 => " M",
+        3 => " ZM",
+        _ => "",
+    };
+    format!("{}{dims}", type_name(code % 1000))
 }
 
 /// The GeoParquet name of the ISO WKB type `code`, one RustGIS writes.
@@ -4315,8 +4349,10 @@ pub fn write(ds: &crate::Dataset) -> Result<Vec<u8>> {
 /// As [`write`], for a dataset whose coordinates are in `crs`, which the geometry column's `crs`
 /// says ([`projjson`]); refused for a system it can't say.
 pub fn write_in(ds: &crate::Dataset, crs: Crs) -> Result<Vec<u8>> {
-    write_features(ds.geometry_type, &ds.fields, crs, Vec::new(), &mut |add| ds.features.visit_rows_by(WRITE_GROUP_ROWS, add))
-        .map(|(bytes, _, _)| bytes)
+    write_features(ds.geometry_type, &ds.fields, FileCrs::of(ds, crs), Vec::new(), &mut |add| {
+        ds.features.visit_rows_by(WRITE_GROUP_ROWS, add)
+    })
+    .map(|(bytes, _, _)| bytes)
 }
 
 /// The GeoParquet `crs` (PROJJSON) of a system other than longitude/latitude, which GeoParquet
@@ -4330,7 +4366,7 @@ pub(crate) fn projjson(crs: Crs) -> Option<serde_json::Value> {
     }
     let text = terrio_crs::SpatialRef::from_epsg(code).ok()?.to_projjson().ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    (crs_code(Some(&value)) == Some(code)).then_some(value)
+    (crs_id_code(Some(&value)) == Some(code)).then_some(value)
 }
 
 /// Why a GeoParquet can't be written in `crs` ([`projjson`] has none for it).
@@ -4522,11 +4558,11 @@ pub fn values_note(ds: &crate::Dataset, target: &str) -> Option<crate::loss::Not
 pub(crate) fn write_features<W: std::io::Write + Send>(
     geometry_type: GeometryType,
     fields: &[Field],
-    crs: Crs,
+    crs: FileCrs,
     out: W,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
 ) -> Result<(W, Vec<usize>, Vec<crate::loss::Note>)> {
-    write_features_on(crate::threads::max(), ParquetLayout::default(), geometry_type, fields, crs, out, feed)
+    write_features_on(crate::threads::max(), ParquetLayout::default(), geometry_type, fields, &crs, out, feed)
 }
 
 /// [`write_features`], laid out as `layout` says.
@@ -4534,11 +4570,11 @@ pub(crate) fn write_features_laid<W: std::io::Write + Send>(
     layout: ParquetLayout,
     geometry_type: GeometryType,
     fields: &[Field],
-    crs: Crs,
+    crs: FileCrs,
     out: W,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
 ) -> Result<(W, Vec<usize>, Vec<crate::loss::Note>)> {
-    write_features_on(crate::threads::max(), layout, geometry_type, fields, crs, out, feed)
+    write_features_on(crate::threads::max(), layout, geometry_type, fields, &crs, out, feed)
 }
 
 /// [`write_features`] with a large row group's columns encoded on at most `threads` threads.
@@ -4547,7 +4583,7 @@ fn write_features_on<W: std::io::Write + Send>(
     layout: ParquetLayout,
     geometry_type: GeometryType,
     fields: &[Field],
-    crs: Crs,
+    crs: &FileCrs,
     out: W,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
 ) -> Result<(W, Vec<usize>, Vec<crate::loss::Note>)> {
@@ -4581,7 +4617,7 @@ pub(crate) fn write_layer<W: std::io::Write + Send>(
 ) -> Result<(W, Vec<usize>, Vec<crate::loss::Note>)> {
     let order =
         if layout.spatial_order() && ds.geometry_type != GeometryType::None { Some(crate::hilbert::order(&ds.features)?) } else { None };
-    write_groups_on(crate::threads::max(), layout, ds.geometry_type, &ds.fields, crs, out, &mut |geometry, add| {
+    write_groups_on(crate::threads::max(), layout, ds.geometry_type, &ds.fields, &FileCrs::of(ds, crs), out, &mut |geometry, add| {
         placing.visit_groups(ds, order.as_deref(), geometry, add)
     })
 }
@@ -4596,6 +4632,28 @@ pub(crate) trait GroupRows: Sync {
     /// Row `i`'s geometry as the file takes it.
     fn geometry(&self, i: usize) -> Option<&crate::Geometry> {
         self.row(i).and_then(crate::RowRef::geometry)
+    }
+    /// The heights and measures of the vertices of row `i`'s geometry, which a conversion of it
+    /// leaves as they are, as a file whose geometries have measures only when `measures` holds
+    /// them. The first pass over a group checks that there is one for each vertex
+    /// ([`GroupRows::check_zm`]).
+    fn zm(&self, i: usize, measures: bool) -> Option<Cow<'_, Zm>> {
+        let zm = self.row(i)?.zm()?;
+        if measures || zm.m().is_none() {
+            return Some(Cow::Borrowed(zm));
+        }
+        Zm::new(Some(zm.z()?.to_vec()), None).ok().map(Cow::Owned)
+    }
+
+    /// Refuses heights or measures that aren't one for each vertex of `g`, row `i`'s geometry as
+    /// written.
+    fn check_zm(&self, i: usize, g: &crate::Geometry) -> Result<()> {
+        match self.row(i).and_then(|row| row.zm()) {
+            Some(zm) if zm.vertices() != g.coord_count() => Err(DataError::Format(
+                "GeoParquet: a geometry's heights or measures aren't one for each vertex, so nothing was written".into(),
+            )),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -4618,7 +4676,7 @@ fn write_groups_on<W: std::io::Write + Send>(
     laid: ParquetLayout,
     geometry_type: GeometryType,
     fields: &[Field],
-    crs: Crs,
+    crs: &FileCrs,
     out: W,
     feed: &mut dyn FnMut(bool, &mut dyn FnMut(&dyn GroupRows) -> Result<()>) -> Result<()>,
 ) -> Result<(W, Vec<usize>, Vec<crate::loss::Note>)> {
@@ -4639,10 +4697,11 @@ fn write_groups_on<W: std::io::Write + Send>(
     }
     let has_geom = geometry_type != GeometryType::None;
     // Before anything is written: a system the file couldn't say would be read as degrees.
-    let crs_json = match crs {
-        Crs::LonLat => None,
+    let crs_json = match (crs.crs(), crs.compound_projjson()) {
         _ if !has_geom => None,
-        other => Some(
+        (_, Some(compound)) => Some(compound.clone()),
+        (Crs::LonLat, None) => None,
+        (other, None) => Some(
             projjson(other).ok_or_else(|| DataError::Unsupported(format!(".parquet in {}: {}", other.label(), projjson_refusal(other))))?,
         ),
     };
@@ -4700,18 +4759,23 @@ fn write_groups_on<W: std::io::Write + Send>(
     let mut w = SerializedFileWriter::new(out, schema, props.clone()).map_err(err)?;
     let group = GroupWriter { fields, layout: &layout, has_geom, covering, native, leaves: &leaves, props: &props };
 
-    let mut types: Vec<&'static str> = Vec::new();
+    let mut types: Vec<i32> = Vec::new();
     let mut extent = Extent::EMPTY;
+    let (mut heights, mut measures) = (Range::default(), Range::default());
     // Per field, the values written as null because its type couldn't hold them.
     let mut unfit_counts = vec![0usize; fields.len()];
     feed(true, &mut |rows| {
         crate::progress::step(rows.len())?;
-        for g in (0..rows.len()).filter_map(|i| rows.geometry(i)) {
-            let t = wkb_type_name(g);
+        for (i, g) in (0..rows.len()).filter_map(|i| Some((i, rows.geometry(i)?))) {
+            rows.check_zm(i, g)?;
+            let zm = rows.zm(i, native);
+            let t = wkb_type_code_with(g, zm.as_deref());
             if !types.contains(&t) {
                 types.push(t);
             }
             extent = extent.union(&g.extent());
+            heights.add(zm.as_deref().and_then(Zm::z));
+            measures.add(zm.as_deref().and_then(Zm::m));
         }
         // A large group's columns are encoded apart on several threads and spliced into the file
         // in schema order: the same bytes whichever thread encoded them. On one thread each is
@@ -4752,6 +4816,7 @@ fn write_groups_on<W: std::io::Write + Send>(
     // A run cancelled during the last row group gets no footer either.
     crate::progress::check()?;
     if has_geom {
+        let mut types: Vec<String> = types.into_iter().map(type_name_with).collect();
         types.sort_unstable();
         let e = extent;
         let mut col = serde_json::json!({"encoding": "WKB", "geometry_types": types});
@@ -4762,7 +4827,13 @@ fn write_groups_on<W: std::io::Write + Send>(
             }});
         }
         if !e.is_empty() {
-            col["bbox"] = serde_json::json!([e.min_x, e.min_y, e.max_x, e.max_y]);
+            // Measures alone have no place in it: "It is not currently possible to specify M bounds
+            // without Z bounds using a GeoParquet metadata bbox" (GeoParquet 2.0, bbox).
+            col["bbox"] = match (heights.0, measures.0) {
+                (Some((z0, z1)), Some((m0, m1))) => serde_json::json!([e.min_x, e.min_y, z0, m0, e.max_x, e.max_y, z1, m1]),
+                (Some((z0, z1)), None) => serde_json::json!([e.min_x, e.min_y, z0, e.max_x, e.max_y, z1]),
+                (None, _) => serde_json::json!([e.min_x, e.min_y, e.max_x, e.max_y]),
+            };
         }
         if let Some(c) = crs_json {
             col["crs"] = c;
@@ -4840,11 +4911,18 @@ impl GroupWriter<'_> {
         let first_field = usize::from(self.has_geom) + if self.covering { 4 } else { 0 };
         match part {
             Part::Geometry => {
-                let (vals, defs) = levels((0..rows.len()).map(|i| rows.geometry(i).map(|g| ByteArray::from(wkb::encode(g)))));
+                let (vals, defs) = levels((0..rows.len()).map(|i| {
+                    let zm = rows.zm(i, self.native);
+                    rows.geometry(i).map(|g| ByteArray::from(wkb::encode_with(g, zm.as_deref())))
+                }));
                 let (bytes, mut closed) =
                     self.column(0, &mut |c| c.typed::<ByteArrayType>().write_batch(&vals, Some(&defs), None).map(drop))?;
                 if self.native {
-                    let stats = Box::new(geo_statistics((0..rows.len()).filter_map(|i| rows.geometry(i)).map(|g| (g, wkb_type_code(g)))));
+                    let stats = Box::new(geo_statistics((0..rows.len()).filter_map(|i| {
+                        let (g, zm) = (rows.geometry(i)?, rows.zm(i, true));
+                        let code = wkb_type_code_with(g, zm.as_deref());
+                        Some((g, zm, code))
+                    })));
                     closed.metadata = closed.metadata.into_builder().set_geo_statistics(stats).build().map_err(err)?;
                 }
                 Ok(Encoded { columns: vec![(bytes, closed)], unfit: 0 })
@@ -4987,25 +5065,45 @@ pub(crate) fn encode_columns(
 
 /// A row group's statistics of its geometry column (Parquet's GEOMETRY type): the box of its
 /// geometries that aren't empty, and the ISO WKB codes of the types of all of them, as written
-/// (each given with its geometry), without Z or M, which RustGIS doesn't write. Set on the column
+/// (each given with its geometry, and the heights and measures written with it). Set on the column
 /// as it is closed: the `parquet` crate leaves them to an accumulator built only with its `geospatial`
 /// feature or registered once for the whole process, which whatever writes a GEOMETRY column first
 /// would fix.
 pub(crate) fn geo_statistics<'g>(
-    geometries: impl Iterator<Item = (&'g crate::Geometry, i32)>,
+    geometries: impl Iterator<Item = (&'g crate::Geometry, Option<Cow<'g, Zm>>, i32)>,
 ) -> parquet::geospatial::statistics::GeospatialStatistics {
     use parquet::geospatial::{bounding_box::BoundingBox, statistics::GeospatialStatistics};
     let mut extent = Extent::EMPTY;
     let mut types: Vec<i32> = Vec::new();
-    for (g, code) in geometries {
+    let (mut heights, mut measures) = (Range::default(), Range::default());
+    for (g, zm, code) in geometries {
         extent = extent.union(&g.extent());
+        heights.add(zm.as_deref().and_then(Zm::z));
+        measures.add(zm.as_deref().and_then(Zm::m));
         if !types.contains(&code) {
             types.push(code);
         }
     }
     types.sort_unstable();
-    let bbox = (!extent.is_empty()).then(|| BoundingBox::new(extent.min_x, extent.max_x, extent.min_y, extent.max_y));
+    let bbox = (!extent.is_empty()).then(|| {
+        let xy = BoundingBox::new(extent.min_x, extent.max_x, extent.min_y, extent.max_y);
+        let xyz = heights.0.map_or(xy.clone(), |(low, high)| xy.with_zrange(low, high));
+        measures.0.map_or(xyz.clone(), |(low, high)| xyz.with_mrange(low, high))
+    });
     GeospatialStatistics::new(bbox, (!types.is_empty()).then_some(types))
+}
+
+/// The least and greatest of the heights, or of the measures, given to it: `None` until one that is
+/// a number is.
+#[derive(Clone, Copy, Default)]
+struct Range(Option<(f64, f64)>);
+
+impl Range {
+    fn add(&mut self, values: Option<&[f64]>) {
+        for &v in values.unwrap_or_default().iter().filter(|v| !v.is_nan()) {
+            self.0 = Some(self.0.map_or((v, v), |(low, high)| (low.min(v), high.max(v))));
+        }
+    }
 }
 
 /// The value of the field at `i` of each of `rows` (null for a row without one), counting in
@@ -5141,7 +5239,8 @@ mod tests {
         let v2 = ParquetLayout { version: GeoParquetVersion::V2_0, covering: None, spatial_order: None };
         for layout in [ParquetLayout::default(), v2] {
             let write = |threads| {
-                write_features_on(threads, layout, GeometryType::Point, &fields, Crs::LonLat, Vec::new(), &mut |add| add(&rows)).unwrap()
+                write_features_on(threads, layout, GeometryType::Point, &fields, &Crs::LonLat.into(), Vec::new(), &mut |add| add(&rows))
+                    .unwrap()
             };
             let (one, one_unfit, _) = write(1);
             let expected_unfit: Vec<usize> = [6_322, 0, 0, 4_091, 0, 0].into();
@@ -5217,7 +5316,8 @@ mod tests {
             let mut placing = if crs == utm { crate::io::Placing::held() } else { crate::io::Placing::converting(&to, true) };
             let layer = write_layer(&ds, crs, layout, &mut placing, Vec::new()).unwrap().0;
             let geometry_type = GeometryType::Polygon;
-            let from_features = write_features_laid(layout, geometry_type, &fields, crs, Vec::new(), &mut |add| add(&features)).unwrap().0;
+            let from_features =
+                write_features_laid(layout, geometry_type, &fields, crs.into(), Vec::new(), &mut |add| add(&features)).unwrap().0;
             GROUP_BYTES.with(|b| b.set(None));
             assert!(layer == from_features, "{case}: a layer in memory and its features wrote other files (bounded: {bounded})");
             layer
@@ -5244,7 +5344,7 @@ mod tests {
             Feature::new(2, Some(Geometry::Line(vec![vec![]])), Vec::new()),
             Feature::new(3, Some(Geometry::Line(vec![vec![c(1.5, 1.5)]])), Vec::new()),
         ];
-        let (bytes, _, _) = write_features(GeometryType::Polyline, &[], Crs::LonLat, Vec::new(), &mut |add| add(&rows)).unwrap();
+        let (bytes, _, _) = write_features(GeometryType::Polyline, &[], Crs::LonLat.into(), Vec::new(), &mut |add| add(&rows)).unwrap();
         let src = ParquetSource::open_bytes(bytes, "lines").unwrap();
         let (dataset, report) = super::super::read_area(&src, Extent::new(0.0, 0.0, 4.0, 4.0), None, false).unwrap();
         assert_eq!(dataset.features.len(), 1);
@@ -5257,7 +5357,7 @@ mod tests {
         use crate::{Coord, Geometry, loss::LossCode};
         let point = |id, x| Feature::new(id, Some(Geometry::Point(Coord::new(x, x))), Vec::new());
         for unlocated in [false, true] {
-            let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| {
+            let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat.into(), Vec::new(), &mut |add| {
                 add(&[point(1, 1.0)])?;
                 if unlocated {
                     add(&[point(2, 20.0), Feature::new(3, None, Vec::new())])?;
@@ -5282,7 +5382,7 @@ mod tests {
     #[test]
     fn url_area_refuses_an_oversized_match_set() {
         let point = |id, x| Feature::new(id, Some(crate::Geometry::Point(crate::Coord::new(x, x))), Vec::new());
-        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| {
+        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat.into(), Vec::new(), &mut |add| {
             add(&[point(1, 1.0), Feature::new(2, None, Vec::new())])?;
             add(&[point(3, 10.0)])?;
             add(&[point(4, 20.0)])
@@ -5305,7 +5405,7 @@ mod tests {
             .enumerate()
             .map(|(i, x)| Feature::new(i as u64 + 1, Some(Geometry::Point(Coord::new(x, x))), Vec::new()))
             .collect();
-        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| add(&rows)).unwrap();
+        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat.into(), Vec::new(), &mut |add| add(&rows)).unwrap();
         let source: Arc<dyn FeatureSource> = Arc::new(ParquetSource::open_bytes(bytes, "points").unwrap());
         let req = Request { extent: Some(Extent::new(0.5, 0.5, 2.5, 2.5)), limit: 1, own: None };
         let error = source.read_complete_extent(&req).unwrap_err().to_string();
@@ -5320,7 +5420,7 @@ mod tests {
         use crate::{Coord, Geometry};
         let fields = [Field::new("text", FieldType::Text)];
         let row = |id, x| Feature::new(id, Some(Geometry::Point(Coord::new(x, x))), vec![Value::Text("x".repeat(56 << 10))]);
-        let (bytes, _, _) = write_features(GeometryType::Point, &fields, Crs::LonLat, Vec::new(), &mut |add| {
+        let (bytes, _, _) = write_features(GeometryType::Point, &fields, Crs::LonLat.into(), Vec::new(), &mut |add| {
             add(&[row(1, 1.0)])?;
             add(&[row(2, 2.0)])
         })
@@ -5338,7 +5438,7 @@ mod tests {
         let point = |id, x| Feature::new(id, Some(Geometry::Point(Coord::new(x, x))), Vec::new());
         let missing = Feature::new(3, None, Vec::new());
         let empty = Feature::new(5, Some(Geometry::MultiPoint(Vec::new())), Vec::new());
-        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| {
+        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat.into(), Vec::new(), &mut |add| {
             add(&[point(1, 1.0)])?;
             add(&[point(2, 10.0), missing.clone()])?;
             add(&[point(4, 20.0), empty.clone()])?;
@@ -5364,7 +5464,7 @@ mod tests {
         let rows: Vec<_> = (1..=64)
             .map(|id| Feature::new(id, Some(Geometry::Point(Coord::new(id as f64 / 64.0, 1.0))), vec![Value::Int(7); fields.len()]))
             .collect();
-        let (bytes, _, _) = write_features(GeometryType::Point, &fields, Crs::LonLat, Vec::new(), &mut |add| add(&rows)).unwrap();
+        let (bytes, _, _) = write_features(GeometryType::Point, &fields, Crs::LonLat.into(), Vec::new(), &mut |add| add(&rows)).unwrap();
         let budget = (rows.len() * fields.len() * std::mem::size_of::<Value>() + (32 << 10)) as u64;
         let source = ParquetSource::open_bytes(bytes, "wide").unwrap().with_decoded_bytes(budget);
         let read = |west| source.read_complete_extent(&Request { extent: Some(Extent::new(west, 0.5, 1.0, 1.5)), ..Request::all() });
@@ -6585,7 +6685,7 @@ mod tests {
     #[test]
     fn native_statistics_are_preferred_to_a_covering() {
         let feature = |id, x| Feature::new(id, point(x, x), Vec::new());
-        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| {
+        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat.into(), Vec::new(), &mut |add| {
             add(&[feature(1, 1.0)])?;
             add(&[feature(2, 20.0), feature(3, 2.0)])
         })
@@ -6734,7 +6834,7 @@ mod tests {
         let polygon = Feature::new(7, Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
         let v2 = |covering| ParquetLayout { version: GeoParquetVersion::V2_0, covering, spatial_order: None };
         for (crs, layout) in [(Crs::LonLat, v2(None)), (utm, v2(None)), (Crs::LonLat, v2(Some(true)))] {
-            let (bytes, _, _) = write_features_laid(layout, GeometryType::Point, &[], crs, Vec::new(), &mut |add| {
+            let (bytes, _, _) = write_features_laid(layout, GeometryType::Point, &[], crs.into(), Vec::new(), &mut |add| {
                 add(&[point(1, 1.0), point(2, 2.0)])?;
                 add(&[line.clone(), empty.clone(), Feature::new(5, None, Vec::new()), polygon.clone()])?;
                 add(&[Feature::new(6, None, Vec::new())])

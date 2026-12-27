@@ -1172,6 +1172,7 @@ impl SqlServerSource {
                 indexed: false,
                 notes,
                 zm_dropped: false,
+                crs_block: None,
             },
             conn,
             table,
@@ -1443,7 +1444,7 @@ impl SqlServerSource {
                 Some((f, lonlat, part)) => {
                     if Reproject::within(lonlat.as_ref(), req.extent.as_ref()) {
                         super::add_unread_dates(&mut out.unread_dates, &unread);
-                        part_kept += usize::from(super::split::push(&mut sink, f, part, body, held)?);
+                        part_kept += usize::from(super::split::push(&mut sink, f, part, body, held, false)?);
                     }
                 }
             }
@@ -1886,6 +1887,7 @@ mod tests {
                 indexed: false,
                 notes: Default::default(),
                 zm_dropped: false,
+                crs_block: None,
             };
             note_zm(&mut info, probe);
             info

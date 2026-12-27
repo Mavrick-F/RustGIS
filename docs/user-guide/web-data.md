@@ -133,14 +133,51 @@ no address of its own can't be ticked. The files are saved, not added to the map
 **Add Data**. When a saved connection is picked for the API, its login is sent for the items and
 files at the connection's own address, and for no other address.
 
-From the command line or Python it is `stac.download`, with `items` (as `stac.search` returns
-them, or `{"url": …}`), an optional `asset` key and a `folder`. Add `"list": "mosaic.json"` and it
-also saves a STAC ItemCollection beside the files, one item for each file it saved, which the next
-section reads; `"list": "points.vpc"` saves it as a virtual point cloud instead (see
-[Adding downloaded point clouds as one layer](#adding-downloaded-point-clouds-as-one-layer)). A file of that name that isn't a list is never replaced. `connection` is a saved
-connection's id: its login is sent to the items and files at that connection's address and to no
-other, and none is sent when it is left out. It can't be given with `anonymous`, and a connection
-whose login isn't open and can't be read is refused before anything is fetched.
+From the command line or Python it is `stac.download`, with `items` (as `stac.search` returns them,
+or `{"url": …}`), an optional `asset` key and a `folder`. An `id` or `collection` given beside a
+`url` is checked: the item fails when the one read at that address has another. Add `"list":
+"mosaic.json"` and it also saves a STAC ItemCollection beside the files, one item for each file it
+saved, which the next section reads; `"list": "points.vpc"` saves it as a virtual point cloud
+instead (see [Adding downloaded point clouds as one
+layer](#adding-downloaded-point-clouds-as-one-layer)). A file of that name that isn't a list is
+never replaced. `connection` is a saved connection's id: its login is sent to the items and files at
+that connection's address and to no other, and none is sent when it is left out. It can't be given
+with `anonymous`, and a connection whose login isn't open and can't be read is refused before
+anything is fetched.
+
+### Exporting a search as a script
+
+**Export script**, beside **Find Items**, saves the search the pane describes (the collection, the
+dates, the cloud limit, the sort and the search area, whether a drawn shape, a selection, a file or the map's
+view) as a script that makes the same request without RustGIS. Pick the kind:
+
+| Kind | Needs | Asks with |
+|---|---|---|
+| Python (`.py`) | `pip install pystac-client` | pystac-client, which follows the pages up to the limit |
+| Jupyter notebook (`.ipynb`) | the same, in a cell of its own | the same |
+| Bash (`.sh`) | curl | one POST |
+| Windows cmd (`.cmd`) | curl, in Windows 10 and later | one POST |
+| R (`.R`) | R 4.1 or later, httr2 | one POST |
+| Rust (`.rs`) | `cargo add ureq serde_json` | one POST |
+
+The script holds the search the pane describes: its body is the one the app posts to the API's
+`/search`. A script always asks with a POST, which a STAC API takes; the pane itself asks with a GET
+for a search with no drawn area, so a server that only answers a GET won't answer the script. The bash, cmd, R and Rust scripts ask for the first page
+of the answer (the bash and Rust ones say that its `next` link is the next). A script holds no login: with a saved
+connection picked, a login saved for the address (unless `anonymous` is set), or an address with a
+password or a token in it, nothing is written and the pane
+says so. A static catalog has no search to ask (RustGIS walks its files itself), so it has no script.
+What is not part of the search (the footprints layer, the item properties, the phase of a preset)
+is left out, and a notice says so.
+
+From the command line or Python it is `stac.exportScript`, with `as` (`python`, `notebook`, `bash`,
+`cmd`, `r` or `rust`), the search as `stac.search` takes it, and `path` to write the file (its
+extension must be the kind's: `.py`, `.ipynb`, `.sh`, `.cmd` or `.bat`, `.R`, `.rs`); without `path` the answer
+holds the script as `text`:
+
+```
+rustgis-cli run --cmd 'stac.exportScript={"as":"bash","bbox":[10,45,11,46],"collections":"sentinel-2-l2a","maxCloud":20,"path":"search.sh"}'
+```
 
 ### Adding downloaded tiles as one mosaic
 
@@ -681,8 +718,10 @@ The token is kept until RustGIS closes, unless you tick **Remember on this compu
 default; `earthdata.login` with `"remember": true`). The desktop app then keeps it in the system's
 credential store (macOS Keychain, Windows Credential Manager, or the Secret Service on Linux) and
 reads it back the next time it is needed: when the pane opens or a file is read from a data
-server. A token saved without the box ticked deletes the one remembered before. An expired token
-is forgotten, here and in the credential store, and the pane asks for a new one.
+server. A token saved without the box ticked deletes the one remembered before. A token other than
+the one kept, or given when none is kept, empties the download cache, so what was read before is
+read again when next needed. An expired token is forgotten, here and in the credential store, and the pane asks for a
+new one.
 `earthdata.status` reports whether a token is kept, its expiry, whether it is remembered and
 whether an expired one was forgotten; `earthdata.logout` (**Remove token**) forgets it, deletes
 the remembered one and empties the download cache, so files and documents read with the token

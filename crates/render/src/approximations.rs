@@ -833,14 +833,22 @@ pub(crate) fn legend_swatch_left_out(name: &str) {
     );
 }
 
-/// A legend left out what it gives some classes (#5196): the code and text a file gave `texts` of
-/// them, the details of `nested` sizes drawn one inside another, and the `classLabels` text of
-/// `labels` that also have a title.
-pub(crate) fn legend_details_left_out(texts: usize, nested: usize, labels: usize) {
+/// A legend left out what it gives some classes (#5196), each how many: the text a file gave them,
+/// the code of a row with no box to write it in, a code its patch has no room for, the details of
+/// sizes drawn one inside another, and the `classLabels` text of those that also have a title.
+pub(crate) fn legend_details_left_out([texts, no_box, cramped, nested, labels]: [usize; 5]) {
     let legend = ELEMENT.with_borrow(Clone::clone).map_or_else(String::new, |e| format!("{e}: "));
     let mut left = Vec::new();
     if texts > 0 {
-        left.push(format!("the code or text of {texts} class(es) isn't drawn, only their titles"));
+        left.push(format!("the text of {texts} class(es) isn't drawn"));
+    }
+    if no_box > 0 {
+        left.push(format!("the code of {no_box} class(es) isn't drawn, as a line or point row has no box to write it in"));
+    }
+    if cramped > 0 {
+        left.push(format!(
+            "the code of {cramped} class(es) isn't drawn, as its patch has no room for it: a larger one (patchWidth, patchHeight) or a shorter code gives it some"
+        ));
     }
     if nested > 0 {
         left.push(format!("the classDetails of {nested} class(es) aren't drawn, as their sizes are drawn one inside another"));
@@ -1240,15 +1248,31 @@ pub(crate) fn raster_dem_failed_text(layer: &str, n: usize, reason: &str) -> Str
 /// notice, those that couldn't be read as a [`LossCode::DroppedReliefTiles`] or
 /// [`LossCode::DroppedRasterTiles`] loss.
 pub(crate) fn elevation_gaps(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGaps) {
-    elevation_gap_kind(index, layer, &gaps.relief, true);
-    elevation_gap_kind(index, layer, &gaps.raster, false);
+    for entry in elevation_gap_entries(index, layer, gaps) {
+        if !SAID.with(|s| add(&mut s.borrow_mut(), entry)) {
+            turn_away(1);
+        }
+    }
 }
 
-fn elevation_gap_kind(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGapCounts, relief: bool) {
+/// [`elevation_gaps`] as (kind, notice), kept nowhere: a live layer's frame says its own layer's
+/// without reading what other frames on this thread approximated.
+pub(crate) fn elevation_gap_notices(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGaps) -> Vec<(String, Note)> {
+    elevation_gap_entries(index, layer, gaps).into_iter().map(|(key, detail)| (key, detail.into_note())).collect()
+}
+
+fn elevation_gap_entries(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGaps) -> Vec<Entry> {
+    let mut entries = elevation_gap_kind(index, layer, &gaps.relief, true);
+    entries.extend(elevation_gap_kind(index, layer, &gaps.raster, false));
+    entries
+}
+
+fn elevation_gap_kind(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGapCounts, relief: bool) -> Vec<Entry> {
     let kind = if relief { "relief" } else { "raster" };
+    let mut entries = Vec::new();
     if gaps.no_data > 0 {
         let text = if relief { elevation_no_data_text(layer, gaps.no_data) } else { raster_dem_no_data_text(layer, gaps.no_data) };
-        note(format!("{ELEVATION_TILES}{kind}\0no data\0{index}\0{layer}"), text);
+        entries.push((format!("{ELEVATION_TILES}{kind}\0no data\0{index}\0{layer}"), Detail::Text(text)));
     }
     if gaps.failed > 0 {
         let reason = gaps.reason.as_deref().unwrap_or("unknown");
@@ -1257,8 +1281,9 @@ fn elevation_gap_kind(index: usize, layer: &str, gaps: &rustgis_tiles::Elevation
         } else {
             (LossCode::DroppedRasterTiles, raster_dem_failed_text(layer, gaps.failed, reason))
         };
-        note_loss(format!("{ELEVATION_TILES}{kind}\0failed\0{index}\0{layer}"), code, text);
+        entries.push((format!("{ELEVATION_TILES}{kind}\0failed\0{index}\0{layer}"), Detail::Loss(code, text)));
     }
+    entries
 }
 
 /// Starts the kinds of the notices of a tile layer's elevation tiles that drew nothing

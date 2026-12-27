@@ -136,7 +136,11 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             let full = Rect::from_min_max(pos2(r.min.x - 8.0, r.max.y + 3.0), pos2(r.max.x + 8.0, r.max.y + 4.0));
             ui.painter().rect_filled(full, 0.0, t.border);
             let tips = [tl!("Scroll the ribbon left"), tl!("Scroll the ribbon right")];
-            arrow_scroll_area(ui, &t, "ribbon_groups", egui::ScrollArea::horizontal(), tips, |ui| {
+            // Each tab keeps its own place: one scrolled partway doesn't open the others there (#5941).
+            let area = egui::ScrollArea::horizontal().id_salt(("ribbon_groups", &app.ui.tab));
+            // Named for the tab too: an arrow click's offset still pending is that tab's.
+            let name = format!("ribbon_groups {}", app.ui.tab);
+            arrow_scroll_area(ui, &t, &name, area, tips, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
                     let tab = app.ui.tab.clone();
@@ -583,6 +587,16 @@ fn home_tab(app: &mut RustGisApp, ui: &mut Ui) {
                         .on_hover_text(tl!("When a file holds several layers, choose the ones to add instead of adding them all."));
                     if resp.clicked() {
                         let _ = app.run("ui.askLayers", json!({"on": ask}));
+                    }
+                }
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+                {
+                    let mut ask = app.ui.ask_packages_folder;
+                    let resp = ui.checkbox(&mut ask, tl!("Ask Where to Unpack Packages")).on_hover_text(tl!(
+                        "Choose a folder each time you add an ArcGIS package, instead of unpacking it to the packages folder. RUSTGIS_PACKAGES_DIR, when set, is used without asking."
+                    ));
+                    if resp.clicked() {
+                        let _ = app.run("ui.askPackagesFolder", json!({"on": ask}));
                     }
                 }
                 ui.separator();
@@ -5221,13 +5235,23 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
             small_form_menu(ui, app, "filter", &label, "Show different features at different scales.", |ui, app| {
                 let input_label =
                     ui.label(egui::RichText::new(tl!("Below 1:5,000,000 show everything; beyond it only what matches:")).small().weak());
-                let id = egui::Id::unique("display_filters_where");
-                crate::exprcomplete::expr_edit(ui, id, &mut app.forms.expression, Some(&layer.dataset), |e| {
+                // Each layer's own text, with the filter it started from: what was typed for the
+                // layer while its filter stays that one, else the filter, so an undo or another
+                // command shows in it (#5880).
+                let id = egui::Id::unique(("display_filters_where", app.session.map().instance_id(), layer.instance_id()));
+                let saved = layer.display_filters.first().map(|f| f.where_.clone());
+                let kept = ui.data(|d| d.get_temp::<(String, Option<String>)>(id));
+                let mut text = match kept {
+                    Some((text, started)) if started == saved => text,
+                    _ => saved.clone().unwrap_or_default(),
+                };
+                crate::exprcomplete::expr_edit(ui, id, &mut text, Some(&layer.dataset), |e| {
                     e.hint_text("pop_max > 1000000").desired_width(220.0)
                 })
                 .labelled_by(input_label.id);
+                ui.data_mut(|d| d.insert_temp(id, (text.clone(), saved)));
                 if ui.button(tl!("Set Filter")).clicked() {
-                    let w = app.forms.expression.trim().to_string();
+                    let w = text.trim().to_string();
                     let _ =
                         app.run("layer.displayFilters", json!({"filters": [{"name": "Small scales", "maxScale": 5_000_000, "where": w}]}));
                     ui.close();
@@ -7187,6 +7211,48 @@ mod tests {
         );
         h.run();
         h
+    }
+
+    /// The Display Filters box is the selected layer's: its own filter, or what was typed for it,
+    /// never another layer's (#5880).
+    #[test]
+    fn the_display_filters_box_is_the_selected_layers_own() {
+        use egui::accesskit::Role;
+        let select = |h: &mut egui_kittest::Harness<'static, RustGisApp>, layer: &str| {
+            h.state_mut().run("layer.select", json!({"layer": layer})).unwrap();
+            h.run();
+        };
+        let text = |h: &egui_kittest::Harness<'static, RustGisApp>| h.get_by_role(Role::TextInput).value().unwrap_or_default();
+        let mut h = tab_harness(cities(), feature_style_groups);
+        select(&mut h, "Countries");
+        h.get_by_label("Display Filters").click();
+        h.run();
+        h.get_by_role(Role::TextInput).click();
+        h.run();
+        h.event(egui::Event::Text("pop_est > 50000000".into()));
+        h.run();
+        assert_eq!(text(&h), "pop_est > 50000000");
+
+        // Another layer, with the menu as it was: nothing typed for it, and it has no filter.
+        select(&mut h, "Cities");
+        assert_eq!(text(&h), "");
+        // Its own filter, set by a command, is shown; an undo takes it out of the box too.
+        h.state_mut().run("layer.displayFilters", json!({"filters": [{"name": "Big", "where": "pop_max > 1"}]})).unwrap();
+        h.run();
+        assert_eq!(text(&h), "pop_max > 1");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run();
+        assert_eq!(text(&h), "");
+        // What was typed for the first is still there.
+        select(&mut h, "Countries");
+        assert_eq!(text(&h), "pop_est > 50000000");
+        // And still there after the menu is closed and opened again, frames apart.
+        h.get_by_label("Display Filters").click();
+        h.run_steps(5);
+        assert!(h.query_by_role(Role::TextInput).is_none(), "the menu is closed");
+        h.get_by_label("Display Filters").click();
+        h.run();
+        assert_eq!(text(&h), "pop_est > 50000000");
     }
 
     /// A menu that closes on a pick marks its current choice with a dot before the label, without

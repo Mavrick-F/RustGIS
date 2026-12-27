@@ -180,12 +180,17 @@ pub struct SourceInfo {
     pub notes: crate::loss::Notes,
     /// The source has Z or M values, which reading drops (see [`Dataset::zm_dropped`]).
     pub zm_dropped: bool,
+    /// The vertical system the source gives its heights in ([`Dataset::crs_block`]). Whether its
+    /// features have heights, in one it doesn't give, is known once they are read
+    /// ([`Dataset::record_vertical`]).
+    pub crs_block: Option<crate::crs_block::CrsBlock>,
 }
 
 impl SourceInfo {
     /// Marks the source as having Z or M values, which reading drops, and notes it once: in
     /// `features` features when known (every one, when the source declares them). A count of 0 (an
     /// empty source) drops nothing and says nothing.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drop_zm(&mut self, features: Option<u64>) {
         if !self.zm_dropped && features != Some(0) {
             self.zm_dropped = true;
@@ -1786,8 +1791,8 @@ pub fn materialize_up_to(src: &dyn FeatureSource, budget: u64, refusal: &str) ->
     let in_parts = src.visits_chunks() || src.visits_extent_chunks();
     let values = if in_parts { 0 } else { info.fields.len().saturating_mul(std::mem::size_of::<crate::Value>()) };
     let row = std::mem::size_of::<Feature>().saturating_add(values);
-    if info.count.is_some_and(|n| n.saturating_mul(row as u64) > budget) {
-        return Err(DataError::Format(refusal.to_string()));
+    if let Some(rows) = info.count.map(|n| n.saturating_mul(row as u64)).filter(|&rows| rows > budget) {
+        return Err(needing(DataError::Format(refusal.to_string()), Need::AtLeast(rows)));
     }
     if src.remote().is_some() && !src.visits_extent_chunks() {
         return Err(DataError::Format(format!(
@@ -1879,8 +1884,8 @@ fn area_or_whole(area: DataError, whole: DataError) -> DataError {
 }
 
 /// What an area read past the whole-read budget says ([`read_budget::bytes`]), so
-/// [`area_or_whole`] can tell it from the other ways an area read fails.
-pub(crate) const AREA_OVER_BUDGET: &str = "the requested area exceeds the read budget";
+/// [`area_or_whole`] and the engine can tell it from the other ways an area read fails.
+pub const AREA_OVER_BUDGET: &str = "the requested area exceeds the read budget";
 
 /// What an area read refused for its size ([`materialize_extent`]) says to make smaller, after
 /// "use a smaller": the area Clip asked for. A tool that asks for another layer's area says what
@@ -1913,7 +1918,7 @@ fn materialize_bounded_extent(src: &std::sync::Arc<dyn FeatureSource>, req: &Req
 /// when they aren't (the box drawn, or the area clipped to).
 fn finish_extent(src: &dyn FeatureSource, batch: Batch, budget: u64, smaller: &str) -> Result<(Dataset, ReadReport)> {
     if !batch.complete || batch.features.len() > MAX_LIMIT {
-        return Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} feature read limit", src.info().name)));
+        return Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} {FEATURE_READ_LIMIT}", src.info().name)));
     }
     let estimate = chunk_memory::features_bytes(&batch.features).max(crate::Features::held_bytes_for_rows(&batch.features)) as u64;
     if estimate > budget {
@@ -1980,7 +1985,7 @@ pub fn visit_extent(
         // A read that thinned what it matched (past the feature limit) gave its visitor only part
         // of the area: refused, as the whole read refuses it ([`finish_extent`]).
         Some(Ok(batch)) if !batch.complete => {
-            Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} feature read limit", src.info().name)))
+            Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} {FEATURE_READ_LIMIT}", src.info().name)))
         }
         Some(Ok(batch)) => {
             let mut report = batch_report(src.as_ref(), batch);
@@ -1993,6 +1998,51 @@ pub fn visit_extent(
         Some(Err(e)) if visited || matches!(e, DataError::Cancelled) => Err(e),
         _ => {
             let (ds, report) = materialize_extent(src, req)?;
+            visit(ds)?;
+            Ok(report)
+        }
+    }
+}
+
+/// [`materialize`] a piece at a time ([`FeatureSource::visit_chunks`]), for a caller that keeps
+/// none of the features: each piece goes to `visit` as a dataset holding its rows as [`materialize`]
+/// would hold them, and once every piece is visited, the read's report says what the whole read's
+/// would. So what is held at once is a piece, not the whole layer.
+/// A source that cannot visit chunks falls back to [`materialize`], visited as one piece.
+pub fn visit_whole(
+    src: &std::sync::Arc<dyn FeatureSource>,
+    bytes: usize,
+    visit: &mut dyn FnMut(Dataset) -> Result<()>,
+) -> Result<ReadReport> {
+    let mut visited = false;
+    let mut places: Option<crate::ReadPlaces> = None;
+    let read = if src.remote().is_none() && (src.visits_chunks() || src.visits_extent_chunks()) {
+        Some(src.visit_chunks(None, bytes.max(1), &mut |features| {
+            visited = true;
+            let ds = batch_dataset(src.as_ref(), features, None, None)?;
+            if !src.says_unplaced_at_open()
+                && let Some(counted) = ds.unplaced_places().map_err(DataError::of_conversion)?
+            {
+                places.get_or_insert_with(Default::default).add(counted);
+            }
+            visit(ds)
+        }))
+    } else {
+        None
+    };
+    match read {
+        Some(Ok(batch)) if !batch.complete => Err(DataError::Format(format!("{}: the read did not reach every feature", src.info().name))),
+        Some(Ok(batch)) => {
+            let mut report = batch_report(src.as_ref(), batch);
+            if let Some(places) = places {
+                let notes = places.notes(src.coord_crs());
+                report.messages.extend(notes.map(|n| n.prefixed(&src.info().name)));
+            }
+            Ok(report)
+        }
+        Some(Err(e)) if visited || matches!(e, DataError::Cancelled) => Err(e),
+        _ => {
+            let (ds, report) = materialize(src.as_ref())?;
             visit(ds)?;
             Ok(report)
         }
@@ -2034,12 +2084,26 @@ fn batch_dataset(
     };
     // Held as the source gives its features, in its own system.
     ds.held_in = src.coord_crs();
+    ds.record_vertical(info.crs_block.clone());
     if ds.geometry_type == GeometryType::None
         && let Some(g) = ds.features.rows().find_map(|f| f.geometry())
     {
         ds.geometry_type = g.kind();
     }
     Ok(ds)
+}
+
+/// Says in `report` the rows a whole read of `src` left out that nothing has said yet: those it
+/// skipped while it read, not those it left out at open, which its notes at open say already
+/// (a GeoJSON file's unreadable geometry). A caller that hands a read on as it is, rather than as
+/// Load All Features says it, calls this so the rows aren't left out silently.
+pub fn say_skipped(src: &dyn FeatureSource, report: &mut ReadReport) {
+    let text = match report.skipped.saturating_sub(src.skipped_at_open()) {
+        0 => return,
+        1 => "1 row couldn't be read and was left out".to_string(),
+        n => format!("{n} rows couldn't be read and were left out"),
+    };
+    report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text).prefixed(&src.info().name));
 }
 
 /// What a read says beside its features: rows skipped, values unread or rounded, the source's
@@ -2058,6 +2122,7 @@ fn batch_report(src: &dyn FeatureSource, batch: Batch) -> ReadReport {
         extrusion: None,
         columns_lacking: None,
         split: Vec::new(),
+        alone: None,
     };
     let null_text = null_text_note(&info.fields, &null_text);
     let not_utf8 = not_utf8_note(&info.fields, &not_utf8, src.text_encoding());
@@ -2078,7 +2143,7 @@ fn read_at_once(src: &dyn FeatureSource) -> Result<Batch> {
 }
 
 fn too_many_at_once(info: &SourceInfo, count: u64) -> DataError {
-    DataError::Format(format!("{}: the layer has {count} features, more than the {MAX_LIMIT} read at once", info.name))
+    DataError::Format(format!("{}: the layer has {count} features, more than the {MAX_LIMIT} {READ_AT_ONCE}", info.name))
 }
 
 fn check_read_at_once_count(info: &SourceInfo) -> Result<()> {
@@ -2100,9 +2165,27 @@ fn check_read_at_once_summary(info: &SourceInfo, batch: &Batch, rows: usize) -> 
     }
     // Preserve Load All Features' conservative refusal when the source cannot give a count.
     if info.count.is_none() && rows >= MAX_LIMIT {
-        return Err(DataError::Format(format!("{}: the layer has more features than the {MAX_LIMIT} read at once", info.name)));
+        return Err(DataError::Format(format!("{}: the layer has more features than the {MAX_LIMIT} {READ_AT_ONCE}", info.name)));
     }
     Ok(())
+}
+
+/// What `count` rows alone hold, when that is more than a whole read's `budget`: the count by
+/// which [`read_chunks`] refuses a read before reading it.
+fn rows_past_budget(count: u64, budget: u64) -> Option<u64> {
+    Some(count.saturating_mul(std::mem::size_of::<Feature>() as u64)).filter(|&rows| rows > budget)
+}
+
+/// Refuses a whole read of `count` rows of the layer `name` before its source is opened, as
+/// [`read_chunks`] refuses it once opened: for a source whose opening costs work that the refusal
+/// would waste (a Shapefile's spatial index, built on disk).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn refuse_rows_before_open(name: &str, count: u64) -> Result<()> {
+    let reserved = read_budget::reserve();
+    match rows_past_budget(count, reserved.bytes()) {
+        Some(rows) => Err(needing(DataError::Format(whole_read_refusal_of(name, reserved.bytes(), reserved.cap())), Need::AtLeast(rows))),
+        None => Ok(()),
+    }
 }
 
 /// Every feature of a source that can be read a chunk at a time, with the rows it skipped and the
@@ -2115,14 +2198,15 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
     let no_memory = || DataError::Format(format!("{}: not enough memory to read the whole layer", info.name));
     // A count that alone is too many rows is refused before reading. It isn't trusted to size the
     // rows: a file's header can claim any count.
-    if info.count.is_some_and(|n| n.saturating_mul(row_bytes) > budget) {
-        return Err(too_large());
+    if let Some(rows) = info.count.and_then(|n| rows_past_budget(n, budget)) {
+        return Err(needing(too_large(), Need::AtLeast(rows)));
     }
     let builder = crate::columns::ReadBuilder::new(&info.fields);
     let limit = usize::try_from(budget).unwrap_or(usize::MAX);
     if let Some(result) = read_whole_rows(src, builder, limit, too_large, None) {
         return result;
     }
+    let refused = std::cell::Cell::new(None);
     // Each chunk is kept as columns as it comes (#2431), so the rows a chunk was read as are freed
     // before the next is read, and the layer is never held as rows and columns at once.
     let mut features = crate::Features::default();
@@ -2151,14 +2235,70 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
         let decoded = features.decoded_tail_bytes() as u64;
         let estimate = kept.saturating_add(widened).saturating_add(rows).saturating_add(decoded);
         if estimate > budget {
+            // Only the columns grow with the layer: the chunk's rows and the part decoded beside
+            // them are freed before the next, so they count once. Before any row is kept, the
+            // refused chunk is all there is to judge from; once it holds the last rows, every row
+            // is in hand and nothing is judged from a part.
+            let read = features.len() as u64;
+            let with_chunk = read.saturating_add(chunk.len() as u64);
+            let of = info.count.unwrap_or(0);
+            refused.set(Some(if read == 0 || with_chunk >= of {
+                Need::Judged { held: estimate, fixed: 0, read: with_chunk, of }
+            } else {
+                Need::Judged { held: kept.saturating_add(widened), fixed: rows.saturating_add(decoded), read, of }
+            }));
             return Err(too_large());
         }
         // Typing a part's numbers needs their buffers while its values are still held.
         let scratch = usize::try_from(budget - estimate).unwrap_or(usize::MAX);
         features.try_extend_read(chunk, width, Some(scratch)).map_err(|_| no_memory())?;
         Ok(())
+    });
+    let batch = batch.map_err(|e| match refused.get() {
+        Some(need) => needing(e, need),
+        None => e,
     })?;
     Ok((Batch { features: Vec::new(), ..batch }, features))
+}
+
+/// Where [`needing`] starts what it adds to a refusal.
+pub(crate) const NEED_SAID: &str = " Read whole, it needs ";
+
+/// What a whole read refused for its budget would need ([`needing`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Need {
+    /// Its rows alone, by the count it gives: at least these bytes.
+    AtLeast(u64),
+    /// Judged from the part read when it was refused: `read` of its `of` rows (or bytes) held
+    /// `held` feature-dependent bytes, beside `fixed` bytes that do not scale with rows. Said
+    /// only when part of it was read.
+    Judged { held: u64, fixed: u64, read: u64, of: u64 },
+}
+
+/// The bytes a partial read projects for the whole layer: `held` scaled from `read` to `of`,
+/// plus `fixed` counted once. `None` when nothing feature-dependent or all of it was read.
+pub(crate) fn judged_total(held: u64, fixed: u64, read: u64, of: u64) -> Option<u64> {
+    (held > 0 && read > 0 && read < of)
+        .then(|| u64::try_from(u128::from(held) * u128::from(of) / u128::from(read)).unwrap_or(u64::MAX).saturating_add(fixed))
+}
+
+/// The refusal `e` of a whole read past its budget, saying what reading it whole needs, so the
+/// cap can be set to fit it, or the layer cut by as much (#4678 B7): at least what its rows' count
+/// holds, refused before they are read, or about what the part read holds, scaled to all of it.
+pub(crate) fn needing(e: DataError, need: Need) -> DataError {
+    let DataError::Format(text) = e else { return e };
+    let mib = |bytes: u64| bytes.div_ceil(1 << 20);
+    let said = match need {
+        Need::AtLeast(bytes) => format!("{NEED_SAID}at least {} MiB.", mib(bytes)),
+        Need::Judged { held, fixed, read, of } => match judged_total(held, fixed, read, of) {
+            Some(all) => {
+                let part = (read.saturating_mul(100) / of).max(1);
+                format!("{NEED_SAID}about {} MiB, judged from the first {part}% read.", mib(all))
+            }
+            None => String::new(),
+        },
+    };
+    DataError::Format(format!("{text}{said}"))
 }
 
 fn whole_read_budget_error(info: &SourceInfo, budget: u64, refusal: Option<&str>) -> DataError {
@@ -2168,6 +2308,15 @@ fn whole_read_budget_error(info: &SourceInfo, budget: u64, refusal: Option<&str>
 /// What a refused whole read advises ([`whole_read_refusal`]), so a caller that is already clipping
 /// can say instead what would let it read less.
 pub const WHOLE_READ_ADVICE: &str = "Clip or filter it first";
+
+/// The words a reader's refusal of an area holding more features than a request may ask for ends
+/// a count with ("exceeds the 10,000,000 feature read limit"), so a caller can tell a refusal for
+/// size from other errors.
+pub const FEATURE_READ_LIMIT: &str = "feature read limit";
+
+/// The words a reader's refusal of more than it reads at once ends a count with ("more than the
+/// 10,000,000 read at once"), so a caller can tell a refusal for size from other errors.
+pub const READ_AT_ONCE: &str = "read at once";
 
 /// Where the whole-read budget is changed.
 pub fn budget_setting() -> &'static str {
@@ -2207,21 +2356,42 @@ fn read_whole_rows(
 ) -> Option<Result<(Batch, crate::Features)>> {
     let held = std::cell::Cell::new(builder.held_bytes());
     let builder = std::cell::RefCell::new(builder);
+    // Whether the budget refused the read, and what a workspace refused asked for in all: for what
+    // the refusal says the read needs.
+    let (refused, asked) = (std::cell::Cell::new(false), std::cell::Cell::new(0));
+    let refuse_budget = || {
+        refused.set(true);
+        too_large()
+    };
     let check_workspace = |scratch: usize| {
-        if held.get().saturating_add(scratch) > budget { Err(too_large()) } else { Ok(()) }
+        let total = held.get().saturating_add(scratch);
+        if total > budget {
+            asked.set(total);
+            Err(refuse_budget())
+        } else {
+            refused.set(false);
+            asked.set(0);
+            Ok(())
+        }
     };
     let workspace_left = || budget.saturating_sub(held.get());
     // A source hands over rows and parts one at a time, never from inside another.
     let taken = || DataError::Format(format!("{}: rows handed to the reader while it was taking others", src.info().name));
     let mut push = |row: Feature, decoder: usize| {
         let mut builder = builder.try_borrow_mut().map_err(|_| taken())?;
-        builder.push(row.id, row.geometry, row.attrs, budget.saturating_sub(decoder), &too_large)?;
+        refused.set(false);
+        asked.set(0);
+        let Feature { id, geometry, attrs, zm } = row;
+        let shape = crate::Shape::try_of_feature(geometry, zm).map_err(|_| refuse_budget())?;
+        builder.push(id, shape, attrs, budget.saturating_sub(decoder), refuse_budget)?;
         held.set(builder.held_bytes());
         Ok(())
     };
     let mut parts = |rows: crate::columns::BuiltRows, beside: usize| {
         let mut builder = builder.try_borrow_mut().map_err(|_| taken())?;
-        let result = builder.append(rows.0, budget.saturating_sub(beside), &too_large);
+        refused.set(false);
+        asked.set(0);
+        let result = builder.append(rows.0, budget.saturating_sub(beside), refuse_budget);
         held.set(builder.held_bytes());
         result
     };
@@ -2231,6 +2401,30 @@ fn read_whole_rows(
         None => src.visit_whole_rows_in_parts(&check_workspace, &workspace_left, &mut push, &mut parts),
     }?;
     let builder = builder.into_inner();
+    // Refused for the budget: what all of it needs, judged from what the rows taken actually held,
+    // or at least what a refused workspace check asked for when transient workspace dominated.
+    let result = result.map_err(|e| {
+        if !refused.get() || matches!(e, DataError::Cancelled) {
+            return e;
+        }
+        if !matches!((&e, too_large()), (DataError::Format(a), DataError::Format(b)) if a == &b) {
+            return e;
+        }
+        let read = builder.len() as u64;
+        let kept = held.get() as u64;
+        let asked = asked.get() as u64;
+        let scaled = src.info().count.and_then(|of| judged_total(kept, 0, read, of).map(|all| (all, of)));
+        let need = match scaled {
+            Some((all, of)) if all > budget as u64 && all >= asked => Need::Judged { held: kept, fixed: 0, read, of },
+            _ if asked > budget as u64 => Need::AtLeast(asked),
+            _ => return e,
+        };
+        // A read by type says its own refusal: what it needs goes with it.
+        if let Some(split) = split {
+            split.note_need(need);
+        }
+        needing(e, need)
+    });
     Some(result.and_then(|batch| {
         use crate::memory::allocation_block as block;
 
@@ -2281,6 +2475,8 @@ pub(crate) struct Reproject {
     crs: Crs,
     /// `None` for longitude/latitude.
     t: Option<Transformer>,
+    /// The vertical system the source's definition gives beside it, for its reader to record or say.
+    vertical: Option<crate::crs_block::CrsBlock>,
 }
 
 impl Reproject {
@@ -2348,15 +2544,15 @@ impl Reproject {
                 }
             },
         };
-        Reproject { crs: if t.is_some() { crs } else { Crs::LonLat }, t }
+        Reproject { crs: if t.is_some() { crs } else { Crs::LonLat }, t, vertical: None }
     }
 
     /// From a coordinate system already known to convert (`None` for longitude/latitude).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn known(found: Option<(Crs, Transformer)>) -> Reproject {
         match found {
-            Some((crs, t)) => Reproject { crs, t: Some(t) },
-            None => Reproject { crs: Crs::LonLat, t: None },
+            Some((crs, t)) => Reproject { crs, t: Some(t), vertical: None },
+            None => Reproject { crs: Crs::LonLat, t: None, vertical: None },
         }
     }
 
@@ -2370,6 +2566,18 @@ impl Reproject {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn is_lonlat(&self) -> bool {
         self.t.is_none()
+    }
+
+    /// With the vertical system the source's definition gives beside it.
+    pub(crate) fn with_vertical(mut self, vertical: Option<crate::crs_block::CrsBlock>) -> Reproject {
+        self.vertical = vertical;
+        self
+    }
+
+    /// The vertical system the source's definition gives, else the vertical part of its compound code
+    /// (`EPSG:7415`) ([`SourceInfo::crs_block`]).
+    pub(crate) fn vertical(&self) -> Option<crate::crs_block::CrsBlock> {
+        self.vertical.clone().or_else(|| crate::crs_block::CrsBlock::of_epsg(u32::from(self.crs.epsg())))
     }
 
     pub(crate) fn label(&self) -> String {
@@ -2647,6 +2855,14 @@ pub(crate) struct DeclaredCrs<'a> {
 pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss::Notes) -> Option<Result<Reproject>> {
     let DeclaredCrs { what, organization, code: declared_code, epsg, wkt1, wkt2 } = declared;
     let definition = wkt2.or(wkt1);
+    // The vertical system of the definition read. One that can't be recorded is said, and recorded as
+    // unknown, not as the one a compound code beside it has.
+    let vertical = |definition: Option<&str>, notes: &mut crate::loss::Notes| {
+        let mut said: crate::loss::Notes = definition.and_then(crate::raster::wkt::vertical_note).into_iter().collect();
+        let vertical = definition.and_then(|d| crate::raster::wkt::vertical_recorded(d, &mut said));
+        notes.extend(said.into_iter().map(|n| n.prefixed(what)));
+        vertical
+    };
     if let Some(code) = epsg
         && let Some(crs) = Crs::from_epsg(code)
     {
@@ -2671,8 +2887,8 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                     notes.extend(passed_over("its WKT1 definition"));
                 }
                 notes.extend(note.map(|n| n.prefixed(what)));
-                notes.extend(named.and_then(crate::raster::wkt::vertical_note).map(|n| n.prefixed(what)));
-                return Some(Ok(Reproject::from_crs(crs, notes)));
+                let vertical = vertical(named, notes);
+                return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical)));
             }
             // Another body's system that can't be read: not returned here, as the definition path
             // below refuses it, and says a WKT2 it passes over.
@@ -2686,9 +2902,9 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                 if let Some(note) = named.and_then(|d| crate::raster::wkt::unapplied_note(d, crs)) {
                     notes.push(note.prefixed(what));
                 }
-                // Nor is a vertical system the definition gives after its own kept.
-                notes.extend(named.and_then(crate::raster::wkt::vertical_note).map(|n| n.prefixed(what)));
-                return Some(Ok(Reproject::from_crs(crs, notes)));
+                // A vertical system is the definition's, whichever gives the horizontal one.
+                let vertical = vertical(named, notes);
+                return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical)));
             }
         }
     }
@@ -2720,8 +2936,11 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
             definition = wkt1;
             read = crate::raster::wkt::read_wkt_noted(wkt1);
         }
+        let mut vertical = None;
         let crs = match read {
             Ok((crs, said)) => {
+                let mut said = crate::loss::Notes::from(said);
+                vertical = crate::raster::wkt::vertical_recorded(definition, &mut said);
                 notes.extend(said.into_iter().map(|n| n.prefixed(what)));
                 // An IAU code names another body's system, so an Earth definition read in its
                 // place is said.
@@ -2747,7 +2966,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                 Crs::LonLat
             }
         };
-        return Some(Ok(Reproject::from_crs(crs, notes)));
+        return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical)));
     }
     if let Some(reproject) = other_body(None, notes) {
         return Some(reproject);

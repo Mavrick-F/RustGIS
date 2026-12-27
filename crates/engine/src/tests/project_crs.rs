@@ -38,6 +38,17 @@ fn a_new_project_waits_for_its_first_layer_without_requiring_project_crs() {
     assert!(!crate::sample::world_project().crs_from_first_layer);
 }
 
+/// WGS 84 with a height is the longitude/latitude every layer without a system is in, so a first layer
+/// in it leaves the project as one does, the map's view and all; another system in degrees is taken.
+#[test]
+fn a_first_layer_in_wgs_84_with_a_height_leaves_the_project_as_it_was() {
+    for (crs, taken) in [(4979, None), (4267, Some(Crs::Epsg(4267)))] {
+        let mut layer = rustgis_map::Layer::new(1, rustgis_data::Dataset::new("wells", rustgis_data::GeometryType::Point, Vec::new()));
+        layer.dataset.crs = Some(Crs::Epsg(crs));
+        assert_eq!(crate::cmd::project::layer_system(&layer), taken, "EPSG:{crs}");
+    }
+}
+
 /// A project saved without the option, as every project before it was on, keeps it off.
 #[test]
 fn a_project_saved_without_the_option_keeps_it_off() {
@@ -826,6 +837,26 @@ fn a_layer_made_from_another_the_project_system_cant_hold_stays_in_longitude_lat
     let out = said(&mut s, "analysis.simulate", &json!({"layer": "Arctic", "count": 2, "seed": 1, "name": "Pts"}));
     assert_eq!(s.map().layer_by_name("Pts").unwrap().dataset.coord_crs(), Crs::LonLat);
     assert!(!out.iter().any(|m| m.contains("kept in")), "{out:?}");
+}
+
+/// A first layer in a system in degrees changes no map, so the notice doesn't say they are in Web
+/// Mercator: one may be in a projection of its own (#5183).
+#[test]
+fn a_first_layer_in_degrees_says_maps_keep_their_projections() {
+    let mut s = Session::new(Project::default());
+    s.run("map.projection", &json!({"type": "robinson"})).unwrap();
+    s.run("project.coordinateSystem", &json!({"fromFirstLayer": true})).unwrap();
+    let spec = *s.registry.get("layer.addData").unwrap();
+    let watch = crate::cmd::project::first_layer_watch(&s, &spec);
+    let mut wells = rustgis_data::Dataset::new("wells", rustgis_data::GeometryType::Point, Vec::new());
+    wells.crs = Some(Crs::Epsg(4267));
+    let mark = s.notice_mark();
+    crate::cmd::layer::add_dataset(&mut s, wells);
+    crate::cmd::project::take_first_layer_system(&mut s, &watch.unwrap());
+    assert_eq!(s.map().projection.code(), "robinson");
+    let said: Vec<_> =
+        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.starts_with("The project's coordinate system")).collect();
+    assert!(matches!(said.as_slice(), [t] if t.contains("maps keep their projections") && !t.contains("Web Mercator")), "{said:?}");
 }
 
 /// A raster of 2 × 2 pixels around Bern, in UTM zone 32 north.

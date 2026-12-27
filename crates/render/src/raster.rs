@@ -3825,7 +3825,8 @@ mod tests {
         assert!(joined_at_seam(&strip(356.0, 3, 2, 0.0), &east).is_none());
         assert!(joined_at_seam(&west, &strip(0.0, 2, 3, 100.0)).is_none());
         let mut two = east.clone();
-        two.bands.push(two.bands[0].clone());
+        let first = two.bands[0].clone();
+        two.bands.push(first);
         assert!(joined_at_seam(&west, &two).is_none());
     }
 

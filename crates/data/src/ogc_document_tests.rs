@@ -276,7 +276,7 @@ fn parsed_fragment_wfs_offer_reads_all_offset_pages() {
         let joined: serde_json::Value = serde_json::from_slice(&joined).unwrap();
         let ids: Vec<_> = joined["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["a.1", "a.2", "a.3"]);
-        assert_eq!(note, None);
+        assert!(note.is_empty(), "{note:?}");
     }
 }
 

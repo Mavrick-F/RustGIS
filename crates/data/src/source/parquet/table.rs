@@ -93,6 +93,7 @@ impl ParquetTable {
             indexed: false,
             notes: Default::default(),
             zm_dropped: false,
+            crs_block: None,
         };
         info.note_columns(
             &left_out,
@@ -187,9 +188,10 @@ impl FeatureSource for ParquetTable {
         let most = planned_read_bytes(self.read_bytes);
         let too_much = || {
             DataError::Format(format!(
-                "{}: the table holds more than the {} MiB read at once: add a file with fewer rows or columns",
+                "{}: the table holds more than the {} MiB {}: add a file with fewer rows or columns",
                 self.info.name,
-                most >> 20
+                most >> 20,
+                crate::source::READ_AT_ONCE
             ))
         };
         let (mut base, mut held) = (0u64, 0u64);

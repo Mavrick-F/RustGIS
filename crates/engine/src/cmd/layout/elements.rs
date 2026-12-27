@@ -144,6 +144,53 @@ pub(in crate::cmd::layout) fn table_sort(ds: &rustgis_data::Dataset, name: &str,
     table_columns(ds, &[name], &held)?.pop().ok_or_else(|| format!("no field '{name}' in {}", ds.name))
 }
 
+/// A curve's box, in mm, and its points as fractions across it.
+pub(in crate::cmd::layout) type CurveBox = ((f64, f64, f64, f64), Vec<(f64, f64)>);
+
+/// A line's or arrow's `points` (#5199): the box of the curve through them and the points across it,
+/// `Some(None)` for `null`, which makes it straight again, and `None` when not given.
+pub(in crate::cmd::layout) fn line_points(p: &Value) -> Result<Option<Option<CurveBox>>, String> {
+    let (least, most) = rustgis_map::layout::LINE_POINTS;
+    let given = match p.get("points") {
+        None => return Ok(None),
+        Some(Value::Null) => return Ok(Some(None)),
+        Some(v) => v.as_array().ok_or("a line's points are a list: [[x, y], …], in mm on the page")?,
+    };
+    if !(least..=most).contains(&given.len()) {
+        return Err(format!("a line's curve goes through {least} to {most} points, not {}", given.len()));
+    }
+    let mut points = Vec::with_capacity(given.len());
+    for (i, v) in given.iter().enumerate() {
+        let at = match v.as_array().map(Vec::as_slice) {
+            Some([x, y]) => x.as_f64().zip(y.as_f64()),
+            _ => None,
+        };
+        let at = at.ok_or_else(|| format!("point {} isn't [x, y], in mm on the page", i + 1))?;
+        if at.0.abs() > 5000.0 || at.1.abs() > 5000.0 {
+            return Err("element positions are up to 5000 mm".into());
+        }
+        if points.last().is_some_and(|(x, y): &(f64, f64)| (at.0 - x).hypot(at.1 - y) < MIN_ELEMENT_MM) {
+            return Err(format!("points {i} and {} are at the same place", i + 1));
+        }
+        points.push(at);
+    }
+    // The points set the box and the direction, so any of these as well would be overruled.
+    if let Some(k) = ["x", "y", "w", "h", "dir", "angle", "length"].into_iter().find(|k| p.get(k).is_some_and(|v| !v.is_null())) {
+        return Err(format!("give a line its points or its {k}, not both"));
+    }
+    Ok(Some(Some(checked_curve_box(&points)?)))
+}
+
+/// The box of the curve through `points` and the points across it, refused past what an element's
+/// place and size can be.
+pub(in crate::cmd::layout) fn checked_curve_box(points: &[(f64, f64)]) -> Result<CurveBox, String> {
+    let (rect, across) = rustgis_map::layout::curve_box(points);
+    if rect.0 < -5000.0 || rect.1 < -5000.0 || rect.2 > 5000.0 || rect.3 > 5000.0 {
+        return Err("a line's curve is up to 5000 mm across, and within 5000 mm of the page's corner".into());
+    }
+    Ok((rect, across))
+}
+
 /// A line's "dir": `default` when it's not given (or null), an error when it's not a direction's
 /// name.
 pub(in crate::cmd::layout) fn line_dir(p: &Value, default: LineDir) -> Result<LineDir, String> {
@@ -644,6 +691,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if !matches!(kind, "text" | "dynamicText") && gives(p, "wrap") {
         return Err(ONLY_TEXT_WRAP.into());
     }
+    if !matches!(kind, "text" | "dynamicText") && gives(p, "markup") {
+        return Err(super::text::ONLY_TEXT_MARKUP.into());
+    }
     if !matches!(kind, "text" | "dynamicText") && gives_text_block(p) {
         return Err(ONLY_TEXT_BLOCK.into());
     }
@@ -903,6 +953,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 halo: text_halo(p, TextHalo::default())?,
                 outline,
                 fill,
+                markup: super::text::text_markup(p)?.unwrap_or(false),
             };
             (if kind == "text" { "Text" } else { "Dynamic Text" }, place(p, l, (15.0, 12.0, 120.0, (size * 0.5).max(8.0)))?, k)
         }
@@ -1045,7 +1096,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             }
             // At an angle, centred on the page unless x or y moves it; else the box is the
             // direction's, with room either side of a level or upright line to pick it up by.
+            let curve = line_points(p)?.flatten();
             let (rect, dir, head) = match given_num(p, "angle", "a number of degrees")? {
+                _ if let Some((rect, _)) = &curve => (*rect, LineDir::Horizontal, head),
                 Some(angle) => {
                     // The angle sets the direction, so a "dir" as well would be overruled.
                     if p.get("dir").is_some_and(|v| !v.is_null()) {
@@ -1084,7 +1137,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     }
                 }
             };
-            (name, rect, ElementKind::Line { color, width, dir, head, dash })
+            let points = curve.map_or_else(Vec::new, |(_, points)| points);
+            (name, rect, ElementKind::Line { color, width, dir, head, dash, points })
         }
         "extentIndicator" => {
             only_add_keys(p, "an extent indicator", ADD_EXTENT_INDICATOR_KEYS, &[])?;
@@ -1156,8 +1210,11 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         o => return Err(format!("unknown element kind '{o}'")),
     };
     let warning = match &k {
-        ElementKind::Text { font, font_name, bold, italic, .. } => {
-            font_warning(*font, font_name.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()), (*bold, *italic))
+        ElementKind::Text { font, font_name, bold, italic, text, markup, .. } => {
+            let fallback_given = p.get("fallback").is_some_and(|v| !v.is_null());
+            super::text::text_faces(text, *markup, (*bold, *italic))
+                .into_iter()
+                .find_map(|face| font_warning(*font, font_name.as_deref(), fallback_given, face))
         }
         // Its `N` is bold; a call that gives no font is told nothing.
         ElementKind::NorthArrow { font, font_name, .. } if gives_font(p) => {
@@ -1207,6 +1264,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         say_text_fit(s, i, id, true);
     }
     super::text::say_justify_unwrapped(s, i, id, p);
+    super::text::say_marks_unread(s, i, id, p);
     say_fit_unread(s, i, id, p);
     // An element placed past the page's edge, which an export cuts (#3389).
     say_off_page(s, i, id);
@@ -1748,6 +1806,7 @@ const ADD_TEXT_KEYS: &[&str] = &[
     "valign",
     "lineSpacing",
     "case",
+    "markup",
     "halo",
     "haloColor",
     "haloWidth",
@@ -1833,7 +1892,7 @@ const ADD_ELLIPSE_KEYS: &[&str] =
 
 /// Keys read by `layout.addElement` for a line or an arrow (#3074).
 const ADD_LINE_KEYS: &[&str] =
-    &["layout", "kind", "x", "y", "w", "h", "background", "color", "width", "dash", "dir", "head", "angle", "length"];
+    &["layout", "kind", "x", "y", "w", "h", "background", "color", "width", "dash", "dir", "head", "angle", "length", "points"];
 
 /// What `layout.addElement` calls a kind of element in the error it gives for a key that kind
 /// doesn't read, and the keys it reads; `None` for a kind that checks its own keys (a grid, an
@@ -2303,7 +2362,7 @@ mod tests {
             json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "layerOrder": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "sizes": "nested", "patchWidth": 20, "patchHeight": 12, "patchShape": "circle", "wrapWidth": 30, "titleBold": false, "titleColor": "#112233", "layerNameBold": true, "layerNameColor": "#112233", "labelBold": true, "labelColor": "#112233", "titleSizeFactor": 2, "layerNameSizeFactor": 1.5, "labelSizeFactor": 0.5, "color": "#112233"}),
             json!({"kind": "bivariate", "frame": frame, "x": 10, "y": 10, "w": 40, "h": 40, "layer": "Countries", "xTitle": "X", "yTitle": "Y", "xClasses": [2, 1], "yClasses": ["1", "2"], "shares": true, "color": "#112233", "textSize": 9, "rotation": 15, "background": {"fill": "#FFFFFF"}}),
             json!({"kind": "colorbar", "frame": frame, "title": "T", "orientation": "vertical", "ticks": 3, "tickSide": "left", "reverse": true, "color": "#112233"}),
-            json!({"kind": "text", "text": "A", "size": 14, "color": "#112233", "bold": true, "italic": true, "align": "center", "letterSpacing": 1, "font": "Some Family", "fallback": "serif", "rotation": 90, "wrap": true, "valign": "middle", "lineSpacing": 1.5, "case": "upper", "name": "ignored"}),
+            json!({"kind": "text", "text": "A", "size": 14, "color": "#112233", "bold": true, "italic": true, "align": "center", "letterSpacing": 1, "font": "Some Family", "fallback": "serif", "rotation": 90, "wrap": true, "valign": "middle", "markup": true, "lineSpacing": 1.5, "case": "upper", "name": "ignored"}),
             json!({"kind": "dynamicText", "text": "{map}", "size": 10}),
             json!({"kind": "picture", "image": PNG, "x": 10, "y": 10, "w": 20, "h": 20}),
             json!({"kind": "table", "frame": frame, "layer": "Countries", "rows": 5, "color": "#112233"}),

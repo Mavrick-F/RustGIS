@@ -12,6 +12,7 @@ mod bands;
 mod block;
 pub mod cancel;
 mod canvas;
+mod chart_pixels;
 mod diagrams;
 mod effects;
 pub mod families;
@@ -629,6 +630,12 @@ pub struct Rendered {
 }
 
 impl Rendered {
+    /// For a flat or north-up frame of a map whose Lock was off: what Lock pressed on the view it
+    /// shows would keep (#5115). Only a frame drawn by the CPU has it.
+    pub fn take_lock_candidate(&mut self) -> Option<LockCandidate> {
+        self.label_layers.lock_candidate.take()
+    }
+
     /// Each placed label with the key of its feature, class and repeat, as the placement keeps it
     /// for a lock (#4178); graphics text, graticule labels and a tile style's labels have none and
     /// are left out. Only a frame drawn by the CPU has them: a GPU scene (`RenderOutput::Gpu`)
@@ -659,6 +666,15 @@ pub(crate) struct LabelLayers {
     /// How many of the first placed labels are graphics text, which is always drawn (kept even
     /// when the layers are not).
     fixed: usize,
+    /// The lock a frame of an unlocked map would have taken ([`Rendered::take_lock_candidate`]).
+    lock_candidate: Option<LockCandidate>,
+}
+
+/// Where a frame placed its labels, as a lock keeps them ([`rustgis_map::Map::label_lock`]). None
+/// is offered where a label tries other places along its line or in its polygon: a lock keeps those
+/// by their anchors on the map, which only a locked frame works out.
+pub struct LockCandidate {
+    pub keys: Vec<(rustgis_map::LabelKey, rustgis_map::LockedPlace)>,
 }
 
 impl LabelLayers {
@@ -673,6 +689,7 @@ impl LabelLayers {
             placed: std::iter::repeat_n(u32::MAX, fixed).chain(placement.keys.iter().map(|(key, _)| key.0)).collect(),
             unplaced: placement.unplaced_layers.clone(),
             fixed,
+            lock_candidate: None,
         }
     }
 }
@@ -1062,7 +1079,7 @@ fn add_heat(
     grid: &mut effects::HeatGrid,
     ctx: &Ctx,
     ds: &rustgis_data::Dataset,
-    geoms: &[Option<&Geometry>],
+    geoms: rustgis_map::Shapes<'_>,
     rows: &[bool],
     weight: Option<&str>,
     env: &Env,
@@ -3296,6 +3313,8 @@ struct Candidate {
     /// Its polygon on the screen, where its class may draw a line back to it: a name mostly over
     /// its own polygon needs none (#4825).
     ground: Option<std::sync::Arc<label_line::Ground>>,
+    /// Whether a lock keeping this label needs its anchor on the map ([`LockCandidate`]).
+    needs_anchor: bool,
 }
 
 /// Moves a label's polygon as `at` moves the label into another view or onto its ground.
@@ -3549,6 +3568,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             marks_point: false,
             repel: None,
             ground: None,
+            needs_anchor: false,
         }
     }
 }
@@ -5150,7 +5170,7 @@ fn upright_markers_with(map: &mut Map, view: &View, margin: f64, env: &Env) -> V
                 _ => continue,
             };
             if let Some((local, d)) = local_clip {
-                let own = layer.dataset.features.geometry(row).map(Geometry::extent).filter(|e| !e.is_empty());
+                let own = layer.dataset.features.row(row).map(rustgis_data::RowRef::extent).filter(|e| !e.is_empty());
                 let keep = local.is_finite()
                     && own.is_some_and(|e| {
                         let near = Coord::new(local.x.clamp(e.min_x, e.max_x), local.y.clamp(e.min_y, e.max_y));
@@ -5161,7 +5181,7 @@ fn upright_markers_with(map: &mut Map, view: &View, margin: f64, env: &Env) -> V
                 }
             } else {
                 let lonlat = clip.and_then(|_| {
-                    let own = layer.dataset.features.geometry(row)?.extent();
+                    let own = layer.dataset.features.row(row).filter(|f| f.has_geometry())?.extent();
                     Some(to_lonlat.as_ref().map_or(rustgis_geom::Extent::EMPTY, |t| t.feature_extent(&own)))
                 });
                 #[expect(
@@ -5649,14 +5669,14 @@ fn extrusions_tilted(
         layer.projected_in(&flat, &key);
         let layer: &rustgis_map::Layer = layer;
         let styler = layer.styler_with(env.at_scale(Some(scale)));
-        let geoms: Vec<Option<&Geometry>> = layer.projected_cache().iter().collect();
+        let geoms = layer.projected_cache();
         // Below 1, `extrude_tilted_with_opacity` renders onto a pixmap sized to the layer's
         // clamped screen box and composites it once so back walls don't show through roofs.
         effects::extrude_tilted_with_opacity(
             pm,
             view,
             &layer.dataset,
-            &geoms,
+            geoms,
             &rows,
             &x,
             |c| if engineering { 1.0 } else { flat.ground_per_unit(c) } * body,
@@ -7858,14 +7878,15 @@ fn draw_frame_attempt(
                 |row: usize| !selection.is_empty() && selected_rows.get_or_init(|| layer.selection_mask()).get(row) == Some(&true);
             // The globe draws the lon/lat geometry itself (a layer held in another system, its
             // copy in longitude/latitude); the flat map its Web Mercator copy.
-            let geoms: Vec<Option<&Geometry>> = if globe.is_some() && ds_ptr.coord_crs() != rustgis_data::raster::Crs::LonLat {
-                layer.lonlat_cache().iter().map(Option::as_ref).collect()
+            // Read row by row where they are kept: nothing is collected for the frame.
+            let geoms: rustgis_map::Shapes<'_> = if globe.is_some() && ds_ptr.coord_crs() != rustgis_data::raster::Crs::LonLat {
+                rustgis_map::Shapes::Copies(layer.lonlat_cache())
             } else if globe.is_some() {
-                ds_ptr.features.rows().map(|f| f.geometry()).collect()
+                rustgis_map::Shapes::Rows(&ds_ptr.features)
             } else if display_only {
-                layer.display_cache().map_or(&[][..], |(g, _)| g).iter().map(Option::as_ref).collect()
+                rustgis_map::Shapes::Copies(layer.display_cache().map_or(&[][..], |(g, _)| g))
             } else {
-                layer.projected_cache().iter().collect()
+                layer.projected_cache()
             };
             // What the features draw from, and their extents for culling (on the flat map, cached).
             // Only the fills and strokes below draw thinned: the selection, labels, aggregation and
@@ -7882,12 +7903,12 @@ fn draw_frame_attempt(
             } else {
                 Vec::new()
             };
-            let drawn: Vec<Option<&Geometry>> = if globe.is_some() || display_only {
-                geoms.clone()
+            let drawn: rustgis_map::Shapes<'_> = if globe.is_some() || display_only {
+                geoms
             } else if complete_source {
-                if thin_complete { chunk_thinned.iter().map(Option::as_ref).collect() } else { geoms.clone() }
+                if thin_complete { rustgis_map::Shapes::Copies(&chunk_thinned) } else { geoms }
             } else {
-                layer.thinned_cache(thin_tol).iter().collect()
+                layer.thinned_cache(thin_tol)
             };
             let extents = if globe.is_some() {
                 &[][..]
@@ -7917,7 +7938,7 @@ fn draw_frame_attempt(
                 let (points, _) = c.drawn();
                 let fill = |r: usize| styler.symbol(r).fill;
                 clusters.add(
-                    &geoms,
+                    geoms,
                     &mut rows,
                     points * page_res(&labels_to, view),
                     globe.is_some().then_some(&flat),
@@ -7937,7 +7958,7 @@ fn draw_frame_attempt(
                     (sym, marks, styler.marker_turn(r), size)
                 };
                 displaced_rows = displaced.add(
-                    &geoms,
+                    geoms,
                     &mut rows,
                     points * page_res(&labels_to, view),
                     globe.is_some().then_some(&flat),
@@ -7973,23 +7994,16 @@ fn draw_frame_attempt(
             }
             let merged = (merging && !in_place && merge_room)
                 .then(|| {
-                    let kept: Vec<usize> = (0..unmerged.len())
-                        .filter(|&r| rows.get(r) == Some(&true) && unmerged.get(r).is_some_and(Option::is_some))
-                        .collect();
+                    let kept: Vec<usize> =
+                        (0..unmerged.len()).filter(|&r| rows.get(r) == Some(&true) && unmerged.get(r).is_some()).collect();
                     // Merged from the projected shapes at full detail (`geoms`), then thinned for the
                     // level drawn when the drawing is thinned: thinned each on its own, neighbours
                     // would no longer share their edges.
-                    let at = |g: &[Option<&Geometry>]| g.iter().flatten().next().map_or(0, |g| std::ptr::from_ref::<Geometry>(g) as usize);
-                    let level = (at(&unmerged) != at(&geoms)).then(|| rustgis_map::lod::level(thin_tol)).flatten();
-                    let made = layer.merged_shapes(
-                        &kept,
-                        |r| geoms.get(r).copied().flatten(),
-                        (at(&geoms), geoms.len()),
-                        key.to_string(),
-                        level,
-                        &class_env,
-                        &styler,
-                    );
+                    let at =
+                        |g: rustgis_map::Shapes<'_>| g.iter().flatten().next().map_or(0, |g| std::ptr::from_ref::<Geometry>(g) as usize);
+                    let level = (at(unmerged) != at(geoms)).then(|| rustgis_map::lod::level(thin_tol)).flatten();
+                    let made =
+                        layer.merged_shapes(&kept, |r| geoms.get(r), (at(geoms), geoms.len()), key.to_string(), level, &class_env, &styler);
                     if made.is_none() {
                         approximations::merged_past_memory(&layer.name);
                     }
@@ -8018,7 +8032,7 @@ fn draw_frame_attempt(
                 }
                 None => (Vec::new(), Vec::new()),
             };
-            let drawn: &[Option<&Geometry>] = if merged.is_some() { &merged_drawn } else { &unmerged };
+            let drawn = if merged.is_some() { rustgis_map::Shapes::Refs(&merged_drawn) } else { unmerged };
             let drawn_extents: &[Extent] = if merged.is_some() { &merged_extents } else { extents };
             // Polygons filled outside ([`rustgis_map::Layer::inverted`], [`inverted`]): each class
             // drawn as one polygon, the frame past the view with the class's rings (merged, where the
@@ -8049,7 +8063,7 @@ fn draw_frame_attempt(
                     // Whether a class is in view is asked of its features, not of the shapes merged
                     // from them: two polygons on either side of the view merge into one whose box
                     // spans it.
-                    let seen = inverted::Seen { drawn: &unmerged, extents };
+                    let seen = inverted::Seen { drawn: unmerged, extents };
                     let made =
                         inverted::invert(drawn, drawn_extents, seen, &rows, |r| styler.class_key(r), classes, frame, reach, view_box, room);
                     if made.is_err() {
@@ -8065,12 +8079,11 @@ fn draw_frame_attempt(
             let (inverted_drawn, inverted_extents, others): (Vec<Option<&Geometry>>, Vec<Extent>, Vec<usize>) = match &inverted {
                 Some(inv) => {
                     let polygon = |g: &Option<&Geometry>| matches!(g, Some(Geometry::Polygon(_)));
-                    let others: Vec<usize> =
-                        (0..drawn.len()).filter(|&r| drawn.get(r).is_some_and(|g| g.is_some() && !polygon(g))).collect();
+                    let others: Vec<usize> = (0..drawn.len()).filter(|&r| drawn.get(r).is_some() && !polygon(&drawn.get(r))).collect();
                     let mut d = vec![None; drawn.len()];
                     let mut e = vec![Extent::EMPTY; drawn.len()];
                     for &r in &others {
-                        let g = drawn.get(r).copied().flatten();
+                        let g = drawn.get(r);
                         d[r] = g;
                         e[r] = drawn_extents.get(r).copied().unwrap_or_else(|| g.map_or(Extent::EMPTY, Geometry::extent));
                     }
@@ -8084,7 +8097,7 @@ fn draw_frame_attempt(
                 }
                 None => (Vec::new(), Vec::new(), Vec::new()),
             };
-            let drawn: &[Option<&Geometry>] = if inverted.is_some() { &inverted_drawn } else { drawn };
+            let drawn = if inverted.is_some() { rustgis_map::Shapes::Refs(&inverted_drawn) } else { drawn };
             let drawn_extents: &[Extent] = if inverted.is_some() { &inverted_extents } else { drawn_extents };
             // GPU-eligible: a plain vector layer drawn at full opacity with no mask, blend,
             // aggregation, extrusion or per-row graphics (an inert aggregation/extrusion on the
@@ -8237,10 +8250,11 @@ fn draw_frame_attempt(
             let layer_anchors = (diagram.is_some() && !display_only).then(|| {
                 diagrams::LayerAnchors::open(ds_ptr, layer.geometry_rev, anchor_grids, anchor_cache_gen, globe.is_some(), &key, anchor_lod)
             });
-            // Where row's chart goes in the view, and what it shows; `None` when it has none there.
-            let chart_at = |row: usize| -> Option<(f32, f32, Vec<(f64, rustgis_map::Rgba)>, f64)> {
+            // Where row's chart goes in the view and its total, its values put in `values`; `None`
+            // when it has none there.
+            let chart_at = |row: usize, values: &mut Vec<(f64, rustgis_map::Rgba)>| -> Option<(f32, f32, f64)> {
                 let (d, fields, r) = diagram.as_ref()?;
-                let g = geoms.get(row).copied().flatten()?;
+                let g = geoms.get(row)?;
                 if rows.get(row) != Some(&true) && displaced_rows.binary_search(&row).is_err() {
                     return None;
                 }
@@ -8253,17 +8267,19 @@ fn draw_frame_attempt(
                     None => diagrams::anchor(g)?,
                 };
                 let (x, y) = ctx.px(anchor);
-                let (values, total) = d.values_at(ds_ptr, row, fields)?;
-                Some((x, y, values, total))
+                let total = d.values_into(ds_ptr, row, fields, values)?;
+                Some((x, y, total))
             };
-            // Draws the layer's diagrams on `on`, a feature at a time.
+            // Whether some row has a chart in the view.
+            let any_chart = || {
+                let mut values = Vec::new();
+                (0..geoms.len()).any(|row| chart_at(row, &mut values).is_some())
+            };
+            // Draws the layer's diagrams on `on`, a feature at a time, leaving out those painted
+            // over in full by the ones after them (`diagrams::draw_all`).
             let draw_diagrams = |on: &mut Canvas| {
                 let Some((d, ..)) = diagram.as_ref() else { return };
-                for row in 0..geoms.len() {
-                    if let Some((x, y, values, total)) = chart_at(row) {
-                        diagrams::draw(on, x, y, d, &values, total, if direct { opacity } else { 1.0 }, ctx.ppp, display.paused);
-                    }
-                }
+                diagrams::draw_all(on, geoms.len(), d, if direct { opacity } else { 1.0 }, ctx.ppp, display.paused, &chart_at);
             };
             // False for a layer drawn elsewhere: nothing goes into the picture for it.
             let upright_layer = upright.contains(&lid);
@@ -8290,7 +8306,7 @@ fn draw_frame_attempt(
                         }
                         // (`heat_env` is there whenever the layer has a heat map.)
                         if let (Some(grid), Some(env)) = (&mut heat_grid, &heat_env) {
-                            add_heat(grid, ctx, ds_ptr, &geoms, &rows, heat.weight.as_deref(), env);
+                            add_heat(grid, ctx, ds_ptr, geoms, &rows, heat.weight.as_deref(), env);
                             if grid.heat_past() {
                                 approximations::heat_shadow_short(&layer.name, drop_shadow.map_or("drop shadow", |b| b.what()));
                                 // Not kept so: a frame drawn from the kept layer wouldn't say it.
@@ -8298,7 +8314,7 @@ fn draw_frame_attempt(
                             }
                         }
                     } else {
-                        bins.add((w, h), ctx, &geoms, &rows, a);
+                        bins.add((w, h), ctx, geoms, &rows, a);
                     }
                     aggregate_symbol.get_or_insert_with(|| layer.symbol(0));
                 } else if extrude.is_some() && matches!(labels_to, Labels::Tilted(..)) {
@@ -8315,11 +8331,11 @@ fn draw_frame_attempt(
                     // The diagrams go over the extruded polygons (#1596): after the spool draws them
                     // all, or straight after these.
                     if let Some(spool) = &mut extrusions {
-                        spool.add(ctx, ds_ptr, &geoms, &rows, x, px_per_m, |r| styler.symbol(r))?;
+                        spool.add(ctx, ds_ptr, geoms, &rows, x, px_per_m, |r| styler.symbol(r))?;
                         // On a sheet of their own the size of the view (recording if the layer's
                         // picture does), laid over the extrusions once the spool has drawn them;
                         // made only once a chart shows.
-                        if extruded_charts.is_none() && (0..geoms.len()).any(|row| chart_at(row).is_some()) {
+                        if extruded_charts.is_none() && any_chart() {
                             extruded_charts = Some(
                                 dest.sub(dest.width(), dest.height())
                                     .ok_or_else(|| rustgis_data::DataError::Format("cannot allocate the layer's diagrams".into()))?,
@@ -8329,7 +8345,7 @@ fn draw_frame_attempt(
                             draw_diagrams(sheet);
                         }
                     } else {
-                        effects::extrude(dest, ctx, ds_ptr, &geoms, &rows, x, px_per_m, |r| styler.symbol(r));
+                        effects::extrude(dest, ctx, ds_ptr, geoms, &rows, x, px_per_m, |r| styler.symbol(r));
                         draw_diagrams(dest);
                     }
                 } else {
@@ -8367,8 +8383,8 @@ fn draw_frame_attempt(
                     // Vertices drawn since the stop was last looked at (see `cancel`).
                     let mut since_look = 0usize;
                     // A layer filled outside its polygons draws its classes in their order.
-                    let in_order: Box<dyn Iterator<Item = (usize, &Option<&Geometry>)>> = match &inverted {
-                        Some(inv) => Box::new(inv.hosts.iter().chain(&others).filter_map(|&r| Some((r, drawn.get(r)?)))),
+                    let in_order: Box<dyn Iterator<Item = (usize, Option<&Geometry>)>> = match &inverted {
+                        Some(inv) => Box::new(inv.hosts.iter().chain(&others).filter(|&&r| r < drawn.len()).map(|&r| (r, drawn.get(r)))),
                         None => Box::new(drawn.iter().enumerate()),
                     };
                     for (row, g) in in_order {
@@ -8641,7 +8657,7 @@ fn draw_frame_attempt(
                     if !tilted_extrusion && layer.displacement().is_some() {
                         // Over the displaced points' symbols, which are drawn once all the layer's
                         // points are in: on a sheet of their own laid over them then.
-                        if extruded_charts.is_none() && (0..geoms.len()).any(|row| chart_at(row).is_some()) {
+                        if extruded_charts.is_none() && any_chart() {
                             extruded_charts = Some(
                                 dest.sub(dest.width(), dest.height())
                                     .ok_or_else(|| rustgis_data::DataError::Format("cannot allocate the layer's diagrams".into()))?,
@@ -8750,7 +8766,7 @@ fn draw_frame_attempt(
             // to its own pass, after the layer, where it is one ([`selection_apart`]): their
             // selection is empty then, which this says outright.
             for row in selection.iter().filter(|_| !apart) {
-                if let Some(Some(g)) = geoms.get(*row)
+                if let Some(g) = geoms.get(*row)
                     && rows.get(*row) == Some(&true)
                 {
                     if upright.contains(&layer.id) && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
@@ -8767,7 +8783,7 @@ fn draw_frame_attempt(
                     if complete_source {
                         let rank = ds_ptr.features.row(*row).and_then(|f| selected_order.get(&f.id())).copied().unwrap_or(usize::MAX);
                         let (symbol, strokes) = styler.style(*row);
-                        highlights.push((rank, (**g).clone(), symbol, styler.marks(*row, strokes).to_vec(), styler.marker_turn(*row)));
+                        highlights.push((rank, g.clone(), symbol, styler.marks(*row, strokes).to_vec(), styler.marker_turn(*row)));
                     } else if gpu_done && mesh::collect_highlight(&mut cmds, g, &styler.symbol(*row), ctx.ppp, map_per_px).is_ok() {
                         // highlight tessellated into the scene, right after its layer
                     } else {
@@ -8904,7 +8920,7 @@ fn draw_frame_attempt(
                         // or outline costs here what it costs there, and an obstacle follows what shows.
                         // (An extrusion is drawn from the whole copy.)
                         let raised = roofs.as_ref().filter(|_| matches!(g, Geometry::Polygon(_)));
-                        let Some(Some(shape)) = (if raised.is_some() { geoms.get(row) } else { unmerged.get(row) }) else { continue };
+                        let Some(shape) = (if raised.is_some() { geoms.get(row) } else { unmerged.get(row) }) else { continue };
                         // Its stretches near the view, as far as its stroke reaches. Once the frame is
                         // full, it is only checked for a stretch near the view, to count it.
                         let (sym, strokes, fills) = if has_fills && matches!(shape, Geometry::Polygon(_)) {
@@ -9569,12 +9585,15 @@ fn draw_frame_attempt(
                         let mut squared = false;
                         // The forms whole inside its polygon at its first place (`LabelPlace::inside`).
                         let mut inside = 0;
+                        // Whether a lock of this label needs a saved map anchor ([`LockCandidate`]).
+                        let mut needs_anchor = false;
                         if let Some((mx, my)) = moved {
                             places.push((0, mx as f32, my as f32, None, Vec::new()));
                         } else if let (LabelPlacement::Parallel | LabelPlacement::Curved, Geometry::Line(parts)) = (class.placement, g) {
                             let key = (lid, label_id(row), ci, 0);
                             let repeat = class.repeat.map(|r| r * 1.33 * label_factor);
                             let try_others = class.other_positions && repeat.is_none();
+                            needs_anchor = try_others;
                             let saved_anchor = lock.as_ref().and(map.label_lock_line_anchors.get(&key)).copied().filter(|_| try_others);
                             // A lock naming this label without its saved anchor (a failed back-projection) has
                             // no place to hold: sliding it to whatever stretch shows now would move it.
@@ -9932,6 +9951,7 @@ fn draw_frame_attempt(
                             // shape fits best inside (a pole of inaccessibility), then here. A curved
                             // or guided one has its own course, which this is only what's left of.
                             let tries = moved.is_none() && goes_inside(class, g);
+                            needs_anchor = tries;
                             let key = (lid, label_id(row), ci, 0);
                             // A polygon's label that may take another form (stack, shrink) and tries
                             // other places keeps a slot for each it may try, so a lock's number in
@@ -9954,7 +9974,7 @@ fn draw_frame_attempt(
                             // The box round it is the whole one's, which the search inside thins first.
                             let rings: [std::cell::OnceCell<_>; 2] = Default::default();
                             // (As it is drawn, also while a selection has the exact shapes at hand.)
-                            let shape = if shape_needed { g } else { unmerged.get(row).copied().flatten().unwrap_or(drawn) };
+                            let shape = if shape_needed { g } else { unmerged.get(row).unwrap_or(drawn) };
                             let ringed = |clip: bool| {
                                 rings[usize::from(clip)].get_or_init(|| area_labels::shown_rings(ctx, shape, shown, clip)).as_ref()
                             };
@@ -10398,6 +10418,7 @@ fn draw_frame_attempt(
                                 marks_point: is_point,
                                 repel,
                                 ground,
+                                needs_anchor,
                             });
                             // A layer held in memory gives its candidates up as they are
                             // gathered, not after the last, when nothing keeps them for a later frame.
@@ -10551,7 +10572,7 @@ fn draw_frame_attempt(
                         && chunk.dataset.features.rows().zip(extents).all(|(row, e)| {
                             // A shape of another kind than the layer's (a malformed file) may be
                             // drawn past its box (a point's marker): no index.
-                            row.geometry().is_none_or(|g| g.kind() == chunk.dataset.geometry_type)
+                            row.kind().is_none_or(|kind| kind == chunk.dataset.geometry_type)
                                 && (e.is_empty()
                                     // Never more than it has room for: a source that gives more
                                     // than it said gets no index.
@@ -10952,6 +10973,7 @@ fn draw_frame_attempt(
         }
         None => (view.width, view.height),
     };
+    let lock_needs_anchors = label_candidates.iter().any(|c| c.needs_anchor);
     let placed = place_labels_with_previews(
         label_candidates,
         fixed_labels,
@@ -10969,9 +10991,13 @@ fn draw_frame_attempt(
     // (The lock is never taken from a tilted view: its labels' places out of sight are dropped,
     // so the numbers of the places they take aren't those of their class's. Nor while paused: no
     // label is placed, so it would lock none, and the first frame unpaused takes it, #4265.)
-    if display.locked && !display.paused && map.label_lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
-        map.label_lock_line_anchors = placed.line_anchors.into_iter().collect();
-        map.label_lock = Some(placed.keys);
+    if !display.paused && map.label_lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
+        if display.locked {
+            map.label_lock_line_anchors = placed.line_anchors.into_iter().collect();
+            map.label_lock = Some(placed.keys);
+        } else if !lock_needs_anchors {
+            label_layers.lock_candidate = Some(LockCandidate { keys: placed.keys });
+        }
     }
     let unplaced = if display.show_unplaced { placed.unplaced } else { Vec::new() };
     // The placed labels' icons go into the map itself; their text is drawn over it later. A
@@ -12104,7 +12130,10 @@ fn guides_of(
     let Ok(to) = layer.dataset.drawn_conversion() else { return guides };
     let reach = layer.dataset.extent_from_lonlat(&view_lonlat(map, ctx.view)).padded(0.05, 0.0);
     for (row, r) in features.rows().enumerate() {
-        let Some(g) = r.geometry().filter(|g| g.extent().intersects(&reach)) else { continue };
+        if !r.extent().intersects(&reach) {
+            continue;
+        }
+        let Some(g) = r.geometry() else { continue };
         let Some(g) = rustgis_data::Dataset::converted_to_lonlat(&to, g) else { continue };
         let Geometry::Line(parts) = &*g else { continue };
         add(row, parts.iter().flat_map(|part| screen_pieces(ctx, flat, part)).collect());
@@ -14517,6 +14546,13 @@ pub fn take_approximations(relays: &[&ApproximationRelay]) -> Vec<(String, rustg
 
 pub use approximations::{Relay as ApproximationRelay, missing_glyphs_note};
 
+/// What to say of the elevation tiles that drew nothing of live tile layer `index`, named `layer`
+/// ([`Live::elevation`]), as (kind, notice) like [`take_approximations`]; the kinds are those a
+/// drawing of the whole map says them under, so each is said once ([`notice_key`]).
+pub fn elevation_gap_notices(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGaps) -> Vec<(String, rustgis_data::loss::Note)> {
+    approximations::elevation_gap_notices(index, layer, gaps)
+}
+
 fn take_shadow_notices() -> Vec<String> {
     SHADOW_NOTICES.with(|n| std::mem::take(&mut *n.borrow_mut()))
 }
@@ -15793,7 +15829,7 @@ mod tests {
         let draw = |labels: &[PlacedLabel]| {
             let mut pm = Canvas::new(200, 60).unwrap();
             pm.fill(tiny_skia::Color::WHITE);
-            let layers = LabelLayers { placed: Vec::new(), unplaced: Vec::new(), keys: Vec::new(), fixed: 0 };
+            let layers = LabelLayers { placed: Vec::new(), unplaced: Vec::new(), keys: Vec::new(), fixed: 0, lock_candidate: None };
             draw_labels(&mut pm, (&[], labels, &layers), &Map::new("Map"), 1.0);
             pm.pixels().pixels().to_vec()
         };
@@ -16068,6 +16104,7 @@ mod tests {
             marks_point: false,
             repel: None,
             ground: None,
+            needs_anchor: false,
         };
         let at = |p: &Placement| p.labels.iter().map(|l| (l.text.clone(), l.x, l.y)).collect::<Vec<_>>();
         // None: left out, as before.
@@ -16126,6 +16163,7 @@ mod tests {
             marks_point: false,
             repel: None,
             ground: None,
+            needs_anchor: false,
             alternatives: vec![other.clone()],
         };
         let blocker = label("Blocker", 100.0, None, 0.0);
@@ -16180,6 +16218,7 @@ mod tests {
             marks_point: false,
             repel: None,
             ground: None,
+            needs_anchor: false,
             alternatives: vec![alternative.clone()],
         };
         let projected = tilt_candidate(c, &|x, y| (y > 50.0).then_some((2.0 * x + 10.0, 2.0 * y))).unwrap();
@@ -16220,6 +16259,7 @@ mod tests {
             marks_point: false,
             repel: None,
             ground: None,
+            needs_anchor: false,
         };
         let c = tilt_candidate(offer((10.0, 50.0), vec![(10.0, 60.0), (10.0, 150.0), (20.0, 160.0)]), &at).unwrap();
         assert_eq!((c.label.x, c.label.y), (1010.0, 150.0));
@@ -16289,6 +16329,7 @@ mod tests {
                         marks_point: false,
                         repel: None,
                         ground: None,
+                        needs_anchor: false,
                     }
                 })
                 .collect()

@@ -344,7 +344,7 @@ fn an_empty_shape_has_no_box() {
         b[36 + 8 * k..44 + 8 * k].copy_from_slice(&v.to_le_bytes());
     }
     std::fs::write(&path, &b).unwrap();
-    let scanned = index::scanned(&path, b.len() as u64).unwrap();
+    let scanned = index::scanned(&path, b.len() as u64, &crate::sidecar::shx_at(&path).unwrap()).unwrap();
     assert_eq!((scanned.count, scanned.bounds, scanned.unboxed), (2, Some([12.0, 22.0, 12.5, 22.5]), 0));
     cache::with_index_dir(tmp.path().join("cache"), || {
         let s = ShpSource::open_path(&path, "pts").unwrap();
@@ -432,12 +432,16 @@ fn shapefile_overview_index_shortcut_does_not_include_null_shapes() {
         ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![]);
         write_shapefile(&ds, &p);
         let mut bytes = std::fs::read(&p).unwrap();
+        // A null shape, listed in the `.shx` too, which orders the records.
+        let mut entries = shx_entries(&p);
+        entries.push((bytes.len() as i32 / 2, 2));
         bytes.extend_from_slice(&2i32.to_be_bytes());
         bytes.extend_from_slice(&2i32.to_be_bytes());
         bytes.extend_from_slice(&0i32.to_le_bytes());
         let words = bytes.len() as i32 / 2;
         bytes[24..28].copy_from_slice(&words.to_be_bytes());
         std::fs::write(&p, bytes).unwrap();
+        set_shx(&p, &entries);
         let src = open_path(&p, None).unwrap();
         assert_eq!(src.read(&Request::all()).unwrap().features.len(), 2);
         let view = src.read(&Request { extent: Some(Extent::new(-10.0, -10.0, 10.0, 10.0)), limit: 100, own: None }).unwrap();
@@ -995,6 +999,47 @@ fn reads_by_area_find_every_shape_once_a_whole_read_has_seen_the_boxes_hold() {
     });
 }
 
+/// A whole read refuses a Shapefile replaced while its rows are read, rather than mixing the two files.
+#[test]
+fn a_whole_read_refuses_a_shapefile_replaced_while_it_is_read() {
+    // A whole read (a copy, Load All) reads the rows a part at a time: a .shp or .dbf replaced
+    // meanwhile would mix two files, so the read is refused and nothing is kept.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("grid.shp");
+    points_shapefile(&path);
+    let later = |p: &Path| {
+        let at = std::fs::metadata(p).unwrap().modified().unwrap() + std::time::Duration::from_secs(10);
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(at).unwrap();
+    };
+    let ok = |_: usize| Ok(());
+    cache::with_index_dir(tmp.path().join("cache"), || {
+        let s = ShpSource::open_path(&path, "grid").unwrap();
+        let mut rows = 0;
+        s.visit_whole_rows(&ok, &mut |_, _| {
+            rows += 1;
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(rows, 600, "as it is");
+        for ext in ["shp", "dbf"] {
+            let s = ShpSource::open_path(&path, "grid").unwrap();
+            let mut first = true;
+            let e = s
+                .visit_whole_rows(&ok, &mut |_, _| {
+                    if std::mem::take(&mut first) {
+                        later(&path.with_extension(ext));
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("changed on disk while it was read"), "{ext}: {e}");
+        }
+    });
+}
+
 /// A Shapefile says whether it is as it was opened (#1065): yes until it is written again (on Unix
 /// at the same size and time too), and a read's error once it is gone.
 #[test]
@@ -1164,5 +1209,755 @@ fn streamed_shapefile_reports_header_length_mismatch() {
         let want =
             format!("the .shp header says the file is 100 bytes, but it holds {actual_len}; the shapes were read to the end of the file");
         assert!(src.info().notes.iter().any(|n| n == &want), "{:?}", src.info().notes);
+    });
+}
+
+/// Ten squares, `n` from 0 to 9, the last drawn with nine points instead of five, so a record
+/// given its shape grows.
+fn squares(path: &Path) {
+    let mut ds = Dataset::new("sq", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..10 {
+        let x = f64::from(i) * 2.0;
+        let mut ring = vec![Coord::new(x, 0.0), Coord::new(x, 1.0), Coord::new(x + 1.0, 1.0), Coord::new(x + 1.0, 0.0)];
+        if i == 9 {
+            ring = vec![
+                Coord::new(x, 0.0),
+                Coord::new(x - 0.5, 0.5),
+                Coord::new(x, 1.0),
+                Coord::new(x + 0.5, 1.5),
+                Coord::new(x + 1.0, 1.0),
+                Coord::new(x + 1.5, 0.5),
+                Coord::new(x + 1.0, 0.0),
+                Coord::new(x + 0.5, -0.5),
+            ];
+        }
+        ring.push(ring[0]);
+        ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Int(i64::from(i))]);
+    }
+    write_shapefile(&ds, path);
+}
+
+/// The `.shx`'s entries (offset and content length, in 16-bit words).
+fn shx_entries(path: &Path) -> Vec<(i32, i32)> {
+    let shx = std::fs::read(path.with_extension("shx")).unwrap();
+    shx[100..].chunks(8).map(|e| (i32::from_be_bytes(e[..4].try_into().unwrap()), i32::from_be_bytes(e[4..].try_into().unwrap()))).collect()
+}
+
+/// The `.shx` written again with `entries`, its header's length theirs, and its time a second on
+/// (a write in the same tick of the file system's clock, at the same size, keeps its stamp).
+fn set_shx(path: &Path, entries: &[(i32, i32)]) {
+    let at = path.with_extension("shx");
+    let was = std::fs::metadata(&at).unwrap().modified().unwrap();
+    let mut shx = std::fs::read(&at).unwrap()[..100].to_vec();
+    shx[24..28].copy_from_slice(&((100 + 8 * entries.len() as i32) / 2).to_be_bytes());
+    for (at, len) in entries {
+        shx.extend(at.to_be_bytes());
+        shx.extend(len.to_be_bytes());
+    }
+    std::fs::write(&at, shx).unwrap();
+    std::fs::File::options().write(true).open(&at).unwrap().set_modified(was + std::time::Duration::from_secs(1)).unwrap();
+}
+
+/// Row `row` given the shape of row `from`, written at the end of the `.shp` with the `.shx`
+/// pointed at it and its old record left where it was, as an editor writes a shape that grew.
+fn grow(path: &Path, row: usize, from: usize) {
+    let mut entries = shx_entries(path);
+    let mut shp = std::fs::read(path).unwrap();
+    let (at, len) = entries[from];
+    let content = shp[at as usize * 2 + 8..(at + 4 + len) as usize * 2].to_vec();
+    entries[row] = ((shp.len() / 2) as i32, len);
+    shp.extend((row as i32 + 1).to_be_bytes());
+    shp.extend(len.to_be_bytes());
+    shp.extend(content);
+    let words = (shp.len() / 2) as i32;
+    shp[24..28].copy_from_slice(&words.to_be_bytes());
+    std::fs::write(path, shp).unwrap();
+    set_shx(path, &entries);
+}
+
+/// Each row's attributes and shape, in order.
+fn rows(ds: &Dataset) -> Vec<(Vec<Value>, Option<Geometry>)> {
+    ds.features.iter().map(|f| (f.attrs.clone(), f.geometry.clone())).collect()
+}
+
+/// The rows of the Shapefile at `path` read in place, after checking a read whole gives the same.
+fn in_place_as_whole(path: &Path) -> Vec<(Vec<Value>, Option<Geometry>)> {
+    let (whole, _) = crate::io::read_shapefile_in(path, "sq", None).unwrap();
+    let (streamed, _) = crate::source::materialize(&ShpSource::open_path(path, "sq").unwrap()).unwrap();
+    assert_eq!(rows(&streamed), rows(&whole), "{}", path.display());
+    rows(&streamed)
+}
+
+/// Read in place, a Shapefile's shapes are paired with its `.dbf`'s rows by its `.shx`, as a read
+/// whole pairs them: a record that grew and was written at the end goes with its row, the old one
+/// left behind is no row's, and a `.shx` in another order than the file's is followed (#5830).
+#[test]
+fn a_streamed_shapefile_pairs_its_rows_with_shapes_by_its_shx() {
+    let tmp = tempfile::tempdir().unwrap();
+    cache::with_index_dir(tmp.path().join("cache"), || {
+        let path = tmp.path().join("sq.shp");
+        squares(&path);
+        let clean = in_place_as_whole(&path);
+        assert_eq!(clean.len(), 10);
+        let s = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(s.info().notes.is_empty(), "{:?}", s.info().notes);
+
+        grow(&path, 3, 9);
+        let grown = in_place_as_whole(&path);
+        assert_eq!(grown.len(), 10, "the old record isn't a row");
+        assert_eq!(grown[3], (vec![Value::Int(3)], clean[9].1.clone()));
+        assert_eq!(grown[4], clean[4]);
+        let s = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(s.info().notes.is_empty(), "the record left behind isn't a loss: {:?}", s.info().notes);
+
+        // Saved indexes follow the `.shx` they were built by: one written again, the `.shp` as it
+        // was, is read in its new order.
+        let mut entries = shx_entries(&path);
+        entries.swap(0, 1);
+        set_shx(&path, &entries);
+        assert!(!s.same_as_opened().unwrap(), "the .shx was written again");
+        let swapped = in_place_as_whole(&path);
+        assert_eq!(swapped[0], (vec![Value::Int(0)], clean[1].1.clone()));
+        assert_eq!(swapped[1], (vec![Value::Int(1)], clean[0].1.clone()));
+    });
+}
+
+/// A `.shx` is hostile input: a place before the records, past the end, below 0 or repeated, and a
+/// record running past the end, each read as a read whole reads it, and fewer entries than rows
+/// too. One that can't be followed is said, and the file read in its own order.
+#[test]
+fn a_streamed_shapefile_reads_a_damaged_shx_as_a_whole_read_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    cache::with_index_dir(tmp.path().join("cache"), || {
+        let path = tmp.path().join("sq.shp");
+        squares(&path);
+        let clean = in_place_as_whole(&path);
+        let good = shx_entries(&path);
+        let words = (std::fs::metadata(&path).unwrap().len() / 2) as i32;
+        let mut bad = good.clone();
+        bad[2].0 = words + 100;
+        bad[3].0 = i32::MIN;
+        bad[4] = bad[5];
+        // 8 bytes before the end: a record header there, of the last point's bytes, runs past it.
+        bad[6].0 = words - 4;
+        set_shx(&path, &bad);
+        let damaged = in_place_as_whole(&path);
+        let s = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(
+            s.info()
+                .notes
+                .iter()
+                .any(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature) && n.contains("3 shape(s) have no usable bounding box")),
+            "{:?}",
+            s.info().notes
+        );
+        assert_eq!(damaged.len(), 7);
+        assert_eq!(damaged[2], (vec![Value::Int(4)], clean[5].1.clone()), "row 4 read from row 5's place");
+
+        // A place in the file's header: no record, skipped and said. (A read whole takes the header
+        // for a record of no shape, as the `shapefile` crate reads it.)
+        let mut zero = good.clone();
+        zero[1].0 = 0;
+        set_shx(&path, &zero);
+        let s = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(
+            s.info()
+                .notes
+                .iter()
+                .any(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature) && n.contains("1 shape(s) have no usable bounding box")),
+            "{:?}",
+            s.info().notes
+        );
+        let mut skipped = clean.clone();
+        skipped.remove(1);
+        assert_eq!(rows(&crate::source::materialize(&s).unwrap().0), skipped);
+
+        set_shx(&path, &good[..8]);
+        assert_eq!(in_place_as_whole(&path), clean[..8]);
+        let s = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(
+            s.info().notes.iter().any(|n| n.contains("the .shx lists 8 shapes and the .dbf 10 rows; rows are matched by the .shx's order")),
+            "{:?}",
+            s.info().notes
+        );
+
+        // Not a `.shx` at all: a read whole refuses it, one in place says so and reads in file order.
+        set_shx(&path, &good);
+        let mut shx = std::fs::read(path.with_extension("shx")).unwrap();
+        shx[..4].copy_from_slice(&[0; 4]);
+        std::fs::write(path.with_extension("shx"), shx).unwrap();
+        let s = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(
+            s.info()
+                .notes
+                .iter()
+                .any(|n| n.loss == Some(crate::loss::LossCode::AssumedShapefileOrder)
+                    && n.contains("the .shx isn't one, so shapes are paired")),
+            "{:?}",
+            s.info().notes
+        );
+        assert_eq!(rows(&crate::source::materialize(&s).unwrap().0), clean);
+
+        // A directory at the `.shx` path is reported as unusable before falling back to file order.
+        std::fs::remove_file(path.with_extension("shx")).unwrap();
+        std::fs::create_dir(path.with_extension("shx")).unwrap();
+        let s = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(
+            s.info().notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::AssumedShapefileOrder)
+                && n.contains("the .shx isn't a file, so shapes are paired")),
+            "{:?}",
+            s.info().notes
+        );
+        assert_eq!(rows(&crate::source::materialize(&s).unwrap().0), clean);
+        std::fs::remove_dir(path.with_extension("shx")).unwrap();
+
+        // Without a `.shx`, opening with a `.dbf` mismatch still names the `.shp` and file order.
+        let mut shp_bytes = std::fs::read(&path).unwrap();
+        let cut = good[8].0 as usize * 2;
+        shp_bytes.truncate(cut);
+        shp_bytes[24..28].copy_from_slice(&((cut / 2) as i32).to_be_bytes());
+        std::fs::write(&path, shp_bytes).unwrap();
+        let s = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(
+            s.info().notes.iter().any(|n| n.contains("the .shp holds 8 shapes and the .dbf 10 rows; rows are matched by position")),
+            "{:?}",
+            s.info().notes
+        );
+        assert!(s.info().notes.iter().all(|n| n.loss != Some(crate::loss::LossCode::AssumedShapefileOrder)), "{:?}", s.info().notes);
+    });
+}
+
+/// Opening without a `.shx` and adding one later invalidates `same_as_opened`, and a same-size
+/// `.shx` edit with pre-1970 timestamps still invalidates the cached spatial index.
+#[test]
+fn shx_appearance_and_pre_epoch_timestamps_invalidate_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    cache::with_index_dir(tmp.path().join("cache"), || {
+        let path = tmp.path().join("sq.shp");
+        squares(&path);
+        let clean = in_place_as_whole(&path);
+        let shx_path = path.with_extension("shx");
+        let orig_shx = std::fs::read(&shx_path).unwrap();
+        std::fs::remove_file(&shx_path).unwrap();
+
+        let without_shx = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(without_shx.same_as_opened().unwrap());
+        std::fs::write(&shx_path, &orig_shx).unwrap();
+        assert!(!without_shx.same_as_opened().unwrap(), "a newly added .shx must invalidate same_as_opened");
+
+        // Pre-1970 timestamps: two distinct pre-epoch mtimes at the same size must not collide.
+        let t1 = std::time::UNIX_EPOCH - std::time::Duration::from_secs(20);
+        let t2 = std::time::UNIX_EPOCH - std::time::Duration::from_secs(10);
+        let set_time = |t: std::time::SystemTime| {
+            std::fs::File::options().write(true).open(&shx_path).unwrap().set_modified(t).unwrap();
+        };
+        set_time(t1);
+        let first = in_place_as_whole(&path);
+        assert_eq!(first[0], clean[0]);
+        let mut entries = shx_entries(&path);
+        entries.swap(0, 1);
+        let mut reordered = orig_shx[..100].to_vec();
+        for (at, len) in &entries {
+            reordered.extend(at.to_be_bytes());
+            reordered.extend(len.to_be_bytes());
+        }
+        assert_eq!(reordered.len(), orig_shx.len());
+        std::fs::write(&shx_path, &reordered).unwrap();
+        set_time(t2);
+        let second = in_place_as_whole(&path);
+        assert_eq!(second[0], (vec![Value::Int(0)], clean[1].1.clone()));
+    });
+}
+
+/// Distinct `.shx` sidecars behind symlink aliases to the same `.shp` never share a disk cache
+/// entry, even when their sizes and modification times match, and the retained open guard is
+/// enforced on `.shx` during later scan-fallback reads and `same_as_opened`.
+#[cfg(unix)]
+#[test]
+fn shx_cache_identity_and_retained_open_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let protected = tmp.path().join("protected");
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&protected).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let protected = protected.canonicalize().unwrap();
+    let project = project.canonicalize().unwrap();
+
+    cache::with_index_dir(tmp.path().join("cache"), || {
+        let base = project.join("base.shp");
+        squares(&base);
+        let clean = in_place_as_whole(&base);
+        let entries = shx_entries(&base);
+
+        // Two symlink aliases to the same `.shp` with distinct `.shx` files of equal size & mtime.
+        let dir_a = project.join("a");
+        let dir_b = project.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let shp_a = dir_a.join("alias.shp");
+        let shp_b = dir_b.join("alias.shp");
+        std::os::unix::fs::symlink(&base, &shp_a).unwrap();
+        std::os::unix::fs::symlink(&base, &shp_b).unwrap();
+        std::fs::copy(base.with_extension("dbf"), shp_a.with_extension("dbf")).unwrap();
+        std::fs::copy(base.with_extension("dbf"), shp_b.with_extension("dbf")).unwrap();
+        let shx_orig = std::fs::read(base.with_extension("shx")).unwrap();
+        std::fs::write(shp_a.with_extension("shx"), &shx_orig).unwrap();
+        let mut swapped = entries.clone();
+        swapped.swap(0, 1);
+        let mut shx_swapped = shx_orig[..100].to_vec();
+        for (at, len) in &swapped {
+            shx_swapped.extend(at.to_be_bytes());
+            shx_swapped.extend(len.to_be_bytes());
+        }
+        std::fs::write(shp_b.with_extension("shx"), &shx_swapped).unwrap();
+        let same_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options().write(true).open(shp_a.with_extension("shx")).unwrap().set_modified(same_time).unwrap();
+        std::fs::File::options().write(true).open(shp_b.with_extension("shx")).unwrap().set_modified(same_time).unwrap();
+
+        let rows_a = in_place_as_whole(&shp_a);
+        let rows_b = in_place_as_whole(&shp_b);
+        assert_eq!(rows_a[0], clean[0]);
+        assert_eq!(rows_b[0], (vec![Value::Int(0)], clean[1].1.clone()));
+    });
+
+    // Retained open guard on open, scan-fallback reads, and `same_as_opened`.
+    let shp = project.join("guarded.shp");
+    squares(&shp);
+    let secret_shx = protected.join("secret.shx");
+    std::fs::copy(shp.with_extension("shx"), &secret_shx).unwrap();
+
+    let guard = crate::open_guard::Guard::new(vec![protected.clone()], std::slice::from_ref(&shp), "run it yourself in RustGIS")
+        .inside(project.clone());
+    let mut source = cache::with_index_dir(tmp.path().join("cache2"), || {
+        crate::open_guard::with_guard(Some(guard.clone()), || ShpSource::open_path(&shp, "guarded"))
+    })
+    .unwrap();
+    // Switch to the scan fallback to exercise post-open `.shx` rediscovery under the retained guard.
+    let shp_len = std::fs::metadata(&shp).unwrap().len();
+    source.index = index::Index::scanning(&shp, shp_len, &mut crate::loss::Notes::new()).unwrap();
+    assert!(!source.index.indexed(), "test must exercise the scan fallback");
+
+    // Swap `.shx` for a symlink into the protected folder after open, with no thread guard active.
+    std::fs::remove_file(shp.with_extension("shx")).unwrap();
+    std::os::unix::fs::symlink(&secret_shx, shp.with_extension("shx")).unwrap();
+    let err = source.read(&Request::all()).unwrap_err();
+    assert!(matches!(err, crate::DataError::Io(ref e) if crate::open_guard::refusal(e)), "expected guard refusal on read: {err:?}");
+    let err = source.visit_chunks(None, 1 << 20, &mut |_| Ok(())).unwrap_err();
+    assert!(matches!(err, crate::DataError::Io(ref e) if crate::open_guard::refusal(e)), "expected guard refusal on visit_chunks: {err:?}");
+    let err = source.same_as_opened().unwrap_err();
+    assert!(
+        matches!(err, crate::DataError::Io(ref e) if crate::open_guard::refusal(e)),
+        "expected guard refusal on same_as_opened: {err:?}"
+    );
+    // Reopening under the guard also refuses the forbidden `.shx` instead of falling back to file order.
+    let err = cache::with_index_dir(tmp.path().join("cache3"), || {
+        crate::open_guard::with_guard(Some(guard), || ShpSource::open_path(&shp, "guarded"))
+    })
+    .err()
+    .expect("expected open_path to refuse forbidden .shx");
+    assert!(matches!(err, crate::DataError::Io(ref e) if crate::open_guard::refusal(e)), "expected guard refusal on open_path: {err:?}");
+}
+
+/// Shapefiles GDAL wrote, one with a shape that grew written at the end of its `.shp` (as it leaves
+/// it with `AUTO_REPACK=NO`) and one whose `.shx` then lists the records in another order, read
+/// alike in place, whole and by GDAL (#5830).
+#[test]
+fn shapefiles_gdal_grew_or_reordered_read_alike_in_place_whole_and_by_gdal() {
+    if !crate::source::gdal::test_runs().unwrap() {
+        return;
+    }
+    use std::process::Command;
+    let gdal = |name: &str| Command::new(crate::source::gdal::program(name).unwrap());
+    let run = |c: &mut Command| {
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    cache::with_index_dir(tmp.path().join("cache"), || {
+        let ours = tmp.path().join("ours.shp");
+        squares(&ours);
+        let path = tmp.path().join("sq.shp");
+        run(gdal("ogr2ogr").args(["-f", "ESRI Shapefile"]).arg(&path).arg(&ours));
+        run(gdal("ogrinfo")
+            .args(["-q", "-oo", "AUTO_REPACK=NO", "-dialect", "sqlite", "-sql"])
+            .arg("UPDATE sq SET geometry = (SELECT geometry FROM sq WHERE n = 9) WHERE n = 3")
+            .arg(&path));
+        let mut entries = shx_entries(&path);
+        assert!(entries[3].0 > entries[9].0, "GDAL wrote the grown shape at the end: {entries:?}");
+        // Each row's `n` and its shape's point count, in the order GDAL gives them.
+        let by_gdal = || -> Vec<(i64, usize)> {
+            let csv = run(gdal("ogr2ogr").args(["-f", "CSV", "-lco", "GEOMETRY=AS_WKT", "/vsistdout/"]).arg(&path));
+            csv.lines()
+                .skip(1)
+                .map(|l| {
+                    let (wkt, n) = l.rsplit_once(',').unwrap();
+                    (n.trim().parse().unwrap(), wkt.matches(',').count() + 1)
+                })
+                .collect()
+        };
+        let ours = |rows: Vec<(Vec<Value>, Option<Geometry>)>| -> Vec<(i64, usize)> {
+            rows.into_iter()
+                .map(|(attrs, g)| {
+                    let Some(Value::Int(n)) = attrs.first() else { panic!("{attrs:?}") };
+                    let Some(Geometry::Polygon(rings)) = g else { panic!("{g:?}") };
+                    (*n, rings.iter().flatten().map(Vec::len).sum())
+                })
+                .collect()
+        };
+        let grown = by_gdal();
+        assert_eq!(grown.get(3), Some(&(3, 9)), "{grown:?}");
+        assert_eq!(ours(in_place_as_whole(&path)), grown);
+        entries.swap(0, 3);
+        set_shx(&path, &entries);
+        let reordered = by_gdal();
+        assert_eq!(reordered.first(), Some(&(0, 9)), "{reordered:?}");
+        assert_eq!(ours(in_place_as_whole(&path)), reordered);
+    });
+}
+
+/// Without a saved index each read scans the records again: one that finds the `.shx` changed
+/// since opening (now not one, or listing another order) would pair shapes and rows unlike the
+/// layer as opened, and say nothing of it, so it is refused, saying to open the layer again.
+#[test]
+fn a_scan_that_finds_the_shx_changed_since_opening_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shp = tmp.path().join("sq.shp");
+    squares(&shp);
+    let len = std::fs::metadata(&shp).unwrap().len();
+    let opened = || {
+        let mut source = cache::with_index_dir(tmp.path().join("cache"), || ShpSource::open_path(&shp, "sq")).unwrap();
+        source.index = index::Index::scanning(&shp, len, &mut crate::loss::Notes::new()).unwrap();
+        assert!(!source.index.indexed());
+        source
+    };
+    let refused = |source: &ShpSource| {
+        for e in [source.read(&Request::all()).unwrap_err(), source.visit_chunks(None, 1 << 20, &mut |_| Ok(())).unwrap_err()] {
+            assert!(e.to_string().contains("changed since the layer was opened"), "{e}");
+        }
+    };
+    let source = opened();
+    assert_eq!(source.read(&Request::all()).unwrap().features.len(), 10, "as opened");
+    // Another order.
+    let entries = shx_entries(&shp);
+    set_shx(&shp, &entries.iter().rev().copied().collect::<Vec<_>>());
+    refused(&source);
+    // Not a `.shx` any more: read in file order now, where it was followed at opening.
+    set_shx(&shp, &entries);
+    let source = opened();
+    let mut bytes = std::fs::read(shp.with_extension("shx")).unwrap();
+    bytes[..4].fill(0);
+    std::fs::write(shp.with_extension("shx"), &bytes).unwrap();
+    refused(&source);
+    // Cut short: the scan would end early and the read be taken as whole.
+    set_shx(&shp, &entries);
+    let source = opened();
+    let bytes = std::fs::read(shp.with_extension("shx")).unwrap();
+    std::fs::write(shp.with_extension("shx"), &bytes[..bytes.len() - 16]).unwrap();
+    refused(&source);
+}
+
+/// Whether a source is as it was opened is asked for each drawn layer on each frame: it looks at
+/// the `.shx` found at opening by itself, never listing the folder, and a `.shx` that was no usable
+/// file at opening (a link to nothing) and still isn't leaves it unchanged, so the layer isn't
+/// drawn again on every frame. One come since, or the one there changed, still changes it.
+#[test]
+fn whether_a_shapefile_is_as_opened_looks_at_its_shx_without_listing_the_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shp = tmp.path().join("sq.shp");
+    squares(&shp);
+    let open = || cache::with_index_dir(tmp.path().join("cache"), || ShpSource::open_path(&shp, "sq")).unwrap();
+    let source = open();
+    let before = crate::sidecar::listings();
+    for _ in 0..100 {
+        assert!(source.same_as_opened().unwrap());
+    }
+    assert_eq!(crate::sidecar::listings(), before, "no folder listed");
+    set_shx(&shp, &shx_entries(&shp).into_iter().rev().collect::<Vec<_>>());
+    assert!(!source.same_as_opened().unwrap(), "the .shx changed");
+
+    // A link to nothing at opening (where one is made without rights): unchanged while it stays so.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(shp.with_extension("shx")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone.shx"), shp.with_extension("shx")).unwrap();
+        let source = open();
+        let before = crate::sidecar::listings();
+        for _ in 0..100 {
+            assert!(source.same_as_opened().unwrap(), "no usable .shx, as at opening");
+        }
+        assert_eq!(crate::sidecar::listings(), before, "no folder listed");
+        squares(&tmp.path().join("gone.shp"));
+        assert!(!source.same_as_opened().unwrap(), "the link reaches a .shx now");
+    }
+    #[cfg(not(unix))]
+    squares(&tmp.path().join("gone.shp"));
+
+    // None at opening: one come since changes it, without a listing.
+    std::fs::remove_file(shp.with_extension("shx")).unwrap();
+    let source = open();
+    let before = crate::sidecar::listings();
+    assert!(source.same_as_opened().unwrap());
+    std::fs::copy(tmp.path().join("gone.shx"), shp.with_extension("shx")).unwrap();
+    assert!(!source.same_as_opened().unwrap(), "a .shx come since");
+    assert_eq!(crate::sidecar::listings(), before, "no folder listed");
+
+    // In other cases, where they are told apart: one come since in any case a reader takes, and
+    // one a reader takes before the one found at opening.
+    if !crate::sidecar::tests::ignores_case(tmp.path()) {
+        std::fs::remove_file(shp.with_extension("shx")).unwrap();
+        let source = open();
+        std::fs::copy(tmp.path().join("gone.shx"), shp.with_extension("Shx")).unwrap();
+        assert!(!source.same_as_opened().unwrap(), "a .Shx come since");
+        std::fs::rename(shp.with_extension("Shx"), shp.with_extension("SHX")).unwrap();
+        let source = open();
+        assert!(source.same_as_opened().unwrap(), "as opened, with its .SHX");
+        std::fs::copy(shp.with_extension("SHX"), shp.with_extension("shx")).unwrap();
+        assert!(!source.same_as_opened().unwrap(), "a .shx is taken before the .SHX");
+
+        // Beside another `.shp` of the name in another case, a reader takes the parts spelled in
+        // this one's case first, and the check looks in that order too.
+        let dir = tmp.path().join("paired");
+        std::fs::create_dir(&dir).unwrap();
+        let gone = tmp.path().join("gone.shp");
+        for ext in ["shp", "dbf", "shx"] {
+            std::fs::copy(gone.with_extension(ext), dir.join(format!("SQ.{}", ext.to_ascii_uppercase()))).unwrap();
+            std::fs::copy(gone.with_extension(ext), dir.join(format!("SQ.{ext}"))).unwrap();
+        }
+        let upper = dir.join("SQ.SHP");
+        let open_upper = || cache::with_index_dir(tmp.path().join("cache"), || ShpSource::open_path(&upper, "sq")).unwrap();
+        assert!(open_upper().same_as_opened().unwrap(), "as opened, its .SHX taken before the other's .shx");
+        std::fs::remove_file(dir.join("SQ.SHX")).unwrap();
+        let source = open_upper();
+        assert!(source.same_as_opened().unwrap(), "as opened, with the .shx alone");
+        std::fs::copy(dir.join("SQ.shx"), dir.join("SQ.SHX")).unwrap();
+        assert!(!source.same_as_opened().unwrap(), "a .SHX is taken before the .shx");
+    }
+}
+
+/// A `.dbf` with other than one row a shape says so with its code: rows past the last shape are
+/// left out (`dropped.feature`), shapes past the last row have no attributes (`dropped.value`).
+/// Rows and shapes that pair say nothing.
+#[test]
+fn a_streamed_shapefile_codes_rows_and_shapes_that_dont_pair() {
+    use crate::loss::LossCode;
+    let tmp = tempfile::tempdir().unwrap();
+    let shp = tmp.path().join("sq.shp");
+    squares(&shp);
+    let count_note =
+        |s: &ShpSource| s.info().notes.iter().find(|n| n.contains(" rows; rows are matched by ")).map(|n| (n.loss, n.text.clone()));
+    let open = |cache: &str| cache::with_index_dir(tmp.path().join(cache), || ShpSource::open_path(&shp, "sq")).unwrap();
+    assert_eq!(count_note(&open("a")), None, "they pair");
+    // The `.dbf` says 9 rows: the last shape has none.
+    let dbf = shp.with_extension("dbf");
+    let mut bytes = std::fs::read(&dbf).unwrap();
+    bytes[4..8].copy_from_slice(&9u32.to_le_bytes());
+    std::fs::write(&dbf, &bytes).unwrap();
+    let (loss, text) = count_note(&open("b")).unwrap();
+    assert_eq!(loss, Some(LossCode::DroppedValue), "{text}");
+    assert!(text.ends_with("the 1 shape(s) past the last row have no attributes"), "{text}");
+    // The `.shx` lists 8: the last two rows have no shape.
+    bytes[4..8].copy_from_slice(&10u32.to_le_bytes());
+    std::fs::write(&dbf, &bytes).unwrap();
+    set_shx(&shp, &shx_entries(&shp)[..8]);
+    let (loss, text) = count_note(&open("c")).unwrap();
+    assert_eq!(loss, Some(LossCode::DroppedFeature), "{text}");
+    assert!(text.ends_with("the 2 row(s) past the last shape are left out"), "{text}");
+}
+
+/// Every Shapefile reader takes its `.shx` alike ([`crate::sidecar::shx_at`]): followed when it
+/// can be, else read in file order and said with `assumed.shapefile-order`, whole or in place,
+/// loose or zipped, or as Publish reads the original it checks before writing over it. The
+/// `.shx` lists the shapes backwards, so a reader that follows it pairs the last shape with the
+/// first row.
+#[test]
+fn every_shapefile_reader_takes_a_shx_alike() {
+    use crate::loss::LossCode;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..5 {
+        ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), vec![Value::Int(i64::from(i))]);
+    }
+    type Make = fn(&Path);
+    let cases: Vec<(&str, Make, bool)> = vec![
+        ("followed", |_| {}, true),
+        ("in upper case", |shx| std::fs::rename(shx, shx.with_extension("SHX")).unwrap(), true),
+        (
+            "not one",
+            |shx| {
+                let mut b = std::fs::read(shx).unwrap();
+                b[..4].fill(0);
+                std::fs::write(shx, b).unwrap();
+            },
+            false,
+        ),
+        (
+            "cut short",
+            |shx| {
+                let b = std::fs::read(shx).unwrap();
+                std::fs::write(shx, &b[..120]).unwrap();
+            },
+            false,
+        ),
+        (
+            "a folder",
+            |shx| {
+                std::fs::remove_file(shx).unwrap();
+                std::fs::create_dir(shx).unwrap();
+            },
+            false,
+        ),
+        #[cfg(unix)]
+        (
+            "a link to nothing",
+            |shx| {
+                std::fs::remove_file(shx).unwrap();
+                std::os::unix::fs::symlink(shx.with_extension("gone"), shx).unwrap();
+            },
+            false,
+        ),
+        // Unreadable for its rights, where they hold (not for root).
+        #[cfg(unix)]
+        (
+            "without the right to read it",
+            |shx| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(shx, std::fs::Permissions::from_mode(0o000)).unwrap();
+            },
+            false,
+        ),
+    ];
+    // Every row's x: the index lists the shapes backwards, so paired as it says they run 4 to 0,
+    // in file order 0 to 4.
+    let xs = |ds: &Dataset| -> Vec<f64> {
+        (0..ds.features.len())
+            .map(|r| match ds.features.row(r).and_then(|f| f.geometry()) {
+                Some(Geometry::Point(c)) => c.x,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let order_note = |report: &crate::ReadReport| report.messages.iter().any(|m| m.loss == Some(LossCode::AssumedShapefileOrder));
+    for (i, (case, make, followed)) in cases.into_iter().enumerate() {
+        let shp = tmp.path().join(format!("pts{i}.shp"));
+        crate::io::write_path(&ds, &shp).unwrap();
+        let shx = shp.with_extension("shx");
+        let mut bytes = std::fs::read(&shx).unwrap();
+        let entries: Vec<Vec<u8>> = bytes[100..].chunks(8).map(<[u8]>::to_vec).rev().collect();
+        bytes.truncate(100);
+        bytes.extend(entries.concat());
+        std::fs::write(&shx, &bytes).unwrap();
+        make(&shx);
+        if case.starts_with("without") && std::fs::File::open(&shx).is_ok() {
+            continue;
+        }
+        // Paired as the `.shx` says, or in file order.
+        let want: Vec<f64> = if followed { vec![4.0, 3.0, 2.0, 1.0, 0.0] } else { vec![0.0, 1.0, 2.0, 3.0, 4.0] };
+        let name = format!("pts{i}");
+        let (whole, report) = crate::io::read_shapefile_in(&shp, &name, None).unwrap();
+        assert_eq!((xs(&whole), order_note(&report)), (want.clone(), !followed), "{case}, whole: {:?}", report.messages);
+        let source = cache::with_index_dir(tmp.path().join(format!("cache{i}")), || ShpSource::open_path(&shp, &name)).unwrap();
+        let said = source.info().notes.iter().any(|m| m.loss == Some(LossCode::AssumedShapefileOrder));
+        let (placed, _) = crate::source::materialize(&source).unwrap();
+        assert_eq!((xs(&placed), said), (want.clone(), !followed), "{case}, in place: {:?}", source.info().notes);
+        // From bytes, as a read-back reads them: the `.shx` the readers take, when it is a file.
+        let original = match crate::sidecar::shx_at(&shp).unwrap() {
+            crate::sidecar::ShxFound::File(at) => std::fs::read(at).ok(),
+            _ => None,
+        };
+        let (shp_bytes, dbf_bytes) = (std::fs::read(&shp).unwrap(), std::fs::read(shp.with_extension("dbf")).unwrap());
+        let (sliced, _) = crate::io::read_shapefile_slices_with_encoding(
+            &shp_bytes,
+            original.as_deref(),
+            &dbf_bytes,
+            None,
+            None,
+            &name,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(xs(&sliced), want, "{case}, from bytes");
+        // Zipped, with the `.shx` when it is a file.
+        let mut parts = vec![(format!("{name}.shp"), shp_bytes), (format!("{name}.dbf"), dbf_bytes)];
+        parts.extend(original.map(|b| (format!("{name}.shx"), b)));
+        let zip = crate::zip::write(&parts).unwrap();
+        let (zipped, report) = crate::io::read_bytes(&format!("{name}.zip"), &zip).unwrap();
+        assert_eq!(xs(&zipped), want, "{case}, zipped: {:?}", report.messages);
+        assert_eq!(order_note(&report), !followed && parts.len() == 3, "{case}, zipped: {:?}", report.messages);
+    }
+
+    // Zipped, its `.shx` damaged in the archive (its compressed bytes): the archive's damage stops
+    // the read, as any damaged member does, where a loose `.shx` that can't be read is read past.
+    let shp = tmp.path().join("damaged.shp");
+    crate::io::write_path(&ds, &shp).unwrap();
+    let parts: Vec<(String, Vec<u8>)> =
+        ["shp", "shx", "dbf"].iter().map(|e| (format!("damaged.{e}"), std::fs::read(shp.with_extension(e)).unwrap())).collect();
+    let mut zip = crate::zip::write(&parts).unwrap();
+    let word = |zip: &[u8], at: usize| usize::from(u16::from_le_bytes([zip[at], zip[at + 1]]));
+    let header = (0..zip.len() - 30)
+        .find(|&o| zip[o..o + 4] == *b"PK\x03\x04" && zip[o + 30..o + 30 + word(&zip, o + 26)].ends_with(b".shx"))
+        .unwrap();
+    let csize = u32::from_le_bytes(zip[header + 18..header + 22].try_into().unwrap()) as usize;
+    let data = header + 30 + word(&zip, header + 26) + word(&zip, header + 28);
+    zip[data..data + csize].iter_mut().for_each(|b| *b ^= 0x5A);
+    let e = crate::io::read_bytes("damaged.zip", &zip).expect_err("refused").to_string();
+    assert!(e.contains("damaged.shx"), "{e}");
+    // So is a `.shx` packed in a way it isn't read in.
+    let mut zip = crate::zip::write(&parts).unwrap();
+    for (sig, method_at, name_len_at, name_at) in [(*b"PK\x03\x04", 8, 26, 30), (*b"PK\x01\x02", 10, 28, 46)] {
+        let at = (0..zip.len() - name_at)
+            .find(|&o| zip[o..o + 4] == sig && zip[o + name_at..o + name_at + word(&zip, o + name_len_at)].ends_with(b".shx"))
+            .unwrap();
+        zip[at + method_at..at + method_at + 2].copy_from_slice(&12u16.to_le_bytes());
+    }
+    let e = crate::io::read_bytes("damaged.zip", &zip).expect_err("refused").to_string();
+    assert!(e.contains("unsupported compression"), "{e}");
+}
+
+/// A `.shx` read whole goes in the run's record of what it read with its bytes' digest, as the
+/// other parts of a Shapefile read whole do ([`crate::io::shx_whole`], which Publish reads the
+/// original's through too).
+#[test]
+fn a_shx_read_whole_is_recorded_with_its_digest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shp = tmp.path().join("sq.shp");
+    squares(&shp);
+    let capture = crate::provenance::Capture::start();
+    crate::io::read_shapefile_in(&shp, "sq", None).unwrap();
+    let shx: Vec<_> = capture.inputs().into_iter().filter(|i| i.path.ends_with(".shx")).collect();
+    assert_eq!(shx.len(), 1, "{shx:?}");
+    assert!(shx[0].sha256.is_some(), "{shx:?}");
+}
+
+/// A tool's whole read of a Shapefile past the cap is refused for its rows before its spatial index
+/// is built, where its `.shx` counts them: nothing goes in the index cache, where building one for
+/// a read refused anyway would take disk for nothing. Within the budget it reads as before.
+#[test]
+fn a_shapefile_too_large_to_read_whole_is_refused_before_its_index_is_built() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shp = tmp.path().join("pts.shp");
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..200 {
+        ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 0.0))), vec![Value::Int(i64::from(i))]);
+    }
+    crate::io::write_path(&ds, &shp).unwrap();
+    let dir = tmp.path().join("cache");
+    let held = || std::fs::read_dir(&dir).map_or(0, Iterator::count);
+    let rows = 200 * std::mem::size_of::<crate::Feature>() as u64;
+    // Past the cap (a few bytes here), so a tool reads it in place.
+    crate::io::with_max_bytes(64, || {
+        cache::with_index_dir(dir.clone(), || {
+            crate::source::read_budget::with_bytes_for_test(rows - 1, || {
+                let e = crate::io::read_path(&shp).unwrap_err().to_string();
+                assert!(e.contains("whole-read budget"), "{e}");
+            });
+            assert_eq!(held(), 0, "no index built");
+            // Within it, with room for the read's workspace as well as its rows.
+            crate::source::read_budget::with_bytes_for_test(64 << 20, || {
+                assert_eq!(crate::io::read_path(&shp).unwrap().0.features.len(), 200);
+            });
+        })
     });
 }

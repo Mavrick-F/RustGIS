@@ -89,7 +89,7 @@ type Slot = (u64, usize);
 pub(crate) fn order(features: &Features) -> Result<Vec<usize>> {
     let n = features.len();
     let threads = crate::io::conversion_threads(n);
-    let centre_of = |i: usize| features.geometry(i).and_then(|g| centre(&g.extent()));
+    let centre_of = |i: usize| features.row(i).and_then(|f| centre(&f.extent()));
     let mut keys: Vec<Slot> = Vec::new();
     keys.try_reserve_exact(n).map_err(|_| no_memory())?;
     keys.extend((0..n).map(|i| (u64::MAX, i)));

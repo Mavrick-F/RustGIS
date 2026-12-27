@@ -129,6 +129,36 @@ impl OffTheWindow {
     }
 }
 
+/// Who is selecting a background read for a scoped command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundCaller {
+    /// Selects asynchronous source reads and selects additional read workers on native targets.
+    Assistant,
+    /// Selects the reads offered by the relay, including every valid Identify request.
+    Mcp,
+}
+
+/// How a declaration opts into scoped read preparation. Commands are closed to it by default.
+#[derive(Clone, Copy)]
+pub(crate) enum ScopedRead {
+    /// Scoped preparation is unavailable.
+    None,
+    /// MCP selects this read on any target. The Assistant selects it on native targets.
+    Native,
+    /// MCP selects Identify. The Assistant also requires an in-place raster and a non-deferred call.
+    Identify,
+    /// Both callers select spectral reads from rasters read in place.
+    Spectral,
+    /// Both callers select elevation reads from a raster surface read in place.
+    Surface,
+    /// MCP selects a required reread. The Assistant also requires a native target.
+    RasterUnits,
+    /// Both callers select a required ambiguous-area scan on native targets.
+    AmbiguousAreas,
+    /// Both callers select package listing on native targets.
+    Package,
+}
+
 /// Whether a script can run a command on a copy and replay the line on the live session.
 /// The copy can run a line whose results replay takes, or one that changes only state compared by
 /// value, such as a selection or definition query. Layer edits make their own rows on each run.
@@ -181,6 +211,7 @@ pub struct CommandSpec {
     /// whole when it fails, since a plugin may handle the error and go on.
     pub(crate) atomic: bool,
     pub(crate) off_the_window: OffTheWindow,
+    pub(crate) scoped_read: ScopedRead,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) on_a_copy: OnACopy,
 }
@@ -226,6 +257,7 @@ impl CommandSpec {
             transition: None,
             atomic: false,
             off_the_window: OffTheWindow::None,
+            scoped_read: ScopedRead::None,
             #[cfg(not(target_arch = "wasm32"))]
             on_a_copy: OnACopy::No,
         }
@@ -242,6 +274,17 @@ impl CommandSpec {
         self.off_the_window = OffTheWindow::TableEdit { name, handler, read: self.off_the_window.read() };
         self
     }
+    /// Whether this command opted into scoped read preparation.
+    pub(crate) const fn declares_scoped_read(&self) -> bool {
+        !matches!(self.scoped_read, ScopedRead::None)
+    }
+
+    /// Opts into scoped read preparation with the command's worker-selection rule.
+    pub(crate) const fn scoped_read(mut self, rule: ScopedRead) -> Self {
+        self.scoped_read = rule;
+        self
+    }
+
     /// Declares the preparation, label and worker-start fallback for a read before the command.
     pub(crate) const fn read_ahead(mut self, name: &'static str, refuses_without_thread: bool, ahead: cmd::reads::Ahead) -> Self {
         #[cfg(target_arch = "wasm32")]
@@ -1301,6 +1344,10 @@ pub struct Session {
     /// answers: a plugin command there is held to the usual two minutes, whatever longer
     /// `timeout` it declares. The command line, Python, scripts and tests run off any window.
     pub on_window_thread: bool,
+    /// Whether a front end draws the active map live, so its label lock is the one on screen.
+    /// Without one (the command line, Python, a headless server), the first Export Map with Lock
+    /// on keeps its lock for the exports that follow (#5115). Set by the app.
+    pub live_view: bool,
     pub notices: Vec<Notice>,
     /// Counted losses await the outermost guard's cleanup, including failed nested commands.
     /// Runtime-only: never in Project, undo or PutAside, so replacement cannot erase them.
@@ -1423,6 +1470,10 @@ pub struct Session {
     /// Where ArcGIS packages are unpacked ([`Session::set_packages_folder`]); `None` for the
     /// default, the user's documents ([`rustgis_data::dirs::packages_dir`]).
     packages_folder: Option<std::path::PathBuf>,
+    /// The folder chosen for the package being added, by the path it is added by, while that
+    /// add is asked for ([`Session::set_package_folder_for`]). The browser opens none.
+    #[cfg(not(target_arch = "wasm32"))]
+    packages_chosen: std::collections::HashMap<String, std::path::PathBuf>,
     /// The unpacked packages whose left-out parts this session has said, so that adding their
     /// layers one at a time (as the layer picker does) says them once: each by its folder and what
     /// tells the package from another that takes the folder. The browser opens none.
@@ -1658,6 +1709,9 @@ pub struct Session {
     pub(crate) rerun_told: Vec<usize>,
     /// While a plugin command runs again: the errors its earlier runs said, not said again.
     pub(crate) rerun_said: Vec<String>,
+    /// While one command adds several things that each say the same of its parameters
+    /// ([`Session::saying_once`]), what it has said, which isn't said again.
+    pub(crate) said_once: Option<std::collections::HashSet<String>>,
     /// While plugin commands whose downloads are in run again: the downloads they wait for, still
     /// theirs though the commands are out of `plugin_retries` until each has run.
     pub(crate) rerun_requests: Vec<u64>,
@@ -1736,6 +1790,10 @@ pub struct Session {
     /// Full-resolution spectral points read by a script worker, consumed without live file I/O.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) points_ahead: Option<cmd::imagery::PointsAhead>,
+    /// Saved project model snapshots recorded on a worker copy for `model.run` replay (#5877),
+    /// kept separate from `tools_ahead` so tool fallback does not drop model-change guards.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) models_ahead: Option<cmd::workflows::ModelsAhead>,
     /// Trailing `layer.addSql` queries prepared by a script worker past its copy-ahead prefix,
     /// consumed by line number when the live script reaches each line (#4846).
     #[cfg(not(target_arch = "wasm32"))]
@@ -1796,6 +1854,9 @@ pub(crate) struct PendingRun {
     pub(crate) crs_converted: Vec<(String, String)>,
     /// The systems its worker thread asked for, as an export's (`Wrote::crs_used`).
     pub(crate) crs_used: Vec<(String, String)>,
+    /// A selection's rows as it completed, fitted again when it is finished
+    /// ([`cmd::gp::Fitted`]).
+    pub(crate) fitted: Option<cmd::gp::Fitted>,
 }
 
 /// Empties the windows of a project's streamed layers (they are read again from their sources, or
@@ -2121,6 +2182,7 @@ impl Session {
             picked_file_text: false,
             in_place_retried: false,
             on_window_thread: false,
+            live_view: false,
             notices: Vec::new(),
             loss_notices: Vec::new(),
             loss_notice_overflow: Vec::new(),
@@ -2186,6 +2248,8 @@ impl Session {
             auto_cache: false,
             point_scale: None,
             packages_folder: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            packages_chosen: std::collections::HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             packages_said: std::collections::HashSet::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -2276,6 +2340,7 @@ impl Session {
             rerun_landed: Vec::new(),
             rerun_told: Vec::new(),
             rerun_said: Vec::new(),
+            said_once: None,
             rerun_requests: Vec::new(),
             retry_tries: 0,
             retry_run: 0,
@@ -2309,6 +2374,8 @@ impl Session {
             zones_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             points_ahead: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            models_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             sql_ahead: std::collections::VecDeque::new(),
             requests_into: None,
@@ -3129,8 +3196,10 @@ impl Session {
             }
         };
         // Preserve an explicit standalone-table error before classifying a layer selection
-        // or type refusal that ran without that table as its condition target.
-        if matches!(why, cmd::NO_ACTIVE_LAYER | cmd::FEATURE_LAYER_REQUIRED)
+        // or type refusal that ran without that table as its condition target. Export to
+        // PostGIS's "table" is the one it makes, not one of the project's (#5183).
+        if spec.id != "pg.exportLayer"
+            && matches!(why, cmd::NO_ACTIVE_LAYER | cmd::FEATURE_LAYER_REQUIRED)
             && params.get("layer").is_none_or(Value::is_null)
             && params.get("table").is_some_and(|table| !table.is_null())
             && spec.param_keys().is_some_and(|keys| keys.contains(&"table"))
@@ -4410,10 +4479,12 @@ impl Session {
         self.cog_headers_seen = landed;
         for m in &mut self.project.maps {
             for t in m.tiles.iter_mut().filter(|t| t.kind == rustgis_map::tiles::TileKind::Cog) {
+                let anonymous = t.anonymous;
+                let fetch = |u: &str| crate::service_logins::fetch_url(anonymous, u);
                 // The address shown now, while its header is being read, is kept among those shown,
                 // whatever showed it (a dated series added, its project opened).
                 let dated = t.time_url.is_some() || !t.time_urls.is_empty();
-                if dated && cog::info_loading(&t.url) {
+                if dated && cog::info_loading(&fetch(&t.url)) {
                     t.note_shown();
                 }
                 let back = look_back.then_some(t.headers_shown.iter().filter(|u| **u != t.url)).into_iter().flatten();
@@ -4424,7 +4495,7 @@ impl Session {
                     if t.headers_said.iter().any(|f| f == file) || hits.iter().any(|(f, _, _, _): &(String, _, _, _)| f == file) {
                         continue;
                     }
-                    let Some(info) = cog::info_landed(address) else { continue };
+                    let Some(info) = cog::info_landed(&fetch(address)) else { continue };
                     hits.push((file.to_string(), cmd::layer::cog_tile_where(t, address), info, cog::split(address).1));
                 }
                 for (file, shown, info, look) in hits {
@@ -4436,7 +4507,8 @@ impl Session {
                     // read, or landed since this look (said on the next).
                     let (said, now) = (&t.headers_said, &t.url);
                     t.headers_shown.retain(|u| {
-                        !said.iter().any(|f| f == cog::split(u).0) && (u == now || cog::info_loading(u) || cog::info_landed(u).is_some())
+                        !said.iter().any(|f| f == cog::split(u).0)
+                            && (u == now || cog::info_loading(&fetch(u)) || cog::info_landed(&fetch(u)).is_some())
                     });
                 }
             }
@@ -4666,6 +4738,16 @@ impl Session {
     pub fn notify(&mut self, text: impl Into<String>, error: bool) {
         use rustgis_data::diagnostics::Severity;
         self.notice(text.into(), if error { Severity::Error } else { Severity::Info });
+    }
+
+    /// Runs `run` saying each notice that isn't a loss or an error once, however many times it
+    /// is given.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn saying_once<R>(&mut self, run: impl FnOnce(&mut Session) -> R) -> R {
+        let outer = self.said_once.replace(Default::default());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
+        self.said_once = outer;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     /// A notice about a file or database write that has committed, not a pending delivery or
@@ -5249,8 +5331,8 @@ impl Session {
         }
     }
 
-    /// Says, once, the legends just read that give a class a code or a text (#5196), which are kept
-    /// and not drawn.
+    /// Says, once, the legends just read that give a class a text (#5196), which is kept and not
+    /// drawn.
     pub(crate) fn say_class_texts_undrawn(&mut self, legends: usize) {
         let count = u32::try_from(legends).unwrap_or(u32::MAX);
         self.notify_counted(Some(rustgis_data::loss::LossCode::DroppedLegendDetail), crate::project::CLASS_TEXTS_UNDRAWN, count);
@@ -5365,6 +5447,14 @@ impl Session {
             return;
         }
         let error = severity == rustgis_data::diagnostics::Severity::Error;
+        // Errors and losses are never left out: they are counted.
+        if !error
+            && loss.is_none()
+            && let Some(said) = &mut self.said_once
+            && !said.insert(text.as_str().to_string())
+        {
+            return;
+        }
         if let Some(held) = &mut self.held_notices {
             // Every one: the queue cuts what it keeps when they are relayed, after it has counted them.
             held.push(Notice {
@@ -5778,7 +5868,8 @@ impl Session {
         if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
             self.mark_unsaved();
         }
-        let kept = self.keep_read_rows(&mut cur);
+        let mut kept = self.keep_read_rows(&mut cur);
+        kept.extend(self.keep_drawn_geometry(&cur));
         let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.redo.push((
             cur,
@@ -5827,7 +5918,8 @@ impl Session {
         if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
             self.mark_unsaved();
         }
-        let kept = self.keep_read_rows(&mut cur);
+        let mut kept = self.keep_read_rows(&mut cur);
+        kept.extend(self.keep_drawn_geometry(&cur));
         let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.undo.push((
             cur,
@@ -6029,6 +6121,30 @@ impl Session {
             l.touch_geometry();
         }
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// After undo or redo swaps the project: the layers that have the geometry they had before the
+    /// swap, the same shapes in the same rows at the same revision in the same coordinate system,
+    /// as when the step changed values alone. Their geometry isn't marked changed, so what drawing
+    /// made of it (projected and simplified copies, boxes) is kept, the newer copies `before`'s
+    /// layer holds taken; what drawing makes of values is keyed by the rows, which the swap
+    /// changed. Rasters and layers read in place ([`Self::keep_read_rows`]) aren't among them.
+    /// Returns their instance ids.
+    fn keep_drawn_geometry(&mut self, before: &Project) -> Vec<u64> {
+        let mut kept = Vec::new();
+        for l in self.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).filter(|l| l.raster.is_none() && !l.is_streamed()) {
+            let id = l.instance_id();
+            if let Some(old) = before.maps.iter().flat_map(|m| &m.layers).find(|o| o.instance_id() == id)
+                && old.raster.is_none()
+                && old.geometry_rev == l.geometry_rev
+                && old.dataset.coord_crs() == l.dataset.coord_crs()
+                && old.dataset.features.shares_geometry(&l.dataset.features)
+            {
+                l.adopt_cache(old);
+                kept.push(id);
+            }
+        }
+        kept
     }
 
     /// After undo or redo swaps the project: a layer read in place whose source reads as it did
@@ -6354,6 +6470,47 @@ impl Session {
         }
         let named = std::env::var_os(rustgis_data::dirs::PACKAGES_ENV).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
         named.or_else(|| self.packages_folder.clone()).or_else(rustgis_data::dirs::packages_dir)
+    }
+
+    /// Sets the folder the package added by the path `package` is unpacked in, chosen by the user
+    /// (Ask Where to Unpack Packages); `None` for the folder every other package goes to
+    /// ([`Session::packages_folder`]). The caller sets it to ask for one add, and clears it after:
+    /// the add's read takes the folder when it is asked for, so a later choice doesn't move it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_package_folder_for(&mut self, package: &str, folder: Option<std::path::PathBuf>) {
+        let key = self.package_key(package);
+        match folder {
+            Some(folder) => self.packages_chosen.insert(key, folder),
+            None => self.packages_chosen.remove(&key),
+        };
+    }
+
+    /// `package` as `layer.addData` reads it now: a relative one from the project's folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn package_key(&self, package: &str) -> String {
+        let params = serde_json::json!({"path": package});
+        self.command_paths("layer.addData", &params)["path"].as_str().unwrap_or(package).to_string()
+    }
+
+    /// The folder set for `package` ([`Session::set_package_folder_for`]), for an add that waits
+    /// before it is asked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn package_folder_chosen(&self, package: &str) -> Option<std::path::PathBuf> {
+        self.packages_chosen.get(&self.package_key(package)).cloned()
+    }
+
+    /// Where the package added by the path `package` is unpacked: `RUSTGIS_PACKAGES_DIR`, else the
+    /// folder chosen for it ([`Session::set_package_folder_for`]), else
+    /// [`Session::packages_folder`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn packages_folder_for(&self, package: &str) -> Option<std::path::PathBuf> {
+        // A test's own folders, whatever this computer's `RUSTGIS_PACKAGES_DIR` names.
+        #[cfg(test)]
+        if let Some(own) = self.package_folder_chosen(package).or_else(|| self.packages_folder.clone()) {
+            return Some(own);
+        }
+        let named = std::env::var_os(rustgis_data::dirs::PACKAGES_ENV).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+        named.or_else(|| self.package_folder_chosen(package)).or_else(|| self.packages_folder())
     }
 
     /// Says the folders left from unpacking ArcGIS packages that couldn't be removed by any

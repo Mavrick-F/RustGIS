@@ -186,6 +186,10 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
             let mut title_row = 0.0;
             // The lines a justified text spreads to its box's right edge (#5198), by index.
             let mut spread = Vec::new();
+            // The looks a marked text's lines are drawn in (#5198), by index; none for the rest.
+            let mut looks = Vec::new();
+            // Those of what its wrap left off past the most lines drawn.
+            let mut rest = Vec::new();
             // `fits`: how many of its lines the element draws, when it decides that itself.
             let (s, size, face, align, spacing, title, broken, fits, block) = match &e.kind {
                 ElementKind::Text {
@@ -205,14 +209,16 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     case,
                     outline,
                     fill,
+                    markup,
                     ..
-                } if rustgis_map::layout::text_shows(*color, *fill, *outline) => {
+                } if rustgis_map::layout::text_shows(*color, *fill, *outline) || *markup && marked_shows(t, *fill) => {
                     let style = text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing)
                         .with_block(*valign, *line_spacing)
                         .justified(*justify);
                     // Its lines as they are drawn: in its case, a wrapped text's broken to its box.
                     let s;
-                    (s, spread) = drawn_lines(expand(t, layout, info, first), *case, *wrap, e.w, *size, style);
+                    let filled = |t: &str| expand(t, layout, info, first);
+                    DrawnText { s, spread, looks, rest } = drawn_text(t, *markup, filled, *case, *wrap, e.w, *size, style);
                     (
                         s,
                         *size as f32,
@@ -306,6 +312,13 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 ElementKind::Text { outline: Some(o), .. } if o.color.a() > 0 => o.in_range().width as f32 * 1.33 * ppp / 2.0,
                 _ => 0.0,
             };
+            // Whether a part of a marked text in a colour of its own (none, the text's) has ink.
+            let shows = |own: Option<Rgba>| match &e.kind {
+                ElementKind::Text { color, fill, outline, markup: true, .. } => {
+                    rustgis_map::layout::text_shows(own.unwrap_or(*color), *fill, *outline)
+                }
+                _ => true,
+            };
             let lines = s.lines();
             let (mut cut, mut left_out, mut below_box, mut past_limit, mut off_page) = (false, 0, false, false, false);
             for (i, line) in lines.enumerate() {
@@ -316,7 +329,10 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 // A line not drawn is only looked at for a letter, as a wrapped text tells its
                 // ink ([`crate::report::wrap_lines`]): a long text isn't shaped past its box.
                 if !drawn {
-                    if line.chars().any(|c| !c.is_whitespace()) {
+                    let inked = |(part, look): (&str, rustgis_map::layout::MarkLook)| shows(look.color) && !part.trim().is_empty();
+                    // The wrap stops at the line past the limit, so what shows after it counts there.
+                    let goes_on = i + 1 == looks.len() && rest.iter().any(|look| shows(look.color));
+                    if Line::new(line, looks.get(i)).parts().any(inked) || goes_on {
                         (cut, left_out) = (true, left_out + 1);
                         if i < 200 {
                             below_box = true;
@@ -326,17 +342,26 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     }
                     continue;
                 }
-                let ink = text::styled_bounds(line, px, face, spacing * 1.33 * ppp);
+                let line = Line::new(line, looks.get(i));
+                let spaced = spacing * 1.33 * ppp;
+                let ink = line.bounds(px, face, spaced);
+                let pieces = (spread.get(i) == Some(&true)).then(|| spread_line(line, r.width(), px, face, spaced)).flatten();
+                // What of it shows, which a part in a clear colour doesn't.
+                let seen = match &pieces {
+                    _ if looks.is_empty() => ink,
+                    Some(pieces) => spread_bounds(pieces, px, face, spaced, shows),
+                    None => line.bounds_of(px, face, spaced, shows),
+                };
                 // A spread line's ink ends on its box's right edge.
-                let spreads = spread.get(i) == Some(&true) && spread_pieces(line, r.width(), px, face, spacing * 1.33 * ppp).is_some();
-                off_page |= ink.is_some_and(|ink| {
+                let to_edge = pieces.is_some() && looks.is_empty();
+                off_page |= ink.zip(seen).is_some_and(|(ink, seen)| {
                     let left = match align {
                         TextAlign::Left => r.x(),
                         TextAlign::Center => r.x() + (r.width() - ink.width()) / 2.0 - ink.left(),
                         TextAlign::Right => r.right() - ink.width() - ink.left(),
                     };
-                    let right = if spreads { r.width() } else { ink.right() };
-                    let (l, rt, t, b) = (ink.left() - stroke, right + stroke, ink.top() - stroke, ink.bottom() + stroke);
+                    let right = if to_edge { r.width() } else { seen.right() };
+                    let (l, rt, t, b) = (seen.left() - stroke, right + stroke, seen.top() - stroke, seen.bottom() + stroke);
                     let mut corners = [
                         tiny_skia::Point::from_xy(left + l, cy + t),
                         tiny_skia::Point::from_xy(left + rt, cy + t),
@@ -599,6 +624,42 @@ pub(super) fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
             if fill.a() == 0 && (outline.a() == 0 || !(width.is_finite() && *width > 0.0)) =>
         {
             None
+        }
+        // A curve reaches as far as its stroke's sides along it, and its heads' tips and wings.
+        ElementKind::Line { width, head, points, .. } if !points.is_empty() => {
+            let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+            let c = rustgis_map::layout::curve_drawn(points, (e.x, e.y, e.w, e.h), 1.0, width, *head);
+            // As wide as it is drawn: 96 points to an inch.
+            let w = width / PT_PER_MM;
+            let mut reach = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            let mut add = |(x, y): (f64, f64), r: f64, (ux, uy): (f64, f64)| {
+                for (px, py) in [(x - r * uy, y + r * ux), (x + r * uy, y - r * ux)] {
+                    reach = (reach.0.min(px), reach.1.min(py), reach.2.max(px), reach.3.max(py));
+                }
+            };
+            for s in c.shaft.windows(2) {
+                let (dx, dy) = (s[1].0 - s[0].0, s[1].1 - s[0].1);
+                let len = dx.hypot(dy);
+                if len > 0.0 {
+                    add(s[0], w / 2.0, (dx / len, dy / len));
+                    add(s[1], w / 2.0, (dx / len, dy / len));
+                }
+            }
+            // Its joins are round: where the stroke turns, a side of its circle is outside the turn
+            // when it is ahead of the stretch before and behind the one after.
+            for s in c.shaft.windows(3) {
+                let along = |(ux, uy): (f64, f64), i: usize| ux * (s[i + 1].0 - s[i].0) + uy * (s[i + 1].1 - s[i].1);
+                for (ux, uy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    if along((ux, uy), 0) >= 0.0 && along((ux, uy), 1) <= 0.0 {
+                        add((s[1].0 + ux * w / 2.0, s[1].1 + uy * w / 2.0), 0.0, (ux, uy));
+                    }
+                }
+            }
+            for (tip, way) in c.heads {
+                add(tip, 0.0, way);
+                add((tip.0 - way.0 * c.head_len, tip.1 - way.1 * c.head_len), (c.head_len * 0.45).max(w), way);
+            }
+            reach.0.is_finite().then_some(reach)
         }
         ElementKind::Line { width, dir, head, .. } => {
             // A head is a triangle as wide as 0.45 of its length either side of the line (at least

@@ -44,7 +44,10 @@ pub(crate) mod label_report;
 pub mod labels;
 pub mod layer;
 pub mod layer_copy;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod layer_picks;
 pub mod layout;
+mod missing_codes;
 pub mod navigate;
 pub mod nldi;
 pub mod notebook;
@@ -79,6 +82,7 @@ pub mod stac_area;
 pub mod stac_bands;
 pub mod stac_download;
 pub mod stac_mosaic;
+pub mod stac_script;
 pub mod surface;
 pub mod symbology_copy;
 pub mod table_stats;
@@ -162,6 +166,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(stac_area::commands());
     v.extend(stac_bands::commands());
     v.extend(stac_download::commands());
+    v.extend(stac_script::commands());
     v.extend(stac_mosaic::commands());
     v.extend(portals::commands());
     v.extend(catalogs::commands());
@@ -271,6 +276,24 @@ pub(crate) fn say_crs_note(s: &mut Session, text: &str) {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn saved_target(layer: &str, table: &str) -> String {
     if layer == table { layer.to_string() } else { format!("{layer}: {table}") }
+}
+
+/// What a save to `target`'s table says of the `n` features whose heights or measures it left out,
+/// as the table holds none, or only its `z` or its `m`, or (both true) one of the two in each row.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn saved_zm_note(n: usize, (z, m): (bool, bool), target: &str) -> Option<rustgis_data::loss::Note> {
+    let (what, holds) = match (z, m) {
+        (true, true) => ("Z or M values (heights or measures)", "one of the two in each row"),
+        (true, false) => ("M values (measures)", "x, y and heights only"),
+        (false, true) => ("Z values (heights)", "x, y and measures only"),
+        (false, false) => ("Z or M values (heights or measures)", "x and y only"),
+    };
+    (n > 0).then(|| {
+        rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedZm,
+            format!("{target}: {n} feature(s) had {what}, which weren't saved and stay in the project's layer: the table holds {holds}"),
+        )
+    })
 }
 
 /// An opaque colour under `k`: absent `None`, null `Some(None)`, `"#RRGGBB"` `Some(Some(colour))`;

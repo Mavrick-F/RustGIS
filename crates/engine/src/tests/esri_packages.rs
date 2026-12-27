@@ -1038,7 +1038,7 @@ fn a_package_inside_a_package_named_in_a_list_is_said_and_not_unpacked() {
     assert!(!dir.0.join("Packages/nested").exists());
 }
 
-/// Only a package's datasets are named in a list: another file is refused, not added whole,
+/// Only a file with layers of its own takes a list: another is refused, not added whole,
 /// and no read-ahead is started for it.
 #[test]
 fn layers_for_a_file_that_is_not_a_package_are_refused() {
@@ -1050,7 +1050,7 @@ fn layers_for_a_file_that_is_not_a_package_are_refused() {
     let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
     assert!(!ahead.reads(), "a non-package file given \"layers\" must not start a read-ahead");
     let error = s.run("layer.addData", &p).unwrap_err();
-    assert!(error.contains("\"layers\" names datasets of an ArcGIS package; add a layer of any other file with \"layer\""), "{error}");
+    assert!(error.contains("for any other file, add each layer with \"layer\""), "{error}");
     assert!(s.map().layers.is_empty());
 }
 

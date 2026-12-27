@@ -88,6 +88,7 @@ pub fn geoparquet_known(known: &crate::sync::Known<'_>, path: &Path, synced: &Sy
 /// [`geoparquet`], with any digests of `ds` made before: `known`, of `ds` itself.
 fn geoparquet_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known<'_>>) -> Result<Published> {
     let _lock = source_lock(path)?;
+    super::refuse_heights(ds, path, crate::ZmHeld::Neither)?;
     let unchanged = || -> Result<()> {
         refuse_link(path, path)?;
         let changed = synced.files.changed(path)?;
@@ -1663,7 +1664,7 @@ mod tests {
         let fields = [Field::new("name", FieldType::Text), Field::new("n", FieldType::Integer)];
         let layout = ParquetLayout { version: GeoParquetVersion::V2_0, covering: None, spatial_order: Some(false) };
         let utm = crate::raster::Crs::from_epsg(26915).unwrap();
-        let (bytes, _, _) = write_features_laid(layout, GeometryType::Point, &fields, utm, Vec::new(), &mut |add| {
+        let (bytes, _, _) = write_features_laid(layout, GeometryType::Point, &fields, utm.into(), Vec::new(), &mut |add| {
             add(&rows[..3])?;
             add(&rows[3..])
         })

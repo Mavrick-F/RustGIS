@@ -146,6 +146,8 @@ pub enum DrawCmd {
     /// which layer, so panning and zooming never draw the scene again for its tiles (#635).
     /// The archive revision binds later live tile acquisition to this scene's credits.
     LiveTiles {
+        /// The layer's place in the map's tile layers, which its notices are kept under.
+        index: u32,
         name: String,
         spec: rustgis_tiles::Spec,
         opacity: f32,
@@ -171,7 +173,8 @@ impl DrawCmd {
             DrawCmd::Points { origin, instances } => DrawCmd::Points { origin: *origin, instances: Arc::clone(instances) },
             DrawCmd::Extrusion { .. } => return None,
             DrawCmd::Tiles { origin, tiles } => DrawCmd::Tiles { origin: *origin, tiles: tiles.clone() },
-            DrawCmd::LiveTiles { name, spec, opacity, archive_revision, open_guard } => DrawCmd::LiveTiles {
+            DrawCmd::LiveTiles { index, name, spec, opacity, archive_revision, open_guard } => DrawCmd::LiveTiles {
+                index: *index,
                 name: name.clone(),
                 spec: spec.clone(),
                 opacity: *opacity,

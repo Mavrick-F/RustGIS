@@ -2010,6 +2010,33 @@ fn every_tab_pane_and_dialog_renders() {
 /// Plugins are loaded for the whole process, so the tests that look at them take turns.
 static PLUGINS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Scrolling one tab leaves the others at their first group, and keeps its own place (#5941).
+#[test]
+fn each_ribbon_tab_keeps_its_own_scroll_position() {
+    let _turn = PLUGINS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness();
+    h.set_size(egui::vec2(900.0, 600.0));
+    let open = |h: &mut egui_kittest::Harness<'_, RustGisApp>, tab: &str| {
+        h.state_mut().ui.tab = tab.into();
+        for _ in 0..4 {
+            h.step();
+        }
+    };
+    open(&mut h, "View");
+    h.get_by_label("Scroll the ribbon right").click();
+    for _ in 0..4 {
+        h.step();
+    }
+    let _ = h.get_by_label("Scroll the ribbon left");
+    open(&mut h, "Analyze");
+    let _ = h.get_by_label("Scroll the ribbon right");
+    assert!(h.query_by_label("Scroll the ribbon left").is_none(), "Analyze was never scrolled");
+    // A tab that fits doesn't lose the place of one that doesn't.
+    open(&mut h, "Help");
+    open(&mut h, "View");
+    let _ = h.get_by_label("Scroll the ribbon left");
+}
+
 #[test]
 fn a_ribbon_wider_than_the_window_scrolls_with_arrow_buttons() {
     // A plugin's tab, added or removed by a test running alongside, would change the tab strip.
@@ -4771,7 +4798,7 @@ fn service_features_are_read_in_protocol_buffer_pages() {
         format!("{layer}/query?where=1%3D1&outFields=*&resultOffset={offset}&resultRecordCount=2&orderByFields=OBJECTID&f=pbf")
     };
     let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "supportedQueryFormats": "JSON, geoJSON, PBF",
-        "advancedQueryCapabilities": {"supportsPagination": true}, "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}]})
+        "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true}, "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}]})
     .to_string();
     let server = Server::new(vec![
         Route::new(layer, &described),
@@ -4804,7 +4831,7 @@ fn a_service_layer_from_the_app_comes_in_with_its_services_symbology() {
     use rustgis_ui_egui::rustgis_engine::map::{Renderer, Rgba, symbology::Marker};
     let layer = "/arcgis/rest/services/P/FeatureServer/0";
     let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "supportedQueryFormats": "JSON, geoJSON, PBF",
-        "advancedQueryCapabilities": {"supportsPagination": true}, "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}],
+        "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true}, "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}],
         "drawingInfo": {"renderer": {"type": "simple", "symbol": {"type": "esriSMS", "style": "esriSMSTriangle", "color": [0, 112, 255, 255], "size": 12}},
             "transparency": 40}})
     .to_string();
@@ -5864,9 +5891,9 @@ fn dialogs_can_be_moved() {
     assert!((after.left_top() - (before.left_top() + (to - from))).length() < 2.0, "{before:?} → {after:?}");
 }
 
-/// "Let your Agents Control RustGIS", in the assistant's "Connect my agent" view: ticking it starts the relay,
+/// "Let your Agents Control RustGIS", in the assistant's "Connect my agent" view: clicking it starts the relay,
 /// lets attached agents use files and the network, shows what an agent needs to connect and is
-/// remembered; unticking it stops the relay.
+/// remembered; **Turn Off** stops the relay.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn letting_agents_control_rustgis_starts_the_relay_and_shows_how_to_connect() {
@@ -5880,7 +5907,7 @@ fn letting_agents_control_rustgis_starts_the_relay_and_shows_how_to_connect() {
         }
     }));
     app.run("ui.pane.assistant", json!({"connect": true})).expect("opens the assistant");
-    // A tall window, so the instructions below the checkbox are all laid out.
+    // A tall window, so the instructions below the button are all laid out.
     let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 2000.0)).with_max_steps(64).build_ui_state(
         |ui, app: &mut RustGisApp| {
             let ctx = ui.ctx().clone();
@@ -5892,8 +5919,8 @@ fn letting_agents_control_rustgis_starts_the_relay_and_shows_how_to_connect() {
     h.step();
     h.step();
     assert!(h.state().relay.is_none(), "off until the user turns it on");
-    assert!(h.query_by_label("Add this MCP server to your agent:").is_none(), "nothing to connect to while it's off");
-    // Whether the default port is free decides which path the box takes here: a RustGIS already
+    assert!(h.query_by_label("Copy setup prompt").is_none(), "nothing to connect to while it's off");
+    // Whether the default port is free decides which path the click takes here: a RustGIS already
     // open on this machine may hold it.
     let free = std::net::TcpListener::bind(("127.0.0.1", rustgis_ui_egui::rustgis_assistant::relay::DEFAULT_PORT)).is_ok();
     h.get_by_label("Let your Agents Control RustGIS").click();
@@ -5901,27 +5928,30 @@ fn letting_agents_control_rustgis_starts_the_relay_and_shows_how_to_connect() {
     h.step();
     let last = |key: &str| saved.lock().unwrap().iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone());
     if !free {
-        // The relay couldn't start: the box and the remembered choice go back off.
+        // The relay couldn't start: the remembered choice goes back off.
         assert!(h.state().relay.is_none());
         assert_eq!(last("agents_control").as_deref(), Some("off"), "a failed start isn't remembered as on");
-        assert!(h.query_by_label("Add this MCP server to your agent:").is_none());
+        assert!(h.query_by_label("Copy setup prompt").is_none());
         return;
     }
-    assert!(h.state().relay.is_some(), "ticking the box starts the relay");
+    assert!(h.state().relay.is_some(), "the click starts the relay");
     assert_eq!(last("agents_control").as_deref(), Some("on"), "the choice is remembered");
-    assert!(h.query_by_label("Add this MCP server to your agent:").is_some(), "what an agent needs to connect");
-    assert!(
-        h.query_by_label(if cfg!(windows) {
-            "Or run in PowerShell, for Claude Code or Codex:"
-        } else {
-            "Or run in a POSIX shell, for Claude Code or Codex:"
-        })
-        .is_some()
-    );
-    h.get_by_label("Let your Agents Control RustGIS").click();
+    assert!(h.query_by_label("Copy setup prompt").is_some(), "what an agent needs to connect");
+    h.get_by_label("Detailed instructions").click();
     h.step();
-    assert!(h.state().relay.is_none(), "unticking stops the relay");
+    h.step();
+    for copy in ["Copy Claude Code command", "Copy Codex command"] {
+        assert!(h.query_by_label(copy).is_some(), "{copy}: the commands to run by hand");
+    }
+    h.get_by_label("Back to Connect my agent").click();
+    h.step();
+    h.step();
+    h.get_by_label("Turn Off").click();
+    h.step();
+    h.step();
+    assert!(h.state().relay.is_none(), "turning it off stops the relay");
     assert_eq!(last("agents_control").as_deref(), Some("off"));
+    assert!(h.query_by_label("Let your Agents Control RustGIS").is_some(), "the yes is asked for again");
 }
 
 /// Agents on this computer: the switch and its override can be ticked, and stick.
@@ -5949,9 +5979,14 @@ fn agents_on_this_computer_switches_tick_and_stick() {
     // The first frame loads the assistant's settings and closes the form when they're complete (a
     // key in the environment): open it after that.
     h.step();
-    h.state_mut().assistant.settings = true;
+    h.run();
+    h.get_by_label("Assistant settings").click();
+    h.run();
+    h.get_by_label("Advanced").click();
     // Let the settings layout settle before targeting the checkbox. Its first-frame center can
     // fall below the checkbox on the next frame.
+    h.run();
+    h.get_by_label("Agents on this computer").click();
     h.run();
     h.get_by_label("Let the assistant hand tasks to agents on this computer").click();
     h.step();

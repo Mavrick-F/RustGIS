@@ -52,7 +52,7 @@ geographiclib-rs = { version = "0.2", default-features = false }
 # A5, the equal-area pentagonal DGGS (opengeos/RustGIS#551)
 a5 = "1"
 # H3 hexagons and S2 cells for Generate Tessellation; both pure Rust and build for wasm32
-h3o = { version = "0.11", features = ["geo"] }
+h3o = { version = "0.12", features = ["geo"] }
 s2 = { version = "0.2", default-features = false }
 shapefile = { version = "0.9", features = ["encoding_rs", "yore"] }
 encoding_rs = "0.8"
@@ -88,8 +88,9 @@ weezl = "0.2"
 zstd = { version = "0.14", default-features = false }
 # Coordinate systems and transformations: EPSG, ESRI and IAU tables, datum shifts and grids, in pure
 # Rust (opengeos/RustGIS#2032). From opengeos/terrio until a release after terrio-crs 0.5.0 carries
-# the tables of EPSG v13.108 (PROJ 9.9.1, opengeos/terrio#2264).
-terrio-crs = { git = "https://github.com/opengeos/terrio", rev = "c01faab88911d3a6262ae7848c9f278dae369934", default-features = false }
+# the tables of EPSG v13.108 (PROJ 9.9.1, opengeos/terrio#2264) and datum shifts at a point's
+# height between compound systems (opengeos/terrio#2277).
+terrio-crs = { git = "https://github.com/opengeos/terrio", rev = "b8928481333b707a0b72bd3701fb1b9d9c00ad52", default-features = false }
 base64 = "0.23"
 # Deflate for PDF image streams.
 miniz_oxide = "0.9"
@@ -102,7 +103,7 @@ ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 roxmltree = "0.21"
 # CityGML: where each city object lies in a document, found without building its tree (already in
 # the tree through calamine).
-quick-xml = "0.42"
+quick-xml = "0.43"
 url = "2.5.8"
 # Property tests (dev-dependency): only what generating values and shrinking need.
 proptest = { version = "1", default-features = false, features = ["std"] }

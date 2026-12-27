@@ -1,4 +1,4 @@
-//! Shapefiles read in place: a large `.shp` with its `.dbf`, `.prj` and `.cpg`, a view at a time.
+//! Shapefiles read in place: a large `.shp` with its `.shx`, `.dbf`, `.prj` and `.cpg`, a view at a time.
 //!
 //! Opening builds or reuses a disk-backed R-tree and record directory. Queries use a bounded
 //! SQLite page cache, then read matching shapes and `.dbf` rows by their offsets.
@@ -73,9 +73,14 @@ pub struct ShpSource {
     /// trust: [`BOXES_UNKNOWN`] until a whole read has looked, then [`BOXES_HOLD`] or
     /// [`BOXES_DONT`].
     boxes: AtomicU8,
-    /// The `.shp`'s and the `.dbf`'s versions as opened
+    /// The `.shx` read with it, which orders the records, when there is one.
+    shx: Option<PathBuf>,
+    /// Every spelling of the `.shx`, in the order a reader takes them
+    /// ([`crate::sidecar::Sidecars::spellings_in_order`]).
+    shx_spellings: Vec<PathBuf>,
+    /// The `.shp`'s, the `.dbf`'s and the `.shx`'s versions as opened
     /// ([`FeatureSource::same_as_opened`]).
-    stamps: [Option<Stamp>; 2],
+    stamps: [Option<Stamp>; 3],
     /// The guard it was opened under, checked again at each read ([`crate::open_guard::Kept`]).
     guard: crate::open_guard::Kept,
 }
@@ -90,6 +95,34 @@ struct Stamp {
     modified: std::time::SystemTime,
     #[cfg(unix)]
     identity_and_change: (u64, u64, i64, i64),
+}
+
+/// The refusal of a whole read of the Shapefile at `shp` whose files changed while it was read.
+pub(crate) fn changed_while_read(shp: &Path) -> DataError {
+    DataError::Format(format!(
+        "{}: the Shapefile changed on disk while it was read, so it wasn't read whole; try again once nothing is writing to it",
+        shp.display()
+    ))
+}
+
+/// Refuses a whole read of the Shapefile at `shp` (its layer named `name`) before it is opened,
+/// when its `.shx` lists more shapes than the whole-read budget holds rows for: opening builds its
+/// spatial index, on disk and as large as the shapes are many, which the read would then refuse
+/// anyway ([`super::materialize`]). One without a `.shx` that can be followed gives no count to go
+/// by, and is left to the read.
+pub fn refuse_whole_read_before_open(shp: &Path, name: &str) -> Result<()> {
+    use std::io::Read as _;
+    let crate::sidecar::ShxFound::File(at) = crate::sidecar::shx_at(shp)? else { return Ok(()) };
+    let Ok(mut file) = crate::sidecar::open_shx(&at)? else { return Ok(()) };
+    let Ok(size) = file.metadata().map(|m| m.len()) else { return Ok(()) };
+    let mut header = [0u8; 100];
+    if file.read_exact(&mut header).is_err() {
+        return Ok(());
+    }
+    match crate::sidecar::shx_records(&header, size) {
+        Ok(shapes) => super::refuse_rows_before_open(name, u64::from(shapes)),
+        Err(_) => Ok(()),
+    }
 }
 
 impl Stamp {
@@ -155,7 +188,9 @@ impl ShpSource {
             return Err(bad(format!("{} is missing", dbf.display())));
         }
         // Taken before anything is read, so a file written while it opens is seen as changed.
-        let stamps = [Stamp::of(path), Stamp::of(&dbf)];
+        let shx = crate::sidecar::shx_entry(&files);
+        let shx_spellings = files.spellings_in_order("shx");
+        let stamps = [Stamp::of(path), Stamp::of(&dbf), shx.as_deref().and_then(Stamp::of)];
         let mut notes = crate::loss::Notes::new();
         let table = read_table(&dbf)?;
         // An encoding given for the `.dbf` replaces its `.cpg`, which is then not read.
@@ -170,7 +205,7 @@ impl ShpSource {
         notes.extend(files.duplicates_read_note(|ext| match ext {
             "cpg" => override_name.is_none(),
             "prj" => crs.is_none(),
-            "shx" => false, // The in-place reader builds its index from the .shp.
+            "shx" => true,
             _ => true,
         }));
         let encoding = match override_name {
@@ -206,7 +241,26 @@ impl ShpSource {
         drop(f);
         let index = index::Index::open(path, shp_len, &mut notes)?;
         if table.rows != index.count {
-            notes.push(format!("the .shp holds {} shapes and the .dbf {} rows; rows are matched by position", index.count, table.rows));
+            let matched = if index.by_shx {
+                format!("the .shx lists {} shapes and the .dbf {} rows; rows are matched by the .shx's order", index.count, table.rows)
+            } else {
+                format!("the .shp holds {} shapes and the .dbf {} rows; rows are matched by position", index.count, table.rows)
+            };
+            // Rows past the last shape aren't read; shapes past the last row are kept without
+            // attributes.
+            notes.push(if table.rows > index.count {
+                let left = table.rows - index.count;
+                crate::loss::Note::loss(
+                    crate::loss::LossCode::DroppedFeature,
+                    format!("{matched}: the {left} row(s) past the last shape are left out"),
+                )
+            } else {
+                let bare = index.count - table.rows;
+                crate::loss::Note::loss(
+                    crate::loss::LossCode::DroppedValue,
+                    format!("{matched}: the {bare} shape(s) past the last row have no attributes"),
+                )
+            });
         }
         let prj = if crs.is_none() { files.existing("prj").map(crate::raster::read_prj_file).transpose()?.flatten() } else { None };
         // A system given or in a `.prj` (even one that can't be used, said on its own) isn't one
@@ -261,9 +315,12 @@ impl ShpSource {
         // nothing else frames the layer, so.
         if index.unboxed > 0 {
             let none = if native.is_none() { ", so the layer has no extent" } else { "" };
-            notes.push(format!(
-                "{} shape(s) have no usable bounding box (a coordinate that isn't a number or is out of range, a record that can't be read, or a shape RustGIS doesn't read, such as a multipatch): they're left out of the layer's extent and of reads by area{none}",
-                index.unboxed
+            notes.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedFeature,
+                format!(
+                    "{} shape(s) have no usable bounding box (a coordinate that isn't a number or is out of range, a record that can't be read, or a shape RustGIS doesn't read, such as a multipatch): they're left out of the layer's extent and of reads by area{none}",
+                    index.unboxed
+                ),
             ));
         }
         let extent = native.map_or(Extent::EMPTY, |n| reproject.extent_to_lonlat(&n));
@@ -291,6 +348,7 @@ impl ShpSource {
             indexed: index.indexed(),
             notes,
             zm_dropped: false,
+            crs_block: None,
         };
         // PointZ … MultiPointM: the header's type says every shape carries Z or M values.
         if matches!(shape_type, 11 | 13 | 15 | 18 | 21 | 23 | 25 | 28) {
@@ -299,7 +357,7 @@ impl ShpSource {
         // Points too: each record's own type is read, whatever the header says.
         let boxes = AtomicU8::new(BOXES_UNKNOWN);
         let guard = crate::open_guard::Kept::now();
-        Ok(ShpSource { info, shp: path.to_path_buf(), dbf, index, table, encoding, reproject, boxes, stamps, guard })
+        Ok(ShpSource { info, shp: path.to_path_buf(), dbf, shx, shx_spellings, index, table, encoding, reproject, boxes, stamps, guard })
     }
 }
 
@@ -325,7 +383,7 @@ impl ShpSource {
     }
 
     /// A complete visit of a request's records, or of those numbered `numbered` (from 0, given
-    /// in any order and each visited once, in file order), parsed and given a chunk at a time
+    /// in any order and each visited once, in record order), parsed and given a chunk at a time
     /// ([`FeatureSource::visit_request_chunks`], [`FeatureSource::visit_ids_chunks`]). Only a
     /// whole read looks at the stored boxes.
     fn visit_with(
@@ -376,6 +434,7 @@ impl ShpSource {
         if let Some(check) = check_workspace {
             check(fixed(BUFFER, BUFFER))?;
         }
+        let _guard = self.guard.enter();
         self.guard.check(&self.shp)?;
         self.guard.check(&self.dbf)?;
         let mut shp = Cursor::open(&self.shp)?;
@@ -570,6 +629,7 @@ impl FeatureSource for ShpSource {
             return Ok(Batch { complete: super::stride(0, limit) == 1, ..Batch::default() });
         }
         let bounds = extent.map(|e| [e.min_x as f32, e.min_y as f32, e.max_x as f32, e.max_y as f32]);
+        let _guard = self.guard.enter();
         self.guard.check(&self.shp)?;
         self.guard.check(&self.dbf)?;
         let mut shp = Cursor::open(&self.shp)?;
@@ -710,14 +770,40 @@ impl FeatureSource for ShpSource {
         self.index.unboxed == 0 && self.boxes.load(Relaxed) == BOXES_HOLD
     }
     /// Both files opened as a read opens them, so one gone gives a read's error, then their
-    /// versions ([`Stamp`]) compared with those at opening.
+    /// versions ([`Stamp`]) compared with those at opening, the `.shx`'s too.
     fn same_as_opened(&self) -> Result<bool> {
+        let _guard = self.guard.enter();
         self.guard.check(&self.shp)?;
         self.guard.check(&self.dbf)?;
         drop(crate::provenance::open(&self.shp)?);
         drop(crate::provenance::open(&self.dbf)?);
-        let now = [Stamp::of(&self.shp), Stamp::of(&self.dbf)];
-        Ok(self.stamps.iter().all(Option::is_some) && now == self.stamps)
+        // The `.shx` found at opening, and each spelling a reader would take before it, in the
+        // reader's own order, looked at by name (at most eight): this runs for each drawn layer
+        // on each frame, where listing the folder would cost a read of all of it. Any a reader
+        // would now take instead ([`crate::sidecar::shx_entry`]) is a change.
+        let spellings = || self.shx_spellings.iter();
+        let shx = match &self.shx {
+            Some(shx) => {
+                self.guard.check(shx)?;
+                let usable = std::fs::metadata(shx).is_ok_and(|m| m.is_file());
+                // A file now under a spelling taken first, or under any when this one is no file.
+                let taken_first =
+                    spellings().take_while(|p| !usable || *p != shx).any(|p| p != shx && p.is_file() && !crate::sidecar::same_file(p, shx));
+                !taken_first
+                    && match (std::fs::symlink_metadata(shx), &self.stamps[2], Stamp::of(shx)) {
+                        (Err(_), _, _) => false,
+                        (Ok(_), Some(was), Some(now)) => *was == now,
+                        // No usable `.shx` (a link to nothing, say), as at opening: it still isn't.
+                        // One there without a version is no more trusted than a `.shp` without one.
+                        (Ok(_), None, None) => !usable,
+                        (Ok(_), _, _) => false,
+                    }
+            }
+            // None at opening: one come since, under any spelling a reader takes.
+            None => !spellings().any(|p| p.symlink_metadata().is_ok()),
+        };
+        let [shp, dbf, _] = &self.stamps;
+        Ok(shp.is_some() && dbf.is_some() && shx && Stamp::of(&self.shp) == *shp && Stamp::of(&self.dbf) == *dbf)
     }
     /// Visits located shapes in a spatial request; geometry-less rows belong only to whole reads.
     /// Counts scanned records and checks Cancel before filtering them.
@@ -729,10 +815,19 @@ impl FeatureSource for ShpSource {
         check_workspace: &dyn Fn(usize) -> Result<()>,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(
-            self.visit_rows(&Request { extent: None, limit: usize::MAX, own: None }, None, None, Some(check_workspace), visit)
-                .map(|result| self.finish_visit(result)),
-        )
+        // A .shp or .dbf replaced while its rows are read would mix two files: refused rather
+        // than kept. Compared where the system gives versions; without them it is read as before.
+        let now = || [Stamp::of(&self.shp), Stamp::of(&self.dbf)];
+        let before = now();
+        let read = self
+            .visit_rows(&Request { extent: None, limit: usize::MAX, own: None }, None, None, Some(check_workspace), visit)
+            .and_then(|batch| {
+                if before.iter().all(Option::is_some) && now() != before {
+                    return Err(changed_while_read(&self.shp));
+                }
+                Ok(batch)
+            });
+        Some(read.map(|result| self.finish_visit(result)))
     }
     /// As [`FeatureSource::visit_chunks`], narrowed by the request's box in the file's own system
     /// when it gives one ([`Request::own`]), and each shape's own box tested against it.
@@ -745,7 +840,7 @@ impl FeatureSource for ShpSource {
     fn visits_ids(&self) -> bool {
         true
     }
-    /// The records whose features have these ids (record numbers from 1), in file order.
+    /// The records whose features have these ids (record numbers from 1), in record order.
     fn visit_ids_chunks(&self, ids: &[u64], bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         self.visit_draw_chunks(super::DrawRows::Ids(ids), None, bytes, visit)
     }

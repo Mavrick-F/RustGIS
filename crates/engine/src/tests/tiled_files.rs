@@ -281,6 +281,26 @@ fn a_project_keeps_a_tiled_file_as_a_file_and_reads_it_in_place_again() {
     assert_eq!(rl.preview_ok("test fixture").map(|r| (r.width, r.overview)), Some((512, Some((1024, 1024)))));
 }
 
+/// Reload Data reads a tiled file in place by another route than opening a project does; its
+/// session log entry lists the file and its sidecar all the same (#5265).
+#[test]
+fn reload_data_lists_a_tiled_file_in_the_session_log() {
+    let d = dir("reload-log");
+    let path = checkerboard(&d);
+    std::fs::write(d.join("checks.tif.aux.xml"), "<PAMDataset></PAMDataset>").unwrap();
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    s.run("layer.reloadData", &json!({"layer": "checks"})).unwrap();
+    assert!(raster(&s, "checks").tiled, "reloaded in place");
+    let entry = s.log.entries().filter(|e| e.command == "layer.reloadData").last().unwrap();
+    // The log may shorten the folder (`Session::redacted`).
+    for name in ["checks.tif", "checks.tif.aux.xml"] {
+        let listed: Vec<_> = entry.inputs.iter().filter(|i| i.path.ends_with(name)).collect();
+        assert!(listed.len() == 1 && listed[0].size.is_some(), "{name}: {:?}", entry.inputs);
+    }
+}
+
 /// A geoprocessing tool reads the file, not the overview the layer holds: Zonal Statistics over
 /// the whole image counts each of its 1024 × 1024 pixels.
 #[test]
@@ -1247,7 +1267,12 @@ fn indices_over_a_file_too_large_to_read_whole_run_a_block_at_a_time() {
     let _blocks = BlocksPast::at(900_000);
     // The Assistant asks before a run that writes a file.
     let scope = Scope::assistant(7, std::sync::Arc::new(Live));
-    assert!(matches!(s.review(&scope, &Call::command("raster.index", ndvi.clone())), Outcome::NeedsApproval(_)));
+    let id = s.map().layer_by_name("checks").unwrap().id;
+    for layer in [json!("checks"), json!(id), json!(id.to_string())] {
+        let mut p = ndvi.clone();
+        p["layer"] = layer;
+        assert!(matches!(s.review(&scope, &Call::command("raster.index", p.clone())), Outcome::NeedsApproval(_)), "{p}");
+    }
     // A script step on the app's window thread is refused, with what to do.
     let script = format!("raster.index {ndvi}");
     s.on_window_thread = true;
@@ -1701,10 +1726,20 @@ fn raster_functions_and_resamples_run_a_block_at_a_time() {
             let (before, mark) = (reads(), s.notice_mark());
             // The Assistant asks before a run that writes a file, and only then.
             let scope = crate::policy::Scope::assistant(8, std::sync::Arc::new(Live));
-            match s.review(&scope, &crate::policy::Call::command(command, p.clone())) {
-                crate::policy::Outcome::NeedsApproval(_) => assert!(written, "{why}: the Assistant asks only before a file is written"),
-                crate::policy::Outcome::Allowed => assert!(!written, "{why}: the Assistant asks before a file is written"),
-                crate::policy::Outcome::Refused(e) => panic!("{why}: refused: {e}"),
+            // However the layer is given: by its name, its id, or its id as text.
+            let id = s.map().layer_by_name("checks").unwrap().id;
+            for layer in [json!("checks"), json!(id), json!(id.to_string())] {
+                let mut p = p.clone();
+                p["layer"] = layer;
+                match s.review(&scope, &crate::policy::Call::command(command, p.clone())) {
+                    crate::policy::Outcome::NeedsApproval(_) => {
+                        assert!(written, "{command} {p}: the Assistant asks only before a file is written")
+                    }
+                    crate::policy::Outcome::Allowed => {
+                        assert!(!written, "{command} {p}: the Assistant asks before a file is written")
+                    }
+                    crate::policy::Outcome::Refused(e) => panic!("{command} {p}: refused: {e}"),
+                }
             }
             let got = s.run(command, p).unwrap();
             assert_eq!(reads(), before, "{why}: the file isn't read whole");
@@ -2075,6 +2110,187 @@ fn profiles_run_by_the_app_read_the_file_along_their_lines() {
         assert!(
             said.len() == 1 && said[0].starts_with(&format!("{name}: dem read at the ")) && said[0].contains(why),
             "{command}: {said:?}"
+        );
+    }
+}
+
+/// `profile.alongLine` and `profile.alongSelected` pin the lines resolved when background
+/// read-ahead is prepared (#5854), so changing or clearing the map selection, editing a selected
+/// line's geometry, or running over more than 50 selected lines (including an unplaced line past
+/// the cap) still profiles the original lines with no overview fallback.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_profile_along_lines_keeps_its_selection_when_the_map_selection_changes_during_read_ahead() {
+    let d = dir("5854");
+    const W: u32 = 1025;
+    const H: u32 = 1025;
+    let z = (0..W * H).map(|i| if matches!(i % W, 513 | 514) { 150.0 } else { 100.0 }).collect();
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: 10.0, pixel_height: -10.0 };
+    let r = Raster::new("dem", W, H, vec![z], gt, Crs::from_epsg(32631).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+    let ll = |x: f64, y: f64| {
+        let c = r.transformer().to_lonlat(rustgis_geom::Coord::new(x, y)).unwrap();
+        json!([c.x, c.y])
+    };
+    let at = |col: u32| ll(500_005.0 + 10.0 * f64::from(col), 5_444_875.0);
+    let path = d.join("dem.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let wall_line = json!({"type": "LineString", "coordinates": [at(400), at(600)]});
+    let flat_line = json!({"type": "LineString", "coordinates": [at(50), at(250)]});
+    let route = d.join("route.geojson");
+    let fc = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {}, "geometry": wall_line},
+            {"type": "Feature", "properties": {}, "geometry": flat_line},
+        ]
+    });
+    std::fs::write(&route, fc.to_string()).unwrap();
+
+    let _held = HeldWhole::at(1000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    s.run("layer.addData", &json!({"path": route.display().to_string(), "name": "route"})).unwrap();
+    assert_eq!(raster(&s, "dem").preview_ok("test fixture").unwrap().overview, Some((W, H)));
+    let losses = |s: &Session, mark: u64| {
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let top = |out: &Value| out.get(0).unwrap_or(out)["max"].as_f64().unwrap();
+    let set_sel = |s: &mut Session, name: &str, sel: Vec<usize>| {
+        s.map_mut().layers.iter_mut().find(|l| l.name == name).unwrap().selection = sel;
+    };
+    s.statistics_need_read_ahead(true);
+
+    // Case 1 & 2: disjoint selection change and cleared selection for both commands.
+    for command in ["profile.alongLine", "profile.alongSelected"] {
+        let p = json!({"layer": "dem", "lines": "route", "samples": 2048});
+        for new_sel in [vec![1], Vec::new()] {
+            set_sel(&mut s, "route", vec![0]);
+            let mark = s.notice_mark();
+            let ahead = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap();
+            set_sel(&mut s, "route", new_sel.clone());
+            let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
+            let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
+            assert!(top(&out) > 140.0, "{command} new_sel={new_sel:?}: expected pinned wall row, got {}", top(&out));
+            assert_eq!(losses(&s, mark), Vec::<String>::new(), "{command} new_sel={new_sel:?}");
+        }
+    }
+
+    // Case 3: explicit row: 0 with selection changed to [1].
+    {
+        let p = json!({"layer": "dem", "lines": "route", "row": 0, "samples": 2048});
+        set_sel(&mut s, "route", vec![0]);
+        let mark = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "profile.alongLine", &p).unwrap();
+        set_sel(&mut s, "route", vec![1]);
+        let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
+        let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert!(top(&out) > 140.0, "explicit row: expected pinned wall row, got {}", top(&out));
+        assert_eq!(losses(&s, mark), Vec::<String>::new(), "explicit row");
+    }
+
+    // Case 4: row 0 geometry edited while read is in flight.
+    {
+        let p = json!({"layer": "dem", "lines": "route", "samples": 2048});
+        set_sel(&mut s, "route", vec![0]);
+        let mark = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "profile.alongLine", &p).unwrap();
+        let flat_geom = rustgis_data::Geometry::Line(vec![vec![
+            r.transformer().to_lonlat(rustgis_geom::Coord::new(500_005.0 + 10.0 * 50.0, 5_444_875.0)).unwrap(),
+            r.transformer().to_lonlat(rustgis_geom::Coord::new(500_005.0 + 10.0 * 250.0, 5_444_875.0)).unwrap(),
+        ]]);
+        let l = s.map_mut().layers.iter_mut().find(|l| l.name == "route").unwrap();
+        let mut drops = rustgis_data::ZmDrops::default();
+        l.dataset.features.set_geometry(0, Some(flat_geom), &mut drops);
+        let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
+        let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert!(top(&out) > 140.0, "edited geometry: expected pinned wall row, got {}", top(&out));
+        assert_eq!(losses(&s, mark), Vec::<String>::new(), "edited geometry");
+    }
+
+    // Case 5: profile.alongSelected with 51 selected lines, selection changed to [1] before landing.
+    {
+        let mut features = Vec::with_capacity(51);
+        for i in 0..51u32 {
+            let geom = if i == 0 {
+                wall_line.clone()
+            } else {
+                let y = 5_444_000.0 + f64::from(i) * 20.0;
+                json!({"type": "LineString", "coordinates": [ll(500_500.0, y), ll(502_500.0, y)]})
+            };
+            features.push(json!({"type": "Feature", "properties": {}, "geometry": geom}));
+        }
+        let many = d.join("many.geojson");
+        std::fs::write(&many, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
+        s.run("layer.addData", &json!({"path": many.display().to_string(), "name": "many"})).unwrap();
+        set_sel(&mut s, "many", (0..51).collect());
+        let p = json!({"layer": "dem", "lines": "many", "samples": 2048});
+        let mark = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "profile.alongSelected", &p).unwrap();
+        set_sel(&mut s, "many", vec![1]);
+        let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
+        let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert_eq!(out.as_array().map(Vec::len), Some(50));
+        assert!(top(&out) > 140.0, "51 lines: expected pinned wall row, got {}", top(&out));
+        assert_eq!(losses(&s, mark), Vec::<String>::new(), "51 lines");
+        assert!(
+            s.notices_since(mark).iter().any(|n| {
+                n.loss() == Some(rustgis_data::loss::LossCode::DroppedOverLimit)
+                    && n.text == "Profile Along Selected Lines: the first 50 of the 51 lines are profiled"
+            }),
+            "missing 50-of-51 loss notice: {:?}",
+            s.notices_since(mark).iter().map(|n| (n.loss(), &n.text)).collect::<Vec<_>>()
+        );
+    }
+
+    // Case 6: profile.alongSelected with 50 usable lines + 1 unplaced line at index 50.
+    {
+        let mut ds = rustgis_data::Dataset::new("unplaced_many", rustgis_data::GeometryType::Polyline, vec![]);
+        let ll_coord = |x: f64, y: f64| r.transformer().to_lonlat(rustgis_geom::Coord::new(x, y)).unwrap();
+        for i in 0..50u32 {
+            let geom = if i == 0 {
+                rustgis_data::Geometry::Line(vec![vec![ll_coord(504_005.0, 5_444_875.0), ll_coord(506_005.0, 5_444_875.0)]])
+            } else {
+                let y = 5_444_000.0 + f64::from(i) * 20.0;
+                rustgis_data::Geometry::Line(vec![vec![ll_coord(500_500.0, y), ll_coord(502_500.0, y)]])
+            };
+            ds.push(Some(geom), vec![]);
+        }
+        let robinson = Crs::parse("+proj=robin +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs").unwrap();
+        ds.hold_in(robinson).unwrap();
+        ds.push(
+            Some(rustgis_data::Geometry::Line(vec![vec![
+                rustgis_geom::Coord::new(1_000_000.0, 5_000_000.0),
+                rustgis_geom::Coord::new(1e12, 1e12),
+            ]])),
+            vec![],
+        );
+        s.map_mut().add_dataset(ds);
+        set_sel(&mut s, "unplaced_many", (0..51).collect());
+        let p = json!({"layer": "dem", "lines": "unplaced_many", "samples": 2048});
+        let mark = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "profile.alongSelected", &p).unwrap();
+        set_sel(&mut s, "unplaced_many", vec![1]);
+        let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
+        let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert_eq!(out.as_array().map(Vec::len), Some(50));
+        assert!(top(&out) > 140.0, "unplaced tail: expected pinned wall row, got {}", top(&out));
+        assert_eq!(losses(&s, mark), Vec::<String>::new(), "unplaced tail");
+        assert!(
+            s.notices_since(mark).iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::DroppedOverLimit)),
+            "unexpected over-limit notice for 50 usable lines: {:?}",
+            s.notices_since(mark).iter().map(|n| (n.loss(), &n.text)).collect::<Vec<_>>()
+        );
+        assert!(
+            s.notices_since(mark).iter().any(|n| {
+                n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalculationResult)
+                    && n.text.contains("1 line(s) have a place that can't be given in longitude/latitude, so they get no profile")
+            }),
+            "missing unplaced line notice: {:?}",
+            s.notices_since(mark).iter().map(|n| (n.loss(), &n.text)).collect::<Vec<_>>()
         );
     }
 }
@@ -2921,4 +3137,114 @@ fn mesh_download_reports_overview_only_when_built() {
     assert!(error.to_string().contains("the raster has no surface to mesh"));
     assert!(s.take_gp_files().is_empty());
     assert!(overview_losses(&s, mark).is_empty());
+}
+
+/// An index and a slope give the same cells, bit for bit, and the same notices whether the raster
+/// is held whole or read in blocks, on one thread or several. The raster has a scale and offset
+/// in its sidecar, a last column that repeats its first, and cells without a value at its edge
+/// and where four blocks meet.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn raster_cells_match_held_whole_and_in_blocks() {
+    use rustgis_data::loss::LossCode;
+
+    const W: u32 = 1441;
+    const H: u32 = 515;
+    const MISSING: f32 = -9999.0;
+    let d = dir("cell-operation-edges");
+    let path = d.join("world.tif");
+    let at = |x: u32, y: u32| (y * W + x) as usize;
+    let mut red: Vec<_> = (0..W * H).map(|i| (i % 211 + 1) as f32).collect();
+    red[at(W - 1, 2)] = MISSING;
+    // This sample becomes no-data only when the scale and offset are applied.
+    red[at(383, 511)] = -5000.0;
+    // After PAM scale and offset the first cell is outside the CIgreen domain.
+    red[at(0, 0)] = -3.0;
+    let nir = vec![5.0; red.len()];
+    let blue = vec![0.5; red.len()];
+    let r = Raster::new(
+        "world",
+        W,
+        H,
+        vec![red, nir, blue],
+        GeoTransform { origin_x: -180.125, origin_y: 64.0, pixel_width: 0.25, pixel_height: -0.25 },
+        Crs::LonLat,
+        Some(f64::from(MISSING)),
+        ColorHint::Rgb { alpha: false },
+        "Float32",
+    )
+    .unwrap();
+    assert!(r.repeats_column());
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    std::fs::write(
+        path.with_extension("tif.aux.xml"),
+        "<PAMDataset><PAMRasterBand band=\"1\"><Scale>2</Scale><Offset>1</Offset></PAMRasterBand></PAMDataset>",
+    )
+    .unwrap();
+
+    let run = |command, params: &Value, held_limit, block_limit, threads| {
+        let (_held, _blocks) = (HeldWhole::at(held_limit), BlocksPast::at(block_limit));
+        rustgis_data::threads::within_share(threads, usize::MAX, || {
+            let mut s = Session::new(Project::default());
+            s.run("layer.addData", &json!({"path": path})).unwrap();
+            assert_eq!(raster(&s, "world").tiled, held_limit < 1_000_000);
+            let mark = s.notice_mark();
+            s.run(command, params).unwrap();
+            let result = raster(&s, "out").preview_ok("checking the full-size output").unwrap().clone();
+            let notes = s.notices_since(mark).iter().map(|n| (n.loss(), n.text.clone())).collect::<Vec<_>>();
+            (result, notes)
+        })
+    };
+    for (command, params) in [
+        ("raster.index", json!({"layer":"world", "index":"ci", "green":1, "nir":2, "name":"out"})),
+        ("raster.function", json!({"layer":"world", "function":"slope", "band":1, "name":"out"})),
+    ] {
+        let (want, want_notes) = run(command, &params, 10_000_000, 1_000_000, 1);
+        assert_eq!(
+            (want.width, want.height, want.nodata, want.extent(), want.crs),
+            (W, H, Some(f64::from(rustgis_analysis::rasterops::NODATA)), r.extent(), Crs::LonLat)
+        );
+        let values = &want.bands[0].data;
+        assert!(!want_notes.iter().any(|(_, note)| note.contains("scaled onto the no-data value")));
+        assert_eq!(values[at(W - 1, 2)].to_bits(), rustgis_analysis::rasterops::NODATA.to_bits());
+        assert_eq!(values[at(383, 511)].to_bits(), rustgis_analysis::rasterops::NODATA.to_bits());
+        if command == "raster.index" {
+            assert_eq!(values[at(1, 0)].to_bits(), 0.0_f32.to_bits());
+            assert_eq!(values[0].to_bits(), rustgis_analysis::rasterops::NODATA.to_bits());
+            assert!(
+                want_notes.iter().any(|(code, note)| *code == Some(LossCode::DroppedValue) && note.contains("1 cell")),
+                "{want_notes:?}"
+            );
+        } else {
+            assert!(want.is_valid(values[at(384, 512)]));
+            assert!(
+                want_notes.iter().any(|(_, note)| note.contains("3907 output cells") && note.contains("13 output cells")),
+                "{want_notes:?}"
+            );
+        }
+        for threads in [1, 2, 4] {
+            let same = |got: &Raster, how| {
+                assert_eq!(
+                    (got.width, got.height, got.transform, got.nodata, got.extent(), got.crs),
+                    (want.width, want.height, want.transform, want.nodata, want.extent(), want.crs)
+                );
+                let differ = got.bands[0].data.iter().zip(values.iter()).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                assert_eq!(differ, 0, "{command}, {how}, {threads} threads");
+            };
+            if threads > 1 {
+                let (got, notes) = run(command, &params, 10_000_000, 1_000_000, threads);
+                same(&got, "held whole");
+                assert_eq!(notes, want_notes);
+            }
+            let (got, mut notes) = run(command, &params, 1000, 900_000, threads);
+            same(&got, "in blocks");
+            // A held layer reports the scale loss when it is added, one read in place when the
+            // command reads it.
+            let scaled = notes
+                .iter()
+                .position(|(code, note)| *code == Some(LossCode::DroppedValue) && note.contains("scaled onto the no-data value"));
+            notes.remove(scaled.unwrap_or_else(|| panic!("{command}, {threads} threads: {notes:?}")));
+            assert_eq!(notes, want_notes, "{command}, {threads} threads");
+        }
+    }
 }
