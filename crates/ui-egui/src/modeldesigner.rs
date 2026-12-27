@@ -2017,7 +2017,10 @@ fn pick_input(app: &mut RustGisApp, i: usize, name: String) {
     let missing = &app.mb.missing_nodes;
     let renamed = missing.renamed.contains_key(&node.id) && node.layer.as_deref().is_some_and(|old| old.trim().eq_ignore_ascii_case(&name));
     let mut confirmation = None;
-    if app.session.map().layers.iter().filter(|l| l.name.eq_ignore_ascii_case(&name)).nth(1).is_some() {
+    if app.session.map().layers.iter().filter(|l| l.name.eq_ignore_ascii_case(&name)).nth(1).is_some()
+        || (rustgis_engine::project::find_table(&app.session.project.tables, &name).is_some()
+            && app.session.map().layer_by_name(&name).is_some())
+    {
         app.mb.log(input_recovery(app, &name, renamed), LogKind::Error);
         return;
     }
@@ -3350,6 +3353,17 @@ mod tests {
         pick_input(&mut app, 0, "Towns".into());
         assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
         assert!(app.mb.log.iter().any(|(line, _)| line.contains("unique layer")));
+    }
+
+    #[test]
+    fn picking_a_name_shared_with_a_table_keeps_the_current_input() {
+        let mut app = places_model();
+        let table = rustgis_engine::data::Dataset::new("Rivers", GeometryType::Point, vec![]);
+        app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+        open(&mut app, Some("Places")).unwrap();
+        pick_input(&mut app, 0, "Rivers".into());
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+        assert!(app.mb.log.iter().any(|(line, _)| line.contains("standalone table")), "{:?}", app.mb.log);
     }
 
     #[test]

@@ -34533,6 +34533,32 @@ fn web_tool_refuses_a_renamed_input_that_would_become_a_step_output() {
 }
 
 #[test]
+fn web_tool_exports_renamed_graph_inputs_and_checks_tool_ports() {
+    let mut s = world();
+    let graph = json!({
+        "nodes":[{"id":"i","kind":"input","layer":"Cities"},{"id":"b","kind":"tool","tool":"buffer","params":{"distance":10}}],
+        "edges":[{"from":"i","fromPort":"out","to":"b","toPort":"input"}]
+    });
+    s.run("model.new", &json!({"name":"Zones","graph":graph})).unwrap();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    let out = std::env::temp_dir().join(format!("rustgis_web_tool_rename_{}.rgistool", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    s.run("share.webTool", &json!({"model":"Zones","path":out.to_string_lossy()})).unwrap();
+    let exported: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(exported["steps"][0]["params"]["input"], "Towns");
+
+    // An unwired bare "%1" on a tool layer port is refused before exporting.
+    let unwired = json!({
+        "nodes":[{"id":"b","kind":"tool","tool":"buffer","params":{"input":"%1","distance":10}}],
+        "edges":[]
+    });
+    s.run("model.new", &json!({"name":"UnwiredRef","graph":unwired})).unwrap();
+    let error = s.run("share.webTool", &json!({"model":"UnwiredRef"})).unwrap_err();
+    assert!(error.contains("step output"), "{error}");
+}
+
+#[test]
 fn layer_rename_many_port_round_trips_literal_names_in_steps_and_files() {
     let mut s = world();
     let graph = json!({

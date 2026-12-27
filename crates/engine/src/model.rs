@@ -408,6 +408,7 @@ pub(crate) fn follow_layer_rename(
     unchecked: &mut usize,
     rename: &mut impl FnMut(&mut String),
 ) -> usize {
+    let mut renamed_graph = false;
     if let Some(graph) = &mut model.graph {
         for node in &mut graph.nodes {
             if node.kind != ModelNodeKind::Input {
@@ -416,13 +417,22 @@ pub(crate) fn follow_layer_rename(
             let Some(layer) = &mut node.layer else { continue };
             // Match validation, but preserve the exact spelling on ambiguous inputs.
             if layer.trim() == layer.as_str() {
+                let before = layer.clone();
                 rename(layer);
+                renamed_graph |= *layer != before;
             } else {
                 let mut name = layer.trim().to_owned();
                 rename(&mut name);
                 if name != layer.trim() {
                     *layer = name;
+                    renamed_graph = true;
                 }
+            }
+        }
+        if renamed_graph {
+            let steps = graph_to_steps(graph);
+            if !steps.is_empty() {
+                model.steps = steps;
             }
         }
     }
@@ -752,9 +762,8 @@ pub struct GraphDropped {
     pub params: usize,
 }
 
-/// The ID used to match inline graph connections, also when checking
-/// which capabilities a saved command requires.
-pub(crate) fn inline_node_id(id: &str) -> &str {
+/// The ID used to match inline graph connections.
+fn inline_node_id(id: &str) -> &str {
     let id = id.trim();
     id.char_indices().nth(MAX_NODE_ID).and_then(|(end, _)| id.get(..end)).unwrap_or(id)
 }
@@ -1484,16 +1493,63 @@ pub fn to_file(name: &str, g: &ModelGraph) -> Value {
     file
 }
 
-/// Web tools have only steps. A graph input named like a step output
-/// cannot be published as that output without changing the selected data.
+/// Web tools have only steps. A graph input wired to a tool port or an unwired
+/// tool layer parameter named like a step output cannot be published without
+/// changing the selected data.
 pub(crate) fn check_web_tool_inputs(graph: &ModelGraph) -> Result<(), String> {
-    let wired: HashSet<_> = graph.edges.iter().map(|e| e.from.as_str()).collect();
+    let err =
+        |name: &str| Err(format!("Web tools read '{name}' as a step output. Rename the input layer and save the model before sharing it."));
+    let tool_ports: HashSet<(&str, &str)> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.kind == ModelNodeKind::Tool)
+        .flat_map(|n| input_ports(n).into_iter().map(move |p| (n.id.as_str(), p.id)))
+        .collect();
+    let wired_to_tool: HashSet<&str> =
+        graph.edges.iter().filter(|e| tool_ports.contains(&(e.to.as_str(), e.to_port.as_str()))).map(|e| e.from.as_str()).collect();
+    let wired_ports = wired_port_pairs(graph);
     for node in &graph.nodes {
-        if node.kind == ModelNodeKind::Input
-            && wired.contains(node.id.as_str())
-            && let Some(name) = node.layer.as_deref().filter(|name| step_reference(name).is_some())
-        {
-            return Err(format!("Web tools read '{name}' as a step output. Rename the input layer and save the model before sharing it."));
+        match node.kind {
+            ModelNodeKind::Input => {
+                if wired_to_tool.contains(node.id.as_str())
+                    && let Some(name) = node.layer.as_deref().filter(|name| step_reference(name).is_some())
+                {
+                    return err(name);
+                }
+            }
+            ModelNodeKind::Tool => {
+                let Some(obj) = node.params.as_object() else { continue };
+                let check_val = |value: &Value, many: bool| -> Result<(), String> {
+                    match value {
+                        Value::String(name) if step_reference(name).is_some() => err(name),
+                        Value::Array(items) if many => {
+                            if let Some(name) = items.iter().filter_map(Value::as_str).find(|s| step_reference(s).is_some()) {
+                                return err(name);
+                            }
+                            Ok(())
+                        }
+                        _ => Ok(()),
+                    }
+                };
+                if let Some(spec) = tool_of(node) {
+                    for p in spec.params {
+                        let Some((_, many)) = port_kind(p.kind) else { continue };
+                        if wired_ports.contains(&(node.id.as_str(), p.name)) {
+                            continue;
+                        }
+                        if let Some(value) = obj.get(p.name) {
+                            check_val(value, many)?;
+                        }
+                    }
+                } else {
+                    for (key, value) in obj {
+                        if !wired_ports.contains(&(node.id.as_str(), key.as_str())) {
+                            check_val(value, true)?;
+                        }
+                    }
+                }
+            }
+            ModelNodeKind::Output => {}
         }
     }
     Ok(())
@@ -1849,5 +1905,34 @@ mod tests {
         assert!(report.ok);
         assert!(report.nodes.iter().all(|n| n.status == "done"));
         assert_eq!(report.error, None);
+    }
+
+    #[test]
+    fn web_tool_input_check_covers_tool_ports_and_unwired_params() {
+        // An input named "%1" connected only to an output node does not enter any step, so sharing allows it.
+        let output_only = graph_from_json(&json!({
+            "nodes": [
+                {"id": "i1", "kind": "input", "layer": "%1"},
+                {"id": "o1", "kind": "output", "name": "Keep"},
+                {"id": "t1", "kind": "tool", "tool": "buffer", "params": {"input": "Points", "distance": 10}}
+            ],
+            "edges": [{"from": "i1", "fromPort": "out", "to": "o1", "toPort": "in"}]
+        }))
+        .unwrap();
+        assert!(check_web_tool_inputs(&output_only).is_ok());
+
+        // An unwired bare "%1" on a tool layer port is refused, while a padded " %1 " stays literal.
+        let unwired_ref = graph_from_json(&json!({
+            "nodes": [{"id": "t1", "kind": "tool", "tool": "buffer", "params": {"input": "%1", "distance": 10}}],
+            "edges": []
+        }))
+        .unwrap();
+        assert!(check_web_tool_inputs(&unwired_ref).unwrap_err().contains("step output"));
+        let unwired_padded = graph_from_json(&json!({
+            "nodes": [{"id": "t1", "kind": "tool", "tool": "merge", "params": {"inputs": [" %1 "]}}],
+            "edges": []
+        }))
+        .unwrap();
+        assert!(check_web_tool_inputs(&unwired_padded).is_ok());
     }
 }

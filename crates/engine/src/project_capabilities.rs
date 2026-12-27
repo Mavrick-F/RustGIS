@@ -3546,25 +3546,10 @@ fn command_needs_layer_lists(id: &str, params: &Value) -> bool {
     if id == "model.new" && inline_steps_uses(params, &step_needs_layer_lists) {
         return true;
     }
-    if matches!(id, "model.run" | "model.new" | "model.save") {
-        let Some(graph) = params.get("graph") else { return false };
-        let Some(nodes) = graph.get("nodes").and_then(Value::as_array).filter(|n| n.len() <= crate::model::MAX_NODES) else { return false };
-        let Some(edges) = graph.get("edges").and_then(Value::as_array).filter(|e| e.len() <= crate::model::MAX_EDGES) else { return false };
-        // An edge can use either the original ID or the normalized one.
-        fn id(v: &Value) -> Option<&str> {
-            v.as_str().map(crate::model::inline_node_id)
-        }
-        return wired_lists(
-            nodes
-                .iter()
-                .filter(|n| n.get("kind").and_then(Value::as_str) == Some("input"))
-                .filter_map(|n| Some((id(n.get("id")?)?, n.get("layer")?.as_str()?))),
-            nodes
-                .iter()
-                .filter(|n| n.get("kind").and_then(Value::as_str) == Some("tool"))
-                .filter_map(|n| Some((id(n.get("id")?)?, n.get("tool")?.as_str()?))),
-            edges.iter().filter_map(|e| Some((id(e.get("from")?)?, id(e.get("to")?)?, e.get("toPort")?.as_str()?))),
-        );
+    if matches!(id, "model.run" | "model.new" | "model.save")
+        && let Some(graph) = params.get("graph")
+    {
+        return crate::model::graph_from_json(graph).is_ok_and(|g| graph_needs_layer_lists(&g));
     }
     false
 }
@@ -3572,9 +3557,11 @@ fn command_needs_layer_lists(id: &str, params: &Value) -> bool {
 fn step_needs_layer_lists(id: &str, params: &Value) -> bool {
     params.as_object().is_some_and(|p| {
         p.iter().any(|(key, value)| {
-            let output = value.as_str().and_then(crate::model::step_reference).is_some();
+            // Single references, padded references and semicolon lists containing
+            // a reference all differ from older readers on multi-layer ports.
+            let text_ref = value.as_str().is_some_and(|s| s.split(';').any(|part| crate::model::step_reference(part.trim()).is_some()));
             let list = value.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string));
-            (output || list) && takes_list(id, key)
+            (text_ref || list) && takes_list(id, key)
         })
     })
 }
@@ -6076,6 +6063,24 @@ mod tests {
             assert_eq!(normalized.edges.len(), 1);
             assert_eq!(model_capabilities(&[], Some(&normalized)), ["model-layer-lists"]);
             assert!(requires("model-layer-lists", "model.run", json!({"graph":inline})));
+        }
+
+        // A discarded malformed node with the same ID must not hide a retained list destination.
+        let duplicate_id = json!({
+            "nodes": [
+                {"id": "i", "kind": "input", "layer": "First;Second"},
+                {"id": "m", "kind": "tool", "tool": "buffer", "x": "bad"},
+                {"id": "m", "kind": "tool", "tool": "merge"}
+            ],
+            "edges": [{"from": "i", "fromPort": "out", "to": "m", "toPort": "inputs"}]
+        });
+        assert!(requires("model-layer-lists", "model.run", json!({"graph": duplicate_id})));
+
+        // Text lists containing a step reference (or padded reference) now stay literal on list ports.
+        for literal in ["%1;Countries", " %1 "] {
+            let step = [ModelStep { tool: "merge".into(), params: json!({"inputs": literal}) }];
+            assert_eq!(model_capabilities(&step, None), ["model-layer-lists"], "{literal}");
+            assert!(requires("model-layer-lists", "model.new", json!({"steps": step})), "{literal}");
         }
     }
 
