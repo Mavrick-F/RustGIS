@@ -2262,6 +2262,22 @@ impl<F: Fn() -> bool + Send + Sync> crate::progress::Probe for StopWhen<F> {
 /// not read whole, while the folder is still held, and nothing is left behind (#6016).
 #[test]
 fn cancel_stops_the_wait_for_the_unpack_folder() {
+    struct SignalWait {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+    impl crate::progress::Probe for SignalWait {
+        fn cancelled(&self) -> bool {
+            self.stop.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+        fn wait(&self, _: &'static str) {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    }
     let tmp = tempfile::tempdir().unwrap();
     let idx = tmp.path().join("idx");
     let shp_path = tmp.path().join("sq.shp");
@@ -2271,27 +2287,28 @@ fn cancel_stops_the_wait_for_the_unpack_folder() {
     cache::with_index_dir(idx.clone(), || {
         let held = cache::directory_lock(&idx.join("zip-shp")).unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (wait_tx, wait_rx) = std::sync::mpsc::channel::<()>();
         let (back, read_back) = std::sync::mpsc::channel::<()>();
         let pressed = stop.clone();
         let holder = std::thread::Builder::new()
             .spawn(move || {
-                // Cancel pressed once the read is waiting; the folder let go once it is back, or
-                // after a while for a wait that never looks at Cancel.
-                std::thread::sleep(std::time::Duration::from_millis(200)); // test-wait: Cancel pressed once the read waits for the lock
+                // Press Cancel only after the read has entered the lock-wait loop; hold the lock
+                // until the read returns, bounded so a wait ignoring Cancel still finishes.
+                let entered = wait_rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(); // test-wait: waits for the read to hit the lock wait
                 pressed.store(true, std::sync::atomic::Ordering::Relaxed);
                 let waited_out = read_back.recv_timeout(std::time::Duration::from_secs(10)).is_err(); // test-wait: bounds a wait that ignores Cancel
                 drop(held);
-                waited_out
+                (entered, waited_out)
             })
             .unwrap();
         let read = {
-            let flag = stop.clone();
-            let _probe =
-                crate::progress::install(Some(std::sync::Arc::new(StopWhen(move || flag.load(std::sync::atomic::Ordering::Relaxed)))));
+            let probe = SignalWait { stop: stop.clone(), entered: std::sync::Mutex::new(Some(wait_tx)) };
+            let _probe = crate::progress::install(Some(std::sync::Arc::new(probe)));
             read_in_place(&zip_path, Some(true))
         };
         let _ = back.send(());
-        let waited_out = holder.join().unwrap();
+        let (entered, waited_out) = holder.join().unwrap();
+        assert!(entered, "the read never entered the lock wait");
         assert!(matches!(read, Err(crate::DataError::Cancelled)), "{:?}", read.map(|r| r.len()));
         assert!(!waited_out, "the read waited for the folder past Cancel");
         assert_eq!(unpacked(&idx), 0);
@@ -2356,9 +2373,9 @@ fn a_picked_layer_is_the_only_shapefile_unpacked() {
     };
     let zip_path = tmp.path().join("two.zip");
     std::fs::write(&zip_path, members(&a_shp)).unwrap();
-    let read = |pick: Option<&str>| {
+    let read = |pick: Option<&str>, stream: Option<bool>| {
         let file = crate::provenance::open(&zip_path).unwrap();
-        let stream_opts = crate::io::ZipStreamOptions { stream: Some(true), stream_above: 100_000, pick };
+        let stream_opts = crate::io::ZipStreamOptions { stream, stream_above: 100_000, pick };
         crate::io::read_zip_layers_file_in_place(&zip_path, &file, &crate::io::CsvOptions::default(), None, stream_opts)
     };
     let said = |reads: &[crate::io::ZipLayerRead]| -> Vec<String> {
@@ -2374,13 +2391,69 @@ fn a_picked_layer_is_the_only_shapefile_unpacked() {
     cache::with_index_dir(idx.clone(), || {
         // Room for one copy, not two.
         unpack::with_limits(3 << 19, u64::MAX, || {
-            let both = read(None).unwrap();
+            let both = read(None, Some(true)).unwrap();
             assert_eq!(said(&both), ["unpacked a", "whole walk b"]);
             drop(both);
-            let picked = read(Some("B")).unwrap();
+            let picked = read(Some("B"), Some(true)).unwrap();
             assert_eq!(said(&picked), ["unpicked a", "unpacked walk b"]);
             assert_eq!(unpacked(&idx), 1);
         });
+        // Even below the unpack threshold, an unpicked Shapefile is skipped rather than parsed
+        // whole, while zip-wide notes stay on the first layer.
+        let with_note = {
+            let (a_dbf, b_shp, b_shx, b_dbf) = (part(&a, "dbf"), part(&b, "shp"), part(&b, "shx"), part(&b, "dbf"));
+            zip_entries(&[
+                ("d/a.shp", &a_shp),
+                ("d/a.dbf", &a_dbf),
+                ("d/walk b.shp", &b_shp),
+                ("d/walk b.shx", &b_shx),
+                ("d/walk b.dbf", &b_dbf),
+                ("d/extra.zip", b"not-a-zip"),
+            ])
+        };
+        std::fs::write(&zip_path, with_note).unwrap();
+        let small_picked = read(Some("B"), None).unwrap();
+        assert_eq!(said(&small_picked), ["unpicked a", "whole walk b"]);
+        assert!(
+            matches!(
+                small_picked.first(),
+                Some(crate::io::ZipLayerRead::Unpicked { notes, .. })
+                    if notes.iter().any(|n| n.text.contains("extra.zip"))
+            ),
+            "zip-wide note kept on first unpicked layer"
+        );
+        // Cancel stops validating an unpicked Shapefile's members between chunks.
+        let mut big_ds = Dataset::new("big", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for i in 0..4_000 {
+            big_ds.push(Some(Geometry::Point(Coord::new(i as f64, 0.0))), vec![crate::Value::Int(i)]);
+        }
+        let big = tmp.path().join("big.shp");
+        crate::io::write_path(&big_ds, &big).unwrap();
+        let (big_shp, big_dbf, b_shp, b_shx, b_dbf) =
+            (part(&big, "shp"), part(&big, "dbf"), part(&b, "shp"), part(&b, "shx"), part(&b, "dbf"));
+        assert!(big_shp.len() > 64 << 10, "spans multiple zip check windows");
+        std::fs::write(
+            &zip_path,
+            zip_entries(&[
+                ("d/big.shp", &big_shp),
+                ("d/big.dbf", &big_dbf),
+                ("d/walk b.shp", &b_shp),
+                ("d/walk b.shx", &b_shx),
+                ("d/walk b.dbf", &b_dbf),
+            ]),
+        )
+        .unwrap();
+        // 5 entries: 5 `wanted` + 1 post-entries + 5 ambiguity checks = 11 before `check(&big_shp)`;
+        // 13 lets `check` start `big.shp` (check 12) and its first window (13), cancelling on window 2 (14).
+        let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(13), ..Default::default() });
+        let cancelled = {
+            let _probe = crate::progress::install(Some(probe.clone()));
+            read(Some("B"), Some(true))
+        };
+        assert!(matches!(cancelled, Err(crate::DataError::Cancelled)), "{:?}", cancelled.map(|r| r.len()));
+        assert_eq!(probe.checks.load(std::sync::atomic::Ordering::Relaxed), 14);
+        assert_eq!(unpacked(&idx), 0);
+
         // A member of one not picked fails its checksum: refused, as when it was unpacked.
         let crc = crate::zip::crc32(&a_shp).to_le_bytes();
         let mut damaged = members(&a_shp);
@@ -2390,7 +2463,7 @@ fn a_picked_layer_is_the_only_shapefile_unpacked() {
             damaged[i] ^= 0x01;
         }
         std::fs::write(&zip_path, damaged).unwrap();
-        let err = read(Some("walk b")).map(|_| ()).expect_err("damaged").to_string();
+        let err = read(Some("walk b"), Some(true)).map(|_| ()).expect_err("damaged").to_string();
         assert!(err.contains("checksum"), "{err}");
     });
 }
@@ -2439,6 +2512,9 @@ fn a_reopened_zip_without_room_says_what_it_needs_and_where() {
     cache::with_index_dir(idx.clone(), || {
         let refused = crate::dirs::with_disk_space((10 << 20, 100 << 20), || ShpSource::open_zip_member(&zip_path, "sq.shp", None, None));
         let said = refused.err().map(|e| e.to_string()).unwrap_or_default();
+        #[cfg(unix)]
+        let at = std::fs::canonicalize(idx.join("zip-shp")).unwrap().display().to_string();
+        #[cfg(not(unix))]
         let at = idx.join("zip-shp").display().to_string();
         assert!(
             said.contains(&format!(" MiB in {at}, on a disk with 10 MiB free")) && said.contains("it needs ") && said.contains("make room"),

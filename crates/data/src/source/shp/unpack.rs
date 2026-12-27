@@ -175,11 +175,18 @@ pub(super) fn create_workspace(need: u64) -> Result<Arc<UnpackWorkspace>, Unpack
     let unusable = |e: io::Error| fallback(format!("{} can't be used ({e})", root.display()));
     // Another RustGIS may hold the folder while it clears gigabytes: asked again, so Cancel ends
     // the wait.
+    let mut waited = false;
     let directory = loop {
         crate::progress::check().map_err(|_| UnpackError::Cancelled)?;
         match try_directory_lock(&root).map_err(unusable)? {
             Some(directory) => break directory,
-            None => std::thread::sleep(LOCK_RETRY),
+            None => {
+                if !waited {
+                    crate::progress::wait("Waiting for another unpack…");
+                    waited = true;
+                }
+                std::thread::sleep(LOCK_RETRY);
+            }
         }
     };
     let at = directory.root.display();

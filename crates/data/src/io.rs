@@ -8386,9 +8386,9 @@ fn read_zip_budget(file_name: &str, bytes: &[u8], crs: Option<Crs>, budget: &mut
 pub enum ZipLayerRead {
     Whole(Box<LayerRead>),
     Streamed(Box<ZipStreamedLayer>),
-    /// A Shapefile that would be unpacked but isn't the layer picked
-    /// ([`ZipStreamOptions::pick`]): its members checked, never unpacked or read. Its name, and
-    /// what the zip says of itself when this is its first layer.
+    /// A Shapefile that isn't the layer picked ([`ZipStreamOptions::pick`]): its members checked,
+    /// never unpacked or read. Its name, and what the zip says of itself when this is its first
+    /// layer.
     Unpicked {
         name: String,
         notes: crate::loss::Notes,
@@ -8421,7 +8421,7 @@ pub struct ZipStreamedLayer {
 pub struct ZipStreamOptions<'a> {
     pub stream: Option<bool>,
     pub stream_above: u64,
-    /// The one layer wanted ([`picks_layer`]): no other Shapefile is unpacked.
+    /// The one layer wanted ([`picks_layer`]): no other Shapefile is unpacked or read.
     pub pick: Option<&'a str>,
 }
 
@@ -8728,8 +8728,8 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     #[cfg(target_arch = "wasm32")]
     let only: Option<String> = None;
     let wanted = |n: &str| {
-        let other = |o: &String| stem(n) != *o || !matches!(ext_of(n).as_str(), "shp" | "shx" | "dbf" | "prj" | "cpg" | "cst");
-        if crate::progress::check().is_err() || only.as_ref().is_some_and(other) {
+        let not_a_part = |o: &String| stem(n) != *o || !matches!(ext_of(n).as_str(), "shp" | "shx" | "dbf" | "prj" | "cpg" | "cst");
+        if crate::progress::check().is_err() || only.as_ref().is_some_and(not_a_part) {
             return false;
         }
         if !is_resource_fork(n) && n.split('/').any(|part| part.to_ascii_lowercase().ends_with(".gdb")) {
@@ -8787,7 +8787,10 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     // member was inflated whole, without holding it.
     let check = |entry: &crate::zip::Entry| {
         let mut left = inflated.get();
-        let checked = crate::zip::check(archive.reader(), entry, &mut left).map_err(archive_error);
+        let checked = crate::zip::check(archive.reader(), entry, &mut left).map_err(|e| match e {
+            DataError::Format(why) => archive_error(why),
+            other => other,
+        });
         inflated.set(left);
         checked
     };
@@ -8914,7 +8917,6 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ctx) = in_place
             && ctx.stream_opts.pick.is_some_and(|want| !picks_layer(&name, want))
-            && ctx.stream_opts.unpacks(shp.size, dbf.size, shx.as_ref().map(|e| e.size))
         {
             for part in [Some(&shp), Some(&dbf), shx.as_ref(), prj_entry.as_ref(), cpg_entry.as_ref()].into_iter().flatten() {
                 check(part)?;

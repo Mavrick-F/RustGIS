@@ -5490,10 +5490,11 @@ fn carry_file_wide(reads: &mut [rustgis_data::io::LayerRead], file_wide: Vec<(Op
     }
 }
 
-/// Adds a local zip's layers: those read whole as [`add_picked`] adds them, and each Shapefile
-/// unpacked to be read in place as an open source ([`add_source_with`]), saved by the zip's path
-/// and its member's name (never the private folder it was unpacked into). They all go in through
-/// [`add_stacked`], in the zip's order, so they stack, group and are listed as one read of the zip.
+/// Adds a local zip's layers: those read whole and each Shapefile unpacked to be read in place as
+/// an open source ([`add_source_with`]), saved by the zip's path and its member's name (never the
+/// private folder it was unpacked into). When every layer was read whole it delegates to
+/// [`add_picked`]; otherwise they all go in through [`add_stacked`], in the zip's order, so they
+/// stack, group and are listed as one read of the zip.
 #[cfg(not(target_arch = "wasm32"))]
 fn add_picked_zip(
     s: &mut Session,
@@ -5509,7 +5510,7 @@ fn add_picked_zip(
         return add_picked(s, p, file_name, whole, false, Vec::new(), zoom);
     }
     // What the zip says of itself (members skipped and the like) is said once, whichever layers
-    // are added. The layers are kept in the zip's order (`unpacked`: whether each was unpacked).
+    // are added. The layers are kept in the zip's order (`order`: whether each was unpacked).
     let prefix = format!("{file_name}: ");
     let (mut wide, mut names, mut unpacked, mut whole, mut order) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for read in reads {
