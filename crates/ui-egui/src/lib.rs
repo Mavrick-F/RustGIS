@@ -582,6 +582,9 @@ pub const SHORTCUT_FILE_MAX_BYTES: usize = keymap::MAX_PREF_BYTES + keymap::MAX_
 /// Starts the name of a file the web shell's tool file picker put in the inbox: it goes to the
 /// Tools pane's file parameter, not onto the map.
 pub const TOOL_FILE_PICK: &str = "\u{1}toolfile:";
+/// A browser file handle, scoped to one form parameter.
+#[cfg(target_arch = "wasm32")]
+pub const WORKER_PICK: &str = "\u{1}workerfile:";
 
 // The options of a GeoParquet export (`share.exportLayer`) that Export Features passes on.
 use rustgis_engine::cmd::share::PARQUET_KEYS;
@@ -1116,6 +1119,11 @@ pub struct Services {
     /// …and runs one tool in its in-memory `/work` folder, putting the new files and printed
     /// lines in the slot. The desktop app runs tools through the `geolibre` program instead.
     pub geolibre_run: Option<Box<dyn Fn(rustgis_engine::cmd::gp::ExternalRun, Slot<rustgis_engine::cmd::gp::ExternalOutput>)>>,
+    /// Dispatch a packet and file handles to a dedicated analysis worker.
+    #[cfg(target_arch = "wasm32")]
+    pub analysis_run: Option<fn(Vec<u8>, Vec<(&'static str, u32)>, Slot<Result<Vec<u8>, String>>, Slot<String>)>,
+    #[cfg(target_arch = "wasm32")]
+    pub analysis_cancel: Option<fn()>,
     /// Downloads a URL into the slot (the browser's fetch; the desktop downloads on a thread).
     pub fetch: Option<Box<dyn Fn(&str, Slot<Result<Vec<u8>, String>>)>>,
     /// Makes an HTTP request (the AI assistant's calls to its model) and puts the response, of any
@@ -3832,6 +3840,16 @@ impl RustGisApp {
                 Some(marker) if !name.is_empty() => marker.apply(self, bytes),
                 _ => Ok(Value::Null),
             };
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(name) = name.strip_prefix(WORKER_PICK) {
+            if let Some((_, key)) = self.ui.pending_tool_file.take().filter(|(t, _)| self.gp.tool == Some(*t))
+                && let Ok(token) = <[u8; 4]>::try_from(bytes)
+            {
+                self.gp.handles.insert(key, u32::from_le_bytes(token));
+                self.gp.values.insert(key, name.to_string());
+            }
+            return Ok(Value::Null);
         }
         if let Some(name) = name.strip_prefix(TOOL_FILE_PICK) {
             panes::received_file(self, name, bytes);

@@ -9,6 +9,7 @@ description = "RustGIS L2: geoprocessing tools (buffer, clip, dissolve, hull, jo
 workspace = true
 
 [dependencies]
+csv = { workspace = true }
 rustgis-geom = { workspace = true }
 rustgis-data = { workspace = true }
 geo = { workspace = true }

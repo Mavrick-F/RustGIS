@@ -3,6 +3,10 @@ use serde_json::{Value, json};
 
 use crate::{Project, RunResult, Session, sample};
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/transit_tools.rs"]
+mod transit_tools;
+
 #[path = "tests/layout_page_noted.rs"]
 mod layout_page_noted;
 

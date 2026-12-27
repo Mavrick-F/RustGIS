@@ -1001,7 +1001,7 @@ Approximated means data was kept as a close stand-in for the original.
 
 A travel time was worked out with something assumed: streets with no usable speed limit were given their class's usual speed, or a timetable's clock changes aren't known for its time zone.
 
-**Where you see it:** Service Area and OD Cost Matrix in Minutes over lines with no speed, or with a one-way value that isn't understood.
+**Where you see it:** Service Area and OD Cost Matrix in Minutes over lines with no speed, or with a one-way value that isn't understood; Streets From OpenStreetMap; the Transit tools.
 
 **What to do:** Add the missing speeds to the streets, or check journeys on the days the clocks change against the operator's timetable.
 

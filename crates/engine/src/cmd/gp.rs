@@ -774,6 +774,21 @@ pub fn plugin_start(s: &mut Session, tool: &str, params: &Value) -> Result<Plugi
         let (said, lost) = inputs.said();
         Ok((job, full_ids(&inputs.loaded), said, lost))
     })?;
+    let id = register_run(s, spec, resolved, params, &continuation, (full_ids, said, lost));
+    Ok(PluginRun { id, tool: spec.id, job, continuation })
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub mod worker;
+
+fn register_run(
+    s: &mut Session,
+    spec: &rustgis_analysis::ToolSpec,
+    resolved: &Value,
+    params: &Value,
+    continuation: &crate::policy::Continuation,
+    (full_ids, said, lost): (FullIds, Vec<String>, Vec<LossMessage>),
+) -> u64 {
     // What reading its inputs said (a streamed or converted input's notes, a raster's held
     // overview for a file read in place), said now: the run's result is the plugin's own.
     if !said.is_empty() {
@@ -801,7 +816,7 @@ pub fn plugin_start(s: &mut Session, tool: &str, params: &Value) -> Result<Plugi
     if s.plugin_runs.len() > MAX_ASYNC_RUNS {
         s.plugin_runs.remove(0);
     }
-    Ok(PluginRun { id, tool: spec.id, job, continuation })
+    id
 }
 
 /// Whether a run from [`plugin_start`] still waits for its result: opening or creating a
@@ -930,7 +945,7 @@ pub struct ToolRun {
 /// What a [`ToolRun`] made, for [`tool_complete`].
 pub struct ToolDone {
     inputs: Vec<rustgis_data::provenance::Fingerprint>,
-    result: Result<rustgis_analysis::ToolResult, String>,
+    pub(crate) result: Result<rustgis_analysis::ToolResult, String>,
     full_ids: FullIds,
     /// The coordinate systems its thread converted through ([`crate::PendingRun::crs_converted`]).
     crs_converted: Vec<(String, String)>,
@@ -4703,6 +4718,19 @@ impl Inputs for MapInputs<'_> {
     fn table_names(&self) -> Vec<String> {
         self.snap.tables.iter().map(|t| t.dataset.name.clone()).collect()
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_input(&self, path: &str, what: &str) -> Result<std::fs::File, String> {
+        if path.is_empty() {
+            return Err(format!("{what} is required"));
+        }
+        let file = std::fs::File::open(path).map_err(|e| format!("{what} '{path}' can't be opened: {e}"))?;
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(format!("{what}: choose a regular file"));
+        }
+        Ok(file)
+    }
+
     fn vector_to_pmtiles(
         &self,
         dataset: &Dataset,

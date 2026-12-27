@@ -3457,8 +3457,20 @@ fn toolbox_levels(
 // ---------------------------------------------------------------------------------------------
 // Geoprocessing
 
+#[cfg(target_arch = "wasm32")]
+struct WorkerRun {
+    id: u64,
+    tool: &'static str,
+    output: crate::Slot<Result<Vec<u8>, String>>,
+    progress: crate::Slot<String>,
+}
+
 #[derive(Default)]
 pub struct GpForm {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) handles: HashMap<&'static str, u32>,
+    #[cfg(target_arch = "wasm32")]
+    worker: Option<WorkerRun>,
     pub tool: Option<&'static str>,
     pub values: HashMap<&'static str, String>,
     /// The standalone table picked for an input, by its id (names can repeat); the input's value
@@ -3737,6 +3749,25 @@ fn take<T>(slot: &crate::Slot<T>) -> Option<T> {
 
 /// Picks up what the browser's GeoLibre runner finished: the tool list, or a tool run.
 pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(job) = &app.gp.worker {
+        use rustgis_engine::cmd::gp;
+        let (id, tool) = (job.id, job.tool);
+        if !gp::plugin_waiting(&app.session, id) {
+            if let Some(cancel) = app.services.analysis_cancel {
+                cancel();
+            }
+            app.gp.worker = None;
+        } else if let Some(packet) = take(&job.output) {
+            app.gp.worker = None;
+            let mark = app.session.notice_mark();
+            let result = packet.and_then(|p| gp::worker::decode(&p));
+            let r = gp::plugin_complete(&mut app.session, id, result).and_then(|_| app.finish_gp(id));
+            finished(app, tool, r, mark);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
     if let Some(r) = app.gp.web_load.as_ref().and_then(take) {
         app.gp.web_load = None;
         match r.and_then(|json| rustgis_engine::cmd::gp::external_load_manifests(&json)) {
@@ -3929,6 +3960,8 @@ impl GpForm {
         self.values.clear();
         self.tables.clear();
         self.files.clear();
+        #[cfg(target_arch = "wasm32")]
+        self.handles.clear();
         self.drafts.clear();
         self.last = None;
         let Some(spec) = tool.and_then(rustgis_engine::analysis::tool) else { return };
@@ -4497,6 +4530,9 @@ pub(crate) fn layer_for_param<'a>(
     spec: &'a rustgis_engine::analysis::ToolSpec,
     param_name: &str,
 ) -> Option<&'a rustgis_engine::analysis::ParamSpec> {
+    if spec.id == "transitAccess" && param_name == "weightField" {
+        return spec.params.iter().find(|p| p.name == "destinations");
+    }
     spec.params
         .iter()
         .filter(|p| {
@@ -4636,8 +4672,8 @@ fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysi
                     if builtin { json!(id) } else { json!(id.to_string()) }
                 }
                 (ParamKind::Number, _) => tool_form_number(spec.id, p.name, v),
-                // A file picked in the browser goes with its contents.
-                (ParamKind::Path, _) if app.gp.files.get(p.name).is_some_and(|(n, _)| n == v) => {
+                // Plugin commands take the selected contents in JSON.
+                (ParamKind::Path, _) if !builtin && app.gp.files.get(p.name).is_some_and(|(n, _)| n == v) => {
                     use base64::Engine;
                     let bytes = app.gp.files.get(p.name).map(|(_, b)| b.as_slice()).unwrap_or_default();
                     json!({"name": v, "data": base64::engine::general_purpose::STANDARD.encode(bytes)})
@@ -4650,6 +4686,24 @@ fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysi
         }
     }
     let params = Value::Object(params);
+    #[cfg(target_arch = "wasm32")]
+    if builtin
+        && rustgis_engine::cmd::gp::worker::supports(spec.id)
+        && let Some(run) = app.services.analysis_run
+    {
+        match rustgis_engine::cmd::gp::worker::start(&mut app.session, spec.id, &params) {
+            Ok((id, packet)) => {
+                let output = crate::Slot::default();
+                let progress = crate::Slot::default();
+                let files = app.gp.handles.iter().filter(|(k, _)| params.get(**k).is_some()).map(|(&k, &v)| (k, v)).collect();
+                run(packet, files, output.clone(), progress.clone());
+                app.gp.worker = Some(WorkerRun { id, tool: spec.id, output, progress });
+                app.gp.last = None;
+            }
+            Err(e) => app.gp.last = Some((false, vec![e])),
+        }
+        return;
+    }
     if rustgis_engine::cmd::gp::is_geolibre_tool(spec) && app.services.geolibre_run.is_some() {
         // The browser's runner is asynchronous: start it, and `poll_geolibre` finishes.
         match rustgis_engine::cmd::gp::external_start(&mut app.session, spec.id, &params) {
@@ -4806,6 +4860,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         let running = app.gp.web_run.is_some() || app.gp.plugin_run.is_some();
         #[cfg(not(target_arch = "wasm32"))]
         let running = running || app.gp.tool_run.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let running = running || app.gp.worker.is_some();
         if running {
             run_status(app, ui, t);
             ui.add_space(8.0);
@@ -5200,6 +5256,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let hint = match p.kind {
                     _ if plugin_param.as_ref().is_some_and(|d| d.kind == "folder") => tl!("folder path"),
                     ParamKind::Number => tl!("number"),
+                    ParamKind::Path if cfg!(target_arch = "wasm32") => tl!("Browse"),
                     ParamKind::Path => tl!("file path"),
                     ParamKind::SaveFile { .. } if cfg!(target_arch = "wasm32") => tl!("File name"),
                     ParamKind::SaveFile { .. } => tl!("file path"),
@@ -5207,8 +5264,9 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 };
                 let mut browse = false;
                 // Browse picks a file to read: on the desktop for any file input (GeoLibre's too);
-                // in the browser, where the file itself goes with the run, only for plugins.
-                let browsable = (p.kind == ParamKind::Path && (app.opens_files() || plugin_tool))
+                // in the browser for built-ins and plugins that accept the picked contents.
+                let browsable = (p.kind == ParamKind::Path
+                    && (app.opens_files() || plugin_tool || rustgis_engine::analysis::external_source(spec).is_none()))
                     || (matches!(p.kind, ParamKind::SaveFile { .. }) && !cfg!(target_arch = "wasm32"));
                 let changed = if browsable {
                     // One row: the path box takes what the button leaves.
@@ -5228,6 +5286,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 if changed {
                     // A path typed in replaces a file picked in the browser.
                     app.gp.files.remove(p.name);
+                    #[cfg(target_arch = "wasm32")]
+                    app.gp.handles.remove(p.name);
                     app.gp.values.insert(p.name, v);
                 }
                 if browse {
@@ -5272,6 +5332,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         let idle = app.gp.web_run.is_none() && app.gp.plugin_run.is_none() && app.gp.left_run.is_none() && app.gp.assistant_run.is_none();
         #[cfg(not(target_arch = "wasm32"))]
         let idle = idle && app.gp.tool_run.is_none() && app.gp.picking_save != Some(spec.id) && !waits_for_geolibre_install(app, spec);
+        #[cfg(target_arch = "wasm32")]
+        let idle = idle && app.gp.worker.is_none();
         if crate::widgets::primary_button(ui, tl!("Run"), idle, vec2(96.0, 30.0)).clicked() {
             // A blank output opens Save As before any work starts. Cancelling writes nothing.
             #[cfg(not(target_arch = "wasm32"))]
@@ -5311,6 +5373,20 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// The tool running, if one is: in the tool's form and in the finder, so that it can be cancelled
 /// from either.
 fn run_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(job) = &app.gp.worker {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            let progress = job.progress.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+            ui.label(tl!("Running…"));
+            ui.label(progress);
+            if ui.button(tl!("Cancel")).clicked()
+                && let Some(cancel) = app.services.analysis_cancel
+            {
+                cancel();
+            }
+        });
+    }
     if app.gp.web_run.is_some() {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -5442,6 +5518,11 @@ fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, la
         app.ui.pending_tool_file = Some((tool, param));
         if let Some(snapshot) = &app.services.open_options {
             snapshot(&app.ui);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if app.services.analysis_run.is_some() && rustgis_engine::cmd::gp::worker::supports(tool) {
+            open(&format!("{}@{param}", crate::TOOL_FILE_PURPOSE));
+            return;
         }
         open(&format!("{}{}", crate::TOOL_FILE_PURPOSE, exts.join(",")));
         return;
