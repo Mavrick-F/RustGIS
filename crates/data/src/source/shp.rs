@@ -16,13 +16,15 @@ use std::sync::atomic::Ordering::Relaxed;
 
 mod cache;
 mod index;
+pub(crate) mod unpack;
 
-#[doc(hidden)]
-pub use cache::use_temporary_index_dir;
 pub use cache::{Emptied, empty_index_cache};
+#[doc(hidden)]
+pub use cache::{use_temporary_index_dir, with_index_dir};
+pub use unpack::{UNPACK_ABOVE, cleanup_abandoned};
 
 use super::{Batch, FeatureSource, Reproject, Request, SourceInfo, clamp_limit};
-use crate::{DataError, Feature, Field, FieldType, Geometry, GeometryType, Result, Value};
+use crate::{DataError, Feature, Field, FieldType, Geometry, GeometryType, Result, Shape, Value};
 use rustgis_geom::{Coord, Extent};
 
 fn bad(msg: impl std::fmt::Display) -> DataError {
@@ -60,6 +62,24 @@ struct Table {
     ldid: u8,
 }
 
+/// The archive a Shapefile read in place was unpacked from ([`ShpSource::open_unpacked`]), and the
+/// private folder it was unpacked into.
+struct ZipOrigin {
+    path: PathBuf,
+    stamp: Option<Stamp>,
+    /// The archive as it was read, recorded as each read's input in place of the unpacked files.
+    fingerprints: std::sync::Arc<Vec<crate::provenance::Fingerprint>>,
+    /// Kept for as long as the source is, then removed with what it holds.
+    _workspace: std::sync::Arc<unpack::UnpackWorkspace>,
+}
+
+/// Where a Shapefile unpacked from an archive keeps its index, and whether the archive held a
+/// `.cst` beside it ([`ShpSource::open_at`]).
+struct Unpacked {
+    index: PathBuf,
+    has_cst: bool,
+}
+
 /// A Shapefile read in place.
 pub struct ShpSource {
     info: SourceInfo,
@@ -83,14 +103,17 @@ pub struct ShpSource {
     stamps: [Option<Stamp>; 3],
     /// The guard it was opened under, checked again at each read ([`crate::open_guard::Kept`]).
     guard: crate::open_guard::Kept,
+    /// The archive it was unpacked from, if it was. After `index`, so the index's connection
+    /// closes before the folder holding it is removed.
+    zip_origin: Option<ZipOrigin>,
 }
 
 /// What a file's metadata says of its version ([`FeatureSource::same_as_opened`]): its size and
 /// modification time and, on Unix, its identity and change time, which a write of the same size
 /// within the clock's step still moves. `None` without a modification time: then no copy of what
 /// was read is trusted.
-#[derive(PartialEq, Eq)]
-struct Stamp {
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Stamp {
     len: u64,
     modified: std::time::SystemTime,
     #[cfg(unix)]
@@ -126,10 +149,14 @@ pub fn refuse_whole_read_before_open(shp: &Path, name: &str) -> Result<()> {
 }
 
 impl Stamp {
-    fn of(path: &Path) -> Option<Stamp> {
+    pub(crate) fn of(path: &Path) -> Option<Stamp> {
+        Self::of_metadata(&std::fs::metadata(path).ok()?)
+    }
+
+    /// The version of the file a handle has open, whatever its path names now.
+    pub(crate) fn of_metadata(m: &std::fs::Metadata) -> Option<Stamp> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        let m = std::fs::metadata(path).ok()?;
         Some(Stamp {
             len: m.len(),
             modified: m.modified().ok()?,
@@ -179,6 +206,57 @@ impl ShpSource {
         crs: Option<crate::raster::Crs>,
         override_name: Option<&str>,
     ) -> Result<ShpSource> {
+        Self::open_at(path, name, crs, override_name, None)
+    }
+
+    /// Opens the Shapefile `member` of the archive at `zip_path` in place,
+    /// unpacking it once into a private folder ([`crate::io::open_zip_shapefile_member_in_place`]),
+    /// with optional CRS and dBASE encoding overrides.
+    pub fn open_zip_member(
+        zip_path: &Path,
+        member: &str,
+        crs: Option<crate::raster::Crs>,
+        override_name: Option<&str>,
+    ) -> Result<ShpSource> {
+        crate::io::open_zip_shapefile_member_in_place(zip_path, member, crs, override_name)
+    }
+
+    /// Opens a Shapefile unpacked into `workspace` from the archive at `zip_path`: the archive is
+    /// what the open guard checks, what each read records as its input, and what a change is looked
+    /// for in. The unpacked files' reads aren't recorded ([`crate::provenance::without`]).
+    #[expect(clippy::too_many_arguments, reason = "the archive's origin and the Shapefile's overrides")]
+    pub(crate) fn open_unpacked(
+        workspace: std::sync::Arc<unpack::UnpackWorkspace>,
+        zip_path: &Path,
+        zip_stamp: Option<Stamp>,
+        zip_fingerprints: Vec<crate::provenance::Fingerprint>,
+        has_cst: bool,
+        name: &str,
+        crs: Option<crate::raster::Crs>,
+        override_name: Option<&str>,
+    ) -> Result<ShpSource> {
+        crate::open_guard::check(zip_path)?;
+        crate::provenance::record(zip_fingerprints.iter().cloned());
+        let unpacked = Unpacked { index: workspace.path().join("index.sqlite"), has_cst };
+        let shp = workspace.path().join("layer.shp");
+        let mut source = crate::provenance::without(|| Self::open_at(&shp, name, crs, override_name, Some(&unpacked)))?;
+        source.zip_origin = Some(ZipOrigin {
+            path: zip_path.to_path_buf(),
+            stamp: zip_stamp,
+            fingerprints: std::sync::Arc::new(zip_fingerprints),
+            _workspace: workspace,
+        });
+        Ok(source)
+    }
+
+    /// [`ShpSource::open_path_with_encoding`], of one `unpacked` from an archive when given.
+    fn open_at(
+        path: &Path,
+        name: &str,
+        crs: Option<crate::raster::Crs>,
+        override_name: Option<&str>,
+        unpacked: Option<&Unpacked>,
+    ) -> Result<ShpSource> {
         if let Some(c) = crs {
             c.transformer().map_err(DataError::Format)?;
         }
@@ -196,7 +274,8 @@ impl ShpSource {
         // An encoding given for the `.dbf` replaces its `.cpg`, which is then not read.
         let cpg = if override_name.is_none() {
             let cpg = crate::dbf::read_cpg_at(files.existing("cpg").or(files.unreadable("cpg")), table.ldid, &mut notes)?;
-            crate::dbf::unused_cst(cpg.as_deref(), table.ldid, || crate::dbf::has_cst(path), &mut notes);
+            let has_cst = || unpacked.map_or_else(|| crate::dbf::has_cst(path), |u| u.has_cst);
+            crate::dbf::unused_cst(cpg.as_deref(), table.ldid, has_cst, &mut notes);
             cpg
         } else {
             None
@@ -239,7 +318,10 @@ impl ShpSource {
             le_f64(&header, 60).unwrap_or(0.0),
         );
         drop(f);
-        let index = index::Index::open(path, shp_len, &mut notes)?;
+        let index = match unpacked {
+            Some(u) => index::Index::open_in_workspace(path, shp_len, &u.index, &mut notes)?,
+            None => index::Index::open(path, shp_len, &mut notes)?,
+        };
         if table.rows != index.count {
             let matched = if index.by_shx {
                 format!("the .shx lists {} shapes and the .dbf {} rows; rows are matched by the .shx's order", index.count, table.rows)
@@ -335,7 +417,7 @@ impl ShpSource {
         let (names, not_utf8) = read_names(&dbf, table.columns.len(), &encoding)?;
         notes.extend(crate::dbf::not_utf8_names_note(&not_utf8, encoding.name()));
         let fields = table.columns.iter().zip(names).map(|(c, n)| Field::new(n, c.out)).collect();
-        let mut info = SourceInfo {
+        let info = SourceInfo {
             name: name.to_string(),
             format: "Shapefile",
             geometry_type,
@@ -348,16 +430,45 @@ impl ShpSource {
             indexed: index.indexed(),
             notes,
             zm_dropped: false,
-            crs_block: None,
+            crs_block: reproject.vertical(),
         };
-        // PointZ … MultiPointM: the header's type says every shape carries Z or M values.
-        if matches!(shape_type, 11 | 13 | 15 | 18 | 21 | 23 | 25 | 28) {
-            info.drop_zm(Some(index.count));
-        }
         // Points too: each record's own type is read, whatever the header says.
         let boxes = AtomicU8::new(BOXES_UNKNOWN);
         let guard = crate::open_guard::Kept::now();
-        Ok(ShpSource { info, shp: path.to_path_buf(), dbf, shx, shx_spellings, index, table, encoding, reproject, boxes, stamps, guard })
+        Ok(ShpSource {
+            info,
+            shp: path.to_path_buf(),
+            dbf,
+            shx,
+            shx_spellings,
+            index,
+            table,
+            encoding,
+            reproject,
+            boxes,
+            stamps,
+            guard,
+            zip_origin: None,
+        })
+    }
+
+    /// The private folder it was unpacked into, if it was.
+    #[cfg(test)]
+    pub(crate) fn workspace_dir(&self) -> Option<&Path> {
+        self.zip_origin.as_ref().map(|z| z._workspace.path())
+    }
+
+    /// The `.shp` and `.dbf` opened for a read, after the open guard checks them; for one unpacked
+    /// from an archive, the archive checked and recorded as the read's input instead.
+    fn open_cursors(&self) -> Result<(Cursor, Cursor)> {
+        let Some(zip) = &self.zip_origin else {
+            self.guard.check(&self.shp)?;
+            self.guard.check(&self.dbf)?;
+            return Ok((Cursor::open(&self.shp)?, Cursor::open(&self.dbf)?));
+        };
+        self.guard.check(&zip.path)?;
+        crate::provenance::record(zip.fingerprints.iter().cloned());
+        crate::provenance::without(|| Ok((Cursor::open(&self.shp)?, Cursor::open(&self.dbf)?)))
     }
 }
 
@@ -435,15 +546,13 @@ impl ShpSource {
             check(fixed(BUFFER, BUFFER))?;
         }
         let _guard = self.guard.enter();
-        self.guard.check(&self.shp)?;
-        self.guard.check(&self.dbf)?;
-        let mut shp = Cursor::open(&self.shp)?;
-        let mut dbf = Cursor::open(&self.dbf)?;
+        let (mut shp, mut dbf) = self.open_cursors()?;
         let buffered = fixed(shp.f.capacity(), dbf.f.capacity());
         let mut buf = Vec::new();
         let mut row = vec![0u8; self.table.row_len];
         let counter_bytes = |n: usize| block(n.saturating_mul(size_of::<usize>()));
         let (mut skipped, mut unread_dates, mut null_text, mut boxed_off, mut not_utf8) = (0, Vec::new(), Vec::new(), 0u64, Vec::new());
+        let mut infinite_zm = 0u64;
         let mut nonfinite = Vec::new();
         let mut deleted = 0usize;
         // Shapes whose coordinates aren't numbers given without geometry, and of them those under
@@ -488,6 +597,7 @@ impl ShpSource {
                 }
                 Ok(())
             };
+            let mut has_infinite_zm = false;
             let geometry = match parse_shape_checked(&buf, check_workspace.is_some().then_some(&shape))? {
                 // A coordinate that isn't a number (NaN or infinite) has no place: the record keeps
                 // its attributes without its geometry, as a whole read keeps it (#1985, #2032
@@ -495,6 +605,11 @@ impl ShpSource {
                 // a stored box the index takes ([`index::usable`]) is said with it, as the index
                 // framed it by that box; a backwards one it can't frame, and counts as unboxed.
                 Ok(Some(g)) if !g.is_finite() => {
+                    let Ok(inf) = record_infinite_zm(&buf) else {
+                        skipped += 1;
+                        return Ok(());
+                    };
+                    has_infinite_zm = inf;
                     no_number = Some(index::usable(record_box(&buf, u64::from(place.len))));
                     None
                 }
@@ -524,7 +639,28 @@ impl ShpSource {
                 boxed_off += u64::from(no_number == Some(true));
                 return Ok(());
             }
-            let geometry = geometry.map(|p| p.geometry);
+            // Its places are kept in the file's order, so each vertex keeps its height and measure.
+            if check_workspace.is_some()
+                && let Some(p) = &geometry
+            {
+                shape(
+                    crate::columns::CellBytes::heap_bytes(&p.geometry, &crate::memory::allocation_block)
+                        .saturating_add(values_workspace(&buf)),
+                )?;
+            }
+            let geometry = match geometry {
+                Some(p) => match with_values(p.geometry, &buf)? {
+                    Ok((shape, inf)) => {
+                        has_infinite_zm = inf;
+                        Some(shape)
+                    }
+                    Err(()) => {
+                        skipped += 1;
+                        return Ok(());
+                    }
+                },
+                None => None,
+            };
             let attrs = if u64::from(i) < self.table.rows {
                 let at = self.table.header_len + u64::from(i) * self.table.row_len as u64;
                 if dbf.read_at(at, &mut row).is_err() {
@@ -540,6 +676,7 @@ impl ShpSource {
             } else {
                 vec![Value::Null; self.table.values_width(fields)]
             };
+            infinite_zm += u64::from(has_infinite_zm);
             kept_no_number += usize::from(no_number.is_some());
             kept_boxed += usize::from(no_number == Some(true));
             // For a whole materialization these buffers are live during column growth.
@@ -553,7 +690,7 @@ impl ShpSource {
             } else {
                 0
             };
-            visit(Feature::new(u64::from(i) + 1, geometry, attrs), reader_bytes)
+            visit(Feature::with_shape(u64::from(i) + 1, geometry, attrs), reader_bytes)
         };
         let (matched, complete) = match numbered {
             Some(numbers) => self.index.visit_numbered(numbers, &mut each)?,
@@ -570,8 +707,9 @@ impl ShpSource {
                 unread_dates,
                 rounded_dates: Vec::new(),
                 null_text,
-                notes: boxed_off_note(boxed_off, !complete, late)
+                notes: infinite_zm_note(infinite_zm)
                     .into_iter()
+                    .chain(boxed_off_note(boxed_off, !complete, late))
                     .chain(kept_no_number_note(kept_no_number, kept_boxed, !complete))
                     .chain(deleted_note(deleted, !complete).map(crate::loss::Note::from))
                     .chain(nonfinite_note(&self.info.fields, &nonfinite, !complete))
@@ -630,14 +768,12 @@ impl FeatureSource for ShpSource {
         }
         let bounds = extent.map(|e| [e.min_x as f32, e.min_y as f32, e.max_x as f32, e.max_y as f32]);
         let _guard = self.guard.enter();
-        self.guard.check(&self.shp)?;
-        self.guard.check(&self.dbf)?;
-        let mut shp = Cursor::open(&self.shp)?;
-        let mut dbf = Cursor::open(&self.dbf)?;
+        let (mut shp, mut dbf) = self.open_cursors()?;
         let mut buf = Vec::new();
         let mut row = vec![0u8; self.table.row_len];
         let mut features = Vec::new();
         let (mut skipped, mut unread_dates, mut null_text, mut boxed_off, mut not_utf8) = (0, Vec::new(), Vec::new(), 0u64, Vec::new());
+        let mut infinite_zm = 0u64;
         let mut nonfinite = Vec::new();
         let mut deleted = 0usize;
         // Shapes whose coordinates aren't numbers given without geometry, and of them those under
@@ -666,6 +802,7 @@ impl FeatureSource for ShpSource {
                 skipped += 1;
                 return Ok(());
             }
+            let mut has_infinite_zm = false;
             let geometry = match parse_shape(&buf) {
                 // A coordinate that isn't a number (NaN or infinite) has no place: the record keeps
                 // its attributes without its geometry, as a whole read keeps it (#1985, #2032
@@ -673,6 +810,11 @@ impl FeatureSource for ShpSource {
                 // a stored box the index takes ([`index::usable`]) is said with it, as the index
                 // framed it by that box; a backwards one it can't frame, and counts as unboxed.
                 Ok(Some(g)) if !g.is_finite() => {
+                    let Ok(inf) = record_infinite_zm(&buf) else {
+                        skipped += 1;
+                        return Ok(());
+                    };
+                    has_infinite_zm = inf;
                     no_number = Some(index::usable(record_box(&buf, u64::from(place.len))));
                     None
                 }
@@ -695,7 +837,20 @@ impl FeatureSource for ShpSource {
                 boxed_off += u64::from(no_number == Some(true));
                 return Ok(());
             }
-            let geometry = geometry.map(|p| p.geometry);
+            // Its places are kept in the file's order, so each vertex keeps its height and measure.
+            let geometry = match geometry {
+                Some(p) => match with_values(p.geometry, &buf)? {
+                    Ok((shape, inf)) => {
+                        has_infinite_zm = inf;
+                        Some(shape)
+                    }
+                    Err(()) => {
+                        skipped += 1;
+                        return Ok(());
+                    }
+                },
+                None => None,
+            };
             let attrs = if u64::from(i) < self.table.rows {
                 let at = self.table.header_len + u64::from(i) * self.table.row_len as u64;
                 if dbf.read_at(at, &mut row).is_err() {
@@ -717,7 +872,8 @@ impl FeatureSource for ShpSource {
                 }
                 vec![Value::Null; self.table.columns.len()]
             };
-            let f = Feature::new(u64::from(i) + 1, geometry, attrs);
+            infinite_zm += u64::from(has_infinite_zm);
+            let f = Feature::with_shape(u64::from(i) + 1, geometry, attrs);
             // A late read is one by area, which gives no feature without geometry.
             if late {
                 sample.keep(f)
@@ -747,8 +903,9 @@ impl FeatureSource for ShpSource {
             null_text,
             // A sampled read visits only some of the matches, so its count is of those; a late one
             // visits the whole layer, so its count is of the layer.
-            notes: boxed_off_note(boxed_off, !late && !complete, late)
+            notes: infinite_zm_note(infinite_zm)
                 .into_iter()
+                .chain(boxed_off_note(boxed_off, !late && !complete, late))
                 .chain(kept_no_number_note(kept_no_number, kept_boxed, !late && !complete))
                 .chain(deleted_note(deleted, !late && !complete).map(crate::loss::Note::from))
                 // The values a late read decodes are of the records its sample keeps (geometry checks
@@ -773,6 +930,15 @@ impl FeatureSource for ShpSource {
     /// versions ([`Stamp`]) compared with those at opening, the `.shx`'s too.
     fn same_as_opened(&self) -> Result<bool> {
         let _guard = self.guard.enter();
+        // Unpacked from an archive: the archive as it was, and the unpacked files, which nothing
+        // else writes, still there as they were.
+        if let Some(zip) = &self.zip_origin {
+            self.guard.check(&zip.path)?;
+            drop(crate::provenance::open(&zip.path)?);
+            let now = [Stamp::of(&self.shp), Stamp::of(&self.dbf), self.shx.as_deref().and_then(Stamp::of)];
+            let [shp, dbf, _] = &self.stamps;
+            return Ok(zip.stamp.is_some() && Stamp::of(&zip.path) == zip.stamp && shp.is_some() && dbf.is_some() && now == self.stamps);
+        }
         self.guard.check(&self.shp)?;
         self.guard.check(&self.dbf)?;
         drop(crate::provenance::open(&self.shp)?);
@@ -899,6 +1065,13 @@ fn boxed_off_note(n: u64, sampled: bool, late: bool) -> Vec<crate::loss::Note> {
             "{what} have a coordinate that isn't a number under a bounding box that is one: they have no geometry, so the read leaves them out, but the layer's extent and its index still take in their stored boxes"
         ),
     )]
+}
+
+/// Says that `n` shapes read had an infinite height or measure ([`crate::loss::Notes::count_infinite_zm`]).
+fn infinite_zm_note(n: u64) -> crate::loss::Notes {
+    let mut notes = crate::loss::Notes::new();
+    notes.count_infinite_zm(n);
+    notes
 }
 
 /// Says how many shapes with a coordinate that isn't a number a read gave without geometry,
@@ -1081,9 +1254,90 @@ fn f32_up(v: f64) -> f32 {
 const MAX_PARTS: usize = 1 << 24;
 
 /// A record's shape: `Ok(None)` for a null shape, `Err` for one that doesn't parse or isn't
-/// supported (a multipatch). Z and M values are dropped (opening notes it, from the header).
+/// supported (a multipatch). Its heights and measures are [`with_values`]'s.
 fn parse_shape(c: &[u8]) -> std::result::Result<Option<Geometry>, ()> {
     parse_shape_checked(c, None).map_err(|_| ())?
+}
+
+/// Where a record holds the heights and measures of its shape's `n` vertices, in their order.
+struct ValuesAt {
+    n: usize,
+    z: Option<usize>,
+    m: Option<usize>,
+}
+
+/// Where record `c`, whose shape [`parse_shape`] reads, holds its vertices' heights and measures:
+/// `None` for a type of x and y alone, `Err` for a record too short for the heights its type says
+/// it has. Measures are optional, except a point's of a type without heights.
+fn values_at(c: &[u8]) -> std::result::Result<Option<ValuesAt>, ()> {
+    let count = |at| le_i32(c, at).and_then(|n| usize::try_from(n).ok()).filter(|&n| n <= MAX_PARTS).ok_or(());
+    let room = |at: usize| (at + 8 <= c.len()).then_some(at);
+    let kind = le_i32(c, 0);
+    let tall = matches!(kind, Some(11 | 13 | 15 | 18));
+    // The end of the x and y, the vertices they are of, and how many of those come before the first part.
+    let (at, points, before) = match kind {
+        Some(11) => return Ok(Some(ValuesAt { n: 1, z: Some(room(20).ok_or(())?), m: room(28) })),
+        Some(21) => return Ok(Some(ValuesAt { n: 1, z: None, m: Some(room(20).ok_or(())?) })),
+        Some(18 | 28) => {
+            let points = count(36)?;
+            (40 + points * 16, points, 0)
+        }
+        Some(13 | 15 | 23 | 25) => {
+            let (parts, points) = (count(36)?, count(40)?);
+            let before = if parts == 0 { points } else { count(44)? };
+            (44 + parts * 4 + points * 16, points, before)
+        }
+        _ => return Ok(None),
+    };
+    // Each list comes after its range.
+    let list = |at: usize| (at + 16 + points * 8 <= c.len()).then_some(at + 16 + before * 8);
+    let n = points.checked_sub(before).ok_or(())?;
+    if !tall {
+        return Ok(Some(ValuesAt { n, z: None, m: list(at) }));
+    }
+    Ok(Some(ValuesAt { n, z: Some(list(at).ok_or(())?), m: list(at + 16 + points * 8) }))
+}
+
+/// Validates record `c`'s Z/M length (`Err(())` if truncated) and reports whether any height or
+/// measure in it is infinite, without allocating.
+fn record_infinite_zm(c: &[u8]) -> std::result::Result<bool, ()> {
+    let Some(ValuesAt { n, z, m }) = values_at(c)? else { return Ok(false) };
+    let value = |list: Option<usize>, i: usize| list.and_then(|at| le_f64(c, at + i * 8)).unwrap_or(f64::NAN);
+    Ok((0..n).any(|i| value(z, i).is_infinite() || value(m, i).is_infinite()))
+}
+
+/// `geometry`, which [`parse_shape`] read from record `c`, with the heights and measures `c` gives
+/// its vertices ([`crate::io::shapefile_zm`]), and whether any was infinite. The outer error stops
+/// the read when memory runs short; the inner `Err(())` skips a record too short for its values.
+fn with_values(geometry: Geometry, c: &[u8]) -> Result<std::result::Result<(Shape, bool), ()>> {
+    let ValuesAt { n, z, m } = match values_at(c) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(Ok((Shape::flat(geometry), false))),
+        Err(()) => return Ok(Err(())),
+    };
+    let value = |list: Option<usize>, i: usize| list.and_then(|at| le_f64(c, at + i * 8)).unwrap_or(f64::NAN);
+    with_values_from(geometry, n, || (0..n).map(|i| (value(z, i), value(m, i))))
+}
+
+fn with_values_from<I: Iterator<Item = (f64, f64)>>(
+    geometry: Geometry,
+    n: usize,
+    values: impl Fn() -> I,
+) -> Result<std::result::Result<(Shape, bool), ()>> {
+    let (zm, any_infinite) = crate::io::shapefile_zm(n, values).map_err(|_| bad("not enough memory for a shape's Z/M values"))?;
+    Ok(match zm {
+        Some(zm) => Shape::with_zm(geometry, zm).map(|s| (s, any_infinite)).map_err(|_| ()),
+        None => Ok((Shape::flat(geometry), any_infinite)),
+    })
+}
+
+/// The most [`with_values`] allocates for record `c`: one list of its heights and measures.
+fn values_workspace(c: &[u8]) -> usize {
+    use crate::memory::allocation_block as block;
+    let Ok(Some(ValuesAt { n, z, m })) = values_at(c) else { return 0 };
+    let list = block(n.saturating_mul(8 * (usize::from(z.is_some()) + usize::from(m.is_some()))));
+    // The entry a shape with them is kept in.
+    list.saturating_add(block(128))
 }
 
 /// The outer error stops a budgeted read. A malformed shape still follows the
@@ -1403,9 +1657,12 @@ fn value(c: &Column, b: &[u8], encoding: &dyn shapefile::dbase::Encoding, nonfin
 /// body's system that can't be read is an error, as when the file is read whole.
 fn shp_reproject(prj: Option<&str>, notes: &mut crate::loss::Notes) -> Result<Reproject> {
     use crate::raster::planetary;
+    let mut vertical = None;
     let crs = match prj.map(|p| (p, crate::raster::wkt::read_wkt_noted(p))) {
         None => crate::raster::Crs::LonLat,
-        Some((_, Ok((c, said)))) => {
+        Some((p, Ok((c, said)))) => {
+            let mut said = crate::loss::Notes::from(said);
+            vertical = crate::raster::wkt::vertical_recorded(p, &mut said);
             for n in said {
                 notes.push(n.prefixed("the .prj file"));
             }
@@ -1419,14 +1676,23 @@ fn shp_reproject(prj: Option<&str>, notes: &mut crate::loss::Notes) -> Result<Re
                 crate::loss::LossCode::AssumedCrs,
                 format!("the .prj file: {e}; coordinates are read as longitude/latitude"),
             ));
+            // Its vertical system may still be read.
+            let mut said: crate::loss::Notes = crate::raster::wkt::vertical_note(p).into_iter().collect();
+            vertical = crate::raster::wkt::vertical_recorded(p, &mut said);
+            for n in said {
+                notes.push(n.prefixed("the .prj file"));
+            }
             crate::raster::Crs::LonLat
         }
     };
-    Ok(Reproject::from_crs(crs, notes))
+    Ok(Reproject::from_crs(crs, notes).with_vertical(vertical))
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod zm_tests;
 
 #[cfg(test)]
 pub(super) fn with_test_cache<T>(root: PathBuf, run: impl FnOnce() -> T) -> T {

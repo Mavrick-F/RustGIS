@@ -164,6 +164,7 @@ pub type Then = fn(&mut RustGisApp, Landed);
 #[derive(Clone)]
 enum Completion {
     Command(Then),
+    Designer(Then, Vec<(String, u64)>),
     Arrived(crate::Slot<Landed>),
     ShapeConversion(Option<u64>),
     WorkflowSimilar(u64),
@@ -188,7 +189,7 @@ enum Completion {
 impl Completion {
     fn deliver(self, app: &mut RustGisApp, result: Landed) {
         match self {
-            Self::Command(then) => then(app, result),
+            Self::Command(then) | Self::Designer(then, _) => then(app, result),
             Self::Arrived(slot) => {
                 *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
             }
@@ -255,6 +256,11 @@ pub fn run(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Valu
 /// it never ran.
 pub fn run_then(app: &mut RustGisApp, command: &'static str, p: Value, then: Option<Then>) -> Result<Value, String> {
     run_presented(app, command, p, then.map(Completion::Command), None, None)
+}
+
+/// Keep renamed inputs with this request even if the canvas changes while it waits.
+pub(crate) fn run_designer(app: &mut RustGisApp, p: Value, then: Then, inputs: Vec<(String, u64)>) -> Result<Value, String> {
+    run_presented(app, "model.run", p, Some(Completion::Designer(then, inputs)), None, None)
 }
 
 /// The caller keeps its input until this one-use completion slot receives the real result.
@@ -372,7 +378,7 @@ fn run_presented(
     }
     // A field edit given no layer or table works on the active layer: bound to it now, so
     // it lands on that layer and its recorded step names it, whichever layer is active by then.
-    if matches!(command, "edit.convertField" | "edit.addField")
+    if matches!(command, "edit.convertField" | "edit.addField" | "edit.fieldTimeZone")
         && ["layer", "table"].iter().all(|k| p.get(*k).is_none_or(Value::is_null))
         && let Ok(id) = app.session.layer_id(&p)
     {
@@ -425,8 +431,10 @@ fn run_presented(
                 | "edit.calculateGeometry"
                 | "select.all"
                 | "select.switch"
+                | "select.layerFromSelection"
         )
-        || (matches!(command, "edit.convertField" | "edit.addField" | "select.byAttributes") && p.get("table").is_none_or(Value::is_null)))
+        || (matches!(command, "edit.convertField" | "edit.addField" | "edit.fieldTimeZone" | "select.byAttributes")
+            && p.get("table").is_none_or(Value::is_null)))
     .then(|| app.session.layer_id(&p).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
     .flatten();
     let notice_mark = app.session.notice_mark();
@@ -761,6 +769,7 @@ enum Gone {
     /// The project it would replace was changed, unsaved, while it was read.
     Edited,
     Map,
+    ModelInput,
     Layer,
     Archive,
     Source,
@@ -775,6 +784,7 @@ impl std::fmt::Display for Gone {
             Gone::Superseded => tl_raw!("another project was asked for"),
             Gone::Edited => tl_raw!("the open project changed after the open was asked for; open it again to save those changes first"),
             Gone::Map => tl_raw!("the map it was asked for isn't open"),
+            Gone::ModelInput => tl_raw!("a model input changed; check the layer and run again"),
             Gone::Layer => tl_raw!("its layer was removed"),
             Gone::Archive => tl_raw!("its tile archive changed or was removed"),
             Gone::Source => tl_raw!("its data source changed"),
@@ -798,6 +808,11 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
         && app.session.map().instance_id() != asked.map
     {
         return Err(Gone::Map);
+    }
+    if let Some(Completion::Designer(_, inputs)) = &asked.then
+        && inputs.iter().any(|(name, id)| crate::modeldesigner::selected_layer(app, name) != Some((asked.map, *id)))
+    {
+        return Err(Gone::ModelInput);
     }
     if let Some((i, original)) = &asked.archive
         && app.session.map().tiles.get(*i) != Some(original)
@@ -1174,7 +1189,9 @@ pub fn land(app: &mut RustGisApp) -> bool {
         }
     }
     // Those left, one notice for each reason, with a count, naming the first.
-    for why in [Gone::Project, Gone::Superseded, Gone::Edited, Gone::Map, Gone::Layer, Gone::Archive, Gone::Source, Gone::Data] {
+    for why in
+        [Gone::Project, Gone::Superseded, Gone::Edited, Gone::Map, Gone::ModelInput, Gone::Layer, Gone::Archive, Gone::Source, Gone::Data]
+    {
         let of: Vec<&String> = left.iter().filter(|(_, w)| *w == why).map(|(what, _)| what).collect();
         let reason = why.to_string();
         match of.as_slice() {
@@ -3102,11 +3119,6 @@ mod tests {
         use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType};
         use rustgis_engine::map::{Layer, design::Elevation, source::SourceLayer};
 
-        // These commands have no direct desktop route. An ID call can still hold the window
-        // (#5705), even if a pane or dialog has a worker for the same command.
-        const EXCEPTIONS: &[(&str, &str)] =
-            &[("share.analyzeGeoLens", "Runs inline by ID (#5705)"), ("share.publishGeoLens", "Runs inline by ID (#5705)")];
-
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         let mut sites = Dataset::new("sites", GeometryType::Point, vec![Field::new("site", FieldType::Integer)]);
         sites.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![rustgis_engine::data::Value::Int(1)]);
@@ -3145,9 +3157,16 @@ mod tests {
         let transect_id = s.map_mut().add_dataset(transect);
         s.map_mut().layer_mut(transect_id).unwrap().selection = vec![0];
 
+        // Only a large selection is copied off the frame.
+        let mut many = Dataset::new("Many", GeometryType::Point, vec![]);
+        for _ in 0..60_000 {
+            many.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+        }
+        let many_id = s.map_mut().add_dataset(many);
+        s.map_mut().layer_mut(many_id).unwrap().selection = (0..60_000).collect();
+
         app.reads_off_frame = true;
         app.probe_background_dispatch = true;
-        let mut missing = Vec::new();
         for command in rustgis_engine::cmd::all().into_iter().filter(|c| c.declares_background_work()) {
             let id = command.id;
             // Exercise inputs that make each conditional route eligible.
@@ -3170,6 +3189,7 @@ mod tests {
                 "raster.spectral" => json!({"layer": dem_id}),
                 "select.all" | "select.switch" => json!({"layer": 1}),
                 "select.byAttributes" => json!({"layer": 1, "where": "site = 1"}),
+                "select.layerFromSelection" => json!({"layer": many_id}),
                 "style.apply" => json!({"layer": polygon_id, "name": "Areas"}),
                 _ => json!({}),
             };
@@ -3178,18 +3198,8 @@ mod tests {
                 // Standalone table edits require a table selector.
                 answer = app.run_inner(id, json!({"table": "Table"})).unwrap();
             }
-            if answer.is_null() {
-                missing.push(id);
-            } else {
-                assert_eq!(answer, json!(id), "desktop dispatch routed the wrong command");
-            }
+            assert_eq!(answer, json!(id), "desktop dispatcher must route {id}");
         }
-        missing.sort_unstable();
-        assert_eq!(
-            missing,
-            EXCEPTIONS.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
-            "route new background commands through the desktop dispatcher or document an exception, and remove exceptions for commands now routed"
-        );
     }
 
     /// Zoom To Layer on a database read in place with a definition query asks it for the extent

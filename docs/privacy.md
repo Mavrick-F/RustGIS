@@ -161,10 +161,19 @@ still identify private data, so review copied diagnostics before sharing them.
   request names the grid (such as `us_noaa_conus.tif`), which tells the server roughly which
   region's data you work with. On the desktop a grid is kept in RustGIS's app data folder
   (`datum-grids`) and not downloaded again; the web app downloads it once a session.
-- **Publish › Share As › To GeoLens** sends the GeoLens server you choose the layer's features
-  and fields (its definition query applied), the layer's name, the project's title and file name,
-  and RustGIS's version, with the connection's API key. **Analyze** only reads the server's
-  capabilities. See [Publishing to GeoLens](user-guide/sharing.md#publishing-to-geolens).
+- **Publish › Share As › Web Layer › To GeoLens** sends the GeoLens server you choose the layer's
+  features and fields (its definition query applied), the layer's name, the description and tags
+  you type, the project's title and file name, and RustGIS's version, with the connection's API key. **Analyze** only reads the
+  server's capabilities. Nothing goes until you pick a saved connection in the pane. When a
+  project's GeoLens items were published through a connection this computer doesn't have, the
+  pane asks before its first request to that server, once per opened project. See
+  [Publishing to GeoLens](user-guide/sharing.md#publishing-to-geolens).
+- Publishing a whole map to GeoLens (`share.publishGeoLens` with `"target": "webMap"`) sends the
+  same for every feature layer on the map, each raster's data, the
+  map's name, description, view, bookmarks, styles, groups and layer names, a small picture of the map, and a list
+  of what doesn't carry over. Hidden layers are left out unless you name them or this map's own
+  publish has sent them before. **Analyze** lists the layers and fields first and sends none of it. See
+  [Publishing a whole map](user-guide/sharing.md#publishing-a-whole-map).
 - Web data, remote rasters, cloud storage, database connections and online catalogs contact
   their configured servers. Searches may send keywords, coordinates, an area of interest,
   dates or filters; authenticated connections also send the credentials or tokens required by

@@ -657,6 +657,24 @@ impl Crs {
         }
     }
 
+    /// The EPSG code of the 2D geographic coordinate system this system's datum belongs to
+    /// (`4326` for WGS 84 and its UTM zones, `4258` for ETRS89), or `None` when none is known.
+    pub fn geographic_code(self) -> Option<u32> {
+        match self {
+            Crs::LonLat | Crs::WebMercator => Some(4326),
+            Crs::Epsg(c) => terrio_crs::SpatialRef::from_epsg(u32::from(c)).ok()?.geographic_code(),
+            Crs::Custom(_) => {
+                let d = self.custom_def()?;
+                let sr = match &d.wkt {
+                    Some(w) => super::wkt::spatial_ref_of_wkt(w),
+                    None => terrio_crs::SpatialRef::from_proj4(&format!("{} +type=crs", d.proj4)).ok()?,
+                };
+                sr.geographic_code()
+            }
+            Crs::Engineering => None,
+        }
+    }
+
     /// Text [`Crs::parse`] reads back as this system: `EPSG:32645`, `ENGINEERING`, or a custom
     /// one's definition.
     pub fn code(self) -> String {
@@ -3000,6 +3018,8 @@ impl Transformer {
     pub fn to_lonlat_unnoted(&self, c: Coord) -> Option<Coord> {
         let out = match &self.kind {
             Kind::LonLat => c,
+            // An infinite northing would come out at a pole, finite.
+            Kind::Merc | Kind::Engineering if !c.is_finite() => return None,
             Kind::Merc | Kind::Engineering => merc_to_lonlat(c),
             Kind::Terrio(live) => {
                 let t = live.now();
@@ -3172,6 +3192,7 @@ impl Transformer {
     pub fn from_merc(&self, c: Coord) -> Option<Coord> {
         match &self.kind {
             Kind::Merc | Kind::Engineering => Some(c),
+            _ if !c.is_finite() => None,
             _ => self.from_lonlat(merc_to_lonlat(c)),
         }
     }
@@ -3192,6 +3213,28 @@ mod tests {
         assert_eq!(kept(), 0);
         assert!(super::super::wkt::read_wkt_noted(&heights).is_ok());
         assert_eq!(kept(), 1);
+    }
+
+    /// An infinite northing is no place: the Web Mercator formula alone gives it a pole's finite
+    /// latitude (#6008).
+    #[test]
+    fn a_web_mercator_place_that_is_not_finite_has_no_longitude_latitude() {
+        for crs in [Crs::WebMercator, Crs::Engineering] {
+            let t = crs.transformer().unwrap();
+            for v in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                for c in [Coord::new(1.0, v), Coord::new(v, 1.0)] {
+                    assert_eq!(t.to_lonlat_unnoted(c), None, "{crs:?} {c:?}");
+                    assert_eq!(t.to_lonlat(c), None, "{crs:?} {c:?}");
+                }
+            }
+            assert!(t.to_lonlat_unnoted(Coord::new(1.0, 1e12)).is_some(), "a finite one still converts");
+        }
+        for crs in [Crs::LonLat, Crs::Epsg(32632)] {
+            let t = crs.transformer().unwrap();
+            for v in [f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(t.from_merc(Coord::new(1_000_000.0, v)), None, "{crs:?} {v}");
+            }
+        }
     }
 
     /// A refusal that names the form to give doesn't use `<code>`, which the redactor reads as the

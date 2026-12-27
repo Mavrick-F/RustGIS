@@ -170,8 +170,8 @@ loss_codes! {
     DroppedCells => (
         "dropped.cells",
         Dropped,
-        "Cells of a raster, or of a tessellation, inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example, and one past the latitudes a map projection reaches is another.",
-        "Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For a tessellation, choose a grid system that covers the globe (A5, H3 or S2), or a map projection that reaches the area."
+        "Cells of a raster, or of a tessellation, inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example, and one past the latitudes a map projection reaches is another. So were the values an ASCII grid holds past the cells its header gives.",
+        "Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For a tessellation, choose a grid system that covers the globe (A5, H3 or S2), or a map projection that reaches the area. For an ASCII grid, check ncols and nrows in the header."
     ),
     DroppedOverlap => (
         "dropped.overlap",
@@ -195,7 +195,7 @@ loss_codes! {
         "dropped.zm",
         Dropped,
         "Z (height) or M (measure) values were not kept.",
-        "Keep the source file where heights or measures matter: only those of a GeoPackage, FlatGeobuf, GeoParquet, PostGIS table or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, FlatGeobuf, GeoParquet 2.0 or PostGIS table, or GeoJSON or GeoParquet 1.1 for heights alone."
+        "Keep the source file where heights or measures matter: only those of a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, PostGIS table or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0 or PostGIS table, or GeoJSON or GeoParquet 1.1 for heights alone."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
@@ -521,6 +521,12 @@ loss_codes! {
         "Exclusions from Needs attention that this version can't use (from a newer RustGIS, or damaged) were not applied, so the features they cover can appear in Needs attention again. The entries are kept when the project is saved, unchanged except that a rejected duplicate gains \"ignored\": \"duplicate\", its other fields as they were.",
         "Open the project in a newer RustGIS to apply exclusions from a newer version, or inspect and re-exclude the features in Needs attention.",
     ),
+    DroppedLayer => (
+        "dropped.layer",
+        Dropped,
+        "A layer or a basemap was left out of a map published to a server, because the server can't show it, doesn't host its tiles or has no matching basemap.",
+        "Publish the layer's data on its own, add the tiles to the map on the server, or pick a basemap the server offers there.",
+    ),
     ChangedRepaired => (
         "changed.repaired",
         Changed,
@@ -568,6 +574,12 @@ loss_codes! {
         Changed,
         "A number or time was rounded to what the format or the field holds.",
         "Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field)."
+    ),
+    ChangedDateType => (
+        "changed.date-type",
+        Changed,
+        "A date was changed to a date and time at midnight UTC, because the format it was sent in has no type for dates.",
+        "Use only the day of these values where the data is read, or make the field a date there.",
     ),
     ChangedGridStep => (
         "changed.grid-step",
@@ -863,6 +875,12 @@ loss_codes! {
         "An element of an XML file that this reader doesn't keep was left out, such as the extensions, links and satellite counts of GPX points.",
         "Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them."
     ),
+    DroppedTimeZone => (
+        "dropped.time-zone",
+        Dropped,
+        "The time zone set on a date-time field was left out of a file, copy or shared item, which holds the clock times as written: a program that reads them as UTC takes them for other moments.",
+        "Tell whoever uses the file which time zone its times are in, or share a project, which keeps the setting. An export to PostGIS writes the moments themselves."
+    ),
     ApproximatedPdfFont => (
         "approximated.pdf-font",
         Approximated,
@@ -952,6 +970,12 @@ loss_codes! {
         Assumed,
         "The computer's time zone could not be read, so {date} and {time} printed the time in UTC.",
         "Set the computer's time zone (on Linux, a TZ that names a zone the system has, or its time zone data installed), then draw or export again."
+    ),
+    AssumedClockTime => (
+        "assumed.clock-time",
+        Assumed,
+        "A date-time field with a time zone set holds clock times that aren't one moment there: skipped when clocks go forward, taken as the later moment, or shown twice when they go back, taken as the earlier one. Or layers merged into one set different time zones on the same field, which then has none, so its clock times are taken as UTC.",
+        "Check those times where the hour matters: write them with their offset from UTC (2026-11-01T01:30:00-06:00) so the intended moment is kept (PostGIS stores timestamptz values in UTC without keeping the original offset), or correct them. For merged layers whose values were recorded in the same zone, set that time zone on the field in each first; if the layers hold values from different local zones, write explicit UTC offsets before merging."
     ),
     AssumedColourDepth => (
         "assumed.colour-depth",

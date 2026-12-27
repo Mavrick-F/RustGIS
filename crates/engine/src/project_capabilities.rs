@@ -79,6 +79,9 @@ impl Project {
         if !required.contains(&super::DBF_ENCODING) && self.tables.iter().any(|t| t.dataset.dbf_encoding.is_some()) {
             required.push(super::DBF_ENCODING);
         }
+        if !required.contains(&super::FIELD_TIME_ZONE) && self.tables.iter().any(|t| has_field_time_zone(&t.dataset)) {
+            required.push(super::FIELD_TIME_ZONE);
+        }
         if !required.contains(&super::TABLE_DEFINITION_QUERY)
             && self.tables.iter().any(|t| t.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty()))
         {
@@ -93,10 +96,16 @@ impl Project {
         if self.shared.iter().any(|item| item.remote.is_some()) {
             required.push(super::SHARED_ITEM_REMOTE);
         }
+        if self.shared.iter().any(|item| item.kind == crate::cmd::geolens::MAP_KIND && item.remote.is_some()) {
+            required.push(super::SHARED_ITEM_MAP);
+        }
         for name in style_capabilities(&self.styles) {
             if !required.contains(&name) {
                 required.push(name);
             }
+        }
+        if self.models.iter().any(|m| model_needs_layer_lists(&m.steps, m.graph.as_ref())) {
+            required.push(MODEL_LAYER_LISTS);
         }
         // One walk over the saved commands for every check: a notebook's lines are parsed on each
         // walk, and a walk for each check made saving a 10,000-line notebook take 0.7 s. The walk
@@ -946,12 +955,14 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-one-row", command_uses_legend_one_row),
     ("layout-picture-source", command_uses_picture_source),
     (super::DBF_ENCODING, command_uses_dbf_encoding),
+    (super::FIELD_TIME_ZONE, command_sets_field_time_zone),
     (super::LIDAR_CRS_OVERRIDE, command_uses_lidar_crs_override),
     (super::PARQUET_COLUMNS, command_uses_parquet_columns),
     (super::PARQUET_CRS_OVERRIDE, command_uses_parquet_crs_override),
     (super::PARQUET_GEOMETRY_COLUMN, command_uses_parquet_geometry_column),
     ("layout-scale-bar-details", command_uses_scale_bar_details),
     ("dggs-system", command_uses_dggs_system),
+    (MODEL_LAYER_LISTS, command_needs_layer_lists),
     ("label-weight", command_weighs_labels),
     ("label-obstacles", command_sets_obstacles),
     (super::HEAT_MAP, command_draws_heat_map),
@@ -3497,6 +3508,78 @@ fn imported_layout_text<'a>(id: &str, params: &'a Value) -> Option<(Option<Strin
     }
 }
 
+const MODEL_LAYER_LISTS: &str = "model-layer-lists";
+
+/// Older graph runners join wired names with semicolons. An unavailable tool
+/// may also take a list, so keep the boundary until its ports can be checked.
+fn layer_port(tool: &str, port: &str, require_many: bool) -> bool {
+    let Some(resolved) = rustgis_analysis::resolve_published(tool) else {
+        // Command payloads such as a legend's layer order are not tool inputs.
+        return crate::cmd::spec(tool).is_none();
+    };
+    resolved.spec().params.iter().any(|p| p.name == port && crate::model::port_kind(p.kind).is_some_and(|(_, many)| !require_many || many))
+}
+
+fn wired_lists<'a>(
+    inputs: impl Iterator<Item = (&'a str, &'a str)>,
+    tools: impl Iterator<Item = (&'a str, &'a str)>,
+    edges: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+) -> bool {
+    let names: std::collections::HashSet<_> = inputs.filter(|(_, name)| name.contains(';')).map(|(id, _)| id).collect();
+    // A tool can derive its output name from a layer (Buffer), an explicit
+    // output parameter or data only known at run time. Treat any tool result
+    // entering a list port as one name, regardless of the length of the chain.
+    let mut by_id = HashMap::new();
+    for (id, tool) in tools {
+        by_id.entry(id).or_insert(tool);
+    }
+    edges
+        .filter(|(from, _, _)| names.contains(from) || by_id.contains_key(from))
+        .any(|(_, to, port)| by_id.get(to).is_some_and(|tool| layer_port(tool, port, true)))
+}
+
+fn graph_needs_layer_lists(graph: &ModelGraph) -> bool {
+    wired_lists(
+        graph.nodes.iter().filter(|n| n.kind == ModelNodeKind::Input).filter_map(|n| Some((n.id.as_str(), n.layer.as_deref()?))),
+        graph.nodes.iter().filter(|n| n.kind == ModelNodeKind::Tool).filter_map(|n| Some((n.id.as_str(), n.tool.as_deref()?))),
+        graph.edges.iter().map(|e| (e.from.as_str(), e.to.as_str(), e.to_port.as_str())),
+    )
+}
+
+fn command_needs_layer_lists(id: &str, params: &Value) -> bool {
+    if id == "script.run" {
+        return params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_needs_layer_lists));
+    }
+    if id == "model.new" && inline_steps_uses(params, &step_needs_layer_lists) {
+        return true;
+    }
+    if matches!(id, "model.run" | "model.new" | "model.save")
+        && let Some(graph) = params.get("graph")
+    {
+        return crate::model::graph_from_json(graph).is_ok_and(|g| graph_needs_layer_lists(&g));
+    }
+    false
+}
+
+fn step_needs_layer_lists(id: &str, params: &Value) -> bool {
+    params.as_object().is_some_and(|p| {
+        p.iter().any(|(key, value)| {
+            // Single references, padded references and semicolon lists containing
+            // a reference all differ from older readers on multi-layer ports.
+            let text_ref = value.as_str().is_some_and(|s| s.split(';').any(|part| crate::model::step_reference(part.trim()).is_some()));
+            let list = value.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string));
+            // A single-layer port also used to trim before recognizing a
+            // reference. Only a padded literal changes meaning there.
+            let padded = value.as_str().is_some_and(|s| s != s.trim() && crate::model::step_reference(s.trim()).is_some());
+            (text_ref || list) && layer_port(id, key, !padded)
+        })
+    })
+}
+
+fn model_needs_layer_lists(steps: &[ModelStep], graph: Option<&ModelGraph>) -> bool {
+    steps.iter().any(|step| step_needs_layer_lists(&step.tool, &step.params)) || graph.is_some_and(graph_needs_layer_lists)
+}
+
 /// Require only executable payloads being saved: graph files omit steps, web tools omit graphs.
 pub(crate) fn model_capabilities(steps: &[ModelStep], graph: Option<&ModelGraph>) -> Vec<&'static str> {
     let reads = OpenedReads::default();
@@ -3525,6 +3608,9 @@ pub(crate) fn model_capabilities(steps: &[ModelStep], graph: Option<&ModelGraph>
     }
     let mut required: Vec<&'static str> =
         COMMAND_CAPABILITIES.iter().zip(found).filter_map(|(&(name, _), hit)| hit.then_some(name)).collect();
+    if model_needs_layer_lists(steps, graph) && !required.contains(&MODEL_LAYER_LISTS) {
+        required.push(MODEL_LAYER_LISTS);
+    }
     merge_opened(&mut required, opened);
     inline.finish(&reads, &mut required);
     required
@@ -4079,6 +4165,10 @@ fn shares_embedded_files(map: &Map) -> bool {
     map.layers.iter().filter_map(|l| l.raster.as_ref()?.embedded.as_ref()).any(|f| !seen.insert(std::sync::Arc::as_ptr(f)))
 }
 
+fn has_field_time_zone(dataset: &rustgis_data::Dataset) -> bool {
+    dataset.fields.iter().any(|f| f.zone.is_some())
+}
+
 fn has_dbf_encoding(layer: &Layer) -> bool {
     layer.dataset.dbf_encoding.is_some() || layer.source.as_ref().is_some_and(|s| s.dbf_encoding.is_some())
 }
@@ -4279,6 +4369,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.dataset.polygon_on_left, super::POLYGON_ON_LEFT),
         (saves_heights(layer), super::FEATURE_HEIGHTS),
         (has_dbf_encoding(layer), super::DBF_ENCODING),
+        (has_field_time_zone(&layer.dataset), super::FIELD_TIME_ZONE),
         (has_lidar_crs_override(layer), super::LIDAR_CRS_OVERRIDE),
         (has_parquet_columns(layer), super::PARQUET_COLUMNS),
         (has_parquet_crs_override(layer), super::PARQUET_CRS_OVERRIDE),
@@ -4332,6 +4423,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut ranked = false;
     let mut callout_lines = false;
     let mut dbf_encoding = false;
+    let mut field_time_zone = false;
     let mut crs_block = false;
     let mut polygon_on_left = false;
     let mut heights = false;
@@ -4386,6 +4478,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         ranked |= map.layers.iter().any(|l| l.labels.in_order().any(ranks_labels));
         callout_lines |= map.layers.iter().any(|l| l.labels.in_order().any(draws_callouts_anew));
         dbf_encoding |= map.layers.iter().any(has_dbf_encoding);
+        field_time_zone |= map.layers.iter().any(|l| has_field_time_zone(&l.dataset));
         lidar_crs |= map.layers.iter().any(has_lidar_crs_override);
         parquet_columns |= map.layers.iter().any(has_parquet_columns);
         parquet_crs |= map.layers.iter().any(has_parquet_crs_override);
@@ -4550,6 +4643,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (polygon_on_left, super::POLYGON_ON_LEFT),
         (heights, super::FEATURE_HEIGHTS),
         (dbf_encoding, super::DBF_ENCODING),
+        (field_time_zone, super::FIELD_TIME_ZONE),
         (lidar_crs, super::LIDAR_CRS_OVERRIDE),
         (parquet_columns, super::PARQUET_COLUMNS),
         (parquet_crs, super::PARQUET_CRS_OVERRIDE),
@@ -4582,7 +4676,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
 fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::Crs) -> bool + Copy) -> bool {
     let Project {
         first_layer: _,
-        removed_shared_keys: _,
+        removed_shared: _,
         read_notices: _,
         styles_unread: _,
         class_texts_undrawn: _,
@@ -4607,6 +4701,7 @@ fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::
         tasks: _,
         gp_env,
         models: _,
+        model_revisions: _,
         workspaces,
         link_views: _,
         thumbnail: _,
@@ -4931,6 +5026,17 @@ fn command_uses_dbf_encoding(id: &str, params: &Value) -> bool {
         _ => return false,
     }
     dbf_encoding(params).is_ok_and(|encoding| encoding.is_some())
+}
+
+/// A saved `edit.fieldTimeZone` that sets a zone: an older version has no such command, and would
+/// run the steps after it with the date-times taken as UTC.
+fn command_sets_field_time_zone(id: &str, params: &Value) -> bool {
+    let text = |key| params.get(key).and_then(Value::as_str);
+    match id {
+        "script.run" => text("script").is_some_and(|s| script_uses(s, command_sets_field_time_zone)),
+        "edit.fieldTimeZone" => text("zone").is_some_and(|z| !z.trim().is_empty()),
+        _ => false,
+    }
 }
 
 fn command_uses_lidar_crs_override(id: &str, params: &Value) -> bool {
@@ -5944,6 +6050,74 @@ mod tests {
         assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["picture-markers"]));
     }
 
+    #[test]
+    fn model_layer_lists_preserve_literal_names() {
+        let project = Project::from_json(include_str!("../../../schema/fixtures/model_layer_lists.rgis")).unwrap();
+        let steps = &project.models[0].steps;
+        assert_eq!(steps[0].params["inputs"], json!(["First;Second", "Third"]));
+        assert_eq!(serde_json::to_value(&project).unwrap()["requires"], json!(["model-layer-lists"]));
+        let mut graph = crate::model::checked_steps_to_graph(steps).unwrap();
+        assert_eq!(graph.edges.len(), 2);
+        assert_eq!(model_capabilities(&[], Some(&graph)), ["model-layer-lists"]);
+        assert!(requires("model-layer-lists", "model.run", json!({"graph":graph})));
+        for input in &mut graph.nodes {
+            if input.layer.as_deref() == Some("First;Second") {
+                input.layer = Some("First".into());
+            }
+        }
+        assert!(model_capabilities(&[], Some(&graph)).is_empty());
+        assert!(!requires("model-layer-lists", "merge", json!({"inputs":"First;Third"})));
+    }
+
+    #[test]
+    fn list_capability_follows_tool_outputs_and_inline_node_ids() {
+        let steps = [
+            ModelStep { tool: "buffer".into(), params: json!({"input":"First;Second","distance":10}) },
+            ModelStep { tool: "merge".into(), params: json!({"inputs":"%1"}) },
+        ];
+        let graph = crate::model::checked_steps_to_graph(&steps).unwrap();
+        assert_eq!(model_capabilities(&steps, None), ["model-layer-lists"]);
+        assert_eq!(model_capabilities(&[], Some(&graph)), ["model-layer-lists"]);
+        assert_eq!(crate::model::graph_to_steps(&graph)[1].params["inputs"], json!(["%1"]));
+        assert!(requires("model-layer-lists", "model.new", json!({"steps":steps})));
+        assert!(requires("model-layer-lists", "model.run", json!({"graph":graph})));
+        assert!(model_capabilities(&steps[..1], None).is_empty());
+
+        for (source, target) in [("i", "m"), (" i ", " m ")] {
+            let inline = json!({
+                "nodes":[{"id":" i ","kind":"input","layer":"First;Second"},{"id":" m ","kind":"tool","tool":"merge"}],
+                "edges":[{"from":source,"fromPort":"out","to":target,"toPort":"inputs"}]
+            });
+            let normalized = crate::model::graph_from_json(&inline).unwrap();
+            assert_eq!(normalized.edges.len(), 1);
+            assert_eq!(model_capabilities(&[], Some(&normalized)), ["model-layer-lists"]);
+            assert!(requires("model-layer-lists", "model.run", json!({"graph":inline})));
+        }
+
+        // A discarded malformed node with the same ID must not hide a retained list destination.
+        let duplicate_id = json!({
+            "nodes": [
+                {"id": "i", "kind": "input", "layer": "First;Second"},
+                {"id": "m", "kind": "tool", "tool": "buffer", "x": "bad"},
+                {"id": "m", "kind": "tool", "tool": "merge"}
+            ],
+            "edges": [{"from": "i", "fromPort": "out", "to": "m", "toPort": "inputs"}]
+        });
+        assert!(requires("model-layer-lists", "model.run", json!({"graph": duplicate_id})));
+
+        // A padded reference stays literal even on a single-layer port.
+        for (key, value, expected) in [("input", " %1 ", true), ("input", "%1", false), ("output", " %1 ", false)] {
+            let step = [ModelStep { tool: "buffer".into(), params: json!({(key): value}) }];
+            assert_eq!(model_capabilities(&step, None).contains(&"model-layer-lists"), expected);
+            assert_eq!(requires("model-layer-lists", "model.new", json!({"steps":step})), expected);
+        }
+        for literal in ["%1;Countries", " %1 "] {
+            let step = [ModelStep { tool: "merge".into(), params: json!({"inputs": literal}) }];
+            assert_eq!(model_capabilities(&step, None), ["model-layer-lists"], "{literal}");
+            assert!(requires("model-layer-lists", "model.new", json!({"steps": step})), "{literal}");
+        }
+    }
+
     /// A grid system other than A5 on A5's tools requires `dggs-system` wherever a run is saved;
     /// A5, blank or none needs nothing, as such a run means the same to an older reader.
     #[test]
@@ -6340,6 +6514,7 @@ mod tests {
         };
         let chart = json!({"kind": "chart"});
         let samples: Vec<(&[&str], &str, Value)> = vec![
+            (&["model-layer-lists"], "model.new", json!({"steps":[{"tool":"merge","params":{"inputs":["First;Second"]}}]})),
             (&["ascii-grid-crs"], "layer.addData", json!({"path": "grid.asc", "crs": "EPSG:32630"})),
             (&["geotiff-crs"], "layer.addData", json!({"path": "local.tif", "crs": "EPSG:31255"})),
             (&["scan-exif"], "layer.addData", json!({"path": "photo.jpg", "as": "scan"})),
@@ -6456,6 +6631,8 @@ mod tests {
             (&["layout-picture-clip"], "layout.update", json!({"element": 1, "clip": "star"})),
             (&[crate::project::LIDAR_CRS_OVERRIDE], "layer.addData", json!({"path": "survey.las", "crs": "EPSG:31980"})),
             (&[crate::project::DBF_ENCODING], "layer.addData", json!({"path": "places.shp", "encoding": 932})),
+            (&[crate::project::FIELD_TIME_ZONE], "edit.fieldTimeZone", json!({"field": "seen", "zone": "America/Chicago"})),
+            (&[], "edit.fieldTimeZone", json!({"field": "seen", "zone": null})),
             (&[crate::project::PARQUET_COLUMNS], "layer.addUrl", json!({"url": "https://x.org/a.parquet", "columns": ["names.primary"]})),
             (&[crate::project::PARQUET_CRS_OVERRIDE], "layer.addData", json!({"path": "a.parquet", "crs": "EPSG:3857"})),
             (&[], "layer.addData", json!({"path": "a.parquet", "crs": ""})),

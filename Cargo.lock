@@ -3120,6 +3120,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.7",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
+
+[[package]]
 name = "jni"
 version = "0.22.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5295,7 +5335,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "eframe",
  "egui",
@@ -5317,7 +5357,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-analysis"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "a5",
  "foldhash 0.2.0",
@@ -5335,7 +5375,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-assistant"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "base64 0.23.1",
  "crc32fast",
@@ -5357,7 +5397,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-cli"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "image",
  "rustgis-assistant",
@@ -5370,7 +5410,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-data"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5390,6 +5430,8 @@ dependencies = [
  "hayro-font",
  "i_overlay 9.2.1",
  "image",
+ "jiff",
+ "jiff-tzdb",
  "laz",
  "lerc-core",
  "lerc-reader",
@@ -5439,7 +5481,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-engine"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -5475,7 +5517,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-geolibre"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "flate2",
  "log",
@@ -5492,7 +5534,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-geom"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "geographiclib-rs",
  "proptest",
@@ -5502,7 +5544,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-keychain"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "apple-native-keyring-store",
  "keyring-core",
@@ -5513,7 +5555,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-map"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5529,7 +5571,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-mobile"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "android_logger",
  "base64 0.23.1",
@@ -5556,7 +5598,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-plugins"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "base64 0.23.1",
  "log",
@@ -5576,7 +5618,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-python"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "pyo3",
  "pyo3-build-config",
@@ -5589,7 +5631,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-render"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "ab_glyph",
  "base64 0.23.1",
@@ -5618,7 +5660,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-tiles"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -5645,7 +5687,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-ui-egui"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "base64 0.23.1",
  "bytemuck",
@@ -5674,7 +5716,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-ui-touch"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "egui",
  "egui_kittest",
@@ -5686,7 +5728,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-web"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "eframe",
  "egui",
@@ -8273,7 +8315,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "serde_json",
 ]

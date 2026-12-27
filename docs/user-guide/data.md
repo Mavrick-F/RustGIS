@@ -703,7 +703,10 @@ column's default, NULL when it has none. Fields the table has no column for
 aren't saved, and the message names them. A date-time with an offset (`+02:00`) saved to a
 `timestamptz` column keeps its moment, held in UTC; saved to a `timestamp` column, it keeps the
 clock time it shows. Either way its offset isn't kept. A date-time without a zone saved to a
-`timestamptz` column is taken as UTC. The message counts each of these by field. The layer says
+`timestamptz` column is taken in its field's [time zone](analysis.md#time-zones), or as UTC when
+none is set; **Set Time Zone…** on that notice opens the setting, for the values you enter next.
+Either way the layer then shows the moment saved, in UTC. The message counts each of these
+by field. The layer says
 when the database's user can't insert, update or delete the table's rows; saving is then refused.
 
 ```sh
@@ -1782,6 +1785,20 @@ indexes and bytes it freed. A notice names what it kept: the indexes of open lay
 another RustGIS window, and files it couldn't remove, without a readable lease or refused by the
 system; and a folder it couldn't empty, without stopping at it. With RustGIS closed, the folder
 can also be deleted by hand.
+
+On the desktop, a zip past 8 MiB holding a Shapefile that would be read in place unzipped and
+unpacks to 32 MiB or more is unpacked once into a private folder, `zip-shp` in the index folder,
+and read there in place, with the zip's size and checksum checks; Add Data's `"stream": false`
+reads it whole instead. Its saved path, inputs and reload stay the zip's. The copy goes when the
+layer and its Undo steps do, and one an ended RustGIS left behind goes at the next start; it is
+never reused, so a changed zip is unpacked again. Without room on the disk, past 8 GiB of
+unpacked copies or more of them than it counts, with the index folder in the system's temporary
+folder, or for a local engineering drawing, RustGIS tries to read the layer whole instead, as
+before, and a notice says why; a layer too large for the whole-read memory limit is then skipped,
+with a message. A saved layer of such a zip that can't be unpacked when its
+project opens or it is reloaded stays in the project with its link and settings, says why and
+where, and is saved again unchanged; make room, or add the zip again with `"stream": false`. A
+cache folder you choose yourself should be one only you can read, since unpacked copies go there.
 
 Idle indexes are evicted in least-recently-used order. Open readers and builders hold
 operating-system leases, so another instance cannot evict their indexes; active files can

@@ -140,6 +140,32 @@ tooltip gives. Clear the alias and press Enter to show the field's name again. A
 renamed column is saved with the project and kept when Reload Data reads the layer again, and
 Undo takes the rename back. Scripts and the Assistant rename a column with `edit.fieldAlias`.
 
+<a id="time-zones"></a>
+
+**Time Zone** in the menu of a date-time column says where its values without a zone were recorded,
+such as `America/Chicago`. Layer Properties › Time has the same list with a search box, and a button
+for this computer's time zone. The values stay as written, in the table, labels, sorting and
+exports to files. The zone is read only where a date-time has to be one moment:
+
+- comparing it with a date-time that has a zone, in a query, an expression or a join;
+- on the time slider, so layers from different zones line up;
+- in statistics, grouping and dissolving, when the field has values both with and without a zone;
+- saving to a PostGIS `timestamptz` column. The layer then shows the moment saved, in UTC, so another
+  zone set later doesn't move it.
+
+With none set, such values are taken as UTC. The zone is stored by name in the project, and its rules
+come with RustGIS, so a project gives the same answer on every computer. Where the clocks change,
+a time they skip is the later moment and a time they show twice the earlier one. In joins, grouping,
+statistics and dissolving, a skipped time equals only the same skipped time, not that moment written
+another way. A notice counts such times by field, when you set the zone and when you save to PostGIS.
+Projects with a time zone set need a version of RustGIS that knows it. Undo takes it back. Scripts use `edit.fieldTimeZone`:
+
+```json
+{"layer":"Sightings","field":"seen","zone":"America/Chicago"}
+```
+
+A `zone` of `null` clears it.
+
 **Delete Field** in the same menu removes the field and its values from the layer, with editing on
 or off. A notice says when labels, symbology, a diagram or attribute rules lose it. It is refused
 while the definition query, a display filter or the time slider uses the field. It is greyed on a
@@ -267,7 +293,7 @@ Calculate Field lists only columns reachable by name; a later column whose name 
 by case cannot be changed there.
 
 The `edit.*` commands take the table as `"table"` (its name or id) instead of `"layer"`:
-`edit.setValue`, `edit.addField`, `edit.deleteField`, `edit.convertField`, `edit.calculateField`,
+`edit.setValue`, `edit.addField`, `edit.deleteField`, `edit.convertField`, `edit.fieldTimeZone`, `edit.calculateField`,
 `edit.addFeature` with `"attributes"` and no geometry, which adds a row, and `edit.delete` with
 `"rows"`, which deletes them. `edit.calculateField` also accepts optional `"rows"` in that same
 number-and-run form; omitted or null `"rows"` calculates every row. The attribute-table dialog
@@ -2828,6 +2854,23 @@ their name.
 - Drag from a node's right port to another node's left port to connect them. A tool's left
   ports are its layer parameters; a parameter that isn't connected can name a layer of the map
   instead, in the settings on the right.
+- When you rename a layer, a saved input node follows the new name if the layer is
+  unambiguous. If only the capitalization changes, the input keeps its spelling
+  and still finds the layer. If either name also identifies a standalone table,
+  check the input before running the model. A layer can hide a table of the same
+  name, and renaming it can make the input read the table instead.
+  If several maps have the new name, the open Designer asks you to select
+  the input layer again on the intended map before running. If a standalone
+  table also has that name, give the layer a unique name and select it again.
+  That selection applies only to that layer on that map. If another editor
+  changes the saved inputs, the Designer refuses a conflicting save. Close
+  and reopen the model to review the saved inputs.
+  When running a saved model by name from Workflows or a command, check the
+  active map first. The model reads its inputs by name on that map.
+  A layer name entered directly in a tool parameter stays as written.
+  Check any parameters that still use the old name before running the model again.
+  If a tool is unavailable, RustGIS warns when a parameter matches the old name
+  but cannot tell whether the tool uses it as a layer.
 - Select a node to set its parameters there; **Keep this result** adds an output for it.
 - Drag the background to pan, Ctrl+wheel (or pinch) to zoom; **Arrange** lays the nodes out
   along the flow and **Fit** shows the whole model. Delete removes the selected node or wire,
@@ -2877,8 +2920,9 @@ versions, unreadable nodes, connections or steps, and unknown file, graph, node,
 fields are refused. A file containing both a graph and steps is refused rather than choosing one.
 Connections using unknown ports or feeding multiple sources into a single-valued port are refused.
 Connections from inputs with missing or blank layer names are also refused. For connections to tools,
-layer names must have no surrounding whitespace, must not look like numeric step references (`%1`),
-and must not contain semicolons on multi-input ports; these names cannot be preserved in steps.
+layer names must have no surrounding whitespace and must not look like numeric step references
+(`%1`). Before sharing a graph with a wired layer named `%1` as a web tool, rename the layer
+and save the model. A semicolon within a wired name stays part of the name even in Merge.
 Graphs that would lose nodes or connections during import are refused with a count and
 advice to fix the file, leaving the current project unchanged. Supported files and legacy files
 without a version marker continue to import, including repeated sources in multi-input tools such
@@ -2894,6 +2938,11 @@ gives an error and leaves the
 original steps intact. References to a step that is not earlier in the model, or has no layer
 output, also stop graph conversion before data can be dropped. Larger models can still run as
 steps or be shared as a web tool.
+
+In a multi-layer step, use `["%1", "Countries"]` to combine the first output with Countries.
+The text list `"%1;Countries"` names two layers literally. If an array mixes an output reference
+with a padded literal such as `" %1 "`, run it as steps. The Designer refuses that conversion
+because a single port cannot combine a connection with a saved parameter.
 
 The Workflows pane's Models section lists the project's models, and New Model From History turns
 the geoprocessing you've run into one. Models made as steps (`model.new` with `steps`, where `%1`

@@ -8380,6 +8380,100 @@ fn read_zip_budget(file_name: &str, bytes: &[u8], crs: Option<Crs>, budget: &mut
         .collect())
 }
 
+/// A layer of a zip on this computer ([`read_zip_layers_file_in_place`]): read whole, or a
+/// Shapefile unpacked into a private folder to be read in place.
+#[cfg(not(target_arch = "wasm32"))]
+pub enum ZipLayerRead {
+    Whole(Box<LayerRead>),
+    Streamed(Box<ZipStreamedLayer>),
+}
+
+/// A zipped Shapefile unpacked into a private folder and opened there in place
+/// ([`crate::source::shp::ShpSource::open_unpacked`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct ZipStreamedLayer {
+    pub source: crate::source::shp::ShpSource,
+    /// The `.shp`'s name in the zip, which the layer is saved, reopened and reloaded by.
+    pub member: String,
+    /// What the zip says of itself, when this is its first layer.
+    pub extra_notes: crate::loss::Notes,
+}
+
+/// Which of a zip's Shapefiles are unpacked to be read in place: as Add Data's `stream` says, else
+/// those an unzipped Shapefile would be read in place for (more than `stream_above` records, or a
+/// `.shp` or `.dbf` past [`BYTES_FLOOR`]) that unpack to at least
+/// [`crate::source::shp::UNPACK_ABOVE`] (below it, reading from the archive is faster).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug)]
+pub struct ZipStreamOptions {
+    pub stream: Option<bool>,
+    pub stream_above: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ZipStreamOptions {
+    /// Whether a Shapefile of these members' sizes is unpacked; its `.shx` counts its records.
+    fn unpacks(self, shp: u64, dbf: u64, shx: Option<u64>) -> bool {
+        self.stream.unwrap_or_else(|| {
+            let records = shx.and_then(|s| s.checked_sub(100)).map(|n| n / 8);
+            let past_cap = shp > BYTES_FLOOR || dbf > BYTES_FLOOR;
+            let unpacked = shp.saturating_add(dbf).saturating_add(shx.unwrap_or(0));
+            (past_cap || records.is_some_and(|n| n > self.stream_above)) && unpacked >= crate::source::shp::UNPACK_ABOVE
+        })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+enum ZipLayerRead {
+    Whole(Box<LayerRead>),
+}
+
+impl ZipLayerRead {
+    fn whole(layer: LayerRead) -> Self {
+        Self::Whole(Box::new(layer))
+    }
+
+    fn into_whole(self) -> Option<LayerRead> {
+        match self {
+            Self::Whole(layer) => Some(*layer),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streamed(_) => None,
+        }
+    }
+
+    fn has_dbf_encoding(&self) -> bool {
+        match self {
+            Self::Whole(layer) => layer.dataset.dbf_encoding.is_some(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streamed(_) => true,
+        }
+    }
+
+    fn messages_mut(&mut self) -> &mut crate::loss::Notes {
+        match self {
+            Self::Whole(layer) => &mut layer.report.messages,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streamed(streamed) => &mut streamed.extra_notes,
+        }
+    }
+}
+
+/// The zip a read unpacks Shapefiles of ([`read_zip_source_with`]), as it was when the read began.
+#[cfg(not(target_arch = "wasm32"))]
+struct ZipInPlace<'a> {
+    zip_path: &'a Path,
+    zip_stamp: Option<crate::source::shp::Stamp>,
+    zip_fingerprints: Vec<crate::provenance::Fingerprint>,
+    stream_opts: ZipStreamOptions,
+    /// Reopening a saved layer ([`open_zip_shapefile_member_in_place`]): only the `.shp` member
+    /// `only` and its sidecars when given, which must unpack.
+    reopening: bool,
+    only: Option<&'a str>,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct ZipInPlace<'a>(std::marker::PhantomData<&'a ()>);
+
 /// Delimited, dBASE, workbook, LandXML and multi-layer members (KML, GPX and the like) share one
 /// allowance, including gzip members whose text is nested in ZIP.
 fn read_zip_layers_budget(
@@ -8400,10 +8494,9 @@ fn read_zip_layers_budget(
 /// [`read_zip_layers_with_encoding`] of the zip `file` on this computer, read from the file a member
 /// at a time, so the archive isn't held in memory: its Shapefiles' `.shp` and `.dbf` as they inflate,
 /// its other members whole as [`read_zip_layers`] reads them.
-/// Its members are read from the file more than once (a Shapefile's `.dbf` twice, each checked
-/// against its checksum): a file that changes while it is read (its size or time) is refused rather
-/// than read as a mix of two archives. It is refused past [`max_bytes`], as a zip read whole is, by
-/// the size it has when its reading starts, so the archive admitted is the one read.
+/// A file that changes while it is read (its size or time) is refused rather than read as a mix of
+/// two archives. It is refused past [`max_bytes`], as a zip read whole is, by the size it has when
+/// its reading starts, so the archive admitted is the one read.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_zip_layers_file(file_name: &str, file: &std::fs::File, opts: &CsvOptions, encoding: Option<&str>) -> Result<Vec<LayerRead>> {
     let stamp = || file.metadata().ok().map(|m| (m.len(), m.modified().ok()));
@@ -8420,6 +8513,79 @@ pub fn read_zip_layers_file(file_name: &str, file: &std::fs::File, opts: &CsvOpt
         )));
     }
     Ok(reads)
+}
+
+/// [`read_zip_layers_file`] of the zip at `zip_path`, its Shapefiles that `stream_opts` picks
+/// unpacked into private folders and opened there in place
+/// ([`crate::source::shp::ShpSource::open_unpacked`]). One that can't be unpacked (no cache
+/// folder, too little room, a disk that fills) is read from the archive, as before, and says why.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_zip_layers_file_in_place(
+    zip_path: &Path,
+    file: &std::fs::File,
+    opts: &CsvOptions,
+    encoding: Option<&str>,
+    stream_opts: ZipStreamOptions,
+) -> Result<Vec<ZipLayerRead>> {
+    read_zip_in_place(zip_path, file, opts, encoding, stream_opts, false, None)
+}
+
+/// [`read_zip_layers_file_in_place`], for a saved layer reopened when `reopening` ([`ZipInPlace`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn read_zip_in_place(
+    zip_path: &Path,
+    file: &std::fs::File,
+    opts: &CsvOptions,
+    encoding: Option<&str>,
+    stream_opts: ZipStreamOptions,
+    reopening: bool,
+    only: Option<&str>,
+) -> Result<Vec<ZipLayerRead>> {
+    let file_name = zip_path.display().to_string();
+    let stamp = || file.metadata().ok().map(|m| (m.len(), m.modified().ok()));
+    let start = file.metadata()?;
+    let before = Some((start.len(), start.modified().ok()));
+    let max = max_bytes();
+    if start.len() > max {
+        return Err(DataError::Format(file_too_large(&file_name, start.len(), max)));
+    }
+    // The version of the file read, from its handle: a zip put in its place meanwhile is never
+    // taken for the one read.
+    let zip_stamp = crate::source::shp::Stamp::of_metadata(&start);
+    let (_, zip_fingerprints) = crate::provenance::snapshot(|| crate::provenance::opened(zip_path, file));
+    let in_place = ZipInPlace { zip_path, zip_stamp: zip_stamp.clone(), zip_fingerprints, stream_opts, reopening, only };
+    let reads = read_zip_source_with(&file_name, file, opts, &mut csv_memory_budget(), encoding, &mut ZipRows::reserve(), Some(&in_place))?;
+    // Dropped (their unpacked copies with them) when the archive changed meanwhile.
+    if stamp() != before || crate::source::shp::Stamp::of(zip_path) != zip_stamp {
+        return Err(DataError::Format(format!(
+            "{file_name}: the archive changed while it was read; add it again once nothing is writing to it"
+        )));
+    }
+    Ok(reads)
+}
+
+/// The Shapefile `member` of the zip at `zip_path` unpacked again and opened in place, for a saved layer reopened or reloaded: read as Add Data reads the zip, with
+/// its checks, its other members left alone. One that can't be unpacked is refused.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_zip_shapefile_member_in_place(
+    zip_path: &Path,
+    member: &str,
+    crs: Option<Crs>,
+    override_name: Option<&str>,
+) -> Result<crate::source::shp::ShpSource> {
+    // The run's guard is asked before the zip is opened, never only once it is unpacked.
+    crate::open_guard::check(zip_path)?;
+    let file = std::fs::File::open(zip_path)?;
+    let opts = CsvOptions { crs, ..Default::default() };
+    let stream_opts = ZipStreamOptions { stream: Some(true), stream_above: 0 };
+    let reads = read_zip_in_place(zip_path, &file, &opts, override_name, stream_opts, true, Some(member))?;
+    reads
+        .into_iter()
+        .find_map(|read| match read {
+            ZipLayerRead::Streamed(layer) => Some(layer.source),
+            ZipLayerRead::Whole(_) => None,
+        })
+        .ok_or_else(|| DataError::Format(format!("{}: no Shapefile '{}' in the archive", zip_path.display(), name_said(member))))
 }
 
 /// What the rows of a zip's Shapefiles may hold, all its layers together: the whole-read budget
@@ -8451,11 +8617,7 @@ impl ZipRows {
     }
 }
 
-/// The layers of the zip `archive` ([`read_zip_layers_budget`]). A Shapefile's `.shp` and `.dbf`
-/// are read as they inflate ([`read_zip_shapefile`]), never whole, and its rows are held to
-/// `rows`, with what it holds to read them. The other members are inflated whole. What every
-/// member expands to stays within [`crate::zip::MAX_TOTAL`] together, as when they were all
-/// inflated whole, which bounds how much the read inflates.
+/// The layers of the zip `archive`, read whole into memory ([`read_zip_layers_budget`]).
 fn read_zip_source<S: crate::zip::Source + ?Sized>(
     file_name: &str,
     archive: &S,
@@ -8464,6 +8626,48 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     encoding: Option<&str>,
     rows: &mut ZipRows,
 ) -> Result<Vec<LayerRead>> {
+    Ok(read_zip_source_with(file_name, archive, opts, budget, encoding, rows, None)?
+        .into_iter()
+        .filter_map(ZipLayerRead::into_whole)
+        .collect())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`zip_budget`] gives in a test, instead of [`crate::zip::MAX_TOTAL`].
+    pub(crate) static ZIP_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(crate::zip::MAX_TOTAL) };
+}
+
+/// What a zip's members may inflate to, all together.
+fn zip_budget() -> usize {
+    #[cfg(test)]
+    {
+        ZIP_BUDGET.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        crate::zip::MAX_TOTAL
+    }
+}
+
+/// The layers of the zip `archive` ([`read_zip_layers_budget`]). A Shapefile's `.shp` and `.dbf`
+/// are read as they inflate ([`read_zip_shapefile`]), never whole, and its rows are held to
+/// `rows`, with what it holds to read them. When `in_place` is supplied on desktop builds,
+/// qualifying Shapefiles are unpacked once into a private cache workspace and opened through
+/// [`crate::source::shp::ShpSource`]. The other members are inflated whole. What every member
+/// expands to stays within [`crate::zip::MAX_TOTAL`] together, as when they were all inflated
+/// whole, which bounds how much the read inflates.
+fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
+    file_name: &str,
+    archive: &S,
+    opts: &CsvOptions,
+    budget: &mut usize,
+    encoding: Option<&str>,
+    rows: &mut ZipRows,
+    in_place: Option<&ZipInPlace<'_>>,
+) -> Result<Vec<ZipLayerRead>> {
+    #[cfg(target_arch = "wasm32")]
+    let _ = in_place;
     let crs = opts.crs;
     // The tables' options: not every member holds the columns given.
     let member = CsvOptions { columns_optional: true, ..opts.clone() };
@@ -8501,8 +8705,13 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     let geotiffs = std::cell::RefCell::new(Vec::new());
     let rasters = std::cell::RefCell::new(Vec::new());
     let ctl_dats = std::cell::RefCell::new(std::collections::BTreeMap::<String, Vec<String>>::new());
+    // Reopening one Shapefile of the zip: only its members.
+    #[cfg(not(target_arch = "wasm32"))]
+    let only = in_place.and_then(|c| c.only).map(stem);
+    #[cfg(target_arch = "wasm32")]
+    let only: Option<String> = None;
     let wanted = |n: &str| {
-        if crate::progress::check().is_err() {
+        if crate::progress::check().is_err() || only.as_ref().is_some_and(|o| stem(n) != *o) {
             return false;
         }
         if !is_resource_fork(n) && n.split('/').any(|part| part.to_ascii_lowercase().ends_with(".gdb")) {
@@ -8549,7 +8758,7 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     // Entries are taken out as they're used; only their places in the archive are held.
     let mut entries: Vec<Option<crate::zip::Entry>> = entries.into_iter().map(Some).collect();
     // What the members read whole may take, all together.
-    let inflated = std::cell::Cell::new(crate::zip::MAX_TOTAL);
+    let inflated = std::cell::Cell::new(zip_budget());
     let inflate = |entry: &crate::zip::Entry| {
         let mut left = inflated.get();
         let bytes = crate::zip::inflate(archive.reader(), entry, &mut left).map_err(archive_error);
@@ -8609,6 +8818,9 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     let mut out = Vec::new();
     // Members that couldn't be read are skipped, and said in the first layer's report.
     let mut skipped: Vec<String> = left_inside.into_inner();
+    // Shapefiles picked to be read in place but read from the archive, each with why.
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut not_unpacked: Vec<String> = Vec::new();
     // Members whose expanded size passes the member, archive or per-file limit, reported with
     // `LossCode::DroppedOverLimit` while the other members still open (#5515).
     let mut over_limit: Vec<String> = Vec::new();
@@ -8679,6 +8891,71 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         ) {
             continue;
         }
+        // One picked to be read in place is unpacked into a private folder and opened there; one
+        // that can't be is read from the archive below, and says why.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ctx) = in_place
+            && ctx.stream_opts.unpacks(shp.size, dbf.size, shx.as_ref().map(|e| e.size))
+        {
+            use crate::source::shp::unpack::{UnpackError, UnpackedParts, unpack_shapefile};
+            let parts = UnpackedParts { shp: &shp, dbf: &dbf, shx: shx.as_ref(), prj: prj_entry.as_ref(), cpg: cpg_entry.as_ref() };
+            let mut room = inflated.get();
+            // Not unpacked, or its copy not opened (its index not written, say): read from the
+            // archive below, the copy gone; a saved layer reopened says why instead.
+            // A local engineering drawing is read whole, as one loose is, off the window's thread.
+            // A system given replaces the `.prj`, which is looked at only without one, its bytes
+            // counted once, by the unpack or the read below.
+            let engineering = match crs {
+                Some(given) => given == Crs::Engineering,
+                None => prj_entry
+                    .as_ref()
+                    .and_then(|e| crate::zip::inflate(archive.reader(), e, &mut inflated.get()).ok())
+                    .is_some_and(|b| Crs::names_engineering(&String::from_utf8_lossy(&b))),
+            };
+            let unpacked = if engineering {
+                Err(UnpackError::Fallback("it's an engineering drawing".into()))
+            } else {
+                unpack_shapefile(archive, &parts, &mut room)
+            };
+            let why = match unpacked {
+                Ok(workspace) => {
+                    let has_cst = encoding.is_none() && cst_names.contains(&format!("{base}.cst"));
+                    let at = workspace.path().display().to_string();
+                    let (stamp, fingerprints) = (ctx.zip_stamp.clone(), ctx.zip_fingerprints.clone());
+                    match crate::source::shp::ShpSource::open_unpacked(
+                        workspace,
+                        ctx.zip_path,
+                        stamp,
+                        fingerprints,
+                        has_cst,
+                        &name,
+                        crs,
+                        encoding,
+                    ) {
+                        Ok(source) => {
+                            inflated.set(room);
+                            out.push(ZipLayerRead::Streamed(Box::new(ZipStreamedLayer {
+                                source,
+                                member: n,
+                                extra_notes: crate::loss::Notes::new(),
+                            })));
+                            continue;
+                        }
+                        Err(e @ DataError::Cancelled) => return Err(e),
+                        Err(e) => format!("opening the unpacked copy in {at} failed ({e})"),
+                    }
+                }
+                Err(UnpackError::Archive(why)) => return Err(archive_error(why)),
+                Err(UnpackError::Cancelled) => return Err(DataError::Cancelled),
+                Err(UnpackError::Fallback(why)) => why,
+            };
+            if ctx.reopening {
+                return Err(archive_error(format!(
+                    "{name} wasn't unpacked to be read in place: {why}; make room, or add the zip again with \"stream\": false to read it whole"
+                )));
+            }
+            not_unpacked.push(format!("{name}: {why}"));
+        }
         let prj = prj_entry.map(|e| inflate(&e)).transpose()?.map(|b| String::from_utf8_lossy(&b).into_owned());
         let cpg = cpg_entry.map(|e| inflate(&e)).transpose()?;
         // What the read holds besides its rows, refused for the budget before it is inflated: the
@@ -8732,7 +9009,7 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
                 rows.left = rows.left.saturating_sub(dataset.features.held_bytes());
                 report.messages.extend(advisory.prefixed(&name));
                 dataset.source = Some(format!("{file_name}/{n}"));
-                out.push(LayerRead { dataset, report, styles: Vec::new(), group: None });
+                out.push(ZipLayerRead::whole(LayerRead { dataset, report, styles: Vec::new(), group: None }));
             }
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
             Err(e) => skipped.push(format!("{n} ({e})")),
@@ -8766,7 +9043,7 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         match crate::mapinfo::read_bytes(&mif, mid.as_deref(), &name) {
             Ok((mut dataset, report)) => {
                 dataset.source = Some(format!("{file_name}/{n}"));
-                out.push(LayerRead { dataset, report, styles: Vec::new(), group: None });
+                out.push(ZipLayerRead::whole(LayerRead { dataset, report, styles: Vec::new(), group: None }));
             }
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
             Err(e) => skipped.push(format!("{n} ({e})")),
@@ -8918,7 +9195,7 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
                             tables_lacking.push(format!("{n} (no {what} column '{column}')"));
                         }
                     }
-                    out.push(layer);
+                    out.push(ZipLayerRead::whole(layer));
                 }
             }
             // A run cancelled while a member was read stops the archive, not just that member.
@@ -9012,12 +9289,12 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     if let Some(first) = out.first_mut()
         && let Some(overlays) = overlays
     {
-        first.report.messages.push(format!("{file_name}: {overlays}"));
+        first.messages_mut().push(format!("{file_name}: {overlays}"));
     }
     if let Some(first) = out.first_mut()
         && let Some(said) = unread_rasters
     {
-        first.report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{file_name}: {said}")));
+        first.messages_mut().push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{file_name}: {said}")));
     }
     // One notice for every table that lacked a column named, with how many took the columns given.
     if let Some(first) = out.first_mut()
@@ -9025,25 +9302,22 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     {
         let took = tables_given.saturating_sub(tables_lacking.len());
         let tables = if tables_given == 1 { "table" } else { "tables" };
-        first.report.messages.push(format!(
+        first.messages_mut().push(format!(
             "{file_name}: the x, y or WKT columns given were used by {took} of {tables_given} {tables}; the rest were read without them, lacking a column named: {}",
             cap(tables_lacking).join("; ")
         ));
     }
     if encoding.is_some()
-        && out.iter().all(|layer| layer.dataset.dbf_encoding.is_none())
+        && out.iter().all(|layer| !layer.has_dbf_encoding())
         && let Some(first) = out.first_mut()
     {
-        first
-            .report
-            .messages
-            .push(format!("{file_name}: encoding was ignored because the archive has no readable Shapefile or dBASE data"));
+        first.messages_mut().push(format!("{file_name}: encoding was ignored because the archive has no readable Shapefile or dBASE data"));
     }
     if let Some(first) = out.first_mut()
         && !over_limit.is_empty()
     {
         let what = if over_limit_count == 1 { "member" } else { "members" };
-        first.report.messages.push(crate::loss::Note::loss(
+        first.messages_mut().push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedOverLimit,
             format!("{file_name}: skipped {over_limit_count} {what} past the size limit: {}", over_limit.join("; ")),
         ));
@@ -9051,12 +9325,18 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     if let Some(first) = out.first_mut()
         && !skipped.is_empty()
     {
-        first.report.messages.push(format!("{file_name}: skipped {}", skipped.join("; ")));
+        first.messages_mut().push(format!("{file_name}: skipped {}", skipped.join("; ")));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(first) = out.first_mut()
+        && !not_unpacked.is_empty()
+    {
+        first.messages_mut().push(format!("{file_name}: not read in place, read whole instead: {}", not_unpacked.join("; ")));
     }
     if let Some(first) = out.first_mut()
         && garbled > 0
     {
-        first.report.messages.push(crate::loss::Note::loss(
+        first.messages_mut().push(crate::loss::Note::loss(
             crate::loss::LossCode::ChangedEncoding,
             format!(
                 "{file_name}: {garbled} member name(s) aren't UTF-8: the bytes that couldn't be read became the replacement character (U+FFFD)"
@@ -10200,6 +10480,24 @@ pub(crate) fn read_shapefile_parts_with_encoding(
     )
 }
 
+/// The heights and measures of `shape`'s vertices, in the order it holds them, as [`shapefile_zm`].
+fn shapefile_shape_zm(shape: &shapefile::Shape) -> std::result::Result<(Option<crate::Zm>, bool), std::collections::TryReserveError> {
+    use shapefile::{PointM, PointZ, Shape};
+    let z = |p: &PointZ| (p.z, p.m);
+    let m = |p: &PointM| (f64::NAN, p.m);
+    match shape {
+        Shape::PointZ(p) => shapefile_zm(1, || std::iter::once(z(p))),
+        Shape::PointM(p) => shapefile_zm(1, || std::iter::once(m(p))),
+        Shape::MultipointZ(s) => shapefile_zm(s.points().len(), || s.points().iter().map(z)),
+        Shape::MultipointM(s) => shapefile_zm(s.points().len(), || s.points().iter().map(m)),
+        Shape::PolylineZ(s) => shapefile_zm(s.total_point_count(), || s.parts().iter().flatten().map(z)),
+        Shape::PolylineM(s) => shapefile_zm(s.total_point_count(), || s.parts().iter().flatten().map(m)),
+        Shape::PolygonZ(s) => shapefile_zm(s.total_point_count(), || s.rings().iter().flat_map(|r| r.points()).map(z)),
+        Shape::PolygonM(s) => shapefile_zm(s.total_point_count(), || s.rings().iter().flat_map(|r| r.points()).map(m)),
+        _ => Ok((None, false)),
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal reader takes opened .shp/.dbf readers plus shapefile metadata")]
 fn read_shapefile_readers_with_encoding<RS, RD>(
     dbf_read: DbfRead<RD>,
@@ -10268,7 +10566,8 @@ where
             t
         }),
     };
-    let (mut zm_shapes, mut not_numbers) = (0usize, 0usize);
+    let vertical = prj.filter(|_| crs.is_none()).and_then(|prj| crate::raster::wkt::vertical_recorded(prj, &mut report.messages));
+    let (mut not_numbers, mut infinite_zm) = (0usize, 0u64);
     // The datum grids the read began with, for the layer's box in longitude/latitude.
     let generation = crate::raster::crs::grid_generation();
     let mut counts = DbfCounts::new(ds.fields.len(), not_utf8, encoding);
@@ -10344,10 +10643,8 @@ where
             }
             continue;
         };
-        zm_shapes += usize::from(!matches!(
-            shape,
-            Shape::NullShape | Shape::Point(_) | Shape::Multipoint(_) | Shape::Polyline(_) | Shape::Polygon(_) | Shape::Multipatch(_)
-        ));
+        let (zm, infinite) = shapefile_shape_zm(&shape).map_err(|_| too_large())?;
+        infinite_zm += u64::from(infinite);
         let geom = match shape {
             Shape::NullShape => None,
             Shape::Point(p) => Some(Geometry::Point(pt(p.x, p.y))),
@@ -10388,9 +10685,17 @@ where
             }
             g => g,
         };
+        // The vertices are taken in the file's order, so each value is still its own.
+        let geom = geom
+            .map(|g| match zm {
+                Some(zm) => crate::Shape::with_zm(g, zm),
+                None => Ok(crate::Shape::flat(g)),
+            })
+            .transpose()
+            .map_err(|e| DataError::Format(format!("{name}: {e}")))?;
         let attrs = dbf_attrs(&mut record, &ds.fields, &mut counts, &take_text)?;
         drop(record);
-        builder.push_next(geom, attrs, left, too_large)?;
+        builder.push_next_shape(geom, attrs, left, too_large)?;
     }
     drop(shapes);
     drop(dbf);
@@ -10407,7 +10712,7 @@ where
         _ => None,
     };
     let places = counted.as_ref();
-    ds.drop_zm(&mut report, zm_shapes);
+    report.messages.count_infinite_zm(infinite_zm);
     report.messages.extend(deleted_records_note(name, left_out, true));
     if extra_shapes > 0 {
         let unreadable = match (extra_unreadable, lost_extra) {
@@ -10478,6 +10783,7 @@ where
     if let Some(c) = ds.crs.filter(|_| to_lonlat.is_some()) {
         report.messages.extend(places.and_then(|p| kept_unplaced_note("shapes", p.unplaced, p.placed == 0, c)));
     }
+    ds.record_vertical(vertical);
     Ok((ds, report))
 }
 
@@ -10502,6 +10808,8 @@ pub(crate) fn shapefile_crs(prj: Option<&str>, report: &mut ReadReport) -> Resul
                 crate::loss::LossCode::AssumedCrs,
                 format!("the .prj file: {e}; coordinates are read as longitude/latitude"),
             ));
+            // Its vertical system may still be read.
+            report.messages.extend(crate::raster::wkt::vertical_note(prj).map(|n| n.prefixed("the .prj file")));
             return Ok(None);
         }
     };
@@ -12182,8 +12490,9 @@ fn shapefile_geometry_losses(g: Option<&Geometry>, gt: GeometryType, drawable: f
 /// ([`Dataset::coord_crs`]), the export writes the projected copy and
 /// refuses a coordinate that doesn't project to a finite one ([`project`]), so every vertex it
 /// writes is drawable (an infinite latitude in Web Mercator is written at 85.05°), and only parts
-/// too short to draw are left out. `target` names what was written; line
-/// breaks and other control characters in it show as spaces.
+/// too short to draw are left out. Missing heights and out-of-range Z/M values are counted directly
+/// in the writer's own pass. `target` names what was written; line breaks and other control
+/// characters in it show as spaces.
 pub fn shapefile_geometry_notes(ds: &Dataset, target: &str, crs: Crs) -> Vec<crate::loss::Note> {
     // Written as held when `crs` is the system the layer holds its coordinates in; otherwise a
     // converted copy, which refused every vertex that isn't a place.
@@ -12195,6 +12504,43 @@ pub fn shapefile_geometry_notes(ds: &Dataset, target: &str, crs: Crs) -> Vec<cra
         parts += p;
     }
     shape_loss_notes(ds.geometry_type, vertices, parts, target)
+}
+
+/// Whether the features of `ds` a Shapefile keeps have heights, or measures.
+fn shapefile_has_zm(ds: &Dataset) -> Result<shapefile_encode::HasZm> {
+    let mut has = shapefile_encode::HasZm::default();
+    for (i, f) in ds.features.rows().enumerate() {
+        if i.is_multiple_of(64) {
+            crate::progress::check()?;
+        }
+        if f.zm().is_some() && shapefile_keeps(f.geometry(), ds.geometry_type) {
+            has = has.and(f.zm());
+        }
+    }
+    Ok(has)
+}
+
+/// Says that `n` features were written to a Shapefile with heights though some of their vertices have
+/// none: NaN in the file, as a missing height is never written as 0 (#726). Nothing is lost by it.
+fn heightless_note(n: usize, target: &str) -> Option<crate::loss::Note> {
+    let target: String = target.chars().map(dbf_notice_char).collect();
+    (n > 0).then(|| {
+        crate::loss::Note::plain(format!(
+            "{target}: {n} feature(s) have vertices without a height (Z), written as NaN beside the heights of the others: a Shapefile has no value for a missing height, and some programs may not take NaN"
+        ))
+    })
+}
+
+/// Says that `n` features were written to a Shapefile without some of their heights or measures,
+/// which the format would read as no data.
+fn too_low_note(n: usize, target: &str) -> Option<crate::loss::Note> {
+    let target: String = target.chars().map(dbf_notice_char).collect();
+    (n > 0).then(|| {
+        crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedZm,
+            format!("{target}: {n} feature(s) have heights or measures below -1e38, which a Shapefile takes as no data: they are written as missing"),
+        )
+    })
 }
 
 fn shape_loss_notes(gt: GeometryType, vertices: usize, parts: usize, target: &str) -> Vec<crate::loss::Note> {
@@ -12397,6 +12743,7 @@ fn shapefile_parts_within(
     shx.write_all(&[0; SHAPEFILE_HEADER])?;
     dbf.write_all(&encode::dbf_header(&names, &specs, style)?)?;
     let multi_points = ds.features.rows().any(crate::RowRef::is_multi_point);
+    let has = shapefile_has_zm(ds)?;
     let (mut left_out, mut written, mut bounds) = (0, 0, encode::ShpBox::EMPTY);
     // What the `.shp` and `.shx` come to with each shape: their headers, then the records.
     let (mut shp_bytes, mut shx_bytes) = (SHAPEFILE_HEADER, SHAPEFILE_HEADER);
@@ -12407,7 +12754,7 @@ fn shapefile_parts_within(
         // files hold is refused first.
         if limit.bounded()
             && let Some(g) = f.geometry()
-            && let Some(bytes) = shapefile_record_bytes(g, ds.geometry_type, multi_points)
+            && let Some(bytes) = shapefile_record_bytes(g, ds.geometry_type, multi_points, has)
         {
             // Only what passes the room the `.shp` and `.shx` already hold is more to hold.
             let more = |bytes: usize, room: &AtomicUsize| bytes.saturating_sub(room.load(std::sync::atomic::Ordering::Relaxed));
@@ -12415,10 +12762,14 @@ fn shapefile_parts_within(
             limit.fits_more(more(shp_after, &shp_room).saturating_add(more(shx_after, &shx_room)))?;
         }
         shape.clear();
-        let Some(encoded) = encode::encode_shape(&mut shape, f.geometry(), ds.geometry_type, multi_points)? else {
+        let Some(encoded) = encode::encode_shape(&mut shape, (f.geometry(), f.zm()), ds.geometry_type, multi_points, has)? else {
             left_out += 1;
             continue;
         };
+        if let Some(losses) = losses.as_deref_mut() {
+            losses.heightless += usize::from(encoded.unheld.height);
+            losses.too_low += usize::from(encoded.unheld.too_low);
+        }
         written += 1;
         encode::number_record(&mut shape, 0, written)?;
         shx.write_all(&encode::words(shp_bytes as u64)?.to_be_bytes())?;
@@ -12434,7 +12785,7 @@ fn shapefile_parts_within(
     check_shapes_written(written, ds.geometry_type)?;
     dbf.write_all(&[encode::DBF_EOF])?;
     let (mut shp, mut shx, mut dbf) = (shp.into_inner(), shx.into_inner(), dbf.into_inner());
-    let shape_type = encode::shape_type_code(ds.geometry_type, multi_points);
+    let shape_type = encode::shape_type_code(ds.geometry_type, multi_points, has);
     for (file, bytes) in [(&mut shp, shp_bytes), (&mut shx, shx_bytes)] {
         if let Some(header) = file.get_mut(..SHAPEFILE_HEADER) {
             header.copy_from_slice(&encode::shp_header(shape_type, bytes as u64, bounds)?);
@@ -12497,21 +12848,21 @@ const SHX_RECORD: usize = 8;
 /// The bytes `g`'s record adds to a `.shp` in a layer of type `gt` (its `.shx` entry is
 /// [`SHX_RECORD`] more), counted from the vertices [`shapefile_parts_within`] keeps, without
 /// copying them; `None` for one it leaves out. `multi_points` says the layer's points are written
-/// as multipoints.
-fn shapefile_record_bytes(g: &Geometry, gt: GeometryType, multi_points: bool) -> Option<usize> {
+/// as multipoints, and `has` whether its shapes have heights and measures.
+fn shapefile_record_bytes(g: &Geometry, gt: GeometryType, multi_points: bool, has: shapefile_encode::HasZm) -> Option<usize> {
     if !shapefile_keeps(Some(g), gt) {
         return None;
     }
     let finite = |c: &&Coord| c.x.is_finite() && c.y.is_finite();
     // A box, the part and point counts, where each part starts, and the points.
-    let parts = |parts: usize, points: usize| 32 + 8 + 4 * parts + 16 * points;
+    let parts = |parts: usize, points: usize| 32 + 8 + 4 * parts + 16 * points + has.bytes(points);
     let content = match g {
-        Geometry::Point(_) if !multi_points => 16,
+        Geometry::Point(_) if !multi_points => 16 + has.point_bytes(),
         Geometry::Point(_) | Geometry::MultiPoint(_) => {
             let mut points = 0usize;
             g.for_each_coord(|c| points += usize::from(finite(&&c)));
             // A box, the count and the points.
-            32 + 4 + 16 * points
+            32 + 4 + 16 * points + has.bytes(points)
         }
         Geometry::Line(lines) => {
             let (n, points) =
@@ -12539,6 +12890,32 @@ fn shapefile_record_bytes(g: &Geometry, gt: GeometryType, multi_points: bool) ->
 
 fn is_outer<P>(r: &shapefile::PolygonRing<P>) -> bool {
     matches!(r, shapefile::PolygonRing::Outer(_))
+}
+
+/// The heights and measures of a Shapefile shape's `n` vertices, in order, from what `values` gives
+/// for each: none for a list no vertex has a value in. The format takes a number below -1e38 as no
+/// data. An infinite one is no value either, and the second part says so, as it may have been one.
+pub(crate) fn shapefile_zm<I: Iterator<Item = (f64, f64)>>(
+    n: usize,
+    values: impl Fn() -> I,
+) -> std::result::Result<(Option<crate::Zm>, bool), std::collections::TryReserveError> {
+    let known = |v: f64| if v.is_finite() && !shapefile_encode::is_no_data(v) { v } else { f64::NAN };
+    let (mut has_z, mut has_m, mut infinite) = (false, false, false);
+    for (z, m) in values() {
+        has_z |= !known(z).is_nan();
+        has_m |= !known(m).is_nan();
+        infinite |= z.is_infinite() || m.is_infinite();
+    }
+    // Both in one list, as they are kept.
+    let mut list = Vec::new();
+    list.try_reserve_exact(n.saturating_mul(usize::from(has_z) + usize::from(has_m)))?;
+    if has_z {
+        list.extend(values().map(|(z, _)| known(z)));
+    }
+    if has_m {
+        list.extend(values().map(|(_, m)| known(m)));
+    }
+    Ok((crate::Zm::of_list(list, has_z, has_m), infinite))
 }
 
 /// Groups a flat list of rings (outer flag) into polygons: each hole joins the preceding outer ring.
@@ -12848,16 +13225,24 @@ mod tests {
             ),
         ];
         for (kind, shapes) in layers {
-            let mut ds = Dataset::new("t", kind, vec![]);
-            let multi_points = shapes.iter().any(|g| matches!(g, Geometry::MultiPoint(_)));
-            let counted: Vec<usize> = shapes.iter().filter_map(|g| shapefile_record_bytes(g, kind, multi_points)).collect();
-            for g in shapes {
-                ds.push(Some(g), vec![]);
+            for (z, m) in [(false, false), (true, false), (false, true), (true, true)] {
+                let has = shapefile_encode::HasZm { z, m };
+                let mut ds = Dataset::new("t", kind, vec![]);
+                let multi_points = shapes.iter().any(|g| matches!(g, Geometry::MultiPoint(_)));
+                let counted: Vec<usize> = shapes.iter().filter_map(|g| shapefile_record_bytes(g, kind, multi_points, has)).collect();
+                for g in &shapes {
+                    ds.push(Some(g.clone()), vec![]);
+                    let values = || Some(vec![1.0; g.coord_count()]);
+                    if let Ok(zm) = crate::Zm::new(values().filter(|_| has.z), values().filter(|_| has.m)) {
+                        let shape = crate::Shape::with_zm(g.clone(), zm).unwrap();
+                        ds.features.set_shape(ds.features.len() - 1, Some(shape), &mut crate::ZmDrops::default());
+                    }
+                }
+                let (parts, _) = shapefile_parts_in(&ds, Crs::LonLat).unwrap();
+                let written = |ext: &str| parts.iter().find(|(e, _)| *e == ext).unwrap().1.len();
+                assert_eq!(SHAPEFILE_HEADER + counted.iter().sum::<usize>(), written("shp"), "{kind:?}");
+                assert_eq!(SHAPEFILE_HEADER + SHX_RECORD * counted.len(), written("shx"), "{kind:?}");
             }
-            let (parts, _) = shapefile_parts_in(&ds, Crs::LonLat).unwrap();
-            let written = |ext: &str| parts.iter().find(|(e, _)| *e == ext).unwrap().1.len();
-            assert_eq!(SHAPEFILE_HEADER + counted.iter().sum::<usize>(), written("shp"), "{kind:?}");
-            assert_eq!(SHAPEFILE_HEADER + SHX_RECORD * counted.len(), written("shx"), "{kind:?}");
         }
     }
 
@@ -14810,14 +15195,15 @@ mod tests {
         };
         let (wells, flat) = (shp("wells.shp", true), shp("flat.shp", false));
         let (ds, rep) = read_path(&wells).unwrap();
-        assert!(ds.zm_dropped && rep.messages.says(&crate::zm_note(Some(1))), "{:?}", rep.messages);
+        assert!(!ds.zm_dropped && !said(&rep), "{:?}", rep.messages);
         assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(1.0, 2.0))));
+        assert_eq!(ds.features.zm(0).map(|zm| (zm.z(), zm.m())), Some((Some(&[30.0][..]), Some(&[0.0][..]))));
         let (ds, rep) = read_path(&flat).unwrap();
         assert!(!ds.zm_dropped && !said(&rep));
         let src = crate::source::shp::ShpSource::open_path(&wells, "wells").unwrap();
-        assert!(src.info().zm_dropped);
+        assert!(!src.info().zm_dropped);
         let (ds, rep) = crate::source::materialize(&src).unwrap();
-        assert!(ds.zm_dropped && rep.messages.iter().any(|m| m.ends_with(&crate::zm_note(Some(1)))), "{:?}", rep.messages);
+        assert!(!ds.zm_dropped && !said(&rep) && ds.features.zm(0).is_some(), "{:?}", rep.messages);
         assert!(!crate::source::shp::ShpSource::open_path(&flat, "flat").unwrap().info().zm_dropped);
         // A source declaring Z or M but holding no features (an empty PointZ file) loses nothing.
         let mut empty = crate::source::shp::ShpSource::open_path(&flat, "flat").unwrap().info().clone();
@@ -17291,15 +17677,17 @@ mod tests {
     }
 
     #[test]
-    fn csv_wkt_checks_token_growth_for_explicit_and_inferred_columns() {
+    fn csv_wkt_checks_geometry_growth_for_explicit_and_inferred_columns() {
         let text = format!("wkt,name\n\"LINESTRING ({}0 0)\",row\n", "0 0,".repeat(8192));
         for wkt in [None, Some("wkt".to_owned())] {
             let options = CsvOptions { wkt, delimiter: Some(b','), ..CsvOptions::default() };
             let read = |mut limit| read_csv_with_budget(Cow::Borrowed(&text), "line", &options, &mut limit);
-            let error = read(512 << 10).unwrap_err();
-            assert!(error.to_string().contains("memory budget"), "{error}");
-            let (ds, report) = read(4 << 20).unwrap();
+            // Growing the coordinate vector needs space for its old and new storage at once.
+            assert!(matches!(read(256 << 10), Err(DataError::Format(e)) if e.contains("memory budget")));
+            // The line fits without materializing a buffer of all its tokens.
+            let (ds, report) = read(512 << 10).unwrap();
             assert_eq!(ds.features.len(), 1);
+            assert_eq!(ds.features.row(0).and_then(|row| row.geometry()).map(Geometry::coord_count), Some(8193));
             assert!(report.messages.is_empty());
         }
     }

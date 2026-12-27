@@ -329,6 +329,17 @@
         },
         "ty": {
           "$ref": "#/$defs/FieldType"
+        },
+        "zone": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Zone"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For a date-time field, the time zone its values without one are in (`None`: taken as UTC).\nThe values stay as written; it is read only where one has to be a moment\n([`ValueRef::moment_key`]), and saved in the project, never in the data."
         }
       },
       "required": [
@@ -899,7 +910,7 @@
     "SavedVertical": {
       "anyOf": [
         {
-          "$ref": "#/$defs/UnknownWord"
+          "$ref": "#/$defs/VerticalWord"
         },
         {
           "additionalProperties": true,
@@ -1093,15 +1104,6 @@
       ],
       "type": "object"
     },
-    "UnknownWord": {
-      "oneOf": [
-        {
-          "const": "unknown",
-          "description": "Heights in a vertical system the file didn't give.",
-          "type": "string"
-        }
-      ]
-    },
     "Value": {
       "oneOf": [
         {
@@ -1187,6 +1189,24 @@
           "type": "object"
         }
       ]
+    },
+    "VerticalWord": {
+      "oneOf": [
+        {
+          "const": "unknown",
+          "description": "Heights in a vertical system the file didn't give.",
+          "type": "string"
+        },
+        {
+          "const": "ellipsoidal",
+          "description": "Heights above the ellipsoid of the dataset's own datum.",
+          "type": "string"
+        }
+      ]
+    },
+    "Zone": {
+      "description": "A time zone's name in the IANA database, such as America/Chicago. The reader refuses one it doesn't know.",
+      "type": "string"
     }
   },
   "$id": "https://raw.githubusercontent.com/opengeos/RustGIS/main/schema/project.schema.json",
@@ -1487,6 +1507,7 @@
           "layout-legend-one-row",
           "layout-picture-source",
           "dbf-encoding",
+          "field-time-zone",
           "lidar-crs-override",
           "parquet-columns",
           "parquet-crs-override",
@@ -1496,6 +1517,7 @@
           "label-weight",
           "project-crs",
           "dggs-system",
+          "model-layer-lists",
           "label-clearance",
           "svg-markers",
           "label-duplicates",
@@ -1555,6 +1577,7 @@
           "point-displacement",
           "displacement-centre-outline",
           "shared-item-remote",
+          "shared-item-map",
           "raster-class-style",
           "raster-classify-manual",
           "layout-element-shadow",
@@ -1743,6 +1766,7 @@
     "layout-legend-one-row",
     "layout-picture-source",
     "dbf-encoding",
+    "field-time-zone",
     "lidar-crs-override",
     "parquet-columns",
     "parquet-crs-override",
@@ -1752,6 +1776,7 @@
     "label-weight",
     "project-crs",
     "dggs-system",
+    "model-layer-lists",
     "label-clearance",
     "svg-markers",
     "label-duplicates",
@@ -1811,6 +1836,7 @@
     "point-displacement",
     "displacement-centre-outline",
     "shared-item-remote",
+    "shared-item-map",
     "raster-class-style",
     "raster-classify-manual",
     "layout-element-shadow",

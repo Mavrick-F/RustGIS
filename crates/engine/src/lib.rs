@@ -871,9 +871,17 @@ pub struct Notice {
     /// What is known of the failure it says, when it is a command's own error
     /// ([`Session::run_detailed`]).
     failed: Option<rustgis_data::cmd_error::Failed>,
+    /// The layer, by its incarnation, and its field whose date-times it says were taken as UTC.
+    unzoned: Option<(u64, String)>,
 }
 
 impl Notice {
+    /// The layer ([`rustgis_map::Layer::instance_id`]) and field whose date-times without a zone
+    /// it says were taken as UTC: a time zone set on the field settles it.
+    pub fn unzoned(&self) -> Option<(u64, &str)> {
+        self.unzoned.as_ref().map(|(layer, field)| (*layer, field.as_str()))
+    }
+
     /// The cause when this notice describes a classified data loss.
     pub fn loss(&self) -> Option<rustgis_data::loss::LossCode> {
         self.loss
@@ -1302,6 +1310,10 @@ pub struct Session {
     /// A prepared script/model's admission and its inner Similar request sequence.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) selection_admission: Option<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
+    /// Highest map-publish sequence that has landed for each GeoLens map `dataset_key`, so an
+    /// older overlapping publish's completion can't overwrite newer `shown` state.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) geolens_map_published: std::collections::HashMap<String, u64>,
     /// The last Similar request that applied selection here, independently of external intent.
     pub(crate) similar_selected: (u64, u64),
     /// Bumped each time another project replaces this one (new, open, sample, template), however
@@ -2017,6 +2029,8 @@ pub(crate) fn edits_features(id: &str) -> bool {
         "edit.copy",
         "edit.elevation",
         "edit.groundToGrid",
+        // Kept with the project's fields, not in the rows a view reads.
+        "edit.fieldTimeZone",
     ];
     id.starts_with("edit.") && !SETTINGS.contains(&id)
 }
@@ -2115,6 +2129,15 @@ impl Session {
         // The engine's tests never add Shapefile indexes to the user's cache (#1230).
         #[cfg(all(test, not(target_arch = "wasm32")))]
         rustgis_data::source::shp::use_temporary_index_dir();
+        // Unpacked zips an ended RustGIS left behind go off the window's thread; a running one's
+        // stay, and if the OS refuses the thread the next unpack sweeps instead.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            static UNPACK_CLEANED: std::sync::Once = std::sync::Once::new();
+            UNPACK_CLEANED.call_once(|| {
+                let _ = std::thread::Builder::new().name("zip-shp-cleanup".into()).spawn(rustgis_data::source::shp::cleanup_abandoned);
+            });
+        }
         // Trusted native startup publishes tool schemas before restricted metadata consumers run.
         #[cfg(feature = "geolibre")]
         rustgis_geolibre::register();
@@ -2168,6 +2191,8 @@ impl Session {
             selection_sequence: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             selection_admission: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            geolens_map_published: std::collections::HashMap::new(),
             similar_selected: (0, 0),
             opened: 0,
             exchange: None,
@@ -3866,6 +3891,9 @@ impl Session {
                 let sync_changed = self.keep_synced(&committed);
                 // Not into another project's: one opened during the command keeps its own items.
                 let remote_kept = self.opened == opened && self.keep_shared_remote(&committed);
+                if self.opened == opened {
+                    self.project.keep_layer_ids(&committed);
+                }
                 (self.trusted_tasks, self.trusted_models, self.trusted_notebooks) = trust;
                 self.active_layout = open_layout;
                 self.active_layer = open_layer;
@@ -4759,6 +4787,16 @@ impl Session {
         self.retain_written_notices(mark);
     }
 
+    /// Says that the last notice is about `field` of `layer`, whose date-times were taken as UTC
+    /// ([`Notice::unzoned`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn offer_time_zone(&mut self, layer: u32, field: &str) {
+        let instance = self.map().layer(layer).map(rustgis_map::Layer::instance_id);
+        if let (Some(instance), Some(notice)) = (instance, self.notices.iter_mut().next_back()) {
+            notice.unzoned = Some((instance, field.to_string()));
+        }
+    }
+
     /// Marks only the still-kept notices since `mark` as describing a confirmed external
     /// write. Call after commit, including for preparation losses published before it. A
     /// failed write or queued browser download must not retain its preparation notices.
@@ -5468,6 +5506,7 @@ impl Session {
                 record: None,
                 command: None,
                 failed: None,
+                unzoned: None,
             });
             return;
         }
@@ -5489,6 +5528,7 @@ impl Session {
             record: Some(record),
             command,
             failed: None,
+            unzoned: None,
         });
         self.notices_given += 1;
         if let Some(code) = loss {
@@ -5620,6 +5660,7 @@ impl Session {
                 record: None,
                 command: None,
                 failed: None,
+                unzoned: None,
             }
         };
         let mut said = self.notices_since(mark).to_vec();
@@ -5856,6 +5897,7 @@ impl Session {
             std::mem::swap(&mut self.opened_package, &mut files.opened_package);
         }
         self.project.keep_table_ids(&cur);
+        self.project.keep_layer_ids(&cur);
         self.project.keep_field_ids(&cur);
         self.keep_field_floors();
         self.reopen_layout(open, saved);
@@ -5906,6 +5948,7 @@ impl Session {
             std::mem::swap(&mut self.opened_package, &mut files.opened_package);
         }
         self.project.keep_table_ids(&cur);
+        self.project.keep_layer_ids(&cur);
         self.project.keep_field_ids(&cur);
         self.keep_field_floors();
         self.reopen_layout(open, saved);
@@ -6000,20 +6043,87 @@ impl Session {
         self.undo.iter().chain(&self.redo).flat_map(|step| &step.0.shared).chain(&self.project.shared).map(|i| i.id).max().unwrap_or(0)
     }
 
-    /// After undo, redo or a failed command's rollback swaps the project: the shared items
-    /// published to a server stay as they are in `before`, as restoring the project doesn't change
-    /// the server, and each holds the key its next publish updates by. One `share.removeItem`
-    /// took out comes back when the restored project is from before the removal, and goes when
-    /// it is from after. Returns whether the restored project took a different list, which then
-    /// needs saving.
+    /// Binds a published map's `item` to its map in the restored project: the map itself, whatever
+    /// its name is there, or one whose removal this restore takes back.
+    fn keep_map_binding(&self, before: &Project, item: &mut cmd::sharing::SharedItem) {
+        let Some(r) = item.remote.as_ref() else { return };
+        let named = |p: &Project, name: &str| p.maps.iter().find(|m| m.name == name).map(rustgis_map::Map::instance_id);
+        let holds = |p: &Project, id: u64| p.maps.iter().any(|m| m.instance_id() == id);
+        let saved = || {
+            let saved = self.project.shared.iter().find(|i| i.id == item.id)?.remote.as_ref().filter(|s| s.dataset_key == r.dataset_key)?;
+            named(&self.project, &saved.map).filter(|id| !holds(before, *id))
+        };
+        let owner = named(before, &r.map).filter(|id| holds(&self.project, *id)).or_else(saved);
+        let name = owner.and_then(|id| self.project.maps.iter().find(|m| m.instance_id() == id)).map(|m| m.name.clone());
+        item.bind_map(&name.unwrap_or_default());
+    }
+
+    /// Restoring a project keeps the latest server state and dataset keys while restoring
+    /// local map bindings, and a published map gives none of the layer ids its item holds again.
+    /// Items removed by `share.removeItem` return only when restoring a state before their removal.
+    /// Returns whether the list needs saving.
     fn keep_shared_remote(&mut self, before: &Project) -> bool {
-        let removed =
-            |p: &Project, i: &cmd::sharing::SharedItem| i.remote.as_ref().is_some_and(|r| p.removed_shared_keys.contains(&r.dataset_key));
+        // One this state took out may have been published since: a later Undo brings that back.
+        for gone in &mut self.project.removed_shared {
+            if let Some(i) = before.shared.iter().chain(&before.removed_shared).find(|i| i.is_same(gone)) {
+                gone.clone_from(i);
+            }
+        }
+        let removed = |p: &Project, i: &cmd::sharing::SharedItem| i.remote.is_some() && p.removed_shared.iter().any(|gone| gone.is_same(i));
         let mut live: Vec<_> = before.shared.iter().filter(|i| i.remote.is_some() && !removed(&self.project, i)).cloned().collect();
-        let back: Vec<_> =
+        // Copies share layer ids. A live binding survives only if it still names the same layer.
+        for item in &mut live {
+            if item.kind == cmd::geolens::MAP_KIND {
+                self.keep_map_binding(before, item);
+                continue;
+            }
+            let Some(r) = item.remote.as_mut() else { continue };
+            let Some(id) = r.layer_id else { continue };
+            let owner = |p: &Project, name: &str| {
+                let map = p.maps.iter().find(|m| m.name == name)?;
+                Some(crate::policy::LayerKey::of(map, map.layer(id)?))
+            };
+            let was = owner(before, &r.map).filter(|_| !r.map.is_empty());
+            if !r.map.is_empty() && was == owner(&self.project, &r.map) {
+                continue;
+            }
+            // The same layer of a map this restore renames.
+            let holds = |m: &&rustgis_map::Map| m.layer(id).is_some_and(|l| Some(crate::policy::LayerKey::of(m, l)) == was);
+            if let Some(m) = self.project.maps.iter().find(holds) {
+                r.map.clone_from(&m.name);
+                continue;
+            }
+            r.map.clear();
+            // Undo of a rename or removal can bring the original binding back.
+            if let Some(saved) = self.project.shared.iter().find(|i| i.id == item.id).and_then(|i| i.remote.as_ref())
+                && saved.dataset_key == r.dataset_key
+                && saved.layer_id == Some(id)
+                && let Some(restored) = owner(&self.project, &saved.map)
+                && owner(before, &saved.map) != Some(restored)
+            {
+                r.map.clone_from(&saved.map);
+            }
+        }
+        let mut back: Vec<_> =
             self.project.shared.iter().filter(|i| removed(before, i) && !live.iter().any(|l| l.id == i.id)).cloned().collect();
+        for item in &mut back {
+            if let Some(last) = before.removed_shared.iter().rev().find(|gone| gone.is_same(item)) {
+                item.keep_published(last);
+            }
+        }
         live.extend(back);
         live.sort_by_key(|i| i.id);
+        // The state left may no longer have the map, so the ids its item sent are kept from here.
+        // An item bound to no map, as when it was made and its map removed in the step taken back,
+        // still has the map's name.
+        for i in live.iter().filter(|i| i.kind == cmd::geolens::MAP_KIND) {
+            let Some(r) = i.remote.as_ref() else { continue };
+            let name = if r.map.is_empty() { &i.source } else { &r.map };
+            let last = r.datasets.iter().map(|d| d.layer_id).max();
+            if let Some((m, id)) = self.project.maps.iter_mut().find(|m| m.name == *name).zip(last) {
+                m.keep_layer_id(id);
+            }
+        }
         if self.project.shared.iter().filter(|i| i.remote.is_some()).eq(live.iter()) {
             return false;
         }
@@ -6179,6 +6289,12 @@ impl Session {
             self.last_camera = None;
             self.history_projection = code;
         }
+    }
+
+    /// Saved model revisions reachable through project Undo or Redo. The
+    /// Designer uses these to retire old confirmations when history is pruned.
+    pub fn model_history_revisions<'a>(&'a self, name: &'a str) -> impl Iterator<Item = u64> + 'a {
+        self.undo.iter().chain(&self.redo).map(move |step| step.0.model_revision(name))
     }
 
     /// How many changes can be undone.

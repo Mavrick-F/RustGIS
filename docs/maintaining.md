@@ -185,6 +185,8 @@ GeoTIFF tile layer's `#scaled=1`, or a saved step that adds or switches one so),
 set by a saved step's `"texture"` on a Shaded Relief, where 0 and `null` are none),
 `shared-item-remote` (a shared item published to a server, such as a GeoLens dataset, whose
 `remote` holds the dataset key every publish of it sends, which an older reader would save without),
+`shared-item-map` (a shared item of a whole map published to a server, whose `remote` lists each
+layer's dataset key, which an older reader would save without),
 `blank-paper` (a blank basemap's paper colour), `blank-paper-white` (a saved command that fixes a Blank map's paper to white) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
@@ -231,6 +233,13 @@ The same containers require `dggs-system` when Generate Tessellation or Aggregat
 (`a5Grid`, `a5Aggregate`) is given a `system` other than A5: those were A5's tools, and an older
 reader would make A5 cells, warning only that it ignored the key. A blank `system`, `A5` or none
 needs nothing.
+
+The `model-layer-lists` capability protects array inputs on multi-layer step ports, wired
+names containing a semicolon and tool results feeding multi-layer ports. A result can inherit
+a semicolon from its source or get one at run time. Older runners split one such name into
+several layers. The same capability protects a literal such as `" %1 "` on a single-layer
+port because older converters trim it and connect the first step instead. A text list of
+ordinary names still needs no capability.
 
 Every capability a saved command can need, except `table-export-order` (no tool node runs
 `share.exportTable`), also reads a `model.run` whose `graph` is given inline, in a saved task step,
@@ -487,6 +496,12 @@ Projects with a dBASE encoding override in a layer, table or saved command that 
 dBASE text require `dbf-encoding`. Older readers refuse the project before they can drop the
 setting or read a linked Shapefile with a different decoder. An override on a command whose
 source names a format that ignores it adds no requirement.
+
+Projects with a time zone set on a date-time field (`zone` on a field of a layer or table, #1994),
+or with a saved `edit.fieldTimeZone` command that sets one, require `field-time-zone`, so an older
+reader refuses them instead of comparing those date-times as UTC and saving the project without
+the zone. The zone is an IANA name; a reader whose time-zone database lacks it refuses the project,
+naming it.
 
 Projects with a non-empty definition query on a standalone table (`definition_query` on a table in
 `tables`, #4075) require `table-definition-query`, so an older reader refuses them instead of
@@ -953,11 +968,13 @@ streamed source, is saved as before and requires nothing (#2032 C2d).
 
 A layer or table may also record the vertical coordinate system of its heights in a block beside
 `held_in` (`crs_block`, `Dataset::crs_block`, #1853 piece 7): `{"vertical": {…}}` with a PROJJSON
-`VerticalCRS`, or `{"vertical": "unknown"}` when it has heights in a system the file didn't give.
+`VerticalCRS`, `{"vertical": "unknown"}` when it has heights in a system the file didn't give, or
+`{"vertical": "ellipsoidal"}` for heights above the ellipsoid of the layer's own datum, which a
+release from before that word takes as unknown and keeps.
 Its horizontal system is `held_in`, so the two can't disagree. The block is recorded, not applied:
 converting the layer into another system leaves it as it is. Projects, map files and layer files
 with one require `crs-block`, a window onto a streamed source too. A vertical system this version
-can't use, or a word other than `unknown`, is taken as unknown, said once as the file is read
+can't use, or any other word, is taken as unknown, said once as the file is read
 (`assumed.vertical-crs`), and saved again unchanged. Reading a file with heights records it
 (`Dataset::record_vertical`), and exports to GeoPackage, FlatGeobuf and GeoParquet write it into the
 file's own system (`file_crs`). A coordinate epoch is left for a capability of its own.

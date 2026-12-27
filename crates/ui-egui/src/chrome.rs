@@ -1256,33 +1256,36 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
         crate::inuse::drop_repeats(app, Key::Escape);
         return;
     }
-    // The repeat-use form is not modal: another pane or an unfinished sketch keeps Escape.
-    let point_dialog_owns_escape = app.dialogs.open == Some("createPointXY")
-        && match ctx.memory(|m| m.focused()) {
-            Some(id) => ctx.read_response(id).is_some_and(|r| r.layer_id.id == egui::Id::unique(("dialog", "createPointXY"))),
+    // Escape cancels a dialog, from its own box or button, or with nothing focused (#5376). It isn't
+    // modal: once another pane takes the focus, Escape is that pane's. What is being drawn keeps the
+    // one that ends it, a drag the one that cancels it, an open list or a composition its own.
+    if let Some(which) = app.dialogs.open.filter(|which| crate::dialogs::escape_cancels(which))
+        && !popup_open
+        && !crate::completion::menu_is_open(ctx)
+        && !crate::crspicker::list_is_open(ctx)
+        && !crate::inuse::clicking(app)
+        && match crate::widgets::escaped_this_pass(ctx).or_else(|| ctx.memory(|m| m.focused())) {
+            // An expression box's suggestion list or signature takes it first.
+            Some(id) => {
+                !crate::exprcomplete::owns_escape(ctx, id)
+                    && ctx.read_response(id).is_some_and(|r| r.layer_id.id == egui::Id::unique(("dialog", which)))
+            }
             None => {
                 app.map.sketch_len() == 0
                     && !app.session.map().view.first_person
                     && !crate::boxedit::drawing(app)
                     && !crate::circleedit::drawing(app)
+                    // A frame being drawn on a layout in this window.
+                    && !((app.layout.tool.is_some() || app.layout.navigate) && !crate::layoutview::detached(app))
             }
-        };
-    if !popup_open && point_dialog_owns_escape && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-        app.dialogs.open = None;
-        return;
-    }
-    // Escape cancels a Rename dialog from its own box or button. It isn't modal: once the map or
-    // another pane is clicked, Escape is theirs. A drag under way keeps the one that cancels it, and a
-    // composition the one that ends it.
-    if let Some(which) = app.dialogs.open.filter(|which| crate::dialogs::RENAMES.contains(which))
-        && !popup_open
-        && !crate::inuse::clicking(app)
-        && crate::widgets::escaped_this_pass(ctx)
-            .and_then(|id| ctx.read_response(id))
-            .is_some_and(|r| r.layer_id.id == egui::Id::unique(("dialog", which)))
-        && ctx.input_mut(|i| !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))) && i.consume_key(Modifiers::NONE, Key::Escape))
+        }
+        && ctx.input_mut(|i| {
+            !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))) && pressed(i) && i.consume_key(Modifiers::NONE, Key::Escape)
+        })
     {
-        app.dialogs.open = None;
+        // Closed by the dialog itself, which drops what it was reading ([`crate::dialogs::show`]).
+        app.dialogs.cancel = Some(which);
+        ctx.request_repaint();
         crate::inuse::drop_repeats(app, Key::Escape);
         return;
     }
@@ -2852,7 +2855,19 @@ fn toast_new_notices(app: &mut RustGisApp, now: f64) {
                 ),
                 _ => (heading, notice_text(n), None),
             };
-            Toast { text, title, code, details, details_open: false, record: n.record(), failed, error: n.error, at: now, id: 0 }
+            Toast {
+                text,
+                title,
+                code,
+                details,
+                details_open: false,
+                record: n.record(),
+                failed,
+                unzoned: n.unzoned().map(|(layer, field)| (layer, field.to_string())),
+                error: n.error,
+                at: now,
+                id: 0,
+            }
         })
         .collect();
     for mut toast in new {
@@ -2925,7 +2940,9 @@ fn toast_brief(ui: &mut Ui, toast: &Toast, fix: Option<&crate::diagnosticlog::Fi
                 toast_label(ui, "toast_text", &toast.text, egui::FontId::proportional(12.0), |ui, fitted| {
                     ui.add(egui::Label::new(egui::RichText::new(fitted).size(12.0)).wrap().selectable(true))
                 });
-                return ToastClicks { show: toast.error && show_in_messages(ui, toast), fix: false };
+                // Only the notice that date-times were taken as UTC has a button without details.
+                let fix = fix.filter(|_| toast.unzoned.is_some()).is_some_and(|fix| crate::diagnosticlog::fix_button(ui, fix, None));
+                return ToastClicks { show: toast.error && show_in_messages(ui, toast), fix };
             };
             let tooltip_font = egui::TextStyle::Body.resolve(ui.style());
             let hover = crate::i18n::fit_display_to(ui, details, ui.spacing().tooltip_width, &tooltip_font);
@@ -3053,6 +3070,8 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
     for (i, toast) in app.map.toasts.iter_mut().rev().take(KEPT_OPEN).enumerate() {
         // Looked for as it is drawn: it shows only while it still applies.
         let fix = toast.failed.as_ref().and_then(|failed| crate::diagnosticlog::fix(&app.session, toast.code, failed));
+        let zone = || toast.unzoned.as_ref().and_then(|(layer, field)| crate::diagnosticlog::zone_fix(&app.session, *layer, field));
+        let fix = fix.or_else(zone);
         // Keyed by the notice, not the slot, so a selection stays with its text as toasts come and go.
         let id = egui::Id::unique(("toast", toast.id));
         // Its height when last drawn (a one-line toast's before it is measured): an older one that
@@ -3093,8 +3112,8 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
                                         fixed = fix.clone().map(|fix| (toast.id, fix));
                                     }
                                 } else {
-                                    // The phone has no attribute table pane for Open Attribute Table to open.
-                                    let fix = fix.as_ref().filter(|fix| fix.command != "table.open");
+                                    // The phone has no attribute table or Layer Properties pane to open.
+                                    let fix = fix.as_ref().filter(|fix| !matches!(fix.command, "table.open" | "ui.pane.layerProperties"));
                                     let (open, clicked) = toast_with_details(ui, toast, fix, &t);
                                     details_open = open;
                                     if clicked {
@@ -3132,6 +3151,10 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
     // Done with once its fix runs; a failure of the fix is said as any command's is.
     if let Some((id, fix)) = fixed {
         app.map.toasts.retain(|toast| toast.id != id);
+        // The Project page would cover the pane.
+        if fix.command == "ui.pane.layerProperties" {
+            app.ui.backstage = false;
+        }
         let _ = app.run(fix.command, fix.params);
     }
 }
@@ -3639,6 +3662,51 @@ mod tests {
         }
     }
 
+    /// The notice that date-times were saved as UTC has Set Time Zone…, which opens the layer's
+    /// Time tab; it goes once the field has a zone, the layer is gone, and on the phone.
+    #[test]
+    fn a_notice_of_date_times_taken_as_utc_sets_a_time_zone() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Zone};
+        let mut app = RustGisApp::with_sample();
+        let layer =
+            app.session.map_mut().add_dataset(Dataset::new("Log", GeometryType::Point, vec![Field::new("seen", FieldType::DateTime)]));
+        let instance = app.session.map().layer(layer).unwrap().instance_id();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(1000.0, 700.0))
+            .build_ui_state(|ui, app: &mut RustGisApp| super::notices(app, ui.ctx()), app);
+        h.run();
+        let say = |h: &mut egui_kittest::Harness<'static, RustGisApp>| {
+            h.state_mut().map.toasts.clear();
+            h.state_mut().session.notify("date-times taken as UTC", false);
+            h.run_steps(1);
+            h.state_mut().map.toasts.last_mut().unwrap().unzoned = Some((instance, "seen".into()));
+            h.run_steps(2);
+        };
+        say(&mut h);
+        h.state_mut().ui.backstage = true;
+        h.get_by_label("Set Time Zone…").click();
+        h.run_steps(2);
+        assert!(!h.state().ui.backstage, "the Project page doesn't cover it");
+        assert_eq!(h.state().ui.right, Some(crate::RightPane::LayerProperties));
+        assert_eq!(h.state().session.active_layer, Some(layer));
+
+        h.state_mut().chrome = Some(|_, _| {});
+        say(&mut h);
+        h.get_by_label("date-times taken as UTC");
+        assert!(h.query_by_label("Set Time Zone…").is_none(), "the phone has no such pane");
+        h.state_mut().chrome = None;
+        h.state_mut().session.map_mut().layer_mut(layer).unwrap().dataset.fields[0].zone = Zone::find("Asia/Tokyo");
+        say(&mut h);
+        assert!(h.query_by_label("Set Time Zone…").is_none(), "one is set");
+        h.state_mut().session.map_mut().layer_mut(layer).unwrap().dataset.fields[0].zone = None;
+        say(&mut h);
+        h.get_by_label("Set Time Zone…");
+        h.state_mut().run("layer.remove", json!({"layer": layer})).unwrap();
+        say(&mut h);
+        assert!(h.query_by_label("Set Time Zone…").is_none(), "the layer is gone");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn busy_export_picker_keeps_its_refusal_in_the_dialog() {
@@ -4028,14 +4096,14 @@ mod tests {
         assert_ne!(h.state().session.tool, select, "Escape no longer leaves the tool");
 
         // A dialog that isn't modal, open over the page: Escape doesn't take the page from behind it.
-        for (dialog, closes) in [("createPointXY", true), ("goToXY", false)] {
+        for dialog in ["createPointXY", "goToXY"] {
             h.state_mut().ui.backstage = true;
             h.state_mut().dialogs.open = Some(dialog);
             h.run_steps(2);
             h.key_press(Key::Escape);
             h.run_steps(2);
             assert!(h.state().ui.backstage, "Escape closed the page behind {dialog}");
-            assert_eq!(h.state().dialogs.open.is_none(), closes, "{dialog}");
+            assert_eq!(h.state().dialogs.open, None, "{dialog}");
             h.state_mut().dialogs.open = None;
         }
 
@@ -4126,6 +4194,110 @@ mod tests {
             let left = (h.state().dialogs.open, h.state().map.sketch_len());
             assert_eq!(left, if in_box { (None, 2) } else { (Some("renameLayer"), 0) }, "in the box {in_box}");
         }
+    }
+
+    /// With nothing focused, as a dialog opens or once the map is clicked, Escape still cancels it,
+    /// and the tool stays (#5376). Just out of the Layers pane's search box, it is still the box's.
+    #[test]
+    fn escape_cancels_a_dialog_with_nothing_focused() {
+        use egui_kittest::kittest::Queryable;
+        let drop_focus = |h: &egui_kittest::Harness<'static, RustGisApp>| {
+            h.ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        };
+        for which in ["goToXY", "selectByAttributes", "exportLayer", "addUrl", "renameLayer"] {
+            let mut app = RustGisApp::with_sample();
+            app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+            app.run("tool.set", json!({"tool": "select"})).unwrap();
+            let select = app.session.tool;
+            let mut h = whole_app(app);
+            h.state_mut().run("ui.dialog", json!({"name": which})).unwrap();
+            h.run_steps(4);
+            drop_focus(&h);
+            h.run_steps(2);
+            assert_eq!(h.state().dialogs.open, Some(which));
+            h.key_press(Key::Escape);
+            h.run_steps(2);
+            assert_eq!(h.state().dialogs.open, None, "{which}: Escape cancels");
+            assert_eq!(h.state().session.tool, select, "{which}: the same Escape changed the tool");
+        }
+
+        let mut h = whole_app(RustGisApp::with_sample());
+        h.state_mut().run("ui.dialog", json!({"name": "goToXY"})).unwrap();
+        h.run_steps(4);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search the map").focus();
+        h.run_steps(2);
+        drop_focus(&h);
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+        assert_eq!(h.state().dialogs.open, Some("goToXY"), "the search box's Escape");
+    }
+
+    /// An expression box's suggestions and signature, and a frame being drawn on a layout, take
+    /// Escape before the dialog does (#5376).
+    #[test]
+    fn escape_is_taken_before_the_dialog_by_what_is_open_or_drawn() {
+        for typed in ["roun", "round("] {
+            let mut app = RustGisApp::with_sample();
+            app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+            app.run("ui.dialog", json!({"name": "calculateField"})).unwrap();
+            let mut h = whole_app(app);
+            h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("cf_expression")));
+            h.run_steps(2);
+            h.event(egui::Event::Text(typed.into()));
+            h.run_steps(3);
+            h.key_press(Key::Escape);
+            h.run_steps(3);
+            assert_eq!(h.state().dialogs.open, Some("calculateField"), "{typed}: the list's or signature's Escape");
+            h.key_press(Key::Escape);
+            h.run_steps(3);
+            assert_eq!(h.state().dialogs.open, None, "{typed}: the next one cancels");
+        }
+
+        let mut app = RustGisApp::with_sample();
+        app.run("layout.new", json!({"name": "Sheet"})).unwrap();
+        let mut h = whole_app(app);
+        h.state_mut().run("ui.dialog", json!({"name": "goToXY"})).unwrap();
+        h.run_steps(4);
+        // Out of the dialog's box, which takes the Escape while it has the focus.
+        h.ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        h.run_steps(2);
+        h.state_mut().layout.tool = Some("polygon");
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        assert_eq!((h.state().dialogs.open, h.state().layout.tool), (Some("goToXY"), None), "the frame's Escape");
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.open, None);
+    }
+
+    /// Enter in the same frame as the Escape that cancels a dialog doesn't submit it (#5376).
+    #[test]
+    fn an_enter_beside_the_escape_that_cancels_a_dialog_does_not_submit_it() {
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+        let old = crate::dialogs::open_rename_for_tests(&mut app, "renameLayer");
+        let mut h = whole_app(app);
+        h.event(egui::Event::Text("Towns".into()));
+        h.run_steps(2);
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        h.input_mut().events.extend([key(Key::Enter), key(Key::Escape)]);
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.open, None);
+        assert_eq!(crate::dialogs::renamed_for_tests(h.state(), "renameLayer"), old);
+
+        // A cancel asked of one dialog leaves another that has taken its place.
+        h.state_mut().run("ui.dialog", json!({"name": "goToXY"})).unwrap();
+        h.state_mut().dialogs.cancel = Some("renameLayer");
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.open, Some("goToXY"));
     }
 
     /// Escape with a Rename dialog open is still a table cell's while one is being edited, held down

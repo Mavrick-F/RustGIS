@@ -90,6 +90,7 @@ pub mod wkb;
 pub mod xml;
 pub mod zip;
 pub mod zip_range;
+pub mod zone;
 
 pub use date::{Date, DateTime};
 pub use geometry::{AMBIGUOUS_WHY, Geometry, GeometryType, Measure, VertexId, ambiguous_area_message, pole_loop_count, pole_loop_message};
@@ -97,7 +98,8 @@ pub use geometry_z::{CoordZ, GeometryZ, Inserted};
 pub use row_access::{LeftOutZm, PerVertex, RowRef, RowsIter, SavedValues, Values};
 pub use rustgis_geom::{Coord, Extent};
 pub use shape::{Shape, Zm, ZmDrops, ZmError};
-pub use value::{Field, FieldType, Value, ValueRef};
+pub use value::{Field, FieldType, Moment, Value, ValueRef};
+pub use zone::Zone;
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -1309,8 +1311,9 @@ pub struct Dataset {
     /// requires `native-coordinates`.
     #[serde(default = "held_in_lonlat")]
     pub held_in: raster::Crs,
-    /// The vertical coordinate system of its heights, or that it has heights in one the file
-    /// didn't give ([`crs_block::CrsBlock`]): recorded, not applied. Its horizontal system is
+    /// The vertical coordinate system of its heights, that they are above the ellipsoid of the
+    /// datum of [`Dataset::held_in`], or that it has heights in a system the file didn't give
+    /// ([`crs_block::CrsBlock`]): recorded, not applied. Its horizontal system is
     /// [`Dataset::held_in`]. Saved as `crs_block`, for a window onto a source too (which a source
     /// read again doesn't give back), and requires `crs-block`.
     #[serde(default)]
@@ -1904,6 +1907,9 @@ pub enum ZmHeld {
     HeightsOrNan,
     /// Both, so nothing is left out; or what is left out is counted elsewhere.
     Both,
+    /// Both, with no place for the vertical system of the heights beside the horizontal one: a
+    /// Shapefile's, whose `.prj` names one system.
+    BothInOneSystem,
 }
 
 impl ZmHeld {
@@ -1914,6 +1920,7 @@ impl ZmHeld {
             "parquet" | "geoparquet" => ZmHeld::HeightsOrNan,
             "geojson" | "json" => ZmHeld::Heights,
             "gpkg" | "fgb" => ZmHeld::Both,
+            "shp" | "zip" => ZmHeld::BothInOneSystem,
             _ => ZmHeld::Neither,
         }
     }
@@ -1930,7 +1937,7 @@ impl ZmHeld {
         match self {
             ZmHeld::Neither => any(zm.z()) || any(zm.m()),
             ZmHeld::Heights | ZmHeld::HeightsOrNan => any(zm.m()),
-            ZmHeld::Both => false,
+            ZmHeld::Both | ZmHeld::BothInOneSystem => false,
         }
     }
 
@@ -1956,6 +1963,9 @@ enum HeightsIn {
     System(crs_block::CrsBlock),
     /// They are above the ellipsoid of a geographic 3D system (`EPSG:4979`), given by its code.
     Ellipsoid(u32),
+    /// They are above the ellipsoid of a layer's own datum ([`crs_block::CrsBlock::ellipsoidal`]),
+    /// not known to be the one of WGS 84, with that datum's 2D geographic EPSG code when known.
+    OwnEllipsoid(Option<u32>),
 }
 
 impl HeightsIn {
@@ -1966,10 +1976,24 @@ impl HeightsIn {
         })
     }
 
+    /// Above the ellipsoid of the datum of `held`: the one of EPSG:4979 where that is WGS 84.
+    fn above_ellipsoid_of(held: raster::Crs) -> Self {
+        match held.geographic_code() {
+            Some(4326) => HeightsIn::Ellipsoid(4979),
+            datum => HeightsIn::OwnEllipsoid(datum),
+        }
+    }
+
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (HeightsIn::System(a), HeightsIn::System(b)) => a.same_system(b),
             (HeightsIn::Ellipsoid(a), HeightsIn::Ellipsoid(b)) => a == b,
+            (HeightsIn::OwnEllipsoid(Some(datum)), HeightsIn::Ellipsoid(code))
+            | (HeightsIn::Ellipsoid(code), HeightsIn::OwnEllipsoid(Some(datum))) => terrio_crs::SpatialRef::from_epsg(*code)
+                .ok()
+                .is_some_and(|system| !system.is_geocentric() && system.geographic_code() == Some(*datum)),
+            // `OwnEllipsoid` comes only from `own`, never from `named`, so two `OwnEllipsoid`
+            // values aren't compared here.
             _ => false,
         }
     }
@@ -1982,6 +2006,7 @@ impl HeightsIn {
                 None => "one this version can't read".into(),
             },
             HeightsIn::Ellipsoid(code) => format!("heights above the ellipsoid of EPSG:{code}"),
+            HeightsIn::OwnEllipsoid(_) => "heights above the ellipsoid of its own datum".into(),
         }
     }
 }
@@ -1997,6 +2022,7 @@ pub fn vertical_left_out_of(layer: &Dataset, n: usize, target: &str, crs: raster
         ZmHeld::Neither => None,
         ZmHeld::Heights => vertical_lost(layer, n, target, crs, VerticalPlace::Wgs84),
         ZmHeld::HeightsOrNan | ZmHeld::Both => vertical_lost(layer, n, target, crs, VerticalPlace::Beside),
+        ZmHeld::BothInOneSystem => vertical_lost(layer, n, target, crs, VerticalPlace::Code),
     }
 }
 
@@ -2023,6 +2049,7 @@ fn vertical_lost(layer: &Dataset, n: usize, target: &str, crs: raster::Crs, plac
     }
     let own = match &layer.crs_block {
         Some(block) if *block == crs_block::CrsBlock::unknown() => None,
+        Some(block) if block.is_ellipsoidal() => Some(HeightsIn::above_ellipsoid_of(layer.held_in)),
         Some(block) => Some(HeightsIn::System(block.clone())),
         None => HeightsIn::of_epsg(u32::from(layer.crs.unwrap_or(layer.held_in).epsg())),
     };
@@ -2089,7 +2116,7 @@ pub fn zm_left_out_of(whose: &str, n: usize, target: &str, held: ZmHeld) -> Opti
     }
     let (what, holds) = match held {
         ZmHeld::Heights | ZmHeld::HeightsOrNan => ("M values (measures)", "x, y and heights only"),
-        ZmHeld::Neither | ZmHeld::Both => ("Z or M values (heights or measures)", "x and y only"),
+        ZmHeld::Neither | ZmHeld::Both | ZmHeld::BothInOneSystem => ("Z or M values (heights or measures)", "x and y only"),
     };
     let text = format!("{target}: {n} feature(s) of {whose} have {what}, which are left out: it holds {holds}");
     Some(loss::Note::loss(loss::LossCode::DroppedZm, text))
@@ -2100,6 +2127,32 @@ fn layer_list(names: &[&str]) -> String {
     let shown = names.iter().take(5).copied().collect::<Vec<_>>().join(", ");
     let more = if names.len() > 5 { format!(" and {} more", names.len() - 5) } else { String::new() };
     format!("{} layers ({shown}{more})", names.len())
+}
+
+/// What writing `layers` to `target` leaves out of the time zones set on their date-time fields
+/// ([`Field::zone`]): one notice naming the fields and their zones, or `None` when none has one.
+/// It counts fields and not values, as a layer read in place holds only some of its rows. A
+/// PostGIS table's `timestamptz` takes the moments themselves and says none of this.
+pub fn zones_left_out_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target: &str) -> Option<loss::Note> {
+    let mut named: Vec<String> = Vec::new();
+    let mut n = 0usize;
+    for ds in layers {
+        for (field, zone) in ds.fields.iter().filter_map(|f| f.zone.map(|zone| (f, zone))) {
+            n = n.saturating_add(1);
+            if named.len() < 5 {
+                named.push(format!("'{}' of {} ({})", field.name, ds.name, zone.name()));
+            }
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let more = if n > named.len() { format!(" and {} more", n - named.len()) } else { String::new() };
+    let text = format!(
+        "{target}: the time zone of {n} field(s) is left out: {}{more}. Date-times without a zone are written as they read, so another program may take them as UTC",
+        named.join(", ")
+    );
+    Some(loss::Note::loss(loss::LossCode::DroppedTimeZone, text))
 }
 
 /// What `what` (an export to a file, a copy, a package: "{target}") says of the `n` features of
@@ -2120,6 +2173,7 @@ pub fn unplaced_note(target: &str, layer: &str, n: usize) -> Option<loss::Note> 
 /// ([`export_notes_holding`] for one that holds more). The notices:
 /// - Z or M values dropped on import ([`zm_export_note`]), and those left out now
 ///   ([`zm_left_out_note`]); and heights written for some of a feature's vertices only.
+/// - The time zones set on date-time fields ([`zones_left_out_note`]).
 /// - Positions only approximate, because their system had no shift to WGS 84
 ///   ([`raster::Crs::lacks_datum_shift`]). Nothing is said when they are written back in it.
 /// - Another body's longitude/latitude written as the Earth's, or its system written without the
@@ -2147,6 +2201,7 @@ pub fn export_notes_holding<'a>(
     let layers: Vec<_> = layers.into_iter().collect();
     let mut notes: loss::Notes = zm_export_note(layers.iter().map(|(ds, _)| *ds), target).into_iter().collect();
     notes.extend(zm_left_out_note(layers.iter().map(|(ds, _)| *ds), target, held));
+    notes.extend(zones_left_out_note(layers.iter().map(|(ds, _)| *ds), target));
     notes.extend(layers.iter().filter_map(|(ds, _)| heights_in_part_of(&ds.name, held.heights_in_part(ds.features.rows()), target)));
     notes.extend(layers.iter().filter_map(|(ds, _)| {
         let with = usize::from(held != ZmHeld::Neither && ds.features.rows().any(has_height));
@@ -2890,6 +2945,21 @@ impl Dataset {
     /// Value of `field` for feature `row` (Null when out of range).
     pub fn value(&self, row: usize, field: usize) -> ValueRef<'_> {
         self.features.value(row, field)
+    }
+
+    /// The time zone field `field`'s date-times without one are in, where one is set.
+    pub fn zone_of(&self, field: usize) -> Option<Zone> {
+        self.fields.get(field).and_then(|f| f.zone)
+    }
+
+    /// [`zone_of`](Self::zone_of), where `rows` hold date-times both with a zone of their own and
+    /// without: only then are statistics by moment ([`ValueRef::moment_key`]) and not by the clock
+    /// times as written. Reads no row of a field without a zone, and otherwise stops at the first
+    /// of each kind: one flat look at a column, so it doesn't check Cancel.
+    /// `rows` are those the statistics take: another's zone mustn't change how theirs compare.
+    pub fn mixed_zone(&self, field: usize, rows: impl IntoIterator<Item = usize>) -> Option<Zone> {
+        let zone = self.zone_of(field)?;
+        zone::mixed(rows.into_iter().map(|r| self.value(r, field))).then_some(zone)
     }
 
     /// The box around its features' geometry, in its own coordinates ([`Dataset::coord_crs`]), as

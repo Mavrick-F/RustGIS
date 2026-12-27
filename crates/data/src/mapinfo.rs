@@ -64,8 +64,27 @@ fn coordsys(w: &[String]) -> std::result::Result<Option<Crs>, String> {
     let num = |i: usize| parts.get(i).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse::<f64>().ok());
     let ty = num(0).ok_or("a CoordSys without a projection type")? as i64;
     let datum = num(1).unwrap_or(104.0) as i64;
+    // `x' = Ax + By + C`, `y' = Dx + Ey + F` between the system and the file's coordinates.
+    if up.iter().any(|x| x == "AFFINE") {
+        return Err("a CoordSys with an Affine transformation isn't read: coordinates are kept as they are".into());
+    }
     if ty == 1 {
-        return Ok(Some(Crs::LonLat));
+        // Longitude/latitude on the datum the clause names. NAD27's is up to some 100 m from WGS
+        // 84's; the others are taken as WGS 84, as the WKT reader takes them.
+        return match datum {
+            104 | 0 | 74 | 116 | 33 => Ok(Some(Crs::LonLat)),
+            62 => Crs::from_epsg(4267).map(Some).ok_or_else(|| "NAD27 isn't known: longitude/latitude is taken as WGS 84's".into()),
+            other => Err(format!("MapInfo datum {other} isn't read: longitude/latitude is taken as WGS 84's")),
+        };
+    }
+    // Web Mercator: WGS 84 coordinates on MapInfo's datum for a sphere.
+    if (ty, datum) == (10, 157) {
+        let metres = parts.get(2).is_some_and(|u| u.eq_ignore_ascii_case("m"));
+        return if metres && num(3) == Some(0.0) {
+            Ok(Some(Crs::WebMercator))
+        } else {
+            Err("a Web Mercator CoordSys that isn't in metres from Greenwich isn't read: coordinates are kept as they are".into())
+        };
     }
     // Other datums (custom ones also carry their shift parameters ahead of the projection's)
     // would place the data wrongly: it is kept as it is, and said.
@@ -73,6 +92,8 @@ fn coordsys(w: &[String]) -> std::result::Result<Option<Crs>, String> {
         104 | 0 => "+datum=WGS84",
         74 => "+datum=NAD83",
         62 => "+datum=NAD27",
+        // GDA94, which EPSG gives no shift from WGS 84.
+        116 => "+ellps=GRS80 +towgs84=0,0,0",
         33 => "+ellps=GRS80",
         other => return Err(format!("MapInfo datum {other} isn't read: coordinates are kept as they are")),
     };
@@ -96,6 +117,17 @@ fn coordsys(w: &[String]) -> std::result::Result<Option<Crs>, String> {
     let proj4 = format!("{proj} {datum_proj} {unit} +no_defs");
     let label = format!("MapInfo projection {ty}");
     Crs::custom(CustomCrs { proj4, label, geokeys: Vec::new(), doubles: Vec::new(), ascii: String::new(), wkt: None }).map(Some)
+}
+
+/// The multipliers and displacements of a `Transform` clause's words: x, y, x, y. A zero leaves its
+/// part alone, as the format says. `None` when they aren't four finite numbers.
+fn transform(w: &[String]) -> Option<[f64; 4]> {
+    let given = w.join(" ");
+    let numbers: Option<Vec<f64>> =
+        given.split([',', ' ']).filter(|n| !n.is_empty()).map(|n| n.parse().ok().filter(|n: &f64| n.is_finite())).collect();
+    let [mx, my, dx, dy] = <[f64; 4]>::try_from(numbers?).ok()?;
+    let times = |m: f64| if m == 0.0 { 1.0 } else { m };
+    Some([times(mx), times(my), dx, dy])
 }
 
 /// Even-odd point in ring.
@@ -166,6 +198,23 @@ fn region_counted(rings: Vec<Vec<Coord>>, short: &mut usize) -> Option<Geometry>
     (!polys.is_empty()).then_some(Geometry::Polygon(polys))
 }
 
+/// The parts of a collection that are of its first read part's kind, as one geometry, and whether it
+/// had others.
+fn first_kind(parts: Vec<Geometry>) -> (Option<Geometry>, bool) {
+    let mut others = false;
+    let mut parts = parts.into_iter();
+    let mut kept = parts.next();
+    for part in parts {
+        match (&mut kept, part) {
+            (Some(Geometry::Line(kept)), Geometry::Line(more)) => kept.extend(more),
+            (Some(Geometry::Polygon(kept)), Geometry::Polygon(more)) => kept.extend(more),
+            (Some(Geometry::MultiPoint(kept)), Geometry::MultiPoint(more)) => kept.extend(more),
+            _ => others = true,
+        }
+    }
+    (kept, others)
+}
+
 fn ellipse(x1: f64, y1: f64, x2: f64, y2: f64) -> Geometry {
     let (cx, cy, rx, ry) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0, (x2 - x1).abs() / 2.0, (y2 - y1).abs() / 2.0);
     let ring: Vec<Coord> = (0..=72)
@@ -175,6 +224,22 @@ fn ellipse(x1: f64, y1: f64, x2: f64, y2: f64) -> Geometry {
         })
         .collect();
     Geometry::Polygon(vec![vec![ring]])
+}
+
+/// How many blank lines `text` holds at its start, from `at`: line endings with nothing before
+/// them. The second half of the `\r\n` that ended the line before isn't one.
+fn blank_lines(text: &str, at: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut rest = bytes.get(at..).unwrap_or_default();
+    if at > 0 && bytes.get(at - 1) == Some(&b'\r') {
+        rest = rest.strip_prefix(b"\n").unwrap_or(rest);
+    }
+    let mut lines = 0;
+    while let Some(after) = rest.strip_prefix(b"\r\n").or_else(|| rest.strip_prefix(b"\n")).or_else(|| rest.strip_prefix(b"\r")) {
+        lines += 1;
+        rest = after;
+    }
+    lines
 }
 
 const OBJECTS: &[&str] =
@@ -190,6 +255,7 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
     let mut delimiter = b'\t';
     let mut columns: Vec<(String, FieldType)> = Vec::new();
     let mut crs: Option<Crs> = None;
+    let mut moved: Option<[f64; 4]> = None;
     let data = loop {
         let Some(word) = w.get(i) else { return Err(DataError::Format("not a MIF file (no DATA section)".into())) };
         match word.to_ascii_uppercase().as_str() {
@@ -197,16 +263,27 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
                 delimiter = w.get(i + 1).and_then(|d| d.bytes().next()).unwrap_or(b'\t');
                 i += 2;
             }
-            "COORDSYS" => {
+            clause @ ("COORDSYS" | "TRANSFORM") => {
                 // Up to the next header keyword.
                 let end = (i + 1..w.len())
                     .find(|&j| {
                         matches!(
                             up(j).as_str(),
-                            "COLUMNS" | "DATA" | "TRANSFORM" | "INDEX" | "UNIQUE" | "DELIMITER" | "CHARSET" | "VERSION"
+                            "COLUMNS" | "DATA" | "COORDSYS" | "TRANSFORM" | "INDEX" | "UNIQUE" | "DELIMITER" | "CHARSET" | "VERSION"
                         )
                     })
                     .unwrap_or(w.len());
+                if clause == "TRANSFORM" {
+                    moved = transform(w.get(i + 1..end).unwrap_or_default());
+                    if moved.is_none() {
+                        report.messages.push(crate::loss::Note::loss(
+                            crate::loss::LossCode::AssumedCrs,
+                            "the Transform clause isn't four numbers: coordinates are kept as they are",
+                        ));
+                    }
+                    i = end;
+                    continue;
+                }
                 match coordsys(w.get(i + 1..end).unwrap_or_default()) {
                     Ok(c) => crs = c,
                     // Its coordinates are kept as they are: a system assumed.
@@ -266,6 +343,24 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
     };
     let mut error = None;
     let (mut arcs, mut texts, mut short_parts, mut short_rings, mut empty_objects) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut missing_parts = 0usize;
+    let mut missing_parts_capped = false;
+    let mut add_missing = |left: usize| match missing_parts.checked_add(left) {
+        Some(total) => missing_parts = total,
+        None => {
+            missing_parts = usize::MAX;
+            missing_parts_capped = true;
+        }
+    };
+    // A `Collection`'s parts still to come, those read, and whether a part was dropped as too short.
+    let mut collection: Option<(usize, Vec<Geometry>, bool)> = None;
+    let mut mixed_collections = 0usize;
+    let mut finish_collection = |parts: Vec<Geometry>, had_short: bool, empty_objects: &mut usize| {
+        let (geometry, others) = first_kind(parts);
+        mixed_collections += usize::from(others);
+        *empty_objects += usize::from(geometry.is_none() && had_short);
+        geometry
+    };
     while i < w.len() {
         let kw = up(i);
         if !OBJECTS.contains(&kw.as_str()) {
@@ -273,6 +368,21 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
             i += 1;
             continue;
         }
+        // A collection ends with its last part, or at an object that can't be one.
+        if let Some((left, parts, had_short)) =
+            collection.take_if(|(left, _, _)| *left == 0 || !matches!(kw.as_str(), "REGION" | "PLINE" | "MULTIPOINT"))
+        {
+            add_missing(left);
+            geoms.push(finish_collection(parts, had_short, &mut empty_objects));
+        }
+        if kw == "COLLECTION"
+            && let Some(n) = count(i + 1)
+        {
+            collection = Some((n, Vec::new(), false));
+            i += 2;
+            continue;
+        }
+        let short_before = (short_parts, short_rings);
         let r: Option<(Option<Geometry>, usize)> = match kw.as_str() {
             "NONE" => Some((None, i + 1)),
             "POINT" => (|| Some((Some(Geometry::Point(Coord::new(num(i + 1)?, num(i + 2)?))), i + 3)))(),
@@ -293,13 +403,11 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
                     parts.push(pts(j + 1, n)?);
                     j += 1 + 2 * n;
                 }
-                let before = short_parts;
                 parts.retain(|p| {
                     let keep = p.len() >= 2;
                     short_parts += usize::from(!keep);
                     keep
                 });
-                empty_objects += usize::from(parts.is_empty() && short_parts > before);
                 Some(((!parts.is_empty()).then_some(Geometry::Line(parts)), j))
             })(),
             "REGION" => (|| {
@@ -314,9 +422,7 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
                     rings.push(pts(j + 1, n)?);
                     j += 1 + 2 * n;
                 }
-                let before = short_rings;
                 let geometry = region_counted(rings, &mut short_rings);
-                empty_objects += usize::from(geometry.is_none() && short_rings > before);
                 Some((geometry, j))
             })(),
             "RECT" | "ROUNDRECT" => (|| {
@@ -338,14 +444,31 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
         };
         match r {
             Some((g, next)) => {
-                geoms.push(g);
+                let dropped_short = g.is_none() && (short_parts > short_before.0 || short_rings > short_before.1);
+                match &mut collection {
+                    Some((left, parts, had_short)) => {
+                        *left = left.saturating_sub(1);
+                        *had_short |= dropped_short;
+                        parts.extend(g);
+                    }
+                    None => {
+                        empty_objects += usize::from(dropped_short);
+                        geoms.push(g);
+                    }
+                }
                 i = next;
             }
             None => {
-                error = Some(format!("object {} ({kw}) couldn't be read; the objects after it are left out", geoms.len() + 1));
+                let part = if collection.is_some() { " in a Collection" } else { "" };
+                error = Some(format!("object {} ({kw}{part}) couldn't be read; the objects after it are left out", geoms.len() + 1));
                 break;
             }
         }
+    }
+    // One cut short by the end of the file, not by an object in it that can't be read.
+    if let (Some((left, parts, had_short)), None) = (collection, &error) {
+        add_missing(left);
+        geoms.push(finish_collection(parts, had_short, &mut empty_objects));
     }
     use crate::loss::LossCode::{DroppedGeometry, DroppedRing};
     for (count, one, many, code) in [
@@ -373,11 +496,27 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
             "MapInfo polygon rings with fewer than four coordinates after closure were omitted",
             DroppedRing,
         ),
+        (
+            mixed_collections,
+            "MapInfo collection kept only its first kind of geometry (points, lines or polygons)",
+            "MapInfo collections kept only their first kind of geometry (points, lines or polygons)",
+            DroppedGeometry,
+        ),
     ] {
         if count > 0 {
             let subject = if count == 1 { one } else { many };
             report.messages.push(crate::loss::Note::loss(code, format!("{count} {subject}")));
         }
+    }
+    if missing_parts > 0 {
+        let text = if missing_parts_capped {
+            format!("at least {missing_parts} parts MapInfo collections say they have aren't in the file")
+        } else if missing_parts == 1 {
+            "1 part a MapInfo collection says it has isn't in the file".to_string()
+        } else {
+            format!("{missing_parts} parts MapInfo collections say they have aren't in the file")
+        };
+        report.messages.push(crate::loss::Note::loss(DroppedGeometry, text));
     }
     if empty_objects > 0 {
         let subject = if empty_objects == 1 { "object was kept as a row" } else { "objects were kept as rows" };
@@ -397,15 +536,56 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
     // The rows, one per object.
     let mut rows: Vec<Vec<String>> = Vec::new();
     if let Some(mid) = mid {
-        let mut rdr = csv::ReaderBuilder::new()
-            .has_headers(false)
-            .flexible(true)
-            .delimiter(delimiter)
-            .from_reader(mid.trim_start_matches('\u{feff}').as_bytes());
-        // A record the reader rejects stays a row (empty), so the rows after it keep their objects.
-        rows = rdr.records().map(|r| r.map(|r| r.iter().map(str::to_string).collect()).unwrap_or_default()).collect();
-        if rows.len() != geoms.len() {
-            report.messages.push(format!("the .mid has {} rows for {} objects", rows.len(), geoms.len()));
+        let mid = mid.trim_start_matches('\u{feff}');
+        let mut rdr = csv::ReaderBuilder::new().has_headers(false).flexible(true).delimiter(delimiter).from_reader(mid.as_bytes());
+        // With one column, a blank line is a row with no value, which the reader passes over: those
+        // before each record are counted from where the record before it ended. Rows past the last
+        // object are counted and not kept.
+        let mut given = 0usize;
+        let blank = |at: u64| if columns.len() == 1 { usize::try_from(at).map_or(0, |start| blank_lines(mid, start)) } else { 0 };
+        let mut record = csv::StringRecord::new();
+        loop {
+            crate::progress::check()?;
+            let passed = blank(rdr.position().byte());
+            // A record the reader rejects stays a row (empty), so the rows after it keep their objects.
+            match rdr.read_record(&mut record) {
+                Ok(true) => {}
+                // Blank lines at the end are the last objects' rows; past those they only end the file.
+                Ok(false) => {
+                    given = given.saturating_add(passed.min(geoms.len().saturating_sub(given)));
+                    break;
+                }
+                Err(_) => record.clear(),
+            }
+            given = given.saturating_add(passed).saturating_add(1);
+            rows.resize_with(given.saturating_sub(1).min(geoms.len()), Vec::new);
+            if rows.len() < geoms.len() {
+                rows.push(record.iter().map(str::to_string).collect());
+            }
+        }
+        if given != geoms.len() {
+            report.messages.push(format!("the .mid has {given} rows for {} objects", geoms.len()));
+        }
+    }
+    // The file's coordinates become the ones its `CoordSys` is about.
+    if let Some([mx, my, dx, dy]) = moved {
+        let mut too_far = 0usize;
+        for g in &mut geoms {
+            crate::progress::check()?;
+            let Some(shape) = g else { continue };
+            shape.for_each_coord_mut(|c| *c = Coord::new(c.x * mx + dx, c.y * my + dy));
+            // The file's numbers are finite; what the clause makes of them may not be.
+            if !shape.is_finite() {
+                *g = None;
+                too_far += 1;
+            }
+        }
+        if too_far > 0 {
+            let s = if too_far == 1 { "object was kept as a row" } else { "objects were kept as rows" };
+            report.messages.push(crate::loss::Note::loss(
+                DroppedGeometry,
+                format!("{too_far} MapInfo {s} without geometry: the Transform clause gives coordinates too large to hold"),
+            ));
         }
     }
     let fields: Vec<Field> = columns.iter().map(|(n, t)| Field::new(n.clone(), *t)).collect();
@@ -522,6 +702,82 @@ mod tests {
         assert!(clean.messages.is_empty(), "{clean:?}");
     }
 
+    /// A `Collection` is one object, with one row: it keeps its first part's kind and says so when it
+    /// had others, and the objects after it are read.
+    #[test]
+    fn a_collection_is_one_object() {
+        let region = "Region 1\n4\n0 0\n4 0\n4 4\n0 0\nPen (1,2,0)\nBrush (2,255,255)\nCenter 2 1\n";
+        let line = "Pline 2\n0 0\n1 1\nPen (1,2,0)\n";
+        let points = "Multipoint 2\n5 5\n6 6\nSymbol (35,0,12)\n";
+        let polygon =
+            Geometry::Polygon(vec![vec![vec![Coord::new(0.0, 0.0), Coord::new(4.0, 0.0), Coord::new(4.0, 4.0), Coord::new(0.0, 0.0)]]]);
+        let one = "1 MapInfo collection kept only its first kind of geometry (points, lines or polygons)";
+        for (object, kept, said) in [
+            (format!("Collection 3\n{region}{line}{points}"), Some(polygon.clone()), vec![one]),
+            (format!("Collection 1\n{region}"), Some(polygon.clone()), vec![]),
+            (format!("Collection 1\n{line}"), Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]])), vec![]),
+            ("Collection 0\n".into(), None, vec![]),
+            // More than one part of a kind: all are kept.
+            (
+                format!("Collection 3\n{points}{line}{points}"),
+                Some(Geometry::MultiPoint(vec![Coord::new(5.0, 5.0), Coord::new(6.0, 6.0), Coord::new(5.0, 5.0), Coord::new(6.0, 6.0)])),
+                vec![one],
+            ),
+            (
+                format!("Collection 2\n{line}{line}"),
+                Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]; 2])),
+                vec![],
+            ),
+            (format!("Collection 2\n{region}"), Some(polygon.clone()), vec!["1 part a MapInfo collection says it has isn't in the file"]),
+            // A short part beside a usable one doesn't make the collection an empty object.
+            (
+                format!("Collection 2\nPline 1\n0 0\n{region}"),
+                Some(polygon.clone()),
+                vec!["1 MapInfo line part with fewer than two coordinates was omitted"],
+            ),
+        ] {
+            for (last, objects) in [(false, format!("{object}Point 9 9\n")), (true, format!("Point 9 9\n{object}"))] {
+                let mif = format!("Columns 1\nid Integer\nData\n{objects}");
+                let (ds, report) = read(&mif, Some("7\n8\n"), "c").unwrap();
+                assert_eq!(ds.features.len(), 2, "{objects}");
+                assert_eq!(ds.features[usize::from(last)].geometry, kept, "{objects}");
+                assert_eq!(ds.features[usize::from(last)].attrs, vec![Value::Int(if last { 8 } else { 7 })], "{objects}");
+                assert_eq!(ds.features[usize::from(!last)].geometry, Some(Geometry::Point(Coord::new(9.0, 9.0))), "{objects}");
+                assert_eq!(ds.features[usize::from(!last)].attrs, vec![Value::Int(if last { 7 } else { 8 })], "{objects}");
+                assert_eq!(report.messages.texts().collect::<Vec<_>>(), said, "{objects}");
+                assert!(report.messages.iter().all(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)));
+            }
+        }
+        // A collection whose parts are all too short counts as one empty object, not one per part.
+        let mif = "Columns 1\nid Integer\nData\nCollection 2\nPline 1\n0 0\nRegion 1\n2\n0 0\n1 1\nPoint 9 9\n";
+        let (ds, report) = read(mif, Some("7\n8\n"), "c").unwrap();
+        assert_eq!(ds.features.len(), 2);
+        assert!(ds.features[0].geometry.is_none());
+        assert_eq!(ds.features[0].attrs, vec![Value::Int(7)]);
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(9.0, 9.0))));
+        assert_eq!(ds.features[1].attrs, vec![Value::Int(8)]);
+        assert_eq!(
+            report.messages.texts().collect::<Vec<_>>(),
+            [
+                "1 MapInfo line part with fewer than two coordinates was omitted",
+                "1 MapInfo polygon ring with fewer than four coordinates after closure was omitted",
+                "1 MapInfo object was kept as a row without geometry because all its parts or rings were too short",
+            ]
+        );
+        // Counts no file could hold are said as a lower bound, not added past what a number holds.
+        let huge = usize::MAX;
+        let (ds, report) = read(&format!("Data\nCollection {huge}\nCollection {huge}\nPoint 1 1\n"), None, "c").unwrap();
+        assert_eq!(ds.features.len(), 3);
+        assert_eq!(
+            report.messages.texts().collect::<Vec<_>>(),
+            [format!("at least {huge} parts MapInfo collections say they have aren't in the file")]
+        );
+        // A part that can't be read is said as the collection.
+        let (ds, report) = read(&format!("Data\nPoint 1 1\nCollection 2\n{region}Pline 2 0 x\nPoint 2 2\n"), None, "c").unwrap();
+        assert_eq!(ds.features.len(), 1);
+        assert!(report.messages.iter().any(|m| m.contains("object 2 (PLINE in a Collection) couldn't be read")), "{:?}", report.messages);
+    }
+
     /// An object that can't be read ends the read: the objects after it are left out, said as
     /// dropped features.
     #[test]
@@ -594,6 +850,47 @@ mod tests {
         assert_eq!(ds.features[2].attrs[1], crate::Value::Text("c".into()));
     }
 
+    /// A blank line of a one-column `.mid` is a row with no value: passed over, it gave every object
+    /// after it the next one's.
+    #[test]
+    fn a_blank_mid_line_is_a_row() {
+        let mif = |columns: &str| format!("Delimiter \",\"\nColumns {columns}\nData\nPoint 0 0\nPoint 1 1\nPoint 2 2\n");
+        let one = |mid: &str| {
+            let (ds, report) = read(&mif("1\n n Integer"), Some(mid), "t").unwrap();
+            (
+                (0..3).map(|k| ds.features[k].attrs[0].clone()).collect::<Vec<_>>(),
+                report.messages.texts().map(str::to_string).collect::<Vec<_>>(),
+            )
+        };
+        for mid in ["1\n\n3\n", "1\r\n\r\n3\r\n", "1\r\r3\r", "1\n\n3", "1\n\n3\n\n\n", "1\n\"\"\n3\n"] {
+            assert_eq!(one(mid), (vec![Value::Int(1), Value::Null, Value::Int(3)], vec![]), "{mid:?}");
+        }
+        assert_eq!(one("\n\n3\n").0, [Value::Null, Value::Null, Value::Int(3)]);
+        assert_eq!(one("\u{feff}1\n\n3\n").0, [Value::Int(1), Value::Null, Value::Int(3)]);
+        assert_eq!(one("1\n\n\n"), (vec![Value::Int(1), Value::Null, Value::Null], vec![]));
+        assert_eq!(one("1\n2\n3\n\"\"\n").1, ["the .mid has 4 rows for 3 objects"]);
+        assert_eq!(one("1\n2\n3\n\n\n5\n").1, ["the .mid has 6 rows for 3 objects"]);
+        assert_eq!(one("1\n2\n"), (vec![Value::Int(1), Value::Int(2), Value::Null], vec!["the .mid has 2 rows for 3 objects".into()]));
+        // A blank line in quoted text is the text's.
+        let (ds, _) = read(&mif("1\n t Char(9)"), Some("\"a\n\nb\"\n\nc\n"), "t").unwrap();
+        assert_eq!(
+            (0..3).map(|k| ds.features[k].attrs[0].clone()).collect::<Vec<_>>(),
+            [Value::Text("a\n\nb".into()), Value::Null, Value::Text("c".into())]
+        );
+        // So is a quote inside text that isn't quoted.
+        let (ds, _) = read(&mif("1\n t Char(9)"), Some("5\" pipe\n\n\"a\n\nb\"\n"), "t").unwrap();
+        assert_eq!(
+            (0..3).map(|k| ds.features[k].attrs[0].clone()).collect::<Vec<_>>(),
+            [Value::Text("5\" pipe".into()), Value::Null, Value::Text("a\n\nb".into())]
+        );
+        // With more columns a row holds its delimiters, so a blank line isn't one.
+        let (ds, report) = read(&mif("2\n a Integer\n b Integer"), Some("1,2\n\n,\n5,6\n"), "t").unwrap();
+        assert_eq!((&ds.features[1].attrs[0], &ds.features[2].attrs[1]), (&Value::Null, &Value::Int(6)));
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
+        let (_, report) = read(&mif("2\n a Integer\n b Integer"), Some("1,2\n3,4\n5,6\n,\n"), "t").unwrap();
+        assert_eq!(report.messages.texts().collect::<Vec<_>>(), ["the .mid has 4 rows for 3 objects"]);
+    }
+
     #[test]
     fn reads_objects_and_rows() {
         let (ds, rep) = read(MIF, Some(MID), "t").unwrap();
@@ -659,6 +956,50 @@ mod tests {
         assert!(read("Data\nRegion 999999999999\n", None, "x").is_ok(), "a huge count is an error message, not an allocation");
     }
 
+    /// A `Transform` clause multiplies, then moves, every coordinate; a zero leaves its part alone.
+    #[test]
+    fn a_transform_clause_moves_the_coordinates() {
+        let read_clause = |clause: &str| {
+            let mif =
+                format!("CoordSys Earth Projection 1, 104\n{clause}\nColumns 1\n id Integer\nData\nPoint 71 42\nPline 2 70 40 72 44\n");
+            let (ds, report) = read(&mif, Some("1\n2\n"), "t").unwrap();
+            let Some(Geometry::Point(at)) = ds.features[0].geometry else { panic!() };
+            let Some(Geometry::Line(line)) = ds.features[1].geometry.clone() else { panic!() };
+            ((at.x, at.y), (line[0][1].x, line[0][1].y), report)
+        };
+        for (clause, point, end) in [
+            // The format's own example: west longitudes written as positive numbers.
+            ("Transform -1,0,0,0", (-71.0, 42.0), (-72.0, 44.0)),
+            ("Transform -1, 0.5, 10, -1", (-61.0, 20.0), (-62.0, 21.0)),
+            ("Transform 0 0 1 2", (72.0, 44.0), (73.0, 46.0)),
+            ("", (71.0, 42.0), (72.0, 44.0)),
+        ] {
+            let (at, last, report) = read_clause(clause);
+            assert_eq!((at, last), (point, end), "{clause}");
+            assert!(report.messages.is_empty(), "{clause}: {:?}", report.messages);
+        }
+        for clause in ["Transform -1,x,0,0", "Transform", "Transform -1", "Transform 1,2", "Transform 1,2,3", "Transform 1,1,0,0,5"] {
+            let (at, _, report) = read_clause(clause);
+            assert_eq!(at, (71.0, 42.0), "{clause}");
+            assert_eq!(report.messages.iter().map(|m| m.loss).collect::<Vec<_>>(), [Some(crate::loss::LossCode::AssumedCrs)], "{clause}");
+        }
+    }
+
+    /// A multiplier that takes a coordinate past what an `f64` holds loses that geometry, said once.
+    #[test]
+    fn a_transform_past_the_largest_number_is_said() {
+        let mif = "Transform 1e308,1,0,0\nColumns 1\n id Integer\nData\nPoint 71 42\nPoint 0 1\n";
+        let (ds, report) = read(mif, Some("1\n2\n"), "t").unwrap();
+        assert_eq!(ds.features[0].geometry, None);
+        assert_eq!(ds.features[0].attrs, [Value::Int(1)]);
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(0.0, 1.0))));
+        assert_eq!(
+            report.messages.texts().collect::<Vec<_>>(),
+            ["1 MapInfo object was kept as a row without geometry: the Transform clause gives coordinates too large to hold"]
+        );
+        assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedGeometry));
+    }
+
     #[test]
     fn units_and_datums() {
         // The same point in feet: the false easting is in feet too, and PROJ wants metres.
@@ -672,6 +1013,65 @@ mod tests {
         let (ds, rep) = read(custom, None, "c").unwrap();
         assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(500000.0, 4649776.0))));
         assert!(rep.messages.iter().any(|m| m.contains("datum 999")), "{rep:?}");
+    }
+
+    /// Longitude/latitude keeps the datum its `CoordSys` names, and one that isn't read is said.
+    #[test]
+    fn longitude_latitude_keeps_its_datum() {
+        let read = |coordsys: &str| read(&format!("CoordSys {coordsys}\nData\nPoint -100 40\n"), None, "d").unwrap();
+        let placed = |ds: Dataset| match ds.in_lonlat().unwrap().features[0].geometry {
+            Some(Geometry::Point(c)) => c,
+            ref other => panic!("{other:?}"),
+        };
+        for (datum, crs) in [(104, Crs::LonLat), (33, Crs::LonLat), (62, Crs::Epsg(4267)), (74, Crs::LonLat), (116, Crs::LonLat)] {
+            let (ds, report) = read(&format!("Earth Projection 1, {datum}"));
+            assert_eq!(ds.held_in, crs, "datum {datum}");
+            assert!(report.messages.is_empty(), "datum {datum}: {:?}", report.messages);
+            // As the file holds it, whatever its datum.
+            assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-100.0, 40.0))), "datum {datum}");
+        }
+        // NAD27 is tens of metres from WGS 84 there (0.0004 degrees of longitude is 34 m).
+        let nad27 = placed(read("Earth Projection 1, 62").0);
+        assert!((nad27.x + 100.0).abs() > 3e-4 && (nad27.x + 100.0).abs() < 6e-4, "{nad27:?}");
+        for datum in [28, 157] {
+            let (ds, report) = read(&format!("Earth Projection 1, {datum}"));
+            assert_eq!(ds.held_in, Crs::LonLat, "datum {datum}");
+            let note = report.messages.iter().find(|m| m.contains(&format!("datum {datum} isn't read"))).unwrap();
+            assert_eq!(note.loss, Some(crate::loss::LossCode::AssumedCrs), "datum {datum}");
+        }
+    }
+
+    /// Web Mercator (datum 157) and GDA94 (116) are read, and an `Affine` clause, which moves every
+    /// coordinate, isn't passed over.
+    #[test]
+    fn web_mercator_gda94_and_affine_systems() {
+        let read = |coordsys: &str, at: &str| read(&format!("CoordSys {coordsys}\nData\nPoint {at}\n"), None, "w").unwrap();
+        let placed = |ds: Dataset| match ds.in_lonlat().unwrap().features[0].geometry {
+            Some(Geometry::Point(c)) => c,
+            ref other => panic!("{other:?}"),
+        };
+        let (ds, report) = read("Earth Projection 10, 157, \"m\", 0", "1113194.9079327357 5621521.486192066");
+        assert_eq!(ds.held_in, Crs::WebMercator);
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
+        let at = placed(ds);
+        assert!((at.x - 10.0).abs() < 1e-9 && (at.y - 45.0).abs() < 1e-9, "{at:?}");
+        // MGA zone 55's central meridian, 10,000 km south of its false northing.
+        let (ds, report) = read("Earth Projection 8, 116, \"m\", 147, 0, 0.9996, 500000, 10000000", "500000 5823955");
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
+        let at = placed(ds);
+        assert!((at.x - 147.0).abs() < 1e-9 && (at.y + 37.7).abs() < 0.1, "{at:?}");
+        for coordsys in [
+            "Earth Projection 8, 104, \"m\", 15, 0, 0.9996, 500000, 0 Affine Units \"m\", 1, 0, 1000, 0, 1, 2000",
+            "Earth Projection 1, 104 Affine Units \"degree\", 1, 0, 1, 0, 1, 2",
+            "Earth Projection 10, 157, \"km\", 0",
+            "Earth Projection 10, 157, \"m\", 9",
+            "Earth Projection 10, 157, \"m\", x",
+            "Earth Projection 10, 157, \"m\"",
+        ] {
+            let (ds, report) = read(coordsys, "1 2");
+            assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(1.0, 2.0))));
+            assert_eq!(report.messages.iter().map(|m| m.loss).collect::<Vec<_>>(), [Some(crate::loss::LossCode::AssumedCrs)], "{coordsys}");
+        }
     }
 
     #[test]

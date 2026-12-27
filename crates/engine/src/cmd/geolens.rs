@@ -1,5 +1,6 @@
 //! Publish › Share As › To GeoLens (#3262): one feature layer published to a GeoLens server as a
-//! private dataset with its publish manifest (version 2), and published again to the same dataset.
+//! private dataset with its publish manifest (version 2), and published again to the same dataset;
+//! or a whole map (`web_map`).
 //!
 //! `share.analyzeGeoLens` reads the server's capabilities and exports the layer to a temporary
 //! FlatGeobuf (a GeoPackage when the server takes no FlatGeobuf) to say what would go: nothing of
@@ -18,12 +19,32 @@ use super::exports::Work;
 use super::ps;
 use crate::{CmdResult, CommandSpec as C, Session};
 #[cfg(not(target_arch = "wasm32"))]
+pub use desktop::{MAX_DESCRIPTION, description, reusable_item, same_server, tags};
+#[cfg(not(target_arch = "wasm32"))]
 use desktop::{analyze_work, publish_work};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod map;
+#[cfg(not(target_arch = "wasm32"))]
+mod style;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests;
+#[cfg(not(target_arch = "wasm32"))]
+mod web_map;
+
+pub(super) const PUBLISH_COMMAND: &str = "share.publishGeoLens";
+/// How the error of a publish stopped at the server's warnings begins. It asks the user to accept
+/// them, so the app says it as a warning, not as a failure.
+pub const STOPPED_AT_WARNINGS: &str = "Nothing was published: the server warns. ";
+/// The kind of a map's shared item published to GeoLens.
+pub(crate) const MAP_KIND: &str = "geolensMap";
+/// How the error of a login GeoLens doesn't take begins: the connection's API key is the way out.
+pub const LOGIN: &str = "(publish.login) ";
 const DESKTOP: &str =
     "publishing to GeoLens runs in the desktop app, the command line and Python; the browser can't write the file it uploads";
-const ANALYZE: &str = r#"{"layer"?: name|id (default: the active layer), "connection": "a saved GeoLens connection's id or name: an OGC API connection to the server's /api address, its API key in the X-Api-Key header", "item"?: "a GeoLens shared item's id (default: the layer's one on that server; needed when two layers or two of its items share the name)", "asNew"?: "true: record a new item with a new dataset key, leaving the earlier one; while both exist, publishes name the item"} → what would be published: features, those the definition query leaves out, fields, format, crs, bytes against the server's limit. Reads the server's capabilities and exports the layer to a temporary file; nothing of the layer is sent. Records the layer's shared item and the dataset key its publishes send"#;
-const PUBLISH: &str = r#"{"layer"?: name|id (default: the active layer), "connection": "as share.analyzeGeoLens", "item"?: "as share.analyzeGeoLens", "update"?: "true: update the dataset published from another project file (default: refused)", "accept"?: ["warning codes, such as A053, that the dry run may give and the publish goes ahead with"]} → uploads the layer, dry-runs the manifest and stops at a warning not accepted, else publishes it as a private dataset (a republish keeps its sharing) and follows the server's job. Needs a saved project and the item share.analyzeGeoLens recorded"#;
+const ANALYZE: &str = r#"{"layer"?: name|id, webLayer only (default: the active layer), "connection": "a saved GeoLens connection's id or name: an OGC API connection to the server's /api address, its API key in the X-Api-Key header", "item"?: "a GeoLens shared item's id (default: the layer's or map's one on that server; needed when two layers or two of its items share the name). For a layer that only its map published, a map's item picks that map's dataset", "asNew"?: "true: record a new item with new keys, leaving the earlier one; while both exist, publishes name the item", "target"?: "webLayer" (default: one layer, as a dataset) | "webMap" (a map: its feature and raster layers, their order, groups and styles); a parameter marked as one target's only is refused with the other, "map"?: "webMap only: the map's name (default: the active map)", "includeHidden"?: [webMap only: names or ids of layers switched off on the map that a publish sends too (default: hidden layers are left out, but those this map's publish has sent before)]} → what would be published: features, those the definition query leaves out, fields, format, crs, bytes against the server's limit. Reads the server's capabilities and exports the layer to a temporary file; nothing of the layer is sent. Records the layer's shared item and the dataset key its publishes send. For webMap: each layer with its fields, definition query, whether it is hidden or left out and whether its dataset is made or updated, the layers a republish takes off the map, the map's manifest entry, what doesn't carry over (loss), and the project's tables, which aren't published (tablesLeftOut); nothing is exported or sent"#;
+const PUBLISH: &str = r#"{"layer"?: name|id, webLayer only (default: the active layer), "connection": "as share.analyzeGeoLens", "item"?: "as share.analyzeGeoLens", "update"?: "true: update a dataset or map published from another project file, or one the server has that this project doesn't know it sent (default: refused)", "accept"?: ["warning codes, such as A053, that the publish goes ahead despite"], "target"?: "as share.analyzeGeoLens", "map"?: "webMap only: as share.analyzeGeoLens", "description"?: "both targets: for webLayer the dataset's, at most 5000 characters; for webMap the map's, at most 2000 (default: a republish keeps what the server has)", "tags"?: "webLayer only: comma-separated, or a list; at most 100 tags of at most 100 characters, added to the tags the dataset has", "sharing"?: "private" | "internal" (the organization) | "public" (everyone), webMap only: the map's and its uploaded datasets' (default: what they have on the server; new ones are private), "shareWithGroups"?: ["webMap only: names or ids of GeoLens groups the map and its uploaded datasets are shared with (default: those they have; []: none)"], "styling"?: "replace_if_unedited" (default) | "replace", webMap only: whether styling edited in GeoLens since the last publish is kept or replaced} → uploads the layer, has the server check it and stops at a warning not accepted, else publishes it as a private dataset (a republish keeps its sharing) and follows the server's job. For webMap: sends only what share.analyzeGeoLens last listed. Uploads each feature layer (the rows its definition query keeps) and each raster as a cloud-optimised GeoTIFF, has the server check the datasets and the map together, publishes both, follows the datasets' jobs, and sends the map again once they are in when it had to wait for them. It also stops when a layer leaves the map (A059) and when others will be able to read what it makes (A057). Needs a saved project and the item share.analyzeGeoLens recorded"#;
 
 /// Publish to GeoLens: commands that read the network, write a temporary file and the project's
 /// shared items, without an undo step (Undo doesn't take a dataset back off the server).
@@ -37,7 +58,7 @@ pub fn commands() -> Vec<C> {
             .export("Analyze for GeoLens", analyze_work)
             .view()
             .params(ANALYZE),
-        C::new("share.publishGeoLens", "Publish to GeoLens", "Publish › Share As", |s, p| run(s, p, "share.publishGeoLens"))
+        C::new("share.publishGeoLens", "Publish to GeoLens", "Publish › Share As", |s, p| run(s, p, PUBLISH_COMMAND))
             .roles(&[])
             .effects(effects)
             .export("Publish to GeoLens", publish_work)
@@ -46,17 +67,44 @@ pub fn commands() -> Vec<C> {
     ]
 }
 
+/// How Analyze's refusal of a layer that two maps each have a dataset for starts: the way out is to
+/// name one of the maps' items, or a key of its own.
+pub const SEVERAL_DATASETS: &str = "(publish.unclear) ";
+
+/// How an error starts when GeoLens may have applied the publish.
+#[cfg(not(target_arch = "wasm32"))]
+const UNCONFIRMED: &str = "(publish.unconfirmed)";
+
+/// The error of a publish GeoLens may have applied: never one a caller can read as not published.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn unconfirmed(why: String) -> String {
+    format!("{UNCONFIRMED} GeoLens may have accepted the publish. Check GeoLens before trying again. {why}")
+}
+
 /// Opens the connection's login as a request to it would (reading one saved on this computer),
 /// then runs the export where it is called. The app opens it before starting the export.
 fn run(s: &mut Session, p: &Value, command: &str) -> CmdResult {
+    open_login(s, p)?;
+    super::exports::write_here(s, p, command)
+}
+
+/// Opens the login of the connection `p` names, saying how to give a key it hasn't got.
+pub fn open_login(s: &mut Session, p: &Value) -> Result<(), String> {
+    use crate::service_logins::{LOGGED_OUT, REQUIRED, is_service, request};
     if let Some(c) = ps(p, "connection").and_then(|key| s.connections.find(key)).cloned()
-        && crate::service_logins::is_service(&c)
+        && is_service(&c)
         && !c.auth.is_empty()
         && !s.downloads_files()
     {
-        crate::service_logins::request(s, Some(&c.id), &c.address)?;
+        request(s, Some(&c.id), &c.address).map_err(|e| match e.as_str() {
+            REQUIRED | LOGGED_OUT => format!(
+                "{LOGIN}The connection {} has no API key to send. Edit the connection, enter a GeoLens API key and save it (connection.login).",
+                c.name
+            ),
+            _ => e,
+        })?;
     }
-    super::exports::write_here(s, p, command)
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -74,6 +122,7 @@ mod desktop {
     use std::path::{Path, PathBuf};
 
     use rustgis_data::loss::{Note, Notes};
+    use rustgis_map::Map;
     use serde_json::json;
 
     use super::*;
@@ -83,13 +132,13 @@ mod desktop {
 
     /// The kind of a shared item published to GeoLens. Not one of [`crate::cmd::sharing::KINDS`]:
     /// no file of it is written, so the Manage commands leave it alone.
-    const KIND: &str = "geolens";
+    pub(super) const KIND: &str = "geolens";
     /// The publish contract this RustGIS speaks: the server's `publish_contract` must be the same.
     const CONTRACT: u64 = 2;
     /// How long one request may take.
-    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+    pub(super) const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
     /// How long an upload may take.
-    const UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(3600);
+    pub(super) const UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(3600);
     /// How long the server's job is followed before Publish leaves it running.
     const FOLLOW_FOR: std::time::Duration = std::time::Duration::from_secs(1800);
     /// Between two asks how the server's job is going.
@@ -98,8 +147,8 @@ mod desktop {
     #[cfg(test)]
     const POLL: std::time::Duration = std::time::Duration::from_millis(20);
     /// The most warning codes `accept` takes.
-    const MAX_ACCEPT: usize = 64;
-    const UNSAVED: &str = "save the project first: the dataset's key is kept in the project, and a key in a project that is closed without being saved is lost, so the next publish would make a second dataset";
+    pub(super) const MAX_ACCEPT: usize = 64;
+    pub(super) const UNSAVED: &str = "save the project first: the dataset's key is kept in the project, and a key in a project that is closed without being saved is lost, so the next publish would make a second dataset";
 
     /// What both commands read of the session.
     struct Plan {
@@ -123,16 +172,75 @@ mod desktop {
         unmatched: Vec<(u32, String)>,
     }
 
-    /// What both commands read; `as_new` is Analyze's "asNew", which lets an unclear item go.
-    fn plan(s: &Session, p: &Value, as_new: bool) -> Result<Plan, String> {
-        if s.downloads_files() {
-            return Err(DESKTOP.into());
+    /// Layer ids are local to a map. Even an empty namesake can reuse the id after the
+    /// original layer is removed, so the saved map name must identify one map on its own.
+    pub(super) fn unique_map<'a>(maps: &'a [Map], name: &str) -> Result<Option<&'a Map>, String> {
+        let mut matches = maps.iter().filter(|m| m.name == name);
+        let found = matches.next();
+        if matches.next().is_some() {
+            return Err(format!(
+                "which dataset to publish to is unclear: more than one map is named '{name}'. Give the maps distinct names and run share.analyzeGeoLens again."
+            ));
         }
-        let id = s.layer_id(p)?;
-        let layer = s.map().layer(id).ok_or("no such layer")?;
-        if layer.is_raster() || layer.graphics {
-            return Err(format!("{}: only feature layers are published to GeoLens for now", layer.name));
+        Ok(found)
+    }
+
+    /// Undo can restore an item's owner while Analyze runs without changing the target layer.
+    fn check_item_owner(maps: &[Map], item: &SharedItem, server: &str, layer: &str, at: (&str, u32)) -> Result<(), String> {
+        let n = item.id;
+        if item.kind == super::MAP_KIND {
+            return Err(format!("shared item {n} is a map's: name {layer}'s own item, the one its share.analyzeGeoLens answers"));
         }
+        let r = item.remote.as_ref().filter(|_| item.kind == KIND).ok_or_else(|| format!("shared item {n} wasn't published to GeoLens"))?;
+        if !same_server(&r.server, server) {
+            return Err(format!("shared item {n} was published to {}; name a connection to that server", r.server));
+        }
+        let recorded = match r.layer_id {
+            Some(id) => unique_map(maps, &r.map)?.and_then(|m| Some((m, m.layer(id)?))),
+            None => None,
+        };
+        let owner = match recorded {
+            Some((m, l)) => ((m.name.as_str(), l.id) != at).then_some((m, l)),
+            // Its map may only have been renamed, or copied before it was removed, so the layer is
+            // looked for by the item's name. A layer of that name may take the item itself, unless
+            // another one has the recorded id too: ids are per map, so either could be the layer.
+            None => maps.iter().flat_map(|m| m.layers.iter().map(move |l| (m, l))).find(|(m, l)| {
+                (m.name.as_str(), l.id) != at && l.name == item.source && (item.source != layer || r.layer_id == Some(l.id))
+            }),
+        };
+        if let Some((map, _)) = owner.filter(|_| recorded.is_none() && item.source == layer) {
+            return Err(format!(
+                "shared item {n} matches two layers named {layer}: this one (map {}) and a layer still in the project (map {}). Rename or remove the one it isn't for, or publish this one as new (share.analyzeGeoLens with \"asNew\": true, then share.publishGeoLens with the \"item\" it answers)",
+                at.0, map.name
+            ));
+        }
+        if let Some((map, owner)) = owner {
+            return Err(format!(
+                "shared item {n} is {}'s, a layer still in the project (map {}): name {layer}'s own item, or publish it as new (share.analyzeGeoLens with \"asNew\": true, then share.publishGeoLens with the \"item\" it answers)",
+                owner.name, map.name
+            ));
+        }
+        Ok(())
+    }
+
+    /// The one item on `server` recorded for a layer named as layer `id` of the map in view whose own
+    /// layer or map was renamed or removed since: Analyze takes it for this layer when it is named.
+    pub fn reusable_item(s: &Session, server: &str, id: u32) -> Option<u32> {
+        let map = s.map();
+        let layer = map.layer(id)?;
+        let mut free = s.project.shared.iter().filter(|i| {
+            i.source == layer.name
+                && i.remote.as_ref().is_some_and(|r| r.layer_id.is_some())
+                && check_item_owner(&s.project.maps, i, server, &layer.name, (&map.name, id)).is_ok()
+                && super::web_map::check_not_shown(&s.project, i, (&map.name, id)).is_ok()
+        });
+        let found = free.next()?.id;
+        free.next().is_none().then_some(found)
+    }
+
+    /// The saved connection a publish goes through, logged in: the connection, the server's
+    /// `/api` address and an address there bound to its login.
+    pub(super) fn connect<'a>(s: &'a Session, p: &Value) -> Result<(&'a crate::connections::Connection, String, String), String> {
         let key = ps(p, "connection")
             .ok_or("connection is required: the id or name of a saved connection to the GeoLens server's /api address")?;
         let c = s.connections.find(key).ok_or_else(|| format!("no saved connection '{key}'"))?;
@@ -151,6 +259,21 @@ mod desktop {
             return Err(format!("{}: log in first (connection.login)", c.name));
         }
         let bound = crate::service_logins::bind_logged_in(s, &c.id, &format!("{api}/capabilities/"))?;
+        Ok((c, api, bound))
+    }
+
+    /// What both commands read; `as_new` is Analyze's "asNew", which lets an unclear item go.
+    fn plan(s: &Session, p: &Value, as_new: bool) -> Result<Plan, String> {
+        if s.downloads_files() {
+            return Err(DESKTOP.into());
+        }
+        let id = s.layer_id(p)?;
+        let map = s.map().name.as_str();
+        let layer = unique_map(&s.project.maps, map)?.and_then(|m| m.layer(id)).ok_or("no such layer")?;
+        if layer.is_raster() || layer.graphics {
+            return Err(format!("{}: only feature layers are published to GeoLens for now", layer.name));
+        }
+        let (c, api, bound) = connect(s, p)?;
         let on_server: Vec<&SharedItem> =
             s.project.shared.iter().filter(|i| i.kind == KIND && i.remote.as_ref().is_some_and(|r| same_server(&r.server, &api))).collect();
         // Items on this server for no layer of the project: a renamed layer's, for one.
@@ -159,7 +282,6 @@ mod desktop {
             .filter(|i| !s.project.maps.iter().flat_map(|m| &m.layers).any(|l| l.name == i.source))
             .map(|i| (i.id, i.source.clone()))
             .collect();
-        let map = s.map().name.as_str();
         let item = match p.get("item") {
             None | Some(Value::Null) => {
                 // A shared item names its layer, as every shared item does. With two layers of this
@@ -181,7 +303,7 @@ mod desktop {
                 // Recorded for another layer that had the name: one renamed, or removed and its name
                 // given to this one, or one in a map renamed since.
                 if let Some((i, r)) = found.as_ref().and_then(|i| Some((i, i.remote.as_ref()?))).filter(|_| !as_new)
-                    && r.layer_id.is_some_and(|l| (r.map.as_str(), l) != (map, layer.id))
+                    && r.layer_id.is_some_and(|l| r.map.is_empty() || (r.map.as_str(), l) != (map, layer.id))
                 {
                     return Err(format!(
                         "{}: shared item {} has its name but was recorded for another layer, one renamed or removed since, or in a map renamed since; to publish this layer to that dataset, run share.analyzeGeoLens with \"item\": {} first, or publish it as new (share.analyzeGeoLens with \"asNew\": true, then share.publishGeoLens with the \"item\" it answers)",
@@ -193,32 +315,13 @@ mod desktop {
             Some(v) => {
                 let n = v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())).ok_or("item must be a shared item's id")?;
                 let i = s.project.shared.iter().find(|i| u64::from(i.id) == n).ok_or_else(|| format!("no shared item {n}"))?;
-                let r =
-                    i.remote.as_ref().filter(|_| i.kind == KIND).ok_or_else(|| format!("shared item {n} wasn't published to GeoLens"))?;
-                if !same_server(&r.server, &api) {
-                    return Err(format!("shared item {n} was published to {}; name a connection to that server", r.server));
-                }
-                // Taken, this layer's publishes would overwrite that layer's dataset.
-                // An item recorded without its layer's id is matched by its name.
-                let owner = match r.layer_id {
-                    Some(l) => s
-                        .project
-                        .maps
-                        .iter()
-                        .find(|m| m.name == r.map)
-                        .and_then(|m| m.layer(l))
-                        .filter(|_| (r.map.as_str(), l) != (map, layer.id)),
-                    None => s.project.maps.iter().flat_map(|m| &m.layers).find(|l| l.name == i.source).filter(|_| i.source != layer.name),
-                };
-                if let Some(owner) = owner {
-                    return Err(format!(
-                        "shared item {n} is {}'s, a layer still in the project: name {}'s own item, or publish it as new (share.analyzeGeoLens with \"asNew\": true, then share.publishGeoLens with the \"item\" it answers)",
-                        owner.name, layer.name
-                    ));
-                }
+                check_item_owner(&s.project.maps, i, &api, &layer.name, (map, layer.id))?;
                 Some(i.clone())
             }
         };
+        if let Some(i) = item.as_ref().filter(|_| !as_new) {
+            super::web_map::check_not_shown(&s.project, i, (map, layer.id))?;
+        }
         let mut elsewhere: Vec<String> = s
             .project
             .shared
@@ -229,12 +332,7 @@ mod desktop {
             .collect();
         elsewhere.sort();
         elsewhere.dedup();
-        let sources = [layer.dataset.source.as_deref(), layer.source.as_ref().and_then(|src| src.path.as_deref())];
-        let on_server = sources
-            .into_iter()
-            .flatten()
-            .find_map(|src| dataset_on(logins::inner(src), &api))
-            .or_else(|| (layer.connection == c.id).then(String::new));
+        let on_server = on_server_dataset(layer, &api, &c.id);
         Ok(Plan {
             layer: layer.clone(),
             api,
@@ -250,6 +348,72 @@ mod desktop {
         })
     }
 
+    /// The dataset a map's publish has for a layer without a shared item of its own.
+    struct FromMap {
+        key: String,
+        dataset_id: Option<String>,
+        /// The project file the dataset was last published from (empty until sent).
+        project: String,
+        map: String,
+    }
+
+    /// The dataset that the item of layer `id`'s map (the one in view), on the server at `api`,
+    /// recorded for the layer, so that the layer's own publish updates it instead of making a second
+    /// one. With `named`, only that item's. A key that a layer's item has already is left to it.
+    fn from_map(s: &Session, id: u32, api: &str, named: Option<u32>) -> Result<Option<FromMap>, String> {
+        let map = s.map();
+        let Some(layer) = map.layer(id) else { return Ok(None) };
+        let reads = super::web_map::layer_reads(layer);
+        let shared = &s.project.shared;
+        let on = |i: &SharedItem| i.remote.as_ref().filter(|r| i.kind == KIND && same_server(&r.server, api)).cloned();
+        let its_own = |i: &SharedItem| on(i).is_some_and(|r| r.map == map.name && r.layer_id == Some(id));
+        let held = |key: &str| shared.iter().any(|i| !its_own(i) && on(i).is_some_and(|r| r.dataset_key == key));
+        let mut found: Vec<(u32, FromMap)> = Vec::new();
+        for i in shared.iter().filter(|i| i.kind == super::MAP_KIND && named.is_none_or(|n| n == i.id)) {
+            let Some(r) = i.remote.as_ref().filter(|r| r.map == map.name && same_server(&r.server, api)) else { continue };
+            let its = r.datasets.iter().find(|d| d.layer_id == id && d.reads == reads && valid_key(&d.key) && !held(&d.key));
+            if let Some(d) = its.filter(|d| found.iter().all(|(_, f)| f.key != d.key)) {
+                let project = if !d.sent {
+                    String::new()
+                } else if d.project.is_empty() {
+                    r.project.clone()
+                } else {
+                    d.project.clone()
+                };
+                found.push((i.id, FromMap { key: d.key.clone(), dataset_id: d.id.clone(), project, map: i.name.clone() }));
+            }
+        }
+        // Only a renamed layer has an item here: the caller found none by its name.
+        if let Some(own) = shared.iter().find(|i| its_own(i)).filter(|_| !found.is_empty()) {
+            return Err(format!(
+                "which dataset {} goes to is unclear: shared item {} ({}) is its own; name it (\"item\": {}) to publish to its dataset, or publish this layer as new (\"asNew\": true), then name its item",
+                layer.name, own.id, own.source, own.id
+            ));
+        }
+        if found.len() > 1 {
+            let maps: Vec<String> = found.iter().map(|(n, f)| format!("{n} ({})", f.map)).collect();
+            return Err(format!(
+                "{}which dataset {} goes to is unclear: the maps of shared items {} each have their own dataset for it on this server; name the item of the map whose dataset to publish to (\"item\": {}), or publish this layer as new (\"asNew\": true), then name its item",
+                super::SEVERAL_DATASETS,
+                layer.name,
+                maps.join(", "),
+                found.last().map_or(0, |(n, _)| *n),
+            ));
+        }
+        Ok(found.pop().map(|(_, f)| f))
+    }
+
+    /// For a layer read from the server at `api` (through `connection`): the dataset's id, empty
+    /// when only its connection says so.
+    pub(super) fn on_server_dataset(layer: &rustgis_map::Layer, api: &str, connection: &str) -> Option<String> {
+        let sources = [layer.dataset.source.as_deref(), layer.source.as_ref().and_then(|src| src.path.as_deref())];
+        sources
+            .into_iter()
+            .flatten()
+            .find_map(|src| dataset_on(logins::inner(src), api))
+            .or_else(|| (layer.connection == connection).then(String::new))
+    }
+
     /// What follows the origin of an address: its path, without a query or fragment.
     fn server_path(url: &str) -> &str {
         let rest = url.split_once("://").map_or(url, |(_, r)| r);
@@ -258,7 +422,7 @@ mod desktop {
     }
 
     /// Whether two `/api` addresses are the same server's.
-    fn same_server(a: &str, b: &str) -> bool {
+    pub fn same_server(a: &str, b: &str) -> bool {
         logins::origin(a).is_some() && logins::origin(a) == logins::origin(b) && server_path(a).eq_ignore_ascii_case(server_path(b))
     }
 
@@ -276,13 +440,13 @@ mod desktop {
     }
 
     /// A dataset id that goes into an address as it is: 1 to 100 ASCII letters, digits, `-` and `_`.
-    fn dataset_id(id: &str) -> bool {
+    pub(super) fn dataset_id(id: &str) -> bool {
         !id.is_empty() && id.len() <= 100 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     }
 
     /// A dataset key GeoLens takes: 1 to 128 lowercase letters, digits, `.`, `_` and `-`, starting with
     /// a letter or digit.
-    fn valid_key(key: &str) -> bool {
+    pub(super) fn valid_key(key: &str) -> bool {
         key.len() <= 128
             && key.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
             && key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
@@ -299,7 +463,7 @@ mod desktop {
     }
 
     /// A new dataset key: `rustgis-` and a random (version 4) UUID.
-    fn new_key() -> Result<String, String> {
+    pub(super) fn new_key() -> Result<String, String> {
         let mut b = [0u8; 16];
         getrandom::fill(&mut b).map_err(|e| format!("no random numbers for a dataset key: {e}"))?;
         b[6] = (b[6] & 0x0f) | 0x40;
@@ -308,10 +472,11 @@ mod desktop {
         Ok(format!("rustgis-{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]))
     }
 
-    /// Whether the project file at `path` lists shared item `id` with dataset key `key`. A key only
+    /// Whether the project file at `path` lists shared item `id` with dataset key `key`, and for a
+    /// map's with what Analyze last listed (`analyzed`), so with every dataset key of it. A key only
     /// in memory is lost when the project closes unsaved, so Publish needs it in the file; other
     /// unsaved changes don't matter. Read a piece at a time, keeping only the shared items.
-    fn saved_with(path: &Path, id: u32, key: &str) -> Result<bool, String> {
+    pub(super) fn saved_with(path: &Path, id: u32, key: &str, analyzed: &str) -> Result<bool, String> {
         #[derive(serde::Deserialize)]
         struct Saved {
             #[serde(default)]
@@ -326,26 +491,46 @@ mod desktop {
         #[derive(serde::Deserialize)]
         struct Remote {
             dataset_key: String,
+            #[serde(default)]
+            analyzed: String,
         }
         let unread = |e: String| format!("{UNSAVED} ({}: {e})", path.display());
         let file = std::fs::File::open(path).map_err(|e| unread(e.to_string()))?;
         let saved: Saved = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| unread(e.to_string()))?;
-        Ok(saved.shared.iter().any(|i| i.id == id && i.remote.as_ref().is_some_and(|r| r.dataset_key == key)))
+        Ok(saved.shared.iter().any(|i| i.id == id && i.remote.as_ref().is_some_and(|r| r.dataset_key == key && r.analyzed == analyzed)))
     }
 
     /// What the server's capabilities say a publish may send.
-    struct Capabilities {
-        max_bytes: Option<u64>,
-        /// `fgb`, else `gpkg`.
-        ext: &'static str,
+    pub(super) struct Capabilities {
+        pub(super) max_bytes: Option<u64>,
+        /// What features are uploaded as: `fgb`, else `gpkg`; None when it takes neither.
+        pub(super) ext: Option<&'static str>,
         /// The publication status a dataset is published with.
-        intent: String,
+        pub(super) intent: String,
+        /// The basemaps the server offers, as `(id, name)`.
+        pub(super) basemaps: Vec<(String, String)>,
+        /// The groups the login may share with, as `(id, name)`.
+        pub(super) groups: Vec<(String, String)>,
+        /// The server's version, as `(major, minor)`, when it says it.
+        pub(super) version: Option<(u64, u64)>,
+        /// Whether it takes GeoTIFF uploads, which a raster layer is sent as.
+        pub(super) tif: bool,
+        /// Whether the connection's API key may only publish: such a key can't replace a map's
+        /// thumbnail, as one with full access can.
+        pub(super) publish_only: bool,
+    }
+
+    impl Capabilities {
+        /// What features are uploaded as: refused when the server takes no format RustGIS sends.
+        pub(super) fn vector_ext(&self) -> Result<&'static str, String> {
+            self.ext.ok_or_else(|| "the server takes neither FlatGeobuf nor GeoPackage uploads (publish.format)".into())
+        }
     }
 
     /// Reads the server's capabilities: refused when it speaks another publish contract, or the
     /// login can't upload.
-    fn capabilities(bound: &str) -> Result<Capabilities, String> {
-        let fetched = cache::download_blocking_with_origin(bound)?;
+    pub(super) fn capabilities(bound: &str) -> Result<Capabilities, String> {
+        let fetched = cache::download_blocking_with_origin(bound).map_err(refused_request)?;
         let v: Value = serde_json::from_slice(&fetched.bytes)
             .map_err(|_| "the server's capabilities aren't JSON: is the connection's address a GeoLens server's /api?".to_string())?;
         match v.get("publish_contract").and_then(Value::as_u64) {
@@ -359,10 +544,7 @@ mod desktop {
                 return Err(format!("the server is too old to publish to, or isn't GeoLens: it doesn't speak publish contract {CONTRACT}"));
             }
         }
-        let me = v
-            .get("me")
-            .filter(|m| m.is_object())
-            .ok_or("the server didn't recognise the connection's login: check its API key (publish.login)")?;
+        let me = v.get("me").filter(|m| m.is_object()).ok_or_else(bad_key)?;
         if let Some(scope) = me.pointer("/key/scope").and_then(Value::as_str)
             && !matches!(scope, "publish" | "full")
         {
@@ -378,26 +560,67 @@ mod desktop {
                 .and_then(Value::as_array)
                 .is_some_and(|a| a.iter().filter_map(Value::as_str).any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(ext)))
         };
-        let ext = if takes("fgb") {
-            "fgb"
-        } else if takes("gpkg") {
-            "gpkg"
-        } else {
-            return Err("the server takes neither FlatGeobuf nor GeoPackage uploads (publish.format)".into());
-        };
+        let ext = ["fgb", "gpkg"].into_iter().find(|ext| takes(ext));
         let order: Vec<&str> =
             v.get("status_order").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         let draft_first = v.pointer("/flags/require_metadata_for_publish").and_then(Value::as_bool) == Some(true);
         let intent = if draft_first { order.first() } else { order.last() }.copied().unwrap_or("published").chars().take(60).collect();
-        Ok(Capabilities { max_bytes: upload.get("max_file_size_bytes").and_then(Value::as_u64).filter(|n| *n > 0), ext, intent })
+        let text = |x: Option<&Value>| x.and_then(Value::as_str).map(|t| one_line(t, 200));
+        let named = |list: Option<&Value>, most: usize| -> Vec<(String, String)> {
+            let list = list.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            list.iter().filter_map(|b| Some((text(b.get("id"))?, text(b.get("name")).unwrap_or_default()))).take(most).collect()
+        };
+        let (basemaps, groups) = (named(v.get("basemaps"), 200), named(me.get("groups"), 1000));
+        let version = v.pointer("/server/version").and_then(Value::as_str).and_then(|t| {
+            let mut parts = t.trim().split(['.', '-', '+']).map(|n| n.parse::<u64>().ok());
+            Some((parts.next()??, parts.next()??))
+        });
+        Ok(Capabilities {
+            max_bytes: upload.get("max_file_size_bytes").and_then(Value::as_u64).filter(|n| *n > 0),
+            ext,
+            intent,
+            basemaps,
+            groups,
+            version,
+            tif: takes("tif") || takes("tiff"),
+            publish_only: me.get("key").is_some_and(|k| k.get("scope").and_then(Value::as_str) == Some("publish")),
+        })
+    }
+
+    /// The server doesn't know the connection's login.
+    fn bad_key() -> String {
+        format!(
+            "{}GeoLens didn't accept the connection's API key: it may be missing, mistyped, expired or revoked. Edit the connection, enter a working key and save it (connection.login).",
+            super::LOGIN
+        )
+    }
+
+    /// The error `e` of a request as the user is told it: a refused login as [`bad_key`], another
+    /// refusal by the reason in the server's answer instead of the answer itself.
+    pub(super) fn refused_request(e: String) -> String {
+        let Some(status) = cache::http_status(&e) else { return e };
+        if status == 401 {
+            return bad_key();
+        }
+        // The answer comes without its braces and brackets, so a list's first word looks like a text.
+        let reason = e.split_once("\"detail\":").and_then(|(_, rest)| {
+            let mut read = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            let reason = read.next()?.ok()?;
+            let after = rest.get(read.byte_offset()..)?.trim_start();
+            (after.is_empty() || after.starts_with(',')).then_some(reason)
+        });
+        match reason {
+            Some(reason) => format!("GeoLens refused the request: {} (http status {status})", one_line(&reason, 1000)),
+            None => e,
+        }
     }
 
     /// A folder of its own in the system's temporary folder, removed with what it holds when dropped.
     /// Named for its process, so what a process leaves there can be told from another's.
-    struct Scratch(PathBuf);
+    pub(super) struct Scratch(pub(super) PathBuf);
 
     impl Scratch {
-        fn new() -> Result<Self, String> {
+        pub(super) fn new() -> Result<Self, String> {
             let mut b = [0u8; 8];
             getrandom::fill(&mut b).map_err(|e| format!("no random numbers for a temporary folder: {e}"))?;
             let random: String = b.iter().map(|x| format!("{x:02x}")).collect();
@@ -418,32 +641,36 @@ mod desktop {
     }
 
     /// The layer as exported for the server.
-    struct Exported {
-        path: PathBuf,
+    pub(super) struct Exported {
+        pub(super) path: PathBuf,
         /// The file's name, as it is uploaded and said.
-        name: String,
-        bytes: u64,
-        features: u64,
-        filtered: u64,
-        crs: String,
-        notes: Notes,
-        then: Option<Then>,
+        pub(super) name: String,
+        pub(super) bytes: u64,
+        pub(super) features: u64,
+        pub(super) filtered: u64,
+        pub(super) crs: String,
+        pub(super) notes: Notes,
+        pub(super) then: Option<Then>,
     }
 
     /// Exports `layer` into `dir` as `ext`, as Export Features does (its definition query applied, a
     /// streamed layer read from its whole source a chunk at a time), what it says naming the file by
     /// its name only.
-    fn export(plan: &Plan, ext: &str, dir: &Scratch) -> Result<Exported, String> {
-        let name = format!("{}.{ext}", crate::cmd::sharing::safe(&plan.layer.name));
+    pub(super) fn export(
+        layer: &rustgis_map::Layer,
+        project_crs: Option<rustgis_data::raster::Crs>,
+        ext: &str,
+        dir: &Scratch,
+    ) -> Result<Exported, String> {
+        let name = format!("{}.{ext}", crate::cmd::sharing::safe(&layer.name));
         let path = dir.0.join(&name);
         let full = path.display().to_string();
         let gpkg = crate::cmd::share::gpkg_table(&Value::Null, ext)?;
-        let wrote =
-            crate::cmd::share::write_layer(&plan.layer, &full, &name, None, plan.project_crs, (gpkg, Default::default(), false), None)?;
+        let wrote = crate::cmd::share::write_layer(layer, &full, &name, None, project_crs, (gpkg, Default::default(), false), None)?;
         if let Some(error) = wrote.answer.get("queryError").and_then(Value::as_str) {
             return Err(format!(
                 "{}: its definition query can't be read ({error}), so every feature would be published: correct or clear the query first (publish.query)",
-                plan.layer.name
+                layer.name
             ));
         }
         let exported = format!("Exported {full}");
@@ -465,7 +692,7 @@ mod desktop {
     /// A dataset's page on the server: the link the server gave when it is an http(s) address at the
     /// API's own origin with nothing a saved project leaves out (a login, a token), else the web
     /// app's place for it there when the id is one [`dataset_id`] takes.
-    fn page(api: &str, dataset: &str, given: Option<&str>) -> Option<String> {
+    pub(super) fn page(api: &str, dataset: &str, given: Option<&str>) -> Option<String> {
         let origin = logins::origin(api)?;
         match given {
             Some(link)
@@ -478,18 +705,157 @@ mod desktop {
         }
     }
 
+    /// The layer's date fields, by name.
+    pub(super) fn date_fields(layer: &rustgis_map::Layer) -> Vec<String> {
+        let dates = layer.dataset.fields.iter().filter(|f| f.ty == rustgis_data::FieldType::Date);
+        dates.map(|f| format!("'{}'", rustgis_data::loss::shown(&f.name))).collect()
+    }
+
+    /// What a FlatGeobuf upload does to the date fields `dates` of `name`, a layer or a map. None
+    /// without any.
+    pub(super) fn dates_note(name: &str, dates: Vec<String>) -> Option<Note> {
+        let what = if dates.len() == 1 { "1 date field arrives".to_string() } else { format!("{} date fields arrive", dates.len()) };
+        (!dates.is_empty()).then(|| {
+            let listed = at_most(dates, 20, "field(s)").join(", ");
+            Note::loss(
+                rustgis_data::loss::LossCode::ChangedDateType,
+                format!("{name}: {what} as a date and time at midnight UTC, as FlatGeobuf has no date type: {listed}"),
+            )
+        })
+    }
+
+    /// Refuses a parameter that the command (`publish`, or Analyze) or its target (`map`, or a
+    /// layer) doesn't take, instead of leaving it out unsaid. One that is null or false isn't given.
+    fn check_parameters(p: &Value, publish: bool, map: bool) -> Result<(), String> {
+        let given = |key: &&str| p.get(*key).is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+        let (others, of_target): (&[&str], &[&str]) = (
+            if publish {
+                &["asNew", "includeHidden"]
+            } else {
+                &["update", "accept", "description", "tags", "sharing", "shareWithGroups", "styling"]
+            },
+            if map { &["layer", "tags"] } else { &["map", "includeHidden", "sharing", "shareWithGroups", "styling"] },
+        );
+        if let Some(key) = others.iter().copied().find(|k| given(k)) {
+            return Err(match key {
+                "asNew" => "asNew is share.analyzeGeoLens's: run it with \"asNew\": true, then publish with the \"item\" it answers".into(),
+                "includeHidden" => "includeHidden is share.analyzeGeoLens's: it lists and records the hidden layers a publish sends".into(),
+                _ => format!("{key} is share.publishGeoLens's: Analyze changes nothing on the server, so give it to the publish"),
+            });
+        }
+        match of_target.iter().copied().find(|k| given(k)) {
+            Some("layer") => Err("layer is a layer's: a map's Analyze and Publish name the map (\"map\")".into()),
+            Some("tags") => Err("tags are for a layer's dataset: a GeoLens map has none".into()),
+            Some(key) => {
+                Err(format!("{key} is a map's: add \"target\": \"webMap\" to publish the map, or leave {key} out to publish the layer"))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The most fields of a dataset GeoLens takes titles for.
+    const MAX_TITLED: usize = 500;
+    /// The most characters of a title GeoLens takes.
+    const MAX_TITLE: usize = 500;
+
+    /// The aliases of `fields` as the manifest's `attributes`, the titles GeoLens shows for them, and
+    /// what to say of those it doesn't take, or not whole.
+    pub(super) fn titles(fields: &[rustgis_data::Field]) -> (Vec<Value>, Vec<String>) {
+        let mut titles: Vec<(&str, String)> = fields
+            .iter()
+            .filter_map(|f| {
+                let alias: String = f.alias.as_deref()?.trim().chars().map(on_one_line).collect();
+                (!alias.is_empty() && alias != f.name).then_some((f.name.as_str(), alias))
+            })
+            .collect();
+        let past = titles.len().saturating_sub(MAX_TITLED);
+        titles.truncate(MAX_TITLED);
+        let cut = titles.iter().filter(|(_, alias)| alias.chars().count() > MAX_TITLE).count();
+        let mut said = Vec::new();
+        if past > 0 {
+            said.push(format!(
+                "{past} field alias(es) aren't published, so GeoLens shows those fields' names: it takes {MAX_TITLED} for a dataset"
+            ));
+        }
+        if cut > 0 {
+            said.push(format!("{cut} field alias(es) are cut to {MAX_TITLE} characters, the most GeoLens takes"));
+        }
+        let titles = titles
+            .into_iter()
+            .map(|(name, alias)| json!({"source_name": name, "title": alias.chars().take(MAX_TITLE).collect::<String>()}))
+            .collect();
+        (titles, said)
+    }
+
+    /// The project's name as the manifest's catalog title, and what to say when it is cut.
+    pub(super) fn catalog_title(name: &str) -> (String, Option<Note>) {
+        const MOST: usize = 200;
+        let cut = name.chars().count() > MOST;
+        let note = cut.then(|| {
+            Note::loss(
+                rustgis_data::loss::LossCode::DroppedOverLimit,
+                format!("the project's name is sent to GeoLens cut to {MOST} characters"),
+            )
+        });
+        (name.chars().take(MOST).collect(), note)
+    }
+
+    /// One notice for the limits on a single layer's aliases and the dataset and catalog titles.
+    fn cut_note(layer: &rustgis_map::Layer, catalog_cut: Option<Note>) -> Option<Note> {
+        let mut said: Vec<_> = titles(&layer.dataset.fields).1.into_iter().map(|s| format!("{}: {s}", layer.name)).collect();
+        if layer.name.chars().count() > MAX_TITLE {
+            said.push(format!("{}: its name is cut to {MAX_TITLE} characters, the most GeoLens takes for a dataset's title", layer.name));
+        }
+        said.extend(catalog_cut.map(|n| n.text));
+        let text =
+            if said.len() > 1 { format!("GeoLens cuts or leaves out {} part(s): {}", said.len(), said.join("; ")) } else { said.pop()? };
+        Some(Note::loss(rustgis_data::loss::LossCode::DroppedOverLimit, text))
+    }
+
     pub(super) fn analyze_work(s: &Session, p: &Value) -> Result<Work, String> {
+        let map = super::web_map::is_map(p)?;
+        check_parameters(p, false, map)?;
+        if map {
+            return super::web_map::analyze_work(s, p);
+        }
         let as_new = flag(p, "asNew")?;
-        let mut plan = plan(s, p, as_new)?;
+        // A map's item names the map whose dataset for the layer to publish to.
+        let of_map = s.project.shared.iter().find(|i| {
+            let n = p.get("item").and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));
+            i.kind == super::MAP_KIND && !as_new && n == Some(u64::from(i.id))
+        });
+        let mut plan = match of_map {
+            Some(_) => {
+                let mut p = p.clone();
+                p["item"] = Value::Null;
+                plan(s, &p, false)?
+            }
+            None => plan(s, p, as_new)?,
+        };
         let earlier = if as_new { plan.item.take().map(|i| i.id) } else { None };
+        let from_map = if plan.item.is_none() && !as_new && plan.on_server.is_none() {
+            from_map(s, plan.layer.id, &plan.api, of_map.map(|i| i.id))?
+        } else {
+            None
+        };
+        if let Some(i) = of_map.filter(|_| from_map.is_none() && plan.on_server.is_none()) {
+            return Err(match &plan.item {
+                Some(own) => {
+                    format!("shared item {} is a map's, and {} has its own on this server: name item {}", i.id, plan.layer.name, own.id)
+                }
+                None => format!("shared item {} is a map's that has no dataset for {} on this server", i.id, plan.layer.name),
+            });
+        }
         sendable(plan.item.as_ref())?;
         let map = s.map().name.clone();
+        let original = crate::policy::LayerKey::of(s.map(), &plan.layer);
         let other_project = plan
             .item
             .as_ref()
-            .and_then(|i| i.remote.as_ref())
-            .filter(|r| !r.project.is_empty() && Some(&r.project) != plan.project.as_ref())
-            .map(|r| r.project.clone());
+            .and_then(|i| Some(&i.remote.as_ref()?.project))
+            .or(from_map.as_ref().map(|f| &f.project))
+            .filter(|project| !project.is_empty() && Some(*project) != plan.project.as_ref())
+            .cloned();
         Ok(Box::new(move || {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let caps = capabilities(&plan.bound)?;
@@ -505,12 +871,21 @@ mod desktop {
                 return Ok(wrote(answer, notes, None));
             }
             let dir = Scratch::new()?;
-            let exported = export(&plan, caps.ext, &dir)?;
+            let exported = export(&plan.layer, plan.project_crs, caps.vector_ext()?, &dir)?;
             drop(dir);
             notes.extend(exported.notes);
-            let fields: Vec<Value> =
-                plan.layer.dataset.fields.iter().map(|f| json!({"name": f.name, "type": f.ty.label(), "alias": f.alias})).collect();
+            if caps.ext == Some("fgb") {
+                notes.extend(dates_note(&layer, date_fields(&plan.layer)));
+            }
+            let fields: Vec<Value> = plan
+                .layer
+                .dataset
+                .fields
+                .iter()
+                .map(|f| json!({"name": f.name, "type": f.ty.label(), "alias": f.alias, "timeZone": f.zone}))
+                .collect();
             notes.push(format!("{layer}: fields hidden in the attribute table are published too"));
+            notes.extend(cut_note(&plan.layer, catalog_title(&plan.catalog).1));
             if exported.features == 0 {
                 notes.push(Note::plain(format!("{layer} has no features with a shape to publish (publish.empty)")));
             }
@@ -523,10 +898,16 @@ mod desktop {
                     "{layer} was last published to this dataset from {other}: publishing it from this project needs \"update\": true, or publish it as new (\"asNew\": true, then name its item)"
                 ));
             }
+            if let Some(f) = &from_map {
+                notes.push(format!(
+                    "{layer} has a dataset on this server from the map {}: its publish goes to that one, which the map shows, and leaves its sharing as it is",
+                    f.map
+                ));
+            }
             for server in &plan.elsewhere {
                 notes.push(format!("{layer} was also published to {server}, which this leaves as it is"));
             }
-            if let Some((first, _)) = plan.unmatched.first().filter(|_| plan.item.is_none() && !as_new) {
+            if let Some((first, _)) = plan.unmatched.first().filter(|_| plan.item.is_none() && from_map.is_none() && !as_new) {
                 let listed: Vec<String> = plan.unmatched.iter().map(|(id, name)| format!("{id} ({name})")).collect();
                 notes.push(format!(
                     "{layer} has no shared item on this server, so its publish makes a new dataset. If it was renamed, its item may be one of those whose layer no longer has its name: {}; name it (\"item\": {}) to publish to that dataset",
@@ -541,7 +922,7 @@ mod desktop {
                 "filtered": exported.filtered,
                 "definitionQuery": plan.layer.definition_query,
                 "fields": fields,
-                "format": if caps.ext == "fgb" { "FlatGeobuf" } else { "GeoPackage" },
+                "format": if caps.ext == Some("fgb") { "FlatGeobuf" } else { "GeoPackage" },
                 "crs": exported.crs,
                 "bytes": exported.bytes,
                 "maxBytes": caps.max_bytes,
@@ -555,10 +936,18 @@ mod desktop {
             let inner = exported.then;
             let bytes = usize::try_from(exported.bytes).unwrap_or(usize::MAX);
             let then: Then = Box::new(move |s: &mut Session, out: &mut Value| {
+                // A map switch is harmless, but the saved name must still identify the original map.
+                let current = unique_map(&s.project.maps, &at.0)?.and_then(|m| {
+                    let l = m.layer(at.1).filter(|l| l.name == layer)?;
+                    Some(crate::policy::LayerKey::of(m, l))
+                });
+                if current != Some(original) {
+                    return Err(format!("{layer} or its map was renamed or removed while Analyze ran. Run share.analyzeGeoLens again."));
+                }
                 if let Some(inner) = inner {
                     inner(s, out)?;
                 }
-                let (id, key) = record_item(s, item.as_ref(), (&layer, &at), &server, &connection, bytes)?;
+                let (id, key) = record_item(s, item.as_ref(), from_map, (&layer, &at), &server, &connection, bytes)?;
                 out["item"] = json!(id);
                 out["datasetKey"] = json!(key);
                 Ok(())
@@ -569,10 +958,11 @@ mod desktop {
 
     /// Records layer `layer`'s item on `server` once Analyze has run: the item `item` (its id and
     /// dataset key) it found, now named for the layer and recorded for it (`at`: its map's name and
-    /// its id there), or a new one with a new dataset key. Its id and key.
+    /// its id there), or a new one with the dataset `from_map`, or else with a new key. Its id and key.
     fn record_item(
         s: &mut Session,
         item: Option<&(u32, String)>,
+        from_map: Option<FromMap>,
         (layer, at): (&str, &(String, u32)),
         server: &str,
         connection: &str,
@@ -580,12 +970,16 @@ mod desktop {
     ) -> Result<(u32, String), String> {
         if let Some((id, key)) = item {
             let named = s.project.maps.iter().flat_map(|m| &m.layers).filter(|l| l.name == layer).count();
+            if let Some(i) = s.project.shared.iter().find(|i| i.id == *id) {
+                super::web_map::check_not_shown(&s.project, i, (&at.0, at.1))?;
+            }
             let Some(i) = s.project.shared.iter_mut().find(|i| i.id == *id && i.remote.as_ref().is_some_and(|r| r.dataset_key == *key))
             else {
                 return Err(format!(
                     "{layer}: its shared item {id} was taken out while Analyze ran, so no dataset key is recorded; run share.analyzeGeoLens again"
                 ));
             };
+            check_item_owner(&s.project.maps, i, server, layer, (&at.0, at.1))?;
             let renamed = i.source != layer;
             let moved =
                 i.remote.as_ref().is_some_and(|r| r.connection != connection || (&r.map, r.layer_id) != (&at.0, Some(at.1))) || renamed;
@@ -614,7 +1008,18 @@ mod desktop {
             }
             return Ok((*id, key.clone()));
         }
-        let key = new_key()?;
+        let (key, dataset_id, project) = match from_map {
+            Some(f) => (f.key, f.dataset_id, f.project),
+            None => (new_key()?, None, String::new()),
+        };
+        // Undo or another run may have given the map's key to an item meanwhile.
+        if s.project
+            .shared
+            .iter()
+            .any(|i| i.kind == KIND && i.remote.as_ref().is_some_and(|r| r.dataset_key == key && same_server(&r.server, server)))
+        {
+            return Err(format!("{layer}: another shared item took its dataset while Analyze ran; run share.analyzeGeoLens again"));
+        }
         crate::cmd::sharing::make_room(s)?;
         // Above every id Undo and Redo can bring back: this item has no undo step of its own.
         let id = s.highest_shared_id().saturating_add(1);
@@ -633,17 +1038,19 @@ mod desktop {
                 server: server.to_string(),
                 connection: connection.to_string(),
                 dataset_key: key.clone(),
-                dataset_id: None,
-                project: String::new(),
+                dataset_id,
+                project,
                 map: at.0.clone(),
                 layer_id: Some(at.1),
+                datasets: Vec::new(),
+                analyzed: String::new(),
             }),
         });
         s.mark_unsaved();
         Ok((id, key))
     }
 
-    fn wrote(answer: Value, notes: Notes, then: Option<Then>) -> Wrote {
+    pub(super) fn wrote(answer: Value, notes: Notes, then: Option<Then>) -> Wrote {
         Wrote {
             answer,
             notes,
@@ -661,8 +1068,46 @@ mod desktop {
         }
     }
 
+    /// The live item that started a publish, even if the project was reopened meanwhile.
+    pub(super) fn sent_item<'a>(s: &'a mut Session, id: u32, kind: &str, server: &str, key: &str) -> Option<&'a mut SharedItem> {
+        let at = s.project.shared.iter().position(|i| {
+            i.id == id && i.kind == kind && i.remote.as_ref().is_some_and(|r| r.dataset_key == key && same_server(&r.server, server))
+        })?;
+        s.mark_unsaved();
+        s.project.shared.get_mut(at)
+    }
+
+    /// Undo can restore several items for one dataset. All of them need its last publisher,
+    /// even when another item sent it or the map sent it without a layer item.
+    pub(super) fn mark_dataset_sent(
+        s: &mut Session,
+        server: &str,
+        key: &str,
+        project: &str,
+        connection: &str,
+        mut mark_layer: impl FnMut(&mut SharedItem),
+    ) {
+        let mut found = false;
+        for i in s.project.shared.iter_mut().chain(&mut s.project.removed_shared) {
+            let Some(r) = i.remote.as_mut().filter(|r| same_server(&r.server, server)) else { continue };
+            if i.kind == KIND && r.dataset_key == key {
+                (r.project, r.connection) = (project.to_string(), connection.to_string());
+                mark_layer(i);
+                found = true;
+            } else if i.kind == super::MAP_KIND {
+                for d in r.datasets.iter_mut().filter(|d| d.sent && d.key == key) {
+                    d.project = if r.project == project { String::new() } else { project.to_string() };
+                    found = true;
+                }
+            }
+        }
+        if found {
+            s.mark_unsaved();
+        }
+    }
+
     /// An optional true or false.
-    fn flag(p: &Value, key: &str) -> Result<bool, String> {
+    pub(super) fn flag(p: &Value, key: &str) -> Result<bool, String> {
         match p.get(key) {
             None | Some(Value::Null) => Ok(false),
             Some(v) => v.as_bool().ok_or_else(|| format!("{key} must be true or false")),
@@ -670,9 +1115,9 @@ mod desktop {
     }
 
     /// The warning codes `accept` lists.
-    fn accepted(p: &Value) -> Result<Vec<String>, String> {
+    pub(super) fn accepted(p: &Value) -> Result<Vec<String>, String> {
         let Some(v) = p.get("accept").filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
-        let list = v.as_array().ok_or("accept must be a list of warning codes, such as [\"A053\"]")?;
+        let list = v.as_array().ok_or("accept must be a list of warning codes such as \"A053\"")?;
         if list.len() > MAX_ACCEPT {
             return Err(format!("accept lists at most {MAX_ACCEPT} codes"));
         }
@@ -680,23 +1125,112 @@ mod desktop {
             .map(|c| {
                 c.as_str()
                     .map(str::trim)
-                    .filter(|c| c.len() == 4 && c.starts_with('A') && c.chars().skip(1).all(|d| d.is_ascii_digit()))
+                    .filter(|c| acceptable(c))
                     .map(str::to_string)
                     .ok_or_else(|| "accept lists warning codes such as \"A053\"".to_string())
             })
             .collect()
     }
 
+    /// The most characters of a dataset's description GeoLens takes.
+    pub const MAX_DESCRIPTION: usize = 5000;
+    /// The most characters of a tag GeoLens takes.
+    const MAX_TAG: usize = 100;
+    /// The most tags sent. GeoLens sets no limit of its own.
+    const MAX_TAGS: usize = 100;
+
+    /// `text` as GeoLens takes it: its lines kept and other control characters made spaces.
+    fn cleaned(text: &str) -> String {
+        let clean: String = text.replace("\r\n", "\n").chars().map(|c| if c == '\n' { c } else { on_one_line(c) }).collect();
+        clean.trim().to_string()
+    }
+
+    /// The description to send for `text`, empty when there is none, or why it is refused: it has
+    /// more than `most` characters.
+    pub fn description(text: &str, most: usize) -> Result<String, String> {
+        let clean = cleaned(text);
+        match clean.chars().count() {
+            n if n > most => Err(format!("The description has {n} characters. The limit is {most}.")),
+            _ => Ok(clean),
+        }
+    }
+
+    /// The comma-separated tags of `text`, each once, or why they are refused.
+    pub fn tags(text: &str) -> Result<Vec<String>, String> {
+        each_tag(text.split(','))
+    }
+
+    /// The tags of a list, each once, or why they are refused: a tag can't hold a comma.
+    fn listed_tags(list: &[&str]) -> Result<Vec<String>, String> {
+        if let Some((i, tag)) = list.iter().enumerate().find(|(_, tag)| tag.contains(',')) {
+            return Err(format!("Tag {} (\"{}\") has a comma. Give each tag as an entry of its own.", i + 1, one_line(tag, MAX_TAG)));
+        }
+        each_tag(list.iter().copied())
+    }
+
+    /// `tags` as they are sent. GeoLens keeps tags in lower case, so two that differ only in case
+    /// are one.
+    fn each_tag<'a>(tags: impl Iterator<Item = &'a str>) -> Result<Vec<String>, String> {
+        let mut seen = std::collections::HashSet::new();
+        let tags: Vec<String> =
+            tags.map(|tag| cleaned(&tag.replace('\n', " "))).filter(|tag| !tag.is_empty() && seen.insert(tag.to_lowercase())).collect();
+        if tags.len() > MAX_TAGS {
+            return Err(format!("There are {} tags. The limit is {MAX_TAGS}.", tags.len()));
+        }
+        if let Some((i, n)) = tags.iter().map(|tag| tag.chars().count()).enumerate().find(|(_, n)| *n > MAX_TAG) {
+            return Err(format!("Tag {} has {n} characters. The limit for a tag is {MAX_TAG}.", i + 1));
+        }
+        Ok(tags)
+    }
+
+    /// The description and tags a publish sends.
+    fn details(p: &Value) -> Result<(String, Vec<String>), String> {
+        let about = match p.get("description") {
+            None | Some(Value::Null) => String::new(),
+            Some(v) => description(v.as_str().ok_or("description must be text")?, MAX_DESCRIPTION)?,
+        };
+        const TAGS: &str = "tags must be comma-separated text or a list of text";
+        let tagged = match p.get("tags") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(list)) => listed_tags(&list.iter().map(Value::as_str).collect::<Option<Vec<_>>>().ok_or(TAGS)?)?,
+            Some(v) => tags(v.as_str().ok_or(TAGS)?)?,
+        };
+        Ok((about, tagged))
+    }
+
+    /// How a publish stopped at warnings with the codes `warned` goes ahead: with those and the ones
+    /// it already accepted in `accept`, as each publish accepts only what it lists. No brackets: the
+    /// Messages pane and the log cut a message at a JSON list.
+    pub(super) fn to_go_ahead<'a>(accept: &'a [String], mut warned: impl Iterator<Item = &'a String> + Clone) -> String {
+        let codes: std::collections::BTreeSet<&String> = accept.iter().chain(warned.clone()).collect();
+        if warned.any(|c| !acceptable(c)) {
+            "A warning without a code such as A053 can't be accepted: change what it names and publish again".into()
+        } else if codes.len() > MAX_ACCEPT {
+            format!("A publish can accept at most {MAX_ACCEPT} different warning codes: change what the warnings name and publish again")
+        } else {
+            let codes: Vec<String> = codes.iter().map(|c| format!("\"{c}\"")).collect();
+            format!("Publish again with \"accept\" listing {} to go ahead", codes.join(", "))
+        }
+    }
+
+    /// Whether `code` is one `accept` takes: `A` and three digits.
+    pub(super) fn acceptable(code: &str) -> bool {
+        code.len() == 4 && code.starts_with('A') && code.chars().skip(1).all(|d| d.is_ascii_digit())
+    }
+
     /// A coded message on a manifest entry.
-    struct Message {
-        code: String,
-        severity: String,
-        text: String,
+    #[derive(Clone)]
+    pub(super) struct Message {
+        pub(super) code: String,
+        pub(super) severity: String,
+        pub(super) text: String,
+        /// The key of the map layer it is about, when the server says.
+        pub(super) layer: String,
     }
 
     impl Message {
-        fn all(entry: &Value) -> Vec<Message> {
-            let text = |m: &Value, key: &str| m.get(key).and_then(Value::as_str).unwrap_or("").chars().take(1000).collect::<String>();
+        pub(super) fn all(entry: &Value) -> Vec<Message> {
+            let text = |m: &Value, key: &str| one_line(m.get(key).and_then(Value::as_str).unwrap_or(""), 1000);
             entry
                 .get("messages")
                 .and_then(Value::as_array)
@@ -709,6 +1243,7 @@ mod desktop {
                                 code: text(m, "code"),
                                 severity: text(m, "severity"),
                                 text: if fix.is_empty() { message } else { format!("{message} {fix}") },
+                                layer: text(m, "layer"),
                             }
                         })
                         .collect()
@@ -716,13 +1251,13 @@ mod desktop {
                 .unwrap_or_default()
         }
 
-        fn said(&self, server: &str) -> String {
+        pub(super) fn said(&self, server: &str) -> String {
             if self.code.is_empty() { format!("{server}: {}", self.text) } else { format!("{server}: {} ({})", self.text, self.code) }
         }
     }
 
     /// The first `most` of `lines`, then how many more `what` there were.
-    fn at_most(mut lines: Vec<String>, most: usize, what: &str) -> Vec<String> {
+    pub(super) fn at_most(mut lines: Vec<String>, most: usize, what: &str) -> Vec<String> {
         if lines.len() > most {
             let more = lines.len() - most;
             lines.truncate(most);
@@ -731,37 +1266,65 @@ mod desktop {
         lines
     }
 
-    /// The result for dataset `key` in a manifest's answer.
-    fn entry_for(answer: &[u8], key: &str) -> Result<Value, String> {
+    /// A publish sends one dataset, so only one result can answer it.
+    fn entry_for(answer: &[u8], key: &str, dry_run: bool) -> Result<Value, String> {
         let v: Value = serde_json::from_slice(answer).map_err(|_| "the server's answer to the manifest isn't JSON".to_string())?;
-        v.get("results")
+        let entry = v
+            .get("results")
             .and_then(Value::as_array)
-            .and_then(|r| r.iter().find(|e| e.get("dataset_key").and_then(Value::as_str) == Some(key)))
-            .cloned()
-            .ok_or_else(|| "the server's answer to the manifest has no result for the dataset".into())
+            .filter(|r| r.len() == 1)
+            .and_then(|r| r.first())
+            .filter(|e| e.get("dataset_key").and_then(Value::as_str) == Some(key))
+            .ok_or("GeoLens did not return exactly one result for this dataset")?;
+        match entry.get("action").and_then(Value::as_str) {
+            // A real refusal isn't accepted, so only what it answers is checked.
+            Some("error") if v.get("dry_run").and_then(Value::as_bool) != Some(dry_run) => {
+                Err("GeoLens answered with an error, but not to the request sent: its dry_run doesn't match.".into())
+            }
+            Some("error") => Ok(entry.clone()),
+            Some("create" | "update" | "skip" | "blocked") => {
+                if v.get("dry_run").and_then(Value::as_bool) != Some(dry_run) || v.get("accepted").and_then(Value::as_bool) != Some(true) {
+                    return Err("GeoLens did not confirm the requested manifest operation.".into());
+                }
+                Ok(entry.clone())
+            }
+            _ => Err("the server's answer to the manifest has no recognized action for the dataset".into()),
+        }
+    }
+
+    /// Whether the error of an apply is the server's refusal, so nothing was published. A gateway
+    /// error or a lost answer can follow one that was.
+    pub(super) fn refused_status(e: &str) -> bool {
+        matches!(cache::http_status(e), Some(400 | 401 | 403 | 404 | 405 | 409 | 413 | 415 | 422 | 429))
+    }
+
+    /// The error of a publish the server refused before it published anything.
+    pub(super) fn refusal(server: &str, entry: &Value) -> String {
+        format!("Nothing was published. {}", refused_why(server, entry))
     }
 
     /// Why the server refused an entry, with what to do about a key that isn't the caller's (A050,
     /// or before GeoLens 1.37 the message alone).
-    fn refusal(server: &str, entry: &Value) -> String {
+    pub(super) fn refused_why(server: &str, entry: &Value) -> String {
         let messages = Message::all(entry);
         let errors: Vec<String> = entry
             .get("errors")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(|e| e.chars().take(1000).collect()).collect())
+            .map(|a| a.iter().filter_map(Value::as_str).map(|e| one_line(e, 1000)).collect())
             .unwrap_or_default();
         let mut said: Vec<String> = messages.iter().filter(|m| m.severity == "error").map(|m| m.said(server)).collect();
         said.extend(errors.iter().map(|e| format!("{server}: {e}")));
         said = at_most(said, 20, "refusal(s)");
         if said.is_empty() {
-            said.push(format!(
-                "{server}: {}",
-                entry.get("message").and_then(Value::as_str).unwrap_or("refused").chars().take(1000).collect::<String>()
-            ));
+            said.push(format!("{server}: {}", one_line(entry.get("message").and_then(Value::as_str).unwrap_or("refused"), 1000)));
         }
-        let key_refused = messages.iter().any(|m| m.code == "A050")
-            || errors.iter().any(|e| e.contains("key belongs to a dataset or apply you don't own"));
-        let mut text = format!("Nothing was published. {}", said.join("; "));
+        const LEGACY_KEY_REFUSAL: &str = "This manifest key belongs to a dataset or apply you don't own. \
+            Use a different key, or have the dataset transferred to you first.";
+        let key_refused = messages.iter().any(|m| m.code == "A050" && m.severity == "error")
+            || (messages.is_empty() && errors.iter().any(|e| e == LEGACY_KEY_REFUSAL));
+        // The pane can trust a leading code before the server's text, never a phrase within it.
+        let code = if key_refused { "(publish.keytaken) " } else { "" };
+        let mut text = format!("{code}{}", said.join("; "));
         if key_refused {
             text.push_str(
                 ". The dataset key belongs to someone else's dataset: publish as new (share.analyzeGeoLens with \"asNew\": true, then share.publishGeoLens with the \"item\" it answers)",
@@ -770,10 +1333,107 @@ mod desktop {
         text
     }
 
+    /// At most `most` characters of the server's `text`, on one line, so it can't pass for a line of
+    /// its own. Redacted first: redaction reads a field at the start of a line more strictly.
+    pub(super) fn one_line(text: &str, most: usize) -> String {
+        let cut: String = text.chars().take(most).collect();
+        rustgis_data::diagnostics::redact(&cut).chars().map(on_one_line).collect()
+    }
+
+    /// `c`, or a space for a control character or a line separator.
+    pub(super) fn on_one_line(c: char) -> char {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }
+    }
+
+    /// One warning of a completed import job.
+    enum Told {
+        Said(String),
+        /// It says nothing was lost.
+        Nothing,
+        /// It has neither a message nor a kind.
+        Unknown,
+    }
+
+    /// What the import job's warning `w` says: its message, or a sentence for each kind GeoLens
+    /// sends. Notices leave JSON out, so another kind is only named.
+    fn import_warning(w: &Value) -> Told {
+        let text = |key: &str| w.get(key).and_then(Value::as_str).filter(|t| !t.is_empty());
+        let said = match (text("message"), text("kind")) {
+            (Some(message), _) => one_line(message, 1000),
+            (None, Some("mercator_clip")) if lost_nothing(&w["details"]) => return Told::Nothing,
+            (None, Some(kind)) => match known_warning(kind, &w["details"]) {
+                Some(said) => format!("{said} ({kind})"),
+                None => format!("GeoLens gave no readable text for its import warning {}", one_line(kind, 100)),
+            },
+            (None, None) => return Told::Unknown,
+        };
+        Told::Said(said.chars().take(1000).collect())
+    }
+
+    /// Whether a `mercator_clip` with these `details` checked the shapes and changed none.
+    fn lost_nothing(details: &Value) -> bool {
+        details["dropped_features"] == 0
+            && details["clipped_features"] == 0
+            && matches!(details.get("clip_skipped"), None | Some(Value::Bool(false)))
+    }
+
+    /// GeoLens's import warning `kind` as a sentence; none for a kind or details not known here.
+    fn known_warning(kind: &str, details: &Value) -> Option<String> {
+        let count = |key: &str| details[key].as_u64();
+        let name = |v: &Value| v.as_str().filter(|n| !n.is_empty()).map(|n| format!("\"{}\"", one_line(n, 63)));
+        // The first `most`, and how many more.
+        let list = |mut names: Vec<String>, most: usize| {
+            let more = names.len().saturating_sub(most);
+            names.truncate(most);
+            let and = if more > 0 { format!(" and {more} more") } else { String::new() };
+            (!names.is_empty()).then(|| format!("{}{and}", names.join(", ")))
+        };
+        match kind {
+            "mercator_clip" => {
+                let (dropped, clipped) = (count("dropped_features")?, count("clipped_features")?);
+                if (dropped, clipped) == (0, 0) && !details["clip_skipped"].is_boolean() {
+                    return None;
+                }
+                Some(if details["clip_skipped"] == true {
+                    "GeoLens didn't check the shapes against Web Mercator's limits (longitude ±180°, latitude ±85.06°), so any outside them may not show on its maps".into()
+                } else {
+                    format!(
+                        "GeoLens keeps shapes within Web Mercator's limits (longitude ±180°, latitude ±85.06°): {dropped} feature(s) outside them lost their shape, and {clipped} crossing them were cut"
+                    )
+                })
+            }
+            "zm_dropped" => {
+                Some(format!("GeoLens didn't keep the Z or M values of {} feature(s); their X and Y are unchanged", count("features")?))
+            }
+            "reserved_rename" => {
+                let renamed = details.as_array()?.iter();
+                let renamed = renamed.filter_map(|d| Some(format!("{} is now {}", name(&d["original"])?, name(&d["renamed"])?))).collect();
+                Some(format!("GeoLens renamed fields whose names it can't use: {}", list(renamed, 5)?))
+            }
+            "manifest_attribute_unmatched" => {
+                let fields = details["source_names"].as_array()?.iter().filter_map(name).collect();
+                Some(format!(
+                    "GeoLens couldn't match these fields to its columns, so their aliases aren't shown there: {}",
+                    list(fields, 5)?
+                ))
+            }
+            "dbf_truncation_collision" => {
+                let merged = details.as_array()?.iter().filter_map(|d| {
+                    let originals = d["originals"].as_array()?.iter().filter_map(name).collect();
+                    Some(format!("{} became {}", list(originals, 3)?, name(&d["truncated"])?))
+                });
+                let merged = list(merged.collect(), 5)?;
+                Some(format!("Field names cut to 10 characters came out the same, so fields may have been merged: {merged}"))
+            }
+            _ => None,
+        }
+    }
+
     /// What the server's job did, once it ended or was followed long enough.
-    enum Ended {
+    pub(super) enum Ended {
         /// The job failed: why.
         Failed(String),
+        Unconfirmed(&'static str),
         Complete {
             dataset: Option<String>,
             warnings: Vec<String>,
@@ -786,10 +1446,11 @@ mod desktop {
 
     /// Follows job `job` until it ends. The manifest is applied by then, so Cancel stops following
     /// it, not the publish; an error is the following's own, not the job's.
-    fn follow(bound: &str, api: &str, job: &str) -> Result<Ended, String> {
+    pub(super) fn follow(bound: &str, api: &str, job: &str, expected: Option<&str>) -> Result<Ended, String> {
         let url = logins::inherit(bound, &format!("{api}/jobs/status/"));
         let body = json!({"job_ids": [job]}).to_string();
         let start = web_time::Instant::now();
+        rustgis_data::progress::wait("GeoLens is importing it…");
         let stopped = || rustgis_data::progress::check().is_err();
         loop {
             if stopped() {
@@ -802,29 +1463,33 @@ mod desktop {
                 .and_then(Value::as_array)
                 .and_then(|j| j.iter().find(|e| e.get("id").and_then(Value::as_str) == Some(job)))
                 .ok_or("the server's job status doesn't list the job")?;
+            let status = entry.get("status").and_then(Value::as_str).unwrap_or("running");
+            if status == "not_found" {
+                return Ok(Ended::Unconfirmed("The import job is missing or this login cannot read it."));
+            }
             let dataset = entry.get("dataset_id").and_then(Value::as_str).map(str::to_string);
-            if entry.pointer("/refresh_run/status").and_then(Value::as_str) == Some("blocked") {
+            let held = entry.pointer("/refresh_run/status").and_then(Value::as_str) == Some("blocked");
+            if (held || status == "complete") && expected.zip(dataset.as_deref()).is_some_and(|(a, b)| a != b) {
+                return Ok(Ended::Unconfirmed("GeoLens named different datasets for the publish and its import job."));
+            }
+            if held {
                 return Ok(Ended::Held { dataset });
             }
-            match entry.get("status").and_then(Value::as_str).unwrap_or("running") {
+            match status {
                 "complete" => {
                     let listed = entry.get("warnings").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-                    let warnings: Vec<String> = listed
-                        .iter()
-                        .filter_map(|w| w.get("message").or_else(|| w.get("kind")).and_then(Value::as_str))
-                        .map(|t| t.chars().take(1000).collect())
-                        .collect();
-                    let untold = listed.len() - warnings.len();
+                    let told: Vec<Told> = listed.iter().map(import_warning).collect();
+                    let untold = told.iter().filter(|t| matches!(t, Told::Unknown)).count();
+                    let warnings = told.into_iter().filter_map(|t| if let Told::Said(text) = t { Some(text) } else { None }).collect();
                     let mut warnings = at_most(warnings, 50, "warning(s)");
                     if untold > 0 {
                         warnings.push(format!("{untold} more warning(s) without a message"));
                     }
                     return Ok(Ended::Complete { dataset, warnings });
                 }
-                // GeoLens's ended statuses: a job split into one per layer goes on in those, and
-                // `not_found` is a job the login can't read, or no longer can.
+                // A job split into one per layer goes on in those.
                 "fanned_out" => return Ok(Ended::Running),
-                ended @ ("failed" | "cancelled" | "not_found") => {
+                ended @ ("failed" | "cancelled") => {
                     let code = entry.get("error_code").and_then(Value::as_str).map(|c| format!(" ({c})")).unwrap_or_default();
                     return Ok(Ended::Failed(format!("{ended}{code}")));
                 }
@@ -842,13 +1507,17 @@ mod desktop {
     }
 
     pub(super) fn publish_work(s: &Session, p: &Value) -> Result<Work, String> {
-        if flag(p, "asNew")? {
-            return Err("asNew is share.analyzeGeoLens's: run it with \"asNew\": true, then publish with the \"item\" it answers".into());
+        let map = super::web_map::is_map(p)?;
+        check_parameters(p, true, map)?;
+        if map {
+            return super::web_map::publish_work(s, p);
         }
         let plan = plan(s, p, false)?;
         let accept = accepted(p)?;
+        let (about, tagged) = details(p)?;
         let update = flag(p, "update")?;
         let project = plan.project.clone().ok_or(UNSAVED)?;
+        let opened = s.opened;
         let layer = plan.layer.name.clone();
         if plan.on_server.is_some() {
             return Err(format!(
@@ -866,22 +1535,28 @@ mod desktop {
         }
         sendable(Some(&item))?;
         let remote = item.remote.clone().ok_or("the shared item wasn't published to GeoLens")?;
+        if remote.layer_id.is_some() && remote.map.is_empty() {
+            return Err(format!(
+                "shared item {} was recorded for a renamed or removed map. To publish {layer} to its dataset, run share.analyzeGeoLens with \"item\": {} first",
+                item.id, item.id
+            ));
+        }
         if !remote.project.is_empty() && remote.project != project && !update {
             return Err(format!(
-                "{layer} was last published to this dataset from {}, and this project is {project}: publish with \"update\": true to update that dataset from here, or publish it as new (share.analyzeGeoLens with \"asNew\": true, then share.publishGeoLens with the \"item\" it answers)",
+                "(publish.update) {layer} was last published to this dataset from {}, and this project is {project}: publish with \"update\": true to update that dataset from here, or publish it as new (share.analyzeGeoLens with \"asNew\": true, then share.publishGeoLens with the \"item\" it answers)",
                 remote.project
             ));
         }
         let file_name = Path::new(&project).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         Ok(Box::new(move || {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            if !saved_with(Path::new(&project), item.id, &remote.dataset_key)? {
+            if !saved_with(Path::new(&project), item.id, &remote.dataset_key, "")? {
                 return Err(UNSAVED.into());
             }
             let caps = capabilities(&plan.bound)?;
             let server = plan.api.clone();
             let dir = Scratch::new()?;
-            let exported = export(&plan, caps.ext, &dir)?;
+            let exported = export(&plan.layer, plan.project_crs, caps.vector_ext()?, &dir)?;
             if exported.features == 0 {
                 return Err(format!("{layer} has no features with a shape to publish (publish.empty)"));
             }
@@ -892,7 +1567,8 @@ mod desktop {
                 &logins::inherit(&plan.bound, &format!("{server}/ingest/upload")),
                 cache::Body::File { field: "file", name: &exported.name, path: &exported.path },
                 UPLOAD_WAIT,
-            )?;
+            )
+            .map_err(refused_request)?;
             drop(dir);
             let job = serde_json::from_slice::<Value>(&posted.bytes)
                 .ok()
@@ -907,25 +1583,43 @@ mod desktop {
                 let url = logins::inherit(&plan.bound, &format!("{server}/jobs/{job}/cancel"));
                 let _ = cache::post_named_blocking(&url, cache::Body::Json("{}"), WAIT);
             };
+            let mut entry = json!({
+                "key": remote.dataset_key,
+                "title": layer.chars().take(MAX_TITLE).collect::<String>(),
+                "sources": [{"type": "vector", "uri": format!("upload:{job}"), "checksum": checksum}],
+                "publication": {"intent": caps.intent},
+            });
+            // On a republish GeoLens keeps what the dataset has for a key left out.
+            if !about.is_empty() {
+                entry["description"] = json!(about);
+            }
+            if !tagged.is_empty() {
+                entry["metadata"] = json!({"tags": tagged});
+            }
+            let titled = titles(&plan.layer.dataset.fields).0;
+            if !titled.is_empty() {
+                entry["attributes"] = json!(titled);
+            }
+            let (catalog, catalog_cut) = catalog_title(&plan.catalog);
             let manifest = |dry_run: bool| {
                 json!({
                     "manifest_version": "2",
-                    "catalog": {"title": plan.catalog.chars().take(200).collect::<String>()},
+                    "catalog": {"title": catalog},
                     "client": {"id": "rustgis", "version": env!("CARGO_PKG_VERSION"), "app": concat!("RustGIS ", env!("CARGO_PKG_VERSION")), "project": file_name},
                     "dry_run": dry_run,
-                    "datasets": [{
-                        "key": remote.dataset_key,
-                        "title": layer.chars().take(500).collect::<String>(),
-                        "sources": [{"type": "vector", "uri": format!("upload:{job}"), "checksum": checksum}],
-                        "publication": {"intent": caps.intent},
-                    }],
+                    "datasets": [entry],
                 })
                 .to_string()
             };
             let apply_url = logins::inherit(&plan.bound, &format!("{server}/ingest/manifest/apply"));
             let mut notes = exported.notes;
+            if caps.ext == Some("fgb") {
+                notes.extend(dates_note(&layer, date_fields(&plan.layer)));
+            }
+            notes.extend(cut_note(&plan.layer, catalog_cut));
             let dry = match cache::post_named_blocking(&apply_url, cache::Body::Json(&manifest(true)), WAIT)
-                .and_then(|a| entry_for(&a.bytes, &remote.dataset_key))
+                .map_err(refused_request)
+                .and_then(|a| entry_for(&a.bytes, &remote.dataset_key, true))
             {
                 Ok(entry) => entry,
                 Err(e) => {
@@ -934,6 +1628,13 @@ mod desktop {
                 }
             };
             let messages = Message::all(&dry);
+            let failed = messages.iter().any(|m| m.severity == "error");
+            if remote.project.is_empty() && !update && !failed && !matches!(dry["action"].as_str(), Some("create" | "error")) {
+                cancel();
+                return Err(format!(
+                    "(publish.update) Nothing was published: GeoLens already has the dataset {layer} goes to, sent with this project's key by a copy of it, or by this project before it was closed without saving: publish with \"update\": true to update that dataset, or publish it as new (share.analyzeGeoLens with \"asNew\": true, then share.publishGeoLens with the \"item\" it answers)"
+                ));
+            }
             if dry.get("action").and_then(Value::as_str) == Some("error") || messages.iter().any(|m| m.severity == "error") {
                 cancel();
                 return Err(refusal(&server, &dry));
@@ -941,17 +1642,11 @@ mod desktop {
             let unaccepted: Vec<&Message> = messages.iter().filter(|m| m.severity == "warning" && !accept.contains(&m.code)).collect();
             if !unaccepted.is_empty() {
                 cancel();
-                let mut codes: Vec<String> = unaccepted.iter().filter(|m| !m.code.is_empty()).map(|m| format!("\"{}\"", m.code)).collect();
-                codes.sort();
-                codes.dedup();
                 let said = at_most(unaccepted.iter().map(|m| m.said(&server)).collect(), 20, "warning(s)");
-                let then = if unaccepted.iter().any(|m| m.code.is_empty()) {
-                    "A warning without a code can't be accepted: change what it names and publish again".to_string()
-                } else {
-                    format!("Publish again with \"accept\": [{}] to go ahead", codes.join(", "))
-                };
+                let then = to_go_ahead(&accept, unaccepted.iter().map(|m| &m.code));
                 return Err(format!(
-                    "Nothing was published: the dry run warns. {}. {then}, or publish it as new (share.analyzeGeoLens with \"asNew\": true, then share.publishGeoLens with the \"item\" it answers)",
+                    "{}{}. {then}, or publish it as new (share.analyzeGeoLens with \"asNew\": true, then share.publishGeoLens with the \"item\" it answers)",
+                    super::STOPPED_AT_WARNINGS,
                     said.join("; "),
                 ));
             }
@@ -959,15 +1654,28 @@ mod desktop {
                 cancel();
                 return Err(e.to_string());
             }
+            // Apply may have committed. Report an uncertain result at completion, where a late
+            // Cancel can't replace it with a cancellation of the export.
+            let unconfirmed = |why: String| {
+                let (server, key, project, connection) =
+                    (server.clone(), remote.dataset_key.clone(), project.clone(), plan.connection.clone());
+                let then: Then = Box::new(move |s: &mut Session, _: &mut Value| {
+                    mark_dataset_sent(s, &server, &key, &project, &connection, |_| {});
+                    Err(super::unconfirmed(why))
+                });
+                wrote(Value::Null, Notes::new(), Some(then))
+            };
             let applied = match cache::post_named_blocking(&apply_url, cache::Body::Json(&manifest(false)), WAIT) {
-                Ok(a) => entry_for(&a.bytes, &remote.dataset_key)?,
-                Err(e) => {
-                    // Refused by the server: nothing claimed the upload. With no answer at all, it may have.
-                    if e.starts_with("http status:") {
-                        cancel();
-                    }
-                    return Err(e);
+                Ok(a) => match entry_for(&a.bytes, &remote.dataset_key, false) {
+                    Ok(entry) => entry,
+                    Err(e) => return Ok(unconfirmed(e)),
+                },
+                Err(e) if refused_status(&e) => {
+                    cancel();
+                    return Err(refused_request(e));
                 }
+                // A gateway error or a lost answer can follow a successful apply. The job may own the upload.
+                Err(e) => return Ok(unconfirmed(e)),
             };
             let action = applied.get("action").and_then(Value::as_str).unwrap_or("").to_string();
             if action == "error" || Message::all(&applied).iter().any(|m| m.severity == "error") {
@@ -989,9 +1697,8 @@ mod desktop {
             if action == "create"
                 && let Some(before) = &remote.dataset_id
             {
-                notes.push(format!(
-                    "{server}: the dataset {layer} was published to before ({before}) is gone, so this publish made a new one"
-                ));
+                notes
+                    .push(format!("{server}: the dataset {layer} was published to before ({before}) is gone, so GeoLens queued a new one"));
             }
             let mut status = match action.as_str() {
                 "skip" if applied.get("job_pending").and_then(Value::as_bool) == Some(true) => "pending",
@@ -1002,12 +1709,17 @@ mod desktop {
             };
             let mut failed = None;
             if matches!(action.as_str(), "create" | "update") || status == "pending" {
-                match followed.map_or(Ok(Ended::Running), |f| follow(&plan.bound, &server, f)).unwrap_or_else(|e| {
+                match followed.map_or(Ok(Ended::Running), |f| follow(&plan.bound, &server, f, dataset.as_deref())).unwrap_or_else(|e| {
                     notes.push(format!(
                         "{server}: the publish was sent, but how its import is going couldn't be read ({e}); see the dataset's page"
                     ));
                     Ended::Running
                 }) {
+                    Ended::Unconfirmed(why) => {
+                        dataset = None;
+                        failed =
+                            Some(format!("(publish.unconfirmed) GeoLens accepted the publish. {why} Check GeoLens before trying again."));
+                    }
                     Ended::Failed(why) => {
                         failed = Some(format!("{server}: the publish was sent, but the server's import job ended {why}"));
                     }
@@ -1031,39 +1743,46 @@ mod desktop {
                 ));
             }
             let link = dataset.as_deref().and_then(|d| page(&server, d, given_link.as_deref()));
-            let answer = json!({"layer": layer, "server": server, "status": status, "datasetId": dataset, "link": link, "bytes": exported.bytes, "features": exported.features});
+            let mut answer = json!({"layer": layer, "server": server, "status": status, "datasetId": dataset, "link": link, "bytes": exported.bytes, "features": exported.features});
+            if !about.is_empty() {
+                answer["description"] = json!(about);
+            }
+            if !tagged.is_empty() {
+                answer["tags"] = json!(tagged);
+            }
             let inner = exported.then;
             let (id, key, connection) = (item.id, remote.dataset_key.clone(), plan.connection.clone());
             let created = action == "create";
+            let project = project.clone();
             let bytes = usize::try_from(exported.bytes).unwrap_or(usize::MAX);
             let then: Then = Box::new(move |s: &mut Session, out: &mut Value| {
                 if let Some(inner) = inner {
                     inner(s, out)?;
                 }
-                let live = s.project.shared.iter_mut().find(|i| i.id == id && i.remote.as_ref().is_some_and(|r| r.dataset_key == key));
-                match live {
+                let replaced = s.opened != opened;
+                // A failed job can still be retried on the server with this key.
+                mark_dataset_sent(s, &server, &key, &project, &connection, |i| {
+                    if let Some(r) = i.remote.as_mut() {
+                        r.dataset_id = if created { dataset.clone() } else { dataset.clone().or(r.dataset_id.take()) };
+                    }
+                    if created {
+                        i.path = link.clone().unwrap_or_default();
+                    } else if failed.is_none()
+                        && let Some(link) = &link
+                    {
+                        i.path.clone_from(link);
+                    }
+                });
+                match sent_item(s, id, KIND, &server, &key) {
                     Some(i) => {
-                        if let Some(r) = i.remote.as_mut() {
-                            // A create replaces a dataset that is gone: its id and page go with it.
-                            r.dataset_id = if created { dataset.clone() } else { dataset.clone().or(r.dataset_id.take()) };
-                            r.project = project.clone();
-                            r.connection = connection;
-                        }
-                        if created {
-                            i.path = link.clone().unwrap_or_default();
-                        }
-                        // The server took the apply, and a failed job can be retried there with this
-                        // key, so even then the item stays marked as sent.
                         if failed.is_none() {
-                            i.path = link.clone().unwrap_or_else(|| i.path.clone());
-                            (i.source, i.name) = (layer.clone(), layer.clone());
                             (i.updated, i.bytes, i.this_session) = (crate::cmd::sharing::now(), bytes, true);
                         }
-                        s.mark_unsaved();
                     }
-                    None => {
-                        s.warn(format!("{layer} was published, but its shared item was removed meanwhile; its dataset key is gone with it"))
-                    }
+                    None if replaced => s.warn(format!(
+                        "{layer} was sent, but {project} was closed meanwhile, so its shared item doesn't say so. Publish it from there again to update the same dataset"
+                    )),
+                    None => s.warn(format!("{layer} was sent, but its shared item was removed meanwhile; its dataset key is gone with it")),
                 }
                 if let Some(why) = failed {
                     return Err(why);
@@ -1085,6 +1804,89 @@ mod desktop {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn import_warnings_say_what_and_how_much() {
+            let said = |w: Value| match import_warning(&w) {
+                Told::Said(text) => text,
+                Told::Nothing => "nothing".into(),
+                Told::Unknown => "unknown".into(),
+            };
+            let clip = |dropped: u64, clipped: u64| {
+                said(json!({"kind": "mercator_clip", "details": {"dropped_features": dropped, "clipped_features": clipped}}))
+            };
+            assert_eq!(clip(0, 0), "nothing");
+            let flagged = |flag: Value, clipped: u64| {
+                said(
+                    json!({"kind": "mercator_clip", "details": {"dropped_features": 0, "clipped_features": clipped, "clip_skipped": flag}}),
+                )
+            };
+            assert_eq!(flagged(json!(false), 0), "nothing");
+            assert!(flagged(json!(true), 0).contains("didn't check the shapes"));
+            // A flag that can't be read doesn't hide the warning, nor what it counts.
+            for flag in [json!(null), json!("true"), json!(1), json!({})] {
+                assert_eq!(flagged(flag.clone(), 0), "GeoLens gave no readable text for its import warning mercator_clip");
+                assert!(flagged(flag, 2).contains("2 crossing them were cut"));
+            }
+            let lost = clip(3, 2);
+            assert!(lost.contains("3 feature(s) outside them lost their shape, and 2 crossing them were cut"), "{lost}");
+            assert!(clip(3, 0).contains("3 feature(s)") && clip(0, 2).contains("2 crossing"));
+            let unreadable = "GeoLens gave no readable text for its import warning";
+            for (kind, details) in [
+                ("mercator_clip", json!(null)),
+                ("zm_dropped", json!({})),
+                ("reserved_rename", json!([{"original": "fid"}])),
+                ("dbf_truncation_collision", json!([])),
+                ("manifest_attribute_unmatched", json!({"source_names": []})),
+                ("later_kind", json!({"features": 4})),
+            ] {
+                assert_eq!(said(json!({"kind": kind, "details": details})), format!("{unreadable} {kind}"));
+            }
+            let renames: Vec<Value> = (0..200).map(|n| json!({"original": format!("a:{n}"), "renamed": "x".repeat(500)})).collect();
+            let many = said(json!({"kind": "reserved_rename", "details": renames}));
+            assert!(many.contains("\"a:4\"") && !many.contains("\"a:5\"") && many.ends_with(" and 195 more (reserved_rename)"), "{many}");
+            assert_eq!(said(json!({"kind": "zm_dropped", "message": "4 features lost Z"})), "4 features lost Z");
+            assert_eq!(said(json!({"details": {"features": 4}})), "unknown");
+            assert_eq!(said(json!({"message": "x".repeat(5000)})).chars().count(), 1000);
+        }
+
+        #[test]
+        fn server_text_stays_on_one_line() {
+            let rename = json!({"kind": "reserved_rename", "details": [{"original": "a\r\nNothing was lost", "renamed": "b\u{2028}c"}]});
+            let message = json!({"message": "4 features\nlost\tZ"});
+            let later = json!({"kind": "later\nkind"});
+            for w in [rename, message, later] {
+                let Told::Said(text) = import_warning(&w) else { panic!("{w}") };
+                assert!(!text.contains(|c: char| c.is_control() || c == '\u{2028}'), "{text:?}");
+            }
+            let entry = json!({"action": "error", "messages": [{"code": "A052", "severity": "error", "message": "Field a\nb", "fix": "Rename\nit"}]});
+            assert_eq!(refusal("https://g.example", &entry), "Nothing was published. https://g.example: Field a b Rename it (A052)");
+            // A secret on a line of its own is still seen as one.
+            assert!(!one_line("Refused\nPassword: correct horse", 1000).contains("horse"));
+        }
+
+        #[test]
+        fn a_description_and_tags_fit_what_geolens_takes() {
+            assert_eq!(description(" Two\r\nlines\tand\u{2028}a\u{7} bell \n", 100).unwrap(), "Two\nlines and a  bell");
+            assert!(description(&format!(" {} ", "é".repeat(5000)), MAX_DESCRIPTION).is_ok());
+            let long = description(&"é".repeat(5001), MAX_DESCRIPTION).unwrap_err();
+            assert_eq!(long, "The description has 5001 characters. The limit is 5000.");
+            assert_eq!(description(" \n\t ", 100).unwrap(), "");
+            assert_eq!(tags("roads, , Water\nways,roads,ROADS ,").unwrap(), ["roads", "Water ways"]);
+            assert!(tags(&"x".repeat(100)).is_ok());
+            assert_eq!(tags(&format!("a,{}", "x".repeat(101))).unwrap_err(), "Tag 2 has 101 characters. The limit for a tag is 100.");
+            let numbered = |n: usize| (0..n).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+            assert_eq!(tags(&format!("{},0", numbered(100))).unwrap().len(), 100, "a repeated tag doesn't count");
+            assert_eq!(tags(&numbered(101)).unwrap_err(), "There are 101 tags. The limit is 100.");
+            assert_eq!(details(&json!({"tags": ["a", " b", "A", ""]})).unwrap().1, ["a", "b"]);
+            assert_eq!(details(&json!({"tags": "a, b,a"})).unwrap().1, ["a", "b"]);
+            assert_eq!(
+                details(&json!({"tags": ["a", "Roads, minor"]})).unwrap_err(),
+                "Tag 2 (\"Roads, minor\") has a comma. Give each tag as an entry of its own."
+            );
+            assert_eq!(details(&json!({"description": null})).unwrap(), (String::new(), Vec::new()));
+            assert!(details(&json!({"description": 4})).is_err() && details(&json!({"tags": [4]})).is_err());
+        }
 
         #[test]
         fn keys_and_addresses() {
