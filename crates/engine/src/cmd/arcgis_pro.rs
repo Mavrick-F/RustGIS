@@ -9,7 +9,7 @@ use base64::Engine;
 use rustgis_map::{cim, qgis::Report};
 use serde_json::Value;
 
-pub(crate) const ID: &str = "project.importArcgis";
+pub(crate) const ID: &str = "project.importArcgisPro";
 pub(super) const LABEL: &str = "Import ArcGIS Pro Layers";
 
 pub(super) fn command() -> CommandSpec {
@@ -107,14 +107,14 @@ fn parse_bytes(bytes: &[u8], dir: &str, map: Option<&str>, mut report: Report) -
         image: |data| rustgis_render::picture_marker_check(data).ok(),
         font: |name| rustgis_render::families::find(name).is_some(),
     };
-    let project = if bytes.starts_with(b"PK") {
+    let (project, placements) = if bytes.starts_with(b"PK") {
         cim::read_archive(bytes, dir, map, &mut report, resources)?
     } else if map.is_some() {
         return Err("Choose a map only in an ArcGIS project".into());
     } else {
         cim::read(bytes, dir, &mut report, resources)?
     };
-    Ok(qgis::Parsed { project, report })
+    Ok(qgis::Parsed { project, report, placements })
 }
 
 /// One translated notice per code, with an exact total. The result lists every affected layer.

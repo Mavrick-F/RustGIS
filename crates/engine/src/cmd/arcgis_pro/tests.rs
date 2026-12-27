@@ -664,3 +664,44 @@ fn arcgis_labels_count_every_class_over_the_limit() {
     assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-label");
     assert_eq!(out["notes"][0]["count"], 5);
 }
+
+#[test]
+fn arcgis_labels_use_loaded_geometry_for_maplex_methods() {
+    use rustgis_map::symbology::LabelPlacement;
+    let f = Folder::new("placement");
+    for (kind, coords, want) in [
+        ("LineString", json!([[0, 0], [2, 2]]), LabelPlacement::Parallel),
+        ("Polygon", json!([[[0, 0], [2, 0], [2, 2], [0, 0]]]), LabelPlacement::Center),
+    ] {
+        let data = json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Park"},
+            "geometry":{"type":kind,"coordinates":coords}}]});
+        std::fs::write(f.0.join("towns.geojson"), data.to_string()).unwrap();
+        for unsupported in [false, true] {
+            let mut s = Session::new(Project::default());
+            let mut v = layer();
+            let mut props = json!({"type":"CIMMaplexLabelPlacementProperties","pointPlacementMethod":"AroundPoint",
+                "linePlacementMethod":"CenteredStraightOnLine","polygonPlacementMethod":"HorizontalInPolygon"});
+            let key = if kind == "Polygon" { "polygonPlacementMethod" } else { "linePlacementMethod" };
+            if unsupported {
+                props[key] = json!("Unsupported");
+            }
+            v["labelVisibility"] = json!(true);
+            v["labelClasses"] = json!([{"type":"CIMLabelClass","name":"Main","expression":"$feature.name","visibility":true,
+                "maplexLabelPlacementProperties":props}]);
+            let out = s.run(ID, &f.params(v)).unwrap();
+            let label = &s.map().layer_by_name("Towns").unwrap().labels.default;
+            assert!(!label.other_positions, "{kind}");
+            if unsupported {
+                let notes = out["notes"].as_array().unwrap();
+                assert_eq!(notes.len(), 1, "{out}");
+                assert_eq!(notes[0]["text"], key);
+                assert_eq!(notes[0]["layer"], "Towns");
+                assert_eq!(notes[0]["loss"], "dropped.arcgis-label");
+                assert_eq!(notes[0]["count"], 1);
+            } else {
+                assert_eq!(label.placement, want, "{kind}");
+                assert_eq!(out["notes"], json!([]));
+            }
+        }
+    }
+}

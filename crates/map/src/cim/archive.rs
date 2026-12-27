@@ -55,7 +55,7 @@ pub fn read_archive(
     selected: Option<&str>,
     report: &mut Report,
     resources: super::Resources,
-) -> Result<Project, String> {
+) -> Result<(Project, crate::cim::Placements), String> {
     if bytes.len() > archive_limit() {
         return Err(ARCHIVE_TOO_LARGE.into());
     }
@@ -94,7 +94,7 @@ pub fn read_archive(
                         if !version.is_empty() && !matches!(version.split('.').next(), Some("2" | "3")) {
                             return Err("Unsupported ArcGIS Pro document version".into());
                         }
-                        let mut c = Coverage { name: part.name().into(), report, resources };
+                        let mut c = Coverage { name: part.name().into(), report, resources, placements: Default::default() };
                         c.rest(v, &["version", "name", "uRI", "projectItems"]);
                         for item in v.list("projectItems") {
                             check()?;
@@ -141,7 +141,7 @@ pub fn read_archive(
     let key = choose(&maps, &order, selected)?;
     let (map, _) = index.remove(&key).ok_or("Missing map part")?;
     let mut project = Project::default();
-    let mut c = Coverage { name: map.name().into(), report, resources };
+    let mut c = Coverage { name: map.name().into(), report, resources, placements: Default::default() };
     let mut todo = Vec::new();
     document::parse(&map.read(MAX_BYTES)?, |v| {
         let name = v.get("name").text();
@@ -180,5 +180,5 @@ pub fn read_archive(
     if project.layers.is_empty() {
         return Err("No feature layers in this ArcGIS Pro map".into());
     }
-    Ok(project)
+    Ok((project, c.placements))
 }

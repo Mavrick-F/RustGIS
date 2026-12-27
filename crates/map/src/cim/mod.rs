@@ -5,6 +5,7 @@ mod archive;
 pub use archive::{ARCHIVE_TOO_LARGE, archive_limit, read_archive};
 mod document;
 mod labels;
+pub use labels::Placements;
 mod markers;
 mod renderer;
 
@@ -59,6 +60,7 @@ struct Coverage<'a> {
     name: String,
     report: &'a mut Report,
     resources: Resources,
+    placements: Placements,
 }
 
 impl Coverage<'_> {
@@ -143,9 +145,9 @@ fn epsg(crs: Item<'_>) -> Option<u32> {
     })
 }
 
-pub fn read(bytes: &[u8], dir: &str, report: &mut Report, resources: Resources) -> Result<Project, String> {
+pub fn read(bytes: &[u8], dir: &str, report: &mut Report, resources: Resources) -> Result<(Project, crate::cim::Placements), String> {
     document::parse(bytes, |root| {
-        let mut c = Coverage { name: "ArcGIS Pro".into(), report, resources };
+        let mut c = Coverage { name: "ArcGIS Pro".into(), report, resources, placements: Default::default() };
         let map = match root.kind() {
             "CIMLayerDocument" => root,
             "CIMMapDocument" => root.get("mapDefinition"),
@@ -221,7 +223,7 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report, resources: Resources) 
         if project.layers.is_empty() {
             return Err("No feature layers in this ArcGIS Pro document".into());
         }
-        Ok(project)
+        Ok((project, c.placements))
     })
 }
 
@@ -353,7 +355,7 @@ fn add_layer(
             let table = v.get("featureTable");
             c.rest(table, &["dataConnection"]);
             let render = v.get("renderer");
-            let mut style = Style { labels: labels::read(v, c)?, ..Default::default() };
+            let mut style = Style { labels: labels::read(v, &id, c)?, ..Default::default() };
             let renderer = renderer::read(render, c, &mut style)?;
             let categories_by = renderer.as_ref().and_then(|r| {
                 r.expression().map(|e| qgis::CategoriesBy { qgis: e.to_owned(), first: Some((r.base_symbol(), vec![], vec![])) })

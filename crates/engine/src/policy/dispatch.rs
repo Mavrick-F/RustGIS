@@ -355,7 +355,7 @@ impl Session {
         // then, as a tool's project-wide output does, with every other check of its owner (#3120).
         // An open replaces every map, field-package rows are project-wide, and sign-in owns no map.
         let project_wide =
-            matches!(command, "project.importArcgis" | "project.importQgis" | "project.open" | "offline.keepRows" | "ee.signIn")
+            matches!(command, "project.importArcgisPro" | "project.importQgis" | "project.open" | "offline.keepRows" | "ee.signIn")
                 && owner.native_tool_owner();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.with_deferred_downloads(|s| {
@@ -678,7 +678,7 @@ impl Session {
                 return Err(format!(
                     "{}; RustGIS can't show its operations before reading it; import it yourself",
                     match id {
-                        "project.importArcgis" => "it reads files named by an ArcGIS Pro document",
+                        "project.importArcgisPro" => "it reads files named by an ArcGIS Pro document",
                         "project.importQgis" => "it adds the files and web addresses a QGIS project names",
                         "map.import" => "it adds the files and web addresses a map file names",
                         _ => "it adds the files and web addresses a GeoLibre project names",

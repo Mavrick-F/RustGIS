@@ -322,7 +322,7 @@ through the desktop data workflow.
 
 Choose **Project › New › ArcGIS Pro Layers…** or drop a `.lyrx`, `.mapx` or `.aprx` file to
 make a new map. Undo removes the map. The command line, Python and scripts can run
-`project.importArcgis={"path":"places.mapx"}`. With inline JSON or XML (`text`) or
+`project.importArcgisPro={"path":"places.mapx"}`. With inline JSON or XML (`text`) or
 base64 (`data`), pass `dir` for the folder that holds the data.
 
 The desktop reads local feature data referenced by the document, including shapefiles,
@@ -359,7 +359,9 @@ with an unsupported expression or filter is switched off and reported.
 
 Text can keep its size, family, bold and italic style, solid colour and halo.
 Fixed point positions, centred line labels and horizontal polygon labels have
-direct matches. When both placement engines are specified, the importer uses
+direct matches. When a class gives methods for several geometries, the importer
+uses the method for the loaded layer. Only that method can produce a placement
+loss. When both placement engines are specified, the importer uses
 Maplex and reports the unused standard placement. Check the position on the map.
 
 Other expressions, marker artwork, pop-ups, tables and raster layers are among
@@ -375,7 +377,7 @@ aren’t opened.
 
 For a project (`.aprx`), the picker opens the first available map in catalogue order,
 falling back to the first map by archive path. To choose another map, use
-`project.importArcgis={"path":"towns.aprx","map":"Inset"}`. If names repeat, use
+`project.importArcgisPro={"path":"towns.aprx","map":"Inset"}`. If names repeat, use
 the address, for example `"map":"CIMPATH=map/inset.json"`. The importer reads
 one map at a time. It counts each unused project part, including layouts, other
 maps and their unshared layers, under `dropped.arcgis-document`. The importer reads the complete ZIP into memory. Depending on available memory,
@@ -390,7 +392,7 @@ folder after Undo. The importer looks through all folders for a matching documen
 type first, then projects, maps and layer files in that order. Ties go to the first
 relative path in case-sensitive alphabetical order. Each other recognised document,
 including a style or layout, counts once. To open a different document, use
-`project.importArcgis={"path":"places.ppkx","document":"p30/site.aprx","map":"Roads"}`.
+`project.importArcgisPro={"path":"places.ppkx","document":"p30/site.aprx","map":"Roads"}`.
 Use forward slashes. Paths to data start at the selected document’s folder unless
 you give `dir`. The inventory accepts up to 200,000 entries, 64 directory levels and
 16 MiB of path names. The browser accepts project files, but cannot unpack packages.

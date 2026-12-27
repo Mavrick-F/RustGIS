@@ -72,6 +72,7 @@ pub(super) fn project_dir(p: &Value) -> Option<String> {
 
 /// A project read and parsed, with what its parse noted (its markers' images read).
 pub(super) struct Parsed {
+    pub(super) placements: rustgis_map::cim::Placements,
     pub(super) project: qgis::Project,
     pub(super) report: Report,
 }
@@ -89,7 +90,7 @@ fn parse(p: &Value, embedded_only: bool) -> Result<Parsed, String> {
         &mut marker_images(embedded_only.then_some(qgis::IMAGE_NOT_LISTED)),
         &mut report,
     )?;
-    Ok(Parsed { project, report })
+    Ok(Parsed { project, report, placements: Default::default() })
 }
 
 /// The folder of the file `path` names (`.` for a file named without one), which its relative
@@ -258,7 +259,7 @@ pub(super) fn import_document(s: &mut Session, p: &Value, reader: Option<ArcgisR
     // On the copy, its layouts keep their names: they are numbered where they land.
     let on_copy = parsed.is_some();
     let embedded_only = style_pictures_embedded_only(s);
-    let Parsed { mut project, mut report } = match parsed {
+    let Parsed { mut project, mut report, placements } = match parsed {
         Some(parsed) => parsed,
         None => match reader {
             Some(read) => read(s, p)?,
@@ -408,6 +409,11 @@ pub(super) fn import_document(s: &mut Session, p: &Value, reader: Option<ArcgisR
         }
         match result {
             Ok(Some((name, d))) => {
+                if arcgis && layer.style.labels.is_some() {
+                    for added in s.map_mut().layers.iter_mut().filter(|l| !before.contains(&l.id)) {
+                        placements.apply(&layer.id, added, &mut report);
+                    }
+                }
                 // Style::apply only keeps a fill stack on polygon data.
                 if arcgis
                     && let Some(fills) = &layer.style.fill_layers

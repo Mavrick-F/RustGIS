@@ -62,7 +62,7 @@ pub fn open_command(path: &str) -> &'static str {
     if rustgis_map::geolibre::is_project_file(path) {
         "project.importGeolibre"
     } else if rustgis_map::cim::is_file(path) {
-        "project.importArcgis"
+        "project.importArcgisPro"
     } else if opens_as_project(path) {
         "project.open"
     } else if path.trim().to_ascii_lowercase().ends_with(".acv") {
