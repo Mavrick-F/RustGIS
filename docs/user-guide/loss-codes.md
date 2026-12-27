@@ -122,11 +122,11 @@ A raster band's scale or offset was not applied, so its values are as stored rat
 
 ### `dropped.cells` { #dropped.cells }
 
-Cells of a raster, or of a tessellation, inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example, and one past the latitudes a map projection reaches is another.
+Cells of a raster, or of a tessellation, inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example, and one past the latitudes a map projection reaches is another. So were the values an ASCII grid holds past the cells its header gives.
 
 **Where you see it:** adding the rows of a box of a GRIB record (`layer.addUrl` with `"bytes"` and `"bbox"`). IDW Interpolation, Ordinary Kriging and the Geostatistical Wizard give it too: a grid in degrees leaves out a row that would be centred past a pole, and a grid in Web Mercator stops at its limit of 85.05°. The notice says where the grid starts or stops instead. Generate Tessellation gives it when its Hexagon grid is laid in Web Mercator (the map's projection, or the globe) and the area goes past 85.05°, as Area: World always does, and Area: Map Extent on the globe or on a map zoomed out past its edge.
 
-**What to do:** Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For a tessellation, choose a grid system that covers the globe (A5, H3 or S2), or a map projection that reaches the area. For an interpolation, give a cell size that divides the latitudes asked for, or, near a pole, a `crs` that holds it, such as a polar stereographic one.
+**What to do:** Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For a tessellation, choose a grid system that covers the globe (A5, H3 or S2), or a map projection that reaches the area. For an ASCII grid, check ncols and nrows in the header. For an interpolation, give a cell size that divides the latitudes asked for, or, near a pole, a `crs` that holds it, such as a polar stereographic one.
 
 ### `dropped.overlap` { #dropped.overlap }
 
@@ -182,7 +182,7 @@ A **Reproject Vector** output kept in WGS 84 is not one with an unknown system: 
 
 A vertical system for heights is not kept: one a coordinate system gives, so heights are read as they are, without it, or a layer's own, which an exported file does not say.
 
-**Where you see it:** exporting a layer whose heights are in a known vertical system to GeoJSON, whose heights are above the WGS 84 ellipsoid, to a Shapefile or a PostGIS table, whose `.prj` or SRID gives the horizontal system alone, or to a GeoPackage, FlatGeobuf or GeoParquet in a coordinate system it can't be written beside, such as a local one (otherwise these three are written with it, and GeoParquet refuses a horizontal system with no EPSG code); exporting heights to a coordinate system that names another vertical system than theirs, such as `EPSG:7415`, since they are written as they are, not converted; reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, or in a compound system (`COMPD_CS[...]`, `COMPOUNDCRS[...]`), into a layer that keeps no heights, a raster, or when it is not one EPSG has (not every reader says it yet: see [Coordinate Systems and Accuracy](coordinates.md)); publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced. An edit published in the file's own system keeps its `.prj` as it is. A tool that reads several layers, such as Merge, gives it when their heights are in different vertical systems, or one's isn't known: the heights are as they were in each layer, and the result's vertical system is recorded as unknown.
+**Where you see it:** exporting a layer whose heights are in a known vertical system to GeoJSON, whose heights are above the WGS 84 ellipsoid, to a Shapefile or a PostGIS table, whose `.prj` or SRID gives the horizontal system alone, or to a GeoPackage, FlatGeobuf or GeoParquet in a coordinate system it can't be written beside, such as a local one (otherwise these three are written with it, and GeoParquet refuses a horizontal system with no EPSG code); exporting heights to a coordinate system that names another vertical system than theirs, such as `EPSG:7415`, since they are written as they are, not converted; reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, or in a compound system (`COMPD_CS[...]`, `COMPOUNDCRS[...]`), into a layer that keeps no heights, a raster, or when it is not one EPSG has (not every reader says it yet: see [Coordinate Systems and Accuracy](coordinates.md)); publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced; adding an ArcGIS layer whose description names a vertical system that isn't one EPSG has, or names one when the layer is read in GeoJSON, which has no place for it. An edit published in the file's own system keeps its `.prj` as it is. A tool that reads several layers, such as Merge, gives it when their heights are in different vertical systems, or one's isn't known: the heights are as they were in each layer, and the result's vertical system is recorded as unknown.
 
 **What to do:** Nothing changes in x and y. Where heights matter, note the vertical system the message names, and compare heights only with data in the same one.
 
@@ -997,6 +997,22 @@ A companion file was left behind and may no longer match the data written.
 
 Approximated means data was kept as a close stand-in for the original.
 
+### `approximated.travel-time` { #approximated.travel-time }
+
+A travel time was worked out with something assumed: a line with no usable speed was travelled at the tool's configured Speed.
+
+**Where you see it:** Service Area and OD Cost Matrix in Minutes with a Speed Field where some lines give no usable speed.
+
+**What to do:** Add the missing speeds to the network layer's speed field, or set Speed to the value you want for lines without one.
+
+### `approximated.area-grid` { #approximated.area-grid }
+
+A reached-area polygon was drawn on a coarser grid than its trim distance asked for, to stay within memory, so its outline is rougher than the requested spacing.
+
+**Where you see it:** Service Area with Output set to Polygons when the reached extent is too large for a grid at a quarter of Trim Distance.
+
+**What to do:** Use smaller breaks or a larger Trim Distance, or run on a computer with more free memory, for a finer polygon outline.
+
 ### `approximated.datum` { #approximated.datum }
 
 A datum RustGIS does not shift was treated as WGS 84, so places may be a little off.
@@ -1128,6 +1144,14 @@ A page was drawn at a lower resolution than asked, because a page holds at most 
 **Where you see it:** exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser). A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
 
 **What to do:** Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back.
+
+### `approximated.scan-turn` { #approximated.scan-turn }
+
+A scan turned over the map was made at a coarser grid than its file's pixels, because the turned picture would hold more samples than this computer's limit for one raster.
+
+**Where you see it:** turning a scan with Move Scan (`raster.moveScan` with `turn`), and opening a project that holds a turned scan, when the turned picture of a large scan would pass the limit for one raster (the limit follows the computer's free memory). The turned scan is drawn with larger pixels than its file's.
+
+**What to do:** Crop the file, or turn a smaller scan, to keep its resolution; a computer with more free memory keeps more of it.
 
 ### `approximated.kriging-fallback` { #approximated.kriging-fallback }
 
@@ -1412,3 +1436,11 @@ A Shapefile's `.shx` index couldn't be read or isn't one, so RustGIS paired its 
 **Where you see it:** adding a Shapefile, read whole or in place, when its `.shx` sidecar is damaged, truncated, or not a regular file.
 
 **What to do:** Repair or rebuild the Shapefile's .shx index, or remove a corrupt .shx if file order is intended, then add the layer again.
+
+### `assumed.travel-direction` { #assumed.travel-direction }
+
+A line's one-way value was not understood, so RustGIS took the line as open both ways.
+
+**Where you see it:** Service Area and OD Cost Matrix with a One-Way Field containing values RustGIS does not recognize.
+
+**What to do:** Write the one-way field using supported values (1, yes, FT or F as drawn; -1, reverse, TF or T against it; 0, no, B, both or empty for both ways; N or none for closed).

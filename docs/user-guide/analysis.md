@@ -1888,7 +1888,7 @@ network, as the Network Analysis workflow's route does: lines join [where their 
 line's length is measured on the WGS 84 ellipsoid, and a **Cost Field** multiplies it (a line with
 no number there costs its length, and one costing 0 or less is closed; each is counted in a
 notice). If multiplying by a positive cost overflows, the tool closes the line and reports
-`dropped.feature`. Every line can be travelled both ways. The network's selection is honoured, and the graph
+`dropped.feature`. Every line can be travelled both ways unless a [One-Way Field](#travel-times-and-one-way-lines) says otherwise. The network's selection is honoured, and the graph
 is reused while the lines don't change, shared with routes: a network held in a projected system
 is converted to longitude/latitude only to build it, not on every run.
 
@@ -1901,12 +1901,35 @@ within the largest. Each line is cut where it passes a break and where another f
 nearer, so each part keeps the line's attributes and adds `facility_fid` (the nearest facility),
 `from_break` and `to_break`. With several facilities, each part belongs to the nearest one only.
 
+With **Output** (`outputType`) set to `Polygons`, Service Area draws areas instead: one polygon for
+each break, covering everything within **Trim Distance** metres (`trimDistance`, 100 by default) of a
+line reached at that cost or less from any facility. The largest comes first, so the smaller ones draw
+over it. The edges follow a grid whose spacing the message gives; if memory forces a coarser grid than
+a quarter of Trim Distance, an `approximated.area-grid` notice reports the spacing used (and if even
+the coarsened grid cannot resolve Trim Distance, the run returns an error). Reached segments that cross
+the antimeridian or have no finite cost are left out of polygon output with a `dropped.geometry` notice.
+**Point** (`point`), a longitude and latitude, measures from a place on the map instead of a facilities
+layer.
+
 OD Cost Matrix makes a table with a row for each origin and destination the network connects:
 `origin_fid`, `destination_fid`, `rank` (1 for the cheapest from that origin), `cost` and
 `length` in **Units** (they differ only with a cost field). **Cutoff** leaves out destinations
 costing more, and **Destinations to Find** keeps only the cheapest few from each origin. Pairs the
 network doesn't connect have no row, and a notice counts them. The origins are searched on several
 threads on the desktop; a matrix may hold up to 10 million rows.
+
+#### Travel times and one-way lines
+
+Set **Units** to `Minutes` to count travel time. **Speed Field** (`speedField`) holds each line's speed
+in km/h, and **Speed** (`speed`) is that of lines that give none: 5 km/h, a walk, unless you change it.
+When **Speed Field** is empty, every line is travelled at that uniform **Speed** with no approximation
+notice. When **Speed Field** is set, lines that lack a usable speed fall back to **Speed** and are
+counted in an `approximated.travel-time` notice; a speed of 0 or less closes a line. A Cost Field
+still multiplies the time. OD Cost Matrix then gives `cost` in minutes and `length` in kilometres.
+
+**One-Way Field** (`onewayField`) says which way each line may be travelled: 1 or `yes` as it is drawn,
+−1 against that, 0, `no` or empty both ways. The codes `FT`, `TF`, `B` and `N` (closed) are read too.
+Another value leaves the line open both ways, with an `assumed.travel-direction` notice.
 
 #### Where lines join
 
@@ -2940,9 +2963,16 @@ output, also stop graph conversion before data can be dropped. Larger models can
 steps or be shared as a web tool.
 
 In a multi-layer step, use `["%1", "Countries"]` to combine the first output with Countries.
-The text list `"%1;Countries"` names two layers literally. If an array mixes an output reference
-with a padded literal such as `" %1 "`, run it as steps. The Designer refuses that conversion
-because a single port cannot combine a connection with a saved parameter.
+The text list `"%1;Countries"` names two layers literally. For tools that accept files on an
+input port (such as Merge, in an array or a semicolon-separated text list, or a GeoLibre tool),
+the Designer keeps the parameter on the tool when a name does not match a layer in the active map
+and looks like a file path (contains a slash or backslash, or ends in a recognized data file
+extension). Layers already on the active map stay wired even when named like files, as long as no
+other input on the same port forces it to stay unwired. For Merge, standalone tables named like
+files stay in the tool parameter too because Merge resolves file paths before tables at run time.
+If an array mixes a step reference with an unwired file path or a padded literal such as `" %1 "`,
+run it as steps. The Designer refuses that conversion because a single port cannot combine a
+connection with a saved parameter.
 
 The Workflows pane's Models section lists the project's models, and New Model From History turns
 the geoprocessing you've run into one. Models made as steps (`model.new` with `steps`, where `%1`
@@ -3041,6 +3071,21 @@ commands described here aren't on the tab or part of the extension, and run whet
   ±720, and a layer that is fitted or has coordinates of its own). Esc drops a drag under way; it is also the Explore
   tool's key, so it ends the mode. The scan stays a scan: it reopens where it was left and Apply still fits it from its
   file (`raster.georeference` with an `extent` makes a raster with coordinates of its own instead).
+  The same mode turns the scan: a round handle on a stem stands above the outline's top edge, and dragging it turns the
+  scan about the centre of its box, clockwise as seen on the map (Shift takes the angle to a multiple of 15°); the **Turn
+  (°)** field beside the button shows the angle and takes another, applied with Enter (a comma is a decimal point). A
+  turned scan is made again from its file each time, never from an earlier turn, so turning it by 30° and then by 0° leaves
+  it as it was; moving or scaling a turned scan makes it again from the file too, so one whose file has gone can't be moved
+  (put the file back, or Undo); the corners that the turn leaves empty are transparent. A large scan whose turned picture would pass the
+  size limit is made at a coarser cell, and says so (`approximated.scan-turn`); one whose pixels can't be held with the
+  memory free now (the file's, the scan's and the turned ones together) is refused, with a way out: close other layers or
+  crop the file first. It is made on a thread of its own, on several threads for a large one, and Cancel stops it. A turn
+  or a move asked while another is being made waits for it and goes on from what it leaves. The
+  command is `raster.moveScan` with `"turn"`: degrees clockwise about the centre of the box, any number, kept from 0 up to
+  360 (a move with no `turn` keeps the angle the scan has; `0`, or a whole number of turns, turns it back); the box in the project stays the unturned one, and the
+  project saves the angle and makes the pixels again as it opens. It needs the scan's file, on this computer or held in
+  the project, and refuses a scan read reduced in size, with a way out (crop the file first). Apply still fits the scan
+  from its file, which ends its turn.
   Move Scan needs the Web Mercator map facing north and looking straight down (it is off on the globe, in another
   projection, on a turned map and on a tilted one, where a box on the screen is not a box in degrees) and chooses the
   Explore tool: a drag off the scan is a box with Select, and with Measure or another tool it is that tool's own.
