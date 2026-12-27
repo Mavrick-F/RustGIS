@@ -868,7 +868,7 @@ fn file_reach_never_widens_forbidden_and_hold_restricts_it() {
 #[test]
 fn arcgis_import_requires_the_user_for_referenced_files() {
     let s = Session::new(Project::default());
-    let call = Call::command("project.importArcgis", json!({"path": temp_path("places.lyrx")}));
+    let call = Call::command("project.importArcgisPro", json!({"path": temp_path("places.lyrx")}));
     for scope in [assistant_scope(29009), agent_scope(AgentAccess::Allow, "import-agent")] {
         let Outcome::Refused(why) = s.review(&scope, &call) else { panic!("generated file reads need the user") };
         let same = Call::command("project.importQgis", json!({"path":temp_path("places.qgs")}));
@@ -876,7 +876,7 @@ fn arcgis_import_requires_the_user_for_referenced_files() {
         if qgis.contains("import it yourself") {
             assert!(why.contains("ArcGIS Pro") && why.contains("import it yourself"), "{why}");
         } else {
-            assert_eq!(why, qgis.replace("project.importQgis", "project.importArcgis"));
+            assert_eq!(why, qgis.replace("project.importQgis", "project.importArcgisPro"));
         }
     }
 }

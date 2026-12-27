@@ -748,7 +748,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         "featureTable":{"type":"CIMFeatureTable","dataConnection":{"type":"CIMStandardDataConnection",
         "workspaceFactory":"FileSystem","workspaceConnectionString":"DATABASE=.","dataset":"place.geojson"}}}]});
     std::fs::write(out("places.lyrx"), arcgis.to_string()).unwrap();
-    read(&s, "project.importArcgis", &json!({"path":out("places.lyrx")}));
+    read(&s, "project.importArcgisPro", &json!({"path":out("places.lyrx")}));
     // A project file: read and parsed on that queue, Cancel looked at between the file's chunks
     // and a layer's rows; the project it replaces stays until it lands.
     {

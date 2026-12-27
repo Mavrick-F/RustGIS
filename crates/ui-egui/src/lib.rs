@@ -545,7 +545,7 @@ const OPEN_ITEMS: &[(&str, &str, &[&str], &str, &str)] = &[
     ("geolibreProject", "project.importGeolibre", GEOLIBRE_EXTS, "GeoLibre project", "geolibre"),
     (
         "arcgisProject",
-        "project.importArcgis",
+        "project.importArcgisPro",
         if cfg!(target_arch = "wasm32") { &["lyrx", "mapx", "aprx"] } else { &["lyrx", "mapx", "aprx", "mpkx", "ppkx", "lpkx"] },
         "ArcGIS Pro layers",
         "arcgisProject",
@@ -3912,7 +3912,9 @@ impl RustGisApp {
         let lower = name.to_ascii_lowercase();
         // A project import picked in an embedded session is refused whatever the file is called:
         // a GeoLibre or QGIS project named `map.json` would otherwise pass the name gate below.
-        if self.embedded && matches!(self.ui.pending_open, Some("project.importGeolibre" | "project.importQgis" | "project.importArcgis")) {
+        if self.embedded
+            && matches!(self.ui.pending_open, Some("project.importGeolibre" | "project.importQgis" | "project.importArcgisPro"))
+        {
             self.ui.pending_open = None;
             let error = tl!("Embedded sessions open peer project JSON only").to_string();
             self.session.notify(error.clone(), true);
@@ -3943,9 +3945,9 @@ impl RustGisApp {
         let item = [
             (".geolibre", "project.importGeolibre"),
             (".geolibre.json", "project.importGeolibre"),
-            (".lyrx", "project.importArcgis"),
-            (".mapx", "project.importArcgis"),
-            (".aprx", "project.importArcgis"),
+            (".lyrx", "project.importArcgisPro"),
+            (".mapx", "project.importArcgisPro"),
+            (".aprx", "project.importArcgisPro"),
             (".qgs", "project.importQgis"),
             (".qgz", "project.importQgis"),
             (".rgismap", "map.import"),
@@ -5488,7 +5490,7 @@ impl RustGisApp {
                 // Before the routes below start them (an export, a queued read or table edit, a
                 // workflow tool): each would change the project the open replaces. Selecting by
                 // radius is declared to change it but only selects, which is fine meanwhile.
-                if matches!(id, "service.add" | "layer.repairSource" | "project.importQgis" | "project.importArcgis")
+                if matches!(id, "service.add" | "layer.repairSource" | "project.importQgis" | "project.importArcgisPro")
                     || (id != "select.byRadius" && rustgis_engine::cmd::spec(id).is_some_and(changes_project))
                 {
                     return Err(self.refused_while_opening(id));
@@ -5675,8 +5677,8 @@ impl RustGisApp {
             }
             // Importing a project reads its files and asks its services for their layers: on a copy
             // of the session on a thread of its own, with progress and Cancel (#2476).
-            if id == "project.importArcgis" {
-                return readjob::run(self, "project.importArcgis", params);
+            if id == "project.importArcgisPro" {
+                return readjob::run(self, "project.importArcgisPro", params);
             }
             if id == "project.importQgis" {
                 return readjob::run(self, "project.importQgis", params);
@@ -17022,7 +17024,7 @@ mod peer_output_tests {
         let mut app = RustGisApp::new(Session::new(Project::default()));
         app.open_bytes_with("Towns.LYRX", text, None).unwrap();
         assert!(app.session.map().layer_by_name("Towns").is_some());
-        assert_eq!(rustgis_engine::project::open_command("Towns.MAPX"), "project.importArcgis");
+        assert_eq!(rustgis_engine::project::open_command("Towns.MAPX"), "project.importArcgisPro");
     }
 
     /// Opening a `.qgs` or `.qgz` file from bytes without a pending picker command (as browser
