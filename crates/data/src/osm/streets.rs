@@ -328,7 +328,7 @@ fn rules<'t>(tag: impl Fn(&str) -> Option<&'t str>) -> Option<Rules<'t>> {
         forward,
         backward,
         private,
-        drive_kmh: speed.unwrap_or(usual_kmh(class)),
+        drive_kmh: speed.unwrap_or_else(|| if drive != 0 { usual_kmh(class).max(16.0) } else { usual_kmh(class) }),
         speed_tagged: speed.is_some(),
         speed_unread: drive != 0 && tagged.is_some() && speed.is_none(),
         steps: class == "steps",
@@ -557,6 +557,7 @@ fn ways_of(
     text_limit: usize,
 ) -> Result<BlockWays> {
     let block = open(data)?;
+    let decoded_strings: Vec<Option<&str>> = block.strings.iter().map(|s| std::str::from_utf8(s).ok()).collect();
     let mut ways = Vec::new();
     let mut strings = Vec::new();
     let mut seen: HashMap<&str, u32> = HashMap::new();
@@ -579,7 +580,7 @@ fn ways_of(
                         _ => {}
                     }
                 }
-                let string = |i: u64| usize::try_from(i).ok().and_then(|i| block.strings.get(i)).and_then(|s| std::str::from_utf8(s).ok());
+                let string = |i: u64| usize::try_from(i).ok().and_then(|i| decoded_strings.get(i).copied().flatten());
                 dropped_tags = dropped_tags.saturating_add(keys.len().abs_diff(vals.len()) as u64);
                 let mut tags: Vec<(&str, &str)> = Vec::with_capacity(keys.len().min(vals.len()));
                 for (k, v) in keys.into_iter().zip(vals) {

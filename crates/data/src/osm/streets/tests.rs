@@ -161,6 +161,13 @@ fn access_tags_open_and_close_ways() {
     assert_eq!(drive(&[("highway", "residential"), ("motor_vehicle", "destination")]), (all, DRIVE));
     assert_eq!(drive(&[("highway", "service"), ("access", "customers")]), (all, all));
     assert_eq!(drive(&[("highway", "pedestrian"), ("motor_vehicle", "delivery")]), (WALK | DRIVE, DRIVE));
+    let ped_delivery = rules(|key| match key {
+        "highway" => Some("pedestrian"),
+        "motor_vehicle" => Some("delivery"),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(ped_delivery.drive_kmh, 16.0);
     assert_eq!(drive(&[("highway", "service"), ("access", "no")]), (0, 0));
 }
 
