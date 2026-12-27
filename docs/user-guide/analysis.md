@@ -3012,6 +3012,9 @@ commands described here aren't on the tab or part of the extension, and run whet
   layer (`name`, by default the layer's name with "projected"), and with `path` a cloud-optimised
   GeoTIFF too, compressed with Deflate; `"compress": "none"` leaves its pixels as they are, for a
   larger file written sooner.
+  - **Exactness:** `nearest`, `bilinear` and `cubic` place a cell within 0.0005 of a pixel of the
+    raster of where the exact transformation puts it (gdalwarp allows 0.125 by default). Only a cell
+    whose centre lies that near the edge of a pixel can take the pixel beside it.
   - **The grid:** `crs` (by default the layer's), `cellSize` in its units (one number, or
     `[x, y]`; by default about the layer's pixel there), `origin`, a point a cell corner falls on
     (`[0, 0]` by default, so cell corners are whole multiples of the cell size and any two rasters

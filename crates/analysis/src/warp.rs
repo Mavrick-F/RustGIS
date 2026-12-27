@@ -7,10 +7,12 @@
 //! position in the image and sampled there; cells whose position falls outside the image are
 //! no data.
 //!
-//! The way back to the image is computed exactly at the ends of stretches of a row, up to [`LONG`]
-//! cells, and linearly between, as GDAL's approximate transformer does. A stretch off by more than
-//! half of [`TOLERANCE`] image pixels at its middle or quarters is halved, and one of [`STEP`] cells
-//! computed exactly, so a cell is placed within [`TOLERANCE`] of its exact position.
+//! The way back to the image is computed exactly at five places of a stretch of a row, up to
+//! [`LONG`] cells: its ends, middle and quarters. The cells between are placed on the curve of the
+//! fourth degree through the five. Where the parabola through the ends and the middle is off by more
+//! than [`TOLERANCE`] image pixels at a quarter, the stretch is halved, and one of [`STEP`] cells
+//! computed exactly. The curve is nearer than that parabola, so a cell is placed within [`TOLERANCE`]
+//! of its exact position, and mostly far nearer.
 
 use std::collections::HashMap;
 
@@ -23,8 +25,9 @@ use crate::georef::Fit;
 const STEP: usize = 8;
 /// The most cells between two exact transforms, where the way back bends little.
 const LONG: usize = 256;
-/// The most, in image pixels, a linearly placed midpoint may be off.
-const TOLERANCE: f64 = 0.125;
+/// The most, in image pixels, a cell may be placed off its exact position. Straight lines within
+/// 0.125, as GDAL's default, gave 2.7 % of the cells of a UTM map the pixel beside theirs.
+const TOLERANCE: f64 = 0.0005;
 /// Points along each side of the image when its footprint is measured.
 const EDGE_POINTS: usize = 64;
 /// Divisions of the image each way for the lattice of points inside it.
@@ -1123,12 +1126,11 @@ impl<'a> Iterator for Rows<'a> {
 impl ExactSizeIterator for Rows<'_> {}
 
 /// The image positions of the `out.len()` points `x_at(i)` along the row `y` of output
-/// coordinates: exact at the ends of stretches of up to [`LONG`] points and linear between, each
-/// within [`TOLERANCE`] of exact. A stretch is checked at its middle and its quarters, to half the
-/// tolerance: an error that grows from the ends towards the middle, or to a bend at one place, is
-/// there at least half its greatest, wherever that is. One that isn't as near is halved, down to
-/// [`STEP`] points, which are then exact throughout. The next stretch is up to twice as long as
-/// one that was near.
+/// coordinates: exact at the ends, the middle and the quarters of stretches of up to [`LONG`]
+/// points, and on the [`Curve`] through those five between. A stretch is taken when the parabola
+/// through its ends and middle is within [`TOLERANCE`] at the quarters. Otherwise it is halved, down
+/// to [`STEP`] points, which are then exact throughout. The next stretch is up to twice as long as
+/// one that was taken.
 fn row_positions(x_at: &dyn Fn(usize) -> f64, y: f64, source: &Source, out: &mut [Option<(f64, f64)>]) {
     let Some(last) = out.len().checked_sub(1) else { return };
     let exact = |i: usize| source(x_at(i), y);
@@ -1143,43 +1145,84 @@ fn row_positions(x_at: &dyn Fn(usize) -> f64, y: f64, source: &Source, out: &mut
     while a < last {
         let mut b = (a + long).min(last);
         let mut pb = exact(b);
-        let linear = loop {
+        let curve = loop {
             let n = b - a;
-            let (Some(p), Some(q)) = (pa, pb) else {
-                if n <= STEP {
-                    break None;
-                }
-                b = a + STEP.max(n / 2);
-                pb = exact(b);
-                continue;
-            };
-            let off = |at: usize, m: Option<(f64, f64)>| {
-                let guess = between(p, q, (at - a) as f64 / n as f64);
-                m.map_or(f64::INFINITY, |m| (m.0 - guess.0).abs().max((m.1 - guess.1).abs()))
-            };
+            if n < STEP {
+                break None;
+            }
             let mid = a + n / 2;
             let middle = exact(mid);
-            if off(mid, middle) <= TOLERANCE / 2.0 && [a + n / 4, b - n / 4].into_iter().all(|at| off(at, exact(at)) <= TOLERANCE / 2.0) {
-                break Some((p, q));
+            if let (Some(p), Some(m), Some(q)) = (pa, middle, pb) {
+                let t = |at: usize| (at - a) as f64 / n as f64;
+                let curve = Curve::through(p, (t(mid), m), q);
+                // How far a quarter's exact position is from the parabola, where it is near.
+                let off = |at: usize| {
+                    let (e, c) = (exact(at)?, curve.at(t(at)));
+                    let off = (e.0 - c.0, e.1 - c.1);
+                    (off.0.abs().max(off.1.abs()) <= TOLERANCE).then_some((t(at), off))
+                };
+                if let Some(first) = off(a + n / 4)
+                    && let Some(third) = off(b - n / 4)
+                {
+                    break Some(curve.bent_to(first, third));
+                }
             }
-            if n <= STEP {
+            if n == STEP {
                 break None;
             }
             (b, pb) = if n / 2 >= STEP { (mid, middle) } else { (a + STEP, exact(a + STEP)) };
         };
         let n = b - a;
         for k in a + 1..b {
-            set(k, linear.map_or_else(|| exact(k), |(p, q)| Some(between(p, q, (k - a) as f64 / n as f64))));
+            set(k, curve.as_ref().map_or_else(|| exact(k), |c| Some(c.at((k - a) as f64 / n as f64))));
         }
         set(b, pb);
         (a, pa) = (b, pb);
-        long = if linear.is_some() { (n * 2).clamp(STEP, LONG) } else { STEP };
+        long = if curve.is_some() { (n * 2).clamp(STEP, LONG) } else { STEP };
     }
 }
 
-/// The place `t` (0 to 1) of the way from `a` to `b`.
-fn between(a: (f64, f64), b: (f64, f64), t: f64) -> (f64, f64) {
-    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+/// The way between two positions, `t` from 0 to 1: a parabola through a third position, or with
+/// [`Curve::bent_to`] the polynomial of the fourth degree through five.
+struct Curve {
+    x: Bend,
+    y: Bend,
+}
+
+/// One coordinate of a [`Curve`]: `start + t (along + (t - 1) (bend + (t - middle) (skew + twist t)))`.
+struct Bend {
+    start: f64,
+    along: f64,
+    middle: f64,
+    bend: f64,
+    skew: f64,
+    twist: f64,
+}
+
+impl Curve {
+    /// Through `p` at 0, `m` at its own place strictly between, and `q` at 1.
+    fn through(p: (f64, f64), (middle, m): (f64, (f64, f64)), q: (f64, f64)) -> Self {
+        let one = |p: f64, m: f64, q: f64| {
+            let along = q - p;
+            Bend { start: p, along, middle, bend: (m - p - middle * along) / (middle * (middle - 1.0)), skew: 0.0, twist: 0.0 }
+        };
+        Self { x: one(p.0, m.0, q.0), y: one(p.1, m.1, q.1) }
+    }
+
+    /// The parabola moved at two more places, each on its own side of the middle, by what is given.
+    fn bent_to(self, (a, off_a): (f64, (f64, f64)), (b, off_b): (f64, (f64, f64))) -> Self {
+        let one = |c: Bend, off_a: f64, off_b: f64| {
+            let (u, v) = (off_a / (a * (a - 1.0) * (a - c.middle)), off_b / (b * (b - 1.0) * (b - c.middle)));
+            let twist = (v - u) / (b - a);
+            Bend { skew: u - twist * a, twist, ..c }
+        };
+        Self { x: one(self.x, off_a.0, off_b.0), y: one(self.y, off_a.1, off_b.1) }
+    }
+
+    fn at(&self, t: f64) -> (f64, f64) {
+        let one = |c: &Bend| c.start + t * (c.along + (t - 1.0) * (c.bend + (t - c.middle) * (c.skew + c.twist * t)));
+        (one(&self.x), one(&self.y))
+    }
 }
 
 /// `r` on the grid `g`, each cell sampled at its centre's image position (`source`), on
@@ -2203,9 +2246,45 @@ mod tests {
                 }
             }
             let share = calls.into_inner() as f64 / (columns * rows) as f64;
-            println!("{} to {}: worst {worst:.4} pixels over {placed} cells, {share:.3} exact transforms a cell", from.label(), to.label());
+            println!("{} to {}: worst {worst:.7} pixels over {placed} cells, {share:.3} exact transforms a cell", from.label(), to.label());
             assert!(placed > 0 && worst <= TOLERANCE, "{} to {}: {worst} pixels", from.label(), to.label());
         }
+    }
+
+    /// A MODIS tile on a UTM grid: the cells take the pixels they do by the exact transformation, from
+    /// few exact transforms. Straight stretches within an eighth of a pixel gave 2.7 % of them the
+    /// pixel beside.
+    #[test]
+    fn a_utm_grid_takes_the_exact_pixels() {
+        let sinusoidal = Crs::parse("+proj=sinu +lon_0=0 +R=6371007.181 +units=m +no_defs").unwrap();
+        let re = Reproject::new(sinusoidal, Crs::from_epsg(32721).unwrap()).unwrap();
+        // Tile h12v09, from the equator to 10° S: 4800 × 4800 pixels.
+        let (west, pixel) = (-6_671_703.118, 231.656_358_264);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let source = |x: f64, y: f64| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (px, py) = re.back(x, y)?;
+            Some(((px - west) / pixel, -py / pixel))
+        };
+        let x_at = |i: usize| 65_000.0 + (i as f64 + 0.5) * 231.0;
+        let (mut out, mut asked, mut cells) = (vec![None; 4_800], 0, 0usize);
+        let (mut beside, mut worst) = (0usize, 0.0f64);
+        for row in 0..60 {
+            let y = 10_000_000.0 - (f64::from(row) * 79.0 + 0.5) * 231.0;
+            let before = calls.load(std::sync::atomic::Ordering::Relaxed);
+            row_positions(&x_at, y, &source, &mut out);
+            asked += calls.load(std::sync::atomic::Ordering::Relaxed) - before;
+            for (i, got) in out.iter().enumerate() {
+                let (got, want) = (got.unwrap(), source(x_at(i), y).unwrap());
+                cells += 1;
+                worst = worst.max((got.0 - want.0).abs()).max((got.1 - want.1).abs());
+                beside += usize::from(got.0.floor() != want.0.floor() || got.1.floor() != want.1.floor());
+            }
+        }
+        // Numbers of their own, so that a larger `TOLERANCE` doesn't carry the test along.
+        assert!(worst <= 0.0005, "{worst} pixels");
+        assert!(beside * 10_000 <= cells, "{beside} of {cells} cells take the pixel beside theirs");
+        assert!(asked * 20 <= cells, "{asked} exact transforms for {cells} cells");
     }
 
     #[test]
