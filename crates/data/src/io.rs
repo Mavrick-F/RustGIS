@@ -8728,8 +8728,8 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     #[cfg(target_arch = "wasm32")]
     let only: Option<String> = None;
     let wanted = |n: &str| {
-        let not_a_part = |o: &String| stem(n) != *o || !matches!(ext_of(n).as_str(), "shp" | "shx" | "dbf" | "prj" | "cpg" | "cst");
-        if crate::progress::check().is_err() || only.as_ref().is_some_and(not_a_part) {
+        let its_part = |o: &String| stem(n) == *o && matches!(ext_of(n).as_str(), "shp" | "shx" | "dbf" | "prj" | "cpg" | "cst");
+        if crate::progress::check().is_err() || only.as_ref().is_some_and(|o| !its_part(o)) {
             return false;
         }
         if !is_resource_fork(n) && n.split('/').any(|part| part.to_ascii_lowercase().ends_with(".gdb")) {
@@ -8837,6 +8837,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     };
     let cst_names = cst_names.into_inner();
     let mut out = Vec::new();
+    // The layers that count toward [`MAX_ZIP_LAYERS`]: a Shapefile another layer is picked over is
+    // only named, so it hides no picked layer behind it.
+    let held = |out: &[ZipLayerRead]| out.iter().filter(|r| !matches!(r, ZipLayerRead::Unpicked { .. })).count();
     // Members that couldn't be read are skipped, and said in the first layer's report.
     let mut skipped: Vec<String> = left_inside.into_inner();
     // Shapefiles picked to be read in place but read from the archive, each with why.
@@ -8874,7 +8877,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     // KML and KMZ members with ground overlays, which aren't drawn from a zip: each, and how many.
     let mut overlays_left: Vec<(String, usize)> = Vec::new();
     for n in shps {
-        if out.len() >= MAX_ZIP_LAYERS {
+        if held(&out) >= MAX_ZIP_LAYERS {
             skipped.push(format!("{n} (past the {MAX_ZIP_LAYERS}-layer limit)"));
             // Its `.dbf` goes with it, as a read one's does: it isn't a table of its own.
             if let Some(dbf) = take(&mut entries, &stem(&n), "dbf") {
@@ -8921,7 +8924,10 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             for part in [Some(&shp), Some(&dbf), shx.as_ref(), prj_entry.as_ref(), cpg_entry.as_ref()].into_iter().flatten() {
                 check(part)?;
             }
-            out.push(ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() });
+            // At most as many named as layers are read, for the error a pick that matches none gives.
+            if out.len() - held(&out) < MAX_ZIP_LAYERS {
+                out.push(ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() });
+            }
             continue;
         }
         // One picked to be read in place is unpacked into a private folder and opened there; one
@@ -9053,7 +9059,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     mifs.sort();
     for n in mifs {
         // The `.mif` files not taken stay in `entries`, so the loop below names them as past the limit.
-        if out.len() >= MAX_ZIP_LAYERS {
+        if held(&out) >= MAX_ZIP_LAYERS {
             // Its `.mid` goes with it, checked as a read one's is.
             if let Some(mid) = take(&mut entries, &stem(&n), "mid") {
                 if let Some(why) = crate::zip::over_limit(&mid, inflated.get()) {
@@ -9123,7 +9129,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
                 continue;
             }
         }
-        if out.len() >= MAX_ZIP_LAYERS {
+        if held(&out) >= MAX_ZIP_LAYERS {
             if let Some(cpg) = cpg_entry {
                 check(&cpg)?;
             }
@@ -9217,7 +9223,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         match read {
             Ok(layers) => {
                 for mut layer in layers {
-                    if out.len() >= MAX_ZIP_LAYERS {
+                    if held(&out) >= MAX_ZIP_LAYERS {
                         skipped.push(format!("{n}: {} (past the {MAX_ZIP_LAYERS}-layer limit)", layer.dataset.name));
                         continue;
                     }

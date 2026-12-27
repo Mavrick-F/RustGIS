@@ -2040,7 +2040,13 @@ fn a_zipped_shapefile_unpacked_reads_as_unzipped_and_its_copy_goes_with_it() {
         let crate::io::ZipLayerRead::Streamed(streamed) = layers.remove(0) else { panic!("read whole") };
         assert_eq!(streamed.member, "../../evil/sq.shp");
         let dir = streamed.source.workspace_dir().unwrap().to_path_buf();
-        assert!(dir.starts_with(idx.join("zip-shp")), "{}", dir.display());
+        // The copy's folder is resolved on Unix (a symlinked temporary folder, as on macOS), as
+        // `cache::validate_directory` resolves it.
+        #[cfg(unix)]
+        let root = std::fs::canonicalize(idx.join("zip-shp")).unwrap();
+        #[cfg(not(unix))]
+        let root = idx.join("zip-shp");
+        assert!(dir.starts_with(&root), "{}", dir.display());
         assert!(!tmp.path().join("evil").exists());
         #[cfg(unix)]
         {
@@ -2465,6 +2471,41 @@ fn a_picked_layer_is_the_only_shapefile_unpacked() {
         std::fs::write(&zip_path, damaged).unwrap();
         let err = read(Some("walk b"), Some(true)).map(|_| ()).expect_err("damaged").to_string();
         assert!(err.contains("checksum"), "{err}");
+    });
+}
+
+/// Shapefiles another layer is picked over don't count toward the zip's layer limit: a picked one
+/// after 40 of them is still read, and at most as many as the limit are named (#6016).
+#[test]
+fn unpicked_shapefiles_hide_no_picked_layer_past_the_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut pts = Dataset::new("p", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    pts.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![crate::Value::Int(1)]);
+    let shp = tmp.path().join("p.shp");
+    crate::io::write_path(&pts, &shp).unwrap();
+    let (shp_bytes, dbf_bytes) = (std::fs::read(&shp).unwrap(), std::fs::read(shp.with_extension("dbf")).unwrap());
+    // Named so the picked one comes last.
+    let names: Vec<String> = (0..40).map(|i| format!("a{i:02}")).chain(["z".to_string()]).collect();
+    let owned: Vec<(String, Vec<u8>)> =
+        names.iter().flat_map(|n| [(format!("{n}.shp"), shp_bytes.clone()), (format!("{n}.dbf"), dbf_bytes.clone())]).collect();
+    let zip_path = tmp.path().join("many.zip");
+    std::fs::write(&zip_path, crate::zip::write(&owned).unwrap()).unwrap();
+    cache::with_index_dir(tmp.path().join("idx"), || {
+        let file = crate::provenance::open(&zip_path).unwrap();
+        let stream_opts = crate::io::ZipStreamOptions { stream: Some(true), stream_above: 100_000, pick: Some("z") };
+        let reads =
+            crate::io::read_zip_layers_file_in_place(&zip_path, &file, &crate::io::CsvOptions::default(), None, stream_opts).unwrap();
+        let unpicked = reads.iter().filter(|r| matches!(r, crate::io::ZipLayerRead::Unpicked { .. })).count();
+        let picked: Vec<String> = reads
+            .iter()
+            .filter_map(|r| match r {
+                crate::io::ZipLayerRead::Whole(l) => Some(l.dataset.name.clone()),
+                crate::io::ZipLayerRead::Streamed(l) => Some(crate::source::FeatureSource::info(&l.source).name.clone()),
+                crate::io::ZipLayerRead::Unpicked { .. } => None,
+            })
+            .collect();
+        assert_eq!(picked, ["z"]);
+        assert_eq!(unpicked, crate::io::MAX_ZIP_LAYERS);
     });
 }
 
