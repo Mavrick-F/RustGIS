@@ -17,10 +17,22 @@ extern "C" {
     fn block(key: &str, offset: f64, count: u32) -> Result<Uint8Array, JsValue>;
 }
 
+thread_local! {
+    static PICKS: std::cell::RefCell<std::collections::HashMap<String,String>> = Default::default();
+}
+pub fn begin_pick(key: &str) {
+    if let Some((_, param)) = key.split_once(':') {
+        PICKS.with_borrow_mut(|p| p.insert(param.to_owned(), key.to_owned()));
+    }
+}
 pub fn picked(key: &str, file: Option<&web_sys::File>, inbox: &Inbox) {
     if let Some(file) = file {
-        let id = select_file(key, file);
-        inbox.lock().unwrap_or_else(|e| e.into_inner()).push((format!("{WORKER_PICK}{}", file.name()), id.to_le_bytes().to_vec()));
+        let Some((_, param)) = key.split_once(':') else { return };
+        if !PICKS.with_borrow(|p| p.get(param).is_some_and(|k| k == key)) {
+            return;
+        }
+        let id = select_file(param, file);
+        inbox.lock().unwrap_or_else(|e| e.into_inner()).push((format!("{WORKER_PICK}{key}/{}", file.name()), id.to_le_bytes().to_vec()));
     }
 }
 

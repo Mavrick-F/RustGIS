@@ -214,22 +214,7 @@ fn read_within(file: impl std::io::Read, what: &str, most: u64) -> Result<Vec<u8
 
 /// What the streets reader left out, to be said.
 fn street_losses(s: &Streets, tool: &str) -> Vec<LossMessage> {
-    let k = &s.skipped;
-    let mut out = Vec::new();
-    let mut say = |n: u64, code: LossCode, text: &str| {
-        if n > 0 {
-            out.push(LossMessage { code, text: format!("{tool}: {n} {text}") });
-        }
-    };
-    say(k.missing_nodes, LossCode::DroppedGeometry, "vertices of streets lie outside the extract, and were left out");
-    say(k.short_ways, LossCode::DroppedFeature, "street(s) lie outside the extract but for one vertex, and were left out");
-    say(
-        k.unread_speeds,
-        LossCode::ApproximatedTravelTime,
-        "street(s) have a speed limit that isn't understood, and were given their class's usual speed",
-    );
-    say(k.areas, LossCode::ApproximatedTravelTime, "square(s) and other areas can be walked only around their edge");
-    out
+    s.notes().into_iter().filter_map(|n| Some(LossMessage { code: n.loss?, text: format!("{tool}: {}", n.text) })).collect()
 }
 
 fn streets_layer(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
@@ -271,7 +256,12 @@ fn streets_layer(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         streets::BIKE => 16.0,
         _ => f64::from(w.drive_kmh),
     };
+    let mut private = 0usize;
     for w in &read.ways {
+        if w.private & mode != 0 {
+            private += 1;
+            continue;
+        }
         progress::check().map_err(|e| e.to_string())?;
         let line: Vec<Coord> = read.refs(w).iter().filter_map(|n| read.place(*n)).collect();
         let way = i64::from(w.forward & mode != 0) - i64::from(w.backward & mode != 0);
@@ -286,7 +276,7 @@ fn streets_layer(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let message = format!(
         "{TOOL}: {} way(s); {} closed to it were left out. For travel times, use Units: Minutes, Speed Field: speed_kmh, One-Way Field: oneway",
         out.features.len(),
-        read.skipped.closed_ways
+        read.skipped.closed_ways as usize + private
     );
     Ok(ToolResult { findings: None, losses: street_losses(&read, TOOL), output: Output::Layer(out), messages: vec![message] })
 }
@@ -295,10 +285,7 @@ fn streets_layer(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
 /// made is kept while the files don't change.
 fn network(inp: &dyn Inputs, p: &Json) -> Result<Arc<(Network, Vec<LossMessage>)>, String> {
     let mut rules = Rules::default();
-    rules.pace.metres_per_second = match p.get("walkSpeed") {
-        None | Some(Json::Null) => rules.pace.metres_per_second,
-        _ => (number(p, "walkSpeed", "Walking Speed", 4.8, 0.5..=30.0)? / 3.6) as f32,
-    };
+    rules.pace.metres_per_second = (number(p, "walkSpeed", "Walking Speed", 4.8, 0.5..=30.0)? / 3.6) as f32;
     rules.transfer_slack = (number(p, "transferSlack", "Time to Change", 2.0, 0.0..=60.0)? * 60.0) as i32;
     let mut file = input(inp, p, "streets", "OpenStreetMap Extract")?;
     let mut feed_file = input(inp, p, "timetable", "GTFS Timetable")?;
@@ -314,19 +301,8 @@ fn network(inp: &dyn Inputs, p: &Json) -> Result<Arc<(Network, Vec<LossMessage>)
     }
     cache::purge_cache();
     let feed = Feed::read_zip(&feed_file.bytes("GTFS Timetable")?).map_err(|e| e.to_string())?;
-    // Only the streets around the stops: as far as anyone walks to one.
-    let mut around = Extent::EMPTY;
-    for t in &feed.trips {
-        for c in feed.calls(t) {
-            if let Some(s) = feed.stops.get(c.stop as usize) {
-                around.expand(s.place);
-            }
-        }
-    }
-    let far = f64::from(rules.access as f32 * rules.pace.metres_per_second) / 111_000.0;
-    let wide = far / around.min_y.abs().max(around.max_y.abs()).min(80.0).to_radians().cos();
-    let around = Extent::new(around.min_x - wide, around.min_y - far, around.max_x + wide, around.max_y + far);
-    let read = file.streets(streets::WALK, Some(around)).map_err(|e| e.to_string())?;
+    // A walk-only journey need not come anywhere near a stop.
+    let read = file.streets(streets::WALK, None).map_err(|e| e.to_string())?;
     let mut losses = street_losses(&read, "Streets");
     let walk = Walk::from_streets(read, 40).map_err(|e| e.to_string())?;
     let network = Network::new(walk, feed, rules).map_err(|e| e.to_string())?;

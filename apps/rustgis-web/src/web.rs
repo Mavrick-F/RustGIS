@@ -1603,6 +1603,9 @@ fn services(
             // So does a file picked for a tool's file parameter, which goes to the Tools pane.
             let tool_exts = purpose.strip_prefix(rustgis_ui_egui::TOOL_FILE_PURPOSE);
             let worker_key = tool_exts.and_then(|s| s.strip_prefix('@')).map(str::to_owned);
+            if let Some(key) = &worker_key {
+                crate::worker::begin_pick(key);
+            }
             let tool_exts = if worker_key.is_some() { Some("") } else { tool_exts };
             let dxf = purpose.strip_prefix("dxf:");
             let delimited = purpose.strip_prefix("text:");

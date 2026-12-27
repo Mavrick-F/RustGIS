@@ -84,8 +84,18 @@ impl Timetable {
         let mut runs: Vec<(u32, u32, i32)> = Vec::new();
         let mut waits: Vec<(u32, i32, i32, i32)> = Vec::new();
         let mut running = 0;
-        for day in 0..3u32 {
-            let ahead = day as i32 - 1;
+        // Seven-day calls, plus a departure window of six hours and up to 24 hours of travel.
+        // Frequencies can shift an entire week-long trip by up to a further week.
+        let mut left = rustgis_data::memory::planned(100_000, 150_000_000, 64);
+        let mut reserve = |calls: usize, runs: usize| -> Result<()> {
+            left = left
+                .checked_sub((calls + 4).saturating_mul(runs))
+                .ok_or_else(|| rustgis_data::DataError::Format("Expanded timetable is too large. Use a smaller feed.".into()))?;
+            Ok(())
+        };
+        let first_day = if repeated.is_empty() { -7 } else { -14 };
+        for ahead in first_day..=2 {
+            let day = (ahead - first_day) as u32;
             let shift = clocks.seconds_to(date, ahead);
             let on: Vec<bool> = feed.services.iter().map(|s| s.runs(date.plus(ahead))).collect();
             for (i, trip) in feed.trips.iter().enumerate() {
@@ -100,15 +110,26 @@ impl Timetable {
                 running += usize::from(ahead == 0);
                 let Some(frequencies) = repeated.get(&(i as u32)) else {
                     if last.arrive + shift >= 0 {
+                        reserve(calls.len(), 1)?;
                         runs.push((i as u32, day, shift));
                     }
                     continue;
                 };
                 for f in frequencies.iter().filter_map(|k| feed.frequencies.get(*k)) {
+                    if f.end + shift + last.arrive - first.depart() < 0 {
+                        continue;
+                    }
                     if f.exact {
-                        let many = ((f.end - f.start - 1) / f.headway + 1).min(MAX_REPEATS);
+                        let many = (f.end - f.start - 1) / f.headway + 1;
+                        if many > MAX_REPEATS {
+                            return Err(rustgis_data::DataError::Format(format!(
+                                "GTFS frequency expands to {many} trips, above {MAX_REPEATS}. Split the interval."
+                            )));
+                        }
+                        reserve(calls.len(), many as usize)?;
                         runs.extend((0..many).map(|k| (i as u32, day, shift + f.start + k * f.headway - first.depart())));
                     } else {
+                        reserve(calls.len(), 1)?;
                         waits.push((i as u32, f.headway, f.start + shift, f.end + shift));
                     }
                 }
@@ -128,6 +149,11 @@ impl Timetable {
                 Vec::new()
             });
             let route = feed.trips.get(trip as usize).map_or(0, |t| t.route);
+            // A later vehicle may serve a different onward trip even if it never overtakes.
+            if feed.trips.get(trip as usize).is_some_and(|t| t.block != NONE) {
+                groups.push(Draft { route: NONE, trips: vec![(trip, day, shift)], headway: None });
+                continue;
+            }
             let behind = |g: &&mut Draft| {
                 g.route == route
                     && g.trips.last().is_some_and(|&(t, _, s)| {
@@ -147,7 +173,7 @@ impl Timetable {
             });
             let shift = -calls.first().map_or(0, |c| c.depart());
             let route = feed.trips.get(trip as usize).map_or(0, |t| t.route);
-            groups.push(Draft { route, trips: vec![(trip, 3, shift)], headway: Some((headway, start, end)) });
+            groups.push(Draft { route, trips: vec![(trip, NONE, shift)], headway: Some((headway, start, end)) });
         }
         let mut out = Timetable {
             date,
@@ -191,7 +217,7 @@ impl Timetable {
         for (i, (run, &day)) in self.trips.iter().zip(days).enumerate() {
             let block = feed.trips.get(run.trip as usize).map_or(NONE, |t| t.block);
             let times = self.times_of(i as u32);
-            if let (true, Some(first), Some(last)) = (block != NONE && day < 3, times.first(), times.last()) {
+            if let (true, Some(first), Some(last)) = (block != NONE && day != NONE, times.first(), times.last()) {
                 blocks.push((day, block, first.1, last.0, i as u32));
             }
         }
@@ -282,5 +308,44 @@ impl Timetable {
     /// How many groups of trips that call at the same stops there are.
     pub fn pattern_count(&self) -> usize {
         self.patterns.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn feed(tables: &[(&str, &str)]) -> Result<Feed> {
+        Feed::read(&tables.iter().map(|(n, t)| (n.to_string(), t.as_bytes())).collect())
+    }
+
+    const STOPS: &str = "stop_id,stop_name,stop_lat,stop_lon\nA,Alpha,35.0,-90.0\nB,Beta,35.0,-89.95\nC,Gamma,35.0,-89.90\n";
+    const ROUTES: &str = "route_id,route_short_name,route_long_name,route_type\nR,50,Poplar,3\n";
+    #[test]
+    fn agencies_share_a_clock_and_service_can_run_on_listed_dates_alone() {
+        let read = |agency| {
+            feed(&[
+                ("agency.txt", agency),
+                ("stops.txt", STOPS),
+                ("routes.txt", ROUTES),
+                ("calendar_dates.txt", "service_id,date,exception_type\nH,20260926,1\nH,20270403,1\n"),
+                ("trips.txt", "route_id,service_id,trip_id\nR,H,t1\n"),
+                (
+                    "stop_times.txt",
+                    "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nt1,23:30:00,23:30:00,A,1\nt1,25:15:00,25:15:00,B,2\n",
+                ),
+            ])
+        };
+        let f = read("agency_name,agency_timezone\nA,Pacific/Auckland\nB,Pacific/Auckland\n").unwrap();
+        assert!(f.losses().is_empty());
+        assert!(f.services[0].runs(Date::parse("20260926").unwrap()));
+        assert!(!f.services[0].runs(Date::parse("20260927").unwrap()));
+        // The previous service day's 25:15 is 01:15 local on either side of the change.
+        for (date, arrival) in [("20260927", 8100), ("20270404", 900)] {
+            let day = crate::network::transit::timetable::Timetable::new(&f, Date::parse(date).unwrap()).unwrap();
+            assert_eq!(day.running, 0);
+            assert_eq!(day.times_of(0).last().unwrap().0, arrival);
+        }
+        let err = read("agency_name,agency_timezone\nA,Pacific/Auckland\nB,America/Chicago\n").unwrap_err();
+        assert!(err.to_string().contains("share a time zone"));
     }
 }

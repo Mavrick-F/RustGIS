@@ -568,19 +568,15 @@ impl<'n> Router<'n> {
             let Some((r, ride)) = aboard else { return };
             let Some(next) = day.trips.get(r as usize).map(|t| t.next).filter(|n| *n != NONE) else { return };
             let Some(p) = day.trips.get(next as usize).and_then(|t| day.patterns.get(t.pattern as usize)) else { return };
-            let mut news = false;
             for (&(stop, open), &(at, _)) in day.stops_of(p).iter().zip(day.times_of(next)).skip(1) {
                 if at > limit {
                     return;
                 }
                 if open & 2 != 0 {
-                    news |= self.reach(stop, at, ride, reached);
+                    self.reach(stop, at, ride, reached);
                 }
             }
-            // Reached no sooner anywhere: nor will the trip after it.
-            if !news {
-                return;
-            }
+            // Staying aboard can still reach a later stop without a transfer.
             aboard = Some((next, ride));
         }
     }
@@ -1046,6 +1042,8 @@ mod tests {
             let j = go(&net, &day(&net, date), -90.0, -89.95, "0:05").unwrap();
             assert_eq!(j.rides(), usize::from(runs), "{date}");
         }
+        let late = network("route_id,service_id,trip_id\nR,W,t1\n", &times.replace("24:", "48:"), &[], Rules::default());
+        assert_eq!(go(&late, &day(&late, "20250223"), -90.0, -89.95, "0:05").unwrap().rides(), 1);
         // And late in the evening the same trip is reached as the day's own.
         let j = go(&net, &day(&net, "20250218"), -90.0, -89.95, "23:50").unwrap();
         assert_eq!(j.arrive, 24 * 3600 + 20 * 60);
@@ -1076,6 +1074,29 @@ mod tests {
     }
 
     #[test]
+    fn later_vehicle_can_continue_even_if_another_reached_its_intermediate_stops_first() {
+        let times = "trip_id,arrival_time,departure_time,stop_id,stop_sequence
+early,8:01,8:01,A,1
+early,8:05,8:05,B,2
+fast,8:01,8:01,A,1
+fast,8:08,8:08,C,2
+start,8:02,8:02,A,1
+start,8:06,8:06,B,2
+mid,8:06,8:06,B,1
+mid,8:09,8:09,C,2
+end,8:09,8:09,C,1
+end,8:15,8:15,E,2";
+        let trips = "route_id,service_id,trip_id,block_id
+R,W,early,
+R,W,fast,
+R,W,start,7
+R,W,mid,7
+R,W,end,7";
+        let net = network(trips, times, &[], Rules { rides: 1, ..Rules::default() });
+        assert_eq!(go(&net, &day(&net, "20250218"), -90.0, -89.95, "8:00").unwrap().arrive, 8 * 3600 + 900);
+    }
+
+    #[test]
     fn riders_stay_aboard_as_the_vehicle_goes_on() {
         let times = "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
             t1,8:05:00,8:05:00,A,1\nt1,8:15:00,8:15:00,C,2\nt2,8:16:00,8:16:00,C,1\nt2,8:20:00,8:20:00,E,2\n";
@@ -1100,6 +1121,13 @@ mod tests {
             go(&net, &d, -90.0, -89.95, at).unwrap()
         };
         let h = |m: i32| 8 * 3600 + m * 60;
+        let dense = network(
+            trips,
+            times,
+            &[("frequencies.txt", "trip_id,start_time,end_time,headway_secs,exact_times\nt1,00:00:00,24:00:00,10,1\n")],
+            Rules::default(),
+        );
+        assert!(Timetable::new(&dense.feed, Date::parse("20250218").unwrap()).is_err());
         // Exactly at 8:00, 8:20 and 8:40.
         assert_eq!(run("1", 1.0, "8:05").arrive, h(30));
         assert_eq!(run("1", 1.0, "8:41").rides(), 0);

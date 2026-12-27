@@ -12,7 +12,7 @@ pub fn supports(id: &str) -> bool {
 }
 
 type Layers = HashMap<String, (Dataset, Vec<usize>)>;
-type Request = (String, Value, Layers);
+type Request = (String, Value, Layers, Option<Crs>);
 type Reply = (bool, Dataset, Vec<String>, Vec<(String, String)>);
 
 /// Stop serialization before an oversized layer can consume the whole Wasm heap.
@@ -59,7 +59,7 @@ pub fn start(s: &mut Session, tool: &str, params: &Value) -> Result<(u64, Vec<u8
             }
         }
         let (said, lost) = inputs.said();
-        Ok((encode((spec.id, resolved, layers))?, full_ids(&inputs.loaded), said, lost))
+        Ok((encode((spec.id, resolved, layers, inputs.snap.project))?, full_ids(&inputs.loaded), said, lost))
     })?;
     let id = register_run(s, spec, resolved, params, &continuation, (ids, said, lost));
     Ok((id, packet))
@@ -83,11 +83,19 @@ impl<F: Fn(&str, &str) -> Option<(u64, Box<dyn FileReader>)>> Inputs for Snapsho
 
 /// Called in the worker, with access only to files attached to this request.
 pub fn execute(packet: &[u8], open: impl Fn(&str, &str) -> Option<(u64, Box<dyn FileReader>)>) -> Result<Vec<u8>, String> {
-    let (id, params, layers): Request = serde_json::from_slice(packet).map_err(|e| e.to_string())?;
+    let (id, params, layers, project): Request = serde_json::from_slice(packet).map_err(|e| e.to_string())?;
     if !supports(&id) {
         return Err("unsupported worker tool".into());
     }
-    let result = rustgis_analysis::run(&id, &SnapshotFiles { layers, open }, &params)?;
+    let mut result = rustgis_analysis::run(&id, &SnapshotFiles { layers, open }, &params)?;
+    // Like MapInputs::hold_in_work, keep geographic data and explain a failed conversion.
+    if let Output::Layer(ds) = &mut result.output
+        && let Some(p) = project.filter(|c| *c != Crs::LonLat && !c.is_geocentric())
+        && ds.held_in == Crs::LonLat
+        && let Err(reason) = ds.hold_as(p, Some(p))
+    {
+        result.messages.push(format!("{} is kept in longitude/latitude, not the project's {}: {reason}", ds.name, p.label()));
+    }
     let (table, data) = match result.output {
         Output::Layer(d) => (false, d),
         Output::Table(d) => (true, d),

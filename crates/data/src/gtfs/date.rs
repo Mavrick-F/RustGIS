@@ -83,7 +83,7 @@ pub enum Clocks {
     /// The United States and Canada since 2007: the second Sunday of March to the first of November.
     NorthAmerica,
     /// Europe since 1996: the last Sunday of March to the last of October.
-    Europe,
+    Europe(i32),
     /// Mainland New Zealand since September 2007. The summer crosses New Year.
     NewZealand,
     /// A zone whose rule isn't known here, taken as unchanging.
@@ -136,7 +136,12 @@ impl Clocks {
         ) {
             Clocks::Fixed
         } else if zone.starts_with("Europe/") && !matches!(zone, "Europe/Moscow" | "Europe/Istanbul" | "Europe/Minsk") {
-            Clocks::Europe
+            Clocks::Europe(match zone {
+                "Europe/London" | "Europe/Dublin" | "Europe/Lisbon" | "Europe/Guernsey" | "Europe/Jersey" | "Europe/Isle_of_Man" => 1,
+                "Europe/Helsinki" | "Europe/Athens" | "Europe/Tallinn" | "Europe/Riga" | "Europe/Vilnius" | "Europe/Bucharest"
+                | "Europe/Sofia" | "Europe/Kyiv" | "Europe/Kiev" | "Europe/Chisinau" | "Europe/Mariehamn" => 3,
+                _ => 2,
+            })
         } else {
             Clocks::Unknown
         }
@@ -148,7 +153,7 @@ impl Clocks {
         let (from, to) = match self {
             Clocks::NorthAmerica => (sunday(year, 3, 2), sunday(year, 11, 1)),
             Clocks::NewZealand => (sunday(year, 9, 0), sunday(year, 4, 1)),
-            Clocks::Europe => (sunday(year, 3, 0), sunday(year, 10, 0)),
+            Clocks::Europe(_) => (sunday(year, 3, 0), sunday(year, 10, 0)),
             Clocks::Fixed | Clocks::Unknown => return false,
         };
         from.zip(to).is_some_and(|(from, to)| if from > to { day >= from || day < to } else { day >= from && day < to })
@@ -164,9 +169,13 @@ impl Clocks {
     /// before the clocks change, on the day they do.
     pub fn at(self, day: Date, time_of_day: i32) -> i32 {
         let hour = |d: Date| i32::from(self.forward(d)) * 3600;
-        // Before the change (2 am; 1 am UTC in Europe, 2 or 3 am on most of its clocks) the clocks
-        // still show the day before's time.
-        if time_of_day < 2 * 3600 { time_of_day + hour(day) - hour(day.plus(-1)) } else { time_of_day }
+        // Use the pre-transition wall clock. In the repeated hour take the first occurrence.
+        let change = match self {
+            Self::Europe(h) => h + i32::from(self.forward(day.plus(-1))),
+            Self::NewZealand if self.forward(day.plus(-1)) => 3,
+            _ => 2,
+        };
+        if time_of_day < change * 3600 { time_of_day + hour(day) - hour(day.plus(-1)) } else { time_of_day }
     }
 }
 
@@ -205,6 +214,7 @@ mod tests {
 
     #[test]
     fn clocks_change_on_the_right_sundays() {
+        assert_eq!(Clocks::of("Europe/Helsinki").at(day("20250330"), 9000), 12600);
         let day = |t: &str| Date::parse(t).unwrap();
         let us = Clocks::of("America/Chicago");
         assert_eq!(us, Clocks::NorthAmerica);

@@ -441,13 +441,47 @@ impl Walk {
             let shape = self.shape_of(e);
             let total: f64 = shape.windows(2).map(|w| if let &[p, q] = w { flat_m(p, q) } else { 0.0 }).sum();
             let ratio = if total > 0.0 { f64::from(e.metres) / total } else { 0.0 };
-            let when = |along: f64| search.on(self, e, i as u32, along as f32, pace);
-            let mut along = 0.0;
-            for w in shape.windows(2) {
-                let &[p, q] = w else { continue };
-                let next = along + flat_m(p, q) * ratio;
-                each(degrees(p), when(along), degrees(q), when(next));
-                along = next;
+            // Emit each reachable interval independently. Surface takes their minimum,
+            // so opposite fronts cannot bridge an unreachable gap.
+            let mut emit = |start: f32, time: f32, until: f32, forward: bool| {
+                let speed = 1.0 / pace.seconds(e, 1.0);
+                if !time.is_finite() || until <= time || e.metres <= 0.0 {
+                    return;
+                }
+                let length = (until - time) * speed;
+                let (lo, hi) = if forward { (start, (start + length).min(e.metres)) } else { ((start - length).max(0.0), start) };
+                let mut along = 0.0;
+                for w in shape.windows(2) {
+                    let &[p, q] = w else { continue };
+                    let next = along + flat_m(p, q) * ratio;
+                    let x = along.max(f64::from(lo));
+                    let y = next.min(f64::from(hi));
+                    if x < y {
+                        let (p, q) = (degrees(p), degrees(q));
+                        let point = |at: f64| {
+                            let r = (at - along) / (next - along);
+                            Coord::new(p.x + r * (q.x - p.x), p.y + r * (q.y - p.y))
+                        };
+                        let at = |d: f64| time + pace.seconds(e, (d as f32 - start).abs());
+                        each(point(x), at(x), point(y), at(y));
+                    }
+                    along = next;
+                }
+            };
+            for (forward, node, heading, start) in [(true, e.from, e.leaves, 0.0), (false, e.to, e.arrives.wrapping_add(128), e.metres)] {
+                if e.open & (if forward != search.back { 1 } else { 2 }) == 0 {
+                    continue;
+                }
+                let signals = self.signals.get(node as usize).copied().unwrap_or(false);
+                let private = if e.private == NONE { None } else { self.private_slot(node) };
+                for slot in [Some(node), private].into_iter().flatten() {
+                    for l in search.arrivals(slot) {
+                        emit(start, l.time + pace.junction(signals, l.heading, heading), l.until, forward);
+                    }
+                }
+                for (_, seed) in own {
+                    emit(seed.link.along, seed.time + pace.off(&seed.link), seed.until, forward)
+                }
             }
         }
     }
@@ -571,6 +605,7 @@ pub struct Seed {
 /// How a node is reached.
 #[derive(Clone, Copy, Debug)]
 struct Label {
+    home: u32,
     /// When, and until when the walk may go on.
     time: f32,
     until: f32,
@@ -578,7 +613,7 @@ struct Label {
     heading: Option<u8>,
 }
 
-const UNREACHED: Label = Label { time: f32::INFINITY, until: 0.0, heading: None };
+const UNREACHED: Label = Label { home: NONE, time: f32::INFINITY, until: 0.0, heading: None };
 
 /// A search's state, reused from one to the next: each clears only what the last one reached.
 pub struct Search {
@@ -590,8 +625,9 @@ pub struct Search {
     heap: BinaryHeap<Reverse<u64>>,
     /// The seeds, by edge.
     seeds: Vec<(u32, Seed)>,
-    /// The pieces of private drives that seeds lie on, which are left freely.
-    homes: Vec<u32>,
+    // Only nodes with competing deadlines or private access need more than one label.
+    extra: std::collections::HashMap<u32, Vec<Label>>,
+    added: usize,
     /// Whether the last search walked against the network ([`Search::run`]).
     back: bool,
 }
@@ -605,7 +641,8 @@ impl Search {
             touched: Vec::new(),
             heap: BinaryHeap::new(),
             seeds: Vec::new(),
-            homes: Vec::new(),
+            extra: Default::default(),
+            added: 0,
             back: false,
         }
     }
@@ -625,29 +662,46 @@ impl Search {
         walk.private_slot(node).map_or(free, |slot| free.min(self.label(slot).time))
     }
 
-    fn improve(&mut self, slot: u32, time: f32, until: f32, heading: Option<u8>) {
-        let Some(l) = self.labels.get_mut(slot as usize) else { return };
-        if time < l.time && time <= until {
-            if l.time.is_infinite() {
-                self.touched.push(slot);
-            }
-            *l = Label { time, until, heading };
-            // Times are never negative, so their bits sort as they do.
-            self.heap.push(Reverse(u64::from(time.to_bits()) << 32 | u64::from(slot)));
-        }
+    fn arrivals(&self, slot: u32) -> impl Iterator<Item = Label> + '_ {
+        std::iter::once(self.label(slot)).chain(self.extra.get(&slot).into_iter().flatten().copied())
     }
 
-    /// Whether a drive may be walked through: it is no one's, or a seed lies on it.
-    fn is_free(&self, edge: &Edge) -> bool {
-        edge.private == NONE || self.homes.binary_search(&edge.private).is_ok()
+    fn improve(&mut self, slot: u32, time: f32, until: f32, heading: Option<u8>, home: u32) -> Result<()> {
+        if time > until {
+            return Ok(());
+        }
+        let candidate = Label { time, until, heading, home };
+        let dominates = |a: Label, b: Label| a.time <= b.time && a.until >= b.until && (a.home == b.home || b.home == NONE);
+        let Some(first) = self.labels.get_mut(slot as usize) else { return Ok(()) };
+        if dominates(*first, candidate) {
+            return Ok(());
+        }
+        if first.time.is_infinite() {
+            self.touched.push(slot);
+            *first = candidate;
+        } else if dominates(candidate, *first) {
+            *first = candidate;
+        } else {
+            let others = self.extra.entry(slot).or_default();
+            if others.iter().any(|&l| dominates(l, candidate)) {
+                return Ok(());
+            }
+            if self.added >= self.labels.len().saturating_mul(4).max(4096) {
+                return Err(too_large());
+            }
+            self.added += 1;
+            others.retain(|&l| !dominates(candidate, l));
+            if time < first.time { others.push(std::mem::replace(first, candidate)) } else { others.push(candidate) }
+        }
+        self.heap.push(Reverse(u64::from(time.to_bits()) << 32 | u64::from(slot)));
+        Ok(())
     }
 
     /// Walks from every seed at once until `limit`; `back` walks the network against its one-way
     /// paths, for the time *to* a place instead of from it.
     ///
-    /// Where two seeds' walks meet, the one there first goes on, even if the other could walk
-    /// further before its own `until`. What a turn costs is taken into account along the way found,
-    /// not in finding another way with fewer turns.
+    /// Later arrivals can walk on when their budget expires later. Turn penalties
+    /// are evaluated along the chosen route, without optimizing over headings.
     pub fn run(&mut self, walk: &Walk, seeds: &[Seed], pace: Pace, limit: f32, back: bool) -> Result<()> {
         crate::control::check()?;
         self.back = back;
@@ -660,10 +714,8 @@ impl Search {
         self.seeds.clear();
         self.seeds.extend(seeds.iter().map(|s| (s.link.edge, Seed { time: s.time.max(0.0), ..*s })));
         self.seeds.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.time.total_cmp(&b.1.time)));
-        self.homes.clear();
-        self.homes.extend(self.seeds.iter().filter_map(|(e, _)| walk.edges.get(*e as usize)).map(|e| e.private).filter(|p| *p != NONE));
-        self.homes.sort_unstable();
-        self.homes.dedup();
+        self.extra.clear();
+        self.added = 0;
         let (ahead, behind) = if back { (2, 1) } else { (1, 2) };
         for i in 0..self.seeds.len() {
             let Some(&(e, s)) = self.seeds.get(i) else { break };
@@ -673,7 +725,13 @@ impl Search {
             // direction and heading must not prevent taking another street.
             let remaining = edge.metres - s.link.along;
             if remaining == 0.0 || edge.open & ahead != 0 {
-                self.improve(edge.to, start + pace.seconds(edge, remaining), s.until, (remaining > 0.0).then_some(edge.arrives));
+                self.improve(
+                    edge.to,
+                    start + pace.seconds(edge, remaining),
+                    s.until,
+                    (remaining > 0.0).then_some(edge.arrives),
+                    edge.private,
+                )?;
             }
             if s.link.along == 0.0 || edge.open & behind != 0 {
                 self.improve(
@@ -681,14 +739,16 @@ impl Search {
                     start + pace.seconds(edge, s.link.along),
                     s.until,
                     (s.link.along > 0.0).then_some(edge.leaves.wrapping_add(128)),
-                );
+                    edge.private,
+                )?;
             }
         }
+        let mut popped = 0usize;
         while let Some(Reverse(next)) = self.heap.pop() {
+            popped += 1;
             let (t, slot) = (f32::from_bits((next >> 32) as u32), next as u32);
-            let label = self.label(slot);
-            if t > label.time {
-                continue;
+            if popped.is_multiple_of(1024) {
+                crate::control::check()?;
             }
             if t > limit {
                 break;
@@ -703,27 +763,40 @@ impl Search {
                 slot
             };
             let signals = walk.signals.get(node as usize).copied().unwrap_or(false);
-            for arc in walk.arcs_of(node) {
-                let Some(e) = walk.edges.get(arc.edge as usize) else { continue };
-                // An edge from a node to itself leads nowhere.
-                if e.from == e.to || (locked && e.private == NONE) {
-                    continue;
-                }
-                let along = e.from == node;
-                if e.open & (if along { ahead } else { behind }) == 0 {
-                    continue;
-                }
-                let (leave, arrive) = if along { (e.leaves, e.arrives) } else { (e.arrives.wrapping_add(128), e.leaves.wrapping_add(128)) };
-                let time = t + pace.junction(signals, label.heading, leave) + pace.seconds(e, e.metres);
-                let to = if locked || !self.is_free(e) {
-                    let Some(slot) = walk.private_slot(arc.to) else {
-                        continue;
-                    };
-                    slot
+            for k in 0..=self.extra.get(&slot).map_or(0, Vec::len) {
+                let label = if k == 0 {
+                    self.label(slot)
+                } else if let Some(&l) = self.extra.get(&slot).and_then(|v| v.get(k - 1)) {
+                    l
                 } else {
-                    arc.to
+                    continue;
                 };
-                self.improve(to, time, label.until, Some(arrive));
+                if label.time != t {
+                    continue;
+                }
+                for arc in walk.arcs_of(node) {
+                    let Some(e) = walk.edges.get(arc.edge as usize) else { continue };
+                    // An edge from a node to itself leads nowhere.
+                    if e.from == e.to || (locked && e.private == NONE) {
+                        continue;
+                    }
+                    let along = e.from == node;
+                    if e.open & (if along { ahead } else { behind }) == 0 {
+                        continue;
+                    }
+                    let (leave, arrive) =
+                        if along { (e.leaves, e.arrives) } else { (e.arrives.wrapping_add(128), e.leaves.wrapping_add(128)) };
+                    let time = t + pace.junction(signals, label.heading, leave) + pace.seconds(e, e.metres);
+                    let to = if locked || (e.private != NONE && e.private != label.home) {
+                        let Some(slot) = walk.private_slot(arc.to) else {
+                            continue;
+                        };
+                        slot
+                    } else {
+                        arc.to
+                    };
+                    self.improve(to, time, label.until, Some(arrive), if locked { NONE } else { label.home })?;
+                }
             }
         }
         Ok(())
@@ -766,10 +839,11 @@ impl Search {
             }
             let signals = walk.signals.get(node as usize).copied().unwrap_or(false);
             for slot in [Some(node), private].into_iter().flatten() {
-                let l = self.label(slot);
-                let t = l.time + pace.junction(signals, l.heading, leave) + pace.seconds(edge, metres);
-                if t <= l.until {
-                    best = best.min(t);
+                for l in self.arrivals(slot) {
+                    let t = l.time + pace.junction(signals, l.heading, leave) + pace.seconds(edge, metres);
+                    if t <= l.until {
+                        best = best.min(t);
+                    }
                 }
             }
         }
@@ -902,6 +976,21 @@ mod tests {
         }
         s.run(&w, &[from(&w, b.x, b.y)], pace, 300.0, false).unwrap();
         assert!(s.at(&w, &w.link(c, 1.0).unwrap(), pace).is_infinite());
+    }
+
+    #[test]
+    fn an_interior_seed_reaches_part_of_a_long_edge() {
+        let w = square();
+        let mut s = Search::new(&w);
+        let seed = Seed { until: 60.0, ..from(&w, -89.9975, 35.0) };
+        s.run(&w, &[seed], LEVEL, 60.0, false).unwrap();
+        let mut length = 0.0;
+        w.reached(&s, LEVEL, |a, _, b, _| length += wgs84_distance_m(a, b));
+        assert!((length - 120.0).abs() < 1.0, "{length}");
+        let early = Seed { until: 20.0, ..from(&w, -90.0, 35.0) };
+        let late = Seed { time: 10.0, until: 1500.0, ..early };
+        s.run(&w, &[early, late], LEVEL, 1500.0, false).unwrap();
+        assert!(s.at(&w, &from(&w, -90.0, 35.009).link, LEVEL).is_finite());
     }
 
     #[test]

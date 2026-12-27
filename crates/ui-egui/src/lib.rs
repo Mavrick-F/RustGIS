@@ -3843,9 +3843,13 @@ impl RustGisApp {
         }
         #[cfg(target_arch = "wasm32")]
         if let Some(name) = name.strip_prefix(WORKER_PICK) {
-            if let Some((_, key)) = self.ui.pending_tool_file.take().filter(|(t, _)| self.gp.tool == Some(*t))
+            if let Some((request, name)) = name.split_once('/')
+                && let Some((serial, param)) = request.split_once(':')
+                && let Some((&key, &expected)) = self.gp.requests.get_key_value(param)
+                && serial.parse::<u64>().ok() == Some(expected)
                 && let Ok(token) = <[u8; 4]>::try_from(bytes)
             {
+                self.gp.requests.remove(key);
                 self.gp.handles.insert(key, u32::from_le_bytes(token));
                 self.gp.values.insert(key, name.to_string());
             }
@@ -6446,7 +6450,7 @@ impl RustGisApp {
         let here = (self.gp.tool_run.as_ref().filter(|job| own(job.recording) && !job.control.is_cancelled()).map(|job| name(job.tool)))
             .or_else(|| self.workflow.job.as_ref().and_then(|job| job.recorded_name(self)));
         #[cfg(target_arch = "wasm32")]
-        let here = None;
+        let here = self.gp.worker.as_ref().filter(|job| own(job.recording)).map(|job| name(job.tool));
         here.or(plugin)
     }
 

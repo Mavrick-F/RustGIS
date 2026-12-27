@@ -3458,10 +3458,10 @@ fn toolbox_levels(
 // Geoprocessing
 
 #[cfg(target_arch = "wasm32")]
-struct WorkerRun {
-    recording: Option<u64>,
+pub(crate) struct WorkerRun {
+    pub(crate) recording: Option<u64>,
     id: u64,
-    tool: &'static str,
+    pub(crate) tool: &'static str,
     output: crate::Slot<Result<Vec<u8>, String>>,
     progress: crate::Slot<String>,
 }
@@ -3471,7 +3471,11 @@ pub struct GpForm {
     #[cfg(target_arch = "wasm32")]
     pub(crate) handles: HashMap<&'static str, u32>,
     #[cfg(target_arch = "wasm32")]
-    worker: Option<WorkerRun>,
+    pub(crate) worker: Option<WorkerRun>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) requests: HashMap<&'static str, u64>,
+    #[cfg(target_arch = "wasm32")]
+    serial: u64,
     pub tool: Option<&'static str>,
     pub values: HashMap<&'static str, String>,
     /// The standalone table picked for an input, by its id (names can repeat); the input's value
@@ -3962,7 +3966,10 @@ impl GpForm {
         self.tables.clear();
         self.files.clear();
         #[cfg(target_arch = "wasm32")]
-        self.handles.clear();
+        {
+            self.handles.clear();
+            self.requests.clear();
+        }
         self.drafts.clear();
         self.last = None;
         let Some(spec) = tool.and_then(rustgis_engine::analysis::tool) else { return };
@@ -3976,7 +3983,9 @@ impl GpForm {
                 | ParamKind::LineLayer
                 | ParamKind::RasterLayer
                 | ParamKind::VectorLayer
-                    if (external || matches!(spec.id, "lidarGrid" | "traceNetwork")) && !p.required =>
+                    if (external
+                        || matches!(spec.id, "lidarGrid" | "traceNetwork" | "streetsFromOsm" | "transitAccess" | "serviceArea"))
+                        && !p.required =>
                 {
                     // A layer it names as its default is what a run without one uses (the
                     // default is filled in then): shown, so the form runs with what it shows.
@@ -5110,7 +5119,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     .width(ui.available_width() - 4.0)
                     .show_ui(ui, |ui| {
                         // An external tool's optional layer, once picked, can be left out again.
-                        if rustgis_engine::analysis::is_external(spec)
+                        if (rustgis_engine::analysis::is_external(spec)
+                            || matches!(spec.id, "streetsFromOsm" | "transitAccess" | "serviceArea"))
                             && no_layer_offered(p)
                             && ui.selectable_label(cur.is_empty(), "—").clicked()
                         {
@@ -5516,15 +5526,17 @@ fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, la
     let _ = label;
     let exts = decl.map(|d| d.extensions).unwrap_or_default();
     if let Some(open) = &app.services.open_async {
-        app.ui.pending_tool_file = Some((tool, param));
         if let Some(snapshot) = &app.services.open_options {
             snapshot(&app.ui);
         }
         #[cfg(target_arch = "wasm32")]
         if app.services.analysis_run.is_some() && rustgis_engine::cmd::gp::worker::supports(tool) {
-            open(&format!("{}@{param}", crate::TOOL_FILE_PURPOSE));
+            app.gp.serial = app.gp.serial.wrapping_add(1);
+            app.gp.requests.insert(param, app.gp.serial);
+            open(&format!("{}@{}:{param}", crate::TOOL_FILE_PURPOSE, app.gp.serial));
             return;
         }
+        app.ui.pending_tool_file = Some((tool, param));
         open(&format!("{}{}", crate::TOOL_FILE_PURPOSE, exts.join(",")));
         return;
     }

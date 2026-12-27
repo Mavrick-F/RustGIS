@@ -6,14 +6,13 @@
 
 use std::collections::HashMap;
 
-use rustgis_data::loss::{LossCode, LossMessage};
-use rustgis_data::{DataError, Result};
+use crate::loss::{LossCode, LossMessage};
+use crate::{DataError, Result};
 use rustgis_geom::Coord;
 
-use crate::network::transit::date::{Clocks, Date};
+pub mod date;
+use date::{Clocks, Date};
 
-/// The most stop times read: about 24 bytes each, some ten times New York City's subway and buses.
-const MAX_STOP_TIMES: usize = if cfg!(target_arch = "wasm32") { 6_000_000 } else { 200_000_000 };
 /// The latest time of day read: a trip that runs for a week.
 const MAX_TIME: i32 = 7 * 86_400;
 const UNTIMED: i32 = -1;
@@ -43,7 +42,7 @@ pub struct Stop {
     /// GTFS's `location_type`: 0 for a stop or platform, 1 for a station.
     pub kind: u8,
     /// The station has explicit internal paths, possibly one-way.
-    pub(crate) has_pathways: bool,
+    pub has_pathways: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,7 +51,7 @@ pub struct Route {
     /// What riders call it: its short name, or its long one.
     pub name: String,
     /// GTFS's `route_type` (3 is a bus).
-    pub kind: u16,
+    pub kind: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,7 +148,7 @@ pub struct Skipped {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Pathway {
+pub struct Pathway {
     pub from: u32,
     pub to: u32,
     pub both: bool,
@@ -172,7 +171,7 @@ pub struct Feed {
     pub services: Vec<Service>,
     pub frequencies: Vec<Frequency>,
     pub skipped: Skipped,
-    pub(crate) pathways: Vec<Pathway>,
+    pub pathways: Vec<Pathway>,
 }
 
 /// A table's rows, read by column name.
@@ -201,7 +200,7 @@ impl<'a> Table<'a> {
         loop {
             n += 1;
             if n.is_multiple_of(4096) {
-                crate::control::check()?;
+                crate::progress::check()?;
             }
             match self.rows.read_byte_record(&mut record) {
                 Ok(true) => row(&Row(&record)),
@@ -260,7 +259,7 @@ impl Feed {
     /// Reads a GTFS zip. The tables may lie in a folder inside it.
     pub fn read_zip(bytes: &[u8]) -> Result<Feed> {
         let base = |name: &str| name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
-        let files = rustgis_data::zip::streams(bytes, |name| TABLES.contains(&base(name).as_str()) && !name.starts_with("__MACOSX"))
+        let files = crate::zip::streams(bytes, |name| TABLES.contains(&base(name).as_str()) && !name.starts_with("__MACOSX"))
             .map_err(|e| DataError::Format(format!("not a readable GTFS zip: {e}")))?;
         let mut tables = HashMap::new();
         for entry in files {
@@ -307,7 +306,7 @@ impl Feed {
                 ["from_stop_id", "to_stop_id", "pathway_mode", "is_bidirectional", "length", "traversal_time", "stair_count"]
                     .map(|n| t.column(n));
             let bad = std::cell::Cell::new(0);
-            let limit = rustgis_data::memory::planned(100_000, 2_000_000, 160);
+            let limit = crate::memory::planned(100_000, 2_000_000, 160);
             t.each(
                 |r| {
                     let parse = || {
@@ -384,7 +383,7 @@ impl Feed {
                 |r| {
                     let name = if r.text(short).is_empty() { r.owned(long) } else { r.owned(short) };
                     route_ids.entry(r.owned(id)).or_insert_with(|| {
-                        feed.routes.push(Route { id: r.owned(id), name, kind: r.text(kind).parse().unwrap_or(3) });
+                        feed.routes.push(Route { id: r.owned(id), name, kind: r.text(kind).parse().ok() });
                         feed.routes.len() as u32 - 1
                     });
                 },
@@ -474,7 +473,16 @@ impl Feed {
                 let place = r.text(lon).parse::<f64>().ok().zip(r.text(lat).parse::<f64>().ok()).map(|(x, y)| Coord::new(x, y));
                 // A feed with no place for a stop often writes 0, 0.
                 let place = place.filter(|c| c.is_finite() && c.x.abs() <= 180.0 && c.y.abs() <= 90.0 && (c.x != 0.0 || c.y != 0.0));
-                let kind = r.text(kind).parse().unwrap_or(0u8);
+                let kind = match r.text(kind) {
+                    "" => 0,
+                    s => match s.parse::<u8>() {
+                        Ok(k @ 0..=4) => k,
+                        _ => {
+                            bad.set(bad.get() + 1);
+                            return;
+                        }
+                    },
+                };
                 let place = place.or_else(|| matches!(kind, 3 | 4).then_some(Coord::new(f64::NAN, f64::NAN)));
                 let (Some(place), false) = (place, r.text(id).is_empty() || ids.contains_key(r.text(id))) else {
                     // Generic nodes and boarding areas (3, 4) needn't have a place, and no trip calls there.
@@ -570,6 +578,7 @@ impl Feed {
         let mut seen = vec![false; self.trips.len()];
         let mut interleaved = false;
         let mut total = 0;
+        let max_stop_times = if cfg!(target_arch = "wasm32") { 6_000_000 } else { crate::memory::planned(100_000, 200_000_000, 48) };
         let mut dropped = 0;
         let c =
             ["trip_id", "stop_id", "stop_sequence", "arrival_time", "departure_time", "pickup_type", "drop_off_type"].map(|n| t.column(n));
@@ -600,7 +609,7 @@ impl Feed {
                     bad.set(bad.get() + 1);
                     return;
                 };
-                if total >= MAX_STOP_TIMES {
+                if total >= max_stop_times {
                     over.set(true);
                     return;
                 }
@@ -627,7 +636,7 @@ impl Feed {
             || bad.set(bad.get() + 1),
         )?;
         if over.get() {
-            return Err(DataError::Format(format!("the GTFS feed has more than {MAX_STOP_TIMES} stop times: use a smaller feed")));
+            return Err(DataError::Format(format!("the GTFS feed has more than {max_stop_times} stop times: use a smaller feed")));
         }
         if interleaved {
             return Ok(false);
@@ -708,7 +717,11 @@ impl Feed {
                 out.push(LossMessage { code, text: format!("GTFS: {n} {text}") });
             }
         };
-        say(s.stops, LossCode::DroppedFeature, "stop(s) with no usable place, a missing id or an id already used, were left out");
+        say(
+            s.stops,
+            LossCode::DroppedFeature,
+            "stop(s) with an invalid location type, no usable place, a missing id or an id already used, were left out",
+        );
         say(s.trips, LossCode::DroppedFeature, "trip(s) with no known route, service or two usable calls were left out");
         say(s.calls, LossCode::DroppedFeature, "stop time(s) of unknown trips or stops, or with unusable times, were left out");
         say(s.calendars, LossCode::DroppedFeature, "calendar row(s) that can't be read were left out");
@@ -718,6 +731,7 @@ impl Feed {
             LossCode::ApproximatedTravelTime,
             "station pathway time(s) estimated from length, steps, coordinates or a default distance",
         );
+        say(s.interpolated, LossCode::ApproximatedTravelTime, "stop time(s) interpolated between scheduled calls");
         say(s.frequencies, LossCode::DroppedFeature, "frequency row(s) that can't be read were left out");
         if self.clocks() == Clocks::Unknown && self.calls.iter().any(|c| c.arrive >= 86_400) {
             let text = format!(
@@ -755,11 +769,11 @@ fn fill_times(calls: &mut [Call], untimed: i32) -> u64 {
 mod tests {
     use super::*;
 
-    pub(crate) fn feed(tables: &[(&str, &str)]) -> Result<Feed> {
+    fn feed(tables: &[(&str, &str)]) -> Result<Feed> {
         Feed::read(&tables.iter().map(|(n, t)| (n.to_string(), t.as_bytes())).collect())
     }
 
-    pub(crate) const STOPS: &str = "stop_id,stop_name,stop_lat,stop_lon\nA,Alpha,35.0,-90.0\nB,Beta,35.0,-89.95\nC,Gamma,35.0,-89.90\n";
+    const STOPS: &str = "stop_id,stop_name,stop_lat,stop_lon\nA,Alpha,35.0,-90.0\nB,Beta,35.0,-89.95\nC,Gamma,35.0,-89.90\n";
     const ROUTES: &str = "route_id,route_short_name,route_long_name,route_type\nR,50,Poplar,3\n";
     const CALENDAR: &str =
         "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nW,1,1,1,1,1,0,0,20250201,20250331\n";
@@ -802,35 +816,6 @@ mod tests {
     }
 
     #[test]
-    fn agencies_share_a_clock_and_service_can_run_on_listed_dates_alone() {
-        let read = |agency| {
-            feed(&[
-                ("agency.txt", agency),
-                ("stops.txt", STOPS),
-                ("routes.txt", ROUTES),
-                ("calendar_dates.txt", "service_id,date,exception_type\nH,20260926,1\nH,20270403,1\n"),
-                ("trips.txt", "route_id,service_id,trip_id\nR,H,t1\n"),
-                (
-                    "stop_times.txt",
-                    "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nt1,23:30:00,23:30:00,A,1\nt1,25:15:00,25:15:00,B,2\n",
-                ),
-            ])
-        };
-        let f = read("agency_name,agency_timezone\nA,Pacific/Auckland\nB,Pacific/Auckland\n").unwrap();
-        assert!(f.losses().is_empty());
-        assert!(f.services[0].runs(Date::parse("20260926").unwrap()));
-        assert!(!f.services[0].runs(Date::parse("20260927").unwrap()));
-        // The previous service day's 25:15 is 01:15 local on either side of the change.
-        for (date, arrival) in [("20260927", 8100), ("20270404", 900)] {
-            let day = crate::network::transit::timetable::Timetable::new(&f, Date::parse(date).unwrap()).unwrap();
-            assert_eq!(day.running, 0);
-            assert_eq!(day.times_of(0).last().unwrap().0, arrival);
-        }
-        let err = read("agency_name,agency_timezone\nA,Pacific/Auckland\nB,America/Chicago\n").unwrap_err();
-        assert!(err.to_string().contains("share a time zone"));
-    }
-
-    #[test]
     fn calendars_with_exceptions() {
         let f = feed(&[
             ("agency.txt", "agency_id,agency_name,agency_timezone\n1,MATA,America/Chicago\n"),
@@ -867,6 +852,9 @@ mod tests {
         let grouped = read("a,8:12:00,,C,4\nb,9:00:00,,B,1\nb,9:05:00,,A,2\n");
         let mixed = read("b,9:00:00,,B,1\na,8:12:00,,C,4\nb,9:05:00,,A,2\n");
         assert_eq!(mixed.skipped.interpolated, 1);
+        assert!(
+            mixed.losses().iter().any(|l| l.code == LossCode::ApproximatedTravelTime && l.text.contains("1 stop time(s) interpolated"))
+        );
         assert_eq!(mixed.skipped, grouped.skipped);
         assert_eq!(mixed.calls, grouped.calls);
         assert_eq!(mixed.trips, grouped.trips);
@@ -899,7 +887,7 @@ mod tests {
         );
         // Leave the checksum check beyond the CSV header and first read window.
         times.push_str(&"\n".repeat(150_000));
-        let mut archive = rustgis_data::zip::write(&[
+        let mut archive = crate::zip::write(&[
             ("stops.txt".into(), STOPS.as_bytes().to_vec()),
             ("routes.txt".into(), ROUTES.as_bytes().to_vec()),
             ("calendar.txt".into(), CALENDAR.as_bytes().to_vec()),
@@ -931,11 +919,11 @@ mod tests {
             assert!(e.contains("GTFS"), "{e}");
         }
         assert!(Feed::read_zip(b"not a zip").is_err());
-        let zip = rustgis_data::zip::write(&tables.map(|(n, t)| (format!("google_transit/{n}"), t.as_bytes().to_vec()))).unwrap();
+        let zip = crate::zip::write(&tables.map(|(n, t)| (format!("google_transit/{n}"), t.as_bytes().to_vec()))).unwrap();
         assert_eq!(Feed::read_zip(&zip).unwrap().trips.len(), 1);
         let mut entries = tables.map(|(n, t)| (format!("first/{n}"), t.as_bytes().to_vec())).to_vec();
         entries.push(("second/STOPS.TXT".into(), STOPS.as_bytes().to_vec()));
-        let mixed = rustgis_data::zip::write(&entries).unwrap();
+        let mixed = crate::zip::write(&entries).unwrap();
         assert!(Feed::read_zip(&mixed).unwrap_err().to_string().contains("more than one GTFS stops.txt"));
         for cut in (0..zip.len()).step_by(7) {
             let _ = Feed::read_zip(&zip[..cut]);

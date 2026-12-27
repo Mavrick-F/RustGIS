@@ -7,14 +7,14 @@ use serde_json::json;
 
 /// A folder with a small extract and feed, removed with it. The extract is a street grid 1 km
 /// a side around 35° N, 90° W; one route crosses it every ten minutes.
-struct Files(std::path::PathBuf);
+pub(super) struct Files(std::path::PathBuf);
 impl Drop for Files {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 impl Files {
-    fn new(name: &str) -> Files {
+    pub(super) fn new(name: &str) -> Files {
         let dir = std::env::temp_dir().join(format!("rustgis-transit-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("town.osm.pbf"), town()).unwrap();
@@ -38,10 +38,10 @@ impl Files {
         std::fs::write(dir.join("feed.zip"), rustgis_data::zip::write(&tables).unwrap()).unwrap();
         Files(dir)
     }
-    fn path(&self, name: &str) -> String {
+    pub(super) fn path(&self, name: &str) -> String {
         self.0.join(name).display().to_string()
     }
-    fn params(&self, more: Json) -> Json {
+    pub(super) fn params(&self, more: Json) -> Json {
         let mut p = json!({"streets": self.path("town.osm.pbf"), "timetable": self.path("feed.zip"), "date": "2025-02-18"});
         for (k, v) in more.as_object().unwrap() {
             p[k] = v.clone();
@@ -121,7 +121,7 @@ fn town() -> Vec<u8> {
     out
 }
 
-fn points(name: &str, at: &[(f64, f64)]) -> Dataset {
+pub(super) fn points(name: &str, at: &[(f64, f64)]) -> Dataset {
     let mut ds = Dataset::new(name, GeometryType::Point, vec![Field::new("jobs", FieldType::Integer)]);
     for (i, &(x, y)) in at.iter().enumerate() {
         ds.push(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Int(10 * (i as i64 + 1))]);
@@ -129,7 +129,7 @@ fn points(name: &str, at: &[(f64, f64)]) -> Dataset {
     ds
 }
 
-fn session(layers: Vec<Dataset>) -> Session {
+pub(super) fn session(layers: Vec<Dataset>) -> Session {
     let mut s = Session::new(crate::Project::default());
     for ds in layers {
         s.map_mut().add_dataset(ds);
