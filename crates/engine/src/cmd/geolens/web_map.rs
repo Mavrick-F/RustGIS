@@ -1337,6 +1337,7 @@ pub(super) fn export_raster(
             r,
             super::style::drawn_band(l, r),
             true,
+            rustgis_data::raster::Compress::Deflate,
             &full,
             "the band the layer draws is published",
         )?,
