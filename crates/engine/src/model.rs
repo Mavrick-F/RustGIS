@@ -552,9 +552,24 @@ pub(crate) fn step_reference(part: &str) -> Option<usize> {
     part.strip_prefix('%').and_then(|n| n.parse().ok())
 }
 
+/// Step substitution sees each whole string before layer lookup trims it
+/// or splits a text list. Keep literals that look like references after
+/// parsing in the tool parameters, where graph execution leaves them alone.
+fn literal_reference(value: &Value, many: bool) -> bool {
+    let literal = |text: &str, split| step_reference(text).is_none() && port_parts(text, split).any(|part| step_reference(part).is_some());
+    match value {
+        Value::String(text) => literal(text, many),
+        Value::Array(items) if many => items.iter().filter_map(Value::as_str).any(|text| literal(text, false)),
+        _ => false,
+    }
+}
+
 /// Text lists use semicolons. Array elements are already separate names.
 /// Leave values of other shapes in the tool parameters for normal validation.
 fn step_parts(value: &Value, many: bool) -> Option<impl Iterator<Item = &str>> {
+    if literal_reference(value, many) {
+        return None;
+    }
     let text = value.as_str();
     let list = value
         .as_array()
@@ -626,7 +641,20 @@ pub fn checked_steps_to_graph(steps: &[ModelStep]) -> Result<ModelGraph, String>
         }
         let node = ModelNode { tool: Some(step.tool.clone()), kind: ModelNodeKind::Tool, ..Default::default() };
         for port in input_ports(&node) {
-            let Some(parts) = step.params.get(port.id).and_then(|v| step_parts(v, port.many)) else { continue };
+            let Some(value) = step.params.get(port.id) else { continue };
+            let Some(parts) = step_parts(value, port.many) else {
+                // A port cannot be partly wired. Leaving a real reference in
+                // the parameters would turn it into a literal during graph Run.
+                if port.many
+                    && value.as_array().is_some_and(|items| items.iter().filter_map(Value::as_str).any(|s| step_reference(s).is_some()))
+                {
+                    return Err(format!(
+                        "model step {} mixes a step reference with inputs that cannot be wired. Run the original steps or rename the literal input before conversion.",
+                        index + 1
+                    ));
+                }
+                continue;
+            };
             for part in parts {
                 match step_reference(part) {
                     Some(n) if !(1..=index).contains(&n) => {
@@ -689,8 +717,9 @@ pub fn graph_to_steps(g: &ModelGraph) -> Vec<ModelStep> {
                 })
                 .collect();
             if !from.is_empty() {
-                // Keep legacy text lists unless a literal name would split.
-                let list = port.many && from.iter().any(|name| name.contains(';'));
+                // The step runner substitutes only whole strings. Joining a
+                // reference with a second name would make it a literal.
+                let list = port.many && from.iter().any(|name| name.contains(';') || (from.len() > 1 && step_reference(name).is_some()));
                 params.insert(port.id.into(), if list { json!(from) } else { json!(from.join(";")) });
             }
         }
@@ -1445,6 +1474,21 @@ pub fn to_file(name: &str, g: &ModelGraph) -> Value {
         file["requires"] = json!(required);
     }
     file
+}
+
+/// Web tools have only steps. A graph input named like a step output
+/// cannot be published as that output without changing the selected data.
+pub(crate) fn check_web_tool_inputs(graph: &ModelGraph) -> Result<(), String> {
+    let wired: HashSet<_> = graph.edges.iter().map(|e| e.from.as_str()).collect();
+    for node in &graph.nodes {
+        if node.kind == ModelNodeKind::Input
+            && wired.contains(node.id.as_str())
+            && let Some(name) = node.layer.as_deref().filter(|name| step_reference(name).is_some())
+        {
+            return Err(format!("Web tools read '{name}' as a step output. Rename the input layer and save the model before sharing it."));
+        }
+    }
+    Ok(())
 }
 
 /// Web tools save only steps and their exposed defaults, with capabilities of those steps.

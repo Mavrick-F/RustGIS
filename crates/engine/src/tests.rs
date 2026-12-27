@@ -34042,6 +34042,44 @@ fn layer_rename_keeps_a_semicolon_name_literal_on_a_many_port() {
 }
 
 #[test]
+fn model_conversion_distinguishes_literal_layer_names_from_step_outputs() {
+    let convert = |inputs: Value| {
+        let steps = [
+            crate::project::ModelStep { tool: "buffer".into(), params: json!({"input":"Cities","distance":10}) },
+            crate::project::ModelStep { tool: "merge".into(), params: json!({"inputs":inputs}) },
+        ];
+        crate::model::checked_steps_to_graph(&steps)
+    };
+    for literal in [json!([" %1 "]), json!("%1;Countries")] {
+        let graph = convert(literal.clone()).unwrap();
+        let merge = graph.nodes.iter().find(|n| n.tool.as_deref() == Some("merge")).unwrap();
+        assert_eq!(merge.params["inputs"], literal);
+        assert!(!graph.edges.iter().any(|e| e.to == merge.id));
+    }
+    assert!(convert(json!([" %1 ", "%1"])).unwrap_err().contains("cannot be wired"));
+    let graph = convert(json!(["%1", "Countries"])).unwrap();
+    let steps = crate::model::graph_to_steps(&graph);
+    assert_eq!(steps[1].params["inputs"], json!(["%1", "Countries"]));
+    let mut s = world();
+    let web = crate::model::to_web_tool_file("Combined", &steps);
+    let imported = s.run("model.import", &json!({"text":web.to_string()})).unwrap();
+    s.run("model.run", &json!({"name":imported["model"]})).unwrap();
+}
+
+#[test]
+fn web_tool_refuses_a_renamed_input_that_would_become_a_step_output() {
+    let mut s = world();
+    let graph = json!({
+        "nodes":[{"id":"i","kind":"input","layer":"Cities"},{"id":"b","kind":"tool","tool":"buffer","params":{"distance":10}}],
+        "edges":[{"from":"i","fromPort":"out","to":"b","toPort":"input"}]
+    });
+    s.run("model.new", &json!({"name":"Zones","graph":graph})).unwrap();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"%1"})).unwrap();
+    let error = s.run("share.webTool", &json!({"model":"Zones"})).unwrap_err();
+    assert!(error.contains("step output"), "{error}");
+}
+
+#[test]
 fn layer_rename_many_port_round_trips_literal_names_in_steps_and_files() {
     let mut s = world();
     let graph = json!({

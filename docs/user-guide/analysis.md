@@ -2812,8 +2812,9 @@ versions, unreadable nodes, connections or steps, and unknown file, graph, node,
 fields are refused. A file containing both a graph and steps is refused rather than choosing one.
 Connections using unknown ports or feeding multiple sources into a single-valued port are refused.
 Connections from inputs with missing or blank layer names are also refused. For connections to tools,
-layer names must have no surrounding whitespace, must not look like numeric step references (`%1`),
-and must not contain semicolons on multi-input ports; these names cannot be preserved in steps.
+layer names must have no surrounding whitespace and must not look like numeric step references
+(`%1`). Before sharing a graph with a wired layer named `%1` as a web tool, rename the layer
+and save the model. A semicolon within a wired name stays part of the name even in Merge.
 Graphs that would lose nodes or connections during import are refused with a count and
 advice to fix the file, leaving the current project unchanged. Supported files and legacy files
 without a version marker continue to import, including repeated sources in multi-input tools such
@@ -2829,6 +2830,11 @@ gives an error and leaves the
 original steps intact. References to a step that is not earlier in the model, or has no layer
 output, also stop graph conversion before data can be dropped. Larger models can still run as
 steps or be shared as a web tool.
+
+In a multi-layer step, use `["%1", "Countries"]` to combine the first output with Countries.
+The text list `"%1;Countries"` names two layers literally. If an array mixes an output reference
+with a padded literal such as `" %1 "`, run it as steps. The Designer refuses that conversion
+because a single port cannot combine a connection with a saved parameter.
 
 The Workflows pane's Models section lists the project's models, and New Model From History turns
 the geoprocessing you've run into one. Models made as steps (`model.new` with `steps`, where `%1`
