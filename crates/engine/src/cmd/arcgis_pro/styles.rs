@@ -134,7 +134,9 @@ fn read(p: &Value, target: Option<GeometryType>) -> Result<Library, String> {
             return Ok(());
         }
         let raw = match row.get(content) {
-            Some(Val::Text(t)) => t.as_bytes(),
+            // Some older libraries include the C string terminator in
+            // SQLite TEXT. Never split at an embedded NUL or trim a ZIP.
+            Some(Val::Text(t)) => t.strip_suffix('\0').unwrap_or(t).as_bytes(),
             Some(Val::Blob(b)) => b.as_slice(),
             _ => &[],
         };

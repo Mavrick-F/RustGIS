@@ -1051,3 +1051,20 @@ fn arcgis_style_linear_ramp_and_unknown_item() {
     assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-symbol");
     assert_eq!(s.project.ramps.last().unwrap().stops(), &[(0., Rgba::rgb(255, 0, 0)), (1., Rgba::rgb(0, 0, 0))]);
 }
+
+#[test]
+fn arcgis_style_accepts_one_text_terminator_without_hiding_trailing_data() {
+    let f = Folder::new("style-terminator");
+    let path = stylx(&f, &["Road", "Corrupt"], 0);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("UPDATE ITEMS SET CONTENT=CONTENT || char(0); UPDATE ITEMS SET CONTENT=CONTENT || 'more' WHERE NAME='Corrupt';")
+        .unwrap();
+    drop(db);
+    let mut s = Session::new(Project::default());
+    let out = s.run("style.addArcgis", &json!({"path":path})).unwrap();
+    assert_eq!(out["added"], 1);
+    assert_eq!(s.project.styles.last().unwrap().name, "Road");
+    assert_eq!(out["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(out["notes"][0]["layer"], "Corrupt");
+    assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-symbol");
+}
