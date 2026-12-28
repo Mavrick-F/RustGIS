@@ -1726,6 +1726,27 @@ fn a_line_layer_is_widened_by_a_field() {
     assert_eq!(saved["requires"], json!([crate::project::SIZE_BY_CAPABILITY, crate::project::LINE_WIDTH_BY_CAPABILITY]));
 }
 
+/// A layer with heights in `EPSG:4979` that 0.13.0 saved without saying what they are in opens with them
+/// above the ellipsoid, and is saved so, with the capability that needs.
+#[test]
+fn a_project_with_unrecorded_3d_heights_opens_with_them_above_the_ellipsoid() {
+    let text = include_str!("../../../schema/fixtures/heights_3d_unrecorded.rgis");
+    assert!(!text.contains("crs_block") && !text.contains("crs-block"));
+    let project = Project::from_json(text).unwrap();
+    let ellipsoidal = Some(rustgis_data::crs_block::CrsBlock::ellipsoidal());
+    let dataset = |p: &Project| p.maps[0].layers[0].dataset.clone();
+    assert_eq!(dataset(&project).crs_block, ellipsoidal);
+    let (text, _) = Session::new(project).project.saved_text(None).unwrap();
+    let saved: Value = serde_json::from_str(&text).unwrap();
+    assert!(saved["requires"].as_array().unwrap().contains(&json!("crs-block")), "{}", saved["requires"]);
+    let mut again = dataset(&Project::from_json(&text).unwrap());
+    assert_eq!(again.crs_block, ellipsoidal);
+    // PROJ 9.9.1, as in `raster::heights`.
+    again.hold_in(rustgis_data::raster::Crs::Epsg(2056)).unwrap();
+    let z = again.features.zm(0).and_then(rustgis_data::Zm::z).unwrap()[0];
+    assert!((z - 550.377863).abs() < 1e-5, "{z}");
+}
+
 /// New mappings name their required reader capability in projects and map/layer items. Removing
 /// the last mapping removes the requirement, so a plain project names none.
 #[test]

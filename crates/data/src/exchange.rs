@@ -94,11 +94,13 @@ pub fn read(gj: &Json, name: &str) -> Result<(Dataset, ReadReport)> {
     let stated =
         gj.get("verticalCrs").filter(|v| !v.is_null()).map(|v| stated(v).map_err(|e| DataError::Format(format!("verticalCrs: {e}"))));
     let stated = stated.transpose()?;
-    let (mut ds, report) = crate::io::read_geojson_measured(&gj.to_string(), name)?;
+    let (mut ds, mut report) = crate::io::read_geojson_measured(&gj.to_string(), name)?;
     if let Some(stated) = stated
         && ds.features.rows().any(crate::has_height)
     {
-        ds.record_vertical(Some(stated));
+        // As a file's: not above an ellipsoid that isn't converted to WGS 84's.
+        let stated = crate::raster::heights::recordable(Some(stated), Some(ds.held_in), &mut report.messages);
+        ds.record_vertical(stated);
     }
     Ok((ds, report))
 }
@@ -322,6 +324,26 @@ mod tests {
             let mut gj = crate::io::to_geojson(&by_code);
             add(&mut gj, &by_code, &by_code, given, ASKED);
             assert_eq!(gj["verticalCrs"], json!(says), "{given:?}");
+        }
+    }
+
+    /// Heights above the ellipsoid of a datum that isn't converted to WGS 84 are recorded as a file's
+    /// are: nothing in CGCS2000's 3D system (`EPSG:4480`), whose code says it, and in an unknown one,
+    /// which is said, in its system in x and y alone. Either is still given in longitude/latitude.
+    #[test]
+    fn heights_above_an_ellipsoid_not_converted_to_wgs84_are_recorded_as_a_files() {
+        use crate::loss::LossCode::DroppedVerticalCrs;
+        for (code, block, losses) in [(4480, None, vec![]), (4490, Some(CrsBlock::unknown()), vec![DroppedVerticalCrs])] {
+            let gj = json!({
+                "type": "FeatureCollection",
+                "crs": {"type": "name", "properties": {"name": format!("EPSG:{code}")}},
+                "verticalCrs": "ellipsoidal",
+                "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [7.0, 47.0, 3.0]}}],
+            });
+            let (ds, report) = read(&gj, "gps").unwrap();
+            assert_eq!((ds.held_in, &ds.crs_block), (Crs::Epsg(code), &block), "{code}");
+            assert_eq!(report.messages.iter().filter_map(|n| n.loss).collect::<Vec<_>>(), losses, "{code}");
+            assert!(ds.in_lonlat().is_ok(), "{code}");
         }
     }
 

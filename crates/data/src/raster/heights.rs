@@ -115,7 +115,7 @@ pub(crate) fn recordable(vertical: Option<CrsBlock>, crs: Option<Crs>, notes: &m
     if !vertical.as_ref().is_some_and(CrsBlock::is_ellipsoidal) || crs.is_some_and(ellipsoid_reaches_lonlat) {
         return vertical;
     }
-    if crs.is_some_and(|crs| CrsBlock::of_code(u32::from(crs.epsg())).is_some()) {
+    if crs.and_then(|crs| CrsBlock::of_code(u32::from(crs.epsg()))).is_some_and(|block| block.is_ellipsoidal()) {
         return None;
     }
     notes.push(super::wkt::vertical_dropped("heights above the ellipsoid of a datum with no conversion to WGS 84"));

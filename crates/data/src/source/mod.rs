@@ -2477,6 +2477,9 @@ pub(crate) struct Reproject {
     t: Option<Transformer>,
     /// The vertical system the source's definition gives beside it, for its reader to record or say.
     vertical: Option<crate::crs_block::CrsBlock>,
+    /// Whether `crs` is the longitude/latitude taken in place of a declared system that can't be
+    /// used, so its datum isn't the source's.
+    assumed: bool,
 }
 
 impl Reproject {
@@ -2544,15 +2547,16 @@ impl Reproject {
                 }
             },
         };
-        Reproject { crs: if t.is_some() { crs } else { Crs::LonLat }, t, vertical: None }
+        let assumed = t.is_none() && crs != Crs::LonLat;
+        Reproject { crs: if t.is_some() { crs } else { Crs::LonLat }, t, vertical: None, assumed }
     }
 
     /// From a coordinate system already known to convert (`None` for longitude/latitude).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn known(found: Option<(Crs, Transformer)>) -> Reproject {
         match found {
-            Some((crs, t)) => Reproject { crs, t: Some(t), vertical: None },
-            None => Reproject { crs: Crs::LonLat, t: None, vertical: None },
+            Some((crs, t)) => Reproject { crs, t: Some(t), vertical: None, assumed: false },
+            None => Reproject { crs: Crs::LonLat, t: None, vertical: None, assumed: false },
         }
     }
 
@@ -2568,10 +2572,16 @@ impl Reproject {
         self.t.is_none()
     }
 
+    /// With its coordinates only taken as longitude/latitude, when `assumed`.
+    pub(crate) fn assumed(mut self, assumed: bool) -> Reproject {
+        self.assumed |= assumed;
+        self
+    }
+
     /// With what the source's definition says heights are in, as far as it can be recorded
     /// ([`crate::raster::heights::recordable`]).
     pub(crate) fn with_vertical(mut self, vertical: Option<crate::crs_block::CrsBlock>, notes: &mut crate::loss::Notes) -> Reproject {
-        self.vertical = crate::raster::heights::recordable(vertical, Some(self.crs), notes);
+        self.vertical = crate::raster::heights::recordable(vertical, (!self.assumed).then_some(self.crs), notes);
         self
     }
 

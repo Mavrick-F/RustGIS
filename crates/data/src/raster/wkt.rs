@@ -362,9 +362,19 @@ fn above_own_ellipsoid(text: &str, vertical: &Node) -> bool {
         let given = vertical.nodes().find(|n| n.name.eq_ignore_ascii_case("PARAMETER") && norm(n.title()) == key);
         given.is_none_or(|p| p.num(0) == Some(plain))
     };
-    let Some(theirs) = vertical.child("DATUM").map(name).filter(|n| !n.is_empty()) else { return false };
+    /// The semi-major axis and inverse flattening of a datum's ellipsoid.
+    fn ellipsoid(datum: &Node) -> Option<(f64, f64)> {
+        let e = datum.child_of(&["SPHEROID", "ELLIPSOID"])?;
+        Some((e.num(0)?, e.num(1)?))
+    }
     let own = parse_to(text).ok().and_then(|(root, _)| wkt1(root, 0).ok());
-    own.as_ref().and_then(datum).map(name) == Some(theirs)
+    let (Some(own), Some(theirs)) = (own.as_ref().and_then(datum), vertical.child("DATUM")) else { return false };
+    // By its ellipsoid too, as a name may be put on another; to a centimetre in height.
+    let same_ellipsoid = matches!((ellipsoid(own), ellipsoid(theirs)), (Some((a, rf)), Some((b, sf)))
+        if (a - b).abs() < 0.01 && (rf - sf).abs() < 1e-4);
+    same_ellipsoid
+        && !name(theirs).is_empty()
+        && name(own) == name(theirs)
         && parameter("VERTICAL_SHIFT", 0.0)
         && parameter("DIRECTION", 1.0)
         && factor(vertical.child_of(&LENGTH_UNIT)).is_some_and(|f| (f - 1.0).abs() < 1e-9)
@@ -6161,6 +6171,8 @@ pub(crate) mod tests {
             ("Direction\",1.0", "Direction\",-1.0"),
             ("\"Meter\",1.0", "\"Foot\",0.3048"),
             (r#",UNIT["Meter",1.0]"#, ""),
+            (r#""WGS_1984",6378137.0,298.257223563"#, r#""Bessel_1841",6377397.155,299.1528128"#),
+            (r#",SPHEROID["WGS_1984",6378137.0,298.257223563]"#, ""),
         ] {
             let other = heights.replace(from, to);
             assert_ne!(other, heights);
