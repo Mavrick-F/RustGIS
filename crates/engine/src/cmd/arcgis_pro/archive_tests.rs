@@ -8,13 +8,15 @@ use serde_json::{Value, json};
 use std::io::Cursor;
 
 fn archive(extra: &[(&str, Value)]) -> Vec<u8> {
+    with_catalogue(
+        extra,
+        json!({"type":"CIMGISProject","version":"3.1","projectItems":[{"itemType":"Map","catalogPath":"CIMPATH=map/z.json"}]}),
+    )
+}
+
+fn with_catalogue(extra: &[(&str, Value)], catalogue: Value) -> Vec<u8> {
     let mut entries = vec![
-        (
-            "GISProject.json".to_string(),
-            json!({"type":"CIMGISProject","version":"3.1","projectItems":[{"itemType":"Map","catalogPath":"CIMPATH=map/z.json"}]})
-                .to_string()
-                .into_bytes(),
-        ),
+        ("GISProject.json".to_string(), catalogue.to_string().into_bytes()),
         (
             "map/z.json".into(),
             json!({"type":"CIMMap","name":"Main","spatialReference":{"wkid":102100},"layers":["CIMPATH=map/group.json"]})
@@ -46,6 +48,42 @@ fn omitted(out: &Value) -> Vec<&str> {
             note["layer"].as_str().unwrap()
         })
         .collect()
+}
+
+#[test]
+fn arcgis_archive_catalogue_paths_and_editor_state_are_quiet() {
+    let f = Folder::new("catalogue-settings");
+    let path = f.0.join("places.aprx");
+    let catalogue = json!({"type":"CIMGISProject","defaultFolder":".","viewLayoutXML":"editor",
+        "projectItems":[{"type":"CIMProjectItem","itemType":"Map","catalogPath":"CIMPATH=map/z.json","pathSaveRelative":true},
+        {"type":"CIMProjectItem","itemType":"FolderConnection","catalogPath":"."},
+        {"type":"CIMProjectItem","itemType":"Layout","catalogPath":"CIMPATH=layout/page.json","consolidatePath":false}]});
+    std::fs::write(&path, with_catalogue(&[], catalogue)).unwrap();
+    let mut s = Session::new(Project::default());
+    assert_eq!(omitted(&s.run(ID, &json!({"path":path})).unwrap()), ["layout/page.json"]);
+}
+
+#[test]
+fn arcgis_archive_counts_documents_without_catalogue_bookkeeping() {
+    let f = Folder::new("catalogue");
+    let path = f.0.join("towns.aprx");
+    let mut extra = vec![
+        ("007Index.ind", json!(null)),
+        ("Index.json", json!({})),
+        ("DocumentInfo.xml", json!({})),
+        ("Metadata/towns.xml", json!({})),
+        ("Thumbnails/preview.dat", json!(null)),
+        ("Thumbnail.png", json!(null)),
+    ];
+    let mut s = Session::new(Project::default());
+    let params = json!({"path":path});
+    std::fs::write(&path, archive(&extra)).unwrap();
+    assert_eq!(s.run(ID, &params).unwrap()["notes"], json!([]));
+
+    extra.push(("layout/thumbnail.json", json!({"type":"CIMLayout"})));
+    extra.push(("tasks/a.dat", json!(null)));
+    std::fs::write(&path, archive(&extra)).unwrap();
+    assert_eq!(omitted(&s.run(ID, &params).unwrap()), ["layout/thumbnail.json", "tasks/a.dat"]);
 }
 
 #[test]

@@ -6,6 +6,17 @@ use std::collections::BTreeMap;
 
 const PARTS: usize = 2048;
 
+// Reserved project members, using the normalized CIMPATH. Keep these in
+// the inventory for duplicate checks and the expansion budget. A layout
+// or map can have the same basename in its own directory.
+fn bookkeeping(key: &str) -> bool {
+    matches!(
+        key,
+        "index.json" | "index.xml" | "007index.ind" | "documentinfo.xml" | "documentinfo.json" | "thumbnail.png" | "thumbnail.jpg"
+    ) || key.starts_with("metadata/")
+        || key.starts_with("thumbnails/")
+}
+
 pub const ARCHIVE_TOO_LARGE: &str = "ArcGIS Pro project is too large. Export the chosen map as a .mapx file and import it separately.";
 
 /// Leave room for ZIP headers and the central directory beyond the 32 MiB
@@ -74,11 +85,7 @@ pub fn read_archive(
             return Err("Empty or duplicate ArcGIS project address".into());
         }
         let mut kind = String::new();
-        if (key.ends_with(".json") || key.ends_with(".xml"))
-            && !matches!(key.as_str(), "index.json" | "index.xml" | "documentinfo.xml")
-            && !key.starts_with("metadata/")
-            && !key.starts_with("pictures/")
-        {
+        if (key.ends_with(".json") || key.ends_with(".xml")) && !bookkeeping(&key) && !key.starts_with("pictures/") {
             document::parse(&part.read(MAX_BYTES)?, |v| {
                 let name = v.get("name").text();
                 if name.len() > 256 || v.kind().len() > 256 {
@@ -95,7 +102,26 @@ pub fn read_archive(
                             return Err("Unsupported ArcGIS Pro document version".into());
                         }
                         let mut c = Coverage { name: part.name().into(), report, resources };
-                        c.rest(v, &["version", "name", "uRI", "projectItems"]);
+                        // Editor windows and defaults for new items do not change this map.
+                        c.rest(
+                            v,
+                            &[
+                                "version",
+                                "name",
+                                "uRI",
+                                "projectItems",
+                                "views",
+                                "moduleSettings",
+                                "viewLayoutXML",
+                                "defaultGeoDatabase",
+                                "defaultToolbox",
+                                "defaultFolder",
+                                "sourceModifiedTime",
+                                "readOnly",
+                                "forceUpdate",
+                                "defaultSpatialReference",
+                            ],
+                        );
                         for item in v.list("projectItems") {
                             check()?;
                             let path = item.get("catalogPath").text();
@@ -104,13 +130,38 @@ pub fn read_archive(
                             }
                             if item.get("itemType").text() == "Map" {
                                 order.push(address(path));
-                                c.rest(item, &["itemType", "catalogPath", "name", "uRI"]);
                             } else if matches!(item.get("itemType").text(), "Layout" | "Style") && !path.is_empty() {
                                 catalogue.insert(address(path), item.get("itemType").text().to_owned());
-                                c.rest(item, &["itemType", "catalogPath", "name", "uRI"]);
                             } else {
-                                c.omitted("projectItem", item);
+                                // Catalogue connections, geoprocessing history and editor preferences.
+                                if !matches!(
+                                    item.get("itemType").text(),
+                                    "GDB"
+                                        | "FolderConnection"
+                                        | "ServerConnection"
+                                        | "LocatorsConnection"
+                                        | "GPHistory"
+                                        | "GP"
+                                        | "DisplayUnitEnvironment"
+                                ) {
+                                    c.omitted("projectItem", item);
+                                }
+                                continue;
                             }
+                            c.rest(
+                                item,
+                                &[
+                                    "itemType",
+                                    "catalogPath",
+                                    "name",
+                                    "uRI",
+                                    "pathHint",
+                                    "pathSaveRelative",
+                                    "consolidatePath",
+                                    "sourceModifiedTime",
+                                    "propertiesXML",
+                                ],
+                            );
                         }
                     }
                     "CIMMap" => {
@@ -172,8 +223,11 @@ pub fn read_archive(
         let (part, _) = index.remove(&place.0).ok_or("Missing layer part")?;
         document::parse(&part.read(MAX_BYTES)?, |v| add_layer(v, place, &mut todo, dir, &mut c, &mut project))?;
     }
-    for (_, (part, kind)) in index {
+    for (key, (part, kind)) in index {
         check()?;
+        if bookkeeping(&key) || matches!(kind.as_str(), "CIMDocumentInfo" | "metadata") {
+            continue;
+        }
         c.report.lost(part.name(), NoteKind::Skipped, LossCode::DroppedArcgisDocument, if kind.is_empty() { part.name() } else { &kind });
     }
     check()?;
