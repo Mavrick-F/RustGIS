@@ -5,7 +5,9 @@ mod archive;
 pub use archive::{ARCHIVE_TOO_LARGE, archive_limit, read_archive};
 mod document;
 mod labels;
+pub use labels::Placements;
 mod markers;
+mod quiet;
 mod raster;
 mod renderer;
 
@@ -33,9 +35,12 @@ fn code(name: &str) -> LossCode {
     match name {
         "CIMPopupInfo" | "CIMPopupMediaInfo" => LossCode::DroppedArcgisPopup,
         "CIMExpressionInfo" | "CIMLabelClassExpressionEngine" => LossCode::DroppedArcgisExpression,
-        "CIMFeatureLayer" | "CIMGroupLayer" | "CIMRasterLayer" | "CIMStandaloneTable" | "CIMStandardDataConnection" => {
-            LossCode::DroppedArcgisLayer
-        }
+        "CIMFeatureLayer"
+        | "CIMGroupLayer"
+        | "CIMRasterLayer"
+        | "CIMStandaloneTable"
+        | "CIMStandardDataConnection"
+        | "CIMFeatureDatasetDataConnection" => LossCode::DroppedArcgisLayer,
         "CIMSymbolReference"
         | "CIMSolidFill"
         | "CIMSolidStroke"
@@ -60,6 +65,7 @@ struct Coverage<'a> {
     name: String,
     report: &'a mut Report,
     resources: Resources,
+    placements: Placements,
 }
 
 impl Coverage<'_> {
@@ -102,7 +108,7 @@ impl Coverage<'_> {
     }
     fn rest(&mut self, item: Item<'_>, used: &[&str]) {
         for (k, v) in item.children() {
-            if k == "type" || used.iter().any(|s| s.eq_ignore_ascii_case(k)) {
+            if k == "type" || used.iter().any(|s| s.eq_ignore_ascii_case(k)) || quiet::quiet(item, k, v) {
                 continue;
             }
             // CIM v2/v3 layer and symbol properties. Ignore only explicit
@@ -144,9 +150,9 @@ fn epsg(crs: Item<'_>) -> Option<u32> {
     })
 }
 
-pub fn read(bytes: &[u8], dir: &str, report: &mut Report, resources: Resources) -> Result<Project, String> {
+pub fn read(bytes: &[u8], dir: &str, report: &mut Report, resources: Resources) -> Result<(Project, crate::cim::Placements), String> {
     document::parse(bytes, |root| {
-        let mut c = Coverage { name: "ArcGIS Pro".into(), report, resources };
+        let mut c = Coverage { name: "ArcGIS Pro".into(), report, resources, placements: Default::default() };
         let map = match root.kind() {
             "CIMLayerDocument" => root,
             "CIMMapDocument" => root.get("mapDefinition"),
@@ -222,7 +228,7 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report, resources: Resources) 
         if project.layers.is_empty() {
             return Err("No supported layers in this ArcGIS Pro document".into());
         }
-        Ok(project)
+        Ok((project, c.placements))
     })
 }
 
@@ -250,10 +256,18 @@ fn empty(render: Item<'_>) -> Source {
 /// Only local file workspaces. Never send a connection string to a provider
 /// or include one in a notice (it can contain credentials).
 fn connection(v: Item<'_>, dir: &str, raster: bool, c: &mut Coverage<'_>) -> Option<Source> {
-    if cfg!(target_arch = "wasm32") || !matches!(v.kind(), "CIMStandardDataConnection" | "DataConnection" | "") {
+    if cfg!(target_arch = "wasm32")
+        || !matches!(v.kind(), "CIMStandardDataConnection" | "CIMFeatureDatasetDataConnection" | "DataConnection" | "")
+    {
         return None;
     }
-    c.rest(v, &["workspaceConnectionString", "workspaceFactory", "dataset", "datasetType"]);
+    // FileGDB resolves feature classes by their database-wide name. The
+    // containing feature dataset is neither a path nor part of that name.
+    if v.kind() == "CIMFeatureDatasetDataConnection" {
+        c.rest(v, &["workspaceConnectionString", "workspaceFactory", "dataset", "datasetType", "featureDataset"]);
+    } else {
+        c.rest(v, &["workspaceConnectionString", "workspaceFactory", "dataset", "datasetType"]);
+    }
     let mut database = "";
     for pair in v.get("workspaceConnectionString").text().split(';').filter(|s| !s.trim().is_empty()) {
         let (k, val) = pair.split_once('=')?;
@@ -277,6 +291,14 @@ fn connection(v: Item<'_>, dir: &str, raster: bool, c: &mut Coverage<'_>) -> Opt
         path = std::path::Path::new(dir).join(path).to_string_lossy().into_owned();
     }
     let factory = v.get("workspaceFactory").text();
+    // Add Data interprets an empty selector as the entire database.
+    // Require a single named raster and leave the path at the .gdb folder.
+    if raster && factory == "FileGDB" {
+        if dataset.trim().is_empty() || !rustgis_data::source::is_gdb_name(&path) {
+            return None;
+        }
+        return Some(Source::File { path, layer: Some(dataset.to_owned()), subset: None, ignored: vec![] });
+    }
     if raster && !matches!(factory, "Raster" | "FileSystem" | "") {
         return None;
     }
@@ -312,7 +334,8 @@ fn map_settings(map: Item<'_>, project: &mut Project, c: &mut Coverage<'_>) {
     } else {
         c.omitted("spatialReference", crs)
     }
-    c.rest(map, &["name", "layers", "spatialReference", "uRI"]);
+    labels::map_engine(map.get("generalPlacementProperties"), c);
+    c.rest(map, &["name", "layers", "spatialReference", "uRI", "generalPlacementProperties"]);
 }
 
 // Address, parent group, inherited visibility and group depth.
@@ -362,7 +385,7 @@ fn add_layer(
                 let table = v.get("featureTable");
                 c.rest(table, &["dataConnection"]);
                 let render = v.get("renderer");
-                let mut style = Style { labels: labels::read(v, c)?, ..Default::default() };
+                let mut style = Style { labels: labels::read(v, &id, c)?, ..Default::default() };
                 let renderer = renderer::read(render, c, &mut style)?;
                 let categories_by = renderer.as_ref().and_then(|r| {
                     r.expression().map(|e| qgis::CategoriesBy { qgis: e.to_owned(), first: Some((r.base_symbol(), vec![], vec![])) })

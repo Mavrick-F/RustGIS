@@ -322,19 +322,22 @@ through the desktop data workflow.
 
 Choose **Project › New › ArcGIS Pro Layers…** or drop a `.lyrx`, `.mapx` or `.aprx` file to
 make a new map. Undo removes the map. The command line, Python and scripts can run
-`project.importArcgis={"path":"places.mapx"}`. With inline JSON or XML (`text`) or
+`project.importArcgisPro={"path":"places.mapx"}`. With inline JSON or XML (`text`) or
 base64 (`data`), pass `dir` for the folder that holds the data.
 
 The desktop reads local feature data referenced by the document, including shapefiles,
-GeoJSON and named layers in GeoPackages and file geodatabases. Only open documents
+GeoJSON and named layers in GeoPackages and file geodatabases. Feature classes in a
+feature dataset are opened by their name in the geodatabase. Only open documents
 you trust. The Assistant and MCP cannot approve hidden file reads.
 The browser receives the document through the file picker. It cannot read neighbouring
 files. Unavailable data leaves an empty layer and a notice. On desktop a missing
 file geodatabase is identified by `error.file-not-found` in that layer’s note.
 
 The importer reads feature layers, groups, visibility, transparency, simple symbols,
-unique values and manual breaks. It keeps stacked solid fills and line strokes,
-including simple dash patterns and per-class stacks. The limits are eight fills,
+unique values and manual breaks. It keeps stacked solid and hatched fills, offset line strokes,
+simple dash patterns and per-class stacks. Hatch lines retain their colour, width,
+spacing, angle and shift. A dashed hatch becomes continuous with a notice.
+An offset on a polygon outline is reported and omitted. The limits are eight fills,
 sixteen strokes and eight dash steps. Extra layers and unsupported effects are counted.
 
 Point symbols can use a circle, square, diamond, triangle, five-point star,
@@ -358,11 +361,18 @@ a single comparison of a simple field name with a number or quoted string. A rul
 with an unsupported expression or filter is switched off and reported.
 
 Text can keep its size, family, bold and italic style, solid colour and halo.
+A halo needs a polygon symbol and a positive size. When the layer explicitly
+switches labelling off, its inactive label classes are omitted without warnings.
 Fixed point positions, centred line labels and horizontal polygon labels have
-direct matches. When both placement engines are specified, the importer uses
-Maplex and reports the unused standard placement. Check the position on the map.
+direct matches. When a class gives methods for several geometries, the importer
+uses the method for the loaded layer. Only that method can produce a placement
+loss. The map selects Standard or Maplex placement. The unused engine’s
+settings are ignored. Without a map preference, the importer uses Maplex
+when present and otherwise uses Standard. Check the position on the map.
 
-On desktop, raster layers can link to a local GeoTIFF or ASCII grid. A missing
+On desktop, raster layers can link to a local GeoTIFF, ASCII grid or named
+file geodatabase raster. Geodatabase rasters use the same reader as Add Data
+and require GDAL 3.7 or later with OpenFileGDB. A missing
 grid is skipped with a notice when other layers open. If no layer opens, the import
 fails. The browser cannot follow links to neighbouring raster files.
 
@@ -378,7 +388,9 @@ with its original colouring.
 
 Other expressions, marker artwork, pop-ups and tables are among
 the details reported in Messages. The returned `notes` give the layer, loss code and count.
-Check the result before saving. The original document is never changed.
+Editor and cache settings, inactive display filters and label classes with labelling
+switched off do not generate warnings. Check the result before saving. The original
+document is never changed.
 
 The reader accepts CIM 2 and 3 documents up to 8 MiB, less when memory is tight.
 It limits nesting to 48 levels, groups to eight levels, layer definitions to 512 and
@@ -389,10 +401,12 @@ aren’t opened.
 
 For a project (`.aprx`), the picker opens the first available map in catalogue order,
 falling back to the first map by archive path. To choose another map, use
-`project.importArcgis={"path":"towns.aprx","map":"Inset"}`. If names repeat, use
+`project.importArcgisPro={"path":"towns.aprx","map":"Inset"}`. If names repeat, use
 the address, for example `"map":"CIMPATH=map/inset.json"`. The importer reads
-one map at a time. It counts each unused project part, including layouts, other
-maps and their unshared layers, under `dropped.arcgis-document`. The importer reads the complete ZIP into memory. Depending on available memory,
+one map at a time. It counts unused documents, including layouts, other maps and
+their unshared layers, under `dropped.arcgis-document`. Project indexes, document
+information, metadata and thumbnails do not count as documents.
+The importer reads the complete ZIP into memory. Depending on available memory,
 its file-size limit ranges from 12 to 40 MiB. If the archive is too large, export
 the chosen map as a separate `.mapx` file. A project can have up to 2,048 parts, 8 MiB per part, 32 MiB expanded in total and 512 layer
 references on the chosen map. A malformed map or layer can prevent opening the
@@ -404,7 +418,7 @@ folder after Undo. The importer looks through all folders for a matching documen
 type first, then projects, maps and layer files in that order. Ties go to the first
 relative path in case-sensitive alphabetical order. Each other recognised document,
 including a style or layout, counts once. To open a different document, use
-`project.importArcgis={"path":"places.ppkx","document":"p30/site.aprx","map":"Roads"}`.
+`project.importArcgisPro={"path":"places.ppkx","document":"p30/site.aprx","map":"Roads"}`.
 Use forward slashes. Paths to data start at the selected document’s folder unless
 you give `dir`. The inventory accepts up to 200,000 entries, 64 directory levels and
 16 MiB of path names. The browser accepts project files, but cannot unpack packages.

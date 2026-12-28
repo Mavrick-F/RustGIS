@@ -80,59 +80,118 @@ fn text(reference: Item<'_>, class: &mut LabelClass, c: &mut Coverage<'_>) -> Re
     if let Some(color) = ink(v.get("symbol"), c)? {
         class.color = color;
     }
-    class.halo_width = Some(length(v, "haloSize", HALO_WIDTH, 0., c));
-    class.halo_color = ink(v.get("haloSymbol"), c)?;
-    class.halo = class.halo_width.is_some_and(|w| w > 0.);
-    if class.halo && class.halo_color.is_none() {
-        c.lost(APPROX, "halo colour");
+    // CIMSymbols.md, CIMTextSymbol: the polygon symbol paints the halo.
+    // Pro also serializes a size on text without a halo symbol.
+    let halo = v.get("haloSymbol");
+    if halo.present() {
+        let width = length(v, "haloSize", HALO_WIDTH, 0., c);
+        if width > 0. {
+            class.halo_color = ink(halo, c)?;
+            class.halo_width = Some(width);
+            class.halo = class.halo_color.is_some();
+        }
     }
     Ok(())
 }
 
-// Hand-matched CIM fixed positions to LabelPlacement by compass direction.
-// A label engine with several alternatives cannot be reproduced by one slot.
-fn placement(v: Item<'_>, class: &mut LabelClass, c: &mut Coverage<'_>) {
+// CIM v2/v3 CIMLabelPlacement.md, CIMMaplexLabelPlacementProperties:
+// point, line and polygon methods are independent settings. The provider
+// supplies the actual geometry only after translation, including for a map
+// read on a worker. Retain fixed-size choices, never another document tree.
+#[derive(Clone, Copy)]
+enum Method {
+    Absent,
+    Fixed(LabelPlacement),
+    Around,
+    Unsupported,
+}
+
+#[derive(Default)]
+pub struct Placements {
+    methods: std::collections::HashMap<String, Vec<[Method; 3]>>,
+    engine: Engine,
+}
+
+#[derive(Default)]
+enum Engine {
+    #[default]
+    Unspecified,
+    Maplex,
+    Standard,
+}
+
+// CIMMap.md and CIMLabelPlacement.md v2/v3: the concrete type of the
+// map's general properties selects which class settings are in effect.
+pub(super) fn map_engine(props: Item<'_>, c: &mut Coverage<'_>) {
+    c.placements.engine = match props.kind() {
+        "CIMMaplexGeneralPlacementProperties" => Engine::Maplex,
+        "CIMStandardGeneralPlacementProperties" => Engine::Standard,
+        _ => {
+            c.omitted("generalPlacementProperties", props);
+            return;
+        }
+    };
+    c.rest(props, &[]);
+}
+
+impl Placements {
+    pub fn apply(&self, id: &str, layer: &mut crate::Layer, report: &mut crate::qgis::Report) {
+        use crate::qgis::NoteKind;
+        let Some(methods) = self.methods.get(id) else { return };
+        let (slot, key) = match layer.geometry_type() {
+            GeometryType::Point => (0, "pointPlacementMethod"),
+            GeometryType::Polyline => (1, "linePlacementMethod"),
+            GeometryType::Polygon => (2, "polygonPlacementMethod"),
+            GeometryType::None => return,
+        };
+        let labels = &mut layer.labels;
+        let classes = labels.classes.iter_mut().chain(std::iter::once(&mut labels.default));
+        for (class, choices) in classes.zip(methods) {
+            match choices.get(slot) {
+                Some(Method::Fixed(at)) => class.placement = *at,
+                Some(Method::Around) => {
+                    class.placement = LabelPlacement::AboveRight;
+                    class.other_positions = true;
+                    report.lost(&layer.name, NoteKind::Approximated, APPROX, key);
+                }
+                Some(Method::Unsupported) => report.lost(&layer.name, NoteKind::Skipped, DROP, key),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn placement(v: Item<'_>, class: &mut LabelClass, c: &mut Coverage<'_>) -> [Method; 3] {
     use LabelPlacement as At;
+    let keys = ["pointPlacementMethod", "linePlacementMethod", "polygonPlacementMethod"];
     if !v.present() {
-        return;
+        return [Method::Absent; 3];
     }
     c.rest(v, &["pointPlacementMethod", "linePlacementMethod", "polygonPlacementMethod", "canStackLabel"]);
     class.stack = v.get("canStackLabel").is_true();
-    let mut set = false;
-    for key in ["pointPlacementMethod", "linePlacementMethod", "polygonPlacementMethod"] {
-        let method = v.get(key).text();
-        if method.is_empty() {
-            continue;
+    keys.map(|key| {
+        let value = v.get(key);
+        if !value.present() {
+            return Method::Absent;
         }
-        let position = match method {
-            "CenteredOnPoint" | "OnTopPoint" | "CenteredHorizontalOnLine" | "HorizontalInPolygon" => At::Center,
-            "NorthOfPoint" => At::Above,
-            "SouthOfPoint" => At::Below,
-            "EastOfPoint" => At::Right,
-            "WestOfPoint" => At::Left,
-            "NorthEastOfPoint" => At::AboveRight,
-            "NorthWestOfPoint" => At::AboveLeft,
-            "SouthEastOfPoint" => At::BelowRight,
-            "SouthWestOfPoint" => At::BelowLeft,
-            "CenteredStraightOnLine" => At::Parallel,
-            "CenteredCurvedOnLine" => At::Curved,
-            "AroundPoint" => {
-                class.other_positions = true;
-                c.lost(APPROX, key);
-                At::AboveRight
-            }
-            _ => {
-                c.lost(DROP, key);
-                continue;
-            }
-        };
-        if set {
-            c.lost(DROP, key);
-        } else {
-            class.placement = position;
-            set = true;
-        }
-    }
+        Method::Fixed(match (key, value.text()) {
+            ("pointPlacementMethod", "CenteredOnPoint" | "OnTopPoint")
+            | ("linePlacementMethod", "CenteredHorizontalOnLine")
+            | ("polygonPlacementMethod", "HorizontalInPolygon" | "AlwaysHorizontal") => At::Center,
+            ("pointPlacementMethod", "NorthOfPoint") => At::Above,
+            ("pointPlacementMethod", "SouthOfPoint") => At::Below,
+            ("pointPlacementMethod", "EastOfPoint") => At::Right,
+            ("pointPlacementMethod", "WestOfPoint") => At::Left,
+            ("pointPlacementMethod", "NorthEastOfPoint") => At::AboveRight,
+            ("pointPlacementMethod", "NorthWestOfPoint") => At::AboveLeft,
+            ("pointPlacementMethod", "SouthEastOfPoint") => At::BelowRight,
+            ("pointPlacementMethod", "SouthWestOfPoint") => At::BelowLeft,
+            ("linePlacementMethod", "CenteredStraightOnLine") => At::Parallel,
+            ("linePlacementMethod", "CenteredCurvedOnLine") => At::Curved,
+            ("pointPlacementMethod", "AroundPoint") => return Method::Around,
+            _ => return Method::Unsupported,
+        })
+    })
 }
 
 // Keep only comparisons whose meaning is shared by the SQL dialects.
@@ -151,7 +210,7 @@ fn comparison(sql: &str) -> bool {
         || value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).is_some_and(|v| !v.contains(['\'', '\\']))
 }
 
-fn rule(v: Item<'_>, class: &mut LabelClass, c: &mut Coverage<'_>) -> Result<(), String> {
+fn rule(v: Item<'_>, class: &mut LabelClass, c: &mut Coverage<'_>) -> Result<[Method; 3], String> {
     c.rest(
         v,
         &[
@@ -203,18 +262,21 @@ fn rule(v: Item<'_>, class: &mut LabelClass, c: &mut Coverage<'_>) -> Result<(),
     text(v.get("textSymbol"), class, c)?;
     let maplex = v.get("maplexLabelPlacementProperties");
     let standard = v.get("standardLabelPlacementProperties");
-    if maplex.present() {
-        if standard.present() {
-            c.lost(DROP, "standardLabelPlacementProperties");
-        }
-        placement(maplex, class, c);
-    } else {
-        placement(standard, class, c);
-    }
-    Ok(())
+    let active = match c.placements.engine {
+        Engine::Standard => standard,
+        Engine::Maplex => maplex,
+        Engine::Unspecified if maplex.present() => maplex,
+        Engine::Unspecified => standard,
+    };
+    Ok(placement(active, class, c))
 }
 
-pub(super) fn read(layer: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Labeling>, String> {
+pub(super) fn read(layer: Item<'_>, id: &str, c: &mut Coverage<'_>) -> Result<Option<Labeling>, String> {
+    // An explicit switch off leaves even the saved class expressions
+    // inactive. A layer file without this flag may still carry classes.
+    if !layer.get("labelVisibility").enabled() {
+        return Ok(None);
+    }
     let list = layer.list("labelClasses");
     if list.is_empty() {
         if layer.get("labelVisibility").is_true() || layer.get("labelClasses").present() && !layer.get("labelClasses").array() {
@@ -223,6 +285,7 @@ pub(super) fn read(layer: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Label
         return Ok(None);
     }
     let mut classes = Vec::new();
+    let mut methods = Vec::new();
     let mut names = std::collections::BTreeSet::new();
     let base = LabelClass::default_for(&Dataset::new("", GeometryType::Point, vec![]));
     for (i, v) in list.into_iter().enumerate() {
@@ -254,9 +317,10 @@ pub(super) fn read(layer: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Label
         if class.name != original {
             c.lost(APPROX, "class name");
         }
-        rule(v, &mut class, c)?;
+        methods.push(rule(v, &mut class, c)?);
         classes.push(class);
     }
+    c.placements.methods.insert(id.to_owned(), methods);
     // RustGIS visits the named default last. Use the final CIM class there
     // so the order, names and filters survive without an extra catch-all.
     Ok(classes.pop().map(|default| Labeling { enabled: layer.get("labelVisibility").is_true(), default, classes, obstacle_weight: 0 }))

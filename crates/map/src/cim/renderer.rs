@@ -2,9 +2,9 @@
 use super::{Coverage, Item, TOO_LARGE, check};
 use crate::{
     Ramp, Rgba,
-    fills::{FillLayer, MAX_FILLS},
+    fills::{FillLayer, FillPattern, MAX_FILLS, MAX_PATTERN_OFFSET, PATTERN_SPACING},
     symbology::{ClassMethod, MAX_MARKER_SIZE, MAX_STROKE_WIDTH, Marker, OPEN_BELOW, Renderer, Symbol},
-    symbology::{Dash, LineStroke, MAX_DASH_STEPS, MAX_STROKES},
+    symbology::{Dash, LineStroke, MAX_DASH_STEPS, MAX_STROKE_OFFSET, MAX_STROKES},
 };
 use rustgis_data::loss::LossCode::{ApproximatedArcgisSymbol as APPROX, DroppedArcgisExpression as EXPR, DroppedArcgisSymbol as DROP};
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,7 +97,98 @@ struct Stack {
     fills: Vec<FillLayer>,
 }
 
-fn stroke(layer: Item<'_>, c: &mut Coverage<'_>) -> Result<LineStroke, String> {
+// CIM v2/v3 CIMSymbols and CIMGeometricEffects. Offsets point to
+// the left of an oriented line in CIM and to the right in RustGIS.
+fn offset(effect: Item<'_>, c: &mut Coverage<'_>) -> f64 {
+    let amount = effect.get("offset");
+    let Some(n) = amount.num() else {
+        if amount.present() {
+            c.lost(DROP, "offset");
+        }
+        return 0.;
+    };
+    if n == 0. {
+        return 0.;
+    }
+    c.rest(effect, &["offset", "method", "option", "primitiveName"]);
+    if !matches!(effect.get("method").text(), "" | "Mitered") {
+        c.lost(APPROX, "offset method");
+    }
+    if !matches!(effect.get("option").text(), "" | "Fast") {
+        c.lost(APPROX, "offset option");
+    }
+    -n * (4. / 3.)
+}
+
+// Read symbol-wide effects once even if many strokes share them.
+fn symbol_offset(v: Item<'_>, line: bool, c: &mut Coverage<'_>) -> Result<f64, String> {
+    c.rest(v, &["symbolLayers", "effects"]);
+    let mut total = 0.;
+    for effect in v.list("effects") {
+        check()?;
+        if effect.kind() == "CIMGeometricEffectOffset" && line {
+            total += offset(effect, c);
+        } else if effect.kind() != "CIMGeometricEffectOffset" || effect.get("offset").num() != Some(0.) {
+            c.lost(DROP, effect.kind());
+        }
+    }
+    Ok(total)
+}
+
+// A hatch is a line symbol repeated across the polygon. Project its
+// translation onto the normal pointing down for a horizontal hatch.
+fn hatch(layer: Item<'_>, stack: &mut Stack, c: &mut Coverage<'_>) -> Result<Option<Rgba>, String> {
+    c.rest(layer, &["enable", "lineSymbol", "rotation", "separation", "offsetX", "offsetY"]);
+    let line = layer.get("lineSymbol");
+    if !matches!(line.kind(), "CIMLineSymbol" | "LineSymbol" | "") {
+        c.lost(DROP, "hatch line symbol");
+        return Ok(None);
+    }
+    let mut number = |key, fallback| {
+        let v = layer.get(key);
+        if v.present() && v.num().is_none() {
+            c.lost(APPROX, key);
+        }
+        v.num().unwrap_or(fallback)
+    };
+    let angle = number("rotation", 0.).rem_euclid(360.);
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let across = (number("offsetX", 0.) * sin - number("offsetY", 0.) * cos) * (4. / 3.);
+    let spacing = (number("separation", 5.) * (4. / 3.)) as f32;
+    let shift = symbol_offset(line, true, c)?;
+    let mut ink = None;
+    let parts = line.list("symbolLayers");
+    if parts.is_empty() {
+        c.lost(DROP, "hatch line symbol");
+    }
+    for part in parts {
+        check()?;
+        if !part.get("enable").enabled() {
+            continue;
+        }
+        if part.kind() != "CIMSolidStroke" || stack.fills.len() >= MAX_FILLS {
+            c.lost(DROP, part.kind());
+            continue;
+        }
+        let st = stroke(part, shift, c)?;
+        if st.dash.is_some() {
+            c.lost(APPROX, "hatch dash");
+        }
+        let offset = across as f32 + st.offset;
+        if !PATTERN_SPACING.contains(&spacing) && ink.is_none() {
+            c.lost(APPROX, "separation");
+        }
+        if !(-MAX_PATTERN_OFFSET..=MAX_PATTERN_OFFSET).contains(&offset) {
+            c.lost(APPROX, "hatch offset");
+        }
+        let pattern = FillPattern::Hatch { angle: (angle as f32).rem_euclid(360.), spacing, width: st.width.unwrap_or(1.), offset };
+        stack.fills.push(FillLayer { color: st.color, pattern, level: None }.clamped());
+        ink = ink.or(st.color);
+    }
+    Ok(ink)
+}
+
+fn stroke(layer: Item<'_>, mut shift: f64, c: &mut Coverage<'_>) -> Result<LineStroke, String> {
     c.rest(layer, &["enable", "color", "width", "effects"]);
     let mut stroke = LineStroke {
         color: Some(colour(layer.get("color"), c)),
@@ -106,6 +197,10 @@ fn stroke(layer: Item<'_>, c: &mut Coverage<'_>) -> Result<LineStroke, String> {
     };
     for effect in layer.list("effects") {
         check()?;
+        if effect.kind() == "CIMGeometricEffectOffset" {
+            shift += offset(effect, c);
+            continue;
+        }
         if effect.kind() != "CIMGeometricEffectDashes" || stroke.dash.is_some() {
             c.lost(DROP, effect.kind());
             continue;
@@ -119,6 +214,15 @@ fn stroke(layer: Item<'_>, c: &mut Coverage<'_>) -> Result<LineStroke, String> {
         if stroke.dash.is_none() {
             c.lost(DROP, "dashTemplate");
         }
+    }
+    if !shift.is_finite() {
+        c.lost(DROP, "offset");
+    } else {
+        let limit = f64::from(MAX_STROKE_OFFSET);
+        if shift.abs() > limit {
+            c.lost(APPROX, "offset");
+        }
+        stroke.offset = shift.clamp(-limit, limit) as f32;
     }
     Ok(stroke)
 }
@@ -172,7 +276,7 @@ fn symbol(reference: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<(Symbol, S
     if line || polygon {
         s.size = 0.;
     }
-    c.rest(v, &["symbolLayers"]);
+    let shift = symbol_offset(v, line, c)?;
     let mut stack = Stack::default();
     let mut painted = false;
     let mut marker = false;
@@ -187,6 +291,13 @@ fn symbol(reference: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<(Symbol, S
         active = true;
         let kind = layer.kind();
         match kind {
+            "CIMHatchFill" if polygon && stack.fills.len() < MAX_FILLS => {
+                let Some(color) = hatch(layer, &mut stack, c)? else { continue };
+                if !fill {
+                    s.fill = color;
+                }
+                fill = true;
+            }
             "CIMSolidFill" if !fill || (polygon && stack.fills.len() < MAX_FILLS) => {
                 c.rest(layer, &["enable", "color"]);
                 let color = colour(layer.get("color"), c);
@@ -199,13 +310,16 @@ fn symbol(reference: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<(Symbol, S
                 fill = true;
             }
             "CIMSolidStroke" if !outline || (line && stack.strokes.len() < MAX_STROKES) => {
-                let st = stroke(layer, c)?;
+                let st = stroke(layer, shift, c)?;
                 if !outline {
                     (s.stroke, s.stroke_width) = st.resolve(&s);
                 }
                 if line {
                     stack.strokes.push(st);
                 } else {
+                    if st.offset != 0. {
+                        c.lost(DROP, "outline offset");
+                    }
                     if st.dash.is_some() {
                         c.lost(DROP, "outline dash");
                     }
@@ -274,10 +388,10 @@ fn symbol(reference: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<(Symbol, S
     // CIM lists the top ink first. RustGIS paints from bottom to top.
     stack.strokes.reverse();
     stack.fills.reverse();
-    if stack.strokes.len() == 1 && stack.strokes.first().is_some_and(|s| s.dash.is_none()) {
+    if stack.strokes.len() == 1 && stack.strokes.first().is_some_and(|s| s.dash.is_none() && s.offset == 0.) {
         stack.strokes.clear();
     }
-    if stack.fills.len() == 1 {
+    if stack.fills.len() == 1 && stack.fills.first().is_some_and(|f| f.pattern == FillPattern::Solid) {
         stack.fills.clear();
     }
     Ok(painted.then_some((s, stack)))

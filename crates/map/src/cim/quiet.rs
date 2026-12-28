@@ -1,0 +1,201 @@
+// CIM v2/v3 layer, map, symbol and renderer specifications
+// (https://github.com/Esri/cim-spec). These exceptions are scoped to the
+// owning type. A zero or false on an unfamiliar property is still a loss.
+use super::Item;
+
+pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
+    let key = key.to_ascii_lowercase();
+    let key = key.as_str();
+    let zero = || value.num() == Some(0.);
+    let off = || !value.enabled();
+    let kind = owner.kind();
+    match kind {
+        "CIMMap" | "CIMFeatureLayer" | "CIMGroupLayer" | "CIMRasterLayer" => {
+            match key {
+                // Catalogue, authoring, cache, interaction and 3D state.
+                "sourcemodifiedtime"
+                | "metadatauri"
+                | "usesourcemetadata"
+                | "description"
+                | "sourceuri"
+                | "attribution"
+                | "expanded"
+                | "showlegends"
+                | "displaycachetype"
+                | "maxdisplaycacheage"
+                | "servicelayerid"
+                | "searchable"
+                | "showmaptips"
+                | "showpopups"
+                | "htmlpopupenabled"
+                | "autogeneratefeaturetemplates"
+                | "featuretemplates"
+                | "featurecachetype"
+                | "snappable"
+                | "layerelevation"
+                | "layer3dproperties"
+                | "featureelevationexpression"
+                | "isflattened"
+                | "hotlinkfield"
+                | "snappingproperties"
+                | "useservicelayerids"
+                | "scaledisplayformat"
+                | "scalelevels"
+                | "enablenavigationbelowground"
+                | "nearplaneclipdistancemode"
+                | "nearplaneclipdistance"
+                | "defaultglobetransparency"
+                | "elevationsurfaces"
+                | "illumination" => true,
+                "layertype" => value.text() == "Operational",
+                "minscale" | "maxscale" | "referencescale" | "defaultrotation" | "defaultscale" => zero(),
+                "refreshrateunit" => matches!(owner.get("refreshRate").num(), None | Some(-1. | 0.)),
+                "labelclasses" => !owner.get("labelVisibility").enabled(),
+                "selectionsymbol" => !owner.get("useSelectionSymbol").enabled(),
+                "displayfilters" => !owner.get("enableDisplayFilters").enabled(),
+                "previousobservationscount" => !owner.get("showPreviousObservations").enabled(),
+                "labelvisibility"
+                | "useselectionsymbol"
+                | "enabledisplayfilters"
+                | "userealworldsymbolsizes"
+                | "showpreviousobservations"
+                | "showtracks"
+                | "cliptofullextent"
+                | "enablewraparound"
+                | "simulateoverprint"
+                | "includemaximuminscaleranges" => off(),
+                "clippingmode" => value.text() == "None",
+                "defaultviewingmode" | "maptype" => value.text() == "Map",
+                "viewingmode" => value.text() == "2D",
+                "colormodel" => value.text() == "RGB",
+                "rgbcolorprofile" => matches!(value.text(), "sRGB IEC61966-2-1" | "sRGB IEC61966-2-1 noBPC"),
+                "cmykcolorprofile" => owner.get("colorModel").text() == "RGB",
+                _ => false,
+            }
+        }
+        "CIMFeatureTable" | "FeatureTable" => match key {
+            "subtypevalue" => !owner.get("useSubtypeValue").enabled(),
+            "usesubtypevalue" => off(),
+            "editable" | "selectrelateddata" | "displayfield" | "fielddescriptions" | "searchorder" | "islicenseddatasource" => true,
+            _ => false,
+        },
+        "CIMLabelClass" => match key {
+            "id" | "expressiontitle" => true,
+            "featurestolabel" => value.text() == "AllVisibleFeatures",
+            "usecodedvalue" => off(),
+            _ => false,
+        },
+        "CIMMaplexGeneralPlacementProperties" | "CIMStandardGeneralPlacementProperties" => match key {
+            "drawunplacedlabels" | "rotatelabelwithdisplay" | "allowborderoverlap" => off(),
+            "unplacedlabelcolor" => !owner.get("drawUnplacedLabels").is_true(),
+            "invertedlabeltolerance" => value.num() == Some(2.),
+            "placementquality" => value.text() == "High",
+            _ => false,
+        },
+        "CIMTextSymbol" => match key {
+            "anglex" | "angley" | "depth3d" | "offsetz" | "billboardmode3d" | "symbol3dproperties" => true,
+            "angle" | "glyphrotation" | "indentafter" | "indentbefore" | "indentfirstline" | "letterspacing" | "linegap" | "offsetx"
+            | "offsety" | "shadowoffsetx" | "shadowoffsety" => zero(),
+            "shadowcolor" => owner.get("shadowOffsetX").num() == Some(0.) && owner.get("shadowOffsetY").num() == Some(0.),
+            "drawglyphsasgeometry" | "ligatures" | "smallcaps" | "strikethrough" | "underline" | "overprint" => off(),
+            "letterwidth" | "wordspacing" => value.num() == Some(100.),
+            "flipangle" => value.num() == Some(90.),
+            "blockprogression" => value.text() == "TTB",
+            "fonteffects" | "textcase" => value.text() == "Normal",
+            "fontencoding" => value.text() == "Unicode",
+            "fonttype" => value.text() == "Unspecified",
+            "hinting" => value.text() == "Default",
+            "textdirection" => value.text() == "LTR",
+            "horizontalalignment" => value.text() == "Center",
+            "verticalalignment" => value.text() == "Bottom",
+            "linegaptype" => owner.get("lineGap").num() == Some(0.),
+            "kerning" => value.is_true(),
+            _ => false,
+        },
+        "CIMMaplexLabelPlacementProperties" | "CIMStandardLabelPlacementProperties" => match key {
+            "featuretype" => true,
+            "canabbreviatelabel"
+            | "cankeynumberlabel"
+            | "canoverrunfeature"
+            | "canreducefontsize"
+            | "canreduceleading"
+            | "cantruncatelabel"
+            | "canusealternatelabelexpression"
+            | "enablepointplacementpriorities"
+            | "enablepolygonfixedposition"
+            | "enablesecondaryoffset"
+            | "repeatlabel"
+            | "spreadcharacters"
+            | "spreadwords"
+            | "thinduplicatelabels"
+            | "graticulealignment"
+            | "backgroundlabel"
+            | "neverremovelabel"
+            | "preferlabelnearjunction"
+            | "preferlabelnearmapborder"
+            | "removeextralinebreaks"
+            | "removeextrawhitespace"
+            | "useexactsymboloutline"
+            | "allowoverlappinglabels" => off(),
+            "fontheightreductionlimit" | "fontheightreductionstep" | "fontwidthreductionlimit" | "fontwidthreductionstep" => {
+                !owner.get("canReduceFontSize").enabled()
+            }
+            "truncationmarkercharacter" | "truncationminimumlength" | "truncationpreferredcharacters" => {
+                !owner.get("canTruncateLabel").enabled()
+            }
+            "labelstackingproperties" => !owner.get("canStackLabel").enabled(),
+            "pointexternalzonepriorities" => !owner.get("enablePointPlacementPriorities").enabled(),
+            "secondaryoffset" | "secondaryoffsetmaximum" | "secondaryoffsetminimum" => !owner.get("enableSecondaryOffset").enabled(),
+            "thinningdistance" | "thinningdistanceunit" => !owner.get("thinDuplicateLabels").enabled(),
+            "minimumrepetitioninterval" | "repetitionintervalunit" => !owner.get("repeatLabel").enabled(),
+            "maximumlabeloverrun" | "maximumlabeloverrununit" | "allowasymmetricoverrun" => !owner.get("canOverrunFeature").enabled(),
+            "maximumwordspacing" => !owner.get("spreadWords").enabled(),
+            "maximumcharacterspacing" => !owner.get("spreadCharacters").enabled(),
+            "graticulealignmenttype" => !owner.get("graticuleAlignment").enabled(),
+            "connectiontype" => !owner.get("enableConnection").enabled(),
+            "dictionaryname" => !owner.get("canAbbreviateLabel").enabled(),
+            "keynumbergroupname" => !owner.get("canKeyNumberLabel").enabled(),
+            "primaryoffsetunit" => owner.get("primaryOffset").num() == Some(0.),
+            "minimumfeaturesizeunit" | "isminimumsizebasedonarea" => owner.get("minimumSizeForLabeling").num() == Some(0.),
+            "labelbuffer" | "labelpriority" | "minimumsizeforlabeling" | "primaryoffset" | "contourmaximumangle" => zero(),
+            _ => false,
+        },
+        "CIMSymbolReference" => match key {
+            "symbolname" | "stylepath" => true,
+            "mindistance" | "maxdistance" => zero(),
+            _ => false,
+        },
+        "CIMSimpleRenderer" | "CIMUniqueValueClass" | "CIMClassBreak" => match key {
+            "patch" => value.text() == "Default",
+            "description" | "label" => value.text().is_empty(),
+            _ => false,
+        },
+        "CIMPolygonSymbol" | "CIMLineSymbol" | "CIMPointSymbol" => match key {
+            "thumbnailuri" => true,
+            "userealworldsymbolsizes" => off(),
+            _ => false,
+        },
+        "CIMSolidFill" | "CIMSolidStroke" | "CIMVectorMarker" | "CIMPictureMarker" | "CIMCharacterMarker" | "CIMHatchFill" => match key {
+            "name"
+            | "primitivename"
+            | "colorlocked"
+            | "linestyle3d"
+            | "closecaps3d"
+            | "anglex"
+            | "angley"
+            | "dominantsizeaxis3d"
+            | "offsetz"
+            | "billboardmode3d"
+            | "depth3d"
+            | "verticalorientation3d" => true,
+            "overprint" => off(),
+            "rotation" | "offsetx" | "offsety" => zero(),
+            "rotateclockwise" => off() || owner.get("rotation").num() == Some(0.),
+            "anchorpointunits" => !owner.get("anchorPoint").present(),
+            "miterlimit" => owner.get("joinStyle").text() == "Round",
+            "capstyle" | "joinstyle" => value.text() == "Round",
+            _ => false,
+        },
+        _ => false,
+    }
+}
