@@ -326,7 +326,8 @@ make a new map. Undo removes the map. The command line, Python and scripts can r
 base64 (`data`), pass `dir` for the folder that holds the data.
 
 The desktop reads local feature data referenced by the document, including shapefiles,
-GeoJSON and named layers in GeoPackages and file geodatabases. Only open documents
+GeoJSON and named layers in GeoPackages and file geodatabases. Feature classes in a
+feature dataset are opened by their name in the geodatabase. Only open documents
 you trust. The Assistant and MCP cannot approve hidden file reads.
 The browser receives the document through the file picker. It cannot read neighbouring
 files. Unavailable data leaves an empty layer and a notice. On desktop a missing
@@ -342,7 +343,9 @@ An explicit invalid bound drops that class with a notice. A unique value can com
 from a field or a simple concatenation such as `$feature.city + ", " + $feature.state`.
 Other expressions, marker artwork, labels, pop-ups, tables and raster layers are among
 the details reported in Messages. The returned `notes` give the layer, loss code and count.
-Check the result before saving. The original document is never changed.
+Editor and cache settings, inactive display filters and label classes with labelling
+switched off do not generate warnings. Check the result before saving. The original
+document is never changed.
 
 The reader accepts CIM 2 and 3 documents up to 8 MiB, less when memory is tight.
 It limits nesting to 48 levels, groups to eight levels, layer definitions to 512 and
@@ -355,8 +358,10 @@ For a project (`.aprx`), the picker opens the first available map in catalogue o
 falling back to the first map by archive path. To choose another map, use
 `project.importArcgisPro={"path":"towns.aprx","map":"Inset"}`. If names repeat, use
 the address, for example `"map":"CIMPATH=map/inset.json"`. The importer reads
-one map at a time. It counts each unused project part, including layouts, other
-maps and their unshared layers, under `dropped.arcgis-document`. The importer reads the complete ZIP into memory. Depending on available memory,
+one map at a time. It counts unused documents, including layouts, other maps and
+their unshared layers, under `dropped.arcgis-document`. Project indexes, document
+information, metadata and thumbnails do not count as documents.
+The importer reads the complete ZIP into memory. Depending on available memory,
 its file-size limit ranges from 12 to 40 MiB. If the archive is too large, export
 the chosen map as a separate `.mapx` file. A project can have up to 2,048 parts, 8 MiB per part, 32 MiB expanded in total and 512 layer
 references on the chosen map. A malformed map or layer can prevent opening the
