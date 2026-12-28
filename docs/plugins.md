@@ -1175,9 +1175,13 @@ parameter with the same two members in `plugin.json`:
 - **Heights returned without a `verticalCrs` are in an unknown vertical system.** It is never taken
   from the input layer, as a tool may have read its heights from another surface. Give back the
   member you were given only when your heights are still in that system.
-  One exception: when the collection's `crs` is a system that includes a vertical one, such as
-  `EPSG:7415`, that says it too. If your heights are in another, say so in `verticalCrs`.
+  One exception: when the collection's `crs` says what its heights are in, that counts. A system
+  that includes a vertical one does, such as `EPSG:7415`, and so does a geographic 3D one, such as
+  `EPSG:4979`, whose heights are above the ellipsoid. If yours are in another, say so in
+  `verticalCrs`, or give `"unknown"`.
 - `"ellipsoidal"` says the heights are above the ellipsoid of the datum of the `crs` you return.
+  In a datum that RustGIS can't convert to WGS 84, such as CGCS2000's `EPSG:4490`, they are recorded
+  as in an unknown system, with a notice.
 
 Without these requests a layer's measures are left out of what a plugin is given. RustGIS versions
 before them ignore all four, so set `minRustgisVersion` to the first version with them.

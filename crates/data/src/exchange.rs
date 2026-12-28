@@ -73,18 +73,18 @@ pub fn add(gj: &mut Json, sent: &Dataset, layer: &Dataset, given: Crs, asked: As
     {
         // Above the ellipsoid by the code of its system alone (`EPSG:4979`), heights aren't converted
         // to another datum: they are above no ellipsoid of it.
-        let left = layer.crs_block.is_none() && {
+        let unconverted = layer.crs_block.is_none() && {
             let own = layer.crs.unwrap_or(layer.held_in);
             own != given && (own.geographic_code().is_none() || own.geographic_code() != given.geographic_code())
         };
-        let vertical = vertical_of(layer).filter(|v| !(left && *v == ELLIPSOIDAL));
+        let vertical = vertical_of(layer).filter(|v| !(unconverted && *v == ELLIPSOIDAL));
         object.insert("verticalCrs".into(), vertical.unwrap_or_else(|| UNKNOWN.into()));
     }
 }
 
 /// Reads the GeoJSON `gj` a plugin gives as [`crate::io::read_geojson`] does, with its features'
 /// `measures` and what its `verticalCrs` says the heights are in: without one, what the code of its
-/// `crs` says (`EPSG:7415`), else unknown.
+/// `crs` says (`EPSG:7415`, `EPSG:4979`), else unknown.
 ///
 /// # Errors
 ///
@@ -331,7 +331,7 @@ mod tests {
     /// are: nothing in CGCS2000's 3D system (`EPSG:4480`), whose code says it, and in an unknown one,
     /// which is said, in its system in x and y alone. Either is still given in longitude/latitude.
     #[test]
-    fn heights_above_an_ellipsoid_not_converted_to_wgs84_are_recorded_as_a_files() {
+    fn heights_above_an_ellipsoid_not_converted_to_wgs84_are_recorded_as_in_a_file() {
         use crate::loss::LossCode::DroppedVerticalCrs;
         for (code, block, losses) in [(4480, None, vec![]), (4490, Some(CrsBlock::unknown()), vec![DroppedVerticalCrs])] {
             let gj = json!({
@@ -345,6 +345,20 @@ mod tests {
             assert_eq!(report.messages.iter().filter_map(|n| n.loss).collect::<Vec<_>>(), losses, "{code}");
             assert!(ds.in_lonlat().is_ok(), "{code}");
         }
+    }
+
+    /// Without a `verticalCrs`, a geographic 3D `crs` says that heights are above the ellipsoid. A
+    /// plugin whose heights aren't says so.
+    #[test]
+    fn a_3d_crs_says_what_heights_are_in_unless_the_plugin_does() {
+        let ds = layer(Zm::new(Some(vec![0.0, 1.0]), None).unwrap(), None);
+        let mut gj = sent(&ds, Asked::default());
+        gj["crs"] = json!({"type": "name", "properties": {"name": "EPSG:4979"}});
+        assert_eq!(read(&gj, "gps").unwrap().0.crs_block, Some(CrsBlock::ellipsoidal()));
+        gj["verticalCrs"] = json!("unknown");
+        assert_eq!(read(&gj, "gps").unwrap().0.crs_block, Some(CrsBlock::unknown()));
+        gj["verticalCrs"] = json!("EPSG:5773");
+        assert_eq!(read(&gj, "gps").unwrap().0.crs_block, CrsBlock::of_epsg(5773));
     }
 
     #[test]

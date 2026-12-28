@@ -985,7 +985,7 @@ can't use, or any other word, is taken as unknown, said once as the file is read
 (`Dataset::record_vertical`). Opening a layer with heights in a geographic 3D system (`EPSG:4979`)
 that 0.13.0 saved without a block gives it the `ellipsoidal` one, when RustGIS converts its datum to
 WGS 84. Exports to GeoPackage, FlatGeobuf and GeoParquet write a vertical system into the file's own
-(`file_crs`). A coordinate epoch is left for a capability of its own.
+system (`file_crs`). A coordinate epoch is left for a capability of its own.
 
 A layer or table whose source says each polygon lies on the left of its rings (GeoParquet's
 `"orientation": "counterclockwise"`, SQL Server's `geography`) is saved with `polygon_on_left: true`
