@@ -227,6 +227,7 @@ These are known limits. Where RustGIS can tell one applies, it says so:
   another datum, where they can differ by tens of metres, or refused, with the reason, when RustGIS
   has no transformation between the two. In a 3D system it can't convert to WGS 84, such as
   CGCS2000 (`EPSG:4480`) or IGS20 (`EPSG:10177`), nothing is recorded and heights keep their numbers.
+  Nor is it for a layer that a project saved with 0.13.0 has: add its file again to record it.
   Those of an ArcGIS layer, in feet, or on another datum than the coordinates are recorded as in an
   unknown system, which is said ([`dropped.vertical-crs`](loss-codes.md#dropped.vertical-crs)).
 - **Coordinate epochs.** In a system that moves with the ground (ITRF, a WGS 84 realisation), the

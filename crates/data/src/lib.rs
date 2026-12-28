@@ -1276,8 +1276,6 @@ impl<'de> serde::de::Visitor<'de> for RowsVisitor {
 /// for one without, for features drawn or made by tools and plugins, and for a project saved by
 /// an older release.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
-// `Dataset`'s own `Deserialize`, below, reads it so and then completes it.
-#[serde(remote = "Self")]
 pub struct Dataset {
     pub name: String,
     pub geometry_type: GeometryType,
@@ -1814,24 +1812,6 @@ impl Dataset {
     /// Whether its coordinates are in the datum of `own`, the system it was read from.
     fn held_in_datum_of(&self, own: raster::Crs) -> bool {
         own == self.held_in || own.geographic_code().is_some_and(|datum| Some(datum) == self.held_in.geographic_code())
-    }
-}
-
-impl<'de> Deserialize<'de> for Dataset {
-    /// A layer with heights in a geographic 3D system (`EPSG:4979`) that a release saved without
-    /// saying what they are in, as its code did, gets that they are above the ellipsoid: they are
-    /// converted with its coordinates then, as those of the same file read now are.
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let mut ds = Self::deserialize(d)?;
-        if ds.crs_block.is_none()
-            && let Some(own) = ds.crs
-            && let Some(block) = raster::heights::said_by_code(own).filter(crs_block::CrsBlock::is_ellipsoidal)
-            && ds.held_in_datum_of(own)
-            && ds.features.rows().any(has_height)
-        {
-            ds.crs_block = Some(block);
-        }
-        Ok(ds)
     }
 }
 

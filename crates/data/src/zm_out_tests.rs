@@ -230,37 +230,6 @@ fn heights_read_record_their_vertical_system_or_that_it_is_unknown() {
     }
 }
 
-/// A layer in a geographic 3D system saved by a release that recorded nothing of its heights opens
-/// with them above the ellipsoid, so they are converted; other layers open as they were saved.
-#[test]
-fn a_layer_saved_in_a_3d_system_opens_with_heights_above_the_ellipsoid() {
-    use crate::crs_block::CrsBlock;
-    let opened = |crs: Option<Crs>, held_in: Crs, height: Option<f64>| {
-        let mut ds = Dataset::new("t", GeometryType::Point, vec![]);
-        let point = Geometry::Point(c(7.438_632_495, 46.951_082_877));
-        match height {
-            Some(z) => push(&mut ds, point, |_| z, false),
-            None => ds.push(Some(point), vec![]),
-        }
-        (ds.crs, ds.held_in) = (crs, held_in);
-        let saved = serde_json::to_value(&ds).unwrap();
-        assert!(saved.get("crs_block").is_none(), "{saved}");
-        serde_json::from_value::<Dataset>(saved).unwrap()
-    };
-    let wgs84_3d = Crs::Epsg(4979);
-    let mut ds = opened(Some(wgs84_3d), wgs84_3d, Some(600.0));
-    assert_eq!(ds.crs_block, Some(CrsBlock::ellipsoidal()));
-    // PROJ 9.9.1, as in `raster::heights`.
-    ds.hold_in(Crs::Epsg(2056)).unwrap();
-    let z = ds.features.zm(0).and_then(Zm::z).unwrap()[0];
-    assert!((z - 550.377863).abs() < 1e-5, "{z}");
-    let ds = opened(Some(wgs84_3d), wgs84_3d, None);
-    assert_eq!(ds.crs_block, None);
-    for (crs, held_in) in [(None, Crs::LonLat), (Some(Crs::Epsg(7415)), Crs::LonLat), (Some(wgs84_3d), Crs::Epsg(2056))] {
-        assert_eq!(opened(crs, held_in, Some(600.0)).crs_block, None, "{crs:?}");
-    }
-}
-
 /// An export of heights to a format that can't hold their known vertical system says so (#726), and one
 /// to a system that names another, or of heights in an unknown one, that they aren't converted; not
 /// one without heights, of heights in an unknown system where the file names none, in x and y only

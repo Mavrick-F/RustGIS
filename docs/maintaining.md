@@ -982,10 +982,9 @@ above the ellipsoid of the new system's datum then. Projects, map files and laye
 with one require `crs-block`, a window onto a streamed source too. A vertical system this version
 can't use, or any other word, is taken as unknown, said once as the file is read
 (`assumed.vertical-crs`), and saved again unchanged. Reading a file with heights records it
-(`Dataset::record_vertical`). Opening a layer with heights in a geographic 3D system (`EPSG:4979`)
-that 0.13.0 saved without a block gives it the `ellipsoidal` one, when RustGIS converts its datum to
-WGS 84. Exports to GeoPackage, FlatGeobuf and GeoParquet write a vertical system into the file's own
-system (`file_crs`). A coordinate epoch is left for a capability of its own.
+(`Dataset::record_vertical`), and exports to GeoPackage, FlatGeobuf and GeoParquet write it into the
+file's own system (`file_crs`). A layer saved without a block opens without one, in a geographic 3D
+system (`EPSG:4979`) too, as 0.13.0 saved them: its heights may be from another surface. A coordinate epoch is left for a capability of its own.
 
 A layer or table whose source says each polygon lies on the left of its rings (GeoParquet's
 `"orientation": "counterclockwise"`, SQL Server's `geography`) is saved with `polygon_on_left: true`

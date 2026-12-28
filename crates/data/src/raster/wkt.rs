@@ -351,7 +351,8 @@ fn own_height_axis(text: &str) -> Option<bool> {
 
 /// Whether `vertical`, the vertical system `text` gives, is heights above the ellipsoid of the text's
 /// own datum as Esri writes them: a `VERTCS` on a horizontal `DATUM`, not a `VDATUM`. One on another
-/// datum than the text's isn't, nor one that is shifted, down or not in metres.
+/// datum than the text's isn't, nor one that is shifted, down or not in metres; nor on another
+/// ellipsoid than that of the system the text is read as, which its EPSG code may name in place of it.
 fn above_own_ellipsoid(text: &str, vertical: &Node) -> bool {
     /// The datum of a system in WKT1's terms ([`wkt1`]).
     fn datum(system: &Node) -> Option<&Node> {
@@ -370,9 +371,10 @@ fn above_own_ellipsoid(text: &str, vertical: &Node) -> bool {
     let own = parse_to(text).ok().and_then(|(root, _)| wkt1(root, 0).ok());
     let (Some(own), Some(theirs)) = (own.as_ref().and_then(datum), vertical.child("DATUM")) else { return false };
     // By its ellipsoid too, as a name may be put on another; to a centimetre in height.
-    let same_ellipsoid = matches!((ellipsoid(own), ellipsoid(theirs)), (Some((a, rf)), Some((b, sf)))
-        if (a - b).abs() < 0.01 && (rf - sf).abs() < 1e-4);
-    same_ellipsoid
+    let theirs_is = |e: Option<(f64, f64)>| matches!((e, ellipsoid(theirs)), (Some((a, rf)), Some((b, sf))) if (a - b).abs() < 0.01 && (rf - sf).abs() < 1e-4);
+    let read_as = read_wkt(horizontal_text(text)).ok().and_then(|(crs, _)| parse(&to_wkt(crs)?).ok());
+    theirs_is(ellipsoid(own))
+        && read_as.as_ref().is_none_or(|system| theirs_is(datum(system).and_then(ellipsoid)))
         && !name(theirs).is_empty()
         && name(own) == name(theirs)
         && parameter("VERTICAL_SHIFT", 0.0)
@@ -6178,6 +6180,15 @@ pub(crate) mod tests {
             assert_ne!(other, heights);
             assert_eq!(recorded(&format!("{utm},{other}")), unknown, "{other}");
         }
+        // Its code, by which it is read, is another datum's than it says of itself and its heights.
+        let nad27 = r#"GEOGCS["GCS_North_American_1927",DATUM["D_North_American_1927",SPHEROID["Clarke_1866",6378206.4,294.9786982]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        let above = heights
+            .replace("D_WGS_1984", "D_North_American_1927")
+            .replace(r#""WGS_1984",6378137.0,298.257223563"#, r#""Clarke_1866",6378206.4,294.9786982"#);
+        assert_eq!(recorded(&format!("{nad27},{above}")), ellipsoidal);
+        let coded = nad27.replace("33]]", r#"33],AUTHORITY["EPSG","4326"]]"#);
+        assert_eq!(read_wkt(&coded).unwrap().0, Crs::LonLat);
+        assert_eq!(recorded(&format!("{coded},{above}")), unknown);
         let wgs84_3d = r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,3],AXIS["geodetic latitude (Lat)",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["geodetic longitude (Lon)",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]],AXIS["ellipsoidal height (h)",up,ORDER[3],LENGTHUNIT["metre",1]]]"#;
         assert_eq!(recorded(wgs84_3d), ellipsoidal);
         assert_eq!(recorded(&wgs84_3d.replace(r#"ORDER[3],LENGTHUNIT["metre",1]"#, r#"ORDER[3],LENGTHUNIT["foot",0.3048]"#)), unknown);

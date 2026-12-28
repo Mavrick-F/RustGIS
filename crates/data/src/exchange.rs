@@ -98,8 +98,9 @@ pub fn read(gj: &Json, name: &str) -> Result<(Dataset, ReadReport)> {
     if let Some(stated) = stated
         && ds.features.rows().any(crate::has_height)
     {
-        // As a file's: not above an ellipsoid that isn't converted to WGS 84's.
-        let stated = crate::raster::heights::recordable(Some(stated), Some(ds.held_in), &mut report.messages);
+        // As a file's: not above an ellipsoid that isn't converted to WGS 84's, or isn't the Earth's.
+        let own = (!crate::io::lonlat_assumed(gj)).then_some(ds.held_in);
+        let stated = crate::raster::heights::recordable(Some(stated), own, &mut report.messages);
         ds.record_vertical(stated);
     }
     Ok((ds, report))
@@ -344,6 +345,29 @@ mod tests {
             assert_eq!((ds.held_in, &ds.crs_block), (Crs::Epsg(code), &block), "{code}");
             assert_eq!(report.messages.iter().filter_map(|n| n.loss).collect::<Vec<_>>(), losses, "{code}");
             assert!(ds.in_lonlat().is_ok(), "{code}");
+        }
+    }
+
+    /// Nor are those of another body, or of a `crs` that isn't understood, above WGS 84's ellipsoid,
+    /// though their places are read as longitude/latitude. Those of a collection without a `crs`, or
+    /// in CRS84, are.
+    #[test]
+    fn heights_of_a_crs_only_read_as_longitude_latitude_are_in_an_unknown_system() {
+        use crate::loss::LossCode::DroppedVerticalCrs;
+        let ds = layer(Zm::new(Some(vec![0.0, 1.0]), None).unwrap(), None);
+        let named = |name: &str| json!({"type": "name", "properties": {"name": name}});
+        for (crs, block, dropped) in [
+            (named("urn:ogc:def:crs:IAU_2015::49900"), CrsBlock::unknown(), 1),
+            (named("EPSG:999999"), CrsBlock::unknown(), 1),
+            (json!({"type": "link"}), CrsBlock::unknown(), 1),
+            (Json::Null, CrsBlock::ellipsoidal(), 0),
+            (named("urn:ogc:def:crs:OGC:1.3:CRS84"), CrsBlock::ellipsoidal(), 0),
+        ] {
+            let mut gj = sent(&ds, Asked::default());
+            (gj["crs"], gj["verticalCrs"]) = (crs.clone(), json!("ellipsoidal"));
+            let (back, report) = read(&gj, "gps").unwrap();
+            let said = report.messages.iter().filter(|n| n.loss == Some(DroppedVerticalCrs)).count();
+            assert_eq!((back.held_in, back.crs_block, said), (Crs::LonLat, Some(block), dropped), "{crs}");
         }
     }
 
