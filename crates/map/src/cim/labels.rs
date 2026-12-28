@@ -80,11 +80,16 @@ fn text(reference: Item<'_>, class: &mut LabelClass, c: &mut Coverage<'_>) -> Re
     if let Some(color) = ink(v.get("symbol"), c)? {
         class.color = color;
     }
-    class.halo_width = Some(length(v, "haloSize", HALO_WIDTH, 0., c));
-    class.halo_color = ink(v.get("haloSymbol"), c)?;
-    class.halo = class.halo_width.is_some_and(|w| w > 0.);
-    if class.halo && class.halo_color.is_none() {
-        c.lost(APPROX, "halo colour");
+    // CIMSymbols.md, CIMTextSymbol: the polygon symbol paints the halo.
+    // Pro also serializes a size on text without a halo symbol.
+    let halo = v.get("haloSymbol");
+    if halo.present() {
+        let width = length(v, "haloSize", HALO_WIDTH, 0., c);
+        if width > 0. {
+            class.halo_color = ink(halo, c)?;
+            class.halo_width = Some(width);
+            class.halo = class.halo_color.is_some();
+        }
     }
     Ok(())
 }
@@ -102,12 +107,37 @@ enum Method {
 }
 
 #[derive(Default)]
-pub struct Placements(std::collections::HashMap<String, Vec<[Method; 3]>>);
+pub struct Placements {
+    methods: std::collections::HashMap<String, Vec<[Method; 3]>>,
+    engine: Engine,
+}
+
+#[derive(Default)]
+enum Engine {
+    #[default]
+    Unspecified,
+    Maplex,
+    Standard,
+}
+
+// CIMMap.md and CIMLabelPlacement.md v2/v3: the concrete type of the
+// map's general properties selects which class settings are in effect.
+pub(super) fn map_engine(props: Item<'_>, c: &mut Coverage<'_>) {
+    c.placements.engine = match props.kind() {
+        "CIMMaplexGeneralPlacementProperties" => Engine::Maplex,
+        "CIMStandardGeneralPlacementProperties" => Engine::Standard,
+        _ => {
+            c.omitted("generalPlacementProperties", props);
+            return;
+        }
+    };
+    c.rest(props, &[]);
+}
 
 impl Placements {
     pub fn apply(&self, id: &str, layer: &mut crate::Layer, report: &mut crate::qgis::Report) {
         use crate::qgis::NoteKind;
-        let Some(methods) = self.0.get(id) else { return };
+        let Some(methods) = self.methods.get(id) else { return };
         let (slot, key) = match layer.geometry_type() {
             GeometryType::Point => (0, "pointPlacementMethod"),
             GeometryType::Polyline => (1, "linePlacementMethod"),
@@ -147,7 +177,7 @@ fn placement(v: Item<'_>, class: &mut LabelClass, c: &mut Coverage<'_>) -> [Meth
         Method::Fixed(match (key, value.text()) {
             ("pointPlacementMethod", "CenteredOnPoint" | "OnTopPoint")
             | ("linePlacementMethod", "CenteredHorizontalOnLine")
-            | ("polygonPlacementMethod", "HorizontalInPolygon") => At::Center,
+            | ("polygonPlacementMethod", "HorizontalInPolygon" | "AlwaysHorizontal") => At::Center,
             ("pointPlacementMethod", "NorthOfPoint") => At::Above,
             ("pointPlacementMethod", "SouthOfPoint") => At::Below,
             ("pointPlacementMethod", "EastOfPoint") => At::Right,
@@ -232,17 +262,21 @@ fn rule(v: Item<'_>, class: &mut LabelClass, c: &mut Coverage<'_>) -> Result<[Me
     text(v.get("textSymbol"), class, c)?;
     let maplex = v.get("maplexLabelPlacementProperties");
     let standard = v.get("standardLabelPlacementProperties");
-    if maplex.present() {
-        if standard.present() {
-            c.lost(DROP, "standardLabelPlacementProperties");
-        }
-        Ok(placement(maplex, class, c))
-    } else {
-        Ok(placement(standard, class, c))
-    }
+    let active = match c.placements.engine {
+        Engine::Standard => standard,
+        Engine::Maplex => maplex,
+        Engine::Unspecified if maplex.present() => maplex,
+        Engine::Unspecified => standard,
+    };
+    Ok(placement(active, class, c))
 }
 
 pub(super) fn read(layer: Item<'_>, id: &str, c: &mut Coverage<'_>) -> Result<Option<Labeling>, String> {
+    // An explicit switch off leaves even the saved class expressions
+    // inactive. A layer file without this flag may still carry classes.
+    if !layer.get("labelVisibility").enabled() {
+        return Ok(None);
+    }
     let list = layer.list("labelClasses");
     if list.is_empty() {
         if layer.get("labelVisibility").is_true() || layer.get("labelClasses").present() && !layer.get("labelClasses").array() {
@@ -286,7 +320,7 @@ pub(super) fn read(layer: Item<'_>, id: &str, c: &mut Coverage<'_>) -> Result<Op
         methods.push(rule(v, &mut class, c)?);
         classes.push(class);
     }
-    c.placements.0.insert(id.to_owned(), methods);
+    c.placements.methods.insert(id.to_owned(), methods);
     // RustGIS visits the named default last. Use the final CIM class there
     // so the order, names and filters survive without an extra catch-all.
     Ok(classes.pop().map(|default| Labeling { enabled: layer.get("labelVisibility").is_true(), default, classes, obstacle_weight: 0 }))

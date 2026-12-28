@@ -86,6 +86,42 @@ fn arcgis_map_groups_and_symbol_on_background_copy() {
 }
 
 #[test]
+fn arcgis_feature_dataset_json() {
+    let f = Folder::new("dataset-json");
+    let mut towns = layer();
+    let connection = &mut towns["featureTable"]["dataConnection"];
+    connection["type"] = json!("CIMFeatureDatasetDataConnection");
+    connection["featureDataset"] = json!("Places");
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &f.params(towns.clone())).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    assert_eq!(s.map().layer_by_name("Towns").unwrap().dataset.features.len(), 1);
+
+    let connection = &mut towns["featureTable"]["dataConnection"];
+    connection["workspaceFactory"] = json!("FileGDB");
+    connection["workspaceConnectionString"] = json!("DATABASE=missing.gdb");
+    connection["dataset"] = json!("Towns");
+    let out = s.run(ID, &f.params(towns)).unwrap();
+    assert_eq!(out["notes"].as_array().unwrap().len(), 1);
+    assert!(out["notes"][0]["text"].as_str().unwrap().contains("error.file-not-found"));
+}
+
+#[test]
+fn arcgis_feature_dataset_xml() {
+    let f = Folder::new("dataset-xml");
+    let xml = r#"<CIMLayerDocument xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+        <LayerDefinitions xsi:type="ArrayOfCIMLayer"><CIMLayer xsi:type="CIMFeatureLayer">
+        <Name>Towns</Name><FeatureTable><DataConnection xsi:type="CIMFeatureDatasetDataConnection">
+        <WorkspaceConnectionString>DATABASE=.</WorkspaceConnectionString><WorkspaceFactory>FileSystem</WorkspaceFactory>
+        <FeatureDataset>Places</FeatureDataset><Dataset>towns.geojson</Dataset>
+        </DataConnection></FeatureTable></CIMLayer></LayerDefinitions></CIMLayerDocument>"#;
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &json!({"text":xml,"dir":f.0})).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    assert_eq!(s.map().layer_by_name("Towns").unwrap().dataset.features.len(), 1);
+}
+
+#[test]
 fn arcgis_xml_base64() {
     let f = Folder::new("xml");
     let xml = r#"<CIMLayerDocument xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
@@ -335,6 +371,34 @@ fn arcgis_review_hidden_value_and_break_draw_no_ink() {
             assert_eq!(paint.fill.a() > 0, visible);
             assert_eq!(paint.stroke.a() > 0, visible);
         }
+    }
+}
+
+#[test]
+fn arcgis_only_reports_settings_that_affect_drawing() {
+    let f = Folder::new("drawing");
+    let mut towns = layer();
+    towns["metadataURI"] = json!("CIMPATH=metadata/towns.xml");
+    towns["expanded"] = json!(true);
+    towns["featureTable"]["editable"] = json!(false);
+    towns["featureTable"]["useSubtypeValue"] = json!(false);
+    towns["featureTable"]["subtypeValue"] = json!(42);
+    towns["labelVisibility"] = json!(false);
+    towns["labelClasses"] = json!([{"type":"CIMLabelClass","expression":"$feature.name"}]);
+    towns["minScale"] = json!(0);
+    towns["renderer"] = json!({"type":"CIMSimpleRenderer","patch":"Default","symbol":symbol()});
+    towns["renderer"]["symbol"]["symbol"]["symbolLayers"][0]["rotation"] = json!(0);
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &f.params(towns.clone())).unwrap();
+    assert_eq!(out["notes"], json!([]));
+
+    towns["minScale"] = json!(50000);
+    towns["featureTable"]["definitionExpression"] = json!("n > 1");
+    towns["renderer"]["symbol"]["symbol"]["symbolLayers"][0]["rotation"] = json!(45);
+    let out = s.run(ID, &f.params(towns)).unwrap();
+    let notes = out["notes"].as_array().unwrap();
+    for key in ["minScale", "definitionExpression"] {
+        assert!(notes.iter().any(|n| n["text"] == key && n["count"] == 1 && n["loss"] == "dropped.arcgis-setting"), "{notes:?}");
     }
 }
 
@@ -703,5 +767,91 @@ fn arcgis_labels_use_loaded_geometry_for_maplex_methods() {
                 assert_eq!(out["notes"], json!([]));
             }
         }
+    }
+}
+
+#[test]
+fn arcgis_symbols_hatch_keeps_the_angle_spacing_colour_and_phase() {
+    use rustgis_map::fills::FillPattern;
+    let f = Folder::new("hatching");
+    std::fs::write(f.0.join("towns.geojson"), r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}}]}"#).unwrap();
+    let mut s = Session::new(Project::default());
+    let hatch = json!({"type":"CIMHatchFill","separation":6,"rotation":90,"offsetX":1.5,"offsetY":0,
+        "lineSymbol":{"type":"CIMLineSymbol","symbolLayers":[{"type":"CIMSolidStroke","width":1.5,
+        "color":{"type":"CIMRGBColor","values":[80,20,40,100]}}]}});
+    let mut doc = with_symbol("CIMPolygonSymbol", json!([hatch]));
+    let out = s.run(ID, &f.params(doc.clone())).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    let layers = &s.map().layer_by_name("Towns").unwrap().fill_layers;
+    assert_eq!(layers.len(), 1);
+    assert_eq!(layers[0].color, Some(Rgba::rgb(80, 20, 40)));
+    assert_eq!(layers[0].pattern, FillPattern::Hatch { angle: 90., spacing: 8., width: 2., offset: 2. });
+    doc["renderer"]["symbol"]["symbol"]["symbolLayers"][0]["separation"] = json!(99999);
+    let out = s.run(ID, &f.params(doc)).unwrap();
+    assert_eq!(out["notes"][0]["loss"], "approximated.arcgis-symbol");
+    assert_eq!(out["notes"][0]["count"], 1);
+}
+
+#[test]
+fn arcgis_symbols_offset_preserves_the_side_and_skips_zero() {
+    let f = Folder::new("offset");
+    std::fs::write(f.0.join("towns.geojson"), r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"LineString","coordinates":[[0,0],[1,1]]}}]}"#).unwrap();
+    let mut s = Session::new(Project::default());
+    for amount in [0., 3., -3., 150.] {
+        let doc = with_symbol(
+            "CIMLineSymbol",
+            json!([{"type":"CIMSolidStroke","width":1.5,
+            "color":{"type":"CIMRGBColor","values":[10,20,30,100]},
+            "effects":[{"type":"CIMGeometricEffectOffset","method":"Mitered","option":"Fast","offset":amount}]}]),
+        );
+        let out = s.run(ID, &f.params(doc)).unwrap();
+        let strokes = &s.map().layer_by_name("Towns").unwrap().line_strokes;
+        if amount == 150. {
+            assert_eq!(out["notes"][0]["loss"], "approximated.arcgis-symbol");
+            assert_eq!(out["notes"][0]["count"], 1);
+            assert_eq!(strokes[0].offset, -100.);
+        } else {
+            assert_eq!(out["notes"], json!([]));
+            if amount == 0. {
+                assert!(strokes.is_empty());
+            } else {
+                assert_eq!(strokes[0].offset, -amount as f32 * 4. / 3.);
+            }
+        }
+    }
+}
+
+#[test]
+fn arcgis_labels_no_halo_ink_means_no_halo_or_colour_loss() {
+    let f = Folder::new("halo-size");
+    let mut v = layer();
+    v["labelVisibility"] = json!(true);
+    v["labelClasses"] = json!([{"type":"CIMLabelClass","name":"Main","visibility":true,"expression":"[name]",
+        "textSymbol":{"type":"CIMTextSymbol","haloSize":1}}]);
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &f.params(v)).unwrap();
+    assert!(!s.map().layer_by_name("Towns").unwrap().labels.default.halo);
+    assert_eq!(out["notes"], json!([]));
+}
+
+#[test]
+fn arcgis_labels_only_the_maps_engine_controls_placement() {
+    use rustgis_map::symbology::LabelPlacement;
+    let f = Folder::new("engine-choice");
+    for (engine, expected) in
+        [("CIMStandardGeneralPlacementProperties", LabelPlacement::Center), ("CIMMaplexGeneralPlacementProperties", LabelPlacement::Above)]
+    {
+        let mut v = layer();
+        v["labelVisibility"] = json!(true);
+        v["labelClasses"] = json!([{"type":"CIMLabelClass","name":"Main","visibility":true,"expression":"[name]",
+          "standardLabelPlacementProperties":{"type":"CIMStandardLabelPlacementProperties","pointPlacementMethod":"OnTopPoint"},
+          "maplexLabelPlacementProperties":{"type":"CIMMaplexLabelPlacementProperties","pointPlacementMethod":"NorthOfPoint",
+             "linePlacementMethod":"Unknown","canReduceFontSize":false,"fontHeightReductionStep":3}}]);
+        let doc = json!({"type":"CIMMapDocument","mapDefinition":{"type":"CIMMap","name":"Labels","layers":["CIMPATH=map/towns.json"],
+            "generalPlacementProperties":{"type":engine,"drawUnplacedLabels":false}},"layerDefinitions":[v]});
+        let mut s = Session::new(Project::default());
+        let out = s.run(ID, &json!({"text":doc.to_string(),"dir":f.0})).unwrap();
+        assert_eq!(s.map().layer_by_name("Towns").unwrap().labels.default.placement, expected);
+        assert_eq!(out["notes"], json!([]));
     }
 }
