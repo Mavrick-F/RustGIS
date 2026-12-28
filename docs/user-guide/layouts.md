@@ -538,6 +538,15 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   (the name defaults to the first free letter, the place to the frame's centre), then
   `layout.update={"element":1,"section":{"name":"A","at":[-44.7,-22.4],"color":"#1F5C84"}}`
   (`"newName"` renames it, and `"remove": true` removes it).
+  Commands also add a section over the ground (#5194): `"direction":"line"` with `"from"` and
+  `"to"` (`[longitude, latitude]`), or `"direction":"path"` with `"layer"` (a line layer of the
+  frame's map) and `"where"` (matching one feature):
+  `layout.addElement={"kind":"section","direction":"path","layer":"Ridges","where":"name = 'A'"}`.
+  It runs straight in longitude/latitude between its places, and a path keeps a copy of the
+  feature's vertices (up to 10,000), which editing the layer doesn't change. It is drawn only
+  when all of it is inside the frame, and isn't dragged. Its profile takes `"x"`, `"y"`, `"w"` and
+  `"h"` (mm) instead of a side, its distance axis counting from A along the ground, and it is read
+  even on a tilted frame or the globe.
 - **Profiles**: **Profile** in *Publish › Map Surrounds* draws, beside a frame, the profile of a
   raster along one of its section lines (#2863): under or over the frame for a horizontal line,
   right or left of it for a vertical one. It is lined up with the map: each sample is read at its
@@ -564,7 +573,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   (the section defaults to the frame's first, the layer to the top raster shown that it can read,
   passing over one read in place, the title to the layer's name; `"band"`, `"gap"`, `"thickness"`,
   `"lineColor"`, `"lineWidth"`, `"fill"` (null for none), `"min"`, `"max"`, `"units"`, `"guides"`
-  and `"color"`, its ink, are its options). `layout.update` changes them, the frame aside:
+  and `"color"`, its ink, are its options). `"exaggeration"` (0.01 to 10000) sets the vertical
+  scale against the horizontal one, the raster's values taken as metres: the value axis then runs
+  as high as the box holds, `"max"` isn't read, and samples over the top are drawn flat there,
+  which a notice and exports say. `layout.update` changes them, the frame aside:
   `layout.update={"element":7,"section":"B","thickness":40,"min":null}`.
 - **Measured grids**: a grid's **Type** is a **Graticule** (latitudes and longitudes, as above)
   or a **Measured grid**, as ArcGIS Pro has them: eastings and northings in a projected coordinate
@@ -789,11 +801,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     cut-off notice measure the lines; a row the box has no height for is left out whole. The lines
     are the same in every export. A line can be wider than the width by up to 0.01 mm, and a single
     character wider than the width is never split: it has a line of its own. A name that would take
-    more than 200 lines stays on one. A block of nested sizes and the subtitle stay as they are. In
-    the Format pane, the Wrap names box turns it on at the room a class label has in its column
-    (the box less the patch, the label's indent and the gaps between columns), and Wrap width
-    sets it. The start counts a column for each class in one row and one more than the column
-    breaks; a fit that adds columns picks its own count, which it doesn't know.
+    more than 200 lines stays on one. A block of nested sizes and the subtitle stay as they are. A
+    class's text (below) is broken at the same width. In the Format pane, the Wrap names box turns
+    it on at the room a class label has in its column (the box less the patch, the label's indent
+    and the gaps between columns), and Wrap width sets it. The start counts a column for each class
+    in one row and one more than the column breaks; a fit that adds columns picks its own count,
+    which it doesn't know.
   - **Area patch shape** (`"patchShape"`: `"rectangle"`, `"rounded"` or `"circle"`; a rectangle
     unless set; **Area patch** in the Format pane): the shape of the patch of a polygon row, a
     classified raster's class or a layer without geometry. `"rounded"` rounds its corners by a
@@ -940,15 +953,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     `"showCounts"` still writes the count after a title. A class with no title keeps its row as it
     was, and a hidden one shows none. At most 200 characters a title, for 1000 classes; more is
     refused, and so is a layer the map hasn't or a class its layer doesn't list. `null` or `{}`
-    takes off all a class has (a blank or `null` `"code"` or `"title"` takes off that one alone, and
+    takes off all a class has (a blank or `null` `"code"`, `"title"` or `"text"` takes off that one alone, and
     one the command doesn't name stays), a layer's `null` or `{}` all of its classes', and `{}` the whole
     legend's. Sizes drawn one inside another (`"sizes": "nested"`) keep their labels, which is said
-    when the legend is drawn. Codes and titles follow a renamed layer as its class labels do; when a class's
+    when the legend is drawn. Codes, titles and texts follow a renamed layer as its class labels do; when a class's
     own label changes, its title waits for it under the old one, as its class label does. A project
     or layout file with such a legend lists it in its `requires`, and longer titles (past 200
-    characters), codes (past 20) and texts (past 1000) in one are cut on opening, and said. A
-    text a file gives a class (`text`) is kept and not drawn, which is said on opening it and when
-    the legend is drawn.
+    characters), codes (past 20) and texts (past 1000) in one are cut on opening, and said.
   - **Class codes** (`"code"` in `"classDetails"`, set by commands): a map unit's code, written in the
     middle of its class's patch:
     `layout.update {"element": 3, "patchWidth": 24, "classDetails": {"Geology": {"Qa": {"code": "Qa", "title": "Alluvium"}}}}`.
@@ -960,6 +971,17 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     of a line or point row, which has no box to write it in (a line's can be given one, with
     `"shape": "box"` in `"patches"`), and that of sizes drawn one inside another. What is left out is
     said when the legend is drawn.
+  - **Class texts** (`"text"` in `"classDetails"`, set by commands): a paragraph that describes the
+    class, under its title or label:
+    `layout.update {"element": 3, "wrapWidth": 60, "classDetails": {"Geology": {"Qa": {"title": "Alluvium", "text": "Sand and gravel of the present rivers."}}}}`.
+    It is written in the labels' font and colour at nine tenths of their size, and the rows below
+    move down by its height. It is broken into lines at `"wrapWidth"`; without one, only at its own
+    line breaks and past 500 characters, so a long text needs a width. At most 1000 characters and
+    200 lines: the rest is left out, and said when the legend is drawn. Under a fit with very long
+    texts (over 10,000 characters together), the search between sizes steps wider than a quarter
+    point so fitting stays bounded. Like a name's lines, a text stays whole with its row: a row the
+    box has no height for is left out, and said. Sizes drawn one inside another have no room for
+    one.
   - **Patches** (`"patches"`, or the colour button beside a class in the Layers section): a patch
     of the legend's own for a layer or a class, drawn in place of its symbol's colours while the map
     keeps the symbol, a white outline on white paper say:

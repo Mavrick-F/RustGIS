@@ -7696,6 +7696,8 @@ pub(crate) struct ConvertedFile {
     pub(crate) stamp: Option<FileStamp>,
     pub(crate) total: usize,
     pub(crate) skipped: Vec<String>,
+    /// Tables and views without a geometry column, when the whole file is added.
+    pub(crate) non_spatial: usize,
     pub(crate) converted: Vec<(rustgis_data::source::duckdb::Table, rustgis_data::Result<rustgis_data::source::duckdb::Output>)>,
 }
 
@@ -7852,9 +7854,10 @@ fn convert_file_tables(
     let (path, _) = database_names(db);
     let path = path.as_str();
     let err = |e: rustgis_data::DataError| e.with_context(path);
-    let tables = match wanted {
-        Some(l) => vec![duckdb::find_table_of(db, l).map_err(err)?],
-        None => duckdb::tables_of(db).map_err(err)?,
+    let stamp = duckdb_stamp(db);
+    let (tables, non_spatial) = match wanted {
+        Some(l) => (vec![duckdb::find_table_of(db, l).map_err(err)?], 0),
+        None => duckdb::tables_and_others(db).map_err(err)?,
     };
     if tables.is_empty() {
         return Err(format!("{path}: no tables with a geometry column"));
@@ -7865,7 +7868,6 @@ fn convert_file_tables(
     let skipped: Vec<String> =
         if total > duckdb::MAX_TABLES { tables.split_off(duckdb::MAX_TABLES).iter().map(|t| t.label()).collect() } else { Vec::new() };
     let single = tables.len() == 1;
-    let stamp = duckdb_stamp(db);
     let mut converted = Vec::with_capacity(tables.len());
     for t in tables {
         rustgis_data::progress::check().map_err(err)?;
@@ -7875,7 +7877,7 @@ fn convert_file_tables(
         }
         converted.push((t, out));
     }
-    Ok(ConvertedFile { stamp, total, skipped, converted })
+    Ok(ConvertedFile { stamp, total, skipped, non_spatial, converted })
 }
 
 /// Adds the tables [`convert_file_tables`] converted: an empty one left out quietly, one that
@@ -7886,7 +7888,7 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     let (path, original) = database_names(db);
     let path = path.as_str();
-    let ConvertedFile { stamp, total, skipped, converted } = c;
+    let ConvertedFile { stamp, total, skipped, non_spatial, converted } = c;
     if stamp.is_some() && stamp != duckdb_stamp(db) {
         return Err(format!("{path} changed while its tables were converted: add it again"));
     }
@@ -7922,6 +7924,15 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
     // Said once the tables are in: a failure above is the error instead.
     if empty > 0 {
         s.notify(format!("{path}: {empty} empty tables were left out"), false);
+    }
+    if non_spatial > 0 {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedTable,
+            NoticeText::format(
+                "{path}: {n} table(s) or view(s) not added: no geometry column",
+                [("path", path.to_string().into()), ("n", non_spatial.to_string().into())],
+            ),
+        );
     }
     if !skipped.is_empty() {
         s.notify(
@@ -11420,12 +11431,44 @@ fn grads_data_file(url: &str, ctl: &[u8], public: bool, room: usize, cells: usiz
 }
 
 /// Whether a data file's bytes are a web page (an error page answered with a 200), not a grid:
-/// one that starts, past blanks, with an HTML document's opening. A grid's first byte may be `<`,
-/// so only a page's own tags count.
+/// one that starts, past blanks, comments and an XML declaration, with an HTML document's opening,
+/// in UTF-8 or in UTF-16 with its byte order mark. A grid's first byte may be `<`, so only a
+/// page's own tags count. Only the first `PAGE_HEAD` characters are looked at, as some callers
+/// are on the interface's thread with a whole data file.
 pub(crate) fn is_html_page(b: &[u8]) -> bool {
-    let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
-    let start = b.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(b.len());
-    let head: Vec<u8> = b[start..].iter().take(14).map(u8::to_ascii_lowercase).collect();
+    /// Far past any error page's prolog, and quick to search.
+    const PAGE_HEAD: usize = 1 << 20;
+    let narrow = |pairs: &[u8], low: usize| -> Vec<u8> {
+        let pair = |p: &[u8]| match (p.get(low), p.get(1 - low)) {
+            (Some(&c), Some(0)) => c,
+            _ => b'?',
+        };
+        pairs.as_chunks::<2>().0.iter().take(PAGE_HEAD).map(|p| pair(p)).collect()
+    };
+    let text = match b {
+        [0xFF, 0xFE, rest @ ..] => std::borrow::Cow::Owned(narrow(rest, 0)),
+        [0xFE, 0xFF, rest @ ..] => std::borrow::Cow::Owned(narrow(rest, 1)),
+        _ => {
+            let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
+            std::borrow::Cow::Borrowed(b.get(..PAGE_HEAD).unwrap_or(b))
+        }
+    };
+    let mut rest: &[u8] = &text;
+    loop {
+        rest = rest.trim_ascii_start();
+        let end: &[u8] = if rest.starts_with(b"<!--") {
+            b"-->"
+        } else if rest.starts_with(b"<?xml") {
+            b"?>"
+        } else {
+            break;
+        };
+        let Some(after) = rest.windows(end.len()).position(|w| w == end).and_then(|at| rest.get(at + end.len()..)) else {
+            return false;
+        };
+        rest = after;
+    }
+    let head: Vec<u8> = rest.iter().take(14).map(u8::to_ascii_lowercase).collect();
     [&b"<!doctype html"[..], b"<html", b"<head", b"<body"].iter().any(|tag| head.starts_with(tag))
 }
 

@@ -214,6 +214,10 @@ refuses them instead of moving the empty group to the end of its level and savin
 without the anchor. Groups that hold layers, and unanchored empty groups (`before` omitted),
 require nothing.
 
+Projects and map files with a map theme (`themes` on a map, #4887), or with a saved `map.theme.*`
+step, require `map-themes`, so an older reader refuses them instead of saving the map again without
+its themes. A map without themes leaves the key out.
+
 Projects, model files and web tools that save a percent-slope function require `slope-percent`:
 an older reader must refuse them rather than run the saved function in degrees. Project
 requirements also cover executable task steps, replayable history and notebook command cells.
@@ -690,6 +694,10 @@ saved `layout.addElement` of a section requires it too, and so does a `layout.up
 `section` object, which an older reader warns that it ignores. A saved `layout.import` whose `text`
 has such a frame requires it as well.
 
+Projects with a section over the ground (`direction` line or path), or a profile with an
+`exaggeration`, require `layout-section-line` (#5194), and so do the saved commands and layout
+files that add one.
+
 Projects with a profile beside a map frame (an element of kind `Profile`) require `layout-profile`,
 so an older reader refuses them instead of dropping the element (#2863 part 2). A saved
 `layout.addElement` of a profile requires it too, and so does a `layout.update` with a key only a
@@ -745,10 +753,12 @@ Projects with a legend that gives a class a code, title or text (`class_details`
 `layout-legend-class-titles`, so an older reader refuses them instead of drawing the labels alone
 and saving the legend again without them (#5196). The first readers of this name keep a code and
 say that they don't draw it, so a code asks for no other name (a saved
-command that gives one is refused there, which is said); a text is still kept, not drawn and
-said. Saved `layout.addElement` and
-`layout.update` commands whose `classDetails` give a code or a title require it too; `null`, a blank one and an
-empty object need nothing. A saved `layout.import` whose `text` has such a legend requires it as
+command that gives one is refused there, which is said). They keep a text too and say that they don't
+draw it, so a legend with one asks for no other name, but a saved command that gives one requires
+`layout-legend-class-texts` as well, even with a `null` or blank `text`: those readers refuse the
+key whatever it holds. Saved `layout.addElement` and `layout.update` commands whose `classDetails`
+give a code, a title or a text require `layout-legend-class-titles`; those that only take them off,
+with `null`, a blank one or an empty object, don't. A saved `layout.import` whose `text` has such a legend requires it as
 well, and a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend that gives a layer or class a patch of its own (`patches` on a legend

@@ -161,6 +161,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-frame-border",
     "layout-section",
     "layout-profile",
+    "layout-section-line",
     "layout-bivariate",
     "layout-bivariate-shares",
     NATIVE_COORDINATES,
@@ -174,6 +175,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-hidden-classes",
     "layout-legend-headings",
     "layout-legend-class-titles",
+    "layout-legend-class-texts",
     "layout-legend-patches",
     "layout-legend-counts",
     "layout-legend-subtitle",
@@ -275,6 +277,7 @@ pub const CAPABILITIES: &[&str] = &[
     KEYFRAME_TURN,
     "shaded-relief-z-scaling",
     EMPTY_GROUP_ORDER,
+    MAP_THEMES,
     TABLE_DEFINITION_QUERY,
     "shaded-relief-tones",
     "layout-picture-clip",
@@ -295,6 +298,8 @@ pub(crate) const KEYFRAME_TURN: &str = "keyframe-turn";
 /// #4065): an older reader would list it at the end of its level and save the project without
 /// the anchor.
 pub(crate) const EMPTY_GROUP_ORDER: &str = "empty-group-order";
+/// A map's themes (`Map::themes`, #4887): an older reader would save the map without them.
+pub(crate) const MAP_THEMES: &str = "map-themes";
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
 pub(crate) const FIELD_CONFLICTS: &str = "field-conflicts";
@@ -717,10 +722,6 @@ pub struct Project {
     /// `read_notices` and never saved.
     #[serde(skip)]
     pub(crate) styles_unread: usize,
-    /// Legends a read found with a class's text ([`CLASS_TEXTS_UNDRAWN`]), consumed by
-    /// the session with `read_notices` and never saved.
-    #[serde(skip)]
-    pub(crate) class_texts_undrawn: usize,
     /// Raster layers a read couldn't read, said with the read's notices ([`Project::take_read_notices`])
     /// unless the open takes them first to count them with its own reads; never saved.
     #[serde(skip)]
@@ -1871,7 +1872,6 @@ impl Project {
             removed_shared: Vec::new(),
             read_notices: Vec::new(),
             styles_unread: 0,
-            class_texts_undrawn: 0,
             unread_rasters: Tally::default(),
             halos_unread: Vec::new(),
             turns_dropped: Vec::new(),
@@ -2203,8 +2203,6 @@ impl Project {
         for l in &mut self.layouts {
             let r = l.clamp();
             self.styles_unread = self.styles_unread.saturating_add(r.styles_unread);
-            let class_texts = l.elements.iter().filter(|e| e.kind.legend_has_class_texts()).count();
-            self.class_texts_undrawn = self.class_texts_undrawn.saturating_add(class_texts);
             if r.halos_unread > 0 {
                 self.halos_unread.push((l.name.clone(), r.halos_unread));
             }
@@ -2334,6 +2332,7 @@ impl Project {
             let tidy = m.tidy_groups();
             done.group_parents.add(tidy.parents, &m.name);
             done.group_anchors.add(tidy.anchors, &m.name);
+            done.themes(m.repair_themes(), &m.name);
             // A projection this version can't use (a hand edit, or a newer file) falls back to
             // Web Mercator rather than being named while another is drawn.
             if let rustgis_map::Projection::Custom(code) = &m.projection
@@ -2397,7 +2396,8 @@ impl Project {
             // so they don't count toward the tile layers kept. As the project opens only: a tile
             // layer added this session stays one until the project is opened again.
             if opened {
-                crate::cmd::tiles::cog_tiles_to_rasters(m, |text| notices.push((ReadPart::Maps, text.into())));
+                let dropped = crate::cmd::tiles::cog_tiles_to_rasters(m, |text| notices.push((ReadPart::Maps, text.into())));
+                done.theme_entries_removed.add(dropped, &m.name);
                 // A raster layer whose path is a plain web address, from no saved connection, is
                 // read in place, the one way such a path is read (a login or S3 wrapper is
                 // downloaded whole, as is a connection's address, plain here until its login is
@@ -2527,6 +2527,7 @@ impl Project {
                 let tidy = area.data.tidy_groups();
                 done.group_parents.add(tidy.parents, &area.data.name);
                 done.group_anchors.add(tidy.anchors, &area.data.name);
+                done.themes(area.data.repair_themes(), &area.data.name);
             }
         }
         self.unread_rasters.absorb(unread_rasters);
@@ -4148,6 +4149,11 @@ struct Repaired {
     water_shore: Tally,
     /// A map whose projection was lost has bookmarks, which stay in that projection's units.
     bookmarks_kept: bool,
+    themes_removed: Tally,
+    theme_entries_removed: Tally,
+    theme_tile_entries_removed: Tally,
+    themes_renamed: Tally,
+    theme_tile_names_cut: Tally,
     tile_addresses: Tally,
     tile_entries: Tally,
     tile_styles: Tally,
@@ -4159,6 +4165,15 @@ struct Repaired {
 }
 
 impl Repaired {
+    /// What a map's themes lost or had renamed to be read.
+    fn themes(&mut self, done: rustgis_map::themes::ThemeRepairs, map: &str) {
+        self.themes_removed.add(done.themes_removed, map);
+        self.theme_entries_removed.add(done.entries_removed, map);
+        self.theme_tile_entries_removed.add(done.tile_entries_removed, map);
+        self.themes_renamed.add(done.renamed, map);
+        self.theme_tile_names_cut.add(done.tile_names_cut, map);
+    }
+
     /// Groups successful tile repairs by kind without keeping any saved addresses.
     fn tile(&mut self, repairs: rustgis_map::tiles::TileRepairs, name: &str) {
         self.tile_addresses.add(repairs.addresses, name);
@@ -4327,6 +4342,34 @@ impl Repaired {
             let full = NoticeText::format("{name}: {message}", [("name", name.clone().into()), ("message", text)]);
             notices.push((ReadPart::Maps, ReadNotice::loss(LossCode::DroppedReference, full)));
         }
+        for (t, code, key) in [
+            (&self.themes_removed, LossCode::DroppedOverLimit, "{n} map theme(s) past the 200 a map keeps removed {when} (in {places})"),
+            (
+                &self.theme_entries_removed,
+                LossCode::DroppedOverLimit,
+                "{n} map theme record(s) past the 10000 a theme keeps of each kind removed {when} (in {places})",
+            ),
+            (
+                &self.theme_tile_entries_removed,
+                LossCode::DroppedOverLimit,
+                "{n} web tile layer record(s) past the 32 a map theme keeps removed {when} (in {places})",
+            ),
+            (
+                &self.themes_renamed,
+                LossCode::ChangedRepaired,
+                "{n} map theme name(s) cut to 120 characters, filled in or numbered {when} (in {places})",
+            ),
+            (
+                &self.theme_tile_names_cut,
+                LossCode::ChangedTruncated,
+                "{n} web tile layer name(s) in map themes cut to 120 characters {when} (in {places})",
+            ),
+        ] {
+            if t.count > 0 {
+                let full = NoticeText::format("{name}: {message}", [("name", name.clone().into()), ("message", message(key, t, vec![]))]);
+                notices.push((ReadPart::Maps, ReadNotice::loss(code, full)));
+            }
+        }
         let t = &self.tile_settings;
         if t.count > 0 {
             let text = message("{n} tile coverage or numeric setting(s) removed or brought into range {when} ({places})", t, vec![]);
@@ -4335,6 +4378,18 @@ impl Repaired {
         }
         notices
     }
+}
+
+/// Read notices with loss codes for map theme repairs made while importing a standalone map file.
+pub(crate) fn theme_repair_notices(
+    project_name: &str,
+    map_name: &str,
+    when: &'static str,
+    repairs: rustgis_map::themes::ThemeRepairs,
+) -> Vec<ReadNotice> {
+    let mut done = Repaired::default();
+    done.themes(repairs, map_name);
+    done.notices(project_name, when).into_iter().map(|(_, n)| n).collect()
 }
 
 /// The raster layers of `maps` whose shared embedded file the read couldn't find
@@ -4361,10 +4416,6 @@ pub(crate) fn shared_files_lost<'a>(maps: impl Iterator<Item = &'a mut Map>) -> 
 /// The loss said for legends whose levels a read left unset (#3676), counted.
 pub(crate) const STYLES_UNREAD: &str =
     "{n} legend(s) whose title, layer-name or label weight, colour or size couldn't be read were left unset";
-
-/// The loss said for legends a read found with a class's text (#5196), counted.
-pub(crate) const CLASS_TEXTS_UNDRAWN: &str =
-    "{n} legend(s) give classes a text (classDetails), which is kept but not drawn: a legend draws their codes and titles alone";
 
 /// The loss said for layout elements whose halo a read couldn't take in full (#3722): how many,
 /// and in which of `layouts`, each given with its count. `None` when there are none.
@@ -4503,7 +4554,6 @@ impl Durable for Project {
             removed_shared: _,
             read_notices: _,
             styles_unread: _,
-            class_texts_undrawn: _,
             unread_rasters: _,
             halos_unread: _,
             turns_dropped: _,

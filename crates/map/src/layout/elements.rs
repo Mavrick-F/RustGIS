@@ -944,11 +944,6 @@ impl ElementKind {
         matches!(self, ElementKind::Legend { class_details, .. } if class_details.any(|d| !d.is_blank()))
     }
 
-    /// Whether this is a legend that gives a class a text (#5196).
-    pub fn legend_has_class_texts(&self) -> bool {
-        matches!(self, ElementKind::Legend { class_details, .. } if class_details.any(ClassDetail::has_text))
-    }
-
     /// Whether this is a legend that gives a layer or class a patch of its own (#3735).
     pub fn legend_has_patches(&self) -> bool {
         let ElementKind::Legend { patches, .. } = self else { return false };
@@ -1142,7 +1137,7 @@ impl ElementKind {
             || (matches!(self, ElementKind::Table { .. }) && key == "sort")
             || (self.line_curves() && key == "points")
             || (matches!(self, ElementKind::NorthArrow { .. }) && key == "svg")
-            || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
+            || (self.is_profile() && matches!(key, "fill" | "min" | "max" | "exaggeration"))
             || (matches!(self, ElementKind::Bivariate(_)) && matches!(key, "xClasses" | "yClasses"))
             || (matches!(self, ElementKind::Legend { .. })
                 && matches!(

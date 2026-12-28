@@ -1931,8 +1931,12 @@ fn a_result_below_the_edge_scrolls_into_view() {
     h.set_size(egui::vec2(900.0, 560.0));
     ready(&mut h, &server);
     choose_connection(&mut h);
+    // The fields can push the button itself below the edge.
+    control(&h, "Analyze").scroll_to_me();
+    h.run_steps(60);
     click(&mut h, "Analyze");
     h.run_steps(60);
+    assert!(h.state().ui.geolens.report.is_some(), "Analyze gave no report");
     let shown =
         |h: &Harness<'static, RustGisApp>, label: &str| control(h, label).rect().bottom() < 520.0 && control(h, label).rect().top() > 210.0;
     assert!(shown(&h, "What would be published") && shown(&h, "Publish"), "{:?}", control(&h, "What would be published").rect());
@@ -2183,6 +2187,28 @@ fn the_layer_list_says_what_it_leaves_out() {
         h.state_mut().session.run("layer.addDataText", &json!({"fileName": file, "text": data})).unwrap();
         h.run_steps(2);
         assert!(h.query_by_label(why).is_some(), "{file}");
+    }
+}
+
+/// The toolkit fills the rows of a right-to-left paragraph from its end, so the pane breaks it first.
+#[test]
+fn a_wrapped_persian_paragraph_starts_with_its_first_words() {
+    let mut h = harness();
+    h.state_mut().run("ui.language", json!({"code": "fa"})).unwrap();
+    h.state_mut().run("ui.pane.geolens", json!({"open": true})).unwrap();
+    h.run_steps(3);
+    let fa = crate::i18n::Lang::from_code("fa").unwrap();
+    for key in [
+        "Publish a layer to a GeoLens server, as a dataset you can share from there.",
+        "No saved GeoLens connection. Add an OGC API connection to the server's /api address, with an API key in the X-Api-Key header.",
+    ] {
+        let whole = crate::i18n::outgoing(crate::i18n::tr(fa, key)).into_owned();
+        let first = whole.split(' ').take(3).collect::<Vec<_>>().join(" ");
+        let node = h.get_by_label_contains(&first);
+        let shown = node.accesskit_node().value().or_else(|| node.accesskit_node().label()).unwrap_or_default().to_string();
+        let rows: Vec<&str> = shown.split('\n').collect();
+        assert!(rows.len() > 1 && rows[0].starts_with(&first), "{rows:?}");
+        assert_eq!(rows.join(" "), whole);
     }
 }
 

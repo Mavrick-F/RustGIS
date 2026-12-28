@@ -2493,9 +2493,9 @@ fn a_profile_keeps_to_its_frames_side() {
             assert!(!p.take_rect(odd, p.rect(odd)), "{side:?} at gap {gap}");
         }
     }
-    assert!(ProfileSide::Bottom.suits(SectionLine::Horizontal(Coord::new(0.0, 0.0))));
-    assert!(!ProfileSide::Left.suits(SectionLine::Horizontal(Coord::new(0.0, 0.0))));
-    assert_eq!(ProfileSide::default_for(SectionLine::Vertical(Coord::new(0.0, 0.0))), ProfileSide::Right);
+    assert!(ProfileSide::Bottom.suits(&SectionLine::Horizontal(Coord::new(0.0, 0.0))));
+    assert!(!ProfileSide::Left.suits(&SectionLine::Horizontal(Coord::new(0.0, 0.0))));
+    assert_eq!(ProfileSide::default_for(&SectionLine::Vertical(Coord::new(0.0, 0.0))), ProfileSide::Right);
     // On the page, it follows its frame.
     let mut l = Layout::new("L", 297.0, 210.0);
     let f = l.add(
@@ -3487,10 +3487,10 @@ fn legend_class_details_save_only_when_set_and_load_into_range() {
     let titled = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false,"class_details":{"a":{"x":{"title":"T"}}}}}"#;
     let coded = titled.replace("title\":\"T", "code\":\"Q");
     let texted = titled.replace("title\":\"T", "text\":\"t");
-    for (text, needs) in [(plain, (false, false)), (titled, (true, false)), (&coded, (true, false)), (&texted, (true, true))] {
+    for (text, needs) in [(plain, false), (titled, true), (&coded, true), (&texted, true)] {
         let k: ElementKind = serde_json::from_str(text).unwrap();
         assert_eq!(serde_json::to_string(&k).unwrap(), text);
-        assert_eq!((k.legend_details_classes(), k.legend_has_class_texts()), needs);
+        assert_eq!(k.legend_details_classes(), needs);
     }
     let load = |given: &serde_json::Value| {
         let frame = json!({"id": 1, "name": "f", "x": 0, "y": 0, "w": 100, "h": 100,

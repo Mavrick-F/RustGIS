@@ -926,6 +926,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-frame-border", command_uses_frame_border),
     ("layout-section", command_uses_section),
     ("layout-profile", command_uses_profile),
+    ("layout-section-line", command_uses_section_line),
     ("layout-bivariate", command_uses_bivariate),
     ("layout-bivariate-shares", command_uses_bivariate_shares),
     ("layout-text-size", command_uses_text_size),
@@ -934,6 +935,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-hidden-classes", command_uses_legend_hidden_classes),
     ("layout-legend-headings", command_uses_legend_headings),
     ("layout-legend-class-titles", command_uses_legend_class_titles),
+    ("layout-legend-class-texts", command_uses_legend_class_texts),
     ("layout-legend-patches", command_uses_legend_patches),
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
@@ -985,6 +987,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::FILL_LEVELS, command_sets_fill_levels),
     (super::LINE_ARROWS, command_draws_arrows),
     ("layer-glow", command_casts_glow),
+    (super::MAP_THEMES, command_uses_themes),
     ("layer-tone", command_sets_tone),
     ("layer-tone-mask", command_masks_tone),
     ("tile-resampling", command_resamples_tiles),
@@ -1463,6 +1466,15 @@ fn command_casts_glow(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A saved step that records, applies or edits a map theme: an older reader has no such command.
+fn command_uses_themes(id: &str, params: &Value) -> bool {
+    match id {
+        "map.theme.add" | "map.theme.apply" | "map.theme.update" | "map.theme.rename" | "map.theme.remove" | "map.themes" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_themes)),
+        _ => false,
+    }
+}
+
 /// A saved `layer.tone` step, whatever it sets (a tone or none): an older reader has no such
 /// command, so the step would fail where it runs (#5200).
 fn command_sets_tone(id: &str, params: &Value) -> bool {
@@ -1937,15 +1949,36 @@ fn legend_has_headings(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_has_headings()
 }
 
-/// A layout command that gives a legend's class a code or a title (#5196): an older reader ignores
+/// Whether a command's `classDetails` gives a class one of the parts `keys`, not blank.
+fn gives_class_detail(params: &Value, keys: &[&str]) -> bool {
+    has_class_detail(params, |d| keys.iter().any(|k| d.get(k).and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())))
+}
+
+/// Whether a command's `classDetails` has a class whose details `wanted` finds.
+fn has_class_detail(params: &Value, wanted: impl Fn(&Value) -> bool) -> bool {
+    params.get("classDetails").and_then(Value::as_object).is_some_and(|layers| {
+        let mut classes = layers.values().filter_map(Value::as_object).flat_map(|c| c.values());
+        classes.any(&wanted)
+    })
+}
+
+/// A layout command that names a `text` for a legend's class (#5196): a reader that knows codes and
+/// titles alone refuses the key, even one that takes a text off, though it keeps a saved legend's
+/// text and says it isn't drawn.
+fn command_uses_legend_class_texts(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => has_class_detail(params, |d| d.get("text").is_some()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_class_texts)),
+        _ => false,
+    }
+}
+
+/// A layout command that gives a legend's class a code, a title or a text (#5196): an older reader ignores
 /// `classDetails`, and a legend saved with them, writing the labels alone. `null`, a blank one and
 /// an empty object only take them off.
 fn command_uses_legend_class_titles(id: &str, params: &Value) -> bool {
     match id {
-        "layout.addElement" | "layout.update" => params.get("classDetails").and_then(Value::as_object).is_some_and(|layers| {
-            let mut classes = layers.values().filter_map(Value::as_object).flat_map(|c| c.values());
-            classes.any(|d| ["code", "title"].iter().any(|k| d.get(k).and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())))
-        }),
+        "layout.addElement" | "layout.update" => gives_class_detail(params, &["code", "title", "text"]),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"class_details\""], legend_details_classes),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_class_titles)),
         _ => false,
@@ -2311,10 +2344,41 @@ fn command_uses_section(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A map frame with a section over the ground, or a profile with an exaggeration (#5194).
+fn uses_section_line(e: &rustgis_map::layout::Element) -> bool {
+    match &e.kind {
+        rustgis_map::layout::ElementKind::MapFrame { sections, .. } => sections.iter().any(|s| s.line.path().is_some()),
+        rustgis_map::layout::ElementKind::Profile(p) => p.exaggeration.is_some(),
+        _ => false,
+    }
+}
+
+/// A layout command that adds or changes a section over the ground (#5194), or gives a profile an
+/// `exaggeration`: an older reader refuses the direction and ignores the key.
+fn command_uses_section_line(id: &str, params: &Value) -> bool {
+    let over_ground = |p: &Value| {
+        p.get("direction").and_then(Value::as_str).is_some_and(|d| ["line", "path"].iter().any(|k| d.trim().eq_ignore_ascii_case(k)))
+            || ["from", "to", "where"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+    };
+    let exaggerated = params.get("exaggeration").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => params.get("kind").and_then(Value::as_str).is_some_and(|k| {
+            k.trim().eq_ignore_ascii_case("section") && over_ground(params) || k.trim().eq_ignore_ascii_case("profile") && exaggerated
+        }),
+        "layout.update" => exaggerated || params.get("section").is_some_and(over_ground),
+        // A layout file, read as each of these commands reads its own (`imported_layout_text`).
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_uses(id, params, &["\"Line\"", "\"Path\"", "\"exaggeration\""], uses_section_line)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_section_line)),
+        _ => false,
+    }
+}
+
 /// The keys of `layout.update` only a profile reads (#2863 part 2), besides a `section` given as a
 /// name, which a map frame takes as an object. A chart drawn as a range takes `min` too (#5314):
 /// an update doesn't say which it changes, and a reader that knows the range knows the profile.
-const PROFILE_ONLY_KEYS: &[&str] = &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min"];
+const PROFILE_ONLY_KEYS: &[&str] = &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min", "exaggeration"];
 
 /// A layout command that adds, changes or brings in a profile beside a map frame (#2863 part 2): an
 /// older reader refuses the kind `profile` of `layout.addElement`, the keys of `layout.update` only
@@ -4476,7 +4540,10 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut keyframe_turn = false;
     let mut undef_kept = false;
     let mut empty_group_order = false;
+    let mut themes = false;
     for map in maps {
+        // Map themes (#4887), which an older reader would save the map without.
+        themes |= !map.themes.is_empty();
         // A keyframe keeping a bearing or pitch (#4497), 0 included: an older reader would play
         // and export it at the camera's own and save it without, so it would follow the camera.
         keyframe_turn |= map.animation.iter().any(rustgis_map::view::Keyframe::keeps_turn);
@@ -4682,6 +4749,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (undef_kept, "grads-undef-kept"),
         (keyframe_turn, super::KEYFRAME_TURN),
         (empty_group_order, super::EMPTY_GROUP_ORDER),
+        (themes, super::MAP_THEMES),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -4703,7 +4771,6 @@ fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::
         removed_shared: _,
         read_notices: _,
         styles_unread: _,
-        class_texts_undrawn: _,
         unread_rasters: _,
         halos_unread: _,
         turns_dropped: _,
@@ -4901,6 +4968,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
+        (elements().any(uses_section_line), "layout-section-line"),
         (elements().any(is_bivariate), "layout-bivariate"),
         (elements().any(has_bivariate_shares), "layout-bivariate-shares"),
         (elements().any(|e| e.kind.has_custom_text_size()), "layout-text-size"),
@@ -6610,6 +6678,11 @@ mod tests {
             (&["layout-legend-hidden-classes"], "layout.update", json!({"element": 1, "hiddenClasses": {"a": ["x"]}})),
             (&["layout-legend-headings"], "layout.update", json!({"element": 1, "headings": [{"text": "H"}]})),
             (&["layout-legend-class-titles"], "layout.update", json!({"element": 1, "classDetails": {"a": {"x": {"title": "T"}}}})),
+            (
+                &["layout-legend-class-titles", "layout-legend-class-texts"],
+                "layout.update",
+                json!({"element": 1, "classDetails": {"a": {"x": {"text": "T"}}}}),
+            ),
             (&["layout-legend-patches"], "layout.update", json!({"element": 1, "patches": {"a": {"fill": "#8C8C8C"}}})),
             (&["layout-legend-patches"], "layout.update", json!({"element": 1, "patches": {"a": {"x": {"outline": "#FFFFFF"}}}})),
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
@@ -6846,6 +6919,8 @@ mod tests {
             (&["layer-shadow"], "layer.shadow", json!({"off": true})),
             (&["layer-glow"], "layer.glow", json!({"spread": 2})),
             (&["layer-glow"], "layer.glow", json!({"off": true})),
+            (&[crate::project::MAP_THEMES], "map.theme.add", json!({"name": "Day"})),
+            (&[crate::project::MAP_THEMES], "map.theme.apply", json!({"name": "Day"})),
             (&["layer-tone"], "layer.tone", json!({"saturation": -100})),
             (&["layer-tone"], "layer.tone", json!({"reset": true})),
             (&["layer-tone", "layer-tone-mask"], "layer.tone", json!({"saturation": -100, "mask": {"layer": "Area"}})),
@@ -6894,6 +6969,12 @@ mod tests {
                     "kind": {"Ellipse": {"fill": [255, 255, 255, 255], "outline": [0, 0, 0, 255], "width": 0.5}}, "shadow": {}}]}).to_string()}),
             ),
             (&["layout-grid-halo"], "layout.addElement", json!({"kind": "grid", "halo": false})),
+            (
+                &["layout-section", "layout-section-line"],
+                "layout.addElement",
+                json!({"kind": "section", "direction": "line", "from": [0, 0], "to": [1, 1]}),
+            ),
+            (&["layout-profile", "layout-section-line"], "layout.addElement", json!({"kind": "profile", "exaggeration": 5})),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
             (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
             // Classify by bounds typed by hand (#4074): breaks alone mean manual, and manual alone
@@ -7376,7 +7457,8 @@ mod tests {
         // The fixtures reach each layout capability this RustGIS reads (#3253 follow-up), not
         // a list kept by hand: one added to `CAPABILITIES` with no fixture fails here. A capability
         // only a command asks for, never a saved layout, is named in `ONLY_FOR_COMMANDS`.
-        const ONLY_FOR_COMMANDS: [&str; 6] = [
+        const ONLY_FOR_COMMANDS: [&str; 7] = [
+            "layout-legend-class-texts",
             "layout-publication-language",
             "layout-publication-scale",
             "layout-publication-locator-map",

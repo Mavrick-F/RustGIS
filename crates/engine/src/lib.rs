@@ -1059,6 +1059,7 @@ struct PutAside {
     /// The project these belong to (`Session::opened` before the replacement).
     opened: u64,
     undo: Vec<Step>,
+    undo_height: u64,
     redo: Vec<Step>,
     checkpoints: Vec<checkpoints::Checkpoint>,
     database_saves: Vec<String>,
@@ -1559,6 +1560,9 @@ pub struct Session {
     /// session's, so a step that added or moved layouts opens the right one when undone).
     undo: Vec<Step>,
     redo: Vec<Step>,
+    /// The Undo stack's height: steps pushed minus steps taken from the top. Steps set aside or dropped from the bottom for the
+    /// memory budget don't change it, so a request made at some height still sees every step pushed above it ([`Session::has_step_above`]).
+    undo_height: u64,
     undo_memory: undo_memory::Budget,
     /// Whole reads of layers read in place, kept for the tools that follow ([`cmd::kept_read`]).
     pub(crate) kept_read: cmd::kept_read::KeptRead,
@@ -2321,6 +2325,7 @@ impl Session {
             live_postgis: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             saved_over: Vec::new(),
             undo: Vec::new(),
+            undo_height: 0,
             redo: Vec::new(),
             undo_memory: undo_memory::Budget::default(),
             kept_read: cmd::kept_read::KeptRead::default(),
@@ -2857,8 +2862,9 @@ impl Session {
     /// as the whole command found it. The stacks are put back on every return.
     pub(crate) fn run_part(&mut self, id: &str, params: &Value) -> CmdResult {
         let (undo, redo) = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo));
+        let height = self.undo_height;
         let res = self.run(id, params);
-        (self.undo, self.redo) = (undo, redo);
+        (self.undo, self.redo, self.undo_height) = (undo, redo, height);
         res
     }
 
@@ -3908,6 +3914,7 @@ impl Session {
                 let files = files.filter(|files| *files != self.project_files());
                 if key.is_none() || key != self.merged || self.undo.is_empty() {
                     let allocations = undo_memory::SnapshotMemory::of(&snap);
+                    self.undo_height += 1;
                     self.undo.push((
                         snap,
                         open_layout,
@@ -4142,6 +4149,7 @@ impl Session {
             constructions: take(&mut self.constructions),
             opened: self.opened,
             undo: take(&mut self.undo),
+            undo_height: take(&mut self.undo_height),
             redo: take(&mut self.redo),
             checkpoints: take(&mut self.undo_memory.checkpoints),
             database_saves: take(&mut self.database_saves),
@@ -4210,6 +4218,7 @@ impl Session {
             constructions,
             opened: _,
             undo,
+            undo_height,
             redo,
             checkpoints,
             database_saves,
@@ -4268,6 +4277,7 @@ impl Session {
         } = *a;
         self.constructions = constructions;
         (self.undo, self.redo, self.back, self.forward, self.last_camera) = (undo, redo, back, forward, last_camera);
+        self.undo_height = undo_height;
         self.undo_memory.checkpoints = checkpoints;
         self.database_saves = database_saves;
         self.history_projection = history_projection;
@@ -5442,15 +5452,8 @@ impl Session {
         }
     }
 
-    /// Says, once, the legends just read that give a class a text (#5196), which is kept and not
-    /// drawn.
-    pub(crate) fn say_class_texts_undrawn(&mut self, legends: usize) {
-        let count = u32::try_from(legends).unwrap_or(u32::MAX);
-        self.notify_counted(Some(rustgis_data::loss::LossCode::DroppedLegendDetail), crate::project::CLASS_TEXTS_UNDRAWN, count);
-    }
-
-    /// [`Session::say_styles_unread`], [`Session::say_halos_unread`],
-    /// [`Session::say_turns_dropped`] and [`Session::say_class_texts_undrawn`] of the project just read.
+    /// [`Session::say_styles_unread`], [`Session::say_halos_unread`] and
+    /// [`Session::say_turns_dropped`] of the project just read.
     pub(crate) fn say_unread_styles(&mut self) {
         let legends = std::mem::take(&mut self.project.styles_unread);
         self.say_styles_unread(legends);
@@ -5458,8 +5461,6 @@ impl Session {
         self.say_halos_unread(&layouts);
         let layouts = std::mem::take(&mut self.project.turns_dropped);
         self.say_turns_dropped(&layouts);
-        let legends = std::mem::take(&mut self.project.class_texts_undrawn);
-        self.say_class_texts_undrawn(legends);
     }
 
     /// Counts a notice that remains true after rollback. Only static templates with `{n}` enter
@@ -5775,6 +5776,14 @@ impl Session {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+    /// The Undo stack's height now: what a request records to find out later whether a step was pushed above it.
+    pub fn undo_height(&self) -> u64 {
+        self.undo_height
+    }
+    /// Whether a retained Undo step was pushed after the stack stood at `height` ([`Session::undo_height`]).
+    pub fn has_step_above(&self, height: u64) -> bool {
+        self.can_undo() && self.undo_height > height
+    }
     /// Whether the retained Redo history reaches the given state.
     pub fn can_redo_to(&self, state: u64) -> bool {
         self.redo_steps_to(state).is_some()
@@ -6017,6 +6026,7 @@ impl Session {
         self.attempt.disturbed = true;
         self.merged = None;
         let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.undo.pop() else { return false };
+        self.undo_height = self.undo_height.saturating_sub(1);
         let (mut cur, was, old_trust, old_constructions) = self.swap_project(p, saved, trust, constructions, files.as_mut());
         if !self.is_agent_caller() {
             self.user_steps = self.user_steps.wrapping_add(1);
@@ -6050,6 +6060,7 @@ impl Session {
         }
         let kept = self.keep_swapped_rows(&mut cur);
         let allocations = undo_memory::SnapshotMemory::of(&cur);
+        self.undo_height += 1;
         self.undo.push((
             cur,
             was,
