@@ -394,8 +394,30 @@ document is never changed.
 
 The reader accepts CIM 2 and 3 documents up to 8 MiB, less when memory is tight.
 It limits nesting to 48 levels, groups to eight levels, layer definitions to 512 and
-structural tokens to 200,000. Split a larger map into layer files. Layouts, style libraries and web maps
-aren’t opened.
+structural tokens to 200,000. Split a larger map into layer files. Layouts and web maps aren’t opened.
+
+#### ArcGIS Pro style libraries
+
+Drop a `.stylx` file or search for **Add ArcGIS Style** to add its point,
+line and polygon symbols and supported sequential colour ramps to the project.
+A later entry replaces one of the same name. Project styles keep the base
+symbol. To keep the stroke or fill stack on a feature layer, select that layer
+and search for **Import ArcGIS Style**. It applies the first compatible symbol.
+Undo reverses either operation.
+
+Use `style.addArcgis={"path":"Water.stylx"}` or choose a symbol by its exact
+original name with
+`style.importArcgis={"layer":"Rivers","path":"Water.stylx","from":"Creek"}`.
+In the browser, pick the file or give its base64 bytes as `data` instead of
+`path`. The commands never fetch external artwork.
+
+Libraries can be up to 8 MiB. The first 2,048 rows are considered in row order,
+with up to 16 MiB of expanded objects, less when memory is tight. Export a
+smaller library if the search is incomplete. Added styles keep up to 200
+characters of each name and up to 1,000 distinct symbols. Messages count
+shortened names, duplicates within the library, unsupported items (including
+standalone colours and layout elements), extra rows and simplified symbols.
+Ramps need continuous linear segments with supported colours.
 
 #### Choose a project map or a packaged document
 

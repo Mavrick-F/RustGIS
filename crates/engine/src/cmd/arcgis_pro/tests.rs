@@ -963,3 +963,91 @@ fn arcgis_raster_filegdb_routes_named_dataset_to_add_data() {
     assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-layer");
     assert!(out["notes"][0]["text"].as_str().unwrap().contains("error.file-not-found"), "{out}");
 }
+
+fn stylx(f: &Folder, names: &[&str], tail: usize) -> std::path::PathBuf {
+    let path = f.0.join("lines.stylx");
+    let mut db = rusqlite::Connection::open(&path).unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute_batch("CREATE TABLE ITEMS (NAME TEXT, CLASS INTEGER, CONTENT BLOB)").unwrap();
+    for (i, name) in names.iter().enumerate() {
+        let symbol = json!({"type":"CIMLineSymbol","symbolLayers":[{"type":"CIMSolidStroke","width":1.5,"color":{"type":"CIMRGBColor","values":[10+i,20,30,100]}}]});
+        tx.execute("INSERT INTO ITEMS VALUES (?,4,?)", rusqlite::params![name, symbol.to_string().into_bytes()]).unwrap();
+    }
+    for _ in 0..tail {
+        tx.execute("INSERT INTO ITEMS VALUES ('legend',12,NULL)", []).unwrap();
+    }
+    tx.commit().unwrap();
+    path
+}
+
+fn lines(f: &Folder) -> Session {
+    std::fs::write(f.0.join("towns.geojson"),r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"LineString","coordinates":[[0,0],[1,1]]}}]}"#).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run(ID, &f.params(layer())).unwrap();
+    s
+}
+
+#[test]
+fn arcgis_style_selects_original_name_before_shortening() {
+    let f = Folder::new("style-long");
+    let prefix = "山".repeat(200);
+    let wanted = format!("{prefix}B");
+    let path = stylx(&f, &[&format!("{prefix}A"), &wanted], 0);
+    let mut s = lines(&f);
+    let out = s.run("style.importArcgis", &json!({"layer":"Towns","path":path,"from":wanted})).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    assert_eq!(s.map().layer_by_name("Towns").unwrap().renderer.base_symbol().stroke, Rgba::rgb(11, 20, 30));
+    assert!(s.undo());
+    let err = s.run("style.importArcgis", &json!({"layer":"Towns","path":path,"from":prefix})).unwrap_err();
+    assert!(err.contains("not found"), "{err}");
+    let out = s.run("style.addArcgis", &json!({"path":path})).unwrap();
+    assert_eq!(out["added"], 1);
+    assert_eq!(s.project.styles.last().unwrap().name, prefix);
+    assert_eq!(out["notes"].as_array().unwrap().iter().map(|n| n["count"].as_u64().unwrap()).sum::<u64>(), 3, "{out}");
+}
+
+#[test]
+fn arcgis_style_reports_exhausted_scan_and_skipped_rows() {
+    let f = Folder::new("style-cap");
+    let path = stylx(&f, &["Creek"], 2049);
+    let mut s = lines(&f);
+    let err = s.run("style.importArcgis", &json!({"layer":"Towns","path":path,"from":"Lake"})).unwrap_err();
+    assert!(err.contains("incomplete") && err.contains("2 rows"), "{err}");
+    for (command, expected) in [("style.importArcgis", 2), ("style.addArcgis", 2049)] {
+        let out = s.run(command, &json!({"layer":"Towns","path":path})).unwrap();
+        let notes = out["notes"].as_array().unwrap();
+        assert!(notes.iter().all(|n| n["loss"] == "dropped.arcgis-symbol"), "{out}");
+        assert_eq!(notes.iter().map(|n| n["count"].as_u64().unwrap()).sum::<u64>(), expected, "{out}");
+    }
+}
+
+#[test]
+fn arcgis_style_add_bytes_undo_and_drop() {
+    let f = Folder::new("style-clean");
+    let path = stylx(&f, &["Creek"], 0);
+    let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(path).unwrap());
+    let mut s = Session::new(Project::default());
+    let out = s.run("style.addArcgis", &json!({"data":data})).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    assert_eq!(out["added"], 1);
+    assert_eq!(s.project.styles.last().unwrap().name, "Creek");
+    assert!(s.undo());
+    assert!(s.project.styles.is_empty());
+    assert_eq!(crate::project::open_command("Symbols.STYLX"), "style.addArcgis");
+}
+
+#[test]
+fn arcgis_style_linear_ramp_and_unknown_item() {
+    let f = Folder::new("style-ramp");
+    let path = stylx(&f, &[], 1);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let ramp = json!({"type":"CIMLinearContinuousColorRamp","fromColor":red_cell(),"toColor":{"type":"CIMGrayColor","values":[0,100]}});
+    db.execute("INSERT INTO ITEMS VALUES ('Heat',2,?)", [ramp.to_string()]).unwrap();
+    drop(db);
+    let mut s = Session::new(Project::default());
+    let out = s.run("style.addArcgis", &json!({"path":path})).unwrap();
+    assert_eq!(out["ramps"], 1);
+    assert_eq!(out["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-symbol");
+    assert_eq!(s.project.ramps.last().unwrap().stops(), &[(0., Rgba::rgb(255, 0, 0)), (1., Rgba::rgb(0, 0, 0))]);
+}

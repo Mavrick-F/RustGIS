@@ -446,6 +446,18 @@ fn literal(s: &str) -> Option<(&str, &str)> {
     (!body.contains('\\')).then_some((body, rest))
 }
 
+pub(super) fn single(v: Item<'_>, c: &mut Coverage<'_>, style: &mut super::Style) -> Result<Option<Renderer>, String> {
+    Ok(symbol(v, c)?.map(|(s, stack)| {
+        if !stack.strokes.is_empty() {
+            style.line_strokes = Some(stack.strokes);
+        }
+        if !stack.fills.is_empty() {
+            style.fill_layers = Some(stack.fills);
+        }
+        Renderer::Single(s)
+    }))
+}
+
 pub(super) fn read(v: Item<'_>, c: &mut Coverage<'_>, style: &mut super::Style) -> Result<Option<Renderer>, String> {
     if !v.present() {
         return Ok(None);
@@ -453,15 +465,7 @@ pub(super) fn read(v: Item<'_>, c: &mut Coverage<'_>, style: &mut super::Style) 
     match v.kind() {
         "CIMSimpleRenderer" => {
             c.rest(v, &["symbol"]);
-            Ok(symbol(v.get("symbol"), c)?.map(|(s, stack)| {
-                if !stack.strokes.is_empty() {
-                    style.line_strokes = Some(stack.strokes);
-                }
-                if !stack.fills.is_empty() {
-                    style.fill_layers = Some(stack.fills);
-                }
-                Renderer::Single(s)
-            }))
+            single(v.get("symbol"), c, style)
         }
         "CIMUniqueValueRenderer" => unique(v, c),
         "CIMClassBreaksRenderer" => graduated(v, c),

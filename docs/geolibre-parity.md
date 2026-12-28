@@ -236,6 +236,7 @@ storymaps.md_
 - [x] **Import QGIS and ArcGIS Pro projects**. Supported QGIS projects open as maps
   (`project.importQgis`). `project.importArcgisPro` opens `.lyrx`, `.mapx` and one selected
   map from `.aprx`, with feature and raster layers, groups, stacked symbols and label classes.
+  It also reads symbols and supported colour ramps from `.stylx` libraries.
   Desktop builds also open project, map and layer packages. Layouts remain outside this import.
 - [ ] **Autosave, project history, crash recovery, snapshot compare**. Partial: undo, per-layer
   archive restore, and autosave with crash recovery in the desktop app

@@ -88,7 +88,8 @@ differences in the short answer, in platform, technology and focus, are the ones
   RustGIS opens [QGIS projects](../user-guide/workspace.md#qgis-projects-and-styles),
   [ArcGIS Pro layers and maps](../user-guide/workspace.md#arcgis-pro-layers-and-maps)
   (`.lyrx` and `.mapx`) and one selected map from an `.aprx` project. It supports
-  feature and raster layers, groups, stacked symbols and label classes. Unopened documents are counted.
+  feature and raster layers, groups, stacked symbols and label classes.
+  It also reads symbols and supported colour ramps from `.stylx` libraries. Unopened documents are counted.
 - **Editing.** GeoLibre edits vertices and writes edits back to their sources (GeoPackage,
   PostGIS, ArcGIS feature services). RustGIS moves, inserts and deletes vertices, but
   edits stay in the project until exported rather than being written back to those sources.

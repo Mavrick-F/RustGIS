@@ -420,6 +420,7 @@ fn run_presented(
                 | "analysis.route"
                 | "analysis.simulate"
                 | "style.apply"
+                | "style.importArcgis"
                 | "style.importQgis"
                 | "raster.georeference"
                 | "edit.calculateGeometry"
@@ -714,6 +715,8 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "select.byRadius") => tl_raw!("Select by Radius"),
         (true, "style.apply") => tl_raw!("Apply Style"),
         (true, "layer.pasteSymbology") => tl_raw!("Paste Symbology"),
+        (true, "style.addArcgis") => tl_raw!("Add ArcGIS Style"),
+        (true, "style.importArcgis") => tl_raw!("Import ArcGIS Style"),
         (true, "style.importQgis") => tl_raw!("Import QGIS Style"),
         (true, "project.importArcgisPro") => tl_raw!("Import ArcGIS Pro Layers"),
         (true, "project.importQgis") => tl_raw!("Import QGIS Project"),

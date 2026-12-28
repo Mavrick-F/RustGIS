@@ -9,6 +9,7 @@ use base64::Engine;
 use rustgis_map::{cim, qgis::Report};
 use serde_json::Value;
 
+pub(super) mod styles;
 pub(crate) const ID: &str = "project.importArcgisPro";
 pub(super) const LABEL: &str = "Import ArcGIS Pro Layers";
 
@@ -31,7 +32,7 @@ fn prepare(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result
 
 pub(crate) fn check_size(p: &Value) -> Result<(), String> {
     if ps(p, "text").is_some_and(|s| s.len() > cim::MAX_BYTES)
-        || ["dir", "path", "map", "document"].iter().any(|k| ps(p, k).is_some_and(|s| s.len() > 4096))
+        || ["dir", "path", "map", "document", "from"].iter().any(|k| ps(p, k).is_some_and(|s| s.len() > 4096))
     {
         return Err(cim::TOO_LARGE.into());
     }
@@ -103,10 +104,7 @@ pub(super) fn parse(_session: &Session, p: &Value) -> Result<qgis::Parsed, Strin
 }
 
 fn parse_bytes(bytes: &[u8], dir: &str, map: Option<&str>, mut report: Report) -> Result<qgis::Parsed, String> {
-    let resources = cim::Resources {
-        image: |data| rustgis_render::picture_marker_check(data).ok(),
-        font: |name| rustgis_render::families::find(name).is_some(),
-    };
+    let resources = resources();
     let (project, placements) = if bytes.starts_with(b"PK") {
         cim::read_archive(bytes, dir, map, &mut report, resources)?
     } else if map.is_some() {
@@ -115,6 +113,13 @@ fn parse_bytes(bytes: &[u8], dir: &str, map: Option<&str>, mut report: Report) -
         cim::read(bytes, dir, &mut report, resources)?
     };
     Ok(qgis::Parsed { project, report, placements })
+}
+
+fn resources() -> cim::Resources {
+    cim::Resources {
+        image: |data| rustgis_render::picture_marker_check(data).ok(),
+        font: |name| rustgis_render::families::find(name).is_some(),
+    }
 }
 
 /// Verify the requested colour table against the loaded pixels.

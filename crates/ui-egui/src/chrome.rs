@@ -2050,6 +2050,8 @@ fn search_action(id: &str) -> Option<SearchAction> {
         }
         "style.add" => OpenItem("styles"),
         "style.import" => OpenItem("importStyles"),
+        "style.importArcgis" => OpenItem("arcgisStyle"),
+        "style.addArcgis" => OpenItem("arcgisLibrary"),
         "style.importQgis" => OpenItem("qgisStyle"),
         "project.importGeolibre" => OpenItem("geolibreProject"),
         "project.importArcgisPro" => OpenItem("arcgisProject"),

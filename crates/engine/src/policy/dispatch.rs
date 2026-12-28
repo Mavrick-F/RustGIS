@@ -218,7 +218,7 @@ impl Session {
 
     fn capture_read_inner(&mut self, command: &str, params: &Value) -> Result<crate::cmd::reads::ReadAhead, String> {
         // Before the policy plan or the journal makes a copy of inline document text.
-        if command == crate::cmd::arcgis_pro::ID {
+        if matches!(command, crate::cmd::arcgis_pro::ID | "style.addArcgis" | "style.importArcgis") {
             crate::cmd::arcgis_pro::check_size(params)?;
         }
         if crate::cmd::reads::in_background(command).is_none() {
@@ -263,6 +263,7 @@ impl Session {
                 | "analysis.route"
                 | "analysis.simulate"
                 | "style.apply"
+                | "style.importArcgis"
                 | "style.importQgis"
                 | "edit.calculateGeometry"
         ) && !keeps_approved_selector;

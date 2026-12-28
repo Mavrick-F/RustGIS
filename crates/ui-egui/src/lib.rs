@@ -516,6 +516,7 @@ pub const ITEM_EXTS: &[&str] = &[
     "rgis",
     "rgisx",
     "qml",
+    "stylx",
     "rgisreport",
     "rgisrpttemplate",
     "rgispres",
@@ -551,6 +552,8 @@ const OPEN_ITEMS: &[(&str, &str, &[&str], &str, &str)] = &[
         "arcgisProject",
     ),
     ("qgisProject", "project.importQgis", &["qgs", "qgz"], "QGIS project", "qgisProject"),
+    ("arcgisStyle", "style.importArcgis", &["stylx"], "ArcGIS Pro style", "item"),
+    ("arcgisLibrary", "style.addArcgis", &["stylx"], "ArcGIS Pro style library", "item"),
     ("qgisStyle", "style.importQgis", &["qml"], "QGIS layer style", "item"),
     ("template", "project.fromTemplate", &["rgistemplate"], "RustGIS project template", "item"),
     ("task", "task.import", &["rgistask"], "RustGIS task", "item"),
@@ -3954,6 +3957,7 @@ impl RustGisApp {
             (".rgismpk", "map.import"),
             (".rgislyr", "layer.addLayerFile"),
             (".rgisstyle", "style.add"),
+            (".stylx", "style.addArcgis"),
             (".rgisramp", "ramp.add"),
             (".cpt", "ramp.add"),
             (".rgistemplate", "project.fromTemplate"),
@@ -5672,6 +5676,12 @@ impl RustGisApp {
                 return readjob::run(self, "select.byRadius", params);
             }
             // Reading a style's file and its images' files: on a thread of its own, with Cancel.
+            if id == "style.importArcgis" {
+                return readjob::run(self, "style.importArcgis", params);
+            }
+            if id == "style.addArcgis" {
+                return readjob::run(self, "style.addArcgis", params);
+            }
             if id == "style.importQgis" {
                 return readjob::run(self, "style.importQgis", params);
             }

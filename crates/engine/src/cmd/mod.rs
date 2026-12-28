@@ -112,6 +112,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(project::commands());
     v.extend(qgis::commands());
     v.push(arcgis_pro::command());
+    v.extend(arcgis_pro::styles::commands());
     v.extend(geolibre::commands());
     v.extend(navigate::commands());
     v.extend(geocode::commands());

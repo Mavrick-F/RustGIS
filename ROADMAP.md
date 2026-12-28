@@ -272,7 +272,8 @@ Open questions rather than plans; discuss before building.
 - Native NetCDF-4/HDF5 without GDAL ([#396](https://github.com/opengeos/RustGIS/issues/396)),
   kerchunk and Icechunk.
 - Broader QGIS and ArcGIS Pro compatibility, including ArcGIS Pro layouts. RustGIS
-  opens supported QGIS projects and one selected map from an ArcGIS Pro project.
+  opens supported QGIS projects, one selected map from an ArcGIS Pro project
+  and symbols from ArcGIS Pro style libraries.
 - An in-app Python console, and notebooks whose Python cells run beside the map (`.ipynb` files
   open and save today, but their Python cells don't run;
   [#1056](https://github.com/opengeos/RustGIS/issues/1056)); an R package.

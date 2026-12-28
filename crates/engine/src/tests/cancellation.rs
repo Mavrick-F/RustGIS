@@ -749,6 +749,19 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         "workspaceFactory":"FileSystem","workspaceConnectionString":"DATABASE=.","dataset":"place.geojson"}}}]});
     std::fs::write(out("places.lyrx"), arcgis.to_string()).unwrap();
     read(&s, "project.importArcgisPro", &json!({"path":out("places.lyrx")}));
+    {
+        let path = out("water.stylx");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE ITEMS(NAME TEXT, CLASS INTEGER, CONTENT TEXT)").unwrap();
+        let ink = json!({"type":"CIMLineSymbol","symbolLayers":[{"type":"CIMSolidStroke","width":2,
+            "color":{"type":"CIMRGBColor","values":[20,90,200,100]}}]});
+        for name in ["River", "Creek"] {
+            db.execute("INSERT INTO ITEMS VALUES (?,4,?)", [name, &ink.to_string()]).unwrap();
+        }
+        drop(db);
+        read(&s, "style.addArcgis", &json!({"path":path}));
+        read(&s, "style.importArcgis", &json!({"layer":"Rivers","from":"Creek","path":path}));
+    }
     // A project file: read and parsed on that queue, Cancel looked at between the file's chunks
     // and a layer's rows; the project it replaces stays until it lands.
     {

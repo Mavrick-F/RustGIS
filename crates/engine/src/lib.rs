@@ -2788,7 +2788,7 @@ impl Session {
     /// project, or reaches a file or a service, goes into the session's log (#797).
     pub fn run(&mut self, id: &str, params: &Value) -> CmdResult {
         // Before the policy plan or the journal makes a copy of inline document text.
-        if id == crate::cmd::arcgis_pro::ID {
+        if matches!(id, crate::cmd::arcgis_pro::ID | "style.addArcgis" | "style.importArcgis") {
             crate::cmd::arcgis_pro::check_size(params)?;
         }
         self.command_epilogue(id, params, |s| {

@@ -10,6 +10,7 @@ mod markers;
 mod quiet;
 mod raster;
 mod renderer;
+pub mod stylx;
 
 use crate::qgis::{self, NoteKind, Project, ProjectGroup, ProjectLayer, Report, Source, Style};
 use document::Item;
