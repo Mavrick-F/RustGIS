@@ -221,6 +221,15 @@ fn street_losses(s: &Streets, tool: &str) -> Vec<LossMessage> {
     s.notes().into_iter().filter_map(|n| Some(LossMessage { code: n.loss?, text: format!("{tool}: {}", n.text) })).collect()
 }
 
+/// Refuses a street layer that wouldn't fit beside the streets it is made from, before any of it is
+/// made: 16 bytes a vertex, and about 400 a way for its line, values and row.
+fn check_streets_fit(vertices: usize, ways: usize, budget_kib: usize) -> Result<(), String> {
+    if vertices.saturating_mul(16).saturating_add(ways.saturating_mul(400)).div_ceil(1 << 10) > budget_kib {
+        return Err("the extract holds more streets than fit in a layer: choose an Area, or use a smaller extract".into());
+    }
+    Ok(())
+}
+
 fn streets_layer(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     const TOOL: &str = "Streets From OpenStreetMap";
     let path = text(p, "streets");
@@ -260,6 +269,12 @@ fn streets_layer(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         streets::BIKE => 16.0,
         _ => f64::from(w.drive_kmh),
     };
+    let kept = || read.ways.iter().filter(|w| w.private & mode == 0);
+    let vertices = kept().map(|w| read.refs(w).len()).sum();
+    // What is left now, with the streets read still held, in KiB (32 GiB of bytes don't fit a
+    // browser's `usize`).
+    let budget = if cfg!(target_arch = "wasm32") { 512 << 10 } else { rustgis_data::memory::planned(512 << 10, 32 << 20, 1 << 10) };
+    check_streets_fit(vertices, kept().count(), budget).map_err(|e| format!("{TOOL}: {e}"))?;
     let mut private = 0usize;
     for w in &read.ways {
         if w.private & mode != 0 {
@@ -549,4 +564,17 @@ fn access_map(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let total = weights.iter().sum::<f64>() + excluded_jobs;
     let message = format!("{TOOL}: up to {largest} of {total} reached within {minutes} minutes on {}", timetable.date);
     Ok(ToolResult { findings: None, losses, output: Output::Layer(out), messages: vec![message] })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_street_layer_past_its_budget_is_refused() {
+        // Four ways of seven vertices each: 448 bytes of places and 1,600 of rows, 2 KiB together.
+        assert!(check_streets_fit(28, 4, 2).is_ok());
+        assert!(check_streets_fit(29, 4, 2).unwrap_err().contains("Area"));
+        assert!(check_streets_fit(usize::MAX, usize::MAX, 32 << 20).is_err());
+    }
 }
