@@ -199,8 +199,27 @@ fn transit_tools_ride_the_timetable() {
     std::fs::write(files.path("xwalk.csv"), "tabblk2020,blklatdd,blklondd\n471570001001000,35.0,-89.96\n471570001001001,35.03,-90.0\n")
         .unwrap();
     let lodes = json!({"origins": "homes", "workplaces": files.path("wac.csv"), "crosswalk": files.path("xwalk.csv"), "time": "08:06", "minutes": 10, "output": "jobs"});
-    run(&mut s, "transitAccess", files.params(lodes)).unwrap();
+    run(&mut s, "transitAccess", files.params(lodes.clone())).unwrap();
     assert_eq!(made(&s, "jobs").value(0, 1).as_f64(), Some(12.0));
+    let excluded = |s: &Session| {
+        s.notices
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedFeature) && n.text.contains("LODES"))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(excluded(&s).is_empty());
+    std::fs::write(files.path("wac.csv"), "w_geocode,C000\n471570001001000,12\n471570001001002,7\n").unwrap();
+    std::fs::write(files.path("xwalk.csv"), "tabblk2020,blklatdd,blklondd\n471570001001000,35.0,-89.96\n471570001001002,36,-90.0\n")
+        .unwrap();
+    let mut mixed = lodes;
+    mixed["output"] = json!("mixed");
+    run(&mut s, "transitAccess", files.params(mixed)).unwrap();
+    assert_eq!(made(&s, "mixed").value(0, 1).as_f64(), Some(12.0));
+    let losses = excluded(&s);
+    assert_eq!(losses.len(), 1);
+    assert!(losses[0].contains("7 jobs") && losses[0].contains("1 block"));
+
     for (tool, bad) in [
         ("transitIsochrone", json!({"point": "-90.0, 35.0", "date": "2025-06-01"})),
         ("transitIsochrone", json!({"point": "-90.0, 35.0", "date": "soon"})),

@@ -176,6 +176,8 @@ pub struct Feed {
 
 /// A table's rows, read by column name.
 struct Table<'a> {
+    // All tables except stop_times draw on the same budget, including ID maps.
+    budget: Option<std::rc::Rc<std::cell::Cell<usize>>>,
     rows: csv::Reader<Box<dyn std::io::Read + 'a>>,
     columns: HashMap<String, usize>,
 }
@@ -186,7 +188,7 @@ impl<'a> Table<'a> {
         let mut rows = csv::ReaderBuilder::new().flexible(true).trim(csv::Trim::All).from_reader(input);
         let headers = rows.byte_headers().map_err(|e| DataError::Format(format!("a GTFS table can't be read: {e}")))?;
         let columns = headers.iter().enumerate().map(|(i, h)| (String::from_utf8_lossy(h).to_ascii_lowercase(), i)).collect();
-        Ok(Table { rows, columns })
+        Ok(Table { rows, columns, budget: None })
     }
 
     fn column(&self, name: &str) -> Column {
@@ -203,7 +205,19 @@ impl<'a> Table<'a> {
                 crate::progress::check()?;
             }
             match self.rows.read_byte_record(&mut record) {
-                Ok(true) => row(&Row(&record)),
+                Ok(true) => {
+                    if let Some(left) = &self.budget {
+                        // Row structs, spare vector capacity and indexed IDs, plus
+                        // owned copies of the fields in both tables and maps.
+                        let cost = 384usize.saturating_add(record.as_slice().len().saturating_mul(2));
+                        let remaining = left
+                            .get()
+                            .checked_sub(cost)
+                            .ok_or_else(|| DataError::Format("GTFS tables exceed the memory budget. Use a smaller feed".into()))?;
+                        left.set(remaining);
+                    }
+                    row(&Row(&record));
+                }
                 Ok(false) => return Ok(()),
                 Err(e) if e.is_io_error() => return Err(DataError::Format(format!("a GTFS table can't be read: {e}"))),
                 Err(_) => {
@@ -276,7 +290,18 @@ impl Feed {
         Self::read_tables(|name| files.get(name).map(|&b| Table::new(b)).transpose())
     }
 
-    fn read_tables<'a>(table: impl Fn(&str) -> Result<Option<Table<'a>>>) -> Result<Feed> {
+    fn read_tables<'a>(open: impl Fn(&str) -> Result<Option<Table<'a>>>) -> Result<Feed> {
+        let bytes = if cfg!(target_arch = "wasm32") { 256 << 20 } else { crate::memory::planned(16 << 20, 1 << 30, 4) };
+        let budget = std::rc::Rc::new(std::cell::Cell::new(bytes));
+        let table = |name: &str| -> Result<Option<Table<'a>>> {
+            let mut t = open(name)?;
+            if name != "stop_times.txt"
+                && let Some(t) = &mut t
+            {
+                t.budget = Some(budget.clone());
+            }
+            Ok(t)
+        };
         let needed = |name: &str| table(name)?.ok_or_else(|| DataError::Format(format!("the GTFS feed has no {name}")));
         let mut feed = Feed::default();
         let mut skipped = Skipped::default();
@@ -578,7 +603,8 @@ impl Feed {
         let mut seen = vec![false; self.trips.len()];
         let mut interleaved = false;
         let mut total = 0;
-        let max_stop_times = if cfg!(target_arch = "wasm32") { 6_000_000 } else { crate::memory::planned(100_000, 200_000_000, 48) };
+        // Allow 48 bytes per stop time in half the desktop share. The other half covers the archive and other tables.
+        let max_stop_times = if cfg!(target_arch = "wasm32") { 6_000_000 } else { crate::memory::planned(100_000, 200_000_000, 2 * 48) };
         let mut dropped = 0;
         let c =
             ["trip_id", "stop_id", "stop_sequence", "arrival_time", "departure_time", "pickup_type", "drop_off_type"].map(|n| t.column(n));
@@ -699,13 +725,21 @@ impl Feed {
         days().min().zip(days().max())
     }
 
-    /// Heap bytes held, texts estimated.
+    /// Heap bytes held by the feed, including owned text and calendar exceptions.
     pub fn bytes(&self) -> usize {
         self.calls.capacity() * size_of::<Call>()
             + self.pathways.capacity() * size_of::<Pathway>()
-            + self.stops.capacity() * (size_of::<Stop>() + 48)
-            + self.trips.capacity() * (size_of::<Trip>() + 24)
-            + self.routes.capacity() * (size_of::<Route>() + 32)
+            + self.stops.capacity() * size_of::<Stop>()
+            + self.trips.capacity() * size_of::<Trip>()
+            + self.routes.capacity() * size_of::<Route>()
+            + self.services.capacity() * size_of::<Service>()
+            + self.frequencies.capacity() * size_of::<Frequency>()
+            + self.agency.capacity()
+            + self.timezone.capacity()
+            + self.stops.iter().map(|s| s.id.capacity() + s.name.capacity()).sum::<usize>()
+            + self.trips.iter().map(|t| t.id.capacity()).sum::<usize>()
+            + self.routes.iter().map(|r| r.id.capacity() + r.name.capacity()).sum::<usize>()
+            + self.services.iter().map(|s| s.id.capacity() + (s.added.capacity() + s.removed.capacity()) * size_of::<Date>()).sum::<usize>()
     }
 
     /// What was left out or approximated, to be said.
@@ -777,6 +811,31 @@ mod tests {
     const ROUTES: &str = "route_id,route_short_name,route_long_name,route_type\nR,50,Poplar,3\n";
     const CALENDAR: &str =
         "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nW,1,1,1,1,1,0,0,20250201,20250331\n";
+
+    #[test]
+    fn cache_counts_frequencies_and_service_exceptions() {
+        let mut f = Feed::default();
+        f.services.push(Service::default());
+        let before = f.bytes();
+        f.services[0].added.push(Date::parse("20250218").unwrap());
+        f.services[0].removed.push(Date::parse("20250219").unwrap());
+        assert!(f.bytes() >= before + 2 * size_of::<Date>());
+        let before = f.bytes();
+        f.frequencies.push(Frequency { trip: 0, start: 0, end: 3600, headway: 600, exact: true });
+        assert!(f.bytes() >= before + size_of::<Frequency>());
+    }
+
+    #[test]
+    fn table_budget_is_shared_and_checked_before_insertion() {
+        let left = std::rc::Rc::new(std::cell::Cell::new(500));
+        let mut count = 0;
+        for success in [true, false] {
+            let mut table = Table::new("id\nabc\n".as_bytes()).unwrap();
+            table.budget = Some(left.clone());
+            assert_eq!(table.each(|_| count += 1, || {}).is_ok(), success);
+        }
+        assert_eq!(count, 1);
+    }
 
     #[test]
     fn compact_calls_keep_flags_when_times_are_filled() {

@@ -48,14 +48,28 @@ pub fn from_each<R: Send>(
         return Err(DataError::Format(format!("give 1 to {MAX_DEPARTURES} departures")));
     }
     let runs = departures.times.len();
-    let scratch = Router::bytes(net, day) + Search::bytes(&net.walk) + destinations.len().saturating_mul(4 * (runs + 1));
+    // One worker must fit even when parallelism is already down to one.
+    let bytes = (runs + 1) * size_of::<i32>();
+    let budget = if cfg!(target_arch = "wasm32") { 128 << 20 } else { rustgis_data::memory::planned(16 << 20, 1 << 30, 1) };
+    if destinations.len() > budget / bytes {
+        return Err(DataError::Format("too many destinations per departure window. Use fewer destinations or a shorter window".into()));
+    }
+    let scratch = Router::bytes(net, day).saturating_add(Search::bytes(&net.walk)).saturating_add(destinations.len() * bytes);
     crate::control::begin(origins.len());
     // Of `runs` sorted times, the one that share of them don't exceed.
     let pick = ((departures.percentile.clamp(0.0, 1.0) * runs as f64).ceil() as usize).clamp(1, runs) - 1;
     crate::parallel::try_map_each_on(
         origins,
         crate::parallel::threads_for_scratch(origins.len(), 2, scratch),
-        || (Router::new(net, day), Search::new(&net.walk), Vec::<i32>::new(), vec![NEVER; destinations.len()], Vec::<i32>::new()),
+        || {
+            (
+                Router::new(net, day),
+                Search::new(&net.walk),
+                Vec::<i32>::with_capacity(destinations.len() * runs),
+                vec![NEVER; destinations.len()],
+                Vec::<i32>::new(),
+            )
+        },
         |(router, search, all, times, one), i, origin| {
             times.fill(NEVER);
             let Some(origin) = origin else { return Ok(fold(i, times)) };

@@ -880,14 +880,20 @@ pub fn reveal_in_filter(app: &mut RustGisApp, id: u32) {
     }
 }
 
-/// The filter's text as matched: trimmed and lowercased (empty: no filter).
+/// The filter's text as matched: trimmed, without case or accents, as the table's filter
+/// (empty: no filter). A filter of accents alone is kept as typed, or it would show everything.
 fn filter_query(text: &str) -> String {
-    text.trim().to_lowercase()
+    let typed = text.trim();
+    let folded = rustgis_engine::plugins::TreeNode::fold(typed);
+    if folded.is_empty() { typed.to_lowercase() } else { folded }
 }
 
-/// Whether a name passes the filter `q` (from [`filter_query`]): it contains it, ignoring case.
+/// Whether a name passes the filter `q` (from [`filter_query`]): it contains it, ignoring case
+/// and accents.
 fn filter_shows(q: &str, name: &str) -> bool {
-    q.is_empty() || name.to_lowercase().contains(q)
+    let fold = rustgis_engine::plugins::TreeNode::fold;
+    // As typed only for a filter of accents alone, which the fold leaves nothing of.
+    q.is_empty() || if fold(q).is_empty() { name.to_lowercase().contains(q) } else { fold(name).contains(q) }
 }
 
 /// The Layers pane: the name filter and the view buttons, then the map's entry (right-click for
@@ -4540,6 +4546,7 @@ pub(crate) fn layer_for_param<'a>(
     spec: &'a rustgis_engine::analysis::ToolSpec,
     param_name: &str,
 ) -> Option<&'a rustgis_engine::analysis::ParamSpec> {
+    // Transit Access sums a field on the destinations, even though origins come first.
     if spec.id == "transitAccess" && param_name == "weightField" {
         return spec.params.iter().find(|p| p.name == "destinations");
     }
@@ -5524,19 +5531,24 @@ fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, la
     }
     #[cfg(target_arch = "wasm32")]
     let _ = label;
-    let exts = decl.map(|d| d.extensions).unwrap_or_default();
+    let exts = decl.map(|d| d.extensions).unwrap_or_else(|| match (tool, param) {
+        ("streetsFromOsm" | "transitTravelTimes" | "transitIsochrone" | "transitAccess", "streets") => vec!["pbf".to_owned()],
+        ("transitTravelTimes" | "transitIsochrone" | "transitAccess", "timetable") => vec!["zip".to_owned()],
+        ("transitAccess", "workplaces" | "crosswalk") => vec!["csv".to_owned()],
+        _ => Vec::new(),
+    });
     if let Some(open) = &app.services.open_async {
-        if let Some(snapshot) = &app.services.open_options {
-            snapshot(&app.ui);
-        }
         #[cfg(target_arch = "wasm32")]
         if app.services.analysis_run.is_some() && rustgis_engine::cmd::gp::worker::supports(tool) {
             app.gp.serial = app.gp.serial.wrapping_add(1);
             app.gp.requests.insert(param, app.gp.serial);
-            open(&format!("{}@{}:{param}", crate::TOOL_FILE_PURPOSE, app.gp.serial));
+            open(&format!("{}@{}:{param}|{}", crate::TOOL_FILE_PURPOSE, app.gp.serial, exts.join(",")));
             return;
         }
         app.ui.pending_tool_file = Some((tool, param));
+        if let Some(snapshot) = &app.services.open_options {
+            snapshot(&app.ui);
+        }
         open(&format!("{}{}", crate::TOOL_FILE_PURPOSE, exts.join(",")));
         return;
     }
@@ -12405,6 +12417,16 @@ pub(crate) mod tests {
         assert_eq!(take(&slot), None, "taken once");
     }
 
+    #[test]
+    fn transit_picker_captures_the_target_and_filter_together() {
+        let mut app = RustGisApp::with_sample();
+        for (param, ext) in [("streets", "pbf"), ("timetable", "zip"), ("workplaces", "csv"), ("crosswalk", "csv")] {
+            app.services.open_options = Some(Box::new(move |ui| assert_eq!(ui.pending_tool_file, Some(("transitAccess", param)))));
+            app.services.open_async = Some(Box::new(move |purpose| assert_eq!(purpose, format!("{}{ext}", crate::TOOL_FILE_PURPOSE))));
+            super::browse_file(&mut app, "transitAccess", param, "File");
+        }
+    }
+
     /// A process plugin's folder and Save As parameters open their pickers; a `save` default
     /// only names the picker's file, and a cancelled picker changes nothing (#3382).
     #[cfg(not(target_arch = "wasm32"))]
@@ -14039,6 +14061,15 @@ pub(crate) mod tests {
         assert_eq!(q, "ci");
         assert!(filter_shows(&q, "Cities") && !filter_shows(&q, "Countries"));
         assert!(filter_shows(&filter_query("   "), "Anything"), "an empty filter shows everything");
+        // Accents, composed or typed apart, don't matter either way round.
+        for typed in ["arbol", "Árbol", "A\u{301}rbol"] {
+            assert!(filter_shows(&filter_query(typed), "\u{c1}rboles") && filter_shows(&filter_query(typed), "A\u{301}rboles"), "{typed}");
+        }
+        let accent = filter_query("\u{301}");
+        assert!(filter_shows(&accent, "A\u{301}rboles") && !filter_shows(&accent, "Arboles"), "an accent alone matches as typed");
+        assert!(!filter_shows(&accent, "Cities"), "an accent alone isn't an empty filter");
+        // A voiced kana stays itself, typed apart too, as in the table's filter.
+        assert!(!filter_shows(&filter_query("\u{304b}"), "\u{304b}\u{3099}"), "a voiced kana isn't the plain one");
     }
 
     /// The active layer follows the Layers filter (#300): a layer it hides stops being active and

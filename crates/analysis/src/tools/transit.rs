@@ -15,8 +15,12 @@ use rustgis_geom::{Coord, Extent};
 use serde_json::Value as Json;
 
 use crate::network::transit::cache::{self, Revision, Stamp};
-/// The largest GTFS zip read.
-const MAX_FEED_BYTES: u64 = if cfg!(target_arch = "wasm32") { 256 << 20 } else { 1 << 30 };
+/// Reserve a quarter of the desktop share for input, a quarter for GTFS
+/// tables and half for stop times.
+/// Growing the input buffer can reserve twice the length of the file.
+fn input_limit() -> u64 {
+    if cfg!(target_arch = "wasm32") { 256 << 20 } else { rustgis_data::memory::planned(8 << 20, 1 << 30, 8) as u64 }
+}
 /// The most pairs a travel time table holds.
 const MAX_PAIRS: usize = 10_000_000;
 const TOOLBOX: &str = "Analysis › Network";
@@ -191,7 +195,7 @@ impl Input {
         streets::read_streets(&mut self.reader, mode, within)
     }
     fn bytes(self, what: &str) -> Result<Vec<u8>, String> {
-        read_within(self.reader, what, MAX_FEED_BYTES)
+        read_within(self.reader, what, input_limit())
     }
 }
 
@@ -207,7 +211,7 @@ fn read_within(file: impl std::io::Read, what: &str, most: u64) -> Result<Vec<u8
         }
     }
     if out.len() as u64 > most {
-        return Err(format!("{what} is larger than {} MB", most >> 20));
+        return Err(format!("{what} is larger than {} MiB. Use a smaller extract", most >> 20));
     }
     Ok(out)
 }
@@ -355,7 +359,10 @@ fn isochrone(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let (net, losses) = &*net;
     let (timetable, depart) = day(p, net)?;
     let link = net.link(Coord::new(x, y)).ok_or("the point lies too far from any street in the extract")?;
-    let surface = access::surface(net, &timetable, &link, depart, (most * 60.0) as i32, 40.0).map_err(|e| e.to_string())?;
+    const CELL_M: f64 = 40.0;
+    let surface = access::surface(net, &timetable, &link, depart, (most * 60.0) as i32, CELL_M).map_err(|e| e.to_string())?;
+    let mut losses = losses.clone();
+    losses.extend(surface.grid_loss(TOOL, CELL_M));
     let name = if text(p, "output").is_empty() { "Transit isochrones" } else { text(p, "output") };
     let mut out = Dataset::new(name, GeometryType::Polygon, vec![Field::new("minutes", FieldType::Double)]);
     // The largest first, so the others draw over it.
@@ -366,7 +373,7 @@ fn isochrone(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         }
     }
     let message = format!("{TOOL}: {} trips run on {}; drawn on a {:.0} m grid", timetable.running, timetable.date, surface.cell_m());
-    Ok(ToolResult { findings: None, losses: losses.clone(), output: Output::Layer(out), messages: vec![message] })
+    Ok(ToolResult { findings: None, losses, output: Output::Layer(out), messages: vec![message] })
 }
 
 /// Where a feature is measured from: its point, or one inside it.
@@ -459,6 +466,7 @@ fn access_map(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let mut losses = losses.clone();
     let (timetable, depart) = day(p, net)?;
     let from = places(inp, p, "origins", net, &mut losses)?;
+    let mut excluded_jobs = 0.0;
     let (to, weights): (Vec<Option<Link>>, Vec<f64>) = if text(p, "destinations").is_empty() {
         let read = |key, what| input(inp, p, key, what)?.bytes(what);
         let jobs = rustgis_data::lodes::read(&read("workplaces", "LODES Workplaces")?, &read("crosswalk", "LODES Crosswalk")?, &[])
@@ -468,9 +476,30 @@ fn access_map(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
                 format!("LODES: {} block(s) with no place and {} row(s) that can't be read were left out", jobs.unplaced, jobs.unread);
             losses.push(LossMessage { code: LossCode::DroppedFeature, text });
         }
-        // A state's jobs beyond the network are out of reach, not lost: they aren't linked or said.
         let here = net.walk.extent();
-        jobs.blocks.iter().filter(|b| here.contains(b.place)).map(|b| (net.link(b.place), b.jobs)).unzip()
+        let (mut to, mut weights) = (Vec::new(), Vec::new());
+        let (mut outside, mut unlinked) = (0, 0);
+        for block in jobs.blocks {
+            progress::check().map_err(|e| e.to_string())?;
+            if !here.contains(block.place) {
+                outside += 1;
+            } else if let Some(link) = net.link(block.place) {
+                to.push(Some(link));
+                weights.push(block.jobs);
+                continue;
+            } else {
+                unlinked += 1;
+            }
+            excluded_jobs += block.jobs;
+        }
+        if outside + unlinked > 0 {
+            let text = format!(
+                "LODES: {excluded_jobs} jobs counted as unreachable. {outside} block(s) outside the street extent and {unlinked} inside with no street within {} m",
+                net.rules.snap_m
+            );
+            losses.push(LossMessage { code: LossCode::DroppedFeature, text });
+        }
+        (to, weights)
     } else {
         let ds = layer(inp, p, "destinations")?;
         let field = match text(p, "weightField") {
@@ -508,7 +537,7 @@ fn access_map(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         values.push(if link.is_some() { Value::Float(sum) } else { Value::Null });
         out.features.try_push_shape(f.id(), f.try_shape().map_err(|e| e.to_string())?, values).map_err(|e| e.to_string())?;
     }
-    let total: f64 = weights.iter().sum();
+    let total = weights.iter().sum::<f64>() + excluded_jobs;
     let message = format!("{TOOL}: up to {largest} of {total} reached within {minutes} minutes on {}", timetable.date);
     Ok(ToolResult { findings: None, losses, output: Output::Layer(out), messages: vec![message] })
 }

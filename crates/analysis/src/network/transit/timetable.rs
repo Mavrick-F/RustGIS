@@ -139,6 +139,8 @@ impl Timetable {
         let key = |calls: &[Call]| calls.iter().map(|c| (c.stop, c.permissions())).collect::<Vec<_>>();
         // In the order they start, each joins the first group whose last trip it doesn't overtake.
         runs.sort_by_key(|&(trip, _, shift)| (calls_of(trip).first().map_or(0, |c| c.depart() + shift), trip));
+        // Overtaking trips may each form their own group. Bound even a quadratic scan.
+        let mut comparisons = 250_000_000usize;
         for (i, &(trip, day, shift)) in runs.iter().enumerate() {
             if i.is_multiple_of(4096) {
                 crate::control::check()?;
@@ -154,15 +156,27 @@ impl Timetable {
                 groups.push(Draft { route: NONE, trips: vec![(trip, day, shift)], headway: None });
                 continue;
             }
-            let behind = |g: &&mut Draft| {
-                g.route == route
+            let mut found = false;
+            for (index, g) in groups.iter_mut().enumerate() {
+                if index != 0 && index.is_multiple_of(1024) {
+                    crate::control::check()?;
+                }
+                let cost = if g.route == route { calls.len().max(1) } else { 1 };
+                comparisons = comparisons.checked_sub(cost).ok_or_else(|| {
+                    rustgis_data::DataError::Format("too many overlapping GTFS trip patterns to compare. Use a smaller timetable".into())
+                })?;
+                if g.route == route
                     && g.trips.last().is_some_and(|&(t, _, s)| {
                         calls_of(t).iter().zip(calls).all(|(a, b)| a.arrive + s <= b.arrive + shift && a.depart() + s <= b.depart() + shift)
                     })
-            };
-            match groups.iter_mut().find(behind) {
-                Some(g) => g.trips.push((trip, day, shift)),
-                None => groups.push(Draft { route, trips: vec![(trip, day, shift)], headway: None }),
+                {
+                    g.trips.push((trip, day, shift));
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                groups.push(Draft { route, trips: vec![(trip, day, shift)], headway: None });
             }
         }
         for (trip, headway, start, end) in waits {

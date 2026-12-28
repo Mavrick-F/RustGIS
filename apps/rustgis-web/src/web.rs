@@ -1602,11 +1602,12 @@ fn services(
             // A file picked for Add Delimited Text carries its dialog's options.
             // So does a file picked for a tool's file parameter, which goes to the Tools pane.
             let tool_exts = purpose.strip_prefix(rustgis_ui_egui::TOOL_FILE_PURPOSE);
-            let worker_key = tool_exts.and_then(|s| s.strip_prefix('@')).map(str::to_owned);
+            let worker_pick = tool_exts.and_then(|s| s.strip_prefix('@')).and_then(|s| s.split_once('|'));
+            let worker_key = worker_pick.map(|(key, _)| key.to_owned());
             if let Some(key) = &worker_key {
                 crate::worker::begin_pick(key);
             }
-            let tool_exts = if worker_key.is_some() { Some("") } else { tool_exts };
+            let tool_exts = worker_pick.map(|(_, exts)| exts).or(tool_exts);
             let dxf = purpose.strip_prefix("dxf:");
             let delimited = purpose.strip_prefix("text:");
             let marker = purpose.strip_prefix("marker:");
@@ -1679,7 +1680,8 @@ fn services(
             let data_upload = matches!(purpose, "data" | "shapefile" | "project") || dxf.is_some() || delimited.is_some();
             // The host page's own picker, when it has one, is asked now (it may need this click's user
             // activation); `null` from it leaves the pick to the browser's dialog below.
-            let purpose = if worker_key.is_some() { rustgis_ui_egui::TOOL_FILE_PURPOSE } else { purpose };
+            let host_tool = worker_pick.map(|(_, exts)| format!("{}{exts}", rustgis_ui_egui::TOOL_FILE_PURPOSE));
+            let purpose = host_tool.as_deref().unwrap_or(purpose);
             let host_pick = crate::host_js::call_pick(purpose, many);
             let (host_purpose, host_queue) = (purpose.to_string(), host_queue.clone());
             wasm_bindgen_futures::spawn_local(async move {

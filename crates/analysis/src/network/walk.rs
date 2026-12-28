@@ -538,6 +538,10 @@ impl Index {
             sum = sum.checked_add(*end).ok_or_else(too_large)?;
             *end = sum;
         }
+        let max_postings = if cfg!(target_arch = "wasm32") { 32_000_000 } else { rustgis_data::memory::planned(1_000_000, 250_000_000, 8) };
+        if sum as usize > max_postings {
+            return Err(too_large());
+        }
         ix.edges = vec![0; sum as usize];
         for (i, edge) in walk.edges.iter().enumerate().rev() {
             if i.is_multiple_of(4096) {
@@ -647,9 +651,17 @@ impl Search {
         }
     }
 
-    /// The bytes a search over `walk` holds, about.
+    fn extra_limit(slots: usize) -> usize {
+        slots.saturating_mul(4).max(4096)
+    }
+
+    /// Include private slots, touched indices and heap entries. Extra labels can
+    /// occupy a sparse hash table (one vector per slot). Allow for buckets and
+    /// the initial four-label allocation per vector, then doubling on growth.
     pub fn bytes(walk: &Walk) -> usize {
-        walk.node_count() * (size_of::<Label>() + 12) + walk.private_nodes.len() * size_of::<Label>()
+        let slots = walk.node_count().saturating_add(walk.private_nodes.len());
+        let base = slots.saturating_mul(size_of::<Label>() + 12 + 96 + 4 * size_of::<Label>());
+        base.saturating_add(Self::extra_limit(slots).saturating_mul(2 * size_of::<Label>() + 16))
     }
 
     fn label(&self, slot: u32) -> Label {
@@ -672,7 +684,7 @@ impl Search {
         }
         let candidate = Label { time, until, heading, home };
         let dominates = |a: Label, b: Label| a.time <= b.time && a.until >= b.until && (a.home == b.home || b.home == NONE);
-        let max_added = self.labels.len().saturating_mul(4).max(4096);
+        let max_added = Self::extra_limit(self.labels.len());
         let Some(first) = self.labels.get_mut(slot as usize) else { return Ok(()) };
         if dominates(*first, candidate) {
             return Ok(());
@@ -820,7 +832,7 @@ impl Search {
     }
 
     /// When a place along an edge is reached, from either end or a seed on the edge itself.
-    fn on(&self, walk: &Walk, edge: &Edge, index: u32, along: f32, pace: Pace) -> f32 {
+    fn on(&self, walk: &Walk, edge: &Edge, index: u32, along: f32, pace: Pace, off: f32) -> f32 {
         // Walked from the edge's start, and from its end.
         let (ahead, behind) = if self.back { (2, 1) } else { (1, 2) };
         let mut best = f32::INFINITY;
@@ -828,20 +840,14 @@ impl Search {
             [(ahead, edge.from, edge.leaves, along), (behind, edge.to, edge.arrives.wrapping_add(128), edge.metres - along)]
         {
             let private = if edge.private == NONE { None } else { walk.private_slot(node) };
-            if metres == 0.0 {
-                best = best.min(self.label(node).time);
-                if let Some(slot) = private {
-                    best = best.min(self.label(slot).time);
-                }
-                continue;
-            }
-            if edge.open & bit == 0 {
+            if metres != 0.0 && edge.open & bit == 0 {
                 continue;
             }
             let signals = walk.signals.get(node as usize).copied().unwrap_or(false);
             for slot in [Some(node), private].into_iter().flatten() {
                 for l in self.arrivals(slot) {
-                    let t = l.time + pace.junction(signals, l.heading, leave) + pace.seconds(edge, metres);
+                    let street = if metres == 0.0 { 0.0 } else { pace.junction(signals, l.heading, leave) + pace.seconds(edge, metres) };
+                    let t = l.time + street + off;
                     if t <= l.until {
                         best = best.min(t);
                     }
@@ -851,7 +857,7 @@ impl Search {
         for (_, s) in self.seeds_on(index) {
             let way = along - s.link.along;
             if way == 0.0 || edge.open & (if way > 0.0 { ahead } else { behind }) != 0 {
-                let t = s.time + pace.off(&s.link) + pace.seconds(edge, way.abs());
+                let t = s.time + pace.off(&s.link) + pace.seconds(edge, way.abs()) + off;
                 if t <= s.until {
                     best = best.min(t);
                 }
@@ -863,7 +869,7 @@ impl Search {
     /// When a place is reached; infinite when it isn't.
     pub fn at(&self, walk: &Walk, link: &Link, pace: Pace) -> f32 {
         let Some(edge) = walk.edges.get(link.edge as usize) else { return f32::INFINITY };
-        self.on(walk, edge, link.edge, link.along, pace) + pace.off(link)
+        self.on(walk, edge, link.edge, link.along, pace, pace.off(link))
     }
 }
 
@@ -992,6 +998,21 @@ mod tests {
         let late = Seed { time: 10.0, until: 1500.0, ..early };
         s.run(&w, &[early, late], LEVEL, 1500.0, false).unwrap();
         assert!(s.at(&w, &from(&w, -90.0, 35.009).link, LEVEL).is_finite());
+    }
+
+    #[test]
+    fn the_last_off_street_walk_must_fit_the_seed_deadline() {
+        let w = square();
+        let mut seed = from(&w, -90.0, 35.0);
+        seed.until = 10.0;
+        let mut target = seed.link;
+        target.off = 20.0;
+        let mut search = Search::new(&w);
+        search.run(&w, &[seed], LEVEL, 100.0, false).unwrap();
+        assert!(search.at(&w, &target, LEVEL).is_infinite());
+        let later = Seed { time: 5.0, until: 25.0, ..seed };
+        search.run(&w, &[seed, later], LEVEL, 100.0, false).unwrap();
+        assert_eq!(search.at(&w, &target, LEVEL), 25.0);
     }
 
     #[test]

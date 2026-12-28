@@ -244,7 +244,7 @@ impl Network {
         crate::control::begin(stops.len());
         let found = crate::parallel::try_map_each_on(
             &stops,
-            crate::parallel::threads_for_scratch(stops.len(), 2, Search::bytes(&walk) + words * 8),
+            crate::parallel::threads_for_scratch(stops.len(), 2, Search::bytes(&walk).saturating_add(words.saturating_mul(8))),
             || (Search::new(&walk), vec![0u64; words]),
             |(search, candidates), _, &from| {
                 let mut out: Vec<(u32, i32)> = Vec::new();
@@ -379,13 +379,14 @@ impl Network {
 struct Ride {
     /// The run boarded, where, and the run left (another where the rider stayed aboard).
     boarded: u32,
+    alighted: u32,
     board_stop: u32,
     board_time: i32,
     /// Seconds walked before boarding, the walk to the first stop and between stops together.
     walked: i32,
 }
 
-const NO_RIDE: Ride = Ride { boarded: NONE, board_stop: NONE, board_time: 0, walked: 0 };
+const NO_RIDE: Ride = Ride { boarded: NONE, alighted: NONE, board_stop: NONE, board_time: 0, walked: 0 };
 
 /// A part of a journey.
 #[derive(Clone, Debug, PartialEq)]
@@ -393,7 +394,7 @@ pub enum Leg {
     /// A walk, `from` and `to` stops ([`NONE`] for the journey's own ends).
     Walk { from: u32, to: u32, start: i32, end: i32 },
     /// A ride on a trip of the feed.
-    Ride { trip: u32, from: u32, to: u32, start: i32, end: i32 },
+    Ride { trip: u32, continued: bool, from: u32, to: u32, start: i32, end: i32 },
 }
 
 /// A search's state, reused from one departure to the next.
@@ -438,7 +439,9 @@ impl<'n> Router<'n> {
 
     /// The bytes one holds, about.
     pub fn bytes(net: &Network, day: &Timetable) -> usize {
-        Search::bytes(&net.walk) + net.feed.stops.len() * 37 + day.patterns.len() * 4
+        Search::bytes(&net.walk)
+            .saturating_add(net.feed.stops.len().saturating_mul(41))
+            .saturating_add(day.patterns.len().saturating_mul(4))
     }
 
     /// Seconds from `from` to every stop near enough to walk to.
@@ -482,7 +485,10 @@ impl<'n> Router<'n> {
             for i in 0..self.queue.len() {
                 let Some(&p) = self.queue.get(i) else { break };
                 let from = self.position.get_mut(p as usize).map_or(0, |q| std::mem::replace(q, NONE));
-                self.along(p, from as usize, limit, &mut reached);
+                if i.is_multiple_of(128) {
+                    crate::control::check()?;
+                }
+                self.along(p, from as usize, limit, &mut reached)?;
             }
             self.queue.clear();
             if reached.is_empty() {
@@ -529,15 +535,18 @@ impl<'n> Router<'n> {
 
     /// Rides a pattern from one of its stops on, changing to an earlier trip wherever one can be
     /// caught, and noting every stop reached sooner than before.
-    fn along(&mut self, pattern: u32, from: usize, limit: i32, reached: &mut Vec<u32>) {
+    fn along(&mut self, pattern: u32, from: usize, limit: i32, reached: &mut Vec<u32>) -> Result<()> {
         let day = self.day;
-        let Some(p) = day.patterns.get(pattern as usize) else { return };
+        let Some(p) = day.patterns.get(pattern as usize) else { return Ok(()) };
         if let Some((headway, start, end)) = p.headway {
             return self.along_headway(pattern, from, limit, (headway, start, end), reached);
         }
         let stops = day.stops_of(p);
         let mut run: Option<(u32, Ride)> = None;
         for (i, &(stop, open)) in stops.iter().enumerate().skip(from) {
+            if i.is_multiple_of(1024) {
+                crate::control::check()?;
+            }
             if let Some((r, ride)) = run
                 && open & 2 != 0
                 && let Some(&(at, _)) = day.times_of(r).get(i)
@@ -559,37 +568,51 @@ impl<'n> Router<'n> {
             };
             if let Some(r) = day.next_run(p, i, ready, before) {
                 let time = day.times_of(r).get(i).map_or(0, |t| t.1);
-                run = Some((r, Ride { boarded: r, board_stop: stop, board_time: time, walked }));
+                run = Some((r, Ride { boarded: r, alighted: r, board_stop: stop, board_time: time, walked }));
             }
         }
         // At the end, riders may stay aboard as the vehicle goes on as another trip.
         let mut aboard = run;
         for _ in 0..MAX_RIDES {
-            let Some((r, ride)) = aboard else { return };
-            let Some(next) = day.trips.get(r as usize).map(|t| t.next).filter(|n| *n != NONE) else { return };
-            let Some(p) = day.trips.get(next as usize).and_then(|t| day.patterns.get(t.pattern as usize)) else { return };
-            for (&(stop, open), &(at, _)) in day.stops_of(p).iter().zip(day.times_of(next)).skip(1) {
+            let Some((r, ride)) = aboard else { return Ok(()) };
+            let Some(next) = day.trips.get(r as usize).map(|t| t.next).filter(|n| *n != NONE) else { return Ok(()) };
+            let Some(p) = day.trips.get(next as usize).and_then(|t| day.patterns.get(t.pattern as usize)) else { return Ok(()) };
+            for (i, (&(stop, open), &(at, _))) in day.stops_of(p).iter().zip(day.times_of(next)).enumerate() {
+                if i.is_multiple_of(1024) {
+                    crate::control::check()?;
+                }
                 if at > limit {
-                    return;
+                    return Ok(());
                 }
                 if open & 2 != 0 {
-                    self.reach(stop, at, ride, reached);
+                    self.reach(stop, at, Ride { alighted: next, ..ride }, reached);
                 }
             }
             // Staying aboard can still reach a later stop without a transfer.
             aboard = Some((next, ride));
         }
+        Ok(())
     }
 
     /// [`Router::along`] a pattern that runs every `headway` seconds with no set times.
-    fn along_headway(&mut self, pattern: u32, from: usize, limit: i32, (headway, start, end): (i32, i32, i32), reached: &mut Vec<u32>) {
+    fn along_headway(
+        &mut self,
+        pattern: u32,
+        from: usize,
+        limit: i32,
+        (headway, start, end): (i32, i32, i32),
+        reached: &mut Vec<u32>,
+    ) -> Result<()> {
         let day = self.day;
-        let Some(p) = day.patterns.get(pattern as usize) else { return };
+        let Some(p) = day.patterns.get(pattern as usize) else { return Ok(()) };
         let wait = (headway as f32 * self.net.rules.headway_wait).round() as i32;
         let times = day.times_of(p.first_trip);
         // When the vehicle aboard left the first stop.
         let mut aboard: Option<(i32, Ride)> = None;
         for (i, (&(stop, open), &(arrives, leaves))) in day.stops_of(p).iter().zip(times).enumerate().skip(from) {
+            if i.is_multiple_of(1024) {
+                crate::control::check()?;
+            }
             if let Some((began, ride)) = aboard
                 && open & 2 != 0
                 && began + arrives <= limit
@@ -602,9 +625,13 @@ impl<'n> Router<'n> {
             }
             let began = (ready - leaves).max(start) + wait;
             if ready - leaves < end && aboard.is_none_or(|(b, _)| began < b) {
-                aboard = Some((began, Ride { boarded: p.first_trip, board_stop: stop, board_time: began + leaves, walked: 0 }));
+                aboard = Some((
+                    began,
+                    Ride { boarded: p.first_trip, alighted: p.first_trip, board_stop: stop, board_time: began + leaves, walked: 0 },
+                ));
             }
         }
+        Ok(())
     }
 
     fn reach(&mut self, stop: u32, at: i32, ride: Ride, reached: &mut Vec<u32>) -> bool {
@@ -637,7 +664,7 @@ impl<'n> Router<'n> {
             seeds.push(Seed { link: *link, time: self.depart as f32, until: self.depart.saturating_add(rules.direct).min(limit) as f32 });
         }
         for (link, &at) in self.net.links.iter().zip(&self.arrive) {
-            if at < limit {
+            if at != NEVER && at <= limit {
                 let until = at.saturating_add(rules.egress).min(limit) as f32;
                 seeds.extend(link.iter().filter(|p| p.exit.is_finite()).map(|p| Seed { link: p.link, time: at as f32 + p.exit, until }));
             }
@@ -649,10 +676,35 @@ impl<'n> Router<'n> {
     pub fn legs_to(&self, stop: u32) -> Vec<Leg> {
         let mut out = Vec::new();
         let (mut at, mut end) = (stop, self.arrive.get(stop as usize).copied().unwrap_or(NEVER));
-        while end != NEVER && out.len() < 4 * MAX_RIDES {
+        for _ in 0..MAX_RIDES {
+            if end == NEVER {
+                break;
+            }
             let Some(ride) = self.rides.get(at as usize).filter(|r| r.boarded != NONE) else { break };
-            let trip = self.day.trips.get(ride.boarded as usize).map_or(NONE, |r| r.trip);
-            out.push(Leg::Ride { trip, from: ride.board_stop, to: at, start: ride.board_time, end });
+            // Trace the block forward, then store these legs in reverse like the rest of the journey.
+            let first = out.len();
+            let (mut run, mut origin, mut start) = (ride.boarded, ride.board_stop, ride.board_time);
+            for _ in 0..=MAX_RIDES {
+                let Some(r) = self.day.trips.get(run as usize) else { break };
+                let continued = run != ride.boarded;
+                if run == ride.alighted {
+                    out.push(Leg::Ride { trip: r.trip, continued, from: origin, to: at, start, end });
+                    break;
+                }
+                let Some(pattern) = self.day.patterns.get(r.pattern as usize) else { break };
+                let Some(&(to, _)) = self.day.stops_of(pattern).last() else { break };
+                let Some(&(arrival, _)) = self.day.times_of(run).last() else { break };
+                out.push(Leg::Ride { trip: r.trip, continued, from: origin, to, start, end: arrival });
+                run = r.next;
+                let Some(next) = self.day.trips.get(run as usize).and_then(|t| self.day.patterns.get(t.pattern as usize)) else { break };
+                let Some(&(stop, _)) = self.day.stops_of(next).first() else { break };
+                let Some(&(arrival, departure)) = self.day.times_of(run).first() else { break };
+                origin = stop;
+                start = if run == ride.alighted && stop == at && arrival == end { arrival } else { departure };
+            }
+            if let Some(block) = out.get_mut(first..) {
+                block.reverse();
+            }
             let board = ride.board_stop as usize;
             let from = self.walked.get(board).copied().unwrap_or(NONE);
             let ready = self.ready.get(board).copied().unwrap_or(NEVER);
@@ -690,7 +742,7 @@ impl Journey {
     }
 
     pub fn rides(&self) -> usize {
-        self.legs.iter().filter(|l| matches!(l, Leg::Ride { .. })).count()
+        self.legs.iter().filter(|l| matches!(l, Leg::Ride { continued: false, .. })).count()
     }
 }
 
@@ -1097,6 +1149,17 @@ R,W,end,7";
     }
 
     #[test]
+    fn a_continuation_can_drop_riders_at_its_first_stop() {
+        let trips = "route_id,service_id,trip_id,block_id\nR,W,t1,7\nQ,W,t2,7";
+        let times = "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nt1,8:05,8:05,A,1\nt1,8:15,8:15,C,2\nt2,8:16,8:16,D,1\nt2,8:20,8:20,E,2";
+        let net = network(trips, times, &[], Rules { rides: 1, ..Rules::default() });
+        let d = day(&net, "20250218");
+        let mut router = Router::new(&net, &d);
+        router.ride(&[(0, 0)], 8 * 3600, 9 * 3600).unwrap();
+        assert_eq!(router.arrivals()[3], 8 * 3600 + 16 * 60);
+    }
+
+    #[test]
     fn riders_stay_aboard_as_the_vehicle_goes_on() {
         let times = "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
             t1,8:05:00,8:05:00,A,1\nt1,8:15:00,8:15:00,C,2\nt2,8:16:00,8:16:00,C,1\nt2,8:20:00,8:20:00,E,2\n";
@@ -1106,7 +1169,21 @@ R,W,end,7";
             let d = day(&net, "20250218");
             go(&net, &d, -90.0, -89.95, "8:00").unwrap()
         };
-        assert_eq!(with("7").arrive, 8 * 3600 + 20 * 60);
+        let through = with("7");
+        assert_eq!(through.arrive, 8 * 3600 + 20 * 60);
+        assert_eq!(through.rides(), 1);
+        assert!(matches!(
+            through.legs.as_slice(),
+            [Leg::Walk { .. }, Leg::Ride { trip: 0, continued: false, .. }, Leg::Ride { trip: 1, continued: true, .. }, Leg::Walk { .. }]
+        ));
+        let net = network("route_id,service_id,trip_id,block_id\nR,W,t1,7\nQ,W,t2,7", times, &[], Rules::default());
+        let d = day(&net, "20250218");
+        let mut router = Router::new(&net, &d);
+        router.ride(&[(0, 0)], 8 * 3600, through.arrive).unwrap();
+        let mut search = Search::new(&net.walk);
+        router.walk_on(&mut search, None, through.arrive).unwrap();
+        let target = net.link(Coord::new(-89.95, 35.0)).unwrap();
+        assert_eq!(search.at(&net.walk, &target, net.rules.pace).round() as i32, through.arrive);
         assert!(with("8").arrive > 8 * 3600 + 20 * 60, "a minute isn't enough to change");
     }
 
