@@ -2,6 +2,7 @@
 //! Cartographic Information Model v2/v3 (https://github.com/Esri/cim-spec).
 //! JSON and XML share the same borrowed view, type dispatch and coverage walk.
 mod document;
+mod quiet;
 mod renderer;
 
 use crate::qgis::{self, NoteKind, Project, ProjectGroup, ProjectLayer, Report, Source, Style};
@@ -27,9 +28,12 @@ fn code(name: &str) -> LossCode {
     match name {
         "CIMPopupInfo" | "CIMPopupMediaInfo" => LossCode::DroppedArcgisPopup,
         "CIMExpressionInfo" | "CIMLabelClassExpressionEngine" => LossCode::DroppedArcgisExpression,
-        "CIMFeatureLayer" | "CIMGroupLayer" | "CIMRasterLayer" | "CIMStandaloneTable" | "CIMStandardDataConnection" => {
-            LossCode::DroppedArcgisLayer
-        }
+        "CIMFeatureLayer"
+        | "CIMGroupLayer"
+        | "CIMRasterLayer"
+        | "CIMStandaloneTable"
+        | "CIMStandardDataConnection"
+        | "CIMFeatureDatasetDataConnection" => LossCode::DroppedArcgisLayer,
         "CIMSymbolReference"
         | "CIMSolidFill"
         | "CIMSolidStroke"
@@ -84,7 +88,7 @@ impl Coverage<'_> {
     }
     fn rest(&mut self, item: Item<'_>, used: &[&str]) {
         for (k, v) in item.children() {
-            if k == "type" || used.iter().any(|s| s.eq_ignore_ascii_case(k)) {
+            if k == "type" || used.iter().any(|s| s.eq_ignore_ascii_case(k)) || quiet::quiet(item, k, v) {
                 continue;
             }
             // CIM v2/v3 layer and symbol properties. Ignore only explicit
@@ -301,10 +305,18 @@ fn empty(render: Item<'_>) -> Source {
 /// Only local file workspaces. Never send a connection string to a provider
 /// or include one in a notice (it can contain credentials).
 fn connection(v: Item<'_>, dir: &str, c: &mut Coverage<'_>) -> Option<Source> {
-    if cfg!(target_arch = "wasm32") || !matches!(v.kind(), "CIMStandardDataConnection" | "DataConnection" | "") {
+    if cfg!(target_arch = "wasm32")
+        || !matches!(v.kind(), "CIMStandardDataConnection" | "CIMFeatureDatasetDataConnection" | "DataConnection" | "")
+    {
         return None;
     }
-    c.rest(v, &["workspaceConnectionString", "workspaceFactory", "dataset", "datasetType"]);
+    // FileGDB resolves feature classes by their database-wide name. The
+    // containing feature dataset is neither a path nor part of that name.
+    if v.kind() == "CIMFeatureDatasetDataConnection" {
+        c.rest(v, &["workspaceConnectionString", "workspaceFactory", "dataset", "datasetType", "featureDataset"]);
+    } else {
+        c.rest(v, &["workspaceConnectionString", "workspaceFactory", "dataset", "datasetType"]);
+    }
     let mut database = "";
     for pair in v.get("workspaceConnectionString").text().split(';').filter(|s| !s.trim().is_empty()) {
         let (k, val) = pair.split_once('=')?;

@@ -86,6 +86,42 @@ fn arcgis_map_groups_and_symbol_on_background_copy() {
 }
 
 #[test]
+fn arcgis_feature_dataset_json() {
+    let f = Folder::new("dataset-json");
+    let mut towns = layer();
+    let connection = &mut towns["featureTable"]["dataConnection"];
+    connection["type"] = json!("CIMFeatureDatasetDataConnection");
+    connection["featureDataset"] = json!("Places");
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &f.params(towns.clone())).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    assert_eq!(s.map().layer_by_name("Towns").unwrap().dataset.features.len(), 1);
+
+    let connection = &mut towns["featureTable"]["dataConnection"];
+    connection["workspaceFactory"] = json!("FileGDB");
+    connection["workspaceConnectionString"] = json!("DATABASE=missing.gdb");
+    connection["dataset"] = json!("Towns");
+    let out = s.run(ID, &f.params(towns)).unwrap();
+    assert_eq!(out["notes"].as_array().unwrap().len(), 1);
+    assert!(out["notes"][0]["text"].as_str().unwrap().contains("error.file-not-found"));
+}
+
+#[test]
+fn arcgis_feature_dataset_xml() {
+    let f = Folder::new("dataset-xml");
+    let xml = r#"<CIMLayerDocument xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+        <LayerDefinitions xsi:type="ArrayOfCIMLayer"><CIMLayer xsi:type="CIMFeatureLayer">
+        <Name>Towns</Name><FeatureTable><DataConnection xsi:type="CIMFeatureDatasetDataConnection">
+        <WorkspaceConnectionString>DATABASE=.</WorkspaceConnectionString><WorkspaceFactory>FileSystem</WorkspaceFactory>
+        <FeatureDataset>Places</FeatureDataset><Dataset>towns.geojson</Dataset>
+        </DataConnection></FeatureTable></CIMLayer></LayerDefinitions></CIMLayerDocument>"#;
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &json!({"text":xml,"dir":f.0})).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    assert_eq!(s.map().layer_by_name("Towns").unwrap().dataset.features.len(), 1);
+}
+
+#[test]
 fn arcgis_xml_base64() {
     let f = Folder::new("xml");
     let xml = r#"<CIMLayerDocument xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
@@ -335,6 +371,34 @@ fn arcgis_review_hidden_value_and_break_draw_no_ink() {
             assert_eq!(paint.fill.a() > 0, visible);
             assert_eq!(paint.stroke.a() > 0, visible);
         }
+    }
+}
+
+#[test]
+fn arcgis_only_reports_settings_that_affect_drawing() {
+    let f = Folder::new("drawing");
+    let mut towns = layer();
+    towns["metadataURI"] = json!("CIMPATH=metadata/towns.xml");
+    towns["expanded"] = json!(true);
+    towns["featureTable"]["editable"] = json!(false);
+    towns["featureTable"]["useSubtypeValue"] = json!(false);
+    towns["featureTable"]["subtypeValue"] = json!(42);
+    towns["labelVisibility"] = json!(false);
+    towns["labelClasses"] = json!([{"type":"CIMLabelClass","expression":"$feature.name"}]);
+    towns["minScale"] = json!(0);
+    towns["renderer"] = json!({"type":"CIMSimpleRenderer","patch":"Default","symbol":symbol()});
+    towns["renderer"]["symbol"]["symbol"]["symbolLayers"][0]["rotation"] = json!(0);
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &f.params(towns.clone())).unwrap();
+    assert_eq!(out["notes"], json!([]));
+
+    towns["minScale"] = json!(50000);
+    towns["featureTable"]["definitionExpression"] = json!("n > 1");
+    towns["renderer"]["symbol"]["symbol"]["symbolLayers"][0]["rotation"] = json!(45);
+    let out = s.run(ID, &f.params(towns)).unwrap();
+    let notes = out["notes"].as_array().unwrap();
+    for key in ["minScale", "definitionExpression"] {
+        assert!(notes.iter().any(|n| n["text"] == key && n["count"] == 1 && n["loss"] == "dropped.arcgis-setting"), "{notes:?}");
     }
 }
 

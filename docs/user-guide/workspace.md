@@ -326,7 +326,8 @@ make a new map. Undo removes the map. The command line, Python and scripts can r
 base64 (`data`), pass `dir` for the folder that holds the data.
 
 The desktop reads local feature data referenced by the document, including shapefiles,
-GeoJSON and named layers in GeoPackages and file geodatabases. Only open documents
+GeoJSON and named layers in GeoPackages and file geodatabases. Feature classes in a
+feature dataset are opened by their name in the geodatabase. Only open documents
 you trust. The Assistant and MCP cannot approve hidden file reads.
 The browser receives the document through the file picker. It cannot read neighbouring
 files. Unavailable data leaves an empty layer and a notice. On desktop a missing
@@ -342,7 +343,9 @@ An explicit invalid bound drops that class with a notice. A unique value can com
 from a field or a simple concatenation such as `$feature.city + ", " + $feature.state`.
 Other expressions, marker artwork, labels, pop-ups, tables and raster layers are among
 the details reported in Messages. The returned `notes` give the layer, loss code and count.
-Check the result before saving. The original document is never changed.
+Editor and cache settings, inactive display filters and label classes with labelling
+switched off do not generate warnings. Check the result before saving. The original
+document is never changed.
 
 The reader accepts CIM 2 and 3 documents up to 8 MiB, less when memory is tight.
 It limits nesting to 48 levels, groups to eight levels, layer definitions to 512 and
