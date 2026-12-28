@@ -2,6 +2,7 @@
 //! them and `"layer"` picks one.
 
 use serde_json::json;
+use std::borrow::Cow;
 
 use crate::{Project, Session};
 
@@ -50,7 +51,7 @@ pub(super) fn buildings(one: bool) -> Vec<u8> {
 
 /// The first feature's point of a layer's features.
 fn first_point(ds: &rustgis_data::Dataset) -> (f64, f64) {
-    match ds.features.row(0).and_then(|f| f.geometry().cloned()) {
+    match ds.features.row(0).and_then(|f| f.geometry().map(Cow::into_owned)) {
         Some(rustgis_data::Geometry::Point(c)) => (c.x, c.y),
         other => panic!("{other:?}"),
     }

@@ -61,10 +61,10 @@ pub fn pole_loop_message(layers: &[&str], rings: usize, features: usize) -> Opti
 
 /// The rings that loop around a pole ([`Geometry::pole_loop_rings`]) in these features, and the
 /// features that have any: what [`pole_loop_message`] says.
-pub fn pole_loop_count<'a>(geometries: impl Iterator<Item = &'a Geometry>) -> (usize, usize) {
+pub fn pole_loop_count<G: std::borrow::Borrow<Geometry>>(geometries: impl Iterator<Item = G>) -> (usize, usize) {
     let (mut rings, mut features) = (0usize, 0usize);
     for geometry in geometries {
-        let count = geometry.pole_loop_rings();
+        let count = geometry.borrow().pole_loop_rings();
         if count > 0 {
             features += 1;
             rings += count;
