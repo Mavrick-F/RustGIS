@@ -191,7 +191,6 @@ fn geoparquet_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&cr
     // says. Rows that are the layer's to the bit, none of its rings turned, are those, and then
     // the layer's digests are theirs.
     let rewind = |row: crate::RowRef<'_>| form.rewind(&*row.geometry()?, row.zm().as_deref());
-
     let same = match known {
         Some(known) if none_turned(ds, &rewind)? => known.of_same(&read),
         _ => None,

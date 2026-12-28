@@ -205,7 +205,6 @@ impl Zm {
                 values.extend_from_slice(zm.borrow().m().unwrap_or_default());
             }
         }
-
         Ok(Zm::of_list(values, all_z, all_m))
     }
 

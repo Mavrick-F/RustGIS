@@ -292,7 +292,6 @@ impl Dataset {
                 )
             };
             let z = convert.heights(&g, z).map_err(refused)?;
-
             converted.push((i, zm.with_heights(z).ok_or_else(|| refused(HeightFault::Height))?));
         }
         if converted.is_empty() {

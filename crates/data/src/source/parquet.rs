@@ -4637,7 +4637,6 @@ pub(crate) trait GroupRows: Sync {
     fn held_zm(&self, i: usize) -> Option<Cow<'_, Zm>> {
         self.row(i)?.zm()
     }
-
     /// [`GroupRows::held_zm`] as a file whose geometries have measures only when `measures` holds
     /// them. The first pass over a group checks that there is one for each vertex
     /// ([`GroupRows::check_zm`]).

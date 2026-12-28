@@ -5071,9 +5071,13 @@ fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker], held: us
     out
 }
 
+/// A feature waiting to be drawn in symbol levels: its geometry, its marker's turn, its row, and
+/// whether one of its levels left marks out.
+type LevelEntry<'g> = (Cow<'g, Geometry>, f32, usize, bool);
+
 /// What a feature waiting to be drawn in symbol levels holds at most: its entry, and a turn for
 /// each of up to [`rustgis_map::symbology::MAX_STROKES`] levels, twice over for the lists' growth.
-const LEVEL_FEATURE_BYTES: u64 = 2 * (24 + 16 * rustgis_map::symbology::MAX_STROKES as u64);
+const LEVEL_FEATURE_BYTES: u64 = 2 * (std::mem::size_of::<LevelEntry<'static>>() as u64 + 16 * rustgis_map::symbology::MAX_STROKES as u64);
 
 /// A polygon's levels as it waits to be drawn in them: each of its stacked fills' (level 0 for
 /// its single fill, with none) and its outline's, the layer's outline level or else its top
@@ -8438,8 +8442,8 @@ fn draw_frame_attempt(
                     let has_fills = layer.has_fills();
                     // Each with its marker's turn (a point's), its row, and whether it left marks out
                     // at any of its levels: its style is looked up again as each of its levels goes
-                    // down, so a feature waiting holds 24 bytes, not its symbol and marks.
-                    let mut stacked: Vec<(Cow<'_, Geometry>, f32, usize, bool)> = Vec::new();
+                    // down, so a feature waiting holds its entry (`LevelEntry`), not its symbol and marks.
+                    let mut stacked: Vec<LevelEntry<'_>> = Vec::new();
                     // A turn per waiting feature and level it has strokes at (one however many of its
                     // strokes share it; a point with no marks has its marker at level 0), taken as it
                     // is styled for the wait.

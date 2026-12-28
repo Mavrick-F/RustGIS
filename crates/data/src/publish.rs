@@ -1447,7 +1447,6 @@ fn same_value(ty: FieldType, a: ValueRef<'_>, b: ValueRef<'_>) -> bool {
 fn geometry_parts(row: crate::RowRef<'_>) -> Vec<Vec<Vertex>> {
     let zm = row.zm();
     let (z, m) = zm.as_deref().map_or((None, None), |zm| (zm.z(), zm.m()));
-
     let mut at = 0usize;
     let mut vertex = |c: &crate::Coord| {
         let of = |values: Option<&[f64]>| values.and_then(|v| v.get(at)).copied().unwrap_or(f64::NAN);
@@ -1459,7 +1458,6 @@ fn geometry_parts(row: crate::RowRef<'_>) -> Vec<Vec<Vertex>> {
     match row.geometry().as_deref() {
         None => Vec::new(),
         Some(Geometry::Point(c)) => vec![xy(std::slice::from_ref(c))],
-
         Some(Geometry::MultiPoint(cs)) => cs.iter().map(|c| xy(std::slice::from_ref(c))).collect(),
         Some(Geometry::Line(parts)) => parts.iter().map(|p| xy(p)).collect(),
         Some(Geometry::Polygon(polys)) => polys

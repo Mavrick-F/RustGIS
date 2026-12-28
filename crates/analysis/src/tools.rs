@@ -5165,10 +5165,13 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
         threads_for(needed.len(), largest_feature),
         || (),
         |_, _, &li| {
-            Ok::<_, String>(located.get(li).and_then(|(r, _)| ds.features.geometry(*r)).map(|g| match dissolved(&g) {
-                Cow::Owned(d) => Cow::Owned(d),
-                Cow::Borrowed(_) => g,
-            }))
+            let Some(g) = located.get(li).and_then(|(r, _)| ds.features.geometry(*r)) else { return Ok::<_, String>(None) };
+            // Its dissolved copy where dissolving changes it, else the feature as read.
+            let changed = match dissolved(&g) {
+                Cow::Owned(d) => Some(d),
+                Cow::Borrowed(_) => None,
+            };
+            Ok(Some(changed.map_or(g, Cow::Owned)))
         },
     )?;
     let mut whole: Vec<Option<std::borrow::Cow<'_, Geometry>>> = vec![None; located.len()];

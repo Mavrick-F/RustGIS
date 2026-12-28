@@ -77,7 +77,8 @@ fn convert_row(
             require_finite_paced(&g, pace)?;
             let mut parts = Vec::new();
             // The rings' vertices keep their heights and measures; `at` is where a ring's start.
-            let (mut taken, mut at) = (f.zm().map(|g| Taken::like(&g)), 0usize);
+            let (mut taken, mut at) = (f.zm().map(|zm| Taken::like(&zm)), 0usize);
+
             if polys.is_empty() {
                 *skipped += 1;
             }

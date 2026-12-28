@@ -596,7 +596,6 @@ impl Pass<'_> {
             }
             let rewritten = self.rewrite.and_then(|r| r(f));
             let Some(g) = rewritten.as_ref().map(|s| std::borrow::Cow::Borrowed(s.geometry())).or_else(|| f.geometry()) else { continue };
-
             let mut met = false;
             g.for_each_coord(|c| met = met || to.point(c).is_some());
             if met {

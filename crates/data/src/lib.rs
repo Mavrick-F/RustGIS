@@ -3485,10 +3485,16 @@ impl Dataset {
             return Ok(results);
         }
         let mut held = HeldPlaces::default();
-        let edits: Vec<Cow<'_, Geometry>> = results.features.rows().filter_map(|r| r.geometry()).collect();
-        let edits: Vec<&Geometry> = edits.iter().map(|g| &**g).collect();
-        if !edits.is_empty() {
-            held.want_only_checking(&edits, stop_when_asked)?;
+        // Each result's geometry read once, not held: the places it wants are kept.
+        let any = {
+            let mut edits = results.features.rows().filter_map(|r| r.geometry()).peekable();
+            let any = edits.peek().is_some();
+            if any {
+                held.want_only_checking(edits, stop_when_asked)?;
+            }
+            any
+        };
+        if any {
             for (i, g) in self.features.rows().filter_map(|r| r.geometry()).enumerate() {
                 stop_when_asked(i)?;
                 Self::hold_places_by(&read, &g, None, &mut held);
@@ -3570,15 +3576,20 @@ impl Dataset {
         }
         let own: std::collections::HashMap<u64, RowRef<'_>> = self.features.rows().map(|f| (f.id(), f)).collect();
         let is_changed = |id: u64| changed.contains(&id) || !own.contains_key(&id);
-        let edits: Vec<Cow<'_, Geometry>> = merged.features.rows().filter(|f| is_changed(f.id())).filter_map(|f| f.geometry()).collect();
-        let edits: Vec<&Geometry> = edits.iter().map(|g| &**g).collect();
         // Every stored place is read, but only those an edit reads as are kept: what is held is
         // as large as the changes, and a place is found however far its system's inverse is from
         // exact (about a metre and a half in places for Robinson), which no box around the
-        // edits would bound.
+        // edits would bound. Each edit's geometry is read once, not held.
         let mut held = HeldPlaces::default();
-        if !edits.is_empty() {
-            held.want_only_checking(&edits, stop_when_asked)?;
+        let any = {
+            let mut edits = merged.features.rows().filter(|f| is_changed(f.id())).filter_map(|f| f.geometry()).peekable();
+            let any = edits.peek().is_some();
+            if any {
+                held.want_only_checking(edits, stop_when_asked)?;
+            }
+            any
+        };
+        if any {
             for (i, g) in self.features.rows().filter_map(|f| f.geometry()).enumerate() {
                 stop_when_asked(i)?;
                 Self::hold_places_by(&read, &g, None, &mut held);
@@ -3755,20 +3766,20 @@ impl HeldPlaces {
     /// From now on, holds only places that one of `edited`'s (in longitude/latitude) reads as and
     /// that isn't held yet: a search of many stored places keeps only those an edit asks for.
     pub fn want_only(&mut self, edited: &[&Geometry]) {
-        self.want_only_checking(edited, |_| Ok(())).unwrap_or_default();
+        self.want_only_checking(edited.iter().copied(), |_| Ok(())).unwrap_or_default();
     }
 
     /// [`HeldPlaces::want_only`], stopping when `check` (given each edit's index) says so, the
     /// places wanted left as they were.
-    fn want_only_checking(
+    fn want_only_checking<G: std::borrow::Borrow<Geometry>>(
         &mut self,
-        edited: &[&Geometry],
+        edited: impl IntoIterator<Item = G>,
         mut check: impl FnMut(usize) -> std::result::Result<(), String>,
     ) -> std::result::Result<(), String> {
         let mut wanted = std::collections::HashSet::new();
-        for (i, g) in edited.iter().enumerate() {
+        for (i, g) in edited.into_iter().enumerate() {
             check(i)?;
-            g.for_each_coord(|c| {
+            g.borrow().for_each_coord(|c| {
                 if c.is_finite() && self.get(c).is_none() {
                     wanted.insert(Self::key(c));
                 }

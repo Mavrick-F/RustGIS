@@ -873,7 +873,6 @@ impl Network {
          -> Result<(), String> {
             let Some(g) = ds.features.geometry(r) else { return Ok(()) };
             let line @ Geometry::Line(held) = &*g else { return Ok(()) };
-
             let Some(weight) = travel.weight(ds, r) else { return Ok(()) };
             let Some(line) = Dataset::converted_to_lonlat(&to, line) else {
                 *skipped_segments += held.iter().map(|part| part.len().saturating_sub(1)).sum::<usize>();

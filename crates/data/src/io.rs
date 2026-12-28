@@ -789,7 +789,6 @@ impl<'a> Placing<'a> {
         use std::borrow::Cow;
         let Some(to) = self.to else { return Ok((g, false, None)) };
         let Some(g) = g else { return Ok((None, false, None)) };
-
         if !self.leaving_out {
             let Some((p, moved)) = place_whole(&g, zm, to) else {
                 return Err(DataError::Format(format!("feature {id} can't be placed in {}", to.target().label())));
@@ -801,7 +800,6 @@ impl<'a> Placing<'a> {
         }
         let mut g = g.into_owned();
         let (lost, moved) = project_shape(&mut g, zm, to, placed);
-
         if lost { Ok((None, true, None)) } else { Ok((Some(Cow::Owned(g)), false, moved)) }
     }
 
@@ -5513,7 +5511,6 @@ impl Serialize for GeoJsonFeature<'_> {
         let mut object = s.serialize_map(Some(4))?;
         let zm = f.zm();
         object.serialize_entry("geometry", &f.geometry.as_deref().map(|g| GeoJsonGeometry(g, zm.as_deref().and_then(Zm::z))))?;
-
         object.serialize_entry("id", &f.id)?;
         object.serialize_entry("properties", &Properties { names: self.names, row: f })?;
         object.serialize_entry("type", "Feature")?;
