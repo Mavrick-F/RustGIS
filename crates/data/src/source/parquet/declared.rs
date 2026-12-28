@@ -421,7 +421,7 @@ impl Column {
             ResolvedSystem::System(crs) => crs,
             ResolvedSystem::PlanetaryFallback => Crs::LonLat,
         };
-        Ok(Reproject::from_crs(crs, &mut self.notes).with_vertical(vertical))
+        Ok(Reproject::from_crs(crs, &mut self.notes).with_vertical(vertical, &mut self.notes))
     }
 
     /// The declared system [`Column::resolve`] places coordinates from, without what converts from

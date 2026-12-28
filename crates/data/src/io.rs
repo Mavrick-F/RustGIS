@@ -10717,7 +10717,11 @@ where
             t
         }),
     };
-    let vertical = prj.filter(|_| crs.is_none()).and_then(|prj| crate::raster::wkt::vertical_recorded(prj, &mut report.messages));
+    let vertical = prj.filter(|_| crs.is_none()).and_then(|prj| {
+        let vertical = crate::raster::wkt::vertical_recorded(prj, &mut report.messages)?;
+        let own = crate::raster::wkt::read_wkt_noted(prj).ok().map(|(crs, _)| crs);
+        crate::raster::heights::recordable(Some(vertical), own, &mut report.messages)
+    });
     let (mut not_numbers, mut infinite_zm) = (0usize, 0u64);
     // The datum grids the read began with, for the layer's box in longitude/latitude.
     let generation = crate::raster::crs::grid_generation();

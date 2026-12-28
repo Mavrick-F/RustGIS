@@ -1276,6 +1276,8 @@ impl<'de> serde::de::Visitor<'de> for RowsVisitor {
 /// for one without, for features drawn or made by tools and plugins, and for a project saved by
 /// an older release.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+// `Dataset`'s own `Deserialize`, below, reads it so and then completes it.
+#[serde(remote = "Self")]
 pub struct Dataset {
     pub name: String,
     pub geometry_type: GeometryType,
@@ -1786,9 +1788,10 @@ impl Dataset {
     }
 
     /// Records the vertical system of heights just read ([`Dataset::crs_block`]), once the features
-    /// and their system are set: `given` by the file's definition, else the vertical part of a
-    /// compound code (`EPSG:7415`), else unknown. A geographic 3D code (`EPSG:4979`) says of itself
-    /// that its heights are above the ellipsoid, so nothing is recorded; nor for features none of
+    /// and their system are set: `given` by the file's definition, else what its code says (the
+    /// vertical part of `EPSG:7415`, the ellipsoid for `EPSG:4979`), else unknown. Nothing in a
+    /// geographic 3D system whose heights can't be converted to WGS 84's
+    /// ([`raster::heights::ellipsoid_reaches_lonlat`]), which its code still says; nor for features none of
     /// which has a height, so a project of them opens in older releases as it did. A dataset with no
     /// features (what a piece of a source looks like, for an export in pieces) keeps the one `given`.
     pub fn record_vertical(&mut self, given: Option<crs_block::CrsBlock>) {
@@ -1797,12 +1800,37 @@ impl Dataset {
             return;
         }
         self.crs_block = given.or_else(|| {
-            let code = u32::from(self.crs.unwrap_or(self.held_in).epsg());
-            match crs_block::CrsBlock::of_epsg(code) {
-                None if terrio_crs::SpatialRef::from_epsg(code).is_ok_and(|sr| sr.has_height()) => None,
-                block => Some(block.unwrap_or_else(crs_block::CrsBlock::unknown)),
+            let own = self.crs.unwrap_or(self.held_in);
+            let by_code = crs_block::CrsBlock::of_code(u32::from(own.epsg()));
+            // The code still says it where it isn't recorded; a geocentric Z is no height.
+            if own.is_geocentric() || by_code.as_ref().is_some_and(crs_block::CrsBlock::is_ellipsoidal) && self.held_in_datum_of(own) {
+                return raster::heights::said_by_code(own);
             }
+            Some(by_code.filter(|block| !block.is_ellipsoidal()).unwrap_or_else(crs_block::CrsBlock::unknown))
         });
+    }
+
+    /// Whether its coordinates are in the datum of `own`, the system it was read from.
+    fn held_in_datum_of(&self, own: raster::Crs) -> bool {
+        own == self.held_in || own.geographic_code().is_some_and(|datum| Some(datum) == self.held_in.geographic_code())
+    }
+}
+
+impl<'de> Deserialize<'de> for Dataset {
+    /// A layer with heights in a geographic 3D system (`EPSG:4979`) that a release saved without
+    /// saying what they are in, as its code did, gets that they are above the ellipsoid: they are
+    /// converted with its coordinates then, as those of the same file read now are.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let mut ds = Self::deserialize(d)?;
+        if ds.crs_block.is_none()
+            && let Some(own) = ds.crs
+            && let Some(block) = raster::heights::said_by_code(own).filter(crs_block::CrsBlock::is_ellipsoidal)
+            && ds.held_in_datum_of(own)
+            && ds.features.rows().any(has_height)
+        {
+            ds.crs_block = Some(block);
+        }
+        Ok(ds)
     }
 }
 

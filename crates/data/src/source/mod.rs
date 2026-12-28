@@ -2568,16 +2568,17 @@ impl Reproject {
         self.t.is_none()
     }
 
-    /// With the vertical system the source's definition gives beside it.
-    pub(crate) fn with_vertical(mut self, vertical: Option<crate::crs_block::CrsBlock>) -> Reproject {
-        self.vertical = vertical;
+    /// With what the source's definition says heights are in, as far as it can be recorded
+    /// ([`crate::raster::heights::recordable`]).
+    pub(crate) fn with_vertical(mut self, vertical: Option<crate::crs_block::CrsBlock>, notes: &mut crate::loss::Notes) -> Reproject {
+        self.vertical = crate::raster::heights::recordable(vertical, Some(self.crs), notes);
         self
     }
 
-    /// The vertical system the source's definition gives, else the vertical part of its compound code
-    /// (`EPSG:7415`) ([`SourceInfo::crs_block`]).
+    /// What the source's definition says heights are in, else what its code does (the vertical part of
+    /// `EPSG:7415`, the ellipsoid for `EPSG:4979`) ([`SourceInfo::crs_block`]).
     pub(crate) fn vertical(&self) -> Option<crate::crs_block::CrsBlock> {
-        self.vertical.clone().or_else(|| crate::crs_block::CrsBlock::of_epsg(u32::from(self.crs.epsg())))
+        self.vertical.clone().or_else(|| crate::raster::heights::said_by_code(self.crs))
     }
 
     pub(crate) fn label(&self) -> String {
@@ -2888,7 +2889,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                 }
                 notes.extend(note.map(|n| n.prefixed(what)));
                 let vertical = vertical(named, notes);
-                return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical)));
+                return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical, notes)));
             }
             // Another body's system that can't be read: not returned here, as the definition path
             // below refuses it, and says a WKT2 it passes over.
@@ -2904,7 +2905,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                 }
                 // A vertical system is the definition's, whichever gives the horizontal one.
                 let vertical = vertical(named, notes);
-                return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical)));
+                return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical, notes)));
             }
         }
     }
@@ -2966,7 +2967,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                 Crs::LonLat
             }
         };
-        return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical)));
+        return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical, notes)));
     }
     if let Some(reproject) = other_body(None, notes) {
         return Some(reproject);
