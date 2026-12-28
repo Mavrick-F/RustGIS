@@ -1939,7 +1939,7 @@ Another value leaves the line open both ways, with an `assumed.travel-direction`
 
 **Streets From OpenStreetMap** (`streetsFromOsm`) makes such a
 layer from an `.osm.pbf` extract: the ways open to walking, cycling or driving, with `oneway` and
-`speed_kmh` ready for the two fields. Private drives are left out. **Area** reads only the ways that
+`speed_kmh` ready for the two fields. Private drives are left out, with a notice that counts them. **Area** reads only the ways that
 enter a layer's extent.
 
 ```text

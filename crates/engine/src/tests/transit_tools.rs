@@ -74,6 +74,11 @@ fn deltas(v: &[i64]) -> Vec<u8> {
 
 /// Five streets each way, about 910 by 1,110 m apart, the first one-way for vehicles.
 fn town() -> Vec<u8> {
+    town_with(false)
+}
+
+/// [`town`], with a private drive across its first block when asked.
+fn town_with(drive: bool) -> Vec<u8> {
     let mut out = Vec::new();
     let mut blob = |kind: &str, data: &[u8]| {
         let (mut b, mut h) = (Vec::new(), Vec::new());
@@ -96,19 +101,23 @@ fn town() -> Vec<u8> {
     field(8, &column(|n| n.2), &mut dense);
     field(9, &column(|n| n.1), &mut dense);
     let mut table = Vec::new();
-    for s in ["", "highway", "residential", "oneway", "yes"] {
+    for s in ["", "highway", "residential", "oneway", "yes", "access", "private"] {
         field(1, s.as_bytes(), &mut table);
     }
     let (mut group, mut ways) = (Vec::new(), Vec::new());
     field(2, &dense, &mut group);
-    for k in 0..10i64 {
-        let refs: Vec<i64> = (0..5).map(|j| if k < 5 { k * 5 + j + 1 } else { j * 5 + k - 4 }).collect();
+    for k in 0..10 + i64::from(drive) {
+        let refs: Vec<i64> = if k == 10 { vec![1, 7] } else { (0..5).map(|j| if k < 5 { k * 5 + j + 1 } else { j * 5 + k - 4 }).collect() };
         let mut w = Vec::new();
         varint(1 << 3, &mut w);
         varint(100 + k as u64, &mut w);
-        let one = k == 0;
-        field(2, if one { &[1, 3] } else { &[1] }, &mut w);
-        field(3, if one { &[2, 4] } else { &[2] }, &mut w);
+        let (keys, values): (&[u8], &[u8]) = match k {
+            0 => (&[1, 3], &[2, 4]),
+            10 => (&[1, 5], &[2, 6]),
+            _ => (&[1], &[2]),
+        };
+        field(2, keys, &mut w);
+        field(3, values, &mut w);
         field(8, &deltas(&refs), &mut w);
         field(3, &w, &mut ways);
     }
@@ -162,6 +171,36 @@ fn streets_from_an_extract_are_routed_by_the_network_tools() {
     assert_eq!((areas.features.len(), areas.geometry_type), (2, GeometryType::Polygon));
     assert!(run(&mut s, "streetsFromOsm", json!({"streets": files.path("none.osm.pbf")})).is_err());
     assert!(run(&mut s, "streetsFromOsm", json!({"streets": files.path("feed.zip")})).is_err());
+}
+
+#[test]
+fn private_ways_left_out_of_the_streets_are_counted() {
+    let files = Files::new("private");
+    std::fs::write(files.path("drive.osm.pbf"), town_with(true)).unwrap();
+    for (extract, dropped) in [("town.osm.pbf", None), ("drive.osm.pbf", Some("1 way(s) with private access"))] {
+        let mut s = session(Vec::new());
+        let params = json!({"streets": files.path(extract), "mode": "Driving", "output": "roads"});
+        s.run("gp.run", &json!({"tool": "streetsFromOsm", "params": params})).unwrap();
+        assert_eq!(made(&s, "roads").features.len(), 10, "{extract}");
+        let said: Vec<_> = s.notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedFeature)).collect();
+        assert_eq!(said.len(), usize::from(dropped.is_some()), "{extract}");
+        assert!(dropped.is_none_or(|d| said[0].text.contains(d)), "{extract}");
+    }
+}
+
+#[test]
+fn an_empty_layer_of_places_gives_an_empty_result() {
+    let files = Files::new("empty");
+    let mut s = session(vec![points("homes", &[(-90.0, 35.0)]), points("none", &[]), points("far", &[(0.0, 0.0)])]);
+    let run = |s: &mut Session, tool: &str, params: Json| s.run("gp.run", &json!({"tool": tool, "params": files.params(params)}));
+    for (origins, destinations) in [("none", "homes"), ("homes", "none"), ("none", "none")] {
+        run(&mut s, "transitTravelTimes", json!({"origins": origins, "destinations": destinations})).unwrap();
+        assert!(s.project.tables.last().unwrap().dataset.features.is_empty(), "{origins} to {destinations}");
+    }
+    run(&mut s, "transitAccess", json!({"origins": "none", "destinations": "homes", "output": "empty"})).unwrap();
+    assert!(made(&s, "empty").features.is_empty());
+    // Places that are all too far away are still a mistake.
+    assert!(run(&mut s, "transitTravelTimes", json!({"origins": "far", "destinations": "homes"})).unwrap_err().contains("near a street"));
 }
 
 #[test]

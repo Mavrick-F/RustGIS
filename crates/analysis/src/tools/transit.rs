@@ -280,9 +280,14 @@ fn streets_layer(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let message = format!(
         "{TOOL}: {} way(s); {} closed to it were left out. For travel times, use Units: Minutes, Speed Field: speed_kmh, One-Way Field: oneway",
         out.features.len(),
-        read.skipped.closed_ways as usize + private
+        read.skipped.closed_ways
     );
-    Ok(ToolResult { findings: None, losses: street_losses(&read, TOOL), output: Output::Layer(out), messages: vec![message] })
+    let mut losses = street_losses(&read, TOOL);
+    if private > 0 {
+        let text = format!("{TOOL}: {private} way(s) with private access only, such as driveways, were left out");
+        losses.push(LossMessage { code: LossCode::DroppedFeature, text });
+    }
+    Ok(ToolResult { findings: None, losses, output: Output::Layer(out), messages: vec![message] })
 }
 
 /// The network of the files a tool names, by its walking speed and time to change; the last one
@@ -402,11 +407,15 @@ fn places(
         out.push((r, ds.features.geometry(r).and_then(place_of).and_then(|c| net.link(c))));
     }
     let off = out.iter().filter(|(_, l)| l.is_none()).count();
-    if off == out.len() {
+    // An empty layer or selection has nothing far from a street: its result is empty too.
+    if off > 0 && off == out.len() {
         return Err(format!("none of the features of '{}' lies near a street in the extract", ds.name));
     }
     if off > 0 {
-        let text = format!("{off} feature(s) of '{}' lie more than {} m from any street, and can't be reached", ds.name, net.rules.snap_m);
+        let text = format!(
+            "{off} feature(s) of '{}' have no usable location or lie more than {} m from any street, and can't be reached",
+            ds.name, net.rules.snap_m
+        );
         losses.push(LossMessage { code: LossCode::DroppedFeature, text });
     }
     Ok(out)

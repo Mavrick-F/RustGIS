@@ -203,6 +203,9 @@ impl Timetable {
         for stops in order {
             for g in by_stops.remove(&stops).unwrap_or_default() {
                 let pattern = out.patterns.len() as u32;
+                if pattern.is_multiple_of(4096) {
+                    crate::control::check()?;
+                }
                 out.patterns.push(Pattern {
                     first_stop: out.stops.len() as u32,
                     len: stops.len() as u32,
@@ -220,6 +223,7 @@ impl Timetable {
             }
         }
         out.follow_vehicles(feed, &days);
+        crate::control::check()?;
         out.index(feed.stops.len());
         Ok(out)
     }

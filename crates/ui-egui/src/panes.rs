@@ -3989,8 +3989,7 @@ impl GpForm {
                 | ParamKind::LineLayer
                 | ParamKind::RasterLayer
                 | ParamKind::VectorLayer
-                    if (external
-                        || matches!(spec.id, "lidarGrid" | "traceNetwork" | "streetsFromOsm" | "transitAccess" | "serviceArea"))
+                    if (external || matches!(spec.id, "lidarGrid" | "traceNetwork" | "streetsFromOsm" | "transitAccess"))
                         && !p.required =>
                 {
                     // A layer it names as its default is what a run without one uses (the
@@ -5126,8 +5125,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     .width(ui.available_width() - 4.0)
                     .show_ui(ui, |ui| {
                         // An external tool's optional layer, once picked, can be left out again.
-                        if (rustgis_engine::analysis::is_external(spec)
-                            || matches!(spec.id, "streetsFromOsm" | "transitAccess" | "serviceArea"))
+                        if (rustgis_engine::analysis::is_external(spec) || matches!(spec.id, "streetsFromOsm" | "transitAccess"))
                             && no_layer_offered(p)
                             && ui.selectable_label(cur.is_empty(), "—").clicked()
                         {
@@ -12415,6 +12413,20 @@ pub(crate) mod tests {
         assert!(slot.is_poisoned());
         assert_eq!(take(&slot), Some(7));
         assert_eq!(take(&slot), None, "taken once");
+    }
+
+    /// Service Area opens with the active points as its facilities. Transit Access, whose optional
+    /// destinations change what it counts, opens without them.
+    #[test]
+    fn service_area_keeps_its_facilities_filled_in() {
+        let mut app = RustGisApp::with_sample();
+        app.session.active_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);
+        let cities = "Cities".to_string();
+        let mut form = GpForm::default();
+        form.open(Some("serviceArea"), &app.session);
+        assert_eq!(form.values.get("facilities"), Some(&cities));
+        form.open(Some("transitAccess"), &app.session);
+        assert_eq!((form.values.get("origins"), form.values.get("destinations")), (Some(&cities), None));
     }
 
     #[test]

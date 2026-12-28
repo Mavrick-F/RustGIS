@@ -476,6 +476,8 @@ impl<'n> Router<'n> {
         self.walked.fill(NONE);
         self.queue.clear();
         self.position.fill(NONE);
+        // A cancelled search leaves the stops of its last round marked.
+        self.marked.fill(false);
         for &(stop, walk) in stops {
             self.board_from(stop, depart.saturating_add(walk).saturating_add(rules.board_slack), NONE, walk);
         }
@@ -577,10 +579,14 @@ impl<'n> Router<'n> {
             let Some((r, ride)) = aboard else { return Ok(()) };
             let Some(next) = day.trips.get(r as usize).map(|t| t.next).filter(|n| *n != NONE) else { return Ok(()) };
             let Some(p) = day.trips.get(next as usize).and_then(|t| day.patterns.get(t.pattern as usize)) else { return Ok(()) };
+            // A feed can say the next trip arrives before this one has ended: only its first
+            // departure is known to be later. No one gets off before the vehicle is there.
+            let ended = day.times_of(r).last().map_or(NEVER, |t| t.0);
             for (i, (&(stop, open), &(at, _))) in day.stops_of(p).iter().zip(day.times_of(next)).enumerate() {
                 if i.is_multiple_of(1024) {
                     crate::control::check()?;
                 }
+                let at = at.max(ended);
                 if at > limit {
                     return Ok(());
                 }
@@ -698,7 +704,8 @@ impl<'n> Router<'n> {
                 run = r.next;
                 let Some(next) = self.day.trips.get(run as usize).and_then(|t| self.day.patterns.get(t.pattern as usize)) else { break };
                 let Some(&(stop, _)) = self.day.stops_of(next).first() else { break };
-                let Some(&(arrival, departure)) = self.day.times_of(run).first() else { break };
+                let Some(&(reached, departure)) = self.day.times_of(run).first() else { break };
+                let arrival = reached.max(arrival);
                 origin = stop;
                 start = if run == ride.alighted && stop == at && arrival == end { arrival } else { departure };
             }
@@ -1157,6 +1164,62 @@ R,W,end,7";
         let mut router = Router::new(&net, &d);
         router.ride(&[(0, 0)], 8 * 3600, 9 * 3600).unwrap();
         assert_eq!(router.arrivals()[3], 8 * 3600 + 16 * 60);
+    }
+
+    #[test]
+    fn a_continuation_never_arrives_before_the_trip_it_follows() {
+        // The second trip is said to reach D at 8:00, fifteen minutes before the first one ends.
+        let trips = "route_id,service_id,trip_id,block_id\nR,W,t1,7\nQ,W,t2,7";
+        let times = "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nt1,8:05,8:05,A,1\nt1,8:15,8:15,C,2\nt2,8:00,8:16,D,1\nt2,8:20,8:20,E,2";
+        let net = network(trips, times, &[], Rules { rides: 1, ..Rules::default() });
+        let d = day(&net, "20250218");
+        let mut router = Router::new(&net, &d);
+        let depart = 8 * 3600 + 4 * 60;
+        router.ride(&[(0, 0)], depart, 9 * 3600).unwrap();
+        let at = 8 * 3600 + 15 * 60;
+        assert_eq!(router.arrivals()[3], at);
+        assert_eq!(router.arrivals()[4], 8 * 3600 + 20 * 60);
+        let legs = router.legs_to(3);
+        assert!(matches!(legs.last(), Some(Leg::Ride { continued: true, start, end, .. }) if (*start, *end) == (at, at)), "{legs:?}");
+    }
+
+    #[test]
+    fn arriving_exactly_at_the_limit_counts() {
+        let net = network(TRIPS, TIMES, &[], Rules::default());
+        let d = day(&net, "20250218");
+        let mut router = Router::new(&net, &d);
+        // The first bus reaches C at 8:20.
+        let at = 8 * 3600 + 20 * 60;
+        for (limit, reached) in [(at, at), (at - 1, NEVER)] {
+            router.ride(&[(0, 0)], 8 * 3600, limit).unwrap();
+            assert_eq!(router.arrivals()[2], reached);
+        }
+        // From door to door, and in what is reached within a time.
+        let links = [net.link(Coord::new(-90.0, 35.0)), net.link(Coord::new(-89.98, 35.0))];
+        let departures = crate::network::transit::access::Departures::at(8 * 3600);
+        for (most, count) in [(1200, 2.0), (1199, 1.0)] {
+            let sums = crate::network::transit::access::reachable(&net, &d, &links[..1], &links, &[1.0; 2], &departures, &[most]).unwrap();
+            assert_eq!(sums, [[count]], "{most}");
+        }
+    }
+
+    #[test]
+    fn a_router_searches_afresh_after_a_cancelled_search() {
+        let net = network(TRIPS, TIMES, &[], Rules::default());
+        let d = day(&net, "20250218");
+        let mut fresh = Router::new(&net, &d);
+        fresh.ride(&[(0, 0)], 8 * 3600, 9 * 3600).unwrap();
+        let mut stopped = 0;
+        for look in 1..=8 {
+            let mut router = Router::new(&net, &d);
+            {
+                let _on = crate::control::install(Some(crate::control::Control::cancelled_at_look(look)));
+                stopped += usize::from(router.ride(&[(0, 0), (3, 0)], 8 * 3600, 9 * 3600).is_err());
+            }
+            router.ride(&[(0, 0)], 8 * 3600, 9 * 3600).unwrap();
+            assert_eq!(router.arrivals(), fresh.arrivals(), "stopped at look {look}");
+        }
+        assert!(stopped >= 4, "{stopped}");
     }
 
     #[test]
