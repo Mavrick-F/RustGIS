@@ -4,9 +4,12 @@ const selected = new Map();
 let next = 0, worker, pending, idle;
 export function selectFile(key, file) {
     const id = ++next;
-    selected.set(key, { id, file });
+    selected.set(id, { key, id, file });
     return id;
 }
+
+// Release exactly this selection, even if a newer pick used the same parameter.
+export function releaseFile(id) { selected.delete(id); }
 
 function stop(reason) {
     clearTimeout(idle);
@@ -21,8 +24,8 @@ export async function dispatch(packet, handles, progress, module) {
     if (pending) throw new Error("A tool is already running");
     const files = new Map();
     for (const [key, id] of JSON.parse(handles)) {
-        const entry = selected.get(key);
-        if (entry?.id !== id) throw new Error("Choose the input files again");
+        const entry = selected.get(id);
+        if (entry?.key !== key) throw new Error("Choose the input files again");
         files.set(key, entry);
     }
     clearTimeout(idle);

@@ -9,6 +9,8 @@ use wasm_bindgen::prelude::*;
 extern "C" {
     #[wasm_bindgen(js_name=selectFile)]
     fn select_file(key: &str, file: &web_sys::File) -> u32;
+    #[wasm_bindgen(js_name=releaseFile)]
+    fn release_file(id: u32);
     fn dispatch(packet: Uint8Array, handles: &str, progress: &js_sys::Function, module: JsValue) -> Promise;
     #[wasm_bindgen(js_name=cancel)]
     fn stop();
@@ -34,6 +36,10 @@ pub fn picked(key: &str, file: Option<&web_sys::File>, inbox: &Inbox) {
         let id = select_file(param, file);
         inbox.lock().unwrap_or_else(|e| e.into_inner()).push((format!("{WORKER_PICK}{key}/{}", file.name()), id.to_le_bytes().to_vec()));
     }
+}
+
+pub fn release(id: u32) {
+    release_file(id);
 }
 
 pub fn cancel() {

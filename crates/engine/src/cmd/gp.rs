@@ -958,6 +958,11 @@ impl ToolRun {
     /// Reads the tool's inputs and runs it, blocking until it ends; `control` stops it and counts
     /// its progress (see [`rustgis_analysis::control`]).
     pub fn run(self, control: &std::sync::Arc<rustgis_analysis::control::Control>) -> ToolDone {
+        // The worker thread does not inherit the admitting thread's file policy.
+        rustgis_data::open_guard::with_guard(self.continuation.open_guard(), || self.run_guarded(control))
+    }
+
+    fn run_guarded(self, control: &std::sync::Arc<rustgis_analysis::control::Control>) -> ToolDone {
         let captured = self.capture_inputs.then(rustgis_data::provenance::Capture::start);
         let ToolRun { pin, continuation, snap, params, .. } = self;
         let spec = pin.spec();
@@ -4720,17 +4725,17 @@ impl Inputs for MapInputs<'_> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn open_input(&self, path: &str, what: &str) -> Result<rustgis_analysis::LocalInput, String> {
+    fn open_input(&self, path: &str, what: &str) -> Result<Box<dyn rustgis_analysis::FileReader>, String> {
         if path.is_empty() {
             return Err(format!("{what} is required"));
         }
+        rustgis_data::open_guard::check(std::path::Path::new(path)).map_err(|e| format!("{what}: {e}"))?;
         let file = std::fs::File::open(path).map_err(|e| format!("{what} '{path}' can't be opened: {e}"))?;
         let metadata = file.metadata().map_err(|e| format!("{what}: {e}"))?;
         if !metadata.is_file() {
             return Err(format!("{what}: choose a regular file"));
         }
-        let revision = metadata.modified().ok().map(|modified| (metadata.len(), modified));
-        Ok(rustgis_analysis::LocalInput { reader: Box::new(file), revision })
+        Ok(Box::new(file))
     }
 
     fn vector_to_pmtiles(
@@ -8173,6 +8178,19 @@ mod file_permission_tests {
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tool_inputs_check_the_installed_guard_at_open() {
+        use rustgis_data::open_guard::{Guard, with_guard};
+        let s = test_session();
+        let inputs = map_inputs(&s, None, &json!({}), Tiled::File).unwrap();
+        let path = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let guard = Guard::new(vec![path.parent().unwrap().to_owned()], std::slice::from_ref(&path), "use another file");
+        let open = || inputs.open_input(path.to_str().unwrap(), "Input");
+        assert!(with_guard(Some(guard), open).is_err_and(|e| e.contains("use another file")));
+        assert!(open().is_ok());
+    }
 
     fn test_session() -> Session {
         let mut s = Session::new(crate::Project::default());

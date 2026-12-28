@@ -1124,6 +1124,9 @@ pub struct Services {
     pub analysis_run: Option<fn(Vec<u8>, Vec<(&'static str, u32)>, Slot<Result<Vec<u8>, String>>, Slot<String>)>,
     #[cfg(target_arch = "wasm32")]
     pub analysis_cancel: Option<fn()>,
+    /// Release a browser file selection when the tool form drops it.
+    #[cfg(target_arch = "wasm32")]
+    pub analysis_release: Option<fn(u32)>,
     /// Downloads a URL into the slot (the browser's fetch; the desktop downloads on a thread).
     pub fetch: Option<Box<dyn Fn(&str, Slot<Result<Vec<u8>, String>>)>>,
     /// Makes an HTTP request (the AI assistant's calls to its model) and puts the response, of any
@@ -3843,14 +3846,16 @@ impl RustGisApp {
         }
         #[cfg(target_arch = "wasm32")]
         if let Some(name) = name.strip_prefix(WORKER_PICK) {
+            // Even a late answer that no longer has a form must release its file.
+            let Ok(token) = <[u8; 4]>::try_from(bytes) else { return Ok(Value::Null) };
+            let handle = panes::WorkerFile { id: u32::from_le_bytes(token), release: self.services.analysis_release };
             if let Some((request, name)) = name.split_once('/')
                 && let Some((serial, param)) = request.split_once(':')
                 && let Some((&key, &expected)) = self.gp.requests.get_key_value(param)
                 && serial.parse::<u64>().ok() == Some(expected)
-                && let Ok(token) = <[u8; 4]>::try_from(bytes)
             {
                 self.gp.requests.remove(key);
-                self.gp.handles.insert(key, u32::from_le_bytes(token));
+                self.gp.handles.insert(key, handle);
                 self.gp.values.insert(key, name.to_string());
             }
             return Ok(Value::Null);

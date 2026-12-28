@@ -3464,7 +3464,23 @@ fn toolbox_levels(
 // Geoprocessing
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) struct WorkerFile {
+    pub(crate) id: u32,
+    pub(crate) release: Option<fn(u32)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for WorkerFile {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            release(self.id);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) struct WorkerRun {
+    files: Vec<(&'static str, u32)>,
     pub(crate) recording: Option<u64>,
     id: u64,
     pub(crate) tool: &'static str,
@@ -3475,7 +3491,7 @@ pub(crate) struct WorkerRun {
 #[derive(Default)]
 pub struct GpForm {
     #[cfg(target_arch = "wasm32")]
-    pub(crate) handles: HashMap<&'static str, u32>,
+    pub(crate) handles: HashMap<&'static str, WorkerFile>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) worker: Option<WorkerRun>,
     #[cfg(target_arch = "wasm32")]
@@ -3758,6 +3774,21 @@ fn take<T>(slot: &crate::Slot<T>) -> Option<T> {
     slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
 }
 
+#[cfg(target_arch = "wasm32")]
+fn cancel_worker(app: &mut RustGisApp) {
+    let Some(job) = &app.gp.worker else { return };
+    if let Some(cancel) = app.services.analysis_cancel {
+        cancel();
+    }
+    // A file selected since this run started belongs to the next run.
+    for &(key, id) in &job.files {
+        if app.gp.handles.get(key).is_some_and(|file| file.id == id) {
+            app.gp.handles.remove(key);
+            app.gp.values.remove(key);
+        }
+    }
+}
+
 /// Picks up what the browser's GeoLibre runner finished: the tool list, or a tool run.
 pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
@@ -3765,9 +3796,7 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
         use rustgis_engine::cmd::gp;
         let (id, tool, recording) = (job.id, job.tool, job.recording);
         if !gp::plugin_waiting(&app.session, id) {
-            if let Some(cancel) = app.services.analysis_cancel {
-                cancel();
-            }
+            cancel_worker(app);
             app.gp.worker = None;
         } else if let Some(packet) = take(&job.output) {
             app.gp.worker = None;
@@ -4711,9 +4740,9 @@ fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysi
             Ok((id, packet)) => {
                 let output = crate::Slot::default();
                 let progress = crate::Slot::default();
-                let files = app.gp.handles.iter().filter(|(k, _)| params.get(**k).is_some()).map(|(&k, &v)| (k, v)).collect();
-                run(packet, files, output.clone(), progress.clone());
-                app.gp.worker = Some(WorkerRun { id, tool: spec.id, output, progress, recording: app.current_recording_gen() });
+                let files: Vec<_> = app.gp.handles.iter().filter(|(k, _)| params.get(**k).is_some()).map(|(&k, v)| (k, v.id)).collect();
+                run(packet, files.clone(), output.clone(), progress.clone());
+                app.gp.worker = Some(WorkerRun { files, id, tool: spec.id, output, progress, recording: app.current_recording_gen() });
                 app.gp.last = None;
             }
             Err(e) => app.gp.last = Some((false, vec![e])),
@@ -5303,7 +5332,10 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     // A path typed in replaces a file picked in the browser.
                     app.gp.files.remove(p.name);
                     #[cfg(target_arch = "wasm32")]
-                    app.gp.handles.remove(p.name);
+                    {
+                        app.gp.handles.remove(p.name);
+                        app.gp.requests.remove(p.name);
+                    }
                     app.gp.values.insert(p.name, v);
                 }
                 if browse {
@@ -5388,20 +5420,21 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 
 /// The tool running, if one is: in the tool's form and in the finder, so that it can be cancelled
 /// from either.
-fn run_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
+fn run_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     #[cfg(target_arch = "wasm32")]
     if let Some(job) = &app.gp.worker {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            let progress = job.progress.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
-            ui.label(tl!("Running…"));
-            ui.label(progress);
-            if ui.button(tl!("Cancel")).clicked()
-                && let Some(cancel) = app.services.analysis_cancel
-            {
-                cancel();
-            }
-        });
+        let cancel = ui
+            .horizontal(|ui| {
+                ui.spinner();
+                let progress = job.progress.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+                ui.label(tl!("Running…"));
+                ui.label(progress);
+                ui.button(tl!("Cancel")).clicked()
+            })
+            .inner;
+        if cancel {
+            cancel_worker(app);
+        }
     }
     if app.gp.web_run.is_some() {
         ui.add_space(8.0);

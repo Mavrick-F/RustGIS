@@ -1,21 +1,14 @@
-//! Reuse a prepared timetable and street graph for the same local inputs.
+//! Reuse a prepared timetable and street graph for the same immutable file selections.
 use super::router::Network;
 use rustgis_data::loss::LossMessage;
 use std::sync::{Arc, Mutex};
-
-#[derive(PartialEq)]
-pub(crate) enum Stamp {
-    Selection(u64),
-    #[cfg(not(target_arch = "wasm32"))]
-    Local(u64, std::time::SystemTime),
-}
 
 /// A network and what it was made from: the files, as they were, and the rules.
 #[derive(PartialEq)]
 pub(crate) struct Revision {
     pub(crate) streets: String,
     pub(crate) feed: String,
-    pub(crate) stamps: [Stamp; 2],
+    pub(crate) selections: [u64; 2],
     pub(crate) speed: f32,
     pub(crate) slack: i32,
 }

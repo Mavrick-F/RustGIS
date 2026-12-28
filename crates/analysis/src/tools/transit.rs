@@ -14,7 +14,7 @@ use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value, pro
 use rustgis_geom::{Coord, Extent};
 use serde_json::Value as Json;
 
-use crate::network::transit::cache::{self, Revision, Stamp};
+use crate::network::transit::cache::{self, Revision};
 /// Reserve a quarter of the desktop share for input, a quarter for GTFS
 /// tables and half for stop times.
 /// Growing the input buffer can reserve twice the length of the file.
@@ -167,16 +167,17 @@ fn layer<'i>(inp: &'i dyn Inputs, p: &Json, key: &str) -> Result<&'i Dataset, St
     inp.dataset(name).ok_or_else(|| format!("there is no layer '{name}' for {key}"))
 }
 
-/// The revision belongs to the open file, never just its name.
+/// Only immutable file selections can be reused. A path can point to new
+/// contents even when the file length and modification time are unchanged.
 struct Input {
     reader: Box<dyn crate::FileReader>,
-    stamp: Option<Stamp>,
+    selection: Option<u64>,
 }
 
 fn input(inp: &dyn Inputs, p: &Json, key: &str, what: &str) -> Result<Input, String> {
     let name = text(p, key);
     if let Some((id, reader)) = inp.file_reader(key, name) {
-        return Ok(Input { reader, stamp: Some(Stamp::Selection(id)) });
+        return Ok(Input { reader, selection: Some(id) });
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -184,9 +185,7 @@ fn input(inp: &dyn Inputs, p: &Json, key: &str, what: &str) -> Result<Input, Str
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let file = inp.open_input(name, what)?;
-        let stamp = file.revision.map(|(len, modified)| Stamp::Local(len, modified));
-        Ok(Input { reader: file.reader, stamp })
+        Ok(Input { reader: inp.open_input(name, what)?, selection: None })
     }
 }
 
@@ -305,18 +304,17 @@ fn streets_layer(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     Ok(ToolResult { findings: None, losses, output: Output::Layer(out), messages: vec![message] })
 }
 
-/// The network of the files a tool names, by its walking speed and time to change; the last one
-/// made is kept while the files don't change.
+/// Reuse a prepared network only for the same file selections, walking speed and transfer time.
 fn network(inp: &dyn Inputs, p: &Json) -> Result<Arc<(Network, Vec<LossMessage>)>, String> {
     let mut rules = Rules::default();
     rules.pace.metres_per_second = (number(p, "walkSpeed", "Walking Speed", 4.8, 0.5..=30.0)? / 3.6) as f32;
     rules.transfer_slack = (number(p, "transferSlack", "Time to Change", 2.0, 0.0..=60.0)? * 60.0) as i32;
-    let mut file = input(inp, p, "streets", "OpenStreetMap Extract")?;
-    let mut feed_file = input(inp, p, "timetable", "GTFS Timetable")?;
-    let from = file.stamp.take().zip(feed_file.stamp.take()).map(|(a, b)| Revision {
+    let file = input(inp, p, "streets", "OpenStreetMap Extract")?;
+    let feed_file = input(inp, p, "timetable", "GTFS Timetable")?;
+    let from = file.selection.zip(feed_file.selection).map(|(a, b)| Revision {
         streets: text(p, "streets").to_string(),
         feed: text(p, "timetable").to_string(),
-        stamps: [a, b],
+        selections: [a, b],
         speed: rules.pace.metres_per_second,
         slack: rules.transfer_slack,
     });

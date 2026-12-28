@@ -294,14 +294,6 @@ pub struct ToolResult {
 pub trait FileReader: std::io::Read + std::io::Seek {}
 impl<T: std::io::Read + std::io::Seek> FileReader for T {}
 
-/// Read-only input supplied by the host. Without a revision it cannot be cached.
-#[cfg(not(target_arch = "wasm32"))]
-pub struct LocalInput {
-    pub reader: Box<dyn FileReader>,
-    /// Length and last modification time of the opened input.
-    pub revision: Option<(u64, std::time::SystemTime)>,
-}
-
 /// Access to the map's layers by name.
 pub trait Inputs {
     /// The id changes on every new selection, even if the file name stays the same.
@@ -311,7 +303,7 @@ pub trait Inputs {
 
     #[cfg(not(target_arch = "wasm32"))]
     /// Open a named local input after the host has authorized the tool.
-    fn open_input(&self, _path: &str, what: &str) -> Result<LocalInput, String> {
+    fn open_input(&self, _path: &str, what: &str) -> Result<Box<dyn FileReader>, String> {
         Err(format!("{what} requires local file access"))
     }
 
@@ -1490,7 +1482,7 @@ impl Inputs for LoopsRead<'_> {
         self.inner.file_reader(key, name)
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn open_input(&self, path: &str, what: &str) -> Result<LocalInput, String> {
+    fn open_input(&self, path: &str, what: &str) -> Result<Box<dyn FileReader>, String> {
         self.inner.open_input(path, what)
     }
     fn dataset(&self, layer: &str) -> Option<&Dataset> {

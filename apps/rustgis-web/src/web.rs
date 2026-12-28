@@ -1731,6 +1731,7 @@ fn services(
         geolibre_manifests: Some(Box::new(move |slot| crate::geolibre::manifests(slot, gl_list_ctx.clone()))),
         analysis_run: Some(crate::worker::run),
         analysis_cancel: Some(crate::worker::cancel),
+        analysis_release: Some(crate::worker::release),
         geolibre_run: Some(Box::new(move |job, slot| crate::geolibre::run(job, slot, gl_run_ctx.clone()))),
         http: Some(Box::new(move |req, slot| {
             let ctx = http_ctx.clone();

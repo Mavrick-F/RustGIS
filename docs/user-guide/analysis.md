@@ -1955,11 +1955,16 @@ extract, GTFS `.zip` and any optional LODES files. History keeps the names. Choo
 again when reopening a run. On the desktop, command line and in Python you can supply file paths.
 
 The browser runs these tools and **Streets From OpenStreetMap** in a background worker on
-your device. **Cancel** stops the worker and discards its prepared network. Run the same tool
+your device. **Cancel** stops the worker and releases the files and prepared network for that run.
+Choose the files again to retry. Run the same tool
 again with the same files, walking speed and transfer time to reuse the network while it fits
 in the cache. The browser releases the worker after five idle minutes.
 
-Street extracts are read in blocks and may exceed 64 MiB. Memory still limits the network
+Street extracts selected through the browser file dialog are read in blocks and may exceed
+64 MiB. An embedding page that supplies bytes through `rustgisHost.pick` is limited to 64 MiB
+per tool file because the page copies the bytes. For larger files, the host can return `null`
+to use the browser dialog. Desktop runs reread paths each time so replacing a file takes effect.
+Memory still limits the network
 that can be built. Use a local extract if the streets are too large. The browser accepts up to
 256 MiB per timetable or LODES file and up to 6 million stop times. The vector layers sent to
 the worker and the returned result each have a 128 MiB limit when encoded. Filter or clip

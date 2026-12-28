@@ -276,6 +276,21 @@ fn transit_tools_ride_the_timetable() {
 }
 
 #[test]
+fn replacing_a_timetable_with_the_same_length_and_timestamp_reads_the_replacement() {
+    let files = Files::new("replacement");
+    let mut s = session(Vec::new());
+    let run = |s: &mut Session| s.run("gp.run", &json!({"tool":"transitIsochrone","params":files.params(json!({"point":"-90.0, 35.0"}))}));
+    run(&mut s).unwrap();
+    let path = files.path("feed.zip");
+    let before = std::fs::metadata(&path).unwrap();
+    let replacement = std::fs::File::create(&path).unwrap();
+    replacement.set_len(before.len()).unwrap();
+    replacement.set_modified(before.modified().unwrap()).unwrap();
+    drop(replacement);
+    assert!(run(&mut s).is_err_and(|e| e.contains("GTFS")), "the previous network must not be reused");
+}
+
+#[test]
 fn a_run_can_be_cancelled() {
     let files = Files::new("cancel");
     let mut s = session(Vec::new());
