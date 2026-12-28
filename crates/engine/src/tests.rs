@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 
 use crate::{Project, RunResult, Session, sample};
 
+#[path = "tests/checkpoints.rs"]
+mod checkpoints;
 #[path = "tests/layout_page_noted.rs"]
 mod layout_page_noted;
 
@@ -34525,6 +34527,148 @@ fn a_step_output_with_a_semicolon_is_one_merge_input() {
 }
 
 #[test]
+fn merge_file_arrays_stay_with_the_tool_during_step_conversion() {
+    for path in ["/tmp/points.geojson", "local.geojson", "data/a;b.geojson", "height.TIF", "grid.nc", r"C:\data\points.shp"] {
+        let step = crate::project::ModelStep { tool: "merge".into(), params: json!({"inputs":[path,"First;Second"]}) };
+        let graph = crate::model::checked_steps_to_graph(std::slice::from_ref(&step)).unwrap();
+        assert!(graph.edges.is_empty());
+        assert_eq!(crate::model::graph_to_steps(&graph), [step]);
+        let mixed = [
+            crate::project::ModelStep { tool: "buffer".into(), params: json!({"input":"Cities","distance":10}) },
+            crate::project::ModelStep { tool: "merge".into(), params: json!({"inputs":["%1",path]}) },
+        ];
+        assert!(crate::model::checked_steps_to_graph(&mixed).unwrap_err().contains("Run the original steps"));
+    }
+    // Semicolon-separated Merge text lists with file paths stay with the tool too.
+    for path in ["/tmp/points.geojson", "local.geojson", r"C:\data\points.shp"] {
+        let step = crate::project::ModelStep { tool: "merge".into(), params: json!({"inputs":format!("{path};First")}) };
+        let graph = crate::model::checked_steps_to_graph(std::slice::from_ref(&step)).unwrap();
+        assert!(graph.edges.is_empty());
+        assert_eq!(crate::model::graph_to_steps(&graph), [step]);
+    }
+    // Built-in single-input tools do not read files, so an unknown path becomes a missing-layer input.
+    let buffer = crate::project::ModelStep { tool: "buffer".into(), params: json!({"input":"/tmp/points.geojson","distance":10}) };
+    let buffer_graph = crate::model::checked_steps_to_graph(std::slice::from_ref(&buffer)).unwrap();
+    assert_eq!(buffer_graph.edges.len(), 1);
+    let s = world();
+    assert!(crate::model::validate(&s, &buffer_graph).iter().any(|p| p.code == "missing-layer"));
+}
+
+#[test]
+fn project_layers_named_like_files_stay_wired_and_follow_renames() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+    use rustgis_geom::Coord;
+    let mut s = world();
+    let mut extra = Dataset::new("Second.geojson", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    extra.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Cell::Text("Extra".into())]);
+    s.map_mut().add_dataset(extra);
+
+    let steps =
+        [crate::project::ModelStep { tool: "merge".into(), params: json!({"inputs":["Cities","Second.geojson"],"output":"Combined"}) }];
+    let graph = crate::model::checked_steps_to_graph_in(&s, &steps).unwrap();
+    assert_eq!(graph.edges.len(), 2);
+    s.run("model.save", &json!({"name":"Combine","graph":graph})).unwrap();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    let saved = s.project.models.last().unwrap();
+    let inputs: Vec<&str> = saved
+        .graph
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter(|n| n.kind == crate::project::ModelNodeKind::Input)
+        .filter_map(|n| n.layer.as_deref())
+        .collect();
+    assert!(inputs.contains(&"Towns") && inputs.contains(&"Second.geojson"), "{inputs:?}");
+
+    // Mixing %1 with a project layer named like a file converts cleanly when the map resolves it.
+    let mixed = [
+        crate::project::ModelStep { tool: "buffer".into(), params: json!({"input":"Towns","distance":10}) },
+        crate::project::ModelStep { tool: "merge".into(), params: json!({"inputs":["%1","Second.geojson"]}) },
+    ];
+    assert_eq!(crate::model::checked_steps_to_graph_in(&s, &mixed).unwrap().edges.len(), 3);
+
+    // Built-in Merge resolves absent map names as files before standalone tables, so a
+    // standalone table named like a file stays in the tool parameter rather than wiring.
+    let table_ds = Dataset::new("Sales.csv", GeometryType::None, vec![Field::new("id", FieldType::Integer)]);
+    s.project.tables.push(crate::project::Table::new(9001, table_ds));
+    let table_merge = [crate::project::ModelStep { tool: "merge".into(), params: json!({"inputs":["Towns","Sales.csv"]}) }];
+    let table_graph = crate::model::checked_steps_to_graph_in(&s, &table_merge).unwrap();
+    assert!(table_graph.edges.is_empty());
+    assert_eq!(crate::model::graph_to_steps(&table_graph), table_merge);
+}
+
+#[test]
+fn unwired_merge_preserves_step_order_after_selection_and_trims_script_array_names() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+    use rustgis_geom::Coord;
+    let mut s = world();
+    let mut extra = Dataset::new("Second.geojson", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    extra.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Cell::Text("Extra".into())]);
+    s.map_mut().add_dataset(extra);
+
+    // Select one city, then merge Cities with an external file path: Select must stay before Merge.
+    let dir = std::env::temp_dir().join(format!("rustgis_merge_order_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("extra.geojson");
+    std::fs::write(
+        &file,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[5,6]},"properties":{"name":"Disk"}}]}"#,
+    )
+    .unwrap();
+    let path = file.to_string_lossy().into_owned();
+    let cities = s.map().layer_by_name("Cities").unwrap();
+    let total_cities = cities.dataset.features.len();
+    assert!(total_cities > 1);
+    let name_col = cities.dataset.field_index("name").unwrap();
+    let first_city = cities.dataset.value(0, name_col).to_string();
+    let steps = [
+        crate::project::ModelStep {
+            tool: "selectByAttributes".into(),
+            params: json!({"input":"Cities","where":format!("name = '{first_city}'")}),
+        },
+        crate::project::ModelStep { tool: "merge".into(), params: json!({"inputs":["Cities",path],"output":"SelectedPlusFile"}) },
+    ];
+    let mut graph = crate::model::checked_steps_to_graph_in(&s, &steps).unwrap();
+    assert_eq!(crate::model::graph_to_steps(&graph), steps);
+    // Re-running auto-layout also keeps Select ahead of the unwired Merge.
+    crate::model::layout(&mut graph);
+    assert_eq!(crate::model::graph_to_steps(&graph), steps);
+    s.run("model.run", &json!({"graph":graph})).unwrap();
+    // Only the selected city + 1 feature from the file = 2 features.
+    assert_eq!(s.map().layer_by_name("SelectedPlusFile").unwrap().dataset.features.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Deeper upstream chains and following steps keep step order around an unwired Merge too.
+    let deeper = [
+        crate::project::ModelStep { tool: "buffer".into(), params: json!({"input":"Cities","distance":10}) },
+        crate::project::ModelStep {
+            tool: "selectByLocation".into(),
+            params: json!({"input":"Cities","select":"%1","relationship":"Intersects","mode":"new"}),
+        },
+        crate::project::ModelStep { tool: "merge".into(), params: json!({"inputs":["Cities","/tmp/extra.geojson"]}) },
+        crate::project::ModelStep {
+            tool: "selectByAttributes".into(),
+            params: json!({"input":"Cities","where":format!("name = '{first_city}'")}),
+        },
+    ];
+    let mut deeper_graph = crate::model::checked_steps_to_graph_in(&s, &deeper).unwrap();
+    assert_eq!(crate::model::graph_to_steps(&deeper_graph), deeper);
+    // Re-running auto-layout on a deeper chain also preserves step order around the unwired Merge.
+    crate::model::layout(&mut deeper_graph);
+    assert_eq!(crate::model::graph_to_steps(&deeper_graph), deeper);
+
+    // Script export trims typed array entries on an unwired Merge node.
+    let graph_with_spaces = crate::model::checked_steps_to_graph(&[crate::project::ModelStep {
+        tool: "merge".into(),
+        params: json!({"inputs":[" Cities ","Second.geojson"],"output":"Trimmed"}),
+    }])
+    .unwrap();
+    let script = s.run("model.script", &json!({"graph":graph_with_spaces})).unwrap();
+    assert!(script["text"].as_str().unwrap().contains("gp.run"));
+}
+
+#[test]
 fn model_conversion_distinguishes_literal_layer_names_from_step_outputs() {
     let convert = |inputs: Value| {
         let steps = [
@@ -37511,6 +37655,30 @@ fn dem_tiles_mosaic_clip_by_polygon_share_a_stretch_and_report_overviews() {
     assert_eq!((m.value(0, 0, 0), m.value(0, 9, 9), m.value(0, 19, 9)), (Some(100.0), Some(909.0), None));
     let written = rustgis_data::raster::read_path(std::path::Path::new(&path)).unwrap();
     assert_eq!((written.width, written.height, written.crs), (20, 10, utm));
+    // The file is the one the layer keeps, a plain GeoTIFF.
+    let kept = s.map().layer(v["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().written_file().unwrap();
+    let file = std::fs::read(&path).unwrap();
+    assert!(**kept == file && file == rustgis_data::raster::geotiff::write(&m, 0).unwrap());
+    // So is a colour mosaic's, of whole numbers and not, with alpha and without.
+    for (bands, data_type, half) in [(3, "UInt8", 0.0), (4, "UInt8", 0.0), (3, "Float32", 0.5), (4, "UInt16", 0.0)] {
+        let name = format!("rgb{bands}{data_type}");
+        for (side, x0) in [("a", 360_000.0), ("b", 361_000.0)] {
+            let gt = GeoTransform { origin_x: x0, origin_y: 5_700_000.0, pixel_width: 100.0, pixel_height: -100.0 };
+            let band =
+                |b: usize| (0..100).map(|i| if b == 3 && i % 7 == 0 { 0.0 } else { (i + b * 20) as f32 + half }).collect::<Vec<f32>>();
+            let colour = ColorHint::Rgb { alpha: bands == 4 };
+            let r = Raster::new(format!("{name}{side}"), 10, 10, (0..bands).map(band).collect(), gt, utm, None, colour, data_type).unwrap();
+            let bytes = geotiff::write_all(&r).unwrap();
+            let layer = rustgis_map::RasterLayer::from_bytes(r, format!("{name}{side}.tif"), bytes);
+            crate::cmd::raster::add_raster(&mut s, &format!("{name}{side}"), layer).unwrap();
+        }
+        let path = dir.join(format!("{name}.tif")).display().to_string();
+        let inputs = [format!("{name}a"), format!("{name}b")];
+        let v = s.run("raster.mosaic", &json!({"inputs": inputs, "name": name, "path": path})).unwrap();
+        let m = raster(&s, &v);
+        assert_eq!(m.bands.len(), bands, "{name}");
+        assert!(std::fs::read(&path).unwrap() == geotiff::write(&m, 0).unwrap(), "{name}");
+    }
     // An input naming its band otherwise than the first is said; the mosaic keeps the first's.
     let over = s.map().layer_by_name("over").unwrap().id;
     let named = |s: &mut Session, band: &str| {
@@ -39962,6 +40130,60 @@ fn geopackage_past_the_count_limit_streams_exports_and_reads_whole() {
     s.run("layer.loadAll", &json!({"layer": id})).unwrap();
     assert!(!s.map().layer(id).unwrap().is_streamed());
     assert_eq!(s.map().layer(id).unwrap().dataset.features.len(), count);
+}
+
+/// A feature table that can't be opened is skipped and said; the others are added (#6021).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_geopackage_view_that_cant_be_read_doesnt_stop_the_others() {
+    let path = std::env::temp_dir().join(format!("rustgis-gpkg-views-{}.gpkg", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut cities = rustgis_data::Dataset::new("cities", rustgis_data::GeometryType::Point, Vec::new());
+    cities.push_next(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+    rustgis_data::source::gpkg::write(&cities, &path).unwrap();
+    let add = |s: &mut Session| s.run("layer.addData", &json!({ "path": path.to_str().unwrap() }));
+    let skipped = |s: &Session| {
+        s.notices
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedFeature))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+
+    let mut clean = Session::new(Project::default());
+    add(&mut clean).unwrap();
+    assert!(skipped(&clean).is_empty());
+
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    // A readable view, and one whose first column repeats.
+    for (view, select) in
+        [("view_fid", "SELECT fid, geom FROM cities"), ("a_bad", "SELECT 1 AS fid, geom FROM cities UNION ALL SELECT 1, geom FROM cities")]
+    {
+        writer
+            .execute_batch(&format!(
+                "CREATE VIEW {view} AS {select};
+                 INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id) VALUES ('{view}', 'features', '{view}', 4326);
+                 INSERT INTO gpkg_geometry_columns VALUES ('{view}', 'geom', 'POINT', 4326, 0, 0);"
+            ))
+            .unwrap();
+    }
+    drop(writer);
+
+    let mut s = Session::new(Project::default());
+    let out = add(&mut s).unwrap();
+    assert_eq!(out["layers"].as_array().unwrap().len(), 2, "{out}");
+    let said = skipped(&s);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("1 feature table(s)") && said[0].contains("a_bad"), "{}", said[0]);
+
+    // An upload read in place keeps the name of the table it took when a view was passed over.
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&path).unwrap());
+    let mut uploaded = Session::new(Project::default());
+    uploaded.run("layer.addDataBytes", &json!({ "fileName": "views.gpkg", "data": data, "stream": true })).unwrap();
+    let saved: Vec<_> = uploaded.map().layers.iter().filter_map(|l| l.source.as_ref()?.table.clone()).collect();
+    assert_eq!(saved, ["cities"]);
+    let _ = std::fs::remove_file(&path);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

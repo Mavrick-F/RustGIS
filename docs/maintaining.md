@@ -170,6 +170,7 @@ applied),
 at most an "ignores 'breaks'" notice (#4074); a Classify layer saved with manual breaks needs
 nothing, as an older reader draws and keeps it as saved),
 `scan-fit` (a scan fitted in its own layer by `raster.georeference` with `keepSource`: the layer's `georef`, the points and parameters the pixels are made from again on open, which an older reader would draw unfitted),
+`scan-turn` (a scan turned about the centre of its box by `raster.moveScan` with `turn`: the layer's `turn`, the degrees clockwise its pixels are made from the file again on open, which an older reader would draw unturned in the box),
 `scan-exif` (a placed JPEG's file grid, stored as `scan_exif`, or a saved import that may
 apply JPEG orientation). A box over the original JPEG records a turn or mirror. Reopening checks
 the tag and computes the sampling step anew. A placement embedded as a GeoTIFF keeps the original
@@ -971,8 +972,9 @@ A layer or table may also record the vertical coordinate system of its heights i
 `VerticalCRS`, `{"vertical": "unknown"}` when it has heights in a system the file didn't give, or
 `{"vertical": "ellipsoidal"}` for heights above the ellipsoid of the layer's own datum, which a
 release from before that word takes as unknown and keeps.
-Its horizontal system is `held_in`, so the two can't disagree. The block is recorded, not applied:
-converting the layer into another system leaves it as it is. Projects, map files and layer files
+Its horizontal system is `held_in`, so the two can't disagree. Converting the layer into another
+horizontal system leaves the block as it is, and the heights too, but for ellipsoidal ones: they are
+above the ellipsoid of the new system's datum then. Projects, map files and layer files
 with one require `crs-block`, a window onto a streamed source too. A vertical system this version
 can't use, or any other word, is taken as unknown, said once as the file is read
 (`assumed.vertical-crs`), and saved again unchanged. Reading a file with heights records it

@@ -4633,12 +4633,15 @@ pub(crate) trait GroupRows: Sync {
     fn geometry(&self, i: usize) -> Option<&crate::Geometry> {
         self.row(i).and_then(crate::RowRef::geometry)
     }
-    /// The heights and measures of the vertices of row `i`'s geometry, which a conversion of it
-    /// leaves as they are, as a file whose geometries have measures only when `measures` holds
+    /// The heights and measures of the vertices of row `i`'s geometry as the file takes it.
+    fn held_zm(&self, i: usize) -> Option<&Zm> {
+        self.row(i)?.zm()
+    }
+    /// [`GroupRows::held_zm`] as a file whose geometries have measures only when `measures` holds
     /// them. The first pass over a group checks that there is one for each vertex
     /// ([`GroupRows::check_zm`]).
     fn zm(&self, i: usize, measures: bool) -> Option<Cow<'_, Zm>> {
-        let zm = self.row(i)?.zm()?;
+        let zm = self.held_zm(i)?;
         if measures || zm.m().is_none() {
             return Some(Cow::Borrowed(zm));
         }
@@ -4648,7 +4651,7 @@ pub(crate) trait GroupRows: Sync {
     /// Refuses heights or measures that aren't one for each vertex of `g`, row `i`'s geometry as
     /// written.
     fn check_zm(&self, i: usize, g: &crate::Geometry) -> Result<()> {
-        match self.row(i).and_then(|row| row.zm()) {
+        match self.held_zm(i) {
             Some(zm) if zm.vertices() != g.coord_count() => Err(DataError::Format(
                 "GeoParquet: a geometry's heights or measures aren't one for each vertex, so nothing was written".into(),
             )),
@@ -4826,14 +4829,8 @@ fn write_groups_on<W: std::io::Write + Send>(
                 "xmax": [bbox_name, "xmax"], "ymax": [bbox_name, "ymax"],
             }});
         }
-        if !e.is_empty() {
-            // Measures alone have no place in it: "It is not currently possible to specify M bounds
-            // without Z bounds using a GeoParquet metadata bbox" (GeoParquet 2.0, bbox).
-            col["bbox"] = match (heights.0, measures.0) {
-                (Some((z0, z1)), Some((m0, m1))) => serde_json::json!([e.min_x, e.min_y, z0, m0, e.max_x, e.max_y, z1, m1]),
-                (Some((z0, z1)), None) => serde_json::json!([e.min_x, e.min_y, z0, e.max_x, e.max_y, z1]),
-                (None, _) => serde_json::json!([e.min_x, e.min_y, e.max_x, e.max_y]),
-            };
+        if let Some(bbox) = metadata_bbox(&e, heights, measures) {
+            col["bbox"] = bbox;
         }
         if let Some(c) = crs_json {
             col["crs"] = c;
@@ -5104,6 +5101,20 @@ impl Range {
             self.0 = Some(self.0.map_or((v, v), |(low, high)| (low.min(v), high.max(v))));
         }
     }
+}
+
+/// The `bbox` the `geo` metadata gives of shapes in the box `e` with these heights and measures:
+/// `None` for no place.
+fn metadata_bbox(e: &Extent, heights: Range, measures: Range) -> Option<serde_json::Value> {
+    if e.is_empty() {
+        return None;
+    }
+    // Measures alone have no place in it (GeoParquet 2.0, bbox).
+    Some(match (heights.0, measures.0) {
+        (Some((z0, z1)), Some((m0, m1))) => serde_json::json!([e.min_x, e.min_y, z0, m0, e.max_x, e.max_y, z1, m1]),
+        (Some((z0, z1)), None) => serde_json::json!([e.min_x, e.min_y, z0, e.max_x, e.max_y, z1]),
+        (None, _) => serde_json::json!([e.min_x, e.min_y, e.max_x, e.max_y]),
+    })
 }
 
 /// The value of the field at `i` of each of `rows` (null for a row without one), counting in

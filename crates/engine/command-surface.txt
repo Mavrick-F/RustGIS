@@ -467,6 +467,8 @@ profile.autoComplete layer samples? points
 profile.create layer points samples?
 profile.crossSection layer samples? points at? width?
 project.addFolder path
+project.checkpoint name
+project.checkpoints
 project.clearLog
 project.connections
 project.coordinateSystem crs? fromFirstLayer?
@@ -484,6 +486,7 @@ project.openText text fileName? package?
 project.package path
 project.removeFolder path
 project.rename name
+project.restore name
 project.sample
 project.save path?
 project.saveAs path
@@ -516,7 +519,7 @@ raster.mask layer? values? min? max? inside? clear?
 raster.measure layer? kind points base?
 raster.measurements clear?
 raster.mosaic inputs name? path? ran?
-raster.moveScan layer extent
+raster.moveScan layer extent turn?
 raster.process layer operation extent? polygon? selectedOnly? factor? name? ran?
 raster.project layer crs? cellSize? origin? extent? grid? resampling? name? path? compress?
 raster.rasterize layer field? value? nodata? crs? cellSize? origin? extent? grid? name? path? ran?

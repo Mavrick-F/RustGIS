@@ -893,9 +893,9 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
     };
     mapinfo("MapInfo: an unreadable object", "Point 0 0\nPoint 1 1\n", "Point 0 0\nPoint 1 x\n", "1\n2\n", Said("couldn't be read"));
     mapinfo(
-        "MapInfo: an arc",
-        "Point 0 0\n",
+        "MapInfo: an arc with equal angles",
         "Arc 0 0 2 2 0 90\n",
+        "Arc 0 0 2 2 90 90\n",
         "1\n",
         Imported("1 MapInfo arc object was kept as a row without geometry"),
     );
@@ -995,6 +995,13 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             Imported("Z or M"),
         ),
         case("GeoPackage: a row without geometry", "a.gpkg", gpkg_rows(fixture_dir, false), gpkg_rows(fixture_dir, true), Expect::Kept),
+        case(
+            "GeoPackage: a feature view that can't be read",
+            "a.gpkg",
+            gpkg_view(fixture_dir, false),
+            gpkg_view(fixture_dir, true),
+            Expect::Classified(LossCode::DroppedFeature, "Requirement 150"),
+        ),
         case(
             "GeoPackage: the undefined Cartesian system",
             "a.gpkg",
@@ -1181,6 +1188,26 @@ fn gpkg_rows(dir: &std::path::Path, unplaced: bool) -> Vec<u8> {
     std::fs::create_dir_all(dir).unwrap();
     let path = dir.join(if unplaced { "unplaced.gpkg" } else { "placed.gpkg" });
     rustgis_engine::data::source::gpkg::write(&rows(unplaced), &path).unwrap();
+    std::fs::read(path).unwrap()
+}
+
+/// [`rows`] as a GeoPackage; with `bad_view`, also a view of them whose first column has one value
+/// in every row, so it can't key the features. The view sorts before the table, so that an upload,
+/// which takes one table, passes it over too.
+fn gpkg_view(dir: &std::path::Path, bad_view: bool) -> Vec<u8> {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(if bad_view { "bad-view.gpkg" } else { "no-view.gpkg" });
+    rustgis_engine::data::source::gpkg::write(&rows(true), &path).unwrap();
+    if bad_view {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE VIEW Bad AS SELECT 1 AS id, geom FROM a;
+             INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id) VALUES ('Bad', 'features', 'Bad', 4326);
+             INSERT INTO gpkg_geometry_columns VALUES ('Bad', 'geom', 'POINT', 4326, 0, 0);",
+        )
+        .unwrap();
+        c.close().unwrap();
+    }
     std::fs::read(path).unwrap()
 }
 

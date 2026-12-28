@@ -1,6 +1,6 @@
 //! MapInfo Interchange Format: a `.mif` file (header, columns and objects) with its `.mid` file
 //! (one row of attributes per object). Points, lines, polylines, regions (holes found by
-//! nesting), rectangles and ellipses are read; text and arcs are kept as rows without geometry.
+//! nesting), rectangles, ellipses and arcs are read; text is kept as rows without geometry.
 //!
 //! The `CoordSys` clause gives the coordinate system: longitude/latitude, or Transverse Mercator,
 //! Lambert Conformal Conic, Albers or Mercator by their parameters, converted to
@@ -146,6 +146,69 @@ fn area(r: &[Coord]) -> f64 {
     r.windows(2).map(|w| w[0].x * w[1].y - w[1].x * w[0].y).sum::<f64>().abs() / 2.0
 }
 
+/// A date-time column's value, `YYYYMMDDHHMMSSmmm` (the milliseconds, or the whole clock, may be
+/// left off) or ISO 8601, and whether it was rounded to the microsecond. `Ok(None)` for zeros, an
+/// empty date as in a date column, and `Err(())` when it isn't one.
+fn date_time(text: &str) -> std::result::Result<Option<(crate::date::DateTime, bool)>, ()> {
+    let text = text.trim();
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return crate::date::DateTime::parse_rounding(text).map(Some).ok_or(());
+    }
+    let (day, clock) = text.split_at_checked(8).ok_or(())?;
+    if !matches!(clock.len(), 0 | 6 | 9) {
+        return Err(());
+    }
+    let Some(day) = crate::dbf::date(day.as_bytes())? else {
+        return if clock.bytes().all(|b| b == b'0') { Ok(None) } else { Err(()) };
+    };
+    let (Some(h), Some(m), Some(s)) = (clock.get(..2), clock.get(2..4), clock.get(4..6)) else {
+        return Ok(Some((crate::date::DateTime::from_date(day), false)));
+    };
+    let ms = clock.get(6..).filter(|ms| !ms.is_empty()).unwrap_or("0");
+    crate::date::DateTime::parse_rounding(&format!("{day}T{h}:{m}:{s}.{ms}")).map(Some).ok_or(())
+}
+
+/// How many values each field had that weren't what its column holds, and how many date-times were
+/// rounded.
+#[derive(Default)]
+struct Counts {
+    unread: Vec<usize>,
+    rounded: Vec<usize>,
+}
+
+/// A value of a `.mid` row, in the field at `field`, of type `ty`: a date as MapInfo writes one
+/// (`YYYYMMDD`) or in ISO 8601, and a logical `T` or `F`. One that isn't what its column holds is
+/// empty and counted.
+fn value(text: &str, ty: FieldType, field: usize, counts: &mut Counts) -> Value {
+    if matches!(ty, FieldType::Date | FieldType::DateTime) && (text.trim().is_empty() || Value::is_null_marker(text)) {
+        return Value::Null;
+    }
+    let read = match ty {
+        FieldType::Boolean => return crate::source::yes_no_text(text, &mut counts.unread, field),
+        // (as it stands: a year can be padded with spaces)
+        FieldType::Date => match crate::dbf::date(text.as_bytes()) {
+            Ok(day) => Ok(day.map(Value::Date)),
+            Err(()) => crate::date::Date::parse(text).map(|day| Some(Value::Date(day))).ok_or(()),
+        },
+        FieldType::DateTime => date_time(text).map(|read| {
+            read.map(|(at, rounded)| {
+                if rounded {
+                    crate::source::unread_date(&mut counts.rounded, field);
+                }
+                Value::DateTime(at)
+            })
+        }),
+        _ => return Value::parse_file(text, ty),
+    };
+    match read {
+        Ok(v) => v.unwrap_or_default(),
+        Err(()) => {
+            crate::source::unread_date(&mut counts.unread, field);
+            Value::Null
+        }
+    }
+}
+
 /// A region's rings as polygons: a ring inside another (an odd number of others) is a hole.
 pub(crate) fn region(rings: Vec<Vec<Coord>>) -> Option<Geometry> {
     region_counted(rings, &mut 0)
@@ -224,6 +287,38 @@ fn ellipse(x1: f64, y1: f64, x2: f64, y2: f64) -> Geometry {
         })
         .collect();
     Geometry::Polygon(vec![vec![ring]])
+}
+
+/// The part of the ellipse in a box from the angle `from` to `to` (degrees, counterclockwise from
+/// the right), as a line with a point every 5° at most, like [`ellipse`]. None when the two are
+/// equal, which leaves nothing to draw (a whole turn apart, they are a whole turn), and when its
+/// numbers are too large to work out.
+fn arc(x1: f64, y1: f64, x2: f64, y2: f64, from: f64, to: f64) -> Option<Geometry> {
+    if from == to {
+        return None;
+    }
+    let (cx, cy, rx, ry) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0, (x2 - x1).abs() / 2.0, (y2 - y1).abs() / 2.0);
+    // An end before the start is past the right side; whole turns (0 to 360) are all of it.
+    let (start, end) = (from.rem_euclid(360.0), to.rem_euclid(360.0));
+    let turn = (end - start).rem_euclid(360.0);
+    // Keep decimal full turns (such as 0.1 to 360.1 or 100.1 to 460.1) full despite rem_euclid rounding,
+    // without promoting a tiny forward arc (such as -1e-14 to 0 or 0 to 1e-14) to a whole turn.
+    let turn = if (turn < 1e-9 || turn > 360.0 - 1e-9) && !(to > from && to - from < 180.0) { 360.0 } else { turn };
+    let steps = (1..72).find(|n| f64::from(*n) * 5.0 >= turn).unwrap_or(72);
+    let mut line: Vec<Coord> = (0..=steps)
+        .map(|i| {
+            let a = (start + turn * f64::from(i) / f64::from(steps)).to_radians();
+            Coord::new(cx + rx * a.cos(), cy + ry * a.sin())
+        })
+        .collect();
+    if turn == 360.0
+        && let Some(&first) = line.first()
+        && let Some(last) = line.last_mut()
+    {
+        *last = first;
+    }
+    // The middle and the radii of a box near the largest number overflow.
+    line.iter().all(|c| c.is_finite()).then(|| Geometry::Line(vec![line]))
 }
 
 /// How many blank lines `text` holds at its start, from `at`: line endings with nothing before
@@ -305,6 +400,12 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
                         FieldType::Integer
                     } else if ty.starts_with("FLOAT") || ty.starts_with("DECIMAL") {
                         FieldType::Double
+                    } else if ty == "DATE" {
+                        FieldType::Date
+                    } else if ty == "DATETIME" {
+                        FieldType::DateTime
+                    } else if ty == "LOGICAL" {
+                        FieldType::Boolean
                     } else {
                         FieldType::Text
                     };
@@ -431,11 +532,13 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
                 Some((region(vec![r]), i + 5 + usize::from(kw == "ROUNDRECT")))
             })(),
             "ELLIPSE" => (|| Some((Some(ellipse(num(i + 1)?, num(i + 2)?, num(i + 3)?, num(i + 4)?)), i + 5)))(),
-            // Kept as rows without geometry.
             "ARC" => {
-                arcs += 1;
-                Some((None, i + 7))
+                // One without two different angles stays a row without geometry.
+                let g = (|| arc(num(i + 1)?, num(i + 2)?, num(i + 3)?, num(i + 4)?, num(i + 5)?, num(i + 6)?))();
+                arcs += usize::from(g.is_none());
+                Some((g, i + 7))
             }
+            // Kept as rows without geometry.
             "TEXT" => {
                 texts += 1;
                 Some((None, i + 6))
@@ -607,7 +710,7 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
     if let (Some(_), Some(c)) = (&t, crs) {
         ds.held_in = c;
     }
-    let mut null_text = Vec::new();
+    let (mut null_text, mut counts) = (Vec::new(), Counts::default());
     let generation = crate::raster::crs::grid_generation();
     for (k, g) in geoms.into_iter().enumerate() {
         crate::progress::check()?;
@@ -621,7 +724,7 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
                 if Value::is_null_marker(text) {
                     crate::source::null_text_at(&mut null_text, c);
                 }
-                Value::parse_file(text, f.ty)
+                value(text, f.ty, c, &mut counts)
             })
             .collect();
         ds.push_next(g, attrs);
@@ -635,6 +738,10 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
         report.messages.extend(crate::io::beyond_lonlat_note("objects", counted.beyond, c));
     }
     report.messages.extend(crate::source::null_text_note(&ds.fields, &null_text));
+    report.unread_dates = crate::source::unread_dates_note(&ds.fields, &counts.unread);
+    report.messages.extend(report.unread_dates.clone());
+    report.rounded_dates = crate::source::rounded_dates_note(&ds.fields, &counts.rounded);
+    report.messages.extend(report.rounded_dates.clone());
     ds.geometry_type = crate::io::dominant_type(&ds);
     Ok((ds, report))
 }
@@ -643,12 +750,84 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
 mod tests {
     use super::*;
 
+    /// An arc is the part of its box's ellipse between its angles, counterclockwise from the right.
+    #[test]
+    fn arcs_are_read_as_lines() {
+        // Each with where it starts, passes at its middle and ends, and its number of points.
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let tenth = 0.1_f64.to_radians();
+        let hundred_tenth = 100.1_f64.to_radians();
+        let start_280 = 280.0_f64.to_radians();
+        let mid_5 = 5.0_f64.to_radians();
+        let cases = [
+            ("Arc 0 0 4 2 0 90", [(4.0, 1.0), (2.0 + 2.0 * half, 1.0 + half), (2.0, 2.0)], 19),
+            // The box's corners in the other order are the same box.
+            ("Arc 4 2 0 0 0 90", [(4.0, 1.0), (2.0 + 2.0 * half, 1.0 + half), (2.0, 2.0)], 19),
+            // Past the right side.
+            ("Arc 0 0 4 2 270 90", [(2.0, 0.0), (4.0, 1.0), (2.0, 2.0)], 37),
+            ("Arc 0 0 4 2 0 360", [(4.0, 1.0), (0.0, 1.0), (4.0, 1.0)], 73),
+            // A whole turn apart, not equal (whole and decimal angles alike, including ULP-shifted pairs).
+            ("Arc 0 0 4 2 90 450", [(2.0, 2.0), (2.0, 0.0), (2.0, 2.0)], 73),
+            (
+                "Arc 0 0 4 2 0.1 360.1",
+                [
+                    (2.0 + 2.0 * tenth.cos(), 1.0 + tenth.sin()),
+                    (2.0 - 2.0 * tenth.cos(), 1.0 - tenth.sin()),
+                    (2.0 + 2.0 * tenth.cos(), 1.0 + tenth.sin()),
+                ],
+                73,
+            ),
+            (
+                "Arc 0 0 4 2 100.1 460.1",
+                [
+                    (2.0 + 2.0 * hundred_tenth.cos(), 1.0 + hundred_tenth.sin()),
+                    (2.0 - 2.0 * hundred_tenth.cos(), 1.0 - hundred_tenth.sin()),
+                    (2.0 + 2.0 * hundred_tenth.cos(), 1.0 + hundred_tenth.sin()),
+                ],
+                73,
+            ),
+            // Angles a file shouldn't have are bounded too, keeping the endpoint angle accurate.
+            ("Arc 0 0 4 2 -90 3600000090", [(2.0, 0.0), (4.0, 1.0), (2.0, 2.0)], 37),
+            (
+                "Arc 0 0 4 2 1000000000000000000 90",
+                [(2.0 + 2.0 * start_280.cos(), 1.0 + start_280.sin()), (2.0 + 2.0 * mid_5.cos(), 1.0 + mid_5.sin()), (2.0, 2.0)],
+                35,
+            ),
+            // Tiny forward arcs near 0° stay two points instead of becoming a full ellipse.
+            ("Arc 0 0 4 2 -1e-14 0", [(4.0, 1.0), (4.0, 1.0), (4.0, 1.0)], 2),
+            ("Arc 0 0 4 2 0 1e-14", [(4.0, 1.0), (4.0, 1.0), (4.0, 1.0)], 2),
+        ];
+        for (object, places, points) in cases {
+            let mif = format!("Columns 1\nid Integer\nData\n{object}\n    Pen (1,2,0)\nPoint 9 9\n");
+            let (ds, report) = read(&mif, Some("7\n8\n"), "arc").unwrap();
+            let Some(Geometry::Line(parts)) = &ds.features[0].geometry else {
+                panic!("{object}: {:?}", ds.features[0].geometry);
+            };
+            assert_eq!((parts.len(), parts[0].len()), (1, points), "{object}");
+            if points == 73 {
+                assert_eq!(parts[0].first(), parts[0].last(), "{object}: full turn closes exactly");
+            }
+            for (at, (x, y)) in [0, points / 2, points - 1].into_iter().zip(places) {
+                let c = parts[0][at];
+                assert!((c.x - x).abs() < 1e-9 && (c.y - y).abs() < 1e-9, "{object}: {c:?} at {at}, not {x} {y}");
+            }
+            assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(9.0, 9.0))));
+            assert!(report.messages.is_empty(), "{object}: {:?}", report.messages);
+        }
+        // Numbers whose sums overflow are never drawn at infinity: a box keeps the row alone.
+        let far = "Columns 1\nid Integer\nData\nArc 1.7e308 0 1.7e308 0 0 90\nArc 0 0 4 2 -1e308 1e308\n";
+        let (ds, report) = read(far, Some("7\n8\n"), "far").unwrap();
+        assert_eq!((ds.features.len(), &ds.features[0].geometry), (2, &None));
+        assert!(matches!(&ds.features[1].geometry, Some(Geometry::Line(l)) if l[0].iter().all(|c| c.is_finite())));
+        assert_eq!(report.messages.texts().collect::<Vec<_>>(), ["1 MapInfo arc object was kept as a row without geometry"]);
+    }
+
     /// The retained object and MID row stay aligned when geometry or one component is omitted.
     #[test]
     fn omitted_geometry_is_said() {
         let cases = [
             (
-                "Arc 0 0 2 2 0 90",
+                "Arc 0 0 2 2 90 90",
                 "1 MapInfo arc object was kept as a row without geometry",
                 "2 MapInfo arc objects were kept as rows without geometry",
                 None,
@@ -836,6 +1015,43 @@ mod tests {
         assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::AssumedNullMarker));
         let (_, clean) = read(mif, Some("\" 2535 \", 7 \n\"b\",8\n"), "t").unwrap();
         assert!(clean.messages.is_empty(), "no marker, no notice: {:?}", clean.messages);
+    }
+
+    /// Date, DateTime and Logical columns are read as what they are; a value that isn't one is empty
+    /// and counted.
+    #[test]
+    fn dates_and_logicals_keep_their_types() {
+        let mif = "Version 900\nDelimiter \",\"\nColumns 4\n day Date\n at DateTime\n open Logical\n clock Time\nData\nPoint 0 0\nPoint 1 1\nPoint 2 2\n";
+        let (ds, report) = read(mif, Some("20260305,20260305143000250,T,143000250\n2026-03-05,20260305,F,\n,,,\n"), "t").unwrap();
+        assert_eq!(
+            ds.fields.iter().map(|f| f.ty).collect::<Vec<_>>(),
+            [FieldType::Date, FieldType::DateTime, FieldType::Boolean, FieldType::Text]
+        );
+        let day = crate::date::Date::from_ymd(2026, 3, 5).unwrap();
+        let at = |text: &str| Value::DateTime(crate::date::DateTime::parse(text).unwrap());
+        assert_eq!(ds.features[0].attrs[..3], [Value::Date(day), at("2026-03-05T14:30:00.250"), Value::Bool(true)]);
+        assert_eq!(ds.features[1].attrs[..3], [Value::Date(day), at("2026-03-05"), Value::Bool(false)]);
+        assert_eq!(ds.features[2].attrs, vec![Value::Null; 4]);
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
+
+        let (ds, report) = read(mif, Some("20260230,20260305250000,maybe,\n0,2026030514,T,\n20260305,20260305,F,\n"), "t").unwrap();
+        assert_eq!(ds.features[0].attrs[..3], [Value::Null, Value::Null, Value::Null]);
+        assert_eq!(ds.features[1].attrs[..3], [Value::Null, Value::Null, Value::Bool(true)]);
+        assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+        assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedValue));
+        assert!(report.messages[0].contains("5 values"), "{:?}", report.messages);
+
+        // no milliseconds, zeros for an empty date, and a year padded with spaces
+        let (ds, report) = read(mif, Some("00000000,20260305143000,T,\n   10101,00000000000000,T,\n,,,\n"), "t").unwrap();
+        assert_eq!(ds.features[0].attrs[..2], [Value::Null, at("2026-03-05T14:30:00")]);
+        assert_eq!(ds.features[1].attrs[..2], [Value::Date(crate::date::Date::from_ymd(1, 1, 1).unwrap()), Value::Null]);
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
+
+        // digits past the microsecond are rounded, and said
+        let (ds, report) = read(mif, Some(",2026-03-05T14:30:00.1234567,T,\n,,,\n,,,\n"), "t").unwrap();
+        assert_eq!(ds.features[0].attrs[1], at("2026-03-05T14:30:00.123457"));
+        assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+        assert!(report.messages[0].loss.is_some() && report.messages[0].contains("1 date-time"), "{:?}", report.messages);
     }
 
     #[test]

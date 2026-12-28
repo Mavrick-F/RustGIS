@@ -143,6 +143,12 @@ loss_codes! {
         "Some unsaved changes couldn't be restored after RustGIS closed unexpectedly. Copies skipped because they are damaged or need a newer version stay on disk.",
         "Do the step the message names, and any after it, again. If no step is named, do your last changes again. If the copy needs a newer version, update RustGIS to restore it.",
     ),
+    DroppedCheckpoints => (
+        "dropped.checkpoints",
+        Dropped,
+        "The oldest checkpoints of the project were dropped, past the number or the memory kept for them.",
+        "Save a copy of the project for any state you need to keep longer.",
+    ),
     DroppedSessionCommands => (
         "dropped.session-commands",
         Dropped,
@@ -677,6 +683,18 @@ loss_codes! {
         "A label report placed names approximately: either the map also shows layers read in place whose features weren't read from their sources (only rows already in memory were drawn, so their names and obstacles may differ from the full layers), or the layout's map frame has a non-rectangular shape and the report counts pre-clip placement inside its bounding box.",
         "Load layers read in place whole first (`layer.loadAll`) or hide them before running `labels.report`; for a shaped map frame, check the rendered page to see which labels the frame's shape clips.",
     ),
+    ApproximatedTravelTime => (
+        "approximated.travel-time",
+        Approximated,
+        "A travel time was worked out with something assumed: a line with no usable speed was travelled at the tool's configured Speed.",
+        "Add the missing speeds to the network layer's speed field, or set Speed to the value you want for lines without one.",
+    ),
+    ApproximatedAreaGrid => (
+        "approximated.area-grid",
+        Approximated,
+        "A reached-area polygon was drawn on a coarser grid than its trim distance asked for, to stay within memory, so its outline is rougher than the requested spacing.",
+        "Use smaller breaks or a larger Trim Distance, or run on a computer with more free memory, for a finer polygon outline.",
+    ),
     ApproximatedDatum => (
         "approximated.datum",
         Approximated,
@@ -766,6 +784,12 @@ loss_codes! {
         Approximated,
         "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser).",
         "Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back."
+    ),
+    ApproximatedScanTurn => (
+        "approximated.scan-turn",
+        Approximated,
+        "A scan turned over the map was made at a coarser grid than its file's pixels, because the turned picture would hold more samples than this computer's limit for one raster.",
+        "Crop the file, or turn a smaller scan, to keep its resolution; a computer with more free memory keeps more of it."
     ),
     ApproximatedTerrainTiles => (
         "approximated.terrain-tiles",
@@ -994,6 +1018,12 @@ loss_codes! {
         Assumed,
         "A Shapefile's .shx index couldn't be read or isn't one, so RustGIS paired its shapes with the .dbf rows in the order the .shp holds them.",
         "Repair or rebuild the Shapefile's .shx index, or remove a corrupt .shx if file order is intended, then add the layer again."
+    ),
+    AssumedTravelDirection => (
+        "assumed.travel-direction",
+        Assumed,
+        "A line's one-way value was not understood, so RustGIS took the line as open both ways.",
+        "Write the one-way field using supported values (1, yes, FT or F as drawn; -1, reverse, TF or T against it; 0, no, B, both or empty for both ways; N or none for closed)."
     ),
 }
 
