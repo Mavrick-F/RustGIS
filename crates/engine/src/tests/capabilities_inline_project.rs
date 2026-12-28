@@ -66,6 +66,11 @@ fn opening_a_project_from_its_text_requires_what_it_requires() {
                 found.sort();
                 found.dedup();
                 let mut wanted = requires.clone();
+                // Its header is 0.13.0's. It opens with its heights above the ellipsoid, in a block
+                // that 0.13.0, the first release to read `feature-heights`, reads too.
+                if name == "heights_3d_unrecorded.rgis" {
+                    wanted.push("crs-block".into());
+                }
                 wanted.sort();
                 wanted.dedup();
                 assert_eq!(found, wanted, "{id} {params:.60} of {name} in {place}");
