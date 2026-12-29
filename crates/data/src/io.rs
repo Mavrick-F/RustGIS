@@ -2508,7 +2508,9 @@ pub fn replace_atomic_with<T, E: From<std::io::Error>>(
 pub fn stage_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<StagedWrite> {
     use std::io::Write;
     crate::open_guard::check(path)?;
-    stage_at(link_target(path)?, 8 << 10, |w| w.write_all(bytes)).map(|(staged, ())| staged)
+    let (mut staged, ()) = stage_at(link_target(path)?, 8 << 10, |w| w.write_all(bytes))?;
+    staged.asked = Some(path.to_path_buf());
+    Ok(staged)
 }
 
 /// [`stage_atomic`] for a write that streams: `write` fills the file beside the destination (a
@@ -2519,7 +2521,9 @@ pub fn stage_streamed<T, E: From<std::io::Error>>(
 ) -> std::result::Result<(StagedWrite, T), E> {
     crate::open_guard::check(path)?;
     // A streamed write (a raster's tiles) goes through a buffer of a megabyte.
-    stage_at(link_target(path)?, 1 << 20, write)
+    let (mut staged, value) = stage_at(link_target(path)?, 1 << 20, write)?;
+    staged.asked = Some(path.to_path_buf());
+    Ok((staged, value))
 }
 
 /// [`stage_streamed`] to a destination nothing holds yet: it is reserved first, an empty file
@@ -2678,6 +2682,7 @@ fn open_staged_mode(
     #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets a mode on the staged file"))]
     let mut staged = StagedWrite {
         path,
+        asked: None,
         tmp: Some(tmp),
         reserved: None,
         folder: None,
@@ -2754,6 +2759,8 @@ fn sync_staged(out: std::io::BufWriter<std::fs::File>) -> std::io::Result<()> {
 /// [`stage_streamed_new`] reserved for it.
 pub struct StagedWrite {
     path: std::path::PathBuf,
+    /// The path asked for, which led to `path` when it was staged.
+    asked: Option<std::path::PathBuf>,
     tmp: Option<std::path::PathBuf>,
     /// Mode copied to the temporary file before writing.
     #[cfg(unix)]
@@ -2812,8 +2819,25 @@ impl StagedWrite {
         std::fs::File::open(self.tmp.as_ref().ok_or(std::io::ErrorKind::NotFound)?)
     }
 
+    /// Refuses a path that leads to another file than when this was staged, as a symbolic link
+    /// pointed elsewhere meanwhile does: the file would replace the one it led to then, while the
+    /// path, which a layer keeps, names the other (#6138).
+    fn check_link(&self) -> std::io::Result<()> {
+        let Some(asked) = &self.asked else { return Ok(()) };
+        let now = link_target(asked)?;
+        if now == self.path {
+            return Ok(());
+        }
+        Err(std::io::Error::other(format!(
+            "{} leads to {} now, not to {} as when the file was started. Nothing was replaced: write the file again",
+            asked.display(),
+            now.display(),
+            self.path.display()
+        )))
+    }
+
     /// Installs the staged file, checking Cancel just before the rename. The previous file
-    /// remains in place if installation fails.
+    /// remains in place if installation fails, or if the path asked for leads elsewhere by now.
     pub fn commit(self) -> std::io::Result<()> {
         self.commit_inner(None)
     }
@@ -2828,6 +2852,7 @@ impl StagedWrite {
         if crate::progress::check().is_err() {
             return Err(std::io::Error::other(DataError::Cancelled));
         }
+        self.check_link()?;
         if let Some(tmp) = &self.tmp {
             // A file written as it goes takes a while: a mode the destination was given meanwhile
             // is the one installed, not the one copied at staging. Mounts that can't chmod need no
@@ -5200,7 +5225,7 @@ fn finish_geojson<'a>(
     let declared = declared_crs(root, &mut report.messages)?;
     let (mut ds, mut report) = settle_geojson(ds, report, declared, extra)?;
     if collections && mixed > 0 {
-        report.split = crate::source::split::split(&mut ds, left).map(|split| split.ok_or_else(too_large))??;
+        report.split = crate::source::split::split(&mut ds, left).map(|split| split.map_err(|_| too_large()))??;
         for layer in std::iter::once(&mut ds).chain(&mut report.split) {
             layer.zm_dropped =
                 crate::source::split::KINDS.iter().zip(extra_by_kind).any(|(kind, lost)| *kind == layer.geometry_type && lost);
@@ -8490,6 +8515,137 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
 /// Most layers and standalone tables read together from one zip archive.
 pub const MAX_ZIP_LAYERS: usize = 32;
 
+/// Reads every feature and attribute table of a GeoPackage member inside a zip archive, up to
+/// `room` tables (feature tables first, QGIS's `layer_styles` only when picked), bounding and
+/// charging each table against the zip read's remaining memory `budget`, and skipping any
+/// unreadable table or view with a notice while still reading the rest. With a `pick`
+/// only the table of that name is read, as from the file unzipped, and the others are named in
+/// `unpicked`.
+fn read_zip_gpkg(
+    leaf: &str,
+    bytes: Vec<u8>,
+    room: usize,
+    budget: &mut usize,
+    overflow: &mut Vec<String>,
+    pick: Option<&str>,
+    unpicked: &mut Vec<String>,
+) -> Result<Vec<(Dataset, ReadReport)>> {
+    let mut picked = |mut tables: Vec<String>| {
+        let (read, named): (Vec<_>, Vec<_>) = tables.drain(..).partition(|t| pick.is_none_or(|want| t.eq_ignore_ascii_case(want)));
+        unpicked.extend(named);
+        read
+    };
+    let mut out = Vec::new();
+    let mut feature_failures = Vec::new();
+    let mut attr_failures = Vec::new();
+    let mut styles_left = false;
+    let mut keep = |name: &str, read: Result<(Dataset, ReadReport)>, budget: &mut usize, failures: &mut Vec<String>| -> Result<()> {
+        match read {
+            Ok(read) => match charge_retained([&read.0], leaf, budget) {
+                Ok(()) => out.push(read),
+                Err(e) => failures.push(format!("'{name}' ({e})")),
+            },
+            Err(e @ DataError::Cancelled) => return Err(e),
+            Err(e) => failures.push(format!("'{name}' ({e})")),
+        }
+        Ok(())
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let upload = crate::source::gpkg::GpkgUpload::new(&bytes)?;
+        // Free the inflated member bytes before materializing its tables.
+        drop(bytes);
+        let mut features = picked(upload.feature_tables()?);
+        let mut attributes = upload.attribute_tables()?;
+        // QGIS's styles are added only by name.
+        if pick.is_none() {
+            let listed = attributes.len();
+            attributes.retain(|t| !crate::source::is_gpkg_style_table(t));
+            styles_left = attributes.len() < listed;
+        }
+        let mut attributes = picked(attributes);
+        overflow.extend(features.split_off(features.len().min(room)));
+        let attr_room = room.saturating_sub(features.len());
+        overflow.extend(attributes.split_off(attributes.len().min(attr_room)));
+        for name in features {
+            crate::progress::check()?;
+            let allowance = *budget;
+            let refusal = format!("{leaf}: '{name}' exceeds the {allowance}-byte remaining memory budget; import a smaller file");
+            let read = upload.read_table_up_to(&name, allowance as u64, &refusal);
+            keep(&name, read, budget, &mut feature_failures)?;
+        }
+        for name in attributes {
+            crate::progress::check()?;
+            let allowance = *budget;
+            let refusal = format!("{leaf}: '{name}' exceeds the {allowance}-byte remaining memory budget; import a smaller file");
+            let read = upload.read_table_up_to(&name, allowance as u64, &refusal);
+            keep(&name, read, budget, &mut attr_failures)?;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Take ownership of the inflated bytes without making a second copy.
+        let shared = crate::source::Shared(std::sync::Arc::new(bytes));
+        let mut features = picked(crate::source::gpkg_mem::layers(shared.clone())?);
+        let mut attributes = crate::source::gpkg_mem::attribute_tables(shared.clone())?;
+        // QGIS's styles are added only by name.
+        if pick.is_none() {
+            let listed = attributes.len();
+            attributes.retain(|t| !crate::source::is_gpkg_style_table(t));
+            styles_left = attributes.len() < listed;
+        }
+        let mut attributes = picked(attributes);
+        overflow.extend(features.split_off(features.len().min(room)));
+        let attr_room = room.saturating_sub(features.len());
+        overflow.extend(attributes.split_off(attributes.len().min(attr_room)));
+        let read_one = |name: &str, allowance: usize| {
+            let refusal = format!("{leaf}: '{name}' exceeds the {allowance}-byte remaining memory budget; import a smaller file");
+            let source = crate::source::gpkg_mem::GpkgMemSource::open_shared(shared.clone(), Some(name))?;
+            let (dataset, mut report) = crate::source::materialize_up_to(&source, allowance as u64, &refusal)?;
+            crate::source::say_skipped(&source, &mut report);
+            Ok((dataset, report))
+        };
+        for name in features {
+            crate::progress::check()?;
+            let read = read_one(&name, *budget);
+            keep(&name, read, budget, &mut feature_failures)?;
+        }
+        for name in attributes {
+            crate::progress::check()?;
+            let read = read_one(&name, *budget);
+            keep(&name, read, budget, &mut attr_failures)?;
+        }
+    }
+    let reasons: Vec<String> = [("feature", &feature_failures), ("attribute", &attr_failures)]
+        .into_iter()
+        .filter(|(_, failed)| !failed.is_empty())
+        .map(|(kind, failed)| {
+            const NAMED: usize = 5;
+            let count = failed.len();
+            let more = if count > NAMED { format!("; and {} more", count - NAMED) } else { String::new() };
+            let named = failed.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join("; ");
+            format!("{count} {kind} table(s) not added: {named}{more}")
+        })
+        .collect();
+    // Nothing picked here isn't a failure of this member.
+    if out.is_empty() && (!reasons.is_empty() || unpicked.is_empty()) {
+        let mut why = if reasons.is_empty() { "no feature or attribute tables".to_string() } else { reasons.join("; ") };
+        if styles_left {
+            why = format!("{why}; {}", crate::source::GPKG_STYLES_LEFT_OUT);
+        }
+        return Err(DataError::Format(format!("{leaf}: {why}")));
+    }
+    if let Some((_, report)) = out.first_mut() {
+        for reason in reasons {
+            report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{leaf}: {reason}")));
+        }
+        if styles_left {
+            report.messages.push(crate::loss::Note::plain(format!("{leaf}: {}", crate::source::GPKG_STYLES_LEFT_OUT)));
+        }
+    }
+    Ok(out)
+}
+
 /// A text table has matching CSV records, or an identifier-only header for an empty table.
 /// Read records rather than counting separators: quoted commas and embedded newlines belong
 /// to cells. A one-line prose readme with punctuation isn't an empty GTFS table.
@@ -9421,6 +9577,16 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
                 charge_retained_with(layers.iter().map(|l| &l.dataset), styles, leaf, budget).inspect_err(|_| member_overlays = None)?;
                 Ok(layers)
             })
+        } else if crate::raster::is_gpkg_name(leaf) {
+            let room = MAX_ZIP_LAYERS.saturating_sub(held(&out));
+            let mut overflow = Vec::new();
+            let mut unpicked = Vec::new();
+            let result = read_zip_gpkg(leaf, b, room, budget, &mut overflow, pick, &mut unpicked).map(plain);
+            out.extend(unpicked.into_iter().map(|name| ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() }));
+            for name in overflow {
+                skipped.push(format!("{n}: {name} (past the {MAX_ZIP_LAYERS}-layer limit)"));
+            }
+            result
         } else {
             read_bytes(leaf, &b).map(|r| plain(vec![r]))
         };
@@ -14693,6 +14859,49 @@ mod tests {
         std::fs::remove_dir_all(root)
     }
 
+    /// A staged file isn't installed once the link it was asked for at leads to another file, or
+    /// a link took the place of a plain path (#6138). Left alone, it is written through the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_write_is_refused_once_its_link_leads_elsewhere() -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+        type Stage = fn(&Path) -> std::io::Result<StagedWrite>;
+        let stages: [Stage; 2] =
+            [|path| stage_atomic(path, b"new"), |path| stage_streamed(path, |out| out.write_all(b"new")).map(|(staged, ())| staged)];
+        for stage in stages {
+            let root = tempfile::tempdir()?;
+            let (one, two, link) = (root.path().join("one.tif"), root.path().join("two.tif"), root.path().join("link.tif"));
+            std::fs::write(&one, b"one")?;
+            std::fs::write(&two, b"two")?;
+            symlink("one.tif", &link)?;
+
+            let staged = stage(&link)?;
+            std::fs::remove_file(&link)?;
+            symlink("two.tif", &link)?;
+            let refused = staged.commit().unwrap_err().to_string();
+            assert!(refused.contains("one.tif") && refused.contains("two.tif"), "{refused}");
+            assert_eq!((std::fs::read(&one)?, std::fs::read(&two)?), (b"one".to_vec(), b"two".to_vec()));
+            assert_eq!(std::fs::read_dir(root.path())?.count(), 3, "a temp file was left behind");
+
+            stage(&link)?.commit()?;
+            assert_eq!((std::fs::read(&one)?, std::fs::read(&two)?), (b"one".to_vec(), b"new".to_vec()));
+            assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
+
+            // A plain path a link took the place of: neither the link nor its file is replaced.
+            let staged = stage(&one)?;
+            std::fs::remove_file(&one)?;
+            symlink("two.tif", &one)?;
+            std::fs::write(&two, b"two")?;
+            let refused = staged.commit().unwrap_err().to_string();
+            assert!(refused.contains("two.tif"), "{refused}");
+            assert_eq!(std::fs::read_dir(root.path())?.count(), 3, "a temp file was left behind");
+            assert!(std::fs::symlink_metadata(&one)?.file_type().is_symlink());
+            assert_eq!(std::fs::read(&two)?, b"two");
+        }
+        Ok(())
+    }
+
     /// A private file stays private when saved over, and a new file still gets the usual mode.
     #[cfg(unix)]
     #[test]
@@ -17966,6 +18175,35 @@ mod tests {
             assert_eq!(clean.len(), 2);
             assert!(clean.iter().all(|(_, report)| report.messages.is_empty()));
         }
+    }
+
+    /// A named add reads only that table of a zipped GeoPackage, so the others can't take its
+    /// place in the layer limit or the memory budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_picked_zipped_geopackage_table_is_the_only_one_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.gpkg");
+        crate::source::gpkg::write(&Dataset::new("a", GeometryType::None, vec![]), &path).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE b (fid INTEGER PRIMARY KEY);
+             CREATE TABLE [old b] (fid INTEGER PRIMARY KEY);
+             INSERT INTO gpkg_contents (table_name, data_type) VALUES ('b', 'attributes'), ('old b', 'attributes');",
+        )
+        .unwrap();
+        drop(db);
+        let zip = crate::zip::write(&[("t.gpkg".into(), std::fs::read(&path).unwrap())]).unwrap();
+        let layers = read_zip_layers_picked("tables.zip", &zip, &CsvOptions::default(), None, "b").unwrap();
+        let (mut read, mut named) = (Vec::new(), Vec::new());
+        for layer in layers {
+            match layer {
+                ZipLayerRead::Whole(l) => read.push(l.dataset.name.clone()),
+                ZipLayerRead::Unpicked { name, .. } => named.push(name),
+                ZipLayerRead::Streamed(_) => panic!("a GeoPackage table is read whole"),
+            }
+        }
+        assert_eq!((read, named), (vec!["b".to_string()], vec!["a".to_string(), "old b".to_string()]));
     }
 
     #[test]
