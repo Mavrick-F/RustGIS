@@ -726,6 +726,111 @@ fn a_hull_has_the_heights_of_the_vertices_it_is_made_of() {
     });
 }
 
+struct OverlayLayers(Dataset, Dataset);
+
+impl Inputs for OverlayLayers {
+    fn dataset(&self, name: &str) -> Option<&Dataset> {
+        match name {
+            "input" => Some(&self.0),
+            "mask" => Some(&self.1),
+            _ => None,
+        }
+    }
+
+    fn selection(&self, _: &str) -> &[usize] {
+        &[]
+    }
+}
+
+#[test]
+fn overlay_counts_mask_values_blocked_by_a_different_vertical_system() {
+    use rustgis_data::loss::LossCode;
+
+    let square = |x, y, d| {
+        let c = Coord::new;
+        Geometry::Polygon(vec![vec![vec![c(x, y), c(x + d, y), c(x + d, y + d), c(x, y + d), c(x, y)]]])
+    };
+    for with_values in [true, false] {
+        let mut input = layer(GeometryType::Polygon);
+        input.ds.push_next(Some(square(0.0, 0.0, 4.0)), vec![Value::Null]);
+        let mut mask = layer(GeometryType::Polygon);
+        let other = square(2.0, 1.0, 4.0);
+        if with_values {
+            tall(&mut input, square(10.0, 10.0, 1.0), &[5.0; 5], Some(&[12.0; 5]));
+            tall(&mut mask, other, &[23.0; 5], Some(&[9.0; 5]));
+        } else {
+            input.ds.push_next(Some(square(10.0, 10.0, 1.0)), vec![Value::Null]);
+            mask.ds.push_next(Some(other), vec![Value::Null]);
+        }
+        input.ds.crs_block = Some(CrsBlock::vertical(NAVD88).unwrap());
+        mask.ds.crs_block = Some(CrsBlock::of_epsg(5702).unwrap());
+        let inputs = OverlayLayers(input.ds, mask.ds);
+        let r = rustgis_analysis::run("union", &inputs, &json!({"input": "input", "overlay": "mask"})).unwrap();
+        let losses = r.losses.iter().filter(|l| l.code == LossCode::DroppedZm).collect::<Vec<_>>();
+        let Output::Layer(out) = &r.output else { panic!("expected a layer") };
+        let overlap = out.features.row(0).unwrap();
+        assert!(!overlap.has_zm(), "the overlap belongs to the flat input");
+        let mut points = 0;
+        overlap.for_each_coord(|c| {
+            if (c.x - 2.0).abs() < 1e-5 || (c.y - 1.0).abs() < 1e-5 {
+                points += 1;
+            }
+        });
+        assert!((3..=4).contains(&points), "{points} vertices on valued overlay edges");
+        assert_eq!(out.features.rows().filter(|f| f.has_zm()).count(), if with_values { 2 } else { 0 });
+        if with_values {
+            assert!(
+                matches!(&losses[..], [notice] if notice.text.contains(&format!("{points} point(s)")) && notice.text.contains("vertical systems")),
+                "{losses:?}"
+            );
+        } else {
+            assert!(losses.is_empty(), "{losses:?}");
+        }
+    }
+}
+
+#[test]
+fn union_counts_unrecorded_overlay_values_and_keeps_compatible_ones() {
+    use rustgis_data::loss::LossCode;
+
+    let square = |x, y, d| {
+        let c = Coord::new;
+        Geometry::Polygon(vec![vec![vec![c(x, y), c(x + d, y), c(x + d, y + d), c(x, y + d), c(x, y)]]])
+    };
+    let mut input = layer(GeometryType::Polygon);
+    input.ds.push_next(Some(square(0.0, 0.0, 10.0)), vec![Value::Null]);
+    let mut mask = layer(GeometryType::Polygon);
+    tall(&mut mask, square(2.0, 2.0, 1.0), &[23.0; 5], Some(&[9.0; 5]));
+    tall(&mut mask, square(20.0, 20.0, 1.0), &[45.0; 5], Some(&[7.0; 5]));
+    let mut inputs = OverlayLayers(input.ds, mask.ds);
+    let changed_vertical =
+        |notice: &rustgis_data::loss::LossMessage| notice.code == LossCode::DroppedZm && notice.text.contains("vertical systems");
+    for (tool, parameter, kept) in [("symmetricalDifference", "overlay", 1), ("update", "update", 2), ("identity", "overlay", 0)] {
+        let result = rustgis_analysis::run(tool, &inputs, &json!({"input":"input", (parameter):"mask"})).unwrap();
+        assert!(result.losses.iter().all(|l| l.code != LossCode::DroppedZm), "{tool}: {:?}", result.losses);
+        let out = dataset(result);
+        assert_eq!(out.features.rows().filter(|row| row.has_zm()).count(), kept, "{tool}");
+    }
+    let p = json!({"input":"input","overlay":"mask"});
+    let result = rustgis_analysis::run("union", &inputs, &p).unwrap();
+    let losses = result.losses.iter().filter(|l| changed_vertical(l)).collect::<Vec<_>>();
+    assert!(matches!(&losses[..], [notice] if notice.text.contains("5 point(s)")), "{:?}", result.losses);
+    let out = dataset(result);
+    assert_eq!(out.features.rows().filter(|row| row.has_zm()).count(), 1);
+    assert!(out.features.rows().any(|row| row.zm().is_some_and(|zm| zm.z() == Some(&[45.0; 5]))));
+
+    let vertical = CrsBlock::vertical(NAVD88).unwrap();
+    inputs.0.crs_block = Some(vertical.clone());
+    inputs.1.crs_block = Some(vertical);
+    let result = rustgis_analysis::run("union", &inputs, &p).unwrap();
+    assert!(!result.losses.iter().any(changed_vertical), "{:?}", result.losses);
+    let out = dataset(result);
+    let inside = out.features.rows().find(|row| row.geometry().is_some_and(|g| (g.extent().min_x - 2.0).abs() < 1e-5)).unwrap();
+    let values = inside.zm().unwrap();
+    assert_eq!(values.z().unwrap(), [23.0; 5]);
+    assert_eq!(values.m().unwrap(), [9.0; 5]);
+}
+
 /// Clip and Erase keep the heights of a feature they leave whole, its ring wound the other way or
 /// not, and say how many they cut, and how many they were given as the area around a pole, read whole
 /// or a piece at a time.

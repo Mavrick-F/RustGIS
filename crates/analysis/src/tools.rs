@@ -4948,16 +4948,26 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                     let zone = zones.get(zi);
                     let other = zone.and_then(zone_attrs);
                     let mut zm = None;
-                    if f.has_zm() || (compatible && other.is_some_and(|r| r.has_zm())) {
+                    let valued_input = f.has_zm();
+                    let valued_mask = other.filter(|r| r.has_zm());
+                    // Union gives the overlay's geometry a share of the result. Count source
+                    // values lost where its flat overlap cannot take them across vertical systems.
+                    let blocked_mask = valued_mask.filter(|_| matches!(op, Overlay::Union) && !compatible && !valued_input);
+                    if valued_input || (compatible && valued_mask.is_some()) || blocked_mask.is_some() {
                         let domain = f.geometry().map_or(Extent::EMPTY, |g| projected_extent(&g));
                         let domain = zone.map_or(domain, |z| domain.union(&merc_extent(&z.poly)));
-                        zm = heights.restore_near(
-                            &piece,
-                            std::iter::once(f).chain(other.filter(|_| compatible)),
-                            domain,
-                            crate::source_values::search_extent(projected_extent(&piece), domain),
-                            op.name(),
-                        )?;
+                        let scope = crate::source_values::search_extent(projected_extent(&piece), domain);
+                        if let Some(mask) = blocked_mask {
+                            heights.count_blocked_overlay(&piece, mask, (domain, scope), op.name())?;
+                        } else {
+                            zm = heights.restore_near(
+                                &piece,
+                                std::iter::once(f).chain(other.filter(|_| compatible)),
+                                domain,
+                                scope,
+                                op.name(),
+                            )?;
+                        }
                     }
                     out.try_push_next_shape(crate::heights::shape(piece, zm, op.name())?, overlay_row(ds, Some(f), ov, other))
                         .map_err(|e| crate::heights::no_memory(op.name(), &e))?;
@@ -5050,7 +5060,13 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                             .clone()
                             .filter_map(|r| r.geometry())
                             .fold(merc_extent(&z.poly), |extent, g| extent.union(&projected_extent(&g)));
-                        zm = heights.restore(&rest, input_rows.filter(|_| compatible).chain(other), domain, op.name())?;
+                        zm = heights.restore_near(
+                            &rest,
+                            input_rows.filter(|_| compatible).chain(other),
+                            domain,
+                            crate::source_values::search_extent(projected_extent(&rest), domain),
+                            op.name(),
+                        )?;
                     }
                     out.try_push_next_shape(crate::heights::shape(rest, zm, op.name())?, overlay_row(ds, None, ov, other))
                         .map_err(|e| crate::heights::no_memory(op.name(), &e))?;
