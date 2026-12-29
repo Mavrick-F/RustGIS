@@ -89,13 +89,9 @@ pub(crate) fn of_tool(id: &str) -> Option<Heights> {
         "unsplitLine" => Heights::KeepsIfJoinedHave,
         "pointsAlongLines" => Heights::Interpolates,
         "clip" | "erase" | "intersect" | "identity" | "union" | "symmetricalDifference" | "update" | "split" => Heights::FollowsSource,
-        "featureEnvelopeToPolygon"
-        | "buffer"
-        | "dissolve"
-        | "featureToPoint"
-        | "a5Grid"
-        | "a5Aggregate"
-        | "vectorToPmtiles" => Heights::Drops,
+        "featureEnvelopeToPolygon" | "buffer" | "dissolve" | "featureToPoint" | "a5Grid" | "a5Aggregate" | "vectorToPmtiles" => {
+            Heights::Drops
+        }
         _ => return None,
     })
 }
