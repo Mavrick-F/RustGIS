@@ -642,6 +642,84 @@ fn union_counts_unrecorded_overlay_values_and_keeps_compatible_ones() {
     assert_eq!(values.m().unwrap(), [9.0; 5]);
 }
 
+fn overlay_square(x: f64, y: f64, values: [Option<f64>; 2], crs: Option<CrsBlock>) -> Dataset {
+    let c = Coord::new;
+    let g = Geometry::Polygon(vec![vec![vec![c(x, y), c(x + 4.0, y), c(x + 4.0, y + 4.0), c(x, y + 4.0), c(x, y)]]]);
+    let [z, m] = values.map(|v| v.map(|v| vec![v; 5]));
+    let shape = if z.is_some() || m.is_some() { Shape::with_zm(g, Zm::new(z, m).unwrap()).unwrap() } else { Shape::flat(g) };
+    let mut ds = Dataset::new("square", GeometryType::Polygon, vec![]);
+    ds.crs_block = crs;
+    ds.push_next_shape(Some(shape), vec![]);
+    ds
+}
+
+#[test]
+fn union_counts_missing_overlay_dimensions_at_coincident_boundaries() {
+    let input_crs = CrsBlock::vertical(NAVD88).unwrap();
+    let mask_crs = CrsBlock::of_epsg(5702).unwrap();
+    let params = json!({"input":"input","overlay":"mask"});
+    for (input, mask, systems) in [([Some(10.0), None], [None, Some(40.0)], [None, None])].into_iter().chain(
+        [[None, None], [None, Some(20.0)], [Some(10.0), None]].into_iter().flat_map(|input| {
+            let systems = [Some(input_crs.clone()), Some(mask_crs.clone())];
+            [[Some(30.0), None], [None, Some(40.0)], [Some(30.0), Some(40.0)], [None, None]]
+                .into_iter()
+                .map(move |mask| (input, mask, systems.clone()))
+        }),
+    ) {
+        let [input_crs, mask_crs] = systems;
+        let layers = OverlayLayers(overlay_square(0.0, 0.0, input, input_crs), overlay_square(0.0, 0.0, mask, mask_crs));
+        let result = rustgis_analysis::run("union", &layers, &params).unwrap();
+        let losses = result.losses.iter().filter(|l| l.code == LossCode::DroppedZm).collect::<Vec<_>>();
+        let blocked = input.into_iter().zip(mask).any(|(kept, offered)| kept.is_none() && offered.is_some());
+        if blocked {
+            assert!(
+                matches!(&losses[..], [notice] if notice.text.contains("5 point(s)") && notice.text.contains("vertical systems")),
+                "input {input:?}, mask {mask:?}: {losses:?}"
+            );
+        } else {
+            assert!(losses.is_empty(), "input {input:?}, mask {mask:?}: {losses:?}");
+        }
+        let out = dataset(result);
+        assert_eq!(out.features.len(), 1);
+        let values = out.features.row(0).unwrap().zm();
+        let kept = [values.as_ref().and_then(|v| v.z()), values.as_ref().and_then(|v| v.m())];
+        let expected = input.map(|v| v.map(|v| [v; 5]));
+        assert_eq!(kept, expected.each_ref().map(|v| v.as_ref().map(|v| v.as_slice())));
+    }
+}
+
+#[test]
+fn overlay_tools_keep_ordinate_ownership_without_a_shared_vertical_system() {
+    let input_crs = CrsBlock::vertical(NAVD88).unwrap();
+    let mask_crs = CrsBlock::of_epsg(5702).unwrap();
+    for (input, mask) in [([None, Some(20.0)], [Some(30.0), None]), ([Some(10.0), None], [None, Some(40.0)])] {
+        let input_layer = overlay_square(0.0, 0.0, input, Some(input_crs.clone()));
+        let mask_layer = overlay_square(2.0, 1.0, mask, Some(mask_crs.clone()));
+        let layers = OverlayLayers(input_layer, mask_layer);
+        for (tool, parameter) in [("identity", "overlay"), ("symmetricalDifference", "overlay"), ("update", "update")] {
+            let r = rustgis_analysis::run(tool, &layers, &json!({"input":"input", (parameter):"mask"})).unwrap();
+            assert!(
+                r.losses.iter().all(|l| l.code != LossCode::DroppedZm || !l.text.contains("vertical systems")),
+                "{tool}: {:?}",
+                r.losses
+            );
+            let out = dataset(r);
+            let mut seen = [false; 2];
+            for row in out.features.rows() {
+                let Some(values) = row.zm() else { continue };
+                for (i, list) in [values.z(), values.m()].into_iter().enumerate() {
+                    for &value in list.unwrap_or_default().iter().filter(|v| v.is_finite()) {
+                        assert!(input[i] == Some(value) || (tool != "identity" && mask[i] == Some(value)), "{tool}: {value}");
+                        seen[i] = true;
+                    }
+                }
+            }
+            let expected = if tool == "identity" { input.map(|v| v.is_some()) } else { [true; 2] };
+            assert_eq!(seen, expected, "{tool}: {input:?}, {mask:?}");
+        }
+    }
+}
+
 /// Clip and Erase keep the heights of a feature they leave whole, its ring wound the other way or
 /// not, and say how many they cut, and how many they were given as the area around a pole, read whole
 /// or a piece at a time.

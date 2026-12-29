@@ -397,6 +397,19 @@ fn overlay_tolerance(domain: Extent) -> f64 {
 }
 
 #[derive(Default)]
+struct RestoreWindow<'a> {
+    extent: Option<Extent>,
+    blocked: Option<&'a Zm>,
+}
+
+fn has_blocked_value(blocked: &Zm, kept: [f64; 2], vertex: usize) -> bool {
+    [blocked.z(), blocked.m()]
+        .into_iter()
+        .zip(kept)
+        .any(|(offered, kept)| !kept.is_finite() && offered.and_then(|values| values.get(vertex)).is_some_and(|v| v.is_finite()))
+}
+
+#[derive(Default)]
 pub(crate) struct Notices {
     interpolated: usize,
     missing: usize,
@@ -460,24 +473,19 @@ impl Notices {
         (!text.is_empty()).then(|| LossMessage { code: LossCode::DroppedZm, text: format!("{tool}: {}", text.join("; ")) })
     }
 
-    /// Counts values the overlay could have supplied to a flat Union overlap.
-    pub(crate) fn count_blocked_overlay(
+    /// Union keeps the input's ordinates when the overlay has a different vertical system.
+    /// Look up the blocked source only to report the output vertices where it could fill a gap.
+    pub(crate) fn restore_with_blocked_overlay(
         &mut self,
         made: &Geometry,
+        input: RowRef<'_>,
         mask: RowRef<'_>,
         (domain, scope): (Extent, Extent),
         tool: &str,
-    ) -> Result<(), String> {
-        let Some(blocked) = Self::default().restore_near(made, std::iter::once(mask), domain, scope, tool)? else { return Ok(()) };
-        let [z, m] = [blocked.z(), blocked.m()];
-        for i in 0..blocked.vertices() {
-            if i.is_multiple_of(4096) {
-                crate::control::check()?;
-            }
-            let provided = |list: Option<&[f64]>| list.and_then(|v| v.get(i)).is_some_and(|v| v.is_finite());
-            self.incompatible += usize::from(provided(z) || provided(m));
-        }
-        Ok(())
+    ) -> Result<Option<Zm>, String> {
+        let blocked = Self::default().restore_near(made, std::iter::once(mask), domain, scope, tool)?;
+        let window = RestoreWindow { extent: Some(scope), blocked: blocked.as_ref() };
+        self.restore_rows(made, std::iter::once(input), domain, window, crate::convert::to_plane, tool)
     }
 
     /// Sources are in precedence order. The first candidate providing an ordinate wins.
@@ -490,7 +498,8 @@ impl Notices {
         scope: Extent,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
-        self.restore_rows(made, rows, domain, Some(scope), crate::convert::to_plane, tool)
+        let window = RestoreWindow { extent: Some(scope), ..RestoreWindow::default() };
+        self.restore_rows(made, rows, domain, window, crate::convert::to_plane, tool)
     }
 
     pub(crate) fn restore_in<'a>(
@@ -501,7 +510,7 @@ impl Notices {
         project: impl Fn(Coord) -> Coord,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
-        self.restore_rows(made, rows, domain, None, project, tool)
+        self.restore_rows(made, rows, domain, RestoreWindow::default(), project, tool)
     }
 
     fn restore_rows<'a>(
@@ -509,11 +518,11 @@ impl Notices {
         made: &Geometry,
         rows: impl Iterator<Item = RowRef<'a>>,
         domain: Extent,
-        scope: Option<Extent>,
+        window: RestoreWindow<'_>,
         project: impl Fn(Coord) -> Coord,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
-        self.restore_shapes_in(made, rows.map(|row| row.geometry().zip(row.zm())), domain, project, tool, (true, None, scope))
+        self.restore_shapes_in(made, rows.map(|row| row.geometry().zip(row.zm())), domain, project, tool, (true, None, window))
     }
 
     pub(crate) fn restore_shapes<'a>(
@@ -524,7 +533,7 @@ impl Notices {
         project: impl Fn(Coord) -> Coord,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
-        self.restore_shapes_in(made, inputs, domain, project, tool, (false, None, None))
+        self.restore_shapes_in(made, inputs, domain, project, tool, (false, None, RestoreWindow::default()))
     }
 
     /// The replacement already knows which output vertex each supplied value belongs to.
@@ -536,7 +545,14 @@ impl Notices {
         explicit: Option<&Zm>,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
-        self.restore_shapes_in(made, std::iter::once(Some(previous)), Extent::EMPTY, std::convert::identity, tool, (true, explicit, None))
+        self.restore_shapes_in(
+            made,
+            std::iter::once(Some(previous)),
+            Extent::EMPTY,
+            std::convert::identity,
+            tool,
+            (true, explicit, RestoreWindow::default()),
+        )
     }
 
     fn restore_shapes_in<'a>(
@@ -546,7 +562,7 @@ impl Notices {
         domain: Extent,
         project: impl Fn(Coord) -> Coord,
         tool: &str,
-        (prefer_whole, explicit, scope): (bool, Option<&Zm>, Option<Extent>),
+        (prefer_whole, explicit, RestoreWindow { extent: scope, blocked }): (bool, Option<&Zm>, RestoreWindow<'_>),
     ) -> Result<Option<Zm>, String> {
         let mut vertices = Vec::new();
         let mut limit = None;
@@ -592,13 +608,23 @@ impl Notices {
         }
         let whole_dimensions = whole.as_deref().map_or([false; 2], |zm| [zm.z().is_some(), zm.m().is_some()]);
         if vertices.is_empty() && explicit.is_none() && dimensions == whole_dimensions {
+            if let Some(blocked) = blocked {
+                let kept = whole.as_deref().map_or([None; 2], |zm| [zm.z(), zm.m()]);
+                for i in 0..blocked.vertices() {
+                    if i.is_multiple_of(4096) {
+                        crate::control::check()?;
+                    }
+                    let values = kept.map(|list| list.and_then(|v| v.get(i)).copied().unwrap_or(f64::NAN));
+                    self.incompatible += usize::from(has_blocked_value(blocked, values, i));
+                }
+            }
             return Ok(whole.map(Cow::into_owned));
         }
         // Each overlay round moves each axis by at most half a step. Two rounds can move a
         // vertex by sqrt(2) steps. A preparatory union can also move the domain's bounds across
         // a grid-size threshold, so allow the step of the bounds padded by one original step.
         let within = overlay_tolerance(domain);
-        self.restore_paths(made, vertices, (dimensions, whole.as_deref(), explicit), within, project, tool).map(Some)
+        self.restore_paths(made, vertices, (dimensions, whole.as_deref(), explicit, blocked), within, project, tool).map(Some)
     }
 
     pub(crate) fn restore_line_part(
@@ -629,14 +655,14 @@ impl Notices {
             (tool, Window { extent: None, limit: original.len() }),
         )?;
         let geometry = Geometry::Line(vec![made.to_vec()]);
-        self.restore_paths(&geometry, vertices, (dimensions, None, None), 0.0, project, tool)
+        self.restore_paths(&geometry, vertices, (dimensions, None, None, None), 0.0, project, tool)
     }
 
     fn restore_paths(
         &mut self,
         made: &Geometry,
         vertices: Vec<Vertex>,
-        (dimensions, whole, explicit): ([bool; 2], Option<&Zm>, Option<&Zm>),
+        (dimensions, whole, explicit, blocked): ([bool; 2], Option<&Zm>, Option<&Zm>, Option<&Zm>),
         within: f64,
         project: impl Fn(Coord) -> Coord,
         tool: &str,
@@ -695,9 +721,13 @@ impl Notices {
                 }
                 let lost = placed.coincident_loss.into_iter().zip(fixed).any(|(lost, fixed)| lost && fixed.is_none());
                 self.coincident += usize::from(lost);
+                // Attribute the loss to the vertical-system mismatch once per point,
+                // even where the input edges could not supply a value either.
+                let incompatible = blocked.is_some_and(|v| has_blocked_value(v, placed.values, ordinal));
                 ordinal += 1;
                 self.interpolated += usize::from(interpolated);
-                self.missing += usize::from(missing);
+                self.incompatible += usize::from(incompatible);
+                self.missing += usize::from(missing && !incompatible);
                 taken.take_values(placed.values, tool)?;
             }
             Ok(())
@@ -832,6 +862,35 @@ mod tests {
     }
 
     #[test]
+    fn union_counts_each_blocked_vertex_once_when_input_edges_cannot_supply_values() {
+        let c = Coord::new;
+        let square = |a, b| Geometry::Polygon(vec![vec![vec![c(a, a), c(b, a), c(b, b), c(a, b), c(a, a)]]]);
+        let outer = square(0.0, 10.0);
+        let domain = outer.extent();
+        let inner = square(2.0, 4.0);
+        let scope = search_extent(inner.extent(), domain);
+        let source = source_fixture(outer, Some(vec![10.0; 5]), None);
+        for measure in [None, Some(vec![40.0; 5])] {
+            let mask = source_fixture(inner.clone(), Some(vec![30.0; 5]), measure);
+            let mut notices = Notices::default();
+            let zm = notices
+                .restore_with_blocked_overlay(
+                    &inner,
+                    source.features.row(0).unwrap(),
+                    mask.features.row(0).unwrap(),
+                    (domain, scope),
+                    "Union",
+                )
+                .unwrap()
+                .unwrap();
+            assert!(zm.z().unwrap().iter().all(|v| v.is_nan()));
+            assert!(zm.m().is_none());
+            assert_eq!(notices.incompatible, 5);
+            assert_eq!(notices.missing, 0);
+        }
+    }
+
+    #[test]
     fn overlay_zm_whole_mask_keeps_all_active_dimensions() {
         let c = Coord::new;
         let square = |a, b| Geometry::Polygon(vec![vec![vec![c(a, a), c(b, a), c(b, b), c(a, b), c(a, a)]]]);
@@ -847,7 +906,7 @@ mod tests {
                 &inside,
                 input.features.rows().chain(mask.features.rows()),
                 domain,
-                Some(search_extent(inside.extent(), domain)),
+                RestoreWindow { extent: Some(search_extent(inside.extent(), domain)), ..RestoreWindow::default() },
                 std::convert::identity,
                 "Clip",
             )
