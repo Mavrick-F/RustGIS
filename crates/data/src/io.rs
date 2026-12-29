@@ -4167,6 +4167,20 @@ fn schema_index_bytes(capacity: usize) -> usize {
     }))
 }
 
+/// The error of an allocation the system refused as a text file's `what` was read, after the
+/// reader's own budget allowed it, with what to do about it.
+pub(crate) fn no_memory_for(what: &str) -> DataError {
+    DataError::Format(format!("not enough memory for {what}; close other programs, use fewer fields or split the data"))
+}
+
+/// `error` said as a GeoJSON's, for one from code other formats share.
+fn of_geojson(error: DataError) -> DataError {
+    match error {
+        DataError::Format(why) => DataError::Format(format!("GeoJSON: {why}")),
+        other => other,
+    }
+}
+
 fn geojson_workspace_error(paste_budget: Option<usize>) -> DataError {
     DataError::Format(match paste_budget {
         Some(_) => "GeoJSON: the reader's working data exceed the memory budget; paste fewer features or fields at a time".into(),
@@ -4181,7 +4195,7 @@ fn check_geojson_limit(limit: usize, held: usize, paste_budget: Option<usize>) -
 /// A feature's attributes in schema order. Strings already in the parsed property move
 /// into the row. A serialized nested value or formatted scalar needs a new allocation.
 pub(crate) fn geojson_attrs(f: &mut Json, fields: &[Field], check: impl Fn(usize) -> Result<()>) -> Result<Vec<Value>> {
-    let no_memory = |_| DataError::Format("not enough memory for GeoJSON attributes".into());
+    let no_memory = |_| no_memory_for("GeoJSON attributes");
     let mut attrs = Vec::new();
     let mut converted = allocation_block(fields.len().saturating_mul(size_of::<Value>()));
     check(converted)?;
@@ -4221,7 +4235,7 @@ pub(crate) fn geojson_attrs(f: &mut Json, fields: &[Field], check: impl Fn(usize
 /// Writes nested text once while growth fits, then releases spare capacity before retaining it.
 /// Only a value that cannot grow or be compacted within the budget is serialized again.
 fn geojson_nested_text(value: &Json, check: impl Fn(usize) -> Result<()>) -> Result<String> {
-    let no_memory = |_| DataError::Format("not enough memory for a GeoJSON attribute".into());
+    let no_memory = |_| no_memory_for("a GeoJSON attribute");
     let mut writer = GeoJsonText { bytes: Vec::new(), check: &check, needs_exact: false };
     let known_size = match serde_json::to_writer(&mut writer, value) {
         Ok(()) => {
@@ -4294,7 +4308,7 @@ fn geojson_scalar_text(value: impl std::fmt::Display, mut reserve: impl FnMut(us
     let _ = write!(size, "{value}");
     reserve(size.0)?;
     let mut text = String::new();
-    text.try_reserve_exact(size.0).map_err(|_| DataError::Format("not enough memory for a GeoJSON attribute".into()))?;
+    text.try_reserve_exact(size.0).map_err(|_| no_memory_for("a GeoJSON attribute"))?;
     let _ = write!(text, "{value}");
     Ok(Value::Text(text))
 }
@@ -4603,7 +4617,7 @@ fn geojson_collection(row: &Json) -> Result<Option<(Shape, Vec<Shape>, [bool; 3]
     }
     let mut shapes = Vec::new();
     for members in by_kind {
-        shapes.extend(merge_shapes(members)?);
+        shapes.extend(merge_shapes(members).map_err(of_geojson)?);
     }
     let mut shapes = shapes.into_iter();
     Ok(shapes.next().map(|first| (first, shapes.collect(), extra)))
@@ -4634,8 +4648,7 @@ pub(crate) fn merge_shapes(mut members: Vec<Shape>) -> Result<Option<Shape>> {
         }
         let vertices = members.iter().fold(0usize, |n, s| n.saturating_add(s.geometry().coord_count()));
         let mut kept = Vec::new();
-        kept.try_reserve_exact(vertices)
-            .map_err(|_| DataError::Format("not enough memory to merge geometry collection ordinates".into()))?;
+        kept.try_reserve_exact(vertices).map_err(|_| no_memory_for("the heights and measures of a geometry collection"))?;
         for member in &members {
             crate::progress::check()?;
             match member.zm().and_then(axis) {
@@ -6491,7 +6504,7 @@ fn read_csv_records(
     if header_peak > allowance {
         return Err(too_large());
     }
-    let no_memory = |_| DataError::Format("not enough memory for the CSV header".into());
+    let no_memory = |_| no_memory_for("the CSV header");
     let mut headers = Vec::new();
     headers.try_reserve_exact(header.len()).map_err(no_memory)?;
     for text in header {
@@ -6532,7 +6545,7 @@ fn read_csv_records(
         if peak > allowance {
             return Err(too_large());
         }
-        let no_memory = |_| DataError::Format("not enough memory for CSV inference records".into());
+        let no_memory = |_| no_memory_for("CSV inference records");
         if growing {
             rows.try_reserve_exact(wanted - capacity).map_err(no_memory)?;
         }
@@ -6815,7 +6828,7 @@ where
         let fixed = preflight_csv_columns(budget, width, names, name, coordinate_note_bytes, first_row)?;
         if first_row.is_some() {
             for counts in &mut counts {
-                counts.try_reserve_exact(width).map_err(|_| DataError::Format("not enough memory for delimited field counts".into()))?;
+                counts.try_reserve_exact(width).map_err(|_| no_memory_for("delimited field counts"))?;
             }
         }
         fixed
@@ -6823,7 +6836,7 @@ where
         0
     };
     let [mut unread_dates, mut null_text, mut whitespace, mut rounded_dates] = counts;
-    let no_memory = |_| DataError::Format("not enough memory for the inferred field names".into());
+    let no_memory = |_| no_memory_for("the inferred field names");
     let mut fields = Vec::new();
     fields.try_reserve_exact(width).map_err(no_memory)?;
     // Columns of numbers written with thousands separators (by their place among the attribute columns) and what to say of them.
@@ -6994,7 +7007,7 @@ where
                 return Err(csv_budget_error(*budget.left));
             }
         }
-        let no_memory = |_| DataError::Format("not enough memory for the decoded delimited row".into());
+        let no_memory = |_| no_memory_for("the decoded delimited row");
         let mut attrs = Vec::new();
         attrs.try_reserve_exact(width).map_err(no_memory)?;
         // `grouped` is in column order, as the cells are read.
@@ -8367,6 +8380,19 @@ fn unread_rasters_said(geotiffs: &[String], rasters: &[(String, Vec<String>)]) -
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
+/// What a zip says of the raster tables of its GeoPackage `member`, naming the first few.
+fn zip_gpkg_rasters_said(member: &str, tables: &[String]) -> String {
+    const NAMED: usize = 5;
+    let count = tables.len();
+    let named = tables.iter().take(NAMED).map(|t| format!("'{}'", name_said(t))).collect::<Vec<_>>().join(", ");
+    let more = if count > NAMED { format!(", and {} more", count - NAMED) } else { String::new() };
+    let what = if count == 1 { "raster table" } else { "raster tables" };
+    let member = name_said(member);
+    // The web app reads none from a GeoPackage by itself either.
+    let on = if cfg!(target_arch = "wasm32") { " on the desktop" } else { "" };
+    format!("{count} {what} of {member} not added ({named}{more}): unzip it and add {member} by itself{on}")
+}
+
 /// The names of a zip's files (no folders, no macOS resource forks), in name order. Nothing is
 /// inflated.
 fn zip_file_names(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
@@ -8588,16 +8614,20 @@ pub const MAX_ZIP_LAYERS: usize = 32;
 /// charging each table against the zip read's remaining memory `budget`, and skipping any
 /// unreadable table or view with a notice while still reading the rest. With a `pick`
 /// only the table of that name is read, as from the file unzipped, and the others are named in
-/// `unpicked`.
+/// `unpicked`. Its raster tables aren't read from a zip: `rasters` gets what to say of them, the
+/// GeoPackage named by its path in the zip, `member`.
 fn read_zip_gpkg(
     leaf: &str,
+    member: &str,
     bytes: Vec<u8>,
     room: usize,
     budget: &mut usize,
     overflow: &mut Vec<String>,
     pick: Option<&str>,
     unpicked: &mut Vec<String>,
+    rasters: &mut Vec<String>,
 ) -> Result<Vec<(Dataset, ReadReport)>> {
+    let raster_tables: Result<Vec<String>>;
     let mut picked = |mut tables: Vec<String>| {
         let (read, named): (Vec<_>, Vec<_>) = tables.drain(..).partition(|t| pick.is_none_or(|want| t.eq_ignore_ascii_case(want)));
         unpicked.extend(named);
@@ -8623,6 +8653,7 @@ fn read_zip_gpkg(
         let upload = crate::source::gpkg::GpkgUpload::new(&bytes)?;
         // Free the inflated member bytes before materializing its tables.
         drop(bytes);
+        raster_tables = upload.raster_tables().map(|tables| tables.into_iter().map(|t| t.table_name).collect());
         let mut features = picked(upload.feature_tables()?);
         let mut attributes = upload.attribute_tables()?;
         // QGIS's styles are added only by name.
@@ -8654,6 +8685,7 @@ fn read_zip_gpkg(
     {
         // Take ownership of the inflated bytes without making a second copy.
         let shared = crate::source::Shared(std::sync::Arc::new(bytes));
+        raster_tables = crate::source::gpkg_mem::raster_tables(shared.clone());
         let mut features = picked(crate::source::gpkg_mem::layers(shared.clone())?);
         let mut attributes = crate::source::gpkg_mem::attribute_tables(shared.clone())?;
         // QGIS's styles are added only by name.
@@ -8683,6 +8715,13 @@ fn read_zip_gpkg(
             let read = read_one(&name, *budget);
             keep(&name, read, budget, &mut attr_failures)?;
         }
+    }
+    // Listed for this notice alone: a catalog that can't be is said, and the other tables stay.
+    match raster_tables {
+        Ok(tables) if tables.is_empty() => {}
+        Ok(tables) => rasters.push(zip_gpkg_rasters_said(member, &tables)),
+        Err(e @ DataError::Cancelled) => return Err(e),
+        Err(e) => rasters.push(format!("{}: its raster tables couldn't be listed ({e})", name_said(member))),
     }
     let reasons: Vec<String> = [("feature", &feature_failures), ("attribute", &attr_failures)]
         .into_iter()
@@ -8857,6 +8896,16 @@ impl ZipLayerRead {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Streamed(_) => None,
             Self::Unpicked { .. } => None,
+        }
+    }
+
+    /// Whether this layer was read as the one `want` picks: only the pick is unpacked or named so.
+    fn is_picked(&self, want: &str) -> bool {
+        match self {
+            Self::Whole(layer) => picks_layer(&layer.dataset.name, want),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streamed(_) => true,
+            Self::Unpicked { .. } => false,
         }
     }
 
@@ -9278,6 +9327,8 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     // Shapefiles picked to be read in place but read from the archive, each with why.
     #[cfg(not(target_arch = "wasm32"))]
     let mut not_unpacked: Vec<String> = Vec::new();
+    // What is said of the raster tables of its GeoPackages, none of which is read.
+    let mut gpkg_rasters: Vec<String> = Vec::new();
     // Members whose expanded size passes the member, archive or per-file limit, reported with
     // `LossCode::DroppedOverLimit` while the other members still open (#5515).
     let mut over_limit: Vec<String> = Vec::new();
@@ -9649,7 +9700,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             let room = MAX_ZIP_LAYERS.saturating_sub(held(&out));
             let mut overflow = Vec::new();
             let mut unpicked = Vec::new();
-            let result = read_zip_gpkg(leaf, b, room, budget, &mut overflow, pick, &mut unpicked).map(plain);
+            let result = read_zip_gpkg(leaf, &n, b, room, budget, &mut overflow, pick, &mut unpicked, &mut gpkg_rasters).map(plain);
             out.extend(unpicked.into_iter().map(|name| ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() }));
             for name in overflow {
                 skipped.push(format!("{n}: {name} (past the {MAX_ZIP_LAYERS}-layer limit)"));
@@ -9718,6 +9769,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             list
         }
     };
+    // Those of a zip a layer picked was found in were left out on purpose, whichever file had it.
+    let picked = pick.is_some_and(|want| out.iter().any(|layer| layer.is_picked(want)));
+    let gpkg_rasters = if picked { Vec::new() } else { cap(gpkg_rasters) };
     let mut skipped = cap(skipped);
     let over_limit_count = over_limit.len();
     let over_limit = cap(over_limit);
@@ -9741,6 +9795,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     let unread_rasters = unread_rasters_said(&geotiffs, &rasters);
     if out.is_empty() {
         skipped.extend(unread_rasters.iter().cloned());
+        skipped.extend(gpkg_rasters.iter().cloned());
     }
     if geodatabase.get() {
         skipped.push("File Geodatabase contents (unzip the archive and add the .gdb folder on the desktop)".into());
@@ -9775,6 +9830,12 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     if let Some(first) = out.first_mut()
         && let Some(said) = unread_rasters
     {
+        first.messages_mut().push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{file_name}: {said}")));
+    }
+    if let Some(first) = out.first_mut()
+        && !gpkg_rasters.is_empty()
+    {
+        let said = gpkg_rasters.join("; ");
         first.messages_mut().push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{file_name}: {said}")));
     }
     // One notice for every table that lacked a column named, with how many took the columns given.
@@ -13499,6 +13560,20 @@ pub(crate) fn group_rings(rings: Vec<(Vec<Coord>, bool)>) -> Geometry {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A refusal for memory says what to do, and shared code's errors name the format (#6300). The
+    /// system can't be made to refuse an allocation here, so only the words are checked.
+    #[test]
+    fn a_memory_refusal_says_what_to_do() {
+        let refused = no_memory_for("the CSV header");
+        assert_eq!(
+            refused.to_string(),
+            DataError::Format("not enough memory for the CSV header; close other programs, use fewer fields or split the data".into())
+                .to_string()
+        );
+        assert!(of_geojson(refused).to_string().contains("GeoJSON: not enough memory for the CSV header; "));
+        assert!(matches!(of_geojson(DataError::Cancelled), DataError::Cancelled));
+    }
 
     /// A GeoJSON file's fields come in the order its features first give them, not sorted as a
     /// parsed object holds its members (#4196): a key's escapes are read, a feature left out for

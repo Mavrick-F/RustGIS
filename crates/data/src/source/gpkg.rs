@@ -407,14 +407,14 @@ impl GpkgSource {
                     .find(|t| t.eq_ignore_ascii_case(l))
                     .cloned()
                     .ok_or_else(|| DataError::Format(format!("no feature table '{l}' (tables: {})", tables.join(", "))))?;
-                let key = view_key(&mut conn, &table)?;
+                let key = feature_view_key(&mut conn, &table)?;
                 (table, key)
             }
             None => {
                 // The first that can be read: a view without a usable key doesn't stop the others.
                 let (mut found, mut first_error, mut skipped) = (None, None, Vec::new());
                 for t in &tables {
-                    match view_key(&mut conn, t) {
+                    match feature_view_key(&mut conn, t) {
                         Ok(key) => {
                             found = Some((t.clone(), key));
                             break;
@@ -551,15 +551,17 @@ impl GpkgSource {
         if !has_table(&conn, &table)? {
             return Err(DataError::Format(format!("GeoPackage: table '{table}' is listed in gpkg_contents but isn't in the database")));
         }
-        let view_key = view_key(&mut conn, &table)?;
-        let view = is_view(&conn, &table)?;
-        let Columns { pk, fields, left_out, generated, .. } = read_columns(&conn, &table, None, view_key.as_deref())?;
-        let row_order = if view_key.is_some() {
-            RowOrder::Scan
-        } else if view {
-            RowOrder::Key
-        } else {
-            row_order(&conn, &table, pk.is_some()).map_err(err)?
+        // A view without a key has its rows numbered as they are read. It is copied into the
+        // project whole, so an order that changes from one read to the next moves no row's number
+        // there.
+        let view_key = attribute_view_key(&mut conn, &table)?;
+        let view = !matches!(view_key, ViewKey::Table);
+        let first = if let ViewKey::First(key) = &view_key { Some(key.as_str()) } else { None };
+        let Columns { pk, fields, left_out, generated, .. } = read_columns(&conn, &table, None, first)?;
+        let row_order = match view_key {
+            ViewKey::First(_) | ViewKey::Missing(_) => RowOrder::Scan,
+            ViewKey::Rowid => RowOrder::Key,
+            ViewKey::Table => row_order(&conn, &table, pk.is_some()).map_err(err)?,
         };
         let kept = kept_count(&conn, &table);
         // A view isn't counted: that would compute all its rows once more.
@@ -1868,51 +1870,80 @@ fn read_columns(conn: &Connection, table: &str, geom: Option<&str>, view_key: Op
     Ok(read)
 }
 
-/// The key of a feature view that has no `rowid` column to be read by: its first column, which
-/// GeoPackage Requirement 150 makes an integer with a value of its own in every row, under any
-/// name. `None` for a table, or a view with a `rowid` column. A view whose first column isn't such
-/// a key is refused, as its features couldn't be told apart.
-fn view_key(conn: &mut Connection, table: &str) -> Result<Option<String>> {
-    let view = "SELECT 1 FROM sqlite_master WHERE type = 'view' AND lower(name) = lower(?1)";
-    if conn.query_row(view, [table], |_| Ok(())).optional().map_err(err)?.is_none() {
-        return Ok(None);
+/// What a view's rows are told apart by.
+enum ViewKey {
+    /// It isn't a view: a table has a key or a rowid of its own.
+    Table,
+    /// Its column named `rowid`, whose values aren't looked at.
+    Rowid,
+    /// Its first column, which GeoPackage Requirement 150 makes an integer with a value of its own
+    /// in every row, under any name.
+    First(String),
+    /// Nothing: the first column, named here, isn't such a key.
+    Missing(String),
+}
+
+/// The key of `table` when it is a view.
+fn view_key(conn: &mut Connection, table: &str) -> Result<ViewKey> {
+    if !is_view(conn, table)? {
+        return Ok(ViewKey::Table);
     }
-    let columns: Vec<String> = conn
-        .prepare(&format!("PRAGMA table_info({})", quote(table)))
-        .and_then(|mut st| st.query_map([], |r| r.get(1))?.collect())
-        .map_err(err)?;
+    let columns = view_columns(conn, table)?;
     if columns.iter().any(|c| c.eq_ignore_ascii_case("rowid")) {
-        return Ok(None);
+        return Ok(ViewKey::Rowid);
     }
-    let unusable = |first: &str| {
-        DataError::Format(format!(
-            "GeoPackage: view '{table}' can't be read: its first column, '{first}', isn't an integer with a value of its own in every row (GeoPackage Requirement 150)"
-        ))
-    };
-    let Some(first) = columns.first() else { return Err(unusable("")) };
+    let Some(first) = columns.into_iter().next() else { return Ok(ViewKey::Missing(String::new())) };
     // The geometry can't be the key, also where no row is there to show it.
     let geometry = "SELECT 1 FROM gpkg_geometry_columns WHERE table_name = ?1 AND lower(column_name) = lower(?2)";
     // A file of attribute tables alone need not have the geometry catalog.
-    if has_geometry_columns(conn)? && conn.query_row(geometry, [table, first], |_| Ok(())).optional().map_err(err)?.is_some() {
-        return Err(unusable(first));
+    if has_geometry_columns(conn)? && conn.query_row(geometry, [table, &first], |_| Ok(())).optional().map_err(err)?.is_some() {
+        return Ok(ViewKey::Missing(first));
     }
-    let key = quote(first);
-    // Judged by the values, as a computed column declares no type. A view has no index to say its
-    // keys differ, so every row is read, once an open; Cancel stops the statement as it runs.
+    Ok(if tells_rows_apart(conn, table, &first)? { ViewKey::First(first) } else { ViewKey::Missing(first) })
+}
+
+/// As [`view_key`], for a feature view: `None` for a table or a `rowid` column. A view without a
+/// key is refused, as its features, which are read in place, couldn't be told apart.
+fn feature_view_key(conn: &mut Connection, table: &str) -> Result<Option<String>> {
+    match view_key(conn, table)? {
+        ViewKey::Table | ViewKey::Rowid => Ok(None),
+        ViewKey::First(key) => Ok(Some(key)),
+        ViewKey::Missing(first) => Err(DataError::Format(format!(
+            "GeoPackage: view '{table}' can't be read: its first column, '{first}', isn't an integer with a value of its own in every row (GeoPackage Requirement 150)"
+        ))),
+    }
+}
+
+/// As [`view_key`], for an attribute view, whose `rowid` column is a key only when it tells the
+/// rows apart too: a view can give any column that name. That reads the view once more and holds
+/// its distinct integers meanwhile.
+fn attribute_view_key(conn: &mut Connection, table: &str) -> Result<ViewKey> {
+    let key = view_key(conn, table)?;
+    if matches!(key, ViewKey::Rowid) && !tells_rows_apart(conn, table, "rowid")? {
+        return Ok(ViewKey::Missing("rowid".into()));
+    }
+    Ok(key)
+}
+
+fn view_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+    conn.prepare(&format!("PRAGMA table_info({})", quote(table))).and_then(|mut st| st.query_map([], |r| r.get(1))?.collect()).map_err(err)
+}
+
+/// Whether `column` of a view holds an integer with a value of its own in every row. Judged by the
+/// values, as a computed column declares no type. A view has no index to say its keys differ, so
+/// every row is read, once an open; Cancel stops the statement as it runs.
+fn tells_rows_apart(conn: &mut Connection, table: &str, column: &str) -> Result<bool> {
+    let key = quote(column);
     let sql = format!("SELECT count(*) = count(DISTINCT CASE WHEN typeof({key}) = 'integer' THEN {key} END) FROM {}", quote(table));
     if let Some(probe) = crate::progress::current() {
         conn.progress_handler(4096, Some(move || probe.cancelled())).map_err(err)?;
     }
     let unique = conn.query_row(&sql, [], |r| r.get::<_, bool>(0));
     conn.progress_handler(0, None::<fn() -> bool>).map_err(err)?;
-    let unique = unique.map_err(|e| match e.sqlite_error_code() {
+    unique.map_err(|e| match e.sqlite_error_code() {
         Some(rusqlite::ErrorCode::OperationInterrupted) => DataError::Cancelled,
         _ => err(e),
-    })?;
-    if !unique {
-        return Err(unusable(first));
-    }
-    Ok(Some(first.clone()))
+    })
 }
 
 fn is_view(conn: &Connection, table: &str) -> Result<bool> {
@@ -3120,6 +3151,55 @@ mod tests {
                 assert_eq!(rows, [(1, "0".to_string()), (2, "2".to_string()), (3, "3".to_string())], "{table} ({kind})");
                 let sample = source.read(&Request { extent: None, limit: 10, own: None }).unwrap();
                 assert_eq!(sample.features.iter().map(|f| f.id).collect::<Vec<_>>(), [1, 2, 3], "{table} ({kind})");
+            }
+        }
+    }
+
+    /// A feature table's integer key gives the ids and isn't a field in either reader, also where
+    /// its type isn't the `INTEGER` that SQLite makes the rowid (#6298).
+    #[test]
+    fn a_feature_tables_integer_key_gives_the_ids_in_both_readers() {
+        use super::*;
+        use crate::source::gpkg_mem::GpkgMemSource;
+        use crate::source::{Shared, materialize};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.gpkg");
+        let mut ds = crate::Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for i in 0..3 {
+            ds.push_next(Some(crate::Geometry::Point(crate::Coord::new(f64::from(i), 1.0))), vec![Value::Int(i64::from(i))]);
+        }
+        write(&ds, &path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        let tables = [("alias", "INTEGER", ""), ("apart", "INT", ""), ("big", "BIGINT", ""), ("unrowed", "INTEGER", " WITHOUT ROWID")];
+        for (table, decl, without) in tables {
+            db.execute_batch(&format!(
+                "CREATE TABLE {table} (fid {decl} PRIMARY KEY, geom BLOB, n INTEGER){without};
+                 INSERT INTO {table} SELECT 7 + 2 * n, CASE WHEN n = 1 THEN NULL ELSE geom END, n FROM pts;
+                 INSERT INTO gpkg_contents (table_name, data_type, srs_id) VALUES ('{table}', 'features', 4326);
+                 INSERT INTO gpkg_geometry_columns VALUES ('{table}', 'geom', 'POINT', 4326, 0, 0);"
+            ))
+            .unwrap();
+        }
+        // SQLite allows a key that isn't the rowid to be empty: such a row has no id.
+        db.execute_batch("INSERT INTO apart SELECT NULL, geom, n FROM pts WHERE n = 2").unwrap();
+        drop(db);
+        let bytes = Shared(std::sync::Arc::new(std::fs::read(&path).unwrap()));
+        for (table, ..) in tables {
+            let desktop = GpkgSource::open(&path, Some(table)).unwrap();
+            let memory = GpkgMemSource::open_shared(bytes.clone(), Some(table)).unwrap();
+            for (kind, source) in [("desktop", &desktop as &dyn FeatureSource), ("memory", &memory as &dyn FeatureSource)] {
+                assert_eq!(source.info().fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["n"], "{table} ({kind})");
+                let (read, report) = materialize(source).unwrap();
+                assert_eq!(report.skipped, usize::from(table == "apart"), "{table} ({kind})");
+                let rows: Vec<_> = read.features.iter().enumerate().map(|(r, f)| (f.id, read.value(r, 0).to_string())).collect();
+                assert_eq!(rows, [(7, "0".to_string()), (9, "1".to_string()), (11, "2".to_string())], "{table} ({kind})");
+                let ids = |extent| {
+                    let batch = source.read(&Request { extent, limit: 10, own: None }).unwrap();
+                    batch.features.iter().map(|f| f.id).collect::<Vec<_>>()
+                };
+                assert_eq!(ids(None), [7, 9, 11], "{table} ({kind})");
+                assert_eq!(ids(Some(Extent::new(1.5, 0.0, 3.0, 2.0))), [11], "{table} ({kind})");
             }
         }
     }
