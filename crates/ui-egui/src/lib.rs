@@ -114,6 +114,7 @@ mod pointscaleui;
 mod popupmedia;
 mod portalsui;
 mod problemreport;
+mod profilelayout;
 mod publicationwizard;
 mod readbudgetui;
 mod scalelistui;
@@ -5473,6 +5474,12 @@ impl RustGisApp {
     /// Retires the off-frame reads of the project just replaced, noting the one now open.
     fn retire_reads_of_replaced_project(&mut self) {
         self.ui.reads_opened = self.session.opened;
+        // The Profile pane's chart, and a read of one under way, are of the old project's layers
+        // (#5194). One asked of the new project is kept.
+        if self.ws.profile_source.as_ref().is_some_and(|s| !s.of_project(self.session.opened)) {
+            (self.ws.profile, self.ws.profile_source) = (None, None);
+            self.ws.profile_request = self.ws.profile_request.wrapping_add(1);
+        }
         self.ui.data_links.clear();
         self.ui.starting_link = None;
         if self.dialogs.open.is_none() {
@@ -5910,15 +5917,6 @@ impl RustGisApp {
             // with progress and Cancel; the project is put in place as it lands.
             if id == "project.open" {
                 return readjob::run(self, "project.open", params);
-            }
-            // Publishing to GeoLens exports the layer and talks to the server: on a thread of its
-            // own, with progress and Cancel, the connection's login opened first as the command
-            // opens it when it runs here.
-            if let Some(command) = ["share.analyzeGeoLens", "share.publishGeoLens"].into_iter().find(|c| *c == id) {
-                return self.dispatch_background_start(command, params, |app, command, params| {
-                    rustgis_engine::cmd::geolens::open_login(&mut app.session, &params)?;
-                    exportjob::start(app, command, params)
-                });
             }
             // The same writer the export dialogs use. Save offered to a download service and
             // conversion returning text need their inline answers. A map export waits inline
