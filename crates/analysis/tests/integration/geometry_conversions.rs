@@ -760,7 +760,9 @@ fn clip_and_erase_keep_the_heights_of_the_features_they_leave_whole() {
     tall(&mut l, Geometry::Polygon(vec![vec![square(1.0, 1.0, 1.0)]]), &z, None);
     let clockwise: Vec<Coord> = square(3.0, 3.0, 1.0).into_iter().rev().collect();
     tall(&mut l, Geometry::Polygon(vec![vec![clockwise]]), &z, None);
-    tall(&mut l, Geometry::Polygon(vec![vec![square(9.5, 1.0, 1.0)]]), &z, None);
+    // The cut isolates interpolation and polar loss. The whole rings above still have distinct end heights.
+    let cut_z = [1.0, 2.0, 3.0, 4.0, 1.0];
+    tall(&mut l, Geometry::Polygon(vec![vec![square(9.5, 1.0, 1.0)]]), &cut_z, None);
     tall(&mut l, Geometry::Polygon(vec![vec![square(20.0, 1.0, 1.0)]]), &z, None);
     let mut mask = Dataset::new("mask", GeometryType::Polygon, Vec::new());
     mask.push_next(Some(Geometry::Polygon(vec![vec![square(0.0, 0.0, 10.0)]])), Vec::new());
