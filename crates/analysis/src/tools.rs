@@ -14818,6 +14818,24 @@ mod tests {
     }
 
     #[test]
+    fn overlay_keeps_coincident_point_values_in_a_partial_feature() {
+        let c = Coord::new;
+        let g = Geometry::MultiPoint(vec![c(0.0, 0.0), c(4.0, 4.0), c(0.0, 0.0)]);
+        let mz = Zm::new(Some(vec![0.0, 8.0, -6.0]), Some(vec![12.0, 6.0, 8.0])).unwrap();
+        let mut points = Dataset::new("points", GeometryType::Point, vec![]);
+        points.push_next_shape(Some(Shape::with_zm(g, mz).unwrap()), vec![]);
+        let ring = vec![c(-1.0, -1.0), c(1.0, -1.0), c(1.0, 1.0), c(-1.0, 1.0), c(-1.0, -1.0)];
+        let mut mask = Dataset::new("mask", GeometryType::Polygon, vec![]);
+        mask.push_next(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        let map = Map(HashMap::from([("points".into(), points), ("mask".into(), mask)]));
+        let result = crate::run("clip", &map, &serde_json::json!({"input":"points", "clip":"mask"})).unwrap();
+        let Output::Layer(out) = result.output else { panic!("expected a vector layer") };
+        let values = out.features.zm(0).unwrap();
+        assert_eq!(values.z().unwrap(), [0.0, -6.0]);
+        assert_eq!(values.m().unwrap(), [12.0, 8.0]);
+    }
+
+    #[test]
     fn clip_counts_missing_dimension_at_mask_vertices() {
         let make = |name: &str, low, high, z, m| {
             let c = Coord::new;

@@ -342,13 +342,13 @@ impl Notices {
             crate::control::check()?;
             let (Some(zm), Some(g)) = (row.zm(), row.geometry()) else { continue };
             if whole.is_none() && vertices.is_empty() && (prefer_whole || rows.peek().is_none()) {
-                let place = heights::whole(&g, made);
+                let place = heights::retained_vertices(&g, made, tool)?;
                 if let Some(place) = place {
                     kept = [zm.z().is_some(), zm.m().is_some()];
                     dimensions = kept;
                     whole = Some(match place {
                         heights::Whole::Same => zm,
-                        heights::Whole::Rings(at) => Cow::Owned(heights::picked(&zm, &at, tool)?),
+                        heights::Whole::Vertices(at) => Cow::Owned(heights::picked(&zm, &at, tool)?),
                     });
                     continue;
                 }
