@@ -519,6 +519,22 @@ fn unrounded_geographic_line_centroids_keep_working_plane_values() {
 }
 
 #[test]
+fn unrounded_line_centroid_near_origin_keeps_values_from_distant_endpoints() {
+    let c = Coord::new;
+    let mut source = layer(GeometryType::Polyline);
+    source.ds.held_in = rustgis_data::raster::Crs::Epsg(3857);
+    let line = Geometry::Line(vec![vec![c(-10_000_000.0, -10_000_000.0), c(10_000_000.002, 10_000_000.001)]]);
+    tall(&mut source, line, &[0.0, 10.0], Some(&[20.0, 10.0]));
+    let result = run_with("featureToPoint", &source, json!({"location": "centroid"}));
+    let losses = zm_losses(&result);
+    assert!(matches!(&losses[..], [(LossCode::ApproximatedZm, text)] if text.contains("1 point(s)")), "{losses:?}");
+    let out = dataset(result);
+    let values = out.features.zm(0).unwrap();
+    assert!((values.z().unwrap()[0] - 5.0).abs() < 1e-9, "{values:?}");
+    assert!((values.m().unwrap()[0] - 15.0).abs() < 1e-9, "{values:?}");
+}
+
+#[test]
 fn unsplit_reconciles_ordinates_at_a_closed_chain_join() {
     let c = Coord::new;
     for seed in [f64::NAN, 3.0] {

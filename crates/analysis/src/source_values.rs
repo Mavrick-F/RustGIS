@@ -90,6 +90,47 @@ impl Window {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Precision {
+    Exact,
+    Overlay(f64),
+    ComputedPoint,
+}
+
+fn coordinate_roundoff(c: Coord) -> f64 {
+    4.0 * f64::EPSILON * c.x.abs().max(c.y.abs())
+}
+
+impl Precision {
+    fn search_radius(self, at: Coord) -> f64 {
+        match self {
+            Self::Exact => 0.0,
+            Self::Overlay(radius) => radius,
+            Self::ComputedPoint => coordinate_roundoff(at),
+        }
+    }
+
+    fn vertex_radius(self) -> f64 {
+        match self {
+            Self::Overlay(radius) => radius,
+            _ => 0.0,
+        }
+    }
+
+    fn on_edge(self, a: Coord, b: Coord, at: Coord) -> Option<(f64, f64)> {
+        match self {
+            Self::ComputedPoint => on_edge(a, b, at, 0.0).or_else(|| {
+                // The projection onto the edge can subtract coordinates much larger than
+                // the centroid, for example on a segment that crosses near the origin.
+                let roundoff = coordinate_roundoff(at).max(coordinate_roundoff(a)).max(coordinate_roundoff(b));
+                on_edge(a, b, at, roundoff)
+            }),
+            Self::Exact => on_edge(a, b, at, 0.0),
+            Self::Overlay(radius) => on_edge(a, b, at, radius),
+        }
+    }
+}
+
 struct Source {
     vertices: Vec<Vertex>,
     index: ExtentIndex,
@@ -178,10 +219,10 @@ impl Source {
         at: Coord,
         neighbors: [Option<Coord>; 2],
         coincident: bool,
-        (vertex_within, edge_within): (f64, f64),
+        precision: Precision,
         candidates: &mut Vec<usize>,
     ) -> Result<Placed, String> {
-        let query = Extent::from_points(at, at).padded(0.0, edge_within);
+        let query = Extent::from_points(at, at).padded(0.0, precision.search_radius(at));
         self.index.checked_candidates_into(&query, candidates)?;
         let mut placed = Placed::default();
         let mut best: Option<Match> = None;
@@ -192,7 +233,7 @@ impl Source {
             }
             let Some(v) = self.vertices.get(id).filter(|v| v.at.is_finite()) else { continue };
             let d = distance(v.at, at);
-            let matched = if d <= vertex_within {
+            let matched = if d <= precision.vertex_radius() {
                 let along = path_alignment(at, neighbors, v.at, v.adjacent, v.ring);
                 let coincident_loss = !coincident && v.coincident;
                 Match {
@@ -206,7 +247,7 @@ impl Source {
                 }
             } else {
                 let ([_, Some(b)], Some([b_z, b_m])) = (v.adjacent, v.next_values) else { continue };
-                let Some((d, t)) = on_edge(v.at, b, at, edge_within) else { continue };
+                let Some((d, t)) = precision.on_edge(v.at, b, at) else { continue };
                 let [a_z, a_m] = v.values;
                 let blend = |a: f64, b: f64| a * (1.0 - t) + b * t;
                 let along = path_alignment(at, neighbors, at, [Some(v.at), Some(b)], v.ring);
@@ -512,7 +553,11 @@ impl Notices {
         // Each overlay round moves each axis by at most half a step. Two rounds can move a
         // vertex by sqrt(2) steps. A preparatory union can also move the domain's bounds across
         // a grid-size threshold, so allow the step of the bounds padded by one original step.
-        let within = domain.map_or(0.0, overlay_tolerance);
+        let precision = if made_point.is_some() {
+            Precision::ComputedPoint
+        } else {
+            domain.map_or(Precision::Exact, |area| Precision::Overlay(overlay_tolerance(area)))
+        };
         let [z, m] = dimensions;
         let (old_z, old_m) = (whole.as_deref().and_then(Zm::z), whole.as_deref().and_then(Zm::m));
         let mut ordinal = 0;
@@ -538,10 +583,7 @@ impl Notices {
                     let candidates_at = positions.map(|pos| pos.and_then(|pos| part.get(pos)).map(|&p| project(p)));
                     let coincident = candidates_at.contains(&Some(at));
                     let neighbors = candidates_at.map(|p| p.filter(|p| p.is_finite() && *p != at));
-                    // A centroid calculated in the plane can be off its own edge by roundoff.
-                    // Still require exact XY when taking a vertex's value.
-                    let edge_within = made_point.map_or(within, |p| 4.0 * f64::EPSILON * p.x.abs().max(p.y.abs()));
-                    placed = source.locate(at, neighbors, coincident, (within, edge_within), &mut candidates)?;
+                    placed = source.locate(at, neighbors, coincident, precision, &mut candidates)?;
                 }
                 let mut interpolated = false;
                 let mut missing = false;
@@ -707,7 +749,7 @@ mod tests {
         let positions = records.iter().map(|v| v.at).collect::<Vec<_>>();
         assert_eq!(positions, [c(23.0, 23.0), c(24.0, 24.0)]);
         let source = Source::indexed(records, "Clip").unwrap();
-        let matched = source.locate(c(24.75, 24.75), [None; 2], false, (0.0, 0.0), &mut Vec::new()).unwrap();
+        let matched = source.locate(c(24.75, 24.75), [None; 2], false, Precision::Exact, &mut Vec::new()).unwrap();
         assert!((matched.values[0] - 24.75).abs() < 1e-10);
         assert!((matched.values[1] - 9975.25).abs() < 1e-10);
     }
