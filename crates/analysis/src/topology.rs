@@ -318,7 +318,7 @@ pub fn replacement_values(
     let previous = (source, prior);
     let (geometry, explicit) = shape.into_parts();
     let mut notices = crate::source_values::Notices::default();
-    let zm = notices.restore_replacement(&geometry, previous, explicit.as_ref(), "Edit")?;
+    let zm = notices.restore_replacement(&geometry, previous, explicit.as_ref(), "Edit")?.or(explicit);
     let any = |values: Option<&[f64]>| values.is_some_and(|values| values.iter().any(|v| v.is_finite()));
     match zm.filter(|zm| any(zm.z()) || any(zm.m())) {
         Some(zm) => {
@@ -328,6 +328,7 @@ pub fn replacement_values(
             Ok((shape, notices.losses("Edit").collect()))
         }
         // The command's normal write reports the whole row when all its values were lost.
+        None if notices.scratch_was_refused() => Ok((Shape::flat(geometry), notices.losses("Edit").collect())),
         None => Ok((Shape::flat(geometry), Vec::new())),
     }
 }
@@ -1690,6 +1691,30 @@ mod tests {
         let values = Zm::new(Some(vec![-3.0, 2.0, 9.0]), Some(vec![35.0, 20.0, 9.0])).unwrap();
         assert_eq!(out.zm(), Some(&values));
         assert!(matches!(&losses[..], [loss] if loss.code == LossCode::ApproximatedZm && loss.text.contains("1 point(s)")), "{losses:?}");
+    }
+
+    #[test]
+    fn replacement_keeps_explicit_values_when_the_prior_lookup_does_not_fit() {
+        use super::replacement_values;
+        use rustgis_data::loss::LossCode;
+        use rustgis_data::{Coord, Dataset, Geometry, GeometryType, Shape, Zm};
+
+        let c = |x| Coord::new(x, 0.0);
+        let mut input = Dataset::new("line", GeometryType::Polyline, vec![]);
+        let original = Geometry::Line(vec![vec![c(0.0), c(2.0), c(4.0)]]);
+        let prior = Zm::new(Some(vec![0.0, 2.0, 4.0]), Some(vec![10.0, 12.0, 14.0])).unwrap();
+        input.push_next_shape(Some(Shape::with_zm(original, prior).unwrap()), vec![]);
+        let edited = Geometry::Line(vec![vec![c(0.0), c(1.0), c(3.0)]]);
+        let supplied = Zm::new(Some(vec![42.0, f64::NAN, f64::NAN]), None).unwrap();
+        let edit = Shape::with_zm(edited.clone(), supplied.clone()).unwrap();
+        let (out, losses) =
+            rustgis_data::threads::within_share(1, 600, || replacement_values(edit, input.features.row(0).unwrap()).unwrap());
+        assert_eq!(out.geometry(), &edited);
+        assert_eq!(out.zm(), Some(&supplied));
+        assert!(
+            matches!(&losses[..], [loss] if loss.code == LossCode::DroppedZm && loss.text.contains("1 feature(s)") && loss.text.contains("memory planned")),
+            "{losses:?}"
+        );
     }
 
     /// The stretch of a line near an edge is what a walk along it finds.

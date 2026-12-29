@@ -2160,7 +2160,9 @@ fn replace_shape_own_given(s: &mut Session, id: u32, row: usize, shape: rustgis_
     l.touch_geometry();
     // Said before `apply`: a standalone rollback withdraws them, while a non-atomic plugin step
     // that keeps the write on failure keeps the notices.
-    super::edit::say_zm_drops(s, &drops, "Edit");
+    if !given.retained.iter().any(|notice| notice.code == rustgis_data::loss::LossCode::DroppedZm) {
+        super::edit::say_zm_drops(s, &drops, "Edit");
+    }
     say_inserted(s, given.inserted);
     for notice in given.retained {
         s.say(rustgis_data::loss::Note::loss(notice.code, notice.text));

@@ -615,6 +615,71 @@ fn dissolve_keeps_constant_ordinates_without_a_conflict() {
 }
 
 #[test]
+fn dissolve_counts_differing_values_within_one_input_row() {
+    let c = Coord::new;
+    let ab = vec![c(0.0, 0.0), c(10.0, 0.0)];
+    for (parts, values, expected, count) in [
+        (vec![vec![ab[0], ab[1], ab[0]]], vec![0.0, 10.0, 20.0], [0.0, 10.0], 1),
+        (vec![ab.clone(), ab.clone()], vec![1.0, 1.0, 50.0, 50.0], [1.0, 1.0], 2),
+        (vec![ab.clone(), ab.clone()], vec![1.0; 4], [1.0, 1.0], 0),
+    ] {
+        let mut source = layer(GeometryType::Polyline);
+        tall(&mut source, Geometry::Line(parts), &values, None);
+        let result = run("dissolve", &source);
+        let drops = result.losses.iter().filter(|loss| loss.code == LossCode::DroppedZm).collect::<Vec<_>>();
+        if count > 0 {
+            assert!(matches!(&drops[..], [drop] if drop.text.contains(&format!("{count} point(s) lost"))), "{drops:?}");
+        } else {
+            assert!(drops.is_empty(), "{drops:?}");
+        }
+        let out = dataset(result);
+        assert_eq!(out.features.zm(0).unwrap().z().unwrap(), expected);
+    }
+}
+
+#[test]
+fn envelope_counts_a_differing_value_at_one_corner() {
+    let c = Coord::new;
+    let corner = c(0.0, 0.0);
+    let mut source = layer(GeometryType::Polyline);
+    tall(&mut source, Geometry::Line(vec![vec![corner, c(2.0, 2.0), corner]]), &[1.0, 2.0, 50.0], None);
+    let result = run("featureEnvelopeToPolygon", &source);
+    let losses = zm_losses(&result);
+    assert!(matches!(&losses[..], [(LossCode::DroppedZm, notice)] if notice.contains("1 point(s) lost")), "{losses:?}");
+    let out = dataset(result);
+    let row = out.features.row(0).unwrap();
+    let mut ordinal = 0;
+    row.for_each_coord(|at| {
+        if at == corner {
+            assert_eq!(row.zm().unwrap().z().unwrap()[ordinal], 1.0);
+        }
+        ordinal += 1;
+    });
+}
+
+#[test]
+fn point_counts_differing_values_across_parts_and_coincident_multipoints() {
+    let c = Coord::new;
+    for (kind, geometry, values) in [
+        (
+            GeometryType::Polyline,
+            Geometry::Line(vec![vec![c(-1.0, 0.0), c(1.0, 0.0)], vec![c(0.0, -1.0), c(0.0, 1.0)]]),
+            vec![0.0, 0.0, 50.0, 50.0],
+        ),
+        (GeometryType::Point, Geometry::MultiPoint(vec![c(0.0, 0.0), c(0.0, 0.0)]), vec![0.0, 50.0]),
+    ] {
+        let mut source = layer(kind);
+        source.ds.held_in = rustgis_data::raster::Crs::Epsg(3857);
+        tall(&mut source, geometry, &values, None);
+        let result = run_with("featureToPoint", &source, json!({"location": "centroid"}));
+        let drops = result.losses.iter().filter(|loss| loss.code == LossCode::DroppedZm).collect::<Vec<_>>();
+        assert!(matches!(&drops[..], [drop] if drop.text.contains("1 point(s) lost")), "{drops:?}");
+        let out = dataset(result);
+        assert_eq!(out.features.zm(0).unwrap().z().unwrap(), [0.0]);
+    }
+}
+
+#[test]
 fn unrounded_dissolve_keeps_very_close_parallel_lines_separate() {
     let c = Coord::new;
     let mut source = layer(GeometryType::Polyline);
@@ -925,6 +990,86 @@ fn overlay_tools_keep_ordinate_ownership_without_a_shared_vertical_system() {
             assert_eq!(seen, expected, "{tool}: {input:?}, {mask:?}");
         }
     }
+}
+
+#[test]
+fn dissolve_finishes_when_ordinate_restoration_exceeds_scratch() {
+    let c = Coord::new;
+    let square = |x| Geometry::Polygon(vec![vec![vec![c(x, 0.0), c(x + 1.0, 0.0), c(x + 1.0, 1.0), c(x, 1.0), c(x, 0.0)]]]);
+    for (kind, first, second) in [
+        (GeometryType::Polygon, square(0.0), square(1.0)),
+        (
+            GeometryType::Polyline,
+            Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 0.0)]]),
+            Geometry::Line(vec![vec![c(1.0, 0.0), c(2.0, 0.0)]]),
+        ),
+    ] {
+        let mut flat = layer(kind);
+        let mut valued = layer(kind);
+        for geometry in [first, second] {
+            let n = geometry.coord_count();
+            flat.ds.push_next(Some(geometry.clone()), vec![Value::Null]);
+            tall(&mut valued, geometry, &vec![0.0; n], Some(&vec![-2.0; n]));
+        }
+        let reference = dataset(run("dissolve", &flat));
+        let restored = rustgis_data::threads::within_share(1, 64 * 1024, || run("dissolve", &valued));
+        assert!(restored.losses.iter().all(|l| l.code != LossCode::DroppedZm), "{:?}", restored.losses);
+        let restored = dataset(restored);
+        let ordinates = restored.features.zm(0).unwrap();
+        assert!(ordinates.z().unwrap().iter().all(|z| *z == 0.0));
+        assert!(ordinates.m().unwrap().iter().all(|m| *m == -2.0));
+        let limited = rustgis_data::threads::within_share(1, 600, || run("dissolve", &valued));
+        let losses = limited.losses.iter().filter(|l| l.code == LossCode::DroppedZm).collect::<Vec<_>>();
+        assert!(
+            matches!(&losses[..], [notice] if notice.text.contains("1 feature(s)") && notice.text.contains("memory planned")),
+            "{losses:?}"
+        );
+        let limited = dataset(limited);
+        assert_eq!(limited.features.geometry(0), reference.features.geometry(0));
+        assert!(limited.features.zm(0).is_none());
+    }
+}
+
+#[test]
+fn dissolve_with_many_interior_edges_keeps_the_outer_values_in_small_scratch() {
+    let c = Coord::new;
+    let mut source = layer(GeometryType::Polygon);
+    for row in 0..32 {
+        for column in 0..32 {
+            let (x, y) = (f64::from(column) * 0.01, f64::from(row) * 0.01);
+            let (right, top) = (f64::from(column + 1) * 0.01, f64::from(row + 1) * 0.01);
+            let ring = vec![c(x, y), c(right, y), c(right, top), c(x, top), c(x, y)];
+            tall(&mut source, Geometry::Polygon(vec![vec![ring]]), &[7.0; 5], Some(&[-2.0; 5]));
+        }
+    }
+    let full = run("dissolve", &source);
+    let limited = rustgis_data::threads::within_share(1, 256 * 1024, || run("dissolve", &source));
+    assert_eq!(zm_losses(&limited), zm_losses(&full));
+    let (full, limited) = (dataset(full), dataset(limited));
+    assert_eq!(limited.features.geometry(0), full.features.geometry(0));
+    assert_eq!(limited.features.zm(0), full.features.zm(0));
+    let values = limited.features.zm(0).unwrap();
+    assert!(values.z().unwrap().iter().all(|&z| z == 7.0));
+    assert!(values.m().unwrap().iter().all(|&m| m == -2.0));
+}
+
+#[test]
+fn intersect_finishes_when_ordinate_restoration_exceeds_scratch() {
+    let layers = OverlayLayers(overlay_square(0.0, 0.0, [Some(0.0), Some(-2.0)], None), overlay_square(2.0, 1.0, [None; 2], None));
+    let flat = OverlayLayers(overlay_square(0.0, 0.0, [None; 2], None), layers.1.clone());
+    let params = json!({"input":"input","overlay":"mask"});
+    let reference = dataset(rustgis_analysis::run("intersect", &flat, &params).unwrap());
+    let ok = rustgis_analysis::run("intersect", &layers, &params).unwrap();
+    assert!(ok.losses.iter().all(|l| !l.text.contains("memory planned")), "{:?}", ok.losses);
+    let limited = rustgis_data::threads::within_share(1, 600, || rustgis_analysis::run("intersect", &layers, &params)).unwrap();
+    let losses = limited.losses.iter().filter(|l| l.code == LossCode::DroppedZm).collect::<Vec<_>>();
+    assert!(
+        matches!(&losses[..], [notice] if notice.text.contains("1 feature(s)") && notice.text.contains("memory planned")),
+        "{losses:?}"
+    );
+    let limited = dataset(limited);
+    assert_eq!(limited.features.geometry(0), reference.features.geometry(0));
+    assert!(limited.features.zm(0).is_none());
 }
 
 /// Clip and Erase keep the heights of a feature they leave whole, its ring wound the other way or

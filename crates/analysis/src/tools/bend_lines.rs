@@ -26,6 +26,7 @@ struct Counts {
     /// New arc vertices with no input value.
     zm_missing: usize,
     zm_interpolated: usize,
+    zm_refused: usize,
     /// Copied: no length between the ends.
     flat: usize,
     /// Copied: an end missing or infinite, or an arc past a pole or too large to compute.
@@ -69,6 +70,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             total.unbent += counts.unbent;
             total.zm_missing += counts.zm_missing;
             total.zm_interpolated += counts.zm_interpolated;
+            total.zm_refused += counts.zm_refused;
             let shape = match geometry {
                 Some(g) => Some(g),
                 // As stored, its heights and measures too.
@@ -104,10 +106,18 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         });
     }
     r.losses.extend(crate::heights::Between { interpolated: total.zm_interpolated, missing: 0 }.loss(TOOL));
-    if total.zm_missing > 0 {
+    let missing = (total.zm_missing > 0).then(|| format!("{} new arc vertices have no source Z or M value", total.zm_missing));
+    let refused = (total.zm_refused > 0).then(|| {
+        format!(
+            "{} feature(s) could only keep their ends on new arcs in the memory planned. To keep more values, split long lines",
+            total.zm_refused
+        )
+    });
+    let reasons = missing.into_iter().chain(refused).collect::<Vec<_>>();
+    if !reasons.is_empty() {
         r.losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedZm,
-            text: format!("{TOOL}: {} new arc vertices have no source Z or M value", total.zm_missing),
+            text: format!("{TOOL}: {}", reasons.join("; ")),
         });
     }
     Ok(r)
@@ -250,7 +260,14 @@ fn bend_geometry(g: Option<&Geometry>, zm: Option<&Zm>, arc: Arc) -> Result<(Opt
                     counts.zm_interpolated += interpolated;
                     counts.zm_missing += missing;
                     values.take(Some(zm), start..start + 1, false, TOOL)?;
-                    values.take(Some(&picked), 1..arc.len() - 1, false, TOOL)?;
+                    if let Some(picked) = &picked {
+                        values.take(Some(picked), 1..arc.len() - 1, false, TOOL)?;
+                    } else {
+                        counts.zm_refused = 1;
+                        for _ in 0..arc.len().saturating_sub(2) {
+                            values.take_none(TOOL)?;
+                        }
+                    }
                     values.take(Some(zm), end - 1..end, false, TOOL)?;
                 }
                 (Some(arc), _) if part != arc => {
@@ -366,6 +383,23 @@ mod tests {
         let (out, _) = bend_geometry(Some(&line), Some(&zm), Arc { bulge: 0.2, vertices: 3 }).unwrap();
         let values = Zm::new(Some(vec![1.0, f64::NAN, 4.0]), Some(vec![11.0, f64::NAN, 44.0])).unwrap();
         assert_eq!(out.unwrap().zm(), Some(&values));
+    }
+
+    #[test]
+    fn a_bent_line_keeps_its_ends_when_the_source_lookup_does_not_fit() {
+        let geometry = Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(0.5, 0.1), Coord::new(1.0, 0.0)]]);
+        let zm = Zm::new(Some(vec![1.0, 2.0, 3.0]), Some(vec![5.0, 6.0, 7.0])).unwrap();
+        let arc = Arc { bulge: 0.2, vertices: 12 };
+        let (flat, _) = bend_geometry(Some(&geometry), None, arc).unwrap();
+        let (valued, counts) = rustgis_data::threads::within_share(1, 600, || bend_geometry(Some(&geometry), Some(&zm), arc).unwrap());
+        let (flat, valued) = (flat.unwrap(), valued.unwrap());
+        assert_eq!(flat.geometry(), valued.geometry());
+        let kept = valued.zm().unwrap();
+        for (values, ends) in [(kept.z().unwrap(), [1.0, 3.0]), (kept.m().unwrap(), [5.0, 7.0])] {
+            assert_eq!([values[0], values[11]], ends);
+            assert!(values[1..11].iter().all(|v| v.is_nan()));
+        }
+        assert_eq!(counts.zm_refused, 1);
     }
 
     #[test]
