@@ -166,9 +166,9 @@ Z (height) or M (measure) values were not kept.
 
 **Where you see it:** reading KML or DXF, or infinite ordinates in a WKT column, GeoJSON or TopoJSON positions with more numbers than a height, the irregular lines of LandXML, infinite values in a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table, the curves of a SQL Server table, and its geographies larger than a hemisphere, which its server makes straight without theirs, the measures of a File Geodatabase's multipatches or heights and measures there that can't be read, the measures of an ArcGIS layer read in GeoJSON (its server leaves them out), or shapes with curves read through GDAL (it leaves theirs out as it makes them straight); exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT holds both, GeoJSON and GeoParquet 1.1 heights only), or can't be told from no data there (below -1e38 in a Shapefile); a GeoJSON line with Z or M values given to Cut Polygon or Reshape (`edit.cutPolygon`, `edit.reshape`), or a geometry with numbers past the height given to Create Feature or Set Geometry (`edit.addFeature`, `edit.setGeometry`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, a Merge of polygons or with a feature that has none, or a shape brought back from an offline area; Cut Polygon or Reshape where vertices at one place had different values, of which one vertex's are kept.
 
-**What to do:** Keep the source file where heights or measures matter: only those of a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table, an ArcGIS layer, a CSV or workbook WKT column or a source read through GDAL or DuckDB, and the heights of GeoJSON and TopoJSON, are kept so far (not those of a SQL Server table's curves, or its geographies larger than a hemisphere, nor the measures and some heights of layers with curves read through GDAL). To export features with them, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT, or GeoJSON or GeoParquet 1.1 for heights alone.
-
 Overlay tools also report a new vertex where its source edges cannot supply a value, and a position where coincident source vertices with different values become one.
+
+**What to do:** Keep the source file where heights or measures matter: only those of a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table, an ArcGIS layer, a CSV or workbook WKT column or a source read through GDAL or DuckDB, and the heights of GeoJSON and TopoJSON, are kept so far (not those of a SQL Server table's curves, or its geographies larger than a hemisphere, nor the measures and some heights of layers with curves read through GDAL). To export features with them, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT, or GeoJSON or GeoParquet 1.1 for heights alone.
 
 ### `dropped.unreadable-z` { #dropped.unreadable-z }
 
@@ -863,11 +863,11 @@ Tables or views of a database file were left out because they have no geometry c
 
 ### `dropped.table-limit` { #dropped.table-limit }
 
-Tables of a database added together were left out because they didn't fit in memory beside those loaded before them.
+Tables of a database or a GeoPackage added together were left out because they didn't fit in memory beside those loaded before them.
 
-**Where you see it:** adding several tables of a PostGIS, MySQL, MariaDB or SQL Server database, or a DuckDB file, whose rows are loaded into memory.
+**Where you see it:** adding several tables of a PostGIS, MySQL, MariaDB or SQL Server database, a DuckDB file or a GeoPackage, whose rows are loaded into memory.
 
-**What to do:** Add a table left out by its name (`"layer"` in `layer.addDatabase` or `layer.addData`), read the tables in place with `"stream": true`, or raise the whole-read cap if one is set.
+**What to do:** Add a table left out by its name (`"layer"` in `layer.addDatabase` or `layer.addData`), read the tables in place with `"stream": true` (a GeoPackage's attribute tables and local engineering drawings are always copied), or raise the whole-read cap if one is set.
 
 ### `dropped.rock-hachures` { #dropped.rock-hachures }
 
