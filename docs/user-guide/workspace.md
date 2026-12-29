@@ -356,8 +356,10 @@ An explicit invalid bound drops that class with a notice. A unique value can com
 from a field or a simple concatenation such as `$feature.city + ", " + $feature.state`.
 Other expressions, marker artwork, labels, pop-ups, tables and raster layers are among
 the details reported in Messages. The returned `notes` give the layer, loss code and count.
-Editor and cache settings, inactive display filters and label classes with labelling
-switched off do not generate warnings. Check the result before saving. The original
+Editor and cache settings and inactive display filters do not generate warnings.
+Column aliases are applied when the field exists. Hidden columns and number
+formats are counted. Lab colours use the ICC D50 white point and colours outside
+sRGB are clipped with a notice. Check the result before saving. The original
 document is never changed.
 
 The reader accepts CIM 2 and 3 documents up to 8 MiB, less when memory is tight.

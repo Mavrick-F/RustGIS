@@ -50,7 +50,11 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
                 "layertype" => value.text() == "Operational",
                 "minscale" | "maxscale" | "referencescale" | "defaultrotation" | "defaultscale" => zero(),
                 "refreshrateunit" => matches!(owner.get("refreshRate").num(), None | Some(-1. | 0.)),
-                "labelclasses" => !owner.get("labelVisibility").enabled(),
+                "selectable" => true,
+                "timedisplay" if kind == "CIMMap" && value.kind() == "CIMMapTimeDisplay" => {
+                    !value.get("currentTimeExtent").present() && !value.get("timeValue").present() && !value.get("hasLiveData").is_true()
+                }
+                "studyareaspatialrel" => !owner.get("studyArea").present(),
                 "selectionsymbol" => !owner.get("useSelectionSymbol").enabled(),
                 "displayfilters" => !owner.get("enableDisplayFilters").enabled(),
                 "previousobservationscount" => !owner.get("showPreviousObservations").enabled(),
@@ -74,22 +78,37 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
             }
         }
         "CIMFeatureTable" | "FeatureTable" => match key {
+            "studyareaspatialrel" => !owner.get("studyArea").present(),
             "subtypevalue" => !owner.get("useSubtypeValue").enabled(),
             "usesubtypevalue" => off(),
-            "editable" | "selectrelateddata" | "displayfield" | "fielddescriptions" | "searchorder" | "islicenseddatasource" => true,
+            "editable" | "selectrelateddata" | "displayfield" | "searchorder" | "islicenseddatasource" => true,
             _ => false,
         },
+        "CIMFieldDescription" => match key {
+            "readonly" | "highlight" | "valueasratio" => off(),
+            "searchable" | "searchmode" => true,
+            _ => false,
+        },
+        // Explicit class symbols supply the ink. The ramp seeds new classes.
+        "CIMClassBreaksRenderer" | "CIMUniqueValueRenderer" => match key {
+            "heading" => true,
+            "colorramp" => value.kind().ends_with("ColorRamp") && (!owner.list("groups").is_empty() || !owner.list("breaks").is_empty()),
+            _ => false,
+        },
+        "CIMUniqueValueGroup" => key == "heading",
         "CIMSymbolReference" => match key {
             "symbolname" | "stylepath" => true,
             "mindistance" | "maxdistance" => zero(),
             _ => false,
         },
         "CIMSimpleRenderer" | "CIMUniqueValueClass" | "CIMClassBreak" => match key {
+            "editable" => true,
             "patch" => value.text() == "Default",
             "description" | "label" => value.text().is_empty(),
             _ => false,
         },
         "CIMPolygonSymbol" | "CIMLineSymbol" | "CIMPointSymbol" => match key {
+            "anglealignment" => value.text() == "Display",
             "thumbnailuri" => true,
             "userealworldsymbolsizes" => off(),
             _ => false,
@@ -98,6 +117,8 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
             "name"
             | "primitivename"
             | "colorlocked"
+            | "anchor3d"
+            | "height3d"
             | "linestyle3d"
             | "closecaps3d"
             | "anglex"
@@ -112,7 +133,7 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
             "rotateclockwise" => off() || owner.get("rotation").num() == Some(0.),
             "anchorpointunits" => !owner.get("anchorPoint").present(),
             "miterlimit" => owner.get("joinStyle").text() == "Round",
-            "capstyle" | "joinstyle" => value.text() == "Round",
+
             _ => false,
         },
         _ => false,

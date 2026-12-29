@@ -101,7 +101,7 @@ pub fn read_archive(
                         if !version.is_empty() && !matches!(version.split('.').next(), Some("2" | "3")) {
                             return Err("Unsupported ArcGIS Pro document version".into());
                         }
-                        let mut c = Coverage { name: part.name().into(), report, resources };
+                        let mut c = Coverage { reference_scale: false, name: part.name().into(), report, resources };
                         // Editor windows and defaults for new items do not change this map.
                         c.rest(
                             v,
@@ -192,7 +192,7 @@ pub fn read_archive(
     let key = choose(&maps, &order, selected)?;
     let (map, _) = index.remove(&key).ok_or("Missing map part")?;
     let mut project = Project::default();
-    let mut c = Coverage { name: map.name().into(), report, resources };
+    let mut c = Coverage { reference_scale: false, name: map.name().into(), report, resources };
     let mut todo = Vec::new();
     document::parse(&map.read(MAX_BYTES)?, |v| {
         let name = v.get("name").text();
