@@ -7348,6 +7348,8 @@ fn hostile_junk() -> Vec<Value> {
         json!({"kind": "legend", "element": 1, "patchShape": "x".repeat(5000)}),
         json!({"kind": "legend", "element": 1, "linePatch": [{"x": f64::MAX}]}),
         json!({"kind": "legend", "element": 1, "linePatch": "x".repeat(5000)}),
+        json!({"kind": "legend", "element": 1, "pointSymbols": "x".repeat(5000), "pointScale": 1e308}),
+        json!({"kind": "legend", "element": 1, "pointSymbols": [f64::MAX], "rowGap": -1e308}),
         json!({"kind": "legend", "element": 1, "wrapWidth": [{"x": f64::MAX}]}),
         json!({"kind": "legend", "element": 1, "wrapWidth": 1e308}),
         json!({"kind": "legend", "element": 1, "layerOrder": vec!["x".repeat(64); 1001]}),
@@ -7433,6 +7435,7 @@ fn hostile_skips(id: &str) -> bool {
                     | "time.export"
                     | "map.exportOrbit"
                     | "map.exportBlock"
+                    | "map.extractTiles"
                     | "share.exportLayer"
                     | "share.exportTable"
                     | "share.exportRaster"
@@ -9673,6 +9676,7 @@ fn a_legend_titled_past_its_box_says_the_rows_the_wrapped_title_takes() {
         show_counts: false,
         one_row: false,
         patch: (16.0, 9.0),
+        scaling: Default::default(),
         sizes: Default::default(),
         font: Default::default(),
         styles: Default::default(),
@@ -9804,6 +9808,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
+        scaling: Default::default(),
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
@@ -9869,6 +9874,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
+        scaling: Default::default(),
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
@@ -9961,6 +9967,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
+        scaling: Default::default(),
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
@@ -10044,6 +10051,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
+        scaling: Default::default(),
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
@@ -20468,39 +20476,6 @@ fn any_command_editing_a_streamed_layer_is_undone() {
     let _ = std::fs::remove_file(path);
 }
 
-/// A DuckDB result whose rows had Z or M values, which its conversion drops, says how many, once,
-/// and its layer keeps the loss for an export to say; one with x and y only says nothing (#1505).
-/// DuckDB isn't needed: the part is a GeoParquet file as DuckDB writes one.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn a_duckdb_result_says_the_z_and_m_values_it_dropped() {
-    use crate::cmd::layer::{add_converted, duckdb_parts};
-    use rustgis_data::source::{Family, duckdb};
-    let dir = std::env::temp_dir().join(format!("rustgis-duckdb-zm-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let json = r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10, 50]}}]}"#;
-    let (ds, _) = rustgis_data::io::read_bytes("part.geojson", json.as_bytes()).unwrap();
-    let origin =
-        |family| rustgis_map::source::DuckdbOrigin { sql: Some("SELECT 1".into()), database: None, table: None, crs: None, family };
-    for (zm, said) in [(2u64, true), (0, false)] {
-        let path = dir.join(format!("zm-{zm}.parquet"));
-        rustgis_data::io::write_path(&ds, &path).unwrap();
-        let mut s = Session::new(Project::default());
-        let parts = vec![duckdb::Part { path, family: Family::Points, count: 1, zm_dropped: zm }];
-        let parts = duckdb_parts(&mut s, "Trip", duckdb::Output { parts, ..Default::default() }, origin);
-        add_converted(&mut s, &json!({}), "the query", "DuckDB query", parts).unwrap();
-        let notes: Vec<_> = s.notices.iter().filter(|n| n.text.contains("Z or M")).collect();
-        if said {
-            assert_eq!(notes.len(), 1, "{notes:?}");
-            assert_eq!(notes[0].text, format!("Trip: {}", rustgis_data::zm_note(Some(2))));
-        } else {
-            assert!(notes.is_empty(), "{notes:?}");
-        }
-        assert_eq!(s.map().layers.first().map(|l| l.dataset.zm_dropped), Some(said));
-    }
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 /// A source split by geometry type is added polygons first, so its points end on top and none hides
 /// under its own polygons, whether DuckDB or GDAL split it (#1488). Neither program is needed: the
 /// parts use each program's conversion format: GeoParquet for DuckDB, FlatGeobuf for GDAL.
@@ -20529,8 +20504,7 @@ fn split_sources_keep_their_points_on_top() {
 
     // A DuckDB query.
     let mut s = Session::new(Project::default());
-    let parts =
-        Family::ALL.iter().map(|f| duckdb::Part { path: write("query", *f, "parquet"), family: *f, count: 1, zm_dropped: 0 }).collect();
+    let parts = Family::ALL.iter().map(|f| duckdb::Part { path: write("query", *f, "parquet"), family: *f, count: 1 }).collect();
     let origin =
         |family| rustgis_map::source::DuckdbOrigin { sql: Some("SELECT 1".into()), database: None, table: None, crs: None, family };
     let parts = duckdb_parts(&mut s, "Trip", duckdb::Output { parts, skipped: 0, other_family: 0 }, origin);
@@ -20555,9 +20529,7 @@ fn split_sources_keep_their_points_on_top() {
             family: Some(f),
             unprojected: false,
             in_lonlat: false,
-            zm_dropped: 0,
-            zm_unknown: false,
-            zm_declared: false,
+            lost: Default::default(),
         })
         .collect();
     let original = dir.join("file.gpx").display().to_string();
@@ -20567,7 +20539,7 @@ fn split_sources_keep_their_points_on_top() {
     assert!(!s.notices.iter().any(|n| n.text.contains("converted layer parts keep their generated names")), "no ignored name was supplied");
     let mut single = Session::new(Project::default());
     let output = duckdb::Output {
-        parts: vec![duckdb::Part { path: write("single", Family::Points, "parquet"), family: Family::Points, count: 1, zm_dropped: 0 }],
+        parts: vec![duckdb::Part { path: write("single", Family::Points, "parquet"), family: Family::Points, count: 1 }],
         skipped: 0,
         other_family: 0,
     };
@@ -24286,7 +24258,7 @@ fn geopackage_bytes_keeps_attribute_tables_when_feature_view_fails() {
          INSERT INTO owners VALUES (7, 'Ann');
          CREATE TABLE layer_styles (id INTEGER PRIMARY KEY, f_table_name TEXT);
          INSERT INTO layer_styles VALUES (1, 'places');
-         CREATE VIEW bad_attr AS SELECT name, owner_id FROM owners;
+         CREATE VIEW bad_attr AS SELECT name FROM missing;
          INSERT INTO gpkg_contents (table_name, data_type) VALUES
              ('owners', 'attributes'), ('layer_styles', 'attributes'), ('bad_attr', 'attributes');",
     )
@@ -24300,6 +24272,61 @@ fn geopackage_bytes_keeps_attribute_tables_when_feature_view_fails() {
     assert_eq!(zs.map().layers.len(), 1);
     assert_eq!(zs.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["owners"]);
     assert!(zs.notices.iter().any(|n| n.loss() == Some(LossCode::DroppedFeature) && n.text.contains("bad_attr")), "{:?}", zs.notices);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An attribute view without an integer key is added with its rows numbered, every column kept, from
+/// a file, an upload and a zip alike; one with a key is still told apart by it (#6292).
+#[test]
+fn geopackage_attribute_views_without_a_key_are_numbered() {
+    let dir = std::env::temp_dir().join(format!("rustgis-gpkg-keyless-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("all.gpkg");
+    world().run("share.exportLayer", &json!({"layer":"Cities", "path":path, "tableName":"places"})).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE parcels (id INTEGER PRIMARY KEY, land_use TEXT, owner INTEGER);
+         INSERT INTO parcels VALUES (4, 'farm', 1), (5, 'farm', 1), (6, 'home', 2);
+         CREATE VIEW use_totals AS SELECT land_use, count(*) AS parcels FROM parcels GROUP BY land_use;
+         CREATE VIEW per_owner AS SELECT owner, land_use FROM parcels;
+         CREATE VIEW same_rowid AS SELECT owner AS rowid, land_use FROM parcels;
+         CREATE VIEW keyed AS SELECT id, owner FROM parcels WHERE id > 4;
+         INSERT INTO gpkg_contents (table_name, data_type) VALUES
+             ('use_totals', 'attributes'), ('per_owner', 'attributes'), ('same_rowid', 'attributes'), ('keyed', 'attributes');",
+    )
+    .unwrap();
+    drop(conn);
+    let bytes = std::fs::read(&path).unwrap();
+    let zipped = dir.join("all.zip");
+    std::fs::write(&zipped, rustgis_data::zip::write(&[("all.gpkg".to_string(), bytes.clone())]).unwrap()).unwrap();
+    let check = |s: &Session, name: &str, fields: &[&str], ids: &[u64], from: &str| {
+        let ds = &s.project.tables.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("{from}: {name}: {:?}", s.notices)).dataset;
+        assert_eq!(ds.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), fields, "{from}: {name}");
+        assert_eq!(ds.features.rows().map(|r| r.id()).collect::<Vec<_>>(), ids, "{from}: {name}");
+    };
+    for from in ["file", "upload", "zip"] {
+        let mut s = Session::new(Project::default());
+        match from {
+            "upload" => {
+                let data = std::sync::Arc::new(bytes.clone());
+                crate::cmd::layer::add_source(&mut s, &json!({}), crate::cmd::layer::Origin::Bytes("all.gpkg", data), None).unwrap();
+            }
+            _ => {
+                s.run("layer.addData", &json!({"path": if from == "zip" { &zipped } else { &path }})).unwrap();
+            }
+        }
+        check(&s, "use_totals", &["land_use", "parcels"], &[1, 2], from);
+        check(&s, "per_owner", &["owner", "land_use"], &[1, 2, 3], from);
+        check(&s, "same_rowid", &["rowid", "land_use"], &[1, 2, 3], from);
+        check(&s, "keyed", &["id", "owner"], &[5, 6], from);
+        let totals = &s.project.tables.iter().find(|t| t.name == "use_totals").unwrap().dataset;
+        assert_eq!((totals.value(0, 0).to_string(), totals.value(0, 1).as_f64()), ("farm".to_string(), Some(2.0)), "{from}");
+        assert!(s.notices.iter().all(|n| n.loss().is_none()), "{from}: nothing is lost: {:?}", s.notices);
+    }
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path, "layer": "use_totals"})).unwrap();
+    check(&s, "use_totals", &["land_use", "parcels"], &[1, 2], "picked");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -24317,7 +24344,7 @@ fn geopackage_attribute_tables_and_views_are_added_as_standalone_tables() {
         "CREATE TABLE owners (owner_id INTEGER PRIMARY KEY, name TEXT);
          INSERT INTO owners VALUES (7, 'Ann'), (9, 'Bo');
          CREATE VIEW owner_names AS SELECT owner_id, name FROM owners WHERE owner_id > 7;
-         CREATE VIEW bad AS SELECT name, owner_id FROM owners;
+         CREATE VIEW bad AS SELECT name FROM missing;
          INSERT INTO gpkg_contents (table_name, data_type) VALUES
              ('owners', 'attributes'), ('owner_names', 'ATTRIBUTES'), ('bad', 'attributes');",
     )
@@ -24350,11 +24377,7 @@ fn geopackage_attribute_tables_and_views_are_added_as_standalone_tables() {
         assert_eq!((owners.value(0, 0).as_f64(), owners.value(1, 0).as_f64()), (Some(7.0), Some(9.0)));
         let lost: Vec<_> = s.notices.iter().filter(|n| n.text.contains("attribute table(s) not added")).collect();
         assert_eq!(lost.len(), 1, "bytes={bytes}: {:?}", s.notices);
-        assert!(
-            lost[0].text.contains("1 attribute table(s) not added: 'bad'") && lost[0].text.contains("Requirement 150"),
-            "{}",
-            lost[0].text
-        );
+        assert!(lost[0].text.contains("1 attribute table(s) not added: 'bad'") && lost[0].text.contains("missing"), "{}", lost[0].text);
         assert_eq!(lost[0].loss(), Some(LossCode::DroppedFeature));
 
         // One by name, whatever its case: a table and no layer, under the name given.
@@ -24383,7 +24406,7 @@ fn geopackage_attribute_tables_and_views_are_added_as_standalone_tables() {
     assert_eq!((s.map().layers.len(), tables(&s).len()), (0, 0), "one Undo takes a whole add away");
     // Picked by name, one that can't be read is the error.
     let error = s.run("layer.addData", &json!({"path": path, "layer": "bad"})).unwrap_err().to_string();
-    assert!(error.contains("Requirement 150"), "{error}");
+    assert!(error.contains("missing"), "{error}");
     let error = s.run("layer.addData", &json!({"path": path, "layer": "nope"})).unwrap_err().to_string();
     assert!(error.contains("no feature, raster or attribute table 'nope' (tables: A, bad, owner_names, owners)"), "{error}");
     // Nothing but attribute tables, with and without the geometry catalog.
@@ -24497,6 +24520,102 @@ fn minimal_f32_tiff(w: u32, h: u32, pixels: &[f32]) -> Vec<u8> {
         out.extend_from_slice(&p.to_le_bytes());
     }
     out
+}
+
+/// The raster tables of a GeoPackage in a zip aren't read there: they are counted and named, once,
+/// and a pick of one says why it isn't there (#6151).
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_zipped_geopackages_raster_tables_are_said() {
+    use rustgis_data::loss::LossCode;
+    let dir = std::env::temp_dir().join(format!("rustgis-gpkg-zip-rasters-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let zip = |name: &str, inner: &std::path::Path| {
+        let path = dir.join(name);
+        std::fs::write(&path, rustgis_data::zip::write(&[("in.gpkg".to_string(), std::fs::read(inner).unwrap())]).unwrap()).unwrap();
+        path
+    };
+    let inner = dir.join("in.gpkg");
+    world().run("share.exportLayer", &json!({"layer":"Cities", "path":inner, "tableName":"pts"})).unwrap();
+    let plain = zip("plain.zip", &inner);
+    let conn = rusqlite::Connection::open(&inner).unwrap();
+    add_gpkg_raster_table(&conn, "dem", None, &[]);
+    add_gpkg_raster_table(&conn, "slope", None, &[]);
+    drop(conn);
+    let mixed = zip("mixed.zip", &inner);
+    let only = dir.join("only.gpkg");
+    let conn = rusqlite::Connection::open(&only).unwrap();
+    add_gpkg_raster_table(&conn, "dem", None, &[]);
+    drop(conn);
+    let zip_of = |name: &str, files: &[(&str, &std::path::Path)]| {
+        let path = dir.join(name);
+        let files: Vec<_> = files.iter().map(|(n, p)| (n.to_string(), std::fs::read(p).unwrap())).collect();
+        std::fs::write(&path, rustgis_data::zip::write(&files).unwrap()).unwrap();
+        path
+    };
+    let csv = dir.join("a.csv");
+    std::fs::write(&csv, "name,n\na,1\nb,2\n").unwrap();
+    let beside = zip_of("beside.zip", &[("a.csv", &csv), ("in.gpkg", &only)]);
+    let two = zip_of("two.zip", &[("north/in.gpkg", &inner), ("south/in.gpkg", &only)]);
+    let only = zip("only.zip", &only);
+    let said = "raster tables of in.gpkg not added ('dem', 'slope'): unzip it and add in.gpkg by itself";
+    for bytes in [false, true] {
+        let add = |path: &std::path::Path, layer: Option<&str>| {
+            let mut s = Session::new(Project::default());
+            let mut p = layer.map_or(json!({}), |l| json!({"layer": l}));
+            let done = if bytes {
+                p["fileName"] = json!(path.file_name().unwrap().to_str().unwrap());
+                p["data"] = json!(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, std::fs::read(path).unwrap()));
+                s.run("layer.addDataBytes", &p)
+            } else {
+                p["path"] = json!(path);
+                s.run("layer.addData", &p)
+            };
+            (s, done.map_err(|e| e.to_string()))
+        };
+        let (s, done) = add(&mixed, None);
+        done.unwrap();
+        assert_eq!(s.map().layers.len(), 1, "bytes={bytes}");
+        let lost: Vec<_> = s.notices.iter().filter(|n| n.text.contains("raster table")).collect();
+        assert_eq!(lost.len(), 1, "bytes={bytes}: {:?}", s.notices);
+        assert!(lost[0].text.contains(&format!("2 {said}")) && lost[0].loss() == Some(LossCode::DroppedFeature), "{:?}", lost[0]);
+
+        let (s, done) = add(&plain, None);
+        done.unwrap();
+        assert!(s.notices.iter().all(|n| n.loss().is_none()), "bytes={bytes}: {:?}", s.notices);
+
+        // The table picked was found: the others were left out on purpose.
+        let (s, done) = add(&mixed, Some("pts"));
+        done.unwrap();
+        assert!(s.notices.iter().all(|n| !n.text.contains("raster table")), "bytes={bytes}: {:?}", s.notices);
+
+        let error = add(&mixed, Some("dem")).1.unwrap_err();
+        assert!(error.contains("no layer 'dem' (layers: pts)") && error.contains(said), "bytes={bytes}: {error}");
+        for pick in [None, Some("dem")] {
+            let error = add(&only, pick).1.unwrap_err();
+            assert!(error.contains("1 raster table of in.gpkg not added ('dem')"), "bytes={bytes}: {error}");
+        }
+
+        // Beside another file that is read: the loss keeps its code.
+        let (s, done) = add(&beside, None);
+        done.unwrap();
+        let lost: Vec<_> = s.notices.iter().filter(|n| n.text.contains("raster table")).collect();
+        assert_eq!(lost.len(), 1, "bytes={bytes}: {:?}", s.notices);
+        assert_eq!(lost[0].loss(), Some(LossCode::DroppedFeature), "bytes={bytes}");
+
+        // Each GeoPackage is named by its path in the zip, and none when another holds the pick.
+        let (s, done) = add(&two, None);
+        done.unwrap();
+        for folder in ["north", "south"] {
+            let said = format!("of {folder}/in.gpkg not added");
+            assert!(s.notices.iter().any(|n| n.text.contains(&said)), "bytes={bytes}: {:?}", s.notices);
+        }
+        let (s, done) = add(&two, Some("pts"));
+        done.unwrap();
+        assert!(s.notices.iter().all(|n| !n.text.contains("raster table")), "bytes={bytes}: {:?}", s.notices);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Adds a 4 × 4 single-tile GeoPackage raster table (`tiles` when `coverage` is `None`, or
@@ -27127,6 +27246,26 @@ fn geocoding_skips_addresses_too_long_for_the_server() {
 /// the base address and the count of bytes sent.
 pub(crate) fn serve_ranges(body: Vec<u8>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     serve_file(body, true)
+}
+
+/// A large, unselected western tile makes a whole-file read observable.
+fn extract_fixture() -> Vec<u8> {
+    use crate::render::rustgis_tiles::pmtiles::{self, NewArchive, TileType};
+    let archive = NewArchive {
+        tile_type: TileType::Png,
+        gzipped_tiles: false,
+        bounds: [-180.0, -85.0, 180.0, 85.0],
+        metadata: json!({"attribution":"Survey"}),
+    };
+    let png = crate::render::Pixmap::new(4, 4).unwrap().encode_png().unwrap();
+    pmtiles::write(vec![(1, 0, 0, vec![2; 64 << 10]), (1, 1, 0, png)], &archive).unwrap()
+}
+
+fn extract_session(mut s: Session, url: &str) -> Session {
+    // A catalog entry does not fetch the header to frame the map on Add.
+    // The requests counted here are only those made by the extract.
+    s.run("map.addTiles", &json!({"id":"atlas","name":"Atlas","url":format!("{url}/world.pmtiles")})).unwrap();
+    s
 }
 
 /// [`serve_ranges`], or (`ranges` false) a server that ignores `Range` and answers every request
@@ -43350,11 +43489,8 @@ fn a_duckdb_files_tables_converted_ahead_land_as_the_inline_add() {
     let mut s = world();
     rustgis_data::io::write_path(&s.map().layer_by_name("Cities").unwrap().dataset, &cache).unwrap();
     let table = |name: &str| duckdb::Table { schema: "main".into(), name: name.into() };
-    let out = duckdb::Output {
-        parts: vec![duckdb::Part { path: cache.clone(), family: Family::Points, count: 1, zm_dropped: 0 }],
-        skipped: 0,
-        other_family: 0,
-    };
+    let out =
+        duckdb::Output { parts: vec![duckdb::Part { path: cache.clone(), family: Family::Points, count: 1 }], skipped: 0, other_family: 0 };
     // What the read's own thread noted of coordinate systems comes with it.
     let system = |name: &str| (name.to_string(), name.to_string());
     // The rows read of it ahead: fewer than the file holds, to tell which were added.
@@ -43433,11 +43569,8 @@ fn add_data_lands_a_duckdb_files_tables_converted_ahead() {
     // One the command refuses isn't converted: `fields`, or `columns`, are for Parquet files.
     assert!(add_data_ahead(&json!({"path": path, "fields": ["name"]}), false).is_none());
     assert!(add_data_ahead(&json!({"path": path, "columns": ["name"]}), false).is_none());
-    let out = duckdb::Output {
-        parts: vec![duckdb::Part { path: cache.clone(), family: Family::Points, count: 1, zm_dropped: 0 }],
-        skipped: 0,
-        other_family: 0,
-    };
+    let out =
+        duckdb::Output { parts: vec![duckdb::Part { path: cache.clone(), family: Family::Points, count: 1 }], skipped: 0, other_family: 0 };
     let table = duckdb::Table { schema: "main".into(), name: "cities".into() };
     let converted: Result<ConvertedFile, String> = Ok(ConvertedFile {
         stamp: None,
@@ -43475,7 +43608,7 @@ fn session_log_duckdb_inputs_exclude_conversion_cache() {
     let added = s
         .command_epilogue("layer.addSql", &params, |s| {
             let out = duckdb::Output {
-                parts: vec![duckdb::Part { path: cache.clone(), family: Family::Points, count: 1, zm_dropped: 0 }],
+                parts: vec![duckdb::Part { path: cache.clone(), family: Family::Points, count: 1 }],
                 skipped: 0,
                 other_family: 0,
             };
