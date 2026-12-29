@@ -563,6 +563,9 @@ fn clip_and_erase_keep_the_heights_of_the_features_they_leave_whole() {
         let c = Coord::new;
         vec![c(x, y), c(x + d, y), c(x + d, y + d), c(x, y + d), c(x, y)]
     };
+    let dropped = |r: &ToolResult| r.losses.iter().filter(|l| l.code == LossCode::DroppedZm).map(|l| l.text.clone()).collect::<Vec<_>>();
+    let interpolated =
+        |r: &ToolResult| r.losses.iter().filter(|l| l.code == LossCode::ApproximatedZm).map(|l| l.text.clone()).collect::<Vec<_>>();
     let mut l = layer(GeometryType::Polygon);
     let z = [1.0, 2.0, 3.0, 4.0, 1.5];
     // Inside the mask, the second clockwise; across its edge; and outside it.
@@ -579,14 +582,16 @@ fn clip_and_erase_keep_the_heights_of_the_features_they_leave_whole() {
     tall(&mut polar, Geometry::Polygon(vec![vec![parallel]]), &z, None);
     for (tool, by, pieced) in [("clip", "clip", false), ("clip", "clip", true), ("erase", "erase", false)] {
         let inputs = Two(polar.ds.clone(), mask.clone(), pieced);
-        let said = drops(&rustgis_analysis::run(tool, &inputs, &json!({"input": "input", by: "mask"})).unwrap());
+        let r = rustgis_analysis::run(tool, &inputs, &json!({"input": "input", by: "mask"})).unwrap();
+        let said = dropped(&r);
+        assert!(matches!(&interpolated(&r)[..], [text] if text.contains("2 point(s)")), "{tool} {pieced}: {:?}", r.losses);
         assert_eq!(said.len(), 1, "{tool} {pieced}: {said:?}");
         assert!(said[0].contains("1 feature(s) had Z or M values"), "{tool} {pieced}: {said:?}");
         assert!(said[0].contains("a pole"), "{tool} {pieced}: {said:?}");
     }
     let inputs = Two(l.ds, mask, false);
     let r = rustgis_analysis::run("clip", &inputs, &json!({"input": "input", "clip": "mask"})).unwrap();
-    let said = drops(&r);
+    let said = dropped(&r);
     assert!(said.is_empty(), "{said:?}");
     let ds = dataset(r);
     let turned: Vec<f64> = z.iter().rev().copied().collect();
@@ -594,11 +599,39 @@ fn clip_and_erase_keep_the_heights_of_the_features_they_leave_whole() {
     assert_eq!(&kept[..2], [Some(z.to_vec()), Some(turned)]);
     assert!(kept[2].as_ref().unwrap().iter().all(|z| z.is_finite()));
     let r = rustgis_analysis::run("erase", &inputs, &json!({"input": "input", "erase": "mask"})).unwrap();
-    let said = drops(&r);
+    let said = dropped(&r);
     assert!(said.is_empty(), "{said:?}");
     let kept = heights(&dataset(r));
     assert!(kept[0].as_ref().unwrap().iter().all(|z| z.is_finite()));
     assert_eq!(kept[1], Some(z.to_vec()));
+
+    // A mask wholly inside the input supplies its own ordinates only in a shared recorded
+    // vertical system. No part of its boundary belongs to the input polygon.
+    let mut input = layer(GeometryType::Polygon);
+    tall(&mut input, Geometry::Polygon(vec![vec![square(1.0, 1.0, 4.0)]]), &[20.0; 5], Some(&[30.0; 5]));
+    let mut mask = layer(GeometryType::Polygon);
+    tall(&mut mask, Geometry::Polygon(vec![vec![square(2.0, 2.0, 1.0)]]), &[-2.0; 5], Some(&[7.0; 5]));
+    let vertical = CrsBlock::vertical(NAVD88).unwrap();
+    input.ds.crs_block = Some(vertical.clone());
+    let params = json!({"input": "input", "clip": "mask"});
+    for shared in [false, true] {
+        mask.ds.crs_block = Some(if shared { vertical.clone() } else { CrsBlock::unknown() });
+        let r = rustgis_analysis::run("clip", &Two(input.ds.clone(), mask.ds.clone(), false), &params).unwrap();
+        if shared {
+            assert!(dropped(&r).is_empty(), "{:?}", r.losses);
+        } else {
+            assert!(matches!(&dropped(&r)[..], [text] if text.contains("5 point(s)")), "{:?}", r.losses);
+        }
+        let out = dataset(r);
+        let zm = out.features.zm(0).unwrap();
+        if shared {
+            assert_eq!(zm.z().unwrap(), [-2.0; 5]);
+            assert_eq!(zm.m().unwrap(), [7.0; 5]);
+            assert_eq!(out.crs_block.as_ref(), Some(&vertical));
+        } else {
+            assert!(zm.z().unwrap().iter().chain(zm.m().unwrap()).all(|v| v.is_nan()));
+        }
+    }
 }
 
 /// Hulls made on several threads each have the heights of their own feature (#5811).
