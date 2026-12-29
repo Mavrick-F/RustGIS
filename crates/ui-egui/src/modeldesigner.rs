@@ -499,6 +499,7 @@ fn run_model(app: &mut RustGisApp) {
     app.mb.log.clear();
     #[cfg(not(target_arch = "wasm32"))]
     let mut inputs = Vec::new();
+    // Only desktop queues a run and needs the names and identities again at landing.
     if let Err(warning) = app.mb.bindings.check_run(&app.mb.graph, &app.session, |_name, _layer| {
         #[cfg(not(target_arch = "wasm32"))]
         inputs.push((_name.to_owned(), _layer));
@@ -2985,7 +2986,7 @@ mod tests {
         }
     }
 
-    fn renamed_buffer(duplicate_first: bool) -> RustGisApp {
+    fn cities_buffer(duplicate_first: bool) -> RustGisApp {
         let mut app = places_model();
         // Exercise both first-match orders, independent of sample layer order.
         app.session.map_mut().layers.sort_by_key(|l| (l.name == "Rivers") != duplicate_first);
@@ -2994,6 +2995,11 @@ mod tests {
         let buffer = app.mb.add(&Add::Tool("buffer"), pos2(220.0, 0.0));
         app.mb.connect(&input, &buffer, "input", false).unwrap();
         keep_result(&mut app.mb, &buffer);
+        app
+    }
+
+    fn renamed_buffer(duplicate_first: bool) -> RustGisApp {
+        let mut app = cities_buffer(duplicate_first);
         app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
         app
     }
@@ -3103,17 +3109,25 @@ mod tests {
 
     #[test]
     fn renamed_inputs_reject_a_replacement_before_run_and_at_landing() {
-        let mut app = renamed_buffer(false);
+        check_replacement(renamed_buffer(false), "Towns");
+    }
+
+    #[test]
+    fn unrenamed_inputs_reject_a_replacement_before_run_and_at_landing() {
+        check_replacement(cities_buffer(false), "Cities");
+    }
+
+    fn check_replacement(mut app: RustGisApp, name: &str) {
         follow_layer_renames(&mut app);
         let replace = |app: &mut RustGisApp, source: &str| {
-            app.session.run("layer.remove", &json!({"layer":"Towns"})).unwrap();
-            app.session.run("layer.rename", &json!({"layer":source,"name":"Towns"})).unwrap();
+            app.session.run("layer.remove", &json!({"layer":name})).unwrap();
+            app.session.run("layer.rename", &json!({"layer":source,"name":name})).unwrap();
         };
         replace(&mut app, "Rivers");
         follow_layer_renames(&mut app);
         run_model(&mut app);
         assert!(app.mb.log.iter().any(|(line, _)| line.contains("selected layer changed")), "{:?}", app.mb.log);
-        pick_input(&mut app, 0, "Towns".into());
+        pick_input(&mut app, 0, name.into());
         app.reads_off_frame = true;
         run_model(&mut app);
         assert!(app.mb.waiting);

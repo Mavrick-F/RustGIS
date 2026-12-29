@@ -14,7 +14,9 @@ enum RenamedInput {
 
 #[derive(Clone, Default)]
 pub(super) struct NodeBindings {
+    /// Input node IDs whose layer disappeared without a confirmed rename.
     layers: HashSet<String>,
+    /// Input node IDs that named a standalone table when it disappeared.
     tables: HashSet<String>,
     /// Automatically renamed inputs still need a choice if several maps offer the name.
     /// A reselected name confirms only this live map and layer.
@@ -480,7 +482,11 @@ impl Bindings {
     pub(super) fn check_run(&self, graph: &ModelGraph, session: &Session, mut record: impl FnMut(&str, u64)) -> Result<(), String> {
         // The saved name can be correct even when another map has since taken it.
         for node in &graph.nodes {
-            let Some(binding) = self.nodes.renamed.get(&node.id) else { continue };
+            let binding = match self.nodes.renamed.get(&node.id) {
+                Some(binding) => binding,
+                None if self.nodes.layers.contains(&node.id) => &RenamedInput::NeedsSelection,
+                None => continue,
+            };
             let Some(name) = node.layer.as_deref().map(str::trim) else { continue };
             let selected = selected_layer(session, name);
             let changed = match binding {
@@ -504,28 +510,28 @@ impl Bindings {
 
     pub(super) fn pick(&self, session: &Session, node: &ModelNode, name: String) -> Result<Option<Pick>, String> {
         let missing = &self.nodes;
-        let renamed =
-            missing.renamed.contains_key(&node.id) && node.layer.as_deref().is_some_and(|old| old.trim().eq_ignore_ascii_case(&name));
+        let confirm = (missing.renamed.contains_key(&node.id) || missing.layers.contains(&node.id))
+            && node.layer.as_deref().is_some_and(|old| old.trim().eq_ignore_ascii_case(&name));
         let mut confirmation = None;
         if session.map().layers.iter().filter(|l| l.name.eq_ignore_ascii_case(&name)).nth(1).is_some()
             || (rustgis_engine::project::find_table(&session.project.tables, &name).is_some()
                 && session.map().layer_by_name(&name).is_some())
         {
-            return Err(input_recovery(session, &name, renamed));
+            return Err(input_recovery(session, &name, confirm));
         }
-        if renamed || node.layer.as_ref() == Some(&name) {
+        if confirm || node.layer.as_ref() == Some(&name) {
             // Reselecting a unique layer can settle a previously missing binding.
-            if !(renamed || missing.tables.contains(&node.id) || missing.layers.contains(&node.id)) {
+            if !(confirm || missing.tables.contains(&node.id)) {
                 return Ok(None);
             }
-            let unique = if renamed {
+            let unique = if confirm {
                 confirmation = selected_layer(session, &name);
                 confirmation.is_some()
             } else {
                 session.project.maps.iter().flat_map(|m| &m.layers).filter(|l| l.name.eq_ignore_ascii_case(&name)).count() == 1
             };
             if !unique || rustgis_engine::project::find_table(&session.project.tables, &name).is_some() {
-                return Err(input_recovery(session, &name, renamed));
+                return Err(input_recovery(session, &name, confirm));
             }
         }
         Ok(Some(Pick { name, confirmation }))
