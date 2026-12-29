@@ -175,6 +175,26 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
         }
         if let Some(geometry) = shape {
             let zm = if has_values {
+                let mut dimensions = [false; 2];
+                for &row in &records {
+                    if pace.stop(1) {
+                        return Err(crate::control::Cancelled.into());
+                    }
+                    if let Some(zm) = ds.features.zm(row) {
+                        dimensions[0] |= zm.z().is_some();
+                        dimensions[1] |= zm.m().is_some();
+                    }
+                    if dimensions == [true; 2] {
+                        break;
+                    }
+                }
+                let lists = dimensions.into_iter().filter(|active| *active).count();
+                let storage = crate::heights::bytes_for_dimensions(lists, geometry.coord_count());
+                let bytes = retained_bytes.saturating_add(usize::try_from(storage).unwrap_or(usize::MAX));
+                if bytes > budget {
+                    return Err(memory_budget_error(bytes, budget));
+                }
+                retained_bytes = bytes;
                 records.sort_unstable();
                 heights.restore_unrounded(
                     &geometry,
@@ -185,11 +205,6 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
             } else {
                 None
             };
-            retained_bytes = retained_bytes
-                .saturating_add(usize::try_from(crate::heights::bytes(zm.as_ref(), geometry.coord_count())).unwrap_or(usize::MAX));
-            if retained_bytes > budget {
-                return Err(memory_budget_error(retained_bytes, budget));
-            }
             out.try_push_next_shape(crate::heights::shape(geometry, zm, "Dissolve")?, attrs)
                 .map_err(|e| crate::heights::no_memory("Dissolve", &e))?;
         } else {

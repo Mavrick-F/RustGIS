@@ -501,6 +501,51 @@ fn simplify_keeps_the_height_of_each_vertex_it_keeps() {
 }
 
 #[test]
+fn unrounded_geographic_line_centroids_keep_working_plane_values() {
+    let c = Coord::new;
+    let mut source = layer(GeometryType::Polyline);
+    for end_y in [0.0, 1.0] {
+        tall(&mut source, Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, end_y)]]), &[0.0, 10.0], Some(&[20.0, 10.0]));
+    }
+    let result = run_with("featureToPoint", &source, json!({"location": "centroid"}));
+    let losses = zm_losses(&result);
+    assert!(matches!(&losses[..], [(LossCode::ApproximatedZm, text)] if text.contains("2 point(s)")), "{losses:?}");
+    let out = dataset(result);
+    for row in out.features.rows() {
+        let values = row.zm().unwrap();
+        assert!((values.z().unwrap()[0] - 5.0).abs() < 1e-9, "{values:?}");
+        assert!((values.m().unwrap()[0] - 15.0).abs() < 1e-9, "{values:?}");
+    }
+}
+
+#[test]
+fn unsplit_reconciles_ordinates_at_a_closed_chain_join() {
+    let c = Coord::new;
+    for seed in [f64::NAN, 3.0] {
+        let mut source = layer(GeometryType::Polyline);
+        for (from, to, z, m) in [
+            (c(0.0, 0.0), c(1.0, 0.0), [seed, 1.0], [30.0, 20.0]),
+            (c(1.0, 0.0), c(1.0, 1.0), [1.0, 2.0], [20.0, 10.0]),
+            (c(1.0, 1.0), c(0.0, 0.0), [2.0, 6.0], [10.0, 30.0]),
+        ] {
+            tall(&mut source, Geometry::Line(vec![vec![from, to]]), &z, Some(&m));
+        }
+        let result = run("unsplitLine", &source);
+        let losses = zm_losses(&result);
+        if seed.is_nan() {
+            assert!(losses.is_empty(), "{losses:?}");
+        } else {
+            assert!(matches!(&losses[..], [(LossCode::DroppedZm, text)] if text.contains("1 end(s)")), "{losses:?}");
+        }
+        let out = dataset(result);
+        let values = out.features.zm(0).unwrap();
+        let end = if seed.is_nan() { 6.0 } else { seed };
+        assert_eq!(values.z().unwrap(), [end, 1.0, 2.0, end]);
+        assert_eq!(values.m().unwrap(), [30.0, 20.0, 10.0, 30.0]);
+    }
+}
+
+#[test]
 fn unrounded_envelope_leaves_nearby_corners_empty() {
     let c = Coord::new;
     let mut source = layer(GeometryType::Point);

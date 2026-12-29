@@ -574,6 +574,15 @@ struct Joined {
 }
 
 impl Joined {
+    fn reconcile(&mut self, a: ((usize, usize), [f64; 2]), b: ((usize, usize), [f64; 2])) -> [f64; 2] {
+        let (first, second) = if a.0 <= b.0 { (a.1, b.1) } else { (b.1, a.1) };
+        self.differ += usize::from(first.iter().zip(second).any(|(a, b)| a.is_finite() && b.is_finite() && *a != b));
+        let choose = |a: f64, b: f64| if a.is_finite() { a } else { b };
+        let [az, am] = first;
+        let [bz, bm] = second;
+        [choose(az, bz), choose(am, bm)]
+    }
+
     /// Takes the values of each part in traversal order. Where two ends are now one, the first
     /// input row providing each value wins, even when the chain started at the other end.
     fn shape(
@@ -587,32 +596,43 @@ impl Joined {
         if ordered.is_empty() {
             return Ok(Shape::flat(line));
         }
+        let closed = chain.len() > 1 && matches!(&line, Geometry::Line(parts) if parts.first().is_some_and(|p| p.first() == p.last()));
         let chain = || chain.iter().filter_map(|&(id, reverse)| edges.get(id).map(|edge| (id, edge, reverse)));
+        let indices = |edge: &Edge<'_>, reverse| {
+            let last = edge.at + edge.part.len().saturating_sub(1);
+            if reverse { (last, edge.at) } else { (edge.at, last) }
+        };
+        let order = |id, edge: &Edge<'_>| (ordered.get(&id).copied().unwrap_or(usize::MAX), edge.at);
         let has = |has: fn(&Zm) -> Option<&[f64]>| chain().any(|(_, edge, _)| edge.row.zm().as_deref().and_then(has).is_some());
         let (z, m) = (has(Zm::z), has(Zm::m));
         if !z && !m {
             return Ok(Shape::flat(line));
         }
+        let closure = if closed {
+            let mut ends = chain();
+            if let (Some((first_id, first, reverse_first)), Some((last_id, last, reverse_last))) = (ends.next(), ends.next_back()) {
+                let (start, _) = indices(first, reverse_first);
+                let (_, stop) = indices(last, reverse_last);
+                Some(self.reconcile(
+                    (order(first_id, first), Edge::values(first.row.zm().as_deref(), start)),
+                    (order(last_id, last), Edge::values(last.row.zm().as_deref(), stop)),
+                ))
+            } else {
+                return Err(crate::heights::misplaced(TOOL));
+            }
+        } else {
+            None
+        };
         let mut taken = Taken::new(z, m);
         let mut end: Option<((usize, usize), [f64; 2])> = None;
         let mut pace = crate::control::Pace::default();
         for (id, edge, reverse) in chain() {
             crate::control::check()?;
             let zm = edge.row.zm();
-            let order = (ordered.get(&id).copied().unwrap_or(usize::MAX), edge.at);
-            let end_at = edge.at + edge.part.len().saturating_sub(1);
-            let (start, stop) = if reverse { (end_at, edge.at) } else { (edge.at, end_at) };
+            let order = order(id, edge);
+            let (start, stop) = indices(edge, reverse);
             let first = Edge::values(zm.as_deref(), start);
-            let at_join = if let Some((before, previous)) = end {
-                let (first, second) = if before <= order { (previous, first) } else { (first, previous) };
-                self.differ += usize::from(first.iter().zip(second).any(|(a, b)| a.is_finite() && b.is_finite() && *a != b));
-                let choose = |a: f64, b: f64| if a.is_finite() { a } else { b };
-                let [az, am] = first;
-                let [bz, bm] = second;
-                [choose(az, bz), choose(am, bm)]
-            } else {
-                first
-            };
+            let at_join = if let Some(before) = end { self.reconcile(before, (order, first)) } else { closure.unwrap_or(first) };
             taken.take_values(at_join, TOOL)?;
             for offset in 1..edge.part.len().saturating_sub(1) {
                 if pace.stop(1) {
@@ -624,7 +644,7 @@ impl Joined {
             end = Some((order, Edge::values(zm.as_deref(), stop)));
         }
         if let Some((_, values)) = end {
-            taken.take_values(values, TOOL)?;
+            taken.take_values(closure.unwrap_or(values), TOOL)?;
         }
         taken.shape(line, TOOL)
     }

@@ -85,9 +85,14 @@ pub(crate) fn of_tool(id: &str) -> Option<Heights> {
 /// The memory a geometry's heights and measures take beside it, once with `vertices` vertices of a
 /// feature that has `zm`: none without any.
 pub(crate) fn bytes(zm: Option<&Zm>, vertices: usize) -> u64 {
-    let Some(zm) = zm else { return 0 };
+    zm.map_or(0, |zm| bytes_for_dimensions(usize::from(zm.z().is_some()) + usize::from(zm.m().is_some()), vertices))
+}
+
+pub(crate) fn bytes_for_dimensions(lists: usize, vertices: usize) -> u64 {
+    if lists == 0 {
+        return 0;
+    }
     let u = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
-    let lists = usize::from(zm.z().is_some()) + usize::from(zm.m().is_some());
     // The entry they and the geometry are kept in, and the values, with two allocations' overhead.
     u(size_of::<Geometry>() + size_of::<Zm>() + 32).saturating_add(u(vertices).saturating_mul(u(lists * size_of::<f64>())))
 }
