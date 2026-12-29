@@ -116,7 +116,7 @@ A GeoTIFF drawn as a tile layer leaves out its band names, class names, waveleng
 
 A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number. A setting of a layer or style that can't be read is left out, as if the file didn't give it, except a colour ramp with an unknown name, which is drawn gray.
 
-**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project, or a map, layer or style file, whose symbol expressions, fills, colour ramp or reference scale can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used; Change Detection (`raster.change`): with `"method": "ratio"` or `"percent"`, cells where the first raster is 0; with any method, a result past the range of 32-bit floats; Exploratory Analysis (`data.explore`): NaN, infinite and other non-number values it left out; Data Engineering (`data.profile`): the same values, left out of a numeric field's min, max and mean; a GeoLibre Principal Component Analysis whose report can't be made into a table.
+**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project, or a map, layer or style file, whose symbol expressions, fills, colour ramp or reference scale can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used; Change Detection (`raster.change`): with `"method": "ratio"` or `"percent"`, cells where the first raster is 0; with any method, a result past the range of 32-bit floats; Mosaic Rasters (`raster.mosaic`) with an `operator` other than `first`: values equal to the mosaic's no-data value; Exploratory Analysis (`data.explore`): NaN, infinite and other non-number values it left out; Data Engineering (`data.profile`): the same values, left out of a numeric field's min, max and mean; a GeoLibre Principal Component Analysis whose report can't be made into a table.
 
 **What to do:** Correct the value in the source, or, on export, use a destination field that can hold it.
 
@@ -567,6 +567,16 @@ A layer's look was exported as a QGIS style (`.qml`) without part of it: setting
 
 **What to do:** Set what was left out again in QGIS after loading the style, or keep the layer's own look in a RustGIS project, which holds all of it.
 
+### `dropped.web-blend` { #dropped.web-blend }
+
+A layer's blend mode was left out of a web map, web scene, web layer, web style or web tiles, which draw each layer in the Normal blend.
+
+**Where you see it:** sharing a map or layer as one of these (`share.webMap`, `share.webScene`,
+`share.webLayer`, `share.webStyle`, Hosted Imagery's tiles), when a layer in it has a [blend mode](cartography.md#layer-effects)
+other than Normal.
+
+**What to do:** Set the blend again in the program that shows the item, if it has one, or share a picture of the map, which keeps it.
+
 ### `dropped.arrow-line` { #dropped.arrow-line }
 
 Arrow lines of an imported style, or parts of them, were left out: an arrow line without its fill symbol, and the data-defined settings of an arrow line (its colours, widths, heads, offset and kinds), of its fill symbol, or of a line symbol holding an arrow line.
@@ -971,7 +981,7 @@ The database stored different coordinates, heights, measures or field values for
 
 A number or time was rounded to what the format or the field holds.
 
-**Where you see it:** exporting to Shapefile or GeoPackage; reading spreadsheets or File Geodatabases; Calculate Field and table statistics; full-resolution surface elevation samples converted to f32; a tool or raster function that reads a raster file read in place again from its file, whose values were rounded to 32-bit floats as they were read.
+**Where you see it:** exporting to Shapefile or GeoPackage; reading spreadsheets or File Geodatabases; Calculate Field and table statistics; full-resolution surface elevation samples converted to f32; a tool or raster function that reads a raster file read in place again from its file, whose values were rounded to 32-bit floats as they were read; Mosaic Rasters (`raster.mosaic`) with an `operator` other than `first`, of rasters of an integer type.
 
 **What to do:** Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field).
 
@@ -1424,6 +1434,16 @@ size of the page's drawing, so a page too large to write as vectors is drawn as 
 such pages are.
 
 **What to do:** Hatch the text with a wider spacing, make its letters smaller, or break it into shorter lines.
+
+### `approximated.pdf-blend` { #approximated.pdf-blend }
+
+A PDF blends a layer set to the Additive blend with Screen, as PDF has no blend mode that sums colours: it looks the same over black, and can be darker elsewhere.
+
+**Where you see it:** exporting the map, a layout, a report or a presentation to PDF, when a
+raster, feature or tile layer on it has the [Additive blend](cartography.md#layer-effects) and the
+page is kept as vectors. One notice names the layers, or the map frame that holds them.
+
+**What to do:** Export a PNG, or an SVG to open in a web browser, where the colours are summed; or set the layer's blend to Screen, so that the map and the PDF look alike.
 
 ### `approximated.label-repel` { #approximated.label-repel }
 

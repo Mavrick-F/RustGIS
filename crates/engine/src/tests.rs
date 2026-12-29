@@ -18,6 +18,8 @@ mod layout_extent_fill;
 #[path = "tests/layout_removed_layer.rs"]
 mod layout_removed_layer;
 
+#[path = "tests/additive_blend.rs"]
+mod additive_blend;
 #[path = "tests/drop_shadow.rs"]
 mod drop_shadow;
 #[path = "tests/empty_group_order.rs"]
@@ -14297,7 +14299,7 @@ fn a_script_converts_labels_beside_a_layer_a_line_before_it_updated() {
     }
 }
 
-/// #4714: Check Fit and Compare All are made ahead on a thread, as the Georeference pane's Apply is: what
+/// #4714: the pane's fit and Compare All are made ahead on a thread, as the Georeference pane's Apply is: what
 /// lands is what the command answers here, a Cancel stops it, and a wrong request is refused as it starts.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -24272,6 +24274,36 @@ fn geopackage_bytes_keeps_attribute_tables_when_feature_view_fails() {
     assert_eq!(zs.map().layers.len(), 1);
     assert_eq!(zs.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["owners"]);
     assert!(zs.notices.iter().any(|n| n.loss() == Some(LossCode::DroppedFeature) && n.text.contains("bad_attr")), "{:?}", zs.notices);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A layer joins to a GeoPackage table on its key when that is named `fid`, the name GDAL gives
+/// it, and the table keeps its columns however often it is exported and added (#6293).
+#[test]
+fn a_geopackage_table_is_joined_on_a_key_named_fid() {
+    let dir = std::env::temp_dir().join(format!("rustgis-gpkg-fid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("owners.csv"), "fid,owner\n7,Ann\n9,Bo\n").unwrap();
+    std::fs::write(
+        dir.join("parcels.geojson"),
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"owner_id":9},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#,
+    )
+    .unwrap();
+    let mut from = dir.join("owners.csv");
+    for n in 0..3 {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": from})).unwrap();
+        let table = s.project.tables[0].clone();
+        assert_eq!(table.dataset.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["fid", "owner"], "{from:?}");
+        s.run("layer.addData", &json!({"path": dir.join("parcels.geojson")})).unwrap();
+        let join = json!({"target": "parcels", "targetField": "owner_id", "joinTable": table.name, "joinField": "fid"});
+        s.run("gp.run", &json!({"tool": "joinField", "params": join})).unwrap();
+        let joined = &s.map().layers.iter().find(|l| l.dataset.field_index("owner").is_some()).unwrap().dataset;
+        assert_eq!(joined.value(0, joined.field_index("owner").unwrap()).to_string(), "Bo", "{from:?}");
+        from = dir.join(format!("owners{n}.gpkg"));
+        s.run("share.exportTable", &json!({"table": table.name, "path": from})).unwrap();
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -60164,4 +60196,38 @@ fn an_address_added_beside_a_drawing_goes_on_a_map_of_its_own() {
     s.map_mut().projection = rustgis_map::Projection::Engineering;
     s.run("layer.addUrl", &json!({"url": "https://example.invalid/tiles.pmtiles"})).unwrap();
     assert_eq!((s.project.maps.len(), s.map().tiles.first().map(|t| t.kind.code())), (2, Some("pmtiles")));
+}
+
+/// A front end that shows a refusal in its own place takes the error notices back, and only those: what else was said, and the
+/// count a later mark is taken from, stay as they were.
+#[test]
+fn error_notices_taken_back_leave_the_other_notices_and_the_count() {
+    let mut w = world();
+    let first = w.notices_given();
+    w.notify("Said before", false);
+    let mark = w.notices_given();
+    w.notify("Said beside", false);
+    w.notify("Refused", true);
+    w.notify("Another failure of the same run", true);
+    w.withdraw_error_notices_since(mark, "Refused");
+    let said: Vec<&str> = w.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(said, ["Said beside", "Another failure of the same run"], "only the refusal is taken back");
+    assert_eq!(w.notices_since(first).len(), 3, "the earlier notice is still counted");
+    assert_eq!(w.notices_given(), mark + 2, "the count falls with the notice taken back");
+    w.withdraw_error_notices_since(w.notices_given(), "Refused");
+    assert_eq!(w.notices_since(first).len(), 3, "nothing since the mark: nothing taken back");
+}
+
+/// An error notice taken back that carried a loss code isn't counted among the losses given.
+#[test]
+fn an_error_notice_with_a_loss_taken_back_is_not_counted_as_a_loss() {
+    use rustgis_data::diagnostics::Severity;
+    let mut w = world();
+    let mark = w.notices_given();
+    let code = rustgis_data::loss::LossCode::DroppedZm;
+    let before = w.losses_given().iter().find(|(c, _)| *c == code).map_or(0, |(_, n)| *n);
+    w.publish_notice(Session::redacted("Refused"), Severity::Error, None, None, false, Some(code));
+    assert_eq!(w.losses_given().iter().find(|(c, _)| *c == code).map(|(_, n)| *n), Some(before + 1));
+    w.withdraw_error_notices_since(mark, "Refused");
+    assert_eq!(w.losses_given().iter().find(|(c, _)| *c == code).map_or(0, |(_, n)| *n), before, "taken back with the notice");
 }

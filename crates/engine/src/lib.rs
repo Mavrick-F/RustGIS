@@ -160,6 +160,8 @@ pub(crate) enum ScopedRead {
     Package,
     /// Both callers have an export's file written off the window on native targets.
     Export,
+    /// Both callers select a STAC search area that is widened or read from a file on native targets.
+    SearchArea,
 }
 
 /// Whether a script can run a command on a copy and replay the line on the live session.
@@ -6081,6 +6083,24 @@ impl Session {
             said.push(count(text, None));
         }
         said
+    }
+
+    /// Takes back the notices of the error `error` given since `mark`: a refusal the front end shows in its own place, for a command
+    /// it asks again at every pause (the Georeference pane's automatic fit). Any other error of the same run stays said, and the
+    /// command's entry in the history stays.
+    pub fn withdraw_error_notices_since(&mut self, mark: u64, error: &str) {
+        let said = Session::redacted(error);
+        let new = usize::try_from(self.notices_given.saturating_sub(mark)).unwrap_or(usize::MAX).min(self.notices.len());
+        let tail = self.notices.split_off(self.notices.len() - new);
+        let (errors, kept): (Vec<Notice>, Vec<Notice>) = tail.into_iter().partition(|n| n.error && n.text == said.as_str());
+        self.notices.extend(kept);
+        self.notices_given -= errors.len() as u64;
+        // As a rollback does for what it withdraws: an error that carried a loss code isn't counted as given.
+        for code in errors.iter().filter_map(Notice::loss) {
+            if let Some(given) = self.losses_given.iter_mut().find(|(c, _)| *c == code) {
+                given.1 = given.1.saturating_sub(1);
+            }
+        }
     }
 
     /// The notices given since `mark` was taken (those still kept): what a command said beside its

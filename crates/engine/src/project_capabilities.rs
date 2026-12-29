@@ -1,7 +1,7 @@
 //! Required capabilities at saved-document boundaries. The derived Project fields stay the
 //! serialization source of truth; the header is computed from the payload, never cached.
 
-use rustgis_map::{Layer, Map, raster::RasterRenderer};
+use rustgis_map::{Layer, Map, effects::Blend, raster::RasterRenderer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::{Borrow, Cow};
@@ -1028,6 +1028,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("tile-resampling", command_resamples_tiles),
     ("tile-source-style", command_styles_tiles),
     ("pmtiles-flavour", command_chooses_flavour),
+    ("raster-mosaic-operator", command_settles_overlaps),
     ("tile-mask", command_masks_tiles),
     ("earth-engine-source", command_computes_in_earth_engine),
     ("earth-engine-composite", command_composites_in_earth_engine),
@@ -1065,6 +1066,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::FRAME_PICTURE_TEXT_SHADOW, command_shadows_frame_picture_text),
     (super::TABLE_DEFINITION_QUERY, command_sets_table_definition_query),
     ("layout-picture-clip", command_clips_picture),
+    (super::BLEND_ADD, command_blends_additively),
 ];
 
 /// A saved `layer.definitionQuery` targeting a standalone table via `"table"` (#4075): an older
@@ -1529,6 +1531,18 @@ fn command_uses_themes(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A saved `layer.blend`, `map.addTiles` or `map.setTiles` asking for the additive blend (#2521), read
+/// as the commands read it: an older reader refuses the mode, so the step would fail where it runs.
+fn command_blends_additively(id: &str, params: &Value) -> bool {
+    let adds = |key: &str| crate::cmd::ps(params, key).and_then(Blend::from_code) == Some(Blend::Add);
+    match id {
+        "layer.blend" => adds("mode"),
+        "map.addTiles" | "map.setTiles" => adds("blend"),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_blends_additively)),
+        _ => false,
+    }
+}
+
 /// A saved `layer.tone` step, whatever it sets (a tone or none): an older reader has no such
 /// command, so the step would fail where it runs (#5200).
 fn command_sets_tone(id: &str, params: &Value) -> bool {
@@ -1684,6 +1698,16 @@ fn command_chooses_flavour(id: &str, params: &Value) -> bool {
     match id {
         "map.addTiles" => params.get("flavour").is_some_and(|v| !v.is_null()),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_chooses_flavour)),
+        _ => false,
+    }
+}
+
+/// A mosaic whose overlaps don't go to the first input (#2595): an older reader warns that it
+/// ignores `operator` and keeps the first one's values.
+fn command_settles_overlaps(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.mosaic" => params.get("operator").is_some_and(|v| !v.is_null() && v != "first"),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_settles_overlaps)),
         _ => false,
     }
 }
@@ -4672,6 +4696,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.tone.is_some(), "layer-tone"),
         // Only inside or outside a polygon layer's shapes: an older reader would tone it whole.
         (layer.tone.as_ref().is_some_and(|t| t.mask.is_some()), "layer-tone-mask"),
+        // Blended additively (#2521): an older reader doesn't know the mode.
+        (layer.blend == Blend::Add, super::BLEND_ADD),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
         // Exclusions from Needs attention: an older reader would drop them on saving.
@@ -4775,6 +4801,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
     let mut tile_mask = false;
+    let mut additive = false;
     let mut earth_engine = false;
     let mut ascii_crs = false;
     let mut tiff_crs = false;
@@ -4831,6 +4858,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         crisp |= map.tiles.iter().any(|t| t.resampling != rustgis_map::raster::Resampling::Bilinear);
         // A tile layer masked by a polygon layer (#2530), which an older reader would draw whole.
         tile_mask |= map.tiles.iter().any(|t| t.mask.is_some());
+        additive |= map.layers.iter().map(|l| l.blend).chain(map.tiles.iter().map(|t| t.blend)).any(|b| b == Blend::Add);
         // What an Earth Engine layer shows (#5550), which an older reader would save it without:
         // once its map expired nothing could make it again, nor say where a raster's cells came from.
         earth_engine |= map.tiles.iter().any(|t| t.earth_engine.is_some()) || map.layers.iter().any(earth_engine_source);
@@ -4986,6 +5014,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (callout_lines, "label-callout-line"),
         (crisp, "tile-resampling"),
         (tile_mask, "tile-mask"),
+        (additive, super::BLEND_ADD),
         (earth_engine, "earth-engine-source"),
         (style_file, "tile-style-file"),
         (offline_area_id, "offline-map-area-id"),
@@ -6528,6 +6557,19 @@ mod tests {
         }
     }
 
+    /// A saved mosaic that settles its overlaps otherwise than by the first input (#2595) keeps
+    /// asking for that once read and saved again.
+    #[test]
+    fn a_mosaic_operator_is_required_by_the_task_that_sets_it() {
+        let project = Project::from_json(include_str!("../../../schema/fixtures/raster_mosaic_operator.rgis")).unwrap();
+        assert_eq!(project.tasks[0].steps[0].params["operator"], "mean");
+        assert_eq!(serde_json::to_value(project).unwrap()["requires"], json!(["raster-mosaic-operator"]));
+        for (operator, needed) in [(json!("last"), true), (json!("first"), false), (json!(null), false)] {
+            let script = json!({"script": format!("raster.mosaic {}", json!({"inputs": ["a", "b"], "operator": operator}))});
+            assert_eq!(command_settles_overlaps("script.run", &script), needed, "{script}");
+        }
+    }
+
     #[test]
     fn raster_pmtiles_format_is_required_only_beyond_png() {
         let project = Project::from_json(include_str!("../../../schema/fixtures/raster_pmtiles_format.rgis")).unwrap();
@@ -7134,11 +7176,24 @@ mod tests {
             (&[], "labels.placement", json!({"lineStyle": "simple"})),
             (&[], "labels.placement", json!({"lineStyle": null})),
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
+            // Read in any case, as the commands read it; the modes before it need nothing.
+            (&["blend-add"], "layer.blend", json!({"layer": "Cities", "mode": "Add"})),
+            (&["blend-add"], "map.addTiles", json!({"blend": "add"})),
+            (&["blend-add"], "map.setTiles", json!({"index": 0, "blend": "add"})),
+            (&[], "layer.blend", json!({"mode": "screen"})),
+            (&[], "layer.blend", json!({"mode": null})),
+            (&[], "layer.blend", json!({"mode": 4})),
+            (&[], "layer.blend", json!({"blend": "add"})),
+            (&[], "map.setTiles", json!({"index": 0, "blend": "multiply"})),
             (&["tile-source-style"], "map.setTiles", json!({"layers": ["roads"]})),
             (&["tile-source-style"], "map.setTiles", json!({"styleLayers": null})),
             (&[], "map.addTiles", json!({"layers": ["roads"]})),
             (&["pmtiles-flavour"], "map.addTiles", json!({"flavour": "light"})),
             (&[], "map.addTiles", json!({"flavour": null})),
+            (&["raster-mosaic-operator"], "raster.mosaic", json!({"inputs": ["a", "b"], "operator": "mean"})),
+            (&[], "raster.mosaic", json!({"inputs": ["a", "b"], "operator": "first"})),
+            (&[], "raster.mosaic", json!({"inputs": ["a", "b"], "operator": null})),
+            (&[], "raster.mosaic", json!({"inputs": ["a", "b"]})),
             (&["tile-mask"], "map.setTiles", json!({"index": 0, "mask": "Countries"})),
             (&["earth-engine-source"], "ee.add", json!({"expression": {"result": "0", "values": {"0": {}}}})),
             (&["earth-engine-source"], "ee.renew", json!({})),
