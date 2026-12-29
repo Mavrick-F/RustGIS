@@ -511,11 +511,15 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
         &ranges,
         threads,
         || (),
-        |_, _, range| -> Result<BTreeMap<(usize, usize, usize), Vec<Vec<Coord>>>, String> {
+        |_, _, range| {
             let mut local: BTreeMap<(usize, usize, usize), Vec<Vec<Coord>>> = BTreeMap::new();
+            let mut values = BTreeMap::<_, Vec<[f64; 2]>>::new();
+            let mut said = crate::heights::Between::default();
+            let mut conflicts = 0usize;
             for i in range.clone() {
                 crate::control::check()?;
                 if let Some(sg) = graph.segment(i) {
+                    let source = graph.source_vertices(i).and_then(|vertices| net.ds.features.zm(sg.row).map(|zm| (vertices, zm)));
                     let mut stops = vec![(sg.from, search.cost(sg.a), search.source(sg.a))];
                     stops.extend(on.get(&i).into_iter().flatten().map(|&(_, at, f)| (at, 0.0, Some(f))));
                     // Facilities at one place: the first of them (in layer order, which the sort keeps) has it.
@@ -523,7 +527,7 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
                         later.0 == kept.0 && later.2.is_some() && kept.2.is_some() && later.1 == 0.0 && kept.1 == 0.0
                     });
                     stops.push((sg.to, search.cost(sg.b), search.source(sg.b)));
-                    for w in stops.windows(2) {
+                    for (stop, w) in stops.windows(2).enumerate() {
                         let &[(a, ca, la), (b, cb, lb)] = w else { continue };
                         let c = rustgis_geom::wgs84_distance_m(a, b) * sg.weight;
                         if c.is_nan() || c <= 0.0 {
@@ -533,17 +537,53 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
                         let (ca, cb) = (if sg.ahead { ca } else { f64::INFINITY }, if sg.back { cb } else { f64::INFINITY });
                         for (band, facility, from, to) in bands(ca, cb, c, la, lb, &limits) {
                             let (start, end) = (along(a, b, from), along(a, b, to));
-                            let lines = local.entry((sg.row, band, facility)).or_default();
+                            let key = (sg.row, band, facility);
+                            let lines = local.entry(key).or_default();
+                            let joined = lines.last().is_some_and(|line| line.last() == Some(&start));
                             match lines.last_mut() {
-                                Some(line) if line.last() == Some(&start) => line.push(end),
+                                Some(line) if joined => line.push(end),
                                 _ => lines.push(vec![start, end]),
+                            }
+                            if let Some((vertices, zm)) = &source {
+                                let fraction = |idx: Option<usize>| {
+                                    idx.and_then(|i| facilities.get(i))
+                                        .map(|(_, p)| p.fraction)
+                                        .ok_or_else(|| crate::heights::misplaced(TOOL))
+                                };
+                                let ta = if stop == 0 { 0.0 } else { fraction(la)? };
+                                let tb = if stop + 2 == stops.len() { 1.0 } else { fraction(lb)? };
+                                let read = |share, said: &mut crate::heights::Between| {
+                                    let t = ta + share * (tb - ta);
+                                    crate::heights::between_values(zm, *vertices, t, said).ok_or_else(|| crate::heights::misplaced(TOOL))
+                                };
+                                let mut repeated = crate::heights::Between::default();
+                                let first = read(from, if joined { &mut repeated } else { &mut said })?;
+                                let last = read(to, &mut said)?;
+                                let values = values.entry(key).or_default();
+                                values.try_reserve(2).map_err(|e| crate::heights::no_memory(TOOL, &e))?;
+                                if joined {
+                                    if let Some(prior) = values.last_mut() {
+                                        let mut conflict = false;
+                                        for (kept, incoming) in prior.iter_mut().zip(first) {
+                                            if kept.is_nan() {
+                                                *kept = incoming;
+                                            } else {
+                                                conflict |= incoming.is_finite() && *kept != incoming;
+                                            }
+                                        }
+                                        conflicts += usize::from(conflict);
+                                    }
+                                } else {
+                                    values.push(first);
+                                }
+                                values.push(last);
                             }
                         }
                     }
                 }
                 crate::control::advance(1);
             }
-            Ok(local)
+            Ok::<_, String>((local, values, said, conflicts))
         },
     )?;
     crate::control::finish();
@@ -575,7 +615,12 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
             })
             .collect()
     };
-    for local in chunk_maps {
+    let mut said = crate::heights::Between::default();
+    let mut conflicts = 0usize;
+    for (local, mut values, notes, disputed) in chunk_maps {
+        said.interpolated += notes.interpolated;
+        said.missing += notes.missing;
+        conflicts += disputed;
         for ((row, band, facility), lines) in local {
             crate::control::check()?;
             let Some(f) = ds.features.row(row) else { continue };
@@ -584,7 +629,21 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
             let fid = facilities.get(facility).and_then(|(id, _)| *id).map_or(Value::Null, |id| Value::Int(id.cast_signed()));
             let from = if band == 0 { 0.0 } else { breaks.get(band - 1).copied().unwrap_or(0.0) };
             attrs.extend([fid, Value::Float(from), Value::Float(breaks.get(band).copied().unwrap_or(0.0))]);
-            out.push(Some(Geometry::Line(held(lines)?)), attrs);
+            let geometry = Geometry::Line(held(lines)?);
+            let shape = if let Some(values) = values.remove(&(row, band, facility)) {
+                let zm = f.zm().ok_or_else(|| crate::heights::misplaced(TOOL))?;
+                let mut taken = crate::heights::Taken::like(&zm);
+                for (i, values) in values.into_iter().enumerate() {
+                    if i.is_multiple_of(4096) {
+                        crate::control::check()?;
+                    }
+                    taken.take_values(values, TOOL)?;
+                }
+                taken.shape(geometry, TOOL)?
+            } else {
+                Shape::flat(geometry)
+            };
+            out.try_push_next_shape(Some(shape), attrs).map_err(|e| crate::heights::no_memory(TOOL, &e))?;
         }
     }
     out.held_in = ds.coord_crs();
@@ -596,6 +655,13 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
         reached.len(),
         facilities.len()
     )];
+    net.losses.extend(crate::heights::Between { missing: 0, ..said }.loss(TOOL));
+    if said.missing > 0 || conflicts > 0 {
+        net.losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedZm,
+            text: format!("{TOOL}: {} point(s) lack a height or measure because an endpoint has none, and {conflicts} joins keep the first of different values", said.missing),
+        });
+    }
     messages.append(&mut net.notes);
     Ok(ToolResult { findings: None, losses: std::mem::take(&mut net.losses), output: Output::Layer(out), messages })
 }
@@ -2526,21 +2592,32 @@ mod tests {
         for i in 0..40usize {
             let y = (i as f64) * 0.002;
             let pts: Vec<Coord> = (0..=17).map(|k| c((k as f64) * 0.002, y)).collect();
-            net.push(Some(Geometry::Line(vec![pts])), vec![]);
+            let z = (0..pts.len()).map(|k| k as f64 - 10.0).collect();
+            let m = (0..pts.len()).map(|k| if k == 3 { f64::NAN } else { 10.0 - k as f64 }).collect();
+            let zm = Zm::new(Some(z), Some(m)).unwrap();
+            net.push_next_shape(Some(Shape::with_zm(Geometry::Line(vec![pts]), zm).unwrap()), vec![]);
         }
         let shops = points("shops", &[Some(c(0.0, 0.0)), Some(c(0.02, 0.04))]);
         let inputs = map(vec![net, shops]);
         let p = json!({"network": "roads", "facilities": "shops", "breaks": "0.5, 1.5, 3.0"});
         let run = |threads| {
             let r = service_area_on(&inputs, &p, Some(threads)).unwrap();
-            dataset(&r)
+            let ds = dataset(&r);
+            let features = ds
                 .features
-                .iter()
-                .map(|f| (format!("{:?}", f.geometry), f.attrs.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>()))
-                .collect::<Vec<_>>()
+                .rows()
+                .map(|row| {
+                    let geometry = format!("{:?}", row.geometry());
+                    let zm = row.zm().expect("each reached line must keep both ordinates").into_owned();
+                    let attrs = row.values().map(|v| format!("{v:?}")).collect::<Vec<_>>();
+                    (geometry, zm, attrs)
+                })
+                .collect::<Vec<_>>();
+            let losses = r.losses.iter().map(|n| (n.code, n.text.clone())).collect::<Vec<_>>();
+            (features, losses)
         };
         let one = run(1);
-        assert!(!one.is_empty());
+        assert!(!one.0.is_empty());
         assert_eq!(one, run(3));
         assert_eq!(one, run(4));
     }

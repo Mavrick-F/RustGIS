@@ -219,8 +219,10 @@ fn run_with_room(
                     Written::Repaired(g) => Some(std::borrow::Cow::Borrowed(g)),
                 };
                 let zm = match &item.geometry {
-                    Written::Same => crate::heights::bytes(f.zm().as_deref(), geometry.as_ref().map_or(0, |g| g.coord_count())),
-                    Written::Without | Written::Repaired(_) => 0,
+                    Written::Same | Written::Repaired(_) => {
+                        crate::heights::bytes(f.zm().as_deref(), geometry.as_ref().map_or(0, |g| g.coord_count()))
+                    }
+                    Written::Without => 0,
                 };
                 Some(row_bytes(f.values(), width, out.fields.len(), &[&item.repairs], geometry.as_deref()).saturating_add(zm))
             })
@@ -238,7 +240,8 @@ fn run_with_room(
     // fills (as a reader's are), so the rows are never held whole.
     let mut list = rustgis_data::Features::default();
     // Of features repaired, and of those written without geometry.
-    let (mut zm_repaired, mut zm_removed) = (0usize, 0usize);
+    let mut heights = crate::source_values::Notices::default();
+    let mut zm_removed = 0usize;
     for item in items {
         // The copies can take a while for many large features: a cancel still stops them.
         crate::control::check()?;
@@ -257,10 +260,14 @@ fn run_with_room(
                 zm_removed += usize::from(f.zm().is_some());
                 None
             }
-            // Rebuilt in x and y.
             Written::Repaired(g) => {
-                zm_repaired += usize::from(f.zm().is_some());
-                Some(rustgis_data::Shape::flat(g))
+                let zm = if f.has_zm() {
+                    let domain = f.geometry().map_or(Extent::EMPTY, |source| source.extent());
+                    heights.restore_in(&g, std::iter::once(f), domain, |c| c, TOOL)?
+                } else {
+                    None
+                };
+                crate::heights::shape(g, zm, TOOL)?
             }
         };
         // The input's id, so a row leads back to its feature.
@@ -277,12 +284,8 @@ fn run_with_room(
     let mut messages = notices(&tally, &field, rule, &units);
     messages.extend(notes);
     let mut losses = losses(&tally);
-    let why = match (zm_repaired, zm_removed) {
-        (_, 0) => "a repaired geometry is rebuilt in x and y",
-        (0, _) => "a geometry that couldn't be repaired is left out",
-        _ => "a repaired geometry is rebuilt in x and y, and one that couldn't be repaired is left out",
-    };
-    losses.extend(crate::heights::dropped(TOOL, zm_repaired.saturating_add(zm_removed), why));
+    heights.removed_features(zm_removed);
+    losses.extend(heights.losses(TOOL));
     Ok(ToolResult { findings: None, output: Output::Layer(out), messages, losses })
 }
 

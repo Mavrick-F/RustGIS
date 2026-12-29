@@ -23,6 +23,9 @@ struct Counts {
     bent: usize,
     /// Bent parts that had more than two vertices.
     dropped: usize,
+    /// New arc vertices with no input value.
+    zm_missing: usize,
+    zm_interpolated: usize,
     /// Copied: no length between the ends.
     flat: usize,
     /// Copied: an end missing or infinite, or an arc past a pole or too large to compute.
@@ -47,7 +50,6 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let mut out = copy_schema(ds, out_name(p, format!("{}_Bent", ds.name)), GeometryType::Polyline);
     (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
     let mut total = Counts::default();
-    let mut zm_dropped = 0usize;
     crate::control::begin(rows.len());
     let threads = crate::parallel::threads_for(rows.len(), PARALLEL_FEATURES);
     crate::parallel::try_map_runs_on(
@@ -56,19 +58,19 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         || (),
         |_, _, &row| {
             crate::control::check()?;
-            bend_geometry(ds.features.geometry(row).as_deref(), arc)
+            let Some(f) = ds.features.row(row) else { return Ok((None, Counts::default())) };
+            bend_geometry(f.geometry().as_deref(), f.zm().as_deref(), arc)
         },
-        |&row, (geometry, counts): (Option<Geometry>, Counts)| {
+        |&row, (geometry, counts)| {
             let Some(f) = ds.features.row(row) else { return Ok(()) };
             total.bent += counts.bent;
             total.dropped += counts.dropped;
             total.flat += counts.flat;
             total.unbent += counts.unbent;
+            total.zm_missing += counts.zm_missing;
+            total.zm_interpolated += counts.zm_interpolated;
             let shape = match geometry {
-                Some(g) => {
-                    zm_dropped += usize::from(f.zm().is_some());
-                    Some(Shape::flat(g))
-                }
+                Some(g) => Some(g),
                 // As stored, its heights and measures too.
                 None => f.try_shape().map_err(no_memory)?,
             };
@@ -101,7 +103,13 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             ),
         });
     }
-    r.losses.extend(crate::heights::dropped(TOOL, zm_dropped, "a bent line is made in x and y"));
+    r.losses.extend(crate::heights::Between { interpolated: total.zm_interpolated, missing: 0 }.loss(TOOL));
+    if total.zm_missing > 0 {
+        r.losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedZm,
+            text: format!("{TOOL}: {} new arc vertices have no source Z or M value", total.zm_missing),
+        });
+    }
     Ok(r)
 }
 
@@ -173,7 +181,7 @@ fn output_bytes(ds: &Dataset, rows: &[usize], arc: Arc) -> Result<u64, String> {
         if pace.stop(lines.len().saturating_add(width).saturating_add(1)) {
             return Err(crate::control::Cancelled.into());
         }
-        let mut bent = false;
+        let mut vertices = 0usize;
         for line in lines {
             let mut bends = ends(line).is_ok();
             // Which of the two it is matters only when a copy would take more than the arc.
@@ -183,22 +191,19 @@ fn output_bytes(ds: &Dataset, rows: &[usize], arc: Arc) -> Result<u64, String> {
                 }
                 bends = curve(line, arc).is_ok_and(|(_, _, mut points)| points.all(|p| p.is_some()));
             }
-            bent |= bends;
-            need = need.saturating_add(part(if bends { arc.vertices } else { line.len() }));
+            let n = if bends { arc.vertices } else { line.len() };
+            vertices = vertices.saturating_add(n);
+            need = need.saturating_add(part(n));
         }
         need = need.saturating_add(point_bytes(f.values().take(width), width));
-        // Only a feature copied whole keeps its heights and measures.
-        if !bent {
-            let len = lines.iter().map(Vec::len).fold(0, usize::saturating_add);
-            need = need.saturating_add(crate::heights::bytes(f.zm().as_deref(), len));
-        }
+        need = need.saturating_add(crate::heights::bytes(f.zm().as_deref(), vertices));
     }
     Ok(need)
 }
 
 /// The geometry a feature's line becomes, each part bent between its own ends; `None` when no part
 /// is bent, so the feature is kept as it is.
-fn bend_geometry(g: Option<&Geometry>, arc: Arc) -> Result<(Option<Geometry>, Counts), String> {
+fn bend_geometry(g: Option<&Geometry>, zm: Option<&Zm>, arc: Arc) -> Result<(Option<Shape>, Counts), String> {
     let mut counts = Counts::default();
     let Some(Geometry::Line(parts)) = g else { return Ok((None, counts)) };
     let mut arcs = Vec::new();
@@ -229,7 +234,38 @@ fn bend_geometry(g: Option<&Geometry>, arc: Arc) -> Result<(Option<Geometry>, Co
     }
     let mut lines = Vec::new();
     lines.try_reserve_exact(parts.len()).map_err(no_memory)?;
+    let mut values = zm.map(crate::heights::Taken::like);
+    let mut start = 0usize;
     for (line, part) in arcs.into_iter().zip(parts) {
+        let end = start.saturating_add(part.len());
+        if let Some(values) = &mut values {
+            match (&line, zm) {
+                (Some(arc), Some(zm)) if part.len() > 2 && part != arc => {
+                    // The original line may cross the arc again or already follow some of it.
+                    // Only look inside this part, so copied vertices of other parts keep their
+                    // own values even where they touch the bent line.
+                    let mut notices = crate::source_values::Notices::default();
+                    let picked = notices.restore_line_part(arc, part, zm, start, to_plane, TOOL)?;
+                    let (interpolated, missing) = notices.placed_counts();
+                    counts.zm_interpolated += interpolated;
+                    counts.zm_missing += missing;
+                    values.take(Some(&picked), 0..arc.len(), false, TOOL)?;
+                }
+                (Some(arc), _) if part != arc => {
+                    // The arc between the ends of a single straight segment has no other
+                    // source positions.
+                    values.take(zm, start..start + 1, false, TOOL)?;
+                    let new = arc.len().saturating_sub(2);
+                    counts.zm_missing += new;
+                    for _ in 0..new {
+                        values.take_none(TOOL)?;
+                    }
+                    values.take(zm, end - 1..end, false, TOOL)?;
+                }
+                _ => values.take(zm, start..end, false, TOOL)?,
+            }
+        }
+        start = end;
         lines.push(match line {
             Some(line) => line,
             None => {
@@ -245,7 +281,12 @@ fn bend_geometry(g: Option<&Geometry>, arc: Arc) -> Result<(Option<Geometry>, Co
             }
         });
     }
-    Ok((Some(Geometry::Line(lines)), counts))
+    let geometry = Geometry::Line(lines);
+    let shape = match values {
+        Some(values) => values.shape(geometry, TOOL)?,
+        None => Shape::flat(geometry),
+    };
+    Ok((Some(shape), counts))
 }
 
 /// The ends a part's arc runs between: its first and last vertices (one across the antimeridian a

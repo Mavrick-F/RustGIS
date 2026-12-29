@@ -23,6 +23,12 @@ pub enum Heights {
     Interpolates,
     /// It restores the values along the source paths of a cut feature.
     FollowsSource,
+    /// A curved replacement keeps the endpoints of each bent line and the whole of parts left alone.
+    KeepsBendEndpoints,
+    /// It keeps the values along its geometry source and leaves other vertices without them.
+    SingleSource,
+    /// The lines reached along a network retain Z/M. Polygon output works in the horizontal plane.
+    ServiceArea,
     /// It works in x and y.
     Drops,
 }
@@ -42,6 +48,15 @@ impl Heights {
             Heights::Interpolates => "Interpolates heights (Z) and measures (M) along the edges of its input, with a notice.",
             Heights::FollowsSource => {
                 "Keeps heights (Z) and measures (M) at source vertices and interpolates them along source edges. Values from a second layer require the same recorded vertical system. Interpolated or missing values are counted."
+            }
+            Heights::SingleSource => {
+                "Keeps heights (Z) and measures (M) at source vertices and interpolates them along source edges. Interpolated or missing values are counted."
+            }
+            Heights::KeepsBendEndpoints => {
+                "Keeps heights (Z) and measures (M) at source vertices and along source edges, including the ends of bent lines. Counts new arc vertices with no source value."
+            }
+            Heights::ServiceArea => {
+                "Line output keeps heights (Z) and measures (M) at vertices and interpolates them along the network. Polygon output works in x and y: drops heights (Z) and measures (M), with a notice."
             }
             Heights::Drops => "Works in x and y: drops heights (Z) and measures (M), with a notice.",
         }
@@ -66,7 +81,10 @@ pub(crate) fn of_tool(id: &str) -> Option<Heights> {
         | "zonalStats"
         | "getisOrdGiStar"
         | "simplify" => Heights::Keeps,
-        "checkGeometry" | "repairGeometry" | "bendLines" => Heights::KeepsUnchanged,
+        "checkGeometry" => Heights::KeepsUnchanged,
+        "bendLines" => Heights::KeepsBendEndpoints,
+        "repairGeometry" | "traceNetwork" | "flowpathCharacteristics" => Heights::SingleSource,
+        "serviceArea" => Heights::ServiceArea,
         "merge" | "convexHull" => Heights::KeepsIfAllHave,
         "unsplitLine" => Heights::KeepsIfJoinedHave,
         "pointsAlongLines" => Heights::Interpolates,
@@ -74,12 +92,10 @@ pub(crate) fn of_tool(id: &str) -> Option<Heights> {
         "featureEnvelopeToPolygon"
         | "buffer"
         | "dissolve"
-        | "traceNetwork"
-        | "serviceArea"
         | "featureToPoint"
         | "a5Grid"
         | "a5Aggregate"
-        | "flowpathCharacteristics" => Heights::Drops,
+        | "vectorToPmtiles" => Heights::Drops,
         _ => return None,
     })
 }
@@ -259,27 +275,31 @@ impl Between {
 /// that differ the value as far along, or none (NaN) when an end has none. `None` when the geometry
 /// has no such vertex.
 pub(crate) fn between(zm: &Zm, ends: [usize; 2], t: f64, said: &mut Between) -> Option<Zm> {
+    let [z, m] = between_values(zm, ends, t, said)?;
+    Zm::new(zm.z().map(|_| vec![z]), zm.m().map(|_| vec![m])).ok()
+}
+
+/// The two dimensions at a place on a source edge, without allocating a point's sidecar.
+pub(crate) fn between_values(zm: &Zm, ends: [usize; 2], t: f64, said: &mut Between) -> Option<[f64; 2]> {
     let (mut interpolated, mut missing) = (false, false);
-    let mut value = |values: Option<&[f64]>| -> Option<Option<Vec<f64>>> {
-        let Some(values) = values else { return Some(None) };
+    let mut value = |values: Option<&[f64]>| -> Option<f64> {
+        let Some(values) = values else { return Some(f64::NAN) };
         let (a, b) = (*values.get(ends[0])?, *values.get(ends[1])?);
-        Some(Some(vec![if t <= 0.0 || same(Some(a), Some(b)) {
+        Some(if t <= 0.0 || same(Some(a), Some(b)) {
             a
         } else if t >= 1.0 {
             b
         } else {
-            // Each end weighted, so two far apart never overflow between them.
             let v = a * (1.0 - t) + b * t;
             interpolated |= v.is_finite();
             missing |= v.is_nan();
             v
-        }]))
+        })
     };
-    let (z, m) = (value(zm.z())?, value(zm.m())?);
-    let made = Zm::new(z, m).ok()?;
+    let values = [value(zm.z())?, value(zm.m())?];
     said.interpolated += usize::from(interpolated);
     said.missing += usize::from(missing);
-    Some(made)
+    Some(values)
 }
 
 /// How `made` is a feature's own geometry.

@@ -247,6 +247,74 @@ pub fn merge(geoms: &[Geometry]) -> Result<(Geometry, usize), (&'static str, Opt
     }
 }
 
+/// Restores a polygon union's Z and M from the shapes passed to [`merge`], in row order.
+pub fn merged_polygon_values<'a>(
+    union: &Geometry,
+    inputs: impl Iterator<Item = (&'a Geometry, Option<std::borrow::Cow<'a, rustgis_data::Zm>>)> + Clone,
+) -> Result<(Option<rustgis_data::Zm>, Vec<rustgis_data::loss::LossMessage>), String> {
+    let mut domain = rustgis_geom::Extent::EMPTY;
+    for (g, _) in inputs.clone() {
+        g.for_each_coord(|c| domain.expand(crate::convert::to_plane(c)));
+    }
+    let sources = inputs.map(|(g, zm)| zm.map(|zm| (std::borrow::Cow::Borrowed(g), zm)));
+    let mut notices = crate::source_values::Notices::default();
+    let zm = notices.restore_shapes(union, sources, domain, crate::convert::to_plane, "Merge")?;
+    Ok((zm, notices.losses("Merge").collect()))
+}
+
+/// Concatenates vertices for a point or line edit that gathers the input parts.
+pub fn joined_part_values<'a>(rows: impl Iterator<Item = rustgis_data::RowRef<'a>> + Clone) -> Result<Option<rustgis_data::Zm>, String> {
+    use rustgis_data::Zm;
+
+    let has = |dimension: fn(&Zm) -> Option<&[f64]>| rows.clone().any(|row| row.zm().as_deref().and_then(dimension).is_some());
+    let (z, m) = (has(Zm::z), has(Zm::m));
+    if !z && !m {
+        return Ok(None);
+    }
+    let mut taken = crate::heights::Taken::new(z, m);
+    for row in rows {
+        let zm = row.zm();
+        let n = row.coord_count();
+        let values = [zm.as_deref().and_then(Zm::z), zm.as_deref().and_then(Zm::m)];
+        for i in 0..n {
+            if i.is_multiple_of(4096) {
+                crate::control::check()?;
+            }
+            let values = values.map(|v| v.and_then(|v| v.get(i)).copied().unwrap_or(f64::NAN));
+            taken.take_values(values, "Merge")?;
+        }
+    }
+    taken.zm("Merge").map(Some)
+}
+
+/// Gives an explicit replacement geometry the previous shape's values where the edit keeps a
+/// vertex or follows an edge. Values supplied by the edit take precedence.
+pub fn replacement_values(
+    shape: rustgis_data::Shape,
+    previous: rustgis_data::RowRef<'_>,
+) -> Result<(rustgis_data::Shape, Vec<rustgis_data::loss::LossMessage>), String> {
+    use rustgis_data::Shape;
+    use std::borrow::Cow;
+
+    let Some((old, prior)) = previous.geometry().zip(previous.zm()) else { return Ok((shape, Vec::new())) };
+    let (geometry, explicit) = shape.into_parts();
+    let inputs = [explicit.as_ref().map(|zm| (Cow::Borrowed(&geometry), Cow::Borrowed(zm))), Some((old, prior))];
+    let mut notices = crate::source_values::Notices::default();
+    // Both geometries are already in stored coordinates. This edit has no overlay grid.
+    let zm = notices.restore_shapes(&geometry, inputs.into_iter(), rustgis_geom::Extent::EMPTY, |c| c, "Edit")?;
+    let any = |values: Option<&[f64]>| values.is_some_and(|values| values.iter().any(|v| v.is_finite()));
+    match zm.filter(|zm| any(zm.z()) || any(zm.m())) {
+        Some(zm) => {
+            let shape = Shape::try_with_zm(geometry, zm)
+                .map_err(|e| crate::heights::no_memory("Edit", &e))?
+                .ok_or_else(|| crate::heights::misplaced("Edit"))?;
+            Ok((shape, notices.losses("Edit").collect()))
+        }
+        // The command's normal write reports the whole row when all its values were lost.
+        None => Ok((Shape::flat(geometry), Vec::new())),
+    }
+}
+
 /// Maximum Web Mercator bow (metres) tolerated on a longitude/latitude polygon edge before
 /// [`overlaps`] and [`gaps`] split it: well under [`SLIVER_WIDTH_M`] so long or steep sloping edges
 /// with differing vertex densities stay within a sliver's width of one another (#4503).
