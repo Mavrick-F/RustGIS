@@ -674,14 +674,11 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 - *Keeps them*: Export Features, Set Values To Null, Join Field, Calculate Geometry Attributes,
   Near, Spatial Join (the target's), Summarize Within (the polygons'), Zonal Statistics, Hot Spot
   Analysis, Polygon To Line, Split Line At Vertices, Feature Vertices To Points, Simplify and
-  Unsplit Line. Simplify keeps those of the vertices it keeps, and chooses them by x and y alone,
-  so a rise or dip along a straight stretch can go. A line Unsplit Line makes has heights when
-  every line in it had them; where two ends that meet have different ones, it keeps the first
-  line's, with a notice.
-- *Keeps them where every input has them*: Merge. When a layer merged has none, those of the others
-  are dropped, with a notice. Minimum Bounding Geometry gives a hull the values of the vertices it
-  runs through (where several are at one place, the first's), and the one hull of a whole layer has
-  them when every feature in it does.
+  Merge. Simplify keeps those of the vertices it keeps, and chooses them by x and y alone,
+  so a rise or dip along a straight stretch can go. Merge keeps the values in each row.
+- *Keeps the first row's values at shared vertices*: Minimum Bounding Geometry and Unsplit Line.
+  A hull corner takes its source vertex's values. A joined line keeps the values along each part.
+  The run counts conflicts where two input rows give different values at a shared vertex.
 - Check Geometry keeps the values of features it can still write with their geometry. Repair
   Geometry restores values from the original vertices and edges of a repaired feature. The run
   reports values it could not keep, including those of features written without geometry.
@@ -694,11 +691,15 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
   feature's value takes precedence. A cut vertex can use the other layer's value when both layers
   record the same vertical system. A vertex without a source value is left empty. The run counts
   interpolated and missing values.
+- Dissolve keeps and interpolates values along its members' edges, taking the first row's value
+  where they disagree. Feature Envelope To Polygon and Feature To Point take values at source
+  vertices or along source edges. A point off every source edge, such as a polygon's label point,
+  has no value.
 - *Interpolates them along the edge*: Points Along Lines, with a notice. Between a vertex with a
   height and one without, a point has none.
 - Buffer and Service Area polygons drop source heights and measures with a notice because their
   outlines follow no source point or edge.
-- *Drops them*, with a notice: Dissolve, Feature Envelope To Polygon, Feature To Point, and grids
+- *Drops them*, with a notice: grids
   such as A5 Grid and Aggregate Points to A5.
   Vector to PMTiles writes tile coordinates in x and y.
 

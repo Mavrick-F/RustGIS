@@ -114,6 +114,47 @@ impl Window {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Precision {
+    Exact,
+    Overlay(f64),
+    ComputedPoint,
+}
+
+fn coordinate_roundoff(c: Coord) -> f64 {
+    4.0 * f64::EPSILON * c.x.abs().max(c.y.abs())
+}
+
+impl Precision {
+    fn search_radius(self, at: Coord) -> f64 {
+        match self {
+            Self::Exact => 0.0,
+            Self::Overlay(radius) => radius,
+            Self::ComputedPoint => coordinate_roundoff(at),
+        }
+    }
+
+    fn vertex_radius(self) -> f64 {
+        match self {
+            Self::Overlay(radius) => radius,
+            _ => 0.0,
+        }
+    }
+
+    fn on_edge(self, a: Coord, b: Coord, at: Coord) -> Option<(f64, f64)> {
+        match self {
+            Self::ComputedPoint => on_edge(a, b, at, 0.0).or_else(|| {
+                // The projection onto the edge can subtract coordinates much larger than
+                // the centroid, for example on a segment that crosses near the origin.
+                let roundoff = coordinate_roundoff(at).max(coordinate_roundoff(a)).max(coordinate_roundoff(b));
+                on_edge(a, b, at, roundoff)
+            }),
+            Self::Exact => on_edge(a, b, at, 0.0),
+            Self::Overlay(radius) => on_edge(a, b, at, radius),
+        }
+    }
+}
+
 struct Source {
     vertices: Vec<Vertex>,
     index: ExtentIndex,
@@ -217,10 +258,10 @@ impl Source {
         at: Coord,
         neighbors: [Option<Coord>; 2],
         (coincident, end): (bool, Option<RingEnd>),
-        within: f64,
+        precision: Precision,
         candidates: &mut Vec<usize>,
     ) -> Result<Placed, String> {
-        let query = Extent::new(at.x - within, at.y - within, at.x + within, at.y + within);
+        let query = Extent::from_points(at, at).padded(0.0, precision.search_radius(at));
         self.index.checked_candidates_into(&query, candidates)?;
         let mut placed = Placed::default();
         let mut best: Option<Match> = None;
@@ -231,7 +272,7 @@ impl Source {
             }
             let Some(v) = self.vertices.get(id).filter(|v| v.at.is_finite()) else { continue };
             let d = distance(v.at, at);
-            let matched = if d <= within {
+            let matched = if d <= precision.vertex_radius() {
                 let (along, reversed) = path_alignment(at, neighbors, v.at, v.adjacent, v.ring);
                 let end_matches = end.is_some_and(|end| Some(if reversed { end.reversed() } else { end }) == v.end);
                 let [z_coincides, m_coincides] = v.coincident;
@@ -250,9 +291,9 @@ impl Source {
                 }
             } else {
                 let ([_, Some(b)], Some([b_z, b_m])) = (v.adjacent, v.next_values) else { continue };
-                let Some((d, t)) = on_edge(v.at, b, at, within) else { continue };
+                let Some((d, t)) = precision.on_edge(v.at, b, at) else { continue };
                 let [a_z, a_m] = v.values;
-                let blend = |a: f64, b: f64| a * (1.0 - t) + b * t;
+                let blend = |a: f64, b: f64| if a == b { a } else { a * (1.0 - t) + b * t };
                 let (along, _) = path_alignment(at, neighbors, at, [Some(v.at), Some(b)], v.ring);
                 Match {
                     vertex: false,
@@ -282,12 +323,13 @@ struct Placed {
     values: [f64; 2],
     between: [bool; 2],
     vertex_dimensions: [bool; 2],
+    conflict: bool,
     coincident_loss: [bool; 2],
 }
 
 impl Default for Placed {
     fn default() -> Self {
-        Self { values: [f64::NAN; 2], between: [false; 2], vertex_dimensions: [false; 2], coincident_loss: [false; 2] }
+        Self { values: [f64::NAN; 2], between: [false; 2], vertex_dimensions: [false; 2], conflict: false, coincident_loss: [false; 2] }
     }
 }
 
@@ -310,6 +352,8 @@ impl Placed {
                 *slot = value;
                 *between = found.between;
                 *lost = coincident_loss;
+            } else if slot.is_finite() && value.is_finite() && *slot != value {
+                self.conflict = true;
             }
         }
     }
@@ -362,6 +406,17 @@ fn alignment(a: Coord, b: Coord, p: Coord, n: Coord) -> f64 {
 }
 
 fn on_edge(a: Coord, b: Coord, p: Coord, within: f64) -> Option<(f64, f64)> {
+    if within == 0.0 {
+        use geo::kernels::{Kernel, Orientation, RobustKernel};
+        let coord = |c: Coord| geo::Coord { x: c.x, y: c.y };
+        if RobustKernel::orient2d(coord(a), coord(b), coord(p)) != Orientation::Collinear {
+            return None;
+        }
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let t = if dx.abs() >= dy.abs() { (p.x - a.x) / dx } else { (p.y - a.y) / dy };
+        return (0.0 < t && t < 1.0).then_some((0.0, t));
+    }
     let length = distance(a, b);
     if length == 0.0 {
         return None;
@@ -453,6 +508,7 @@ pub(crate) struct Notices {
     removed_features: usize,
     removed_line_vertices: usize,
     removed_polygon_vertices: usize,
+    conflicts: Option<usize>,
 }
 
 impl Notices {
@@ -476,6 +532,10 @@ impl Notices {
         self.removed_features += n;
     }
 
+    pub(crate) fn with_conflicts() -> Self {
+        Self { conflicts: Some(0), ..Self::default() }
+    }
+
     pub(crate) fn losses(&self, tool: &str) -> impl Iterator<Item = LossMessage> {
         [
             (self.interpolated > 0).then(|| LossMessage {
@@ -497,6 +557,10 @@ impl Notices {
         });
         let removed = (self.removed_features > 0)
             .then(|| format!("{} feature(s) lost their Z or M values because their geometry was left out", self.removed_features));
+        let conflict = self
+            .conflicts
+            .filter(|&n| n > 0)
+            .map(|n| format!("{n} point(s) keep the first input row's height or measure where the source values disagree"));
         let coincident = (self.coincident > 0)
             .then(|| format!("{} point(s) lost a height or measure where coincident source vertices disagreed", self.coincident));
         let incompatible = (self.incompatible > 0).then(|| {
@@ -516,6 +580,7 @@ impl Notices {
             .chain(coincident)
             .chain(incompatible)
             .chain(removed)
+            .chain(conflict)
             .chain(removed_line_vertices)
             .chain(removed_polygon_vertices)
             .collect::<Vec<_>>();
@@ -571,7 +636,35 @@ impl Notices {
         project: impl Fn(Coord) -> Coord,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
-        self.restore_shapes_in(made, rows.map(|row| row.geometry().zip(row.zm())), domain, project, tool, (true, None, window))
+        self.restore_with_domain(made, rows, (Some(domain), window, None), project, tool)
+    }
+
+    /// The output never passed through an overlay grid. Only coincident vertices and points
+    /// lying on a source edge can take a value.
+    pub(crate) fn restore_unrounded<'a>(
+        &mut self,
+        made: &Geometry,
+        rows: impl Iterator<Item = RowRef<'a>>,
+        project: impl Fn(Coord) -> Coord,
+        tool: &str,
+    ) -> Result<Option<Zm>, String> {
+        self.restore_with_domain(made, rows, (None, RestoreWindow::default(), None), project, tool)
+    }
+
+    pub(crate) fn restore_unrounded_point(
+        &mut self,
+        made: &Geometry,
+        row: RowRef<'_>,
+        in_plane: Coord,
+        tool: &str,
+    ) -> Result<Option<Zm>, String> {
+        self.restore_with_domain(
+            made,
+            std::iter::once(row),
+            (None, RestoreWindow::default(), Some(in_plane)),
+            crate::convert::to_plane,
+            tool,
+        )
     }
 
     pub(crate) fn restore_shapes<'a>(
@@ -582,7 +675,14 @@ impl Notices {
         project: impl Fn(Coord) -> Coord,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
-        self.restore_shapes_in(made, inputs, domain, project, tool, (false, None, RestoreWindow::default()))
+        self.restore_shapes_in(
+            made,
+            inputs,
+            (Precision::Overlay(overlay_tolerance(domain)), None),
+            project,
+            tool,
+            (false, None, RestoreWindow::default()),
+        )
     }
 
     /// The replacement already knows which output vertex each supplied value belongs to.
@@ -602,10 +702,33 @@ impl Notices {
         self.restore_shapes_in(
             made,
             std::iter::once(Some(previous)),
-            Extent::EMPTY,
+            (Precision::Exact, None),
             std::convert::identity,
             tool,
             (true, explicit, RestoreWindow::default()),
+        )
+    }
+
+    fn restore_with_domain<'a>(
+        &mut self,
+        made: &Geometry,
+        rows: impl Iterator<Item = RowRef<'a>>,
+        (domain, window, made_point): (Option<Extent>, RestoreWindow<'_>, Option<Coord>),
+        project: impl Fn(Coord) -> Coord,
+        tool: &str,
+    ) -> Result<Option<Zm>, String> {
+        let precision = if made_point.is_some() {
+            Precision::ComputedPoint
+        } else {
+            domain.map_or(Precision::Exact, |area| Precision::Overlay(overlay_tolerance(area)))
+        };
+        self.restore_shapes_in(
+            made,
+            rows.map(|row| row.geometry().zip(row.zm())),
+            (precision, made_point),
+            project,
+            tool,
+            (self.conflicts.is_none(), None, window),
         )
     }
 
@@ -613,7 +736,7 @@ impl Notices {
         &mut self,
         made: &Geometry,
         inputs: impl Iterator<Item = Option<(Cow<'a, Geometry>, Cow<'a, Zm>)>>,
-        domain: Extent,
+        location: (Precision, Option<Coord>),
         project: impl Fn(Coord) -> Coord,
         tool: &str,
         (prefer_whole, explicit, RestoreWindow { extent: scope, blocked }): (bool, Option<&Zm>, RestoreWindow<'_>),
@@ -677,8 +800,7 @@ impl Notices {
         // Each overlay round moves each axis by at most half a step. Two rounds can move a
         // vertex by sqrt(2) steps. A preparatory union can also move the domain's bounds across
         // a grid-size threshold, so allow the step of the bounds padded by one original step.
-        let within = overlay_tolerance(domain);
-        self.restore_paths(made, vertices, (dimensions, whole.as_deref(), explicit, blocked), within, project, tool).map(Some)
+        self.restore_paths(made, vertices, (dimensions, whole.as_deref(), explicit, blocked), location, project, tool).map(Some)
     }
 
     pub(crate) fn restore_line_part(
@@ -709,7 +831,7 @@ impl Notices {
             (tool, Window { extent: None, limit: original.len() }),
         )?;
         let geometry = Geometry::Line(vec![made.to_vec()]);
-        self.restore_paths(&geometry, vertices, (dimensions, None, None, None), 0.0, project, tool)
+        self.restore_paths(&geometry, vertices, (dimensions, None, None, None), (Precision::Exact, None), project, tool)
     }
 
     fn restore_paths(
@@ -717,7 +839,7 @@ impl Notices {
         made: &Geometry,
         vertices: Vec<Vertex>,
         (dimensions, whole, explicit, blocked): ([bool; 2], Option<&Zm>, Option<&Zm>, Option<&Zm>),
-        within: f64,
+        (precision, made_point): (Precision, Option<Coord>),
         project: impl Fn(Coord) -> Coord,
         tool: &str,
     ) -> Result<Zm, String> {
@@ -749,12 +871,12 @@ impl Notices {
                 if let Some(source) = &source
                     && needs_lookup
                 {
-                    let at = project(c);
+                    let at = made_point.unwrap_or_else(|| project(c));
                     let (positions, end) = adjacent(part, i, ring);
                     let candidates_at = positions.map(|pos| pos.and_then(|pos| part.get(pos)).map(|&p| project(p)));
                     let coincident = candidates_at.contains(&Some(at));
                     let neighbors = candidates_at.map(|p| p.filter(|p| p.is_finite() && *p != at));
-                    placed = source.locate(at, neighbors, (coincident, end), within, &mut candidates)?;
+                    placed = source.locate(at, neighbors, (coincident, end), precision, &mut candidates)?;
                 }
                 let mut interpolated = false;
                 let mut missing = false;
@@ -782,6 +904,9 @@ impl Notices {
                 self.interpolated += usize::from(interpolated);
                 self.incompatible += usize::from(incompatible);
                 self.missing += usize::from(missing && !incompatible);
+                if let Some(conflicts) = &mut self.conflicts {
+                    *conflicts += usize::from(placed.conflict);
+                }
                 taken.take_values(placed.values, tool)?;
             }
             Ok(())
@@ -1056,7 +1181,7 @@ mod tests {
         let positions = records.iter().map(|v| v.at).collect::<Vec<_>>();
         assert_eq!(positions, [c(23.0, 23.0), c(24.0, 24.0)]);
         let source = Source::indexed(records, "Clip").unwrap();
-        let matched = source.locate(c(24.75, 24.75), [None; 2], (false, None), 0.0, &mut Vec::new()).unwrap();
+        let matched = source.locate(c(24.75, 24.75), [None; 2], (false, None), Precision::Exact, &mut Vec::new()).unwrap();
         assert!((matched.values[0] - 24.75).abs() < 1e-10);
         assert!((matched.values[1] - 9975.25).abs() < 1e-10);
     }

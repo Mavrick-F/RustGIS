@@ -13,6 +13,8 @@ use super::{need_layers, ps};
 use crate::project_log::now_ms;
 use crate::{CmdResult, CommandSpec as C, GpRecord, OnACopy, Session};
 
+pub mod extract;
+
 pub fn commands() -> Vec<C> {
     vec![
         C::new("gp.run", "Run Tool", "Analyze › Geoprocessing", run).roles(&[crate::ParamRole { key: "params", role: crate::Role::ToolParams }]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"tool": tool id, "params": {...} (a layer by name; a standalone table by name or id)}"#),
@@ -6468,7 +6470,7 @@ pub(crate) struct PendingFile {
 impl PendingFile {
     /// Whether an export command made it ([`queue_export`]).
     pub(crate) fn is_export(&self) -> bool {
-        matches!(self.from, Delivery::Export(_))
+        !matches!(self.from, Delivery::Tool { .. })
     }
 }
 
@@ -6478,6 +6480,8 @@ enum Delivery {
     Tool { record: Box<GpRecord>, losses: Vec<LossMessage> },
     /// What the export says and does once its file is out, its bytes moved to the queue.
     Export(Box<super::exports::Wrote>),
+    /// The download has an identity but still needs more ranges.
+    Extract(Box<extract::Job>),
 }
 
 /// Queues a tool's file output for download under the name its `output` parameter gives (a name,
@@ -6568,7 +6572,7 @@ fn file_delivered(s: &mut Session, p: &Value) -> CmdResult {
     let id = p.get("id").and_then(Value::as_u64).ok_or("id is required")?;
     let i = s.file_outputs.iter().position(|f| f.id == id).ok_or("no pending file with that id")?;
     s.gp_file_owner(&s.file_outputs[i].continuation)?;
-    if s.file_outputs[i].bytes.is_some() {
+    if s.file_outputs[i].bytes.is_some() || matches!(s.file_outputs[i].from, Delivery::Extract(_)) {
         return Err("the file has not been handed to the download service".into());
     }
     let file = s.file_outputs.remove(i);
@@ -6578,6 +6582,7 @@ fn file_delivered(s: &mut Session, p: &Value) -> CmdResult {
     }
     let (mut record, losses) = match file.from {
         Delivery::Tool { record, losses } => (*record, losses),
+        Delivery::Extract(_) => return Err("PMTiles extraction is still running".into()),
         Delivery::Export(wrote) => {
             // An export leaves the project as it is: no Undo step for finishing one.
             s.request_only = true;
@@ -12983,14 +12988,16 @@ mod env_extent_tests {
         assert_eq!(kept.features.zm(0).as_deref().and_then(rustgis_data::Zm::m), Some(&[3.25][..]));
         assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedZm)));
 
-        // Without an extent, both contribute so the agreement rule drops Z and M with a notice.
+        // Without an extent, both rows contribute and keep their own dimensions.
         s.project.gp_env.extent = None;
         let mark = s.notice_mark();
         s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["A", "B"], "output": "MergedBoth"}})).unwrap();
-        let dropped = &s.map().layer_by_name("MergedBoth").unwrap().dataset;
-        assert_eq!(dropped.features.len(), 2);
-        assert_eq!(dropped.features.zm(0), None);
-        assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedZm)));
+        let kept = &s.map().layer_by_name("MergedBoth").unwrap().dataset;
+        assert_eq!(kept.features.len(), 2);
+        assert_eq!(kept.features.zm(0).as_deref().and_then(rustgis_data::Zm::z), Some(&[12.5][..]));
+        assert_eq!(kept.features.zm(0).as_deref().and_then(rustgis_data::Zm::m), Some(&[3.25][..]));
+        assert_eq!(kept.features.zm(1), None);
+        assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedZm)));
     }
 
     #[test]
