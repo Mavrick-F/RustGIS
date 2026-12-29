@@ -181,13 +181,13 @@ impl Source {
 
 struct Placed {
     values: [f64; 2],
-    between: bool,
+    between: [bool; 2],
     vertex_dimensions: [bool; 2],
 }
 
 impl Default for Placed {
     fn default() -> Self {
-        Self { values: [f64::NAN; 2], between: false, vertex_dimensions: [false; 2] }
+        Self { values: [f64::NAN; 2], between: [false; 2], vertex_dimensions: [false; 2] }
     }
 }
 
@@ -199,10 +199,10 @@ impl Placed {
                 *had |= matched;
             }
         }
-        for (slot, value) in self.values.iter_mut().zip(found.values) {
+        for ((slot, between), value) in self.values.iter_mut().zip(&mut self.between).zip(found.values) {
             if slot.is_nan() && value.is_finite() {
                 *slot = value;
-                self.between |= found.between;
+                *between = found.between;
             }
         }
     }
@@ -320,7 +320,7 @@ impl Notices {
         project: impl Fn(Coord) -> Coord,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
-        self.restore_shapes_in(made, rows.map(|row| row.geometry().zip(row.zm())), domain, project, tool, true)
+        self.restore_shapes_in(made, rows.map(|row| row.geometry().zip(row.zm())), domain, project, tool, (true, None))
     }
 
     pub(crate) fn restore_shapes<'a>(
@@ -331,7 +331,19 @@ impl Notices {
         project: impl Fn(Coord) -> Coord,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
-        self.restore_shapes_in(made, inputs, domain, project, tool, false)
+        self.restore_shapes_in(made, inputs, domain, project, tool, (false, None))
+    }
+
+    /// The replacement already knows which output vertex each supplied value belongs to.
+    /// Only its empty positions can take values from the previous shape.
+    pub(crate) fn restore_replacement(
+        &mut self,
+        made: &Geometry,
+        previous: (Cow<'_, Geometry>, Cow<'_, Zm>),
+        explicit: Option<&Zm>,
+        tool: &str,
+    ) -> Result<Option<Zm>, String> {
+        self.restore_shapes_in(made, std::iter::once(Some(previous)), Extent::EMPTY, std::convert::identity, tool, (true, explicit))
     }
 
     fn restore_shapes_in<'a>(
@@ -341,12 +353,12 @@ impl Notices {
         domain: Extent,
         project: impl Fn(Coord) -> Coord,
         tool: &str,
-        prefer_whole: bool,
+        (prefer_whole, explicit): (bool, Option<&Zm>),
     ) -> Result<Option<Zm>, String> {
         let mut vertices = Vec::new();
         let mut reserved = 0usize;
         let mut limit = None;
-        let mut dimensions = [false; 2];
+        let mut dimensions = [explicit.and_then(Zm::z).is_some(), explicit.and_then(Zm::m).is_some()];
         let mut whole = None;
         let mut kept = [false; 2];
         let mut rows = inputs.peekable();
@@ -354,13 +366,15 @@ impl Notices {
             crate::control::check()?;
             let Some((g, zm)) = row else { continue };
             if whole.is_none() && vertices.is_empty() && (prefer_whole || rows.peek().is_none()) {
-                let place = heights::whole(&g, made);
+                let place = heights::retained_vertices(&g, made, tool)?;
                 if let Some(place) = place {
                     kept = [zm.z().is_some(), zm.m().is_some()];
-                    dimensions = kept;
+                    for (active, kept) in dimensions.iter_mut().zip(kept) {
+                        *active |= kept;
+                    }
                     whole = Some(match place {
                         heights::Whole::Same => zm,
-                        heights::Whole::Rings(at) => Cow::Owned(heights::picked(&zm, &at, tool)?),
+                        heights::Whole::Vertices(at) => Cow::Owned(heights::picked(&zm, &at, tool)?),
                     });
                     continue;
                 }
@@ -384,7 +398,7 @@ impl Notices {
             }
             Source::add(&mut vertices, &g, ordinates, &project, tool)?;
         }
-        if vertices.is_empty() {
+        if vertices.is_empty() && explicit.is_none() {
             return Ok(whole.map(Cow::into_owned));
         }
         // Each overlay round moves each axis by at most half a step. Two rounds can move a
@@ -393,7 +407,7 @@ impl Notices {
         let step_of = |e: Extent| rustgis_data::overlay::grid_step([(e.min_x, e.min_y), (e.max_x, e.max_y)].into_iter());
         let within =
             step_of(domain).map_or(0.0, |step| step.max(step_of(domain.padded(0.0, step)).unwrap_or(step)) * std::f64::consts::SQRT_2);
-        self.restore_paths(made, vertices, (dimensions, whole.as_deref()), within, project, tool).map(Some)
+        self.restore_paths(made, vertices, (dimensions, whole.as_deref(), explicit), within, project, tool).map(Some)
     }
 
     pub(crate) fn restore_line_part(
@@ -416,51 +430,68 @@ impl Notices {
         vertices.try_reserve_exact(original.len()).map_err(|e| heights::no_memory(tool, &e))?;
         Source::add_part(&mut vertices, original, false, [zm.z(), zm.m()], 0, offset, &project)?;
         let geometry = Geometry::Line(vec![made.to_vec()]);
-        self.restore_paths(&geometry, vertices, (dimensions, None), 0.0, project, tool)
+        self.restore_paths(&geometry, vertices, (dimensions, None, None), 0.0, project, tool)
     }
 
     fn restore_paths(
         &mut self,
         made: &Geometry,
         vertices: Vec<Vertex>,
-        (dimensions, whole): ([bool; 2], Option<&Zm>),
+        (dimensions, whole, explicit): ([bool; 2], Option<&Zm>, Option<&Zm>),
         within: f64,
         project: impl Fn(Coord) -> Coord,
         tool: &str,
     ) -> Result<Zm, String> {
-        let source = Source::indexed(vertices, tool)?;
+        let source = (!vertices.is_empty()).then(|| Source::indexed(vertices, tool)).transpose()?;
         let [z, m] = dimensions;
-        let preserved = [whole.and_then(Zm::z), whole.and_then(Zm::m)];
+        let (old_z, old_m) = (whole.and_then(Zm::z), whole.and_then(Zm::m));
+        let (new_z, new_m) = (explicit.and_then(Zm::z), explicit.and_then(Zm::m));
         let mut ordinal = 0;
         let mut taken = Taken::new(z, m);
         let mut candidates = Vec::new();
-        candidates.try_reserve_exact(source.vertices.len()).map_err(|e| heights::no_memory(tool, &e))?;
+        if let Some(source) = &source {
+            candidates.try_reserve_exact(source.vertices.len()).map_err(|e| heights::no_memory(tool, &e))?;
+        }
         parts(made, |part, ring| {
             let open = ring && part.first() != part.last();
             for (i, &c) in part.iter().enumerate() {
                 if i.is_multiple_of(4096) {
                     crate::control::check()?;
                 }
-                let at = project(c);
-                let previous = i.checked_sub(1).and_then(|j| part.get(j)).or_else(|| open.then(|| part.last()).flatten());
-                let next = part.get(i + 1).or_else(|| open.then(|| part.first()).flatten());
-                let neighbors = [previous, next].map(|c| c.map(|&c| project(c)).filter(|c| c.is_finite() && *c != at));
-                let mut placed = source.locate(at, neighbors, within, &mut candidates)?;
-                for (value, old) in placed.values.iter_mut().zip(preserved) {
-                    if let Some(old) = old {
-                        *value = *old.get(ordinal).ok_or_else(|| heights::misplaced(tool))?;
+                let lookup = |new: Option<&[f64]>, old: Option<&[f64]>| -> Result<Option<f64>, String> {
+                    let slot = |values: &[f64]| values.get(ordinal).copied().ok_or_else(|| heights::misplaced(tool));
+                    match new.map(slot).transpose()?.filter(|v| v.is_finite()) {
+                        Some(value) => Ok(Some(value)),
+                        None => old.map(slot).transpose(),
+                    }
+                };
+                let fixed = [lookup(new_z, old_z)?, lookup(new_m, old_m)?];
+                let needs_lookup = dimensions.into_iter().zip(fixed).any(|(active, fixed)| active && fixed.is_none());
+                let mut placed = Placed::default();
+                if let Some(source) = &source
+                    && needs_lookup
+                {
+                    let at = project(c);
+                    let previous = i.checked_sub(1).and_then(|j| part.get(j)).or_else(|| open.then(|| part.last()).flatten());
+                    let next = part.get(i + 1).or_else(|| open.then(|| part.first()).flatten());
+                    let neighbors = [previous, next].map(|c| c.map(|&c| project(c)).filter(|c| c.is_finite() && *c != at));
+                    placed = source.locate(at, neighbors, within, &mut candidates)?;
+                }
+                let mut interpolated = false;
+                let mut missing = false;
+                for (((value, fixed), active), (between, at_vertex)) in
+                    placed.values.iter_mut().zip(fixed).zip(dimensions).zip(placed.between.into_iter().zip(placed.vertex_dimensions))
+                {
+                    if let Some(fixed) = fixed {
+                        *value = fixed;
+                    } else {
+                        interpolated |= between;
+                        missing |= active && !at_vertex && value.is_nan();
                     }
                 }
                 ordinal += 1;
-                self.interpolated += usize::from(placed.between);
-                self.missing += usize::from(
-                    dimensions
-                        .into_iter()
-                        .zip(placed.vertex_dimensions)
-                        .zip(preserved)
-                        .zip(placed.values)
-                        .any(|(((active, at_vertex), prior), value)| active && !at_vertex && prior.is_none() && value.is_nan()),
-                );
+                self.interpolated += usize::from(interpolated);
+                self.missing += usize::from(missing);
                 taken.take_values(placed.values, tool)?;
             }
             Ok(())

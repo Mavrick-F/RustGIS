@@ -301,8 +301,8 @@ pub(crate) fn between_values(zm: &Zm, ends: [usize; 2], t: f64, said: &mut Betwe
 /// How `made` is a feature's own geometry.
 pub(crate) enum Whole {
     Same,
-    /// Its rings, some of them closed or wound the other way: which of its vertices those are.
-    Rings(Vec<usize>),
+    /// Source vertex positions, in the order in which the output kept them.
+    Vertices(Vec<usize>),
 }
 
 /// Whether `made` is `own` whole: the same vertices, or a polygon's with a ring closed or wound the
@@ -333,7 +333,38 @@ pub(crate) fn whole(own: &Geometry, made: &Geometry) -> Option<Whole> {
         }
         start += own.len();
     }
-    Some(Whole::Rings(at))
+    Some(Whole::Vertices(at))
+}
+
+/// The overlay point filters keep points in source order. Use that order even when two of the
+/// surviving points have the same coordinates and different values.
+pub(crate) fn retained_vertices(own: &Geometry, made: &Geometry, tool: &str) -> Result<Option<Whole>, String> {
+    if let Some(kept) = whole(own, made) {
+        return Ok(Some(kept));
+    }
+    let Geometry::MultiPoint(own) = own else { return Ok(None) };
+    let wanted: &[Coord] = match made {
+        Geometry::Point(point) => std::slice::from_ref(point),
+        Geometry::MultiPoint(points) => points,
+        _ => return Ok(None),
+    };
+    if wanted.is_empty() || wanted.len() >= own.len() {
+        return Ok(None);
+    }
+    let mut positions = Vec::new();
+    positions.try_reserve_exact(wanted.len()).map_err(|e| no_memory(tool, &e))?;
+    for (i, point) in own.iter().enumerate() {
+        if i.is_multiple_of(4096) {
+            crate::control::check()?;
+        }
+        if wanted.get(positions.len()) == Some(point) {
+            positions.push(i);
+            if positions.len() == wanted.len() {
+                return Ok(Some(Whole::Vertices(positions)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// `n` features whose heights and measures a tool dropped, and why, as a `dropped.zm` loss; `None`
@@ -401,7 +432,7 @@ mod tests {
         let closed: Vec<Coord> = open.iter().chain(open.first()).copied().collect();
         let turned: Vec<Coord> = hole.iter().rev().copied().collect();
         let made = Geometry::Polygon(vec![vec![closed.clone(), turned.clone()]]);
-        let Some(Whole::Rings(at)) = whole(&own, &made) else { panic!("whole") };
+        let Some(Whole::Vertices(at)) = whole(&own, &made) else { panic!("whole") };
         assert_eq!(at, [0, 1, 2, 0, 6, 5, 4, 3]);
         assert!(matches!(whole(&own, &own), Some(Whole::Same)));
         // A vertex moved, one more, or a ring less is not the feature whole.

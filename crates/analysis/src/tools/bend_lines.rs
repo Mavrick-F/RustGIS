@@ -249,7 +249,9 @@ fn bend_geometry(g: Option<&Geometry>, zm: Option<&Zm>, arc: Arc) -> Result<(Opt
                     let (interpolated, missing) = notices.placed_counts();
                     counts.zm_interpolated += interpolated;
                     counts.zm_missing += missing;
-                    values.take(Some(&picked), 0..arc.len(), false, TOOL)?;
+                    values.take(Some(zm), start..start + 1, false, TOOL)?;
+                    values.take(Some(&picked), 1..arc.len() - 1, false, TOOL)?;
+                    values.take(Some(zm), end - 1..end, false, TOOL)?;
                 }
                 (Some(arc), _) if part != arc => {
                     // The arc between the ends of a single straight segment has no other
@@ -355,6 +357,16 @@ mod tests {
     use super::*;
     use crate::convert::{Plane, RunPlane, install};
     use rustgis_data::Zm;
+
+    #[test]
+    fn a_bent_line_keeps_its_own_coincident_endpoint_values() {
+        let c = Coord::new;
+        let line = Geometry::Line(vec![vec![c(0.0, 0.0), c(0.0, 0.0), c(1.0, 0.0), c(1.0, 0.0)]]);
+        let zm = Zm::new(Some(vec![1.0, 2.0, 3.0, 4.0]), Some(vec![11.0, 22.0, 33.0, 44.0])).unwrap();
+        let (out, _) = bend_geometry(Some(&line), Some(&zm), Arc { bulge: 0.2, vertices: 3 }).unwrap();
+        let values = Zm::new(Some(vec![1.0, f64::NAN, 4.0]), Some(vec![11.0, f64::NAN, 44.0])).unwrap();
+        assert_eq!(out.unwrap().zm(), Some(&values));
+    }
 
     #[test]
     fn a_bent_part_is_charged_the_arc_it_becomes_and_a_copied_one_its_vertices() {
