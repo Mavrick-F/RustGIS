@@ -584,7 +584,19 @@ fn clip_and_erase_keep_the_heights_of_the_features_they_leave_whole() {
         let inputs = Two(polar.ds.clone(), mask.clone(), pieced);
         let r = rustgis_analysis::run(tool, &inputs, &json!({"input": "input", by: "mask"})).unwrap();
         let said = dropped(&r);
-        assert!(matches!(&interpolated(&r)[..], [text] if text.contains("2 point(s)")), "{tool} {pieced}: {:?}", r.losses);
+        let Output::Layer(out) = &r.output else { panic!("a layer") };
+        // A closed ring can start at a cut, so that position occupies two output vertices.
+        let mut cuts = 0;
+        for row in out.features.rows() {
+            row.for_each_coord(|c| {
+                if (c.x - 10.0).abs() < 1e-5 && (0.99..=2.01).contains(&c.y) {
+                    cuts += 1;
+                }
+            });
+        }
+        assert!((2..=3).contains(&cuts), "{tool} {pieced}: {cuts} cut vertices");
+        let prefix = format!("{cuts} point(s)");
+        assert!(matches!(&interpolated(&r)[..], [text] if text.contains(&prefix)), "{tool} {pieced}: {:?}", r.losses);
         assert_eq!(said.len(), 1, "{tool} {pieced}: {said:?}");
         assert!(said[0].contains("1 feature(s) had Z or M values"), "{tool} {pieced}: {said:?}");
         assert!(said[0].contains("a pole"), "{tool} {pieced}: {said:?}");
