@@ -3702,6 +3702,16 @@ enum ClipMask {
 /// batch. Small in tests, so they cross from one batch to the next.
 const CLIP_BATCH: usize = if cfg!(test) { 16 } else { 4096 };
 
+/// How many results can wait for the writer with their source-zone lists. Leave the rest of
+/// scratch to the cuts and their working state. One result can use the one-row worker allowance.
+fn zone_result_batch(default: usize, zones: usize, budget: usize) -> usize {
+    if zones == 0 {
+        return default;
+    }
+    let row_bytes = rustgis_data::memory::allocation_block(zones.saturating_mul(size_of::<usize>()));
+    default.min((budget / 4 / row_bytes).max(1))
+}
+
 /// The most multi-mask unions one thread of Clip keeps for features that meet the same masks.
 const MAX_CACHED_MASKS: usize = 8;
 
@@ -4123,8 +4133,11 @@ fn clip_on_with_budget(
         if counted {
             crate::control::begin(input_rows.len().saturating_mul(2));
         }
-        // In batches, so the clipped features held before they're added to the output stay few.
-        for batch in input_rows.chunks(most_threads.saturating_mul(CLIP_BATCH)) {
+        // A compatible mask can supply values, so each result keeps its crossing mask indices.
+        // Limit how many lists can wait for the writer in addition to the workers' scratch.
+        let retained_zones = if compatible { masks.len() } else { 0 };
+        let batch_len = zone_result_batch(most_threads.saturating_mul(CLIP_BATCH), retained_zones, crate::parallel::scratch_budget());
+        for batch in input_rows.chunks(batch_len) {
             let unions = crate::parallel::try_map_on(
                 batch,
                 most_threads,
@@ -4255,7 +4268,8 @@ fn clip_on_with_budget(
                         let sources = (compatible || ds.features.row(r).is_some_and(|f| f.has_zm())).then(|| {
                             let domain =
                                 crossing.iter().filter_map(|&i| masks.get(i)).fold(projected_extent(&shape), |e, (_, mask)| e.union(mask));
-                            (domain, crossing.into_owned())
+                            let masks = if compatible { crossing.into_owned().into_boxed_slice() } else { Box::default() };
+                            (domain, masks)
                         });
                         (part, sliver, overlaid, sources)
                     }))
@@ -4268,7 +4282,10 @@ fn clip_on_with_budget(
                 let zm = if f.has_zm() || compatible {
                     let own =
                         f.geometry().ok_or_else(|| format!("Clip: input feature {} is missing the geometry used for its cut", f.id()))?;
-                    let (domain, masks_used) = sources.unwrap_or_else(|| (projected_extent(&own), near_of(&own).0));
+                    let (domain, masks_used) = sources.unwrap_or_else(|| {
+                        let masks = if compatible { near_of(&own).0.into_boxed_slice() } else { Box::default() };
+                        (projected_extent(&own), masks)
+                    });
                     let others = masks_used.iter().filter_map(|&i| mask_sources.get(i)).filter_map(|&r| clip_ds.features.row(r));
                     heights.restore(&c, std::iter::once(f).chain(others.filter(|_| compatible)), domain, "Clip")?
                 } else {
@@ -4399,17 +4416,25 @@ fn outside_each<'a>(
     mut each: impl FnMut(usize, Option<Option<Outside<'a>>>) -> Result<(), String>,
 ) -> Result<(), String> {
     let threads = geometry_threads(input_rows.len(), threads, || overlay_scratch(ds, input_rows, zones, near, false, written))?;
-    crate::parallel::try_map_runs_on(
-        input_rows,
-        threads,
-        || (),
-        |_, _, &r| {
-            Ok::<_, String>(ds.features.row(r)
-                .and_then(|f| f.geometry().map(|g| outside(&g, zones, near, written, mask_values || f.has_zm())))
-                .transpose()?)
-        },
-        |&r, rest| each(r, rest),
-    )
+    let retained_zones = if mask_values || crate::source_values::has_values(ds) { zones.len() } else { 0 };
+    let batch_len = zone_result_batch(usize::MAX, retained_zones, crate::parallel::scratch_budget());
+    for batch in input_rows.chunks(batch_len) {
+        crate::parallel::try_map_runs_on(
+            batch,
+            threads,
+            || (),
+            |_, _, &r| {
+                Ok::<_, String>(
+                    ds.features
+                        .row(r)
+                        .and_then(|f| f.geometry().map(|g| outside(&g, zones, near, written, mask_values || f.has_zm())))
+                        .transpose()?,
+                )
+            },
+            |&r, rest| each(r, rest),
+        )?;
+    }
+    Ok(())
 }
 
 /// An overlay polygon: its row in the overlay layer, its extent and its polygons in the analysis
@@ -4742,7 +4767,7 @@ struct Outside<'a> {
     geometry: Geometry,
     overlaid: bool,
     /// The cutting zones, kept when the result needs its ordinates restored.
-    hit: Vec<&'a Zone>,
+    hit: Box<[&'a Zone]>,
 }
 
 /// A feature's part outside every zone, as [`part`] gives it, for tools that keep only that (Erase,
@@ -4760,12 +4785,12 @@ fn outside<'a>(
     keep_hits: bool,
 ) -> Result<Option<Outside<'a>>, crate::control::Cancelled> {
     if polygon_not_finite(g) {
-        return Ok(Some(Outside { geometry: g.clone(), overlaid: false, hit: Vec::new() }));
+        return Ok(Some(Outside { geometry: g.clone(), overlaid: false, hit: Box::default() }));
     }
     let ext = g.extent();
     let near: Vec<&Zone> = meeting(g, &ext, zones, index).into_iter().filter_map(|zi| zones.get(zi)).collect();
     if near.is_empty() {
-        return Ok(Some(Outside { geometry: g.clone(), overlaid: false, hit: Vec::new() }));
+        return Ok(Some(Outside { geometry: g.clone(), overlaid: false, hit: Box::default() }));
     }
     // The feature as the cut takes it: overlapping parts unioned, for the tests and the cut alike.
     let whole = dissolved(g);
@@ -4780,7 +4805,11 @@ fn outside<'a>(
         near.into_iter().filter(|z| (points && meet_at_a_pole(poles(&ext), poles(&z.ext))) || z.poly.intersects(&geo_g)).collect()
     };
     let rest = rest_outside(g, &whole, &hit, &zones_first(g, &hit, written))?;
-    Ok(rest.map(|(geometry, overlaid)| Outside { geometry, overlaid, hit: if keep_hits { hit } else { Vec::new() } }))
+    Ok(rest.map(|(geometry, overlaid)| Outside {
+        geometry,
+        overlaid,
+        hit: if keep_hits { hit.into_boxed_slice() } else { Box::default() },
+    }))
 }
 
 /// [`with_zones`] with the zones' polygons first, for Update, which writes them whole: where the
@@ -14749,6 +14778,17 @@ mod tests {
             }
             assert!(without_values.losses.iter().all(|l| !matches!(l.code, LossCode::ApproximatedZm | LossCode::DroppedZm)));
         }
+    }
+
+    #[test]
+    fn overlay_batches_keep_cutting_zone_lists_within_scratch() {
+        let zone_count = 100_000;
+        let row_bytes = rustgis_data::memory::allocation_block(zone_count * size_of::<usize>());
+        let budget = 256 << 20;
+        let batch = zone_result_batch(4096, zone_count, budget);
+        assert!(batch * row_bytes <= budget / 4, "{batch} rows need {} bytes", batch * row_bytes);
+        assert_eq!(zone_result_batch(4096, 0, budget), 4096);
+        assert_eq!(zone_result_batch(4096, zone_count, 1), 1);
     }
 
     #[test]
