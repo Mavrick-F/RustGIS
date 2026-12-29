@@ -25,28 +25,29 @@ mod companions {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
-    /// The Shapefile companion extensions beside `.shp` that are read or hold encoding metadata.
-    const READ_COMPANIONS: [&str; 5] = ["dbf", "shx", "prj", "cpg", "cst"];
-
-    /// The path without its Shapefile companion suffix (`.dbf`, `.shx`, `.prj`, `.cpg`, `.cst`,
-    /// or an unread Shapefile part such as `.sbn`, `.sbx`, `.qix`, `.qpj`, `.qmd`, `.shp.xml`).
-    fn shapefile_companion_base(path: &Path) -> Option<PathBuf> {
-        if path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| READ_COMPANIONS.iter().any(|part| ext.eq_ignore_ascii_case(part)))
+    /// Splits a Shapefile companion path into `(base, suffix)`, where `suffix` includes its
+    /// leading `.` (such as `.dbf` or `.shp.xml`).
+    fn shapefile_companion_parts(path: &Path) -> Option<(PathBuf, String)> {
+        let companions = rustgis_engine::data::formats::by_extension("shp").map_or(&[][..], |format| format.companions);
+        if let Some(ext) = path.extension().and_then(|ext| ext.to_str())
+            && companions.iter().any(|part| ext.eq_ignore_ascii_case(part))
         {
-            return Some(path.with_extension(""));
+            return Some((path.with_extension(""), format!(".{ext}")));
         }
         let name = path.file_name()?.to_str()?;
         let base = rustgis_engine::data::formats::unread_shapefile_part(name)?;
-        (!base.is_empty()).then(|| path.with_file_name(base))
+        if base.is_empty() {
+            return None;
+        }
+        let suffix = name.get(base.len()..)?.to_string();
+        Some((path.with_file_name(base), suffix))
     }
 
-    /// Appends `.shp` to a base path without disturbing dots already in its file stem.
-    fn append_shp(base: &Path) -> PathBuf {
+    /// Appends `suffix` (including its leading `.`) to a base path without disturbing dots already
+    /// in its file stem.
+    fn append_suffix(base: &Path, suffix: &str) -> PathBuf {
         let mut path = base.as_os_str().to_os_string();
-        path.push(".shp");
+        path.push(suffix);
         PathBuf::from(path)
     }
 
@@ -74,29 +75,40 @@ mod companions {
 
     /// Drops Shapefile companions whose `.shp` is also in `paths`, keeping standalone `.dbf`
     /// tables. When `check_disk` is true (on the picker's worker thread), companions whose stem
-    /// differs only in case from a picked `.shp` are matched by filesystem identity, so
-    /// case-insensitive volumes group `ROADS.shp` with `roads.dbf` while case-sensitive volumes
-    /// keep them separate.
+    /// differs only in case from a picked `.shp` are matched by filesystem identity for both the
+    /// `.shp` and the companion file itself, so case-insensitive volumes group `ROADS.shp` with
+    /// `roads.dbf` while case-sensitive volumes keep distinct datasets (including aliased `.shp`
+    /// files with separate `.dbf` attributes) separate.
     pub(crate) fn drop_picked_shapefile_companions(paths: Vec<PathBuf>, check_disk: bool) -> Vec<PathBuf> {
         if paths.len() <= 1 {
             return paths;
         }
-        let shape_paths: Vec<&PathBuf> =
-            paths.iter().filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("shp"))).collect();
+        let shape_paths: Vec<(&PathBuf, PathBuf)> = paths
+            .iter()
+            .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("shp")))
+            .map(|path| (path, path.with_extension("")))
+            .collect();
         if shape_paths.is_empty() {
             return paths;
         }
-        let shapes: HashSet<PathBuf> = shape_paths.iter().map(|path| path.with_extension("")).collect();
-        let mut shape_ids: Option<HashSet<FileIdentity>> = None;
+        let shapes: HashSet<&Path> = shape_paths.iter().map(|(_, base)| base.as_path()).collect();
+        let mut shape_ids: Option<Vec<(FileIdentity, &Path)>> = None;
         let mut kept = Vec::with_capacity(paths.len());
         for path in &paths {
-            if let Some(base) = shapefile_companion_base(path) {
-                if shapes.contains(&base) {
+            if let Some((base, suffix)) = shapefile_companion_parts(path) {
+                if shapes.contains(base.as_path()) {
                     continue;
                 }
                 if check_disk {
-                    let ids = shape_ids.get_or_insert_with(|| shape_paths.iter().filter_map(|p| file_identity(p)).collect());
-                    if !ids.is_empty() && file_identity(&append_shp(&base)).is_some_and(|id| ids.contains(&id)) {
+                    let ids = shape_ids.get_or_insert_with(|| {
+                        shape_paths.iter().filter_map(|(shp, shp_base)| file_identity(shp).map(|id| (id, shp_base.as_path()))).collect()
+                    });
+                    if let Some(shp_id) = file_identity(&append_suffix(&base, ".shp"))
+                        && let Some(part_id) = file_identity(path)
+                        && ids.iter().any(|(id, shp_base)| {
+                            *id == shp_id && file_identity(&append_suffix(shp_base, &suffix)).as_ref() == Some(&part_id)
+                        })
+                    {
                         continue;
                     }
                 }
@@ -154,9 +166,16 @@ mod companions {
                 assert_eq!(kept, vec![shape.clone(), dbf.clone(), sbn.clone()]);
                 #[cfg(unix)]
                 {
+                    // An aliased .shp with its own separate .dbf is a distinct dataset and stays.
                     std::os::unix::fs::symlink(&shape, dir.path().join("roads.shp")).unwrap();
-                    let linked = drop_picked_shapefile_companions(vec![shape.clone(), dbf, sbn], true);
-                    assert_eq!(linked, vec![shape]);
+                    let aliased_only_shp = drop_picked_shapefile_companions(vec![shape.clone(), dbf.clone(), sbn.clone()], true);
+                    assert_eq!(aliased_only_shp, vec![shape.clone(), dbf.clone(), sbn.clone()]);
+
+                    // When both the .shp and the companion resolve to the same files on disk, drop it.
+                    std::os::unix::fs::symlink(&dbf, dir.path().join("ROADS.dbf")).unwrap();
+                    std::os::unix::fs::symlink(&sbn, dir.path().join("ROADS.sbn")).unwrap();
+                    let linked_both = drop_picked_shapefile_companions(vec![shape.clone(), dbf, sbn], true);
+                    assert_eq!(linked_both, vec![shape]);
                 }
             }
         }
