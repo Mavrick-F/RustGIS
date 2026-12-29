@@ -100,8 +100,9 @@ pub(super) struct Bindings {
     pub(super) nodes: NodeBindings,
     table_names: HashSet<String>,
     table_ids: HashSet<u32>,
-    /// Only layers on the active map can shadow a standalone table.
-    local_layers: HashSet<u64>,
+    /// Layer instance to map instance at the last refresh, when tables could be shadowed.
+    layer_maps: HashMap<u64, u64>,
+    active_map: Option<u64>,
     layer_revision: Option<u64>,
 }
 
@@ -197,11 +198,17 @@ impl Bindings {
         self.layer_revision = Some(session.revision);
         let project = &session.project;
         let live = project.maps.iter().flat_map(|m| &m.layers).map(|l| (l.instance_id(), l.name.clone())).collect();
-        // A table may disappear between the rename and the next designer frame.
-        let prior_local = std::mem::take(&mut self.local_layers);
+        // A hidden Designer can miss a map switch followed by a removal. Keep
+        // the owner of each layer so we can check both maps after it is gone.
+        let active = session.map().instance_id();
+        let prior_active = self.active_map.replace(active);
+        let prior_maps = std::mem::take(&mut self.layer_maps);
         if !project.tables.is_empty() {
-            self.local_layers.extend(session.map().layers.iter().map(|l| l.instance_id()));
+            for map in &project.maps {
+                self.layer_maps.extend(map.layers.iter().map(|l| (l.instance_id(), map.instance_id())));
+            }
         }
+        // A table may disappear between the rename and the next Designer frame.
         let tables = project.tables.iter().map(|t| t.name.to_ascii_lowercase()).collect();
         let prior_ids = std::mem::replace(&mut self.table_ids, project.tables.iter().map(|t| t.id).collect());
         let prior_tables = std::mem::replace(&mut self.table_names, tables);
@@ -283,9 +290,13 @@ impl Bindings {
                     candidates.entry(old).or_insert_with(Vec::new).push(new.clone());
                 }
                 None => {
-                    // An input that resolved to a table cannot have lost a layer
-                    // on another map. Check the old snapshot, before either changed.
-                    if !prior_local.contains(&id) && was_table(&old.to_ascii_lowercase()) {
+                    // Only a loss outside both the last displayed map and the
+                    // map used for Run is unrelated to a namesake table input.
+                    if let Some(&owner) = prior_maps.get(&id)
+                        && Some(owner) != prior_active
+                        && owner != active
+                        && was_table(&old.to_ascii_lowercase())
+                    {
                         continue;
                     }
                     // A surviving namesake is not evidence that an input belonged to

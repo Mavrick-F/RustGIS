@@ -2238,6 +2238,35 @@ mod tests {
     }
 
     #[test]
+    fn hidden_designer_checks_the_map_where_run_will_resolve_the_input() {
+        for removed_here in [true, false] {
+            let mut app = places_model();
+            app.run("map.duplicate", json!({"name":"Second"})).unwrap();
+            let name = if removed_here { "Cities" } else { "People" };
+            if !removed_here {
+                app.run("map.duplicate", json!({"name":"Third"})).unwrap();
+                app.run("layer.rename", json!({"layer":"Cities","name":name})).unwrap();
+            }
+            let table = rustgis_engine::data::Dataset::new(name, GeometryType::Point, vec![]);
+            app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+            app.session.project.active_map = 0;
+            open(&mut app, Some("Places")).unwrap();
+            app.mb.graph.nodes[0].layer = Some(name.into());
+            // No Designer frame between switching maps and removing the layer.
+            app.session.run("map.activate", &json!({"name":"Second"})).unwrap();
+            if removed_here {
+                app.session.run("layer.remove", &json!({"layer":name})).unwrap();
+            } else {
+                app.session.run("map.remove", &json!({"name":"Third"})).unwrap();
+            }
+            assert!(app.session.map().layer_by_name(name).is_none());
+            follow_layer_renames(&mut app);
+            let check = app.mb.bindings.check_run(&app.mb.graph, &app.session, |_, _| {});
+            assert_eq!(check.is_err(), removed_here, "{name}: {check:?}");
+        }
+    }
+
+    #[test]
     fn only_losing_the_input_layer_blocks_run_with_a_namesake_table() {
         for name in ["People", "09001"] {
             for local in [true, false] {
