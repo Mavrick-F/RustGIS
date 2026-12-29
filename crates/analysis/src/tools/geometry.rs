@@ -132,7 +132,7 @@ fn convert_row(
             let a = Coord::new(e.min_x, e.min_y);
             let ring = vec![a, Coord::new(e.max_x, e.min_y), Coord::new(e.max_x, e.max_y), Coord::new(e.min_x, e.max_y), a];
             let made = Geometry::Polygon(vec![vec![ring]]);
-            let zm = if f.has_zm() { heights.restore_in(&made, std::iter::once(f), e, |c| c, tool)? } else { None };
+            let zm = if f.has_zm() { heights.restore_unrounded(&made, std::iter::once(f), std::convert::identity, tool)? } else { None };
             out.try_push_next_shape(heights::shape(made, zm, tool)?, f.values().map(|v| v.to_value()).collect())
                 .map_err(|e| heights::no_memory(tool, &e))?;
         }

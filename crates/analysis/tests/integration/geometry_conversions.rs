@@ -16,6 +16,9 @@ impl Inputs for Layer {
     fn selection(&self, _: &str) -> &[usize] {
         &self.selected
     }
+    fn work_crs(&self) -> rustgis_data::raster::Crs {
+        self.ds.held_in
+    }
 }
 /// A layer with a named attribute so joins cannot silently choose among conflicting values.
 fn layer(ty: GeometryType) -> Layer {
@@ -497,6 +500,112 @@ fn simplify_keeps_the_height_of_each_vertex_it_keeps() {
     assert_eq!(preserved, plain);
 }
 
+#[test]
+fn unrounded_envelope_leaves_nearby_corners_empty() {
+    let c = Coord::new;
+    let mut source = layer(GeometryType::Point);
+    tall(&mut source, Geometry::MultiPoint(vec![c(0.0, 0.001), c(1e6, 0.0)]), &[0.0, -20.0], Some(&[10.0, 2.0]));
+    let result = run("featureEnvelopeToPolygon", &source);
+    let losses = zm_losses(&result);
+    assert!(matches!(&losses[..], [(LossCode::DroppedZm, text)] if text.contains("3 point(s)")), "{losses:?}");
+    let out = dataset(result);
+    let values = out.features.zm(0).unwrap();
+    let expected =
+        Zm::new(Some(vec![f64::NAN, -20.0, f64::NAN, 0.0, f64::NAN]), Some(vec![f64::NAN, 2.0, f64::NAN, 10.0, f64::NAN])).unwrap();
+    assert_eq!(*values, expected);
+}
+
+#[test]
+fn unrounded_line_centroid_interpolates_between_nearby_vertices() {
+    let c = Coord::new;
+    let mut source = layer(GeometryType::Polyline);
+    source.ds.held_in = rustgis_data::raster::Crs::Epsg(3857);
+    tall(
+        &mut source,
+        Geometry::Line(vec![vec![c(-1e6, 0.0), c(-0.0001, 0.0), c(0.0001, 0.0), c(1e6, 0.0)]]),
+        &[0.0, 10.0, 30.0, 40.0],
+        Some(&[80.0, 60.0, 20.0, 0.0]),
+    );
+    let result = run_with("featureToPoint", &source, json!({"location": "centroid"}));
+    let losses = zm_losses(&result);
+    assert!(matches!(&losses[..], [(LossCode::ApproximatedZm, text)] if text.contains("1 point(s)")), "{losses:?}");
+    let out = dataset(result);
+    let values = out.features.zm(0).unwrap();
+    assert!((values.z().unwrap()[0] - 20.0).abs() < 1e-6, "{values:?}");
+    assert!((values.m().unwrap()[0] - 40.0).abs() < 1e-6, "{values:?}");
+}
+
+#[test]
+fn unrounded_dissolve_keeps_very_close_parallel_lines_separate() {
+    let c = Coord::new;
+    let mut source = layer(GeometryType::Polyline);
+    tall(&mut source, Geometry::Line(vec![vec![c(0.0, 0.0), c(1e6, 0.0)]]), &[0.0, -10.0], Some(&[11.0, 9.0]));
+    tall(&mut source, Geometry::Line(vec![vec![c(0.0, 0.0005), c(1e6, 0.0005)]]), &[90.0, 80.0], Some(&[8.0, 7.0]));
+    let result = run("dissolve", &source);
+    let losses = zm_losses(&result);
+    assert!(losses.is_empty(), "{losses:?}");
+    let out = dataset(result);
+    let row = out.features.row(0).unwrap();
+    let mut values = Vec::new();
+    row.for_each_coord(|coord| {
+        values.push(match (coord.y == 0.0, coord.x == 0.0) {
+            (true, true) => (0.0, 11.0),
+            (true, false) => (-10.0, 9.0),
+            (false, true) => (90.0, 8.0),
+            (false, false) => (80.0, 7.0),
+        })
+    });
+    assert_eq!(values.len(), 4);
+    let zm = row.zm().unwrap();
+    assert_eq!(zm.z().unwrap(), values.iter().map(|v| v.0).collect::<Vec<_>>());
+    assert_eq!(zm.m().unwrap(), values.iter().map(|v| v.1).collect::<Vec<_>>());
+}
+
+#[test]
+fn overlay_features_keep_values_in_their_own_vertical_systems() {
+    struct Two(Layer, Layer);
+    impl Inputs for Two {
+        fn dataset(&self, name: &str) -> Option<&Dataset> {
+            match name {
+                "input" => Some(&self.0.ds),
+                "overlay" => Some(&self.1.ds),
+                _ => None,
+            }
+        }
+
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+    }
+
+    let make = |x, z, m, system| {
+        let mut source = layer(GeometryType::Polygon);
+        source.ds.record_vertical(Some(system));
+        let c = Coord::new;
+        let ring = vec![c(x, 0.0), c(x + 1.0, 0.0), c(x + 1.0, 1.0), c(x, 1.0), c(x, 0.0)];
+        tall(&mut source, Geometry::Polygon(vec![vec![ring]]), &[z; 5], Some(&[m; 5]));
+        source
+    };
+    let sources = Two(make(0.0, -5.0, 8.0, CrsBlock::of_epsg(5703).unwrap()), make(4.0, 20.0, 3.0, CrsBlock::ellipsoidal()));
+    for (id, parameter) in [("union", "overlay"), ("symmetricalDifference", "overlay"), ("update", "update")] {
+        let mut params = json!({"input":"input"});
+        params[parameter] = json!("overlay");
+        let result = rustgis_analysis::run(id, &sources, &params).unwrap();
+        assert_eq!(result.losses.iter().filter(|l| l.code == LossCode::DroppedVerticalCrs).count(), 1, "{id}: {:?}", result.losses);
+        assert!(zm_losses(&result).is_empty(), "{id}: {:?}", result.losses);
+        let made = dataset(result);
+        assert_eq!(made.crs_block, Some(CrsBlock::unknown()), "{id}");
+        assert_eq!(made.features.len(), 2, "{id}");
+        for row in made.features.rows() {
+            let extent = row.geometry().unwrap().extent();
+            let (z, m) = if extent.min_x < 2.0 { (-5.0, 8.0) } else { (20.0, 3.0) };
+            let values = row.zm().unwrap();
+            assert_eq!(values.z().unwrap(), [z; 5], "{id}");
+            assert_eq!(values.m().unwrap(), [m; 5], "{id}");
+        }
+    }
+}
+
 /// A hull corner keeps its source vertex's height. A flat point only affects Z if it becomes a
 /// corner, so a flat point inside a hull changes none of its values.
 #[test]
@@ -539,7 +648,9 @@ fn a_hull_has_the_heights_of_the_vertices_it_is_made_of() {
     // A flat corner remains empty while the other corners still have heights.
     l.ds.push_next(Some(Geometry::MultiPoint(vec![c(12.0, 3.0)])), vec![Value::Null]);
     let r = run_with("convexHull", &l, json!({"group": "All"}));
-    assert!(matches!(&drops(&r)[..], [text] if text.contains("hull corner(s) have a missing value")), "{:?}", r.losses);
+    let said = drops(&r);
+    assert!(matches!(&said[..], [text] if text.contains("hull corner(s) have a missing value")), "{said:?}");
+    assert!(!said[0].contains("0 feature(s)") && !said[0].contains("0 corner(s) keep"), "{said:?}");
     let out = dataset(r);
     let geometry = out.features.geometry(0).unwrap();
     let zm = out.features.zm(0).unwrap();

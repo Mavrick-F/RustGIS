@@ -176,8 +176,12 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
         if let Some(geometry) = shape {
             let zm = if has_values {
                 records.sort_unstable();
-                let domain = geometry.extent();
-                heights.restore_in(&geometry, records.iter().filter_map(|&r| ds.features.row(r)), domain, |c| c, "Dissolve")?
+                heights.restore_unrounded(
+                    &geometry,
+                    records.iter().filter_map(|&r| ds.features.row(r)),
+                    std::convert::identity,
+                    "Dissolve",
+                )?
             } else {
                 None
             };
