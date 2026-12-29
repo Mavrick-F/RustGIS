@@ -5971,7 +5971,7 @@ fn convex_hull(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
                                 }
                             }
                         }
-                        for (_, (values, conflict)) in &corners {
+                        for (values, conflict) in corners.values() {
                             differ += usize::from(*conflict);
                             let [vz, vm] = *values;
                             missing += usize::from((z && vz.is_nan()) || (m && vm.is_nan()));
