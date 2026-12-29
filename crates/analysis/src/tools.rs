@@ -5601,7 +5601,7 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
                 }
                 let mut zm = None;
                 if (f.has_zm() || compatible)
-                    && let (Some(g), Some(mask), Some((_, zones, ..))) = (f.geometry(), masks.get(ai), batch.get(ai))
+                    && let (Some(g), Some((mask, _)), Some((_, zones, ..))) = (f.geometry(), masks.get(ai), batch.get(ai))
                 {
                     let domain = projected_extent(&g).union(&merc_extent(&**mask));
                     let others = zones.iter().filter_map(|z| sp.features.row(z.row)).filter(|_| compatible);
