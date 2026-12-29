@@ -5,7 +5,7 @@ use crate::heights::{self, Taken};
 use rustgis_data::loss::{LossCode, LossMessage};
 use rustgis_data::{Coord, Dataset, Geometry, HowMany, RowRef, Zm};
 use rustgis_geom::Extent;
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
 
 pub(crate) fn same_vertical(a: &Dataset, b: &Dataset) -> bool {
     let (Some(left), Some(right)) = (&a.crs_block, &b.crs_block) else { return false };
@@ -65,7 +65,13 @@ struct Source {
 }
 
 impl Source {
-    fn add(vertices: &mut Vec<Vertex>, geometry: &Geometry, zm: &Zm, project: impl Fn(Coord) -> Coord, tool: &str) -> Result<(), String> {
+    fn add(
+        vertices: &mut Vec<Vertex>,
+        geometry: &Geometry,
+        ordinates: [Option<&[f64]>; 2],
+        project: impl Fn(Coord) -> Coord,
+        tool: &str,
+    ) -> Result<(), String> {
         let source = vertices.len();
         vertices.try_reserve(geometry.coord_count()).map_err(|e| heights::no_memory(tool, &e))?;
         parts(geometry, |part, ring| {
@@ -78,7 +84,7 @@ impl Source {
                 let previous = i.checked_sub(1).and_then(|p| part.get(p)).or_else(|| open.then(|| part.last()).flatten());
                 let next =
                     part.get(i + 1).map(|c| (c, start + i + 1)).or_else(|| if open { part.first().map(|c| (c, start)) } else { None });
-                let values = [zm.z(), zm.m()].map(|list| list.and_then(|v| v.get(start + i - source)).copied().unwrap_or(f64::NAN));
+                let values = ordinates.map(|list| list.and_then(|v| v.get(start + i - source)).copied().unwrap_or(f64::NAN));
                 vertices.push(Vertex {
                     at: project(coord),
                     before: previous.map(|&c| project(c)).filter(|c| c.is_finite()),
@@ -98,7 +104,9 @@ impl Source {
             crate::control::check,
         )?;
         if index.cell_size().is_none() && vertices.len() > 32 {
-            return Err(format!("{tool}: not enough scratch memory to index source vertices for heights and measures"));
+            return Err(format!(
+                "{tool}: not enough scratch memory to index source vertices for heights and measures; use fewer input features or split a large one"
+            ));
         }
         Ok(Self { vertices, index })
     }
@@ -266,19 +274,33 @@ impl Notices {
         let mut reserved = 0usize;
         let mut limit = None;
         let mut dimensions = [false; 2];
-        let mut rows = rows.peekable();
-        while let Some(row) = rows.next() {
+        let mut whole = None;
+        let mut kept = [false; 2];
+        for row in rows {
             crate::control::check()?;
             let (Some(zm), Some(g)) = (row.zm(), row.geometry()) else { continue };
-            if vertices.is_empty() && rows.peek().is_none() {
-                match heights::whole(&g, made) {
-                    Some(heights::Whole::Same) => return Ok(Some(zm.into_owned())),
-                    Some(heights::Whole::Rings(at)) => return heights::picked(&zm, &at, tool).map(Some),
-                    None => {}
+            if whole.is_none() && vertices.is_empty() {
+                let place = heights::whole(&g, made);
+                if let Some(place) = place {
+                    kept = [zm.z().is_some(), zm.m().is_some()];
+                    dimensions = kept;
+                    whole = Some(match place {
+                        heights::Whole::Same => zm,
+                        heights::Whole::Rings(at) => Cow::Owned(heights::picked(&zm, &at, tool)?),
+                    });
+                    continue;
                 }
             }
-            dimensions[0] |= zm.z().is_some();
-            dimensions[1] |= zm.m().is_some();
+            // Whole-feature arrays already follow the stored vertex order, including coincident
+            // vertices. Later sources can supply dimensions the whole feature does not carry.
+            let [z, m] = kept;
+            let ordinates = [(!z).then_some(zm.z()).flatten(), (!m).then_some(zm.m()).flatten()];
+            if ordinates.iter().all(Option::is_none) {
+                continue;
+            }
+            for (active, supplied) in dimensions.iter_mut().zip(ordinates) {
+                *active |= supplied.is_some();
+            }
             // Vertex records, packed tree construction and a worst-case candidate list.
             reserved = reserved.saturating_add(g.coord_count().saturating_mul(2 * size_of::<Vertex>() + 72));
             if reserved > *limit.get_or_insert_with(rustgis_data::memory::thread_scratch) {
@@ -286,18 +308,21 @@ impl Notices {
                     "{tool}: source edges need too much scratch memory to restore heights and measures; work on fewer features at once"
                 ));
             }
-            Source::add(&mut vertices, &g, &zm, &project, tool)?;
+            Source::add(&mut vertices, &g, ordinates, &project, tool)?;
         }
         if vertices.is_empty() {
-            return Ok(None);
+            return Ok(whole.map(Cow::into_owned));
         }
         let source = Source::indexed(vertices, tool)?;
-        // The overlay rounds each axis by at most half a step. Half a step on each axis gives
-        // a distance of sqrt(2)/2 steps. Allow two rounds for unions before the cut.
-        let step =
-            rustgis_data::overlay::grid_step([(domain.min_x, domain.min_y), (domain.max_x, domain.max_y)].into_iter()).unwrap_or(0.0);
-        let within = step * std::f64::consts::SQRT_2;
+        // Each overlay round moves each axis by at most half a step. Two rounds can move a
+        // vertex by sqrt(2) steps. A preparatory union can also move the domain's bounds across
+        // a grid-size threshold, so allow the step of the bounds padded by one original step.
+        let step_of = |e: Extent| rustgis_data::overlay::grid_step([(e.min_x, e.min_y), (e.max_x, e.max_y)].into_iter());
+        let within =
+            step_of(domain).map_or(0.0, |step| step.max(step_of(domain.padded(0.0, step)).unwrap_or(step)) * std::f64::consts::SQRT_2);
         let [z, m] = dimensions;
+        let preserved = [whole.as_deref().and_then(Zm::z), whole.as_deref().and_then(Zm::m)];
+        let mut ordinal = 0;
         let mut taken = Taken::new(z, m);
         let mut candidates = Vec::new();
         candidates.try_reserve_exact(source.vertices.len()).map_err(|e| heights::no_memory(tool, &e))?;
@@ -311,14 +336,54 @@ impl Notices {
                 let previous = i.checked_sub(1).and_then(|j| part.get(j)).or_else(|| open.then(|| part.last()).flatten());
                 let next = part.get(i + 1).or_else(|| open.then(|| part.first()).flatten());
                 let neighbors = [previous, next].map(|c| c.map(|&c| project(c)).filter(|c| c.is_finite() && *c != at));
-                let placed = source.locate(at, neighbors, within, &mut candidates)?;
+                let mut placed = source.locate(at, neighbors, within, &mut candidates)?;
+                for (value, old) in placed.values.iter_mut().zip(preserved) {
+                    if let Some(old) = old {
+                        *value = *old.get(ordinal).ok_or_else(|| heights::misplaced(tool))?;
+                    }
+                }
+                ordinal += 1;
                 self.interpolated += usize::from(placed.between);
-                self.missing +=
-                    usize::from(!placed.vertex && dimensions.iter().zip(placed.values).any(|(active, value)| *active && value.is_nan()));
+                self.missing += usize::from(
+                    !placed.vertex
+                        && dimensions.iter().zip(kept).zip(placed.values).any(|((active, kept), value)| *active && !kept && value.is_nan()),
+                );
                 taken.take_values(placed.values, tool)?;
             }
             Ok(())
         })?;
         Ok(Some(taken.zm(tool)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_zm_review_keeps_large_whole_source_without_an_index() {
+        let g = Geometry::Line(vec![(0..100_000).map(|i| Coord::new(f64::from(i), 0.0)).collect()]);
+        let values = Zm::new(Some(vec![1.0; 100_000]), None).unwrap();
+        let mut ds = Dataset::new("line", rustgis_data::GeometryType::Polyline, vec![]);
+        ds.push_next_shape(Some(rustgis_data::Shape::with_zm(g.clone(), values.clone()).unwrap()), vec![]);
+        let mut other = Dataset::new("mask", rustgis_data::GeometryType::Point, vec![]);
+        let alt = Zm::new(Some(vec![-1.0]), None).unwrap();
+        other.push_next_shape(Some(rustgis_data::Shape::with_zm(Geometry::Point(Coord::new(0.0, 0.0)), alt).unwrap()), vec![]);
+        let projected = std::cell::Cell::new(0usize);
+        let kept = Notices::default()
+            .restore_in(
+                &g,
+                ds.features.rows().chain(other.features.rows()),
+                Extent::EMPTY,
+                |c| {
+                    projected.set(projected.get() + 1);
+                    c
+                },
+                "Clip",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept, values);
+        assert_eq!(projected.get(), 0, "a whole feature should not build a source index");
     }
 }
