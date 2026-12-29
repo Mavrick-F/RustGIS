@@ -14,11 +14,8 @@ pub enum Heights {
     /// It writes some of its input's features as they are, and others anew in x and y or without
     /// their geometry.
     KeepsUnchanged,
-    /// Every one of its inputs having them, it keeps them; otherwise it drops them.
-    KeepsIfAllHave,
-    /// It joins its input's features: with them where all those joined had them, otherwise it
-    /// drops them.
-    KeepsIfJoinedHave,
+    /// Takes a first input value where several geometries contribute to one vertex.
+    KeepsWithPrecedence,
     /// It writes places along its input's edges.
     Interpolates,
     /// It restores the values along the source paths of a cut feature.
@@ -35,9 +32,8 @@ impl Heights {
             Heights::KeepsUnchanged => {
                 "Keeps the heights (Z) and measures (M) of the features it leaves unchanged; drops those of the others, with a notice."
             }
-            Heights::KeepsIfAllHave => "Keeps heights (Z) and measures (M) when every input has them; otherwise drops them, with a notice.",
-            Heights::KeepsIfJoinedHave => {
-                "Keeps heights (Z) and measures (M) where every line joined has them; otherwise drops those of the lines joined, with a notice. Where the ends joined have different ones, keeps the first line's, with a notice."
+            Heights::KeepsWithPrecedence => {
+                "Keeps heights (Z) and measures (M) at source vertices. Where two input rows give different values for a shared vertex, keeps the first row's value and counts the conflict."
             }
             Heights::Interpolates => "Interpolates heights (Z) and measures (M) along the edges of its input, with a notice.",
             Heights::FollowsSource => {
@@ -67,19 +63,21 @@ pub(crate) fn of_tool(id: &str) -> Option<Heights> {
         | "getisOrdGiStar"
         | "simplify" => Heights::Keeps,
         "checkGeometry" | "repairGeometry" | "bendLines" => Heights::KeepsUnchanged,
-        "merge" | "convexHull" => Heights::KeepsIfAllHave,
-        "unsplitLine" => Heights::KeepsIfJoinedHave,
+        "merge" => Heights::Keeps,
+        "convexHull" | "unsplitLine" => Heights::KeepsWithPrecedence,
         "pointsAlongLines" => Heights::Interpolates,
-        "clip" | "erase" | "intersect" | "identity" | "union" | "symmetricalDifference" | "update" | "split" => Heights::FollowsSource,
-        "featureEnvelopeToPolygon"
-        | "buffer"
+        "clip"
+        | "erase"
+        | "intersect"
+        | "identity"
+        | "union"
+        | "symmetricalDifference"
+        | "update"
+        | "split"
         | "dissolve"
-        | "traceNetwork"
-        | "serviceArea"
-        | "featureToPoint"
-        | "a5Grid"
-        | "a5Aggregate"
-        | "flowpathCharacteristics" => Heights::Drops,
+        | "featureEnvelopeToPolygon"
+        | "featureToPoint" => Heights::FollowsSource,
+        "buffer" | "traceNetwork" | "serviceArea" | "a5Grid" | "a5Aggregate" | "flowpathCharacteristics" => Heights::Drops,
         _ => return None,
     })
 }
@@ -146,11 +144,6 @@ impl Taken {
             }
         }
         Ok(())
-    }
-
-    /// Those taken at the places `at` among them, in that order.
-    pub(crate) fn picked(self, at: &[usize], tool: &str) -> Result<Zm, String> {
-        picked(&self.zm(tool)?, at, tool)
     }
 
     /// `geometry`, whose vertices those taken are, with them.

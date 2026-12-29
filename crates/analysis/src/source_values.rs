@@ -151,11 +151,12 @@ struct Placed {
     values: [f64; 2],
     between: bool,
     vertex: bool,
+    conflict: bool,
 }
 
 impl Default for Placed {
     fn default() -> Self {
-        Self { values: [f64::NAN; 2], between: false, vertex: false }
+        Self { values: [f64::NAN; 2], between: false, vertex: false, conflict: false }
     }
 }
 
@@ -167,6 +168,8 @@ impl Placed {
             if slot.is_nan() && value.is_finite() {
                 *slot = value;
                 self.between |= found.between;
+            } else if slot.is_finite() && value.is_finite() && *slot != value {
+                self.conflict = true;
             }
         }
     }
@@ -221,25 +224,35 @@ fn on_edge(a: Coord, b: Coord, p: Coord, within: f64) -> Option<(f64, f64)> {
 pub(crate) struct Notices {
     interpolated: usize,
     missing: usize,
+    conflicts: Option<usize>,
 }
 
 impl Notices {
+    pub(crate) fn with_conflicts() -> Self {
+        Self { conflicts: Some(0), ..Self::default() }
+    }
+
     pub(crate) fn losses(&self, tool: &str) -> impl Iterator<Item = LossMessage> {
         [
             (self.interpolated > 0).then(|| LossMessage {
                 code: LossCode::ApproximatedZm,
                 text: format!("{tool}: {} point(s) have heights or measures interpolated along source edges", self.interpolated),
             }),
-            (self.missing > 0).then(|| LossMessage {
-                code: LossCode::DroppedZm,
-                text: format!(
-                    "{tool}: {} point(s) have a missing height or measure because the source edges could not supply it",
-                    self.missing
-                ),
-            }),
+            self.dropped(tool),
         ]
         .into_iter()
         .flatten()
+    }
+
+    fn dropped(&self, tool: &str) -> Option<LossMessage> {
+        let missing = (self.missing > 0)
+            .then(|| format!("{} point(s) have a missing height or measure because the source edges could not supply it", self.missing));
+        let conflict = self
+            .conflicts
+            .filter(|&n| n > 0)
+            .map(|n| format!("{n} point(s) keep the first input row's height or measure where the source values disagree"));
+        let text = missing.into_iter().chain(conflict).collect::<Vec<_>>();
+        (!text.is_empty()).then(|| LossMessage { code: LossCode::DroppedZm, text: format!("{tool}: {}", text.join("; ")) })
     }
 
     /// Sources are in precedence order. The first candidate providing an ordinate wins.
@@ -313,6 +326,9 @@ impl Notices {
                 let neighbors = [previous, next].map(|c| c.map(|&c| project(c)).filter(|c| c.is_finite() && *c != at));
                 let placed = source.locate(at, neighbors, within, &mut candidates)?;
                 self.interpolated += usize::from(placed.between);
+                if let Some(conflicts) = &mut self.conflicts {
+                    *conflicts += usize::from(placed.conflict);
+                }
                 self.missing +=
                     usize::from(!placed.vertex && dimensions.iter().zip(placed.values).any(|(active, value)| *active && value.is_nan()));
                 taken.take_values(placed.values, tool)?;

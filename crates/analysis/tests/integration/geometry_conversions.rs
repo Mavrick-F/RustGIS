@@ -278,21 +278,21 @@ fn unsplit_joins_heights_in_the_line_order_and_says_what_it_drops() {
     assert!(matches!(&said[..], [(LossCode::DroppedZm, text)] if text.starts_with("Unsplit Line: 1 end(s)")), "{said:?}");
     assert_eq!(heights(&dataset(r)), [Some(vec![10., 11., 12., 13., 14., 21.])]);
 
-    // Joined to a line without heights: none is made up for it, so the line has none.
+    // The new end has no source height. The junction still has the preceding line's value.
     line(&mut l, &[&[5., 6.]], "same");
     let r = run("unsplitLine", &l);
     let said = zm_losses(&r);
-    assert!(matches!(&said[..], [(LossCode::DroppedZm, text)] if text.starts_with("Unsplit Line: 3 line part(s)")), "{said:?}");
-    assert_eq!(heights(&dataset(r)), [None]);
+    assert!(matches!(&said[..], [(LossCode::DroppedZm, text)] if text.starts_with("Unsplit Line: 1 end(s)")), "{said:?}");
+    let out = dataset(r);
+    let values = out.features.zm(0).unwrap();
+    assert_eq!(values.z().unwrap().split_last().unwrap().1, [10., 11., 12., 13., 14., 21.]);
+    assert!(values.z().unwrap().last().unwrap().is_nan());
 
-    // Both in one run, in one notice.
+    // Conflicts from two joined lines are reported together.
     tall(&mut l, Geometry::Line(vec![coords(&[20., 21.])]), &[1., 2.], None);
     tall(&mut l, Geometry::Line(vec![coords(&[21., 22.])]), &[3., 4.], None);
     let said = zm_losses(&run("unsplitLine", &l));
-    assert!(
-        matches!(&said[..], [(LossCode::DroppedZm, text)] if text.contains("3 line part(s)") && text.contains("; 1 end(s)")),
-        "{said:?}"
-    );
+    assert!(matches!(&said[..], [(LossCode::DroppedZm, text)] if text.starts_with("Unsplit Line: 2 end(s)")), "{said:?}");
 
     // 0 and -0 are one height, and a missing one is missing however it is written.
     let mut l = layer(GeometryType::Polyline);
@@ -497,8 +497,8 @@ fn simplify_keeps_the_height_of_each_vertex_it_keeps() {
     assert_eq!(preserved, plain);
 }
 
-/// A hull's vertices are its feature's, with their heights; the hull of several features has them
-/// when every one does, else they are said dropped.
+/// A hull corner keeps its source vertex's height. A flat point only affects Z if it becomes a
+/// corner, so a flat point inside a hull changes none of its values.
 #[test]
 fn a_hull_has_the_heights_of_the_vertices_it_is_made_of() {
     let c = Coord::new;
@@ -530,12 +530,28 @@ fn a_hull_has_the_heights_of_the_vertices_it_is_made_of() {
     let ds = dataset(r);
     assert_eq!(ds.features.len(), 1);
     check(&ds);
-    // One more without a height: the hull of all has none.
+    // A flat point inside the hull leaves the corners' heights alone.
     l.ds.push_next(Some(Geometry::MultiPoint(vec![c(1.0, 1.0)])), vec![Value::Null]);
     let r = run_with("convexHull", &l, json!({"group": "All"}));
-    let said = drops(&r);
-    assert!(said.len() == 1 && said[0].starts_with("Minimum Bounding Geometry: 3 feature(s) had Z or M values"), "{said:?}");
-    assert_eq!(heights(&dataset(r)), [None]);
+    assert!(drops(&r).is_empty(), "{:?}", r.losses);
+    check(&dataset(r));
+
+    // A flat corner remains empty while the other corners still have heights.
+    l.ds.push_next(Some(Geometry::MultiPoint(vec![c(12.0, 3.0)])), vec![Value::Null]);
+    let r = run_with("convexHull", &l, json!({"group": "All"}));
+    assert!(matches!(&drops(&r)[..], [text] if text.contains("hull corner(s) have a missing value")), "{:?}", r.losses);
+    let out = dataset(r);
+    let geometry = out.features.geometry(0).unwrap();
+    let zm = out.features.zm(0).unwrap();
+    let mut values = zm.z().unwrap().iter();
+    geometry.for_each_coord(|c| {
+        let z = *values.next().unwrap();
+        if (c.x - 12.0).abs() < 0.0001 {
+            assert!(z.is_nan());
+        } else {
+            assert_eq!(z, z_at(c));
+        }
+    });
 }
 
 /// Clip and Erase keep the heights of a feature they leave whole, its ring wound the other way or
