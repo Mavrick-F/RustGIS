@@ -4960,7 +4960,13 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                     if f.has_zm() || (compatible && other.is_some_and(|r| r.has_zm())) {
                         let domain = f.geometry().map_or(Extent::EMPTY, |g| projected_extent(&g));
                         let domain = zone.map_or(domain, |z| domain.union(&merc_extent(&z.poly)));
-                        zm = heights.restore(&piece, std::iter::once(f).chain(other.filter(|_| compatible)), domain, op.name())?;
+                        zm = heights.restore_near(
+                            &piece,
+                            std::iter::once(f).chain(other.filter(|_| compatible)),
+                            domain,
+                            crate::source_values::search_extent(projected_extent(&piece), domain),
+                            op.name(),
+                        )?;
                     }
                     out.try_push_next_shape(crate::heights::shape(piece, zm, op.name())?, overlay_row(ds, Some(f), ov, other))
                         .map_err(|e| crate::heights::no_memory(op.name(), &e))?;
