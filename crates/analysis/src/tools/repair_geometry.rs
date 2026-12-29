@@ -408,7 +408,8 @@ fn run_with_room(
                             if discarded_rings {
                                 heights.removed_polygon_vertices(discarded_polygon_values(&source, &values)?);
                             }
-                            heights.restore_in(&g, std::iter::once(f), source.extent(), std::convert::identity, TOOL)?
+                            let domain = source.extent();
+                            heights.restore_shapes(&g, std::iter::once(Some((source, values))), domain, std::convert::identity, TOOL)?
                         }
                     }
                 } else {
