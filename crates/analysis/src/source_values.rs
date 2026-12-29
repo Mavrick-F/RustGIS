@@ -394,6 +394,7 @@ pub(crate) struct Notices {
     interpolated: usize,
     missing: usize,
     coincident: usize,
+    incompatible: usize,
 }
 
 impl Notices {
@@ -414,7 +415,13 @@ impl Notices {
             .then(|| format!("{} point(s) have a missing height or measure because the source edges could not supply it", self.missing));
         let coincident = (self.coincident > 0)
             .then(|| format!("{} point(s) lost a height or measure where coincident source vertices disagreed", self.coincident));
-        let text = missing.into_iter().chain(coincident).collect::<Vec<_>>();
+        let incompatible = (self.incompatible > 0).then(|| {
+            format!(
+                "{} point(s) could not take a height or measure because the input and overlay vertical systems differ or are unrecorded",
+                self.incompatible
+            )
+        });
+        let text = missing.into_iter().chain(coincident).chain(incompatible).collect::<Vec<_>>();
         (!text.is_empty()).then(|| LossMessage { code: LossCode::DroppedZm, text: format!("{tool}: {}", text.join("; ")) })
     }
 
@@ -428,6 +435,26 @@ impl Notices {
         tool: &str,
     ) -> Result<Option<Zm>, String> {
         self.restore_in(made, rows, domain, crate::convert::to_plane, tool)
+    }
+
+    /// Counts values the overlay could have supplied to a flat Union overlap.
+    pub(crate) fn count_blocked_overlay(
+        &mut self,
+        made: &Geometry,
+        mask: RowRef<'_>,
+        (domain, scope): (Extent, Extent),
+        tool: &str,
+    ) -> Result<(), String> {
+        let Some(blocked) = Self::default().restore_near(made, std::iter::once(mask), domain, scope, tool)? else { return Ok(()) };
+        let [z, m] = [blocked.z(), blocked.m()];
+        for i in 0..blocked.vertices() {
+            if i.is_multiple_of(4096) {
+                crate::control::check()?;
+            }
+            let provided = |list: Option<&[f64]>| list.and_then(|v| v.get(i)).is_some_and(|v| v.is_finite());
+            self.incompatible += usize::from(provided(z) || provided(m));
+        }
+        Ok(())
     }
 
     pub(crate) fn restore_near<'a>(
