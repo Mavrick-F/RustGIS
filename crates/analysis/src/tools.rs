@@ -4015,11 +4015,12 @@ fn clip_on_with_budget(
     // Mask features that clip nothing, left out and counted: no polygon, or one with no area.
     let mut left = LeftOut::default();
     let mut mask_sources = Vec::new();
+    let can_supply = clip_ds.crs_block.as_ref().is_some_and(|block| !block.is_unknown());
     for (m, row) in made.into_iter().zip(mask_rows) {
         match m {
             ClipMask::Mask(mask, ext) => {
                 masks.push((mask, ext));
-                if crate::source_values::has_values(clip_ds) {
+                if can_supply {
                     mask_sources.push(row);
                 }
             }
@@ -4090,6 +4091,7 @@ fn clip_on_with_budget(
                          out: &mut Dataset,
                          mut budget: Option<&mut ClipOutputBudget<'_>>|
      -> Result<(), String> {
+        let compatible = crate::source_values::same_vertical(ds, clip_ds) && crate::source_values::has_values(clip_ds);
         without += input_rows.iter().filter(|&&r| ds.features.row(r).is_some_and(|f| f.geometry().is_none_or(|g| nothing(&g)))).count();
         broken += broken_lines(ds, input_rows);
         let largest_polygon = input_rows
@@ -4255,12 +4257,11 @@ fn clip_on_with_budget(
                 let (Some(f), Some((c, sliver, overlaid))) = (ds.features.row(r), c) else { continue };
                 slivers += usize::from(sliver);
                 rounded += usize::from(overlaid);
-                let zm = if f.has_zm() || !mask_sources.is_empty() {
+                let zm = if f.has_zm() || compatible {
                     let Some(own) = f.geometry() else { continue };
-                    let (near, ext) = near_of(&own);
-                    let domain = near.iter().filter_map(|&i| masks.get(i)).fold(ext, |e, (_, mask)| e.union(mask));
+                    let (near, _) = near_of(&own);
+                    let domain = near.iter().filter_map(|&i| masks.get(i)).fold(projected_extent(&own), |e, (_, mask)| e.union(mask));
                     let others = near.iter().filter_map(|&i| mask_sources.get(i)).filter_map(|&r| clip_ds.features.row(r));
-                    let compatible = crate::source_values::same_vertical(ds, clip_ds);
                     heights.restore(&c, std::iter::once(f).chain(others.filter(|_| compatible)), domain, "Clip")?
                 } else {
                     None
@@ -4305,6 +4306,7 @@ fn clip_on_with_budget(
     }
     let n = out.features.len();
     keep_source_crs(&mut out, ds, clip_ds);
+    keep_shared_vertical(&mut out, ds, clip_ds);
     let mut r = result(out, format!("Clip: {n} features kept"))?;
     r.losses.extend(heights.losses("Clip"));
     if without > 0 {
@@ -4350,17 +4352,19 @@ fn erase_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     let input_rows = rows(inp, p, "input", ds);
     let mut rounded = 0;
     let mut heights = crate::source_values::Notices::default();
+    let fallback = overlay_height_source(ds, er);
     outside_each(ds, &input_rows, &zones, (&index, &at_poles), None, threads, |r, rest| {
         let Some(f) = ds.features.row(r) else { return Ok(()) };
         if let Some(Some((rest, overlaid))) = rest {
             rounded += usize::from(overlaid);
-            let zm = restore_zone_values(&mut heights, &rest, f, (&zones, (&index, &at_poles)), (ds, er), "Erase")?;
+            let zm = restore_zone_values(&mut heights, &rest, f, (&zones, (&index, &at_poles)), fallback, "Erase")?;
             out.try_push_next_shape(crate::heights::shape(rest, zm, "Erase")?, f.values().map(|v| v.to_value()).collect())
                 .map_err(|e| crate::heights::no_memory("Erase", &e))?;
         }
         Ok(())
     })?;
     let n = out.features.len();
+    keep_shared_vertical(&mut out, ds, er);
     let mut r = result(out, format!("Erase: {n} features remain"))?;
     r.losses.extend(heights.losses("Erase"));
     if rounded > 0 {
@@ -4640,24 +4644,36 @@ fn meeting(g: &Geometry, ext: &Extent, zones: &[Zone], (index, at_poles): (&Exte
     found
 }
 
+/// Values can cross between layers only when both record the same vertical system.
+fn overlay_height_source<'a>(input: &Dataset, other: &'a Dataset) -> Option<&'a Dataset> {
+    (crate::source_values::same_vertical(input, other) && crate::source_values::has_values(other)).then_some(other)
+}
+
+/// Carries the shared system onto a result even when all its heights came from the mask and the
+/// run's usual vertical-system metadata pass only considers the input feature's layer.
+fn keep_shared_vertical(out: &mut Dataset, input: &Dataset, other: &Dataset) {
+    if crate::source_values::same_vertical(input, other) && out.features.layer_zm().z != rustgis_data::HowMany::None {
+        out.crs_block.clone_from(&input.crs_block);
+    }
+}
+
 /// Values of a remainder, using the same feature and zone bounds as the cut.
 fn restore_zone_values(
     notices: &mut crate::source_values::Notices,
     made: &Geometry,
     own: rustgis_data::RowRef<'_>,
     (zones, index): (&[Zone], (&ExtentIndex, &AtPoles)),
-    (input, overlay): (&Dataset, &Dataset),
+    overlay: Option<&Dataset>,
     tool: &str,
 ) -> Result<Option<Zm>, String> {
-    let compatible = crate::source_values::same_vertical(input, overlay) && crate::source_values::has_values(overlay);
-    if !own.has_zm() && !compatible {
+    if !own.has_zm() && overlay.is_none() {
         return Ok(None);
     }
     let Some(g) = own.geometry() else { return Ok(None) };
     let near = meeting(&g, &g.extent(), zones, index);
     let zones = near.iter().filter_map(|&i| zones.get(i));
     let domain = zones.clone().fold(projected_extent(&g), |extent, z| extent.union(&merc_extent(&z.poly)));
-    let others = zones.filter_map(|z| overlay.features.row(z.row)).filter(|_| compatible);
+    let others = overlay.into_iter().flat_map(|layer| zones.clone().filter_map(|z| layer.features.row(z.row)));
     notices.restore(made, std::iter::once(own).chain(others), domain, tool)
 }
 
@@ -4805,6 +4821,7 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
     // The overlay's parts outside the input are its own geometry, with what it lost on reading.
     out.zm_dropped |= op.keeps_overlay_rest() && ov.zm_dropped;
     let mut heights = crate::source_values::Notices::default();
+    let fallback = overlay_height_source(ds, ov);
     let compatible = crate::source_values::same_vertical(ds, ov);
     let zone_attrs = |z: &Zone| ov.features.row(z.row);
     // Each input feature is cut on its own: its parts in the zones it overlaps (the part only for
@@ -4870,7 +4887,7 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
             }
             if let Some((rest, overlaid)) = rest {
                 as_overlaid |= overlaid;
-                let zm = restore_zone_values(&mut heights, &rest, f, (&zones, (&index, &at_poles)), (ds, ov), op.name())?;
+                let zm = restore_zone_values(&mut heights, &rest, f, (&zones, (&index, &at_poles)), fallback, op.name())?;
                 out.try_push_next_shape(crate::heights::shape(rest, zm, op.name())?, overlay_row(ds, Some(f), ov, None))
                     .map_err(|e| crate::heights::no_memory(op.name(), &e))?;
             }
@@ -4961,6 +4978,7 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
         )?;
     }
     let n = out.features.len();
+    keep_shared_vertical(&mut out, ds, ov);
     let mut r = result(out, format!("{}: {n} features", op.name()))?;
     r.losses.extend(overlay_rounded_in(op.name(), &[(rounded, ds), (rounded_rest, ov)]));
     r.losses.extend(heights.losses(op.name()));
@@ -5083,13 +5101,14 @@ fn update_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolR
     // Its update polygons are written whole: an input polygon's rest gets their vertices back too.
     let mut cut_as_overlaid = 0;
     let mut heights = crate::source_values::Notices::default();
+    let fallback = overlay_height_source(ds, up);
     outside_each(ds, &input_rows, &zones, (&index, &at_poles), Some(up), threads, |r, rest| {
         let Some(f) = ds.features.row(r) else { return Ok(()) };
         match rest {
             None => out.push_next(None, f.values().map(|v| v.to_value()).collect()),
             Some(Some((rest, overlaid))) => {
                 cut_as_overlaid += usize::from(overlaid);
-                let zm = restore_zone_values(&mut heights, &rest, f, (&zones, (&index, &at_poles)), (ds, up), "Update")?;
+                let zm = restore_zone_values(&mut heights, &rest, f, (&zones, (&index, &at_poles)), fallback, "Update")?;
                 out.try_push_next_shape(crate::heights::shape(rest, zm, "Update")?, f.values().map(|v| v.to_value()).collect())
                     .map_err(|e| crate::heights::no_memory("Update", &e))?;
             }
@@ -5171,6 +5190,7 @@ fn update_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolR
     if cut_as_overlaid > 0 {
         losses.push(overlay_rounded("Update", cut_as_overlaid, ds));
     }
+    keep_shared_vertical(&mut out, ds, up);
     let mut r = ToolResult { findings: None, losses, output: Output::Layer(out), messages };
     say_uncut(&mut r, "Update", ds, &rows(inp, p, "input", ds), true);
     Ok(r)
@@ -5549,7 +5569,8 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
             }
         }
         make(&work, &mut outs, &mut rounded)?;
-        for out in outs {
+        for mut out in outs {
+            keep_shared_vertical(&mut out, ds, sp);
             if out.features.is_empty() {
                 empty += 1;
             } else {
