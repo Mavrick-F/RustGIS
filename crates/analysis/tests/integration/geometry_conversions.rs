@@ -597,6 +597,25 @@ fn unrounded_line_centroid_interpolates_between_nearby_vertices() {
 }
 
 #[test]
+fn dissolve_keeps_constant_ordinates_without_a_conflict() {
+    let c = Coord::new;
+    let mut source = layer(GeometryType::Polyline);
+    for x in [0.0, 6.0] {
+        tall(&mut source, Geometry::Line(vec![vec![c(x, 0.0), c(x + 100.0, 0.0)]]), &[10.0; 2], Some(&[-10.0; 2]));
+    }
+    let result = run("dissolve", &source);
+    assert!(result.losses.iter().all(|l| l.code != LossCode::DroppedZm), "{:?}", result.losses);
+    let out = dataset(result);
+    let row = out.features.row(0).unwrap();
+    let mut has_overlap_endpoint = false;
+    row.for_each_coord(|point| has_overlap_endpoint |= point.x == 6.0);
+    assert!(has_overlap_endpoint);
+    let values = row.zm().unwrap();
+    assert!(values.z().unwrap().iter().all(|&z| z == 10.0), "{values:?}");
+    assert!(values.m().unwrap().iter().all(|&m| m == -10.0), "{values:?}");
+}
+
+#[test]
 fn unrounded_dissolve_keeps_very_close_parallel_lines_separate() {
     let c = Coord::new;
     let mut source = layer(GeometryType::Polyline);

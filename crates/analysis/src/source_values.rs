@@ -293,7 +293,7 @@ impl Source {
                 let ([_, Some(b)], Some([b_z, b_m])) = (v.adjacent, v.next_values) else { continue };
                 let Some((d, t)) = precision.on_edge(v.at, b, at) else { continue };
                 let [a_z, a_m] = v.values;
-                let blend = |a: f64, b: f64| a * (1.0 - t) + b * t;
+                let blend = |a: f64, b: f64| if a == b { a } else { a * (1.0 - t) + b * t };
                 let (along, _) = path_alignment(at, neighbors, at, [Some(v.at), Some(b)], v.ring);
                 Match {
                     vertex: false,
