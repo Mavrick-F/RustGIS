@@ -1152,10 +1152,14 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
     if !shaped {
         return Ok(r);
     }
+    let reason = match (spec.id, made.first().map(|ds| ds.geometry_type)) {
+        ("buffer" | "serviceArea", Some(rustgis_data::GeometryType::Polygon)) => ". The polygon outline follows no source point or edge.",
+        _ => ": the tool works in x and y",
+    };
     r.losses.push(LossMessage {
         code: LossCode::DroppedZm,
         text: format!(
-            "{}: {n} feature(s) it read had Z or M values (heights or measures), which its result doesn't have: the tool works in x and y",
+            "{}: {n} feature(s) it read had Z or M values (heights or measures), which its result doesn't have{reason}",
             spec.name
         ),
     });

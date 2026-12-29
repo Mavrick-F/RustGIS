@@ -15191,6 +15191,12 @@ mod tests {
         let mut flat_points = Dataset::new("flat", GeometryType::Point, vec![]);
         flat_points.push_next(Some(Geometry::Point(c(0.0, 0.0))), vec![]);
         m.0.insert(flat_points.name.clone(), flat_points);
+        for (valued, name) in [("starts", "flat_start"), ("lines", "flat_line")] {
+            let source = m.0.get(valued).unwrap();
+            let mut flat = Dataset::new(name, source.geometry_type, vec![]);
+            flat.push_next(source.features.geometry(0).map(Cow::into_owned), vec![]);
+            m.0.insert(name.into(), flat);
+        }
         let inputs = Fixture(m, dem);
         let pmtiles = |input| crate::run("vectorToPmtiles", &inputs, &json!({"input":input,"minZoom":0,"maxZoom":0})).unwrap();
         let drops = |result: ToolResult| {
@@ -15202,6 +15208,34 @@ mod tests {
             "vector tiles must count the lost values: {tiled:?}"
         );
         assert!(drops(pmtiles("flat")).is_empty());
+        // Buffer and Service Area polygons build outlines that follow no source point or edge.
+        for (tool, with_values, without_values) in [
+            (
+                "buffer",
+                json!({"input":"starts","distance":10.0,"units":"Meters"}),
+                json!({"input":"flat_start","distance":10.0,"units":"Meters"}),
+            ),
+            (
+                "serviceArea",
+                json!({"network":"lines","facilities":"starts","breaks":[0.2],"units":"Kilometers","outputType":"Polygons","trimDistance":20}),
+                json!({"network":"flat_line","facilities":"flat_start","breaks":[0.2],"units":"Kilometers","outputType":"Polygons","trimDistance":20}),
+            ),
+        ] {
+            let valued = crate::run(tool, &inputs, &with_values).unwrap();
+            let flat = crate::run(tool, &inputs, &without_values).unwrap();
+            let (Output::Layer(a), Output::Layer(b)) = (&valued.output, &flat.output) else { panic!("{tool}: two vector layers") };
+            assert_eq!(a.geometry_type, GeometryType::Polygon);
+            assert!(!a.features.is_empty(), "{tool} should write polygons");
+            assert!(a.features.rows().all(|row| row.has_geometry() && !row.has_zm()), "{tool}");
+            assert!(a.features.rows().map(|row| row.geometry()).eq(b.features.rows().map(|row| row.geometry())), "{tool}");
+            assert!(drops(flat).is_empty(), "{tool} should not report a Z/M loss on flat input");
+            let losses = drops(valued);
+            assert!(
+                matches!(&losses[..], [notice] if notice.text.contains("1 feature(s)") &&
+                notice.text.ends_with("The polygon outline follows no source point or edge.")),
+                "{tool}: {losses:?}"
+            );
+        }
         let mut failures = Vec::new();
         for spec in TOOLS {
             let p = match spec.id {
@@ -15214,8 +15248,13 @@ mod tests {
                     assert!(spec.heights().is_none(), "{} now documents source ordinates", spec.id);
                     continue;
                 }
-                // Its file-format loss is checked above, without a feature layer to inspect.
+                // The format's loss is checked above, without a feature layer to inspect.
                 "vectorToPmtiles" => continue,
+                // Buffer's polygon output is checked above alongside Service Area polygons.
+                "buffer" => {
+                    assert_eq!(spec.heights(), Some(crate::heights::Heights::Drops));
+                    continue;
+                }
                 "clip" => json!({"input":"polys","clip":"mask"}),
                 "erase" => json!({"input":"polys","erase":"mask"}),
                 "split" => json!({"input":"polys","split":"mask"}),
@@ -15232,7 +15271,6 @@ mod tests {
                 "serviceArea" => json!({"network":"lines","facilities":"starts","breaks":[0.2],"units":"Kilometers"}),
                 "checkGeometry" | "repairGeometry" => json!({"input":"invalid"}),
                 "getisOrdGiStar" => json!({"input":"points","field":"v","neighbors":4}),
-                "buffer" => json!({"input":"points","distance":10.0,"units":"Meters"}),
                 "a5Grid" => json!({"input":"polys","area":"Input Layer","resolution":4}),
                 "a5Aggregate" => json!({"input":"points","resolution":4}),
                 "setValuesToNull" => json!({"input":"points","values":"0"}),
@@ -15299,12 +15337,12 @@ mod tests {
                 }
                 _ => {}
             }
-            // A buffer has offset vertices. The grids build cell boundaries independently of
-            // source vertices. Service Area is tested with its line output.
+            // The grids build cell boundaries independently of source vertices.
+            // Service Area's line output follows the network.
             // Combining tools can still report Drops until their separate source-value work lands.
             let combining_in_xy = matches!(spec.id, "featureEnvelopeToPolygon" | "dissolve" | "featureToPoint")
                 && spec.heights() == Some(crate::heights::Heights::Drops);
-            let flat = matches!(spec.id, "buffer" | "a5Grid" | "a5Aggregate") || combining_in_xy;
+            let flat = matches!(spec.id, "a5Grid" | "a5Aggregate") || combining_in_xy;
             let expected = if flat { 0 } else { rows };
             if rows == 0 || has != [expected; 2] {
                 failures.push(format!("{}: {rows} output rows, rows with Z and M = {has:?}", spec.id));

@@ -696,8 +696,10 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
   interpolated and missing values.
 - *Interpolates them along the edge*: Points Along Lines, with a notice. Between a vertex with a
   height and one without, a point has none.
-- *Drops them*, with a notice: Buffer, Service Area's polygon output, Dissolve, Feature Envelope
-  To Polygon, Feature To Point, and grids such as A5 Grid and Aggregate Points to A5.
+- Buffer and Service Area polygons drop source heights and measures with a notice because their
+  outlines follow no source point or edge.
+- *Drops them*, with a notice: Dissolve, Feature Envelope To Polygon, Feature To Point, and grids
+  such as A5 Grid and Aggregate Points to A5.
   Vector to PMTiles writes tile coordinates in x and y.
 
 No tool makes up a height, and one the data doesn't give is never written as 0. A result's heights
