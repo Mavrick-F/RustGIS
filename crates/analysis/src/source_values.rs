@@ -45,18 +45,47 @@ fn parts(geometry: &Geometry, mut visit: impl FnMut(&[Coord], bool) -> Result<()
     Ok(())
 }
 
+/// The previous and next positions of a path vertex, including directions around its closure.
+fn adjacent(part: &[Coord], i: usize, ring: bool) -> ([Option<usize>; 2], bool) {
+    let closed = ring && part.first() == part.last();
+    let previous = i.checked_sub(1).or_else(|| if ring { part.len().checked_sub(if closed { 2 } else { 1 }) } else { None });
+    let next = part.get(i + 1).map(|_| i + 1);
+    let closes = closed && next.is_none();
+    let next = next.or_else(|| {
+        let first = usize::from(closed);
+        (ring && first < part.len()).then_some(first)
+    });
+    ([previous, next], closes)
+}
+
 struct Vertex {
     at: Coord,
-    before: Option<Coord>,
-    after: Option<(Coord, usize)>,
+    adjacent: [Option<usize>; 2],
     values: [f64; 2],
     dimensions: [bool; 2],
     source: usize,
+    ring: bool,
+    closes: bool,
 }
 
 impl Vertex {
-    fn extent(&self) -> Extent {
-        Extent::from_points(self.at, self.after.map_or(self.at, |(b, _)| b))
+    fn edge_end<'a>(&self, vertices: &'a [Self]) -> Option<&'a Self> {
+        let [_, next] = self.adjacent;
+        (!self.closes).then_some(next).flatten().and_then(|i| vertices.get(i)).filter(|end| end.at.is_finite())
+    }
+
+    fn extent(&self, vertices: &[Self]) -> Extent {
+        Extent::from_points(self.at, self.edge_end(vertices).map_or(self.at, |next| next.at))
+    }
+
+    fn directions(&self, vertices: &[Self]) -> [Option<Coord>; 2] {
+        self.adjacent.map(|n| n.and_then(|n| vertices.get(n)).map(|v| v.at).filter(|p| p.is_finite() && *p != self.at))
+    }
+
+    fn has_coincident_difference(&self, vertices: &[Self]) -> bool {
+        self.adjacent.into_iter().flatten().filter_map(|n| vertices.get(n)).any(|other| {
+            self.at == other.at && self.values.into_iter().zip(other.values).any(|(a, b)| a.is_finite() && b.is_finite() && a != b)
+        })
     }
 }
 
@@ -78,19 +107,17 @@ impl Source {
         vertices.try_reserve(geometry.coord_count()).map_err(|e| heights::no_memory(tool, &e))?;
         parts(geometry, |part, ring| {
             let start = vertices.len();
-            let open = ring && part.first() != part.last();
             for (i, &coord) in part.iter().enumerate() {
                 if i.is_multiple_of(4096) {
                     crate::control::check()?;
                 }
-                let previous = i.checked_sub(1).and_then(|p| part.get(p)).or_else(|| open.then(|| part.last()).flatten());
-                let next =
-                    part.get(i + 1).map(|c| (c, start + i + 1)).or_else(|| if open { part.first().map(|c| (c, start)) } else { None });
+                let (adjacent, closes) = adjacent(part, i, ring);
                 let values = ordinates.map(|list| list.and_then(|v| v.get(start + i - source)).copied().unwrap_or(f64::NAN));
                 vertices.push(Vertex {
                     at: project(coord),
-                    before: previous.map(|&c| project(c)).filter(|c| c.is_finite()),
-                    after: next.map(|(&c, n)| (project(c), n)).filter(|(c, _)| c.is_finite()),
+                    adjacent: adjacent.map(|i| i.map(|i| start + i)),
+                    ring,
+                    closes,
                     values,
                     dimensions,
                     source,
@@ -102,7 +129,7 @@ impl Source {
 
     fn indexed(vertices: Vec<Vertex>, tool: &str) -> Result<Self, String> {
         let index = ExtentIndex::build(
-            vertices.iter().map(|v| if v.at.is_finite() { v.extent() } else { Extent::EMPTY }),
+            vertices.iter().map(|v| if v.at.is_finite() { v.extent(&vertices) } else { Extent::EMPTY }),
             false,
             crate::control::check,
         )?;
@@ -114,7 +141,14 @@ impl Source {
         Ok(Self { vertices, index })
     }
 
-    fn locate(&self, at: Coord, neighbors: [Option<Coord>; 2], within: f64, candidates: &mut Vec<usize>) -> Result<Placed, String> {
+    fn locate(
+        &self,
+        at: Coord,
+        neighbors: [Option<Coord>; 2],
+        coincident: bool,
+        within: f64,
+        candidates: &mut Vec<usize>,
+    ) -> Result<Placed, String> {
         let query = Extent::new(at.x - within, at.y - within, at.x + within, at.y + within);
         self.index.checked_candidates_into(&query, candidates)?;
         let mut placed = Placed::default();
@@ -127,22 +161,25 @@ impl Source {
             let Some(v) = self.vertices.get(id).filter(|v| v.at.is_finite()) else { continue };
             let d = distance(v.at, at);
             let matched = if d <= within {
-                let along = neighbors
-                    .iter()
-                    .flatten()
-                    .map(|&n| {
-                        v.before.into_iter().chain(v.after.map(|(c, _)| c)).map(|end| alignment(v.at, end, at, n)).fold(0.0, f64::max)
-                    })
-                    .sum::<f64>();
-                Match { vertex: true, vertex_dimensions: v.dimensions, along, distance: d, values: v.values, between: false }
+                let along = path_alignment(at, neighbors, v.at, v.directions(&self.vertices), v.ring);
+                let coincident_loss = !coincident && v.has_coincident_difference(&self.vertices);
+                Match {
+                    vertex: true,
+                    vertex_dimensions: v.dimensions,
+                    along,
+                    distance: d,
+                    values: v.values,
+                    between: false,
+                    coincident_loss,
+                }
             } else {
-                let Some((b, end)) = v.after else { continue };
+                let Some(end) = v.edge_end(&self.vertices) else { continue };
+                let b = end.at;
                 let Some((d, t)) = on_edge(v.at, b, at, within) else { continue };
-                let Some(end) = self.vertices.get(end) else { continue };
                 let [a_z, a_m] = v.values;
                 let [b_z, b_m] = end.values;
                 let blend = |a: f64, b: f64| a * (1.0 - t) + b * t;
-                let along = neighbors.iter().flatten().map(|&n| alignment(v.at, b, at, n).max(alignment(b, v.at, at, n))).sum::<f64>();
+                let along = path_alignment(at, neighbors, at, [Some(v.at), Some(b)], v.ring);
                 Match {
                     vertex: false,
                     vertex_dimensions: [false; 2],
@@ -150,6 +187,7 @@ impl Source {
                     distance: d,
                     values: [blend(a_z, b_z), blend(a_m, b_m)],
                     between: true,
+                    coincident_loss: false,
                 }
             };
             if source != v.source {
@@ -169,17 +207,19 @@ struct Placed {
     values: [f64; 2],
     between: bool,
     vertex_dimensions: [bool; 2],
+    coincident_loss: bool,
 }
 
 impl Default for Placed {
     fn default() -> Self {
-        Self { values: [f64::NAN; 2], between: false, vertex_dimensions: [false; 2] }
+        Self { values: [f64::NAN; 2], between: false, vertex_dimensions: [false; 2], coincident_loss: false }
     }
 }
 
 impl Placed {
     fn add(&mut self, found: Option<Match>) {
         let Some(found) = found else { return };
+        self.coincident_loss |= found.coincident_loss;
         for (dimension, matched) in self.vertex_dimensions.iter_mut().zip(found.vertex_dimensions) {
             *dimension |= matched;
         }
@@ -199,6 +239,7 @@ struct Match {
     distance: f64,
     values: [f64; 2],
     between: bool,
+    coincident_loss: bool,
 }
 
 impl Match {
@@ -213,6 +254,15 @@ impl Match {
 
 fn distance(a: Coord, b: Coord) -> f64 {
     (a.x - b.x).hypot(a.y - b.y)
+}
+
+/// Match incoming and outgoing directions as a pair. Lines keep their traversal direction;
+/// an overlay can wind a ring the other way.
+fn path_alignment(at: Coord, neighbors: [Option<Coord>; 2], source: Coord, ends: [Option<Coord>; 2], ring: bool) -> f64 {
+    let score =
+        |ends: [Option<Coord>; 2]| neighbors.into_iter().zip(ends).filter_map(|(n, e)| Some(alignment(source, e?, at, n?))).sum::<f64>();
+    let forward = score(ends);
+    if ring { forward.max(score([ends[1], ends[0]])) } else { forward }
 }
 
 fn alignment(a: Coord, b: Coord, p: Coord, n: Coord) -> f64 {
@@ -238,10 +288,23 @@ fn on_edge(a: Coord, b: Coord, p: Coord, within: f64) -> Option<(f64, f64)> {
     (d <= within).then_some((d, t))
 }
 
+fn overlay_tolerance(domain: Extent) -> f64 {
+    let corners = [(domain.min_x, domain.min_y), (domain.max_x, domain.max_y)];
+    let step_of = |e: Extent| rustgis_data::overlay::grid_step([(e.min_x, e.min_y), (e.max_x, e.max_y)].into_iter());
+    step_of(domain).map_or(0.0, |step| {
+        let grid = step.max(step_of(domain.padded(0.0, step)).unwrap_or(step)) * std::f64::consts::SQRT_2;
+        // A tiny cut far from the origin can have a grid finer than the numbers that hold
+        // its coordinates. Allow for rounding during the cut and when testing the edge.
+        let magnitude = corners.into_iter().map(|(x, y)| x.abs().max(y.abs())).fold(0.0, f64::max);
+        grid.max(4.0 * f64::EPSILON * magnitude)
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct Notices {
     interpolated: usize,
     missing: usize,
+    coincident: usize,
 }
 
 impl Notices {
@@ -251,16 +314,19 @@ impl Notices {
                 code: LossCode::ApproximatedZm,
                 text: format!("{tool}: {} point(s) have heights or measures interpolated along source edges", self.interpolated),
             }),
-            (self.missing > 0).then(|| LossMessage {
-                code: LossCode::DroppedZm,
-                text: format!(
-                    "{tool}: {} point(s) have a missing height or measure because the source edges could not supply it",
-                    self.missing
-                ),
-            }),
+            self.dropped(tool),
         ]
         .into_iter()
         .flatten()
+    }
+
+    fn dropped(&self, tool: &str) -> Option<LossMessage> {
+        let missing = (self.missing > 0)
+            .then(|| format!("{} point(s) have a missing height or measure because the source edges could not supply it", self.missing));
+        let coincident = (self.coincident > 0)
+            .then(|| format!("{} point(s) lost a height or measure where coincident source vertices disagreed", self.coincident));
+        let text = missing.into_iter().chain(coincident).collect::<Vec<_>>();
+        (!text.is_empty()).then(|| LossMessage { code: LossCode::DroppedZm, text: format!("{tool}: {}", text.join("; ")) })
     }
 
     /// Sources are in precedence order. The first candidate providing an ordinate wins.
@@ -330,9 +396,7 @@ impl Notices {
         // Each overlay round moves each axis by at most half a step. Two rounds can move a
         // vertex by sqrt(2) steps. A preparatory union can also move the domain's bounds across
         // a grid-size threshold, so allow the step of the bounds padded by one original step.
-        let step_of = |e: Extent| rustgis_data::overlay::grid_step([(e.min_x, e.min_y), (e.max_x, e.max_y)].into_iter());
-        let within =
-            step_of(domain).map_or(0.0, |step| step.max(step_of(domain.padded(0.0, step)).unwrap_or(step)) * std::f64::consts::SQRT_2);
+        let within = overlay_tolerance(domain);
         let [z, m] = dimensions;
         let preserved = [whole.as_deref().and_then(Zm::z), whole.as_deref().and_then(Zm::m)];
         let mut ordinal = 0;
@@ -340,21 +404,22 @@ impl Notices {
         let mut candidates = Vec::new();
         candidates.try_reserve_exact(source.vertices.len()).map_err(|e| heights::no_memory(tool, &e))?;
         parts(made, |part, ring| {
-            let open = ring && part.first() != part.last();
             for (i, &c) in part.iter().enumerate() {
                 if i.is_multiple_of(4096) {
                     crate::control::check()?;
                 }
                 let at = project(c);
-                let previous = i.checked_sub(1).and_then(|j| part.get(j)).or_else(|| open.then(|| part.last()).flatten());
-                let next = part.get(i + 1).or_else(|| open.then(|| part.first()).flatten());
-                let neighbors = [previous, next].map(|c| c.map(|&c| project(c)).filter(|c| c.is_finite() && *c != at));
-                let mut placed = source.locate(at, neighbors, within, &mut candidates)?;
+                let (positions, _) = adjacent(part, i, ring);
+                let candidates_at = positions.map(|pos| pos.and_then(|pos| part.get(pos)).map(|&p| project(p)));
+                let coincident = candidates_at.contains(&Some(at));
+                let neighbors = candidates_at.map(|p| p.filter(|p| p.is_finite() && *p != at));
+                let mut placed = source.locate(at, neighbors, coincident, within, &mut candidates)?;
                 for (value, old) in placed.values.iter_mut().zip(preserved) {
                     if let Some(old) = old {
                         *value = *old.get(ordinal).ok_or_else(|| heights::misplaced(tool))?;
                     }
                 }
+                self.coincident += usize::from(placed.coincident_loss);
                 ordinal += 1;
                 self.interpolated += usize::from(placed.between);
                 // A missing value at a source vertex was already missing only if the matched
@@ -378,6 +443,92 @@ impl Notices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn overlay_fixture(own: Geometry, z: Vec<f64>, m: Vec<f64>, made: &Geometry) -> (Zm, Notices) {
+        use rustgis_data::{GeometryType, Shape};
+        let domain = own.extent().union(&made.extent());
+        let mut ds = Dataset::new("source", GeometryType::Polyline, vec![]);
+        let values = Zm::new(Some(z), Some(m)).unwrap();
+        ds.push_next_shape(Some(Shape::with_zm(own, values).unwrap()), vec![]);
+        let mut notices = Notices::default();
+        let output = notices.restore_in(made, ds.features.rows(), domain, std::convert::identity, "Clip").unwrap().unwrap();
+        (output, notices)
+    }
+
+    #[test]
+    fn overlay_zm_follows_a_closed_rings_neighbours_at_its_start() {
+        let c = Coord::new;
+        let shell = vec![c(0.0, 0.0), c(10.0, 0.0), c(10.0, 10.0), c(0.0, 10.0), c(0.0, 0.0)];
+        let hole = vec![c(2.0, 6.0), c(6.0, 2.0), c(0.0, 0.0), c(2.0, 6.0)];
+        let own = Geometry::Polygon(vec![vec![shell, hole]]);
+        for reverse in [false, true] {
+            let mut clipped = vec![c(9.0, 0.0), c(9.0, 10.0), c(0.0, 10.0), c(0.0, 0.0), c(9.0, 0.0)];
+            if reverse {
+                clipped.reverse();
+            }
+            let corner = clipped.iter().position(|p| *p == c(0.0, 0.0)).unwrap();
+            let made = Geometry::Polygon(vec![vec![clipped]]);
+            let (values, _) = overlay_fixture(
+                own.clone(),
+                vec![0.0, 5.0, 50.0, 60.0, 0.0, 900.0, 901.0, 902.0, 900.0],
+                vec![20.0, 16.0, 10.0, 5.0, 20.0, 800.0, 801.0, 802.0, 800.0],
+                &made,
+            );
+            assert_eq!(values.z().unwrap()[corner], 0.0, "{values:?}");
+            assert_eq!(values.m().unwrap()[corner], 20.0, "{values:?}");
+        }
+    }
+
+    #[test]
+    fn overlay_zm_follows_both_directions_of_a_line_that_turns_back() {
+        let c = Coord::new;
+        let own = Geometry::Line(vec![vec![c(0.0, 0.0), c(10.0, 0.0), c(0.0, 0.0)]]);
+        let check =
+            |part: Vec<Coord>| overlay_fixture(own.clone(), vec![0.0, 10.0, 20.0], vec![30.0, 20.0, 10.0], &Geometry::Line(vec![part])).0;
+        let close = |actual: &[f64], expected: [f64; 3]| {
+            assert!(actual.iter().zip(expected).all(|(a, b)| (*a - b).abs() < 1e-10), "{actual:?}");
+        };
+        let inside = check(vec![c(2.0, 0.0), c(10.0, 0.0), c(2.0, 0.0)]);
+        close(inside.z().unwrap(), [2.0, 10.0, 18.0]);
+        close(inside.m().unwrap(), [28.0, 20.0, 12.0]);
+        let ends = check(vec![c(0.0, 0.0), c(2.0, 0.0), c(0.0, 0.0)]);
+        assert_eq!(ends.z().unwrap().first(), Some(&0.0));
+        assert_eq!(ends.z().unwrap().last(), Some(&20.0));
+    }
+
+    #[test]
+    fn overlay_zm_says_when_a_vertical_step_loses_a_value() {
+        let c = Coord::new;
+        let own = Geometry::Line(vec![vec![c(0.0, 0.0), c(5.0, 0.0), c(5.0, 0.0), c(10.0, 0.0)]]);
+        let made = Geometry::Line(vec![vec![c(2.0, 0.0), c(5.0, 0.0), c(8.0, 0.0)]]);
+        for different in [true, false] {
+            let (_, notices) =
+                overlay_fixture(own.clone(), vec![0.0, 10.0, if different { 50.0 } else { 10.0 }, 60.0], vec![9.0, 6.0, 6.0, 4.0], &made);
+            let loss = notices.losses("Clip").filter(|loss| loss.code == LossCode::DroppedZm).collect::<Vec<_>>();
+            if different {
+                assert!(
+                    matches!(loss.as_slice(), [loss] if loss.text.contains("1 point(s)") && loss.text.contains("coincident")),
+                    "{loss:?}"
+                );
+            } else {
+                assert!(loss.is_empty(), "{loss:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_zm_looks_past_coordinate_roundoff_on_a_short_cut() {
+        let c = Coord::new;
+        let low = 4_500_000.0;
+        let mid = low + 0.005_f64;
+        let high = low + 0.010;
+        let own = Geometry::Line(vec![vec![c(low, low), c(high, high)]]);
+        let made = Geometry::Line(vec![vec![c(mid, mid.next_up()), c(high, high)]]);
+        let (values, notices) = overlay_fixture(own, vec![0.0, 10.0], vec![30.0, 20.0], &made);
+        assert!((values.z().unwrap()[0] - 5.0).abs() < 1e-5, "{values:?}");
+        assert!((values.m().unwrap()[0] - 25.0).abs() < 1e-5, "{values:?}");
+        assert!(!notices.losses("Clip").any(|loss| loss.code == LossCode::DroppedZm));
+    }
 
     #[test]
     fn overlay_zm_whole_source_skips_index() {
