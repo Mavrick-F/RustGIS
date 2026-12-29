@@ -430,6 +430,21 @@ pub(super) fn import_document(s: &mut Session, p: &Value, reader: Option<ArcgisR
                         report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisSymbol, "polygon fill on non-polygon data");
                     }
                 }
+                if arcgis && !layer.style.field_aliases.is_empty() {
+                    for added in s.map_mut().layers.iter_mut().filter(|l| !before.contains(&l.id)) {
+                        let mut aliases: std::collections::HashMap<_, _> =
+                            layer.style.field_aliases.iter().map(|(key, a)| (key.to_ascii_lowercase(), a)).collect();
+                        for field in &mut added.dataset.fields {
+                            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                            if let Some(alias) = aliases.remove(&field.name.to_ascii_lowercase()) {
+                                field.alias = Some(alias.clone());
+                            }
+                        }
+                        for _ in aliases {
+                            report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisSetting, "alias for missing field");
+                        }
+                    }
+                }
                 drawn.push((layer.name.clone(), layer.visible, d));
                 added.push(name);
                 added_from.push(index);

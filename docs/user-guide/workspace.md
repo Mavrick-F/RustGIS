@@ -362,7 +362,8 @@ with an unsupported expression or filter is switched off and reported.
 
 Text can keep its size, family, bold and italic style, solid colour and halo.
 A halo needs a polygon symbol and a positive size. When the layer explicitly
-switches labelling off, its inactive label classes are omitted without warnings.
+switches labelling off, its classes stay available. Unsupported expressions and
+filters are reported even when labelling is off. Inactive display settings stay quiet.
 Fixed point positions, centred line labels and horizontal polygon labels have
 direct matches. When a class gives methods for several geometries, the importer
 uses the method for the loaded layer. Only that method can produce a placement
@@ -388,8 +389,10 @@ with its original colouring.
 
 Other expressions, marker artwork, pop-ups and tables are among
 the details reported in Messages. The returned `notes` give the layer, loss code and count.
-Editor and cache settings, inactive display filters and label classes with labelling
-switched off do not generate warnings. Check the result before saving. The original
+Editor and cache settings and inactive display filters do not generate warnings.
+Column aliases are applied when the field exists. Hidden columns and number
+formats are counted. Lab colours use the ICC D50 white point and colours outside
+sRGB are clipped with a notice. Check the result before saving. The original
 document is never changed.
 
 The reader accepts CIM 2 and 3 documents up to 8 MiB, less when memory is tight.
@@ -400,7 +403,8 @@ structural tokens to 200,000. Split a larger map into layer files. Layouts and w
 
 Drop a `.stylx` file or search for **Add ArcGIS Style** to add its point,
 line and polygon symbols and supported sequential colour ramps to the project.
-A later entry replaces one of the same name. Project styles keep the base
+Symbols sharing a name in the library get a kind suffix and, if needed, a number.
+An existing project style of the resulting name is replaced. Project styles keep the base
 symbol. To keep the stroke or fill stack on a feature layer, select that layer
 and search for **Import ArcGIS Style**. It applies the first compatible symbol.
 Undo reverses either operation.
@@ -417,7 +421,9 @@ smaller library if the search is incomplete. Added styles keep up to 200
 characters of each name and up to 1,000 distinct symbols. Messages count
 shortened names, duplicates within the library, unsupported items (including
 standalone colours and layout elements), extra rows and simplified symbols.
-Ramps need continuous linear segments with supported colours.
+Damaged and oversized archived items are skipped individually. Ramps need
+continuous linear segments with supported colours. Lab ramps use converted
+sRGB stops. Messages report the change from Lab to RGB interpolation.
 
 #### Choose a project map or a packaged document
 

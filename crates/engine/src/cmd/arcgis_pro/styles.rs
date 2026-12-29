@@ -140,17 +140,31 @@ fn read(p: &Value, target: Option<GeometryType>) -> Result<Library, String> {
             Some(Val::Blob(b)) => b.as_slice(),
             _ => &[],
         };
-        let parts;
+        let decoded;
         let bytes = if raw.starts_with(b"PK") {
-            parts = rustgis_data::zip::read_matching_within(raw, |_| true, remaining.min(cim::MAX_BYTES))?;
-            let [(_, data)] = parts.as_slice() else {
-                return Err("Expected one archived style object".into());
+            let limit = remaining.min(cim::MAX_BYTES);
+            let item = rustgis_data::zip::document_parts(raw, limit, 1).and_then(|parts| {
+                let [part] = parts.as_slice() else {
+                    return Err("Expected one style object".into());
+                };
+                remaining = remaining.saturating_sub(part.expanded_size());
+                part.read(limit)
+            });
+            let Ok(data) = item else {
+                progress::check().map_err(|e| e.to_string())?;
+                skip(&mut lib.report, &name, "damaged or oversized archived item");
+                return Ok(());
             };
-            data.as_slice()
+            decoded = data;
+            decoded.as_slice()
         } else {
+            let Some(left) = remaining.checked_sub(raw.len()) else {
+                skip(&mut lib.report, &name, "style item exceeds remaining expansion budget");
+                return Ok(());
+            };
+            remaining = left;
             raw
         };
-        remaining = remaining.checked_sub(bytes.len()).ok_or("Style data exceeds the expansion budget. Export a smaller library.")?;
         let key = name.to_ascii_lowercase();
         match swatch(bytes, &name, super::resources(), &mut lib.report) {
             Ok(Swatch::Symbol(geometry, style)) if class(n) == Some(geometry) => {
@@ -158,16 +172,39 @@ fn read(p: &Value, target: Option<GeometryType>) -> Result<Library, String> {
                     lib.selected = Some(style);
                     return Ok(());
                 }
-                if lib.styles.len() >= 1000 && !lib.styles.contains_key(&key) {
+                if lib.styles.len() >= 1000 {
                     skip(&mut lib.report, &name, "past 1000 project styles");
                     return Ok(());
                 }
                 if style.line_strokes.is_some() || style.fill_layers.is_some() {
                     skip(&mut lib.report, &name, "project style keeps only the base symbol");
                 }
+                let mut unique = name.clone();
+                let mut key = key;
+                // Keep the suffix within the project name limit, including
+                // for two source names with the same 200-character prefix.
+                for n in 1..=lib.styles.len() {
+                    if !lib.styles.contains_key(&key) {
+                        break;
+                    }
+                    progress::check().map_err(|e| e.to_string())?;
+                    let kind = geometry.label();
+                    let suffix = if n == 1 { format!(" ({kind})") } else { format!(" ({kind} {n})") };
+                    let stem: String = name.chars().take(200usize.saturating_sub(suffix.len())).collect();
+                    unique = stem + &suffix;
+                    key = unique.to_ascii_lowercase();
+                }
+                if unique != name {
+                    lib.report.lost(
+                        &name,
+                        NoteKind::Approximated,
+                        LossCode::ApproximatedArcgisSymbol,
+                        format!("duplicate symbol renamed to {unique}"),
+                    );
+                }
                 let renderer = style.renderer.ok_or("Missing symbol")?;
                 let item = StyleItem {
-                    name: name.clone(),
+                    name: unique,
                     geometry,
                     renderer,
                     labels: rustgis_map::Labeling::default_for(&rustgis_data::Dataset::new("", geometry, Vec::new())),
@@ -175,9 +212,7 @@ fn read(p: &Value, target: Option<GeometryType>) -> Result<Library, String> {
                     stroke_repairs: Default::default(),
                     levels_unread: 0,
                 };
-                if lib.styles.insert(key, item).is_some() {
-                    skip(&mut lib.report, &name, "duplicate style replaced");
-                }
+                lib.styles.insert(key, item);
             }
             Ok(Swatch::Ramp(ramp)) if n == 2 => {
                 if lib.ramps.insert(key, ramp).is_some() {

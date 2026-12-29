@@ -50,7 +50,11 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
                 "layertype" => value.text() == "Operational",
                 "minscale" | "maxscale" | "referencescale" | "defaultrotation" | "defaultscale" => zero(),
                 "refreshrateunit" => matches!(owner.get("refreshRate").num(), None | Some(-1. | 0.)),
-                "labelclasses" => !owner.get("labelVisibility").enabled(),
+                "selectable" => true,
+                "timedisplay" if kind == "CIMMap" && value.kind() == "CIMMapTimeDisplay" => {
+                    !value.get("currentTimeExtent").present() && !value.get("timeValue").present() && !value.get("hasLiveData").is_true()
+                }
+                "studyareaspatialrel" => !owner.get("studyArea").present(),
                 "selectionsymbol" => !owner.get("useSelectionSymbol").enabled(),
                 "displayfilters" => !owner.get("enableDisplayFilters").enabled(),
                 "previousobservationscount" => !owner.get("showPreviousObservations").enabled(),
@@ -74,9 +78,10 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
             }
         }
         "CIMFeatureTable" | "FeatureTable" => match key {
+            "studyareaspatialrel" => !owner.get("studyArea").present(),
             "subtypevalue" => !owner.get("useSubtypeValue").enabled(),
             "usesubtypevalue" => off(),
-            "editable" | "selectrelateddata" | "displayfield" | "fielddescriptions" | "searchorder" | "islicenseddatasource" => true,
+            "editable" | "selectrelateddata" | "displayfield" | "searchorder" | "islicenseddatasource" => true,
             _ => false,
         },
         "CIMLabelClass" => match key {
@@ -86,6 +91,15 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
             _ => false,
         },
         "CIMMaplexGeneralPlacementProperties" | "CIMStandardGeneralPlacementProperties" => match key {
+            "keynumbergroups" => owner.list("keyNumberGroups").iter().all(|g| {
+                g.kind() == "CIMMaplexKeyNumberGroup"
+                    && g.get("name").text() == "Default"
+                    && g.get("delimiterCharacter").text() == "."
+                    && g.get("horizontalAlignment").text() == "Left"
+                    && g.get("maximumNumberOfLines").num() == Some(20.)
+                    && g.get("minimumNumberOfLines").num() == Some(2.)
+                    && g.get("numberResetType").text() == "None"
+            }),
             "drawunplacedlabels" | "rotatelabelwithdisplay" | "allowborderoverlap" => off(),
             "unplacedlabelcolor" => !owner.get("drawUnplacedLabels").is_true(),
             "invertedlabeltolerance" => value.num() == Some(2.),
@@ -144,7 +158,19 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
                 !owner.get("canTruncateLabel").enabled()
             }
             "labelstackingproperties" => !owner.get("canStackLabel").enabled(),
-            "pointexternalzonepriorities" => !owner.get("enablePointPlacementPriorities").enabled(),
+            "rotationproperties" => !value.get("enable").enabled(),
+            "offsetalonglineproperties" => {
+                value.get("placementMethod").text() == "BestPositionAlongLine"
+                    && value.get("distance").num() == Some(0.)
+                    && value.get("tolerance").num() == Some(0.)
+            }
+            "strategypriorities" => ["stacking", "overrun", "fontCompression", "fontReduction", "abbreviation"]
+                .iter()
+                .enumerate()
+                .all(|(i, k)| value.get(k).num() == Some((i + 1) as f64)),
+            "pointexternalzonepriorities" if !owner.get("enablePointPlacementPriorities").enabled() => true,
+            "pointexternalzonepriorities" | "polygonexternalzones" => zones(value, [4, 2, 1, 3, 5, 7, 8, 6]),
+            "polygoninternalzones" => value.get("center").num() == Some(1.) && zones(value, [0; 8]),
             "secondaryoffset" | "secondaryoffsetmaximum" | "secondaryoffsetminimum" => !owner.get("enableSecondaryOffset").enabled(),
             "thinningdistance" | "thinningdistanceunit" => !owner.get("thinDuplicateLabels").enabled(),
             "minimumrepetitioninterval" | "repetitionintervalunit" => !owner.get("repeatLabel").enabled(),
@@ -160,17 +186,39 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
             "labelbuffer" | "labelpriority" | "minimumsizeforlabeling" | "primaryoffset" | "contourmaximumangle" => zero(),
             _ => false,
         },
+        "CIMFieldDescription" => match key {
+            "readonly" | "highlight" | "valueasratio" => off(),
+            "searchable" | "searchmode" => true,
+            _ => false,
+        },
+        // Explicit class symbols supply the ink. The ramp seeds new classes.
+        "CIMRasterClassifyColorizer" | "CIMRasterUniqueValueColorizer" => match key {
+            "heading" => true,
+            "colorramp" => {
+                value.kind().ends_with("ColorRamp") && (!owner.list("groups").is_empty() || !owner.list("classBreaks").is_empty())
+            }
+            _ => false,
+        },
+        "CIMRasterClassBreak" | "CIMRasterUniqueValueClass" => key == "editable",
+        "CIMClassBreaksRenderer" | "CIMUniqueValueRenderer" => match key {
+            "heading" => true,
+            "colorramp" => value.kind().ends_with("ColorRamp") && (!owner.list("groups").is_empty() || !owner.list("breaks").is_empty()),
+            _ => false,
+        },
+        "CIMUniqueValueGroup" => key == "heading",
         "CIMSymbolReference" => match key {
             "symbolname" | "stylepath" => true,
             "mindistance" | "maxdistance" => zero(),
             _ => false,
         },
         "CIMSimpleRenderer" | "CIMUniqueValueClass" | "CIMClassBreak" => match key {
+            "editable" => true,
             "patch" => value.text() == "Default",
             "description" | "label" => value.text().is_empty(),
             _ => false,
         },
         "CIMPolygonSymbol" | "CIMLineSymbol" | "CIMPointSymbol" => match key {
+            "anglealignment" => value.text() == "Display",
             "thumbnailuri" => true,
             "userealworldsymbolsizes" => off(),
             _ => false,
@@ -179,6 +227,8 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
             "name"
             | "primitivename"
             | "colorlocked"
+            | "anchor3d"
+            | "height3d"
             | "linestyle3d"
             | "closecaps3d"
             | "anglex"
@@ -193,9 +243,18 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
             "rotateclockwise" => off() || owner.get("rotation").num() == Some(0.),
             "anchorpointunits" => !owner.get("anchorPoint").present(),
             "miterlimit" => owner.get("joinStyle").text() == "Round",
-            "capstyle" | "joinstyle" => value.text() == "Round",
+
             _ => false,
         },
         _ => false,
     }
+}
+
+// CIMLabelPlacement defines the slots. The order and baseline values
+// here match uncustomised Maplex settings in the Packt exercise maps.
+fn zones(v: Item<'_>, values: [u8; 8]) -> bool {
+    ["aboveLeft", "aboveCenter", "aboveRight", "centerRight", "belowRight", "belowCenter", "belowLeft", "centerLeft"]
+        .iter()
+        .zip(values)
+        .all(|(k, n)| v.get(k).num() == Some(f64::from(n)))
 }

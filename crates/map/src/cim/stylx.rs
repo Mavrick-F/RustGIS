@@ -15,28 +15,43 @@ pub enum Swatch {
 /// Parse only one bounded item. A library never needs its own tree of all symbols.
 pub fn swatch(bytes: &[u8], name: &str, resources: Resources, report: &mut Report) -> Result<Swatch, String> {
     document::parse(bytes, |root| {
-        let mut c = Coverage { name: name.to_owned(), report, resources, placements: Default::default() };
+        let mut c = Coverage { reference_scale: false, name: name.to_owned(), report, resources, placements: Default::default() };
         let geometry = match root.kind() {
             "CIMLineSymbol" => GeometryType::Polyline,
             "CIMPointSymbol" => GeometryType::Point,
             "CIMPolygonSymbol" => GeometryType::Polygon,
             "CIMLinearContinuousColorRamp" | "CIMMultipartColorRamp" => {
                 let parts = if root.kind() == "CIMMultipartColorRamp" {
-                    c.rest(root, &["colorRamps"]);
+                    let weights = root.list("weights");
+                    if weights.is_empty() || (weights.len() == root.list("colorRamps").len() && weights.iter().all(|w| w.num() == Some(1.)))
+                    {
+                        c.rest(root, &["colorRamps", "weights"]);
+                    } else {
+                        c.rest(root, &["colorRamps"]);
+                    }
                     root.list("colorRamps")
                 } else {
                     vec![root]
                 };
                 let mut stops = Vec::new();
+                let mut lab = false;
                 for part in parts {
                     super::check()?;
                     if part.kind() != "CIMLinearContinuousColorRamp" || stops.len() >= 256 {
                         return Err("unsupported ramp".into());
                     }
-                    c.rest(part, &["fromColor", "toColor"]);
+                    let space = part.get("colorSpace");
+                    if space.get("url").text() == "CIELAB" {
+                        lab = true;
+                        c.rest(space, &["url"]);
+                        c.rest(part, &["fromColor", "toColor", "colorSpace"]);
+                    } else {
+                        c.rest(part, &["fromColor", "toColor"]);
+                    }
                     for key in ["fromColor", "toColor"] {
                         let color = part.get(key);
-                        if !matches!(color.kind(), "CIMRGBColor" | "CIMGrayColor" | "CIMHSVColor" | "CIMCMYKColor") {
+                        lab |= color.kind() == "CIMLABColor";
+                        if !matches!(color.kind(), "CIMLABColor" | "CIMRGBColor" | "CIMGrayColor" | "CIMHSVColor" | "CIMCMYKColor") {
                             return Err("unsupported colour space".into());
                         }
                         let ink = renderer::colour(color, &mut c);
@@ -50,6 +65,9 @@ pub fn swatch(bytes: &[u8], name: &str, resources: Resources, report: &mut Repor
                     }
                 }
                 let ramp = CustomRamp::new(name, RampKind::Sequential, stops)?;
+                if lab {
+                    c.lost(rustgis_data::loss::LossCode::ApproximatedArcgisSymbol, "Lab ramp interpolated in RGB");
+                }
                 return Ok(Swatch::Ramp(ramp));
             }
             _ => return Err("unsupported style item".into()),

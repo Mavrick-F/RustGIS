@@ -852,6 +852,12 @@ impl Part<'_> {
         &self.entry.name
     }
 
+    /// Declared expanded bytes, already checked by document_parts. Allows
+    /// callers to charge an attempted inflation even if its checksum fails.
+    pub fn expanded_size(&self) -> usize {
+        usize::try_from(self.entry.size).unwrap_or(usize::MAX)
+    }
+
     /// One inflation is indivisible. The caller sets a per-part limit.
     pub fn read(&self, mut limit: usize) -> Result<Vec<u8>, String> {
         crate::progress::check().map_err(|e| e.to_string())?;
