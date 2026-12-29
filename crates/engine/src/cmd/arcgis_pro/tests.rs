@@ -1208,3 +1208,21 @@ fn arcgis_style_bad_archives_leave_neighbours_intact() {
     assert_eq!(notes.len(), 2);
     assert!(notes.iter().all(|n| n["loss"] == "dropped.arcgis-symbol"));
 }
+
+#[test]
+fn arcgis_style_multipart_keeps_colour_jump_at_boundary() {
+    let f = Folder::new("style-jump");
+    let path = stylx(&f, &[], 0);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let segment = |a, b| json!({"type":"CIMLinearContinuousColorRamp","fromColor":{"type":"CIMGrayColor","values":[a,100]},"toColor":{"type":"CIMGrayColor","values":[b,100]}});
+    let ramp = json!({"type":"CIMMultipartColorRamp","weights":[1,1],"colorRamps":[segment(0,50),segment(150,200)]});
+    db.execute("INSERT INTO ITEMS VALUES ('Jump',2,?)", [ramp.to_string()]).unwrap();
+    drop(db);
+    let mut s = Session::new(Project::default());
+    let out = s.run("style.addArcgis", &json!({"path":path})).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    assert_eq!(
+        s.project.ramps[0].stops(),
+        &[(0., Rgba::rgb(0, 0, 0)), (0.5, Rgba::rgb(50, 50, 50)), (0.5, Rgba::rgb(150, 150, 150)), (1., Rgba::rgb(200, 200, 200))]
+    );
+}

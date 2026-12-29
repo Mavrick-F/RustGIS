@@ -422,7 +422,7 @@ characters of each name and up to 1,000 distinct symbols. Messages count
 shortened names, duplicates within the library, unsupported items (including
 standalone colours and layout elements), extra rows and simplified symbols.
 Damaged and oversized archived items are skipped individually. Ramps need
-continuous linear segments with supported colours. Lab ramps use converted
+linear segments with supported colours. Sharp colour transitions are preserved. Lab ramps use converted
 sRGB stops. Messages report the change from Lab to RGB interpolation.
 
 #### Choose a project map or a packaged document

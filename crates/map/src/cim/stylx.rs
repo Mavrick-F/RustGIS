@@ -35,7 +35,8 @@ pub fn swatch(bytes: &[u8], name: &str, resources: Resources, report: &mut Repor
                 };
                 let mut stops = Vec::new();
                 let mut lab = false;
-                for part in parts {
+                let count = parts.len() as f64;
+                for (i, part) in parts.into_iter().enumerate() {
                     super::check()?;
                     if part.kind() != "CIMLinearContinuousColorRamp" || stops.len() >= 256 {
                         return Err("unsupported ramp".into());
@@ -55,12 +56,12 @@ pub fn swatch(bytes: &[u8], name: &str, resources: Resources, report: &mut Repor
                             return Err("unsupported colour space".into());
                         }
                         let ink = renderer::colour(color, &mut c);
-                        if key == "fromColor" && !stops.is_empty() {
-                            if stops.last() != Some(&(None, ink)) {
-                                return Err("discontinuous ramp".into());
-                            }
-                        } else {
-                            stops.push((None, ink));
+                        // CustomRamp permits equal positions. Keep both colours
+                        // at a sharp boundary, and a shared endpoint just once.
+                        let position = (i + usize::from(key == "toColor")) as f64 / count;
+                        let stop = (Some(position), ink);
+                        if stops.last() != Some(&stop) {
+                            stops.push(stop);
                         }
                     }
                 }
