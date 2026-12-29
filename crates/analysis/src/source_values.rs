@@ -401,7 +401,9 @@ pub(crate) struct Notices {
     interpolated: usize,
     missing: usize,
     coincident: usize,
+    incompatible: usize,
     removed_features: usize,
+    removed_line_vertices: usize,
 }
 
 impl Notices {
@@ -411,6 +413,10 @@ impl Notices {
 
     pub(crate) fn coincident_values_lost(&mut self, n: usize) {
         self.coincident += n;
+    }
+
+    pub(crate) fn removed_line_vertices(&mut self, n: usize) {
+        self.removed_line_vertices += n;
     }
 
     pub(crate) fn removed_features(&mut self, n: usize) {
@@ -440,22 +446,42 @@ impl Notices {
             .then(|| format!("{} feature(s) lost their Z or M values because their geometry was left out", self.removed_features));
         let coincident = (self.coincident > 0)
             .then(|| format!("{} point(s) lost a height or measure where coincident source vertices disagreed", self.coincident));
-        let text = missing.into_iter().chain(coincident).chain(removed).collect::<Vec<_>>();
+        let incompatible = (self.incompatible > 0).then(|| {
+            format!(
+                "{} point(s) could not take a height or measure because the input and overlay vertical systems differ or are unrecorded",
+                self.incompatible
+            )
+        });
+        let removed_line_vertices = (self.removed_line_vertices > 0).then(|| {
+            format!("{} source vertex position(s) lost a height or measure with discarded line parts", self.removed_line_vertices)
+        });
+        let text =
+            missing.into_iter().chain(coincident).chain(incompatible).chain(removed).chain(removed_line_vertices).collect::<Vec<_>>();
         (!text.is_empty()).then(|| LossMessage { code: LossCode::DroppedZm, text: format!("{tool}: {}", text.join("; ")) })
     }
 
-    /// Sources are in precedence order. The first candidate providing an ordinate wins.
-    /// `domain` is the bounds of the overlay in its working plane.
-    pub(crate) fn restore<'a>(
+    /// Counts values the overlay could have supplied to a flat Union overlap.
+    pub(crate) fn count_blocked_overlay(
         &mut self,
         made: &Geometry,
-        rows: impl Iterator<Item = RowRef<'a>>,
-        domain: Extent,
+        mask: RowRef<'_>,
+        (domain, scope): (Extent, Extent),
         tool: &str,
-    ) -> Result<Option<Zm>, String> {
-        self.restore_in(made, rows, domain, crate::convert::to_plane, tool)
+    ) -> Result<(), String> {
+        let Some(blocked) = Self::default().restore_near(made, std::iter::once(mask), domain, scope, tool)? else { return Ok(()) };
+        let [z, m] = [blocked.z(), blocked.m()];
+        for i in 0..blocked.vertices() {
+            if i.is_multiple_of(4096) {
+                crate::control::check()?;
+            }
+            let provided = |list: Option<&[f64]>| list.and_then(|v| v.get(i)).is_some_and(|v| v.is_finite());
+            self.incompatible += usize::from(provided(z) || provided(m));
+        }
+        Ok(())
     }
 
+    /// Sources are in precedence order. The first candidate providing an ordinate wins.
+    /// The domain holds the overlay's bounds in its working plane.
     pub(crate) fn restore_near<'a>(
         &mut self,
         made: &Geometry,

@@ -4740,7 +4740,8 @@ fn restore_zone_values<'a>(
     let Some(g) = own.geometry() else { return Ok(None) };
     let domain = zones.clone().fold(projected_extent(&g), |extent, z| extent.union(&merc_extent(&z.poly)));
     let others = overlay.into_iter().flat_map(|layer| zones.clone().filter_map(|z| layer.features.row(z.row)));
-    notices.restore(made, std::iter::once(own).chain(others), domain, tool)
+    let scope = crate::source_values::search_extent(projected_extent(made), domain);
+    notices.restore_near(made, std::iter::once(own).chain(others), domain, scope, tool)
 }
 
 /// A feature's part outside the zones that cut it, for [`cut`] and [`outside`], which find those
@@ -4957,16 +4958,26 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                     let zone = zones.get(zi);
                     let other = zone.and_then(zone_attrs);
                     let mut zm = None;
-                    if f.has_zm() || (compatible && other.is_some_and(|r| r.has_zm())) {
+                    let valued_input = f.has_zm();
+                    let valued_mask = other.filter(|r| r.has_zm());
+                    // Union gives the overlay's geometry a share of the result. Count source
+                    // values lost where its flat overlap cannot take them across vertical systems.
+                    let blocked_mask = valued_mask.filter(|_| matches!(op, Overlay::Union) && !compatible && !valued_input);
+                    if valued_input || (compatible && valued_mask.is_some()) || blocked_mask.is_some() {
                         let domain = f.geometry().map_or(Extent::EMPTY, |g| projected_extent(&g));
                         let domain = zone.map_or(domain, |z| domain.union(&merc_extent(&z.poly)));
-                        zm = heights.restore_near(
-                            &piece,
-                            std::iter::once(f).chain(other.filter(|_| compatible)),
-                            domain,
-                            crate::source_values::search_extent(projected_extent(&piece), domain),
-                            op.name(),
-                        )?;
+                        let scope = crate::source_values::search_extent(projected_extent(&piece), domain);
+                        if let Some(mask) = blocked_mask {
+                            heights.count_blocked_overlay(&piece, mask, (domain, scope), op.name())?;
+                        } else {
+                            zm = heights.restore_near(
+                                &piece,
+                                std::iter::once(f).chain(other.filter(|_| compatible)),
+                                domain,
+                                scope,
+                                op.name(),
+                            )?;
+                        }
                     }
                     out.try_push_next_shape(crate::heights::shape(piece, zm, op.name())?, overlay_row(ds, Some(f), ov, other))
                         .map_err(|e| crate::heights::no_memory(op.name(), &e))?;
@@ -5059,7 +5070,13 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                             .clone()
                             .filter_map(|r| r.geometry())
                             .fold(merc_extent(&z.poly), |extent, g| extent.union(&projected_extent(&g)));
-                        zm = heights.restore(&rest, input_rows.filter(|_| compatible).chain(other), domain, op.name())?;
+                        zm = heights.restore_near(
+                            &rest,
+                            input_rows.filter(|_| compatible).chain(other),
+                            domain,
+                            crate::source_values::search_extent(projected_extent(&rest), domain),
+                            op.name(),
+                        )?;
                     }
                     out.try_push_next_shape(crate::heights::shape(rest, zm, op.name())?, overlay_row(ds, None, ov, other))
                         .map_err(|e| crate::heights::no_memory(op.name(), &e))?;
@@ -14819,6 +14836,33 @@ mod tests {
             "{:?}",
             result.losses
         );
+    }
+
+    #[test]
+    fn repair_counts_ordinates_lost_with_a_singleton_line_part() {
+        use rustgis_data::loss::LossCode;
+        let c = Coord::new;
+        for discarded in [12.0, f64::NAN] {
+            let geometry = Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 0.0)], vec![c(5.0, 5.0)]]);
+            let values = Zm::new(Some(vec![0.0, -5.0, discarded]), Some(vec![3.0, 1.0, f64::NAN])).unwrap();
+            let mut input = Dataset::new("lines", GeometryType::Polyline, vec![]);
+            input.push_next_shape(Some(Shape::with_zm(geometry, values).unwrap()), vec![]);
+            let input = Map(HashMap::from([("lines".into(), input)]));
+            let result = crate::run("repairGeometry", &input, &serde_json::json!({"input":"lines"})).unwrap();
+            let losses = result.losses.iter().filter(|loss| loss.code == LossCode::DroppedZm).collect::<Vec<_>>();
+            if discarded.is_finite() {
+                assert!(
+                    matches!(&losses[..], [loss] if loss.text.contains("1 source vertex") && loss.text.contains("line parts")),
+                    "{losses:?}"
+                );
+            } else {
+                assert!(losses.is_empty(), "{losses:?}");
+            }
+            let Output::Layer(out) = result.output else { panic!("a vector layer") };
+            let zm = out.features.zm(0).unwrap();
+            assert_eq!(zm.z().unwrap(), [0.0, -5.0]);
+            assert_eq!(zm.m().unwrap(), [3.0, 1.0]);
+        }
     }
 
     #[test]

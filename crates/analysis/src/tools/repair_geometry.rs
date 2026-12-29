@@ -21,6 +21,7 @@ fn repaired_line_values(
     let mut output = made.iter();
     let mut offset = 0;
     let mut conflicted = 0usize;
+    let mut removed = 0usize;
     let mut pace = crate::control::Pace::default();
     let mut next_distinct = |part: &[Coord], start: usize, at: Coord| -> Result<usize, String> {
         let mut end = start + 1;
@@ -42,6 +43,13 @@ fn repaired_line_values(
         let mut start = 0;
         let mut end = next_distinct(part, start, first)?;
         if end == part.len() {
+            for i in 0..part.len() {
+                if i.is_multiple_of(4096) {
+                    crate::control::check()?;
+                }
+                let had_value = lists.iter().flatten().any(|v| v.get(offset + i).is_some_and(|v| v.is_finite()));
+                removed += usize::from(had_value);
+            }
             offset += part.len();
             continue;
         }
@@ -86,6 +94,7 @@ fn repaired_line_values(
         return Ok(None);
     }
     notices.coincident_values_lost(conflicted);
+    notices.removed_line_vertices(removed);
     taken.zm(TOOL).map(Some)
 }
 
