@@ -3709,7 +3709,7 @@ fn zone_result_batch(default: usize, zones: usize, budget: usize) -> usize {
         return default;
     }
     let row_bytes = rustgis_data::memory::allocation_block(zones.saturating_mul(size_of::<usize>()));
-    default.min((budget / 4 / row_bytes).max(1))
+    default.min(((budget / 4).min(64 << 20) / row_bytes).max(1))
 }
 
 /// The most multi-mask unions one thread of Clip keeps for features that meet the same masks.
@@ -4025,7 +4025,7 @@ fn clip_on_with_budget(
     // Mask features that clip nothing, left out and counted: no polygon, or one with no area.
     let mut left = LeftOut::default();
     let mut mask_sources = Vec::new();
-    let can_supply = clip_ds.crs_block.as_ref().is_some_and(|block| !block.is_unknown());
+    let can_supply = clip_ds.crs_block.as_ref().is_some_and(|block| !block.is_unknown()) && crate::source_values::has_values(clip_ds);
     for (m, row) in made.into_iter().zip(mask_rows) {
         match m {
             ClipMask::Mask(mask, ext) => {
@@ -4041,6 +4041,16 @@ fn clip_on_with_budget(
     if masks.is_empty() && left.no_polygon + left.no_area > 0 {
         return Err(nothing_covered("Clip", &clip_ds.name, left));
     }
+    let source_extents = mask_sources
+        .iter()
+        .map(|&row| {
+            crate::control::check()?;
+            Ok::<_, String>(clip_ds.features.geometry(row).map_or(Extent::EMPTY, |g| projected_extent(&g)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let local_masks = |ids: &[usize], area: Extent| {
+        ids.iter().copied().filter(|&i| source_extents.get(i).is_some_and(|extent| extent.intersects(&area))).collect::<Box<[_]>>()
+    };
     let index = ExtentIndex::with_checks(masks.iter().map(|(_, ext)| *ext), crate::control::check)?;
     // The masks reaching each pole: a point at one is in them at any longitude (#1033).
     let at_poles = AtPoles::new(masks.iter().map(|(m, _)| plane_poles(m)));
@@ -4268,7 +4278,11 @@ fn clip_on_with_budget(
                         let sources = (compatible || ds.features.row(r).is_some_and(|f| f.has_zm())).then(|| {
                             let domain =
                                 crossing.iter().filter_map(|&i| masks.get(i)).fold(projected_extent(&shape), |e, (_, mask)| e.union(mask));
-                            let masks = if compatible { crossing.into_owned().into_boxed_slice() } else { Box::default() };
+                            let masks = if compatible {
+                                local_masks(&crossing, crate::source_values::search_extent(projected_extent(&part), domain))
+                            } else {
+                                Box::default()
+                            };
                             (domain, masks)
                         });
                         (part, sliver, overlaid, sources)
@@ -4282,12 +4296,19 @@ fn clip_on_with_budget(
                 let zm = if f.has_zm() || compatible {
                     let own =
                         f.geometry().ok_or_else(|| format!("Clip: input feature {} is missing the geometry used for its cut", f.id()))?;
+                    let kept = projected_extent(&c);
                     let (domain, masks_used) = sources.unwrap_or_else(|| {
-                        let masks = if compatible { near_of(&own).0.into_boxed_slice() } else { Box::default() };
-                        (projected_extent(&own), masks)
+                        let domain = projected_extent(&own);
+                        let masks = if compatible {
+                            local_masks(&near_of(&own).0, crate::source_values::search_extent(kept, domain))
+                        } else {
+                            Box::default()
+                        };
+                        (domain, masks)
                     });
+                    let scope = crate::source_values::search_extent(kept, domain);
                     let others = masks_used.iter().filter_map(|&i| mask_sources.get(i)).filter_map(|&r| clip_ds.features.row(r));
-                    heights.restore(&c, std::iter::once(f).chain(others.filter(|_| compatible)), domain, "Clip")?
+                    heights.restore_near(&c, std::iter::once(f).chain(others), domain, scope, "Clip")?
                 } else {
                     None
                 };
@@ -5491,11 +5512,15 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     let largest_area = areas.iter().map(|(_, polys, ..)| area_bytes(polys)).max().unwrap_or(0);
     // Points are looked up in an area's polygons too ([`PointMasks`]).
     let points = needed.iter().any(|&li| located.get(li).is_some_and(|(r, _)| point(*r)));
+    let compatible = crate::source_values::same_vertical(ds, sp) && crate::source_values::has_values(sp);
     // Only an area of several polygons has its mask made (a union); one polygon's is borrowed.
     let largest_union = areas
         .iter()
         .filter(|(_, polys, ..)| polys.len() > 1)
-        .map(|(_, polys, ..)| area_bytes(polys).saturating_add(if points { polys.len().saturating_mul(PointMasks::BYTES) } else { 0 }))
+        .map(|(_, polys, ..)| {
+            let indexes = usize::from(points) + usize::from(compatible);
+            area_bytes(polys).saturating_add(polys.len().saturating_mul(PointMasks::BYTES).saturating_mul(indexes))
+        })
         .max()
         .unwrap_or(0);
     let threads_for = |n: usize, scratch: usize| {
@@ -5542,10 +5567,10 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
         .saturating_add(if points { points_left_bytes(largest_feature) } else { 0 });
     let mut layers = Vec::new();
     let mut heights = crate::source_values::Notices::default();
-    let compatible = crate::source_values::same_vertical(ds, sp) && crate::source_values::has_values(sp);
     let mut empty = 0usize;
     // The input features a part of which was written as the overlay gave it.
     let mut rounded = vec![false; located.len()];
+    let mut relevant_masks = Vec::new();
     for batch in areas.chunks(mask_threads.saturating_mul(SPLIT_AREA_BATCH)) {
         // The batch's masks: one area's polygon as it is, several unioned, and for points those
         // several to look up.
@@ -5554,13 +5579,29 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
             mask_threads,
             || (),
             |_, _, (_, polys, ..)| {
-                Ok::<_, String>(match polys.as_slice() {
+                let (mask, point_masks) = match polys.as_slice() {
                     [only] => (std::borrow::Cow::Borrowed(&only.poly), None),
                     _ => (
                         std::borrow::Cow::Owned(union_all(polys.iter().flat_map(|z| z.poly.0.iter()))),
                         points.then(|| PointMasks::new(polys.iter().map(|z| &z.poly))).transpose()?,
                     ),
-                })
+                };
+                // A feature may meet only a few polygons of this area. Find those in the
+                // source plane before restoring heights, in the same order as the area.
+                let source_masks = if compatible {
+                    let bounds = polys
+                        .iter()
+                        .map(|z| {
+                            crate::control::check()?;
+                            Ok::<_, String>(sp.features.geometry(z.row).map_or(Extent::EMPTY, |g| projected_extent(&g)))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let index = ExtentIndex::with_checks(bounds.iter().copied(), crate::control::check)?;
+                    Some((bounds, index))
+                } else {
+                    None
+                };
+                Ok::<_, String>((mask, point_masks, source_masks))
             },
         )?;
         let mut outs: Vec<Dataset> = batch
@@ -5580,7 +5621,7 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
                 || (),
                 |_, _, &(ai, li)| {
                     let own = located.get(li).and_then(|(r, _)| ds.features.geometry(*r));
-                    let (Some((mask, each)), Some(Some(g)), Some(own)) = (masks.get(ai), whole.get(li), own) else {
+                    let (Some((mask, each, _)), Some(Some(g)), Some(own)) = (masks.get(ai), whole.get(li), own) else {
                         return Ok::<_, String>(None);
                     };
                     if let Some(each) = each.as_ref().filter(|_| matches!(&*own, Geometry::Point(_) | Geometry::MultiPoint(_))) {
@@ -5601,11 +5642,17 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
                 }
                 let mut zm = None;
                 if (f.has_zm() || compatible)
-                    && let (Some(g), Some((mask, _)), Some((_, zones, ..))) = (f.geometry(), masks.get(ai), batch.get(ai))
+                    && let (Some(g), Some((mask, _, source_masks)), Some((_, zones, ..))) = (f.geometry(), masks.get(ai), batch.get(ai))
                 {
                     let domain = projected_extent(&g).union(&merc_extent(&**mask));
-                    let others = zones.iter().filter_map(|z| sp.features.row(z.row)).filter(|_| compatible);
-                    zm = heights.restore(&c, std::iter::once(f).chain(others), domain, "Split")?;
+                    let scope = crate::source_values::search_extent(projected_extent(&c), domain);
+                    relevant_masks.clear();
+                    if let Some((bounds, index)) = source_masks {
+                        index.checked_candidates_into(&scope, &mut relevant_masks)?;
+                        relevant_masks.retain(|&i| bounds.get(i).is_some_and(|extent| extent.intersects(&scope)));
+                    }
+                    let others = relevant_masks.iter().filter_map(|&i| zones.get(i)).filter_map(|z| sp.features.row(z.row));
+                    zm = heights.restore_near(&c, std::iter::once(f).chain(others), domain, scope, "Split")?;
                 }
                 out.try_push_next_shape(crate::heights::shape(c, zm, "Split")?, f.values().map(|v| v.to_value()).collect())
                     .map_err(|e| crate::heights::no_memory("Split", &e))?;
@@ -14807,6 +14854,45 @@ mod tests {
         let values = out.features.zm(0).unwrap();
         assert_eq!(values.z().unwrap(), [0.0, -6.0]);
         assert_eq!(values.m().unwrap(), [12.0, 8.0]);
+    }
+
+    #[test]
+    fn clip_and_split_use_the_compatible_masks_near_a_cut() {
+        let c = Coord::new;
+        let vertical = rustgis_data::crs_block::CrsBlock::of_epsg(5703);
+        let mut input = Dataset::new("line", GeometryType::Polyline, vec![]);
+        input.record_vertical(vertical.clone());
+        let line = Geometry::Line(vec![vec![c(-0.0005, 0.0005), c(0.0005, 0.0005)]]);
+        let zm = Zm::new(Some(vec![f64::NAN, 10.0]), Some(vec![f64::NAN, 20.0])).unwrap();
+        input.push_next_shape(Some(Shape::with_zm(line, zm).unwrap()), vec![]);
+        let mut mask = Dataset::new("cells", GeometryType::Polygon, vec![Field::new("zone", FieldType::Text)]);
+        mask.record_vertical(vertical);
+        for i in 0..256 {
+            let a = f64::from(i) * 0.002;
+            let b = a + 0.001;
+            let ring = vec![c(a, 0.0), c(b, 0.0), c(b, 0.001), c(a, 0.001), c(a, 0.0)];
+            let g = Geometry::Polygon(vec![vec![ring]]);
+            let zm = Zm::new(Some(vec![100.0 + f64::from(i); 5]), Some(vec![60.0 - f64::from(i); 5])).unwrap();
+            mask.push_next_shape(Some(Shape::with_zm(g, zm).unwrap()), vec![Value::Text("one".into())]);
+        }
+        let inputs = Map(HashMap::from([("line".into(), input), ("cells".into(), mask)]));
+        for (tool, key) in [("clip", "clip"), ("split", "split")] {
+            let result = crate::run(tool, &inputs, &serde_json::json!({"input":"line", key:"cells", "field":"zone"})).unwrap();
+            let out = match result.output {
+                Output::Layer(out) => out,
+                Output::Layers(mut layers) => {
+                    assert_eq!(layers.len(), 1);
+                    let crate::OutputLayer::Vector(out) = layers.remove(0) else { panic!("expected a vector layer") };
+                    out
+                }
+                _ => panic!("expected a vector layer"),
+            };
+            let values = out.features.zm(0).unwrap();
+            for (actual, expected) in [(values.z().unwrap(), [100.0, 10.0]), (values.m().unwrap(), [60.0, 20.0])] {
+                assert_eq!(actual.len(), 2);
+                assert!(actual.iter().zip(expected).all(|(a, b)| (*a - b).abs() < 1e-7), "{tool}: {actual:?}");
+            }
+        }
     }
 
     #[test]
