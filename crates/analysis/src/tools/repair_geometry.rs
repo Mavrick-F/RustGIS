@@ -8,6 +8,87 @@ use crate::validity::Code;
 
 const TOOL: &str = "Repair Geometry";
 
+/// Line repair keeps its parts in order and removes repeated vertices. Copy by that order
+/// so distinct parts that happen to share x/y do not take each other's values.
+fn repaired_line_values(
+    source: &Geometry,
+    made: &Geometry,
+    zm: &Zm,
+    notices: &mut crate::source_values::Notices,
+) -> Result<Option<Zm>, String> {
+    let (Geometry::Line(source), Geometry::Line(made)) = (source, made) else { return Ok(None) };
+    let mut taken = crate::heights::Taken::like(zm);
+    let mut output = made.iter();
+    let mut offset = 0;
+    let mut conflicted = 0usize;
+    let mut pace = crate::control::Pace::default();
+    let mut next_distinct = |part: &[Coord], start: usize, at: Coord| -> Result<usize, String> {
+        let mut end = start + 1;
+        for c in part.iter().skip(end) {
+            if pace.stop(1) {
+                return Err(crate::control::Cancelled.into());
+            }
+            if *c != at {
+                break;
+            }
+            end += 1;
+        }
+        Ok(end)
+    };
+    let lists = [zm.z(), zm.m()];
+    for part in source {
+        crate::control::check()?;
+        let Some(&first) = part.first() else { continue };
+        let mut start = 0;
+        let mut end = next_distinct(part, start, first)?;
+        if end == part.len() {
+            offset += part.len();
+            continue;
+        }
+        let Some(path) = output.next() else { return Ok(None) };
+        let mut expected = path.iter();
+        while let Some(&at) = part.get(start) {
+            if expected.next() != Some(&at) {
+                return Ok(None);
+            }
+            let mut values = [f64::NAN; 2];
+            let mut differs = false;
+            for i in start..end {
+                if (i - start).is_multiple_of(4096) {
+                    crate::control::check()?;
+                }
+                for (kept, list) in values.iter_mut().zip(lists) {
+                    if let Some(list) = list {
+                        let v = *list.get(offset + i).ok_or_else(|| crate::heights::misplaced(TOOL))?;
+                        if v.is_finite() {
+                            if kept.is_nan() {
+                                *kept = v;
+                            } else {
+                                differs |= *kept != v;
+                            }
+                        }
+                    }
+                }
+            }
+            conflicted += usize::from(differs);
+            taken.take_values(values, TOOL)?;
+            start = end;
+            if let Some(&at) = part.get(start) {
+                end = next_distinct(part, start, at)?;
+            }
+        }
+        if expected.next().is_some() {
+            return Ok(None);
+        }
+        offset += part.len();
+    }
+    if output.next().is_some() {
+        return Ok(None);
+    }
+    notices.coincident_values_lost(conflicted);
+    taken.zm(TOOL).map(Some)
+}
+
 /// Writes every processed feature with its id, attributes and a text field of what was repaired:
 /// valid ones as stored, repaired ones with their new geometry, those that can't be repaired
 /// without geometry, and those left as they were (too complex, or the repair failed) as stored.
@@ -261,9 +342,12 @@ fn run_with_room(
                 None
             }
             Written::Repaired(g) => {
-                let zm = if f.has_zm() {
-                    let domain = f.geometry().map_or(Extent::EMPTY, |source| source.extent());
-                    heights.restore_in(&g, std::iter::once(f), domain, |c| c, TOOL)?
+                let zm = if let Some(values) = f.zm() {
+                    let source = f.geometry().ok_or_else(|| crate::heights::misplaced(TOOL))?;
+                    match repaired_line_values(&source, &g, &values, &mut heights)? {
+                        Some(zm) => Some(zm),
+                        None => heights.restore_in(&g, std::iter::once(f), source.extent(), std::convert::identity, TOOL)?,
+                    }
                 } else {
                     None
                 };

@@ -657,10 +657,12 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
     )];
     net.losses.extend(crate::heights::Between { missing: 0, ..said }.loss(TOOL));
     if said.missing > 0 || conflicts > 0 {
-        net.losses.push(rustgis_data::loss::LossMessage {
-            code: rustgis_data::loss::LossCode::DroppedZm,
-            text: format!("{TOOL}: {} point(s) lack a height or measure because an endpoint has none, and {conflicts} joins keep the first of different values", said.missing),
-        });
+        let missing =
+            (said.missing > 0).then(|| format!("{} point(s) lack a height or measure because an endpoint has none", said.missing));
+        let joins = (conflicts > 0).then(|| format!("{conflicts} joins keep the first of different values"));
+        let details = missing.into_iter().chain(joins).collect::<Vec<_>>().join(", and ");
+        net.losses
+            .push(rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedZm, text: format!("{TOOL}: {details}") });
     }
     messages.append(&mut net.notes);
     Ok(ToolResult { findings: None, losses: std::mem::take(&mut net.losses), output: Output::Layer(out), messages })

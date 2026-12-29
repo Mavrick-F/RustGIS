@@ -712,8 +712,11 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
                     if let Some((segment, zm)) = &source {
                         let (vertices, [lo, hi]) = **segment;
                         let fraction = lo + t * (hi - lo);
+                        let missing_before = said.missing;
                         let values = crate::heights::between_values(zm, vertices, fraction, &mut said)
                             .ok_or_else(|| crate::heights::misplaced(TOOL))?;
+                        let absent = (z && zm.z().is_none()) || (m && zm.m().is_none());
+                        said.missing += usize::from(absent && said.missing == missing_before);
                         taken.take_values(values, TOOL)?;
                         supplied = true;
                     } else {

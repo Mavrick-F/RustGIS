@@ -25,7 +25,7 @@ pub enum Heights {
     FollowsSource,
     /// A curved replacement keeps the endpoints of each bent line and the whole of parts left alone.
     KeepsBendEndpoints,
-    /// It keeps the values along its geometry source and leaves other vertices without them.
+    /// It keeps source vertex values, interpolates along its source edges, and leaves other vertices empty.
     SingleSource,
     /// The lines reached along a network retain Z/M. Polygon output works in the horizontal plane.
     ServiceArea,

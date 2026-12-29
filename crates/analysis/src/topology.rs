@@ -295,7 +295,27 @@ pub fn replacement_values(
 ) -> Result<(rustgis_data::Shape, Vec<rustgis_data::loss::LossMessage>), String> {
     use rustgis_data::Shape;
 
-    let Some(previous) = previous.geometry().zip(previous.zm()) else { return Ok((shape, Vec::new())) };
+    let complete = |values: Option<&[f64]>| -> Result<Option<bool>, String> {
+        let Some(values) = values else { return Ok(None) };
+        for group in values.chunks(4096) {
+            crate::control::check()?;
+            if group.iter().any(|v| !v.is_finite()) {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(true))
+    };
+    let supplied = if let Some(zm) = shape.zm() { [complete(zm.z())?, complete(zm.m())?] } else { [None; 2] };
+    if supplied == [Some(true); 2] {
+        return Ok((shape, Vec::new()));
+    }
+    let Some(prior) = previous.zm() else { return Ok((shape, Vec::new())) };
+    let prior_dimensions = [prior.z().is_some(), prior.m().is_some()];
+    if supplied.into_iter().zip(prior_dimensions).all(|(sent, had)| sent == Some(true) || (sent.is_none() && !had)) {
+        return Ok((shape, Vec::new()));
+    }
+    let Some(source) = previous.geometry() else { return Ok((shape, Vec::new())) };
+    let previous = (source, prior);
     let (geometry, explicit) = shape.into_parts();
     let mut notices = crate::source_values::Notices::default();
     let zm = notices.restore_replacement(&geometry, previous, explicit.as_ref(), "Edit")?;
